@@ -23,8 +23,9 @@ pub mod vision;
 
 pub use config::{ServerConfig, DEFERRED_FEATURES, DROPPED_FEATURES};
 pub use engine::{
-    Engine, EngineError, EngineTimings, GenerateRequest, SamplingParams, ScorePosition,
-    ScoreRequest, ScoreResult, ScriptedMockEngine, StdioSubprocessEngine, TokenLogprob,
+    Engine, EngineError, EngineTimings, GenerateRequest, KvPoolMetrics, SamplingParams,
+    ScorePosition, ScoreRequest, ScoreResult, ScriptedMockEngine, StdioSubprocessEngine,
+    TokenLogprob, POOL_FULL_PREFIX, POOL_RETRY_S,
 };
 pub use json::JsonValue;
 pub use server::{slot_filename_problem, ServerHandle, ServiceState, TalusServer};

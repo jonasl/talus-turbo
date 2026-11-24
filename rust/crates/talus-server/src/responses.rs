@@ -1118,7 +1118,7 @@ impl Assembler {
         reused: usize,
         reasoning_tokens: usize,
     ) -> Vec<JsonValue> {
-        let item_status = if finish_reason == "length" {
+        let item_status = if matches!(finish_reason, "length" | "pool") {
             "incomplete"
         } else {
             "completed"
@@ -1146,7 +1146,7 @@ impl Assembler {
                 JsonValue::from(self.prompt_tokens + completion_tokens),
             ),
         ]);
-        if finish_reason == "length" {
+        if matches!(finish_reason, "length" | "pool") {
             let inc = JsonValue::obj(vec![("reason", JsonValue::from("max_output_tokens"))]);
             let resp = self.response_object("incomplete", Some(usage), Some(inc), None);
             out.push(self.emit("response.incomplete", vec![("response", resp)]));

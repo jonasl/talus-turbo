@@ -1229,6 +1229,10 @@ pub struct TkP2KvPools {
     pub v_scale: *mut u16,
     pub k_q4: *mut u8,
     pub v_q4: *mut u8,
+    pub chunk: *const i32,
+    pub chunk_host: *const i32,
+    pub chunk_shift: i32,
+    pub pad0: i32,
 }
 impl Default for TkP2KvPools {
     fn default() -> Self {

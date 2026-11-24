@@ -1488,10 +1488,11 @@ void tk_qwen4exp_p2_abi_sizes(int64_t out[8]);
 typedef struct tk_qwen4exp_p2_qsa_shapes {
     int64_t n_head, n_head_kv, head_dim, n_rot, idx_n_head, idx_dim, idx_block, idx_top_k, page_size;
 } tk_qwen4exp_p2_qsa_shapes_t;
-/// = strata::kernels::KvHostPools (8 pointers)
+/// = strata::kernels::KvHostPools (10 pointers + int chunk_shift + trailing pad)
 typedef struct tk_qwen4exp_p2_kv_pools {
     uint16_t* k_pool; uint16_t* v_pool; int8_t* k_q; int8_t* v_q; uint16_t* k_scale; uint16_t* v_scale;
     uint8_t* k_q4; uint8_t* v_q4;
+    const int32_t* chunk; const int32_t* chunk_host; int32_t chunk_shift; int32_t pad0;
 } tk_qwen4exp_p2_kv_pools_t;
 /// = strata::kernels::QsaAttnPools
 typedef struct tk_qwen4exp_p2_attn_pools {

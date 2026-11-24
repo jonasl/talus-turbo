@@ -149,6 +149,10 @@ impl ServiceState {
             }
             Some(exe) => {
                 let mut args = config.engine_args.clone();
+                if config.n_parallel > 1 && !args.iter().any(|a| a == "--batch" || a == "--slots") {
+                    args.push("--batch".to_string());
+                    args.push(config.n_parallel.to_string());
+                }
                 let has_model_arg = args
                     .iter()
                     .any(|a| a == "--model" || a == "-m" || a == "--native" || a == "--pack");
@@ -303,9 +307,8 @@ impl ServiceState {
                     ("health", self.engine_health_json(&health)),
                 ]),
             ),
-            (
-                "live",
-                JsonValue::obj(vec![
+            ("live", {
+                let mut live = JsonValue::obj(vec![
                     ("state", JsonValue::from(state)),
                     ("running", JsonValue::from(running)),
                     ("queued", JsonValue::from(waiting)),
@@ -326,8 +329,12 @@ impl ServiceState {
                             JsonValue::Null
                         },
                     ),
-                ]),
-            ),
+                ]);
+                if let Some(pool) = self.engine.kv_pool() {
+                    live.insert("kv_pool", pool.to_json());
+                }
+                live
+            }),
             (
                 "totals",
                 JsonValue::obj(vec![
@@ -2348,12 +2355,31 @@ fn spawn_idle_unloader(state: Arc<ServiceState>, shutdown: Arc<AtomicBool>) {
 /// #40: an engine's memory refusal (`ERR insufficient_memory: ...`: the host stayed under its MemAvailable floor
 /// after the engine shed its caches; the engine keeps serving) -> the OpenAI error code; None for other errors.
 pub fn engine_err_code(msg: &str) -> Option<&'static str> {
+    if msg.starts_with(crate::engine::POOL_FULL_PREFIX) {
+        return Some("kv_pool_full");
+    }
     if msg.starts_with(crate::engine::ENGINE_DOWN) {
         // the crash-loop cap stopped automatic restarts: 503 with the reason
         return Some("engine_down");
     }
     msg.contains("insufficient_memory")
         .then_some("insufficient_memory")
+}
+
+fn engine_http_status(e: &EngineError) -> (u16, Option<&'static str>) {
+    let msg = e.to_string();
+    let code = engine_err_code(&msg);
+    let status = match e {
+        EngineError::PoolFull(_)
+        | EngineError::EngineDied(_)
+        | EngineError::EngineStarting(_)
+        | EngineError::NonFinite(_) => 503,
+        EngineError::Unsupported(_) => 501,
+        EngineError::InvalidRequest(_) if code.is_some() => 503,
+        EngineError::InvalidRequest(_) => 400,
+        EngineError::Cancelled => 499,
+    };
+    (status, code)
 }
 
 /// `reasoning_budget_tokens` in a request is warned about once per server run.
@@ -2374,15 +2400,16 @@ fn stream_error_message(e: &EngineError) -> String {
 fn write_stream_error(stream: &mut TcpStream, e: &EngineError, done: bool) {
     let msg = stream_error_message(e);
     let code = engine_err_code(&msg).unwrap_or("server_error");
-    let err = JsonValue::obj(vec![(
-        "error",
-        JsonValue::obj(vec![
-            ("type", JsonValue::from("server_error")),
-            ("message", JsonValue::from(msg)),
-            ("param", JsonValue::Null),
-            ("code", JsonValue::from(code)),
-        ]),
-    )]);
+    let mut err_obj = JsonValue::obj(vec![
+        ("type", JsonValue::from("server_error")),
+        ("message", JsonValue::from(msg)),
+        ("param", JsonValue::Null),
+        ("code", JsonValue::from(code)),
+    ]);
+    if matches!(e, EngineError::PoolFull(_)) {
+        err_obj.insert("retry_after", JsonValue::from(crate::engine::POOL_RETRY_S));
+    }
+    let err = JsonValue::obj(vec![("error", err_obj)]);
     let mut text = format!("data: {}\n\n", err.to_json_string());
     if done {
         text.push_str("data: [DONE]\n\n");
@@ -2399,23 +2426,43 @@ fn send_post_error(
     param: Option<&str>,
     err_code: Option<&str>,
 ) -> std::io::Result<()> {
-    if path == "/v1/responses" {
-        let body = responses_error_body(message, "invalid_request_error", param, err_code);
-        write_json(stream, code, &body, &[])
-    } else if path.starts_with("/v1/messages") {
-        let body = JsonValue::obj(vec![
-            ("type", JsonValue::from("error")),
-            (
-                "error",
-                JsonValue::obj(vec![
-                    ("type", JsonValue::from("invalid_request_error")),
-                    ("message", JsonValue::from(message)),
-                ]),
-            ),
-        ]);
-        write_json(stream, code, &body, &[])
+    let retry_s = crate::engine::POOL_RETRY_S.to_string();
+    let headers: Vec<(&str, &str)> = if err_code == Some("kv_pool_full") {
+        vec![("Retry-After", retry_s.as_str())]
     } else {
-        let kind = if matches!(err_code, Some("insufficient_memory" | "engine_down")) {
+        Vec::new()
+    };
+    let is_server_err = matches!(
+        err_code,
+        Some("kv_pool_full" | "insufficient_memory" | "engine_down")
+    ) || code >= 500;
+    if path == "/v1/responses" {
+        let kind = if is_server_err {
+            "server_error"
+        } else {
+            "invalid_request_error"
+        };
+        let body = responses_error_body(message, kind, param, err_code);
+        write_json(stream, code, &body, &headers)
+    } else if path.starts_with("/v1/messages") {
+        let mut inner = JsonValue::obj(vec![
+            (
+                "type",
+                JsonValue::from(if is_server_err {
+                    "server_error"
+                } else {
+                    "invalid_request_error"
+                }),
+            ),
+            ("message", JsonValue::from(message)),
+        ]);
+        if let Some(ec) = err_code {
+            inner.insert("code", JsonValue::from(ec));
+        }
+        let body = JsonValue::obj(vec![("type", JsonValue::from("error")), ("error", inner)]);
+        write_json(stream, code, &body, &headers)
+    } else {
+        let kind = if is_server_err {
             "server_error"
         } else {
             "invalid_request_error"
@@ -2429,7 +2476,7 @@ fn send_post_error(
                 ("code", JsonValue::from(err_code)),
             ]),
         )]);
-        write_json(stream, code, &body, &[])
+        write_json(stream, code, &body, &headers)
     }
 }
 
@@ -3011,10 +3058,8 @@ fn handle_llama_completion(
         let mut timings = match res {
             Ok(t) => t,
             Err(e) => {
-                let msg = e.to_string();
-                let code = engine_err_code(&msg);
-                let status = if code.is_some() { 503 } else { 500 };
-                return send_post_error(stream, "/completion", status, &msg, None, code);
+                let (status, code) = engine_http_status(&e);
+                return send_post_error(stream, "/completion", status, &e.to_string(), None, code);
             }
         };
         let tail = detok.flush();
@@ -3040,7 +3085,7 @@ fn handle_llama_completion(
         tracker.finish(&timings, 0);
 
         let tok_arr: Vec<JsonValue> = out_tokens.into_iter().map(JsonValue::from).collect();
-        let body = JsonValue::obj(vec![
+        let mut body = JsonValue::obj(vec![
             ("content", JsonValue::from(content)),
             ("tokens", JsonValue::Array(tok_arr.clone())),
             ("tokens_predicted", JsonValue::from(tok_arr.len())),
@@ -3050,7 +3095,9 @@ fn handle_llama_completion(
             ("stop_type", JsonValue::from(stop_type)),
             ("timings", timings_json),
         ]);
-        let mut body = body;
+        if timings.truncated {
+            body.insert("truncated", JsonValue::from(true));
+        }
         if want_lp {
             body.insert(
                 "logprobs",
@@ -3136,7 +3183,7 @@ fn handle_llama_completion(
         let stop_type = timings.finish_reason.clone();
         tracker.finish(&timings, 0);
 
-        let final_chunk = JsonValue::obj(vec![
+        let mut final_chunk = JsonValue::obj(vec![
             ("content", JsonValue::from("")),
             ("tokens", JsonValue::empty_arr()),
             ("tokens_predicted", JsonValue::from(out_tokens.len())),
@@ -3146,7 +3193,9 @@ fn handle_llama_completion(
             ("stop_type", JsonValue::from(stop_type)),
             ("timings", timings_json),
         ]);
-        let mut final_chunk = final_chunk;
+        if timings.truncated {
+            final_chunk.insert("truncated", JsonValue::from(true));
+        }
         if want_lp {
             final_chunk.insert(
                 "logprobs",
@@ -3288,10 +3337,15 @@ fn handle_openai_completions(
         let mut timings = match res {
             Ok(t) => t,
             Err(e) => {
-                let msg = e.to_string();
-                let code = engine_err_code(&msg);
-                let status = if code.is_some() { 503 } else { 500 };
-                return send_post_error(stream, "/v1/completions", status, &msg, None, code);
+                let (status, code) = engine_http_status(&e);
+                return send_post_error(
+                    stream,
+                    "/v1/completions",
+                    status,
+                    &e.to_string(),
+                    None,
+                    code,
+                );
             }
         };
         let tail = detok.flush();
@@ -3311,7 +3365,7 @@ fn handle_openai_completions(
         if stopped_by_word {
             timings.finish_reason = "stop".to_string();
         }
-        let finish_reason = if timings.finish_reason == "length" {
+        let finish_reason = if matches!(timings.finish_reason.as_str(), "length" | "pool") {
             "length"
         } else {
             "stop"
@@ -3320,7 +3374,7 @@ fn handle_openai_completions(
         let cache_n = timings.cache_n;
         tracker.finish(&timings, 0);
 
-        let body = JsonValue::obj(vec![
+        let mut body = JsonValue::obj(vec![
             ("id", JsonValue::from(cid)),
             ("object", JsonValue::from("text_completion")),
             ("created", JsonValue::from(created)),
@@ -3358,6 +3412,9 @@ fn handle_openai_completions(
             ),
             ("timings", timings_json),
         ]);
+        if timings.truncated {
+            body.insert("truncated", JsonValue::from(true));
+        }
         write_json(stream, 200, &body, &[])
     } else {
         write_sse_headers(stream)?;
@@ -3445,7 +3502,7 @@ fn handle_openai_completions(
         if stopped_by_word {
             timings.finish_reason = "stop".to_string();
         }
-        let finish_reason = if timings.finish_reason == "length" {
+        let finish_reason = if matches!(timings.finish_reason.as_str(), "length" | "pool") {
             "length"
         } else {
             "stop"
@@ -3454,7 +3511,7 @@ fn handle_openai_completions(
         let cache_n = timings.cache_n;
         tracker.finish(&timings, 0);
 
-        let final_chunk = JsonValue::obj(vec![
+        let mut final_chunk = JsonValue::obj(vec![
             ("id", JsonValue::from(cid)),
             ("object", JsonValue::from("text_completion")),
             ("created", JsonValue::from(created)),
@@ -3492,6 +3549,9 @@ fn handle_openai_completions(
             ),
             ("timings", timings_json),
         ]);
+        if timings.truncated {
+            final_chunk.insert("truncated", JsonValue::from(true));
+        }
         let _ = stream.write_all(format!("data: {}\n\n", final_chunk.to_json_string()).as_bytes());
         let _ = stream.write_all(b"data: [DONE]\n\n");
         let _ = stream.flush();
@@ -4337,14 +4397,14 @@ fn handle_openai_chat(
         let out = match run_chat_generation(&prep, state, cancel, |_ev| true) {
             Ok(o) => o,
             Err(e) => {
-                let msg = e.to_string();
+                let (status, code) = engine_http_status(&e);
                 return send_post_error(
                     stream,
                     "/v1/chat/completions",
-                    503,
-                    &msg,
+                    status,
+                    &e.to_string(),
                     None,
-                    engine_err_code(&msg),
+                    code,
                 );
             }
         };
@@ -4380,7 +4440,7 @@ fn handle_openai_chat(
 
         let finish_reason = if !tool_calls.is_empty() && out.timings.finish_reason == "stop" {
             "tool_calls"
-        } else if out.timings.finish_reason == "length" {
+        } else if matches!(out.timings.finish_reason.as_str(), "length" | "pool") {
             "length"
         } else {
             "stop"
@@ -4419,7 +4479,7 @@ fn handle_openai_chat(
         ]);
         out.add_channel_detail(&mut usage, &mut timings_json);
 
-        let body = JsonValue::obj(vec![
+        let mut body = JsonValue::obj(vec![
             ("id", JsonValue::from(cid)),
             ("object", JsonValue::from("chat.completion")),
             ("created", JsonValue::from(created)),
@@ -4441,6 +4501,9 @@ fn handle_openai_chat(
             ("usage", usage),
             ("timings", timings_json),
         ]);
+        if out.timings.truncated {
+            body.insert("truncated", JsonValue::from(true));
+        }
         write_json(stream, 200, &body, &[])
     } else {
         write_sse_headers(stream)?;
@@ -4605,7 +4668,7 @@ fn handle_openai_chat(
         let whole_calls = calls_count > 0 && streamed_ids.keys().all(|k| finished_ids.contains(k));
         let finish_reason = if whole_calls && out.timings.finish_reason == "stop" {
             "tool_calls"
-        } else if out.timings.finish_reason == "length" {
+        } else if matches!(out.timings.finish_reason.as_str(), "length" | "pool") {
             "length"
         } else {
             "stop"
@@ -4638,6 +4701,9 @@ fn handle_openai_chat(
         }
         last_chunk.insert("usage", usage);
         last_chunk.insert("timings", timings_json);
+        if out.timings.truncated {
+            last_chunk.insert("truncated", JsonValue::from(true));
+        }
         let _ = stream.write_all(format!("data: {}\n\n", last_chunk.to_json_string()).as_bytes());
         let _ = stream.write_all(b"data: [DONE]\n\n");
         let _ = stream.flush();
@@ -4708,14 +4774,15 @@ fn handle_responses(
         }) {
             Ok(o) => o,
             Err(e) => {
-                let msg = e.to_string();
-                let body = responses_error_body(
-                    &msg,
-                    "server_error",
+                let (status, code) = engine_http_status(&e);
+                return send_post_error(
+                    stream,
+                    "/v1/responses",
+                    status,
+                    &e.to_string(),
                     None,
-                    Some(engine_err_code(&msg).unwrap_or("server_error")),
+                    code,
                 );
-                return write_json(stream, 503, &body, &[]);
             }
         };
         all_sse.extend(asm.finish(
@@ -5073,12 +5140,17 @@ fn handle_anthropic_messages(
         Err(e) => {
             if want_stream {
                 if !stream_err {
+                    let kind = if matches!(e, EngineError::PoolFull(_)) {
+                        "overloaded_error"
+                    } else {
+                        "api_error"
+                    };
                     let err = JsonValue::obj(vec![
                         ("type", JsonValue::from("error")),
                         (
                             "error",
                             JsonValue::obj(vec![
-                                ("type", JsonValue::from("api_error")),
+                                ("type", JsonValue::from(kind)),
                                 ("message", JsonValue::from(stream_error_message(&e))),
                             ]),
                         ),
@@ -5089,7 +5161,8 @@ fn handle_anthropic_messages(
                 }
                 return Ok(());
             }
-            return send_post_error(stream, "/v1/messages", 503, &e.to_string(), None, None);
+            let (status, code) = engine_http_status(&e);
+            return send_post_error(stream, "/v1/messages", status, &e.to_string(), None, code);
         }
     };
 
@@ -5113,7 +5186,7 @@ fn handle_anthropic_messages(
         "stop_sequence"
     } else if used_tool && all_streamed_done && out.timings.finish_reason == "stop" {
         "tool_use"
-    } else if out.timings.finish_reason == "length" {
+    } else if matches!(out.timings.finish_reason.as_str(), "length" | "pool") {
         "max_tokens"
     } else {
         "end_turn"

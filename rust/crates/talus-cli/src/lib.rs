@@ -2128,6 +2128,7 @@ impl talus_server::Engine for Q36HttpServerEngine {
             draft_n: (ds.offered > 0).then_some(ds.offered as usize),
             draft_accepted: (ds.offered > 0).then_some(ds.accepted.max(0) as usize),
             finish_reason: ds.finish.to_string(),
+            truncated: ds.finish == "pool",
         })
     }
 }

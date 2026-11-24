@@ -356,7 +356,10 @@ impl ServerConfig {
         if let Some(dp) = val.get_f64("draft_p_min") {
             cfg.draft_p_min = dp;
         }
-        if let Some(np) = val.get_usize("n_parallel") {
+        if let Some(np) = val
+            .get_usize("parallel")
+            .or_else(|| val.get_usize("n_parallel"))
+        {
             if np >= 1 {
                 cfg.n_parallel = np;
             }
@@ -585,12 +588,32 @@ impl ServerConfig {
                         i += 2;
                         continue;
                     }
+                    "--batch" | "--slots" if i + 1 < raw_args.len() => {
+                        if let Ok(n) = raw_args[i + 1].parse::<usize>() {
+                            if n >= 1 {
+                                cfg.n_parallel = n;
+                            }
+                        }
+                        cfg.engine_args.push(raw_args[i].clone());
+                        cfg.engine_args.push(raw_args[i + 1].clone());
+                        i += 2;
+                        continue;
+                    }
                     _ => {
                         cfg.engine_args.push(raw_args[i].clone());
                         i += 1;
                     }
                 }
             }
+        }
+        if cfg.n_parallel > 1
+            && !cfg
+                .engine_args
+                .iter()
+                .any(|a| a == "--batch" || a == "--slots")
+        {
+            cfg.engine_args.push("--batch".to_string());
+            cfg.engine_args.push(cfg.n_parallel.to_string());
         }
 
         // The optional "vision" block: either the strata-vision encoder subprocess, or "native":
@@ -859,6 +882,11 @@ impl ServerConfig {
                 | "--prefill"
                 | "--kv-type"
                 | "--kv-Auto"
+                | "--kv-resident"
+                | "--kv-pool-tokens"
+                | "--batch"
+                | "--slots"
+                | "--batch-groups"
                 | "--expert-cache"
                 | "--expert-slots"
                 | "--resident-budget-gib") => {
@@ -870,7 +898,7 @@ impl ServerConfig {
                     extra_engine_args.push(val.clone());
                 }
                 flag @ ("--resident-experts" | "--mmap-experts" | "--no-mtp" | "--no-ngram"
-                | "--pin-arena") => {
+                | "--pin-arena" | "--kv-grow" | "--no-kv-grow" | "--batch-mtp") => {
                     extra_engine_args.push(flag.to_string());
                 }
                 other if !other.starts_with('-') && config_path.is_none() => {
@@ -970,11 +998,24 @@ impl ServerConfig {
         if let Some(m) = mock_override {
             cfg.mock_mode = m;
         }
-        for ea in extra_engine_args {
-            if let Some(exe) = ea.strip_prefix("__EXE__:") {
+        let mut idx = 0;
+        while idx < extra_engine_args.len() {
+            if let Some(exe) = extra_engine_args[idx].strip_prefix("__EXE__:") {
                 cfg.exe_path = Some(PathBuf::from(exe));
+                idx += 1;
             } else {
-                cfg.engine_args.push(ea);
+                if matches!(extra_engine_args[idx].as_str(), "--batch" | "--slots") {
+                    if let Some(n) = extra_engine_args
+                        .get(idx + 1)
+                        .and_then(|v| v.parse::<usize>().ok())
+                    {
+                        if n >= 1 {
+                            cfg.n_parallel = n;
+                        }
+                    }
+                }
+                cfg.engine_args.push(extra_engine_args[idx].clone());
+                idx += 1;
             }
         }
         if !mock_scripts_override.is_empty() {

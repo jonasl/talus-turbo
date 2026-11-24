@@ -15,9 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub const POOL_FULL_PREFIX: &str = "KV pool full";
+pub const POOL_RETRY_S: u64 = 10;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineError {
     InvalidRequest(String),
+    PoolFull(String),
     EngineDied(String),
     EngineStarting(String),
     NonFinite(String),
@@ -30,12 +34,21 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EngineError::InvalidRequest(s) => f.write_str(s),
+            EngineError::PoolFull(s) => f.write_str(s),
             EngineError::EngineDied(s) => f.write_str(s),
             EngineError::EngineStarting(s) => f.write_str(s),
             EngineError::NonFinite(s) => f.write_str(s),
             EngineError::Unsupported(s) => f.write_str(s),
             EngineError::Cancelled => f.write_str("cancelled"),
         }
+    }
+}
+
+pub fn engine_err_from_text(msg: &str) -> EngineError {
+    if msg.starts_with(POOL_FULL_PREFIX) {
+        EngineError::PoolFull(msg.to_string())
+    } else {
+        EngineError::InvalidRequest(msg.to_string())
     }
 }
 
@@ -321,6 +334,53 @@ fn format_top(top: &[(u32, f32)]) -> String {
         .join(",")
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KvPoolMetrics {
+    pub cells: i64,
+    pub free: i64,
+    pub main: i64,
+    pub slots: Vec<i64>,
+}
+
+impl KvPoolMetrics {
+    /// Parse `POOL <cells> <free> <main> <slot>,<slot>,...` (rest after `"POOL "`).
+    pub fn parse_pool_line(rest: &str) -> Option<Self> {
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        if f.len() < 4 {
+            return None;
+        }
+        let cells = f[0].parse::<i64>().ok()?;
+        let free = f[1].parse::<i64>().ok()?;
+        let main = f[2].parse::<i64>().ok()?;
+        let slots = if f[3] == "-" {
+            Vec::new()
+        } else {
+            f[3].split(',')
+                .map(|x| x.parse::<i64>())
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?
+        };
+        Some(Self {
+            cells,
+            free,
+            main,
+            slots,
+        })
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("cells", JsonValue::from(self.cells)),
+            ("free", JsonValue::from(self.free)),
+            ("main", JsonValue::from(self.main)),
+            (
+                "slots",
+                JsonValue::Array(self.slots.iter().copied().map(JsonValue::from).collect()),
+            ),
+        ])
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineTimings {
     pub cache_n: usize,
@@ -331,6 +391,7 @@ pub struct EngineTimings {
     pub draft_n: Option<usize>,
     pub draft_accepted: Option<usize>,
     pub finish_reason: String,
+    pub truncated: bool,
 }
 
 impl Default for EngineTimings {
@@ -344,6 +405,7 @@ impl Default for EngineTimings {
             draft_n: None,
             draft_accepted: None,
             finish_reason: "stop".to_string(),
+            truncated: false,
         }
     }
 }
@@ -492,6 +554,11 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// The engine's last `POOL` line (`--kv-pool-tokens`), for `/metrics` `live.kv_pool`.
+    fn kv_pool(&self) -> Option<KvPoolMetrics> {
+        None
+    }
+
     /// Stop the engine for good and wait until it has exited (its memory is free), before the server replaces
     /// itself with a new run config (talus-tui's apply). The default does nothing.
     fn shutdown(&self) {}
@@ -622,6 +689,10 @@ pub struct ScriptedMockEngine {
     /// Batch mode (`--batch` on the mock): the engine-side protocol responder, and the bus the
     /// admission/pump machinery reads - the same client code path the real engine uses.
     batch: Mutex<Option<Arc<MockBatch>>>,
+    /// Test hooks for `--kv-pool-tokens` (`PoolFull`, `finish = "pool"`, `live.kv_pool`).
+    next_error: Mutex<Option<(EngineError, bool)>>,
+    forced_finish: Mutex<Option<String>>,
+    kv_pool_metrics: Mutex<Option<KvPoolMetrics>>,
 }
 
 /// The mock's deterministic logprobs for generated step `step` (0-based) choosing `tok`: the token is the top-1.
@@ -695,6 +766,9 @@ impl ScriptedMockEngine {
             json_schema_ok: AtomicBool::new(false),
             last_json_schema: Mutex::new(None),
             batch: Mutex::new(None),
+            next_error: Mutex::new(None),
+            forced_finish: Mutex::new(None),
+            kv_pool_metrics: Mutex::new(None),
         }
     }
 
@@ -750,6 +824,19 @@ impl ScriptedMockEngine {
 
     pub fn set_fixed_drafts(&self, drafts: Option<(usize, usize)>) {
         *self.fixed_drafts.lock().unwrap() = drafts;
+    }
+
+    /// Return `err` on every subsequent generate call (or after emitting one token when `after_token` is true).
+    pub fn set_next_error(&self, err: Option<EngineError>, after_token: bool) {
+        *self.next_error.lock().unwrap() = err.map(|e| (e, after_token));
+    }
+
+    pub fn set_forced_finish(&self, finish: Option<String>) {
+        *self.forced_finish.lock().unwrap() = finish;
+    }
+
+    pub fn set_kv_pool(&self, pool: Option<KvPoolMetrics>) {
+        *self.kv_pool_metrics.lock().unwrap() = pool;
     }
 
     pub fn with_delay(mut self, delay: Duration) -> Self {
@@ -1406,6 +1493,7 @@ impl ScriptedMockEngine {
                             predicted_ms: 0.5,
                             draft_n: None,
                             draft_accepted: None,
+                            truncated: false,
                             finish_reason: "cancel".to_string(),
                         },
                     ));
@@ -1430,6 +1518,7 @@ impl ScriptedMockEngine {
                             predicted_ms: 0.5,
                             draft_n: None,
                             draft_accepted: None,
+                            truncated: false,
                             finish_reason: if leg.finish == "stop" {
                                 "stop".to_string()
                             } else {
@@ -1461,6 +1550,7 @@ impl ScriptedMockEngine {
                             predicted_ms: 0.5,
                             draft_n: None,
                             draft_accepted: None,
+                            truncated: leg.finish == "pool",
                             finish_reason: if leg.finish.is_empty() {
                                 "length".to_string()
                             } else {
@@ -1521,6 +1611,7 @@ impl ScriptedMockEngine {
                     predicted_ms: res.decode_ms.max(0.5),
                     draft_n: None,
                     draft_accepted: None,
+                    truncated: res.finish == "pool",
                     finish_reason: if res.finish == "abort" {
                         "stop".to_string()
                     } else {
@@ -1601,6 +1692,12 @@ impl ScriptedMockEngine {
                 }
             };
             let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("POOL ") {
+                if let Some(m) = KvPoolMetrics::parse_pool_line(rest) {
+                    *self.kv_pool_metrics.lock().unwrap() = Some(m);
+                }
+                continue;
+            }
             if let Some(rest) = trimmed.strip_prefix("RESUME ") {
                 reused = rest.trim().parse::<usize>().unwrap_or(0);
             } else if let Some(rest) = trimmed.strip_prefix("PP ") {
@@ -1672,6 +1769,7 @@ impl ScriptedMockEngine {
                     predicted_ms,
                     draft_n: None,
                     draft_accepted: None,
+                    truncated: finish == "pool",
                     finish_reason: if stop_sent && finish == "cancel" {
                         if cancel.load(Ordering::Relaxed) {
                             "cancel".to_string()
@@ -1941,6 +2039,10 @@ impl Engine for ScriptedMockEngine {
         self.json_schema_ok.load(Ordering::Relaxed)
     }
 
+    fn kv_pool(&self) -> Option<KvPoolMetrics> {
+        self.kv_pool_metrics.lock().unwrap().clone()
+    }
+
     fn generate(
         &self,
         req: &GenerateRequest,
@@ -2020,7 +2122,13 @@ impl Engine for ScriptedMockEngine {
             .filter(|_| self.logprobs_on.load(Ordering::Relaxed));
         let lp_of = |step: usize, t: u32| lp_k.map(|k| mock_token_logprob(step, t, k));
         self.load()?;
+        if let Some((err, after_token)) = self.next_error.lock().unwrap().clone() {
+            if !after_token {
+                return Err(err);
+            }
+        }
         self.cancelled.store(false, Ordering::Relaxed);
+        let prompt_len = req.prompt_ids.len();
 
         let (script_tokens, reused) = {
             let scripts = self.scripts.lock().unwrap();
@@ -2088,6 +2196,9 @@ impl Engine for ScriptedMockEngine {
                     finish_reason = "stop".to_string();
                     break;
                 }
+                if let Some((err, true)) = self.next_error.lock().unwrap().clone() {
+                    return Err(err);
+                }
             }
         } else {
             for &tok_id in script_tokens.iter().take(req.max_new_tokens) {
@@ -2108,8 +2219,16 @@ impl Engine for ScriptedMockEngine {
                     finish_reason = "stop".to_string();
                     break;
                 }
+                if let Some((err, true)) = self.next_error.lock().unwrap().clone() {
+                    return Err(err);
+                }
             }
         }
+
+        if let Some(forced) = self.forced_finish.lock().unwrap().clone() {
+            finish_reason = forced;
+        }
+        let truncated = finish_reason == "pool";
 
         if req.sampling.checkpoint {
             let mut st = self.state.lock().unwrap();
@@ -2150,6 +2269,7 @@ impl Engine for ScriptedMockEngine {
             draft_n,
             draft_accepted,
             finish_reason,
+            truncated,
         })
     }
 
@@ -2314,6 +2434,9 @@ pub(crate) struct EngineBus {
     read_err: Mutex<Option<String>>,
     orphan_slot_ns: AtomicU64,
     slot_park_ns: AtomicU64,
+    /// Where the engine's unsolicited `POOL` lines (`--kv-pool-tokens`) land: shared with the
+    /// engine, which reads it for `/metrics`. A `POOL` line routes no queue; a pump would else eat it.
+    pool: Arc<Mutex<Option<KvPoolMetrics>>>,
 }
 
 /// Which queue a receive reads: the engine's control lines, or one batch slot's own lines.
@@ -2326,11 +2449,13 @@ enum Sel {
 impl EngineBus {
     /// Start the thread that owns the engine's stdout; it feeds the returned bus until EOF.
     /// `nslots` is the engine's `INFO batch_slots`: with none, every line is a control line.
+    /// `pool` is the engine's side of the `POOL`-line routing (`--kv-pool-tokens`).
     pub(crate) fn spawn<R: std::io::Read + Send + 'static>(
         reader: BufReader<R>,
         nslots: usize,
+        pool: Arc<Mutex<Option<KvPoolMetrics>>>,
     ) -> Arc<EngineBus> {
-        let bus = Arc::new(EngineBus::new(nslots));
+        let bus = Arc::new(EngineBus::new_with_pool(nslots, pool));
         let feeding = Arc::clone(&bus);
         let result = thread::Builder::new()
             .name("talus-engine-stdout".to_string())
@@ -2362,14 +2487,14 @@ impl EngineBus {
     /// A bus fed by hand - what the mock engine's scripted responder and the bus tests use where
     /// a pipe would be.
     pub(crate) fn manual(nslots: usize) -> (Arc<EngineBus>, BusFeeder) {
-        let bus = Arc::new(EngineBus::new(nslots));
+        let bus = Arc::new(EngineBus::new_with_pool(nslots, Arc::new(Mutex::new(None))));
         let feeder = BusFeeder {
             bus: Arc::clone(&bus),
         };
         (bus, feeder)
     }
 
-    fn new(nslots: usize) -> EngineBus {
+    fn new_with_pool(nslots: usize, pool: Arc<Mutex<Option<KvPoolMetrics>>>) -> EngineBus {
         EngineBus {
             inner: Mutex::new(BusInner {
                 ctl: std::collections::VecDeque::new(),
@@ -2396,6 +2521,7 @@ impl EngineBus {
             read_err: Mutex::new(None),
             orphan_slot_ns: AtomicU64::new(Duration::from_secs(3).as_nanos() as u64),
             slot_park_ns: AtomicU64::new(Duration::from_secs(2).as_nanos() as u64),
+            pool,
         }
     }
 
@@ -2411,6 +2537,14 @@ impl EngineBus {
 
     /// Deliver one engine line to its queue, swallowing the releasing slots' own lines.
     fn route(&self, line: String) {
+        if let Some(rest) = line.strip_prefix("POOL ") {
+            // The engine's unsolicited pool figures: they belong to the engine's `/metrics`
+            // cell, not to a queue; the old pump read them off the same stream.
+            if let Some(m) = KvPoolMetrics::parse_pool_line(rest.trim_end_matches(['\r', '\n'])) {
+                *self.pool.lock().unwrap() = Some(m);
+            }
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
         if inner.nslots > 0 {
             let head = line.split_whitespace().next().unwrap_or("");
@@ -3057,6 +3191,7 @@ pub struct StdioSubprocessEngine {
     max_context: usize,
     stop_token: Option<u32>,
     info: HashMap<String, String>,
+    pool: Arc<Mutex<Option<KvPoolMetrics>>>,
     /// The running engine process; None after `unload` until the next `load` or request.
     proc: Mutex<Option<SubprocessHandle>>,
     /// Pid of the running process, 0 while unloaded.
@@ -3066,7 +3201,7 @@ pub struct StdioSubprocessEngine {
     /// The engine's last stderr lines (filled by the stderr tee; read when it crashes).
     stderr_tail: Arc<Mutex<std::collections::VecDeque<String>>>,
     crash: Mutex<CrashState>,
-    /// Requests holding `proc` (0 or 1): the rest of the server's active requests are queued.
+    /// Requests inside the engine right now.
     busy: AtomicUsize,
     /// Requests waiting for the control lines, watched by a running solo leg and by the
     /// solo-if-idle decision (see [`Waiters`]).
@@ -3313,8 +3448,17 @@ impl StdioSubprocessEngine {
     ) -> Result<Self, EngineError> {
         let exe_path = exe.as_ref().to_path_buf();
         let stderr_tail = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-        let (handle, ready) =
-            Self::start(&exe_path, args, env, cwd, log, default_ctx, &stderr_tail)?;
+        let pool = Arc::new(Mutex::new(None));
+        let (handle, ready) = Self::start(
+            &exe_path,
+            args,
+            env,
+            cwd,
+            log,
+            default_ctx,
+            &stderr_tail,
+            &pool,
+        )?;
         let mut tok = ByteTokenizer::new();
         tok.stop_tokens = ready.stop_token.into_iter().collect();
         let base_decode_share = env
@@ -3342,6 +3486,7 @@ impl StdioSubprocessEngine {
             max_context: ready.max_context,
             stop_token: ready.stop_token,
             info: ready.info,
+            pool,
             proc: Mutex::new(None),
             pid: std::sync::atomic::AtomicU32::new(0),
             stdin_cancel: Mutex::new(None),
@@ -3360,6 +3505,7 @@ impl StdioSubprocessEngine {
     }
 
     /// Start the engine process and read its `INFO` lines up to `READY`.
+    #[allow(clippy::too_many_arguments)] // the engine's whole spawn surface, pool cell included
     fn start(
         exe_path: &Path,
         args: &[String],
@@ -3368,6 +3514,7 @@ impl StdioSubprocessEngine {
         log: Option<&Path>,
         default_ctx: usize,
         stderr_tail: &Arc<Mutex<std::collections::VecDeque<String>>>,
+        pool: &Arc<Mutex<Option<KvPoolMetrics>>>,
     ) -> Result<(SubprocessHandle, Ready), EngineError> {
         let log_file = log.and_then(|p| match open_engine_log(p) {
             Ok(f) => Some(f),
@@ -3476,7 +3623,7 @@ impl StdioSubprocessEngine {
             SubprocessHandle {
                 child,
                 stdin: Arc::new(Mutex::new(EngineStdin(Some(stdin)))),
-                bus: EngineBus::spawn(reader, nslots),
+                bus: EngineBus::spawn(reader, nslots, Arc::clone(pool)),
                 _keeper: keeper,
             },
             Ready {
@@ -3547,6 +3694,7 @@ impl StdioSubprocessEngine {
                 self.log.as_deref(),
                 self.default_ctx,
                 &self.stderr_tail,
+                &self.pool,
             )
             .and_then(|(mut handle, ready)| {
                 if ready.max_context != self.max_context || ready.stop_token != self.stop_token {
@@ -3753,7 +3901,7 @@ impl StdioSubprocessEngine {
                     total_ms,
                 });
             } else if let Some(rest) = trimmed.strip_prefix("ERR") {
-                return Err(EngineError::InvalidRequest(rest.trim().to_string()));
+                return Err(engine_err_from_text(rest.trim()));
             }
             // progress lines (PP ...) and anything else are ignored
         }
@@ -4024,6 +4172,7 @@ impl StdioSubprocessEngine {
                     predicted_ms,
                     draft_n,
                     draft_accepted,
+                    truncated: finish == "pool",
                     finish_reason: if stop_sent && finish == "cancel" {
                         if cancel.load(Ordering::Relaxed) {
                             "cancel".to_string()
@@ -4056,7 +4205,7 @@ impl StdioSubprocessEngine {
                 if let Some(s) = reserved {
                     handle.bus.release_claim(s);
                 }
-                return Err(EngineError::InvalidRequest(rest.trim().to_string()));
+                return Err(engine_err_from_text(rest.trim()));
             }
         }
     }
@@ -4260,6 +4409,7 @@ impl StdioSubprocessEngine {
             predicted_ms: leg.predicted_ms + decode_ms,
             draft_n: None,
             draft_accepted: None,
+            truncated: finish == "pool",
             finish_reason: if finish == "cancel" || finish == "abort" {
                 // The solo distinction: a request the client left reports `cancel`; one that
                 // ended on its stop token reports `stop`.
@@ -4401,6 +4551,14 @@ impl Engine for StdioSubprocessEngine {
         self.max_context
     }
 
+    fn total_slots(&self) -> usize {
+        self.batch_slots().max(1)
+    }
+
+    fn kv_pool(&self) -> Option<KvPoolMetrics> {
+        self.pool.lock().unwrap().clone()
+    }
+
     fn shutdown(&self) {
         // engines that ignore QUIT while idle (GLM was seen to) are killed after a short grace; the GPU driver frees
         // their memory either way
@@ -4491,6 +4649,7 @@ impl Engine for StdioSubprocessEngine {
         if let Some(mut handle) = slot.take() {
             *self.stdin_cancel.lock().unwrap() = None;
             self.pid.store(0, Ordering::SeqCst);
+            *self.pool.lock().unwrap() = None;
             stop_process(&mut handle, Duration::from_secs(15));
         }
         Ok(())
@@ -4989,6 +5148,11 @@ impl Engine for StdioSubprocessEngine {
     }
 
     fn save_slot(&self, _slot_id: usize, path: &Path) -> Result<(usize, usize, f64), EngineError> {
+        if self.batch_slots() > 0 {
+            return Err(EngineError::Unsupported(
+                "slot save/restore is not available with parallel requests (--batch)".to_string(),
+            ));
+        }
         let mut slot = self.proc.lock().unwrap();
         self.busy.fetch_add(1, Ordering::SeqCst);
         let _busy = BusyGuard(&self.busy);
@@ -5015,6 +5179,11 @@ impl Engine for StdioSubprocessEngine {
         _slot_id: usize,
         path: &Path,
     ) -> Result<(usize, usize, f64), EngineError> {
+        if self.batch_slots() > 0 {
+            return Err(EngineError::Unsupported(
+                "slot save/restore is not available with parallel requests (--batch)".to_string(),
+            ));
+        }
         let mut slot = self.proc.lock().unwrap();
         self.busy.fetch_add(1, Ordering::SeqCst);
         let _busy = BusyGuard(&self.busy);
@@ -5038,6 +5207,28 @@ impl Engine for StdioSubprocessEngine {
     }
 
     fn erase_slot(&self, _slot_id: usize) -> Result<usize, EngineError> {
+        if self.batch_slots() > 0 {
+            // Batched: the control lines are the bus's; drain first so our CLEARED is ours.
+            let mut slot = self.proc.lock().unwrap();
+            let handle = self.running(&mut slot)?;
+            handle.bus.drain_ctl();
+            {
+                let mut stdin = handle.stdin.lock().unwrap();
+                stdin
+                    .write_all(b"CLEAR\n")
+                    .and_then(|_| stdin.flush())
+                    .map_err(|e| EngineError::EngineDied(format!("CLEAR write failed: {e}")))?;
+            }
+            let line = match handle.bus.recv_ctl(Some(Duration::from_secs(30)))? {
+                BusLine::Line(l) => l,
+                _ => return Ok(0),
+            };
+            return Ok(line
+                .trim()
+                .strip_prefix("CLEARED")
+                .and_then(|r| r.trim().parse::<usize>().ok())
+                .unwrap_or(0));
+        }
         let mut slot = self.proc.lock().unwrap();
         self.busy.fetch_add(1, Ordering::SeqCst);
         let _busy = BusyGuard(&self.busy);
@@ -5276,7 +5467,11 @@ mod engine_bus_tests {
     #[test]
     fn lines_arrive_in_order_and_eof_repeats() {
         let data = b"T 1\nT 2\nDONE 1 1 0 0 stop\n".to_vec();
-        let bus = EngineBus::spawn(BufReader::new(std::io::Cursor::new(data)), 0);
+        let bus = EngineBus::spawn(
+            BufReader::new(std::io::Cursor::new(data)),
+            0,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+        );
         assert_eq!(bus.recv().unwrap().as_deref(), Some("T 1\n"));
         assert_eq!(bus.recv().unwrap().as_deref(), Some("T 2\n"));
         assert_eq!(bus.recv().unwrap().as_deref(), Some("DONE 1 1 0 0 stop\n"));
@@ -5311,7 +5506,11 @@ mod engine_bus_tests {
             data,
             delivered: false,
         };
-        let bus = EngineBus::spawn(BufReader::new(inner), 0);
+        let bus = EngineBus::spawn(
+            BufReader::new(inner),
+            0,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+        );
         assert_eq!(bus.recv().unwrap().as_deref(), Some("T 1\n"));
         assert_eq!(bus.recv().unwrap().as_deref(), Some("T 2\n"));
         assert!(matches!(bus.recv(), Err(EngineError::EngineDied(_))));
@@ -5398,6 +5597,7 @@ mod solo_policy_tests {
             predicted_ms,
             draft_n: None,
             draft_accepted: None,
+            truncated: finish == "pool",
             finish_reason: finish.to_string(),
         }
     }

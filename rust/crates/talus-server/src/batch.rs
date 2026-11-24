@@ -315,7 +315,7 @@ impl<'a> BatchClient<'a> {
                             // The engine refused it and is idle: no DONE follows, and no slot
                             // was taken (their #1059).
                             self.bus.release_done(slot, Vec::new());
-                            return Err(EngineError::InvalidRequest(why.to_string()));
+                            return Err(crate::engine::engine_err_from_text(why));
                         }
                         // INFO/WARN lines interleave; none of them answers an admission.
                     }
@@ -463,7 +463,7 @@ impl<'a> BatchClient<'a> {
                                 continue 'outer;
                             }
                             self.bus.release_done(slot, Vec::new());
-                            return Err(EngineError::InvalidRequest(why.to_string()));
+                            return Err(crate::engine::engine_err_from_text(why));
                         }
                     }
                 }

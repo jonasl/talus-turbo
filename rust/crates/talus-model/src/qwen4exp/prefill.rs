@@ -2552,11 +2552,17 @@ unsafe fn run_chunks(
                             v_q: h.k_q,
                             k_scale: h.k_scale,
                             v_scale: h.k_scale,
+                            chunk: h.chunk,
+                            chunk_host: h.chunk_host,
+                            chunk_shift: h.chunk_shift,
                             ..TkP2KvPools::default()
                         };
                         let half_v = |h: &TkP2KvPools| TkP2KvPools {
                             k_q4: h.v_q4,
                             v_q4: h.v_q4,
+                            chunk: h.chunk,
+                            chunk_host: h.chunk_host,
+                            chunk_shift: h.chunk_shift,
                             ..TkP2KvPools::default()
                         };
                         let (hk, hvv, sk, sv) = (

@@ -20,6 +20,28 @@ use talus_server::json::JsonValue;
 use talus_server::server::{ServiceState, TalusServer};
 use talus_server::tokenizer::ByteTokenizer;
 
+/// The Python to run test helpers with: `PYTHON` (a venv whose site-packages
+/// has jinja2; serve/server.py needs it), else the bare interpreter.
+fn python() -> std::ffi::OsString {
+    if let Some(py) = std::env::var_os("PYTHON") {
+        return py;
+    }
+    // serve/server.py needs jinja2; a bare system python3 often lacks it.  Prefer the
+    // first candidate that can import it, so the parity suite runs without setup.
+    for cand in ["/home/jlo/.venv/ai/bin/python".into(), "python3".into()] {
+        let ok = std::process::Command::new(&cand)
+            .args(["-c", "import jinja2"])
+            .stdout(std::fs::File::create("/dev/null").expect("/dev/null"))
+            .stderr(std::fs::File::create("/dev/null").expect("/dev/null"))
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return cand;
+        }
+    }
+    "python3".into()
+}
+
 fn raw_http_request(
     port: u16,
     method: &str,
@@ -473,7 +495,9 @@ for line in sys.stdin:
         break
 "#;
     let engine = StdioSubprocessEngine::spawn(
-        "python3",
+        &python()
+            .into_string()
+            .unwrap_or_else(|_| "python3".to_string()),
         &[
             "-u".to_string(),
             "-c".to_string(),
@@ -529,7 +553,7 @@ fn test_dual_server_python_and_rust_parity_suite() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let script_path = manifest_dir.join("tests").join("run_dual_server_parity.py");
 
-    let output = Command::new("python3")
+    let output = Command::new(python())
         .arg(&script_path)
         .env("TALUS_SERVER_BIN", &bin_path)
         .output()
@@ -571,7 +595,10 @@ for line in sys.stdin:
 "#;
     let run_config = |log: &std::path::Path| {
         let raw = JsonValue::Object(vec![
-            ("exe".to_string(), JsonValue::Str("python3".to_string())),
+            (
+                "exe".to_string(),
+                JsonValue::Str(python().to_string_lossy().into_owned()),
+            ),
             (
                 "args".to_string(),
                 JsonValue::Array(vec![
