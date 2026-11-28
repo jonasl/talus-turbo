@@ -1095,6 +1095,9 @@ typedef struct tk_qwen4exp_p5_qsa {
     void* idx_pooled;
     int64_t max_cells, n_pages, n_slots, idx_pooled_rows;
     int32_t kv_mode, kv_format, kv_int8, kv_q4, kv_hybrid, kv_rot, host_present, map_ok, ring_ok, reserved;
+    const int32_t* chunk_host;
+    int32_t chunk_shift;
+    int32_t pad0;
 } tk_qwen4exp_p5_qsa_t;
 
 #define TK_QWEN4EXP_P5_MAX_QSA 32

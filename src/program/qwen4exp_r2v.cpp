@@ -431,11 +431,22 @@ struct Qwen4expR2vAccess {
         return m.make_q4_dense(b, e);
     }
     static uint64_t state_bytes(MtpDrafter& m, int64_t max_cells, int64_t ring) {
-        return qsa_state_bytes(*m.g_, max_cells, false, ring);
+        const bool sh = qsa_kv_shared_host(), sv = qsa_kv_shared_vram();
+        qsa_set_kv_shared_host(false);
+        qsa_set_kv_shared_vram(false);
+        const uint64_t r = qsa_state_bytes(*m.g_, max_cells, false, ring);
+        qsa_set_kv_shared_host(sh);
+        qsa_set_kv_shared_vram(sv);
+        return r;
     }
     static uint64_t state_init(MtpDrafter& m, int64_t max_cells, void* arena, int64_t ring, int32_t* kv_mode) {
         SessionState& ss = *m.ss_;
+        const bool sh = qsa_kv_shared_host(), sv = qsa_kv_shared_vram();
+        qsa_set_kv_shared_host(false);
+        qsa_set_kv_shared_vram(false);
         const uint64_t r = qsa_state_init(*m.g_, max_cells, arena, m.st_, &ss.qsa_states[ss.qsa_primary()], ring);
+        qsa_set_kv_shared_host(sh);
+        qsa_set_kv_shared_vram(sv);
         *kv_mode = m.st_.kv_mode;
         return r;
     }

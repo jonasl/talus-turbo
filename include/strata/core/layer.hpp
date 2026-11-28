@@ -234,6 +234,9 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+    /// A pure-VRAM shared KV pool (--kv-pool-tokens without --kv-resident): the session carves no K/V arrays of its
+    /// own; KvPool::attach points the pool pointers above at the shared VRAM pool and updates `page_table` per lane.
+    bool kv_shared_vram = false;
     strata::kernels::KvHostPools host;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
@@ -305,6 +308,10 @@ uint64_t qsa_kv_host_bytes();
 /// initializing the sessions.
 void qsa_set_kv_shared_host(bool enabled);
 bool qsa_kv_shared_host();
+/// Pure-VRAM shared KV pool (kv_pool.hpp, --kv-pool-tokens without --kv-resident): a mode-0 state carves no K/V
+/// arrays of its own; KvPool::attach points them at the shared VRAM pool. Set before sizing and initializing sessions.
+void qsa_set_kv_shared_vram(bool enabled);
+bool qsa_kv_shared_vram();
 /// Pins `pages` blocks of host K/V in `st`'s format, device-mapped, and points `out`'s arrays into it (the layout
 /// of kv_stream.hpp). False when the driver refuses to pin.
 bool qsa_host_alloc(const ModelGeometry& g, const QsaState& st, int64_t pages, strata::kernels::KvHostPools& out);

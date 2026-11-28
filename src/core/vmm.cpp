@@ -151,7 +151,155 @@ VmmChunk VmmRange::unmap(int64_t i) {
 
 }  // namespace strata::core
 
-#else  // HIP: no virtual memory here; the elastic K/V stays off
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <mutex>
+
+namespace strata::core {
+namespace {
+
+static_assert(sizeof(hipMemGenericAllocationHandle_t) <= sizeof(VmmChunk),
+              "hipMemGenericAllocationHandle_t must fit in VmmChunk");
+
+struct HipVmmApi {
+    bool ok = false;
+    uint64_t gran = 0;
+};
+
+const HipVmmApi& hip_vmm() {
+    static HipVmmApi& a = *new HipVmmApi;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess) return;
+        int vmm = 0;
+        if (hipDeviceGetAttribute(&vmm, hipDeviceAttributeVirtualMemoryManagementSupported, dev) != hipSuccess || !vmm)
+            return;
+        hipMemAllocationProp prop{};
+        prop.type = hipMemAllocationTypePinned;
+        prop.location.type = hipMemLocationTypeDevice;
+        prop.location.id = dev;
+        size_t g = 0;
+        if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess || g == 0) {
+            (void) hipGetLastError();
+            if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityMinimum) != hipSuccess || g == 0) {
+                (void) hipGetLastError();
+                return;
+            }
+        }
+        a.gran = (uint64_t) g;
+        a.ok = true;
+    });
+    return a;
+}
+
+}  // namespace
+
+bool vmm_available() { return hip_vmm().ok; }
+uint64_t vmm_granularity() { return hip_vmm().ok ? hip_vmm().gran : 0; }
+
+VmmChunk vmm_chunk_new() {
+    const HipVmmApi& a = hip_vmm();
+    if (!a.ok) return 0;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return 0;
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = dev;
+    hipMemGenericAllocationHandle_t h{};
+    if (hipMemCreate(&h, (size_t) a.gran, &prop, 0) != hipSuccess) {
+        (void) hipGetLastError();
+        return 0;
+    }
+    return (VmmChunk) (uintptr_t) h;
+}
+
+void vmm_chunk_free(VmmChunk h) {
+    if (h != 0 && hip_vmm().ok) (void) hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
+}
+
+bool VmmRange::reserve(uint64_t bytes) {
+    release();
+    const HipVmmApi& a = hip_vmm();
+    if (!a.ok || bytes == 0) return false;
+    const uint64_t n = (bytes + a.gran - 1) / a.gran;
+    void* p = nullptr;
+    if (hipMemAddressReserve(&p, (size_t) (n * a.gran), 0, nullptr, 0) != hipSuccess || p == nullptr) {
+        (void) hipGetLastError();
+        return false;
+    }
+    base_ = (unsigned long long) (uintptr_t) p;
+    h_.assign((size_t) n, 0);
+    return true;
+}
+
+void VmmRange::release() {
+    if (base_ == 0) return;
+    const HipVmmApi& a = hip_vmm();
+    for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
+    (void) hipMemAddressFree((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+    base_ = 0;
+    h_.clear();
+}
+
+int64_t VmmRange::mapped_count() const {
+    int64_t n = 0;
+    for (const VmmChunk h : h_) n += h != 0;
+    return n;
+}
+
+bool VmmRange::map_one(int64_t i, VmmChunk h) {
+    const HipVmmApi& a = hip_vmm();
+    if (hipMemMap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran, 0,
+                  (hipMemGenericAllocationHandle_t) (uintptr_t) h, 0) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    h_[(size_t) i] = h;
+    return true;
+}
+
+bool VmmRange::set_access(int64_t lo, int64_t hi) {
+    if (hi <= lo) return true;
+    const HipVmmApi& a = hip_vmm();
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    hipMemAccessDesc d{};
+    d.location.type = hipMemLocationTypeDevice;
+    d.location.id = dev;
+    d.flags = hipMemAccessFlagsProtReadWrite;
+    if (hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran),
+                        (size_t) ((uint64_t) (hi - lo) * a.gran), &d, 1) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return true;
+}
+
+bool VmmRange::commit_run(int64_t lo, int64_t hi) {
+    if (set_access(lo, hi)) return true;
+    for (int64_t c = lo; c < hi; ++c) vmm_chunk_free(unmap(c));
+    return false;
+}
+
+VmmChunk VmmRange::unmap(int64_t i) {
+    if (!mapped(i)) return 0;
+    const HipVmmApi& a = hip_vmm();
+    const VmmChunk h = h_[(size_t) i];
+    if (hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != hipSuccess) {
+        (void) hipGetLastError();
+        return 0;
+    }
+    h_[(size_t) i] = 0;
+    return h;
+}
+
+}  // namespace strata::core
+
+#else  // gfx906 / Metal: no virtual memory here; the elastic K/V stays off
 
 namespace strata::core {
 bool vmm_available() { return false; }

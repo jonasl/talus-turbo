@@ -323,6 +323,8 @@ thresholds). Verification is unchanged, so output stays exact; chat −1.0 % on 
 **Memory.** Weights about 88 GB (`UD-IQ4_XS`), read through the expert cache (`--expert-cache` in MiB) and a resident budget
 (`--resident-budget-gib`). Unsloth's `UD-Q4_K_XL` GGUF (the file we measured is at the [pinned commit](#pinned-model-files)) also runs when packed with `tools/iq_pack.py`: its larger `K`-quant experts use more memory and increase expert-cache traffic on long prompts and long-context decode, while reading slightly faster on short cold prompts. Lowest `MemAvailable` in the v0.1.3 release run on our desktop: 42 GiB.
 
+**Shared KV pool (Talus Turbo).** With `--batch` / `--slots`, `--kv-pool-tokens N` shares a single pool of `N` cells (in chunks of 4,096 cells, at least `--max-context`) across all batch slots and the main session instead of allocating the full `--max-context` per lane. Without `--kv-resident`, the pool lives directly in GPU VRAM with per-lane `page_table` chunk mapping (zero host copies or streaming resolve): allocated up front by default, or mapped and unmapped on demand via HIP VMM up to `N` cells when combined with `--kv-grow`. With `--kv-resident`, it uses the pinned host-RAM streaming pool. Under `--kv-grow`, physical VMM chunks are unmapped back to the system whenever a lane shrinks to a shorter prompt, is evicted by pool pressure, or finishes without caching (`--prompt-cache 0`); idle cached slots retain their chunks for multi-turn prefix reuse until overwritten or evicted.
+
 ## GLM-5.3-Flash
 
 Mixture-of-experts model with MLA (latent) attention and KDA layers. Engine `glm`.

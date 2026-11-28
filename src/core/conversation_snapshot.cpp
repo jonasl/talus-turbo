@@ -120,12 +120,13 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     return false;
 }
 
-// A shared KV pool keeps a session's host blocks in chunks (kv_stream.hpp), so a piece ends where a chunk
+// A shared KV pool keeps a session's blocks in chunks (kv_stream.hpp / kv_pool.hpp), so a piece ends where a chunk
 // ends; without one the bytes are one piece at `at`. `total` and `cells` size the array: bytes per block from them.
 template <class F>
 bool each_piece(int kv_mode, const strata::kernels::KvHostPools& host, size_t i, size_t total, int64_t cells,
                 int64_t page_size, size_t at, size_t n, F&& f) {
-    if (i >= 4 || kv_mode == 0 || host.chunk_host == nullptr || cells <= 0) return f(at, size_t(0), n);
+    (void) kv_mode;
+    if (i >= 4 || host.chunk_host == nullptr || cells <= 0) return f(at, size_t(0), n);
     return host.for_each_piece(total / size_t(cells / page_size), at, n, f);
 }
 } // namespace
@@ -264,11 +265,19 @@ bool conversation_kv_copy(const QsaState& src, const QsaState& dst, const ModelG
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!sp[i] || !dp[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-        ce = cudaMemcpyAsync(dp[i], sp[i], sizes[i], cudaMemcpyDefault, stream);
-        if (ce != cudaSuccess) {
-            error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ce);
-            return false;
-        }
+        const bool ok = each_piece(src.kv_mode, src.host, i, sizes[i], ls.cells, ls.page_size, 0, sizes[i],
+                                   [&](size_t soff, size_t sdone, size_t slen) {
+            return each_piece(dst.kv_mode, dst.host, i, sizes[i], ld.cells, ld.page_size, sdone, slen,
+                              [&](size_t doff, size_t ddone, size_t dlen) {
+                ce = cudaMemcpyAsync(static_cast<uint8_t*>(dp[i]) + doff,
+                                     static_cast<const uint8_t*>(sp[i]) + soff + ddone, dlen,
+                                     cudaMemcpyDefault, stream);
+                if (ce == cudaSuccess) return true;
+                error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ce);
+                return false;
+            });
+        });
+        if (!ok) return false;
     }
     if (dst.kv_mode == 1) strata::kernels::kv_stream_reset(dst.map, stream);
     if (dst.kv_mode == 2 && upto > 0) {

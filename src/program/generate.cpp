@@ -412,8 +412,8 @@ struct Options {
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
-    bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
-    int64_t kv_pool_tokens = 0;        ///< KV streaming: one host pool of this many cells for all sessions (0: each its own)
+    bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure or elastic KvPool)
+    int64_t kv_pool_tokens = 0;        ///< shared KV pool of this many cells for all sessions (0: each its own)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
@@ -735,17 +735,16 @@ void usage() {
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
-                 "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
-                 "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
-                 "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
-                 "                       allocated at start\n"
-                 "  --kv-pool-tokens N   with --kv-resident: the sessions (the batch slots and the main one) share\n"
-                 "                       one pinned K/V pool of N cells instead of each pinning the whole context;\n"
-                 "                       a conversation holds what it has reached, in steps of 4096 cells (across the\n"
-                 "                       stages of a layer split alike). N must hold one whole context. When it is\n"
-                 "                       full an idle slot's cached conversation gives way, then a new request is\n"
-                 "                       refused and a decoding lane ends with finish \"pool\" (the server: \"length\",\n"
-                 "                       truncated)\n"
+                 "  --kv-grow            the K/V takes VRAM only for the cells the requests reach: with --kv-pool-tokens\n"
+                 "                       (no --kv-resident) the shared VRAM pool maps chunks on demand up to N cells;\n"
+                 "                       without it the expert cache holds the rest (one GPU, with --expert-profile;\n"
+                 "                       STRATA_KV_GROW=1/0 also). Default: allocated at start\n"
+                 "  --kv-pool-tokens N   the sessions (the batch slots and the main one) share one K/V pool of N cells\n"
+                 "                       instead of each allocating the whole context; a conversation holds what it has\n"
+                 "                       reached, in steps of 4096 cells (in VRAM by default, or in pinned RAM with\n"
+                 "                       --kv-resident; across stages of a layer split alike). N must hold one whole\n"
+                 "                       context. When it is full an idle slot's cached conversation gives way, then a\n"
+                 "                       new request is refused and a decoding lane ends with finish \"pool\"\n"
                  "  --stream-token       enqueue token work on the session stream (experimental)\n"
                  "  --check-logits       copy and check all logits in the stream-token path\n"
                  "  --gr-fp32-activations  experimental CUDA-oracle GR activation precision\n"
@@ -2751,14 +2750,16 @@ static int qwen4exp_engine_main(int argc, char** argv) {
     strata::core::qsa_set_kv_resident(o.kv_resident);
     if (o.kv_pool_tokens != 0) {
         const char* bad = o.kv_pool_tokens < 0 ? "must be >= 0"
-                        : o.kv_resident <= 0 || o.max_context <= std::max(o.kv_resident, strata::core::qsa_kv_resident_min())
-                            ? "needs --kv-resident streaming (a context longer than the resident cells)"
+                        : (o.kv_resident > 0 &&
+                           o.max_context <= std::max(o.kv_resident, strata::core::qsa_kv_resident_min()))
+                            ? "with --kv-resident needs streaming active (a context longer than the resident cells)"
                         : o.kv_pool_tokens < o.max_context ? "must hold one whole context (--max-context)" : nullptr;
         if (bad != nullptr) {
             std::fprintf(stderr, "talus generate: --kv-pool-tokens %s\n", bad);
             return 2;
         }
-        strata::core::qsa_set_kv_shared_host(true);
+        if (o.kv_resident > 0) strata::core::qsa_set_kv_shared_host(true);
+        else strata::core::qsa_set_kv_shared_vram(true);
     }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
@@ -4624,28 +4625,41 @@ static int qwen4exp_engine_main(int argc, char** argv) {
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
-    strata::core::KvPool kv_pool;   // --kv-pool-tokens: the sessions' shared host K/V
+    strata::core::KvPool kv_pool;   // --kv-pool-tokens: the sessions' shared K/V (VRAM or streamed host)
+    bool kv_pool_grow = false;
     {
         const strata::core::OnDevice on0(0);
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
-        // the elastic K/V (--kv-grow, see kvg_ensure): one GPU, the whole K/V in VRAM (no streaming), a profiled cache
-        // that can give slots up, and every expert in RAM for the CPU to compute the ones it gives up
+        // the elastic K/V (--kv-grow, see kvg_ensure):
+        //   * with --kv-pool-tokens (no --kv-resident): the shared VRAM pool maps physical chunks on demand up to
+        //     --kv-pool-tokens capacity (handled by KvPool below; works with --batch and dense models too).
+        //   * without --kv-pool-tokens: one GPU, the whole K/V in VRAM (no streaming), a profiled cache that can
+        //     give slots up, and every expert in RAM for the CPU to compute the ones it gives up.
         {
             const char* ev = std::getenv("STRATA_KV_GROW");
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
-            const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
-                            !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
-                            strata::core::vmm_available() &&
-                            // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
-                            o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
-            if (asked && !on)
-                std::fprintf(stderr, "talus generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
-                                     "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
-            const char* iv = std::getenv("STRATA_KV_GROW_INIT");
-            strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
-            strata::core::ExpertCache::set_vmm(on);
+            if (o.kv_pool_tokens > 0 && o.kv_resident <= 0) {
+                kv_pool_grow = asked && strata::core::vmm_available();
+                if (asked && !kv_pool_grow)
+                    std::fprintf(stderr, "talus generate: WARNING: --kv-grow is off for --kv-pool-tokens "
+                                         "(GPU virtual memory is unavailable); allocating the full pool up front\n");
+                strata::core::qsa_set_kv_elastic(false, 16384);
+                strata::core::ExpertCache::set_vmm(false);
+            } else {
+                const bool on = asked && !multi_gpu && o.kv_resident <= 0 && o.kv_pool_tokens == 0 &&
+                                !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
+                                strata::core::vmm_available() &&
+                                // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
+                                o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+                if (asked && !on)
+                    std::fprintf(stderr, "talus generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
+                                         "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+                const char* iv = std::getenv("STRATA_KV_GROW_INIT");
+                strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
+                strata::core::ExpertCache::set_vmm(on);
+            }
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "talus generate: session state allocation failed\n");
@@ -4703,22 +4717,49 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                              "%.2f GiB free\n", st.dev, (long long) st.lb, (long long) st.le,
                      last ? " and the head" : "", (double) fb / 1073741824.0);
     }
-    // --kv-pool-tokens: one pinned K/V pool for the main session, the batch slots and every stage of a layer split
-    // (each stage pins its own QSA layers' share, on its GPU's context; a lane's chunk table is the same on every stage)
+    // --kv-pool-tokens: one K/V pool for the main session, the batch slots and every stage of a layer split.
+    // With --kv-resident: pinned host RAM (each stage pins its own QSA layers' share).
+    // Without --kv-resident: pure GPU/VRAM pool (allocated up front, or mapped lazily when combined with --kv-grow).
     if (o.kv_pool_tokens > 0) {
+        const bool pool_vram = o.kv_resident <= 0;
         std::vector<strata::core::KvPool::StageRef> refs{{&ss, 0}};
         for (const auto& st : stages) refs.push_back({&st->ss, st->dev});
-        bool ok = kv_pool.init(g, refs, o.kv_pool_tokens, err) && kv_pool.attach(ss, err);
+        bool ok = kv_pool.init(g, refs, o.kv_pool_tokens, err, pool_vram, kv_pool_grow) && kv_pool.attach(ss, err);
         for (size_t i = 0; ok && i < stages.size(); ++i) ok = kv_pool.attach_stage(ss, stages[i]->ss, i + 1, err);
         if (!ok) {
             std::fprintf(stderr, "talus generate: %s\n", err.c_str());
             return 1;
         }
         // outside --serve one sequence runs, from the prompt to the context's end
-        if (!o.serve) (void) kv_pool.reserve(ss, o.max_context);
-        std::fprintf(stderr, "talus generate: KV pool: %lld cells shared by the sessions%s, %.2f GiB of pinned RAM\n",
-                     (long long) kv_pool.total_cells(), stages.empty() ? "" : " and the stages of the layer split",
-                     (double) kv_pool.pinned_bytes() / 1073741824.0);
+        if (!o.serve) {
+            const int64_t need = kv_pool_grow
+                ? std::min<int64_t>(o.max_context, (int64_t) o.tokens.size() + o.max_new + 8)
+                : o.max_context;
+            if (!kv_pool.reserve(ss, need)) {
+                std::fprintf(stderr, "talus generate: KV pool could not reserve %lld cells in VRAM\n", (long long) need);
+                return 1;
+            }
+        }
+        if (pool_vram) {
+            if (kv_pool_grow) {
+                std::fprintf(stderr, "talus generate: KV pool (elastic --kv-grow): up to %lld cells in VRAM shared by "
+                                     "the sessions%s, %.2f GiB mapped now of %.2f GiB max\n",
+                             (long long) kv_pool.total_cells(),
+                             stages.empty() ? "" : " and the stages of the layer split",
+                             (double) kv_pool.vram_bytes() / 1073741824.0,
+                             (double) kv_pool.virtual_bytes() / 1073741824.0);
+            } else {
+                std::fprintf(stderr, "talus generate: KV pool: %lld cells in VRAM shared by the sessions%s, %.2f GiB\n",
+                             (long long) kv_pool.total_cells(),
+                             stages.empty() ? "" : " and the stages of the layer split",
+                             (double) kv_pool.vram_bytes() / 1073741824.0);
+            }
+        } else {
+            std::fprintf(stderr, "talus generate: KV pool: %lld cells shared by the sessions%s, %.2f GiB of pinned RAM\n",
+                         (long long) kv_pool.total_cells(),
+                         stages.empty() ? "" : " and the stages of the layer split",
+                         (double) kv_pool.pinned_bytes() / 1073741824.0);
+        }
     }
 
     // --batch: every stage carves o.batch more sessions like its own (same layer range and context), one per
@@ -5427,7 +5468,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
 #endif
         }
-        const int64_t prefill_mib = owned_prefill_mib();
+        const int64_t kv_pool_grow_mib = (kv_pool.active() && kv_pool.vram() && kv_pool.grow())
+            ? (int64_t) ((kv_pool.unmapped_bytes() + (1ull << 20) - 1) >> 20) : 0;
+        const int64_t prefill_mib = owned_prefill_mib() + kv_pool_grow_mib;
         // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
         // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
         int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
@@ -5559,7 +5602,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         pin.vram_reserve_mib = o.vram_reserve_mib;
         pin.vram_reserve_given = o.vram_reserve_given ? 1 : 0;
         if (o.expert_cache < 0) {   // what the auto sizing prices from the other modules (as in the C++ branch above)
-            pin.prefill_mib = owned_prefill_mib();
+            const int64_t kv_pool_grow_mib = (kv_pool.active() && kv_pool.vram() && kv_pool.grow())
+                ? (int64_t) ((kv_pool.unmapped_bytes() + (1ull << 20) - 1) >> 20) : 0;
+            pin.prefill_mib = owned_prefill_mib() + kv_pool_grow_mib;
             int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
                                    ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
                                    : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
@@ -10527,17 +10572,21 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         auto pool_reserve = [&](const strata::core::SessionState& s, int64_t cells, int keep) -> bool {
             if (!kv_pool.active() || kv_pool.reserve(s, cells)) return true;
             const int64_t chunk = kv_pool.chunk_cells();
+            const int64_t want_cells = (std::min(cells, s.max_cells) + chunk - 1) / chunk * chunk;
+            const int64_t own_cells = kv_pool.reserved_cells(s);
+            const int64_t free_cells = kv_pool.free_cells();
+            // Under --kv-grow, `kv_pool.reserve` can fail on physical VRAM OOM even when `free_cells` covers the
+            // logical gap; passing 0 for `free_cells` lets eviction unmap idle slots' physical VRAM to make room.
+            const int64_t plan_free = (free_cells + own_cells >= want_cells) ? 0 : free_cells;
             std::vector<strata::core::KvPoolLane> lanes(bs.size());
             for (size_t b = 0; b < bs.size(); ++b) {
                 const BSlot& sl = bs[b];
                 const int64_t held = kv_pool.reserved_cells(*bslot_ss[0][b]);
-                lanes[b] = {!sl.active && (int) b != keep && &s != bslot_ss[0][b].get() && held > 0,
+                lanes[b] = {!sl.active && !sl.prefilling && (int) b != keep && &s != bslot_ss[0][b].get() && held > 0,
                             sl.partial ? 2 : sl.cached ? 1 : 0, sl.used, held};
             }
             std::vector<int> victims;
-            if (!strata::core::kv_pool_eviction_plan(kv_pool.free_cells(), kv_pool.reserved_cells(s),
-                                                     (std::min(cells, s.max_cells) + chunk - 1) / chunk * chunk, lanes,
-                                                     victims))
+            if (!strata::core::kv_pool_eviction_plan(plan_free, own_cells, want_cells, lanes, victims))
                 return false;
             for (const int victim : victims) {
                 BSlot& v = bs[(size_t) victim];
@@ -10618,15 +10667,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 for (int64_t j = 0; j < from.qsa_alloc; ++j) {
                     const strata::core::QsaState& fs = from.qsa_states[from.qsa_ord0 + j];
                     const strata::core::QsaState& ts = to.qsa_states[to.qsa_ord0 + j];
-                    if (fs.kv_mode != 1) continue;
+                    if (fs.kv_mode != 1 && !fs.kv_shared_vram) continue;
                     if (rows > std::min(fs.idx_pooled_rows, ts.idx_pooled_rows) ||
                         (rows > 0 && cudaMemcpy(ts.idx_pooled, fs.idx_pooled, (size_t) rows * g.idx_key_dim * sizeof(float),
                                                 cudaMemcpyDeviceToDevice) != cudaSuccess)) {
                         e = "KV pool move: indexer copy failed";
                         return false;
                     }
-                    strata::kernels::kv_stream_reset(fs.map, nullptr);
-                    strata::kernels::kv_stream_reset(ts.map, nullptr);
+                    if (fs.kv_mode == 1) {
+                        strata::kernels::kv_stream_reset(fs.map, nullptr);
+                        strata::kernels::kv_stream_reset(ts.map, nullptr);
+                    }
                 }
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "KV pool move: device sync failed"; return false; }
             }
@@ -10634,15 +10685,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         };
         // the session a request just left behind (its prompt) -> slot b's sessions, on every stage. `move`: the main
         // session gives the conversation up (with --kv-pool-tokens its streamed K/V moves, pool_move) - else it keeps it
-        auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, bool move, std::string& e) -> bool {
+        auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, bool move, std::string& e,
+                                int64_t min_cells = -1) -> bool {
             const int64_t upto = (int64_t) ids.size();
+            const int64_t keep_cells = min_cells > 0 ? std::max(upto + 8, min_cells) : (upto + 8);
             const bool moved = move && kv_pool.active();
             if (moved) {
                 if (!pool_move(-1, b, upto, e)) return false;
-                kv_pool.shrink(*bslot_ss[0][(size_t) b], upto + 8);
+                kv_pool.shrink(*bslot_ss[0][(size_t) b], keep_cells);
             } else if (kv_pool.active()) {   // the conversation, and the next windows' cells (each one grows it further)
-                if (!pool_reserve(*bslot_ss[0][(size_t) b], upto + 8, b)) { e = "the KV pool is full"; return false; }
-                kv_pool.shrink(*bslot_ss[0][(size_t) b], upto + 8);
+                if (!pool_reserve(*bslot_ss[0][(size_t) b], keep_cells, b)) { e = "the KV pool is full"; return false; }
+                kv_pool.shrink(*bslot_ss[0][(size_t) b], keep_cells);
             }
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
@@ -10651,9 +10704,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
                 if (!strata::core::conversation_session_copy(from, to, g, ids, e)) return false;
                 for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-                    if (moved && from.qsa_states[from.qsa_ord0 + j].kv_mode == 1) continue;   // the pool carried it
-                    if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                            to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+                    const strata::core::QsaState& fs = from.qsa_states[from.qsa_ord0 + j];
+                    if (moved && (fs.kv_mode == 1 || fs.kv_shared_vram)) continue;   // the pool carried it
+                    if (!strata::core::conversation_kv_copy(fs, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
                         return false;
                 }
                 if (!strata::core::conversation_copy_sync(e)) return false;
@@ -10694,9 +10747,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (!strata::core::conversation_session_copy(from, to, g, bs[(size_t) b].ids, e)) return false;
                 }
                 for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-                    if (moved && from.qsa_states[from.qsa_ord0 + j].kv_mode == 1) continue;   // the pool carried it
-                    if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                            to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+                    const strata::core::QsaState& fs = from.qsa_states[from.qsa_ord0 + j];
+                    if (moved && (fs.kv_mode == 1 || fs.kv_shared_vram)) continue;   // the pool carried it
+                    if (!strata::core::conversation_kv_copy(fs, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
                         return false;
                 }
                 if (!strata::core::conversation_copy_sync(e)) return false;
@@ -10942,6 +10995,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.active = false;
                     sl.cached = false;
                     sl.checks.clear();
+                    kv_pool.release(*bslot_ss[0][(size_t) b]);
                     nan_flush = true;
                     continue;
                 }
@@ -11106,6 +11160,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         sl.active = false;
                         sl.cached = false;
                         sl.checks.clear();
+                        kv_pool.release(*bslot_ss[0][(size_t) (gi * GS + t)]);
                         nan_flush = true;
                         continue;
                     }
@@ -11806,6 +11861,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         return -1;
                     }
                 }
+                if (kv_pool.active() && !kv_pool.reserve(ss, n + 8)) {
+                    std::printf("ERR KV pool full: the decoding lanes hold all %lld cells of --kv-pool-tokens; "
+                                "try again when one finishes\n", (long long) kv_pool.total_cells());
+                    std::fflush(stdout);
+                    return -1;
+                }
                 nf_hit = false;
                 int64_t resume = 0;
                 int64_t reread_to = -1;
@@ -11866,6 +11927,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
                         return -1;
                     }
+                    if (incoming && kv_pool.active() && !kv_pool.reserve(ss, (int64_t) incoming->live.ids.size() + 8)) {
+                        std::printf("ERR KV pool full: the decoding lanes hold all %lld cells of --kv-pool-tokens; "
+                                    "try again when one finishes\n", (long long) kv_pool.total_cells());
+                        return -1;
+                    }
                     if (incoming) {
                         const auto t0 = Clock::now();
                         if (strata::core::conversation_snapshot_restore(*incoming, ss, g,
@@ -11924,6 +11990,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             return -1;
                         }
                     }
+                    if (kv_pool.active()) kv_pool.shrink(ss, n + 8);
                     resumed_checkpoint = from_live ? 0 : resume;
                     if (resume == 0) {
                         strata::core::session_zero(ss, g, nullptr, main_cs);
@@ -12164,6 +12231,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (kvg.on && pos + t + 64 > kvg.cells &&
                     !kvg_ensure(pos + t + 64, adapt_quiesce)) {
                     std::printf("ERR the K/V cannot grow: no VRAM is left\n");
+                    return -1;
+                }
+                if (kv_pool.active() && !kv_pool.reserve(ss, pos + t)) {
+                    std::printf("ERR KV pool full: the decoding lanes hold all %lld cells of --kv-pool-tokens; "
+                                "try again when one finishes\n", (long long) kv_pool.total_cells());
                     return -1;
                 }
                 tr("window", pos, t);
@@ -12586,6 +12658,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                 (st.kv_q4 ? st.k_q4 && st.v_q4
                                           : st.kv_int8 ? st.k_q && st.v_q && st.k_scale && st.v_scale
                                                        : st.k_pool && st.v_pool);
+                    q.chunk_host = st.host.chunk_host;
+                    q.chunk_shift = st.host.chunk_shift;
+                    q.pad0 = 0;
                 };
                 const int64_t owned = std::min<int64_t>(std::max<int64_t>(ss.qsa_alloc, 0), TK_QWEN4EXP_P5_MAX_QSA);
                 out->n_qsa = (int32_t) owned;
@@ -12634,8 +12709,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 ss.ple_prev[0] = a;
                 ss.ple_prev[1] = b;
             };
-            serve_ctx.p5_kvg_ensure = [&](int64_t cells) -> int { return kvg_ensure(cells, adapt_quiesce) ? 1 : 0; };
+            serve_ctx.p5_kvg_ensure = [&](int64_t cells) -> int {
+                if (kv_pool.active() && !kv_pool.reserve(ss, std::min(cells, ss.max_cells))) return 0;
+                return kvg_ensure(cells, adapt_quiesce) ? 1 : 0;
+            };
             serve_ctx.p5_kvg_trim = [&](int64_t cells, int64_t hold) -> int {
+                if (kv_pool.active()) kv_pool.shrink(ss, std::max(cells, hold));
                 if (!kvg.on) return 1;
                 adapt_quiesce();
                 return kvg_trim(cells, hold) ? 1 : 0;
@@ -12766,6 +12845,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::printf("ERR the K/V cannot grow: no VRAM is left\n");
                     return -1;
                 }
+                if (kv_pool.active() && !kv_pool.reserve(ss, pos + t)) {
+                    std::printf("ERR KV pool full: the decoding lanes hold all %lld cells of --kv-pool-tokens; "
+                                "try again when one finishes\n", (long long) kv_pool.total_cells());
+                    return -1;
+                }
                 tr("window", pos, t);
                 return 1;
             };
@@ -12828,6 +12912,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             sl.pf_ids.clear();
             sl.pf_live.clear();
             sl.pf_cuts.clear();
+            kv_pool.release(*bslot_ss[0][(size_t) b]);
+            pool_report();
         };
         auto start_slot_prefill = [&](const std::string& cmd_line) -> bool {
             char* e1 = nullptr;
@@ -12931,7 +13017,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 conversations.clear();
                 for (BSlot& sl : bs) {
                     if (sl.active || sl.prefilling) sl.tainted = true;
-                    else if (sl.cached) { sl.cached = false; sl.partial = false; sl.checks.clear(); }
+                    else if (sl.cached) {
+                        sl.cached = false; sl.partial = false; sl.checks.clear();
+                        kv_pool.release(*bslot_ss[0][(size_t) (&sl - bs.data())]);
+                    }
                 }
             }
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
@@ -13008,6 +13097,20 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
             }
 
+            if (kv_pool.active()) {
+                const int64_t want_cells = (source_kind == 6 && incoming)
+                    ? std::max<int64_t>(n + 8, (int64_t) incoming->live.ids.size() + 8) : (n + 8);
+                const int keep = source_kind == 3 ? source_slot : -1;
+                if (!pool_reserve(*bslot_ss[0][(size_t) slot], want_cells, keep)) {
+                    if (incoming) conversations.put(std::move(*incoming));
+                    std::printf("BPERR %d KV pool full: the decoding lanes hold all %lld cells of --kv-pool-tokens; "
+                                "try again when one finishes\n", slot, (long long) kv_pool.total_cells());
+                    std::fflush(stdout);
+                    pool_report();
+                    return false;
+                }
+            }
+
             if (source_kind != 1 && source_kind != 2) {
                 park_slot_cached(slot, incoming ? incoming->bytes() : 0);
             }
@@ -13074,7 +13177,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
             } else if (source_kind == 4) {
                 std::string ce;
-                if (!copy_to_slot(slot, live, /*move=*/false, ce)) {
+                if (!copy_to_slot(slot, live, /*move=*/false, ce, n + 8)) {
                     resume = 0; source_kind = 0;
                 } else {
                     if (batch_mtp) slot_mtp[(size_t) slot]->set_prompt_len(n);
@@ -13124,6 +13227,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     }
                 }
             }
+            if (kv_pool.active()) kv_pool.shrink(*bslot_ss[0][(size_t) slot], n + 8);
             if (source_kind == 0) {
                 resume = 0;
                 new_sl.checks.clear();
@@ -13234,6 +13338,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 g_qwen4exp_rust_driver->clear_stop(g_qwen4exp_rust_driver->user_data);
             }
             bs[(size_t) slot] = std::move(new_sl);
+            pool_report();
             std::printf("BPRESUME %d %lld\n", slot, (long long) resume);
             std::fflush(stdout);
             return true;
@@ -13257,6 +13362,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::fflush(stdout);
                 sl.prefilling = false;
                 sl.cached = false;
+                kv_pool.release(*bslot_ss[0][(size_t) p_slot]);
+                pool_report();
                 return false;
             }
             if (ver.nonfinite_in(0)) {
@@ -13268,6 +13375,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::fflush(stdout);
                 sl.prefilling = false;
                 sl.cached = false;
+                kv_pool.release(*bslot_ss[0][(size_t) p_slot]);
+                pool_report();
                 return true;
             }
             if (!ver.commit_slots(verr)) {
@@ -13275,6 +13384,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::fflush(stdout);
                 sl.prefilling = false;
                 sl.cached = false;
+                kv_pool.release(*bslot_ss[0][(size_t) p_slot]);
+                pool_report();
                 return false;
             }
             sl.pf_live.push_back(x);   // all pf_n prompt tokens now live in bslot_ss[0][p_slot]
@@ -13286,6 +13397,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::fflush(stdout);
                 sl.prefilling = false;
                 sl.cached = false;
+                kv_pool.release(*bslot_ss[0][(size_t) p_slot]);
+                pool_report();
                 return false;
             }
             const double dec_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
@@ -13329,11 +13442,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 sl.active = false;
                 sl.ids = std::move(sl.pf_live);
                 sl.cached = o.prompt_cache > 0 && !sl.tainted;
+                sl.used = ++slot_clock;
                 sl.img = false;
                 sl.pf_ids.clear();
                 sl.pf_cuts.clear();
+                if (!sl.cached) {
+                    sl.checks.clear();
+                    kv_pool.release(*bslot_ss[0][(size_t) p_slot]);
+                }
                 std::printf("BPADMIT %d 0\n", p_slot);
             }
+            pool_report();
             std::fflush(stdout);
             return true;
         };
@@ -15064,7 +15183,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (ys >= 0) {
                         // only where the rest is read the same way after it (more than a chunk and more than a short
                         // read left), text only, and into a slot that is not decoding
-                        const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
+                        const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active && !bs[(size_t) ys].prefilling &&
                                          (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
                                          b0 - q > std::max<int64_t>(C, o.short_read);
                         std::string ye;
@@ -16424,9 +16543,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * 4, h_pool);
                     h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
                                            h_pool_full);
-                    // KV streaming: the host copy holds every cell
+                    // KV streaming or shared KV pool: map pages through chunk_host when present
                     const strata::kernels::KvHostPools ident{};
-                    const strata::kernels::KvHostPools& map = st.kv_mode != 0 ? st.host : ident;
+                    const strata::kernels::KvHostPools& map = st.host.chunk_host != nullptr || st.kv_mode != 0 ? st.host : ident;
                     for (const auto& [pool, w] : kv_arrays(st)) {
                         h_kv = hash_cells(pool, w, 0, L, h_kv, map);
                         h_stale = hash_cells(pool, w, L, end_cell, h_stale, map);

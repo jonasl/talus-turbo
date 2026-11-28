@@ -60,6 +60,9 @@ pub struct P5Qsa {
     pub map_ok: i32,
     pub ring_ok: i32,
     pub reserved: i32,
+    pub chunk_host: *const i32,
+    pub chunk_shift: i32,
+    pub pad0: i32,
 }
 
 impl Default for P5Qsa {
@@ -84,6 +87,9 @@ impl Default for P5Qsa {
             map_ok: 0,
             ring_ok: 0,
             reserved: 0,
+            chunk_host: std::ptr::null(),
+            chunk_shift: 0,
+            pad0: 0,
         }
     }
 }
@@ -893,6 +899,51 @@ pub fn kv_bytes(st: &P5Qsa, l: &P5Layout, upto: i64, index: bool) -> usize {
     kv_capture_bytes(&ConvKv::default(), st, l, upto, index).unwrap_or(0)
 }
 
+fn each_piece<F>(
+    chunk_host: *const i32,
+    chunk_shift: i32,
+    i: usize,
+    total: usize,
+    cells: i64,
+    page_size: i64,
+    at: usize,
+    n: usize,
+    mut f: F,
+) -> bool
+where
+    F: FnMut(usize, usize, usize) -> bool,
+{
+    if i >= 4 || chunk_host.is_null() || cells <= 0 || page_size <= 0 {
+        return n == 0 || f(at, 0, n);
+    }
+    let blocks = (cells / page_size) as usize;
+    if blocks == 0 {
+        return n == 0 || f(at, 0, n);
+    }
+    let block_bytes = total / blocks;
+    if block_bytes == 0 {
+        return n == 0 || f(at, 0, n);
+    }
+    let shift = chunk_shift.max(0) as u32;
+    let mask = (1i64 << shift) - 1;
+    let mut done = 0usize;
+    while done < n {
+        let pos = at + done;
+        let in_blk = pos % block_bytes;
+        let b = (pos / block_bytes) as i64;
+        let chunk = unsafe { *chunk_host.add((b >> shift) as usize) } as i64;
+        let phys = (chunk << shift) | (b & mask);
+        let left = (1i64 << shift) - (b & mask);
+        let room = (left as usize) * block_bytes - in_blk;
+        let len = room.min(n - done);
+        if !f((phys as usize) * block_bytes + in_blk, done, len) {
+            return false;
+        }
+        done += len;
+    }
+    true
+}
+
 /// `conversation_kv_save`: recopies from the first page a rewrite touched (`unchanged_tokens`).
 fn kv_save(
     image: &mut ConvKv,
@@ -937,18 +988,30 @@ fn kv_save(
         let src = st.pools[i];
         let mut err = None;
         let ok = dst.visit_mut(keep, size - keep, |p, at| {
-            let s = if src.is_null() {
-                std::ptr::null()
-            } else {
-                unsafe { src.add(at) as *const u8 }
-            };
-            match kv_transfer(dev, p.as_mut_ptr(), s, p.len()) {
-                Ok(()) => true,
-                Err(e) => {
-                    err = Some(e);
-                    false
-                }
-            }
+            each_piece(
+                st.chunk_host,
+                st.chunk_shift,
+                i,
+                size,
+                kl.cells,
+                kl.page_size,
+                at,
+                p.len(),
+                |off, done, len| {
+                    let s = if src.is_null() {
+                        std::ptr::null()
+                    } else {
+                        unsafe { src.add(off) as *const u8 }
+                    };
+                    match kv_transfer(dev, unsafe { p.as_mut_ptr().add(done) }, s, len) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            err = Some(e);
+                            false
+                        }
+                    }
+                },
+            )
         });
         if !ok {
             return Err(err.unwrap_or_else(|| snap_fail("K/V capture out of range")));
@@ -1004,15 +1067,33 @@ fn kv_restore(
     kv_validate(image, st, l, upto, index)?;
     for (i, b) in image.parts().iter().enumerate() {
         let dst = st.pools[i];
+        let total = b.size();
         let mut err = None;
-        let ok = b.visit(0, b.size(), |p, at| {
-            match kv_transfer(dev, unsafe { dst.add(at) }, p.as_ptr(), p.len()) {
-                Ok(()) => true,
-                Err(e) => {
-                    err = Some(e);
-                    false
-                }
-            }
+        let ok = b.visit(0, total, |p, at| {
+            each_piece(
+                st.chunk_host,
+                st.chunk_shift,
+                i,
+                total,
+                image.cells,
+                image.page_size,
+                at,
+                p.len(),
+                |off, done, len| {
+                    let d = if dst.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        unsafe { dst.add(off) }
+                    };
+                    match kv_transfer(dev, d, unsafe { p.as_ptr().add(done) }, len) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            err = Some(e);
+                            false
+                        }
+                    }
+                },
+            )
         });
         if !ok {
             return Err(err.unwrap_or_else(|| snap_fail("K/V restore out of range")));
@@ -1366,6 +1447,10 @@ pub fn snapshot_sources<'a>(
         kv_valid(st, &kl, upto)?;
         let pools = st.pools;
         let sizes = kl.sizes;
+        let chunk_host = st.chunk_host;
+        let chunk_shift = st.chunk_shift;
+        let cells = kl.cells;
+        let page_size = kl.page_size;
         out.push(file::KvSource {
             format: kl.format,
             cells: kl.cells,
@@ -1380,12 +1465,35 @@ pub fn snapshot_sources<'a>(
                     return Err("K/V read out of range".to_string());
                 }
                 let src = pools[part];
-                let s = if src.is_null() {
-                    std::ptr::null()
-                } else {
-                    unsafe { src.add(offset) as *const u8 }
-                };
-                kv_transfer(dev, dst.as_mut_ptr(), s, dst.len())
+                let mut err = None;
+                let ok = each_piece(
+                    chunk_host,
+                    chunk_shift,
+                    part,
+                    sizes[part],
+                    cells,
+                    page_size,
+                    offset,
+                    dst.len(),
+                    |off, done, len| {
+                        let s = if src.is_null() {
+                            std::ptr::null()
+                        } else {
+                            unsafe { src.add(off) as *const u8 }
+                        };
+                        match kv_transfer(dev, unsafe { dst.as_mut_ptr().add(done) }, s, len) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                err = Some(e);
+                                false
+                            }
+                        }
+                    },
+                );
+                if !ok {
+                    return Err(err.unwrap_or_else(|| "K/V read out of range".to_string()));
+                }
+                Ok(())
             }),
         });
     }
