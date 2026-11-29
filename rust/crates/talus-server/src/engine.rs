@@ -2545,6 +2545,19 @@ impl EngineBus {
             }
             return;
         }
+        if let Some(rest) = line.strip_prefix("BEVICT ") {
+            // The engine evicted an idle cached slot (e.g. --kv-idle-evict): clear our held
+            // prefix mirror if the slot is still idle so prefix routing stays in sync.
+            if let Ok(s) = rest.trim().parse::<usize>() {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(st) = inner.slot.get_mut(s) {
+                    if !st.busy && !st.claimed && !st.releasing && !st.prefilling {
+                        st.held.clear();
+                    }
+                }
+            }
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
         if inner.nslots > 0 {
             let head = line.split_whitespace().next().unwrap_or("");

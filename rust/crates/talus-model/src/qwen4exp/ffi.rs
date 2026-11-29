@@ -39,6 +39,7 @@ pub struct TkQwen4ExpServeInfo {
     pub message_checkpoint_env: i32,
     pub n_eos: usize,
     pub eos_ids: [i64; 16],
+    pub kv_idle_evict_s: i64,
 }
 
 impl Default for TkQwen4ExpServeInfo {

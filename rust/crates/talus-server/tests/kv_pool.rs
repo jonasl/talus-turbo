@@ -289,6 +289,8 @@ fn config_parses_parallel_and_kv_pool_args() {
         "1024",
         "--kv-pool-tokens",
         "32768",
+        "--kv-idle-evict",
+        "120",
     ])
     .unwrap();
     assert_eq!(cli_cfg.n_parallel, 3);
@@ -296,6 +298,10 @@ fn config_parses_parallel_and_kv_pool_args() {
         .engine_args
         .windows(2)
         .any(|w| w == ["--kv-pool-tokens", "32768"]));
+    assert!(cli_cfg
+        .engine_args
+        .windows(2)
+        .any(|w| w == ["--kv-idle-evict", "120"]));
 }
 
 #[test]

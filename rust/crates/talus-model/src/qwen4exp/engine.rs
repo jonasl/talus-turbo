@@ -131,14 +131,24 @@ impl StdinReader {
 
     fn next_line(
         &mut self,
-        block: bool,
+        block: c_int,
         request_stop_fn: FnRequestStop,
     ) -> Option<(*const c_char, usize)> {
         let shared = self.ensure_started(request_stop_fn);
         let mut guard = shared.queue.lock().unwrap();
-        if block {
+        if block == 1 {
             while guard.0.is_empty() && !guard.1 {
                 guard = shared.cv.wait(guard).unwrap();
+            }
+        } else if block > 1 {
+            let deadline = Instant::now() + std::time::Duration::from_millis(block as u64);
+            while guard.0.is_empty() && !guard.1 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (g, _) = shared.cv.wait_timeout(guard, rem).unwrap();
+                guard = g;
             }
         }
         if let Some((s, frame)) = guard.0.pop_front() {
@@ -165,19 +175,39 @@ impl StdinReader {
     }
 
     /// The next line and the binary frame that followed it (D3b-2: GENI pixel form), if any.
-    fn next_line_frame(
+    /// When `timeout_ms > 0`, returns `Some(None)` on timeout, `None` on EOF, `Some(Some(...))` on a line.
+    fn next_line_frame_timed(
         &mut self,
-        block: bool,
+        timeout_ms: Option<u64>,
         request_stop_fn: FnRequestStop,
-    ) -> Option<(String, Option<Vec<u8>>)> {
+    ) -> Option<Option<(String, Option<Vec<u8>>)>> {
         let shared = self.ensure_started(request_stop_fn);
         let mut guard = shared.queue.lock().unwrap();
-        if block {
-            while guard.0.is_empty() && !guard.1 {
-                guard = shared.cv.wait(guard).unwrap();
+        match timeout_ms {
+            None => {
+                while guard.0.is_empty() && !guard.1 {
+                    guard = shared.cv.wait(guard).unwrap();
+                }
+            }
+            Some(ms) => {
+                let deadline = Instant::now() + std::time::Duration::from_millis(ms);
+                while guard.0.is_empty() && !guard.1 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (g, _) = shared.cv.wait_timeout(guard, rem).unwrap();
+                    guard = g;
+                }
             }
         }
-        guard.0.pop_front()
+        if let Some(pair) = guard.0.pop_front() {
+            Some(Some(pair))
+        } else if guard.1 {
+            None
+        } else {
+            Some(None)
+        }
     }
 
     fn clear_stop(&self) {
@@ -542,7 +572,7 @@ unsafe extern "C" fn cb_next_line(
 ) -> c_int {
     let state = &mut *user_data.cast::<Qwen4ExpDriverState>();
     let req_stop = state.request_stop_fn;
-    match state.stdin_reader.next_line(block != 0, req_stop) {
+    match state.stdin_reader.next_line(block, req_stop) {
         Some((ptr, len)) => {
             if ptr.is_null() {
                 0
@@ -1192,11 +1222,33 @@ unsafe extern "C" fn cb_run_serve_loop(
         "talus-qwen4exp",
     );
 
+    let mut last_active = Instant::now();
+    let mut idle_evicted = false;
     loop {
         let req_stop = state.request_stop_fn;
-        let Some((line, frame)) = state.stdin_reader.next_line_frame(true, req_stop) else {
-            break;
+        let timeout_ms = (info.kv_idle_evict_s > 0).then_some(1000u64);
+        let (line, frame) = match state
+            .stdin_reader
+            .next_line_frame_timed(timeout_ms, req_stop)
+        {
+            None => break,
+            Some(None) => {
+                if info.kv_idle_evict_s > 0
+                    && !idle_evicted
+                    && last_active.elapsed().as_secs() >= info.kv_idle_evict_s as u64
+                {
+                    let rc = (k.serve_pre_command)(ctx, std::ptr::null(), 2);
+                    if rc < 0 {
+                        return 1;
+                    }
+                    idle_evicted = true;
+                }
+                continue;
+            }
+            Some(Some(pair)) => pair,
         };
+        last_active = Instant::now();
+        idle_evicted = false;
         let is_quit = line == "QUIT";
         // `VGEOM`: the geometry constants for a server's own predictor, answered before
         // the C++ pre-dispatch because it is a Rust-loop-only command (@raw mode)

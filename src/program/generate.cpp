@@ -414,6 +414,7 @@ struct Options {
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure or elastic KvPool)
     int64_t kv_pool_tokens = 0;        ///< shared KV pool of this many cells for all sessions (0: each its own)
+    int64_t kv_idle_evict_s = 0;       ///< --kv-idle-evict N: evict cached KV state after N idle seconds (0: off)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
@@ -745,6 +746,8 @@ void usage() {
                  "                       --kv-resident; across stages of a layer split alike). N must hold one whole\n"
                  "                       context. When it is full an idle slot's cached conversation gives way, then a\n"
                  "                       new request is refused and a decoding lane ends with finish \"pool\"\n"
+                 "  --kv-idle-evict S    --serve: after S seconds with all slots idle, evict cached KV state and\n"
+                 "                       conversations so --kv-grow unmaps unused VRAM back to the system (0: off)\n"
                  "  --stream-token       enqueue token work on the session stream (experimental)\n"
                  "  --check-logits       copy and check all logits in the stream-token path\n"
                  "  --gr-fp32-activations  experimental CUDA-oracle GR activation precision\n"
@@ -2112,6 +2115,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--kv-pool-tokens") o.kv_pool_tokens = std::atoll(next("--kv-pool-tokens"));
+        else if (a == "--kv-idle-evict") o.kv_idle_evict_s = std::atoll(next("--kv-idle-evict"));
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--gr-fp32-activations") o.gr_fp32_activations = true;
@@ -2745,6 +2749,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "talus generate: --kv-resident must be >= 0\n");
+        return 2;
+    }
+    if (o.kv_idle_evict_s < 0) {
+        std::fprintf(stderr, "talus generate: --kv-idle-evict must be >= 0\n");
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
@@ -10121,7 +10129,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 st->cv.notify_one();
             }).detach();
         }
-        auto next_line = [&](std::string& out) -> bool {
+        // Returns 1 on line, 0 on timeout (when timeout_ms > 1), -1 on EOF.
+        auto next_line_timed = [&](std::string& out, int timeout_ms) -> int {
             if (rust_stdin) {
                 {   // the scans below pull lines out of the driver's queue into this deque:
                     // they go to the serve loop before the queue is asked again
@@ -10129,23 +10138,32 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (!in_lines.empty()) {
                         out = std::move(in_lines.front());
                         in_lines.pop_front();
-                        return true;
+                        return 1;
                     }
                 }
                 const char* ptr = nullptr;
                 size_t len = 0;
-                const int rc = g_qwen4exp_rust_driver->next_line(g_qwen4exp_rust_driver->user_data, 1, &ptr, &len);
-                if (rc <= 0 || ptr == nullptr) return false;
+                const int blk = timeout_ms > 1 ? timeout_ms : 1;
+                const int rc = g_qwen4exp_rust_driver->next_line(g_qwen4exp_rust_driver->user_data, blk, &ptr, &len);
+                if (rc < 0) return -1;
+                if (rc == 0 || ptr == nullptr) return 0;
                 out.assign(ptr, len);
-                return true;
+                return 1;
             }
             std::unique_lock<std::mutex> lk(in_mu);
-            in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
-            if (in_lines.empty()) return false;
+            if (timeout_ms > 1) {
+                if (!in_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                    [&] { return !in_lines.empty() || in_eof; }))
+                    return 0;
+            } else {
+                in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
+            }
+            if (in_lines.empty()) return -1;
             out = std::move(in_lines.front());
             in_lines.pop_front();
-            return true;
+            return 1;
         };
+        auto next_line = [&](std::string& out) -> bool { return next_line_timed(out, -1) > 0; };
         auto is_req_stopped = [&]() -> bool {
             if (stop_req.load()) return true;
             if (g_qwen4exp_rust_driver != nullptr && g_qwen4exp_rust_driver->is_stopped != nullptr &&
@@ -10617,6 +10635,54 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         };
         // say it once at boot: the server's /metrics live.kv_pool wants the pool's shape before the first request
         pool_report();
+        // --kv-idle-evict: when every lane has been idle for `o.kv_idle_evict_s` seconds, release all cached slots,
+        // live session state, and parked conversations so --kv-grow returns unused physical memory to the OS.
+        auto evict_all_idle = [&] {
+            if (!ver.wait_commit(err)) return;
+            adapt_quiesce();
+            if (cudaDeviceSynchronize() != cudaSuccess) return;
+            int slots_evicted = 0;
+            for (size_t b = 0; b < bs.size(); ++b) {
+                BSlot& sl = bs[b];
+                if (sl.active || sl.prefilling) continue;
+                const int64_t held = kv_pool.active() ? kv_pool.reserved_cells(*bslot_ss[0][b]) : 0;
+                if (sl.cached || !sl.ids.empty() || !sl.checks.empty() || held > 0) {
+                    sl.cached = false;
+                    sl.partial = false;
+                    sl.ids.clear();
+                    sl.checks.clear();
+                    if (kv_pool.active()) kv_pool.release(*bslot_ss[0][b]);
+                    std::printf("BEVICT %zu\n", b);
+                    ++slots_evicted;
+                }
+            }
+            const bool had_main = live_ok || !live.empty() || !checks.empty() ||
+                                  (kv_pool.active() && kv_pool.reserved_cells(ss) > 0);
+            live_ok = false;
+            live.clear();
+            live_imgs.clear();
+            checks.clear();
+            tail_ckpt_len = -1;
+            if (kv_pool.active()) kv_pool.release(ss);
+            const size_t n_parked = conversations.clear();
+            if (kvg.on) (void) kvg_trim(0, 0);
+            pool_report();
+            std::fflush(stdout);
+            if (slots_evicted > 0 || had_main || n_parked > 0) {
+                if (kv_pool.active() && kv_pool.vram() && kv_pool.grow()) {
+                    std::fprintf(stderr, "talus serve: idle eviction (%llds): cleared %d slot(s)%s, %zu parked; "
+                                         "KV pool %lld/%lld cells free (%.2f GiB VRAM mapped)\n",
+                                 (long long) o.kv_idle_evict_s, slots_evicted,
+                                 had_main ? " + main session" : "", n_parked,
+                                 (long long) kv_pool.free_cells(), (long long) kv_pool.total_cells(),
+                                 (double) kv_pool.vram_bytes() / 1073741824.0);
+                } else {
+                    std::fprintf(stderr, "talus serve: idle eviction (%llds): cleared %d slot(s)%s, %zu parked\n",
+                                 (long long) o.kv_idle_evict_s, slots_evicted,
+                                 had_main ? " + main session" : "", n_parked);
+                }
+            }
+        };
         auto try_next_line = [&](std::string& out) -> bool {
             if (rust_stdin) {
                 {   // as in `next_line`: scan-pulled lines go first
@@ -11537,6 +11603,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 out->message_checkpoint_env = (mce != nullptr && std::atoi(mce) != 0) ? 1 : 0;
                 out->n_eos = std::min<size_t>(o.eos_ids.size(), 16);
                 for (size_t i = 0; i < out->n_eos; ++i) out->eos_ids[i] = o.eos_ids[i];
+                out->kv_idle_evict_s = o.kv_idle_evict_s;
             };
             serve_ctx.set_busy = [&](int busy) {
                 if (busy != 0) {
@@ -11550,6 +11617,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
             };
             serve_ctx.pre_command = [&](const char* cline, int is_quit) -> int {
+                if (is_quit == 2) {
+                    if (p5_hooks.evict_idle != nullptr) p5_hooks.evict_idle(p5_hooks.user);
+                    evict_all_idle();
+                    return 0;
+                }
                 std::string l = cline ? cline : "";
                 if (l.rfind("BSTOP ", 0) == 0 || l.rfind("BYIELD", 0) == 0) return 0;
                 if (l.rfind("VRAM", 0) == 0) {
@@ -13702,18 +13774,37 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
             return true;
         };
+        Clock::time_point last_busy_at = Clock::now();
+        bool idle_evicted = false;
         for (;;) {
             if (any_prefilling() || batch_on() || (piped && pipe_inflight())) {
+                last_busy_at = Clock::now();
+                idle_evicted = false;
                 if (!try_next_line(line)) {
                     if (any_prefilling()) {
                         if (!step_slot_prefill()) return 1;
                     } else if (!(piped ? pump(true) : batch_step())) {
                         return 1;
                     }
+                    last_busy_at = Clock::now();
                     continue;
                 }
                 // a request reads its prompt through every stage: the groups in flight finish first
                 if (piped && line.rfind("BSTOP ", 0) != 0 && !pipe_drain()) return 1;
+            } else if (o.kv_idle_evict_s > 0) {
+                const int nrc = next_line_timed(line, 1000);
+                if (nrc < 0) break;
+                if (nrc == 0) {
+                    if (!idle_evicted &&
+                        std::chrono::duration<double>(Clock::now() - last_busy_at).count() >=
+                            (double) o.kv_idle_evict_s) {
+                        evict_all_idle();
+                        idle_evicted = true;
+                    }
+                    continue;
+                }
+                last_busy_at = Clock::now();
+                idle_evicted = false;
             } else if (!next_line(line)) {
                 break;
             }
@@ -16818,6 +16909,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 helper_blobs_before = blobs;
                 helper_bytes_before = bytes;
             }
+            last_busy_at = Clock::now();
+            idle_evicted = false;
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_GPU_METAL)

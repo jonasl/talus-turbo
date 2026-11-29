@@ -884,6 +884,7 @@ impl ServerConfig {
                 | "--kv-Auto"
                 | "--kv-resident"
                 | "--kv-pool-tokens"
+                | "--kv-idle-evict"
                 | "--batch"
                 | "--slots"
                 | "--batch-groups"

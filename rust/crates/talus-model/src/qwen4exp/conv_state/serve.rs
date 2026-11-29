@@ -88,6 +88,7 @@ pub struct P5Hooks {
     ),
     pub session: unsafe extern "C" fn(user: *mut std::ffi::c_void, line: *const c_char) -> c_int,
     pub check_count: unsafe extern "C" fn(user: *mut std::ffi::c_void) -> usize,
+    pub evict_idle: unsafe extern "C" fn(user: *mut std::ffi::c_void),
 }
 
 type Ctx = *mut TkQwen4ExpServeCtx;
@@ -1369,6 +1370,21 @@ unsafe extern "C" fn hook_check_count(user: *mut std::ffi::c_void) -> usize {
     me(user).checks.len()
 }
 
+unsafe extern "C" fn hook_evict_idle(user: *mut std::ffi::c_void) {
+    let s = me(user);
+    s.live_ok = false;
+    s.live.clear();
+    s.live_imgs.clear();
+    for c in s.checks.drain(..) {
+        super::recycle_gdn(c.gdn);
+    }
+    s.tail_ckpt_len = -1;
+    s.conversations.clear();
+    unsafe {
+        let _ = (s.api.kvg_trim)(s.ctx, 0, 0);
+    }
+}
+
 /// The hook table (its `user` is set by the caller to the boxed [`ConvServe`]).
 pub fn hooks_for(_s: &mut ConvServe) -> P5Hooks {
     P5Hooks {
@@ -1379,6 +1395,7 @@ pub fn hooks_for(_s: &mut ConvServe) -> P5Hooks {
         finish: hook_finish,
         session: hook_session,
         check_count: hook_check_count,
+        evict_idle: hook_evict_idle,
     }
 }
 

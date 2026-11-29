@@ -165,6 +165,7 @@ typedef struct tk_qwen4exp_serve_info {
     int32_t message_checkpoint_env;
     size_t n_eos;
     int64_t eos_ids[16];
+    int64_t kv_idle_evict_s;
 } tk_qwen4exp_serve_info_t;
 
 typedef struct tk_qwen4exp_gen_info {
@@ -1138,6 +1139,7 @@ typedef struct tk_qwen4exp_p5_hooks {
                    int cancelled, int nf_hit, int req_ckpt, int pp_exact, int64_t pp_reached);
     int (*session)(void* user, const char* line);                          // SAVE / RESTORE: 0 answered, -1 stop
     size_t (*check_count)(void* user);
+    void (*evict_idle)(void* user);
 } tk_qwen4exp_p5_hooks_t;
 
 int tk_qwen4exp_p5_register_hooks(tk_qwen4exp_serve_ctx_t* ctx, const tk_qwen4exp_p5_hooks_t* hooks);
