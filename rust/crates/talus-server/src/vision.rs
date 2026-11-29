@@ -713,9 +713,10 @@ impl VisionEncoder {
 
     /// The native tower's picture path: normalize (the child encoder's format rules apply
     /// unchanged - `sniff`ed upstream), predict the tower's resize for the token count, and hand
-    /// back the request's `@raw` frame.  The tower re-encodes every picture each request (an
-    /// encode is ~40 ms, cheaper than caching its rows across requests), so only the geometry -
-    /// the picture's grid - is cached here.
+    /// back the request's `@raw` frame.  The engine row-caches what its tower has already
+    /// computed, keyed by the picture key carried here (`--vision-rows-mib`), so a repeat
+    /// sighting skips the encode; only the geometry - the picture's grid - is cached on this
+    /// side.
     fn encode_native(
         &self,
         st: &mut State,

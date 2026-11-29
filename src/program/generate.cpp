@@ -128,6 +128,7 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <condition_variable>
 #include <deque>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <optional>
 #include <new>
@@ -340,6 +341,43 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
     swaps.swap(kept);
     return true;
 }
+
+// The row cache behind the native vision tower: host copies of what the tower computed for
+// each picture, keyed by the server's picture key (#2228's `img_keys=`, a sha256 derivative).
+// Rows are a deterministic function of the picture bytes and the tower loaded into this
+// process, so a second sighting of the same picture - a cached resend, a multi-turn
+// re-reference, a retried request - is served from the copy: a 3 MiB memcpy against a
+// ~400 ms encode. Oldest sightings evict past the byte budget (--vision-rows-mib; 0 = off,
+// which is the pre-cache behavior exactly).
+struct VisionRowCache {
+    struct Entry { int64_t n, nx, ny; uint64_t seq; std::vector<float> rows; };
+    std::unordered_map<uint64_t, Entry> held;
+    size_t cap = 0;
+    uint64_t bytes = 0, seq = 0;
+    VisionRowCache() = default;
+    explicit VisionRowCache(size_t cap_) : cap(cap_) {}
+    const Entry* get(uint64_t key) {
+        if (cap == 0) return nullptr;
+        const auto it = held.find(key);
+        if (it == held.end()) return nullptr;
+        it->second.seq = ++seq;                     // sighted: the eviction order follows the sightings
+        return &it->second;
+    }
+    void put(uint64_t key, int64_t n, int64_t nx, int64_t ny, const float* rows, size_t count) {
+        if (cap == 0 || count == 0) return;
+        const auto old = held.find(key);
+        if (old != held.end()) { bytes -= old->second.rows.size() * sizeof(float); held.erase(old); }   // a re-encode replaces
+        bytes += count * sizeof(float);
+        held.emplace(key, Entry{n, nx, ny, ++seq, std::vector<float>(rows, rows + count)});
+        while (bytes > cap && held.size() > 1) {    // evict the oldest sighting
+            auto victim = std::min_element(held.begin(), held.end(),
+                [](const std::pair<const uint64_t, Entry>& a, const std::pair<const uint64_t, Entry>& b)
+                { return a.second.seq < b.second.seq; });
+            bytes -= victim->second.rows.size() * sizeof(float);
+            held.erase(victim);
+        }
+    }
+};
 
 struct Options {
     std::string pack = "pack/full";
@@ -635,6 +673,7 @@ struct Options {
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
+    int vision_rows_mib = 256;   // --vision-rows-mib: the row cache's host budget (see VisionRowCache)
     int adapt_swaps = 96;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole
     /// prompt again, the v0.1.2 behaviour).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and
@@ -801,6 +840,8 @@ void usage() {
                  "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
                  "  --vision             --serve takes images too (GENI requests; embeddings from strata-vision)\n"
+                 "  --vision-rows-mib N  host MiB for the native tower's row cache: a picture seen before (same\n"
+                 "                       server key) is served from the cache instead of re-encoded (256; 0 = off)\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default 0 = off)\n"
@@ -2270,6 +2311,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         else if (a == "--cpp-engine" || a == "--rust-engine") {}
         else if (a == "--fn-dump-compare") { (void) next("--fn-dump-compare"); (void) next("--fn-dump-compare"); }
         else if (a == "--vision") o.vision = true;
+        else if (a == "--vision-rows-mib") o.vision_rows_mib = std::max(0, std::atoi(next("--vision-rows-mib")));
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
@@ -10413,6 +10455,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         bool rust_images_set = false;   // w3 rust-port S12-v: serve_ctx.set_images ran for the next begin_request
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
+        VisionRowCache vision_rows{(size_t) std::max(0, o.vision_rows_mib) * 1048576u};
         // ---- #533: VRAM <reserve_mib>, between requests, only with --vram-elastic.  It shrinks the expert cache
         // until that much VRAM is free for other programs (a game, a CAD session), or grows it back towards its full
         // size when more than that is free.  Never on its own: only this command (the server's POST /v1/vram) moves
@@ -14368,6 +14411,18 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         int64_t used = 0;
                         for (size_t k = 0; ve.empty() && k < req_img_lens.size(); ++k) {
                             const long len = (long) req_img_lens[k];
+                            // A picture the tower has already served (same server key, same tower): the rows come
+                            // from the row cache and the encode is skipped - the cached image resend, the multi-turn
+                            // re-reference, and the retried request all land here.
+                            if (const VisionRowCache::Entry* hit = req_img_keys.size() == req_img_lens.size()
+                                    ? vision_rows.get(req_img_keys[k]) : nullptr) {
+                                const size_t off = img_rows.size(), cnt = hit->rows.size();
+                                img_rows.resize(off + cnt);
+                                std::memcpy(img_rows.data() + off, hit->rows.data(), cnt * sizeof(float));
+                                imgs.push_back({hit->n, hit->nx, hit->ny, off});
+                                used += len;
+                                continue;
+                            }
                             const float* rows = nullptr;
                             long nf = 0, nx = 0, ny = 0;
                             char terr[TK_VISION_ERRLEN] = {};
@@ -14383,6 +14438,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             img_rows.resize(off + cnt);
                             std::memcpy(img_rows.data() + off, rows, cnt * sizeof(float));   // the tower's scratch ends at the next encode_raw
                             imgs.push_back({(int64_t) n, (int64_t) nx, (int64_t) ny, off});
+                            if (req_img_keys.size() == req_img_lens.size())
+                                vision_rows.put(req_img_keys[k], (int64_t) n, (int64_t) nx, (int64_t) ny,
+                                                img_rows.data() + off, cnt);   // out of the copy that outlives the request, not the tower's scratch
                         }
                         if (ve.empty() && used != flen)
                             ve = "@raw frame is " + std::to_string(flen) + " B but img_bytes sums to " +

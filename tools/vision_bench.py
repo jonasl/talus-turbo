@@ -3,8 +3,9 @@
 
 Built for the option-C acceptance list (docs/C-VISION-TOWER.md section 8): with the vision
 tower resident in the engine, re-measure what option B measured - text-only TTFT through a
-picture burst, the two-client prefill interference, and the repeat-image cost now that no
-row cache exists on either side.  The numbers double as the "before" baseline for slot
+picture burst, the two-client prefill interference, and the repeat-image cost, which the
+engine's row cache (`--vision-rows-mib`) now serves from the cache instead of the tower.
+The numbers double as the "before" baseline for slot
 serving: a single-session engine serializes the second client, and the harness is what
 shows the size of that serialization.
 
