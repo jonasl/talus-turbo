@@ -74,6 +74,9 @@ pub(crate) struct Leg {
     /// cache reports for the leg; `None` on an engine that does not send it, where `reused`
     /// (the `RESUME` line) is the figure - the same fallback the solo path applies.
     pub(crate) done_reused: Option<usize>,
+    /// Vision-tower encode ms the leg's `DONE`/`BPDONE` carried (`vision_ms=` tail token),
+    /// `None` when no tower ran for the leg or the engine predates the field.
+    pub(crate) vision_ms: Option<f64>,
     /// The finish word of the admission's `DONE` line (`stop`/`length`/`cancel`/`nonfinite`/empty).
     pub(crate) finish: String,
     /// The prompt read gave way (`BYIELD` -> `YIELDED`, server.py's #656): the engine
@@ -253,6 +256,16 @@ impl<'a> BatchClient<'a> {
                             // <slot> <tokens read>: the engine took the give-way.
                             let f: Vec<&str> = rest.split_whitespace().collect();
                             leg.yielded = f.get(1).and_then(|x| x.parse::<usize>().ok());
+                        } else if let Some(rest) = trimmed.strip_prefix("VMS ") {
+                            // <slot> <ms>: the tower cost this slot's request paid at intake,
+                            // spoken before the read's own lines. Sum across legs' re-intakes.
+                            if let Some(ms) = rest
+                                .split_whitespace()
+                                .nth(1)
+                                .and_then(|x| x.parse::<f64>().ok())
+                            {
+                                leg.vision_ms = Some(leg.vision_ms.unwrap_or(0.0) + ms);
+                            }
                         } else if let Some(rest) = trimmed.strip_prefix("DONE ") {
                             let f: Vec<&str> = rest.split_whitespace().collect();
                             leg.prompt_n =
@@ -263,6 +276,8 @@ impl<'a> BatchClient<'a> {
                                 f.get(3).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
                             leg.finish = f.get(4).unwrap_or(&"").to_string();
                             leg.done_reused = f.get(7).and_then(|x| x.parse::<usize>().ok());
+                            leg.vision_ms =
+                                crate::engine::parse_tail_ms(&f, "vision_ms=").or(leg.vision_ms);
                         } else if let Some(rest) = trimmed.strip_prefix("BADM ") {
                             let f: Vec<&str> = rest.split_whitespace().collect();
                             leg.cont = f.get(1).is_some_and(|x| *x == "1");
@@ -429,6 +444,8 @@ impl<'a> BatchClient<'a> {
                                 f.get(3).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
                             leg.finish = f.get(4).unwrap_or(&"").to_string();
                             leg.done_reused = f.get(5).and_then(|x| x.parse::<usize>().ok());
+                            leg.vision_ms =
+                                crate::engine::parse_tail_ms(&f, "vision_ms=").or(leg.vision_ms);
                         } else if let Some(rest) = trimmed.strip_prefix("BPADMIT ") {
                             self.bus.set_slot_prefilling(slot, false);
                             let f: Vec<&str> = rest.split_whitespace().collect();

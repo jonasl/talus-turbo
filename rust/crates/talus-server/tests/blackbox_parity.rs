@@ -495,7 +495,7 @@ for line in sys.stdin:
         break
 "#;
     let engine = StdioSubprocessEngine::spawn(
-        &python()
+        python()
             .into_string()
             .unwrap_or_else(|_| "python3".to_string()),
         &[

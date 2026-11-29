@@ -2894,7 +2894,7 @@ impl<'a> RequestTracker<'a> {
             e2e_s,
             &timings.finish_reason,
         );
-        m.history.push(JsonValue::obj(vec![
+        let mut h = JsonValue::obj(vec![
             ("prompt_tokens", JsonValue::from(self.prompt_tokens)),
             ("reused", JsonValue::from(timings.cache_n)),
             ("output_tokens", JsonValue::from(timings.predicted_n)),
@@ -2914,7 +2914,11 @@ impl<'a> RequestTracker<'a> {
                 "accepted",
                 JsonValue::from(timings.draft_accepted.unwrap_or(0)),
             ),
-        ]));
+        ]);
+        if let Some(v) = timings.vision_ms {
+            h.insert("vision_ms", JsonValue::from(EngineTimings::round1(v)));
+        }
+        m.history.push(h);
         if m.history.len() > 100 {
             m.history.remove(0);
         }

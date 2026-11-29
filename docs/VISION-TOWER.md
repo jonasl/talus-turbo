@@ -203,6 +203,10 @@ Inside the engine (`talus-cli`), `@raw` encoding works in both execution configu
   - `NativeEncoder` implements the `ImageEncoder` trait, loading `tk_vision_*` via `dlsym(RTLD_DEFAULT, ...)` at startup. `encode_raw()` invokes `tk_vision_encode_raw`, uploads the resulting `float32` rows to `hipMalloc` buffers, records the completion `hipEvent_t` on the request stream, and passes device pointers (`PictureRows::Device` in `picture.rs`) directly to `prefill.rs` (`release()` synchronizes and frees the buffers after the prompt pass).
   - `NativeEncoder::floor_claim()` adds `round_up_256MiB(device_bytes) + 512 MiB` to `talus_mem::pressure`'s `MemAvailable` admission floor so unified memory reservations account for the resident tower and host working set.
 
+#### Encode accounting (`VMS`)
+
+Whichever path runs the tower — `generate.cpp`'s intake (both transports) or the single-session Rust loop — the engine speaks the encode's cost on its own line before the prompt read starts: `VMS <-1|slot> <ms>`, milliseconds spent decoding, resizing, and projecting this request's pictures (`-1` marks the pipe's own control stream; a numbered line routes to that batch slot's reader). `talus-server` folds it into the request's timings as `usage.timings.vision_ms` — alongside `prompt_ms` and `decode_ms` in the response and in its `/history` rows — summing it across legs when a request re-intakes. Text-only requests never see the line, and therefore never carry the field. `TALUS_FN_VISION_MS=1` mirrors each line to the engine's stderr for tracing.
+
 ### 2.5 C ABI (`tk_vision`) & Relocated Vision Tower (`src/vision/`)
 
 `src/vision/tk_vision.{h,cpp}` exposes five functions from `libtalus_kernels.so`:

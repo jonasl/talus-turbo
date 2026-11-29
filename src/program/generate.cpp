@@ -14317,6 +14317,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     struct Img { int64_t n, nx, ny; size_t off; };
                     std::vector<Img> imgs;
                     img_rows.clear();
+                    const auto vms_t0 = Clock::now();   // what the tower (or the embeddings file) costs this request
                     if (emb_path == "@raw") {
                         // The tower decodes and resizes the encoded bytes itself (stb inside the
                         // tower), so nothing upstream has to agree on a size; the bytes rode in on
@@ -14376,6 +14377,18 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         imgs.push_back({hdr[1], hdr[2], hdr[3], off});
                     }
                     if (f) std::fclose(f);
+                    }
+                    // The tower's cost for this request, spoken for before the prompt read's
+                    // own lines: `VMS <slot> <ms>` routes to the slot's consumer (control
+                    // queue for slot -1), which adds it to the leg's timings.
+                    if (!img_rows.empty()) {
+                        const double vms = std::chrono::duration<double, std::milli>(Clock::now() - vms_t0).count();
+                        std::printf("VMS %d %.1f\n", admit_slot, vms);
+                        std::fflush(stdout);
+                        static const bool vms_say = std::getenv("TALUS_FN_VISION_MS") != nullptr;
+                        if (vms_say)
+                            std::fprintf(stderr, "talus vision: %zu picture(s), %zu rows encoded in %.1f ms\n",
+                                         imgs.size(), img_rows.size() / (size_t) g.n_embd, vms);
                     }
                     int64_t p = 0, i = 0;
                     size_t k = 0;

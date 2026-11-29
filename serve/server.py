@@ -875,6 +875,7 @@ class StrataEngine:
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.last = {}
+        self._vms_pending = None                 # a `VMS` line's figure, waiting for the request to finish
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
@@ -1071,10 +1072,12 @@ class StrataEngine:
                 except (IndexError, ValueError):
                     pass
                 continue
-            if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
+            if line.startswith(("BT ", "BDONE ", "VMS ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
-                    slot_q[int(line.split()[1])].put(line)
-                    continue
+                    s = int(line.split()[1])
+                    if s >= 0:                                # VMS -1 (the solo pipe's) stays on the control lines
+                        slot_q[s].put(line)
+                        continue
                 except (IndexError, ValueError):
                     pass
             lines.put(line)
@@ -1189,8 +1192,13 @@ class StrataEngine:
 
     def _parse_done(self, line):
         f = line.split()
+        vision_ms = self._vms_pending                # what this request's `VMS` line spoke at intake
+        self._vms_pending = None                     # consumed: it must not ride into the next request
+        tail = next((x for x in f if x.startswith("vision_ms=")), None)   # the inline form, if an engine sends it
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
                      "decode_ms": float(f[4]), "finish": f[5]}
+        if vision_ms is not None or tail is not None:
+            self.last["vision_ms"] = float(tail[len("vision_ms="):]) if tail is not None else vision_ms
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
@@ -1408,6 +1416,12 @@ class StrataEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
                     self._yielded = (int(f[1]), int(f[2]))
+            elif line.startswith("VMS "):                # vision-tower ms for the request in the named slot (-1: this pipe)
+                f = line.split()
+                try:
+                    self._vms_pending = (self._vms_pending or 0.0) + float(f[2])
+                except (IndexError, ValueError):
+                    pass
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 raise engine_error(line[4:].strip())
@@ -1445,8 +1459,12 @@ class StrataEngine:
     def _apply_bdone(self, f: list[str]) -> None:
         """`BDONE <slot> <produced> <finish> <ms>` into this request's figures."""
         if len(f) >= 5 and isinstance(self.last, dict):
-            self.last = {**self.last, "finish": f[3], "decode_ms": float(f[4]),
-                         "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
+            vms = self._vms_pending                  # consumed at the leg's end, like _parse_done does
+            self._vms_pending = None
+            self.last = {{k: v for k, v in self.last.items() if k != "vision_ms"} |
+                         {"finish": f[3], "decode_ms": float(f[4]),
+                          "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated"),
+                          **({"vision_ms": vms} if vms is not None else {})}}
 
     def _bdone_after_eos(self, slot: int, wait_s: float = 2.0):
         """#1869: a request in a slot whose consumer left at the stop token has its BDONE right behind it (the engine prints it
@@ -1854,6 +1872,11 @@ class StrataEngine:
                                                                                   embeddings):
                             self._send(f"BSTOP {slot}")         # alone now: on with the drafts (below)
                             going_solo = True
+                    elif line.startswith("VMS "):      # vision-tower ms for this slot's request (see the control-lines arm)
+                        try:
+                            self._vms_pending = (self._vms_pending or 0.0) + float(line.split()[2])
+                        except (IndexError, ValueError):
+                            pass
                     elif line.startswith("BDONE "):
                         phase = "none"
                         f = line.split()
@@ -4830,7 +4853,10 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
-               if last.get("drafts_offered") is not None else {})}
+               if last.get("drafts_offered") is not None else {}),
+            # the native vision tower's encode cost for this request, only when a tower ran (`VMS` line)
+            **({"vision_ms": round(float(last["vision_ms"]), 1)}
+               if last.get("vision_ms") is not None else {})}
 
 
 def request_stats(segments: list[dict]) -> dict:

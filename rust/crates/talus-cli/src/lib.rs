@@ -2019,6 +2019,8 @@ impl talus_server::Engine for Q36HttpServerEngine {
             on_token: &'a mut dyn FnMut(u32) -> bool,
             on_pp: &'a mut dyn FnMut(usize, usize),
             done: Option<DoneStats>,
+            /// The `VMS` line's encode cost for this request (`None` without a tower).
+            vms: Option<f64>,
         }
         impl Write for CallbackWriter<'_> {
             fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -2035,6 +2037,16 @@ impl talus_server::Engine for Q36HttpServerEngine {
                             .and_then(|s| s.parse::<usize>().ok())
                             .unwrap_or(0);
                         (self.on_pp)(self.reused + done, self.prompt_n);
+                    } else if let Some(rest) = line.strip_prefix("VMS ") {
+                        // <slot> <ms>: the vision tower's encode cost for this request, spoken at
+                        // intake; the pipe's own copy carries -1. Sums on a re-intake.
+                        if let Some(ms) = rest
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|x| x.parse::<f64>().ok())
+                        {
+                            self.vms = Some(self.vms.unwrap_or(0.0) + ms);
+                        }
                     } else if let Some(rest) = line.strip_prefix("T ") {
                         if let Ok(tok) = rest.trim().parse::<i32>() {
                             if tok >= 0 && !(self.on_token)(tok as u32) {
@@ -2099,6 +2111,7 @@ impl talus_server::Engine for Q36HttpServerEngine {
             on_token,
             on_pp,
             done: None,
+            vms: None,
         };
         let mut guard = self.inner.lock().map_err(|_| {
             talus_server::EngineError::EngineDied("engine lock poisoned".to_string())
@@ -2129,6 +2142,7 @@ impl talus_server::Engine for Q36HttpServerEngine {
             draft_accepted: (ds.offered > 0).then_some(ds.accepted.max(0) as usize),
             finish_reason: ds.finish.to_string(),
             truncated: ds.finish == "pool",
+            vision_ms: writer.vms,
         })
     }
 }

@@ -392,6 +392,17 @@ pub struct EngineTimings {
     pub draft_accepted: Option<usize>,
     pub finish_reason: String,
     pub truncated: bool,
+    /// Vision-tower encode cost in ms for this request, when the engine reported it
+    /// (a `vision_ms=` token on its `DONE`). `None` for text-only requests.
+    pub vision_ms: Option<f64>,
+}
+
+/// Scan a whitespace-split protocol tail for a `key=<f64>` token (the `DONE` line's
+/// optional trailing fields, which ride after the fixed ones and are order-free).
+pub(crate) fn parse_tail_ms(f: &[&str], key: &str) -> Option<f64> {
+    f.iter()
+        .find_map(|t| t.strip_prefix(key))
+        .and_then(|v| v.parse().ok())
 }
 
 impl Default for EngineTimings {
@@ -406,6 +417,7 @@ impl Default for EngineTimings {
             draft_accepted: None,
             finish_reason: "stop".to_string(),
             truncated: false,
+            vision_ms: None,
         }
     }
 }
@@ -471,6 +483,9 @@ impl EngineTimings {
                 "draft_n_accepted",
                 JsonValue::from(self.draft_accepted.unwrap_or(0)),
             );
+        }
+        if let Some(vision_ms) = self.vision_ms {
+            obj.insert("vision_ms", JsonValue::from(Self::round1(vision_ms)));
         }
         obj
     }
@@ -1493,6 +1508,7 @@ impl ScriptedMockEngine {
                             predicted_ms: 0.5,
                             draft_n: None,
                             draft_accepted: None,
+                            vision_ms: leg.vision_ms,
                             truncated: false,
                             finish_reason: "cancel".to_string(),
                         },
@@ -1518,6 +1534,7 @@ impl ScriptedMockEngine {
                             predicted_ms: 0.5,
                             draft_n: None,
                             draft_accepted: None,
+                            vision_ms: leg.vision_ms,
                             truncated: false,
                             finish_reason: if leg.finish == "stop" {
                                 "stop".to_string()
@@ -1550,6 +1567,7 @@ impl ScriptedMockEngine {
                             predicted_ms: 0.5,
                             draft_n: None,
                             draft_accepted: None,
+                            vision_ms: leg.vision_ms,
                             truncated: leg.finish == "pool",
                             finish_reason: if leg.finish.is_empty() {
                                 "length".to_string()
@@ -1611,6 +1629,7 @@ impl ScriptedMockEngine {
                     predicted_ms: res.decode_ms.max(0.5),
                     draft_n: None,
                     draft_accepted: None,
+                    vision_ms: leg.vision_ms,
                     truncated: res.finish == "pool",
                     finish_reason: if res.finish == "abort" {
                         "stop".to_string()
@@ -1668,6 +1687,7 @@ impl ScriptedMockEngine {
         let mut reused = 0usize;
         let mut reserved: Option<usize> = None;
         let mut yielded: Option<usize> = None;
+        let mut vms: Option<f64> = None; // `VMS <slot> <ms>`: tower cost spoken at intake
         loop {
             if cancel.load(Ordering::Relaxed) && !stop_sent {
                 sink.send("STOP", None)?;
@@ -1743,6 +1763,16 @@ impl ScriptedMockEngine {
                         stop_sent = true;
                     }
                 }
+            } else if let Some(rest) = trimmed.strip_prefix("VMS ") {
+                // <slot> <ms>: tower cost paid for this request at intake (re-intake
+                // pays twice, so this sums); the control queue's copy is slot -1.
+                if let Some(ms) = rest
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|x| x.parse::<f64>().ok())
+                {
+                    vms = Some(vms.unwrap_or(0.0) + ms);
+                }
             } else if let Some(rest) = trimmed.strip_prefix("DONE ") {
                 let f: Vec<&str> = rest.split_whitespace().collect();
                 if f.len() < 5 {
@@ -1769,6 +1799,7 @@ impl ScriptedMockEngine {
                     predicted_ms,
                     draft_n: None,
                     draft_accepted: None,
+                    vision_ms: parse_tail_ms(&f, "vision_ms=").or(vms),
                     truncated: finish == "pool",
                     finish_reason: if stop_sent && finish == "cancel" {
                         if cancel.load(Ordering::Relaxed) {
@@ -2268,6 +2299,7 @@ impl Engine for ScriptedMockEngine {
             predicted_ms: elapsed_ms,
             draft_n,
             draft_accepted,
+            vision_ms: None,
             finish_reason,
             truncated,
         })
@@ -2563,7 +2595,14 @@ impl EngineBus {
             let head = line.split_whitespace().next().unwrap_or("");
             if matches!(
                 head,
-                "BT" | "BDONE" | "BPRESUME" | "BPP" | "BPT" | "BPDONE" | "BPADMIT" | "BPERR"
+                "BT" | "BDONE"
+                    | "BPRESUME"
+                    | "BPP"
+                    | "BPT"
+                    | "BPDONE"
+                    | "BPADMIT"
+                    | "BPERR"
+                    | "VMS"
             ) {
                 if let Some(s) = line
                     .split_whitespace()
@@ -3165,6 +3204,14 @@ fn compose_legs(first: &EngineTimings, last: EngineTimings) -> EngineTimings {
         prompt_ms: first.prompt_ms.max(last.prompt_ms),
         predicted_n: first.predicted_n + last.predicted_n,
         predicted_ms: first.predicted_ms + last.predicted_ms,
+        // What the tower actually spent across legs - the engine emits it per DONE, so
+        // a leg that re-encoded pays into the total; absent stays absent.
+        vision_ms: match (first.vision_ms, last.vision_ms) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        },
         ..last
     }
 }
@@ -4021,6 +4068,7 @@ impl StdioSubprocessEngine {
         // nothing from the engine for this request yet
         let mut answered = false;
         let written_at = Instant::now();
+        let mut vms: Option<f64> = None; // `VMS <slot> <ms>`: tower cost spoken at intake
         loop {
             if cancel.load(Ordering::Relaxed) && !stop_sent {
                 if let Ok(mut stdin) = handle.stdin.lock() {
@@ -4147,6 +4195,16 @@ impl StdioSubprocessEngine {
                         }
                     }
                 }
+            } else if let Some(rest) = trimmed.strip_prefix("VMS ") {
+                // <slot> <ms>: tower cost paid for this request at intake (re-intake
+                // pays twice, so this sums); the control queue's copy is slot -1.
+                if let Some(ms) = rest
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|x| x.parse::<f64>().ok())
+                {
+                    vms = Some(vms.unwrap_or(0.0) + ms);
+                }
             } else if let Some(rest) = trimmed.strip_prefix("DONE ") {
                 let f: Vec<&str> = rest.split_whitespace().collect();
                 if f.len() < 5 {
@@ -4185,6 +4243,7 @@ impl StdioSubprocessEngine {
                     predicted_ms,
                     draft_n,
                     draft_accepted,
+                    vision_ms: parse_tail_ms(&f, "vision_ms=").or(vms),
                     truncated: finish == "pool",
                     finish_reason: if stop_sent && finish == "cancel" {
                         if cancel.load(Ordering::Relaxed) {
@@ -4422,6 +4481,7 @@ impl StdioSubprocessEngine {
             predicted_ms: leg.predicted_ms + decode_ms,
             draft_n: None,
             draft_accepted: None,
+            vision_ms: leg.vision_ms,
             truncated: finish == "pool",
             finish_reason: if finish == "cancel" || finish == "abort" {
                 // The solo distinction: a request the client left reports `cancel`; one that
@@ -5592,7 +5652,7 @@ mod session_reply_tests {
 
 #[cfg(test)]
 mod solo_policy_tests {
-    use super::{compose_legs, finalize_prompt_timings, EngineTimings};
+    use super::{compose_legs, finalize_prompt_timings, parse_tail_ms, EngineTimings};
 
     fn leg(
         cache_n: usize,
@@ -5610,9 +5670,29 @@ mod solo_policy_tests {
             predicted_ms,
             draft_n: None,
             draft_accepted: None,
+            vision_ms: None,
             truncated: finish == "pool",
             finish_reason: finish.to_string(),
         }
+    }
+
+    #[test]
+    fn a_tower_cost_sums_over_the_legs_and_survives_tail_parsing() {
+        // A hand-over re-intakes, so it pays the tower twice; a leg whose engine predates the
+        // field contributes nothing, and a tail token on either leg is read by name.
+        let mut first = leg(4, 66, 41.0, 3, 90.0, "cancel");
+        first.vision_ms = Some(120.0);
+        let mut last = leg(69, 2, 1.5, 4, 20.0, "length");
+        last.vision_ms = Some(180.0);
+        assert_eq!(compose_legs(&first, last.clone()).vision_ms, Some(300.0));
+        last.vision_ms = None;
+        assert_eq!(compose_legs(&first, last.clone()).vision_ms, Some(120.0));
+        assert_eq!(compose_legs(&first.clone(), last).vision_ms, Some(120.0));
+        let f: Vec<&str> = "1 2 3.0 4.0 stop ... vision_ms=55.5"
+            .split_whitespace()
+            .collect();
+        assert_eq!(parse_tail_ms(&f, "vision_ms="), Some(55.5));
+        assert_eq!(parse_tail_ms(&f, "other="), None);
     }
 
     #[test]

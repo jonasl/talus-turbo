@@ -1415,6 +1415,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                 fail("the image encoder event could not be created");
                 continue;
             }
+            let vms_t0 = std::time::Instant::now(); // what the tower costs this request, spoken as `VMS`
             let res = if parsed.raw {
                 let mut at = 0usize;
                 let raws: Vec<crate::qwen4exp::vision::RawImage> = lens
@@ -1469,6 +1470,9 @@ unsafe extern "C" fn cb_run_serve_loop(
                     continue;
                 }
             };
+            // `VMS -1 <ms>`: what the in-process native tower charged this request;
+            // talus-server adds up what its legs paid, and -1 means the control queue.
+            println!("VMS -1 {:.1}", vms_t0.elapsed().as_secs_f64() * 1000.0);
             let total: i64 = encoded.iter().map(|e| e.n).sum();
             if total > max_rows {
                 fail(&format!(
