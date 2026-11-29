@@ -10068,11 +10068,15 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         // 0.1.44: the reader is detached and may sit in read(2) past QUIT (the server writes more, or closes stdin, while
         // main returns and the process exits), so what it touches is shared with it, never main's locals: a line or
         // EOF after QUIT used to lock a destroyed mutex (undefined behaviour; an abort on macOS).
+        struct StdinLine {
+            std::string line;
+            std::vector<uint8_t> frame;
+        };
         struct StdinShared {
             std::atomic<bool> stop_req{false};
             std::mutex mu;
             std::condition_variable cv;
-            std::deque<std::string> lines;
+            std::deque<StdinLine> lines;
             bool eof = false;
         };
         const auto in_shared = std::make_shared<StdinShared>();
@@ -10083,7 +10087,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         } active_stop_guard;
         std::mutex& in_mu = in_shared->mu;
         std::condition_variable& in_cv = in_shared->cv;
-        std::deque<std::string>& in_lines = in_shared->lines;
+        std::deque<StdinLine>& in_lines = in_shared->lines;
         bool& in_eof = in_shared->eof;
         const bool rust_stdin = g_qwen4exp_rust_driver != nullptr && g_qwen4exp_rust_driver->next_line != nullptr;
         if (!rust_stdin) {
@@ -10121,7 +10125,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (!l.empty() && l.back() == '\r') l.pop_back();
                     if (l == "STOP") { st->stop_req.store(true); continue; }
                     std::lock_guard<std::mutex> lk(st->mu);
-                    st->lines.push_back(l);
+                    st->lines.push_back(StdinLine{std::move(l), {}});
                     st->cv.notify_one();
                 }
                 std::lock_guard<std::mutex> lk(st->mu);
@@ -10129,14 +10133,28 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 st->cv.notify_one();
             }).detach();
         }
+        // Snapshot any binary frame owned by StdinReader for the line just popped by next_line,
+        // before a subsequent next_line call overwrites StdinReader's single current_frame slot.
+        auto take_rust_frame = [&]() -> std::vector<uint8_t> {
+            std::vector<uint8_t> frame;
+            if (g_qwen4exp_rust_driver != nullptr && g_qwen4exp_rust_driver->take_frame != nullptr) {
+                long flen = 0;
+                const uint8_t* fptr = g_qwen4exp_rust_driver->take_frame(g_qwen4exp_rust_driver->user_data, &flen);
+                if (fptr != nullptr && flen > 0) {
+                    frame.assign(fptr, fptr + (size_t) flen);
+                }
+            }
+            return frame;
+        };
         // Returns 1 on line, 0 on timeout (when timeout_ms > 1), -1 on EOF.
-        auto next_line_timed = [&](std::string& out, int timeout_ms) -> int {
+        auto next_line_timed = [&](std::string& out, std::vector<uint8_t>& out_frame, int timeout_ms) -> int {
             if (rust_stdin) {
                 {   // the scans below pull lines out of the driver's queue into this deque:
                     // they go to the serve loop before the queue is asked again
                     std::lock_guard<std::mutex> lk(in_mu);
                     if (!in_lines.empty()) {
-                        out = std::move(in_lines.front());
+                        out = std::move(in_lines.front().line);
+                        out_frame = std::move(in_lines.front().frame);
                         in_lines.pop_front();
                         return 1;
                     }
@@ -10145,25 +10163,31 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 size_t len = 0;
                 const int blk = timeout_ms > 1 ? timeout_ms : 1;
                 const int rc = g_qwen4exp_rust_driver->next_line(g_qwen4exp_rust_driver->user_data, blk, &ptr, &len);
-                if (rc < 0) return -1;
-                if (rc == 0 || ptr == nullptr) return 0;
+                if (rc < 0) { out_frame.clear(); return -1; }
+                if (rc == 0 || ptr == nullptr) { out_frame.clear(); return 0; }
                 out.assign(ptr, len);
+                out_frame = take_rust_frame();
                 return 1;
             }
             std::unique_lock<std::mutex> lk(in_mu);
             if (timeout_ms > 1) {
                 if (!in_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
-                                    [&] { return !in_lines.empty() || in_eof; }))
+                                    [&] { return !in_lines.empty() || in_eof; })) {
+                    out_frame.clear();
                     return 0;
+                }
             } else {
                 in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
             }
-            if (in_lines.empty()) return -1;
-            out = std::move(in_lines.front());
+            if (in_lines.empty()) { out_frame.clear(); return -1; }
+            out = std::move(in_lines.front().line);
+            out_frame = std::move(in_lines.front().frame);
             in_lines.pop_front();
             return 1;
         };
-        auto next_line = [&](std::string& out) -> bool { return next_line_timed(out, -1) > 0; };
+        auto next_line = [&](std::string& out, std::vector<uint8_t>& out_frame) -> bool {
+            return next_line_timed(out, out_frame, -1) > 0;
+        };
         auto is_req_stopped = [&]() -> bool {
             if (stop_req.load()) return true;
             if (g_qwen4exp_rust_driver != nullptr && g_qwen4exp_rust_driver->is_stopped != nullptr &&
@@ -10363,6 +10387,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::fflush(stdout);
         std::string line;
+        std::vector<uint8_t> line_frame;
         int64_t rounds = 0;
         const int S = o.spec;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
@@ -10683,12 +10708,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
             }
         };
-        auto try_next_line = [&](std::string& out) -> bool {
+        auto try_next_line = [&](std::string& out, std::vector<uint8_t>& out_frame) -> bool {
             if (rust_stdin) {
                 {   // as in `next_line`: scan-pulled lines go first
                     std::lock_guard<std::mutex> lk(in_mu);
                     if (!in_lines.empty()) {
-                        out = std::move(in_lines.front());
+                        out = std::move(in_lines.front().line);
+                        out_frame = std::move(in_lines.front().frame);
                         in_lines.pop_front();
                         return true;
                     }
@@ -10696,13 +10722,15 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 const char* ptr = nullptr;
                 size_t len = 0;
                 const int rc = g_qwen4exp_rust_driver->next_line(g_qwen4exp_rust_driver->user_data, 0, &ptr, &len);
-                if (rc <= 0 || ptr == nullptr) return false;
+                if (rc <= 0 || ptr == nullptr) { out_frame.clear(); return false; }
                 out.assign(ptr, len);
+                out_frame = take_rust_frame();
                 return true;
             }
             std::lock_guard<std::mutex> lk(in_mu);
-            if (in_lines.empty()) return false;
-            out = std::move(in_lines.front());
+            if (in_lines.empty()) { out_frame.clear(); return false; }
+            out = std::move(in_lines.front().line);
+            out_frame = std::move(in_lines.front().frame);
             in_lines.pop_front();
             return true;
         };
@@ -13626,7 +13654,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     return false;
                 }
                 std::string in_line;
-                while (try_next_line(in_line)) {
+                std::vector<uint8_t> in_frame;
+                while (try_next_line(in_line, in_frame)) {
                     if (in_line.rfind("BSTOP ", 0) == 0) {
                         const int b = std::atoi(in_line.c_str() + 6);
                         if (b >= 0 && b < (int) bs.size()) {
@@ -13647,7 +13676,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         (void) start_slot_prefill(in_line);
                     } else {
                         std::lock_guard<std::mutex> lk(in_mu);
-                        in_lines.push_front(std::move(in_line));
+                        in_lines.push_front(StdinLine{std::move(in_line), std::move(in_frame)});
                         break;
                     }
                 }
@@ -13780,7 +13809,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (any_prefilling() || batch_on() || (piped && pipe_inflight())) {
                 last_busy_at = Clock::now();
                 idle_evicted = false;
-                if (!try_next_line(line)) {
+                if (!try_next_line(line, line_frame)) {
                     if (any_prefilling()) {
                         if (!step_slot_prefill()) return 1;
                     } else if (!(piped ? pump(true) : batch_step())) {
@@ -13792,7 +13821,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 // a request reads its prompt through every stage: the groups in flight finish first
                 if (piped && line.rfind("BSTOP ", 0) != 0 && !pipe_drain()) return 1;
             } else if (o.kv_idle_evict_s > 0) {
-                const int nrc = next_line_timed(line, 1000);
+                const int nrc = next_line_timed(line, line_frame, 1000);
                 if (nrc < 0) break;
                 if (nrc == 0) {
                     if (!idle_evicted &&
@@ -13805,7 +13834,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 last_busy_at = Clock::now();
                 idle_evicted = false;
-            } else if (!next_line(line)) {
+            } else if (!next_line(line, line_frame)) {
                 break;
             }
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
@@ -14332,8 +14361,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         const uint8_t* frame = nullptr;
                         long flen = 0;
                         if (ve.empty()) {
-                            frame = g_qwen4exp_rust_driver->take_frame(
-                                g_qwen4exp_rust_driver->user_data, &flen);
+                            frame = line_frame.empty() ? nullptr : line_frame.data();
+                            flen = (long) line_frame.size();
                             if (frame == nullptr || flen <= 0) ve = "@raw with no frame bytes behind the line";
                         }
                         int64_t used = 0;
@@ -15266,18 +15295,18 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             while (g_qwen4exp_rust_driver->next_line(g_qwen4exp_rust_driver->user_data, 0, &ptr, &len) >
                                        0 &&
                                    ptr != nullptr)
-                                in_lines.emplace_back(ptr, len);
+                                in_lines.push_back(StdinLine{std::string(ptr, len), take_rust_frame()});
                         }
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
-                            if (it->rfind("BSTOP ", 0) == 0) {
-                                const int b = std::atoi(it->c_str() + 6);
+                            if (it->line.rfind("BSTOP ", 0) == 0) {
+                                const int b = std::atoi(it->line.c_str() + 6);
                                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                                 it = in_lines.erase(it);
-                            } else if (it->rfind("BYIELD ", 0) == 0) {
-                                ys = std::atoi(it->c_str() + 7);
+                            } else if (it->line.rfind("BYIELD ", 0) == 0) {
+                                ys = std::atoi(it->line.c_str() + 7);
                                 it = in_lines.erase(it);
-                            } else if (it->rfind("BSHARE ", 0) == 0) {
-                                req_decode_share = std::max(0.0, std::atof(it->c_str() + 7));
+                            } else if (it->line.rfind("BSHARE ", 0) == 0) {
+                                req_decode_share = std::max(0.0, std::atof(it->line.c_str() + 7));
                                 it = in_lines.erase(it);
                             } else {
                                 ++it;
