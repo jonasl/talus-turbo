@@ -32,8 +32,15 @@
 #define cudaMalloc hipMalloc
 #define cudaFree hipFree
 #define cudaMemcpy hipMemcpy
+#define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaStream_t hipStream_t
+#define cudaStreamCreateWithFlags hipStreamCreateWithFlags
+#define cudaStreamNonBlocking hipStreamNonBlocking
+#define cudaStreamDestroy hipStreamDestroy
+#define cudaStreamSynchronize hipStreamSynchronize
 #define cudaMemset hipMemset
 #define cudaGetLastError hipGetLastError
 #define cudaDeviceSynchronize hipDeviceSynchronize
@@ -42,6 +49,7 @@
 #define cublasHandle_t hipblasHandle_t
 #define cublasCreate hipblasCreate
 #define cublasDestroy hipblasDestroy
+#define cublasSetStream hipblasSetStream
 #define cublasStatus_t hipblasStatus_t
 #define CUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
 #define CUBLAS_OP_T HIPBLAS_OP_T
@@ -150,18 +158,28 @@ __global__ void k_layernorm(const float* __restrict__ x, const float* __restrict
     for (int i = threadIdx.x; i < D; i += blockDim.x) store_kind(out, (size_t) blockIdx.x * D + i, (xr[i] - mean) * scale * w[i] + b[i], kind);
 }
 
+enum YKind { Y_F32 = 0, Y_F16 = 1, Y_BF16 = 2 };
+
+__device__ __forceinline__ float load_y(const void* y, size_t i, int yk) {
+    if (yk == Y_F16) return __half2float(__ushort_as_half(((const uint16_t*) y)[i]));
+    if (yk == Y_BF16) return __uint_as_float((uint32_t) ((const uint16_t*) y)[i] << 16);
+    return ((const float*) y)[i];
+}
+
 // y [rows][3D] (the fused qkv product of the tokens row0 ..) + bias -> q, k (rotary applied), v, each [N][D] in F16 (as ggml's flash attention holds
 // them).  Pair j of a head is (j, j + hd/2); j < hd/4 turns with the token's row, the others with its column.
-__global__ void k_qkv_rope(const float* __restrict__ y, const float* __restrict__ bias, int row0, int nbx, int heads, int hd, float theta_scale, float qscale,
+template <int YK>
+__global__ void k_qkv_rope(const void* __restrict__ y, const float* __restrict__ bias, int row0, int nbx, int heads, int hd, float theta_scale, float qscale,
                            uint16_t* __restrict__ q, uint16_t* __restrict__ k, uint16_t* __restrict__ v) {
     const int t = row0 + blockIdx.x, D = heads * hd, half = hd / 2, quarter = hd / 4;
     const int b = t / 4, r = t % 4;
     const int ty = 2 * (b / nbx) + r / 2, tx = 2 * (b % nbx) + r % 2;
-    const float* yr = y + (size_t) blockIdx.x * 3 * D;
+    const size_t yoff = (size_t) blockIdx.x * 3 * D;
     for (int i = threadIdx.x; i < 2 * heads * half; i += blockDim.x) {
         const int part = i / (heads * half), rem = i % (heads * half), h = rem / half, j = rem % half;
         const int base = part * D + h * hd;
-        const float a = yr[base + j] + bias[base + j], c = yr[base + j + half] + bias[base + j + half];
+        const float a = load_y(y, yoff + base + j, YK) + bias[base + j];
+        const float c = load_y(y, yoff + base + j + half, YK) + bias[base + j + half];
         const float freq = powf(theta_scale, (float) (j % quarter));
         float sn, cs;
         sincosf((float) (j < quarter ? ty : tx) * freq, &sn, &cs);
@@ -170,7 +188,7 @@ __global__ void k_qkv_rope(const float* __restrict__ y, const float* __restrict_
         dst[j] = f_to_f16bits((a * cs - c * sn) * sc);
         dst[j + half] = f_to_f16bits((a * sn + c * cs) * sc);
     }
-    for (int e = threadIdx.x; e < D; e += blockDim.x) v[(size_t) t * D + e] = f_to_f16bits(yr[2 * D + e] + bias[2 * D + e]);
+    for (int e = threadIdx.x; e < D; e += blockDim.x) v[(size_t) t * D + e] = f_to_f16bits(load_y(y, yoff + 2 * D + e, YK) + bias[2 * D + e]);
 }
 
 // In place: a row of n F16 scores (the scale is already in q) becomes the row of probabilities, F16.  One block (256 threads) per row; the row is held in
@@ -218,12 +236,12 @@ __global__ void __launch_bounds__(T) k_softmax_rows(uint16_t* __restrict__ S, in
 }
 
 // launches the short-row kernel with the smallest block and loop that hold n scores (n <= 256 * 64)
-static void softmax_rows(uint16_t* S, int n, int ld, int rows) {
-    if (n <= 128) k_softmax_rows<64, 2><<<rows, 64>>>(S, n, ld);
-    else if (n <= 512) k_softmax_rows<64, 8><<<rows, 64>>>(S, n, ld);
-    else if (n <= 1024) k_softmax_rows<128, 8><<<rows, 128>>>(S, n, ld);
-    else if (n <= 4096) k_softmax_rows<256, 16><<<rows, 256>>>(S, n, ld);
-    else k_softmax_rows<256, 64><<<rows, 256>>>(S, n, ld);
+static void softmax_rows(uint16_t* S, int n, int ld, int rows, cudaStream_t stream) {
+    if (n <= 128) k_softmax_rows<64, 2><<<rows, 64, 0, stream>>>(S, n, ld);
+    else if (n <= 512) k_softmax_rows<64, 8><<<rows, 64, 0, stream>>>(S, n, ld);
+    else if (n <= 1024) k_softmax_rows<128, 8><<<rows, 128, 0, stream>>>(S, n, ld);
+    else if (n <= 4096) k_softmax_rows<256, 16><<<rows, 256, 0, stream>>>(S, n, ld);
+    else k_softmax_rows<256, 64><<<rows, 256, 0, stream>>>(S, n, ld);
 }
 
 // The same for a row too long to hold in registers (more than 16,384 patches: a picture of 4,096 image tokens or more): three passes over the row in memory.
@@ -397,25 +415,28 @@ __global__ void __launch_bounds__(128) k_attn_fa_gfx11(const uint16_t* __restric
 #endif
 
 // x[r] += y[r] + bias
-__global__ void k_add_bias_res(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ bias, int D) {
+template <int YK>
+__global__ void k_add_bias_res(float* __restrict__ x, const void* __restrict__ y, const float* __restrict__ bias, int D) {
     const size_t base = (size_t) blockIdx.x * D;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) x[base + i] += y[base + i] + bias[i];
+    for (int i = threadIdx.x; i < D; i += blockDim.x) x[base + i] += load_y(y, base + i, YK) + bias[i];
 }
 
 // out = gelu_tanh(y + bias) into `kind`
-__global__ void k_bias_gelu_cast(const float* __restrict__ y, const float* __restrict__ bias, int n, void* out, int kind) {
+template <int YK>
+__global__ void k_bias_gelu_cast(const void* __restrict__ y, const float* __restrict__ bias, int n, void* out, int kind) {
     const size_t base = (size_t) blockIdx.x * n;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float x = y[base + i] + bias[i];
+        const float x = load_y(y, base + i, YK) + bias[i];
         const float g = 0.5f * x * (1.0f + tanhf(0.79788456080286535587989211986876f * x * (1.0f + 0.044715f * x * x)));
         store_kind(out, base + i, g, kind);
     }
 }
 
-// y[r] += bias
-__global__ void k_add_bias(float* __restrict__ y, const float* __restrict__ bias, int n) {
+// out[r] = y[r] + bias (out may alias y when YK == Y_F32)
+template <int YK>
+__global__ void k_add_bias_to(const void* __restrict__ y, float* __restrict__ out, const float* __restrict__ bias, int n) {
     const size_t base = (size_t) blockIdx.x * n;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) y[base + i] += bias[i];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[base + i] = load_y(y, base + i, YK) + bias[i];
 }
 
 // ---- host side ----
@@ -440,6 +461,7 @@ struct VitGpuImpl {
     VitGeometry g;
     int device = 0;
     cublasHandle_t blas = nullptr;
+    cudaStream_t stream = nullptr;
     std::vector<void*> allocs;      // every device allocation (weights and work buffers), freed in the destructor
     size_t bytes = 0, work_bytes = 0;
     std::vector<void*> work;        // the work buffers (a prefix of allocs is weights, the rest are these)
@@ -580,7 +602,7 @@ struct VitGpuImpl {
         LtPlan& p = lt_plan(ta, tb, m, n, k, at, lda, sa, bt, ldb, sb, ct, ldc, sc, batch, sol);
         if (!p.ok) { ++lt_fallbacks; return false; }
         const float alpha = 1.0f, beta = 0.0f;
-        if (hipblasLtMatmul(lt, p.op, &alpha, A, p.a, B, p.b, &beta, C, p.c, C, p.c, &p.algo, lt_ws, lt_ws_bytes, nullptr) != HIPBLAS_STATUS_SUCCESS) {
+        if (hipblasLtMatmul(lt, p.op, &alpha, A, p.a, B, p.b, &beta, C, p.c, C, p.c, &p.algo, lt_ws, lt_ws_bytes, stream) != HIPBLAS_STATUS_SUCCESS) {
             std::fprintf(stderr, "vit-lt: the hipBLASLt product failed (m=%d n=%d k=%d batch=%d); hipBLAS from now on for this shape\n", m, n, k, batch);
             lt_free(p);
             p.ok = false;
@@ -653,7 +675,7 @@ struct VitGpuImpl {
                                                                 sa, B, bt, ldb, sb, &beta, d_pv16, CUDA_R_16F, ldc, sc, batch, VIT_COMPUTE_32F, VIT_GEMM_DEFAULT);
             if (s != CUBLAS_STATUS_SUCCESS) { err = "the batched BLAS product failed (status " + std::to_string((int) s) + ")"; return false; }
             const size_t cnt = (size_t) n * ldc;
-            k_widen16<<<blocks_for(cnt), 256>>>(d_pv16, cnt, (float*) C, (int) K_F16);
+            k_widen16<<<blocks_for(cnt), 256, 0, stream>>>(d_pv16, cnt, (float*) C, (int) K_F16);
             return true;
         }
 #endif
@@ -671,6 +693,10 @@ struct VitGpuImpl {
 #endif
         for (void* p : allocs) (void) cudaFree(p);
         if (blas) cublasDestroy(blas);
+        if (stream) (void) cudaStreamDestroy(stream);
+#if defined(STRATA_VIT_HIP)
+        if (h_pm) (void) hipHostFree(h_pm);
+#endif
     }
     template <class T> bool alloc(T*& p, size_t n, std::string& err, bool weight) {
         void* q = nullptr;
@@ -736,13 +762,49 @@ struct VitGpuImpl {
         w.p = dev;
         if (cudaMemcpy(w.p, raw.data(), n * 2, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
         if (w.kind == K_HF) {
-            k_bf16_to_f16<<<blocks_for(n), 256>>>(dev, n);
+            k_bf16_to_f16<<<blocks_for(n), 256, 0, stream>>>(dev, n);
             if (cudaGetLastError() != cudaSuccess) { err = "the BF16 to F16 conversion failed on the GPU"; return false; }
         }
         return true;
     }
     bool trace = false;               // STRATA_TRACE: the per-matrix F16 counts
     static cudaDataType_t dtype(Kind k) { return k == K_F32 ? CUDA_R_32F : (k == K_F16 || k == K_BH || k == K_HF) ? CUDA_R_16F : CUDA_R_16BF; }
+
+    // y_out[M][N] = A[M][K] * w^T: leaves result in d_y16 (Y_F16 / Y_BF16) when hpa16 applies without widening,
+    // avoiding k_widen16 and an FP32 write+read roundtrip before the consuming epilogue kernel.
+    bool gemm_opt16(const DevW& w, const void* A, int M, void* y_f32, const void*& y_out, int& yk,
+                    cudaDataType_t kind_a, std::string& err) {
+        const float alpha = 1.0f, beta = 0.0f;
+        bool done = false;
+#if defined(STRATA_VIT_HIPBLASLT)
+        if (lt_weights && kind_a != CUDA_R_32F) {
+            done = lt_mm(true, false, w.rows, M, w.cols, w.p, kind_a, w.cols, 0, A, kind_a, w.cols, 0, y_f32, CUDA_R_32F, w.rows, 0, 1, lt_sol);
+            if (done) { y_out = y_f32; yk = Y_F32; }
+        }
+#endif
+#if defined(STRATA_VIT_HIP)
+        if (!done && hpa16 && !round_out && kind_a != CUDA_R_32F && (size_t) M * w.rows <= y16_elems) {
+            const cublasStatus_t s = cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, w.rows, M, w.cols, &alpha, w.p, kind_a, w.cols, A, kind_a, w.cols, &beta, d_y16,
+                                                  kind_a, w.rows, VIT_COMPUTE_32F, VIT_GEMM_DEFAULT);
+            if (s != CUBLAS_STATUS_SUCCESS) { err = "the BLAS matrix product failed (status " + std::to_string((int) s) + ")"; return false; }
+            y_out = d_y16;
+            yk = kind_a == CUDA_R_16F ? Y_F16 : Y_BF16;
+            return true;
+        }
+#endif
+        if (!done) {
+            const cublasStatus_t s = cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, w.rows, M, w.cols, &alpha, w.p, kind_a, w.cols, A, kind_a, w.cols, &beta, y_f32,
+                                                  CUDA_R_32F, w.rows, VIT_COMPUTE_32F, VIT_GEMM_DEFAULT);
+            if (s != CUBLAS_STATUS_SUCCESS) { err = "the BLAS matrix product failed (status " + std::to_string((int) s) + ")"; return false; }
+            y_out = y_f32;
+            yk = Y_F32;
+        }
+        if (round_out && w.kind != K_F32) {   // the result as ggml's GPU path keeps it: 16 bits (its inputs are 16 bits here already)
+            const size_t n = (size_t) M * w.rows;
+            k_round<<<blocks_for(n), 256, 0, stream>>>((float*) y_f32, n, (int) w.kind);
+        }
+        return true;
+    }
 
     // y[M][N] (float32) = A[M][K] (kind of w) * w^T
     bool gemm(const DevW& w, const void* A, int M, void* y, cudaDataType_t kind_a, std::string& err) {
@@ -758,7 +820,7 @@ struct VitGpuImpl {
                                                   kind_a, w.rows, VIT_COMPUTE_32F, VIT_GEMM_DEFAULT);
             if (s != CUBLAS_STATUS_SUCCESS) { err = "the BLAS matrix product failed (status " + std::to_string((int) s) + ")"; return false; }
             const size_t cnt = (size_t) M * w.rows;
-            k_widen16<<<blocks_for(cnt), 256>>>(d_y16, cnt, (float*) y, kind_a == CUDA_R_16F ? (int) K_F16 : (int) K_BF16);
+            k_widen16<<<blocks_for(cnt), 256, 0, stream>>>(d_y16, cnt, (float*) y, kind_a == CUDA_R_16F ? (int) K_F16 : (int) K_BF16);
             done = true;
         }
 #endif
@@ -769,7 +831,7 @@ struct VitGpuImpl {
         }
         if (round_out && w.kind != K_F32) {   // the result as ggml's GPU path keeps it: 16 bits (its inputs are 16 bits here already)
             const size_t n = (size_t) M * w.rows;
-            k_round<<<blocks_for(n), 256>>>((float*) y, n, (int) w.kind);
+            k_round<<<blocks_for(n), 256, 0, stream>>>((float*) y, n, (int) w.kind);
         }
         return true;
     }
@@ -822,10 +884,241 @@ struct VitGpuImpl {
         }
         d_out = d_ctx;
         if (!ok) { cap_patches = 0; return false; }
+        (void) ensure_h_pm((size_t) patches * 3 * (size_t) g.patch * (size_t) g.patch);
         cap_patches = patches;
         return true;
     }
+#if defined(STRATA_VIT_HIP)
+#define cudaHostMalloc hipHostMalloc
+#define cudaHostMallocDefault hipHostMallocDefault
+#define cudaHostFree hipHostFree
+#endif
+    float* h_pm = nullptr;
+    size_t h_pm_elems = 0;
+    std::vector<float> h_pm_fallback;
+    float* ensure_h_pm(size_t need) {
+        if (need <= h_pm_elems && h_pm != nullptr) return h_pm;
+#if defined(STRATA_VIT_HIP)
+        if (h_pm) { (void) hipHostFree(h_pm); h_pm = nullptr; h_pm_elems = 0; }
+        void* p = nullptr;
+        if (hipHostMalloc(&p, need * sizeof(float), hipHostMallocDefault) == hipSuccess) {
+            h_pm = (float*) p;
+            h_pm_elems = need;
+            return h_pm;
+        }
+        (void) hipGetLastError();
+#endif
+        if (h_pm_fallback.size() < need) h_pm_fallback.resize(need);
+        return h_pm_fallback.data();
+    }
+    bool encode_impl(const PreparedImage& img, float* dst_dev, std::vector<float>* rows_out, int& nx, int& ny, std::string& err);
 };
+
+bool VitGpuImpl::encode_impl(const PreparedImage& img, float* dst_dev, std::vector<float>* rows_out, int& nx, int& ny, std::string& err) {
+    VitGpuImpl& m = *this;
+    const VitGeometry& g = m.g;
+    if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+    if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
+    if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
+    const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
+    const int pw = img.w / P, ph = img.h / P, N = pw * ph, nbx = pw / 2;
+    nx = pw / 2;
+    ny = ph / 2;
+    if (cudaSetDevice(m.device) != cudaSuccess) { err = "cannot use the GPU"; return false; }
+    if (!m.size_buffers(N, err)) return false;
+    auto sync_err = [&](const char* what) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { err = std::string(what) + ": " + cudaGetErrorString(e); return false; }
+        return true;
+    };
+    // STRATA_VIT_PROF=1 (a diagnostic, stderr only, off by default): the time of each stage, the stream synchronised after every stage
+    static const bool prof = std::getenv("STRATA_VIT_PROF") != nullptr;
+    double pt[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    auto pclock = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double pmark = prof ? pclock() : 0.0;
+    auto stage = [&](int i) {
+        if (!prof) return;
+        (void) cudaStreamSynchronize(m.stream);
+        const double now = pclock();
+        pt[i] += now - pmark;
+        pmark = now;
+    };
+    const int K0 = 3 * P * P;
+    {   // the patch matrix [N][K0], channel-major per patch, tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
+        const size_t pm_elems = (size_t) N * K0;
+        float* const pm = m.ensure_h_pm(pm_elems);
+        const bool pm_pinned = (pm == m.h_pm);
+        const size_t plane = (size_t) img.w * img.h;
+        for (int t = 0; t < N; ++t) {
+            const int b = t / 4, r = t % 4, py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
+            float* a = &pm[(size_t) t * K0];
+            for (int c = 0; c < 3; ++c)
+                for (int ky = 0; ky < P; ++ky)
+                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+        }
+        if (cudaMemcpyAsync(m.d_ctx, pm, pm_elems * 4, cudaMemcpyHostToDevice, m.stream) != cudaSuccess ||
+            (!pm_pinned && cudaStreamSynchronize(m.stream) != cudaSuccess)) {
+            err = "GPU copy failed";
+            return false;
+        }
+    }
+    stage(0);
+    // patch embedding (float32 GEMM), then bias + position
+    DevW pw_w;
+    pw_w.p = m.patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
+    if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
+    k_patch_post<<<N, 256, 0, m.stream>>>(m.d_x, m.patch_b, m.pos, g.pos_grid, pw, ph, nbx, D);
+    if (!sync_err("patch embedding")) return false;
+    stage(1);
+
+    const float theta_scale = powf(g.rope_theta, -2.0f / (float) (HD / 2));
+    const float kq_scale = 1.0f / sqrtf((float) HD);
+    const int R = m.kRows;
+    uint16_t* const a16 = m.d_a;
+    for (const DevLayer& L : m.layers) {
+        for (int r0 = 0; r0 < N; r0 += R) {      // the fused projection in chunks of rows (norm, product); q and k get their rotary, all three go to F16
+            const int rows = std::min(R, N - r0);
+            k_layernorm<<<rows, 256, 0, m.stream>>>(m.d_x + (size_t) r0 * D, L.ln1_w, L.ln1_b, g.eps, D, a16, (int) L.qkv.kind);
+            const void* y_ptr = nullptr;
+            int yk = Y_F32;
+            if (!m.gemm_opt16(L.qkv, a16, rows, m.d_y, y_ptr, yk, VitGpuImpl::dtype(L.qkv.kind), err)) return false;
+            if (yk == Y_F16) k_qkv_rope<Y_F16><<<rows, 256, 0, m.stream>>>(y_ptr, L.qkv_b, r0, nbx, H, HD, theta_scale, kq_scale, m.d_q16, m.d_k16, m.d_v16);
+            else if (yk == Y_BF16) k_qkv_rope<Y_BF16><<<rows, 256, 0, m.stream>>>(y_ptr, L.qkv_b, r0, nbx, H, HD, theta_scale, kq_scale, m.d_q16, m.d_k16, m.d_v16);
+            else k_qkv_rope<Y_F32><<<rows, 256, 0, m.stream>>>(y_ptr, L.qkv_b, r0, nbx, H, HD, theta_scale, kq_scale, m.d_q16, m.d_k16, m.d_v16);
+        }
+        stage(2);
+        // per chunk of queries: S = K Q^T (one batched product over the heads), softmax, O = V P (a head's matrix is a column slice of the [N][D] arrays:
+        // leading dimension D, batch stride HD)
+        const int Np = (int) m.padded((size_t) N);      // the score rows' leading dimension (see size_buffers)
+        int QC = (int) std::max<size_t>(1, std::min<size_t>((size_t) N, m.sp_elems / ((size_t) H * Np)));
+        const int qa = m.align_for((size_t) N);
+        if (qa > 1 && QC < N && QC >= qa) QC -= QC % qa;
+#if defined(STRATA_VIT_HIP)
+        if (m.fa) {      // the fused attention, in launches of at most fa_units query x key x head triples (multiples of 64 queries)
+            long long qf = std::max<long long>(kFaQ, m.fa_units / ((long long) N * H));
+            qf = std::min<long long>((qf / kFaQ) * kFaQ, ((long long) N + kFaQ - 1) / kFaQ * kFaQ);
+            const int NT = (HD + 15) / 16;
+            for (int q0 = 0; q0 < N; q0 += (int) qf) {
+                const int qc = (int) std::min<long long>(qf, N - q0);
+                const dim3 grid((unsigned) ((qc + kFaQ - 1) / kFaQ), (unsigned) H);
+                const double t0 = prof ? pclock() : 0.0;
+                switch (NT) {
+                    case 1: k_attn_fa_gfx11<1><<<grid, 128, 0, m.stream>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
+                    case 2: k_attn_fa_gfx11<2><<<grid, 128, 0, m.stream>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
+                    case 3: k_attn_fa_gfx11<3><<<grid, 128, 0, m.stream>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
+                    case 4: k_attn_fa_gfx11<4><<<grid, 128, 0, m.stream>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
+                    case 5: k_attn_fa_gfx11<5><<<grid, 128, 0, m.stream>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
+                    default: k_attn_fa_gfx11<6><<<grid, 128, 0, m.stream>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
+                }
+                if (prof) {
+                    (void) cudaStreamSynchronize(m.stream);
+                    m.fa_longest_ms = std::max(m.fa_longest_ms, pclock() - t0);
+                }
+            }
+            if (!sync_err("the fused attention")) return false;
+        } else
+#endif
+        for (int q0 = 0; q0 < N; q0 += QC) {
+            const int qc = std::min(QC, N - q0);
+            if (!m.bgemm(true, false, N, qc, HD, m.d_k16, CUDA_R_16F, D, HD, m.d_q16 + (size_t) q0 * D, CUDA_R_16F, D, HD, m.d_S, CUDA_R_16F, Np,
+                         (long long) qc * Np, H, err))
+                return false;
+            stage(8);
+            if (N <= kSoftmaxThreads * kSoftmaxPer) softmax_rows(m.d_S, N, Np, H * qc, m.stream);
+            else k_softmax_rows_long<<<H * qc, kSoftmaxThreads, 0, m.stream>>>(m.d_S, N, Np);
+            stage(9);
+            if (!m.bgemm(false, false, HD, qc, N, m.d_v16, CUDA_R_16F, D, HD, m.d_S, CUDA_R_16F, Np, (long long) qc * Np, m.d_ctx + (size_t) q0 * D,
+                         CUDA_R_32F, D, HD, H, err))
+                return false;
+        }
+        stage(3);
+        for (int r0 = 0; r0 < N; r0 += R) {      // the output projection in chunks: the context rows to the 16-bit input, the product, added to the residual
+            const int rows = std::min(R, N - r0);
+            k_cast<<<VitGpuImpl::blocks_for((size_t) rows * D), 256, 0, m.stream>>>(m.d_ctx + (size_t) r0 * D, (size_t) rows * D, a16, (int) L.o.kind);
+            const void* y_ptr = nullptr;
+            int yk = Y_F32;
+            if (!m.gemm_opt16(L.o, a16, rows, m.d_y, y_ptr, yk, VitGpuImpl::dtype(L.o.kind), err)) return false;
+            if (yk == Y_F16) k_add_bias_res<Y_F16><<<rows, 256, 0, m.stream>>>(m.d_x + (size_t) r0 * D, y_ptr, L.o_b, D);
+            else if (yk == Y_BF16) k_add_bias_res<Y_BF16><<<rows, 256, 0, m.stream>>>(m.d_x + (size_t) r0 * D, y_ptr, L.o_b, D);
+            else k_add_bias_res<Y_F32><<<rows, 256, 0, m.stream>>>(m.d_x + (size_t) r0 * D, y_ptr, L.o_b, D);
+        }
+        stage(4);
+        for (int r0 = 0; r0 < N; r0 += R) {      // the feed-forward block in chunks: norm, up, GELU, down, added to the residual
+            const int rows = std::min(R, N - r0);
+            k_layernorm<<<rows, 256, 0, m.stream>>>(m.d_x + (size_t) r0 * D, L.ln2_w, L.ln2_b, g.eps, D, a16, (int) L.up.kind);
+            const void* y_ptr = nullptr;
+            int yk = Y_F32;
+            if (!m.gemm_opt16(L.up, a16, rows, m.d_y, y_ptr, yk, VitGpuImpl::dtype(L.up.kind), err)) return false;
+            if (yk == Y_F16) k_bias_gelu_cast<Y_F16><<<rows, 256, 0, m.stream>>>(y_ptr, L.up_b, F, m.d_f16, (int) L.down.kind);
+            else if (yk == Y_BF16) k_bias_gelu_cast<Y_BF16><<<rows, 256, 0, m.stream>>>(y_ptr, L.up_b, F, m.d_f16, (int) L.down.kind);
+            else k_bias_gelu_cast<Y_F32><<<rows, 256, 0, m.stream>>>(y_ptr, L.up_b, F, m.d_f16, (int) L.down.kind);
+            if (!m.gemm_opt16(L.down, m.d_f16, rows, m.d_y, y_ptr, yk, VitGpuImpl::dtype(L.down.kind), err)) return false;
+            if (yk == Y_F16) k_add_bias_res<Y_F16><<<rows, 256, 0, m.stream>>>(m.d_x + (size_t) r0 * D, y_ptr, L.down_b, D);
+            else if (yk == Y_BF16) k_add_bias_res<Y_BF16><<<rows, 256, 0, m.stream>>>(m.d_x + (size_t) r0 * D, y_ptr, L.down_b, D);
+            else k_add_bias_res<Y_F32><<<rows, 256, 0, m.stream>>>(m.d_x + (size_t) r0 * D, y_ptr, L.down_b, D);
+        }
+        stage(5);
+        // Yield per layer (~125 ms) so concurrent high-priority decode streams do not stall behind 27 queued layers.
+        if (!prof && cudaStreamSynchronize(m.stream) != cudaSuccess) {
+            err = std::string("the layers: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    if (!sync_err("the layers")) return false;
+    // post norm (into the merger's input kind), then the merger on 4-patch rows, in chunks
+    const int M = N / 4, RM = std::max(1, R / 4);      // a chunk of RM merged rows is 4 * RM tokens: R rows of the 16-bit input
+    for (int r0 = 0; r0 < M; r0 += RM) {
+        const int rows = std::min(RM, M - r0);
+        k_layernorm<<<rows * 4, 256, 0, m.stream>>>(m.d_x + (size_t) r0 * 4 * D, m.post_w, m.post_b, g.eps, D, a16, (int) m.mm0.kind);
+        const void* y_ptr = nullptr;
+        int yk = Y_F32;
+        if (!m.gemm_opt16(m.mm0, a16, rows, m.d_y, y_ptr, yk, VitGpuImpl::dtype(m.mm0.kind), err)) return false;
+        if (yk == Y_F16) k_bias_gelu_cast<Y_F16><<<rows, 256, 0, m.stream>>>(y_ptr, m.mm0_b, g.merger_hidden, m.d_f16, (int) m.mm2.kind);
+        else if (yk == Y_BF16) k_bias_gelu_cast<Y_BF16><<<rows, 256, 0, m.stream>>>(y_ptr, m.mm0_b, g.merger_hidden, m.d_f16, (int) m.mm2.kind);
+        else k_bias_gelu_cast<Y_F32><<<rows, 256, 0, m.stream>>>(y_ptr, m.mm0_b, g.merger_hidden, m.d_f16, (int) m.mm2.kind);
+        float* const out_dst = m.d_out + (size_t) r0 * g.out_dim;
+        if (!m.gemm_opt16(m.mm2, m.d_f16, rows, out_dst, y_ptr, yk, VitGpuImpl::dtype(m.mm2.kind), err)) return false;
+        if (yk == Y_F16) k_add_bias_to<Y_F16><<<rows, 256, 0, m.stream>>>(y_ptr, out_dst, m.mm2_b, g.out_dim);
+        else if (yk == Y_BF16) k_add_bias_to<Y_BF16><<<rows, 256, 0, m.stream>>>(y_ptr, out_dst, m.mm2_b, g.out_dim);
+        else k_add_bias_to<Y_F32><<<rows, 256, 0, m.stream>>>(y_ptr, out_dst, m.mm2_b, g.out_dim);
+    }
+    if (!sync_err("the projector")) return false;
+    stage(6);
+    const size_t out_floats = (size_t) M * g.out_dim;
+    if (dst_dev != nullptr) {
+        if (cudaMemcpyAsync(dst_dev, m.d_out, out_floats * 4, cudaMemcpyDeviceToDevice, m.stream) != cudaSuccess ||
+            cudaStreamSynchronize(m.stream) != cudaSuccess) {
+            err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    } else if (rows_out != nullptr) {
+        rows_out->resize(out_floats);
+        if (cudaMemcpyAsync(rows_out->data(), m.d_out, out_floats * 4, cudaMemcpyDeviceToHost, m.stream) != cudaSuccess ||
+            cudaStreamSynchronize(m.stream) != cudaSuccess) {
+            err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    stage(7);
+    if (prof)
+        std::fprintf(stderr, "vit-prof N=%d: patch-matrix %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (S product %.2f, softmax %.2f), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n", N, pt[0], pt[1], pt[2],
+                     pt[3] + pt[8] + pt[9], pt[8], pt[9], pt[4], pt[5], pt[6], pt[7]);
+#if defined(STRATA_VIT_HIP)
+    if (prof && m.fa) {
+        std::fprintf(stderr, "vit-prof fa: longest fused-attention launch %.2f ms (STRATA_VIT_FA_UNITS %lld)\n", m.fa_longest_ms, m.fa_units);
+        m.fa_longest_ms = 0.0;
+    }
+#endif
+    return true;
+}
+
+bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    return impl_->encode_impl(img, nullptr, &rows, nx, ny, err);
+}
+
+bool VitGpu::encode_to_dev(const PreparedImage& img, float* dst_dev, int& nx, int& ny, std::string& err) {
+    return impl_->encode_impl(img, dst_dev, nullptr, nx, ny, err);
+}
 
 // cudaSetDevice, which makes the context.  On an integrated GPU in a Linux CUDA build a "out of memory" is tried again (vit_gpu.h, vit_gpu_retry_context); anywhere
 // else this is the one call it was.  Returns the error of the last call; the runtime's own error state is cleared after each failure.
@@ -883,27 +1176,18 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     m.g = g;
     m.device = device;
 #if defined(STRATA_VIT_HIP)
-    bool fa_default = false;      // the fused attention is the default on gfx1151 (below); STRATA_VIT_FA overrides it either way
+    bool fa_default = false;
 #endif
 #if !defined(STRATA_VIT_HIP)
     bool pascal = false;
-    {   // Pascal (compute capability 6.x): the larger score chunk below; BF16 matrices take K_HF as on every other CUDA card (see bf16_mode)
+    {
         cudaDeviceProp p;
         if (cudaGetDeviceProperties(&p, device) == cudaSuccess && p.major == 6) pascal = true;
         (void) cudaGetLastError();
     }
 #else
-    {   // gfx1151 (Strix Halo): every product with a 16-bit result and float32 accumulation, BF16 matrices held as F16, so all of them run rocBLAS's tuned
-        // HH_HPA kernels (F16 results, 10-bit mantissa).  Strix, 18 pictures at 1,024 tokens: Qwen3.8 0.54-0.83 of mtmd-HIP's time (median 0.66), Qwen3.6
-        // 0.57-0.91 (median 0.67), rule 1 and 2 pass on both, byte-identical in and across processes; the BF16 results of BB_HPA missed rule 1 on 3 of the
-        // Qwen3.8 pictures and rule 2 on 3 (RESULTS-OWN-3V.md PART F2/F3).  STRATA_VIT_HPA16, STRATA_VIT_HPA16_ATT and STRATA_VIT_BF16_AS_F16 = 0 turn each off.
-        // The fused attention k_attn_fa_gfx11 is on by default there too (Strix, RESULTS-OWN-3V.md PART F8): attention 0.50 of the default's time on the 1,024-token
-        // picture, the whole picture 0.84-0.90, rule 1 and 2 on 18 of 18 pictures on both models, byte-identical in and across processes, longest launch 6 ms
-        // (17 ms at 65,536 patches, which read 0.999693 against mtmd-CPU).  STRATA_VIT_FA=0 turns it off.  gfx1151 only: gfx1103 and the other gfx11 cards keep it off
-        // until they have their own gate.
+    {
         hipDeviceProp_t p;
-        // BF16 matrices: K_HF (F16 inputs) as on every other card since 0.2.16; K_BH (the BF16-rounded inputs, gfx1151's default until then) left Qwen3.8's
-        // code4217.png at 0.998547 against the float32 reference on Strix.  STRATA_VIT_BF16_AS_F16=1 gives K_BH back.
         if (hipGetDeviceProperties(&p, device) == hipSuccess && vit_gpu_is_gfx1151(p.gcnArchName)) {
             m.hpa16 = m.hpa16_att = true;
             fa_default = p.warpSize == 32 && g.head_dim <= 96 && g.head_dim % 8 == 0;
@@ -918,6 +1202,24 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         if (se != cudaSuccess) { err = std::string("cannot use GPU ") + std::to_string(device) + ": " + cudaGetErrorString(se); return false; }
     }
     if (cublasCreate(&m.blas) != CUBLAS_STATUS_SUCCESS) { err = "cannot create the BLAS handle"; return false; }
+    {
+        bool prio_ok = false;
+#if defined(STRATA_VIT_HIP)
+        int lo = 0, hi = 0;
+        if (hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess && lo != hi) {
+            prio_ok = hipStreamCreateWithPriority(&m.stream, hipStreamNonBlocking, lo) == hipSuccess;
+        }
+        (void) hipGetLastError();
+#endif
+        if (!prio_ok && cudaStreamCreateWithFlags(&m.stream, cudaStreamNonBlocking) != cudaSuccess) {
+            err = "cannot create the vision GPU stream";
+            return false;
+        }
+        if (cublasSetStream(m.blas, m.stream) != CUBLAS_STATUS_SUCCESS) {
+            err = "cannot bind the vision GPU stream";
+            return false;
+        }
+    }
 #if defined(STRATA_VIT_HIPBLASLT)
     m.lt_setup();
 #endif
@@ -938,7 +1240,6 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     }
     if (const char* e = std::getenv("STRATA_VIT_FA_UNITS")) { const long long u = std::atoll(e); if (u >= (1LL << 20)) m.fa_units = u; }
 #endif
-    // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)
     {
         const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
         if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
@@ -970,6 +1271,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
             return false;
     }
+    if (cudaStreamSynchronize(m.stream) != cudaSuccess) { err = "GPU weight conversion failed"; return false; }
     m.n_weight_allocs = m.allocs.size();
     if (m.trace && !m.f16_notes.empty()) {
         for (const VitGpuImpl::F16Note& f : m.f16_notes)
@@ -977,173 +1279,15 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
                          f.kind == K_HF ? "F16" : "BF16", f.c.not_exact, f.n, f.c.overflow, f.c.max_abs_error);
     }
 #if !defined(STRATA_VIT_HIP)
-    // Pascal with 16-bit matrices (F16, or BF16 held as F16): a 32M-score attention chunk (64 MB): the P*V product's tile is only partly used with a head
-    // size of 72, and more queries per product made a 1,024-token picture 1,242 -> 1,064 ms on a P100 (BF16 file: at 1,362 MiB against mtmd-GPU's 1,364;
-    // RESULTS-OWN-3V.md 16.1).  F16 file (Qwen3.6) on a P100: 1,243 -> 1,064 ms, 270 -> 263 ms at 350 tokens, rule 1 unchanged (min / mean 0.999865 / 0.999969 on 18 pictures)
-    // (RESULTS-OWN-3V.md PART G), 48 MB more than the 16 MB chunk.
     if (pascal && !m.layers.empty() && (m.layers[0].qkv.kind == K_BH || m.layers[0].qkv.kind == K_HF || m.layers[0].qkv.kind == K_F16)) m.kScoreElems = (size_t) 32 << 20;
 #endif
     if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
     if (const char* e = std::getenv("STRATA_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }
     if (const char* e = std::getenv("STRATA_VIT_SCORES")) { const int v = std::atoi(e); if (v >= 1) { m.kScoreElems = (size_t) v << 20; m.scores_env = true; } }
-    // STRATA_VIT_SCORES_LARGE (M elements, a diagnostic): the chunk above 16,384 patches; a size the GPU cannot hold tests the fallback to the default chunk
     if (const char* e = std::getenv("STRATA_VIT_SCORES_LARGE")) { const long v = std::atol(e); if (v >= 1) m.kScoreElemsLarge = (size_t) v << 20; }
     if (const char* e = std::getenv("STRATA_VIT_NPAD")) { const int v = std::atoi(e); if (v >= 8 && v % 8 == 0) m.n_pad = v; }
     if (const char* e = std::getenv("STRATA_VIT_QALIGN")) { const int v = std::atoi(e); if (v >= 1) m.q_align = v; }
     return m.size_buffers(std::max(max_patches, 16), err);
-}
-
-bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
-    VitGpuImpl& m = *impl_;
-    const VitGeometry& g = m.g;
-    if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
-    if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
-    if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
-    const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
-    const int pw = img.w / P, ph = img.h / P, N = pw * ph, nbx = pw / 2;
-    nx = pw / 2;
-    ny = ph / 2;
-    if (cudaSetDevice(m.device) != cudaSuccess) { err = "cannot use the GPU"; return false; }
-    if (!m.size_buffers(N, err)) return false;
-    auto sync_err = [&](const char* what) {
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) { err = std::string(what) + ": " + cudaGetErrorString(e); return false; }
-        return true;
-    };
-    // STRATA_VIT_PROF=1 (a diagnostic, stderr only, off by default): the time of each stage, the GPU synchronised after every stage
-    static const bool prof = std::getenv("STRATA_VIT_PROF") != nullptr;
-    double pt[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    auto pclock = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
-    double pmark = prof ? pclock() : 0.0;
-    auto stage = [&](int i) {
-        if (!prof) return;
-        (void) cudaDeviceSynchronize();
-        const double now = pclock();
-        pt[i] += now - pmark;
-        pmark = now;
-    };
-    const int K0 = 3 * P * P;
-    {   // the patch matrix [N][K0], channel-major per patch, tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
-        std::vector<float> pm((size_t) N * K0);
-        const size_t plane = (size_t) img.w * img.h;
-        for (int t = 0; t < N; ++t) {
-            const int b = t / 4, r = t % 4, py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
-            float* a = &pm[(size_t) t * K0];
-            for (int c = 0; c < 3; ++c)
-                for (int ky = 0; ky < P; ++ky)
-                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
-        }
-        if (cudaMemcpy(m.d_ctx, pm.data(), pm.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
-    }
-    stage(0);
-    // patch embedding (float32 GEMM), then bias + position
-    DevW pw_w;
-    pw_w.p = m.patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
-    if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
-    k_patch_post<<<N, 256>>>(m.d_x, m.patch_b, m.pos, g.pos_grid, pw, ph, nbx, D);
-    if (!sync_err("patch embedding")) return false;
-    stage(1);
-
-    const float theta_scale = powf(g.rope_theta, -2.0f / (float) (HD / 2));
-    const float kq_scale = 1.0f / sqrtf((float) HD);
-    const int R = m.kRows;
-    uint16_t* const a16 = m.d_a;
-    for (const DevLayer& L : m.layers) {
-        for (int r0 = 0; r0 < N; r0 += R) {      // the fused projection in chunks of rows (norm, product); q and k get their rotary, all three go to F16
-            const int rows = std::min(R, N - r0);
-            k_layernorm<<<rows, 256>>>(m.d_x + (size_t) r0 * D, L.ln1_w, L.ln1_b, g.eps, D, a16, (int) L.qkv.kind);
-            if (!m.gemm(L.qkv, a16, rows, m.d_y, VitGpuImpl::dtype(L.qkv.kind), err)) return false;
-            k_qkv_rope<<<rows, 256>>>(m.d_y, L.qkv_b, r0, nbx, H, HD, theta_scale, kq_scale, m.d_q16, m.d_k16, m.d_v16);
-        }
-        stage(2);
-        // per chunk of queries: S = K Q^T (one batched product over the heads), softmax, O = V P (a head's matrix is a column slice of the [N][D] arrays:
-        // leading dimension D, batch stride HD)
-        const int Np = (int) m.padded((size_t) N);      // the score rows' leading dimension (see size_buffers)
-        int QC = (int) std::max<size_t>(1, std::min<size_t>((size_t) N, m.sp_elems / ((size_t) H * Np)));
-        const int qa = m.align_for((size_t) N);
-        if (qa > 1 && QC < N && QC >= qa) QC -= QC % qa;
-#if defined(STRATA_VIT_HIP)
-        if (m.fa) {      // the fused attention, in launches of at most fa_units query x key x head triples (multiples of 64 queries)
-            long long qf = std::max<long long>(kFaQ, m.fa_units / ((long long) N * H));
-            qf = std::min<long long>((qf / kFaQ) * kFaQ, ((long long) N + kFaQ - 1) / kFaQ * kFaQ);
-            const int NT = (HD + 15) / 16;
-            for (int q0 = 0; q0 < N; q0 += (int) qf) {
-                const int qc = (int) std::min<long long>(qf, N - q0);
-                const dim3 grid((unsigned) ((qc + kFaQ - 1) / kFaQ), (unsigned) H);
-                const double t0 = prof ? pclock() : 0.0;
-                switch (NT) {
-                    case 1: k_attn_fa_gfx11<1><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
-                    case 2: k_attn_fa_gfx11<2><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
-                    case 3: k_attn_fa_gfx11<3><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
-                    case 4: k_attn_fa_gfx11<4><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
-                    case 5: k_attn_fa_gfx11<5><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
-                    default: k_attn_fa_gfx11<6><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, D, HD); break;
-                }
-                if (prof) {
-                    (void) cudaDeviceSynchronize();
-                    m.fa_longest_ms = std::max(m.fa_longest_ms, pclock() - t0);
-                }
-            }
-            if (!sync_err("the fused attention")) return false;
-        } else
-#endif
-        for (int q0 = 0; q0 < N; q0 += QC) {
-            const int qc = std::min(QC, N - q0);
-            if (!m.bgemm(true, false, N, qc, HD, m.d_k16, CUDA_R_16F, D, HD, m.d_q16 + (size_t) q0 * D, CUDA_R_16F, D, HD, m.d_S, CUDA_R_16F, Np,
-                         (long long) qc * Np, H, err))
-                return false;
-            stage(8);
-            if (N <= kSoftmaxThreads * kSoftmaxPer) softmax_rows(m.d_S, N, Np, H * qc);
-            else k_softmax_rows_long<<<H * qc, kSoftmaxThreads>>>(m.d_S, N, Np);
-            stage(9);
-            if (!m.bgemm(false, false, HD, qc, N, m.d_v16, CUDA_R_16F, D, HD, m.d_S, CUDA_R_16F, Np, (long long) qc * Np, m.d_ctx + (size_t) q0 * D,
-                         CUDA_R_32F, D, HD, H, err))
-                return false;
-        }
-        stage(3);
-        for (int r0 = 0; r0 < N; r0 += R) {      // the output projection in chunks: the context rows to the 16-bit input, the product, added to the residual
-            const int rows = std::min(R, N - r0);
-            k_cast<<<VitGpuImpl::blocks_for((size_t) rows * D), 256>>>(m.d_ctx + (size_t) r0 * D, (size_t) rows * D, a16, (int) L.o.kind);
-            if (!m.gemm(L.o, a16, rows, m.d_y, VitGpuImpl::dtype(L.o.kind), err)) return false;
-            k_add_bias_res<<<rows, 256>>>(m.d_x + (size_t) r0 * D, m.d_y, L.o_b, D);
-        }
-        stage(4);
-        for (int r0 = 0; r0 < N; r0 += R) {      // the feed-forward block in chunks: norm, up, GELU, down, added to the residual
-            const int rows = std::min(R, N - r0);
-            k_layernorm<<<rows, 256>>>(m.d_x + (size_t) r0 * D, L.ln2_w, L.ln2_b, g.eps, D, a16, (int) L.up.kind);
-            if (!m.gemm(L.up, a16, rows, m.d_y, VitGpuImpl::dtype(L.up.kind), err)) return false;
-            k_bias_gelu_cast<<<rows, 256>>>(m.d_y, L.up_b, F, m.d_f16, (int) L.down.kind);
-            if (!m.gemm(L.down, m.d_f16, rows, m.d_y, VitGpuImpl::dtype(L.down.kind), err)) return false;
-            k_add_bias_res<<<rows, 256>>>(m.d_x + (size_t) r0 * D, m.d_y, L.down_b, D);
-        }
-        stage(5);
-    }
-    if (!sync_err("the layers")) return false;
-    // post norm (into the merger's input kind), then the merger on 4-patch rows, in chunks
-    const int M = N / 4, RM = std::max(1, R / 4);      // a chunk of RM merged rows is 4 * RM tokens: R rows of the 16-bit input
-    for (int r0 = 0; r0 < M; r0 += RM) {
-        const int rows = std::min(RM, M - r0);
-        k_layernorm<<<rows * 4, 256>>>(m.d_x + (size_t) r0 * 4 * D, m.post_w, m.post_b, g.eps, D, a16, (int) m.mm0.kind);
-        if (!m.gemm(m.mm0, a16, rows, m.d_y, VitGpuImpl::dtype(m.mm0.kind), err)) return false;
-        k_bias_gelu_cast<<<rows, 256>>>(m.d_y, m.mm0_b, g.merger_hidden, m.d_f16, (int) m.mm2.kind);
-        if (!m.gemm(m.mm2, m.d_f16, rows, m.d_out + (size_t) r0 * g.out_dim, VitGpuImpl::dtype(m.mm2.kind), err)) return false;
-        k_add_bias<<<rows, 256>>>(m.d_out + (size_t) r0 * g.out_dim, m.mm2_b, g.out_dim);
-    }
-    if (!sync_err("the projector")) return false;
-    stage(6);
-    rows.resize((size_t) M * g.out_dim);
-    if (cudaMemcpy(rows.data(), m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-    stage(7);
-    if (prof)
-        std::fprintf(stderr, "vit-prof N=%d: patch-matrix %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (S product %.2f, softmax %.2f), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n", N, pt[0], pt[1], pt[2],
-                     pt[3] + pt[8] + pt[9], pt[8], pt[9], pt[4], pt[5], pt[6], pt[7]);
-#if defined(STRATA_VIT_HIP)
-    if (prof && m.fa) {
-        std::fprintf(stderr, "vit-prof fa: longest fused-attention launch %.2f ms (STRATA_VIT_FA_UNITS %lld)\n", m.fa_longest_ms, m.fa_units);
-        m.fa_longest_ms = 0.0;
-    }
-#endif
-    return true;
 }
 
 }  // namespace strata_vit

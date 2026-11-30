@@ -1144,8 +1144,7 @@ impl VisionFfi {
 struct PreparedPic {
     start: i64,
     n: i64,
-    key: u64,
-    miss_rows: Option<Vec<f32>>,
+    rows: std::sync::Arc<crate::qwen4exp::vision::MappedRows>,
 }
 
 struct PreparedVision {
@@ -1158,157 +1157,362 @@ struct PreparedVision {
     prep_elapsed: std::time::Duration,
 }
 
+type VisionHitEntry = (
+    i64,
+    i64,
+    i64,
+    u64,
+    std::sync::Arc<crate::qwen4exp::vision::MappedRows>,
+);
+
+enum VisionWorkItem {
+    Raw {
+        key: u64,
+        offset: usize,
+        len: usize,
+        predict: Option<(u32, u32)>,
+    },
+    Px {
+        key: u64,
+        offset: usize,
+        w: u32,
+        h: u32,
+    },
+}
+
+struct VisionJob {
+    slot: Option<usize>,
+    frame: Vec<u8>,
+    items: Vec<(usize, VisionWorkItem)>,
+}
+
+struct VisionJobResult {
+    slot: Option<usize>,
+    encoded: Result<Vec<(usize, VisionHitEntry)>, String>,
+}
+
+struct VisionWorker {
+    tx: Option<std::sync::mpsc::Sender<VisionJob>>,
+    rx: std::sync::mpsc::Receiver<VisionJobResult>,
+    max_rows: i64,
+    geom: Option<(i64, i64, i64)>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VisionWorker {
+    fn start(mut encoder: Box<dyn crate::qwen4exp::vision::ImageEncoder>) -> Self {
+        let max_rows = encoder.max_rows();
+        let geom = encoder.geom();
+        let (tx_job, rx_job) = std::sync::mpsc::channel::<VisionJob>();
+        let (tx_res, rx_res) = std::sync::mpsc::channel::<VisionJobResult>();
+        let join = std::thread::Builder::new()
+            .name("talus-vision".to_string())
+            .spawn(move || {
+                // Ensure this worker thread has an active HIP device context for hipHostMallocMapped.
+                unsafe {
+                    let _ = hip_sys::hipSetDevice(0);
+                }
+                while let Ok(job) = rx_job.recv() {
+                    let mut out = Vec::with_capacity(job.items.len());
+                    let mut err_out: Option<String> = None;
+                    for (idx, item) in job.items {
+                        let res = match item {
+                            VisionWorkItem::Raw {
+                                key,
+                                offset,
+                                len,
+                                predict,
+                            } => {
+                                let raw = crate::qwen4exp::vision::RawImage {
+                                    data: &job.frame[offset..offset + len],
+                                    key,
+                                    predict,
+                                };
+                                encoder
+                                    .encode_one_raw_mapped(&raw)
+                                    .map(|(n, nx, ny, mr)| (idx, (n, nx, ny, key, mr)))
+                            }
+                            VisionWorkItem::Px { key, offset, w, h } => {
+                                let len = w as usize * h as usize * 3;
+                                let px = crate::qwen4exp::vision::PixelImage {
+                                    w,
+                                    h,
+                                    rgb: &job.frame[offset..offset + len],
+                                    key,
+                                };
+                                encoder
+                                    .encode_one_mapped(&px)
+                                    .map(|(n, nx, ny, mr)| (idx, (n, nx, ny, key, mr)))
+                            }
+                        };
+                        match res {
+                            Ok(entry) => out.push(entry),
+                            Err(e) => {
+                                err_out = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    let encoded = match err_out {
+                        Some(e) => Err(e),
+                        None => Ok(out),
+                    };
+                    if tx_res
+                        .send(VisionJobResult {
+                            slot: job.slot,
+                            encoded,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn talus-vision worker");
+        Self {
+            tx: Some(tx_job),
+            rx: rx_res,
+            max_rows,
+            geom,
+            join: Some(join),
+        }
+    }
+
+    fn enqueue(&self, job: VisionJob) -> Result<(), String> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| "vision worker shut down".to_string())?
+            .send(job)
+            .map_err(|_| "vision worker stopped".to_string())
+    }
+
+    fn try_recv(&self) -> Option<VisionJobResult> {
+        self.rx.try_recv().ok()
+    }
+
+    fn run_sync(
+        &self,
+        frame: Vec<u8>,
+        items: Vec<(usize, VisionWorkItem)>,
+    ) -> Result<Vec<(usize, VisionHitEntry)>, String> {
+        self.enqueue(VisionJob {
+            slot: None,
+            frame,
+            items,
+        })?;
+        match self.rx.recv() {
+            Ok(res) => res.encoded,
+            Err(_) => Err("vision worker stopped".to_string()),
+        }
+    }
+}
+
+impl Drop for VisionWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+enum VisionPlan {
+    Ready(Vec<VisionHitEntry>),
+    NeedEncode {
+        hits: Vec<Option<VisionHitEntry>>,
+        misses: Vec<(usize, VisionWorkItem)>,
+    },
+}
+
+fn plan_pixel_vision(
+    parsed: &crate::qwen4exp::cli::ParsedServeGenRequest,
+    frame: Option<&[u8]>,
+    vision_worker: Option<&VisionWorker>,
+    vision_note: Option<&str>,
+    vision_rows: &mut crate::qwen4exp::vision::VisionRowCache,
+) -> Result<VisionPlan, String> {
+    let lens = parsed
+        .img_bytes
+        .as_deref()
+        .and_then(crate::qwen4exp::vision::parse_img_bytes);
+    let spec = parsed
+        .img_px
+        .as_deref()
+        .and_then(crate::qwen4exp::vision::parse_img_px);
+    let (n_pics, frame_bytes) = if parsed.raw {
+        match &lens {
+            Some(l) => (l.len(), l.iter().sum::<u64>() as usize),
+            None => return Err("img_bytes: expected <n>,... for the raw form (@raw)".to_string()),
+        }
+    } else {
+        match &spec {
+            Some(s) => (s.sizes.len(), s.bytes),
+            None => return Err("img_px: expected <w>x<h>,... for the pixel form (@px)".to_string()),
+        }
+    };
+    let Some(frame) = frame else {
+        return Err("img_px: the pixel frame is missing".to_string());
+    };
+    if frame_bytes > crate::qwen4exp::vision::MAX_FRAME_BYTES || frame.len() != frame_bytes {
+        return Err(format!(
+            "the pixel frame is {} bytes; at most {} are accepted",
+            frame_bytes,
+            crate::qwen4exp::vision::MAX_FRAME_BYTES
+        ));
+    }
+    if parsed.img_keys.len() != n_pics {
+        return Err("img_keys: one key per picture is required with the pixel form".to_string());
+    }
+    if vision_worker.is_none() {
+        return Err(vision_note
+            .unwrap_or("this engine has no image encoder")
+            .to_string());
+    }
+    let mut hits: Vec<Option<VisionHitEntry>> = vec![None; n_pics];
+    let mut misses: Vec<(usize, VisionWorkItem)> = Vec::new();
+    if parsed.raw {
+        let lens = lens.unwrap();
+        let mut at = 0usize;
+        for (i, &len) in lens.iter().enumerate() {
+            let s = at;
+            at += len as usize;
+            let key = parsed.img_keys[i];
+            if let Some((n, nx, ny, mr)) = vision_rows.get(key) {
+                hits[i] = Some((n, nx, ny, key, mr));
+            } else {
+                misses.push((
+                    i,
+                    VisionWorkItem::Raw {
+                        key,
+                        offset: s,
+                        len: len as usize,
+                        predict: spec.as_ref().and_then(|sp| sp.sizes.get(i)).copied(),
+                    },
+                ));
+            }
+        }
+    } else {
+        let spec = spec.unwrap();
+        let mut at = 0usize;
+        for (i, &(w, h)) in spec.sizes.iter().enumerate() {
+            let len = w as usize * h as usize * 3;
+            let key = parsed.img_keys[i];
+            if let Some((n, nx, ny, mr)) = vision_rows.get(key) {
+                hits[i] = Some((n, nx, ny, key, mr));
+            } else {
+                misses.push((
+                    i,
+                    VisionWorkItem::Px {
+                        key,
+                        offset: at,
+                        w,
+                        h,
+                    },
+                ));
+            }
+            at += len;
+        }
+    }
+    if misses.is_empty() {
+        let ready: Vec<VisionHitEntry> = hits.into_iter().map(|h| h.unwrap()).collect();
+        Ok(VisionPlan::Ready(ready))
+    } else {
+        Ok(VisionPlan::NeedEncode { hits, misses })
+    }
+}
+
+fn finish_pixel_vision(
+    parsed: &crate::qwen4exp::cli::ParsedServeGenRequest,
+    host_pics: Vec<VisionHitEntry>,
+    max_rows: i64,
+    vinfo: [i64; 4],
+    prep_elapsed: std::time::Duration,
+) -> Result<PreparedVision, String> {
+    let total: i64 = host_pics.iter().map(|p| p.0).sum();
+    if total > max_rows {
+        return Err(format!(
+            "the pictures need {total} rows; the image encoder takes at most {max_rows}"
+        ));
+    }
+    if let Some(bad) = host_pics
+        .iter()
+        .position(|&(n, nx, ny, ..)| n < 1 || nx < 1 || ny < 1 || n != nx * ny)
+    {
+        return Err(format!(
+            "the image encoder returned a bad grid for image {}",
+            bad + 1
+        ));
+    }
+    let recs: Vec<crate::qwen4exp::vision_req::PicRec> = host_pics
+        .iter()
+        .map(|&(n, nx, ny, ..)| crate::qwen4exp::vision_req::PicRec {
+            n,
+            nx,
+            ny,
+            off: 0,
+            content: &[],
+        })
+        .collect();
+    let (row_of, mrope, keys) = crate::qwen4exp::vision_req::place(
+        &recs,
+        &parsed.ids,
+        vinfo[1],
+        vinfo[2],
+        vinfo[3],
+        &parsed.img_keys,
+        "image encoder",
+    )?;
+    let pics = keys
+        .iter()
+        .zip(host_pics)
+        .map(|(k, (n, _, _, _key, rows))| PreparedPic {
+            start: k.start,
+            n,
+            rows,
+        })
+        .collect();
+    Ok(PreparedVision {
+        mrope,
+        row_of,
+        keys,
+        pics,
+        sve_rows: Vec::new(),
+        sve_ranges: Vec::new(),
+        prep_elapsed,
+    })
+}
+
 fn prepare_request_vision(
     parsed: &crate::qwen4exp::cli::ParsedServeGenRequest,
     frame: Option<&[u8]>,
-    encoder: &mut Option<Box<dyn crate::qwen4exp::vision::ImageEncoder>>,
+    vision_worker: Option<&VisionWorker>,
     vision_note: Option<&str>,
     vision_rows: &mut crate::qwen4exp::vision::VisionRowCache,
     vinfo: [i64; 4],
 ) -> Result<PreparedVision, String> {
     let vms_t0 = Instant::now();
     if parsed.pixels {
-        let lens = parsed
-            .img_bytes
-            .as_deref()
-            .and_then(crate::qwen4exp::vision::parse_img_bytes);
-        let spec = parsed
-            .img_px
-            .as_deref()
-            .and_then(crate::qwen4exp::vision::parse_img_px);
-        let (n_pics, frame_bytes) = if parsed.raw {
-            match &lens {
-                Some(l) => (l.len(), l.iter().sum::<u64>() as usize),
-                None => {
-                    return Err("img_bytes: expected <n>,... for the raw form (@raw)".to_string())
+        let host_pics =
+            match plan_pixel_vision(parsed, frame, vision_worker, vision_note, vision_rows)? {
+                VisionPlan::Ready(ready) => ready,
+                VisionPlan::NeedEncode { mut hits, misses } => {
+                    let worker = vision_worker.expect("plan_pixel_vision checked vision_worker");
+                    let encs = worker.run_sync(frame.unwrap().to_vec(), misses)?;
+                    for (idx, entry) in encs {
+                        vision_rows.put_mapped(
+                            entry.3,
+                            entry.0,
+                            entry.1,
+                            entry.2,
+                            std::sync::Arc::clone(&entry.4),
+                        );
+                        hits[idx] = Some(entry);
+                    }
+                    hits.into_iter().map(|h| h.unwrap()).collect()
                 }
-            }
-        } else {
-            match &spec {
-                Some(s) => (s.sizes.len(), s.bytes),
-                None => {
-                    return Err("img_px: expected <w>x<h>,... for the pixel form (@px)".to_string())
-                }
-            }
-        };
-        let Some(frame) = frame else {
-            return Err("img_px: the pixel frame is missing".to_string());
-        };
-        if frame_bytes > crate::qwen4exp::vision::MAX_FRAME_BYTES || frame.len() != frame_bytes {
-            return Err(format!(
-                "the pixel frame is {} bytes; at most {} are accepted",
-                frame_bytes,
-                crate::qwen4exp::vision::MAX_FRAME_BYTES
-            ));
-        }
-        if parsed.img_keys.len() != n_pics {
-            return Err(
-                "img_keys: one key per picture is required with the pixel form".to_string(),
-            );
-        }
-        let Some(enc) = encoder.as_mut() else {
-            return Err(vision_note
-                .unwrap_or("this engine has no image encoder")
-                .to_string());
-        };
-        let mut host_pics: Vec<(i64, i64, i64, u64, Option<Vec<f32>>)> = Vec::with_capacity(n_pics);
-        if parsed.raw {
-            let lens = lens.unwrap();
-            let mut at = 0usize;
-            for (i, &len) in lens.iter().enumerate() {
-                let s = at;
-                at += len as usize;
-                let key = parsed.img_keys[i];
-                if let Some((n, nx, ny, _)) = vision_rows.get(key) {
-                    host_pics.push((n, nx, ny, key, None));
-                    continue;
-                }
-                let raw = crate::qwen4exp::vision::RawImage {
-                    data: &frame[s..at],
-                    key,
-                    predict: spec.as_ref().and_then(|sp| sp.sizes.get(i)).copied(),
-                };
-                let (n, nx, ny, rows) = enc.encode_one_raw_host(&raw)?;
-                vision_rows.put(key, n, nx, ny, &rows);
-                host_pics.push((n, nx, ny, key, Some(rows)));
-            }
-        } else {
-            let spec = spec.unwrap();
-            let mut at = 0usize;
-            for (i, &(w, h)) in spec.sizes.iter().enumerate() {
-                let len = w as usize * h as usize * 3;
-                let key = parsed.img_keys[i];
-                if let Some((n, nx, ny, _)) = vision_rows.get(key) {
-                    host_pics.push((n, nx, ny, key, None));
-                    at += len;
-                    continue;
-                }
-                let px = crate::qwen4exp::vision::PixelImage {
-                    w,
-                    h,
-                    rgb: &frame[at..at + len],
-                    key,
-                };
-                at += len;
-                let (n, nx, ny, rows) = enc.encode_one_host(&px)?;
-                vision_rows.put(key, n, nx, ny, &rows);
-                host_pics.push((n, nx, ny, key, Some(rows)));
-            }
-        }
-        let max_rows = enc.max_rows();
-        let total: i64 = host_pics.iter().map(|p| p.0).sum();
-        if total > max_rows {
-            return Err(format!(
-                "the pictures need {total} rows; the image encoder takes at most {max_rows}"
-            ));
-        }
-        if let Some(bad) = host_pics
-            .iter()
-            .position(|&(n, nx, ny, _, _)| n < 1 || nx < 1 || ny < 1 || n != nx * ny)
-        {
-            return Err(format!(
-                "the image encoder returned a bad grid for image {}",
-                bad + 1
-            ));
-        }
-        let recs: Vec<crate::qwen4exp::vision_req::PicRec> = host_pics
-            .iter()
-            .map(|&(n, nx, ny, _, _)| crate::qwen4exp::vision_req::PicRec {
-                n,
-                nx,
-                ny,
-                off: 0,
-                content: &[],
-            })
-            .collect();
-        let (row_of, mrope, keys) = crate::qwen4exp::vision_req::place(
-            &recs,
-            &parsed.ids,
-            vinfo[1],
-            vinfo[2],
-            vinfo[3],
-            &parsed.img_keys,
-            "image encoder",
-        )?;
-        let pics = keys
-            .iter()
-            .zip(host_pics)
-            .map(|(k, (n, _, _, key, miss_rows))| PreparedPic {
-                start: k.start,
-                n,
-                key,
-                miss_rows,
-            })
-            .collect();
-        Ok(PreparedVision {
-            mrope,
-            row_of,
-            keys,
-            pics,
-            sve_rows: Vec::new(),
-            sve_ranges: Vec::new(),
-            prep_elapsed: vms_t0.elapsed(),
-        })
+            };
+        let max_rows = vision_worker.map(|w| w.max_rows).unwrap_or(0);
+        finish_pixel_vision(parsed, host_pics, max_rows, vinfo, vms_t0.elapsed())
     } else {
         let pc = crate::qwen4exp::vision_req::build(
             &parsed.emb_path,
@@ -1345,7 +1549,6 @@ fn materialize_request_vision(
     prep: &PreparedVision,
     read_from: i64,
     vms_slot: i32,
-    vision_rows: &crate::qwen4exp::vision::VisionRowCache,
     n_embd: i64,
 ) -> Result<
     (
@@ -1360,23 +1563,22 @@ fn materialize_request_vision(
     }
     let t_up0 = Instant::now();
     let uploaded = if !prep.pics.is_empty() {
-        let mut slices: Vec<(i64, i64, &[f32])> = Vec::new();
+        let mut sources: Vec<(i64, i64, crate::qwen4exp::vision::PictureSource<'_>)> = Vec::new();
         for p in &prep.pics {
             if p.start + p.n <= read_from {
                 continue;
             }
-            let rows = p
-                .miss_rows
-                .as_deref()
-                .or_else(|| vision_rows.peek(p.key).map(|(_, _, _, r)| r))
-                .ok_or_else(|| "cached vision rows missing before upload".to_string())?;
-            slices.push((p.start, p.n, rows));
+            sources.push((
+                p.start,
+                p.n,
+                crate::qwen4exp::vision::PictureSource::Mapped(&p.rows),
+            ));
         }
-        if slices.is_empty() {
+        if sources.is_empty() {
             None
         } else {
-            Some(crate::qwen4exp::vision::upload_device_pictures(
-                &slices, n_embd,
+            Some(crate::qwen4exp::vision::upload_mapped_pictures(
+                &sources, n_embd,
             )?)
         }
     } else {
@@ -1422,18 +1624,26 @@ struct SlotPrefillState {
     uploaded: Option<crate::qwen4exp::vision::UploadedPictures>,
 }
 
+struct PendingVisionSlot {
+    parsed: crate::qwen4exp::cli::ParsedServeBprefillRequest,
+    hits: Vec<Option<VisionHitEntry>>,
+    vms_t0: Instant,
+    cancelled: bool,
+}
+
 struct BatchRuntime<'a> {
     k: &'a Qwen4ExpKernels,
     ctx: *mut TkQwen4ExpServeCtx,
     info: &'a TkQwen4ExpServeInfo,
     stdin_reader: &'a mut StdinReader,
     request_stop_fn: FnRequestStop,
-    encoder: &'a mut Option<Box<dyn crate::qwen4exp::vision::ImageEncoder>>,
+    vision_worker: Option<&'a VisionWorker>,
     vision_note: Option<&'a str>,
     vision_rows: &'a mut crate::qwen4exp::vision::VisionRowCache,
     vinfo: [i64; 4],
     vision: bool,
     slot_pf: &'a mut Vec<Option<SlotPrefillState>>,
+    pending_vision: &'a mut Vec<Option<PendingVisionSlot>>,
     fatal: bool,
 }
 
@@ -1442,72 +1652,19 @@ impl<'a> BatchRuntime<'a> {
         self.slot_pf.iter().any(|s| s.is_some())
     }
 
-    unsafe fn start_slot_prefill(&mut self, line: &str, frame: Option<Vec<u8>>) -> bool {
-        let n_slots = self.info.batch.max(0) as usize;
-        if self.info.slot_prefill == 0 || n_slots == 0 {
-            println!("ERR BPREFILL: invalid slot or max_new");
-            let _ = std::io::stdout().flush();
-            return false;
-        }
-        let parsed = match crate::qwen4exp::cli::parse_serve_bprefill_line(
-            line,
-            self.info.pcie_frac,
-            self.info.spec_min_p,
-            self.info.short_read,
-            self.vision,
-            n_slots,
-        ) {
-            Ok(p) => p,
-            Err((_, msg)) => {
-                println!("{msg}");
-                let _ = std::io::stdout().flush();
-                return false;
-            }
-        };
+    fn any_vision_pending(&self) -> bool {
+        self.pending_vision.iter().any(|s| s.is_some())
+    }
+
+    unsafe fn admit_slot_prefill(
+        &mut self,
+        parsed: crate::qwen4exp::cli::ParsedServeBprefillRequest,
+        prep: Option<PreparedVision>,
+    ) -> bool {
         let slot = parsed.slot;
-        let n = parsed.gen.ids.len() as i64;
-        if n + parsed.gen.max_new + 8 > self.info.max_context {
-            println!(
-                "BPERR {slot} prompt ({n} tokens) + max_new ({}) exceeds max_context ({})",
-                parsed.gen.max_new, self.info.max_context
-            );
-            let _ = std::io::stdout().flush();
-            return false;
-        }
-        if parsed
-            .gen
-            .ids
-            .iter()
-            .any(|&t| t < 0 || t >= self.info.n_vocab)
-        {
-            println!("BPERR {slot} a token id is outside the vocabulary");
-            let _ = std::io::stdout().flush();
-            return false;
-        }
         if let Some(share) = parsed.decode_share {
             (self.k.serve_set_decode_share)(self.ctx, share);
         }
-
-        let prep = if parsed.gen.geni {
-            match prepare_request_vision(
-                &parsed.gen,
-                frame.as_deref(),
-                self.encoder,
-                self.vision_note,
-                self.vision_rows,
-                self.vinfo,
-            ) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    println!("BPERR {slot} {e}");
-                    let _ = std::io::stdout().flush();
-                    return false;
-                }
-            }
-        } else {
-            None
-        };
-
         let (mrope_ptr, cells, ks, kh) = if let Some(ref p) = prep {
             let (ks, kh): (Vec<i64>, Vec<u64>) = p.keys.iter().map(|x| (x.start, x.hash)).unzip();
             (p.mrope.as_ptr(), self.vinfo[3], ks, kh)
@@ -1561,13 +1718,7 @@ impl<'a> BatchRuntime<'a> {
         }
 
         let (uploaded, vision_ms) = if let Some(ref p) = prep {
-            match materialize_request_vision(
-                p,
-                resume,
-                slot as i32,
-                self.vision_rows,
-                self.vinfo[2],
-            ) {
+            match materialize_request_vision(p, resume, slot as i32, self.vinfo[2]) {
                 Ok((up, vms)) => (up, vms),
                 Err(e) => {
                     println!("BPERR {slot} {e}");
@@ -1634,6 +1785,190 @@ impl<'a> BatchRuntime<'a> {
         true
     }
 
+    unsafe fn poll_vision_done(&mut self) {
+        while let Some(res) = self.vision_worker.and_then(|w| w.try_recv()) {
+            let Some(slot) = res.slot else {
+                continue;
+            };
+            let Some(pending) = self.pending_vision.get_mut(slot).and_then(|p| p.take()) else {
+                continue;
+            };
+            let mut hits = pending.hits;
+            let mut err_msg: Option<String> = None;
+            match res.encoded {
+                Ok(encs) => {
+                    for (idx, entry) in encs {
+                        self.vision_rows.put_mapped(
+                            entry.3,
+                            entry.0,
+                            entry.1,
+                            entry.2,
+                            std::sync::Arc::clone(&entry.4),
+                        );
+                        hits[idx] = Some(entry);
+                    }
+                }
+                Err(e) => err_msg = Some(e),
+            }
+            if pending.cancelled {
+                println!("BPERR {slot} cancelled");
+                let _ = std::io::stdout().flush();
+                continue;
+            }
+            if let Some(e) = err_msg {
+                println!("BPERR {slot} {e}");
+                let _ = std::io::stdout().flush();
+                continue;
+            }
+            let ready: Vec<VisionHitEntry> = hits.into_iter().map(|h| h.unwrap()).collect();
+            let max_rows = self.vision_worker.map(|w| w.max_rows).unwrap_or(0);
+            match finish_pixel_vision(
+                &pending.parsed.gen,
+                ready,
+                max_rows,
+                self.vinfo,
+                pending.vms_t0.elapsed(),
+            ) {
+                Ok(prep) => {
+                    let _ = self.admit_slot_prefill(pending.parsed, Some(prep));
+                }
+                Err(e) => {
+                    println!("BPERR {slot} {e}");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        }
+    }
+
+    unsafe fn start_slot_prefill(&mut self, line: &str, frame: Option<Vec<u8>>) -> bool {
+        let n_slots = self.info.batch.max(0) as usize;
+        if self.info.slot_prefill == 0 || n_slots == 0 {
+            println!("ERR BPREFILL: invalid slot or max_new");
+            let _ = std::io::stdout().flush();
+            return false;
+        }
+        let parsed = match crate::qwen4exp::cli::parse_serve_bprefill_line(
+            line,
+            self.info.pcie_frac,
+            self.info.spec_min_p,
+            self.info.short_read,
+            self.vision,
+            n_slots,
+        ) {
+            Ok(p) => p,
+            Err((_, msg)) => {
+                println!("{msg}");
+                let _ = std::io::stdout().flush();
+                return false;
+            }
+        };
+        let slot = parsed.slot;
+        let n = parsed.gen.ids.len() as i64;
+        if n + parsed.gen.max_new + 8 > self.info.max_context {
+            println!(
+                "BPERR {slot} prompt ({n} tokens) + max_new ({}) exceeds max_context ({})",
+                parsed.gen.max_new, self.info.max_context
+            );
+            let _ = std::io::stdout().flush();
+            return false;
+        }
+        if parsed
+            .gen
+            .ids
+            .iter()
+            .any(|&t| t < 0 || t >= self.info.n_vocab)
+        {
+            println!("BPERR {slot} a token id is outside the vocabulary");
+            let _ = std::io::stdout().flush();
+            return false;
+        }
+
+        if parsed.gen.geni && parsed.gen.pixels {
+            let vms_t0 = Instant::now();
+            match plan_pixel_vision(
+                &parsed.gen,
+                frame.as_deref(),
+                self.vision_worker,
+                self.vision_note,
+                self.vision_rows,
+            ) {
+                Ok(VisionPlan::Ready(ready)) => {
+                    let max_rows = self.vision_worker.map(|w| w.max_rows).unwrap_or(0);
+                    match finish_pixel_vision(
+                        &parsed.gen,
+                        ready,
+                        max_rows,
+                        self.vinfo,
+                        vms_t0.elapsed(),
+                    ) {
+                        Ok(prep) => return self.admit_slot_prefill(parsed, Some(prep)),
+                        Err(e) => {
+                            println!("BPERR {slot} {e}");
+                            let _ = std::io::stdout().flush();
+                            return false;
+                        }
+                    }
+                }
+                Ok(VisionPlan::NeedEncode { hits, misses }) => {
+                    let Some(worker) = self.vision_worker else {
+                        println!(
+                            "BPERR {slot} {}",
+                            self.vision_note
+                                .unwrap_or("this engine has no image encoder")
+                        );
+                        let _ = std::io::stdout().flush();
+                        return false;
+                    };
+                    if let Some(share) = parsed.decode_share {
+                        (self.k.serve_set_decode_share)(self.ctx, share);
+                    }
+                    if let Err(e) = worker.enqueue(VisionJob {
+                        slot: Some(slot),
+                        frame: frame.unwrap_or_default(),
+                        items: misses,
+                    }) {
+                        println!("BPERR {slot} {e}");
+                        let _ = std::io::stdout().flush();
+                        return false;
+                    }
+                    self.pending_vision[slot] = Some(PendingVisionSlot {
+                        parsed,
+                        hits,
+                        vms_t0,
+                        cancelled: false,
+                    });
+                    return true;
+                }
+                Err(e) => {
+                    println!("BPERR {slot} {e}");
+                    let _ = std::io::stdout().flush();
+                    return false;
+                }
+            }
+        }
+
+        let prep = if parsed.gen.geni {
+            match prepare_request_vision(
+                &parsed.gen,
+                frame.as_deref(),
+                self.vision_worker,
+                self.vision_note,
+                self.vision_rows,
+                self.vinfo,
+            ) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    println!("BPERR {slot} {e}");
+                    let _ = std::io::stdout().flush();
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        self.admit_slot_prefill(parsed, prep)
+    }
+
     unsafe fn cancel_slot_prefill(&mut self, slot: usize, reason: &str) {
         let Some(sl) = self.slot_pf.get_mut(slot).and_then(|s| s.take()) else {
             return;
@@ -1689,6 +2024,7 @@ impl<'a> BatchRuntime<'a> {
     }
 
     unsafe fn step_slot_prefill(&mut self) -> bool {
+        self.poll_vision_done();
         let mut p_slot: Option<usize> = None;
         let mut best_rem = i64::MAX;
         for (b, s_opt) in self.slot_pf.iter().enumerate() {
@@ -1878,6 +2214,10 @@ unsafe extern "C" fn cb_slot_on_chunk(
             if let Ok(b) = rest.trim().parse::<usize>() {
                 if b == p_slot {
                     stopped = true;
+                } else if rt.pending_vision.get(b).is_some_and(|s| s.is_some()) {
+                    if let Some(p) = rt.pending_vision[b].as_mut() {
+                        p.cancelled = true;
+                    }
                 } else if rt.slot_pf.get(b).is_some_and(|s| s.is_some()) {
                     rt.cancel_slot_prefill(b, "cancel");
                 } else {
@@ -1894,6 +2234,7 @@ unsafe extern "C" fn cb_slot_on_chunk(
             break;
         }
     }
+    rt.poll_vision_done();
     if stopped {
         return 0;
     }
@@ -2002,6 +2343,7 @@ unsafe extern "C" fn cb_run_serve_loop(
             }
         }
     }
+    let vision_worker = encoder.map(VisionWorker::start);
     let mut vision_rows = crate::qwen4exp::vision::VisionRowCache::new(
         (info.vision_rows_mib.max(0) as usize).saturating_mul(1048576),
     );
@@ -2064,13 +2406,16 @@ unsafe extern "C" fn cb_run_serve_loop(
 
     let mut slot_pf: Vec<Option<SlotPrefillState>> =
         (0..info.batch.max(0) as usize).map(|_| None).collect();
+    let mut pending_vision: Vec<Option<PendingVisionSlot>> =
+        (0..info.batch.max(0) as usize).map(|_| None).collect();
     let mut last_active = Instant::now();
     let mut idle_evicted = false;
     loop {
         let req_stop = state.request_stop_fn;
         let any_pf = slot_pf.iter().any(|s| s.is_some());
+        let any_vp = pending_vision.iter().any(|s| s.is_some());
         let batch_active = info.batch > 0 && (k.serve_batch_active)(ctx) != 0;
-        let (mut line, frame) = if any_pf || batch_active {
+        let (mut line, frame) = if any_pf || any_vp || batch_active {
             idle_evicted = false;
             match state.stdin_reader.try_next_line_frame(req_stop) {
                 None => break,
@@ -2081,20 +2426,26 @@ unsafe extern "C" fn cb_run_serve_loop(
                         info: &info,
                         stdin_reader: &mut state.stdin_reader,
                         request_stop_fn: req_stop,
-                        encoder: &mut encoder,
+                        vision_worker: vision_worker.as_ref(),
                         vision_note: vision_note.as_deref(),
                         vision_rows: &mut vision_rows,
                         vinfo,
                         vision,
                         slot_pf: &mut slot_pf,
+                        pending_vision: &mut pending_vision,
                         fatal: false,
                     };
+                    rt.poll_vision_done();
                     if rt.any_prefilling() {
                         if !rt.step_slot_prefill() {
                             return 1;
                         }
-                    } else if (k.serve_batch_step)(ctx) < 0 {
-                        return 1;
+                    } else if batch_active {
+                        if (k.serve_batch_step)(ctx) < 0 {
+                            return 1;
+                        }
+                    } else if rt.any_vision_pending() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     last_active = Instant::now();
                     continue;
@@ -2130,19 +2481,24 @@ unsafe extern "C" fn cb_run_serve_loop(
         if info.batch > 0 {
             if let Some(rest) = line.strip_prefix("BSTOP ") {
                 if let Ok(b) = rest.trim().parse::<usize>() {
-                    if slot_pf.get(b).is_some_and(|s| s.is_some()) {
+                    if pending_vision.get(b).is_some_and(|s| s.is_some()) {
+                        if let Some(p) = pending_vision[b].as_mut() {
+                            p.cancelled = true;
+                        }
+                    } else if slot_pf.get(b).is_some_and(|s| s.is_some()) {
                         let mut rt = BatchRuntime {
                             k: &k,
                             ctx,
                             info: &info,
                             stdin_reader: &mut state.stdin_reader,
                             request_stop_fn: req_stop,
-                            encoder: &mut encoder,
+                            vision_worker: vision_worker.as_ref(),
                             vision_note: vision_note.as_deref(),
                             vision_rows: &mut vision_rows,
                             vinfo,
                             vision,
                             slot_pf: &mut slot_pf,
+                            pending_vision: &mut pending_vision,
                             fatal: false,
                         };
                         rt.cancel_slot_prefill(b, "cancel");
@@ -2167,34 +2523,46 @@ unsafe extern "C" fn cb_run_serve_loop(
                     info: &info,
                     stdin_reader: &mut state.stdin_reader,
                     request_stop_fn: req_stop,
-                    encoder: &mut encoder,
+                    vision_worker: vision_worker.as_ref(),
                     vision_note: vision_note.as_deref(),
                     vision_rows: &mut vision_rows,
                     vinfo,
                     vision,
                     slot_pf: &mut slot_pf,
+                    pending_vision: &mut pending_vision,
                     fatal: false,
                 };
                 rt.start_slot_prefill(&line, frame);
                 continue;
             }
-            while slot_pf.iter().any(|s| s.is_some()) {
+            while slot_pf.iter().any(|s| s.is_some()) || pending_vision.iter().any(|s| s.is_some())
+            {
                 let mut rt = BatchRuntime {
                     k: &k,
                     ctx,
                     info: &info,
                     stdin_reader: &mut state.stdin_reader,
                     request_stop_fn: req_stop,
-                    encoder: &mut encoder,
+                    vision_worker: vision_worker.as_ref(),
                     vision_note: vision_note.as_deref(),
                     vision_rows: &mut vision_rows,
                     vinfo,
                     vision,
                     slot_pf: &mut slot_pf,
+                    pending_vision: &mut pending_vision,
                     fatal: false,
                 };
-                if !rt.step_slot_prefill() {
-                    return 1;
+                rt.poll_vision_done();
+                if rt.any_prefilling() {
+                    if !rt.step_slot_prefill() {
+                        return 1;
+                    }
+                } else if (k.serve_batch_active)(ctx) != 0 {
+                    if (k.serve_batch_step)(ctx) < 0 {
+                        return 1;
+                    }
+                } else if rt.any_vision_pending() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
         }
@@ -2203,7 +2571,7 @@ unsafe extern "C" fn cb_run_serve_loop(
         // `VGEOM`: the geometry constants for a server's own predictor, answered before
         // the C++ pre-dispatch because it is a Rust-loop-only command (@raw mode)
         if line == "VGEOM" {
-            let reply = match encoder.as_deref().and_then(|e| e.geom()) {
+            let reply = match vision_worker.as_ref().and_then(|w| w.geom) {
                 Some((align, min_t, max_t)) => format!("VGEOM {align} {min_t} {max_t}"),
                 None => "ERR VGEOM: this engine has no native tower".to_string(),
             };
@@ -2351,7 +2719,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                 match prepare_request_vision(
                     &parsed,
                     frame.as_deref(),
-                    &mut encoder,
+                    vision_worker.as_ref(),
                     vision_note.as_deref(),
                     &mut vision_rows,
                     vinfo,
@@ -2509,7 +2877,7 @@ unsafe extern "C" fn cb_run_serve_loop(
         }
 
         if let Some(ref prep) = prepared_vision {
-            match materialize_request_vision(prep, read_from, -1, &vision_rows, vinfo[2]) {
+            match materialize_request_vision(prep, read_from, -1, vinfo[2]) {
                 Ok((up_opt, _)) => {
                     if let Some(up) = up_opt {
                         crate::qwen4exp::picture::set_device_pictures(Some(up.device_pictures()));

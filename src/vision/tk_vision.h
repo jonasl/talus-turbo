@@ -53,6 +53,17 @@ long tk_vision_encode(tk_vision_t* v, const uint8_t* rgb, long w, long h, float*
 long tk_vision_encode_raw(tk_vision_t* v, const uint8_t* data, long n, const float** rows_out,
                           long* nfloats, long* nx, long* ny, char* err, size_t errlen);
 
+// Zero-copy device-target variants (Priority #2): write the final embeddings on the tower's HIP
+// stream straight into a caller-provided device pointer (e.g. hipHostGetDevicePointer of a
+// hipHostMallocMapped cache entry) instead of D2H into a host vector.
+long tk_vision_encode_dev(tk_vision_t* v, const uint8_t* rgb, long w, long h, float* dst_dev,
+                          long* nx, long* ny, char* err, size_t errlen);
+
+typedef float* (*tk_vision_alloc_dev_fn)(void* ctx, long nfloats);
+long tk_vision_encode_raw_dev(tk_vision_t* v, const uint8_t* data, long n,
+                              tk_vision_alloc_dev_fn alloc_dev, void* alloc_ctx, long* nfloats,
+                              long* nx, long* ny, char* err, size_t errlen);
+
 // Frees the tower (device weights and arena included).  NULL is a no-op.
 void tk_vision_destroy(tk_vision_t* v);
 

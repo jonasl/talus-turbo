@@ -43,10 +43,148 @@ pub struct EncodedImage {
     pub ny: i64,
 }
 
+/// Coherent mapped host/device buffer for vision-tower embedding rows (`hipHostMallocMapped`).
+/// Zero-copy on unified memory (Strix Halo): ViT writes directly to `dev_ptr` on its own stream,
+/// `VisionRowCache` retains `Arc<MappedRows>`, and `UploadedPictures` exposes `dev_ptr` directly
+/// to the prefill embed kernel without `hipMalloc`, `hipMemcpy`, or `hipDeviceSynchronize` on drop.
+pub struct MappedRows(MappedBacking);
+
+enum MappedBacking {
+    Pinned {
+        host: *mut f32,
+        dev: *const f32,
+        len: usize,
+    },
+    Vec(Vec<f32>),
+}
+
+// SAFETY: `MappedRows` is immutable once populated and its HIP mapped allocation is freed once
+// all `Arc<MappedRows>` handles (cache + active prefill slots) are dropped.
+unsafe impl Send for MappedRows {}
+unsafe impl Sync for MappedRows {}
+
+impl MappedRows {
+    /// Allocates `len` f32s as coherent mapped host+device memory, or `None` if HIP mapped
+    /// allocation is unavailable (e.g. unit tests without an active GPU runtime).
+    pub fn alloc_mapped(len: usize) -> Option<Self> {
+        if len == 0 {
+            return Some(Self(MappedBacking::Vec(Vec::new())));
+        }
+        let bytes = len.checked_mul(std::mem::size_of::<f32>())?;
+        let mut h: *mut c_void = std::ptr::null_mut();
+        let mut d: *mut c_void = std::ptr::null_mut();
+        let flags = hip_sys::hipHostMallocMapped | hip_sys::hipHostMallocCoherent;
+        // SAFETY: plain HIP runtime calls; on failure `h` is freed before returning `None`.
+        unsafe {
+            if hip_sys::hipHostMalloc(&mut h, bytes, flags) != hip_sys::hipSuccess {
+                return None;
+            }
+            if hip_sys::hipHostGetDevicePointer(&mut d, h, 0) != hip_sys::hipSuccess {
+                let _ = hip_sys::hipHostFree(h);
+                return None;
+            }
+        }
+        Some(Self(MappedBacking::Pinned {
+            host: h.cast::<f32>(),
+            dev: d.cast::<f32>(),
+            len,
+        }))
+    }
+
+    pub fn from_vec(v: Vec<f32>) -> Self {
+        if let Some(mut m) = Self::alloc_mapped(v.len()) {
+            m.as_mut_slice().copy_from_slice(&v);
+            return m;
+        }
+        Self(MappedBacking::Vec(v))
+    }
+
+    pub fn from_slice(s: &[f32]) -> Self {
+        if let Some(mut m) = Self::alloc_mapped(s.len()) {
+            m.as_mut_slice().copy_from_slice(s);
+            return m;
+        }
+        Self(MappedBacking::Vec(s.to_vec()))
+    }
+
+    pub fn dev_ptr(&self) -> Option<*const f32> {
+        match &self.0 {
+            MappedBacking::Pinned { dev, .. } => Some(*dev),
+            MappedBacking::Vec(_) => None,
+        }
+    }
+
+    pub fn dev_mut_ptr(&mut self) -> Option<*mut f32> {
+        match &mut self.0 {
+            MappedBacking::Pinned { dev, .. } => Some((*dev).cast_mut()),
+            MappedBacking::Vec(_) => None,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[f32] {
+        match &self.0 {
+            MappedBacking::Pinned { host, len, .. } => unsafe {
+                std::slice::from_raw_parts(*host, *len)
+            },
+            MappedBacking::Vec(v) => v.as_slice(),
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        match &mut self.0 {
+            MappedBacking::Pinned { host, len, .. } => unsafe {
+                std::slice::from_raw_parts_mut(*host, *len)
+            },
+            MappedBacking::Vec(v) => v.as_mut_slice(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            MappedBacking::Pinned { len, .. } => *len,
+            MappedBacking::Vec(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.len() * std::mem::size_of::<f32>()
+    }
+
+    pub fn to_vec(&self) -> Vec<f32> {
+        self.as_slice().to_vec()
+    }
+}
+
+impl Drop for MappedRows {
+    fn drop(&mut self) {
+        if let MappedBacking::Pinned { host, .. } = &mut self.0 {
+            if !host.is_null() {
+                // SAFETY: `host` was allocated by `hipHostMalloc` and no GPU stream holds a
+                // reference once all `Arc<MappedRows>` owners are dropped.
+                unsafe {
+                    let _ = hip_sys::hipHostFree((*host).cast());
+                }
+                *host = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Source rows for [`upload_mapped_pictures`]: zero-copy mapped buffer or fallback host slice.
+pub enum PictureSource<'a> {
+    Mapped(&'a std::sync::Arc<MappedRows>),
+    Slice(&'a [f32]),
+}
+
 /// Owned device-resident picture rows for one solo request or one prefilling `BSlot`.
-/// Frees its HIP buffers on `Drop` so concurrent `BPREFILL` slots never interfere with each other.
+/// Holds `Arc<MappedRows>` for zero-copy mapped pictures and frees fallback HIP buffers on `Drop`.
 pub struct UploadedPictures {
     dev: Vec<*mut c_void>,
+    mapped: Vec<std::sync::Arc<MappedRows>>,
     pub images: Vec<(i64, i64, *const f32)>,
     pub n_embd: i64,
 }
@@ -68,7 +206,8 @@ impl Drop for UploadedPictures {
         if self.dev.is_empty() {
             return;
         }
-        // SAFETY: plain HIP runtime calls; waits for any active prefill stream on this thread before freeing.
+        // SAFETY: plain HIP runtime calls; only runs when non-mapped `hipMalloc` fallback buffers
+        // were allocated (mapped `Arc<MappedRows>` path skips `hipDeviceSynchronize` entirely).
         unsafe {
             hip_sys::hipDeviceSynchronize();
             for d in self.dev.drain(..) {
@@ -78,17 +217,30 @@ impl Drop for UploadedPictures {
     }
 }
 
-/// Synchronously upload host picture slices `(start, n, rows)` to device memory owned by `UploadedPictures`.
-pub fn upload_device_pictures(
-    pics: &[(i64, i64, &[f32])],
+/// Expose `Arc<MappedRows>` directly as device pointers where HIP mapped allocation succeeded,
+/// falling back to `hipMalloc` + `hipMemcpy` only for non-mapped host slices (SVE1 files).
+pub fn upload_mapped_pictures(
+    pics: &[(i64, i64, PictureSource<'_>)],
     n_embd: i64,
 ) -> Result<UploadedPictures, String> {
     let mut uploaded = UploadedPictures {
-        dev: Vec::with_capacity(pics.len()),
+        dev: Vec::new(),
+        mapped: Vec::with_capacity(pics.len()),
         images: Vec::with_capacity(pics.len()),
         n_embd,
     };
-    for &(start, n, rows) in pics {
+    for &(start, n, ref src) in pics {
+        let rows: &[f32] = match src {
+            PictureSource::Mapped(mr) => {
+                if let Some(dev_ptr) = mr.dev_ptr() {
+                    uploaded.mapped.push(std::sync::Arc::clone(mr));
+                    uploaded.images.push((start, n, dev_ptr));
+                    continue;
+                }
+                mr.as_slice()
+            }
+            PictureSource::Slice(s) => s,
+        };
         let bytes = std::mem::size_of_val(rows);
         let mut d: *mut c_void = std::ptr::null_mut();
         // SAFETY: plain HIP runtime calls.
@@ -112,6 +264,18 @@ pub fn upload_device_pictures(
     Ok(uploaded)
 }
 
+/// Synchronously upload host picture slices `(start, n, rows)` to device memory owned by `UploadedPictures`.
+pub fn upload_device_pictures(
+    pics: &[(i64, i64, &[f32])],
+    n_embd: i64,
+) -> Result<UploadedPictures, String> {
+    let wrapped: Vec<(i64, i64, PictureSource<'_>)> = pics
+        .iter()
+        .map(|&(start, n, rows)| (start, n, PictureSource::Slice(rows)))
+        .collect();
+    upload_mapped_pictures(&wrapped, n_embd)
+}
+
 /// Host LRU cache of vision-tower embedding rows, keyed by the server's `img_keys` hash.
 /// Mirrors `VisionRowCache` in `src/program/generate.cpp` for pure-Rust `cb_run_serve_loop`.
 pub struct VisionRowCache {
@@ -126,7 +290,7 @@ struct VisionRowEntry {
     nx: i64,
     ny: i64,
     seq: u64,
-    rows: Vec<f32>,
+    rows: std::sync::Arc<MappedRows>,
 }
 
 impl VisionRowCache {
@@ -143,34 +307,39 @@ impl VisionRowCache {
         self.cap
     }
 
-    pub fn get(&mut self, key: u64) -> Option<(i64, i64, i64, &[f32])> {
+    pub fn get(&mut self, key: u64) -> Option<(i64, i64, i64, std::sync::Arc<MappedRows>)> {
         if self.cap == 0 {
             return None;
         }
         let e = self.held.get_mut(&key)?;
         self.seq = self.seq.wrapping_add(1);
         e.seq = self.seq;
-        Some((e.n, e.nx, e.ny, &e.rows))
+        Some((e.n, e.nx, e.ny, std::sync::Arc::clone(&e.rows)))
     }
 
-    pub fn peek(&self, key: u64) -> Option<(i64, i64, i64, &[f32])> {
+    pub fn peek(&self, key: u64) -> Option<(i64, i64, i64, std::sync::Arc<MappedRows>)> {
         if self.cap == 0 {
             return None;
         }
         let e = self.held.get(&key)?;
-        Some((e.n, e.nx, e.ny, &e.rows))
+        Some((e.n, e.nx, e.ny, std::sync::Arc::clone(&e.rows)))
     }
 
-    pub fn put(&mut self, key: u64, n: i64, nx: i64, ny: i64, rows: &[f32]) {
+    pub fn put_mapped(
+        &mut self,
+        key: u64,
+        n: i64,
+        nx: i64,
+        ny: i64,
+        rows: std::sync::Arc<MappedRows>,
+    ) {
         if self.cap == 0 || rows.is_empty() {
             return;
         }
         if let Some(old) = self.held.remove(&key) {
-            self.bytes = self
-                .bytes
-                .saturating_sub(std::mem::size_of_val(old.rows.as_slice()));
+            self.bytes = self.bytes.saturating_sub(old.rows.byte_len());
         }
-        let add_bytes = std::mem::size_of_val(rows);
+        let add_bytes = rows.byte_len();
         self.bytes = self.bytes.saturating_add(add_bytes);
         self.seq = self.seq.wrapping_add(1);
         self.held.insert(
@@ -180,7 +349,7 @@ impl VisionRowCache {
                 nx,
                 ny,
                 seq: self.seq,
-                rows: rows.to_vec(),
+                rows,
             },
         );
         while self.bytes > self.cap && self.held.len() > 1 {
@@ -188,11 +357,22 @@ impl VisionRowCache {
                 break;
             };
             if let Some(old) = self.held.remove(&victim) {
-                self.bytes = self
-                    .bytes
-                    .saturating_sub(std::mem::size_of_val(old.rows.as_slice()));
+                self.bytes = self.bytes.saturating_sub(old.rows.byte_len());
             }
         }
+    }
+
+    pub fn put(&mut self, key: u64, n: i64, nx: i64, ny: i64, rows: &[f32]) {
+        if self.cap == 0 || rows.is_empty() {
+            return;
+        }
+        self.put_mapped(
+            key,
+            n,
+            nx,
+            ny,
+            std::sync::Arc::new(MappedRows::from_slice(rows)),
+        );
     }
 }
 
@@ -225,6 +405,22 @@ pub trait ImageEncoder: Send {
     /// Encode one `@raw` picture to host rows `(n, nx, ny, rows)` without uploading to device.
     fn encode_one_raw_host(&mut self, _im: &RawImage) -> Result<(i64, i64, i64, Vec<f32>), String> {
         Err("this encoder takes resized pixels only (@px); @raw needs the native tower".into())
+    }
+    /// Zero-copy encode of one `@px` picture directly into coherent mapped memory (`MappedRows`).
+    fn encode_one_mapped(
+        &mut self,
+        im: &PixelImage,
+    ) -> Result<(i64, i64, i64, std::sync::Arc<MappedRows>), String> {
+        let (n, nx, ny, rows) = self.encode_one_host(im)?;
+        Ok((n, nx, ny, std::sync::Arc::new(MappedRows::from_vec(rows))))
+    }
+    /// Zero-copy encode of one `@raw` picture directly into coherent mapped memory (`MappedRows`).
+    fn encode_one_raw_mapped(
+        &mut self,
+        im: &RawImage,
+    ) -> Result<(i64, i64, i64, std::sync::Arc<MappedRows>), String> {
+        let (n, nx, ny, rows) = self.encode_one_raw_host(im)?;
+        Ok((n, nx, ny, std::sync::Arc::new(MappedRows::from_vec(rows))))
     }
     /// Upload host rows for one picture to device memory owned until `release()`.
     fn upload_rows(
@@ -553,6 +749,30 @@ type FnVisionEncodeRaw = unsafe extern "C" fn(
     *mut core::ffi::c_char,
     usize,
 ) -> core::ffi::c_long;
+type FnVisionEncodeDev = unsafe extern "C" fn(
+    *mut c_void,
+    *const u8,
+    core::ffi::c_long,
+    core::ffi::c_long,
+    *mut f32,
+    *mut core::ffi::c_long,
+    *mut core::ffi::c_long,
+    *mut core::ffi::c_char,
+    usize,
+) -> core::ffi::c_long;
+type FnVisionAllocDev = unsafe extern "C" fn(*mut c_void, core::ffi::c_long) -> *mut f32;
+type FnVisionEncodeRawDev = unsafe extern "C" fn(
+    *mut c_void,
+    *const u8,
+    core::ffi::c_long,
+    FnVisionAllocDev,
+    *mut c_void,
+    *mut core::ffi::c_long,
+    *mut core::ffi::c_long,
+    *mut core::ffi::c_long,
+    *mut core::ffi::c_char,
+    usize,
+) -> core::ffi::c_long;
 type FnVisionDestroy = unsafe extern "C" fn(*mut c_void);
 
 /// Native in-engine vision tower: the Strata vision tower compiled into
@@ -580,6 +800,8 @@ pub struct NativeEncoder {
     /// absent on a libtalus_kernels.so built without tk_vision_encode_raw: @raw then refuses
     /// tower does, and @px keeps working
     encode_raw_c: Option<FnVisionEncodeRaw>,
+    encode_dev_c: Option<FnVisionEncodeDev>,
+    encode_raw_dev_c: Option<FnVisionEncodeRawDev>,
     destroy: FnVisionDestroy,
 }
 
@@ -616,6 +838,9 @@ impl NativeEncoder {
             // optional by design: an older libtalus_kernels.so has no @raw, and the tower must
             // still load (@px works) rather than die on a missing symbol
             let encode_raw_c: Option<FnVisionEncodeRaw> = l(n, "tk_vision_encode_raw").ok();
+            let encode_dev_c: Option<FnVisionEncodeDev> = l(n, "tk_vision_encode_dev").ok();
+            let encode_raw_dev_c: Option<FnVisionEncodeRawDev> =
+                l(n, "tk_vision_encode_raw_dev").ok();
             let destroy: FnVisionDestroy = l(n, "tk_vision_destroy")?;
             let tower = load(path.as_ptr(), 0, err.as_mut_ptr(), VISION_ERRLEN);
             if tower.is_null() {
@@ -635,6 +860,8 @@ impl NativeEncoder {
                 dump: std::env::var_os("TALUS_VISION_DUMP").map(std::path::PathBuf::from),
                 encode_c,
                 encode_raw_c,
+                encode_dev_c,
+                encode_raw_dev_c,
                 destroy,
             })
         }
@@ -752,6 +979,134 @@ impl ImageEncoder for NativeEncoder {
             dump_sve(dir, im.key, n, nx, ny, self.n_embd, &rows);
         }
         Ok((n, nx, ny, rows))
+    }
+    fn encode_one_mapped(
+        &mut self,
+        im: &PixelImage,
+    ) -> Result<(i64, i64, i64, std::sync::Arc<MappedRows>), String> {
+        let Some(encode_dev_c) = self.encode_dev_c else {
+            let (n, nx, ny, rows) = self.encode_one_host(im)?;
+            return Ok((n, nx, ny, std::sync::Arc::new(MappedRows::from_vec(rows))));
+        };
+        if im.rgb.len() != im.w as usize * im.h as usize * 3 {
+            return Err("native vision: pixel bytes do not match the size".into());
+        }
+        let (w, h) = (im.w as i64, im.h as i64);
+        if w % self.align != 0 || h % self.align != 0 {
+            return Err(format!(
+                "native vision: picture {w}x{h} is not a multiple of the {} grid (server and \
+                 tower must agree on smart_resize)",
+                self.align
+            ));
+        }
+        let want = (w / self.align) * (h / self.align);
+        let Some(mut mr) = MappedRows::alloc_mapped(want as usize * self.n_embd as usize) else {
+            let (n, nx, ny, rows) = self.encode_one_host(im)?;
+            return Ok((n, nx, ny, std::sync::Arc::new(MappedRows::from_vec(rows))));
+        };
+        let Some(dst_dev) = mr.dev_mut_ptr() else {
+            let (n, nx, ny, rows) = self.encode_one_host(im)?;
+            return Ok((n, nx, ny, std::sync::Arc::new(MappedRows::from_vec(rows))));
+        };
+        let mut nx = 0;
+        let mut ny = 0;
+        let mut err = [0 as core::ffi::c_char; VISION_ERRLEN];
+        let n = unsafe {
+            encode_dev_c(
+                self.tower,
+                im.rgb.as_ptr(),
+                w,
+                h,
+                dst_dev,
+                &mut nx,
+                &mut ny,
+                err.as_mut_ptr(),
+                VISION_ERRLEN,
+            )
+        };
+        if n < 0 {
+            return Err(cstr(&err));
+        }
+        if n != want || nx * ny != n {
+            return Err(format!(
+                "native vision: tower gave {n} rows ({nx}x{ny}), the resized grid wanted {want}"
+            ));
+        }
+        if let Some(dir) = &self.dump {
+            dump_sve(dir, im.key, n, nx, ny, self.n_embd, mr.as_slice());
+        }
+        Ok((n, nx, ny, std::sync::Arc::new(mr)))
+    }
+    fn encode_one_raw_mapped(
+        &mut self,
+        im: &RawImage,
+    ) -> Result<(i64, i64, i64, std::sync::Arc<MappedRows>), String> {
+        let Some(encode_raw_dev_c) = self.encode_raw_dev_c else {
+            let (n, nx, ny, rows) = self.encode_one_raw_host(im)?;
+            return Ok((n, nx, ny, std::sync::Arc::new(MappedRows::from_vec(rows))));
+        };
+        unsafe extern "C" fn alloc_cb(ctx: *mut c_void, nfloats: core::ffi::c_long) -> *mut f32 {
+            let slot = &mut *ctx.cast::<Option<MappedRows>>();
+            let Ok(len) = usize::try_from(nfloats) else {
+                return std::ptr::null_mut();
+            };
+            let Some(mut mr) = MappedRows::alloc_mapped(len) else {
+                return std::ptr::null_mut();
+            };
+            let Some(dev) = mr.dev_mut_ptr() else {
+                return std::ptr::null_mut();
+            };
+            *slot = Some(mr);
+            dev
+        }
+        let mut slot: Option<MappedRows> = None;
+        let mut err = [0 as core::ffi::c_char; VISION_ERRLEN];
+        let mut nfloats = 0;
+        let mut nx = 0;
+        let mut ny = 0;
+        let n = unsafe {
+            encode_raw_dev_c(
+                self.tower,
+                im.data.as_ptr(),
+                im.data.len() as core::ffi::c_long,
+                alloc_cb,
+                (&mut slot as *mut Option<MappedRows>).cast::<c_void>(),
+                &mut nfloats,
+                &mut nx,
+                &mut ny,
+                err.as_mut_ptr(),
+                VISION_ERRLEN,
+            )
+        };
+        if n < 0 {
+            if slot.is_none() && cstr(&err).contains("mapped output allocation failed") {
+                let (n, nx, ny, rows) = self.encode_one_raw_host(im)?;
+                return Ok((n, nx, ny, std::sync::Arc::new(MappedRows::from_vec(rows))));
+            }
+            return Err(cstr(&err));
+        }
+        let mr = slot.ok_or_else(|| "native vision: missing mapped output".to_string())?;
+        if nfloats as usize != n as usize * self.n_embd as usize || nx * ny != n {
+            return Err(format!(
+                "native vision: @raw gave {n} rows ({nx}x{ny}) but {nfloats} floats"
+            ));
+        }
+        if let Some((pw, ph)) = im.predict {
+            if nx * self.align != pw as i64 || ny * self.align != ph as i64 {
+                return Err(format!(
+                    "native vision: geometry drift - server predicted a {pw}x{ph} picture \
+                     ({} cells), tower prepared {}x{} ({nx}x{ny} cells); server and tower \
+                     must agree on smart_resize",
+                    pw as i64 / self.align * (ph as i64 / self.align),
+                    nx * self.align,
+                    ny * self.align,
+                ));
+            }
+        }
+        if let Some(dir) = &self.dump {
+            dump_sve(dir, im.key, n, nx, ny, self.n_embd, mr.as_slice());
+        }
+        Ok((n, nx, ny, std::sync::Arc::new(mr)))
     }
     fn encode_one_raw_host(&mut self, im: &RawImage) -> Result<(i64, i64, i64, Vec<f32>), String> {
         let encode_raw_c = match self.encode_raw_c {

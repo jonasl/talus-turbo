@@ -66,6 +66,10 @@ public:
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
+    // Zero-copy variant: copies final embeddings on the tower's HIP stream straight into `dst_dev` (device pointer,
+    // e.g. hipHostGetDevicePointer of a hipHostMallocMapped cache entry) instead of D2H into a host vector.
+    bool encode_to_dev(const PreparedImage& img, float* dst_dev, int& nx, int& ny, std::string& err);
+
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
 

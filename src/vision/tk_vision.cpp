@@ -157,4 +157,79 @@ long tk_vision_encode_raw(tk_vision_t* v, const uint8_t* data, long n, const flo
     return (long) rows_n;
 }
 
+long tk_vision_encode_dev(tk_vision_t* v, const uint8_t* rgb, long w, long h, float* dst_dev,
+                          long* nx, long* ny, char* err, size_t errlen) {
+    if (!v || !rgb || !dst_dev || w <= 0 || h <= 0) {
+        say(err, errlen, "vision: bad encode_dev arguments");
+        return -1;
+    }
+    const int align = v->geo.align();
+    if (w % align || h % align) {
+        say(err, errlen, "vision: the picture is not a multiple of the align grid (server and "
+                        "tower must agree on smart_resize)");
+        return -1;
+    }
+    strata_vit::ImageU8 src;
+    src.w = (int) w;
+    src.h = (int) h;
+    src.rgb.assign(rgb, rgb + (size_t) w * h * 3);
+    strata_vit::PreparedImage prep;
+    std::string e;
+    if (!prepare_image(src, v->geo, v->geo.min_tokens, v->geo.max_tokens, prep, e)) {
+        say(err, errlen, "vision: prepare failed: " + e);
+        return -1;
+    }
+    int gx = 0, gy = 0;
+    if (!v->gpu.encode_to_dev(prep, dst_dev, gx, gy, e)) {
+        say(err, errlen, "vision: encode failed: " + e);
+        return -1;
+    }
+    const size_t n = (size_t) gx * (size_t) gy;
+    if (nx) *nx = gx;
+    if (ny) *ny = gy;
+    return (long) n;
+}
+
+long tk_vision_encode_raw_dev(tk_vision_t* v, const uint8_t* data, long n,
+                              tk_vision_alloc_dev_fn alloc_dev, void* alloc_ctx, long* nfloats,
+                              long* nx, long* ny, char* err, size_t errlen) {
+    if (!v || !data || n <= 0 || !alloc_dev || !nfloats) {
+        say(err, errlen, "vision: bad encode_raw_dev arguments");
+        return -1;
+    }
+    strata_vit::ImageU8 src;
+    std::string e;
+    if (!strata_vit::image_decode(data, (size_t) n, src, e)) {
+        say(err, errlen, "vision: decode failed: " + e);
+        return -1;
+    }
+    strata_vit::PreparedImage prep;
+    if (!prepare_image(src, v->geo, v->geo.min_tokens, v->geo.max_tokens, prep, e)) {
+        say(err, errlen, "vision: prepare failed: " + e);
+        return -1;
+    }
+    const int align = v->geo.align();
+    const size_t pred_rows = (size_t) (prep.w / align) * (size_t) (prep.h / align);
+    const size_t pred_floats = pred_rows * (size_t) v->geo.out_dim;
+    float* const dst_dev = alloc_dev(alloc_ctx, (long) pred_floats);
+    if (!dst_dev) {
+        say(err, errlen, "vision: mapped output allocation failed");
+        return -1;
+    }
+    int gx = 0, gy = 0;
+    if (!v->gpu.encode_to_dev(prep, dst_dev, gx, gy, e)) {
+        say(err, errlen, "vision: encode failed: " + e);
+        return -1;
+    }
+    const size_t rows_n = (size_t) gx * (size_t) gy;
+    if (rows_n != pred_rows) {
+        say(err, errlen, "vision: the tower changed the grid under us");
+        return -1;
+    }
+    *nfloats = (long) pred_floats;
+    if (nx) *nx = gx;
+    if (ny) *ny = gy;
+    return (long) rows_n;
+}
+
 void tk_vision_destroy(tk_vision_t* v) { delete v; }
