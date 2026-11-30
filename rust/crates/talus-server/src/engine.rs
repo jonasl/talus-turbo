@@ -4905,7 +4905,18 @@ impl Engine for StdioSubprocessEngine {
             bus = handle.bus.clone();
             sink = StdinSink(handle.stdin.clone());
         }
+        let solo_first_max = std::env::var("TALUS_SOLO_FIRST_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1024);
+        let go_solo_first = self.parallel_solo.load(Ordering::Relaxed)
+            && req.max_new_tokens > 1
+            && req.prompt_ids.len() < solo_first_max
+            && req.embeddings.is_none()
+            && bus.slots_idle()
+            && self.waiters.count() == 0;
         let use_slot_prefill = self.slot_prefill()
+            && !go_solo_first
             && (req.embeddings.is_none() || self.slot_prefill_vision())
             && req.sampling.json_schema.is_none();
         if use_slot_prefill {
