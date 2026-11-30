@@ -20,6 +20,11 @@ Images are deterministic synthetic photos (seeded from width and height): same s
 identical bytes across runs and machines, so rows compare across builds.  Pillow is the one
 non-stdlib dependency.
 
+One caveat on a freshly-booted engine: the tower loads lazily, so the first cold request
+carries its ~5 s bring-up inside TTFT (the `vision_ms` encode column is unaffected - it
+measures the encode only).  A throwaway image request before the sweep removes the skew if
+TTFT comparability to mid-session runs matters.
+
   python3 tools/vision_sweep.py --out vsweep-20261129.jsonl run
   python3 tools/vision_sweep.py --out vsweep-20261129.jsonl control
   python3 tools/vision_sweep.py --out vsweep-20261129.jsonl report --in vsweep-20261129.jsonl
@@ -177,7 +182,7 @@ class Log:
         ttft = r["ttft_s"]
         vis = (r.get("timings") or {}).get("vision_ms")
         print(f"{w}x{h} {phase:8s} ttft={'' if ttft is None else format(ttft * 1000, '.0f') + ' ms':>9s} "
-              f"vision_ms={'' if vis is None else format(vis, '.0f'):>8s} "
+              f"vision_ms={'' if vis is None else format(vis, '.1f'):>8s} "
               f"prompt_n={'' if not r['usage'] else r['usage'].get('prompt_tokens')} err={r['err']}", flush=True)
         return r
 
