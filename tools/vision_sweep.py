@@ -321,11 +321,22 @@ def cmd_report(args):
                      if trs and trs[0].get("usage") else ""))
 
 
+def resolve_out(out):
+    """--out may name the jsonl log, or a directory to hold the day's default one.
+    `~` expands: os.path.abspath alone never did, which sent the report default
+    globbing into a literal `$PWD/~/`."""
+    out = os.path.expanduser(out)
+    if out.endswith(os.sep) or os.path.isdir(out):
+        return os.path.join(out, time.strftime("vsweep-%Y%m%d.jsonl"))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(prog="vision_sweep", description=__doc__.splitlines()[0])
     ap.add_argument("--base", default=os.environ.get("TALUS_URL", BASE))
     ap.add_argument("--out", default=time.strftime("vsweep-%Y%m%d.jsonl"),
-                    help="jsonl row log (append; images are written next to it)")
+                    help="jsonl row log (append; images are written next to it) - or a directory "
+                         "to hold the day's default one; ~ expands")
     ap.add_argument("--img-dir", default=None, help="where the synthetic PNGs live (default: beside --out)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_run = sub.add_parser("run", help="the full per-size sweep (baseline/cold/warm/cached)")
@@ -336,14 +347,23 @@ def main():
     r = sub.add_parser("report", help="aggregate a jsonl into the markdown table")
     r.add_argument("--in", dest="in_", default=None, help="default: newest vsweep-*.jsonl beside --out")
     args = ap.parse_args()
+    args.out = resolve_out(args.out)
+    if args.img_dir:
+        args.img_dir = os.path.expanduser(args.img_dir)
     if args.cmd == "run":
         cmd_run(args)
     elif args.cmd == "control":
         cmd_control(args)
     else:
         if args.in_ is None:
-            args.in_ = max(glob.glob(os.path.join(os.path.dirname(os.path.abspath(args.out)) or ".",
-                                                  "vsweep-*.jsonl")), key=os.path.getmtime)
+            near = os.path.dirname(os.path.abspath(args.out)) or "."
+            found = glob.glob(os.path.join(near, "vsweep-*.jsonl"))
+            if not found:
+                sys.exit(f"vision_sweep: no vsweep-*.jsonl beside {args.out} - pass --in "
+                         f"the row log explicitly")
+            args.in_ = max(found, key=os.path.getmtime)
+        else:
+            args.in_ = os.path.expanduser(args.in_)
         cmd_report(args)
 
 
