@@ -128,10 +128,21 @@ the speculative-decoding service, the prompt cache and the protocol. What each e
   takes a snapshot there, so the next turn restores past the reply instead of re-reading it (`TALUS_Q27_CATCHUP=0`
   turns this off); a request that arrives meanwhile stops the catch-up.
 - **`qwen4exp` (Qwen3.8-Flash-Next, MoE).** The Rust host drives Strata's C++ data plane through
-  `talus_qwen4exp_kernels.h`; a pure-Rust port is in progress. Experts are streamed from a Strata pack with an expert
-  cache, and prompts use fp16 expert kernels for large batches. Drafting: MTP with a window, plus a suffix drafter.
-  Copy windows (long runs of text repeated from the prompt) are verified up to 32 rows at a time. Before each request
-  the engine checks free memory and answers `insufficient_memory` rather than starting a request it can't finish.
+  `talus_qwen4exp_kernels.h`; the Rust prompt path (`rust/crates/talus-model/src/qwen4exp/prefill.rs`) runs with
+  persistent `PleWorker`/`IssuerWorker` threads and cached expert-stream templates, and `src/program/generate.cpp`
+  uses a persistent `OverlapWorker` (`std::condition_variable`-driven) to overlap GPU `batch_step()` decode with
+  `slot_prefill_step`, `BPREFILL`, and eligible single-GPU `read_part` runs. Experts are streamed from a Strata pack
+  with an expert cache, and prompts use fp16 expert kernels for large batches (plus optional XDNA2 NPU offload; see
+  [NPU.md](NPU.md)) and native vision (`tk_vision`; see [VISION-TOWER.md](VISION-TOWER.md)). Drafting: MTP with a
+  window (adaptive depth in `--batch-mtp` when one slot is active, and `MtpDrafter::draft_slots_batch` across active
+  multi-slot batches), plus a suffix drafter. Batch verification fuses per-slot GDN and QSA KV-append loops
+  (`gdn_conv_l2_batch_slots`, `gdn_step_norm_batch_slots` with `STRATA_QFUSE` support, `kv_append_q8_batch_slots`),
+  groups same-slot QSA calls in `batch_rec_`, and enables `attn_chunk_kernel_pre75` (`NC=4` wave32 DPP register
+  reductions + 4-cell batched V loads) on `gfx11` alongside `qsa_decode_attn_shared` (`src/kernels/cuda/qsa_decode_attn.cu`;
+  microbenchmark at `cap=2051`, `nq=1..8`, `max_diff=0`: `qsa_decode_attn_batch` improved from
+  `52.8/84.5/171.1/182.1/289.3 us` to `30.7/48.1/76.3/94.1/141.4 us`). Copy windows (long runs of text repeated from
+  the prompt) are verified up to 32 rows at a time. Before each request the engine checks free memory and answers
+  `insufficient_memory` rather than starting a request it can't finish.
 - **`glm` (GLM-5.3-Flash, MoE with MLA latent attention).** Kernels in `talus_glm_kernels.h`. Built-in NextN MTP
   drafting and a 64K draft vocabulary. Prompt chunks on fp16 experts. Fused decode kernels and a side stream, with
   greedy argmax on the device. The engine refuses to start without enough free memory and stops if `MemAvailable`

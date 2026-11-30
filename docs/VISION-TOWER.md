@@ -104,10 +104,10 @@ Supported image sources and formats:
 |---|---|---|
 | `STRATA_VIT_FA` | `1` on `gfx1151` | `1` = fused WMMA flash attention (`k_attn_fa_gfx11`), `0` = batched score-matrix attention |
 | `STRATA_VIT_BF16_AS_F16` | auto (`1` on `gfx1151`) | Hold BF16 projector weights as F16 for `hipBLAS` GEMMs (`0` keeps BF16) |
-| `STRATA_VIT_HPA16` | `1` on `gfx1151` | Use F16 GEMM outputs with F32 accumulation (rocBLAS `gfx1151` fast path) |
+| `STRATA_VIT_HPA16` | `1` on `gfx1151` | Use F16/BF16 GEMM outputs with F32 accumulation (`gemm_opt16`), consumed directly by fused 16-bit epilogues (`k_qkv_rope<Y_*>`, `k_add_bias_res<Y_*>`, `k_bias_gelu_cast<Y_*>`, `k_add_bias_to<Y_*>`) without `k_widen16` FP32 roundtrips |
 | `STRATA_VIT_HPA16_ATT` | `0` | Enable HPA16 on non-FA batched attention GEMMs |
 | `STRATA_VIT_LT_SOL` | unset | Override hipBLASLt solution selection index when non-default |
-| `STRATA_VIT_PROF` | unset | Print per-encode tower timing and retry diagnostics |
+| `STRATA_VIT_PROF` | unset | Print per-encode tower timing and retry diagnostics (also disables per-layer stream yielding during profiling) |
 
 ### 1.4 Building, Updating, and Testing
 
@@ -152,9 +152,9 @@ talus-server (frontend.rs → server.rs → vision.rs → batch.rs / engine.rs)
   ▼
 talus-cli stdin reader (rust/crates/talus-model/src/qwen4exp/vision.rs)
   ├─ `frame_len()` / `read_frame()` reads exact `sum(img_bytes)` after `GENI` or `BGENI`
-  └─ Encodes `@raw` via `tk_vision`:
-       ├─ Single-session (`--batch 0`, `engine.rs`): `NativeEncoder::encode_raw` → `DevicePictures` (`PictureRows::Device`)
-       └─ Batched (`--batch N`, `generate.cpp` slot scheduler + Rust `prefill.rs`): `take_frame` → `tk_vision_encode_raw` → `sp.embd_rows`
+  └─ Encodes `@raw` / `@px` via `tk_vision` (zero-copy `MappedRows` via `hipHostMallocMapped`):
+       ├─ Rust serve loop (`--batch 0` & `--batch N`, `engine.rs`): `VisionWorker` → `NativeEncoder::encode_one_{raw_,}mapped` → `tk_vision_encode_{raw_,}dev` → `Arc<MappedRows>` (`VisionRowCache` + `UploadedPictures` / `DevicePictures`)
+       └─ Legacy C++ `--batch N` fallback (`generate.cpp`): `take_frame` → `tk_vision_encode_raw` → `sp.embd_rows`
   │
   ▼
 LLM Prefill (`prefill.rs` / `prefill.cpp`)
@@ -195,28 +195,29 @@ The Rust server (`talus-server`) provides full continuous batching (`--batch` / 
 
 Inside the engine (`talus-cli`), `@raw` encoding works in both execution configurations:
 
-- **Batched engine (`--batch N`, `src/program/generate.cpp` + Rust `stdin_reader` & `prefill.rs`)**:
-  - When `o.batch > 0`, the engine runs the `--batch` slot scheduler in `generate.cpp`, while the Rust `stdin_reader` owns stdin framing (`read_frame()` / `take_frame()` for both `GENI` and `BGENI`) and Rust `prefill.rs` runs prompt prefill.
-  - `vision_native_ensure()` lazily calls `tk_vision_load` on the first `VGEOM` or `@raw` request and checks `out_dim == n_embd`. `generate.cpp` slices each picture by `img_bytes`, calls `tk_vision_encode_raw` directly, copies rows out of `tk_vision`'s per-handle scratch before the next picture overwrites it, and feeds `PictureRows::HostTable` (`sp.embd_rows`) into `prefill.rs`.
-- **Single-session engine (`--batch 0`, `rust/crates/talus-model/src/qwen4exp/engine.rs`)**:
-  - When `o.batch <= 0` and `TALUS_FN_RUST_VISION=1`, `generate.cpp` hands the serve loop to `cb_run_serve_loop` in `talus-model/src/qwen4exp/engine.rs`.
-  - `NativeEncoder` implements the `ImageEncoder` trait, loading `tk_vision_*` via `dlsym(RTLD_DEFAULT, ...)` at startup. `encode_raw()` invokes `tk_vision_encode_raw`, uploads the resulting `float32` rows to `hipMalloc` buffers, records the completion `hipEvent_t` on the request stream, and passes device pointers (`PictureRows::Device` in `picture.rs`) directly to `prefill.rs` (`release()` synchronizes and frees the buffers after the prompt pass).
+- **Rust serve loop (`--batch 0` and `--batch N`, `rust/crates/talus-model/src/qwen4exp/engine.rs` & `vision.rs`)**:
+  - When the Rust serve loop is active (single-session with `TALUS_FN_RUST_VISION=1`, or `--batch N` with the Rust loop), `VisionWorker` offloads `@raw`/`@px` decoding and `VitGpu` execution onto a dedicated `"talus-vision"` worker thread so active decode slots continue stepping while images encode.
+  - `NativeEncoder` loads `tk_vision_*` via `dlsym(RTLD_DEFAULT, ...)`, allocates `Arc<MappedRows>` (`hipHostMallocMapped | hipHostMallocCoherent`) in `VisionRowCache` and `UploadedPictures`, and calls `tk_vision_encode_raw_dev` / `tk_vision_encode_dev` so `VitGpu` writes embeddings straight into unified-memory mapped pointers without host D2H copies, `hipMalloc` staging, or `hipDeviceSynchronize()` on drop.
   - `NativeEncoder::floor_claim()` adds `round_up_256MiB(device_bytes) + 512 MiB` to `talus_mem::pressure`'s `MemAvailable` admission floor so unified memory reservations account for the resident tower and host working set.
+- **Legacy C++ `--batch N` path (`src/program/generate.cpp`)**:
+  - When `o.batch > 0` runs on the C++ serve loop fallback, `vision_native_ensure()` lazily calls `tk_vision_load` on the first `VGEOM` or `@raw` request, slices each picture by `img_bytes`, calls `tk_vision_encode_raw`, and feeds `PictureRows::HostTable` (`sp.embd_rows`) into `prefill.rs`.
 
 #### Encode accounting (`VMS`)
 
-Whichever path runs the tower — `generate.cpp`'s intake (both transports) or the single-session Rust loop — the engine speaks the encode's cost on its own line before the prompt read starts: `VMS <-1|slot> <ms>`, milliseconds spent decoding, resizing, and projecting this request's pictures (`-1` marks the pipe's own control stream; a numbered line routes to that batch slot's reader). Because a hand-off leg can complete after its slot's consumer is gone, the number rides the request's own `DONE` as well, as a trailing `vision_ms=<ms>` token — every DONE parser takes the token in preference to the line, so the field is never lost to routing, and never counted twice. `talus-server` folds it into the request's timings as `usage.timings.vision_ms` — alongside `prompt_ms` and `decode_ms` in the response and in its `/history` rows — summing it across legs when a request re-intakes. Text-only requests never see the line, and therefore never carry the field. `TALUS_FN_VISION_MS=1` mirrors each line to the engine's stderr for tracing.
+Whichever path runs the tower — `generate.cpp`'s intake (both transports) or the Rust serve loop — the engine speaks the encode's cost on its own line before the prompt read starts: `VMS <-1|slot> <ms>`, milliseconds spent decoding, resizing, and projecting this request's pictures (`-1` marks the pipe's own control stream; a numbered line routes to that batch slot's reader). Because a hand-off leg can complete after its slot's consumer is gone, the number rides the request's own `DONE` as well, as a trailing `vision_ms=<ms>` token — every DONE parser takes the token in preference to the line, so the field is never lost to routing, and never counted twice. `talus-server` folds it into the request's timings as `usage.timings.vision_ms` — alongside `prompt_ms` and `decode_ms` in the response and in its `/history` rows — summing it across legs when a request re-intakes. Text-only requests never see the line, and therefore never carry the field. `TALUS_FN_VISION_MS=1` mirrors each line to the engine's stderr for tracing.
 
-The `@raw` path pairs this with a **row cache** (`--vision-rows-mib`, host MiB, default 256): the tower's per-picture output is kept in-process under the server's picture key (#2228), so a repeat sighting of a picture — the cached verbatim resend, a multi-turn re-reference, a retried request — is served by memcpy instead of an encode, and reports the smaller number honestly in its `VMS`. `--vision-rows-mib 0` turns the cache off, restoring encode-every-time behavior bit for bit.
+The `@raw` path pairs this with a **row cache** (`--vision-rows-mib`, host MiB, default 256): `VisionRowCache` retains each picture's `Arc<MappedRows>` (`hipHostMallocMapped`) under the server's picture key (#2228), so a repeat sighting of a picture — a cached verbatim resend, a multi-turn re-reference, or a retried request — reuses the mapped device pointer directly with zero GPU encode or copy (`VMS` reflects only the cache hit lookup). `--vision-rows-mib 0` turns the cache off, restoring encode-every-time behavior bit for bit.
 
 ### 2.5 C ABI (`tk_vision`) & Relocated Vision Tower (`src/vision/`)
 
-`src/vision/tk_vision.{h,cpp}` exposes five functions from `libtalus_kernels.so`:
+`src/vision/tk_vision.{h,cpp}` exposes seven functions from `libtalus_kernels.so`:
 
 - `tk_vision_load(mmproj, max_patches, err, errlen)`: Opens the GGUF (`gguf_lite.cpp`), validates projector geometry (`vit_geometry.cpp`), uploads weights to GPU (`VitGpu::load`), and executes a synthetic `2048x2048` (`4096`-token) warm-up encode so the growable GPU work arena is allocated at load rather than on the first request.
 - `tk_vision_info(v, out8)`: Returns `(out_dim, layers, width, patch, merge, align, min_tokens, max_tokens)` and total device bytes held (weights + arena).
-- `tk_vision_encode(v, rgb, w, h, rows, nx, ny, err, errlen)`: Normalizes and encodes pre-resized `RGB8` pixels.
+- `tk_vision_encode(v, rgb, w, h, rows, nx, ny, err, errlen)`: Normalizes and encodes pre-resized `RGB8` pixels into a host buffer.
 - `tk_vision_encode_raw(v, data, n, rows_out, nfloats, nx, ny, err, errlen)`: Decodes JPEG/PNG/BMP/GIF via `stb_image`, applies `smart_resize` + bicubic resize + normalization (`image_prep.cpp`), runs `VitGpu::encode`, and returns a pointer into handle-owned scratch.
+- `tk_vision_encode_dev(v, rgb, w, h, dst_dev, nx, ny, err, errlen)`: Zero-copy device-target variant of `tk_vision_encode` (`VitGpu::encode_to_dev`), writing final embeddings directly into a caller-supplied device pointer (such as a `hipHostMallocMapped` `MappedRows` buffer) on the tower's HIP stream.
+- `tk_vision_encode_raw_dev(v, data, n, alloc_dev, alloc_ctx, nfloats, nx, ny, err, errlen)`: Zero-copy device-target variant of `tk_vision_encode_raw` (`VitGpu::encode_to_dev`) that invokes the caller's `tk_vision_alloc_dev_fn` callback once `smart_resize` dimensions are known so embeddings land directly in the allocated mapped buffer.
 - `tk_vision_destroy(v)`: Releases the tower, weights, and device arena.
 
 #### Supported tower family & execution pipeline
@@ -225,12 +226,13 @@ The `@raw` path pairs this with a **row cache** (`--vision-rows-mib`, host MiB, 
 
 For each picture, `src/vision/` executes:
 1. **Host image preparation (`image_prep.cpp`)**: `stb_image` RGB8 decode → HF `smart_resize` with Pillow-compatible 22-bit fixed-point bicubic resampling (`a = -0.5`) → `PAD_CEIL` canvas padding → planar CHW `float32` normalization.
-2. **Patch embedding (`vit_gpu.cu`)**: Rearranges patches into `2x2` spatial merge order (`dy`-outer, `dx`-inner; `2` temporal patch taps summed at load time) and runs a `[N, 768] x [768, width]` GEMM + bias + bilinear-resized learned position table (`v.position_embd.weight`).
-3. **Transformer blocks**: `layers` pre-norm blocks (`LayerNorm` → fused QKV GEMM + bias → 2D half-split RoPE with `1 / sqrt(head_dim)` scaling → tiled WMMA flash attention `k_attn_fa_gfx11` on `gfx1151` or batched attention → `attn_out` + bias + residual → `LayerNorm` → `ffn_up` → `GELU-tanh` → `ffn_down` + residual). Weights are stored as `BF16` or `F16` (`Q8_0` unpacked to `F16`, `F32` converted to `BF16`; on `gfx1151`, `HPA16` computes `hipBLAS` products with 16-bit outputs and `F32` accumulation).
-4. **Post-norm & spatial merger**: `v.post_ln`, then concatenates each `2x2` block (`4 * width` features) through `mm.0` → `GELU-tanh` → `mm.2`, emitting `n = (w / align) * (h / align)` row-major `float32` embeddings of width `out_dim` for M-RoPE placement and LLM prefill.
+2. **Patch embedding (`vit_gpu.cu`)**: Rearranges patches into `2x2` spatial merge order (`dy`-outer, `dx`-inner; `2` temporal patch taps summed at load time) using a reusable pinned host patch-matrix buffer (`h_pm`) to avoid per-encode `cudaStreamSynchronize` stalls, and runs a `[N, 768] x [768, width]` GEMM + bias + bilinear-resized learned position table (`v.position_embd.weight`).
+3. **Transformer blocks on a low-priority non-blocking stream**: On HIP, `VitGpu` creates `m.stream` with `hipStreamCreateWithPriority(..., hipStreamNonBlocking, lo)` and yields between layers (`cudaStreamSynchronize(m.stream)` when `!STRATA_VIT_PROF`) so high-priority LLM decode streams do not stall behind queued ViT layers. Each of the `layers` pre-norm blocks runs `k_layernorm` → fused QKV GEMM (`gemm_opt16`) → `k_qkv_rope<Y_*>` (2D half-split RoPE + `1 / sqrt(head_dim)` scaling directly from 16-bit GEMM output) → tiled WMMA flash attention (`k_attn_fa_gfx11` on `gfx11` or batched attention) → `attn_out` + `k_add_bias_res<Y_*>` → `k_layernorm` → `ffn_up` → `k_bias_gelu_cast<Y_*>` → `ffn_down` + `k_add_bias_res<Y_*>`. Weights are stored as `BF16` or `F16` (`Q8_0` unpacked to `F16`, `F32` converted to `BF16`; on `gfx1151`, `HPA16` computes `hipBLAS` products with 16-bit outputs and `F32` accumulation, consumed directly by the fused epilogues without `k_widen16` FP32 roundtrips).
+4. **Post-norm & spatial merger**: `v.post_ln`, then concatenates each `2x2` block (`4 * width` features) through `mm.0` → `k_bias_gelu_cast<Y_*>` → `mm.2` → `k_add_bias_to<Y_*>`, emitting `n = (w / align) * (h / align)` row-major `float32` embeddings of width `out_dim` directly into `dst_dev` (or host output) for M-RoPE placement and LLM prefill.
 
 ### 2.6 Caching Strategy
 
-Native mode intentionally omits a server- or engine-side embedding-row LRU:
-- `talus-server/src/vision.rs` caches only the predicted `(n, nx, ny)` grid per `img_keys` (capped by `cache_entries`), avoiding repeated `smart_resize` work across turns.
-- Conversation and KV-prefix caching in the LLM engine already keys on `img_keys`, so repeated turns or cached prefixes skip re-running LLM prefill on those image positions without retaining large `float32` row buffers across requests.
+Native mode separates grid geometry caching, in-engine zero-copy row caching, and LLM KV prefix reuse:
+- **Server-side grid cache (`talus-server/src/vision.rs`)**: Caches the predicted `(n, nx, ny)` grid per `img_keys` (capped by `cache_entries`), avoiding repeated `smart_resize` header/grid work across turns without retaining image pixels or embeddings in the HTTP server.
+- **Engine-side `VisionRowCache` (`--vision-rows-mib`, default 256 MiB)**: Retains encoded `Arc<MappedRows>` (`hipHostMallocMapped`) keyed by `img_keys` inside `talus-cli` so repeated image sightings reuse zero-copy mapped device pointers directly (`VMS` records the cache hit without re-running `VitGpu`).
+- **LLM prefix / conversation cache**: Keyed on `img_keys` alongside token prefixes so repeated turns or cached prefixes skip re-running LLM prefill on those image positions.
