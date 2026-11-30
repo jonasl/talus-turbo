@@ -95,7 +95,43 @@ bool TestStagingAndPacking(hipStream_t stream) {
     (void)hipFree(d_pair);
     (void)hipFree(d_w);
     (void)hipFree(d_out);
-    std::printf("[PASS] staging & saturation-bump & q8-pair unit checks\n");
+
+    // 3. Verify EncodeActivationsBF16 matches F16 bytes on exact BF16-representable values
+    {
+        const uint32_t M = 128, K_act = 128;
+        std::vector<uint16_t> h_bf16(M * K_act), h_f16(M * K_act);
+        for (size_t i = 0; i < h_bf16.size(); ++i) {
+            float v = 0.25f * static_cast<float>(static_cast<int>(i % 9) - 4);
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, 4);
+            h_bf16[i] = static_cast<uint16_t>(bits >> 16);
+            __half hf = __float2half(v);
+            std::memcpy(&h_f16[i], &hf, 2);
+        }
+        void *d_bf = nullptr, *d_f = nullptr, *d_obf = nullptr, *d_of = nullptr;
+        const size_t bytes = (size_t{M} * K_act / 8) * 9;
+        (void)hipMalloc(&d_bf, h_bf16.size() * 2);
+        (void)hipMalloc(&d_f, h_f16.size() * 2);
+        (void)hipMalloc(&d_obf, bytes);
+        (void)hipMalloc(&d_of, bytes);
+        (void)hipMemcpy(d_bf, h_bf16.data(), h_bf16.size() * 2, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_f, h_f16.data(), h_f16.size() * 2, hipMemcpyHostToDevice);
+        talus_npu_encode_activations_bf16(static_cast<const uint16_t*>(d_bf), K_act, M, M, K_act, 0, K_act, d_obf, stream);
+        talus_npu_encode_activations_f16(static_cast<const uint16_t*>(d_f), K_act, M, M, K_act, 0, K_act, d_of, stream);
+        std::vector<uint8_t> obf(bytes), of(bytes);
+        (void)hipStreamSynchronize(stream);
+        (void)hipMemcpy(obf.data(), d_obf, bytes, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(of.data(), d_of, bytes, hipMemcpyDeviceToHost);
+        (void)hipFree(d_bf);
+        (void)hipFree(d_f);
+        (void)hipFree(d_obf);
+        (void)hipFree(d_of);
+        if (obf != of) {
+            std::fprintf(stderr, "npu_bench: encode_activations_bf16 mismatch\n");
+            return false;
+        }
+    }
+    std::printf("[PASS] staging & saturation-bump & q8-pair & bf16-act unit checks\n");
     return true;
 }
 
@@ -269,7 +305,8 @@ bool TestNpuHardware(const std::string& xclbin, const std::string& insts, uint32
 
     // 2b. Bitwise parity test for gdn_recurrence_npu reading z_streams directly vs decoded z
     if (N == 1024) {
-        constexpr int64_t gdn_T = 512;
+        const int64_t gdn_T = static_cast<int64_t>(std::min<uint32_t>(T, 512));
+        const size_t gdn_T_sz = static_cast<size_t>(gdn_T);
         constexpr int64_t HV = 48, S = 128, ZV = HV * S, C_CH = 10240;
         constexpr size_t state_elems = size_t{HV} * S * S;
         float *d_s1 = nullptr, *d_s2 = nullptr, *d_h = nullptr, *d_g = nullptr, *d_b = nullptr;
@@ -279,15 +316,15 @@ bool TestNpuHardware(const std::string& xclbin, const std::string& insts, uint32
         void* d_zptrs_d = nullptr;
         (void)hipMalloc(&d_s1, state_elems * sizeof(float));
         (void)hipMalloc(&d_s2, state_elems * sizeof(float));
-        (void)hipMalloc(&d_h, size_t{gdn_T} * C_CH * sizeof(float));
-        (void)hipMalloc(&d_g, size_t{gdn_T} * HV * sizeof(float));
-        (void)hipMalloc(&d_b, size_t{gdn_T} * HV * sizeof(float));
-        (void)hipMalloc(&d_z, size_t{gdn_T} * ZV * sizeof(float));
+        (void)hipMalloc(&d_h, gdn_T_sz * C_CH * sizeof(float));
+        (void)hipMalloc(&d_g, gdn_T_sz * HV * sizeof(float));
+        (void)hipMalloc(&d_b, gdn_T_sz * HV * sizeof(float));
+        (void)hipMalloc(&d_z, gdn_T_sz * ZV * sizeof(float));
         (void)hipMalloc(&d_gam, size_t{S} * sizeof(float));
-        (void)hipMalloc(&d_y1, size_t{gdn_T} * ZV * sizeof(float));
-        (void)hipMalloc(&d_y2, size_t{gdn_T} * ZV * sizeof(float));
-        (void)hipMalloc(&d_yh1, size_t{gdn_T} * ZV * sizeof(uint16_t));
-        (void)hipMalloc(&d_yh2, size_t{gdn_T} * ZV * sizeof(uint16_t));
+        (void)hipMalloc(&d_y1, gdn_T_sz * ZV * sizeof(float));
+        (void)hipMalloc(&d_y2, gdn_T_sz * ZV * sizeof(float));
+        (void)hipMalloc(&d_yh1, gdn_T_sz * ZV * sizeof(uint16_t));
+        (void)hipMalloc(&d_yh2, gdn_T_sz * ZV * sizeof(uint16_t));
         (void)hipHostMalloc(&d_zptrs_h, sizeof(uint8_t*), hipHostMallocMapped);
         (void)hipHostGetDevicePointer(&d_zptrs_d, d_zptrs_h, 0);
         *reinterpret_cast<const uint8_t**>(d_zptrs_h) =
@@ -295,16 +332,16 @@ bool TestNpuHardware(const std::string& xclbin, const std::string& insts, uint32
 
         (void)hipMemset(d_s1, 0, state_elems * sizeof(float));
         (void)hipMemset(d_s2, 0, state_elems * sizeof(float));
-        std::vector<float> hh(size_t{gdn_T} * C_CH, 0.05f), hg(size_t{gdn_T} * HV, -0.1f),
-            hb(size_t{gdn_T} * HV, 0.2f), hgam(S, 1.0f);
+        std::vector<float> hh(gdn_T_sz * C_CH, 0.05f), hg(gdn_T_sz * HV, -0.1f),
+            hb(gdn_T_sz * HV, 0.2f), hgam(S, 1.0f);
         (void)hipMemcpy(d_h, hh.data(), hh.size() * sizeof(float), hipMemcpyHostToDevice);
         (void)hipMemcpy(d_g, hg.data(), hg.size() * sizeof(float), hipMemcpyHostToDevice);
         (void)hipMemcpy(d_b, hb.data(), hb.size() * sizeof(float), hipMemcpyHostToDevice);
         (void)hipMemcpy(d_gam, hgam.data(), hgam.size() * sizeof(float), hipMemcpyHostToDevice);
-        (void)hipMemset(d_z, 0, size_t{gdn_T} * ZV * sizeof(float));
+        (void)hipMemset(d_z, 0, gdn_T_sz * ZV * sizeof(float));
         // Decode NPU c_id into trailing 1024 cols of d_z for baseline comparison
         talus_npu_decode_output(
-            talus_npu_device_ptr(ctx, c_id), d_z, T, gdn_T, N, ZV, 5120, 0, N, stream);
+            talus_npu_device_ptr(ctx, c_id), d_z, T, static_cast<uint32_t>(gdn_T), N, ZV, 5120, 0, N, stream);
 
         strata::prefill::gdn_recurrence(
             d_s1, d_h, d_g, d_b, d_z, d_gam, 1e-6f, d_y1, d_yh1, gdn_T, stream, 0);
@@ -313,7 +350,7 @@ bool TestNpuHardware(const std::string& xclbin, const std::string& insts, uint32
             nullptr, nullptr, reinterpret_cast<const uint8_t* const*>(d_zptrs_d), 1, T, 5120);
         (void)hipStreamSynchronize(stream);
 
-        std::vector<uint16_t> hy1(size_t{gdn_T} * ZV), hy2(size_t{gdn_T} * ZV);
+        std::vector<uint16_t> hy1(gdn_T_sz * ZV), hy2(gdn_T_sz * ZV);
         (void)hipMemcpy(hy1.data(), d_yh1, hy1.size() * sizeof(uint16_t), hipMemcpyDeviceToHost);
         (void)hipMemcpy(hy2.data(), d_yh2, hy2.size() * sizeof(uint16_t), hipMemcpyDeviceToHost);
         if (std::memcmp(hy1.data(), hy2.data(), hy1.size() * sizeof(uint16_t)) != 0) {
@@ -440,8 +477,17 @@ int main(int argc, char** argv) {
     if (xclbin.empty() || insts.empty()) {
         const char* dir = std::getenv("TALUS_NPU_DIR");
         if (dir && dir[0]) {
-            if (xclbin.empty()) xclbin = std::string(dir) + "/final_4096x2560x1024_128x64x128.xclbin";
-            if (insts.empty()) insts = std::string(dir) + "/insts_4096x2560x1024_128x64x128.txt";
+            std::string multi = std::string(dir) + "/talus_npu_aie2p.xclbin";
+            std::string inst4 = std::string(dir) + "/insts_4096x2560x1024.bin";
+            std::FILE* f = std::fopen(multi.c_str(), "rb");
+            if (f) {
+                std::fclose(f);
+                if (xclbin.empty()) xclbin = multi;
+                if (insts.empty()) insts = inst4;
+            } else {
+                if (xclbin.empty()) xclbin = std::string(dir) + "/final_4096x2560x1024_128x64x128.xclbin";
+                if (insts.empty()) insts = std::string(dir) + "/insts_4096x2560x1024_128x64x128.txt";
+            }
         }
     }
 

@@ -20,10 +20,6 @@ struct Q8_0Block {
 };
 static_assert(sizeof(Q8_0Block) == 34);
 
-__device__ __forceinline__ unsigned Blocks(std::size_t items) {
-    return static_cast<unsigned>((items + kThreads - 1) / kThreads);
-}
-
 __device__ __forceinline__ float SiluF(float x) {
     return x / (1.0f + __expf(-x));
 }
@@ -73,23 +69,26 @@ __device__ __forceinline__ void NpuEncodeGroup(const float* v, std::uint8_t* out
     }
 }
 
+template <int TM, bool BF16>
 __global__ void __launch_bounds__(256)
-NpuEncodeActivationsKernel(const __half* __restrict__ x, std::uint8_t* __restrict__ out,
+NpuEncodeActivationsKernel(const std::uint16_t* __restrict__ x, std::uint8_t* __restrict__ out,
                            std::uint32_t valid_tokens, std::uint32_t k_slice, std::uint32_t k_offset,
                            std::uint32_t k_valid, std::size_t ldx) {
-    __shared__ __align__(16) __half tile[kNpuTileM * kNpuTileK];
-    __shared__ __align__(16) std::uint8_t staged[kNpuTileM * kNpuTileK / 8 * 9];
+    static_assert(TM == 128 || TM == 64 || TM == 32);
+    constexpr int kIters = TM / 32;  // 4 for 128, 2 for 64, 1 for 32
+    __shared__ __align__(16) std::uint16_t tile[TM * kNpuTileK];
+    __shared__ __align__(16) std::uint8_t staged[TM * kNpuTileK / 8 * 9];
     const std::uint32_t tiles_k = k_slice / kNpuTileK;
     const std::uint32_t tile_row = blockIdx.x / tiles_k;
     const std::uint32_t tile_col = blockIdx.x % tiles_k;
     const std::uint32_t t = threadIdx.x;
 
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < kIters; ++j) {
         const std::uint32_t row = (t >> 3) + 32 * j;
         const std::uint32_t vec = t & 7;
         const std::uint32_t col = tile_col * kNpuTileK + vec * 8;
-        const std::uint32_t global_row = tile_row * kNpuTileM + row;
+        const std::uint32_t global_row = tile_row * TM + row;
         uint4 raw = make_uint4(0, 0, 0, 0);
         if (global_row < valid_tokens && k_offset + col + 8 <= k_valid) {
             raw = *reinterpret_cast<const uint4*>(
@@ -100,7 +99,7 @@ NpuEncodeActivationsKernel(const __half* __restrict__ x, std::uint8_t* __restric
     __syncthreads();
 
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < kIters; ++j) {
         const std::uint32_t gi = t + 256 * j;
         const std::uint32_t rib = gi & 7;
         const std::uint32_t block = (gi >> 3) & 1;
@@ -108,18 +107,24 @@ NpuEncodeActivationsKernel(const __half* __restrict__ x, std::uint8_t* __restric
         const std::uint32_t sr = gi >> 7;
         const std::uint32_t row = sr * 16 + block * 8 + rib;
         const uint4 raw = *reinterpret_cast<const uint4*>(&tile[row * kNpuTileK + sc * 8]);
-        const __half* h = reinterpret_cast<const __half*>(&raw);
+        const std::uint16_t* u = reinterpret_cast<const std::uint16_t*>(&raw);
         float v[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) v[i] = __half2float(h[i]);
+        for (int i = 0; i < 8; ++i) {
+            if constexpr (BF16) {
+                v[i] = __uint_as_float(static_cast<std::uint32_t>(u[i]) << 16);
+            } else {
+                v[i] = __half2float(reinterpret_cast<const __half*>(u)[i]);
+            }
+        }
         NpuEncodeGroup<false>(v, staged + gi * 9);
     }
     __syncthreads();
 
     const uint4* src = reinterpret_cast<const uint4*>(staged);
     uint4* dst = reinterpret_cast<uint4*>(
-        out + static_cast<std::size_t>(blockIdx.x) * (kNpuTileM * kNpuTileK / 8 * 9));
-    for (std::uint32_t i = t; i < kNpuTileM * kNpuTileK / 8 * 9 / 16; i += 256) {
+        out + static_cast<std::size_t>(blockIdx.x) * (TM * kNpuTileK / 8 * 9));
+    for (std::uint32_t i = t; i < TM * kNpuTileK / 8 * 9 / 16; i += 256) {
         dst[i] = src[i];
     }
 }
@@ -229,11 +234,12 @@ __global__ void NpuEncodeWeightsBF16Kernel(const std::uint16_t* __restrict__ w, 
     NpuEncodeGroup<true>(v, out + g * 9);
 }
 
-__device__ __forceinline__ std::size_t CGroupIndex(std::uint32_t row, std::uint32_t col, std::uint32_t cols) {
-    constexpr std::uint32_t kGroupsPerTile = kNpuTileRowsC * kNpuTileN / 8;
+__device__ __forceinline__ std::size_t CGroupIndex(std::uint32_t row, std::uint32_t col, std::uint32_t cols,
+                                                    std::uint32_t tile_rows_c) {
+    const std::uint32_t groups_per_tile = tile_rows_c * kNpuTileN / 8;
     const std::uint32_t tiles_n = cols / kNpuTileN;
-    const std::uint32_t tile_row = row / kNpuTileRowsC;
-    const std::uint32_t r = row % kNpuTileRowsC;
+    const std::uint32_t tile_row = row / tile_rows_c;
+    const std::uint32_t r = row % tile_rows_c;
     const std::uint32_t tile_col = col / kNpuTileN;
     const std::uint32_t c = col % kNpuTileN;
     const std::uint32_t rib = r & 7;
@@ -242,18 +248,19 @@ __device__ __forceinline__ std::size_t CGroupIndex(std::uint32_t row, std::uint3
     const std::uint32_t bc = (c >> 3) & 1;
     const std::uint32_t sc = c >> 4;
     const std::uint32_t gi = rib | (bc << 3) | (br << 4) | (sc << 5) | (sr << 8);
-    return std::size_t{tile_row * tiles_n + tile_col} * kGroupsPerTile + gi;
+    return std::size_t{tile_row * tiles_n + tile_col} * groups_per_tile + gi;
 }
 
 __global__ void NpuDecodeOutputKernel(const std::uint8_t* __restrict__ in, float* __restrict__ out,
                                       std::uint32_t tokens, std::uint32_t valid_tokens, std::uint32_t cols,
                                       std::size_t out_pitch, std::uint32_t col0,
-                                      bool accumulate, std::uint32_t valid_cols) {
+                                      bool accumulate, std::uint32_t valid_cols,
+                                      std::uint32_t tile_rows_c) {
     const std::size_t g = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
     if (g >= std::size_t{tokens} * cols / 8) return;
-    constexpr std::uint32_t kGroupsPerTile = kNpuTileRowsC * kNpuTileN / 8;
-    const std::size_t tile = g / kGroupsPerTile;
-    const std::uint32_t gi = static_cast<std::uint32_t>(g % kGroupsPerTile);
+    const std::uint32_t groups_per_tile = tile_rows_c * kNpuTileN / 8;
+    const std::size_t tile = g / groups_per_tile;
+    const std::uint32_t gi = static_cast<std::uint32_t>(g % groups_per_tile);
     const std::uint32_t tiles_n = cols / kNpuTileN;
     const std::uint32_t tile_row = static_cast<std::uint32_t>(tile / tiles_n);
     const std::uint32_t tile_col = static_cast<std::uint32_t>(tile % tiles_n);
@@ -262,7 +269,7 @@ __global__ void NpuDecodeOutputKernel(const std::uint8_t* __restrict__ in, float
     const std::uint32_t br = (gi >> 4) & 1;
     const std::uint32_t sc = (gi >> 5) & 7;
     const std::uint32_t sr = gi >> 8;
-    const std::size_t row = std::size_t{tile_row} * kNpuTileRowsC + (sr * 2 + br) * 8 + rib;
+    const std::size_t row = std::size_t{tile_row} * tile_rows_c + (sr * 2 + br) * 8 + rib;
     const std::uint32_t col = tile_col * kNpuTileN + (sc * 2 + bc) * 8;
     if (row >= valid_tokens || (valid_cols != 0 && col >= valid_cols)) return;
 
@@ -299,12 +306,12 @@ __global__ void NpuSwigluKernel(const std::uint8_t* __restrict__ gate_in,
                                 const std::uint8_t* __restrict__ up_in,
                                 __half* __restrict__ out, std::uint32_t tokens,
                                 std::uint32_t valid_tokens, std::uint32_t cols,
-                                std::uint32_t valid_cols) {
+                                std::uint32_t valid_cols, std::uint32_t tile_rows_c) {
     const std::size_t g = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
     if (g >= std::size_t{tokens} * cols / 8) return;
-    constexpr std::uint32_t kGroupsPerTile = kNpuTileRowsC * kNpuTileN / 8;
-    const std::size_t tile = g / kGroupsPerTile;
-    const std::uint32_t gi = static_cast<std::uint32_t>(g % kGroupsPerTile);
+    const std::uint32_t groups_per_tile = tile_rows_c * kNpuTileN / 8;
+    const std::size_t tile = g / groups_per_tile;
+    const std::uint32_t gi = static_cast<std::uint32_t>(g % groups_per_tile);
     const std::uint32_t tiles_n = cols / kNpuTileN;
     const std::uint32_t tile_row = static_cast<std::uint32_t>(tile / tiles_n);
     const std::uint32_t tile_col = static_cast<std::uint32_t>(tile % tiles_n);
@@ -313,7 +320,7 @@ __global__ void NpuSwigluKernel(const std::uint8_t* __restrict__ gate_in,
     const std::uint32_t br = (gi >> 4) & 1;
     const std::uint32_t sc = (gi >> 5) & 7;
     const std::uint32_t sr = gi >> 8;
-    const std::size_t row = std::size_t{tile_row} * kNpuTileRowsC + (sr * 2 + br) * 8 + rib;
+    const std::size_t row = std::size_t{tile_row} * tile_rows_c + (sr * 2 + br) * 8 + rib;
     const std::uint32_t col = tile_col * kNpuTileN + (sc * 2 + bc) * 8;
     if (row >= valid_tokens || col >= valid_cols) return;
 
@@ -335,14 +342,15 @@ __global__ void NpuSwigluKernel(const std::uint8_t* __restrict__ gate_in,
 
 __global__ void NpuSwigluPackedKernel(const std::uint8_t* __restrict__ packed_in,
                                       __half* __restrict__ out, std::uint32_t tokens,
-                                      std::uint32_t cols, std::uint32_t valid_cols) {
+                                      std::uint32_t cols, std::uint32_t valid_cols,
+                                      std::uint32_t tile_rows_c) {
     const std::size_t idx = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
     const std::size_t total = std::size_t{tokens} * (valid_cols / 8);
     if (idx >= total) return;
     const std::uint32_t row = static_cast<std::uint32_t>(idx / (valid_cols / 8));
     const std::uint32_t col = static_cast<std::uint32_t>((idx % (valid_cols / 8)) * 8);
-    const std::size_t gg = CGroupIndex(row, col, cols);
-    const std::size_t gu = CGroupIndex(row, col + valid_cols, cols);
+    const std::size_t gg = CGroupIndex(row, col, cols, tile_rows_c);
+    const std::size_t gu = CGroupIndex(row, col + valid_cols, cols, tile_rows_c);
     const std::uint8_t* pg = packed_in + gg * 9;
     const std::uint8_t* pu = packed_in + gu * 9;
     const float mg = ldexpf(1.0f, static_cast<int>(pg[0]) - 127) / 64.0f;
@@ -362,17 +370,43 @@ __global__ void NpuSwigluPackedKernel(const std::uint8_t* __restrict__ packed_in
 
 }  // namespace
 
+template <bool BF16>
+void LaunchEncodeActivationsImpl(const std::uint16_t* x, std::size_t ldx,
+                                 std::uint32_t tokens, std::uint32_t valid_tokens,
+                                 std::uint32_t k_slice, std::uint32_t k_offset,
+                                 std::uint32_t k_valid, void* dst, hipStream_t stream) {
+    const std::uint32_t vt = valid_tokens == 0 ? tokens : valid_tokens;
+    const std::uint32_t tiles_k = k_slice / kNpuTileK;
+    if (tokens == 128) {
+        hipLaunchKernelGGL(
+            (NpuEncodeActivationsKernel<32, BF16>),
+            dim3((tokens / 32u) * tiles_k), dim3(kThreads), 0, stream,
+            x, static_cast<std::uint8_t*>(dst), vt, k_slice, k_offset, k_valid, ldx);
+    } else if (tokens == 256) {
+        hipLaunchKernelGGL(
+            (NpuEncodeActivationsKernel<64, BF16>),
+            dim3((tokens / 64u) * tiles_k), dim3(kThreads), 0, stream,
+            x, static_cast<std::uint8_t*>(dst), vt, k_slice, k_offset, k_valid, ldx);
+    } else {
+        hipLaunchKernelGGL(
+            (NpuEncodeActivationsKernel<kNpuTileM, BF16>),
+            dim3((tokens / kNpuTileM) * tiles_k), dim3(kThreads), 0, stream,
+            x, static_cast<std::uint8_t*>(dst), vt, k_slice, k_offset, k_valid, ldx);
+    }
+}
+
 void LaunchEncodeActivationsF16(const std::uint16_t* x_f16, std::size_t ldx,
                                 std::uint32_t tokens, std::uint32_t valid_tokens,
                                 std::uint32_t k_slice, std::uint32_t k_offset,
                                 std::uint32_t k_valid, void* dst, hipStream_t stream) {
-    const std::uint32_t vt = valid_tokens == 0 ? tokens : valid_tokens;
-    hipLaunchKernelGGL(
-        NpuEncodeActivationsKernel,
-        dim3((tokens / kNpuTileM) * (k_slice / kNpuTileK)),
-        dim3(kThreads), 0, stream,
-        reinterpret_cast<const __half*>(x_f16), static_cast<std::uint8_t*>(dst),
-        vt, k_slice, k_offset, k_valid, ldx);
+    LaunchEncodeActivationsImpl<false>(x_f16, ldx, tokens, valid_tokens, k_slice, k_offset, k_valid, dst, stream);
+}
+
+void LaunchEncodeActivationsBF16(const std::uint16_t* x_bf16, std::size_t ldx,
+                                 std::uint32_t tokens, std::uint32_t valid_tokens,
+                                 std::uint32_t k_slice, std::uint32_t k_offset,
+                                 std::uint32_t k_valid, void* dst, hipStream_t stream) {
+    LaunchEncodeActivationsImpl<true>(x_bf16, ldx, tokens, valid_tokens, k_slice, k_offset, k_valid, dst, stream);
 }
 
 void LaunchEncodeWeightsQ8(const void* w_q8_0, std::uint32_t k_total, std::uint32_t row0,
@@ -428,39 +462,42 @@ void LaunchDecodeOutput(const void* src, float* out, std::uint32_t tokens,
                         std::uint32_t valid_tokens, std::uint32_t cols, std::size_t out_pitch,
                         std::uint32_t col0, bool accumulate, std::uint32_t valid_cols,
                         hipStream_t stream) {
+    const std::uint32_t tile_rows_c = std::min<std::uint32_t>(tokens, kNpuTileRowsC);
     const std::uint32_t vt = valid_tokens == 0 ? tokens : std::min(valid_tokens, tokens);
-    const std::uint32_t grid_tokens = std::min(tokens, ((vt + kNpuTileRowsC - 1) / kNpuTileRowsC) * kNpuTileRowsC);
+    const std::uint32_t grid_tokens = std::min(tokens, ((vt + tile_rows_c - 1) / tile_rows_c) * tile_rows_c);
     const std::size_t groups = std::size_t{grid_tokens} * cols / 8;
     const unsigned blocks = static_cast<unsigned>((groups + kThreads - 1) / kThreads);
     hipLaunchKernelGGL(
         NpuDecodeOutputKernel, dim3(blocks), dim3(kThreads), 0, stream,
         static_cast<const std::uint8_t*>(src), out, grid_tokens, vt, cols,
-        out_pitch, col0, accumulate, valid_cols);
+        out_pitch, col0, accumulate, valid_cols, tile_rows_c);
 }
 
 void LaunchSwiglu(const void* gate_c, const void* up_c, std::uint16_t* out_f16,
                   std::uint32_t tokens, std::uint32_t valid_tokens, std::uint32_t cols,
                   std::uint32_t valid_cols, hipStream_t stream) {
+    const std::uint32_t tile_rows_c = std::min<std::uint32_t>(tokens, kNpuTileRowsC);
     const std::uint32_t vt = valid_tokens == 0 ? tokens : std::min(valid_tokens, tokens);
-    const std::uint32_t grid_tokens = std::min(tokens, ((vt + kNpuTileRowsC - 1) / kNpuTileRowsC) * kNpuTileRowsC);
+    const std::uint32_t grid_tokens = std::min(tokens, ((vt + tile_rows_c - 1) / tile_rows_c) * tile_rows_c);
     const std::size_t groups = std::size_t{grid_tokens} * cols / 8;
     const unsigned blocks = static_cast<unsigned>((groups + kThreads - 1) / kThreads);
     hipLaunchKernelGGL(
         NpuSwigluKernel, dim3(blocks), dim3(kThreads), 0, stream,
         static_cast<const std::uint8_t*>(gate_c), static_cast<const std::uint8_t*>(up_c),
-        reinterpret_cast<__half*>(out_f16), grid_tokens, vt, cols, valid_cols);
+        reinterpret_cast<__half*>(out_f16), grid_tokens, vt, cols, valid_cols, tile_rows_c);
 }
 
 void LaunchSwigluPacked(const void* packed_c, std::uint16_t* out_f16,
                         std::uint32_t tokens, std::uint32_t valid_tokens, std::uint32_t cols,
                         std::uint32_t valid_cols, hipStream_t stream) {
+    const std::uint32_t tile_rows_c = std::min<std::uint32_t>(tokens, kNpuTileRowsC);
     const std::uint32_t vt = valid_tokens == 0 ? tokens : std::min(valid_tokens, tokens);
     const std::size_t groups = std::size_t{vt} * (valid_cols / 8);
     const unsigned blocks = static_cast<unsigned>((groups + kThreads - 1) / kThreads);
     hipLaunchKernelGGL(
         NpuSwigluPackedKernel, dim3(blocks), dim3(kThreads), 0, stream,
         static_cast<const std::uint8_t*>(packed_c),
-        reinterpret_cast<__half*>(out_f16), vt, cols, valid_cols);
+        reinterpret_cast<__half*>(out_f16), vt, cols, valid_cols, tile_rows_c);
 }
 
 }  // namespace talus::npu

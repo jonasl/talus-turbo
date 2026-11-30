@@ -14,6 +14,10 @@ void LaunchEncodeActivationsF16(const std::uint16_t* x_f16, std::size_t ldx,
                                 std::uint32_t tokens, std::uint32_t valid_tokens,
                                 std::uint32_t k_slice, std::uint32_t k_offset,
                                 std::uint32_t k_valid, void* dst, hipStream_t stream);
+void LaunchEncodeActivationsBF16(const std::uint16_t* x_bf16, std::size_t ldx,
+                                 std::uint32_t tokens, std::uint32_t valid_tokens,
+                                 std::uint32_t k_slice, std::uint32_t k_offset,
+                                 std::uint32_t k_valid, void* dst, hipStream_t stream);
 void LaunchEncodeWeightsQ8(const void* w_q8_0, std::uint32_t k_total, std::uint32_t row0,
                            std::uint32_t cols, std::uint32_t valid_cols, std::uint32_t k_slice,
                            std::uint32_t k_offset, std::uint32_t k_valid, void* dst,
@@ -203,6 +207,13 @@ void talus_npu_encode_activations_f16(const uint16_t* x_f16, size_t ldx, uint32_
                                       uint32_t k_valid, void* dst_dev, void* hip_stream) {
     talus::npu::LaunchEncodeActivationsF16(x_f16, ldx, tokens, valid_tokens, k_slice, k_offset,
                                            k_valid, dst_dev, static_cast<hipStream_t>(hip_stream));
+}
+
+void talus_npu_encode_activations_bf16(const uint16_t* x_bf16, size_t ldx, uint32_t tokens,
+                                       uint32_t valid_tokens, uint32_t k_slice, uint32_t k_offset,
+                                       uint32_t k_valid, void* dst_dev, void* hip_stream) {
+    talus::npu::LaunchEncodeActivationsBF16(x_bf16, ldx, tokens, valid_tokens, k_slice, k_offset,
+                                            k_valid, dst_dev, static_cast<hipStream_t>(hip_stream));
 }
 
 void talus_npu_encode_weights_q8(const void* w_q8_0, uint32_t k_total, uint32_t row0,

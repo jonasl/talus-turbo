@@ -1716,13 +1716,13 @@ __global__ void __launch_bounds__(QTH) gdn_rec_dpp2f_kernel(float* __restrict__ 
 // block per row (T * 48 blocks; ~45 GB/s on the 8060S).  The same code per row (the same compiled arithmetic: a wave
 // per row with four values per lane rounded differently in its first xor step).
 #if defined(__HIPCC__)
-__device__ __forceinline__ float npu_stream_z_val(const uint8_t* stream, uint32_t tl, uint32_t cc) {
-    constexpr uint32_t kTileRowsC = 512;
+__device__ __forceinline__ float npu_stream_z_val(const uint8_t* stream, uint32_t tl, uint32_t cc,
+                                                 uint32_t tile_rows_c) {
     constexpr uint32_t kTileN = 128;
-    constexpr uint32_t kGroupsPerTile = kTileRowsC * kTileN / 8;
+    const uint32_t groups_per_tile = tile_rows_c * kTileN / 8;
     constexpr uint32_t kTilesN = 1024 / kTileN;
-    const uint32_t tile_row = tl / kTileRowsC;
-    const uint32_t r = tl % kTileRowsC;
+    const uint32_t tile_row = tl / tile_rows_c;
+    const uint32_t r = tl % tile_rows_c;
     const uint32_t tile_col = cc / kTileN;
     const uint32_t c = cc % kTileN;
     const uint32_t rib = r & 7;
@@ -1731,7 +1731,7 @@ __device__ __forceinline__ float npu_stream_z_val(const uint8_t* stream, uint32_
     const uint32_t bc = (c >> 3) & 1;
     const uint32_t sc = c >> 4;
     const uint32_t gi = rib | (bc << 3) | (br << 4) | (sc << 5) | (sr << 8);
-    const uint8_t* p = stream + (size_t{tile_row * kTilesN + tile_col} * kGroupsPerTile + gi) * 9;
+    const uint8_t* p = stream + (size_t{tile_row * kTilesN + tile_col} * groups_per_tile + gi) * 9;
     return static_cast<float>(static_cast<int8_t>(p[1 + (c & 7)])) *
            (ldexpf(1.0f, static_cast<int>(p[0]) - 127) / 64.0f);
 }
@@ -1743,6 +1743,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_npu_kernel(
     const uint8_t* const* z_streams, uint32_t z_stream_stride, uint32_t z_tokens, uint32_t z_gpu_cols,
     uint32_t z_npu_valid_tokens) {
     __shared__ float wsum[4];
+    const uint32_t tile_rows_c = z_tokens < 512u ? z_tokens : 512u;
     const int col = threadIdx.x;
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const size_t at = (size_t) row * S + col;
@@ -1761,7 +1762,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_npu_kernel(
             const uint32_t ncol = gcol - z_gpu_cols;
             const uint32_t g = static_cast<uint32_t>(t) / z_tokens;
             const uint32_t tl = static_cast<uint32_t>(t) % z_tokens;
-            zv = npu_stream_z_val(z_streams[g * z_stream_stride + ncol / 1024], tl, ncol % 1024);
+            zv = npu_stream_z_val(z_streams[g * z_stream_stride + ncol / 1024], tl, ncol % 1024, tile_rows_c);
         } else {
             zv = z[at];
         }

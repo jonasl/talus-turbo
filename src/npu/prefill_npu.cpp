@@ -23,6 +23,8 @@ namespace {
 
 constexpr uint32_t kNpuMaxTokens = 4096;
 constexpr uint32_t kNpuK = 2560;
+constexpr uint32_t kNpuK5120 = 5120;
+constexpr uint32_t kNpuK2048 = 2048;
 constexpr uint32_t kNpuOutK = 6144;
 constexpr uint32_t kNpuN = 1024;
 constexpr int64_t kMaxGroups = 4;
@@ -130,9 +132,13 @@ struct PrefillNpu::Impl {
 
     bool multi_kernel{false};
     bool has_k6144{false};
+    bool has_k5120{false};
+    bool has_k2048{false};
     uint32_t max_k{kNpuK};
     std::vector<KernelEntry> k2560_kernels;  // sorted descending by m
     std::vector<KernelEntry> k6144_kernels;  // sorted descending by m
+    std::vector<KernelEntry> k5120_kernels;  // sorted descending by m
+    std::vector<KernelEntry> k2048_kernels;  // sorted descending by m
 
     int qkv_slices_cfg{-1};  // -1 = auto
     int z_slices_cfg{-1};    // -1 = auto
@@ -208,7 +214,10 @@ struct PrefillNpu::Impl {
     }
 
     const std::vector<KernelEntry>& KernelsForK(uint32_t k_dim) const noexcept {
-        return (k_dim == kNpuOutK) ? k6144_kernels : k2560_kernels;
+        if (k_dim == kNpuOutK) return k6144_kernels;
+        if (k_dim == kNpuK5120) return k5120_kernels;
+        if (k_dim == kNpuK2048) return k2048_kernels;
+        return k2560_kernels;
     }
 
     int32_t FindSmallestGe(uint32_t k_dim, int64_t rows, uint32_t* out_m) const noexcept {
@@ -243,11 +252,12 @@ struct PrefillNpu::Impl {
 
         int64_t rem = t_n;
         int64_t row0 = 0;
+        const int64_t tail_thresh = std::min<int64_t>(min_t, kGpuTailThreshold);
         for (int64_t g = 0; g < max_groups && rem > 0; ++g) {
-            if (allow_gpu_tail && g > 0 && rem < kGpuTailThreshold) {
+            if (allow_gpu_tail && g > 0 && rem < tail_thresh) {
                 break;
             }
-            if (allow_gpu_tail && g == 0 && ks.size() > 1 && rem < kGpuTailThreshold) {
+            if (allow_gpu_tail && g == 0 && ks.size() > 1 && rem < tail_thresh) {
                 break;
             }
 
@@ -266,8 +276,12 @@ struct PrefillNpu::Impl {
                     kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 2048), &km);
                 } else if (rem >= 768) {
                     kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 1024), &km);
-                } else if (rem >= kGpuTailThreshold || !allow_gpu_tail) {
+                } else if (rem >= 384) {
                     kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 512), &km);
+                } else if (rem >= 192 && min_t <= 256) {
+                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 256), &km);
+                } else if (rem >= tail_thresh || !allow_gpu_tail) {
+                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 128), &km);
                 }
                 if (kid < 0) {
                     kid = FindLargestLe(k_dim, rem, &km);
@@ -284,7 +298,7 @@ struct PrefillNpu::Impl {
             rem -= valid;
 
             if (last_by_stride) break;
-            if (allow_gpu_tail && rem > 0 && rem < kGpuTailThreshold) break;
+            if (allow_gpu_tail && rem > 0 && rem < tail_thresh) break;
         }
         if (out->empty()) return false;
         if (total_rows_out) *total_rows_out = row0;
@@ -505,7 +519,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     m.k2560_kernels.push_back(KernelEntry{kNpuMaxTokens, kNpuK, 0});
 
     if (use_multi) {
-        constexpr std::array<uint32_t, 3> kExtraM2560 = {2048, 1024, 512};
+        constexpr std::array<uint32_t, 5> kExtraM2560 = {2048, 1024, 512, 256, 128};
         for (uint32_t mm : kExtraM2560) {
             char kbuf[64], ibuf[512], ebuf[256] = {};
             std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_2560_1024", mm);
@@ -529,7 +543,36 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
                 if (kid >= 0) {
                     m.k6144_kernels.push_back(KernelEntry{mm, kNpuOutK, kid});
                     m.has_k6144 = true;
-                    m.max_k = kNpuOutK;
+                    m.max_k = std::max(m.max_k, kNpuOutK);
+                } else {
+                    std::fprintf(stderr, "talus npu: skipping %s (%s)\n", kbuf, ebuf);
+                }
+            }
+        }
+        for (uint32_t mm : kM6144) {
+            char kbuf[64], ibuf[512], ebuf[256] = {};
+            std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_5120_1024", mm);
+            std::snprintf(ibuf, sizeof(ibuf), "%s/insts_%ux5120x1024.bin", dir.c_str(), mm);
+            if (FileExists(ibuf)) {
+                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuK5120, kNpuN, ebuf, sizeof(ebuf));
+                if (kid >= 0) {
+                    m.k5120_kernels.push_back(KernelEntry{mm, kNpuK5120, kid});
+                    m.has_k5120 = true;
+                    m.max_k = std::max(m.max_k, kNpuK5120);
+                } else {
+                    std::fprintf(stderr, "talus npu: skipping %s (%s)\n", kbuf, ebuf);
+                }
+            }
+        }
+        for (uint32_t mm : kM6144) {
+            char kbuf[64], ibuf[512], ebuf[256] = {};
+            std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_2048_1024", mm);
+            std::snprintf(ibuf, sizeof(ibuf), "%s/insts_%ux2048x1024.bin", dir.c_str(), mm);
+            if (FileExists(ibuf)) {
+                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuK2048, kNpuN, ebuf, sizeof(ebuf));
+                if (kid >= 0) {
+                    m.k2048_kernels.push_back(KernelEntry{mm, kNpuK2048, kid});
+                    m.has_k2048 = true;
                 } else {
                     std::fprintf(stderr, "talus npu: skipping %s (%s)\n", kbuf, ebuf);
                 }
@@ -584,9 +627,9 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     (void)talus_npu_check_env_safety(safety, sizeof(safety));
     std::fprintf(
         stderr,
-        "talus npu: enabled (%s, kernels=%zu+%zu, min_T=%lld, qkv_slices=%u%s, z_slices=%u%s, q_slices=%u%s, out_slices=%u%s, shexp=%s, %s)\n",
-        use_multi ? "multi-M 512..4096x{2560,6144}x1024" : "4096x2560x1024",
-        m.k2560_kernels.size(), m.k6144_kernels.size(),
+        "talus npu: enabled (%s, kernels=%zu+%zu+%zu+%zu, min_T=%lld, qkv_slices=%u%s, z_slices=%u%s, q_slices=%u%s, out_slices=%u%s, shexp=%s, %s)\n",
+        use_multi ? "multi-M 128..4096x{2048,2560,5120,6144}x1024" : "4096x2560x1024",
+        m.k2560_kernels.size(), m.k6144_kernels.size(), m.k5120_kernels.size(), m.k2048_kernels.size(),
         static_cast<long long>(m.min_t),
         m.buckets[2].qkv_slices, m.qkv_slices_cfg < 0 && m.auto_tune ? " auto" : "",
         m.buckets[2].z_slices, m.z_slices_cfg < 0 && m.auto_tune ? " auto" : "",

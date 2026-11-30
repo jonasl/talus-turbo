@@ -159,6 +159,19 @@ void talus_npu_encode_activations_f16(
     void* hip_stream
 );
 
+/** Encode BF16 activations `[valid_tokens, k_valid]` (stride `ldx`, zero-padded to `tokens`) directly to A tile stream `dst`. */
+void talus_npu_encode_activations_bf16(
+    const uint16_t* x_bf16,
+    size_t ldx,
+    uint32_t tokens,
+    uint32_t valid_tokens,
+    uint32_t k_slice,
+    uint32_t k_offset,
+    uint32_t k_valid,
+    void* dst_dev,
+    void* hip_stream
+);
+
 /** Encode Q8_0 weight rows `[row0, row0 + valid_cols)` (`k_total` wide) into `cols`-wide B tile stream `dst_dev`. */
 void talus_npu_encode_weights_q8(
     const void* w_q8_0,
