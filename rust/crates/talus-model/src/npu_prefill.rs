@@ -398,7 +398,7 @@ impl NpuRuntimeState {
             ready_evs.push(ev);
         }
 
-        let default_min_t = if use_multi { 1536 } else { 2048 };
+        let default_min_t = 3584;
         let min_t = env_i32("TALUS_NPU_MIN_T").unwrap_or(default_min_t).max(128) as usize;
         let max_groups = env_i32("TALUS_NPU_MAX_GROUPS")
             .unwrap_or(MAX_GROUPS_CAP as i32)
@@ -982,7 +982,7 @@ mod tests {
             .expect("NpuPrefill init")
             .expect("NpuPrefill enabled");
 
-        for &(m_rows, k_in, n_out) in &[(2048usize, 5120usize, 1024usize), (2048, 2048, 1024)] {
+        for &(m_rows, k_in, n_out) in &[(4096usize, 5120usize, 1024usize), (4096, 2048, 1024)] {
             assert!(npu.has_k(k_in as u32), "missing K={k_in} kernel");
             // Construct deterministic FP32 activations [m_rows, k_in] and BF16 weights [n_out, k_in].
             let mut x_host = vec![0.0f32; m_rows * k_in];

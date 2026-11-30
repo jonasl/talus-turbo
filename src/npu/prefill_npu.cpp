@@ -33,7 +33,9 @@ constexpr uint32_t kZCols = 6144;
 constexpr uint32_t kZSlicesMax = 6;
 constexpr uint32_t kQkvCols = 10240;
 constexpr uint32_t kQkvSlicesMax = 10;
-constexpr uint32_t kQkvAutoMax = 6;
+constexpr uint32_t kQkvAutoMax = 3;
+constexpr uint32_t kZAutoMax = 3;
+constexpr uint32_t kQAutoMax = 6;
 constexpr uint32_t kQkvPoolOffset = kZSlicesMax;  // C slots [6..15] kept disjoint from GDN Z [0..5]
 constexpr uint32_t kQCols = 12288;
 constexpr uint32_t kQSlicesMax = 12;
@@ -596,7 +598,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
         }
     }
 
-    const int default_min_t = (m.k2560_kernels.size() > 1) ? 1536 : 2048;
+    const int default_min_t = 3584;
     m.min_t = std::max(128, EnvInt("TALUS_NPU_MIN_T", default_min_t));
     m.max_groups = std::clamp(EnvInt("TALUS_NPU_MAX_GROUPS", static_cast<int>(kMaxGroups)), 1, static_cast<int>(kMaxGroups));
     m.qkv_slices_cfg = EnvInt("TALUS_NPU_QKV_SLICES", -1);
@@ -1206,9 +1208,9 @@ void PrefillNpu::EndChunk() {
     Impl::TuneBucket& b = m.buckets[static_cast<size_t>(m.active_bucket)];
     if (m.qkv_slices_cfg < 0 && b.qkv_samples >= 4) {
         const double avg_wait = b.qkv_wait_us / b.qkv_samples;
-        if (avg_wait > 300.0 && b.qkv_slices > 0) {
+        if (avg_wait > 150.0 && b.qkv_slices > 0) {
             b.qkv_slices -= 1;
-        } else if (avg_wait < 40.0 && b.qkv_slices < kQkvAutoMax) {
+        } else if (avg_wait < 15.0 && b.qkv_slices < kQkvAutoMax) {
             b.qkv_slices += 1;
         }
         b.qkv_wait_us = 0.0;
@@ -1216,9 +1218,9 @@ void PrefillNpu::EndChunk() {
     }
     if (m.z_slices_cfg < 0 && b.z_samples >= 4) {
         const double avg_wait = b.z_wait_us / b.z_samples;
-        if (avg_wait > 350.0 && b.z_slices > 1) {
+        if (avg_wait > 150.0 && b.z_slices > 0) {
             b.z_slices -= 1;
-        } else if (avg_wait < 40.0 && b.z_slices < kZSlicesMax) {
+        } else if (avg_wait < 15.0 && b.z_slices < kZAutoMax) {
             b.z_slices += 1;
         }
         b.z_wait_us = 0.0;
@@ -1226,9 +1228,9 @@ void PrefillNpu::EndChunk() {
     }
     if (m.q_slices_cfg < 0 && b.q_samples >= 2) {
         const double avg_wait = b.q_wait_us / b.q_samples;
-        if (avg_wait > 400.0 && b.q_slices > 1) {
+        if (avg_wait > 150.0 && b.q_slices > 0) {
             b.q_slices -= 1;
-        } else if (avg_wait < 40.0 && b.q_slices < kQSlicesMax) {
+        } else if (avg_wait < 15.0 && b.q_slices < kQAutoMax) {
             b.q_slices += 1;
         }
         b.q_wait_us = 0.0;
@@ -1236,9 +1238,9 @@ void PrefillNpu::EndChunk() {
     }
     if (m.has_k6144 && m.out_slices_cfg < 0 && b.out_samples >= 4) {
         const double avg_wait = b.out_wait_us / b.out_samples;
-        if (avg_wait > 300.0 && b.out_slices > 0) {
+        if (avg_wait > 150.0 && b.out_slices > 0) {
             b.out_slices -= 1;
-        } else if (avg_wait < 40.0 && b.out_slices < kOutSlicesMax) {
+        } else if (avg_wait < 15.0 && b.out_slices < kOutSlicesMax) {
             b.out_slices += 1;
         }
         b.out_wait_us = 0.0;

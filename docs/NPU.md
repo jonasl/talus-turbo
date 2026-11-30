@@ -85,11 +85,11 @@ TALUS_NPU_DIR=./tools/npu ./build/talus-cli ...
 | `TALUS_NPU_XCLBIN` | `<dir>/talus_npu_aie2p.xclbin` | Explicit path to `.xclbin` |
 | `TALUS_NPU_INSTS` | `<dir>/insts_4096x2560x1024.bin` | Explicit path to instruction stream file |
 | `TALUS_NPU_KERNEL_NAME` | `GEMM_4096_2560_1024` (multi-`M`) / `MLIR_AIE` (legacy) | Override primary kernel name inside the `.xclbin` |
-| `TALUS_NPU_MIN_T` | `1536` (`2048` legacy) | Minimum chunk token count `t_n` eligible for NPU offload (clamped `>= 128`) |
+| `TALUS_NPU_MIN_T` | `3584` | Minimum chunk token count `t_n` eligible for NPU offload (clamped `>= 128`) |
 | `TALUS_NPU_MAX_GROUPS` | `4` | Maximum NPU groups per chunk (`1..4`, up to `16384` tokens) |
-| `TALUS_NPU_QKV_SLICES` | `-1` (auto, starts at `2`) | Fixed number of `1024`-col slices (`0..10`, auto-tunes `0..6`) offloaded for GDN `attn_qkv` |
-| `TALUS_NPU_Z_SLICES` | `-1` (auto, starts at `2`) | Fixed number of `1024`-col slices (`0..6`) offloaded for GDN `attn_gate` (`z`) |
-| `TALUS_NPU_Q_SLICES` | `-1` (auto, starts at `4`) | Fixed number of `1024`-col slices (`0..12`) offloaded for QSA `attn_q` / `qwen35` `wq` / `glm` `wq_a` |
+| `TALUS_NPU_QKV_SLICES` | `-1` (auto, starts at `2`) | Fixed number of `1024`-col slices (`0..10`, auto-tunes `0..3`) offloaded for GDN `attn_qkv` |
+| `TALUS_NPU_Z_SLICES` | `-1` (auto, starts at `2`) | Fixed number of `1024`-col slices (`0..6`, auto-tunes `0..3`) offloaded for GDN `attn_gate` (`z`) |
+| `TALUS_NPU_Q_SLICES` | `-1` (auto, starts at `4`) | Fixed number of `1024`-col slices (`0..12`, auto-tunes `0..6`) offloaded for QSA `attn_q` / `qwen35` `wq` / `glm` `wq_a` |
 | `TALUS_NPU_FFN_SLICES` | `-1` (auto) | Fixed number of `1024`-col slices offloaded for `qwen35` dense `ffn_gate`/`ffn_up` and `glm` `ffn` `gate`/`up` |
 | `TALUS_NPU_OUT_SLICES` | `0` | Opt-in `1024`-col slices (`0..2`) for `K=6144` `ssm_out`/`attn_output` when `K=6144` kernels are present |
 | `TALUS_NPU_ACT_F16` | `0` | `0` = BF16 activation staging (`talus_npu_encode_activations_bf16`) in `NpuPrefill`, `1` = FP16 (`talus_npu_encode_activations_f16`) |
