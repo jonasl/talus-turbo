@@ -121,6 +121,12 @@ struct Qwen4expP3Access {
         o.ple_key = v.ple_key_; o.ple_val = v.ple_val_;
         o.ple_w_key_bf16 = ss.ple.w.key_bf16; o.ple_w_value_bf16 = ss.ple.w.value_bf16;
         o.ple_w_key_native = ss.ple.w.key_native_data; o.ple_w_key_native_type = ss.ple.w.key_native_type;
+        o.mrope_stride = v.mrope_stride_;
+        o.tail_snap_b = v.tail_snap_b_;
+        o.brow = v.batch_rec_ ? v.brow_ : nullptr;
+        o.slots = v.slots_.empty() ? nullptr : (void* const*) v.slots_.data();
+        o.n_slots = (int32_t) v.slots_.size();
+        o.pad_b0 = 0;
     }
     static void set_groups(Verifier& v, int t, int g) {
         if (t >= 0 && t < 9 && !v.batch_rec_) v.groups_[t] = g;
@@ -492,6 +498,77 @@ int tk_qwen4exp_p3_gdn_step_norm_multi(float* state, const float* h, int ch, con
                                        const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n,
                                        const int32_t* n_keep, int tb, void* xq_out, void* s) {
     P3_TRY(gdn_step_norm_multi(state, h, ch, gate, beta, z, gamma, eps, y, h_k, h_v, n, n_keep, s, tb, xq_out))
+}
+int tk_qwen4exp_p3_slot_info(void* ss, int64_t gi, int64_t gdn_floats, float** out_ple_hist, float** out_gdn_state) {
+    if (ss == nullptr) return -1;
+    const SessionState& S = SS(ss);
+    if (out_ple_hist != nullptr) *out_ple_hist = S.ple.hist;
+    if (out_gdn_state != nullptr) {
+        *out_gdn_state = (S.gdn_state != nullptr && gi >= S.gdn_ord0)
+                             ? (S.gdn_state + (size_t) (gi - S.gdn_ord0) * (size_t) gdn_floats)
+                             : nullptr;
+    }
+    return 0;
+}
+int tk_qwen4exp_p3_gdn_conv_l2_batch_slots(const float* const* hists, const uint8_t* local_t, int n_tok,
+                                           const float* qkv, const float* conv_w, float* h, int ch, int qk_heads,
+                                           float eps, void* s) {
+    if (n_tok < 1 || n_tok > GdnConvBatchSlots::kMax || hists == nullptr || local_t == nullptr) {
+        g_err = "gdn_conv_l2_batch_slots: invalid arguments";
+        return -1;
+    }
+    GdnConvBatchSlots slots;
+    for (int i = 0; i < n_tok; ++i) {
+        slots.hist[i] = hists[i];
+        slots.local_t[i] = local_t[i];
+    }
+    P3_TRY(gdn_conv_l2_batch_slots(slots, qkv, conv_w, h, ch, qk_heads, eps, n_tok, s))
+}
+int tk_qwen4exp_p3_gdn_step_norm_batch_slots(float* const* states, const uint8_t* first, const uint8_t* len, int n_grp,
+                                             const float* h, int ch, const float* gate, const float* beta,
+                                             const float* z, const float* gamma, float eps, float* y, int h_k,
+                                             int h_v, void* xq_out, void* s) {
+    if (n_grp < 1 || n_grp > GdnStepBatchSlots::kMax || states == nullptr || first == nullptr || len == nullptr) {
+        g_err = "gdn_step_norm_batch_slots: invalid arguments";
+        return -1;
+    }
+    GdnStepBatchSlots slots;
+    for (int i = 0; i < n_grp; ++i) {
+        slots.state[i] = states[i];
+        slots.first[i] = first[i];
+        slots.len[i] = len[i];
+    }
+    P3_TRY(gdn_step_norm_batch_slots(slots, n_grp, h, ch, gate, beta, z, gamma, eps, y, h_k, h_v, s, xq_out))
+}
+int tk_qwen4exp_p3_kv_append_batch_slots(const void* g, void* const* slot_ss, int n_tok, int64_t qi,
+                                         const int32_t* step, int step_stride, const float* kcur, const float* vcur,
+                                         int cur_stride, void* s) {
+    if (n_tok < 1 || n_tok > KvQ8BatchSlots::kMax || slot_ss == nullptr) return 0;
+    KvQ8BatchSlots kslots;
+    for (int i = 0; i < n_tok; ++i) {
+        if (slot_ss[i] == nullptr) return 0;
+        const QsaState& sx = QST(slot_ss[i], qi);
+        if (!sx.kv_int8 || sx.kv_hybrid || sx.kv_q4 || sx.host.present()) return 0;
+        kslots.k_q[i] = sx.k_q;
+        kslots.v_q[i] = sx.v_q;
+        kslots.k_scale[i] = sx.k_scale;
+        kslots.v_scale[i] = sx.v_scale;
+        kslots.page_table[i] = sx.page_table;
+    }
+    try {
+        kv_append_q8_batch_slots(kslots, step, step_stride, kcur, vcur, cur_stride, n_tok, qsa_shapes(G(g)), s);
+        return 1;
+    } catch (const std::exception& e) {
+        g_err = e.what();
+        return -1;
+    }
+}
+int tk_qwen4exp_p3_indexer_append_mrope(const void* g, void* ss, int64_t qi, const float* raw, const int32_t* step,
+                                        const float* gamma, float eps, int32_t mrope_base, void* s) {
+    const QsaState& st = QST(ss, qi);
+    const QsaShapes sh = qsa_shapes(G(g));
+    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+    P3_TRY(native_qsa_indexer_append(raw, step, 0, gamma, eps, ib, sh, st.max_cells, rope_scaling(), s, mrope_base))
 }
 
 int tk_qwen4exp_p3_rms_norm(float* x, const float* w, int rows, int cols, float eps, int native, void* s) {

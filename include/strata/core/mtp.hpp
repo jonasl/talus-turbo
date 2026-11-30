@@ -348,6 +348,8 @@ struct Qwen4expP4MtpOps {
                    int sync, char* err, size_t err_cap) = nullptr;
     int (*set_draft_sampling)(void* user, MtpDrafter* m, const void* sampler_params) = nullptr;   // 1 done, 0 declined
     int (*set_draft_history)(void* user, MtpDrafter* m, const int32_t* tail, int64_t n_tail, int32_t next) = nullptr;
+    int (*draft_slots_batch)(void* user, MtpDrafter* m, int n_slots, const SlotDraftReq* reqs, char* err,
+                             size_t err_cap) = nullptr;
 };
 extern Qwen4expP4MtpOps g_qwen4exp_p4_mtp_ops;
 // ---- qwen4exp-p4 end

@@ -23,6 +23,7 @@ pub struct TalusNpuConfigRaw {
     pub isolate: i32,
     pub keepalive: i32,
     pub allow_unheld_fclk: i32,
+    pub kernel_name: *const c_char,
 }
 
 #[repr(C)]
@@ -49,6 +50,7 @@ pub struct NpuConfig {
     pub isolate: bool,
     pub keepalive: bool,
     pub allow_unheld_fclk: bool,
+    pub kernel_name: Option<String>,
 }
 
 impl NpuConfig {
@@ -63,6 +65,7 @@ impl NpuConfig {
             isolate: false,
             keepalive: true,
             allow_unheld_fclk: true,
+            kernel_name: None,
         }
     }
 }
@@ -98,10 +101,32 @@ pub struct NpuFns {
         *const i32,
         i32,
     ) -> i32,
+    pub register_kernel: unsafe extern "C" fn(
+        *mut talus_npu_ctx,
+        *const c_char,
+        *const c_char,
+        u32,
+        u32,
+        u32,
+        *mut c_char,
+        usize,
+    ) -> i32,
+    pub find_kernel: unsafe extern "C" fn(*const talus_npu_ctx, u32, u32, u32) -> i32,
+    pub submit_kernel: unsafe extern "C" fn(
+        *mut talus_npu_ctx,
+        i32,
+        *mut c_void,
+        i32,
+        *const i32,
+        *const i32,
+        i32,
+    ) -> i32,
     pub wait: unsafe extern "C" fn(*mut talus_npu_ctx, *mut c_void) -> i32,
     pub get_stats: unsafe extern "C" fn(*const talus_npu_ctx, *mut TalusNpuStats),
     pub check_env_safety: unsafe extern "C" fn(*mut c_char, usize) -> i32,
     pub encode_activations_f16:
+        unsafe extern "C" fn(*const u16, usize, u32, u32, u32, u32, u32, *mut c_void, *mut c_void),
+    pub encode_activations_bf16:
         unsafe extern "C" fn(*const u16, usize, u32, u32, u32, u32, u32, *mut c_void, *mut c_void),
     pub encode_weights_q8: unsafe extern "C" fn(
         *const c_void,
@@ -215,6 +240,15 @@ impl NpuFns {
                     .resolve_symbol("talus_npu_stage_stream")
                     .map_err(map_err)?,
                 submit: lib.resolve_symbol("talus_npu_submit").map_err(map_err)?,
+                register_kernel: lib
+                    .resolve_symbol("talus_npu_register_kernel")
+                    .map_err(map_err)?,
+                find_kernel: lib
+                    .resolve_symbol("talus_npu_find_kernel")
+                    .map_err(map_err)?,
+                submit_kernel: lib
+                    .resolve_symbol("talus_npu_submit_kernel")
+                    .map_err(map_err)?,
                 wait: lib.resolve_symbol("talus_npu_wait").map_err(map_err)?,
                 get_stats: lib.resolve_symbol("talus_npu_get_stats").map_err(map_err)?,
                 check_env_safety: lib
@@ -222,6 +256,9 @@ impl NpuFns {
                     .map_err(map_err)?,
                 encode_activations_f16: lib
                     .resolve_symbol("talus_npu_encode_activations_f16")
+                    .map_err(map_err)?,
+                encode_activations_bf16: lib
+                    .resolve_symbol("talus_npu_encode_activations_bf16")
                     .map_err(map_err)?,
                 encode_weights_q8: lib
                     .resolve_symbol("talus_npu_encode_weights_q8")
@@ -274,6 +311,15 @@ impl NpuContext {
         let ci = CString::new(cfg.insts_path.as_str()).map_err(|e| CoreError::InvalidArgument {
             reason: e.to_string(),
         })?;
+        let ck = cfg
+            .kernel_name
+            .as_deref()
+            .map(|s| {
+                CString::new(s).map_err(|e| CoreError::InvalidArgument {
+                    reason: e.to_string(),
+                })
+            })
+            .transpose()?;
         let mut raw = TalusNpuConfigRaw {
             xclbin_path: cx.as_ptr(),
             insts_path: ci.as_ptr(),
@@ -284,6 +330,7 @@ impl NpuContext {
             isolate: i32::from(cfg.isolate),
             keepalive: i32::from(cfg.keepalive),
             allow_unheld_fclk: i32::from(cfg.allow_unheld_fclk),
+            kernel_name: ck.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         };
         let mut ctx: *mut talus_npu_ctx = std::ptr::null_mut();
         let mut err = [0 as c_char; 512];
@@ -343,6 +390,155 @@ impl NpuContext {
         Ok(id)
     }
 
+    pub fn host_ptr(&self, buf_id: i32) -> *mut c_void {
+        unsafe { (self.fns.host_ptr)(self.ctx, buf_id) }
+    }
+
+    pub fn device_ptr(&self, buf_id: i32) -> *mut c_void {
+        unsafe { (self.fns.device_ptr)(self.ctx, buf_id) }
+    }
+
+    pub fn staged_ptr(&self, buf_id: i32) -> *mut c_void {
+        unsafe { (self.fns.staged_ptr)(self.ctx, buf_id) }
+    }
+
+    pub fn finalize_weights(&self, buf_id: i32) {
+        unsafe { (self.fns.finalize_weights)(self.ctx, buf_id) };
+    }
+
+    pub fn stage_stream(&self) -> *mut c_void {
+        unsafe { (self.fns.stage_stream)(self.ctx) }
+    }
+
+    pub fn register_kernel(
+        &self,
+        kernel_name: &str,
+        insts_path: &str,
+        tokens: u32,
+        k: u32,
+        n: u32,
+    ) -> Result<i32> {
+        let ck = CString::new(kernel_name).map_err(|e| CoreError::InvalidArgument {
+            reason: e.to_string(),
+        })?;
+        let ci = CString::new(insts_path).map_err(|e| CoreError::InvalidArgument {
+            reason: e.to_string(),
+        })?;
+        let mut err = [0 as c_char; 256];
+        let kid = unsafe {
+            (self.fns.register_kernel)(
+                self.ctx,
+                ck.as_ptr(),
+                ci.as_ptr(),
+                tokens,
+                k,
+                n,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if kid < 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(CoreError::CapabilityRefused {
+                arch: "xdna2".to_string(),
+                reason: if msg.is_empty() {
+                    format!("talus_npu_register_kernel failed for {kernel_name}")
+                } else {
+                    msg
+                },
+            });
+        }
+        Ok(kid)
+    }
+
+    pub fn find_kernel(&self, tokens: u32, k: u32, n: u32) -> Option<i32> {
+        let kid = unsafe { (self.fns.find_kernel)(self.ctx, tokens, k, n) };
+        (kid >= 0).then_some(kid)
+    }
+
+    /// # Safety
+    /// `ready_stream`, if non-null, must be a valid `hipStream_t` handle.
+    pub unsafe fn submit(
+        &self,
+        ready_stream: *mut c_void,
+        a_id: i32,
+        b_ids: &[i32],
+        c_ids: &[i32],
+    ) -> Result<()> {
+        if b_ids.len() != c_ids.len() {
+            return Err(CoreError::InvalidArgument {
+                reason: "npu submit: b_ids and c_ids length mismatch".to_string(),
+            });
+        }
+        let ok = unsafe {
+            (self.fns.submit)(
+                self.ctx,
+                ready_stream,
+                a_id,
+                b_ids.as_ptr(),
+                c_ids.as_ptr(),
+                b_ids.len() as i32,
+            )
+        };
+        if ok == 0 {
+            return Err(CoreError::KernelError {
+                code: -1,
+                message: "talus_npu_submit failed".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// `ready_stream`, if non-null, must be a valid `hipStream_t` handle.
+    pub unsafe fn submit_kernel(
+        &self,
+        kernel_id: i32,
+        ready_stream: *mut c_void,
+        a_id: i32,
+        b_ids: &[i32],
+        c_ids: &[i32],
+    ) -> Result<()> {
+        if b_ids.len() != c_ids.len() {
+            return Err(CoreError::InvalidArgument {
+                reason: "npu submit_kernel: b_ids and c_ids length mismatch".to_string(),
+            });
+        }
+        let ok = unsafe {
+            (self.fns.submit_kernel)(
+                self.ctx,
+                kernel_id,
+                ready_stream,
+                a_id,
+                b_ids.as_ptr(),
+                c_ids.as_ptr(),
+                b_ids.len() as i32,
+            )
+        };
+        if ok == 0 {
+            return Err(CoreError::KernelError {
+                code: -1,
+                message: "talus_npu_submit_kernel failed".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// `consumer_stream`, if non-null, must be a valid `hipStream_t` handle.
+    pub unsafe fn wait(&self, consumer_stream: *mut c_void) -> Result<()> {
+        let ok = unsafe { (self.fns.wait)(self.ctx, consumer_stream) };
+        if ok == 0 {
+            return Err(CoreError::KernelError {
+                code: -1,
+                message: "talus_npu_wait failed".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn stats(&self) -> TalusNpuStats {
         let mut s = TalusNpuStats::default();
         unsafe { (self.fns.get_stats)(self.ctx, &mut s) };
@@ -372,9 +568,18 @@ pub const fn v8bfp16ebs8_bytes(rows: usize, cols: usize) -> usize {
     (rows * cols / 8) * 9
 }
 
-/// Resolve default `final_4096x2560x1024_128x64x128.xclbin` and instruction paths from `dir`.
+/// Resolve NPU `.xclbin` and default `4096x2560x1024` instruction paths from `dir`,
+/// preferring multi-kernel `talus_npu_aie2p.xclbin` + `insts_4096x2560x1024.bin`.
 pub fn default_kernel_paths(dir: impl AsRef<Path>) -> (String, String) {
     let d = dir.as_ref();
+    let multi_x = d.join("talus_npu_aie2p.xclbin");
+    let multi_i = d.join("insts_4096x2560x1024.bin");
+    if multi_x.exists() && multi_i.exists() {
+        return (
+            multi_x.to_string_lossy().into_owned(),
+            multi_i.to_string_lossy().into_owned(),
+        );
+    }
     (
         d.join("final_4096x2560x1024_128x64x128.xclbin")
             .to_string_lossy()
@@ -383,6 +588,14 @@ pub fn default_kernel_paths(dir: impl AsRef<Path>) -> (String, String) {
             .to_string_lossy()
             .into_owned(),
     )
+}
+
+/// Resolve the instruction path for a multi-kernel `(tokens, k, n)` tile in `dir`.
+pub fn multi_kernel_insts_path(dir: impl AsRef<Path>, tokens: u32, k: u32, n: u32) -> String {
+    dir.as_ref()
+        .join(format!("insts_{tokens}x{k}x{n}.bin"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -406,6 +619,7 @@ mod tests {
         assert!(!cfg.isolate);
         assert!(cfg.keepalive);
         assert!(cfg.allow_unheld_fclk);
+        assert!(cfg.kernel_name.is_none());
     }
 
     #[test]
@@ -413,6 +627,10 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<TalusNpuStats>(),
             3 * std::mem::size_of::<u64>() + 4 * std::mem::size_of::<f64>()
+        );
+        assert_eq!(
+            std::mem::size_of::<TalusNpuConfigRaw>(),
+            3 * std::mem::size_of::<*const c_char>() + 4 * 4 + 3 * 4 + 4
         );
     }
 

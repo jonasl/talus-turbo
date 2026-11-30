@@ -523,8 +523,8 @@ impl<'a> WindowRecorder<'a> {
         if t < 1 || (t as i64) > v.max_t || t > 8 {
             return Some("window size outside 1..8");
         }
-        if v.batch_rec != 0 {
-            return Some("batch window");
+        if v.batch_rec != 0 && (v.brow.is_null() || v.slots.is_null() || v.n_slots <= 0) {
+            return Some("batch window without slot table");
         }
         if v.lb != 0 || v.le != v.n_layers || v.has_hand_in != 0 {
             return Some("layer-split stage");
@@ -625,6 +625,37 @@ impl<'a> WindowRecorder<'a> {
     #[inline]
     fn rt_row(&self, t: i64) -> *mut f32 {
         pf(self.v.r, t * self.v.hc * self.v.n_embd)
+    }
+
+    #[inline]
+    fn slot_idx(&self, t: i64) -> usize {
+        if self.v.batch_rec == 0 {
+            0
+        } else {
+            unsafe { *self.v.brow.add(t as usize) as usize }
+        }
+    }
+
+    #[inline]
+    fn slot_ss(&self, t: i64) -> *mut c_void {
+        if self.v.batch_rec == 0 {
+            self.v.ss
+        } else {
+            let s = self.slot_idx(t);
+            debug_assert!(s < self.v.n_slots as usize);
+            unsafe { *self.v.slots.add(s) }
+        }
+    }
+
+    #[inline]
+    fn slot_info(&self, ss: *mut c_void, gi: i64) -> Result<(*mut f32, *mut f32), String> {
+        let mut ple_hist: *mut f32 = std::ptr::null_mut();
+        let mut gdn_state: *mut f32 = std::ptr::null_mut();
+        ck!(
+            self,
+            (self.f.slot_info)(ss, gi, self.v.gdn_floats, &mut ple_hist, &mut gdn_state)
+        );
+        Ok((ple_hist, gdn_state))
     }
 
     /// The window's inputs from mapped staging, and the embeddings broadcast to the hc streams.
@@ -981,7 +1012,11 @@ impl<'a> WindowRecorder<'a> {
                         )
                     );
                 }
-                let hist = v.ple_hist;
+                let hist = if v.batch_rec != 0 {
+                    self.slot_info(self.slot_ss(t), 0)?.0
+                } else {
+                    v.ple_hist
+                };
                 if ple_batch_kv {
                     ck!(
                         self,
@@ -1055,7 +1090,56 @@ impl<'a> WindowRecorder<'a> {
         }
         let fuse_ab = e.fuse_convab && v.batch_rec == 0 && v.prof_on == 0;
         self.mm(il_ready, w.qkv_type, w.qkv, pf(qkv, tb * c), nn, c, n)?;
-        if fuse_ab {
+        if v.batch_rec != 0 {
+            let conv_off = v.state_size * v.v_heads * v.state_size;
+            let mut hists = [std::ptr::null::<f32>(); 8];
+            let mut local_t = [0u8; 8];
+            let mut t = tb;
+            while t < te {
+                let first = t;
+                let s0 = self.slot_idx(first);
+                while t < te && self.slot_idx(t) == s0 {
+                    t += 1;
+                }
+                let (_, stx) = self.slot_info(self.slot_ss(first), gi)?;
+                let cx = pc(stx, conv_off);
+                for k in first..t {
+                    hists[(k - tb) as usize] = cx;
+                    local_t[(k - tb) as usize] = (k - first) as u8;
+                }
+            }
+            ck!(
+                self,
+                (f.gdn_conv_l2_batch_slots)(
+                    hists.as_ptr(),
+                    local_t.as_ptr(),
+                    n,
+                    pf(qkv, tb * c),
+                    w.conv1d,
+                    pf(hb, tb * c),
+                    c as c_int,
+                    (2 * hk) as c_int,
+                    v.eps,
+                    cs
+                )
+            );
+            ck!(
+                self,
+                (f.gdn_ab_multi)(
+                    xm,
+                    w.alpha,
+                    w.beta,
+                    w.dt,
+                    w.ssm_a,
+                    pf(gate, tb * hv),
+                    pf(beta, tb * hv),
+                    nn as c_int,
+                    hv as c_int,
+                    n,
+                    cs
+                )
+            );
+        } else if fuse_ab {
             ck!(
                 self,
                 (f.gdn_conv_ab_multi)(
@@ -1127,28 +1211,69 @@ impl<'a> WindowRecorder<'a> {
         } else {
             std::ptr::null_mut()
         };
-        ck!(
-            self,
-            (f.gdn_step_norm_multi)(
-                state,
-                hb,
-                c as c_int,
-                gate,
-                beta,
-                v.z,
-                w.ssm_norm,
-                v.eps,
-                v.y,
-                hk as c_int,
-                hv as c_int,
-                te as c_int,
-                n_keep,
-                tb as c_int,
-                xq_out,
-                cs
-            )
-        );
-        if !e.qfuse || v.batch_rec != 0 {
+        if v.batch_rec != 0 {
+            let mut states = [std::ptr::null_mut::<f32>(); 8];
+            let mut firsts = [0u8; 8];
+            let mut lens = [0u8; 8];
+            let mut n_grp = 0usize;
+            let mut t = tb;
+            while t < te {
+                let first = t;
+                let s0 = self.slot_idx(first);
+                while t < te && self.slot_idx(t) == s0 {
+                    t += 1;
+                }
+                let (_, stx) = self.slot_info(self.slot_ss(first), gi)?;
+                states[n_grp] = stx;
+                firsts[n_grp] = (first - tb) as u8;
+                lens[n_grp] = (t - first) as u8;
+                n_grp += 1;
+            }
+            ck!(
+                self,
+                (f.gdn_step_norm_batch_slots)(
+                    states.as_ptr(),
+                    firsts.as_ptr(),
+                    lens.as_ptr(),
+                    n_grp as c_int,
+                    pf(hb, tb * c),
+                    c as c_int,
+                    pf(gate, tb * hv),
+                    pf(beta, tb * hv),
+                    pf(v.z, tb * zv),
+                    w.ssm_norm,
+                    v.eps,
+                    pf(v.y, tb * zv),
+                    hk as c_int,
+                    hv as c_int,
+                    xq_out,
+                    cs
+                )
+            );
+        } else {
+            ck!(
+                self,
+                (f.gdn_step_norm_multi)(
+                    state,
+                    hb,
+                    c as c_int,
+                    gate,
+                    beta,
+                    v.z,
+                    w.ssm_norm,
+                    v.eps,
+                    v.y,
+                    hk as c_int,
+                    hv as c_int,
+                    te as c_int,
+                    n_keep,
+                    tb as c_int,
+                    xq_out,
+                    cs
+                )
+            );
+        }
+        if !e.qfuse {
             ck!(
                 self,
                 (f.quantize_q8_1)(pf(v.y, tb * zv), v.xq.cast(), zv as c_int, n, cs)
@@ -1334,46 +1459,130 @@ impl<'a> WindowRecorder<'a> {
             );
         }
         let ts = (v.idx_block - 1) * id;
-        if grp == 0 {
+        if v.batch_rec != 0 {
+            for t in tb..te {
+                let s0 = self.slot_idx(t);
+                if t == tb || s0 != self.slot_idx(t - 1) {
+                    let mut qv: TkP3QsaView = unsafe { std::mem::zeroed() };
+                    ck!(self, (f.qsa_view)(self.slot_ss(t), qi, &mut qv));
+                    ck!(
+                        self,
+                        (f.copy_from_mapped)(
+                            pf(v.tail_snap_b, (s0 as i64 * v.n_qsa_layers + qi) * ts),
+                            qv.idx_tail,
+                            ts,
+                            cs
+                        )
+                    );
+                }
+            }
+        } else if grp == 0 {
             ck!(
                 self,
                 (f.copy_from_mapped)(pf(v.tail_snap, qi * ts), st.idx_tail, ts, cs)
             );
         }
         let batch_steps = e.dec_batch && !e.no_batch_kv && v.batch_rec == 0;
-        ck!(
-            self,
-            (f.kv_append)(
-                v.g,
-                v.ss,
-                qi,
-                pf(v.step, tb * sc),
-                sc as c_int,
-                pf(v.kcur, tb * nkv * hd),
-                pf(v.vcur, tb * nkv * hd),
-                (nkv * hd) as c_int,
-                n,
-                batch_steps as c_int,
-                cs
-            )
-        );
-        ck!(
-            self,
-            (f.indexer_append)(
-                v.g,
-                v.ss,
-                qi,
-                pf(idx_raw, tb * id),
-                id,
-                pf(v.step, tb * sc + sp),
-                sc as c_int,
-                n,
-                batch_steps as c_int,
-                w.ik_norm,
-                v.eps,
-                cs
-            )
-        );
+        if v.batch_rec != 0 {
+            let mut slot_arr = [std::ptr::null_mut::<c_void>(); 8];
+            for t in tb..te {
+                slot_arr[(t - tb) as usize] = self.slot_ss(t);
+            }
+            let batched_kv = if !e.no_batch_kv && n <= 8 {
+                ck!(
+                    self,
+                    (f.kv_append_batch_slots)(
+                        v.g,
+                        slot_arr.as_ptr(),
+                        n,
+                        qi,
+                        pf(v.step, tb * sc),
+                        sc as c_int,
+                        pf(v.kcur, tb * nkv * hd),
+                        pf(v.vcur, tb * nkv * hd),
+                        (nkv * hd) as c_int,
+                        cs
+                    )
+                ) > 0
+            } else {
+                false
+            };
+            if !batched_kv {
+                for t in tb..te {
+                    ck!(
+                        self,
+                        (f.kv_append)(
+                            v.g,
+                            self.slot_ss(t),
+                            qi,
+                            pf(v.step, t * sc),
+                            sc as c_int,
+                            pf(v.kcur, t * nkv * hd),
+                            pf(v.vcur, t * nkv * hd),
+                            (nkv * hd) as c_int,
+                            1,
+                            0,
+                            cs
+                        )
+                    );
+                }
+            }
+            for t in tb..te {
+                let mrope_base = if v.mrope_stride > 0 {
+                    ((self.slot_idx(t) as i64 + 1) * v.mrope_stride) as i32
+                } else {
+                    0
+                };
+                ck!(
+                    self,
+                    (f.indexer_append_mrope)(
+                        v.g,
+                        self.slot_ss(t),
+                        qi,
+                        pf(idx_raw, t * id),
+                        pf(v.step, t * sc + sp),
+                        w.ik_norm,
+                        v.eps,
+                        mrope_base,
+                        cs
+                    )
+                );
+            }
+        } else {
+            ck!(
+                self,
+                (f.kv_append)(
+                    v.g,
+                    v.ss,
+                    qi,
+                    pf(v.step, tb * sc),
+                    sc as c_int,
+                    pf(v.kcur, tb * nkv * hd),
+                    pf(v.vcur, tb * nkv * hd),
+                    (nkv * hd) as c_int,
+                    n,
+                    batch_steps as c_int,
+                    cs
+                )
+            );
+            ck!(
+                self,
+                (f.indexer_append)(
+                    v.g,
+                    v.ss,
+                    qi,
+                    pf(idx_raw, tb * id),
+                    id,
+                    pf(v.step, tb * sc + sp),
+                    sc as c_int,
+                    n,
+                    batch_steps as c_int,
+                    w.ik_norm,
+                    v.eps,
+                    cs
+                )
+            );
+        }
         self.mm(
             il_ready,
             w.q_type,
@@ -1487,55 +1696,116 @@ impl<'a> WindowRecorder<'a> {
             }
         }
         let (mb, cap) = (v.max_blocks, v.cap);
-        let steps = pf(v.step, tb * sc);
-        ck!(
-            self,
-            (f.qsa_block_scores)(
-                v.g,
-                v.ss,
-                qi,
-                pf(v.qidx, tb * iq * id),
-                steps,
-                n as i64,
-                mb,
-                pf(v.scores, tb * mb),
-                cs
-            )
-        );
-        ck!(
-            self,
-            (f.qsa_block_topk)(
-                v.g,
-                pf(v.scores, tb * mb),
-                steps,
-                n as i64,
-                mb,
-                cap,
-                pf(v.sel, tb * cap),
-                cs
-            )
-        );
-        // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-        ck!(
-            self,
-            (f.qsa_kv_resolve)(v.g, v.ss, qi, pf(v.sel, tb * cap), steps, n as i64, cap, cs)
-        );
-        ck!(
-            self,
-            (f.qsa_attn)(
-                v.g,
-                v.ss,
-                qi,
-                pf(v.qcur, tb * nh * hd),
-                pf(v.sel, tb * cap),
-                steps,
-                cap,
-                pf(v.attn_scratch, tb * v.attn_scratch_floats),
-                pf(v.attn, tb * nh * hd),
-                n as i64,
-                cs
-            )
-        );
+        if v.batch_rec != 0 {
+            let mut t = tb;
+            while t < te {
+                let first = t;
+                let s0 = self.slot_idx(first);
+                while t < te && self.slot_idx(t) == s0 {
+                    t += 1;
+                }
+                let gn = t - first;
+                let sx = self.slot_ss(first);
+                let steps_f = pf(v.step, first * sc);
+                ck!(
+                    self,
+                    (f.qsa_block_scores)(
+                        v.g,
+                        sx,
+                        qi,
+                        pf(v.qidx, first * iq * id),
+                        steps_f,
+                        gn,
+                        mb,
+                        pf(v.scores, first * mb),
+                        cs
+                    )
+                );
+                ck!(
+                    self,
+                    (f.qsa_block_topk)(
+                        v.g,
+                        pf(v.scores, first * mb),
+                        steps_f,
+                        gn,
+                        mb,
+                        cap,
+                        pf(v.sel, first * cap),
+                        cs
+                    )
+                );
+                ck!(
+                    self,
+                    (f.qsa_kv_resolve)(v.g, sx, qi, pf(v.sel, first * cap), steps_f, gn, cap, cs)
+                );
+                ck!(
+                    self,
+                    (f.qsa_attn)(
+                        v.g,
+                        sx,
+                        qi,
+                        pf(v.qcur, first * nh * hd),
+                        pf(v.sel, first * cap),
+                        steps_f,
+                        cap,
+                        pf(v.attn_scratch, first * v.attn_scratch_floats),
+                        pf(v.attn, first * nh * hd),
+                        gn,
+                        cs
+                    )
+                );
+            }
+        } else {
+            let steps = pf(v.step, tb * sc);
+            ck!(
+                self,
+                (f.qsa_block_scores)(
+                    v.g,
+                    v.ss,
+                    qi,
+                    pf(v.qidx, tb * iq * id),
+                    steps,
+                    n as i64,
+                    mb,
+                    pf(v.scores, tb * mb),
+                    cs
+                )
+            );
+            ck!(
+                self,
+                (f.qsa_block_topk)(
+                    v.g,
+                    pf(v.scores, tb * mb),
+                    steps,
+                    n as i64,
+                    mb,
+                    cap,
+                    pf(v.sel, tb * cap),
+                    cs
+                )
+            );
+            // KV streaming: the n selections' blocks resident (device-side, inside the graph)
+            ck!(
+                self,
+                (f.qsa_kv_resolve)(v.g, v.ss, qi, pf(v.sel, tb * cap), steps, n as i64, cap, cs)
+            );
+            ck!(
+                self,
+                (f.qsa_attn)(
+                    v.g,
+                    v.ss,
+                    qi,
+                    pf(v.qcur, tb * nh * hd),
+                    pf(v.sel, tb * cap),
+                    steps,
+                    cap,
+                    pf(v.attn_scratch, tb * v.attn_scratch_floats),
+                    pf(v.attn, tb * nh * hd),
+                    n as i64,
+                    cs
+                )
+            );
+        }
         if st.kv_rot != 0 || st.kv_hybrid != 0 {
             ck!(
                 self,

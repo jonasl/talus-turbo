@@ -2209,6 +2209,15 @@ cudaGraphExec_t MtpDrafter::capture_batch_step(int j, int n_slots, const int* sl
 
 bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::string& err) {
     if (n_slots < 1 || n_slots > strata::kernels::kVerifyMaxTBase) { err = "mtp batch: slot count out of range"; return false; }
+    if (g_qwen4exp_p4_mtp_ops.draft_slots_batch != nullptr) {   // ---- qwen4exp-p4
+        char eb[512] = "";
+        const int rc = g_qwen4exp_p4_mtp_ops.draft_slots_batch(
+            g_qwen4exp_p4_mtp_ops.user, this, n_slots, reqs, eb, sizeof eb);
+        if (rc != 0) {
+            if (rc < 0) err = eb;
+            return rc > 0;
+        }
+    }
     const OnDevice on_device(device_);
     if (!ensure_batch_buffers(err)) return false;
     int S_front = 0, max_steps = 0;

@@ -1055,6 +1055,12 @@ pub struct TkP3WindowView {
     pub ple_w_value_bf16: *const u16,
     pub ple_w_key_native: *const c_void,
     pub ple_w_key_native_type: i32,
+    pub mrope_stride: i64,
+    pub tail_snap_b: *mut f32,
+    pub brow: *const i32,
+    pub slots: *const *mut c_void,
+    pub n_slots: i32,
+    pub pad_b0: i32,
 }
 
 /// Mirror of `tk_qwen4exp_p3_qsa_view_t`.
@@ -1239,6 +1245,11 @@ p3_fns! {
     gdn_conv_ab_multi: fn(*const f32, *const f32, *const f32, *mut f32, c_int, c_int, c_float, c_int, c_int, c_int, *const f32, *const u16, *const u16, *const f32, *const f32, *mut f32, *mut f32, c_int, c_int, S) -> c_int;
     gdn_conv_l2_multi: fn(*const f32, *const f32, *const f32, *mut f32, c_int, c_int, c_float, c_int, c_int, c_int, S) -> c_int;
     gdn_step_norm_multi: fn(*mut f32, *const f32, c_int, *const f32, *const f32, *const f32, *const f32, c_float, *mut f32, c_int, c_int, c_int, *const i32, c_int, *mut c_void, S) -> c_int;
+    slot_info: fn(*mut c_void, i64, i64, *mut *mut f32, *mut *mut f32) -> c_int;
+    gdn_conv_l2_batch_slots: fn(*const *const f32, *const u8, c_int, *const f32, *const f32, *mut f32, c_int, c_int, c_float, S) -> c_int;
+    gdn_step_norm_batch_slots: fn(*const *mut f32, *const u8, *const u8, c_int, *const f32, c_int, *const f32, *const f32, *const f32, *const f32, c_float, *mut f32, c_int, c_int, *mut c_void, S) -> c_int;
+    kv_append_batch_slots: fn(*const c_void, *const *mut c_void, c_int, i64, *const i32, c_int, *const f32, *const f32, c_int, S) -> c_int;
+    indexer_append_mrope: fn(*const c_void, *mut c_void, i64, *const f32, *const i32, *const f32, c_float, i32, S) -> c_int;
     rms_norm: fn(*mut f32, *const f32, c_int, c_int, c_float, c_int, S) -> c_int;
     rope: fn(*mut f32, c_int, c_int, c_int, *const i32, *const f32, *const f32, c_int, S) -> c_int;
     rms_norm_rope: fn(*const f32, c_int, *const f32, *mut f32, c_int, c_int, c_int, c_float, *const i32, S) -> c_int;

@@ -867,6 +867,41 @@ int tk_qwen4exp_p4_k_indexer_append(void* ver, const float* raw, const int32_t* 
                                     char* err, size_t err_cap);
 // ---- phase 2b: every Verifier::run / commit and MtpDrafter::draft / prefill to the Rust plane (TALUS_FN_RUST=1):
 // installed once from Rust; the C++ entry points call these first (1 done, 0 declined: the C++ body runs, -1 failed).
+typedef struct tk_qwen4exp_p4_slot_draft_req {
+    int32_t slot;
+    void* slot_mtp;
+    const float* r_rows;
+    const int32_t* tokens;
+    int64_t p;
+    int32_t keep;
+    int32_t max_drafts;
+    float min_p;
+    int32_t* drafts;
+    int32_t* n_drafts;
+} tk_qwen4exp_p4_slot_draft_req_t;
+
+typedef struct tk_qwen4exp_p4_mtp_batch_view {
+    void* mtp;
+    int32_t device;
+    int32_t n_head;
+    int64_t hcn;
+    void* stream;
+    float* rin;
+    int32_t* h_tok;
+    int32_t* b_h_step;
+    int32_t* b_h_pos;
+    int32_t* b_h_row;
+    int32_t* b_h_out;
+    float* b_h_prob;
+    double* ms_draft;
+    int64_t* rounds;
+    const int64_t* max_cells;
+    int32_t mrope_offset;
+    void* ple_ss;
+    int32_t* ple_prev;
+    int32_t ple_on;
+} tk_qwen4exp_p4_mtp_batch_view_t;
+
 typedef struct tk_qwen4exp_p4_ops {
     void* user;
     int (*ver_run)(void* user, void* ver, int t, const int32_t* tokens, int64_t pos0, void* pool, void* pool_user,
@@ -880,10 +915,17 @@ typedef struct tk_qwen4exp_p4_ops {
     int (*ver_copy_logits)(void* user, const void* ver, int t, float* host);   // 1 / 0 as copy_logits, -1 declined
     int (*mtp_set_draft_sampling)(void* user, void* mtp, const void* sampler_params);
     int (*mtp_set_draft_history)(void* user, void* mtp, const int32_t* tail, int64_t n_tail, int32_t next);
+    int (*mtp_draft_slots_batch)(void* user, void* mtp, int n_slots, const tk_qwen4exp_p4_slot_draft_req_t* reqs,
+                                 char* err, size_t err_cap);
 } tk_qwen4exp_p4_ops_t;
 void tk_qwen4exp_p4_install(const tk_qwen4exp_p4_ops_t* ops);   // null: uninstall
 int tk_qwen4exp_p4_ver_view_of(void* ver, tk_qwen4exp_p4_ver_view_t* out);
 int tk_qwen4exp_p4_mtp_view_of(void* mtp, tk_qwen4exp_p4_mtp_view_t* out);
+int tk_qwen4exp_p4_mtp_batch_view(void* mtp, int ensure_bufs, tk_qwen4exp_p4_mtp_batch_view_t* out, char* err,
+                                  size_t err_cap);
+int tk_qwen4exp_p4_mtp_batch_prepare(void* mtp, int s_front, int n_slots, const int32_t* slot_ids,
+                                     void* const* slot_mtps, const int32_t* keeps, int max_steps, void** out_round,
+                                     void** out_steps, char* err, size_t err_cap);
 typedef struct tk_qwen4exp_p4_mtp_pf_view {
     int32_t* tok; int32_t* step; int32_t* pos; float* rin;   // device inputs of the prefill graphs
     int64_t window; const int64_t* prompt_len; double* ms_prefill;
@@ -1030,6 +1072,12 @@ typedef struct tk_qwen4exp_p3_window_view {
     const int32_t* d_res; const uint8_t* cache_base; int64_t blob;
     float *ple_key, *ple_val;
     const uint16_t *ple_w_key_bf16, *ple_w_value_bf16; const void* ple_w_key_native; int32_t ple_w_key_native_type;
+    int64_t mrope_stride;
+    float* tail_snap_b;
+    const int32_t* brow;
+    void* const* slots;
+    int32_t n_slots;
+    int32_t pad_b0;
 } tk_qwen4exp_p3_window_view_t;
 
 typedef struct tk_qwen4exp_p3_qsa_view {
@@ -1113,6 +1161,11 @@ int tk_qwen4exp_p3_gdn_ab_multi(const float* x, const uint16_t* wa, const uint16
 int tk_qwen4exp_p3_gdn_conv_ab_multi(const float* hist, const float* qkv, const float* conv_w, float* h, int ch, int qk_heads, float eps, int n, int tb, int commit, const float* x, const uint16_t* wa, const uint16_t* wb, const float* dt, const float* sa, float* gate, float* beta, int n_embd, int h_v, void* s);
 int tk_qwen4exp_p3_gdn_conv_l2_multi(const float* hist, const float* qkv, const float* conv_w, float* h, int ch, int qk_heads, float eps, int n, int tb, int commit, void* s);
 int tk_qwen4exp_p3_gdn_step_norm_multi(float* state, const float* h, int ch, const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n, const int32_t* n_keep, int tb, void* xq_out, void* s);
+int tk_qwen4exp_p3_slot_info(void* ss, int64_t gi, int64_t gdn_floats, float** out_ple_hist, float** out_gdn_state);
+int tk_qwen4exp_p3_gdn_conv_l2_batch_slots(const float* const* hists, const uint8_t* local_t, int n_tok, const float* qkv, const float* conv_w, float* h, int ch, int qk_heads, float eps, void* s);
+int tk_qwen4exp_p3_gdn_step_norm_batch_slots(float* const* states, const uint8_t* first, const uint8_t* len, int n_grp, const float* h, int ch, const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* xq_out, void* s);
+int tk_qwen4exp_p3_kv_append_batch_slots(const void* g, void* const* slot_ss, int n_tok, int64_t qi, const int32_t* step, int step_stride, const float* kcur, const float* vcur, int cur_stride, void* s);
+int tk_qwen4exp_p3_indexer_append_mrope(const void* g, void* ss, int64_t qi, const float* raw, const int32_t* step, const float* gamma, float eps, int32_t mrope_base, void* s);
 int tk_qwen4exp_p3_rms_norm(float* x, const float* w, int rows, int cols, float eps, int native, void* s);
 int tk_qwen4exp_p3_rope(float* x, int rows, int cols, int n_rot, const int32_t* pos, const float* cos_tab, const float* sin_tab, int native, void* s);
 int tk_qwen4exp_p3_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out, int rows, int head_dim, int n_rot, float eps, const int32_t* pos, void* s);

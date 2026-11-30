@@ -44,7 +44,7 @@ use hip_sys::{
     hipErrorNotReady, hipError_t, hipEventRecord, hipEventSynchronize, hipEvent_t,
     hipGetErrorString, hipGetLastError, hipGraphExec_t, hipGraphLaunch, hipMalloc, hipMemcpy,
     hipMemcpyAsync, hipMemcpyDeviceToDevice, hipMemcpyDeviceToHost, hipMemcpyHostToDevice,
-    hipStreamQuery, hipStreamSynchronize, hipStream_t, hipSuccess,
+    hipSetDevice, hipStreamQuery, hipStreamSynchronize, hipStream_t, hipSuccess,
 };
 
 use crate::qwen4exp::ffi::{load_sym_from, Qwen4ExpKernels, TkQwen4ExpGenCtx, TkQwen4ExpServeCtx};
@@ -240,6 +240,45 @@ pub struct TkP4MtpView {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct TkP4SlotDraftReq {
+    pub slot: i32,
+    pub slot_mtp: *mut c_void,
+    pub r_rows: *const f32,
+    pub tokens: *const i32,
+    pub p: i64,
+    pub keep: i32,
+    pub max_drafts: i32,
+    pub min_p: f32,
+    pub drafts: *mut i32,
+    pub n_drafts: *mut i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TkP4MtpBatchView {
+    pub mtp: *mut c_void,
+    pub device: i32,
+    pub n_head: i32,
+    pub hcn: i64,
+    pub stream: *mut c_void,
+    pub rin: *mut f32,
+    pub h_tok: *mut i32,
+    pub b_h_step: *mut i32,
+    pub b_h_pos: *mut i32,
+    pub b_h_row: *mut i32,
+    pub b_h_out: *mut i32,
+    pub b_h_prob: *mut f32,
+    pub ms_draft: *mut f64,
+    pub rounds: *mut i64,
+    pub max_cells: *const i64,
+    pub mrope_offset: i32,
+    pub ple_ss: *mut c_void,
+    pub ple_prev: *mut i32,
+    pub ple_on: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct TkP4CaptureView {
     pub exec: *mut *mut c_void,
     pub exec_nr: *mut *mut c_void,
@@ -419,6 +458,21 @@ type FnProgress = unsafe extern "C" fn(*const c_char, i64, c_int);
 type FnCapView = unsafe extern "C" fn(*mut c_void, *mut TkP4CaptureView) -> c_int;
 type FnVerViewOf = unsafe extern "C" fn(*mut c_void, *mut TkP4VerView) -> c_int;
 type FnMtpViewOf = unsafe extern "C" fn(*mut c_void, *mut TkP4MtpView) -> c_int;
+type FnMtpBatchView =
+    unsafe extern "C" fn(*mut c_void, c_int, *mut TkP4MtpBatchView, *mut c_char, usize) -> c_int;
+type FnMtpBatchPrepare = unsafe extern "C" fn(
+    *mut c_void,
+    c_int,
+    c_int,
+    *const i32,
+    *const *mut c_void,
+    *const i32,
+    c_int,
+    *mut *mut c_void,
+    *mut *mut c_void,
+    *mut c_char,
+    usize,
+) -> c_int;
 type FnMtpPfView = unsafe extern "C" fn(*mut c_void, *mut TkP4MtpPfView) -> c_int;
 type FnMtpPrefillGraph =
     unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut *mut c_void, *mut c_char, usize) -> c_int;
@@ -667,6 +721,8 @@ struct P4Ffi {
     k_idx: FnKIdx,
     ver_view_of: FnVerViewOf,
     mtp_view_of: FnMtpViewOf,
+    mtp_batch_view: FnMtpBatchView,
+    mtp_batch_prepare: FnMtpBatchPrepare,
     mtp_pf_view: FnMtpPfView,
     mtp_prefill_graph: FnMtpPrefillGraph,
     mtp_pf_upload: FnMtpPfUpload,
@@ -734,6 +790,8 @@ fn p4_ffi(kernels: &Qwen4ExpKernels) -> Option<&'static P4Ffi> {
                     k_idx: load_sym_from(h, "tk_qwen4exp_p4_k_indexer_append")?,
                     ver_view_of: load_sym_from(h, "tk_qwen4exp_p4_ver_view_of")?,
                     mtp_view_of: load_sym_from(h, "tk_qwen4exp_p4_mtp_view_of")?,
+                    mtp_batch_view: load_sym_from(h, "tk_qwen4exp_p4_mtp_batch_view")?,
+                    mtp_batch_prepare: load_sym_from(h, "tk_qwen4exp_p4_mtp_batch_prepare")?,
                     mtp_pf_view: load_sym_from(h, "tk_qwen4exp_p4_mtp_pf_view")?,
                     mtp_prefill_graph: load_sym_from(h, "tk_qwen4exp_p4_mtp_prefill_graph")?,
                     mtp_pf_upload: load_sym_from(h, "tk_qwen4exp_p4_mtp_pf_upload")?,
@@ -2866,6 +2924,249 @@ impl RustMtp {
         Ok(n)
     }
 
+    pub unsafe fn draft_slots_batch(&mut self, reqs: &[TkP4SlotDraftReq]) -> Result<(), String> {
+        const K_BATCH_MAX: usize = 8;
+        let n_slots = reqs.len();
+        if n_slots < 1 || n_slots > K_BATCH_MAX {
+            return Err("mtp batch: slot count out of range".into());
+        }
+        let mut eb = [0 as c_char; 512];
+        let mut bv: TkP4MtpBatchView = std::mem::zeroed();
+        if (self.f.mtp_batch_view)(self.v.mtp, 1, &mut bv, eb.as_mut_ptr(), eb.len()) != 0 {
+            return Err(err_from(&eb));
+        }
+        let _ = hipSetDevice(bv.device);
+
+        let mut slot_views = [bv; K_BATCH_MAX];
+        let mut slot_ids = [0i32; K_BATCH_MAX];
+        let mut keeps = [0i32; K_BATCH_MAX];
+        let mut slot_mtps = [std::ptr::null_mut::<c_void>(); K_BATCH_MAX];
+        let mut s_front = 0i32;
+        let mut max_steps = 0i32;
+
+        for (i, req) in reqs.iter().enumerate() {
+            if req.slot_mtp.is_null() || req.keep < 1 {
+                return Err("mtp batch: invalid slot request".into());
+            }
+            if req.slot_mtp == self.v.mtp {
+                slot_views[i] = bv;
+            } else if (self.f.mtp_batch_view)(
+                req.slot_mtp,
+                0,
+                &mut slot_views[i],
+                eb.as_mut_ptr(),
+                eb.len(),
+            ) != 0
+            {
+                return Err(err_from(&eb));
+            }
+            slot_ids[i] = req.slot;
+            keeps[i] = req.keep;
+            slot_mtps[i] = req.slot_mtp;
+            s_front += req.keep;
+            let max_cells = *slot_views[i].max_cells;
+            let rem_cells = (max_cells - (req.p + req.keep as i64 - 1)).max(0);
+            let cap_steps =
+                ((K_BATCH_MAX as i32 - 1).min(req.max_drafts) as i64).min(rem_cells) as i32;
+            if cap_steps > max_steps {
+                max_steps = cap_steps;
+            }
+        }
+        if s_front < 1 || s_front as usize > K_BATCH_MAX {
+            return Err("mtp batch: catch-up rows exceed max_t".into());
+        }
+        if max_steps <= 0 {
+            for req in reqs {
+                if !req.n_drafts.is_null() {
+                    *req.n_drafts = 0;
+                }
+            }
+            return Ok(());
+        }
+
+        let mut round_g: *mut c_void = std::ptr::null_mut();
+        let mut step_gs = [std::ptr::null_mut::<c_void>(); 9];
+        if (self.f.mtp_batch_prepare)(
+            self.v.mtp,
+            s_front,
+            n_slots as c_int,
+            slot_ids.as_ptr(),
+            slot_mtps.as_ptr(),
+            keeps.as_ptr(),
+            max_steps,
+            &mut round_g,
+            step_gs.as_mut_ptr(),
+            eb.as_mut_ptr(),
+            eb.len(),
+        ) != 0
+        {
+            return Err(err_from(&eb));
+        }
+
+        let launch_err =
+            |what: &str| -> String { format!("{what}: {}", hip_err_str(hipGetLastError())) };
+
+        let t0 = Instant::now();
+        let nh = bv.n_head as usize;
+        let hcn = bv.hcn as usize;
+        let cs = bv.stream as hipStream_t;
+        let put = |row: usize, cell: i64, mrope_off: i32| {
+            let st = bv.b_h_step.add(row * 4);
+            *st = cell as i32;
+            *st.add(1) = (cell + 1) as i32;
+            *st.add(2) = ((cell + 1) / 4) as i32;
+            *st.add(3) = (cell + 1) as i32;
+            for h in 0..nh {
+                *bv.b_h_pos.add(row * nh + h) = cell as i32 + mrope_off;
+            }
+        };
+
+        let mut off = 0usize;
+        for (i, req) in reqs.iter().enumerate() {
+            let moff = slot_views[i].mrope_offset;
+            let k_u = req.keep as usize;
+            for t in 0..k_u {
+                *bv.h_tok.add(off + t) = *req.tokens.add(t);
+                put(off + t, req.p + t as i64, moff);
+            }
+            *bv.b_h_row.add(i) = (off + k_u - 1) as i32;
+            put(K_BATCH_MAX + i, req.p + k_u as i64 - 1, moff);
+            for j in 1..max_steps as usize {
+                put(
+                    K_BATCH_MAX + j * n_slots + i,
+                    req.p + k_u as i64 - 1 + j as i64,
+                    moff,
+                );
+            }
+            off += k_u;
+        }
+        for k in 0..(max_steps as usize * n_slots) {
+            std::ptr::write_volatile(bv.b_h_out.add(k), -1);
+        }
+        fence(Ordering::SeqCst);
+
+        off = 0;
+        for req in reqs {
+            let k_u = req.keep as usize;
+            if hipMemcpyAsync(
+                bv.rin.add(off * hcn) as *mut c_void,
+                req.r_rows as *const c_void,
+                k_u * hcn * 4,
+                hipMemcpyDeviceToDevice,
+                cs,
+            ) != hipSuccess
+            {
+                return Err("mtp batch: staging slot residual failed".into());
+            }
+            off += k_u;
+        }
+
+        let mut ple_prev = [[0i32; 2]; K_BATCH_MAX];
+        let mut do_ple = [false; K_BATCH_MAX];
+        for i in 0..n_slots {
+            do_ple[i] = slot_views[i].ple_on != 0 && !slot_views[i].ple_prev.is_null();
+            if do_ple[i] {
+                ple_prev[i][0] = *slot_views[i].ple_prev;
+                ple_prev[i][1] = *slot_views[i].ple_prev.add(1);
+            }
+        }
+        let mut rows16 = [0u32; PLE_N_HEADS];
+        let mut prefetch_ple_i = |i: usize, tok: i32| {
+            if !do_ple[i] || tok < 0 {
+                return;
+            }
+            let _ = ple_rows_host(
+                self.f,
+                slot_views[i].ple_ss,
+                &tok,
+                1,
+                &mut ple_prev[i],
+                rows16.as_mut_ptr(),
+            );
+        };
+
+        if hipGraphLaunch(round_g as hipGraphExec_t, cs) != hipSuccess {
+            return Err(launch_err("mtp batch round"));
+        }
+        let _ = hipStreamQuery(cs);
+        for (i, req) in reqs.iter().enumerate() {
+            prefetch_ple_i(i, *req.tokens.add((req.keep - 1) as usize));
+        }
+
+        let mut slot_alive = [false; K_BATCH_MAX];
+        let mut slot_n = [0i32; K_BATCH_MAX];
+        for (i, req) in reqs.iter().enumerate() {
+            slot_alive[i] = req.max_drafts > 0;
+        }
+
+        let wait_step_j = |j: usize| {
+            let base = j * n_slots;
+            for i in 0..n_slots {
+                let mut spins = 0u32;
+                while std::ptr::read_volatile(bv.b_h_out.add(base + i)) < 0 {
+                    std::hint::spin_loop();
+                    spins = spins.wrapping_add(1);
+                    if (spins & 1023) == 0 && hipStreamQuery(cs) != hipErrorNotReady {
+                        break;
+                    }
+                }
+            }
+        };
+
+        wait_step_j(0);
+        let mut any_alive = false;
+        for (i, req) in reqs.iter().enumerate() {
+            let d = std::ptr::read_volatile(bv.b_h_out.add(i));
+            let p = std::ptr::read_volatile(bv.b_h_prob.add(i));
+            *req.drafts = d;
+            slot_n[i] = 1;
+            prefetch_ple_i(i, d);
+            if req.max_drafts <= 1 || (req.min_p > 0.0 && p < req.min_p) {
+                slot_alive[i] = false;
+            } else {
+                any_alive = true;
+            }
+        }
+
+        let mut j = 1usize;
+        while j < max_steps as usize && any_alive {
+            if hipGraphLaunch(step_gs[j] as hipGraphExec_t, cs) != hipSuccess {
+                return Err(launch_err("mtp batch step"));
+            }
+            let _ = hipStreamQuery(cs);
+            wait_step_j(j);
+            any_alive = false;
+            let base = j * n_slots;
+            for (i, req) in reqs.iter().enumerate() {
+                if !slot_alive[i] {
+                    continue;
+                }
+                let d = std::ptr::read_volatile(bv.b_h_out.add(base + i));
+                let p = std::ptr::read_volatile(bv.b_h_prob.add(base + i));
+                *req.drafts.add(slot_n[i] as usize) = d;
+                slot_n[i] += 1;
+                prefetch_ple_i(i, d);
+                if (j as i32 + 1) >= req.max_drafts || (req.min_p > 0.0 && p < req.min_p) {
+                    slot_alive[i] = false;
+                } else {
+                    any_alive = true;
+                }
+            }
+            j += 1;
+        }
+        if hipStreamSynchronize(cs) != hipSuccess {
+            return Err(launch_err("mtp batch"));
+        }
+        for (i, req) in reqs.iter().enumerate() {
+            if !req.n_drafts.is_null() {
+                *req.n_drafts = slot_n[i];
+            }
+        }
+        *bv.ms_draft += ms_since(t0);
+        *bv.rounds += 1;
+        Ok(())
+    }
+
     /// `MtpDrafter::stage_source_R`: `set_source_R`'s rows into the bound buffer (null or the bound one: nothing).
     unsafe fn stage_source_r(&mut self, t: i32) -> Result<(), String> {
         let src = *self.v.src_r;
@@ -4256,6 +4557,16 @@ pub struct TkP4Ops {
         Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> c_int>,
     pub mtp_set_draft_history:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const i32, i64, i32) -> c_int>,
+    pub mtp_draft_slots_batch: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            c_int,
+            *const TkP4SlotDraftReq,
+            *mut c_char,
+            usize,
+        ) -> c_int,
+    >,
 }
 
 /// The Rust planes of the Verifier / MtpDrafter objects C++ code hands over, by object address (None: declined).
@@ -4578,6 +4889,44 @@ unsafe extern "C" fn cb_mtp_set_draft_history(
     .unwrap_or(0)
 }
 
+unsafe extern "C" fn cb_mtp_draft_slots_batch(
+    _user: *mut c_void,
+    mtp: *mut c_void,
+    n_slots: c_int,
+    reqs: *const TkP4SlotDraftReq,
+    err: *mut c_char,
+    cap: usize,
+) -> c_int {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_reg(|reg| {
+            let f = reg.f;
+            let slot = reg
+                .mtps
+                .entry(mtp as usize)
+                .or_insert_with(|| RustMtp::of_ptr(f, mtp));
+            let Some(rm) = slot.as_mut() else { return 0 };
+            rm.refresh();
+            if n_slots < 1 || reqs.is_null() {
+                put_c_err("mtp batch: slot count out of range", err, cap);
+                return -1;
+            }
+            let slice = std::slice::from_raw_parts(reqs, n_slots as usize);
+            match rm.draft_slots_batch(slice) {
+                Ok(()) => 1,
+                Err(e) => {
+                    put_c_err(&e, err, cap);
+                    -1
+                }
+            }
+        })
+        .unwrap_or(0)
+    }));
+    r.unwrap_or_else(|_| {
+        put_c_err("mtp batch: the Rust plane panicked", err, cap);
+        -1
+    })
+}
+
 impl Piece4VerifyMtp {
     /// Hand every C++ `Verifier::run` / `commit` and `MtpDrafter::draft` / `prefill` (prompt windows, the drafter's
     /// prompt K/V, `draft_first`, the C++ fallbacks) to the Rust plane.  Called once with TALUS_FN_RUST=1
@@ -4611,6 +4960,7 @@ impl Piece4VerifyMtp {
             ver_copy_logits: Some(cb_ver_copy_logits),
             mtp_set_draft_sampling: Some(cb_mtp_set_draft_sampling),
             mtp_set_draft_history: Some(cb_mtp_set_draft_history),
+            mtp_draft_slots_batch: Some(cb_mtp_draft_slots_batch),
         };
         unsafe { (f.install)(&ops) };
         Ok(())

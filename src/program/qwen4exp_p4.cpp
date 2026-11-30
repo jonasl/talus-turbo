@@ -195,6 +195,56 @@ struct Qwen4expP4Access {
             for (int j = 1; j < max_steps && j < 9; ++j) steps[j] = (void*) (cp ? m.step_exec_c_[j] : m.step_exec_[j]);
         return 0;
     }
+
+    static int mtp_batch_view(MtpDrafter& m, bool ensure_bufs, tk_qwen4exp_p4_mtp_batch_view_t* o, std::string& err) {
+        if (m.g_ == nullptr) { err = "mtp batch: drafter not loaded"; return -1; }
+        const OnDevice on_device(m.device_);
+        if (ensure_bufs && !m.ensure_batch_buffers(err)) return -1;
+        std::memset(o, 0, sizeof(*o));
+        o->mtp = &m;
+        o->device = m.device_;
+        o->n_head = (int32_t) m.g_->n_head;
+        o->hcn = m.g_->hc * m.g_->n_embd;
+        o->stream = (void*) m.cs_;
+        o->rin = m.Rin_;
+        o->h_tok = m.h_tok_;
+        o->b_h_step = m.b_h_step_;
+        o->b_h_pos = m.b_h_pos_;
+        o->b_h_row = m.b_h_row_;
+        o->b_h_out = m.b_h_out_;
+        o->b_h_prob = m.b_h_prob_;
+        o->ms_draft = &m.ms_draft;
+        o->rounds = &m.rounds;
+        o->max_cells = &m.st_.max_cells;
+        o->mrope_offset = m.mrope_offset_;
+        SessionState* const pss = m.ple_ss_ ? m.ple_ss_ : m.ss_;
+        const bool ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
+        o->ple_ss = pss;
+        o->ple_prev = pss != nullptr ? pss->ple_prev : nullptr;
+        o->ple_on = ple ? 1 : 0;
+        return 0;
+    }
+
+    static int mtp_batch_prepare(MtpDrafter& m, int s_front, int n_slots, const int32_t* slot_ids,
+                                 void* const* slot_mtps, const int32_t* keeps, int max_steps, void** round,
+                                 void** steps, std::string& err) {
+        if (n_slots < 1 || n_slots > strata::kernels::kVerifyMaxTBase) {
+            err = "mtp batch: slot count out of range";
+            return -1;
+        }
+        const OnDevice on_device(m.device_);
+        const MtpDrafter* mtps[strata::kernels::kVerifyMaxT] = {};
+        for (int i = 0; i < n_slots; ++i) mtps[i] = (const MtpDrafter*) slot_mtps[i];
+        cudaGraphExec_t rg = m.capture_batch_round(s_front, n_slots, slot_ids, mtps, keeps, err);
+        if (!rg) return -1;
+        if (round) *round = (void*) rg;
+        for (int j = 1; j < max_steps && j < 9; ++j) {
+            cudaGraphExec_t sg = m.capture_batch_step(j, n_slots, slot_ids, mtps, err);
+            if (!sg) return -1;
+            if (steps) steps[j] = (void*) sg;
+        }
+        return 0;
+    }
     // ---- phase 2a: capture in Rust
 
     static int cap_view(Verifier& v, tk_qwen4exp_p4_capture_view_t* o) {
@@ -880,6 +930,12 @@ int ops_dsamp(void* u, strata::core::MtpDrafter* m, const void* sp) { return g_p
 int ops_dhist(void* u, strata::core::MtpDrafter* m, const int32_t* tail, int64_t n, int32_t next) {
     return g_p4_ops.mtp_set_draft_history(u, m, tail, n, next);
 }
+int ops_draft_batch(void* u, strata::core::MtpDrafter* m, int n_slots, const strata::core::SlotDraftReq* reqs,
+                    char* err, size_t cap) {
+    static_assert(sizeof(strata::core::SlotDraftReq) == sizeof(tk_qwen4exp_p4_slot_draft_req_t),
+                  "SlotDraftReq ABI mismatch");
+    return g_p4_ops.mtp_draft_slots_batch(u, m, n_slots, (const tk_qwen4exp_p4_slot_draft_req_t*) reqs, err, cap);
+}
 }  // namespace
 
 extern "C" void tk_qwen4exp_p4_install(const tk_qwen4exp_p4_ops_t* ops) {
@@ -902,12 +958,35 @@ extern "C" void tk_qwen4exp_p4_install(const tk_qwen4exp_p4_ops_t* ops) {
     vo.copy_logits = ops->ver_copy_logits ? &ops_copy : nullptr;
     mo.set_draft_sampling = ops->mtp_set_draft_sampling ? &ops_dsamp : nullptr;
     mo.set_draft_history = ops->mtp_set_draft_history ? &ops_dhist : nullptr;
+    mo.draft_slots_batch = ops->mtp_draft_slots_batch ? &ops_draft_batch : nullptr;
 }
 extern "C" int tk_qwen4exp_p4_ver_view_of(void* ver, tk_qwen4exp_p4_ver_view_t* out) {
     return (ver && out) ? Qwen4expP4Access::ver_view(*(strata::core::Verifier*) ver, nullptr, out) : -1;
 }
 extern "C" int tk_qwen4exp_p4_mtp_view_of(void* mtp, tk_qwen4exp_p4_mtp_view_t* out) {
     return (mtp && out) ? Qwen4expP4Access::mtp_view(*(strata::core::MtpDrafter*) mtp, out) : -1;
+}
+extern "C" int tk_qwen4exp_p4_mtp_batch_view(void* mtp, int ensure_bufs, tk_qwen4exp_p4_mtp_batch_view_t* out,
+                                              char* err, size_t err_cap) {
+    if (mtp == nullptr || out == nullptr) return -1;
+    std::string e;
+    if (Qwen4expP4Access::mtp_batch_view(*(strata::core::MtpDrafter*) mtp, ensure_bufs != 0, out, e) != 0) {
+        put_err(e, err, err_cap);
+        return -1;
+    }
+    return 0;
+}
+extern "C" int tk_qwen4exp_p4_mtp_batch_prepare(void* mtp, int s_front, int n_slots, const int32_t* slot_ids,
+                                                 void* const* slot_mtps, const int32_t* keeps, int max_steps,
+                                                 void** out_round, void** out_steps, char* err, size_t err_cap) {
+    if (mtp == nullptr || slot_ids == nullptr || slot_mtps == nullptr || keeps == nullptr) return -1;
+    std::string e;
+    if (Qwen4expP4Access::mtp_batch_prepare(*(strata::core::MtpDrafter*) mtp, s_front, n_slots, slot_ids, slot_mtps,
+                                            keeps, max_steps, out_round, out_steps, e) != 0) {
+        put_err(e, err, err_cap);
+        return -1;
+    }
+    return 0;
 }
 extern "C" int tk_qwen4exp_p4_mtp_pf_view(void* mtp, tk_qwen4exp_p4_mtp_pf_view_t* out) {
     return (mtp && out) ? Qwen4expP4Access::mtp_pf_view(*(strata::core::MtpDrafter*) mtp, out) : -1;
