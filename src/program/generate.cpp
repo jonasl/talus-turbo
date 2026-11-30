@@ -11710,6 +11710,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 out->n_eos = std::min<size_t>(o.eos_ids.size(), 16);
                 for (size_t i = 0; i < out->n_eos; ++i) out->eos_ids[i] = o.eos_ids[i];
                 out->kv_idle_evict_s = o.kv_idle_evict_s;
+                out->vision_rows_mib = o.vision_rows_mib;
             };
             serve_ctx.set_busy = [&](int busy) {
                 if (busy != 0) {
@@ -13132,17 +13133,27 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
             return ok;
         };
+        struct VisionHit {
+            uint64_t key = 0;
+            int64_t start = 0;
+            int64_t n = 0;
+        };
+        struct VisionPrep {
+            double prep_ms = 0.0;
+            size_t n_pics = 0;
+            bool has_rows = false;
+            std::vector<int64_t> row_off;
+            std::vector<VisionHit> deferred;
+        };
         auto prepare_vision_inputs = [&](const std::vector<int64_t>& req_ids,
                                          const std::string& emb_path,
                                          const std::vector<uint8_t>& req_frame,
                                          const std::vector<uint64_t>& req_img_lens,
                                          const std::vector<uint64_t>& req_img_keys,
                                          int mrope_bank,
-                                         int vms_slot,
                                          std::vector<float>& out_img_rows,
-                                         std::vector<const float*>& out_row_ptr,
                                          std::vector<ImgKey>& out_imgs,
-                                         double& out_vms,
+                                         VisionPrep& out_prep,
                                          std::string& ve) -> bool {
             const int64_t n = (int64_t) req_ids.size();
             const int64_t cells = (int64_t) mrope_host.size() / 3;
@@ -13151,12 +13162,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 mrope_host[(size_t) c * 3 + 1] = (int32_t) h;
                 mrope_host[(size_t) c * 3 + 2] = (int32_t) w;
             };
-            struct Img { int64_t n, nx, ny; size_t off; };
+            struct Img { int64_t n, nx, ny; size_t off; bool deferred; uint64_t key; };
             std::vector<Img> imgs;
             out_img_rows.clear();
-            out_row_ptr.assign((size_t) n, nullptr);
             out_imgs.clear();
-            out_vms = -1.0;
+            out_prep = VisionPrep{};
             ve.clear();
             const auto vms_t0 = Clock::now();
             if (emb_path == "@raw") {
@@ -13178,10 +13188,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     const long len = (long) req_img_lens[k];
                     if (const VisionRowCache::Entry* hit = req_img_keys.size() == req_img_lens.size()
                             ? vision_rows.get(req_img_keys[k]) : nullptr) {
-                        const size_t off = out_img_rows.size(), cnt = hit->rows.size();
-                        out_img_rows.resize(off + cnt);
-                        std::memcpy(out_img_rows.data() + off, hit->rows.data(), cnt * sizeof(float));
-                        imgs.push_back({hit->n, hit->nx, hit->ny, off});
+                        imgs.push_back({hit->n, hit->nx, hit->ny, 0, true, req_img_keys[k]});
                         used += len;
                         continue;
                     }
@@ -13198,7 +13205,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     const size_t off = out_img_rows.size(), cnt = (size_t) nf;
                     out_img_rows.resize(off + cnt);
                     std::memcpy(out_img_rows.data() + off, rows, cnt * sizeof(float));
-                    imgs.push_back({(int64_t) rn, (int64_t) nx, (int64_t) ny, off});
+                    imgs.push_back({(int64_t) rn, (int64_t) nx, (int64_t) ny, off, false, 0});
                     if (req_img_keys.size() == req_img_lens.size())
                         vision_rows.put(req_img_keys[k], (int64_t) rn, (int64_t) nx, (int64_t) ny,
                                         out_img_rows.data() + off, cnt);
@@ -13222,10 +13229,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     const size_t off = out_img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
                     out_img_rows.resize(off + cnt);
                     if (std::fread(out_img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-                    imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+                    imgs.push_back({hdr[1], hdr[2], hdr[3], off, false, 0});
                 }
                 if (f) std::fclose(f);
             }
+            out_prep.row_off.assign((size_t) n, -1);
             int64_t p = 0, i = 0;
             size_t k = 0;
             while (ve.empty() && i < n) {
@@ -13237,7 +13245,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     uint64_t h = fnv1a(grid, sizeof grid);
                     if (req_img_keys.size() == imgs.size())
                         h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
-                    else
+                    else if (!im.deferred)
                         h = fnv1a(out_img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
                     out_imgs.push_back({i, h});
                 }
@@ -13245,10 +13253,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (i + j >= n || req_ids[(size_t) (i + j)] != kImagePad)
                         ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
                              " rows but fewer <|image_pad|> tokens";
-                for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
-                    const int64_t y = j / im.nx, x = j % im.nx;
-                    put(i + j, p, p + y, p + x);
-                    out_row_ptr[(size_t) (i + j)] = out_img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+                if (ve.empty()) {
+                    if (im.deferred) {
+                        out_prep.deferred.push_back({im.key, i, im.n});
+                    } else {
+                        for (int64_t j = 0; j < im.n; ++j)
+                            out_prep.row_off[(size_t) (i + j)] = (int64_t) (im.off + (size_t) j * (size_t) g.n_embd);
+                    }
+                    for (int64_t j = 0; j < im.n; ++j) {
+                        const int64_t y = j / im.nx, x = j % im.nx;
+                        put(i + j, p, p + y, p + x);
+                    }
                 }
                 i += im.n;
                 p += std::max(im.nx, im.ny);
@@ -13256,14 +13271,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
             if (ve.empty() && n > 0 && req_ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
             for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
-            if (ve.empty() && !out_img_rows.empty()) {
-                out_vms = std::chrono::duration<double, std::milli>(Clock::now() - vms_t0).count();
-                std::printf("VMS %d %.1f\n", vms_slot, out_vms);
-                std::fflush(stdout);
-                static const bool vms_say = std::getenv("TALUS_FN_VISION_MS") != nullptr;
-                if (vms_say)
-                    std::fprintf(stderr, "talus vision: %zu picture(s), %zu rows encoded in %.1f ms\n",
-                                 imgs.size(), out_img_rows.size() / (size_t) g.n_embd, out_vms);
+            if (ve.empty()) {
+                out_prep.n_pics = imgs.size();
+                out_prep.has_rows = !imgs.empty();
+                out_prep.prep_ms = std::chrono::duration<double, std::milli>(Clock::now() - vms_t0).count();
             }
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 if (ve.empty()) ve = "the image position sync failed";
@@ -13273,12 +13284,46 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
                 upload_mrope_bank(mrope_bank);
                 out_img_rows.clear();
-                out_row_ptr.clear();
                 out_imgs.clear();
-                out_vms = -1.0;
+                out_prep = VisionPrep{};
                 return false;
             }
             return true;
+        };
+        auto materialize_vision_rows = [&](const VisionPrep& prep,
+                                           int64_t read_from,
+                                           int vms_slot,
+                                           std::vector<float>& out_img_rows,
+                                           std::vector<const float*>& out_row_ptr,
+                                           double& out_vms) {
+            out_vms = -1.0;
+            if (!prep.has_rows) {
+                out_row_ptr.clear();
+                return;
+            }
+            const auto t0 = Clock::now();
+            std::vector<int64_t> row_off = prep.row_off;
+            for (const VisionHit& h : prep.deferred) {
+                if (h.start + h.n <= read_from) continue;   // strictly below resume: KV cache already holds it
+                if (const VisionRowCache::Entry* hit = vision_rows.get(h.key)) {
+                    const size_t off = out_img_rows.size(), cnt = hit->rows.size();
+                    out_img_rows.resize(off + cnt);
+                    std::memcpy(out_img_rows.data() + off, hit->rows.data(), cnt * sizeof(float));
+                    for (int64_t j = 0; j < h.n; ++j)
+                        row_off[(size_t) (h.start + j)] = (int64_t) (off + (size_t) j * (size_t) g.n_embd);
+                }
+            }
+            out_row_ptr.assign(row_off.size(), nullptr);
+            for (size_t p = 0; p < row_off.size(); ++p)
+                if (row_off[p] >= 0) out_row_ptr[p] = out_img_rows.data() + (size_t) row_off[p];
+            const double mat_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            out_vms = prep.prep_ms + mat_ms;
+            std::printf("VMS %d %.1f\n", vms_slot, out_vms);
+            std::fflush(stdout);
+            static const bool vms_say = std::getenv("TALUS_FN_VISION_MS") != nullptr;
+            if (vms_say)
+                std::fprintf(stderr, "talus vision: %zu picture(s), %zu rows materialized in %.1f ms\n",
+                             prep.n_pics, out_img_rows.size() / (size_t) g.n_embd, out_vms);
         };
         auto start_slot_prefill = [&](const std::string& cmd_line, const std::vector<uint8_t>& cmd_frame) -> bool {
             char* e1 = nullptr;
@@ -13405,11 +13450,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::vector<ImgKey> pf_imgs;
             std::vector<float> pf_img_rows;
             std::vector<const float*> pf_row_ptr;
+            VisionPrep pf_prep;
             double pf_vms = -1.0;
             if (!emb_path.empty()) {
                 std::string ve;
                 if (!prepare_vision_inputs(ids, emb_path, cmd_frame, req_img_lens, req_img_keys,
-                                           slot + 1, slot, pf_img_rows, pf_row_ptr, pf_imgs, pf_vms, ve)) {
+                                           slot + 1, pf_img_rows, pf_imgs, pf_prep, ve)) {
                     mrope_slot_identity[(size_t) slot] = true;
                     std::printf("BPERR %d %s\n", slot, ve.c_str());
                     std::fflush(stdout);
@@ -13656,6 +13702,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 strata::core::session_zero(*bslot_ss[0][(size_t) slot], g, nullptr, main_cs);
                 cudaStreamSynchronize(main_stream);
                 if (batch_mtp) slot_mtp[(size_t) slot]->set_prompt_len(n);
+            }
+            if (pf_prep.has_rows) {
+                materialize_vision_rows(pf_prep, resume, slot, pf_img_rows, pf_row_ptr, pf_vms);
             }
 
             new_sl.checks.erase(std::remove_if(new_sl.checks.begin(), new_sl.checks.end(), [&](const ConvCheckpoint& c) {
@@ -14709,6 +14758,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             const int64_t n = (int64_t) ids.size();
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
+            VisionPrep geni_prep;
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
@@ -14734,9 +14784,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     mrope_identity = true;
                     mrope_bank0_owner = -1;
                 } else {
-                    double vms = -1.0;
                     if (!prepare_vision_inputs(ids, emb_path, line_frame, req_img_lens, req_img_keys,
-                                               0, admit_slot, img_rows, row_ptr, req_imgs, vms, ve)) {
+                                               0, img_rows, req_imgs, geni_prep, ve)) {
                         mrope_identity = true;
                         mrope_bank0_owner = -1;
                         std::printf("ERR %s\n", ve.c_str());
@@ -14744,12 +14793,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         continue;
                     }
                     tr("positions built", (long long) img_rows.size());
-                    if (vms >= 0.0) std::snprintf(vms_tail, sizeof(vms_tail), " vision_ms=%.1f", vms);
                     mrope_identity = false;
                     mrope_bank0_owner = -1;
                 }
             }
-            sp.embd_rows = geni ? row_ptr.data() : nullptr;
+            sp.embd_rows = nullptr;
             if (n + max_new + 8 > o.max_context) {
                 std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
                             (long long) max_new, (long long) o.max_context);
@@ -15172,6 +15220,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             tr("request", n, geni ? 1 : 0);
             if (use_mtp) mtp.set_prompt_len(n);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+            if (geni_prep.has_rows) {
+                double vms = -1.0;
+                materialize_vision_rows(geni_prep, read_from, admit_slot, img_rows, row_ptr, vms);
+                sp.embd_rows = row_ptr.data();
+                if (vms >= 0.0) std::snprintf(vms_tail, sizeof(vms_tail), " vision_ms=%.1f", vms);
+            }
             conversations.limit_reuse(read_from);
             pp_total = n;
             pp_from = read_from;

@@ -40,6 +40,7 @@ pub struct TkQwen4ExpServeInfo {
     pub n_eos: usize,
     pub eos_ids: [i64; 16],
     pub kv_idle_evict_s: i64,
+    pub vision_rows_mib: i32,
 }
 
 impl Default for TkQwen4ExpServeInfo {

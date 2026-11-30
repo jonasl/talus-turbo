@@ -43,6 +43,82 @@ pub struct EncodedImage {
     pub ny: i64,
 }
 
+/// Host LRU cache of vision-tower embedding rows, keyed by the server's `img_keys` hash.
+/// Mirrors `VisionRowCache` in `src/program/generate.cpp` for pure-Rust `cb_run_serve_loop`.
+pub struct VisionRowCache {
+    held: std::collections::HashMap<u64, VisionRowEntry>,
+    cap: usize,
+    bytes: usize,
+    seq: u64,
+}
+
+struct VisionRowEntry {
+    n: i64,
+    nx: i64,
+    ny: i64,
+    seq: u64,
+    rows: Vec<f32>,
+}
+
+impl VisionRowCache {
+    pub fn new(cap_bytes: usize) -> Self {
+        Self {
+            held: std::collections::HashMap::new(),
+            cap: cap_bytes,
+            bytes: 0,
+            seq: 0,
+        }
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub fn get(&mut self, key: u64) -> Option<(i64, i64, i64, &[f32])> {
+        if self.cap == 0 {
+            return None;
+        }
+        let e = self.held.get_mut(&key)?;
+        self.seq = self.seq.wrapping_add(1);
+        e.seq = self.seq;
+        Some((e.n, e.nx, e.ny, &e.rows))
+    }
+
+    pub fn put(&mut self, key: u64, n: i64, nx: i64, ny: i64, rows: &[f32]) {
+        if self.cap == 0 || rows.is_empty() {
+            return;
+        }
+        if let Some(old) = self.held.remove(&key) {
+            self.bytes = self
+                .bytes
+                .saturating_sub(std::mem::size_of_val(old.rows.as_slice()));
+        }
+        let add_bytes = std::mem::size_of_val(rows);
+        self.bytes = self.bytes.saturating_add(add_bytes);
+        self.seq = self.seq.wrapping_add(1);
+        self.held.insert(
+            key,
+            VisionRowEntry {
+                n,
+                nx,
+                ny,
+                seq: self.seq,
+                rows: rows.to_vec(),
+            },
+        );
+        while self.bytes > self.cap && self.held.len() > 1 {
+            let Some(&victim) = self.held.iter().min_by_key(|(_, e)| e.seq).map(|(k, _)| k) else {
+                break;
+            };
+            if let Some(old) = self.held.remove(&victim) {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(std::mem::size_of_val(old.rows.as_slice()));
+            }
+        }
+    }
+}
+
 pub trait ImageEncoder: Send {
     /// checked == the model's n_embd at load
     fn n_embd(&self) -> i64;
@@ -67,6 +143,23 @@ pub trait ImageEncoder: Send {
     ) -> Result<Vec<EncodedImage>, String> {
         Err("this encoder takes resized pixels only (@px); @raw needs the native tower".into())
     }
+    /// Encode one `@px` picture to host rows `(n, nx, ny, rows)` without uploading to device.
+    fn encode_one_host(&mut self, im: &PixelImage) -> Result<(i64, i64, i64, Vec<f32>), String>;
+    /// Encode one `@raw` picture to host rows `(n, nx, ny, rows)` without uploading to device.
+    fn encode_one_raw_host(&mut self, _im: &RawImage) -> Result<(i64, i64, i64, Vec<f32>), String> {
+        Err("this encoder takes resized pixels only (@px); @raw needs the native tower".into())
+    }
+    /// Upload host rows for one picture to device memory owned until `release()`.
+    fn upload_rows(
+        &mut self,
+        rows: &[f32],
+        n: i64,
+        nx: i64,
+        ny: i64,
+        stream: RawStream,
+    ) -> Result<EncodedImage, String>;
+    /// Record `done` on `stream` after all `upload_rows` calls.
+    fn finish_upload(&mut self, stream: RawStream, done: RawEvent) -> Result<(), String>;
     /// `VGEOM`: geometry constants a server's own smart_resize predictor must take from the
     /// engine (align, min_tokens, max_tokens) rather than guess.  Only the tower knows its own
     /// bounds; the mock has none.
@@ -264,27 +357,39 @@ impl ImageEncoder for MockEncoder {
     fn max_rows(&self) -> i64 {
         self.max_rows
     }
-    fn encode(
+    fn encode_one_host(&mut self, im: &PixelImage) -> Result<(i64, i64, i64, Vec<f32>), String> {
+        if im.rgb.len() != im.w as usize * im.h as usize * 3 {
+            return Err("mock encoder: pixel bytes do not match the size".into());
+        }
+        self.read(im.key)
+    }
+    fn upload_rows(
         &mut self,
-        imgs: &[PixelImage],
+        rows: &[f32],
+        n: i64,
+        nx: i64,
+        ny: i64,
         stream: RawStream,
-        done: RawEvent,
-    ) -> Result<Vec<EncodedImage>, String> {
-        self.release();
-        let mut out = Vec::new();
-        for im in imgs {
-            if im.rgb.len() != im.w as usize * im.h as usize * 3 {
-                return Err("mock encoder: pixel bytes do not match the size".into());
+    ) -> Result<EncodedImage, String> {
+        let bytes = std::mem::size_of_val(rows);
+        let mut d: *mut c_void = std::ptr::null_mut();
+        // SAFETY: plain HIP runtime calls; `rows` stays alive in self.host when async.
+        unsafe {
+            if hip_sys::hipMalloc(&mut d, bytes) != hip_sys::hipSuccess {
+                return Err("mock encoder: device allocation failed".into());
             }
-            let (n, nx, ny, rows) = self.read(im.key)?;
-            let bytes = rows.len() * 4;
-            let mut d: *mut c_void = std::ptr::null_mut();
-            // SAFETY: plain HIP runtime calls; `rows` stays alive in self.host until release() (the copy is async).
-            unsafe {
-                if hip_sys::hipMalloc(&mut d, bytes) != hip_sys::hipSuccess {
-                    return Err("mock encoder: device allocation failed".into());
+            self.dev.push(d);
+            if stream.is_null() {
+                if hip_sys::hipMemcpy(
+                    d,
+                    rows.as_ptr().cast(),
+                    bytes,
+                    hip_sys::hipMemcpyHostToDevice,
+                ) != hip_sys::hipSuccess
+                {
+                    return Err("mock encoder: upload failed".into());
                 }
-                self.dev.push(d);
+            } else {
                 if hip_sys::hipMemcpyAsync(
                     d,
                     rows.as_ptr().cast(),
@@ -295,19 +400,36 @@ impl ImageEncoder for MockEncoder {
                 {
                     return Err("mock encoder: upload failed".into());
                 }
+                self.host.push(rows.to_vec());
             }
-            self.host.push(rows);
-            out.push(EncodedImage {
-                rows: d as *const f32,
-                n,
-                nx,
-                ny,
-            });
         }
-        // SAFETY: as above
+        Ok(EncodedImage {
+            rows: d as *const f32,
+            n,
+            nx,
+            ny,
+        })
+    }
+    fn finish_upload(&mut self, stream: RawStream, done: RawEvent) -> Result<(), String> {
+        // SAFETY: plain HIP runtime call
         if unsafe { hip_sys::hipEventRecord(done as _, stream as _) } != hip_sys::hipSuccess {
             return Err("mock encoder: event record failed".into());
         }
+        Ok(())
+    }
+    fn encode(
+        &mut self,
+        imgs: &[PixelImage],
+        stream: RawStream,
+        done: RawEvent,
+    ) -> Result<Vec<EncodedImage>, String> {
+        self.release();
+        let mut out = Vec::new();
+        for im in imgs {
+            let (n, nx, ny, rows) = self.encode_one_host(im)?;
+            out.push(self.upload_rows(&rows, n, nx, ny, stream)?);
+        }
+        self.finish_upload(stream, done)?;
         Ok(out)
     }
     fn release(&mut self) {
@@ -509,65 +631,135 @@ impl ImageEncoder for NativeEncoder {
     fn max_rows(&self) -> i64 {
         self.max_rows
     }
-    fn encode(
-        &mut self,
-        imgs: &[PixelImage],
-        stream: RawStream,
-        done: RawEvent,
-    ) -> Result<Vec<EncodedImage>, String> {
-        self.release();
-        let mut out = Vec::new();
+    fn encode_one_host(&mut self, im: &PixelImage) -> Result<(i64, i64, i64, Vec<f32>), String> {
+        if im.rgb.len() != im.w as usize * im.h as usize * 3 {
+            return Err("native vision: pixel bytes do not match the size".into());
+        }
+        let (w, h) = (im.w as i64, im.h as i64);
+        if w % self.align != 0 || h % self.align != 0 {
+            return Err(format!(
+                "native vision: picture {w}x{h} is not a multiple of the {} grid (server and \
+                 tower must agree on smart_resize)",
+                self.align
+            ));
+        }
+        let want = (w / self.align) * (h / self.align);
+        let mut rows = vec![0f32; want as usize * self.n_embd as usize];
+        let mut nx = 0;
+        let mut ny = 0;
         let mut err = [0 as core::ffi::c_char; VISION_ERRLEN];
-        for im in imgs {
-            if im.rgb.len() != im.w as usize * im.h as usize * 3 {
-                return Err("native vision: pixel bytes do not match the size".into());
-            }
-            let (w, h) = (im.w as i64, im.h as i64);
-            if w % self.align != 0 || h % self.align != 0 {
-                return Err(format!(
-                    "native vision: picture {w}x{h} is not a multiple of the {} grid (server and \
-                     tower must agree on smart_resize)",
-                    self.align
-                ));
-            }
-            let want = (w / self.align) * (h / self.align);
-            let mut rows = vec![0f32; want as usize * self.n_embd as usize];
-            let mut nx = 0;
-            let mut ny = 0;
-            // SAFETY: plain C-ABI call; `rows` is sized for the grid the tower will report for an
-            // aligned picture, and stays owned by `self.host` until release() (the upload is async).
-            let n = unsafe {
-                (self.encode_c)(
-                    self.tower,
-                    im.rgb.as_ptr(),
-                    w,
-                    h,
-                    rows.as_mut_ptr(),
-                    &mut nx,
-                    &mut ny,
-                    err.as_mut_ptr(),
-                    VISION_ERRLEN,
+        // SAFETY: plain C-ABI call; `rows` is sized for the grid the tower will report for an
+        // aligned picture.
+        let n = unsafe {
+            (self.encode_c)(
+                self.tower,
+                im.rgb.as_ptr(),
+                w,
+                h,
+                rows.as_mut_ptr(),
+                &mut nx,
+                &mut ny,
+                err.as_mut_ptr(),
+                VISION_ERRLEN,
+            )
+        };
+        if n < 0 {
+            return Err(cstr(&err));
+        }
+        if n != want || nx * ny != n {
+            return Err(format!(
+                "native vision: tower gave {n} rows ({nx}x{ny}), the resized grid wanted {want}"
+            ));
+        }
+        if let Some(dir) = &self.dump {
+            dump_sve(dir, im.key, n, nx, ny, self.n_embd, &rows);
+        }
+        Ok((n, nx, ny, rows))
+    }
+    fn encode_one_raw_host(&mut self, im: &RawImage) -> Result<(i64, i64, i64, Vec<f32>), String> {
+        let encode_raw_c = match self.encode_raw_c {
+            Some(f) => f,
+            None => {
+                return Err(
+                    "native vision: libtalus_kernels.so has no tk_vision_encode_raw (@raw \
+                     unsupported)"
+                        .into(),
                 )
-            };
-            if n < 0 {
-                return Err(cstr(&err));
             }
-            if n != want || nx * ny != n {
+        };
+        let mut err = [0 as core::ffi::c_char; VISION_ERRLEN];
+        let mut rows_out: *const f32 = std::ptr::null();
+        let mut nfloats = 0;
+        let mut nx = 0;
+        let mut ny = 0;
+        // SAFETY: plain C-ABI call; *rows_out points into the tower's scratch (copied out before returning).
+        let n = unsafe {
+            encode_raw_c(
+                self.tower,
+                im.data.as_ptr(),
+                im.data.len() as core::ffi::c_long,
+                &mut rows_out,
+                &mut nfloats,
+                &mut nx,
+                &mut ny,
+                err.as_mut_ptr(),
+                VISION_ERRLEN,
+            )
+        };
+        if n < 0 {
+            return Err(cstr(&err));
+        }
+        if nfloats as usize != n as usize * self.n_embd as usize || nx * ny != n {
+            return Err(format!(
+                "native vision: @raw gave {n} rows ({nx}x{ny}) but {nfloats} floats"
+            ));
+        }
+        if let Some((pw, ph)) = im.predict {
+            if nx * self.align != pw as i64 || ny * self.align != ph as i64 {
                 return Err(format!(
-                    "native vision: tower gave {n} rows ({nx}x{ny}), the resized grid wanted {want}"
+                    "native vision: geometry drift - server predicted a {pw}x{ph} picture \
+                     ({} cells), tower prepared {}x{} ({nx}x{ny} cells); server and tower \
+                     must agree on smart_resize",
+                    pw as i64 / self.align * (ph as i64 / self.align),
+                    nx * self.align,
+                    ny * self.align,
                 ));
             }
-            if let Some(dir) = &self.dump {
-                dump_sve(dir, im.key, n, nx, ny, self.n_embd, &rows);
+        }
+        // SAFETY: encode_raw_c populated `nfloats` valid f32s at `rows_out`.
+        let rows = unsafe { std::slice::from_raw_parts(rows_out, nfloats as usize) }.to_vec();
+        if let Some(dir) = &self.dump {
+            dump_sve(dir, im.key, n, nx, ny, self.n_embd, &rows);
+        }
+        Ok((n, nx, ny, rows))
+    }
+    fn upload_rows(
+        &mut self,
+        rows: &[f32],
+        n: i64,
+        nx: i64,
+        ny: i64,
+        stream: RawStream,
+    ) -> Result<EncodedImage, String> {
+        let bytes = std::mem::size_of_val(rows);
+        let mut d: *mut c_void = std::ptr::null_mut();
+        // SAFETY: plain HIP runtime calls.
+        unsafe {
+            if hip_sys::hipMalloc(&mut d, bytes) != hip_sys::hipSuccess {
+                return Err("native vision: device allocation failed".into());
             }
-            let bytes = rows.len() * 4;
-            let mut d: *mut c_void = std::ptr::null_mut();
-            // SAFETY: plain HIP runtime calls, as in MockEncoder's encode.
-            unsafe {
-                if hip_sys::hipMalloc(&mut d, bytes) != hip_sys::hipSuccess {
-                    return Err("native vision: device allocation failed".into());
+            self.dev.push(d);
+            if stream.is_null() {
+                if hip_sys::hipMemcpy(
+                    d,
+                    rows.as_ptr().cast(),
+                    bytes,
+                    hip_sys::hipMemcpyHostToDevice,
+                ) != hip_sys::hipSuccess
+                {
+                    return Err("native vision: upload failed".into());
                 }
-                self.dev.push(d);
+            } else {
                 if hip_sys::hipMemcpyAsync(
                     d,
                     rows.as_ptr().cast(),
@@ -578,19 +770,36 @@ impl ImageEncoder for NativeEncoder {
                 {
                     return Err("native vision: upload failed".into());
                 }
+                self.host.push(rows.to_vec());
             }
-            self.host.push(rows);
-            out.push(EncodedImage {
-                rows: d as *const f32,
-                n,
-                nx,
-                ny,
-            });
         }
-        // SAFETY: as in MockEncoder's encode
+        Ok(EncodedImage {
+            rows: d as *const f32,
+            n,
+            nx,
+            ny,
+        })
+    }
+    fn finish_upload(&mut self, stream: RawStream, done: RawEvent) -> Result<(), String> {
+        // SAFETY: plain HIP runtime call
         if unsafe { hip_sys::hipEventRecord(done as _, stream as _) } != hip_sys::hipSuccess {
             return Err("native vision: event record failed".into());
         }
+        Ok(())
+    }
+    fn encode(
+        &mut self,
+        imgs: &[PixelImage],
+        stream: RawStream,
+        done: RawEvent,
+    ) -> Result<Vec<EncodedImage>, String> {
+        self.release();
+        let mut out = Vec::new();
+        for im in imgs {
+            let (n, nx, ny, rows) = self.encode_one_host(im)?;
+            out.push(self.upload_rows(&rows, n, nx, ny, stream)?);
+        }
+        self.finish_upload(stream, done)?;
         Ok(out)
     }
     fn geom(&self) -> Option<(i64, i64, i64)> {
@@ -602,90 +811,13 @@ impl ImageEncoder for NativeEncoder {
         stream: RawStream,
         done: RawEvent,
     ) -> Result<Vec<EncodedImage>, String> {
-        let encode_raw_c = match self.encode_raw_c {
-            Some(f) => f,
-            None => {
-                return Err(
-                    "native vision: libtalus_kernels.so has no tk_vision_encode_raw (@raw \
-                     unsupported)"
-                        .into(),
-                )
-            }
-        };
         self.release();
         let mut out = Vec::new();
-        let mut err = [0 as core::ffi::c_char; VISION_ERRLEN];
         for im in raws {
-            let mut rows_out: *const f32 = std::ptr::null();
-            let mut nfloats = 0;
-            let mut nx = 0;
-            let mut ny = 0;
-            // SAFETY: plain C-ABI call; *rows_out points into the tower's scratch (see below).
-            let n = unsafe {
-                encode_raw_c(
-                    self.tower,
-                    im.data.as_ptr(),
-                    im.data.len() as core::ffi::c_long,
-                    &mut rows_out,
-                    &mut nfloats,
-                    &mut nx,
-                    &mut ny,
-                    err.as_mut_ptr(),
-                    VISION_ERRLEN,
-                )
-            };
-            if n < 0 {
-                return Err(cstr(&err));
-            }
-            if nfloats as usize != n as usize * self.n_embd as usize || nx * ny != n {
-                return Err(format!(
-                    "native vision: @raw gave {n} rows ({nx}x{ny}) but {nfloats} floats"
-                ));
-            }
-            if let Some((pw, ph)) = im.predict {
-                if nx * self.align != pw as i64 || ny * self.align != ph as i64 {
-                    return Err(format!(
-                        "native vision: geometry drift - server predicted a {pw}x{ph} picture \
-                         ({} cells), tower prepared {}x{} ({nx}x{ny} cells); server and tower \
-                         must agree on smart_resize",
-                        pw as i64 / self.align * (ph as i64 / self.align),
-                        nx * self.align,
-                        ny * self.align,
-                    ));
-                }
-            }
-            if let Some(dir) = &self.dump {
-                let rows = unsafe { std::slice::from_raw_parts(rows_out, nfloats as usize) };
-                dump_sve(dir, im.key, n, nx, ny, self.n_embd, rows);
-            }
-            let bytes = nfloats as usize * 4;
-            let mut d: *mut c_void = std::ptr::null_mut();
-            // SAFETY: plain HIP runtime calls, as in MockEncoder's encode.  The copy is
-            // SYNCED here, unlike @px's async upload: the tower's scratch is reused by the
-            // next encode_raw, so the DMA must be done with these bytes before that.  The
-            // prompt path waits on `done` (below) either way.
-            unsafe {
-                if hip_sys::hipMalloc(&mut d, bytes) != hip_sys::hipSuccess {
-                    return Err("native vision: device allocation failed".into());
-                }
-                self.dev.push(d);
-                if hip_sys::hipMemcpy(d, rows_out.cast(), bytes, hip_sys::hipMemcpyHostToDevice)
-                    != hip_sys::hipSuccess
-                {
-                    return Err("native vision: upload failed".into());
-                }
-            }
-            out.push(EncodedImage {
-                rows: d as *const f32,
-                n,
-                nx,
-                ny,
-            });
+            let (n, nx, ny, rows) = self.encode_one_raw_host(im)?;
+            out.push(self.upload_rows(&rows, n, nx, ny, stream)?);
         }
-        // SAFETY: as in encode()
-        if unsafe { hip_sys::hipEventRecord(done as _, stream as _) } != hip_sys::hipSuccess {
-            return Err("native vision: event record failed".into());
-        }
+        self.finish_upload(stream, done)?;
         Ok(out)
     }
     fn release(&mut self) {
@@ -801,5 +933,33 @@ mod tests {
         assert_eq!(parse_img_bytes("10,20"), Some(vec![10, 20]));
         assert_eq!(parse_img_bytes("0"), None);
         assert_eq!(parse_img_bytes(""), None);
+    }
+
+    #[test]
+    fn vision_row_cache_lru_and_zero_cap() {
+        let mut off = VisionRowCache::new(0);
+        off.put(1, 2, 2, 1, &[1.0, 2.0]);
+        assert!(off.get(1).is_none());
+
+        // Cap = 16 bytes = 4 f32s; each entry is 2 f32s (8 bytes).
+        let mut cache = VisionRowCache::new(16);
+        cache.put(1, 1, 1, 1, &[1.0, 2.0]);
+        cache.put(2, 1, 1, 1, &[3.0, 4.0]);
+        // Touch key 1 so key 2 becomes LRU.
+        assert_eq!(
+            cache.get(1).map(|(n, .., r)| (n, r.to_vec())),
+            Some((1, vec![1.0, 2.0]))
+        );
+        // Inserting key 3 evicts key 2, keeping key 1.
+        cache.put(3, 1, 1, 1, &[5.0, 6.0]);
+        assert!(cache.get(2).is_none());
+        assert_eq!(cache.get(1).map(|(.., r)| r.to_vec()), Some(vec![1.0, 2.0]));
+        assert_eq!(cache.get(3).map(|(.., r)| r.to_vec()), Some(vec![5.0, 6.0]));
+
+        // Single oversized entry (> cap) is retained because held.len() == 1.
+        cache.put(4, 2, 2, 1, &[10.0; 8]);
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(3).is_none());
+        assert_eq!(cache.get(4).map(|(.., r)| r.len()), Some(8));
     }
 }

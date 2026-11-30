@@ -166,6 +166,7 @@ typedef struct tk_qwen4exp_serve_info {
     size_t n_eos;
     int64_t eos_ids[16];
     int64_t kv_idle_evict_s;
+    int32_t vision_rows_mib;
 } tk_qwen4exp_serve_info_t;
 
 typedef struct tk_qwen4exp_gen_info {

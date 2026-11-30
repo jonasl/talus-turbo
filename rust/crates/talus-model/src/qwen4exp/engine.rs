@@ -1168,6 +1168,9 @@ unsafe extern "C" fn cb_run_serve_loop(
             }
         }
     }
+    let mut vision_rows = crate::qwen4exp::vision::VisionRowCache::new(
+        (info.vision_rows_mib.max(0) as usize).saturating_mul(1048576),
+    );
     let _ = state.rust_engine.piece1_weights.sync_from_ctx(&k, ctx);
     let _ = state
         .rust_engine
@@ -1319,17 +1322,26 @@ unsafe extern "C" fn cb_run_serve_loop(
         }
 
         // D3b-2: whatever ends this request, the device pictures are cleared and the encoder releases its rows
-        struct PicGuard<'e>(Option<&'e mut Box<dyn crate::qwen4exp::vision::ImageEncoder>>);
+        struct PicGuard<'e>(&'e mut Option<Box<dyn crate::qwen4exp::vision::ImageEncoder>>);
         impl Drop for PicGuard<'_> {
             fn drop(&mut self) {
                 crate::qwen4exp::picture::set_device_pictures(None);
-                if let Some(e) = self.0.take() {
+                if let Some(e) = self.0.as_mut() {
                     e.release();
                 }
             }
         }
+        struct PendingPic {
+            start: i64,
+            n: i64,
+            nx: i64,
+            ny: i64,
+            key: u64,
+            miss_rows: Option<Vec<f32>>,
+        }
         // held to the end of this request's loop iteration (dropped at its end or at any continue / return)
-        let _pic_guard: PicGuard;
+        let mut _pic_guard = PicGuard(&mut encoder);
+        let mut pending_pics: Option<(Vec<PendingPic>, std::time::Duration)> = None;
         // D3b-2: the pixel form needs an encoder, its img_px list, a matching frame and one key per picture
         if vision && parsed.geni && parsed.pixels {
             let v = vis.expect("vision implies the entries");
@@ -1397,7 +1409,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                 fail("img_keys: one key per picture is required with the pixel form");
                 continue;
             }
-            let Some(enc) = encoder.as_mut() else {
+            let Some(enc) = _pic_guard.0.as_mut() else {
                 fail(
                     vision_note
                         .as_deref()
@@ -1405,75 +1417,74 @@ unsafe extern "C" fn cb_run_serve_loop(
                 );
                 continue;
             };
-            // the engine owns `done`; the encoder records it on the prefill's stream (the null stream here: the prompt
-            // path orders after it on its own stream through the event wait below)
-            let mut done: *mut c_void = std::ptr::null_mut();
-            // SAFETY: plain HIP runtime calls
-            if unsafe { hip_sys::hipEventCreateWithFlags(&mut done as *mut _ as *mut _, 0x2) }
-                != hip_sys::hipSuccess
-            {
-                fail("the image encoder event could not be created");
+            enc.release();
+            let vms_t0 = Instant::now(); // what the tower costs this request, spoken as `VMS`
+            let mut host_pics: Vec<(i64, i64, i64, u64, Option<Vec<f32>>)> =
+                Vec::with_capacity(n_pics);
+            let mut enc_err: Option<String> = None;
+            if parsed.raw {
+                let lens = lens.unwrap();
+                let mut at = 0usize;
+                for (i, &len) in lens.iter().enumerate() {
+                    let s = at;
+                    at += len as usize;
+                    let key = parsed.img_keys[i];
+                    if let Some((n, nx, ny, _)) = vision_rows.get(key) {
+                        host_pics.push((n, nx, ny, key, None));
+                        continue;
+                    }
+                    let raw = crate::qwen4exp::vision::RawImage {
+                        data: &frame[s..at],
+                        key,
+                        predict: spec.as_ref().and_then(|sp| sp.sizes.get(i)).copied(),
+                    };
+                    match enc.encode_one_raw_host(&raw) {
+                        Ok((n, nx, ny, rows)) => {
+                            vision_rows.put(key, n, nx, ny, &rows);
+                            host_pics.push((n, nx, ny, key, Some(rows)));
+                        }
+                        Err(e) => {
+                            enc_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let spec = spec.unwrap();
+                let mut at = 0usize;
+                for (i, &(w, h)) in spec.sizes.iter().enumerate() {
+                    let len = w as usize * h as usize * 3;
+                    let key = parsed.img_keys[i];
+                    if let Some((n, nx, ny, _)) = vision_rows.get(key) {
+                        host_pics.push((n, nx, ny, key, None));
+                        at += len;
+                        continue;
+                    }
+                    let px = crate::qwen4exp::vision::PixelImage {
+                        w,
+                        h,
+                        rgb: &frame[at..at + len],
+                        key,
+                    };
+                    at += len;
+                    match enc.encode_one_host(&px) {
+                        Ok((n, nx, ny, rows)) => {
+                            vision_rows.put(key, n, nx, ny, &rows);
+                            host_pics.push((n, nx, ny, key, Some(rows)));
+                        }
+                        Err(e) => {
+                            enc_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = enc_err {
+                fail(&e);
                 continue;
             }
-            let vms_t0 = std::time::Instant::now(); // what the tower costs this request, spoken as `VMS`
-            let res = if parsed.raw {
-                let mut at = 0usize;
-                let raws: Vec<crate::qwen4exp::vision::RawImage> = lens
-                    .unwrap()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &len)| {
-                        let s = at;
-                        at += len as usize;
-                        crate::qwen4exp::vision::RawImage {
-                            data: &frame[s..at],
-                            key: parsed.img_keys[i],
-                            predict: spec.as_ref().and_then(|sp| sp.sizes.get(i)).copied(),
-                        }
-                    })
-                    .collect();
-                enc.encode_raw(&raws, std::ptr::null_mut(), done)
-            } else {
-                let mut at = 0usize;
-                let imgs: Vec<crate::qwen4exp::vision::PixelImage> = spec
-                    .unwrap()
-                    .sizes
-                    .iter()
-                    .zip(&parsed.img_keys)
-                    .map(|(&(w, h), &key)| {
-                        let len = w as usize * h as usize * 3;
-                        let im = crate::qwen4exp::vision::PixelImage {
-                            w,
-                            h,
-                            rgb: &frame[at..at + len],
-                            key,
-                        };
-                        at += len;
-                        im
-                    })
-                    .collect();
-                enc.encode(&imgs, std::ptr::null_mut(), done)
-            };
-            // the prompt path's stream waits on `done` through a host wait here (one per request; the copy is the work)
-            let synced = unsafe { hip_sys::hipEventSynchronize(done as _) } == hip_sys::hipSuccess;
-            unsafe { hip_sys::hipEventDestroy(done as _) };
             let max_rows = enc.max_rows();
-            _pic_guard = PicGuard(Some(enc));
-            let encoded = match res {
-                Ok(v) if synced => v,
-                Ok(_) => {
-                    fail("the image encoder did not finish");
-                    continue;
-                }
-                Err(e) => {
-                    fail(&e);
-                    continue;
-                }
-            };
-            // `VMS -1 <ms>`: what the in-process native tower charged this request;
-            // talus-server adds up what its legs paid, and -1 means the control queue.
-            println!("VMS -1 {:.1}", vms_t0.elapsed().as_secs_f64() * 1000.0);
-            let total: i64 = encoded.iter().map(|e| e.n).sum();
+            let total: i64 = host_pics.iter().map(|p| p.0).sum();
             if total > max_rows {
                 fail(&format!(
                     "the pictures need {total} rows; the image encoder takes at most {}",
@@ -1481,9 +1492,9 @@ unsafe extern "C" fn cb_run_serve_loop(
                 ));
                 continue;
             }
-            if let Some(bad) = encoded
+            if let Some(bad) = host_pics
                 .iter()
-                .position(|e| e.n < 1 || e.nx < 1 || e.ny < 1 || e.n != e.nx * e.ny)
+                .position(|&(n, nx, ny, _, _)| n < 1 || nx < 1 || ny < 1 || n != nx * ny)
             {
                 fail(&format!(
                     "the image encoder returned a bad grid for image {}",
@@ -1493,12 +1504,12 @@ unsafe extern "C" fn cb_run_serve_loop(
             }
             // the same layout as the SVE path (vision_req::place): device rows are indexed per picture (off = picture index
             // * a stride never used to read: the prompt path takes runs from `images`), content hash = the server key path
-            let recs: Vec<crate::qwen4exp::vision_req::PicRec> = encoded
+            let recs: Vec<crate::qwen4exp::vision_req::PicRec> = host_pics
                 .iter()
-                .map(|e| crate::qwen4exp::vision_req::PicRec {
-                    n: e.n,
-                    nx: e.nx,
-                    ny: e.ny,
+                .map(|&(n, nx, ny, _, _)| crate::qwen4exp::vision_req::PicRec {
+                    n,
+                    nx,
+                    ny,
                     off: 0,
                     content: &[],
                 })
@@ -1538,7 +1549,10 @@ unsafe extern "C" fn cb_run_serve_loop(
             if std::env::var_os("TALUS_FN_P2_SAY").is_some()
                 || std::env::var_os("TALUS_FN_VISION_SAY").is_some()
             {
-                eprintln!("talus-qwen4exp: rust serve loop: GENI pixels, {} picture(s) encoded in process", keys.len());
+                eprintln!(
+                    "talus-qwen4exp: rust serve loop: GENI pixels, {} picture(s) prepared in process",
+                    keys.len()
+                );
             }
             if let Some(cs) = state.rust_engine.piece5_conv_state.serve.as_deref_mut() {
                 cs.req_imgs = keys
@@ -1549,15 +1563,21 @@ unsafe extern "C" fn cb_run_serve_loop(
                     })
                     .collect();
             }
-            crate::qwen4exp::picture::set_device_pictures(Some(
-                crate::qwen4exp::picture::DevicePictures {
-                    images: keys
-                        .iter()
-                        .zip(&encoded)
-                        .map(|(k, e)| (k.start, e.n, e.rows))
-                        .collect(),
-                    n_embd: vinfo[2],
-                },
+            // Defer device upload of cached/encoded rows until serve_begin_request resolves
+            // `read_from` so pictures strictly below `read_from` skip H2D upload entirely.
+            pending_pics = Some((
+                keys.iter()
+                    .zip(host_pics)
+                    .map(|(k, (n, nx, ny, key, miss_rows))| PendingPic {
+                        start: k.start,
+                        n,
+                        nx,
+                        ny,
+                        key,
+                        miss_rows,
+                    })
+                    .collect(),
+                vms_t0.elapsed(),
             ));
             // picture cells for the window rule below (row_of >= 0)
             req_pictures = Some(crate::qwen4exp::vision_req::Pictures {
@@ -1746,6 +1766,83 @@ unsafe extern "C" fn cb_run_serve_loop(
         }
         if begin_rc == 0 {
             continue;
+        }
+
+        if let Some((pics, prep_elapsed)) = pending_pics.take() {
+            let t_up0 = Instant::now();
+            let need_upload: Vec<&PendingPic> =
+                pics.iter().filter(|p| p.start + p.n > read_from).collect();
+            if !need_upload.is_empty() {
+                let enc = _pic_guard
+                    .0
+                    .as_mut()
+                    .expect("pending_pics requires an encoder");
+                let mut done: *mut c_void = std::ptr::null_mut();
+                // SAFETY: plain HIP runtime calls
+                if unsafe { hip_sys::hipEventCreateWithFlags(&mut done as *mut _ as *mut _, 0x2) }
+                    != hip_sys::hipSuccess
+                {
+                    println!("ERR the image encoder event could not be created");
+                    let _ = std::io::stdout().flush();
+                    return 1;
+                }
+                let mut dev_images = Vec::with_capacity(need_upload.len());
+                let mut up_err: Option<String> = None;
+                for p in &need_upload {
+                    let rows_opt = p
+                        .miss_rows
+                        .as_deref()
+                        .or_else(|| vision_rows.get(p.key).map(|(_, _, _, r)| r));
+                    let Some(rows) = rows_opt else {
+                        up_err = Some("cached vision rows missing before upload".to_string());
+                        break;
+                    };
+                    match enc.upload_rows(rows, p.n, p.nx, p.ny, std::ptr::null_mut()) {
+                        Ok(img) => dev_images.push((p.start, p.n, img.rows)),
+                        Err(e) => {
+                            up_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if up_err.is_none() {
+                    if let Err(e) = enc.finish_upload(std::ptr::null_mut(), done) {
+                        up_err = Some(e);
+                    }
+                }
+                let synced = if up_err.is_none() {
+                    // SAFETY: plain HIP runtime call
+                    let st = unsafe { hip_sys::hipEventSynchronize(done as _) };
+                    st == hip_sys::hipSuccess
+                } else {
+                    false
+                };
+                // SAFETY: plain HIP runtime call
+                unsafe { hip_sys::hipEventDestroy(done as _) };
+                if let Some(e) = up_err {
+                    println!("ERR {e}");
+                    let _ = std::io::stdout().flush();
+                    return 1;
+                }
+                if !synced {
+                    println!("ERR the image encoder did not finish");
+                    let _ = std::io::stdout().flush();
+                    return 1;
+                }
+                crate::qwen4exp::picture::set_device_pictures(Some(
+                    crate::qwen4exp::picture::DevicePictures {
+                        images: dev_images,
+                        n_embd: vinfo[2],
+                    },
+                ));
+            }
+            // `VMS -1 <ms>`: what the in-process native tower (or cache materialization) charged
+            // this request; -1 means the control queue.
+            println!(
+                "VMS -1 {:.1}",
+                (prep_elapsed + t_up0.elapsed()).as_secs_f64() * 1000.0
+            );
+            let _ = std::io::stdout().flush();
         }
 
         let cut_plan = compute_prompt_cuts(
