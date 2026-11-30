@@ -1199,16 +1199,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_;
                 mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
                 stamp(l, 2, grp);
-                if (batch_rec_) {   // contiguous rows may be proposals for the same slot
+                if (batch_rec_) {   // all slots' conv rows in one launch (bitwise identical to per-slot calls)
+                    GdnConvBatchSlots cslots;
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
                         const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
                                           (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                        gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
-                                          hb + (size_t) first * C, (int) C, (int) (2 * HK), EPS, t - first, cs, 0);
+                        for (int k = first; k < t; ++k) {
+                            cslots.hist[k - tb] = cx;
+                            cslots.local_t[k - tb] = (uint8_t) (k - first);
+                        }
                     }
+                    gdn_conv_l2_batch_slots(cslots, qkv + (size_t) tb * C, (const float*) wc->data,
+                                            hb + (size_t) tb * C, (int) C, (int) (2 * HK), EPS, n, cs);
                 } else
                 // a one-token window keeps its token: it advances the conv history and the state itself (commit)
                 if (fuse_ab)   // 143-amdk: the conv and the a/b projections in one launch
@@ -1233,24 +1238,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 5, grp);
                 }
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                if (batch_rec_) {   // each slot's recurrence over its own proposed-token group
+                if (batch_rec_) {   // all slot groups' recurrences in one launch (+ optional STRATA_QFUSE)
+                    GdnStepBatchSlots sslots;
+                    int n_grp = 0;
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        float* stx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
-                        gdn_step_norm_multi(stx, hb + (size_t) first * C, (int) C, gate + (size_t) first * HV,
-                                            beta + (size_t) first * HV, z_ + (size_t) first * ZV,
-                                            (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
-                                            (int) HK, (int) HV, t - first, nullptr, cs, 0);
+                        sslots.state[n_grp] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                        sslots.first[n_grp] = (uint8_t) (first - tb);
+                        sslots.len[n_grp] = (uint8_t) (t - first);
+                        ++n_grp;
                     }
+                    gdn_step_norm_batch_slots(sslots, n_grp, hb + (size_t) tb * C, (int) C, gate + (size_t) tb * HV,
+                                              beta + (size_t) tb * HV, z_ + (size_t) tb * ZV, (const float*) wnm->data,
+                                              EPS, y_ + (size_t) tb * ZV, (int) HK, (int) HV, cs,
+                                              g_qfuse() ? (void*) xq_ : nullptr);
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
-                // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
-                // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);
+                if (!g_qfuse()) native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);
                 il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
             } else {
@@ -1359,26 +1367,51 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         for (int t = tb; t < te; ++t)
                             kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + t * kStepCount,
                                            kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
-                } else
-                for (int t = tb; t < te; ++t) {
-                    const QsaState& st = slot_ss(t).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
-                    const int32_t* step_t = step_ + t * kStepCount;
-                    if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
-                        const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
-                        const bool mirror = st.host.present();   // streamed: the host copy too
-                        kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
-                                          kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr);
-                        kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
-                                          vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
-                        kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                          vcur_ + t * NKV * HD, s, cs, &st.host);
-                    else if (st.kv_int8)
-                        kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t,
-                                          kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
-                    else
-                        kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                       vcur_ + t * NKV * HD, s, cs, &st.host);
+                } else {
+                    bool kv_batched = false;
+                    if (batch_rec_ && !g_no_batch_kv && n <= KvQ8BatchSlots::kMax) {
+                        bool all_vram_q8 = true;
+                        KvQ8BatchSlots kslots;
+                        for (int t = tb; t < te; ++t) {
+                            const QsaState& sx = slot_ss(t).qsa_states[qi];
+                            if (!sx.kv_int8 || sx.kv_hybrid || sx.kv_q4 || sx.host.present()) {
+                                all_vram_q8 = false;
+                                break;
+                            }
+                            const int j = t - tb;
+                            kslots.k_q[j] = sx.k_q;
+                            kslots.v_q[j] = sx.v_q;
+                            kslots.k_scale[j] = sx.k_scale;
+                            kslots.v_scale[j] = sx.v_scale;
+                            kslots.page_table[j] = sx.page_table;
+                        }
+                        if (all_vram_q8) {
+                            kv_append_q8_batch_slots(kslots, step_ + tb * kStepCount, kStepCount, kcur_ + tb * NKV * HD,
+                                                     vcur_ + tb * NKV * HD, (int) (NKV * HD), n, s, cs);
+                            kv_batched = true;
+                        }
+                    }
+                    if (!kv_batched)
+                        for (int t = tb; t < te; ++t) {
+                            const QsaState& st = slot_ss(t).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
+                            const int32_t* step_t = step_ + t * kStepCount;
+                            if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
+                                const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
+                                const bool mirror = st.host.present();   // streamed: the host copy too
+                                kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
+                                                  kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr);
+                                kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
+                                                  vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
+                            } else if (st.kv_q4)
+                                kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
+                                                  vcur_ + t * NKV * HD, s, cs, &st.host);
+                            else if (st.kv_int8)
+                                kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t,
+                                                  kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                            else
+                                kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
+                                               vcur_ + t * NKV * HD, s, cs, &st.host);
+                        }
                 }
                 if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                     const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};

@@ -38,6 +38,14 @@ inline constexpr int kVerifyMaxTBase = 8;
 /// `fused_gdn_conv_l2` per token.
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
+/// Multi-slot verify batching: run all `n_tok` rows across distinct slot histories in one launch.
+struct GdnConvBatchSlots {
+    static constexpr int kMax = kVerifyMaxTBase;
+    const float* hist[kMax] = {};
+    uint8_t local_t[kMax] = {};
+};
+void gdn_conv_l2_batch_slots(const GdnConvBatchSlots& slots, const float* qkv, const float* conv_w, float* h,
+                             int channels, int qk_heads, float eps, int n_tok, void* stream);
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
 /// alpha/beta for T columns of x (T, n_embd): gate (T, h_v), beta (T, h_v).  Bitwise `fused_gdn_ab` per column.
@@ -54,6 +62,17 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+/// Multi-slot verify batching: run all `n_groups` contiguous slot groups in one launch (`dim3(h_v, n_groups)`),
+/// preserving per-slot recurrence and optional `STRATA_QFUSE` quantization into `xq_out`.
+struct GdnStepBatchSlots {
+    static constexpr int kMax = kVerifyMaxTBase;
+    float* state[kMax] = {};
+    uint8_t first[kMax] = {};
+    uint8_t len[kMax] = {};
+};
+void gdn_step_norm_batch_slots(const GdnStepBatchSlots& slots, int n_groups, const float* h, int conv_channels,
+                               const float* gate, const float* beta, const float* z, const float* gamma, float eps,
+                               float* y, int h_k, int h_v, void* stream, void* xq_out = nullptr);
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
