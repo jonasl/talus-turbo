@@ -10649,6 +10649,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         Clock::time_point bt_start = Clock::now();
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
         long long admit_max_new = 0;
+        // ` vision_ms=<ms>` appended to the request's DONE: the `VMS` protocol line routes to
+        // the slot's consumer, but hand-off legs complete after that consumer is gone, so the
+        // number rides the request's own DONE as well - the designed fallback token of every
+        // DONE parser, matching the line's value (the parsers take it in preference, never a
+        // second one).
+        char vms_tail[32] = "";
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
         int64_t slot_clock = 0;
         // --kv-pool-tokens: back cells [0, cells) of session `s` from the shared pool. When it is full idle slots give
@@ -13928,6 +13934,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 return 1;
             }
             admit_slot = -1;
+            vms_tail[0] = '\0';
             if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
                 const bool bimg = line.rfind("BGENI ", 0) == 0;
                 char* e1 = nullptr;
@@ -14472,6 +14479,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         const double vms = std::chrono::duration<double, std::milli>(Clock::now() - vms_t0).count();
                         std::printf("VMS %d %.1f\n", admit_slot, vms);
                         std::fflush(stdout);
+                        // The line routes to the slot's consumer, but a leg that hand-s off
+                        // completes on the control side after that consumer is gone, and the
+                        // number would sink: it always rides the request's own DONE too, where
+                        // every parser already looks for the token (a matching value, never a
+                        // second one - the parsers take the tail in preference, .or()-style).
+                        std::snprintf(vms_tail, sizeof(vms_tail), " vision_ms=%.1f", vms);
                         static const bool vms_say = std::getenv("TALUS_FN_VISION_MS") != nullptr;
                         if (vms_say)
                             std::fprintf(stderr, "talus vision: %zu picture(s), %zu rows encoded in %.1f ms\n",
@@ -16779,13 +16792,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-            std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s\n",
+            std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s%s\n",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                         (long long) resume, (long long) req_hits, (long long) req_look,
                         (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
-                        (long long) req_offload, chain_txt);
+                        (long long) req_offload, chain_txt, vms_tail);
             std::fflush(stdout);
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
