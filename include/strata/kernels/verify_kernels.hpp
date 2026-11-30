@@ -127,6 +127,11 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs = nullptr,
                 float* out_p = nullptr);
+/// Batched slot MTP select across `n` active slots: row `t` (`0 <= t < n`) copies R_src[t] -> R_dst[t],
+/// tok_dst[t] = ids[t], and publishes out[j_off + t] / out_p[j_off + t].
+void mtp_select_batch(int n, const float* R_src, int64_t R_stride, const int32_t* ids, float* R_dst,
+                      int32_t* tok_dst, int32_t* out, int j_off, void* stream, const float* probs = nullptr,
+                      float* out_p = nullptr);
 /// --pipeline-windows, the drafter's chain teacher forced: `*tok = force[j]` when force[j] >= 0 (`force` is mapped
 /// host memory, read when the kernel runs), else `*tok` is left as it is.
 void force_token(int32_t* tok, const int32_t* force, int j, void* stream);
@@ -134,6 +139,10 @@ void force_token(int32_t* tok, const int32_t* force, int j, void* stream);
 /// row 0).  Graph-capturable: the row is read on the device.
 void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n, float* c, int64_t c_n,
                        void* stream);
+/// Gather `n` rows indexed by `rows_dev[0..n)` from (a_src, b_src, c_src) into (a_dst, b_dst, c_dst) row `0..n-1`.
+void compact_mtp_rows(const int32_t* rows_dev, int n, const float* a_src, int64_t a_n, float* a_dst,
+                      const float* b_src, int64_t b_n, float* b_dst, const float* c_src, int64_t c_n, float* c_dst,
+                      void* stream);
 /// dst row i = src row ids[i] (row_bytes each, multiple of 16), for n rows.
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream);
 /// ids[t] = table[ids[t]] for n entries (a subset index back to a token id).

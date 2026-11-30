@@ -5012,7 +5012,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         // --pipeline-windows 2: 8 rows (the chain runs on past the window in flight: its drafts, its bonus token and
         // the next window's drafts), and the round/step graphs carry the forcing kernel
         // (kVerifyMaxTBase, the pipelined chain's width before kVerifyMaxT grew to 16 for copy windows)
-        const int mtp_t = o.pipeline_windows >= 2 ? std::max(o.spec, strata::kernels::kVerifyMaxTBase) : o.spec;
+        const int mtp_t = (o.pipeline_windows >= 2 || batch_mtp) ? std::max(o.spec, strata::kernels::kVerifyMaxTBase) : o.spec;
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "talus generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
@@ -5023,13 +5023,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             // runs on the first stage, as for the solo drafter (`mtp.set_ple_session(&ss)` above).
             for (int b = 0; b < o.batch; ++b) {
                 auto d = std::make_unique<strata::core::MtpDrafter>();
-                const int slot_mtp_t = std::min(o.spec, strata::kernels::kVerifyMaxTBase);
+                const int slot_mtp_t = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase);
                 if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b], slot_mtp_t, err, o.mtp_window, &mtp)) {
                     std::fprintf(stderr, "talus generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
                 }
-                d->set_max_drafts(1);   // the first candidate verifies one proposal per slot
+                d->set_max_drafts(std::max(1, slot_mtp_t - 1));
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
                 if (o.vision && o.batch > 0) d->set_mrope_offset((int32_t) ((b + 1) * mrope_cells));
                 slot_mtp.push_back(std::move(d));
@@ -10607,6 +10607,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             bool active = false, stop = false;
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
             std::array<int32_t, strata::kernels::kVerifyMaxT> draft{}; ///< the slot's next MTP proposal
+            int n_drafts = 0;
             bool draft_ready = false;
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
@@ -11059,28 +11060,51 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 kv_pool.release(*bslot_ss[0][(size_t) b]);
             }
             int first[strata::kernels::kVerifyMaxTBase] = {}, active[strata::kernels::kVerifyMaxTBase] = {};
+            int packed_rows[strata::kernels::kVerifyMaxTBase] = {};
             static size_t next_slot = 0;
-            // Each MTP slot uses two rows; rotate slots when more than four are active.
+            int active_total = 0;
+            for (const BSlot& sl : bs) if (sl.active) ++active_total;
+            const int slot_mtp_t = batch_mtp
+                ? std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase)
+                : 1;
+            auto slot_row_cap = [&](int n_act, int idx) -> int {
+                (void) idx;
+                if (!batch_mtp || n_act <= 0) return 1;
+                if (n_act == 1) return slot_mtp_t;
+                return 2;
+            };
+            // Adaptive --batch-mtp: scale per-slot draft depth up to min(o.spec, kVerifyMaxTBase) when fewer slots
+            // are active (e.g., 5 rows at A=1, 4 rows each at A=2), and rotate slots when more than four are active.
             int A = 0;
             for (size_t offset = 0; offset < bs.size() && S + (batch_mtp ? 2 : 1) <= strata::kernels::kVerifyMaxTBase; ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
                 if (bs[(size_t) b].active) {
+                    const BSlot& sl = bs[(size_t) b];
                     first[A] = S;
-                    active[A++] = b;
+                    active[A] = b;
                     rows[S] = b;
-                    tok[S] = bs[(size_t) b].x;
-                    pos[S] = bs[(size_t) b].p;
+                    tok[S] = sl.x;
+                    pos[S] = sl.p;
                     ++S;
+                    int nr = 1;
                     if (batch_mtp) {
-                        rows[S] = b;
-                        if (!bs[(size_t) b].draft_ready) {
+                        if (!sl.draft_ready) {
                             err = "batch MTP: a live slot has no draft";
                             return false;
                         }
-                        tok[S] = bs[(size_t) b].draft[0];
-                        pos[S] = bs[(size_t) b].p + 1;
-                        ++S;
+                        const int cap = slot_row_cap(active_total, A);
+                        const int avail = std::max(0, strata::kernels::kVerifyMaxTBase - S);
+                        const int max_d = std::min({sl.n_drafts, cap - 1, avail});
+                        for (int j = 0; j < max_d; ++j) {
+                            if (sl.p + 1 + j >= o.max_context || sl.produced + 1 + j >= sl.max_new) break;
+                            rows[S] = b;
+                            tok[S] = sl.draft[(size_t) j];
+                            pos[S] = sl.p + 1 + j;
+                            ++S;
+                            ++nr;
+                        }
                     }
+                    packed_rows[A++] = nr;
                 }
             }
             if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
@@ -11135,14 +11159,21 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             } adapt_run;
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
                 adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
-            // Accept the proposal only when the target picked it and there is room to emit both tokens.
+            // Accept up to packed_rows[a] tokens per slot while drafts match the target picks and fit bounds.
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
-                const int b = active[a], i = first[a];
+                const int b = active[a], i = first[a], nr = packed_rows[a];
                 const BSlot& sl = bs[(size_t) b];
-                const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
-                keep[b] = batch_mtp && outb[i] == tok[i + 1] && !eos && !sl.stop &&
-                          sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
+                int k_acc = 1;
+                if (batch_mtp) {
+                    for (int j = 0; j < nr - 1; ++j) {
+                        const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + j]) != o.eos_ids.end();
+                        if (eos || sl.stop || sl.produced + k_acc + 1 > sl.max_new || sl.p + k_acc + 1 > o.max_context) break;
+                        if (outb[i + j] != tok[i + j + 1]) break;
+                        ++k_acc;
+                    }
+                }
+                keep[b] = k_acc;
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
                 std::printf("ERR %s\n", err.c_str());
@@ -11161,7 +11192,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
-                for (int r = first[t]; r < first[t] + (batch_mtp ? 2 : 1); ++r) nf = nf || ver.nonfinite_in(r);
+                for (int r = first[t]; r < first[t] + packed_rows[t]; ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
                     std::fprintf(stderr, "talus batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
@@ -11199,22 +11230,66 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.x = y;
                     sl.p += 1;
                 }
-                if (batch_mtp && sl.active) {
-                    // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
-                    // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
-                    // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
-                    const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
-                    const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                    if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
-                                        ver.final_R_all() + (size_t) first[t] * stride,
-                                        2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                        slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                        !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
-                                                    sl.draft.data(), err)) {
-                        std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+            }
+            if (batch_mtp) {
+                int still_t[strata::kernels::kVerifyMaxTBase] = {};
+                int n_still = 0;
+                for (int t = 0; t < A; ++t) {
+                    if (bs[(size_t) active[t]].active) still_t[n_still++] = t;
+                }
+                int active_after = 0;
+                for (const BSlot& sl : bs) if (sl.active) ++active_after;
+                bool any_coupled = false;
+                for (int i = 0; i < n_still; ++i)
+                    if (slot_mtp[(size_t) active[still_t[i]]]->coupled()) { any_coupled = true; break; }
+                const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                if (n_still >= 2 && !any_coupled) {
+                    std::vector<strata::core::SlotDraftReq> reqs((size_t) n_still);
+                    for (int i = 0; i < n_still; ++i) {
+                        const int t = still_t[i];
+                        const int b = active[t];
+                        BSlot& sl = bs[(size_t) b];
+                        const int want_d = std::max(1, slot_row_cap(active_after, i) - 1);
+                        reqs[(size_t) i] = {
+                            b,
+                            slot_mtp[(size_t) b].get(),
+                            ver.final_R_all() + (size_t) first[t] * stride,
+                            outb + first[t],
+                            pos[first[t]],
+                            keep[b],
+                            want_d,
+                            (float) o.spec_min_p,
+                            sl.draft.data(),
+                            &sl.n_drafts,
+                        };
+                    }
+                    if (!mtp.draft_slots_batch(n_still, reqs.data(), err)) {
+                        std::fprintf(stderr, "ERR batch MTP: %s\n", err.c_str());
+                        std::printf("ERR batch MTP: %s\n", err.c_str());
                         return false;
                     }
-                    sl.draft_ready = true;
+                    for (int i = 0; i < n_still; ++i) bs[(size_t) active[still_t[i]]].draft_ready = true;
+                } else {
+                    for (int i = 0; i < n_still; ++i) {
+                        const int t = still_t[i];
+                        const int b = active[t];
+                        BSlot& sl = bs[(size_t) b];
+                        const int want_d = std::max(1, slot_row_cap(active_after, i) - 1);
+                        const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
+                        slot_mtp[(size_t) b]->set_max_drafts(want_d);
+                        if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
+                                            ver.final_R_all() + (size_t) first[t] * stride,
+                                            (size_t) keep[b] * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                            slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
+                            !slot_mtp[(size_t) b]->draft(keep[b], outb + first[t], pos[first[t]], keep[b] - 1,
+                                                        sl.draft.data(), err, nullptr, (float) o.spec_min_p,
+                                                        &sl.n_drafts)) {
+                            std::fprintf(stderr, "ERR batch MTP slot %d: %s\n", b, err.c_str());
+                            std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                            return false;
+                        }
+                        sl.draft_ready = true;
+                    }
                 }
             }
             pool_report();
@@ -12767,8 +12842,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         sl.t0 = Clock::now();
                         sl.ids = live;
                         if (batch_mtp) {
+                            int act = 1;
+                            for (int bi = 0; bi < (int) bs.size(); ++bi)
+                                if (bi != admit_slot && bs[(size_t) bi].active) ++act;
+                            const int slot_mtp_t = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase);
+                            const int cap = act == 1 ? slot_mtp_t : 2;
+                            const int want_d = std::max(1, cap - 1);
+                            slot_mtp[(size_t) admit_slot]->set_max_drafts(want_d);
                             if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
-                                                                            sl.p - 1, sl.draft.data(), err)) {
+                                                                            sl.p - 1, sl.draft.data(), err,
+                                                                            nullptr, (float) o.spec_min_p,
+                                                                            &sl.n_drafts)) {
                                 std::fprintf(stderr, "talus batch: MTP admission for slot %d failed: %s\n",
                                              admit_slot, err.c_str());
                                 return -1;
@@ -13933,8 +14017,16 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (cont) {
                     if (batch_mtp) {
                         std::string merr;
+                        int act = 1;
+                        for (int bi = 0; bi < (int) bs.size(); ++bi)
+                            if (bi != slot && bs[(size_t) bi].active) ++act;
+                        const int slot_mtp_t = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase);
+                        const int cap = act == 1 ? slot_mtp_t : 2;
+                        const int want_d = std::max(1, cap - 1);
+                        slot_mtp[(size_t) slot]->set_max_drafts(want_d);
                         if (!slot_mtp[(size_t) slot]->draft_first(1, ver.final_R_all(), out_tok, sl.pf_n - 1,
-                                                                   sl.draft.data(), merr)) {
+                                                                   sl.draft.data(), merr,
+                                                                   nullptr, (float) o.spec_min_p, &sl.n_drafts)) {
                             std::printf("BPERR %d MTP admission failed: %s\n", slot, merr.c_str());
                             std::fflush(stdout);
                             clear_pf();
@@ -14807,8 +14899,16 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (cont) {
                 if (batch_mtp) {
                     std::string merr;
+                    int act = 1;
+                    for (int bi = 0; bi < (int) bs.size(); ++bi)
+                        if (bi != p_slot && bs[(size_t) bi].active) ++act;
+                    const int slot_mtp_t = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase);
+                    const int cap = act == 1 ? slot_mtp_t : 2;
+                    const int want_d = std::max(1, cap - 1);
+                    slot_mtp[(size_t) p_slot]->set_max_drafts(want_d);
                     if (!slot_mtp[(size_t) p_slot]->draft_first(1, ver.final_R_all(), out_tok, sl.pf_n - 1,
-                                                                 sl.draft.data(), merr)) {
+                                                                 sl.draft.data(), merr,
+                                                                 nullptr, (float) o.spec_min_p, &sl.n_drafts)) {
                         std::printf("BPERR %d MTP admission failed: %s\n", p_slot, merr.c_str());
                         std::fflush(stdout);
                         sl.prefilling = false;

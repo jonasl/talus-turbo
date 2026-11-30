@@ -657,6 +657,22 @@ __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t strid
     }
 }
 
+__global__ void mtp_select_batch_kernel(const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
+                                        float* __restrict__ R_dst, int32_t* __restrict__ tok_dst, int32_t* out,
+                                        int j_off, const float* probs, float* out_p) {
+    const int t = blockIdx.x;
+    for (int64_t i = threadIdx.x; i < stride; i += blockDim.x)
+        R_dst[(size_t) t * stride + i] = R_src[(size_t) t * stride + i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int32_t tok = ids[t];
+        tok_dst[t] = tok;
+        if (probs != nullptr && out_p != nullptr) ((volatile float*) out_p)[j_off + t] = probs[t];
+        __threadfence_system();
+        if (out != nullptr) ((volatile int32_t*) out)[j_off + t] = tok;
+    }
+}
+
 __global__ void dense_steps_kernel(const int32_t* __restrict__ cells, int n, int32_t* __restrict__ steps) {
     const int i = threadIdx.x;
     if (i >= n) return;
@@ -709,6 +725,16 @@ __global__ void copy_row_to_first_kernel(const int32_t* __restrict__ row_dev, fl
     for (int64_t i = i0; i < b_n; i += st) b[i] = b[row * b_n + i];
     for (int64_t i = i0; i < c_n; i += st) c[i] = c[row * c_n + i];
 }
+__global__ void compact_mtp_rows_kernel(const int32_t* __restrict__ rows_dev, const float* __restrict__ a_src,
+                                        int64_t a_n, float* __restrict__ a_dst, const float* __restrict__ b_src,
+                                        int64_t b_n, float* __restrict__ b_dst, const float* __restrict__ c_src,
+                                        int64_t c_n, float* __restrict__ c_dst) {
+    const int t = blockIdx.x;
+    const int64_t row = rows_dev[t];
+    for (int64_t i = threadIdx.x; i < a_n; i += blockDim.x) a_dst[(size_t) t * a_n + i] = a_src[(size_t) row * a_n + i];
+    for (int64_t i = threadIdx.x; i < b_n; i += blockDim.x) b_dst[(size_t) t * b_n + i] = b_src[(size_t) row * b_n + i];
+    for (int64_t i = threadIdx.x; i < c_n; i += blockDim.x) c_dst[(size_t) t * c_n + i] = c_src[(size_t) row * c_n + i];
+}
 }  // namespace
 
 void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n, float* c, int64_t c_n,
@@ -717,11 +743,28 @@ void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, 
     check("copy_row_to_first");
 }
 
+void compact_mtp_rows(const int32_t* rows_dev, int n, const float* a_src, int64_t a_n, float* a_dst,
+                      const float* b_src, int64_t b_n, float* b_dst, const float* c_src, int64_t c_n, float* c_dst,
+                      void* stream) {
+    if (n <= 0) return;
+    compact_mtp_rows_kernel<<<n, 256, 0, (cudaStream_t) stream>>>(rows_dev, a_src, a_n, a_dst, b_src, b_n, b_dst,
+                                                                   c_src, c_n, c_dst);
+    check("compact_mtp_rows");
+}
+
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p) {
     mtp_select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
                                                             probs, out_p);
     check("mtp_select");
+}
+
+void mtp_select_batch(int n, const float* R_src, int64_t R_stride, const int32_t* ids, float* R_dst,
+                      int32_t* tok_dst, int32_t* out, int j_off, void* stream, const float* probs, float* out_p) {
+    if (n <= 0) return;
+    mtp_select_batch_kernel<<<n, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, R_dst, tok_dst, out, j_off,
+                                                                  probs, out_p);
+    check("mtp_select_batch");
 }
 
 void force_token(int32_t* tok, const int32_t* force, int j, void* stream) {

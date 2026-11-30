@@ -28,12 +28,27 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
 namespace strata::core {
 
 class NativeHead;
+class MtpDrafter;
+
+struct SlotDraftReq {
+    int slot = 0;
+    MtpDrafter* slot_mtp = nullptr;
+    const float* R_rows = nullptr;
+    const int32_t* tokens = nullptr;
+    int64_t p = 0;
+    int keep = 1;
+    int max_drafts = 1;
+    float min_p = 0.0f;
+    int32_t* drafts = nullptr;
+    int* n_drafts = nullptr;
+};
 
 class MtpDrafter {
 public:
@@ -103,6 +118,9 @@ public:
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
 
+    /// Batched multi-slot MTP drafting across `n_slots` active slots in one graph pass per step (weights read once).
+    bool draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::string& err);
+
     /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
@@ -116,7 +134,9 @@ public:
     /// window's commit (`tail`) and the window's pick at its last accepted row (`next`, the next window's row 0).
     void set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next);
     void set_ple_session(SessionState* s) { ple_ss_ = s; }
+    SessionState* ple_session() const { return ple_ss_; }
     void set_mrope_offset(int32_t offset) { mrope_offset_ = offset; }
+    int32_t mrope_offset() const { return mrope_offset_; }
     bool coupled() const { return coupled_active_; }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): this request's drafts are SAMPLED from
     /// q and each draft j's distribution is in spec_q() + j * kSpecQStride (ids, -1 terminated; then float bits),
@@ -175,12 +195,23 @@ private:
     /// The rest for row 0 at step row `step_row`: the attention from the q projection, the MLP, the final mixer,
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
+    bool record_front_batch(int T, int row0, const MtpDrafter* const* slot_mtps, const int* row_counts, int n_slots,
+                            cudaStream_t cs, std::string& err);
+    bool record_rest_batch(int n_slots, int step_row0, const MtpDrafter* const* slot_mtps, cudaStream_t cs,
+                           std::string& err);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
+    cudaGraphExec_t capture_batch_round(int S_front, int n_slots, const int* slot_ids,
+                                        const MtpDrafter* const* slot_mtps, const int* keeps, std::string& err);
+    cudaGraphExec_t capture_batch_step(int j, int n_slots, const int* slot_ids, const MtpDrafter* const* slot_mtps,
+                                       std::string& err);
     cudaGraphExec_t step_exec_[9] = {};
+    std::map<std::vector<int>, cudaGraphExec_t> batch_round_exec_, batch_step_exec_;
+    std::map<std::vector<int>, uint64_t> batch_round_used_, batch_step_used_;
+    uint64_t batch_graph_tick_ = 0;
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
@@ -290,7 +321,16 @@ private:
     int32_t *grp_start_ = nullptr, *grp_counts_ = nullptr;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
+    void* b_arena_ = nullptr;
+    int32_t *b_step_ = nullptr, *b_pos_ = nullptr, *b_row_ = nullptr;
+    int32_t *b_h_step_ = nullptr, *b_m_step_ = nullptr, *b_h_pos_ = nullptr, *b_m_pos_ = nullptr;
+    int32_t *b_h_row_ = nullptr, *b_m_row_ = nullptr, *b_h_out_ = nullptr, *b_m_out_ = nullptr;
+    float *b_h_prob_ = nullptr, *b_m_prob_ = nullptr;
+    bool ensure_batch_buffers(std::string& err);
     float* sh_scratch_ = nullptr;
+    float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
+    uint8_t* sh_xq_ = nullptr;
+    uint16_t* b_x_bf16_ = nullptr;
     uint16_t* x_bf16_ = nullptr;
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;
