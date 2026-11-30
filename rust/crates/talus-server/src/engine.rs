@@ -3947,6 +3947,14 @@ impl StdioSubprocessEngine {
             .unwrap_or(false)
     }
 
+    /// Whether the engine accepts `BPREFILL` with vision payloads (`INFO slot_prefill_vision=1`).
+    pub fn slot_prefill_vision(&self) -> bool {
+        self.info
+            .get("slot_prefill_vision")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    }
+
     /// Pipelined slot groups the engine resolved (`INFO batch_groups=`, 1 when there is no split):
     /// the slot order that spreads requests across groups, and whether a window spans a slot's group.
     pub fn batch_groups(&self) -> usize {
@@ -4422,18 +4430,29 @@ impl StdioSubprocessEngine {
         on_token: &mut dyn FnMut(u32, Option<TokenLogprob>) -> bool,
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Leg, EngineError> {
-        let (keys, _frame, csv) = self.gen_body(req, prompt);
-        let cmd = |slot: usize| format!("BPREFILL {slot} {max_new}{keys} {csv}");
+        let (keys, frame, csv) = self.gen_body(req, prompt);
+        let cmd = |slot: usize| match (&req.embeddings, &req.img_keys) {
+            (Some(path), Some(k)) => {
+                format!("BPREFILL {slot} {max_new}{keys} img_keys={k} {path} {csv}")
+            }
+            (Some(path), None) => {
+                format!("BPREFILL {slot} {max_new}{keys} {path} {csv}")
+            }
+            _ => format!("BPREFILL {slot} {max_new}{keys} {csv}"),
+        };
         let client = BatchClient {
             bus,
             sink,
             groups: self.batch_groups(),
         };
         let is_stop = |t: u32| self.tok.is_stop_token(t) || req.stop_tokens.contains(&t);
-        client.admit_prefill(
+        let req_imgs = parse_req_img_keys(req);
+        client.admit_prefill_with_imgs(
             &cmd,
+            frame.as_deref().map(|v| v.as_slice()),
             prompt,
-            &mut || self.reserve_slot_no_proc(bus, sink, prompt, cancel),
+            req_imgs.as_deref(),
+            &mut || self.reserve_slot_no_proc(bus, sink, prompt, req_imgs.as_deref(), cancel),
             Some(&|| self.current_decode_share_with(Some(bus))),
             cancel,
             &mut |t, lp| {
@@ -4651,6 +4670,7 @@ impl StdioSubprocessEngine {
         bus: &Arc<EngineBus>,
         sink: &StdinSink,
         prompt: &[u32],
+        prompt_imgs: Option<&[u64]>,
         cancel: &AtomicBool,
     ) -> Result<usize, EngineError> {
         let picker = BatchClient {
@@ -4659,7 +4679,7 @@ impl StdioSubprocessEngine {
             groups: self.batch_groups(),
         };
         loop {
-            if let Some(s) = picker.try_pick(prompt) {
+            if let Some(s) = picker.try_pick_imgs(prompt, prompt_imgs) {
                 return Ok(s);
             }
             if cancel.load(Ordering::Relaxed) {
@@ -4885,8 +4905,9 @@ impl Engine for StdioSubprocessEngine {
             bus = handle.bus.clone();
             sink = StdinSink(handle.stdin.clone());
         }
-        let use_slot_prefill =
-            self.slot_prefill() && req.embeddings.is_none() && req.sampling.json_schema.is_none();
+        let use_slot_prefill = self.slot_prefill()
+            && (req.embeddings.is_none() || self.slot_prefill_vision())
+            && req.sampling.json_schema.is_none();
         if use_slot_prefill {
             drop(slot.take());
         }

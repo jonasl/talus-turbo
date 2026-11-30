@@ -380,10 +380,37 @@ impl<'a> BatchClient<'a> {
     /// every reply (`BPRESUME`, `BPP`, `BPT`, `BPDONE`, `BPADMIT`, `BPERR`) arrives on the slot's
     /// own queue so multiple prompt prefills can register and interleave concurrently.
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)] // called directly by unit tests
     pub(crate) fn admit_prefill(
         &self,
         cmd: &dyn Fn(usize) -> String,
         prompt: &[u32],
+        reserve: &mut dyn FnMut() -> Result<usize, EngineError>,
+        share_update: Option<&dyn Fn() -> Option<f64>>,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32, Option<TokenLogprob>) -> bool,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Leg, EngineError> {
+        self.admit_prefill_with_imgs(
+            cmd,
+            None,
+            prompt,
+            Some(&[]),
+            reserve,
+            share_update,
+            cancel,
+            on_token,
+            on_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_prefill_with_imgs(
+        &self,
+        cmd: &dyn Fn(usize) -> String,
+        frame: Option<&[u8]>,
+        prompt: &[u32],
+        prompt_imgs: Option<&[u64]>,
         reserve: &mut dyn FnMut() -> Result<usize, EngineError>,
         share_update: Option<&dyn Fn() -> Option<f64>>,
         cancel: &AtomicBool,
@@ -397,7 +424,7 @@ impl<'a> BatchClient<'a> {
             self.bus.set_slot_prefilling(slot, true);
             let mut last_share = share_update.and_then(|f| f());
             let line = cmd(slot);
-            if let Err(e) = self.sink.send(&line, None) {
+            if let Err(e) = self.sink.send(&line, frame) {
                 self.bus.set_slot_prefilling(slot, false);
                 self.bus.release_done(slot, Vec::new());
                 return Err(e);
@@ -471,6 +498,11 @@ impl<'a> BatchClient<'a> {
                                     aborted = true;
                                 }
                             }
+                        } else if let Some(rest) = trimmed.strip_prefix("VMS ") {
+                            let f: Vec<&str> = rest.split_whitespace().collect();
+                            if let Some(ms) = f.get(1).and_then(|x| x.parse::<f64>().ok()) {
+                                leg.vision_ms = Some(leg.vision_ms.unwrap_or(0.0) + ms);
+                            }
                         } else if let Some(rest) = trimmed.strip_prefix("BPDONE ") {
                             let f: Vec<&str> = rest.split_whitespace().collect();
                             leg.prompt_n =
@@ -491,13 +523,18 @@ impl<'a> BatchClient<'a> {
                                 self.sink.send(&format!("BSTOP {slot}"), None)?;
                                 let mut stream = prompt.to_vec();
                                 stream.extend(leg.admission.iter().copied());
-                                self.bus.begin_release(slot, stream);
+                                self.bus.begin_release_imgs(
+                                    slot,
+                                    stream,
+                                    prompt_imgs.map(|v| v.to_vec()),
+                                );
                                 leg.cancelled = true;
                             }
                             if !leg.cont {
-                                self.bus.release_done(
+                                self.bus.release_done_imgs(
                                     slot,
                                     slot_holds(prompt, leg.admission.as_slice(), &leg.finish),
+                                    prompt_imgs.map(|v| v.to_vec()),
                                 );
                             }
                             return Ok(leg);
@@ -1788,5 +1825,77 @@ mod tests {
         assert_eq!(leg.finish, "cancel");
         assert!(!leg.cont);
         assert!(bus.slots_idle());
+    }
+
+    #[test]
+    fn admit_prefill_with_imgs_parses_vms_and_tracks_held_imgs() {
+        let (bus, feeder) = EngineBus::manual(2);
+        let (tx, rx) = mpsc::channel::<String>();
+        let sink = ScriptSink(tx);
+        let client = BatchClient {
+            bus: &bus,
+            sink: &sink,
+            groups: 1,
+        };
+        let prompt = vec![10u32, 11, 12];
+        let img_keys = [0xabcd1234u64];
+        std::thread::spawn(move || {
+            let cmd = rx.recv().unwrap();
+            assert!(cmd.starts_with("BPREFILL 0 4 img_keys=abcd1234 @raw 10,11,12"));
+            feeder.push("VMS 0 12.5");
+            feeder.push("BPRESUME 0 0");
+            feeder.push("BPP 0 2 3 15.0 133.3");
+            feeder.push("BPT 0 99");
+            feeder.push("BPDONE 0 3 20.0 2.0 length 0 3 vision_ms=12.5");
+            feeder.push("BPADMIT 0 1");
+            feeder.push("BT 0 100");
+            feeder.push("BDONE 0 2 stop 4.0");
+        });
+        let cancel = AtomicBool::new(false);
+        let mut toks = Vec::new();
+        let leg = client
+            .admit_prefill_with_imgs(
+                &|s| format!("BPREFILL {s} 4 img_keys=abcd1234 @raw 10,11,12"),
+                Some(b"rawbytes"),
+                &prompt,
+                Some(&img_keys),
+                &mut || Ok(0),
+                None,
+                &cancel,
+                &mut |t, _| {
+                    toks.push(t);
+                    true
+                },
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(leg.vision_ms, Some(12.5));
+        assert!(leg.cont);
+        let initial = toks.clone();
+        let pumped = client
+            .pump_with_imgs(
+                0,
+                &prompt,
+                Some(&img_keys),
+                &initial,
+                &cancel,
+                &mut |t| {
+                    toks.push(t);
+                    true
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(toks, vec![99, 100]);
+        assert_eq!(pumped.finish, "stop");
+        // Next turn with matching img_keys picks slot 0; different key picks slot 1.
+        assert_eq!(
+            client.try_pick_imgs(&[10, 11, 12, 99, 101], Some(&[0xdeadbeef])),
+            Some(1)
+        );
+        assert_eq!(
+            client.try_pick_imgs(&[10, 11, 12, 99, 101], Some(&[0xabcd1234])),
+            Some(0)
+        );
     }
 }

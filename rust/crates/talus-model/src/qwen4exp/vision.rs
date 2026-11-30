@@ -135,7 +135,7 @@ pub fn parse_img_bytes(v: &str) -> Option<Vec<u64>> {
 /// be framed (the engine answers ERR and the client's bytes then arrive as lines: documented, the
 /// server never sends that).
 pub fn frame_len(line: &str) -> Option<usize> {
-    if !line.starts_with("GENI ") && !line.starts_with("BGENI ") {
+    if !line.starts_with("GENI ") && !line.starts_with("BGENI ") && !line.starts_with("BPREFILL ") {
         return None;
     }
     let mut px = None;
@@ -156,6 +156,7 @@ pub fn frame_len(line: &str) -> Option<usize> {
         } else if !tok.contains('=')
             && tok != "GENI"
             && tok != "BGENI"
+            && tok != "BPREFILL"
             && !tok.bytes().all(|b| b.is_ascii_digit())
         {
             break; // an SVE path: no frame
@@ -792,6 +793,11 @@ mod tests {
             Some(24)
         );
         assert_eq!(frame_len("BGENI 2 8 /tmp/a.sve 1,2"), None); // SVE path on a slot: no frame
+        assert_eq!(
+            frame_len("BPREFILL 0 48 img_keys=ab,cd img_bytes=100,200 @raw 1,2"),
+            Some(300)
+        );
+        assert_eq!(frame_len("BPREFILL 2 8 /tmp/a.sve 1,2"), None);
         assert_eq!(parse_img_bytes("10,20"), Some(vec![10, 20]));
         assert_eq!(parse_img_bytes("0"), None);
         assert_eq!(parse_img_bytes(""), None);
