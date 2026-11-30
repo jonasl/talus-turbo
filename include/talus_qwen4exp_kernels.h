@@ -137,6 +137,7 @@ typedef struct tk_qwen4exp_rust_driver {
     // pure-Rust loop reads line and frame together and never calls this; the C++ loop needs it to encode @raw
     // pictures in-process.
     const uint8_t* (*take_frame)(void* user_data, long* len_out);
+    void (*push_front_line)(void* user_data, const char* line, const uint8_t* frame, long frame_len);
 } tk_qwen4exp_rust_driver_t;
 
 typedef struct tk_qwen4exp_serve_ctx tk_qwen4exp_serve_ctx_t;
@@ -167,6 +168,11 @@ typedef struct tk_qwen4exp_serve_info {
     int64_t eos_ids[16];
     int64_t kv_idle_evict_s;
     int32_t vision_rows_mib;
+    int32_t batch;
+    int32_t batch_mtp;
+    int32_t slot_prefill;
+    int64_t prefill_chunk;
+    int32_t overlap_active;
 } tk_qwen4exp_serve_info_t;
 
 typedef struct tk_qwen4exp_gen_info {
@@ -342,6 +348,85 @@ int tk_qwen4exp_serve_finish_request(
 );
 void tk_qwen4exp_serve_on_exit(
     tk_qwen4exp_serve_ctx_t* ctx
+);
+
+typedef int (*tk_qwen4exp_slot_chunk_cb_t)(
+    void* user_data,
+    int slot,
+    int64_t done,
+    double chunk_ms,
+    char* out_err,
+    size_t err_cap
+);
+
+int tk_qwen4exp_serve_batch_active(tk_qwen4exp_serve_ctx_t* ctx);
+int tk_qwen4exp_serve_batch_step(tk_qwen4exp_serve_ctx_t* ctx);
+void tk_qwen4exp_serve_batch_stop(tk_qwen4exp_serve_ctx_t* ctx, int slot);
+void tk_qwen4exp_serve_set_decode_share(tk_qwen4exp_serve_ctx_t* ctx, double share);
+double tk_qwen4exp_serve_get_decode_share(tk_qwen4exp_serve_ctx_t* ctx);
+int tk_qwen4exp_serve_set_admit(tk_qwen4exp_serve_ctx_t* ctx, int slot, int64_t max_new);
+int tk_qwen4exp_serve_slot_prefill_begin(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    int64_t max_new,
+    const int64_t* ids,
+    size_t n_ids,
+    int req_cvec,
+    int req_ckpt,
+    int req_ignore_eos,
+    int req_cache,
+    int64_t req_pin,
+    int64_t req_short_read,
+    float temperature,
+    float top_p,
+    int top_k,
+    float min_p,
+    int penalty_last_n,
+    float penalty_repeat,
+    float penalty_freq,
+    float penalty_present,
+    uint64_t seed,
+    const int32_t* mrope,
+    int64_t cells,
+    const int64_t* key_start,
+    const uint64_t* key_hash,
+    int64_t n_keys,
+    int64_t* out_resume,
+    int64_t* out_pin_at,
+    int64_t* out_resumed_checkpoint
+);
+int tk_qwen4exp_serve_slot_prefill_step(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    int64_t at,
+    int64_t to,
+    double pcie_frac,
+    int overlap_active,
+    tk_qwen4exp_slot_chunk_cb_t on_chunk,
+    void* on_chunk_user,
+    int64_t* out_read_at,
+    int* out_status
+);
+int tk_qwen4exp_serve_slot_checkpoint_at(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    int64_t pos,
+    int as_tail,
+    int is_pin
+);
+int tk_qwen4exp_serve_slot_prefill_finish(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    double pf_ms,
+    double vision_ms
+);
+void tk_qwen4exp_serve_slot_prefill_cancel(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    const char* reason,
+    double pf_ms,
+    int64_t reached,
+    double vision_ms
 );
 
 // Fine-grained C-ABI primitives for the pure-Rust single-request generate loop:

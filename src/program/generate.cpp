@@ -1917,6 +1917,17 @@ struct tk_qwen4exp_serve_ctx {
     std::function<int(char*, size_t)> p5_wait_commit;
     std::function<size_t(char*, size_t)> p5_session_inputs;
     // ---- qwen4exp-p5 end ----
+    std::function<int()> batch_active;
+    std::function<int()> batch_step_fn;
+    std::function<void(int)> batch_stop;
+    std::function<void(double)> set_decode_share;
+    std::function<double()> get_decode_share;
+    std::function<int(int, int64_t)> set_admit;
+    std::function<int(int, int64_t, const int64_t*, size_t, int, int, int, int, int64_t, int64_t, float, float, int, float, int, float, float, float, uint64_t, const int32_t*, int64_t, const int64_t*, const uint64_t*, int64_t, int64_t*, int64_t*, int64_t*)> slot_prefill_begin;
+    std::function<int(int, int64_t, int64_t, double, int, tk_qwen4exp_slot_chunk_cb_t, void*, int64_t*, int*)> slot_prefill_step;
+    std::function<int(int, int64_t, int, int)> slot_checkpoint_at;
+    std::function<int(int, double, double)> slot_prefill_finish;
+    std::function<void(int, const char*, double, int64_t, double)> slot_prefill_cancel;
     tk_qwen4exp_p4_hooks* p4 = nullptr;   // qwen4exp-p4
 };
 
@@ -1947,11 +1958,6 @@ struct tk_qwen4exp_gen_ctx {
 
 static const tk_qwen4exp_rust_driver_t* g_qwen4exp_rust_driver = nullptr;
 static std::atomic<std::atomic<bool>*> g_qwen4exp_active_stop{nullptr};
-// S12-v: --vision requests go to the Rust serve loop only with TALUS_FN_RUST_VISION=1 (opt-in until its gates pass)
-static bool rust_vision_optin() {
-    const char* e = std::getenv("TALUS_FN_RUST_VISION");
-    return e != nullptr && e[0] == '1';
-}
 
 // The native vision tower for the C++ serve loop (the @raw picture form): loaded on first use,
 // its width checked against the model's.  The tower lives in this library (src/vision/), so the
@@ -11441,9 +11447,45 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return true;
         };
+        auto upload_mrope_bank = [&](int bank) -> bool {
+            if (d_mrope == nullptr || bank < 0 || (int64_t) bank >= mrope_banks) return true;
+            const size_t bank_elems = mrope_host.size();
+            const size_t bank_off = (size_t) bank * bank_elems;
+            bool ok = cudaMemcpy(d_mrope + bank_off, mrope_host.data(), bank_elems * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice) == cudaSuccess;
+            for (auto& st : stages) {
+                const strata::core::OnDevice on(st->dev);
+                cudaDeviceSynchronize();
+                ok = ok && cudaMemcpy(st->mrope + bank_off, mrope_host.data(), bank_elems * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            return ok;
+        };
+        auto copy_mrope_bank = [&](int src_bank, int dst_bank) -> bool {
+            if (d_mrope == nullptr || src_bank == dst_bank ||
+                src_bank < 0 || (int64_t) src_bank >= mrope_banks ||
+                dst_bank < 0 || (int64_t) dst_bank >= mrope_banks) return true;
+            const size_t bank_elems = mrope_host.size();
+            const size_t src_off = (size_t) src_bank * bank_elems;
+            const size_t dst_off = (size_t) dst_bank * bank_elems;
+            bool ok = cudaDeviceSynchronize() == cudaSuccess &&
+                      cudaMemcpy(d_mrope + dst_off, d_mrope + src_off, bank_elems * sizeof(int32_t),
+                                 cudaMemcpyDeviceToDevice) == cudaSuccess;
+            for (auto& st : stages) {
+                const strata::core::OnDevice on(st->dev);
+                ok = ok && cudaDeviceSynchronize() == cudaSuccess &&
+                           cudaMemcpy(st->mrope + dst_off, st->mrope + src_off, bank_elems * sizeof(int32_t),
+                                      cudaMemcpyDeviceToDevice) == cudaSuccess;
+            }
+            return ok;
+        };
         if (g_qwen4exp_rust_driver != nullptr &&
             g_qwen4exp_rust_driver->run_serve_loop != nullptr &&
-            !multi_gpu && stages.empty() && o.batch <= 0 && (!o.vision || rust_vision_optin()) && !peer.valid() && !remote_opt && !pipe) {
+            !multi_gpu && stages.empty() && !peer.valid() && !remote_opt && !pipe) {
+            const bool rust_slot_borrows_cache = !pf_parts.empty() && pf_parts[0].first >= 0;
+            const bool rust_slot_prefill_on = o.batch > 0 && o.prefill_chunk > 0 && stages.empty() && !piped &&
+                                              !o.prefill_head_alias && !kvg.on && !remote_opt && !peer.valid() &&
+                                              !rust_slot_borrows_cache;
             struct RustServeReqState {
                 Clock::time_point r0{};
                 Clock::time_point tw0{};
@@ -11468,6 +11510,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 int64_t ds0_misses = 0, ds0_entries = 0, ds0_hits = 0, ds0_pcie = 0;
                 std::thread adapt_thr;
                 bool adapt_ok = true;
+                strata::kernels::SamplerParams req_sp{};
+                int32_t last_out_tok = 0;
             } rreq;
 
             // ---- qwen4exp-p1 begin ----
@@ -11711,6 +11755,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 for (size_t i = 0; i < out->n_eos; ++i) out->eos_ids[i] = o.eos_ids[i];
                 out->kv_idle_evict_s = o.kv_idle_evict_s;
                 out->vision_rows_mib = o.vision_rows_mib;
+                out->batch = o.batch;
+                out->batch_mtp = batch_mtp ? 1 : 0;
+                out->slot_prefill = rust_slot_prefill_on ? 1 : 0;
+                out->prefill_chunk = o.prefill_chunk;
+                out->overlap_active = (rust_slot_prefill_on && batch_overlap_env && ver.all_resident_active()) ? 1 : 0;
             };
             serve_ctx.set_busy = [&](int busy) {
                 if (busy != 0) {
@@ -12040,18 +12089,19 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         return -1;
                     }
                 }
-                if (kv_pool.active() && !kv_pool.reserve(ss, n + 8)) {
-                    std::printf("ERR KV pool full: the decoding lanes hold all %lld cells of --kv-pool-tokens; "
-                                "try again when one finishes\n", (long long) kv_pool.total_cells());
-                    std::fflush(stdout);
-                    return -1;
-                }
                 nf_hit = false;
                 int64_t resume = 0;
                 int64_t reread_to = -1;
                 int64_t read_from = 0;
                 int64_t resumed_checkpoint = 0;   // the checkpoint this request mounted (prompt_end_checkpoint)
+                bool resumed_from0 = false;
                 if (p5_hooks.begin != nullptr) {   // ---- qwen4exp-p5: the conversation part runs in Rust
+                    if (kv_pool.active() && !kv_pool.reserve(ss, n + 8)) {
+                        std::printf("ERR KV pool full: the decoding lanes hold all %lld cells of --kv-pool-tokens; "
+                                    "try again when one finishes\n", (long long) kv_pool.total_cells());
+                        std::fflush(stdout);
+                        return -1;
+                    }
                     if (p5_hooks.begin(p5_hooks.user, cur.data(), cur.size(), req_cache, req_ckpt, req_pin,
                                        want_cvec ? 1 : 0, &resume, &read_from, &reread_to, &resumed_checkpoint) < 0)
                         return -1;
@@ -12066,10 +12116,24 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         checks.clear();
                         tail_ckpt_len = -1;
                         const size_t n_parked = conversations.clear();
+                        size_t n_slots = 0, n_running = 0;
+                        for (BSlot& sl : bs)
+                            if (sl.active) {
+                                sl.tainted = true;
+                                ++n_running;
+                            } else if (sl.cached) {
+                                sl.cached = false;
+                                sl.partial = false;
+                                sl.imgs.clear();
+                                sl.checks.clear();
+                                kv_pool.release(*bslot_ss[0][(size_t) (&sl - bs.data())]);
+                                ++n_slots;
+                            }
                         std::fprintf(stderr, "talus serve: after non-finite logits (#879): dropped the live session, %zu "
-                                             "checkpoint%s, %zu parked conversation%s and 0 idle slots (0 running slots "
+                                             "checkpoint%s, %zu parked conversation%s and %zu idle slot%s (%zu running slot%s "
                                              "not kept after their reply); reading this prompt from token 0\n", n_checks,
-                                     n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s");
+                                     n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
+                                     n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
                     }
                     bool from_live = false;
                     if (o.prompt_cache > 0 && req_cache && want_cvec == cvec_cached) {
@@ -12080,9 +12144,38 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                 from_live = false;
                             }
                     }
+                    int slot_source = -1;
+                    int64_t slot_tokens = 0;
+                    const ConvCheckpoint* slot_ck = nullptr;
+                    if (o.prompt_cache > 0 && req_cache) {
+                        for (int b = 0; b < (int) bs.size(); ++b) {
+                            const BSlot& sl = bs[(size_t) b];
+                            if (sl.active || sl.prefilling || !sl.cached || sl.cvec != want_cvec) continue;
+                            if ((int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, sl.imgs)) {
+                                slot_source = b;
+                                slot_tokens = (int64_t) sl.ids.size();
+                                slot_ck = nullptr;
+                            }
+                            for (const ConvCheckpoint& c : sl.checks)
+                                if ((int64_t) c.ids.size() > std::max(resume, slot_tokens) && starts_with(c.ids, c.imgs)) {
+                                    slot_source = b;
+                                    slot_tokens = (int64_t) c.ids.size();
+                                    slot_ck = &c;
+                                }
+                        }
+                    }
                     const auto parked = conversations.best(cur, req_imgs, want_cvec);
+                    if (parked.tokens > std::max(resume, slot_tokens)) slot_source = -1;
+                    if (slot_source < 0 && kv_pool.active() && !pool_reserve(ss, n + 8, -1)) {
+                        std::printf("ERR KV pool full: the decoding lanes hold all %lld cells of --kv-pool-tokens; "
+                                    "try again when one finishes\n", (long long) kv_pool.total_cells());
+                        std::fflush(stdout);
+                        return -1;
+                    }
                     std::optional<strata::core::SavedConversation> incoming;
-                    if (req_cache && parked.tokens > resume) incoming.emplace(conversations.take(parked.index));
+                    if (req_cache && parked.tokens > std::max(resume, slot_tokens))
+                        incoming.emplace(conversations.take(parked.index));
+                    if (incoming) slot_source = -1;
                     if (incoming && !incoming->stage_images.empty()) {
                         std::fprintf(stderr, "talus serve: conversation cache: discard snapshot (stage count)\n");
                         incoming.reset();
@@ -12094,19 +12187,79 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         err.clear();
                     }
                     bool pin_sibling = false;
-                    if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming &&
+                    if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
                         resume == req_pin && live_ok)
                         for (const ConvCheckpoint& c : checks)
                             if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
-                    if ((!from_live || incoming) && !pin_sibling && !park_current(incoming ? incoming->bytes() : 0)) {
+                    if ((!from_live || incoming || slot_source >= 0) && !pin_sibling &&
+                        !park_current(incoming ? incoming->bytes() : 0)) {
                         std::printf("ERR %s\n", err.c_str());
                         return -1;
+                    }
+                    if (slot_source >= 0) {
+                        const auto t0 = Clock::now();
+                        if (!copy_from_slot(slot_source, slot_ck, err)) {
+                            std::fprintf(stderr, "talus batch: restoring slot %d failed (%s); reading the prompt\n",
+                                         slot_source, err.c_str());
+                            err.clear();
+                            live.clear();
+                            live_imgs.clear();
+                            checks.clear();
+                            resume = 0;
+                            from_live = false;
+                        } else {
+                            checks.clear();
+                            const bool slot_partial = bs[(size_t) slot_source].partial;
+                            if (slot_ck == nullptr && bs[(size_t) slot_source].partial && admit_slot == slot_source) {
+                                resumed_from0 = bs[(size_t) slot_source].partial_from0;
+                                for (const ConvCheckpoint& c : bs[(size_t) slot_source].checks) checks.push_back(c);
+                                bs[(size_t) slot_source].partial = false;
+                            }
+                            const bool carry_chain = kv_pool.active() && !slot_partial;
+                            if (slot_ck != nullptr) {
+                                live = slot_ck->ids;
+                                live_imgs = slot_ck->imgs;
+                                if (!carry_chain) {
+                                    checks.push_back(*slot_ck);
+                                    checks.back().used = ++check_clock;
+                                }
+                            } else {
+                                live = bs[(size_t) slot_source].ids;
+                                live_imgs = bs[(size_t) slot_source].imgs;
+                            }
+                            if (carry_chain)
+                                strata::core::conversation_checkpoints_carry(bs[(size_t) slot_source].checks, live,
+                                                                             checks, &live_imgs);
+                            if (slot_ck != nullptr && carry_chain)
+                                for (ConvCheckpoint& c : checks)
+                                    if (c.ids.size() == live.size()) c.used = ++check_clock;
+                            resume = slot_tokens;
+                            from_live = true;
+                            cvec_cached = bs[(size_t) slot_source].cvec;
+                            if (kv_pool.active()) {
+                                bs[(size_t) slot_source].cached = false;
+                                bs[(size_t) slot_source].imgs.clear();
+                                bs[(size_t) slot_source].checks.clear();
+                                if (!pool_reserve(ss, n + 8, -1)) {
+                                    std::printf("ERR KV pool full: the decoding lanes hold all %lld cells of "
+                                                "--kv-pool-tokens; try again when one finishes\n",
+                                                (long long) kv_pool.total_cells());
+                                    std::fflush(stdout);
+                                    return -1;
+                                }
+                            }
+                            std::fprintf(stderr, "talus batch: slot %d -> main: %lld tokens (%s in %.1f ms; %zu "
+                                                 "checkpoint%s kept)\n", slot_source, (long long) resume,
+                                         kv_pool.active() ? "moved" : "copied",
+                                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                         checks.size(), checks.size() == 1 ? "" : "s");
+                        }
                     }
                     if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
                         std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
                         return -1;
                     }
-                    if (incoming && kv_pool.active() && !kv_pool.reserve(ss, (int64_t) incoming->live.ids.size() + 8)) {
+                    if (incoming && kv_pool.active() && !pool_reserve(ss, (int64_t) incoming->live.ids.size() + 8, -1)) {
                         std::printf("ERR KV pool full: the decoding lanes hold all %lld cells of --kv-pool-tokens; "
                                     "try again when one finishes\n", (long long) kv_pool.total_cells());
                         return -1;
@@ -12230,6 +12383,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 req_sp.penalty_freq = sampling->penalty_freq;
                 req_sp.penalty_present = sampling->penalty_present;
                 req_sp.counter = 0;
+                rreq.req_sp = req_sp;
+                rreq.last_out_tok = 0;
                 std::vector<float> req_bias;
                 if (bias != nullptr && n_bias > 0) req_bias.assign(bias, bias + n_bias);
                 if (!ver.set_logit_bias(req_bias, err)) {
@@ -12268,7 +12423,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 if (out_resume) *out_resume = resume;
                 if (out_read_from) *out_read_from = read_from;
-                if (out_resumed_from0) *out_resumed_from0 = 0;
+                if (out_resumed_from0) *out_resumed_from0 = resumed_from0 ? 1 : 0;
                 if (out_reread_to) *out_reread_to = reread_to;
                 if (out_pin_at) *out_pin_at = pin_at;
                 if (out_resumed_checkpoint) *out_resumed_checkpoint = resumed_checkpoint;
@@ -12291,6 +12446,19 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 const auto tsp = Clock::now();
                 pp_exact = false;
                 const bool sp_ok = win ? read_windows(at, to, err) : read_part(at, to, err);
+                if (!win && g_qwen4exp_rust_driver != nullptr &&
+                    g_qwen4exp_rust_driver->push_front_line != nullptr) {
+                    std::lock_guard<std::mutex> lk(in_mu);
+                    while (!in_lines.empty()) {
+                        const StdinLine back = std::move(in_lines.back());
+                        in_lines.pop_back();
+                        g_qwen4exp_rust_driver->push_front_line(
+                            g_qwen4exp_rust_driver->user_data,
+                            back.line.c_str(),
+                            back.frame.empty() ? nullptr : back.frame.data(),
+                            (long) back.frame.size());
+                    }
+                }
                 if (sp_ok) pp_exact = true;
                 if (trace) {
                     std::fprintf(stderr, "talus trace: read %lld tokens (%s) in %.1f ms\n", (long long) (to - at),
@@ -12468,6 +12636,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             serve_ctx.draft_window = [&](int t, int accepted, int64_t pos, int need_draft, double req_spec_min_p,
                                          const int32_t* out_tokens, const int32_t* consumed, size_t n_consumed,
                                          int32_t* out_drafts, float* out_dprob) -> int {
+                if (out_tokens != nullptr && accepted >= 0) rreq.last_out_tok = out_tokens[(size_t) accepted];
                 if (use_mtp && rreq.hist_n > 0 && mtp.coupled() && need_draft != 0)
                     mtp.set_draft_history(consumed, (int64_t) n_consumed, out_tokens[(size_t) accepted]);
                 const bool drafted = !use_mtp || need_draft == 0 ||
@@ -12557,6 +12726,84 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             (double) (src.file_read_bytes() - rreq.file_bytes0) / 1e6, (long long) read_n,
                             (long long) req_offload, chain_txt);
                 std::fflush(stdout);
+                if (admit_slot >= 0) {
+                    const int64_t p_end = n_prompt_req;
+                    bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 &&
+                                std::strcmp(finish_reason, "length") == 0 && (int64_t) live.size() == p_end;
+                    const auto tc0 = Clock::now();
+                    if (cont && o.vision) {
+                        const bool has_img = !live_imgs.empty();
+                        if (has_img || !mrope_slot_identity[(size_t) admit_slot]) {
+                            if (!copy_mrope_bank(0, admit_slot + 1)) {
+                                std::fprintf(stderr, "talus serve: batch admission mrope copy failed\n");
+                                cont = false;
+                            } else {
+                                mrope_slot_identity[(size_t) admit_slot] = !has_img;
+                            }
+                        }
+                    }
+                    if (cont && !copy_to_slot(admit_slot, live, true, err)) {
+                        std::fprintf(stderr, "talus serve: batch admission failed: %s\n", err.c_str());
+                        bs[(size_t) admit_slot].cached = false;
+                        cont = false;
+                        if (kv_pool.active()) {
+                            kv_pool.release(*bslot_ss[0][(size_t) admit_slot]);
+                            kv_pool.release(ss);
+                            live.clear();
+                            live_imgs.clear();
+                            checks.clear();
+                            conversations.take_reuse();
+                        }
+                    }
+                    if (cont) {
+                        ver.set_slot_sampling(admit_slot, rreq.req_sp);
+                        BSlot& sl = bs[(size_t) admit_slot];
+                        sl = BSlot{};
+                        sl.active = true;
+                        sl.x = rreq.last_out_tok;
+                        sl.p = p_end;
+                        sl.produced = 1;
+                        sl.max_new = admit_max_new;
+                        sl.t0 = Clock::now();
+                        sl.ids = live;
+                        if (batch_mtp) {
+                            if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
+                                                                            sl.p - 1, sl.draft.data(), err)) {
+                                std::fprintf(stderr, "talus batch: MTP admission for slot %d failed: %s\n",
+                                             admit_slot, err.c_str());
+                                return -1;
+                            }
+                            sl.draft_ready = true;
+                        }
+                        sl.cvec = cvec_cached;
+                        sl.imgs = imgs_below(live_imgs, (int64_t) sl.ids.size());
+                        if (kv_pool.active()) {
+                            strata::core::conversation_checkpoints_carry(checks, live, sl.checks, &live_imgs);
+                        } else {
+                            const ConvCheckpoint* best = nullptr;
+                            for (const ConvCheckpoint& c : checks)
+                                if (c.ids.size() < live.size() && (best == nullptr || c.ids.size() > best->ids.size()) &&
+                                    std::equal(c.ids.begin(), c.ids.end(), live.begin()) &&
+                                    c.imgs == imgs_below(live_imgs, (int64_t) c.ids.size()))
+                                    best = &c;
+                            if (best != nullptr) sl.checks.push_back(*best);
+                        }
+                        std::fprintf(stderr, "talus batch: slot %d takes %lld tokens (%s in %.1f ms; %zu checkpoint%s kept)\n",
+                                     admit_slot, (long long) live.size(), kv_pool.active() ? "moved" : "copied",
+                                     std::chrono::duration<double, std::milli>(Clock::now() - tc0).count(),
+                                     sl.checks.size(), sl.checks.size() == 1 ? "" : "s");
+                        if (kv_pool.active()) {
+                            live.clear();
+                            live_imgs.clear();
+                            checks.clear();
+                            conversations.take_reuse();
+                        }
+                    }
+                    std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
+                    std::fflush(stdout);
+                    admit_slot = -1;
+                }
+                pool_report();
                 if (drive.routing != nullptr) std::fflush(drive.routing);
                 char read_txt[64];
                 if (cancelled)
@@ -13069,6 +13316,703 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             };
             serve_ctx.p4 = &p4h;
             // ---- qwen4exp-p4 end
+            serve_ctx.batch_active = [&]() -> int {
+                std::lock_guard<std::mutex> lk(batch_mu);
+                return batch_on() ? 1 : 0;
+            };
+            serve_ctx.batch_step_fn = [&]() -> int {
+                std::lock_guard<std::mutex> lk(batch_mu);
+                return batch_step() ? 1 : -1;
+            };
+            serve_ctx.batch_stop = [&](int b) {
+                if (b >= 0 && b < (int) bs.size()) {
+                    std::lock_guard<std::mutex> lk(batch_mu);
+                    bs[(size_t) b].stop = true;
+                }
+            };
+            serve_ctx.set_decode_share = [&](double share) {
+                session_decode_share.store(std::max(0.0, share), std::memory_order_release);
+            };
+            serve_ctx.get_decode_share = [&]() -> double {
+                return session_decode_share.load(std::memory_order_acquire);
+            };
+            serve_ctx.set_admit = [&](int b, int64_t mn) -> int {
+                std::lock_guard<std::mutex> lk(batch_mu);
+                if (b < 0) {
+                    admit_slot = -1;
+                    admit_max_new = 0;
+                    return 0;
+                }
+                if (bs.empty() || b >= (int) bs.size() || bs[(size_t) b].active ||
+                    bs[(size_t) b].prefilling || mn < 1) {
+                    return 0;
+                }
+                admit_slot = b;
+                admit_max_new = mn;
+                return 1;
+            };
+            serve_ctx.slot_prefill_begin = [&](int slot, int64_t mn, const int64_t* ids_p, size_t n_ids,
+                                               int req_cvec, int req_ckpt, int req_ignore_eos, int req_cache,
+                                               int64_t req_pin, int64_t req_short_read,
+                                               float req_temperature, float req_top_p, int req_top_k,
+                                               float req_min_p, int req_penalty_last_n, float req_penalty_repeat,
+                                               float req_penalty_freq, float req_penalty_present, uint64_t req_seed,
+                                               const int32_t* mrope, int64_t cells,
+                                               const int64_t* key_start, const uint64_t* key_hash, int64_t n_keys,
+                                               int64_t* out_resume, int64_t* out_pin_at,
+                                               int64_t* out_resumed_checkpoint) -> int {
+                std::lock_guard<std::mutex> lk(batch_mu);
+                if (!rust_slot_prefill_on || slot < 0 || slot >= (int) bs.size() || mn < 1 || n_ids < 1) {
+                    std::printf("ERR BPREFILL: invalid slot or max_new\n");
+                    std::fflush(stdout);
+                    return 0;
+                }
+                if (bs[(size_t) slot].active || bs[(size_t) slot].prefilling) {
+                    std::printf("BPERR %d slot %d is already busy\n", slot, slot);
+                    std::fflush(stdout);
+                    return 0;
+                }
+                const int64_t n = (int64_t) n_ids;
+                std::vector<int64_t> ids(ids_p, ids_p + n_ids);
+                std::vector<ImgKey> pf_imgs;
+                if (mrope != nullptr && cells > 0) {
+                    const int64_t host_cells = (int64_t) mrope_host.size() / 3;
+                    if (cells != host_cells) {
+                        std::printf("BPERR %d mrope table size mismatch (%lld vs %lld)\n",
+                                    slot, (long long) cells, (long long) host_cells);
+                        std::fflush(stdout);
+                        return 0;
+                    }
+                    std::memcpy(mrope_host.data(), mrope, (size_t) cells * 3 * sizeof(int32_t));
+                    if (cudaDeviceSynchronize() != cudaSuccess || !upload_mrope_bank(slot + 1)) {
+                        mrope_slot_identity[(size_t) slot] = true;
+                        std::printf("BPERR %d the image position upload failed\n", slot);
+                        std::fflush(stdout);
+                        return 0;
+                    }
+                    mrope_slot_identity[(size_t) slot] = false;
+                    if (n_keys > 0 && key_start != nullptr && key_hash != nullptr) {
+                        pf_imgs.reserve((size_t) n_keys);
+                        for (int64_t k = 0; k < n_keys; ++k) pf_imgs.push_back({key_start[k], key_hash[k]});
+                    }
+                } else if (o.vision && !mrope_slot_identity[(size_t) slot]) {
+                    const int64_t host_cells = (int64_t) mrope_host.size() / 3;
+                    for (int64_t c = 0; c < host_cells; ++c) {
+                        mrope_host[(size_t) c * 3] = (int32_t) c;
+                        mrope_host[(size_t) c * 3 + 1] = (int32_t) c;
+                        mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+                    }
+                    if (cudaDeviceSynchronize() != cudaSuccess || !upload_mrope_bank(slot + 1)) {
+                        std::printf("BPERR %d resetting slot mrope identity failed\n", slot);
+                        std::fflush(stdout);
+                        return 0;
+                    }
+                    mrope_slot_identity[(size_t) slot] = true;
+                }
+                if (nan_flush) {
+                    nan_flush = false;
+                    live_ok = false;
+                    checks.clear();
+                    tail_ckpt_len = -1;
+                    conversations.clear();
+                    for (BSlot& sl : bs) {
+                        if (sl.active || sl.prefilling) sl.tainted = true;
+                        else if (sl.cached) {
+                            sl.cached = false; sl.partial = false; sl.imgs.clear(); sl.checks.clear();
+                            kv_pool.release(*bslot_ss[0][(size_t) (&sl - bs.data())]);
+                        }
+                    }
+                }
+                const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+                auto starts_with = [&](const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) -> bool {
+                    const int64_t L = (int64_t) pre.size();
+                    if (L < 1 || L > n - 1) return false;
+                    for (int64_t i = 0; i < L; ++i)
+                        if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
+                    return imgs_below(pf_imgs, L) == pre_imgs;
+                };
+                int64_t resume = 0;
+                int source_kind = 0;
+                int source_slot = -1;
+                const ConvCheckpoint* source_ck = nullptr;
+                if (o.prompt_cache > 0 && req_cache != 0) {
+                    const BSlot& self_sl = bs[(size_t) slot];
+                    if (self_sl.cached && self_sl.cvec == want_cvec) {
+                        if ((int64_t) self_sl.ids.size() > resume && starts_with(self_sl.ids, self_sl.imgs)) {
+                            resume = (int64_t) self_sl.ids.size();
+                            source_kind = 1;
+                        }
+                        for (const ConvCheckpoint& c : self_sl.checks)
+                            if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
+                                resume = (int64_t) c.ids.size();
+                                source_kind = 2;
+                                source_ck = &c;
+                            }
+                    }
+                    for (int b = 0; b < (int) bs.size(); ++b) {
+                        if (b == slot) continue;
+                        const BSlot& sl = bs[(size_t) b];
+                        if (sl.active || sl.prefilling || !sl.cached || sl.cvec != want_cvec) continue;
+                        if ((int64_t) sl.ids.size() > resume && starts_with(sl.ids, sl.imgs)) {
+                            resume = (int64_t) sl.ids.size();
+                            source_kind = 3;
+                            source_slot = b;
+                            source_ck = nullptr;
+                        }
+                        for (const ConvCheckpoint& c : sl.checks)
+                            if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
+                                resume = (int64_t) c.ids.size();
+                                source_kind = 3;
+                                source_slot = b;
+                                source_ck = &c;
+                            }
+                    }
+                    if (want_cvec == cvec_cached) {
+                        if (live_ok && (int64_t) live.size() > resume && starts_with(live, live_imgs)) {
+                            resume = (int64_t) live.size();
+                            source_kind = 4;
+                        }
+                        for (const ConvCheckpoint& c : checks)
+                            if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
+                                resume = (int64_t) c.ids.size();
+                                source_kind = 5;
+                                source_ck = &c;
+                            }
+                    }
+                }
+                const auto parked = req_cache != 0 ? conversations.best(ids, pf_imgs, want_cvec)
+                                                   : decltype(conversations.best(ids, pf_imgs, want_cvec)){};
+                std::optional<strata::core::SavedConversation> incoming;
+                if (req_cache != 0 && parked.tokens > resume) {
+                    incoming.emplace(conversations.take(parked.index));
+                    if (!strata::core::conversation_snapshot_validate(*incoming, *bslot_ss[0][(size_t) slot], g,
+                            batch_mtp ? &slot_mtp[(size_t) slot]->kv_state() : nullptr, err)) {
+                        err.clear();
+                        incoming.reset();
+                    } else {
+                        resume = parked.tokens;
+                        source_kind = 6;
+                    }
+                }
+                if (kv_pool.active()) {
+                    const int64_t want_cells = (source_kind == 6 && incoming)
+                        ? std::max<int64_t>(n + 8, (int64_t) incoming->live.ids.size() + 8) : (n + 8);
+                    const int keep = source_kind == 3 ? source_slot : -1;
+                    if (!pool_reserve(*bslot_ss[0][(size_t) slot], want_cells, keep)) {
+                        if (incoming) conversations.put(std::move(*incoming));
+                        std::printf("BPERR %d KV pool full: the decoding lanes hold all %lld cells of --kv-pool-tokens; "
+                                    "try again when one finishes\n", slot, (long long) kv_pool.total_cells());
+                        std::fflush(stdout);
+                        pool_report();
+                        return 0;
+                    }
+                }
+                if (source_kind != 1 && source_kind != 2) {
+                    park_slot_cached(slot, incoming ? incoming->bytes() : 0);
+                }
+                BSlot new_sl{};
+                if (source_kind == 1) {
+                    new_sl.checks = std::move(bs[(size_t) slot].checks);
+                    new_sl.pf_tail_ckpt_len = bs[(size_t) slot].pf_tail_ckpt_len;
+                    if (batch_mtp) {
+                        if (resume > 0) slot_mtp[(size_t) slot]->kv_restore(resume);
+                        slot_mtp[(size_t) slot]->set_prompt_len(n);
+                    }
+                } else if (source_kind == 2 && source_ck != nullptr) {
+                    ConvCheckpoint ck_copy = *source_ck;
+                    if (cudaDeviceSynchronize() != cudaSuccess || !checkpoint_restore(ck_copy, *bslot_ss[0][(size_t) slot], g)) {
+                        resume = 0; source_kind = 0;
+                    } else {
+                        if (batch_mtp) slot_mtp[(size_t) slot]->kv_restore(resume);
+                        if (batch_mtp) slot_mtp[(size_t) slot]->set_prompt_len(n);
+                        new_sl.checks = std::move(bs[(size_t) slot].checks);
+                        new_sl.pf_tail_ckpt_len = bs[(size_t) slot].pf_tail_ckpt_len;
+                    }
+                } else if (source_kind == 3 && source_slot >= 0) {
+                    std::vector<int32_t> copy_ids = source_ck ? source_ck->ids : bs[(size_t) source_slot].ids;
+                    if (source_ck != nullptr) {
+                        ConvCheckpoint ck_copy = *source_ck;
+                        std::string ce;
+                        if (cudaDeviceSynchronize() != cudaSuccess ||
+                            !checkpoint_restore(ck_copy, *bslot_ss[0][(size_t) slot], g) ||
+                            [&] {
+                                for (int64_t j = 0; j < bslot_ss[0][(size_t) source_slot]->qsa_alloc; ++j)
+                                    if (!strata::core::conversation_kv_copy(
+                                            bslot_ss[0][(size_t) source_slot]->qsa_states[bslot_ss[0][(size_t) source_slot]->qsa_ord0 + j],
+                                            bslot_ss[0][(size_t) slot]->qsa_states[bslot_ss[0][(size_t) slot]->qsa_ord0 + j],
+                                            g, resume, true, ce))
+                                        return true;
+                                return !strata::core::conversation_copy_sync(ce);
+                            }()) {
+                            resume = 0; source_kind = 0;
+                        } else {
+                            if (batch_mtp) {
+                                const strata::core::OnDevice on_mtp(mtp.device());
+                                if (!slot_mtp[(size_t) source_slot]->idle(ce) || !slot_mtp[(size_t) slot]->idle(ce) ||
+                                    !strata::core::conversation_kv_copy(slot_mtp[(size_t) source_slot]->kv_state(),
+                                                                        slot_mtp[(size_t) slot]->kv_state(),
+                                                                        draft_geometry, resume, false, ce) ||
+                                    !strata::core::conversation_copy_sync(ce)) {
+                                    resume = 0; source_kind = 0;
+                                } else {
+                                    slot_mtp[(size_t) slot]->kv_restore(resume);
+                                    slot_mtp[(size_t) slot]->set_prompt_len(n);
+                                }
+                            }
+                            if (source_kind == 3) new_sl.checks.push_back(*source_ck);
+                        }
+                    } else {
+                        std::string ce;
+                        if (!copy_slot_to_slot(source_slot, slot, copy_ids, ce)) {
+                            resume = 0; source_kind = 0;
+                        } else {
+                            if (batch_mtp) slot_mtp[(size_t) slot]->set_prompt_len(n);
+                            new_sl.checks = bs[(size_t) source_slot].checks;
+                        }
+                    }
+                } else if (source_kind == 4) {
+                    std::string ce;
+                    if (!copy_to_slot(slot, live, /*move=*/false, ce, n + 8)) {
+                        resume = 0; source_kind = 0;
+                    } else {
+                        if (batch_mtp) slot_mtp[(size_t) slot]->set_prompt_len(n);
+                        new_sl.checks = checks;
+                    }
+                } else if (source_kind == 5 && source_ck != nullptr) {
+                    ConvCheckpoint ck_copy = *source_ck;
+                    std::string ce;
+                    if (cudaDeviceSynchronize() != cudaSuccess ||
+                        !checkpoint_restore(ck_copy, *bslot_ss[0][(size_t) slot], g) ||
+                        [&] {
+                            for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+                                if (!strata::core::conversation_kv_copy(
+                                        ss.qsa_states[ss.qsa_ord0 + j],
+                                        bslot_ss[0][(size_t) slot]->qsa_states[bslot_ss[0][(size_t) slot]->qsa_ord0 + j],
+                                        g, resume, true, ce))
+                                    return true;
+                            return !strata::core::conversation_copy_sync(ce);
+                        }()) {
+                        resume = 0; source_kind = 0;
+                    } else {
+                        if (batch_mtp) {
+                            const strata::core::OnDevice on_mtp(mtp.device());
+                            if (!mtp.idle(ce) || !slot_mtp[(size_t) slot]->idle(ce) ||
+                                !strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) slot]->kv_state(),
+                                                                    draft_geometry, resume, false, ce) ||
+                                !strata::core::conversation_copy_sync(ce)) {
+                                resume = 0; source_kind = 0;
+                            } else {
+                                slot_mtp[(size_t) slot]->kv_restore(resume);
+                                slot_mtp[(size_t) slot]->set_prompt_len(n);
+                            }
+                        }
+                        if (source_kind == 5) new_sl.checks.push_back(*source_ck);
+                    }
+                } else if (source_kind == 6 && incoming) {
+                    std::string re;
+                    if (strata::core::conversation_snapshot_restore(*incoming, *bslot_ss[0][(size_t) slot], g,
+                            batch_mtp ? &slot_mtp[(size_t) slot]->kv_state() : nullptr, re) !=
+                        strata::core::ConversationRestore::restored) {
+                        resume = 0; source_kind = 0;
+                    } else {
+                        new_sl.checks = std::move(incoming->checkpoints);
+                        if (batch_mtp) {
+                            slot_mtp[(size_t) slot]->kv_restore(resume);
+                            slot_mtp[(size_t) slot]->set_prompt_len(n);
+                        }
+                    }
+                }
+                if (kv_pool.active()) kv_pool.shrink(*bslot_ss[0][(size_t) slot], n + 8);
+                if (source_kind == 0) {
+                    resume = 0;
+                    new_sl.checks.clear();
+                    strata::core::session_zero(*bslot_ss[0][(size_t) slot], g, nullptr, main_cs);
+                    cudaStreamSynchronize(main_stream);
+                    if (batch_mtp) slot_mtp[(size_t) slot]->set_prompt_len(n);
+                }
+                new_sl.checks.erase(std::remove_if(new_sl.checks.begin(), new_sl.checks.end(), [&](const ConvCheckpoint& c) {
+                    return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
+                }), new_sl.checks.end());
+                int64_t pin_at = -1;
+                if (req_pin > 0 && o.prompt_cache >= 3 && req_ckpt != 0 && req_pin < n - 1 && req_pin > resume)
+                    pin_at = req_pin;
+                new_sl.prefilling = true;
+                new_sl.cvec = want_cvec;
+                new_sl.pf_ignore_eos = req_ignore_eos != 0;
+                new_sl.pf_req_cache = req_cache != 0;
+                new_sl.pf_req_ckpt = req_ckpt != 0;
+                new_sl.pf_want_cvec = want_cvec;
+                new_sl.pf_req_pin = req_pin;
+                new_sl.pf_req_short_read = req_short_read;
+                new_sl.pf_max_new = mn;
+                new_sl.pf_n = n;
+                new_sl.pf_resume = resume;
+                new_sl.pf_read_from = resume;
+                new_sl.pf_read_at = resume;
+                new_sl.pf_reached = resume;
+                new_sl.pf_next_check = req_ckpt == 0 ? INT64_MAX : resume + o.prompt_cache_every;
+                new_sl.pf_tail_saved = req_ckpt == 0;
+                new_sl.pf_ids = std::move(ids);
+                new_sl.pf_imgs = std::move(pf_imgs);
+                new_sl.pf_live.reserve((size_t) n);
+                for (int64_t i = 0; i < n - 1; ++i) new_sl.pf_live.push_back((int32_t) new_sl.pf_ids[(size_t) i]);
+                new_sl.pf_sp.greedy = req_temperature <= 0.0f;
+                new_sl.pf_sp.temperature = req_temperature;
+                new_sl.pf_sp.top_p = req_top_p;
+                new_sl.pf_sp.top_k = req_top_k;
+                new_sl.pf_sp.seed = req_seed ? req_seed
+                                             : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
+                new_sl.pf_sp.min_p = std::clamp(req_min_p, 0.0f, 1.0f);
+                new_sl.pf_sp.penalty_last_n = std::max(req_penalty_last_n, 0);
+                new_sl.pf_sp.penalty_repeat = req_penalty_repeat;
+                new_sl.pf_sp.penalty_freq = req_penalty_freq;
+                new_sl.pf_sp.penalty_present = req_penalty_present;
+                new_sl.pf_sp.counter = 0;
+                new_sl.pf_pin_at = pin_at;
+                bs[(size_t) slot] = std::move(new_sl);
+                if (out_resume) *out_resume = resume;
+                if (out_pin_at) *out_pin_at = pin_at;
+                if (out_resumed_checkpoint) *out_resumed_checkpoint = (source_ck != nullptr) ? resume : 0;
+                return 1;
+            };
+            serve_ctx.slot_prefill_step = [&](int slot, int64_t at, int64_t to, double pcie_frac, int overlap_active_i,
+                                              tk_qwen4exp_slot_chunk_cb_t on_chunk, void* on_chunk_user,
+                                              int64_t* out_read_at, int* out_status) -> int {
+                BSlot& sl = bs[(size_t) slot];
+                if (!sl.prefilling) {
+                    if (out_status) *out_status = -1;
+                    return -1;
+                }
+                const bool prev_busy = strata::core::progress().busy.exchange(true, std::memory_order_relaxed);
+                if (o.vision) {
+                    if (!sl.pf_imgs.empty()) {
+                        if (mrope_bank0_owner != slot) {
+                            if (!copy_mrope_bank(slot + 1, 0)) {
+                                std::printf("BPERR %d copying slot mrope to bank 0 failed\n", slot);
+                                std::fflush(stdout);
+                                strata::core::progress().busy.store(prev_busy, std::memory_order_relaxed);
+                                if (out_status) *out_status = -1;
+                                return 0;
+                            }
+                            mrope_identity = false;
+                            mrope_bank0_owner = slot;
+                        }
+                    } else if (!mrope_identity) {
+                        const int64_t host_cells = (int64_t) mrope_host.size() / 3;
+                        for (int64_t c = 0; c < host_cells; ++c) {
+                            mrope_host[(size_t) c * 3] = (int32_t) c;
+                            mrope_host[(size_t) c * 3 + 1] = (int32_t) c;
+                            mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+                        }
+                        if (cudaDeviceSynchronize() != cudaSuccess || !upload_mrope_bank(0)) {
+                            std::printf("BPERR %d resetting mrope identity failed\n", slot);
+                            std::fflush(stdout);
+                            strata::core::progress().busy.store(prev_busy, std::memory_order_relaxed);
+                            if (out_status) *out_status = -1;
+                            return 0;
+                        }
+                        mrope_identity = true;
+                        mrope_bank0_owner = -1;
+                    }
+                }
+                sp.set_session(bslot_ss[0][(size_t) slot].get());
+                sp.embd_rows = nullptr;
+                if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(sl.pf_want_cvec);
+                drive.d.pcie_num = std::max(0, std::min(256, (int) (pcie_frac * 256.0 + 0.5)));
+
+                std::atomic<bool> ov_stop{false};
+                std::atomic<bool> ov_err{false};
+                std::thread ov_thr;
+                const bool overlap_active = (overlap_active_i != 0) && batch_on();
+
+                struct SlotHookGuard {
+                    std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_ch;
+                    std::function<bool(int64_t, std::string&)>& b_hook;
+                    std::function<bool()> orig_should_stop;
+                    strata::prefill::Prefill& sp_ref;
+                    strata::core::SessionState* orig_ss;
+                    std::atomic<bool>& ov_stop_ref;
+                    std::thread& ov_thr_ref;
+                    bool prev_busy_val;
+                    ~SlotHookGuard() {
+                        ov_stop_ref.store(true, std::memory_order_release);
+                        if (ov_thr_ref.joinable()) ov_thr_ref.join();
+                        on_ch = nullptr;
+                        b_hook = nullptr;
+                        sp_ref.should_stop = std::move(orig_should_stop);
+                        sp_ref.embd_rows = nullptr;
+                        sp_ref.set_session(orig_ss);
+                        strata::core::progress().busy.store(prev_busy_val, std::memory_order_relaxed);
+                    }
+                } sguard{slot_on_chunk_hook, batch_chunk_hook, std::move(sp.should_stop), sp, &ss, ov_stop, ov_thr, prev_busy};
+                sp.should_stop = nullptr;
+
+                Clock::time_point chunk_t0 = Clock::now();
+                bool stopped = false;
+                bool preempted = false;
+                slot_on_chunk_hook = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+                    std::vector<int32_t> nxt((size_t) T);
+                    for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) sl.pf_ids[(size_t) (p0 + t + 1)];
+                    if (batch_mtp) {
+                        const char* why = nullptr;
+                        const bool batched = sp.draft_kv(*slot_mtp[(size_t) slot], R_rows, nxt.data(), T, p0, e, &why);
+                        if (!e.empty() || (!batched && !slot_mtp[(size_t) slot]->prefill(R_rows, nxt.data(), T, p0, e)))
+                            return false;
+                    }
+                    const int64_t done = p0 + T;
+                    bslot_ss[0][(size_t) slot]->ple_prev[0] = done >= 2 ? (int32_t) sl.pf_ids[(size_t) (done - 2)] : -1;
+                    bslot_ss[0][(size_t) slot]->ple_prev[1] = done >= 1 ? (int32_t) sl.pf_ids[(size_t) (done - 1)] : -1;
+                    sl.pf_reached = done;
+                    sl.pf_read_at = done;
+                    const double chunk_ms = std::chrono::duration<double, std::milli>(Clock::now() - chunk_t0).count();
+                    if (ov_err.load(std::memory_order_acquire)) {
+                        e = "a batch window failed";
+                        return false;
+                    }
+                    if (on_chunk != nullptr) {
+                        char err_buf[512] = {};
+                        const int rc = on_chunk(on_chunk_user, slot, done, chunk_ms, err_buf, sizeof(err_buf));
+                        if (rc == 0) { stopped = true; e = "stop"; return false; }
+                        if (rc == 2) { preempted = true; e = "preempt"; return false; }
+                        if (rc < 0) { e = err_buf[0] ? std::string(err_buf) : std::string("slot chunk callback failed"); return false; }
+                    }
+                    chunk_t0 = Clock::now();
+                    return true;
+                };
+                if (overlap_active) {
+                    ov_thr = std::thread([&] {
+                        const strata::core::OnDevice on_dev(0);
+                        while (!ov_stop.load(std::memory_order_acquire)) {
+                            const double share = session_decode_share.load(std::memory_order_acquire);
+                            if (share <= 0.0) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                                continue;
+                            }
+                            const auto td0 = Clock::now();
+                            bool ran = false;
+                            bool bok = true;
+                            {
+                                std::lock_guard<std::mutex> lk(batch_mu);
+                                if (batch_on()) {
+                                    ran = true;
+                                    in_prompt_read = true;
+                                    bok = batch_step();
+                                    in_prompt_read = false;
+                                }
+                            }
+                            if (!bok) {
+                                ov_err.store(true, std::memory_order_release);
+                                break;
+                            }
+                            if (!ran) break;
+                            const double dt_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
+                            if (share < 0.5 && dt_ms > 0.0) {
+                                double rem_sleep = std::min(500.0, dt_ms * (1.0 - share) / share);
+                                while (rem_sleep >= 0.5 && !ov_stop.load(std::memory_order_acquire)) {
+                                    const double slice = std::min(5.0, rem_sleep);
+                                    std::this_thread::sleep_for(std::chrono::microseconds((int64_t) (slice * 1000.0)));
+                                    rem_sleep -= slice;
+                                }
+                            }
+                        }
+                    });
+                }
+                std::string rerr;
+                const bool ok = sp.run(sl.pf_ids.data() + at, to - at, at, rerr);
+                ov_stop.store(true, std::memory_order_release);
+                if (ov_thr.joinable()) ov_thr.join();
+                if (ov_err.load(std::memory_order_acquire)) {
+                    if (out_read_at) *out_read_at = sl.pf_read_at;
+                    if (out_status) *out_status = -2;
+                    return -1;
+                }
+                if (!ok) {
+                    if (out_read_at) *out_read_at = sl.pf_read_at;
+                    if (stopped) {
+                        if (out_status) *out_status = 1;
+                        return 1;
+                    }
+                    if (preempted) {
+                        if (out_status) *out_status = 2;
+                        return 1;
+                    }
+                    std::printf("BPERR %d %s\n", slot, rerr.c_str());
+                    std::fflush(stdout);
+                    sl.prefilling = false;
+                    sl.cached = false;
+                    if (out_status) *out_status = -1;
+                    return 0;
+                }
+                sl.pf_read_at = to;
+                if (out_read_at) *out_read_at = sl.pf_read_at;
+                if (out_status) *out_status = 0;
+                return 1;
+            };
+            serve_ctx.slot_checkpoint_at = [&](int slot, int64_t pos, int as_tail, int is_pin) -> int {
+                BSlot& sl = bs[(size_t) slot];
+                if (!checkpoint_slot_at(slot, pos, as_tail != 0)) {
+                    std::printf("BPERR %d saving slot checkpoint failed\n", slot);
+                    std::fflush(stdout);
+                    sl.prefilling = false;
+                    sl.cached = false;
+                    return -1;
+                }
+                if (is_pin != 0) {
+                    for (ConvCheckpoint& c : sl.checks) c.pinned = ((int64_t) c.ids.size() == pos);
+                }
+                return 1;
+            };
+            serve_ctx.slot_prefill_finish = [&](int slot, double pf_ms, double vision_ms) -> int {
+                BSlot& sl = bs[(size_t) slot];
+                if (!sl.prefilling) return -1;
+                sl.pf_ms = pf_ms;
+                sl.pf_vms = vision_ms;
+                auto clear_pf = [&] {
+                    sl.prefilling = false;
+                    sl.cached = false;
+                    sl.imgs.clear();
+                    sl.checks.clear();
+                    sl.pf_ids.clear();
+                    sl.pf_live.clear();
+                    sl.pf_cuts.clear();
+                    sl.pf_imgs.clear();
+                    sl.pf_img_rows.clear();
+                    sl.pf_row_ptr.clear();
+                    sl.pf_vms = -1.0;
+                    kv_pool.release(*bslot_ss[0][(size_t) slot]);
+                    pool_report();
+                };
+                const Clock::time_point td0 = Clock::now();
+                const int64_t p = sl.pf_n - 1;
+                const int32_t x = (int32_t) sl.pf_ids[(size_t) p];
+                ver.set_slot_sampling(slot, sl.pf_sp);
+                ver.set_history(nullptr, 0);
+                drive.d.layers = 0;
+                drive.d.experts = 0;
+                drive.d.failed = false;
+                apply_pending(false);
+                int32_t out_tok = 0;
+                std::string verr;
+                if (!ver.run_slot_rows(&slot, 1, &x, &p, win_pool_fn, win_pool_user, &out_tok, verr) || drive.d.failed) {
+                    if (drive.d.failed && drive.d.fail) verr = drive.d.fail;
+                    std::printf("BPERR %d %s\n", slot, verr.c_str());
+                    std::fflush(stdout);
+                    clear_pf();
+                    return 0;
+                }
+                if (ver.nonfinite_in(0)) {
+                    nan_flush = true;
+                    const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
+                    char vms_buf[64] = "";
+                    if (sl.pf_vms >= 0.0) std::snprintf(vms_buf, sizeof(vms_buf), " vision_ms=%.1f", sl.pf_vms);
+                    std::printf("BPDONE %d %lld %.1f 0.0 nonfinite %lld %lld%s\n", slot, (long long) sl.pf_n, sl.pf_ms,
+                                (long long) sl.pf_resume, (long long) fresh, vms_buf);
+                    std::printf("BPADMIT %d 0\n", slot);
+                    std::fflush(stdout);
+                    clear_pf();
+                    return 1;
+                }
+                if (!ver.commit_slots(verr)) {
+                    std::printf("BPERR %d %s\n", slot, verr.c_str());
+                    std::fflush(stdout);
+                    clear_pf();
+                    return 0;
+                }
+                sl.pf_live.push_back(x);
+                const double dec_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
+                const bool eos = !sl.pf_ignore_eos &&
+                    std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) out_tok) != o.eos_ids.end();
+                const bool cont = !eos && sl.pf_max_new > 1 && sl.pf_n + 1 <= o.max_context;
+                const char* fin = eos ? "stop" : "length";
+                const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
+                char vms_buf[64] = "";
+                if (sl.pf_vms >= 0.0) std::snprintf(vms_buf, sizeof(vms_buf), " vision_ms=%.1f", sl.pf_vms);
+                std::printf("BPT %d %d\n", slot, (int) out_tok);
+                std::printf("BPDONE %d %lld %.1f %.1f %s %lld %lld%s\n", slot, (long long) sl.pf_n, sl.pf_ms, dec_ms,
+                            fin, (long long) sl.pf_resume, (long long) fresh, vms_buf);
+                if (cont) {
+                    if (batch_mtp) {
+                        std::string merr;
+                        if (!slot_mtp[(size_t) slot]->draft_first(1, ver.final_R_all(), out_tok, sl.pf_n - 1,
+                                                                   sl.draft.data(), merr)) {
+                            std::printf("BPERR %d MTP admission failed: %s\n", slot, merr.c_str());
+                            std::fflush(stdout);
+                            clear_pf();
+                            return 0;
+                        }
+                        sl.draft_ready = true;
+                    }
+                    sl.prefilling = false;
+                    sl.active = true;
+                    sl.stop = false;
+                    sl.x = out_tok;
+                    sl.p = sl.pf_n;
+                    sl.produced = 1;
+                    sl.max_new = sl.pf_max_new;
+                    sl.t0 = Clock::now();
+                    sl.ids = std::move(sl.pf_live);
+                    sl.cached = false;
+                    sl.imgs = imgs_below(sl.pf_imgs, (int64_t) sl.ids.size());
+                    sl.pf_ids.clear();
+                    sl.pf_cuts.clear();
+                    sl.pf_imgs.clear();
+                    sl.pf_img_rows.clear();
+                    sl.pf_row_ptr.clear();
+                    sl.pf_vms = -1.0;
+                    std::printf("BPADMIT %d 1\n", slot);
+                } else {
+                    sl.prefilling = false;
+                    sl.active = false;
+                    sl.ids = std::move(sl.pf_live);
+                    sl.cached = o.prompt_cache > 0 && !sl.tainted;
+                    sl.used = ++slot_clock;
+                    sl.imgs = sl.cached ? imgs_below(sl.pf_imgs, (int64_t) sl.ids.size()) : std::vector<ImgKey>{};
+                    sl.pf_ids.clear();
+                    sl.pf_cuts.clear();
+                    sl.pf_imgs.clear();
+                    sl.pf_img_rows.clear();
+                    sl.pf_row_ptr.clear();
+                    sl.pf_vms = -1.0;
+                    if (!sl.cached) {
+                        sl.checks.clear();
+                        kv_pool.release(*bslot_ss[0][(size_t) slot]);
+                    }
+                    std::printf("BPADMIT %d 0\n", slot);
+                }
+                pool_report();
+                std::fflush(stdout);
+                return 1;
+            };
+            serve_ctx.slot_prefill_cancel = [&](int slot, const char* reason, double pf_ms, int64_t reached, double vision_ms) {
+                std::lock_guard<std::mutex> lk(batch_mu);
+                BSlot& sl = bs[(size_t) slot];
+                if (!sl.prefilling) return;
+                sl.pf_ms = pf_ms;
+                sl.pf_reached = reached;
+                sl.pf_vms = vision_ms;
+                const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
+                const int64_t read_n = std::clamp<int64_t>(sl.pf_reached - sl.pf_resume, 0, fresh);
+                char vms_buf[64] = "";
+                if (sl.pf_vms >= 0.0) std::snprintf(vms_buf, sizeof(vms_buf), " vision_ms=%.1f", sl.pf_vms);
+                std::printf("BPDONE %d %lld %.1f 0.0 %s %lld %lld%s\n", slot, (long long) sl.pf_n, sl.pf_ms,
+                            reason ? reason : "cancel", (long long) sl.pf_resume, (long long) read_n, vms_buf);
+                std::printf("BPADMIT %d 0\n", slot);
+                std::fflush(stdout);
+                sl.prefilling = false;
+                sl.cached = false;
+                sl.partial = false;
+                sl.imgs.clear();
+                sl.checks.clear();
+                sl.pf_ids.clear();
+                sl.pf_live.clear();
+                sl.pf_cuts.clear();
+                sl.pf_imgs.clear();
+                sl.pf_img_rows.clear();
+                sl.pf_row_ptr.clear();
+                sl.pf_vms = -1.0;
+                kv_pool.release(*bslot_ss[0][(size_t) slot]);
+                pool_report();
+            };
             return g_qwen4exp_rust_driver->run_serve_loop(g_qwen4exp_rust_driver->user_data, &serve_ctx);
         }
         const bool slot_borrows_cache = !pf_parts.empty() && pf_parts[0].first >= 0;
@@ -13100,38 +14044,6 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             sl.pf_vms = -1.0;
             kv_pool.release(*bslot_ss[0][(size_t) b]);
             pool_report();
-        };
-        auto upload_mrope_bank = [&](int bank) -> bool {
-            if (d_mrope == nullptr || bank < 0 || (int64_t) bank >= mrope_banks) return true;
-            const size_t bank_elems = mrope_host.size();
-            const size_t bank_off = (size_t) bank * bank_elems;
-            bool ok = cudaMemcpy(d_mrope + bank_off, mrope_host.data(), bank_elems * sizeof(int32_t),
-                                 cudaMemcpyHostToDevice) == cudaSuccess;
-            for (auto& st : stages) {
-                const strata::core::OnDevice on(st->dev);
-                cudaDeviceSynchronize();
-                ok = ok && cudaMemcpy(st->mrope + bank_off, mrope_host.data(), bank_elems * sizeof(int32_t),
-                                      cudaMemcpyHostToDevice) == cudaSuccess;
-            }
-            return ok;
-        };
-        auto copy_mrope_bank = [&](int src_bank, int dst_bank) -> bool {
-            if (d_mrope == nullptr || src_bank == dst_bank ||
-                src_bank < 0 || (int64_t) src_bank >= mrope_banks ||
-                dst_bank < 0 || (int64_t) dst_bank >= mrope_banks) return true;
-            const size_t bank_elems = mrope_host.size();
-            const size_t src_off = (size_t) src_bank * bank_elems;
-            const size_t dst_off = (size_t) dst_bank * bank_elems;
-            bool ok = cudaDeviceSynchronize() == cudaSuccess &&
-                      cudaMemcpy(d_mrope + dst_off, d_mrope + src_off, bank_elems * sizeof(int32_t),
-                                 cudaMemcpyDeviceToDevice) == cudaSuccess;
-            for (auto& st : stages) {
-                const strata::core::OnDevice on(st->dev);
-                ok = ok && cudaDeviceSynchronize() == cudaSuccess &&
-                           cudaMemcpy(st->mrope + dst_off, st->mrope + src_off, bank_elems * sizeof(int32_t),
-                                      cudaMemcpyDeviceToDevice) == cudaSuccess;
-            }
-            return ok;
         };
         struct VisionHit {
             uint64_t key = 0;
@@ -19580,6 +20492,121 @@ extern "C" void tk_qwen4exp_serve_on_exit(
     tk_qwen4exp_serve_ctx_t* ctx
 ) {
     if (ctx && ctx->on_exit) ctx->on_exit();
+}
+
+extern "C" int tk_qwen4exp_serve_batch_active(tk_qwen4exp_serve_ctx_t* ctx) {
+    return (ctx && ctx->batch_active) ? ctx->batch_active() : 0;
+}
+
+extern "C" int tk_qwen4exp_serve_batch_step(tk_qwen4exp_serve_ctx_t* ctx) {
+    return (ctx && ctx->batch_step_fn) ? ctx->batch_step_fn() : -1;
+}
+
+extern "C" void tk_qwen4exp_serve_batch_stop(tk_qwen4exp_serve_ctx_t* ctx, int slot) {
+    if (ctx && ctx->batch_stop) ctx->batch_stop(slot);
+}
+
+extern "C" void tk_qwen4exp_serve_set_decode_share(tk_qwen4exp_serve_ctx_t* ctx, double share) {
+    if (ctx && ctx->set_decode_share) ctx->set_decode_share(share);
+}
+
+extern "C" double tk_qwen4exp_serve_get_decode_share(tk_qwen4exp_serve_ctx_t* ctx) {
+    return (ctx && ctx->get_decode_share) ? ctx->get_decode_share() : 0.0;
+}
+
+extern "C" int tk_qwen4exp_serve_set_admit(tk_qwen4exp_serve_ctx_t* ctx, int slot, int64_t max_new) {
+    return (ctx && ctx->set_admit) ? ctx->set_admit(slot, max_new) : 0;
+}
+
+extern "C" int tk_qwen4exp_serve_slot_prefill_begin(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    int64_t max_new,
+    const int64_t* ids,
+    size_t n_ids,
+    int req_cvec,
+    int req_ckpt,
+    int req_ignore_eos,
+    int req_cache,
+    int64_t req_pin,
+    int64_t req_short_read,
+    float temperature,
+    float top_p,
+    int top_k,
+    float min_p,
+    int penalty_last_n,
+    float penalty_repeat,
+    float penalty_freq,
+    float penalty_present,
+    uint64_t seed,
+    const int32_t* mrope,
+    int64_t cells,
+    const int64_t* key_start,
+    const uint64_t* key_hash,
+    int64_t n_keys,
+    int64_t* out_resume,
+    int64_t* out_pin_at,
+    int64_t* out_resumed_checkpoint
+) {
+    return (ctx && ctx->slot_prefill_begin)
+        ? ctx->slot_prefill_begin(slot, max_new, ids, n_ids, req_cvec, req_ckpt, req_ignore_eos, req_cache,
+                                  req_pin, req_short_read, temperature, top_p, top_k, min_p, penalty_last_n,
+                                  penalty_repeat, penalty_freq, penalty_present, seed, mrope, cells,
+                                  key_start, key_hash, n_keys, out_resume, out_pin_at, out_resumed_checkpoint)
+        : -1;
+}
+
+extern "C" int tk_qwen4exp_serve_slot_prefill_step(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    int64_t at,
+    int64_t to,
+    double pcie_frac,
+    int overlap_active,
+    tk_qwen4exp_slot_chunk_cb_t on_chunk,
+    void* on_chunk_user,
+    int64_t* out_read_at,
+    int* out_status
+) {
+    return (ctx && ctx->slot_prefill_step)
+        ? ctx->slot_prefill_step(slot, at, to, pcie_frac, overlap_active, on_chunk, on_chunk_user,
+                                 out_read_at, out_status)
+        : -1;
+}
+
+extern "C" int tk_qwen4exp_serve_slot_checkpoint_at(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    int64_t pos,
+    int as_tail,
+    int is_pin
+) {
+    return (ctx && ctx->slot_checkpoint_at)
+        ? ctx->slot_checkpoint_at(slot, pos, as_tail, is_pin)
+        : -1;
+}
+
+extern "C" int tk_qwen4exp_serve_slot_prefill_finish(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    double pf_ms,
+    double vision_ms
+) {
+    return (ctx && ctx->slot_prefill_finish)
+        ? ctx->slot_prefill_finish(slot, pf_ms, vision_ms)
+        : -1;
+}
+
+extern "C" void tk_qwen4exp_serve_slot_prefill_cancel(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    const char* reason,
+    double pf_ms,
+    int64_t reached,
+    double vision_ms
+) {
+    if (ctx && ctx->slot_prefill_cancel)
+        ctx->slot_prefill_cancel(slot, reason, pf_ms, reached, vision_ms);
 }
 
 extern "C" void tk_qwen4exp_gen_get_info(

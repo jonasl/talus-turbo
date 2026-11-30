@@ -115,7 +115,7 @@ pub fn use_cpp_engine<S: AsRef<str>>(argv: &[S]) -> bool {
 }
 
 /// Parsed `GEN <max_new> [key=val ...] <id,id,...>` request on the `--serve` line protocol.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParsedServeGenRequest {
     pub max_new: i64,
     pub temperature: f32,
@@ -290,6 +290,217 @@ pub fn parse_serve_gen_line_v(
     Ok(req)
 }
 
+/// Parsed `BPREFILL <slot> <max_new> [k=v ...] [emb_path] <ids>` request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedServeBprefillRequest {
+    pub slot: usize,
+    pub short_read: i64,
+    pub decode_share: Option<f64>,
+    pub gen: ParsedServeGenRequest,
+}
+
+/// Parses `BPREFILL <slot> <max_new> [k=v ...] [emb_path] <id,id,...>` matching `generate.cpp`.
+pub fn parse_serve_bprefill_line(
+    line: &str,
+    default_pcie_frac: f64,
+    default_spec_min_p: f64,
+    default_short_read: i64,
+    vision: bool,
+    n_slots: usize,
+) -> Result<ParsedServeBprefillRequest, (Option<usize>, String)> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let Some(rest) = trimmed.strip_prefix("BPREFILL ") else {
+        return Err((None, "ERR BPREFILL: invalid slot or max_new".to_string()));
+    };
+    let rest = rest.trim_start_matches(' ');
+    let Some(sp1) = rest.find(' ') else {
+        return Err((None, "ERR BPREFILL: invalid slot or max_new".to_string()));
+    };
+    let slot_i = rest[..sp1]
+        .parse::<isize>()
+        .map_err(|_| (None, "ERR BPREFILL: invalid slot or max_new".to_string()))?;
+    if slot_i < 0 || (slot_i as usize) >= n_slots {
+        return Err((None, "ERR BPREFILL: invalid slot or max_new".to_string()));
+    }
+    let slot = slot_i as usize;
+    let rest2 = rest[sp1..].trim_start_matches(' ');
+    let Some(sp2) = rest2.find(' ') else {
+        return Err((None, "ERR BPREFILL: invalid slot or max_new".to_string()));
+    };
+    let max_new = rest2[..sp2]
+        .parse::<i64>()
+        .map_err(|_| (None, "ERR BPREFILL: invalid slot or max_new".to_string()))?;
+    if max_new < 1 {
+        return Err((None, "ERR BPREFILL: invalid slot or max_new".to_string()));
+    }
+
+    let mut req = ParsedServeGenRequest {
+        max_new,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 20,
+        min_p: 0.0,
+        penalty_last_n: 0,
+        penalty_repeat: 1.0,
+        penalty_freq: 0.0,
+        penalty_present: 0.0,
+        seed: 0,
+        pcie_frac: default_pcie_frac,
+        spec_min_p: default_spec_min_p,
+        aux_cpus: -1,
+        req_cvec: 1,
+        req_ckpt: 1,
+        req_pin: 0,
+        req_ignore_eos: false,
+        req_cache: true,
+        bias_text: None,
+        ids: Vec::new(),
+        geni: false,
+        emb_path: String::new(),
+        img_keys: Vec::new(),
+        pixels: false,
+        img_px: None,
+        raw: false,
+        img_bytes: None,
+    };
+    let mut short_read = default_short_read;
+    let mut decode_share: Option<f64> = None;
+
+    let mut cursor = &rest2[sp2..];
+    loop {
+        cursor = cursor.trim_start_matches(' ');
+        if cursor.is_empty() {
+            break;
+        }
+        let tok_end = cursor.find(' ').unwrap_or(cursor.len());
+        let tok = &cursor[..tok_end];
+        let Some(eq) = tok.find('=') else {
+            break;
+        };
+        let key = &tok[..eq];
+        let val = &tok[eq + 1..];
+        let fv = val.parse::<f32>().unwrap_or(0.0);
+        let iv = val.parse::<i32>().unwrap_or(0);
+        match key {
+            "logit_bias" => {
+                return Err((
+                    Some(slot),
+                    format!("BPERR {slot} logit_bias is not supported with continuous batching"),
+                ));
+            }
+            "cvec" => req.req_cvec = iv,
+            "ckpt" => req.req_ckpt = if iv != 0 { 1 } else { 0 },
+            "ignore_eos" => req.req_ignore_eos = iv != 0,
+            "cache" => req.req_cache = iv != 0,
+            "pin" => req.req_pin = val.parse::<i64>().unwrap_or(0).max(0),
+            "short_read" => short_read = val.parse::<i64>().unwrap_or(0).max(0),
+            "temperature" => req.temperature = fv,
+            "top_p" => req.top_p = fv,
+            "top_k" => req.top_k = iv,
+            "min_p" => req.min_p = fv,
+            "penalty_last_n" => req.penalty_last_n = iv,
+            "penalty_repeat" => req.penalty_repeat = fv,
+            "penalty_freq" => req.penalty_freq = fv,
+            "penalty_present" => req.penalty_present = fv,
+            "seed" => req.seed = val.parse::<u64>().unwrap_or(0),
+            "pcie_frac" => req.pcie_frac = (fv as f64).clamp(0.0, 1.0),
+            "spec_min_p" => req.spec_min_p = (fv as f64).clamp(0.0, 1.0),
+            "aux_cpus" => req.aux_cpus = if iv != 0 { 1 } else { 0 },
+            "decode_share" => decode_share = Some((fv as f64).max(0.0)),
+            "img_keys" => req.img_keys = parse_img_keys(val),
+            "img_px" => req.img_px = Some(val.to_string()),
+            "img_bytes" => req.img_bytes = Some(val.to_string()),
+            _ => {}
+        }
+        cursor = &cursor[tok_end..];
+    }
+
+    let c = cursor.trim_start_matches(' ');
+    if let Some(gap) = c.find(' ') {
+        let first_tok = &c[..gap];
+        if first_tok == "@raw"
+            || first_tok == "@px"
+            || (!first_tok.is_empty()
+                && first_tok
+                    .bytes()
+                    .any(|b| !matches!(b, b'0'..=b'9' | b',' | b'-')))
+        {
+            req.geni = true;
+            req.emb_path = first_tok.to_string();
+            req.pixels = matches!(req.emb_path.as_str(), "@px" | "@raw");
+            req.raw = req.emb_path == "@raw";
+            cursor = &c[gap..];
+        }
+    }
+    if req.geni && !vision {
+        return Err((
+            Some(slot),
+            format!("BPERR {slot} this engine was started without --vision"),
+        ));
+    }
+
+    let ids_str = cursor.trim();
+    if ids_str.is_empty() {
+        return Err((
+            Some(slot),
+            format!("BPERR {slot} bad request: empty token list"),
+        ));
+    }
+    let ids = parse_i64_list(ids_str)
+        .map_err(|e| (Some(slot), format!("BPERR {slot} bad request: {e}")))?;
+    if ids.is_empty() {
+        return Err((
+            Some(slot),
+            format!("BPERR {slot} bad request: empty token list"),
+        ));
+    }
+    req.ids = ids;
+    Ok(ParsedServeBprefillRequest {
+        slot,
+        short_read,
+        decode_share,
+        gen: req,
+    })
+}
+
+/// Parses `BGEN <slot> <max_new> <tail>` or `BGENI <slot> <max_new> <tail>` into
+/// `(slot, max_new, "GEN 1 <tail>" | "GENI 1 <tail>")`.
+pub fn parse_bgen_header(line: &str) -> Option<Result<(usize, i64, String), ()>> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let (bimg, rest) = if let Some(r) = trimmed.strip_prefix("BGENI ") {
+        (true, r)
+    } else {
+        let r = trimmed.strip_prefix("BGEN ")?;
+        (false, r)
+    };
+    let rest = rest.trim_start_matches(' ');
+    let Some(sp1) = rest.find(' ') else {
+        return Some(Err(()));
+    };
+    let Ok(slot) = rest[..sp1].parse::<isize>() else {
+        return Some(Err(()));
+    };
+    if slot < 0 {
+        return Some(Err(()));
+    }
+    let rest2 = rest[sp1..].trim_start_matches(' ');
+    let Some(sp2) = rest2.find(' ') else {
+        return Some(Err(()));
+    };
+    let Ok(max_new) = rest2[..sp2].parse::<i64>() else {
+        return Some(Err(()));
+    };
+    if max_new < 1 {
+        return Some(Err(()));
+    }
+    let prefix = if bimg { "GENI 1" } else { "GEN 1" };
+    Some(Ok((
+        slot as usize,
+        max_new,
+        format!("{prefix}{}", &rest2[sp2..]),
+    )))
+}
+
 /// `img_keys=<hex>,<hex>,...` as generate.cpp: strtoull base 16 per entry; an empty entry or a stray character clears the
 /// whole list (the request then falls back to the embeddings' hash).
 pub fn parse_img_keys(v: &str) -> Vec<u64> {
@@ -456,6 +667,52 @@ mod tests {
         assert!(!p.raw);
         assert!(p.img_keys == vec![0xab] && p.ids == vec![1, 2]);
         assert!(!r.pixels && r.img_px.is_none());
+    }
+
+    #[test]
+    fn bprefill_and_bgen_parsers_match_cpp() {
+        use super::{parse_bgen_header, parse_serve_bprefill_line};
+        let b = parse_serve_bprefill_line(
+            "BPREFILL 2 64 cache=1 decode_share=0.25 img_keys=ab,cd img_bytes=10,20 @raw 1,2,3",
+            0.0,
+            0.5,
+            512,
+            true,
+            4,
+        )
+        .unwrap();
+        assert_eq!(b.slot, 2);
+        assert_eq!(b.short_read, 512);
+        assert_eq!(b.decode_share, Some(0.25));
+        assert!(b.gen.geni && b.gen.pixels && b.gen.raw);
+        assert_eq!(b.gen.max_new, 64);
+        assert_eq!(b.gen.img_keys, vec![0xab, 0xcd]);
+        assert_eq!(b.gen.img_bytes.as_deref(), Some("10,20"));
+        assert_eq!(b.gen.ids, vec![1, 2, 3]);
+
+        let text = parse_serve_bprefill_line(
+            "BPREFILL 0 16 short_read=128 10,20,30",
+            0.0,
+            0.5,
+            512,
+            true,
+            4,
+        )
+        .unwrap();
+        assert_eq!(text.slot, 0);
+        assert_eq!(text.short_read, 128);
+        assert!(!text.gen.geni);
+        assert_eq!(text.gen.ids, vec![10, 20, 30]);
+
+        assert!(parse_serve_bprefill_line("BPREFILL 4 16 1,2", 0.0, 0.5, 512, true, 4).is_err());
+        assert_eq!(
+            parse_bgen_header("BGEN 1 32 temperature=0 5,6"),
+            Some(Ok((1, 32, "GEN 1 temperature=0 5,6".to_string())))
+        );
+        assert_eq!(
+            parse_bgen_header("BGENI 3 12 img_keys=a @raw 7,8"),
+            Some(Ok((3, 12, "GENI 1 img_keys=a @raw 7,8".to_string())))
+        );
     }
 
     use super::*;

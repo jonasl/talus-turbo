@@ -41,6 +41,11 @@ pub struct TkQwen4ExpServeInfo {
     pub eos_ids: [i64; 16],
     pub kv_idle_evict_s: i64,
     pub vision_rows_mib: i32,
+    pub batch: i32,
+    pub batch_mtp: i32,
+    pub slot_prefill: i32,
+    pub prefill_chunk: i64,
+    pub overlap_active: i32,
 }
 
 impl Default for TkQwen4ExpServeInfo {
@@ -263,6 +268,14 @@ pub struct TkQwen4ExpRustDriver {
         Option<unsafe extern "C" fn(user_data: *mut c_void, ctx: *mut TkQwen4ExpGenCtx) -> c_int>,
     pub take_frame:
         Option<unsafe extern "C" fn(user_data: *mut c_void, len_out: *mut c_long) -> *const u8>,
+    pub push_front_line: Option<
+        unsafe extern "C" fn(
+            user_data: *mut c_void,
+            line: *const c_char,
+            frame: *const u8,
+            frame_len: c_long,
+        ),
+    >,
 }
 
 pub type FnRunWithRustDriver = unsafe extern "C" fn(
@@ -375,6 +388,87 @@ pub type FnServeFinishRequest = unsafe extern "C" fn(
     n_consumed: usize,
 ) -> c_int;
 pub type FnServeOnExit = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx);
+
+pub type FnSlotChunkCb = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    slot: c_int,
+    done: i64,
+    chunk_ms: c_double,
+    out_err: *mut c_char,
+    err_cap: usize,
+) -> c_int;
+
+pub type FnServeBatchActive = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx) -> c_int;
+pub type FnServeBatchStep = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx) -> c_int;
+pub type FnServeBatchStop = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, slot: c_int);
+pub type FnServeSetDecodeShare =
+    unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, share: c_double);
+pub type FnServeGetDecodeShare = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx) -> c_double;
+pub type FnServeSetAdmit =
+    unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, slot: c_int, max_new: i64) -> c_int;
+pub type FnServeSlotPrefillBegin = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    slot: c_int,
+    max_new: i64,
+    ids: *const i64,
+    n_ids: usize,
+    req_cvec: c_int,
+    req_ckpt: c_int,
+    req_ignore_eos: c_int,
+    req_cache: c_int,
+    req_pin: i64,
+    req_short_read: i64,
+    temperature: c_float,
+    top_p: c_float,
+    top_k: c_int,
+    min_p: c_float,
+    penalty_last_n: c_int,
+    penalty_repeat: c_float,
+    penalty_freq: c_float,
+    penalty_present: c_float,
+    seed: u64,
+    mrope: *const i32,
+    cells: i64,
+    key_start: *const i64,
+    key_hash: *const u64,
+    n_keys: i64,
+    out_resume: *mut i64,
+    out_pin_at: *mut i64,
+    out_resumed_checkpoint: *mut i64,
+) -> c_int;
+pub type FnServeSlotPrefillStep = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    slot: c_int,
+    at: i64,
+    to: i64,
+    pcie_frac: c_double,
+    overlap_active: c_int,
+    on_chunk: FnSlotChunkCb,
+    on_chunk_user: *mut c_void,
+    out_read_at: *mut i64,
+    out_status: *mut c_int,
+) -> c_int;
+pub type FnServeSlotCheckpointAt = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    slot: c_int,
+    pos: i64,
+    as_tail: c_int,
+    is_pin: c_int,
+) -> c_int;
+pub type FnServeSlotPrefillFinish = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    slot: c_int,
+    pf_ms: c_double,
+    vision_ms: c_double,
+) -> c_int;
+pub type FnServeSlotPrefillCancel = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    slot: c_int,
+    reason: *const c_char,
+    pf_ms: c_double,
+    reached: i64,
+    vision_ms: c_double,
+);
 
 pub type FnGenGetInfo =
     unsafe extern "C" fn(ctx: *mut TkQwen4ExpGenCtx, out_info: *mut TkQwen4ExpGenInfo);
@@ -596,6 +690,17 @@ pub struct Qwen4ExpKernels {
     pub serve_draft_window: FnServeDraftWindow,
     pub serve_finish_request: FnServeFinishRequest,
     pub serve_on_exit: FnServeOnExit,
+    pub serve_batch_active: FnServeBatchActive,
+    pub serve_batch_step: FnServeBatchStep,
+    pub serve_batch_stop: FnServeBatchStop,
+    pub serve_set_decode_share: FnServeSetDecodeShare,
+    pub serve_get_decode_share: FnServeGetDecodeShare,
+    pub serve_set_admit: FnServeSetAdmit,
+    pub serve_slot_prefill_begin: FnServeSlotPrefillBegin,
+    pub serve_slot_prefill_step: FnServeSlotPrefillStep,
+    pub serve_slot_checkpoint_at: FnServeSlotCheckpointAt,
+    pub serve_slot_prefill_finish: FnServeSlotPrefillFinish,
+    pub serve_slot_prefill_cancel: FnServeSlotPrefillCancel,
     pub gen_get_info: FnGenGetInfo,
     pub gen_prefill_batched: FnGenPrefillBatched,
     pub gen_step_token: FnGenStepToken,
@@ -701,6 +806,38 @@ impl Qwen4ExpKernels {
                         serve_draft_window: load_sym(handle, "tk_qwen4exp_serve_draft_window")?,
                         serve_finish_request: load_sym(handle, "tk_qwen4exp_serve_finish_request")?,
                         serve_on_exit: load_sym(handle, "tk_qwen4exp_serve_on_exit")?,
+                        serve_batch_active: load_sym(handle, "tk_qwen4exp_serve_batch_active")?,
+                        serve_batch_step: load_sym(handle, "tk_qwen4exp_serve_batch_step")?,
+                        serve_batch_stop: load_sym(handle, "tk_qwen4exp_serve_batch_stop")?,
+                        serve_set_decode_share: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_set_decode_share",
+                        )?,
+                        serve_get_decode_share: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_get_decode_share",
+                        )?,
+                        serve_set_admit: load_sym(handle, "tk_qwen4exp_serve_set_admit")?,
+                        serve_slot_prefill_begin: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_slot_prefill_begin",
+                        )?,
+                        serve_slot_prefill_step: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_slot_prefill_step",
+                        )?,
+                        serve_slot_checkpoint_at: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_slot_checkpoint_at",
+                        )?,
+                        serve_slot_prefill_finish: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_slot_prefill_finish",
+                        )?,
+                        serve_slot_prefill_cancel: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_slot_prefill_cancel",
+                        )?,
                         gen_get_info: load_sym(handle, "tk_qwen4exp_gen_get_info")?,
                         gen_prefill_batched: load_sym(handle, "tk_qwen4exp_gen_prefill_batched")?,
                         gen_step_token: load_sym(handle, "tk_qwen4exp_gen_step_token")?,

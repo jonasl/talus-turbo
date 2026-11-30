@@ -43,6 +43,75 @@ pub struct EncodedImage {
     pub ny: i64,
 }
 
+/// Owned device-resident picture rows for one solo request or one prefilling `BSlot`.
+/// Frees its HIP buffers on `Drop` so concurrent `BPREFILL` slots never interfere with each other.
+pub struct UploadedPictures {
+    dev: Vec<*mut c_void>,
+    pub images: Vec<(i64, i64, *const f32)>,
+    pub n_embd: i64,
+}
+
+// SAFETY: only accessed from the single serve loop thread (and dropped there).
+unsafe impl Send for UploadedPictures {}
+
+impl UploadedPictures {
+    pub fn device_pictures(&self) -> crate::qwen4exp::picture::DevicePictures {
+        crate::qwen4exp::picture::DevicePictures {
+            images: self.images.clone(),
+            n_embd: self.n_embd,
+        }
+    }
+}
+
+impl Drop for UploadedPictures {
+    fn drop(&mut self) {
+        if self.dev.is_empty() {
+            return;
+        }
+        // SAFETY: plain HIP runtime calls; waits for any active prefill stream on this thread before freeing.
+        unsafe {
+            hip_sys::hipDeviceSynchronize();
+            for d in self.dev.drain(..) {
+                hip_sys::hipFree(d);
+            }
+        }
+    }
+}
+
+/// Synchronously upload host picture slices `(start, n, rows)` to device memory owned by `UploadedPictures`.
+pub fn upload_device_pictures(
+    pics: &[(i64, i64, &[f32])],
+    n_embd: i64,
+) -> Result<UploadedPictures, String> {
+    let mut uploaded = UploadedPictures {
+        dev: Vec::with_capacity(pics.len()),
+        images: Vec::with_capacity(pics.len()),
+        n_embd,
+    };
+    for &(start, n, rows) in pics {
+        let bytes = std::mem::size_of_val(rows);
+        let mut d: *mut c_void = std::ptr::null_mut();
+        // SAFETY: plain HIP runtime calls.
+        unsafe {
+            if hip_sys::hipMalloc(&mut d, bytes) != hip_sys::hipSuccess {
+                return Err("native vision: device allocation failed".into());
+            }
+            uploaded.dev.push(d);
+            if hip_sys::hipMemcpy(
+                d,
+                rows.as_ptr().cast(),
+                bytes,
+                hip_sys::hipMemcpyHostToDevice,
+            ) != hip_sys::hipSuccess
+            {
+                return Err("native vision: upload failed".into());
+            }
+        }
+        uploaded.images.push((start, n, d as *const f32));
+    }
+    Ok(uploaded)
+}
+
 /// Host LRU cache of vision-tower embedding rows, keyed by the server's `img_keys` hash.
 /// Mirrors `VisionRowCache` in `src/program/generate.cpp` for pure-Rust `cb_run_serve_loop`.
 pub struct VisionRowCache {
@@ -81,6 +150,14 @@ impl VisionRowCache {
         let e = self.held.get_mut(&key)?;
         self.seq = self.seq.wrapping_add(1);
         e.seq = self.seq;
+        Some((e.n, e.nx, e.ny, &e.rows))
+    }
+
+    pub fn peek(&self, key: u64) -> Option<(i64, i64, i64, &[f32])> {
+        if self.cap == 0 {
+            return None;
+        }
+        let e = self.held.get(&key)?;
         Some((e.n, e.nx, e.ny, &e.rows))
     }
 
