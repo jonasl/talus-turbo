@@ -44,6 +44,22 @@ impl GlmEngine {
         y: *mut f32,
         t: usize,
     ) -> Result<()> {
+        self.prefill_dense_q_cols(w, xq, y, w.n_out() as usize, w.n_out() as usize, t)
+    }
+
+    /// Column-slice variant of `prefill_dense_q`: computes leading `n_out` columns of `w` into `y` (`ldy = ldy`).
+    pub(super) fn prefill_dense_q_cols(
+        &self,
+        w: &Tensor,
+        xq: *const c_void,
+        y: *mut f32,
+        n_out: usize,
+        ldy: usize,
+        t: usize,
+    ) -> Result<()> {
+        if n_out == 0 {
+            return Ok(());
+        }
         self.ensure_mmq_dense();
         // SAFETY: tk_* C ABI.
         let stv = unsafe {
@@ -54,13 +70,171 @@ impl GlmEngine {
                 xq,
                 y,
                 t as i64,
-                w.n_out() as i64,
+                n_out as i64,
                 w.n_in() as i64,
-                w.n_out() as i64,
+                ldy as i64,
                 self.stream as _,
             )
         };
         self.lib.cktk(stv, "tk_prefill_mmq")
+    }
+
+    pub(super) fn prefill_dense_cols(
+        &self,
+        w: &Tensor,
+        x: *const f32,
+        y: *mut f32,
+        n_out: usize,
+        ldy: usize,
+        t: usize,
+    ) -> Result<()> {
+        if n_out == 0 {
+            return Ok(());
+        }
+        if let Some(q) = self.ycopy_for(x, w.ty, w.n_in() as usize, t) {
+            return self.prefill_dense_q_cols(w, q, y, n_out, ldy, t);
+        }
+        self.mmq_quant(
+            x,
+            ptr::null(),
+            w.ty,
+            w.n_in() as usize,
+            w.n_in() as usize,
+            t,
+        )?;
+        self.prefill_dense_q_cols(w, self.xq(), y, n_out, ldy, t)
+    }
+
+    pub(super) fn npu_start_split(
+        &self,
+        w: &Tensor,
+        x: *const f32,
+        t: usize,
+        n_slices: usize,
+        reuse_act: bool,
+    ) -> Option<(crate::npu_prefill::PendingNpuOp, usize)> {
+        let npu = self.npu?;
+        if n_slices == 0 || t <= super::TMAX || w.ptr.is_null() {
+            return None;
+        }
+        let n_in = w.n_in() as usize;
+        let n_out = w.n_out() as usize;
+        let max_slices = (n_out / (crate::npu_prefill::NPU_N as usize)).max(1);
+        let slices = n_slices.min(max_slices);
+        let row0_start = if n_out <= crate::npu_prefill::NPU_N as usize {
+            0
+        } else {
+            n_out.saturating_sub(slices * (crate::npu_prefill::NPU_N as usize))
+        };
+        let op = unsafe {
+            npu.start_proj(
+                self.stream as _,
+                w.p(),
+                w.ty as i32,
+                n_in,
+                n_out,
+                row0_start,
+                slices,
+                x,
+                ptr::null(),
+                t,
+                true,
+                reuse_act,
+            )
+        }?;
+        Some((op, row0_start))
+    }
+
+    pub(super) fn npu_finish_split(
+        &self,
+        op: &crate::npu_prefill::PendingNpuOp,
+        w: &Tensor,
+        x: *const f32,
+        y: *mut f32,
+        t: usize,
+    ) -> Result<()> {
+        if let Some(npu) = self.npu {
+            let n_in = w.n_in() as usize;
+            let n_out = w.n_out() as usize;
+            unsafe { npu.finish_proj(self.stream as _, op, y, n_out) };
+            if op.npu_rows < t {
+                let tail_t = t - op.npu_rows;
+                let tail_x = unsafe { x.add(op.npu_rows * n_in) };
+                let tail_y = unsafe { y.add(op.npu_rows * n_out) };
+                self.prefill_dense(w, tail_x, tail_y, tail_t)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Like `proj_multi`, but at prefill width (`t > TMAX`) splits trailing `slices_each` NPU slices of each
+    /// projection in `ws` onto the XDNA2 NPU (`K=2048`), sharing one activation encode across `ws` while GPU runs
+    /// the leading columns.
+    pub(super) fn proj_multi_npu(
+        &self,
+        ws: &[&Tensor],
+        x: *const f32,
+        xq: *const c_void,
+        ys: &[*mut f32],
+        t: usize,
+        slices_each: usize,
+    ) -> Result<()> {
+        if t <= super::TMAX || slices_each == 0 || ws.is_empty() || self.npu.is_none() {
+            return self.proj_multi(ws, x, xq, ys, t);
+        }
+        let mut ops: Vec<Option<(crate::npu_prefill::PendingNpuOp, usize)>> =
+            Vec::with_capacity(ws.len());
+        let mut any_npu = false;
+        for (i, w) in ws.iter().enumerate() {
+            let started = self.npu_start_split(w, x, t, slices_each, i > 0 && any_npu);
+            if started.is_some() {
+                any_npu = true;
+            }
+            ops.push(started);
+        }
+        if !any_npu {
+            return self.proj_multi(ws, x, xq, ys, t);
+        }
+        let same = ws
+            .iter()
+            .all(|w| w.ty == ws[0].ty && w.n_in() == ws[0].n_in());
+        if same && self.share_quant {
+            let q = match self.ycopy_for(x, ws[0].ty, ws[0].n_in() as usize, t) {
+                Some(q) => q,
+                None => {
+                    self.mmq_quant(
+                        x,
+                        ptr::null(),
+                        ws[0].ty,
+                        ws[0].n_in() as usize,
+                        ws[0].n_in() as usize,
+                        t,
+                    )?;
+                    self.xq()
+                }
+            };
+            for ((w, y), op) in ws.iter().zip(ys).zip(&ops) {
+                let n_out = w.n_out() as usize;
+                let gpu_cols = op.as_ref().map_or(n_out, |(_, gc)| *gc);
+                if gpu_cols > 0 {
+                    self.prefill_dense_q_cols(w, q, *y, gpu_cols, n_out, t)?;
+                }
+            }
+        } else {
+            for ((w, y), op) in ws.iter().zip(ys).zip(&ops) {
+                let n_out = w.n_out() as usize;
+                let gpu_cols = op.as_ref().map_or(n_out, |(_, gc)| *gc);
+                if gpu_cols > 0 {
+                    self.prefill_dense_cols(w, x, *y, gpu_cols, n_out, t)?;
+                }
+            }
+        }
+        for ((w, y), op) in ws.iter().zip(ys).zip(&ops) {
+            if let Some((ref pending, _)) = op {
+                self.npu_finish_split(pending, w, x, *y, t)?;
+            }
+        }
+        Ok(())
     }
 
     /// Routed experts of a prefill window: route sort, gate/up products, clamped SwiGLU, down product into a.ed

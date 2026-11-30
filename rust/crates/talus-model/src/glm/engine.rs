@@ -488,6 +488,7 @@ pub struct GlmEngine {
     rownat: Buf,
     bounds: Buf,
     pub use_graphs: bool,
+    pub npu: Option<&'static crate::npu_prefill::NpuPrefill>,
     graphs: HashMap<GKey, ffi::hipGraphExec_t>,
     /// last use of each graph (LRU eviction above GLM_MAX_GRAPHS: context growth leaves old KV buckets behind)
     graph_used: HashMap<GKey, u64>,
@@ -1058,6 +1059,8 @@ impl GlmEngine {
                 .collect::<Vec<_>>(),
             false,
         );
+        let npu = crate::npu_prefill::NpuPrefill::global_checked()
+            .map_err(|reason| CoreError::InvalidArgument { reason })?;
         let mut eng = Self {
             snap_mid: None,
             _rowpad: rowpad,
@@ -1159,6 +1162,7 @@ impl GlmEngine {
             use_graphs: std::env::var("GLM_GRAPHS")
                 .map(|v| v != "0")
                 .unwrap_or(true),
+            npu,
             graphs: HashMap::new(),
             seen: Default::default(),
         };
@@ -2340,12 +2344,23 @@ impl GlmEngine {
         } else {
             gate_proj(self)?;
         }
-        self.proj_multi(
+        let s_kda = if t > TMAX {
+            self.npu
+                .map(|n| {
+                    let max_s = (kw.wq.n_out() as usize) / (crate::npu_prefill::NPU_N as usize);
+                    n.tunables().slices_for_qkv(max_s, 1)
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.proj_multi_npu(
             &[&kw.wq, &kw.wk, &kw.wv],
             a.y.f(),
             a.yq.v(),
             &[a.qr.f(), a.kr.f(), a.vr.f()],
             t,
+            s_kda,
         )?;
         if t <= TMAX && self.kda_fused && self.dump.is_none() {
             self.join()?;
@@ -2656,12 +2671,20 @@ impl GlmEngine {
             ],
             tw,
         )?;
-        self.proj_multi(
+        let s_kda = self
+            .npu
+            .map(|n| {
+                let max_s = (kw.wq.n_out() as usize) / (crate::npu_prefill::NPU_N as usize);
+                n.tunables().slices_for_qkv(max_s, 1)
+            })
+            .unwrap_or(0);
+        self.proj_multi_npu(
             &[&kw.wq, &kw.wk, &kw.wv],
             a.y.f(),
             a.yq.v(),
             &[a.qr.f(), a.kr.f(), a.vr.f()],
             tw,
+            s_kda,
         )?;
         let gmq = self.gate_mq(&kw.wo, tw);
         self.for_slices(l, il, 0, tw, |me, r0, tt| {
@@ -2877,7 +2900,30 @@ impl GlmEngine {
         let nh = hp.n_head;
         let lat = hp.kv_lora;
         // q path
-        self.proj(&m.wq_a, a.y.f(), a.yq.v(), a.qa.f(), t)?;
+        let npu_qa = if t > TMAX {
+            self.npu.and_then(|n| {
+                let max_s = (m.wq_a.n_out() as usize) / (crate::npu_prefill::NPU_N as usize);
+                let s_q = n.tunables().slices_for_q(max_s, 1);
+                self.npu_start_split(&m.wq_a, a.y.f(), t, s_q, false)
+            })
+        } else {
+            None
+        };
+        if let Some((ref op_qa, qa_gpu_cols)) = npu_qa {
+            if qa_gpu_cols > 0 {
+                self.prefill_dense_cols(
+                    &m.wq_a,
+                    a.y.f(),
+                    a.qa.f(),
+                    qa_gpu_cols,
+                    m.wq_a.n_out() as usize,
+                    t,
+                )?;
+            }
+            self.npu_finish_split(op_qa, &m.wq_a, a.y.f(), a.qa.f(), t)?;
+        } else {
+            self.proj(&m.wq_a, a.y.f(), a.yq.v(), a.qa.f(), t)?;
+        }
         self.rms(
             a.qa.f(),
             m.q_a_norm.f(),
@@ -3209,7 +3255,24 @@ impl GlmEngine {
             a.factq = a.sfactq;
         }
         // gate + up as one multi-matrix launch for decode windows (rows bitwise the separate launches)
-        if self.pair_ids {
+        if t > TMAX && self.npu.is_some() {
+            let s_ffn = self
+                .npu
+                .map(|n| {
+                    let max_s = (ffd / (crate::npu_prefill::NPU_N as usize)).max(1);
+                    let def_s = if max_s >= 4 { 2 } else { 1 };
+                    n.tunables().slices_for_ffn(max_s, def_s)
+                })
+                .unwrap_or(0);
+            self.proj_multi_npu(
+                &[&f.gate, &f.up],
+                a.y.f(),
+                a.yq.v(),
+                &[a.fg.f(), a.fu.f()],
+                t,
+                s_ffn,
+            )?;
+        } else if self.pair_ids {
             self.proj_multi(
                 &[&f.gate, &f.up],
                 a.y.f(),

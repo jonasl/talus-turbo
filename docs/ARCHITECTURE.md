@@ -126,7 +126,9 @@ the speculative-decoding service, the prompt cache and the protocol. What each e
   switch by context depth, plus n-gram drafts and a 64K draft vocabulary. The prompt cache keeps snapshots of the
   recurrent state on a fixed grid. From v0.1.6, after a reply the engine reads the reply up to its last grid point and
   takes a snapshot there, so the next turn restores past the reply instead of re-reading it (`TALUS_Q27_CATCHUP=0`
-  turns this off); a request that arrives meanwhile stops the catch-up.
+  turns this off); a request that arrives meanwhile stops the catch-up. Prompts also support opt-in XDNA2 NPU
+  prefill offload (`TALUS_NPU_DIR`, via `NpuPrefill`) for `K=5120`/`2048`/`6144` projections (`wq`, `wqkv`, `wgate`,
+  dense `ffn_gate`/`ffn_up`, MoE `sh_gate`/`sh_up`, opt-in `wo`/`ssm_out`; see [NPU.md](NPU.md)).
 - **`qwen4exp` (Qwen3.8-Flash-Next, MoE).** The Rust host drives Strata's C++ data plane through
   `talus_qwen4exp_kernels.h`; the Rust prompt path (`rust/crates/talus-model/src/qwen4exp/prefill.rs`) runs with
   persistent `PleWorker`/`IssuerWorker` threads and cached expert-stream templates, and `src/program/generate.cpp`
@@ -134,8 +136,10 @@ the speculative-decoding service, the prompt cache and the protocol. What each e
   `slot_prefill_step`, `BPREFILL`, and eligible single-GPU `read_part` runs. Experts are streamed from a Strata pack
   with an expert cache, and prompts use fp16 expert kernels for large batches (plus optional XDNA2 NPU offload; see
   [NPU.md](NPU.md)) and native vision (`tk_vision`; see [VISION-TOWER.md](VISION-TOWER.md)). Drafting: MTP with a
-  window (adaptive depth in `--batch-mtp` when one slot is active, and `MtpDrafter::draft_slots_batch` across active
-  multi-slot batches), plus a suffix drafter. Batch verification fuses per-slot GDN and QSA KV-append loops
+  window (adaptive depth in `--batch-mtp` when one slot is active, and `MtpDrafter::draft_slots_batch` / Rust
+  `qwen4exp-p4` `RustMtp::draft_slots_batch` across active multi-slot batches), plus a suffix drafter. Batch
+  verification (recorded on Rust via `qwen4exp-p3` `WindowRecorder` `batch_rec` as well as C++ `verify.cpp`) fuses
+  per-slot GDN and QSA KV-append loops
   (`gdn_conv_l2_batch_slots`, `gdn_step_norm_batch_slots` with `STRATA_QFUSE` support, `kv_append_q8_batch_slots`),
   groups same-slot QSA calls in `batch_rec_`, and enables `attn_chunk_kernel_pre75` (`NC=4` wave32 DPP register
   reductions + 4-cell batched V loads) on `gfx11` alongside `qsa_decode_attn_shared` (`src/kernels/cuda/qsa_decode_attn.cu`;
@@ -144,10 +148,12 @@ the speculative-decoding service, the prompt cache and the protocol. What each e
   the prompt) are verified up to 32 rows at a time. Before each request the engine checks free memory and answers
   `insufficient_memory` rather than starting a request it can't finish.
 - **`glm` (GLM-5.3-Flash, MoE with MLA latent attention).** Kernels in `talus_glm_kernels.h`. Built-in NextN MTP
-  drafting and a 64K draft vocabulary. Prompt chunks on fp16 experts. Fused decode kernels and a side stream, with
-  greedy argmax on the device. The engine refuses to start without enough free memory and stops if `MemAvailable`
-  falls below the floor. From v0.1.6, the sparse attention splits its work the same way for every verify window of up
-  to 8 rows, so each row gets the same bits whatever the window's width and greedy output doesn't depend on drafting.
+  drafting and a 64K draft vocabulary. Prompt chunks on fp16 experts (plus optional `K=2048` XDNA2 NPU offload via
+  `NpuPrefill` across KDA `wq`/`wk`/`wv`, DSA `wq_a`, and FFN `gate`/`up`; see [NPU.md](NPU.md)). Fused decode kernels
+  and a side stream, with greedy argmax on the device. The engine refuses to start without enough free memory and
+  stops if `MemAvailable` falls below the floor. From v0.1.6, the sparse attention splits its work the same way for
+  every verify window of up to 8 rows, so each row gets the same bits whatever the window's width and greedy output
+  doesn't depend on drafting.
 - **`mimo` (MiMo-V2.6-Flash, MoE).** A DFlash drafter with a 64K draft vocabulary. Grouped prompt GEMMs and WMMA
   flash attention. Decode steps and drafter rounds are captured as HIP graphs.
 - **`laguna` (Laguna-S-2.1, MoE with sliding-window layers).** The sliding-window layers keep a ring buffer, so only the

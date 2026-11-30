@@ -268,6 +268,42 @@ void talus_npu_swiglu_packed(
     void* hip_stream
 );
 
+/** Convert `n` FP32 elements into BF16 (`uint16_t`) on `hip_stream`. */
+void talus_npu_f32_to_bf16(
+    const float* x_f32,
+    uint16_t* y_bf16,
+    int64_t n,
+    void* hip_stream
+);
+
+/** Convert `n` FP32 elements into FP16 (`uint16_t`) on `hip_stream`. */
+void talus_npu_f32_to_f16(
+    const float* x_f32,
+    uint16_t* y_f16,
+    int64_t n,
+    void* hip_stream
+);
+
+/**
+ * Encode GGML weight rows `[row0, row0 + valid_cols)` (`k_total` wide) into `cols`-wide B tile stream `dst_dev`.
+ * `w_scratch_f16` (at least `valid_cols * k_total` `uint16_t`s) is required when `ggml_type` is not `Q8_0`/`F16`/`BF16`.
+ * Returns 0 on success, -1 if `ggml_type` is unsupported or scratch is missing.
+ */
+int32_t talus_npu_encode_weights_ggml(
+    int32_t ggml_type,
+    const void* w_src,
+    uint32_t k_total,
+    uint32_t row0,
+    uint32_t cols,
+    uint32_t valid_cols,
+    uint32_t k_slice,
+    uint32_t k_offset,
+    uint32_t k_valid,
+    void* dst_dev,
+    uint16_t* w_scratch_f16,
+    void* hip_stream
+);
+
 #ifdef __cplusplus
 }
 #endif

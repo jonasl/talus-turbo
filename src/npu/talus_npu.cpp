@@ -1,5 +1,7 @@
 #include "talus_npu.h"
 #include "npu_gemm.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/elementwise.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -263,6 +265,43 @@ void talus_npu_swiglu_packed(const void* packed_c_dev, uint16_t* out_f16_dev,
                              uint32_t valid_cols, void* hip_stream) {
     talus::npu::LaunchSwigluPacked(packed_c_dev, out_f16_dev, tokens, valid_tokens, cols,
                                    valid_cols, static_cast<hipStream_t>(hip_stream));
+}
+
+void talus_npu_f32_to_bf16(const float* x_f32, uint16_t* y_bf16, int64_t n, void* hip_stream) {
+    strata::kernels::f32_to_bf16_bulk(x_f32, y_bf16, n, hip_stream);
+}
+
+void talus_npu_f32_to_f16(const float* x_f32, uint16_t* y_f16, int64_t n, void* hip_stream) {
+    strata::kernels::f32_to_f16_bulk(x_f32, y_f16, n, hip_stream);
+}
+
+int32_t talus_npu_encode_weights_ggml(int32_t ggml_type, const void* w_src, uint32_t k_total, uint32_t row0,
+                                      uint32_t cols, uint32_t valid_cols, uint32_t k_slice, uint32_t k_offset,
+                                      uint32_t k_valid, void* dst_dev, uint16_t* w_scratch_f16, void* hip_stream) {
+    if (!w_src || !dst_dev || valid_cols == 0 || cols == 0 || k_total == 0) return -1;
+    if (ggml_type == 8) {
+        talus::npu::LaunchEncodeWeightsQ8(w_src, k_total, row0, cols, valid_cols, k_slice, k_offset, k_valid,
+                                          dst_dev, static_cast<hipStream_t>(hip_stream));
+        return 0;
+    }
+    if (ggml_type == 1) {
+        talus::npu::LaunchEncodeWeightsF16(static_cast<const uint16_t*>(w_src), k_total, row0, cols, valid_cols,
+                                           k_slice, k_offset, k_valid, dst_dev, static_cast<hipStream_t>(hip_stream));
+        return 0;
+    }
+    if (ggml_type == 30) {
+        talus::npu::LaunchEncodeWeightsBF16(static_cast<const uint16_t*>(w_src), k_total, row0, cols, valid_cols,
+                                            k_slice, k_offset, k_valid, dst_dev, static_cast<hipStream_t>(hip_stream));
+        return 0;
+    }
+    const bool iq = (ggml_type == 10 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
+                     ggml_type == 21 || ggml_type == 22 || ggml_type == 29);
+    if (!w_scratch_f16 || (!strata::kernels::dequant_bf16_supported(ggml_type) && !iq)) return -1;
+    strata::kernels::dequant_f16(ggml_type, w_src, static_cast<int64_t>(row0), static_cast<int64_t>(valid_cols),
+                                 static_cast<int64_t>(k_total), w_scratch_f16, hip_stream);
+    talus::npu::LaunchEncodeWeightsF16(w_scratch_f16, k_total, 0, cols, valid_cols, k_slice, k_offset, k_valid,
+                                       dst_dev, static_cast<hipStream_t>(hip_stream));
+    return 0;
 }
 
 }  // extern "C"

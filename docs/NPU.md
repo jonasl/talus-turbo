@@ -18,13 +18,13 @@ All NPU paths are **opt-in** (gated by `TALUS_NPU_DIR` or `TALUS_NPU_XCLBIN`/`TA
 | Multi-`M` `mlir-aie` `v1.4.5` AIE2p kernels (`tools/npu/talus_npu_aie2p.xclbin`) | Implemented | 18 kernels: `{128,256,512,1024,2048,4096}x2560x1024`, `{512,1024,2048,4096}x6144x1024`, `{512,1024,2048,4096}x5120x1024`, `{512,1024,2048,4096}x2048x1024` + reproducible build (`build_xclbin.sh`, `mm_bfp_atb.cc`, `n32_core_atb.py`) |
 | `qwen4exp` (Flash-Next) hybrid prefill (`src/npu/prefill_npu.*`) | Implemented | Rust (`prefill.rs` with persistent `PleWorker`/`IssuerWorker` & cached expert-stream template) and C++ (`prefill.cpp`) prompt paths; multi-`M` `PlanGroups` (`K=2560` down to `128`, `K=6144`/`5120`/`2048` `512..4096`) & GPU-tail hybrid dispatch; GDN `qkv` + `z`, QSA `q`, MoE `shexp`, opt-in `OutProj` (`K=6144`); per-bucket auto-tuning; compatible with `--vision` and `--batch` slots |
 | Concurrent `--batch` decode + prefill overlap (`src/program/generate.cpp`) | Implemented | Zero-copy slot-resident `BPREFILL` with SJF preemption; persistent `OverlapWorker` runs GPU `batch_step()` decode on `ver.cs()` concurrently with `sp.run` GPU+NPU prefill across `slot_prefill_step`, `BPREFILL`, and eligible single-GPU `read_part` runs |
-| Rust kernel bindings (`rust/crates/talus-kernels/src/npu.rs`) | Implemented | Safe `NpuContext` / `NpuFns` wrapper for single-kernel C ABI and unit tests (`prefill.rs` uses `tk_qwen4exp_p2_npu_*` for multi-kernel dispatch) |
+| Rust kernel bindings & shared prefill (`rust/crates/talus-kernels/src/npu.rs`, `rust/crates/talus-model/src/npu_prefill.rs`) | Implemented | Full multi-kernel `NpuContext` (`register_kernel`/`find_kernel`/`submit_kernel`), `f32_to_bf16`/`f32_to_f16`, `encode_weights_ggml`, and `NpuPrefill` shared hybrid prefill helper |
 | Parity & throughput harness (`tests/hip/npu_bench.cpp`) | Implemented | Built as `talus-npu-bench` (verifies `{128..4096}x2560`, `512x6144`/`512x5120`/`512x2048`, and `EncodeActivationsBF16`) |
 | DFlash2 / MTP & batched `slot_mtp` decode offload | Proposed | Requires `M = 64` `mlir-aie` kernel or batched `M = 128` verification integration |
 | Vision Tower (`src/vision/`) offload & overlap | Partial | Async GPU `VisionWorker` + low-priority yielding HIP stream implemented in `engine.rs`/`vit_gpu.cu`; NPU ViT projection offload remains proposed |
 | Background/parked NPU prefill during GPU-only decode phases | Proposed | Decouple `BYIELD`-parked or queued NPU-only prefill projections when no `sp.run` prefill is active |
 | `M = 64` & ViT-width `.xclbin` kernels | Proposed | `K=2560` (`M=128..4096`) and `K=6144`/`5120`/`2048` (`M=512..4096`) kernels are shipped; `M=64` and ViT-width kernels remain to be compiled |
-| Dense `qwen35` (`Qwen3.8-27B`) & `glm` (`GLM-5.3-Flash`) engine wiring | Proposed | `K=5120` & `K=2048` `.xclbin` kernels and `talus_npu_encode_activations_bf16` are shipped; `qwen35`/`glm` `prefill.rs` runtime integration remains |
+| `qwen35` & `glm` Rust engine NPU prefill (`rust/crates/talus-model/src/qwen35/engine.rs`, `glm/prefill.rs`) | Implemented | `NpuPrefill` wired into `qwen35` (`K=5120`/`2048`/`6144` for `wq`, `wqkv`, `wgate`, `ffn_gate`/`ffn_up`, `sh_gate`/`sh_up`, opt-in `wo`/`ssm_out`) and `glm` (`K=2048` for `KDA` `wq`/`wk`/`wv`, `DSA` `wq_a`, `ffn` `gate`/`up`) |
 | Hot MoE expert offload (`counts_host_`) | Proposed | Can target the shipped `M = 128` / `256` `K=2560` kernels from `prefill.rs` |
 
 ---
@@ -73,7 +73,7 @@ cmake --build build --target talus-npu-bench -j"$(nproc)"
 # 2. Run the standalone parity/benchmark check
 TALUS_NPU_DIR=./tools/npu ./build/talus-npu-bench --require-npu
 
-# 3. Enable during qwen4exp prefill
+# 3. Enable during qwen4exp, qwen35, or glm prefill
 TALUS_NPU_DIR=./tools/npu ./build/talus-cli ...
 ```
 
@@ -89,8 +89,10 @@ TALUS_NPU_DIR=./tools/npu ./build/talus-cli ...
 | `TALUS_NPU_MAX_GROUPS` | `4` | Maximum NPU groups per chunk (`1..4`, up to `16384` tokens) |
 | `TALUS_NPU_QKV_SLICES` | `-1` (auto, starts at `2`) | Fixed number of `1024`-col slices (`0..10`, auto-tunes `0..6`) offloaded for GDN `attn_qkv` |
 | `TALUS_NPU_Z_SLICES` | `-1` (auto, starts at `2`) | Fixed number of `1024`-col slices (`0..6`) offloaded for GDN `attn_gate` (`z`) |
-| `TALUS_NPU_Q_SLICES` | `-1` (auto, starts at `4`) | Fixed number of `1024`-col slices (`0..12`) offloaded for QSA `attn_q` |
+| `TALUS_NPU_Q_SLICES` | `-1` (auto, starts at `4`) | Fixed number of `1024`-col slices (`0..12`) offloaded for QSA `attn_q` / `qwen35` `wq` / `glm` `wq_a` |
+| `TALUS_NPU_FFN_SLICES` | `-1` (auto) | Fixed number of `1024`-col slices offloaded for `qwen35` dense `ffn_gate`/`ffn_up` and `glm` `ffn` `gate`/`up` |
 | `TALUS_NPU_OUT_SLICES` | `0` | Opt-in `1024`-col slices (`0..2`) for `K=6144` `ssm_out`/`attn_output` when `K=6144` kernels are present |
+| `TALUS_NPU_ACT_F16` | `0` | `0` = BF16 activation staging (`talus_npu_encode_activations_bf16`) in `NpuPrefill`, `1` = FP16 (`talus_npu_encode_activations_f16`) |
 | `TALUS_NPU_SHEXP` | `1` | `1` = offload MoE `ffn_gate_shexp` + `ffn_up_shexp` with fused SwiGLU, `0` = GPU |
 | `TALUS_NPU_AUTO_TUNE` | `1` | Dynamically adjusts `qkv_slices`, `z_slices`, and `q_slices` per token-length bucket based on `host_wait_us_total` |
 | `TALUS_NPU_ISOLATE` | `0` | `0` = zero-copy `hipHostMallocMapped` shared BO, `1` = private XRT BO + `CopyPool` |
@@ -116,9 +118,9 @@ TALUS_NPU_DIR=./tools/npu ./build/talus-cli ...
 ### 2. HIP `v8bfp16ebs8` Staging & Epilogue Kernels (`src/npu/npu_stage.cu`)
 
 - **Positive saturation fix (`NpuEncodeGroup`)**: For values in `[1.984375, 2.0) * 2^(e-127)`, checks whether incrementing the shared 8-element block exponent by `+1` lowers L2 reconstruction error over the group rather than saturating to `+127/64`.
-- **Flexible weight encoding**: `PrefillNpu::EnsureWeightSlice` lazily encodes and caches weight slices on first layer encounter from `Q8_0` (`talus_npu_encode_weights_q8`), `F16` (`talus_npu_encode_weights_f16`), `BF16` (`talus_npu_encode_weights_bf16`), or any other GGML quantization (`Q4_K`, `Q6_K`, `IQ4_NL`, etc.) via `strata::kernels::dequant_f16`.
+- **Flexible weight encoding**: `PrefillNpu::EnsureWeightSlice` and `talus_npu_encode_weights_ggml` lazily encode and cache weight slices on first layer encounter from `Q8_0` (`talus_npu_encode_weights_q8`), `F16` (`talus_npu_encode_weights_f16`), `BF16` (`talus_npu_encode_weights_bf16`), or any other GGML quantization (`Q4_K`, `Q5_K`, `Q6_K`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `IQ4_NL`, etc.) via `strata::kernels::dequant_f16`.
 - **Packed gate/up & fused SwiGLU**: `talus_npu_encode_weights_q8_pair` + `talus_npu_swiglu_packed` support packing two `<= 512`-col matrices into one `1024`-col NPU slice; `talus_npu_swiglu` fuses two NPU C tile streams directly into FP16 output without writing FP32 intermediates.
-- **Direct FP16/BF16 staging, small-`M` `tile_rows_c`, & accumulation**: Both `talus_npu_encode_activations_f16` and `talus_npu_encode_activations_bf16` support arbitrary row stride `ldx` (for `OutProj` inputs), `k_offset`/`k_valid`, and zero-pad rows `>= valid_tokens` safely across `M = 128, 256, 512, 1024, 2048, 4096` tiles. Output consumers (`talus_npu_decode_output`, `talus_npu_swiglu`, `talus_npu_swiglu_packed`, and `gdn_out_norm_npu_kernel` in `src/prefill/kernels.cu`) parameterize `tile_rows_c = min(tokens, 512)` so `M = 128` and `256` tiles decode without out-of-bounds C-tile strides, skip trailing padded rows, and support `accumulate` (`0` overwrite / `1` accumulate).
+- **Direct FP16/BF16 staging, small-`M` `tile_rows_c`, & accumulation**: `talus_npu_f32_to_bf16` / `talus_npu_f32_to_f16` convert FP32 activations on `stage_stream`, and both `talus_npu_encode_activations_f16` and `talus_npu_encode_activations_bf16` support arbitrary row stride `ldx` (for `OutProj` inputs), `k_offset`/`k_valid`, and zero-pad rows `>= valid_tokens` safely across `M = 128, 256, 512, 1024, 2048, 4096` tiles. Output consumers (`talus_npu_decode_output`, `talus_npu_swiglu`, `talus_npu_swiglu_packed`, and `gdn_out_norm_npu_kernel` in `src/prefill/kernels.cu`) parameterize `tile_rows_c = min(tokens, 512)` so `M = 128` and `256` tiles decode without out-of-bounds C-tile strides, skip trailing padded rows, and support `accumulate` (`0` overwrite / `1` accumulate).
 
 ### 3. `qwen4exp` (Flash-Next) Prompt Integration (`src/npu/prefill_npu.{hpp,cpp}`, `src/program/qwen4exp_p2.cpp`, `rust/crates/talus-model/src/qwen4exp/prefill.rs`, `src/prefill/prefill.cpp`)
 
@@ -151,6 +153,13 @@ Both the Rust (`TALUS_FN_RUST=1`) and C++ (`TALUS_FN_RUST=0`) prompt paths integ
   - Legacy C++ `read_part` / `BGENI` paths interleave `batch_step()` decode windows (`STRATA_BATCH_DECODE_SHARE`) and honor `BYIELD` mid-read preemption.
   - Because `PrefillNpu` completes and synchronizes all NPU slices within each `sp.run` chunk (with an `op_inflight` drain guard in `Start*` and `EndChunk()` for cancelled/aborted segments), NPU offload composes safely across `BPREFILL` SJF preemptions, `BYIELD` yields, `BGEN` slot admissions, and `parallel_solo` handoffs.
 
+### 5. `qwen35` & `glm` Rust Engine Integration (`rust/crates/talus-model/src/npu_prefill.rs`)
+
+`NpuPrefill` wraps `talus_kernels::npu::NpuContext` in a process-wide singleton (`TALUS_NPU_DIR` opt-in, `TALUS_NPU_REQUIRED=1` strict mode) supporting multi-`M` `PlanGroups` across `K = 2048, 2560, 5120, 6144`, BF16 (`TALUS_NPU_ACT_F16=0` default) and FP16 (`TALUS_NPU_ACT_F16=1`) activation staging on `stage_stream`, explicit `reuse_act` A-buffer reuse for projections sharing the same input, and cached GGML weight slices via `talus_npu_encode_weights_ggml`:
+
+- **`qwen35` (`rust/crates/talus-model/src/qwen35/engine.rs`)**: For `T >= TALUS_NPU_MIN_T`, splits trailing `1024`-col slices onto NPU while GPU computes leading columns via `dense_mmq_gemm_cols` / `mm_cols` (`talus_w16_gemm`, `talus_pf_i8gemm`, `tk_prefill_moe_mmq_l`, or `tk_prefill_gemm`) across attention `wq` (overlapped with `wk`/`wv`) and opt-in `wo` (`K=6144`), GDN `wqkv` and `wgate` (`z` overlapped with `gdn_seq_warp`) and opt-in `ssm_out` (`K=6144`), dense FFN `ffn_gate`/`ffn_up` (`TALUS_NPU_FFN_SLICES`), and MoE shared experts `sh_gate`/`sh_up` (overlapped with routed MoE).
+- **`glm` (`rust/crates/talus-model/src/glm/{engine.rs,prefill.rs}`)**: For `t >= TALUS_NPU_MIN_T`, splits trailing `1024`-col slices onto `K=2048` NPU kernels while GPU runs leading columns via `prefill_dense_q_cols` (`tk_prefill_mmq`) across KDA `wq`/`wk`/`wv` (sharing one activation encode in `proj_multi_npu` across `kda_block` and `kda_e4`), DSA `wq_a`, and FFN `gate`/`up` (`dense_ffn`).
+
 ---
 
 ## Future Work & High-Leverage Uses of the XDNA2 NPU in Talus
@@ -177,18 +186,11 @@ Interactive `T=1` decode on Strix Halo is memory-bandwidth bound, leaving GPU co
    - Offloading `VitGpu` dense projections onto NPU (with multi-image `M = 4096` patch packing and ViT-width `.xclbin` kernels) would free GPU CUs completely during heavy multimodal prompts.
 2. **Background/Parked NPU Prefill During GPU-Only Decode Phases**:
    - While `OverlapWorker` overlaps GPU `batch_step()` decode with active `slot_prefill_step`, `BPREFILL`, and eligible single-GPU `read_part` runs, `BYIELD`-parked or queued requests do not yet advance NPU-only prefill projections asynchronously when no `sp.run` prefill is active.
-3. **Dense `Qwen3.5` / `Qwen3.8-27B` (`rust/crates/talus-model/src/qwen35/engine.rs`)**:
-   - `GEMM_{512,1024,2048,4096}_5120_1024` kernels and `talus_npu_encode_activations_bf16` are already shipped in `tools/npu/talus_npu_aie2p.xclbin` and `src/npu/npu_stage.cu`.
-   - Wiring `qwen35`'s `prefill.rs` path into `PrefillNpu` will enable native `K = 5120` offload for `ffn_gate`/`ffn_up` or GDN `z` slices concurrently with GPU attention and recurrence.
-4. **`GLM-5.3-Flash` (`rust/crates/talus-model/src/glm/prefill.rs`)**:
-   - `GEMM_{512,1024,2048,4096}_2048_1024` kernels are already shipped in `tools/npu/talus_npu_aie2p.xclbin`.
-   - Wiring `glm`'s `prefill.rs` path (`GLM_PCH = 4096`, `n_embd = 2048`) into `PrefillNpu` will enable native `K = 2048` offload for `KDA` (`z`/`q`) and shared-expert MLP slices.
-5. **Hot MoE Experts via `counts_host_` (`qwen4exp`)**:
+3. **Hot MoE Experts via `counts_host_` (`qwen4exp`)**:
    - During `T = 4096` MoE routing, the hottest `10..20` experts per layer often receive `128..512+` tokens.
    - Using `counts_host_` to dispatch medium-batch (`~64..256` token) packed `gate+up` hot experts onto the shipped `M = 128`/`256` `K=2560` NPU kernels while running remaining experts on GPU can further balance MoE prefill load.
 
 ### C. Runtime & Kernel Optimizations
 
 - **Additional `mlir-aie` shapes**: `K = 2560` (`M = 128, 256, 512, 1024, 2048, 4096`) and `K = 6144, 5120, 2048` (`M = 512, 1024, 2048, 4096`) kernels are built into `talus_npu_aie2p.xclbin`; remaining candidate shapes are `M = 64` (for small speculative verify/draft batches) and ViT-width (`K = 1152`/`4304`) kernels.
-- **Full multi-kernel Rust bindings (`rust/crates/talus-kernels/src/npu.rs`)**: Extend `NpuConfig` / `NpuContext` in `talus-kernels` to expose `kernel_name`, `register_kernel`, `find_kernel`, and `submit_kernel` (currently used via `qwen4exp_p2.cpp` FFI, alongside `talus_npu_encode_activations_bf16` in `include/talus_npu.h`).
-- **Cross-model weight arena & `MemAvailable` integration**: Add explicit eviction/LRU bounds on cached NPU weight buffers when switching models inside a long-lived `talus-server` process, and account for `PrefillNpu` pinned shared BOs alongside `NativeEncoder::floor_claim()` in `talus_mem::pressure`.
+- **Cross-model weight arena & `MemAvailable` integration**: Add explicit eviction/LRU bounds on cached NPU weight buffers when switching models inside a long-lived `talus-server` process, and account for `PrefillNpu` / `NpuPrefill` pinned shared BOs alongside `NativeEncoder::floor_claim()` in `talus_mem::pressure`.

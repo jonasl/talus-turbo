@@ -479,6 +479,7 @@ pub struct Q36Engine {
     pub ab_tmp: *mut f32,
     pub tp_fa: bool,
     pub tp_fuse: bool,
+    pub npu: Option<&'static crate::npu_prefill::NpuPrefill>,
     /// rb-q27: the prompt's MTP pass runs only what the MTP layer's K / V cache rows need (TALUS_MTP_KV_ONLY=0: the
     /// full layer).  `kv_only_pass` is set for the duration of that one forward_mtp_batch call.
     pub mtp_kv_only: bool,
@@ -794,6 +795,7 @@ impl Q36Engine {
             ab_tmp: ptr::null_mut(),
             tp_fa: false,
             tp_fuse: true,
+            npu: None,
             mtp_kv_only: true,
             kv_only_pass: false,
             pf_x: ptr::null(),
@@ -963,6 +965,8 @@ impl Q36Engine {
         self.prof = std::env::var("STRATA_Q36_PROF")
             .map(|v| v == "1")
             .unwrap_or(false);
+        self.npu = crate::npu_prefill::NpuPrefill::global_checked()
+            .map_err(|reason| CoreError::InvalidArgument { reason })?;
 
         let g = &model.g;
         let B = self.max_batch as usize;
@@ -3036,6 +3040,205 @@ impl Q36Engine {
         true
     }
 
+    /// Run `talus_pf_i8gemm` or `tk_prefill_moe_mmq` for the leading `n_out` columns of `w` (`ld_dst = ldy`).
+    pub fn dense_mmq_gemm_cols(
+        &mut self,
+        w: &Mat,
+        y: *mut f32,
+        n_tok: i32,
+        n_out: i32,
+        ldy: i32,
+    ) -> bool {
+        if n_out <= 0 {
+            return true;
+        }
+        let raw_qt = w.raw_qtype();
+        if self.dq_x.is_null()
+            || !tk_q36_mmq_built()
+            || !tk_q36_mmq_supported_fits(raw_qt, n_out as i64)
+            || (w.n_in % 256) != 0
+        {
+            return false;
+        }
+        let stream = self.s_main.cast::<c_void>();
+        if (n_out % 128) == 0 {
+            if let Some(&x8) = self.i8c.find(w.d) {
+                if talus_pf_i8gemm(
+                    x8.qs, x8.ws, n_out, x8.k, x8.mode, self.dq_x, n_tok, y, ldy as i64, stream,
+                ) {
+                    return true;
+                }
+            }
+        }
+        if self.dq_bounds_t != n_tok {
+            let _ = tk_q36_mmq_set_bounds(self.tk.as_ptr(), self.dq_bounds, n_tok, stream);
+            self.dq_bounds_t = n_tok;
+        }
+        let p = tk_moe_mmq_product {
+            w: w.d.cast::<c_void>(),
+            qtype: w.tk_qtype(),
+            w_rows: n_out as i64,
+            w_cols: w.n_in as i64,
+            expert_bytes: tk_q36_mmq_matrix_bytes(raw_qt, n_out as i64, w.n_in as i64),
+            n_experts: 1,
+            x_q8_1: self.dq_x,
+            bounds_dev: self.dq_bounds,
+            ids_dev: self.dq_ident,
+            total_rows: n_tok as i64,
+            max_rows: n_tok as i64,
+            dst: y,
+            ld_dst: ldy as i64,
+            y_scale_dev: ptr::null(),
+        };
+        unsafe { tk_prefill_moe_mmq_l(self.tk.as_ptr(), &p, 1, stream) == TK_OK }
+    }
+
+    #[inline]
+    fn can_gpu_split(&self, w: &Mat) -> bool {
+        let raw_qt = w.raw_qtype();
+        (super::w16::is_w16_type(raw_qt) && talus_w16_available())
+            || (!self.dq_x.is_null()
+                && tk_q36_mmq_built()
+                && tk_q36_mmq_supported_fits(raw_qt, w.n_out as i64)
+                && (w.n_in % 256) == 0)
+            || !self.opts.no_hipblas
+    }
+
+    /// Compute leading `n_out` columns of `w` into `y` (`ldy = w.n_out`) at prompt width (`n_tok > gemm_t`).
+    fn mm_cols(&mut self, w: &Mat, x: *const f32, y: *mut f32, n_tok: i32, n_out: i32) {
+        if n_out <= 0 {
+            return;
+        }
+        if n_out == w.n_out {
+            self.apply(w, x, y, n_tok);
+            return;
+        }
+        let stream = self.s_main.cast::<c_void>();
+        let raw_qt = w.raw_qtype();
+        if raw_qt == GGML_TYPE_BF16 as i32 && talus_w16_available() && !self.x_f16.is_null() {
+            let rc = talus_w16_gemm(
+                raw_qt,
+                w.d.cast::<c_void>(),
+                n_out,
+                w.n_in,
+                x,
+                w.n_in as i64,
+                y,
+                w.n_out as i64,
+                n_tok,
+                self.x_f16.cast::<c_void>(),
+                (n_tok as i64) * (w.n_in as i64),
+                stream,
+            );
+            if rc == 0 {
+                return;
+            }
+        }
+        if self.dense_mmq_quant(x, raw_qt, w.n_in, n_tok)
+            && self.dense_mmq_gemm_cols(w, y, n_tok, n_out, w.n_out)
+        {
+            return;
+        }
+        if !self.opts.no_hipblas && !self.x_f16.is_null() {
+            let _ = tk_q36_to_f16(
+                self.tk.as_ptr(),
+                x,
+                self.x_f16.cast::<c_void>(),
+                (n_tok as i64) * (w.n_in as i64),
+                stream,
+            );
+            let st = unsafe {
+                tk_prefill_gemm(
+                    self.tk.as_ptr(),
+                    w.tk_qtype(),
+                    w.d.cast::<c_void>(),
+                    self.x_f16.cast::<c_void>(),
+                    tk_qtype::TK_QTYPE_F16,
+                    y,
+                    n_tok as i64,
+                    n_out as i64,
+                    w.n_in as i64,
+                    w.n_out as i64,
+                    0,
+                    0.0,
+                    stream,
+                )
+            };
+            if st == TK_OK {
+                return;
+            }
+        }
+        for t in 0..n_tok {
+            self.apply(
+                w,
+                unsafe { x.add((t as usize) * (w.n_in as usize)) },
+                unsafe { y.add((t as usize) * (w.n_out as usize)) },
+                1,
+            );
+        }
+    }
+
+    fn npu_start_split(
+        &self,
+        w: &Mat,
+        x: *const f32,
+        n_tok: i32,
+        n_slices: usize,
+        reuse_act: bool,
+    ) -> Option<(crate::npu_prefill::PendingNpuOp, i32)> {
+        let npu = self.npu?;
+        if n_slices == 0 || n_tok <= self.gemm_t || w.is_null() {
+            return None;
+        }
+        let max_slices = ((w.n_out as usize) / (crate::npu_prefill::NPU_N as usize)).max(1);
+        let slices = n_slices.min(max_slices);
+        let row0_start = if w.n_out as usize <= crate::npu_prefill::NPU_N as usize {
+            0
+        } else {
+            (w.n_out as usize).saturating_sub(slices * (crate::npu_prefill::NPU_N as usize))
+        };
+        if row0_start > 0 && !self.can_gpu_split(w) {
+            return None;
+        }
+        let op = unsafe {
+            npu.start_proj(
+                self.s_main.cast::<c_void>(),
+                w.d.cast::<c_void>(),
+                w.raw_qtype(),
+                w.n_in as usize,
+                w.n_out as usize,
+                row0_start,
+                slices,
+                x,
+                ptr::null(),
+                n_tok as usize,
+                true,
+                reuse_act,
+            )
+        }?;
+        Some((op, row0_start as i32))
+    }
+
+    fn npu_finish_split(
+        &mut self,
+        op: &crate::npu_prefill::PendingNpuOp,
+        w: &Mat,
+        x: *const f32,
+        y: *mut f32,
+        n_tok: i32,
+    ) {
+        if let Some(npu) = self.npu {
+            let stream = self.s_main.cast::<c_void>();
+            unsafe { npu.finish_proj(stream, op, y, w.n_out as usize) };
+            if (op.npu_rows as i32) < n_tok {
+                let tail_t = n_tok - (op.npu_rows as i32);
+                let tail_x = unsafe { x.add(op.npu_rows * (w.n_in as usize)) };
+                let tail_y = unsafe { y.add(op.npu_rows * (w.n_out as usize)) };
+                self.apply(w, tail_x, tail_y, tail_t);
+            }
+        }
+    }
+
     /// Run `talus_pf_i8gemm` (when expanded in `i8c`) or single-expert `tk_prefill_moe_mmq` product against pre-quantized `dq_x`.
     pub fn dense_mmq_gemm(&mut self, w: &Mat, y: *mut f32, n_tok: i32) -> bool {
         let raw_qt = w.raw_qtype();
@@ -3266,7 +3469,23 @@ impl Q36Engine {
             // cache rows are bitwise the full pass's.  attn_prep still runs over all heads (its q rows read the
             // stale q / gate buffer and are never used; each head is its own block).
             let kv_only = self.kv_only_pass && T > self.gemm_t;
-            if T <= self.gemm_t {
+            let npu_q = if !kv_only && T > self.gemm_t {
+                self.npu.and_then(|n| {
+                    let max_s = (wq.n_out as usize) / (crate::npu_prefill::NPU_N as usize);
+                    let s_q = n.tunables().slices_for_q(max_s, (max_s / 4).clamp(1, 4));
+                    self.npu_start_split(wq, self.h, T, s_q, false)
+                })
+            } else {
+                None
+            };
+            if let Some((ref op_q, q_gpu_cols)) = npu_q {
+                if q_gpu_cols > 0 {
+                    self.mm_cols(wq, self.h, self.qg, T, q_gpu_cols);
+                }
+                self.mm_cols(wk, self.h, self.k, T, wk.n_out);
+                self.mm_cols(wv, self.h, self.v, T, wv.n_out);
+                self.npu_finish_split(op_q, wq, self.h, self.qg, T);
+            } else if T <= self.gemm_t {
                 let ws = [wq, wk, wv];
                 let ys = [self.qg, self.k, self.v];
                 self.apply_multi(&ws, &ys, self.h, T);
@@ -3513,6 +3732,18 @@ impl Q36Engine {
                         stream,
                     )
                 };
+            } else if T > self.gemm_t {
+                let npu_o = self.npu.and_then(|n| {
+                    let max_s = (wo.n_out as usize) / (crate::npu_prefill::NPU_N as usize);
+                    let s_o = n.tunables().slices_for_out(max_s);
+                    self.npu_start_split(wo, self.att, T, s_o, false)
+                });
+                if let Some((ref op_o, o_gpu_cols)) = npu_o {
+                    self.mm_cols(wo, self.att, self.y, T, o_gpu_cols);
+                    self.npu_finish_split(op_o, wo, self.att, self.y, T);
+                } else {
+                    self.apply(wo, self.att, self.y, T);
+                }
             } else {
                 self.apply(wo, self.att, self.y, T);
             }
@@ -3529,10 +3760,62 @@ impl Q36Engine {
             let al_b = if verify { self.v_alpha[s] } else { self.alpha };
             let be_b = if verify { self.v_beta[s] } else { self.beta };
 
+            let mut op_z_pending: Option<crate::npu_prefill::PendingNpuOp> = None;
+            let z_max_s = (wgate.n_out as usize) / (crate::npu_prefill::NPU_N as usize);
+            let z_slices_want = if T > self.gemm_t {
+                self.npu
+                    .filter(|n| {
+                        n.eligible(T as usize, wgate.n_in as u32)
+                            && crate::npu_prefill::npu_weight_type_supported(wgate.raw_qtype())
+                            && self.can_gpu_split(wgate)
+                    })
+                    .map(|n| n.tunables().slices_for_z(z_max_s, 2))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let z_gpu_cols = if z_slices_want > 0 {
+                (wgate.n_out as usize)
+                    .saturating_sub(z_slices_want * (crate::npu_prefill::NPU_N as usize))
+                    as i32
+            } else {
+                wgate.n_out
+            };
+            let npu_qkv = if T > self.gemm_t {
+                self.npu.and_then(|n| {
+                    let max_s = (wqkv.n_out as usize) / (crate::npu_prefill::NPU_N as usize);
+                    let s_qkv = n.tunables().slices_for_qkv(max_s, 2);
+                    self.npu_start_split(wqkv, self.h, T, s_qkv, false)
+                })
+            } else {
+                None
+            };
+
             if T <= self.gemm_t {
                 let ws = [wqkv, wgate];
                 let ys = [qkv_b, self.z];
                 self.apply_multi(&ws, &ys, self.h, T);
+            } else if npu_qkv.is_some() || z_slices_want > 0 {
+                if let Some((_, qkv_gpu_cols)) = npu_qkv {
+                    self.mm_cols(wqkv, self.h, qkv_b, T, qkv_gpu_cols);
+                } else {
+                    self.apply(wqkv, self.h, qkv_b, T);
+                }
+                if z_gpu_cols > 0 {
+                    self.mm_cols(wgate, self.h, self.z, T, z_gpu_cols);
+                }
+                if let Some((ref op_qkv, _)) = npu_qkv {
+                    self.npu_finish_split(op_qkv, wqkv, self.h, qkv_b, T);
+                }
+                if z_slices_want > 0 {
+                    if let Some((op_z, _)) =
+                        self.npu_start_split(wgate, self.h, T, z_slices_want, npu_qkv.is_some())
+                    {
+                        op_z_pending = Some(op_z);
+                    } else if z_gpu_cols < wgate.n_out {
+                        self.apply(wgate, self.h, self.z, T);
+                    }
+                }
             } else if !self.dq_x.is_null()
                 && wqkv.raw_qtype() == wgate.raw_qtype()
                 && tk_q36_mmq_supported_fits(wqkv.raw_qtype(), wqkv.n_out as i64)
@@ -3729,6 +4012,9 @@ impl Q36Engine {
                     T,
                     stream,
                 );
+                if let Some(ref op_z) = op_z_pending {
+                    self.npu_finish_split(op_z, wgate, self.h, self.z, T);
+                }
                 let _ = tk_q36_gdn_norm(
                     self.tk.as_ptr(),
                     T,
@@ -3741,7 +4027,17 @@ impl Q36Engine {
                     stream,
                 );
                 self.gdn_valid = true;
-                self.apply(ssm_out, self.qkv, self.y, T);
+                let npu_ssm_out = self.npu.and_then(|n| {
+                    let max_s = (ssm_out.n_out as usize) / (crate::npu_prefill::NPU_N as usize);
+                    let s_o = n.tunables().slices_for_out(max_s);
+                    self.npu_start_split(ssm_out, self.qkv, T, s_o, false)
+                });
+                if let Some((ref op_o, o_gpu_cols)) = npu_ssm_out {
+                    self.mm_cols(ssm_out, self.qkv, self.y, T, o_gpu_cols);
+                    self.npu_finish_split(op_o, ssm_out, self.qkv, self.y, T);
+                } else {
+                    self.apply(ssm_out, self.qkv, self.y, T);
+                }
             }
         }
 
@@ -3843,11 +4139,26 @@ impl Q36Engine {
                         );
                         self.invalidate_pf();
                     }
-                    self.apply(ffn_gate, self.h, self.sh_g, T);
-                    if self.tp_gu_down(ffn_up, ffn_down, self.sh_g, self.sh_y, T, F) {
-                        // fused up + SwiGLU + q8_1, then down (rb-q27)
+                    let ffn_npu = if T > self.gemm_t {
+                        self.npu.and_then(|n| {
+                            let max_s = (F as usize) / (crate::npu_prefill::NPU_N as usize);
+                            let s_ffn = n.tunables().slices_for_ffn(max_s, 2);
+                            let fg = self.npu_start_split(ffn_gate, self.h, T, s_ffn, false)?;
+                            if let Some(fu) = self.npu_start_split(ffn_up, self.h, T, s_ffn, true) {
+                                Some((fg, fu))
+                            } else {
+                                self.npu_finish_split(&fg.0, ffn_gate, self.h, self.sh_g, T);
+                                None
+                            }
+                        })
                     } else {
-                        self.apply(ffn_up, self.h, self.sh_u, T);
+                        None
+                    };
+                    if let Some(((ref op_fg, fg_gpu_cols), (ref op_fu, fu_gpu_cols))) = ffn_npu {
+                        self.mm_cols(ffn_gate, self.h, self.sh_g, T, fg_gpu_cols);
+                        self.mm_cols(ffn_up, self.h, self.sh_u, T, fu_gpu_cols);
+                        self.npu_finish_split(op_fg, ffn_gate, self.h, self.sh_g, T);
+                        self.npu_finish_split(op_fu, ffn_up, self.h, self.sh_u, T);
                         if !self.tp_down(ffn_down, self.sh_g, self.sh_u, self.sh_y, T, F) {
                             let _ = tk_q36_swiglu(
                                 self.tk.as_ptr(),
@@ -3860,6 +4171,27 @@ impl Q36Engine {
                             self.invalidate_pf();
                             if !self.dense_mmq(ffn_down, self.sh_g, self.sh_y, T) {
                                 self.apply(ffn_down, self.sh_g, self.sh_y, T);
+                            }
+                        }
+                    } else {
+                        self.apply(ffn_gate, self.h, self.sh_g, T);
+                        if self.tp_gu_down(ffn_up, ffn_down, self.sh_g, self.sh_y, T, F) {
+                            // fused up + SwiGLU + q8_1, then down (rb-q27)
+                        } else {
+                            self.apply(ffn_up, self.h, self.sh_u, T);
+                            if !self.tp_down(ffn_down, self.sh_g, self.sh_u, self.sh_y, T, F) {
+                                let _ = tk_q36_swiglu(
+                                    self.tk.as_ptr(),
+                                    self.sh_g,
+                                    self.sh_u,
+                                    self.sh_g,
+                                    (T as i64) * (F as i64),
+                                    stream,
+                                );
+                                self.invalidate_pf();
+                                if !self.dense_mmq(ffn_down, self.sh_g, self.sh_y, T) {
+                                    self.apply(ffn_down, self.sh_g, self.sh_y, T);
+                                }
                             }
                         }
                     }
@@ -3946,6 +4278,26 @@ impl Q36Engine {
             );
             self.mark_q8(ptr::null(), 0, 0);
         }
+
+        let npu_sh = if T > self.gemm_t && FS > 0 {
+            self.npu.filter(|n| n.tunables().shexp_on).and_then(|n| {
+                let s_sh = if (FS as usize) <= (crate::npu_prefill::NPU_N as usize) {
+                    1
+                } else {
+                    let max_s = (FS as usize) / (crate::npu_prefill::NPU_N as usize);
+                    n.tunables().slices_for_ffn(max_s, 1)
+                };
+                let sg = self.npu_start_split(sh_gate, self.h, T, s_sh, false)?;
+                if let Some(su) = self.npu_start_split(sh_up, self.h, T, s_sh, true) {
+                    Some((sg, su))
+                } else {
+                    self.npu_finish_split(&sg.0, sh_gate, self.h, self.sh_g, T);
+                    None
+                }
+            })
+        } else {
+            None
+        };
 
         let one = T == 1 && !L.router_ext.is_null();
         if one {
@@ -4156,8 +4508,19 @@ impl Q36Engine {
             );
         }
 
-        self.apply(sh_gate, self.h, self.sh_g, T);
-        self.apply(sh_up, self.h, self.sh_u, T);
+        if let Some(((ref op_sg, sg_gpu_cols), (ref op_su, su_gpu_cols))) = npu_sh {
+            if sg_gpu_cols > 0 {
+                self.mm_cols(sh_gate, self.h, self.sh_g, T, sg_gpu_cols);
+            }
+            if su_gpu_cols > 0 {
+                self.mm_cols(sh_up, self.h, self.sh_u, T, su_gpu_cols);
+            }
+            self.npu_finish_split(op_sg, sh_gate, self.h, self.sh_g, T);
+            self.npu_finish_split(op_su, sh_up, self.h, self.sh_u, T);
+        } else {
+            self.apply(sh_gate, self.h, self.sh_g, T);
+            self.apply(sh_up, self.h, self.sh_u, T);
+        }
         if T <= self.gemm_t && tk_q36_mmvq_supported(sh_down.raw_qtype()) {
             let _ = unsafe {
                 tk_swiglu_quantize_q8_1(

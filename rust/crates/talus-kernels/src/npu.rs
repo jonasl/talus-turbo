@@ -200,6 +200,22 @@ pub struct NpuFns {
     ),
     pub swiglu_packed:
         unsafe extern "C" fn(*const c_void, *mut u16, u32, u32, u32, u32, *mut c_void),
+    pub f32_to_bf16: unsafe extern "C" fn(*const f32, *mut u16, i64, *mut c_void),
+    pub f32_to_f16: unsafe extern "C" fn(*const f32, *mut u16, i64, *mut c_void),
+    pub encode_weights_ggml: unsafe extern "C" fn(
+        i32,
+        *const c_void,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        *mut c_void,
+        *mut u16,
+        *mut c_void,
+    ) -> i32,
 }
 
 impl NpuFns {
@@ -278,6 +294,15 @@ impl NpuFns {
                 swiglu: lib.resolve_symbol("talus_npu_swiglu").map_err(map_err)?,
                 swiglu_packed: lib
                     .resolve_symbol("talus_npu_swiglu_packed")
+                    .map_err(map_err)?,
+                f32_to_bf16: lib
+                    .resolve_symbol("talus_npu_f32_to_bf16")
+                    .map_err(map_err)?,
+                f32_to_f16: lib
+                    .resolve_symbol("talus_npu_f32_to_f16")
+                    .map_err(map_err)?,
+                encode_weights_ggml: lib
+                    .resolve_symbol("talus_npu_encode_weights_ggml")
                     .map_err(map_err)?,
             })
         }
@@ -547,6 +572,158 @@ impl NpuContext {
 
     pub fn fns(&self) -> &NpuFns {
         &self.fns
+    }
+
+    /// # Safety
+    /// Device pointers (`x_f16`, `dst_dev`) and `hip_stream` must be valid on the active HIP device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn encode_activations_f16(
+        &self,
+        x_f16: *const u16,
+        ldx: usize,
+        tokens: u32,
+        valid_tokens: u32,
+        k_slice: u32,
+        k_offset: u32,
+        k_valid: u32,
+        dst_dev: *mut c_void,
+        hip_stream: *mut c_void,
+    ) {
+        (self.fns.encode_activations_f16)(
+            x_f16,
+            ldx,
+            tokens,
+            valid_tokens,
+            k_slice,
+            k_offset,
+            k_valid,
+            dst_dev,
+            hip_stream,
+        );
+    }
+
+    /// # Safety
+    /// Device pointers (`x_bf16`, `dst_dev`) and `hip_stream` must be valid on the active HIP device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn encode_activations_bf16(
+        &self,
+        x_bf16: *const u16,
+        ldx: usize,
+        tokens: u32,
+        valid_tokens: u32,
+        k_slice: u32,
+        k_offset: u32,
+        k_valid: u32,
+        dst_dev: *mut c_void,
+        hip_stream: *mut c_void,
+    ) {
+        (self.fns.encode_activations_bf16)(
+            x_bf16,
+            ldx,
+            tokens,
+            valid_tokens,
+            k_slice,
+            k_offset,
+            k_valid,
+            dst_dev,
+            hip_stream,
+        );
+    }
+
+    /// # Safety
+    /// Device pointers (`src_dev`, `out_dev`) and `hip_stream` must be valid on the active HIP device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn decode_output(
+        &self,
+        src_dev: *const c_void,
+        out_dev: *mut f32,
+        tokens: u32,
+        valid_tokens: u32,
+        cols: u32,
+        out_pitch: usize,
+        col0: u32,
+        accumulate: bool,
+        valid_cols: u32,
+        hip_stream: *mut c_void,
+    ) {
+        (self.fns.decode_output)(
+            src_dev,
+            out_dev,
+            tokens,
+            valid_tokens,
+            cols,
+            out_pitch,
+            col0,
+            i32::from(accumulate),
+            valid_cols,
+            hip_stream,
+        );
+    }
+
+    /// # Safety
+    /// Device pointers (`x_f32`, `y_bf16`) and `hip_stream` must be valid on the active HIP device.
+    pub unsafe fn f32_to_bf16(
+        &self,
+        x_f32: *const f32,
+        y_bf16: *mut u16,
+        n: i64,
+        hip_stream: *mut c_void,
+    ) {
+        (self.fns.f32_to_bf16)(x_f32, y_bf16, n, hip_stream);
+    }
+
+    /// # Safety
+    /// Device pointers (`x_f32`, `y_f16`) and `hip_stream` must be valid on the active HIP device.
+    pub unsafe fn f32_to_f16(
+        &self,
+        x_f32: *const f32,
+        y_f16: *mut u16,
+        n: i64,
+        hip_stream: *mut c_void,
+    ) {
+        (self.fns.f32_to_f16)(x_f32, y_f16, n, hip_stream);
+    }
+
+    /// # Safety
+    /// `w_src`, `dst_dev`, `w_scratch_f16`, and `hip_stream` must be valid HIP device pointers/streams.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn encode_weights_ggml(
+        &self,
+        ggml_type: i32,
+        w_src: *const c_void,
+        k_total: u32,
+        row0: u32,
+        cols: u32,
+        valid_cols: u32,
+        k_slice: u32,
+        k_offset: u32,
+        k_valid: u32,
+        dst_dev: *mut c_void,
+        w_scratch_f16: *mut u16,
+        hip_stream: *mut c_void,
+    ) -> Result<()> {
+        let rc = (self.fns.encode_weights_ggml)(
+            ggml_type,
+            w_src,
+            k_total,
+            row0,
+            cols,
+            valid_cols,
+            k_slice,
+            k_offset,
+            k_valid,
+            dst_dev,
+            w_scratch_f16,
+            hip_stream,
+        );
+        if rc != 0 {
+            return Err(CoreError::InvalidArgument {
+                reason: format!(
+                    "talus_npu_encode_weights_ggml unsupported ggml_type={ggml_type} or null scratch"
+                ),
+            });
+        }
+        Ok(())
     }
 
     pub fn raw(&self) -> *mut talus_npu_ctx {
