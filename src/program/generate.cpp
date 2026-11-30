@@ -11355,6 +11355,91 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
             return true;
         };
+        struct OverlapWorker {
+            std::mutex mu;
+            std::condition_variable cv;
+            std::thread thr;
+            bool quit = false;
+            bool active = false;
+            bool running = false;
+            std::atomic<bool> err{false};
+
+            void start(const std::function<bool()>& step_fn, const std::function<bool()>& batch_on_fn,
+                       std::atomic<double>& share_ref, std::mutex& batch_mu_ref, bool& in_prompt_read_ref) {
+                if (!thr.joinable()) {
+                    thr = std::thread([this, step_fn, batch_on_fn, &share_ref, &batch_mu_ref, &in_prompt_read_ref] {
+                        const strata::core::OnDevice on_dev(0);
+                        std::unique_lock<std::mutex> lk(mu);
+                        for (;;) {
+                            cv.wait(lk, [&] { return quit || active; });
+                            if (quit) break;
+                            running = true;
+                            while (!quit && active) {
+                                const double share = share_ref.load(std::memory_order_acquire);
+                                if (share <= 0.0) {
+                                    cv.wait_for(lk, std::chrono::milliseconds(5), [&] { return quit || !active; });
+                                    continue;
+                                }
+                                lk.unlock();
+                                const auto td0 = Clock::now();
+                                bool ran = false;
+                                bool bok = true;
+                                {
+                                    std::lock_guard<std::mutex> blk(batch_mu_ref);
+                                    if (batch_on_fn()) {
+                                        ran = true;
+                                        in_prompt_read_ref = true;
+                                        bok = step_fn();
+                                        in_prompt_read_ref = false;
+                                    }
+                                }
+                                lk.lock();
+                                if (!bok) {
+                                    err.store(true, std::memory_order_release);
+                                    active = false;
+                                    break;
+                                }
+                                if (!ran) {
+                                    active = false;
+                                    break;
+                                }
+                                const double dt_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
+                                if (share < 0.5 && dt_ms > 0.0 && !quit && active) {
+                                    const double rem_ms = std::min(500.0, dt_ms * (1.0 - share) / share);
+                                    cv.wait_for(lk, std::chrono::microseconds((int64_t) (rem_ms * 1000.0)),
+                                                [&] { return quit || !active; });
+                                }
+                            }
+                            running = false;
+                            cv.notify_all();
+                        }
+                    });
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                err.store(false, std::memory_order_release);
+                active = true;
+                cv.notify_all();
+            }
+
+            void stop() {
+                if (!thr.joinable()) return;
+                std::unique_lock<std::mutex> lk(mu);
+                active = false;
+                cv.notify_all();
+                cv.wait(lk, [&] { return !running; });
+            }
+
+            ~OverlapWorker() {
+                if (!thr.joinable()) return;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    quit = true;
+                    active = false;
+                    cv.notify_all();
+                }
+                thr.join();
+            }
+        } ov_worker;
         // ---- --batch-groups: the slot groups pipelined through the stages (--batch-groups G > 1 with a layer split)
         const int n_pipe = (int) stages.size() + 1;
         const bool piped = o.batch > 0 && o.batch_groups > 1 && n_pipe > 1;
@@ -11789,7 +11874,26 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 return true;
             };
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
-                return sp.run(cur.data() + a0, b0 - a0, a0, e);
+                const bool ov = batch_overlap_env && stages.empty() && !piped && !batch_chunk_hook &&
+                                ver.all_resident_active() && (pf_parts.empty() || pf_parts[0].first < 0) &&
+                                batch_on();
+                struct OvGuard {
+                    OverlapWorker& w;
+                    bool on;
+                    ~OvGuard() {
+                        if (on) w.stop();
+                    }
+                } og{ov_worker, ov};
+                if (ov) ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read);
+                const bool ok = sp.run(cur.data() + a0, b0 - a0, a0, e);
+                if (ov) {
+                    ov_worker.stop();
+                    if (ov_worker.err.load(std::memory_order_acquire)) {
+                        e = "a batch window failed";
+                        return false;
+                    }
+                }
+                return ok;
             };
             auto pin_checkpoint = [&](int64_t L) {
                 if (p5_hooks.pin != nullptr) return p5_hooks.pin(p5_hooks.user, L) != 0;   // qwen4exp-p5
@@ -13804,9 +13908,6 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(sl.pf_want_cvec);
                 drive.d.pcie_num = std::max(0, std::min(256, (int) (pcie_frac * 256.0 + 0.5)));
 
-                std::atomic<bool> ov_stop{false};
-                std::atomic<bool> ov_err{false};
-                std::thread ov_thr;
                 const bool overlap_active = (overlap_active_i != 0) && batch_on();
 
                 struct SlotHookGuard {
@@ -13815,12 +13916,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::function<bool()> orig_should_stop;
                     strata::prefill::Prefill& sp_ref;
                     strata::core::SessionState* orig_ss;
-                    std::atomic<bool>& ov_stop_ref;
-                    std::thread& ov_thr_ref;
+                    OverlapWorker& ov_ref;
+                    bool ov_on;
                     bool prev_busy_val;
                     ~SlotHookGuard() {
-                        ov_stop_ref.store(true, std::memory_order_release);
-                        if (ov_thr_ref.joinable()) ov_thr_ref.join();
+                        if (ov_on) ov_ref.stop();
                         on_ch = nullptr;
                         b_hook = nullptr;
                         sp_ref.should_stop = std::move(orig_should_stop);
@@ -13828,7 +13928,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         sp_ref.set_session(orig_ss);
                         strata::core::progress().busy.store(prev_busy_val, std::memory_order_relaxed);
                     }
-                } sguard{slot_on_chunk_hook, batch_chunk_hook, std::move(sp.should_stop), sp, &ss, ov_stop, ov_thr, prev_busy};
+                } sguard{slot_on_chunk_hook, batch_chunk_hook, std::move(sp.should_stop), sp, &ss, ov_worker,
+                         overlap_active, prev_busy};
                 sp.should_stop = nullptr;
 
                 Clock::time_point chunk_t0 = Clock::now();
@@ -13849,7 +13950,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.pf_reached = done;
                     sl.pf_read_at = done;
                     const double chunk_ms = std::chrono::duration<double, std::milli>(Clock::now() - chunk_t0).count();
-                    if (ov_err.load(std::memory_order_acquire)) {
+                    if (overlap_active && ov_worker.err.load(std::memory_order_acquire)) {
                         e = "a batch window failed";
                         return false;
                     }
@@ -13864,48 +13965,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     return true;
                 };
                 if (overlap_active) {
-                    ov_thr = std::thread([&] {
-                        const strata::core::OnDevice on_dev(0);
-                        while (!ov_stop.load(std::memory_order_acquire)) {
-                            const double share = session_decode_share.load(std::memory_order_acquire);
-                            if (share <= 0.0) {
-                                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                                continue;
-                            }
-                            const auto td0 = Clock::now();
-                            bool ran = false;
-                            bool bok = true;
-                            {
-                                std::lock_guard<std::mutex> lk(batch_mu);
-                                if (batch_on()) {
-                                    ran = true;
-                                    in_prompt_read = true;
-                                    bok = batch_step();
-                                    in_prompt_read = false;
-                                }
-                            }
-                            if (!bok) {
-                                ov_err.store(true, std::memory_order_release);
-                                break;
-                            }
-                            if (!ran) break;
-                            const double dt_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
-                            if (share < 0.5 && dt_ms > 0.0) {
-                                double rem_sleep = std::min(500.0, dt_ms * (1.0 - share) / share);
-                                while (rem_sleep >= 0.5 && !ov_stop.load(std::memory_order_acquire)) {
-                                    const double slice = std::min(5.0, rem_sleep);
-                                    std::this_thread::sleep_for(std::chrono::microseconds((int64_t) (slice * 1000.0)));
-                                    rem_sleep -= slice;
-                                }
-                            }
-                        }
-                    });
+                    ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read);
                 }
                 std::string rerr;
                 const bool ok = sp.run(sl.pf_ids.data() + at, to - at, at, rerr);
-                ov_stop.store(true, std::memory_order_release);
-                if (ov_thr.joinable()) ov_thr.join();
-                if (ov_err.load(std::memory_order_acquire)) {
+                if (overlap_active) ov_worker.stop();
+                if (overlap_active && ov_worker.err.load(std::memory_order_acquire)) {
                     if (out_read_at) *out_read_at = sl.pf_read_at;
                     if (out_status) *out_status = -2;
                     return -1;
@@ -15020,9 +15085,6 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(sl.pf_want_cvec);
             drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
 
-            std::atomic<bool> ov_stop{false};
-            std::atomic<bool> ov_err{false};
-            std::thread ov_thr;
             const bool overlap_active = slot_prefill_enabled && batch_overlap_env && ver.all_resident_active() && batch_on();
 
             struct SlotHookGuard {
@@ -15031,12 +15093,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::function<bool()> orig_should_stop;
                 strata::prefill::Prefill& sp_ref;
                 strata::core::SessionState* orig_ss;
-                std::atomic<bool>& ov_stop_ref;
-                std::thread& ov_thr_ref;
+                OverlapWorker& ov_ref;
+                bool ov_on;
                 bool prev_busy_val;
                 ~SlotHookGuard() {
-                    ov_stop_ref.store(true, std::memory_order_release);
-                    if (ov_thr_ref.joinable()) ov_thr_ref.join();
+                    if (ov_on) ov_ref.stop();
                     on_ch = nullptr;
                     b_hook = nullptr;
                     sp_ref.should_stop = std::move(orig_should_stop);
@@ -15044,7 +15105,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sp_ref.set_session(orig_ss);
                     strata::core::progress().busy.store(prev_busy_val, std::memory_order_relaxed);
                 }
-            } sguard{slot_on_chunk_hook, batch_chunk_hook, std::move(sp.should_stop), sp, &ss, ov_stop, ov_thr, prev_busy};
+            } sguard{slot_on_chunk_hook, batch_chunk_hook, std::move(sp.should_stop), sp, &ss, ov_worker,
+                     overlap_active, prev_busy};
             sp.should_stop = nullptr;   // BPREFILL is cancelled per-slot via BSTOP <slot>, not via STOP
 
             sl.pf_chunk_t0 = Clock::now();
@@ -15088,7 +15150,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             batch_chunk_hook = [&](int64_t done, std::string& be) -> bool {
                 const double chunk_ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.pf_chunk_t0).count();
                 sl.pf_read_at = done;
-                if (ov_err.load(std::memory_order_acquire)) {
+                if (overlap_active && ov_worker.err.load(std::memory_order_acquire)) {
                     be = "a batch window failed";
                     return false;
                 }
@@ -15148,53 +15210,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             };
 
             if (overlap_active) {
-                ov_thr = std::thread([&] {
-                    const strata::core::OnDevice on_dev(0);
-                    while (!ov_stop.load(std::memory_order_acquire)) {
-                        const double share = session_decode_share.load(std::memory_order_acquire);
-                        if (share <= 0.0) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                            continue;
-                        }
-                        const auto td0 = Clock::now();
-                        bool ran = false;
-                        bool bok = true;
-                        {
-                            std::lock_guard<std::mutex> lk(batch_mu);
-                            if (batch_on()) {
-                                ran = true;
-                                in_prompt_read = true;
-                                bok = batch_step();
-                                in_prompt_read = false;
-                            }
-                        }
-                        if (!bok) {
-                            ov_err.store(true, std::memory_order_release);
-                            break;
-                        }
-                        if (!ran) break;
-                        const double dt_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
-                        // In overlap mode, GPU batch_step() runs concurrently with NPU+GPU prefill rather than
-                        // blocking it: when no other prefill is queued (share >= 0.5), run decode windows
-                        // continuously instead of sleeping half the time; when other prefills are queued
-                        // (share < 0.5), pace decode windows to preserve TTFT on the queued prefills.
-                        if (share < 0.5 && dt_ms > 0.0) {
-                            double rem_sleep = std::min(500.0, dt_ms * (1.0 - share) / share);
-                            while (rem_sleep >= 0.5 && !ov_stop.load(std::memory_order_acquire)) {
-                                const double slice = std::min(5.0, rem_sleep);
-                                std::this_thread::sleep_for(std::chrono::microseconds((int64_t) (slice * 1000.0)));
-                                rem_sleep -= slice;
-                            }
-                        }
-                    }
-                });
+                ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read);
             }
 
             std::string rerr;
             const bool ok = sp.run(sl.pf_ids.data() + sl.pf_read_at, to - sl.pf_read_at, sl.pf_read_at, rerr);
-            ov_stop.store(true, std::memory_order_release);
-            if (ov_thr.joinable()) ov_thr.join();
-            if (ov_err.load(std::memory_order_acquire)) return false;
+            if (overlap_active) ov_worker.stop();
+            if (overlap_active && ov_worker.err.load(std::memory_order_acquire)) return false;
 
             if (!ok) {
                 if (stopped) {

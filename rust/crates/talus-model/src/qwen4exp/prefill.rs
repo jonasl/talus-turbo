@@ -24,8 +24,7 @@ use core::ffi::{c_char, c_int, c_void};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::qwen4exp::ffi::{
@@ -612,6 +611,251 @@ impl Drop for PfTimer {
 // ============================================================================================ per-object host state
 
 /// The host side of one C++ Prefill object's prompt path: the routing scratch and the weights resolved once.
+struct PleJob {
+    f: P2Ffi,
+    table: SendPtr<c_void>,
+    direct: bool,
+    threads: i64,
+    tok: SendPtr<i64>,
+    n: i64,
+    mt: i64,
+    prev0: [i32; 2],
+    c0: i64,
+    rows: SendPtr<u32>,
+    emb_h: SendPtr<f32>,
+    pnh: i64,
+    nge: i64,
+}
+
+struct PleWorkerState {
+    mu: Mutex<PleWorkerInner>,
+    cv: Condvar,
+}
+
+struct PleWorkerInner {
+    quit: bool,
+    job: Option<PleJob>,
+    busy: bool,
+    done: Option<Result<(), String>>,
+}
+
+struct PleWorker {
+    st: Arc<PleWorkerState>,
+    thr: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PleWorker {
+    fn new(pin_thread: unsafe extern "C" fn()) -> Self {
+        let st = Arc::new(PleWorkerState {
+            mu: Mutex::new(PleWorkerInner {
+                quit: false,
+                job: None,
+                busy: false,
+                done: None,
+            }),
+            cv: Condvar::new(),
+        });
+        let st2 = st.clone();
+        let thr = std::thread::spawn(move || {
+            unsafe { pin_thread() };
+            let mut g = st2.mu.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                while !g.quit && g.job.is_none() {
+                    g = st2.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                if g.quit {
+                    break;
+                }
+                let job = g.job.take().unwrap();
+                drop(g);
+                let res = ple_gather(
+                    job.f,
+                    job.table,
+                    job.direct,
+                    job.threads,
+                    job.tok,
+                    job.n,
+                    job.mt,
+                    job.prev0,
+                    job.c0,
+                    job.rows,
+                    job.emb_h,
+                    job.pnh,
+                    job.nge,
+                );
+                g = st2.mu.lock().unwrap_or_else(|e| e.into_inner());
+                g.done = Some(res);
+                g.busy = false;
+                st2.cv.notify_all();
+            }
+        });
+        Self { st, thr: Some(thr) }
+    }
+
+    fn submit_state(st: &Arc<PleWorkerState>, job: PleJob) -> Arc<PleWorkerState> {
+        let mut g = st.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while g.busy {
+            g = st.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.done = None;
+        g.job = Some(job);
+        g.busy = true;
+        st.cv.notify_all();
+        st.clone()
+    }
+
+    fn wait_state(st: &PleWorkerState) -> Result<(), String> {
+        let mut g = st.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while g.busy {
+            g = st.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.done
+            .take()
+            .unwrap_or_else(|| Err("prefill: PLE worker produced no result".into()))
+    }
+}
+
+impl Drop for PleWorker {
+    fn drop(&mut self) {
+        {
+            let mut g = self.st.mu.lock().unwrap_or_else(|e| e.into_inner());
+            g.quit = true;
+            self.st.cv.notify_all();
+        }
+        if let Some(t) = self.thr.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct IssuerJob {
+    issue: IssueCtx,
+    seq: Arc<Vec<StreamEntry>>,
+    sh: Arc<IssuerShared>,
+    dev: i32,
+}
+
+struct IssuerWorkerState {
+    mu: Mutex<IssuerWorkerInner>,
+    cv: Condvar,
+}
+
+struct IssuerWorkerInner {
+    quit: bool,
+    job: Option<IssuerJob>,
+    busy: bool,
+    done: Option<(f64, i64, i64)>,
+}
+
+struct IssuerWorker {
+    st: Arc<IssuerWorkerState>,
+    thr: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IssuerWorker {
+    fn new(pin_thread: unsafe extern "C" fn()) -> Self {
+        let st = Arc::new(IssuerWorkerState {
+            mu: Mutex::new(IssuerWorkerInner {
+                quit: false,
+                job: None,
+                busy: false,
+                done: None,
+            }),
+            cv: Condvar::new(),
+        });
+        let st2 = st.clone();
+        let thr = std::thread::spawn(move || {
+            unsafe { pin_thread() };
+            let mut last_dev: Option<i32> = None;
+            let mut g = st2.mu.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                while !g.quit && g.job.is_none() {
+                    g = st2.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                if g.quit {
+                    break;
+                }
+                let job = g.job.take().unwrap();
+                drop(g);
+                if last_dev != Some(job.dev) {
+                    unsafe { (job.issue.f.set_device)(job.dev) };
+                    last_dev = Some(job.dev);
+                }
+                let (mut ms, mut streamed, mut dma) = (0.0f64, 0i64, 0i64);
+                let sq = &job.seq;
+                let sh = &job.sh;
+                let ring = job.issue.ring;
+                for idx in 0..sq.len() {
+                    while idx >= sh.consumed.load(Ordering::Acquire) + ring {
+                        if sh.stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    if sh.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (t, was_dma) = unsafe { job.issue.issue(idx, &sq[idx]) };
+                    ms += t;
+                    streamed += 1;
+                    if was_dma {
+                        dma += 1;
+                    }
+                    sh.issued.store(idx + 1, Ordering::Release);
+                }
+                g = st2.mu.lock().unwrap_or_else(|e| e.into_inner());
+                g.done = Some((ms, streamed, dma));
+                g.busy = false;
+                st2.cv.notify_all();
+            }
+        });
+        Self { st, thr: Some(thr) }
+    }
+
+    fn submit_state(st: &Arc<IssuerWorkerState>, job: IssuerJob) -> Arc<IssuerWorkerState> {
+        let mut g = st.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while g.busy {
+            g = st.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.done = None;
+        g.job = Some(job);
+        g.busy = true;
+        st.cv.notify_all();
+        st.clone()
+    }
+
+    fn wait_state(st: &IssuerWorkerState) -> (f64, i64, i64) {
+        let mut g = st.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while g.busy {
+            g = st.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.done.take().unwrap_or((0.0, 0, 0))
+    }
+}
+
+impl Drop for IssuerWorker {
+    fn drop(&mut self) {
+        {
+            let mut g = self.st.mu.lock().unwrap_or_else(|e| e.into_inner());
+            g.quit = true;
+            self.st.cv.notify_all();
+        }
+        if let Some(t) = self.thr.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TmplExpert {
+    l: i32,
+    ex: i32,
+    entry: StreamEntry,
+    job: Option<TkP2StagerJob>,
+}
+unsafe impl Send for TmplExpert {}
+unsafe impl Sync for TmplExpert {}
+
 #[derive(Default)]
 struct P2Host {
     wt: usize,
@@ -625,6 +869,14 @@ struct P2Host {
     cnt: Vec<i32>,
     off: Vec<i32>,
     bounds_host: Vec<i32>,
+    ple_worker: Option<PleWorker>,
+    issuer_worker: Option<IssuerWorker>,
+    res_tmpl_key: Option<(usize, i64, i64, i64, i64)>,
+    res_tmpl_entries: Vec<TmplExpert>,
+    res_snapshot: Vec<u8>,
+    cached_seq: Arc<Vec<StreamEntry>>,
+    cached_seq_start: Vec<usize>,
+    cached_js: Vec<TkP2StagerJob>,
 }
 
 // the raw pointers in it are the weights' device addresses, used only by the prompt stream that owns the object
@@ -726,22 +978,22 @@ struct IssuerShared {
 struct Pending {
     f: P2Ffi,
     pf: SendPtr<c_void>,
-    issuer: Option<(JoinHandle<(f64, i64, i64)>, Arc<IssuerShared>)>,
+    issuer: Option<(Arc<IssuerWorkerState>, Arc<IssuerShared>)>,
     stager_layer: bool,
     stager_chunk: bool,
-    ple_next: Option<JoinHandle<Result<(), String>>>,
+    ple_next: Option<Arc<PleWorkerState>>,
 }
 impl Drop for Pending {
     fn drop(&mut self) {
-        if let Some((h, sh)) = self.issuer.take() {
+        if let Some((st, sh)) = self.issuer.take() {
             sh.stop.store(true, Ordering::Release);
-            let _ = h.join();
+            let _ = IssuerWorker::wait_state(&st);
         }
         if self.stager_layer || self.stager_chunk {
             unsafe { (self.f.stager_finish)(self.pf.0) };
         }
-        if let Some(h) = self.ple_next.take() {
-            let _ = h.join();
+        if let Some(st) = self.ple_next.take() {
+            let _ = PleWorker::wait_state(&st);
         }
     }
 }
@@ -1344,26 +1596,43 @@ unsafe fn run_chunks(
         stager_chunk: false,
         ple_next: None,
     };
-    let spawn_gather = |c0: i64, buf: usize| -> JoinHandle<Result<(), String>> {
-        let table = SendPtr(m.ple_table);
-        let (tok, rows, emb_h) = (
-            SendPtr(tokens as *mut i64),
-            SendPtr(m.ple_rows[buf]),
-            SendPtr(m.ple_emb_host[buf]),
-        );
-        let (direct, threads, mt, pnh, nge) = (
-            m.ple_direct != 0,
-            e.ple_threads,
-            m.t,
-            m.ple_n_heads,
-            m.ng_n_embd,
-        );
-        std::thread::spawn(move || {
-            (f.pin_thread)();
-            ple_gather(
-                f, table, direct, threads, tok, n, mt, prev0, c0, rows, emb_h, pnh, nge,
-            )
-        })
+    let ple_worker_st = if ple_on {
+        Some(
+            host.ple_worker
+                .get_or_insert_with(|| PleWorker::new(f.pin_thread))
+                .st
+                .clone(),
+        )
+    } else {
+        None
+    };
+    let issuer_worker_st = if e.issuer_on && ring > stage && !m.src.is_null() {
+        Some(
+            host.issuer_worker
+                .get_or_insert_with(|| IssuerWorker::new(f.pin_thread))
+                .st
+                .clone(),
+        )
+    } else {
+        None
+    };
+    let spawn_gather = |c0: i64, buf: usize| -> Arc<PleWorkerState> {
+        let job = PleJob {
+            f,
+            table: SendPtr(m.ple_table),
+            direct: m.ple_direct != 0,
+            threads: e.ple_threads,
+            tok: SendPtr(tokens as *mut i64),
+            n,
+            mt: m.t,
+            prev0,
+            c0,
+            rows: SendPtr(m.ple_rows[buf]),
+            emb_h: SendPtr(m.ple_emb_host[buf]),
+            pnh: m.ple_n_heads,
+            nge: m.ng_n_embd,
+        };
+        PleWorker::submit_state(ple_worker_st.as_ref().unwrap(), job)
     };
     let mut ple_buf = 0usize;
     let dump_dir = env_str("TALUS_FN_DUMP").filter(|v| !v.is_empty());
@@ -1514,69 +1783,122 @@ unsafe fn run_chunks(
         let mut gdn_index = 0i64;
         // ---- step 3: this chunk's stream - every non-resident expert of every layer in id order through the ring
         let stream_all = ring > stage && t_n >= m.stream_all_min && !m.src.is_null();
-        let mut seq: Vec<StreamEntry> = Vec::new();
+        let mut seq: Arc<Vec<StreamEntry>> = Arc::new(Vec::new());
         let mut seq_start: Vec<usize> = Vec::new();
-        let resident = |l: i64, ex: i64| -> bool {
-            !m.host_res.is_null()
-                && !m.cache.is_null()
-                && *m.host_res.add((l * ne + ex) as usize) >= 0
-        };
+        let has_res = !m.host_res.is_null() && !m.cache.is_null();
         if stream_all {
-            seq_start.resize(n_layers as usize + 1, 0);
-            let mut js: Vec<TkP2StagerJob> = Vec::new();
-            for l in lb..le {
-                seq_start[l as usize] = seq.len();
-                let bytes = host.fmts[l as usize].blob_bytes;
-                for ex in 0..ne {
-                    if resident(l, ex) {
-                        continue;
-                    }
-                    let mut job = -1i32;
-                    let mut b: *const u8 = std::ptr::null();
-                    if (f.src_transient)(m.src, l, ex) != 0 {
-                        job = js.len() as i32;
-                        js.push(TkP2StagerJob {
-                            src: std::ptr::null(),
-                            bytes,
-                            from_source: 1,
-                            l: l as i32,
-                            e: ex as i32,
-                            pad0: 0,
-                        });
-                    } else {
-                        b = (f.src_blob_stable)(m.src, l, ex);
-                        if b.is_null() {
-                            return Err("prefill: expert source has no blob".into());
-                        }
-                        if (f.src_pinned)(m.src, l, ex) == 0 {
-                            job = js.len() as i32;
-                            js.push(TkP2StagerJob {
-                                src: b,
+            let tmpl_key = (m.src as usize, lb, le, ne, n_layers);
+            if host.res_tmpl_key != Some(tmpl_key) {
+                host.res_tmpl_entries.clear();
+                host.res_tmpl_entries
+                    .reserve(((le - lb) * ne).max(0) as usize);
+                for l in lb..le {
+                    let bytes = host.fmts[l as usize].blob_bytes;
+                    for ex in 0..ne {
+                        let mut b: *const u8 = std::ptr::null();
+                        let mut job_tmpl: Option<TkP2StagerJob> = None;
+                        if (f.src_transient)(m.src, l, ex) != 0 {
+                            job_tmpl = Some(TkP2StagerJob {
+                                src: std::ptr::null(),
                                 bytes,
-                                from_source: 0,
-                                l: 0,
-                                e: 0,
+                                from_source: 1,
+                                l: l as i32,
+                                e: ex as i32,
                                 pad0: 0,
                             });
+                        } else {
+                            b = (f.src_blob_stable)(m.src, l, ex);
+                            if b.is_null() {
+                                return Err("prefill: expert source has no blob".into());
+                            }
+                            if (f.src_pinned)(m.src, l, ex) == 0 {
+                                job_tmpl = Some(TkP2StagerJob {
+                                    src: b,
+                                    bytes,
+                                    from_source: 0,
+                                    l: 0,
+                                    e: 0,
+                                    pad0: 0,
+                                });
+                            }
+                        }
+                        host.res_tmpl_entries.push(TmplExpert {
+                            l: l as i32,
+                            ex: ex as i32,
+                            entry: StreamEntry {
+                                e: ex as i32,
+                                blob: b,
+                                job: -1,
+                                bytes,
+                            },
+                            job: job_tmpl,
+                        });
+                    }
+                }
+                host.res_tmpl_key = Some(tmpl_key);
+                host.res_snapshot.clear();
+            }
+            let total_entries = host.res_tmpl_entries.len();
+            let mut res_same = host.res_snapshot.len() == total_entries;
+            if res_same {
+                if has_res {
+                    let res_slice = std::slice::from_raw_parts(
+                        m.host_res.add((lb * ne) as usize),
+                        total_entries,
+                    );
+                    for (idx, &rval) in res_slice.iter().enumerate() {
+                        let bit = if rval >= 0 { 1u8 } else { 0u8 };
+                        if host.res_snapshot[idx] != bit {
+                            res_same = false;
+                            break;
                         }
                     }
-                    seq.push(StreamEntry {
-                        e: ex as i32,
-                        blob: b,
-                        job,
-                        bytes,
-                    });
+                } else {
+                    if host.res_snapshot.iter().any(|&v| v != 0) {
+                        res_same = false;
+                    }
                 }
             }
-            for l in le..=n_layers {
-                seq_start[l as usize] = seq.len();
+            if !res_same {
+                host.res_snapshot.resize(total_entries, 0);
+                let mut new_seq: Vec<StreamEntry> = Vec::with_capacity(total_entries);
+                host.cached_seq_start.resize(n_layers as usize + 1, 0);
+                host.cached_js.clear();
+                let mut cur_l = lb - 1;
+                for (idx, tmpl) in host.res_tmpl_entries.iter().enumerate() {
+                    let l = tmpl.l as i64;
+                    while cur_l < l {
+                        cur_l += 1;
+                        host.cached_seq_start[cur_l as usize] = new_seq.len();
+                    }
+                    let is_res = if has_res {
+                        *m.host_res.add((l * ne + tmpl.ex as i64) as usize) >= 0
+                    } else {
+                        false
+                    };
+                    host.res_snapshot[idx] = if is_res { 1 } else { 0 };
+                    if is_res {
+                        continue;
+                    }
+                    let mut en = tmpl.entry;
+                    if let Some(j) = tmpl.job {
+                        en.job = host.cached_js.len() as i32;
+                        host.cached_js.push(j);
+                    }
+                    new_seq.push(en);
+                }
+                for l in le..=n_layers {
+                    host.cached_seq_start[l as usize] = new_seq.len();
+                }
+                host.cached_seq = Arc::new(new_seq);
             }
-            if !js.is_empty() {
-                (f.stager_start)(pf, js.as_ptr(), js.len() as i64);
+            seq = Arc::clone(&host.cached_seq);
+            seq_start = host.cached_seq_start.clone();
+            if !host.cached_js.is_empty() {
+                (f.stager_start)(pf, host.cached_js.as_ptr(), host.cached_js.len() as i64);
             }
             pending.stager_chunk = true;
         }
-        let seq = Arc::new(seq);
         let mut issued = 0usize;
         let mut consumed = 0usize;
         // D-5: the stream is issued by its own host thread (STRATA_PREFILL_ISSUER=0: inline)
@@ -1588,31 +1910,16 @@ unsafe fn run_chunks(
         });
         let issuer_ctx = IssueCtx { f, m, pf, ring };
         if threaded_issue {
-            let (sq, sh) = (seq.clone(), shared.clone());
-            let dev = m.device;
-            let issue = issuer_ctx;
-            let h = std::thread::spawn(move || {
-                (f.pin_thread)();
-                (f.set_device)(dev);
-                let (mut ms, mut streamed, mut dma) = (0.0f64, 0i64, 0i64);
-                for idx in 0..sq.len() {
-                    while idx >= sh.consumed.load(Ordering::Acquire) + ring {
-                        if sh.stop.load(Ordering::Acquire) {
-                            return (ms, streamed, dma);
-                        }
-                        std::thread::yield_now();
-                    }
-                    let (t, was_dma) = issue.issue(idx, &sq[idx]);
-                    ms += t;
-                    streamed += 1;
-                    if was_dma {
-                        dma += 1;
-                    }
-                    sh.issued.store(idx + 1, Ordering::Release);
-                }
-                (ms, streamed, dma)
-            });
-            pending.issuer = Some((h, shared.clone()));
+            let st = IssuerWorker::submit_state(
+                issuer_worker_st.as_ref().unwrap(),
+                IssuerJob {
+                    issue: issuer_ctx,
+                    seq: seq.clone(),
+                    sh: shared.clone(),
+                    dev: m.device,
+                },
+            );
+            pending.issuer = Some((st, shared.clone()));
         }
         // the inline issuer: entries up to `limit`
         let issue_until = |limit: usize, c: &mut Ctx, issued: &mut usize| {
@@ -1688,12 +1995,11 @@ unsafe fn run_chunks(
             }
             *ple_pending = false;
             let tp = Instant::now();
-            let h = pending
+            let st = pending
                 .ple_next
                 .take()
                 .ok_or_else(|| "prefill: the PLE gather was not started".to_string())?;
-            h.join()
-                .unwrap_or_else(|_| Err("prefill: the PLE gather thread panicked".into()))?;
+            PleWorker::wait_state(&st)?;
             let b = *ple_buf;
             let bytes = (t_n * nn * 4) as u64;
             let up = if m.ple_pageable[b] == 0 {
@@ -3374,8 +3680,8 @@ unsafe fn run_chunks(
             }
         }
         ple_land(c, &mut pending, &mut ple_pending, &mut ple_buf)?;
-        if let Some((h, _sh)) = pending.issuer.take() {
-            let (ms, streamed, dma) = h.join().unwrap_or((0.0, 0, 0));
+        if let Some((iw_st, _sh)) = pending.issuer.take() {
+            let (ms, streamed, dma) = IssuerWorker::wait_state(&iw_st);
             let st = c.st();
             st.ms_experts_host += ms;
             st.experts_streamed += streamed;
