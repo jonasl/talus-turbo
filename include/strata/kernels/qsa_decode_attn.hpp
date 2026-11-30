@@ -43,4 +43,10 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
+/// Intra-slot speculative K/V sharing (`n_q` consecutive rows of the same sequence): merges sorted selections
+/// into a deduplicated union + per-cell bitmask so K and V are read once from global memory across all `n_q` rows.
+uint64_t qsa_decode_attn_shared_scratch_floats(int64_t max_q, int64_t cap, const QsaShapes& s);
+void qsa_decode_attn_shared(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+
 }  // namespace strata::kernels
