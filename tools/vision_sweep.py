@@ -482,7 +482,7 @@ def cmd_report(args):
     print(f"<!-- source: {args.in_} -->\n")
     if sizes:
         hdr = ("size", "prompt tok", "cold TTFT s", "warm TTFT s", "cached TTFT s",
-               "encode cold s", "encode warm s", "encode cached s", "enc ms/tok*")
+               "encode cold s", "encode warm s", "encode cached s", "enc ms/tok")
         print("| " + " | ".join(hdr) + " |")
         print("|" + "---|" * len(hdr))
         for w, h in sizes:
@@ -492,7 +492,21 @@ def cmd_report(args):
             ec, ew, ev = enc(sel(w, h, "cold")), enc(sel(w, h, "warm")), enc(sel(w, h, "cached"))
             msr = "-" if not ((ec or ew) and tok) else f"{(ec or ew) * 1000.0 / tok:.2f}"
             print(f"| {w}x{h} | {f(tok)} | {f(c)} | {f(wm)} | {f(cm)} | {f(ec)} | {f(ew)} | {f(ev)} | {msr} |")
-        print("\n* `enc ms/tok` divides by prompt tokens (image rows plus ~60 text tokens); the "
+        print("\n* `size` - the deterministic synthetic photo's pixel dimensions; grids beyond the "
+              "4096-row smart_resize cap shrink before the tower, which is why large sizes plateau.")
+        print("* `prompt tok` - prompt tokens of the fresh request: the picture's visual rows plus "
+              "roughly 60 text tokens.")
+        print("* `cold TTFT s` - client-measured time to first token of a cache-busted image request "
+              "after a 35 s GPU-idle gap: the first-sighting latency at idle clocks.")
+        print("* `warm TTFT s` - the same picture bytes under a fresh case tag, back to back: the "
+              "conversation cache busted, the row cache hit - a new conversation re-referencing a known picture.")
+        print("* `cached TTFT s` - the cold request resent verbatim: a full conversation-prefix hit.")
+        print("* `encode cold s` - the engine's self-reported `timings.vision_ms`, median of the cold "
+              "legs: the tower's own cost for a first-sighting encode.")
+        print("* `encode warm s` - the same over warm legs: a row-cache memcpy, not an encode, for a picture already seen.")
+        print("* `encode cached s` - the same over cached legs; equality with `encode warm` is the "
+              "invariant that the prefix-hit path no longer re-encodes.")
+        print("* `enc ms/tok` divides by prompt tokens (image rows plus ~60 text tokens); the "
               "engine's `VMS` stderr traces carry exact row counts when needed.\n")
     for ph, label in (("text-busted", "busted"), ("text-cold", "cold"), ("text-cached", "cached")):
         trs = [r for r in rows if r["phase"] == ph]
