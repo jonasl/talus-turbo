@@ -156,6 +156,36 @@ impl<'a> BatchClient<'a> {
         on_token: &mut dyn FnMut(u32, Option<TokenLogprob>) -> bool,
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Leg, EngineError> {
+        self.admit_with_imgs(
+            cmd,
+            frame,
+            prompt,
+            Some(&[]),
+            slot_hint,
+            reserve,
+            yield_way,
+            share_update,
+            cancel,
+            on_token,
+            on_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_with_imgs(
+        &self,
+        cmd: &dyn Fn(usize) -> String,
+        frame: Option<&[u8]>,
+        prompt: &[u32],
+        prompt_imgs: Option<&[u64]>,
+        slot_hint: Option<usize>,
+        reserve: &mut dyn FnMut() -> Result<usize, EngineError>,
+        yield_way: Option<&dyn Fn() -> bool>,
+        share_update: Option<&dyn Fn() -> Option<f64>>,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32, Option<TokenLogprob>) -> bool,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Leg, EngineError> {
         let mut refused = 0usize;
         // A read that gave way (#656) comes back to the slot it parked in: the caller
         // hands that slot here, and the claim (this side's busy mark) never dropped.
@@ -288,7 +318,11 @@ impl<'a> BatchClient<'a> {
                                 self.sink.send(&format!("BSTOP {slot}"), None)?;
                                 let mut stream = prompt.to_vec();
                                 stream.extend(leg.admission.iter().copied());
-                                self.bus.begin_release(slot, stream);
+                                self.bus.begin_release_imgs(
+                                    slot,
+                                    stream,
+                                    prompt_imgs.map(|v| v.to_vec()),
+                                );
                                 leg.cancelled = true;
                             }
                             if !leg.cont {
@@ -297,20 +331,23 @@ impl<'a> BatchClient<'a> {
                                     // the re-admission, unless the request is leaving -
                                     // then the hold settles as what the engine has.
                                     Some(_) if !cancel.load(Ordering::Relaxed) => {}
-                                    Some(n) => self
-                                        .bus
-                                        .release_done(slot, prompt[..n.min(prompt.len())].to_vec()),
+                                    Some(n) => self.bus.release_done_imgs(
+                                        slot,
+                                        prompt[..n.min(prompt.len())].to_vec(),
+                                        prompt_imgs.map(|v| v.to_vec()),
+                                    ),
                                     None => {
                                         // The whole leg rode the admission: no `BDONE` will
                                         // come to free the slot, so the hold is settled here
                                         // - prompt plus the admission's token, but the last.
-                                        self.bus.release_done(
+                                        self.bus.release_done_imgs(
                                             slot,
                                             slot_holds(
                                                 prompt,
                                                 leg.admission.as_slice(),
                                                 &leg.finish,
                                             ),
+                                            prompt_imgs.map(|v| v.to_vec()),
                                         );
                                     }
                                 }
@@ -508,6 +545,28 @@ impl<'a> BatchClient<'a> {
         on_token: &mut dyn FnMut(u32) -> bool,
         pull_back: PullBackRef<'_>,
     ) -> Result<Pumped, EngineError> {
+        self.pump_with_imgs(
+            slot,
+            prompt,
+            Some(&[]),
+            emitted,
+            cancel,
+            on_token,
+            pull_back,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pump_with_imgs(
+        &self,
+        slot: usize,
+        prompt: &[u32],
+        prompt_imgs: Option<&[u64]>,
+        emitted: &[u32],
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+        pull_back: PullBackRef<'_>,
+    ) -> Result<Pumped, EngineError> {
         let mut stop_sent = false;
         let mut pulled_back = false;
         let mut emitted: Vec<u32> = emitted.to_vec();
@@ -542,7 +601,7 @@ impl<'a> BatchClient<'a> {
                             if !stop_sent {
                                 self.sink.send(&format!("BSTOP {slot}"), None)?;
                             }
-                            return self.leave_slot(slot, prompt, &emitted, "abort");
+                            return self.leave_slot(slot, prompt, prompt_imgs, &emitted, "abort");
                         }
                         if !stop_sent
                             && !pulled_back
@@ -559,8 +618,11 @@ impl<'a> BatchClient<'a> {
                         let produced = f.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
                         let finish = f.get(2).unwrap_or(&"").to_string();
                         let decode_ms = f.get(3).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
-                        self.bus
-                            .release_done(slot, slot_holds(prompt, &emitted, &finish));
+                        self.bus.release_done_imgs(
+                            slot,
+                            slot_holds(prompt, &emitted, &finish),
+                            prompt_imgs.map(|v| v.to_vec()),
+                        );
                         return Ok(Pumped {
                             produced,
                             finish,
@@ -583,6 +645,7 @@ impl<'a> BatchClient<'a> {
         &self,
         slot: usize,
         prompt: &[u32],
+        prompt_imgs: Option<&[u64]>,
         emitted: &[u32],
         why: &str,
     ) -> Result<Pumped, EngineError> {
@@ -610,8 +673,11 @@ impl<'a> BatchClient<'a> {
                         let produced = f.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
                         let finish = f.get(2).copied().unwrap_or("").to_string();
                         let decode_ms = f.get(3).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
-                        self.bus
-                            .release_done(slot, slot_holds(prompt, &tail, &finish));
+                        self.bus.release_done_imgs(
+                            slot,
+                            slot_holds(prompt, &tail, &finish),
+                            prompt_imgs.map(|v| v.to_vec()),
+                        );
                         return Ok(Pumped {
                             produced,
                             finish,
@@ -625,7 +691,8 @@ impl<'a> BatchClient<'a> {
         }
         let mut stream = prompt.to_vec();
         stream.extend(tail.iter().copied());
-        self.bus.begin_release(slot, stream);
+        self.bus
+            .begin_release_imgs(slot, stream, prompt_imgs.map(|v| v.to_vec()));
         Ok(Pumped {
             produced: emitted.len(),
             finish: why.to_string(),
@@ -643,13 +710,21 @@ impl<'a> BatchClient<'a> {
     /// a possibility. The waiting is the caller's (`admit`'s `reserve`), so it can hand
     /// the control lines back while it lasts (server.py's #1603).
     pub(crate) fn try_pick(&self, prompt: &[u32]) -> Option<usize> {
-        self.bus.claim_slot_with(|free, busy, total| {
+        self.try_pick_imgs(prompt, Some(&[]))
+    }
+
+    pub(crate) fn try_pick_imgs(
+        &self,
+        prompt: &[u32],
+        prompt_imgs: Option<&[u64]>,
+    ) -> Option<usize> {
+        self.bus.claim_slot_with_imgs(|free, busy, total| {
             let gs = if self.groups > 1 && total.is_multiple_of(self.groups) {
                 total / self.groups
             } else {
                 0
             };
-            pick_slot_index(free, busy, total, self.groups, gs, prompt)
+            pick_slot_index_with_imgs(free, busy, total, self.groups, gs, prompt, prompt_imgs)
         })
     }
 }
@@ -670,6 +745,9 @@ impl<'a> BatchClient<'a> {
 /// unbalancing the groups for (512 tokens), then spread by fewest-busy-group. No groups at
 /// all: any held prefix wins, else the free slot that holds nothing, oldest use first - so the
 /// conversations other slots hold stay for their next turns.
+pub(crate) type FreeSlot<'a> = (usize, &'a [u32], Option<&'a [u64]>, u64);
+
+#[allow(dead_code)] // called directly by unit tests
 pub(crate) fn pick_slot_index(
     free: &[(usize, &[u32], u64)],
     busy: &[usize],
@@ -677,6 +755,30 @@ pub(crate) fn pick_slot_index(
     slot_groups: usize,
     slot_gs: usize,
     prompt: &[u32],
+) -> Option<usize> {
+    let with_imgs: Vec<FreeSlot<'_>> = free
+        .iter()
+        .map(|(b, h, u)| (*b, *h, Some(&[][..]), *u))
+        .collect();
+    pick_slot_index_with_imgs(
+        &with_imgs,
+        busy,
+        total,
+        slot_groups,
+        slot_gs,
+        prompt,
+        Some(&[]),
+    )
+}
+
+pub(crate) fn pick_slot_index_with_imgs(
+    free: &[FreeSlot<'_>],
+    busy: &[usize],
+    total: usize,
+    slot_groups: usize,
+    slot_gs: usize,
+    prompt: &[u32],
+    prompt_imgs: Option<&[u64]>,
 ) -> Option<usize> {
     if free.is_empty() {
         return None;
@@ -700,9 +802,9 @@ pub(crate) fn pick_slot_index(
         (0..total).collect()
     };
     let in_order = |b: usize| order.iter().position(|x| *x == b).unwrap_or(usize::MAX);
-    let free: Vec<(usize, &[u32], u64)> = {
-        let mut f: Vec<(usize, &[u32], u64)> = free.to_vec();
-        f.sort_by_key(|(b, _, _)| in_order(*b));
+    let free: Vec<FreeSlot<'_>> = {
+        let mut f: Vec<FreeSlot<'_>> = free.to_vec();
+        f.sort_by_key(|(b, _, _, _)| in_order(*b));
         f
     };
     if pipelined {
@@ -714,11 +816,22 @@ pub(crate) fn pick_slot_index(
         };
         return free
             .iter()
-            .min_by_key(|(b, _, _)| (usize::from(!fills_hole(*b)), in_order(*b)))
-            .map(|(b, _, _)| *b);
+            .min_by_key(|(b, _, _, _)| (usize::from(!fills_hole(*b)), in_order(*b)))
+            .map(|(b, _, _, _)| *b);
     }
-    let held_prefix = |h: &[u32]| -> usize {
-        if !h.is_empty() && h.len() < prompt.len() && prompt[..h.len()] == *h {
+    let held_prefix = |h: &[u32], h_imgs: Option<&[u64]>| -> usize {
+        let Some(req_imgs) = prompt_imgs else {
+            return 0;
+        };
+        let Some(slot_imgs) = h_imgs else {
+            return 0;
+        };
+        if !h.is_empty()
+            && h.len() < prompt.len()
+            && prompt[..h.len()] == *h
+            && req_imgs.len() >= slot_imgs.len()
+            && req_imgs[..slot_imgs.len()] == *slot_imgs
+        {
             h.len()
         } else {
             0
@@ -726,10 +839,10 @@ pub(crate) fn pick_slot_index(
     };
     let best = free
         .iter()
-        .max_by_key(|(_, held, _)| held_prefix(held))
+        .max_by_key(|(_, held, held_imgs, _)| held_prefix(held, *held_imgs))
         .copied()
         .expect("free is not empty");
-    if held_prefix(best.1) >= if groups > 1 { 512 } else { 1 } {
+    if held_prefix(best.1, best.2) >= if groups > 1 { 512 } else { 1 } {
         return Some(best.0);
     }
     let busy_in = |b: usize| -> usize {
@@ -740,8 +853,8 @@ pub(crate) fn pick_slot_index(
         busy.iter().filter(|x| **x / stride == g).count()
     };
     free.iter()
-        .min_by_key(|(b, held, used)| (busy_in(*b), usize::from(!held.is_empty()), *used))
-        .map(|(b, _, _)| *b)
+        .min_by_key(|(b, held, _, used)| (busy_in(*b), usize::from(!held.is_empty()), *used))
+        .map(|(b, _, _, _)| *b)
 }
 
 /// What a slot holds after feeding `emitted` on top of `prompt`: all of it but the last token
@@ -960,6 +1073,68 @@ mod tests {
             bus.recv_ctl(Some(std::time::Duration::from_millis(50))),
             Ok(BusLine::Ended)
         ));
+    }
+
+    #[test]
+    fn slot_picker_distinguishes_image_keys_when_tokens_match() {
+        let free = [
+            (0usize, &[1u32, 2, 3][..], Some(&[0xaaaau64][..]), 1u64),
+            (1usize, &[1u32, 2, 3][..], Some(&[0xbbbbu64][..]), 2u64),
+            (2usize, &[][..], Some(&[][..]), 0u64),
+        ];
+        // Matches slot 1's image key even though slot 0 has identical tokens and older stamp.
+        assert_eq!(
+            pick_slot_index_with_imgs(&free, &[], 3, 1, 0, &[1, 2, 3, 4], Some(&[0xbbbb])),
+            Some(1)
+        );
+        // Multi-turn extension adding a second image keeps slot 0's prefix match.
+        assert_eq!(
+            pick_slot_index_with_imgs(&free, &[], 3, 1, 0, &[1, 2, 3, 4], Some(&[0xaaaa, 0xcccc])),
+            Some(0)
+        );
+        // Different image key with identical tokens must not reuse slot 0 or 1; picks empty slot 2.
+        assert_eq!(
+            pick_slot_index_with_imgs(&free, &[], 3, 1, 0, &[1, 2, 3, 4], Some(&[0xdddd])),
+            Some(2)
+        );
+        // Text-only request must not reuse an image-holding slot even if tokens match.
+        assert_eq!(
+            pick_slot_index_with_imgs(&free, &[], 3, 1, 0, &[1, 2, 3, 4], Some(&[])),
+            Some(2)
+        );
+        // Untagged vision request (`None`) never matches any slot by prefix.
+        assert_eq!(
+            pick_slot_index_with_imgs(&free, &[], 3, 1, 0, &[1, 2, 3, 4], None),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn bus_tracks_and_clears_held_image_keys() {
+        let (bus, feeder) = EngineBus::manual(2);
+        assert_eq!(
+            bus.claim_slot_with_imgs(|free, _, _| free.first().map(|(s, _, _, _)| *s)),
+            Some(0)
+        );
+        bus.release_done_imgs(0, vec![10, 11, 12], Some(vec![0x1234]));
+        // Only slot 0 matches key 0x1234; key 0x5678 skips slot 0 and picks free slot 1.
+        let pick = |imgs: Option<&[u64]>| {
+            bus.claim_slot_with_imgs(|free, busy, total| {
+                pick_slot_index_with_imgs(free, busy, total, 1, 0, &[10, 11, 12, 13], imgs)
+            })
+        };
+        assert_eq!(pick(Some(&[0x5678])), Some(1));
+        assert_eq!(pick(Some(&[0x1234])), Some(0));
+        // Aborting slot 0 carries held_imgs through begin_release_imgs -> BDONE -> finish_release.
+        assert!(!bus.begin_release_imgs(0, vec![10, 11, 12], Some(vec![0x1234])));
+        feeder.push("BT 0 13");
+        feeder.push("BDONE 0 4 stop 1.0");
+        assert_eq!(pick(Some(&[0x1234])), Some(0));
+        // nonfinite BDONE drops both held tokens and held_imgs.
+        assert!(!bus.begin_release_imgs(0, vec![10, 11, 12], Some(vec![0x1234])));
+        feeder.push("BDONE 0 1 nonfinite 1.0");
+        assert_eq!(pick(Some(&[0x1234])), Some(0));
+        assert!(bus.slot_held(0).is_empty());
     }
 
     #[test]

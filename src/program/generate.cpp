@@ -10609,7 +10609,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::vector<int32_t> ids;
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             bool cvec = true;              ///< the control vector setting `ids` were read with
-            bool img = false;              ///< the conversation has pictures (never reused from the slot)
+            std::vector<ImgKey> imgs;      ///< picture keys held in `ids` (empty for text-only conversations)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
@@ -10707,6 +10707,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 v.cached = false;
                 v.partial = false;
                 v.ids.clear();
+                v.imgs.clear();
                 v.checks.clear();
                 kv_pool.release(*bslot_ss[0][(size_t) victim]);
             }
@@ -10742,6 +10743,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.cached = false;
                     sl.partial = false;
                     sl.ids.clear();
+                    sl.imgs.clear();
                     sl.checks.clear();
                     if (kv_pool.active()) kv_pool.release(*bslot_ss[0][b]);
                     std::printf("BEVICT %zu\n", b);
@@ -10996,13 +10998,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         };
         auto park_slot_cached = [&](int b, size_t held) {
             BSlot& sl = bs[(size_t) b];
-            if (!conversations.enabled() || !sl.cached || sl.img || sl.ids.empty() ||
+            if (!conversations.enabled() || !sl.cached || sl.ids.empty() ||
                 !conversations.wants((int64_t) sl.ids.size()))
                 return;
             try {
-                std::vector<ImgKey> no_imgs;
                 const strata::core::QsaState* draft0 = batch_mtp ? &slot_mtp[(size_t) b]->kv_state() : nullptr;
-                const strata::core::ConversationView view{sl.ids, no_imgs, sl.checks, sl.cvec};
+                const strata::core::ConversationView view{sl.ids, sl.imgs, sl.checks, sl.cvec};
                 size_t estimate = 0;
                 std::string pe;
                 if (!strata::core::conversation_snapshot_bytes(view, *bslot_ss[0][(size_t) b], g, draft0, estimate, pe))
@@ -11039,6 +11040,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 sl.active = false;
                 sl.cached = false;
                 sl.ids.clear();
+                sl.imgs.clear();
                 sl.checks.clear();
                 sl.used = ++slot_clock;
                 kv_pool.release(*bslot_ss[0][(size_t) b]);
@@ -11172,9 +11174,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         sl.active = false;
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && !sl.tainted;
                         sl.used = ++slot_clock;
                         if (!sl.cached) {   // holds nothing worth keeping: its checkpoints (up to --prompt-cache of them) go too
+                            sl.imgs.clear();
                             sl.checks.clear();
                             kv_pool.release(*bslot_ss[0][(size_t) b]);
                         }
@@ -11340,9 +11343,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && !sl.tainted;
                         sl.used = ++slot_clock;
                         if (!sl.cached) {
+                            sl.imgs.clear();
                             sl.checks.clear();
                             kv_pool.release(*bslot_ss[0][(size_t) (gi * GS + t)]);
                         }
@@ -13225,7 +13229,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 for (BSlot& sl : bs) {
                     if (sl.active || sl.prefilling) sl.tainted = true;
                     else if (sl.cached) {
-                        sl.cached = false; sl.partial = false; sl.checks.clear();
+                        sl.cached = false; sl.partial = false; sl.imgs.clear(); sl.checks.clear();
                         kv_pool.release(*bslot_ss[0][(size_t) (&sl - bs.data())]);
                     }
                 }
@@ -13247,8 +13251,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             const ConvCheckpoint* source_ck = nullptr;
             if (o.prompt_cache > 0 && req_cache) {
                 const BSlot& self_sl = bs[(size_t) slot];
-                if (self_sl.cached && !self_sl.img && self_sl.cvec == want_cvec) {
-                    if ((int64_t) self_sl.ids.size() > resume && starts_with_ids(self_sl.ids)) {
+                if (self_sl.cached && self_sl.cvec == want_cvec) {
+                    if (self_sl.imgs.empty() && (int64_t) self_sl.ids.size() > resume && starts_with_ids(self_sl.ids)) {
                         resume = (int64_t) self_sl.ids.size();
                         source_kind = 1;
                     }
@@ -13262,8 +13266,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     if (b == slot) continue;
                     const BSlot& sl = bs[(size_t) b];
-                    if (sl.active || sl.prefilling || !sl.cached || sl.img || sl.cvec != want_cvec) continue;
-                    if ((int64_t) sl.ids.size() > resume && starts_with_ids(sl.ids)) {
+                    if (sl.active || sl.prefilling || !sl.cached || sl.cvec != want_cvec) continue;
+                    if (sl.imgs.empty() && (int64_t) sl.ids.size() > resume && starts_with_ids(sl.ids)) {
                         resume = (int64_t) sl.ids.size();
                         source_kind = 3;
                         source_slot = b;
@@ -13640,7 +13644,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 sl.t0 = Clock::now();
                 sl.ids = std::move(sl.pf_live);
                 sl.cached = false;
-                sl.img = false;
+                sl.imgs.clear();
                 sl.pf_ids.clear();
                 sl.pf_cuts.clear();
                 std::printf("BPADMIT %d 1\n", p_slot);
@@ -13650,7 +13654,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 sl.ids = std::move(sl.pf_live);
                 sl.cached = o.prompt_cache > 0 && !sl.tainted;
                 sl.used = ++slot_clock;
-                sl.img = false;
+                sl.imgs.clear();
                 sl.pf_ids.clear();
                 sl.pf_cuts.clear();
                 if (!sl.cached) {
@@ -14678,6 +14682,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     } else if (sl.cached) {
                         sl.cached = false;
                         sl.partial = false;
+                        sl.imgs.clear();
                         sl.checks.clear();
                         kv_pool.release(*bslot_ss[0][(size_t) (&sl - bs.data())]);
                         ++n_slots;
@@ -14704,11 +14709,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             int64_t slot_tokens = 0;
             bool resumed_from0 = false;   // a prompt read parked in a slot (BYIELD) that had started at token 0
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
-            if (o.prompt_cache > 0 && req_cache && req_imgs.empty())
+            if (o.prompt_cache > 0 && req_cache)
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
                     if (sl.active || !sl.cached || sl.cvec != want_cvec) continue;
-                    if ((int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
+                    if ((int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, sl.imgs)) {
                         slot_source = b;
                         slot_tokens = (int64_t) sl.ids.size();
                         slot_ck = nullptr;
@@ -14838,19 +14843,21 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     const bool carry_chain = kv_pool.active() && !slot_partial;
                     if (slot_ck != nullptr) {
                         live = slot_ck->ids;
+                        live_imgs = slot_ck->imgs;
                         if (!carry_chain) {
                             checks.push_back(*slot_ck);   // the main session's chain has it now
                             checks.back().used = ++check_clock;
                         }
                     } else {
                         live = bs[(size_t) slot_source].ids;
+                        live_imgs = bs[(size_t) slot_source].imgs;
                     }
                     if (carry_chain)   // every checkpoint that is a prefix of what main holds now
-                        strata::core::conversation_checkpoints_carry(bs[(size_t) slot_source].checks, live, checks);
+                        strata::core::conversation_checkpoints_carry(bs[(size_t) slot_source].checks, live, checks,
+                                                                     &live_imgs);
                     if (slot_ck != nullptr && carry_chain)
                         for (ConvCheckpoint& c : checks)
                             if (c.ids.size() == live.size()) c.used = ++check_clock;   // mounting through it is a use
-                    live_imgs.clear();
                     resume = slot_tokens;
                     from_live = true;
                     std::fprintf(stderr, "talus batch: slot %d gave back %lld tokens of this conversation (%s) in "
@@ -14863,6 +14870,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.cached = false;
                     sl.partial = false;
                     sl.ids.clear();
+                    sl.imgs.clear();
                     sl.checks.clear();
                     kv_pool.release(*bslot_ss[0][(size_t) slot_source]);
                     if (!pool_reserve(ss, n + 8, -1)) {   // refused; the main session keeps the conversation for a retry
@@ -16896,20 +16904,21 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         sl.draft_ready = true;
                     }
                     sl.cvec = cvec_cached;
-                    sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
+                    sl.imgs = imgs_below(live_imgs, (int64_t) sl.ids.size());
                     // --kv-pool-tokens: the K/V moved with the conversation (copy_to_slot), so the slot takes the main
                     // session's whole checkpoint chain - root, periodic and turn - not only the deepest one: a changed
                     // last question (or a client that re-renders its history) resumes from the periodic ones, which the
                     // main session cannot offer any more.  Without the pool the main session keeps its copy and parks it.
                     if (kv_pool.active()) {
-                        if (!sl.img) strata::core::conversation_checkpoints_carry(checks, live, sl.checks);
+                        strata::core::conversation_checkpoints_carry(checks, live, sl.checks, &live_imgs);
                     } else {
                         const ConvCheckpoint* best = nullptr;
                         for (const ConvCheckpoint& c : checks)
                             if (c.ids.size() < live.size() && (best == nullptr || c.ids.size() > best->ids.size()) &&
-                                std::equal(c.ids.begin(), c.ids.end(), live.begin()))
+                                std::equal(c.ids.begin(), c.ids.end(), live.begin()) &&
+                                c.imgs == imgs_below(live_imgs, (int64_t) c.ids.size()))
                                 best = &c;
-                        if (best != nullptr && !sl.img) sl.checks.push_back(*best);
+                        if (best != nullptr) sl.checks.push_back(*best);
                     }
                     std::fprintf(stderr, "talus batch: slot %d takes %lld tokens (%s in %.1f ms; %zu checkpoint%s kept)\n",
                                  admit_slot, (long long) live.size(), kv_pool.active() ? "moved" : "copied",

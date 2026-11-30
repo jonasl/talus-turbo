@@ -193,6 +193,19 @@ pub fn gen_value_encode(v: &str) -> String {
     out
 }
 
+fn parse_req_img_keys(req: &GenerateRequest) -> Option<Vec<u64>> {
+    if req.embeddings.is_none() {
+        return Some(Vec::new());
+    }
+    let raw = req.img_keys.as_deref()?;
+    let mut out = Vec::new();
+    for tok in raw.split(',') {
+        let v = u64::from_str_radix(tok.trim(), 16).ok()?;
+        out.push(v);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct GenerateRequest {
     pub prompt_ids: Vec<u32>,
@@ -2434,6 +2447,9 @@ struct SlotState {
     orphan_since: Option<Instant>,
     /// What the slot's conversation holds: the prompt and every token fed, all but the last.
     held: Vec<u32>,
+    /// Picture keys held in `held` (`Some([])` for text-only, `None` for untagged vision).
+    held_imgs: Option<Vec<u64>>,
+    releasing_imgs: Option<Vec<u64>>,
     /// The pick sequence at the last claim of this slot: the picker's "used longest ago" tiebreak.
     last_use: u64,
     /// True while a `BPREFILL` is running in this slot (for adaptive decode-share queueing).
@@ -2541,6 +2557,8 @@ impl EngineBus {
                         park_until: None,
                         orphan_since: None,
                         held: Vec::new(),
+                        held_imgs: Some(Vec::new()),
+                        releasing_imgs: Some(Vec::new()),
                         last_use: 0,
                         prefilling: false,
                     })
@@ -2585,6 +2603,7 @@ impl EngineBus {
                 if let Some(st) = inner.slot.get_mut(s) {
                     if !st.busy && !st.claimed && !st.releasing && !st.prefilling {
                         st.held.clear();
+                        st.held_imgs = Some(Vec::new());
                     }
                 }
             }
@@ -2649,8 +2668,11 @@ impl EngineBus {
         all.extend(std::mem::take(&mut st.tail));
         if keep && all.len() > 1 {
             all.truncate(all.len() - 1);
+            st.held_imgs = st.releasing_imgs.take();
         } else {
             all.clear();
+            st.releasing_imgs = Some(Vec::new());
+            st.held_imgs = Some(Vec::new());
         }
         st.held = all;
         st.releasing = false;
@@ -2766,9 +2788,22 @@ impl EngineBus {
     /// the free slots - index, held conversation, and the claim-sequence stamp of their last
     /// use - plus which slots are busy and the total, and returns the index to take; None
     /// (or an unsuitable one) leaves the claim to the orphan path.
+    #[allow(dead_code)] // called directly by unit tests
     pub(crate) fn claim_slot_with(
         &self,
         pick: impl FnOnce(&[(usize, &[u32], u64)], &[usize], usize) -> Option<usize>,
+    ) -> Option<usize> {
+        self.claim_slot_with_imgs(|free, busy, total| {
+            let plain: Vec<(usize, &[u32], u64)> =
+                free.iter().map(|(s, h, _, u)| (*s, *h, *u)).collect();
+            pick(&plain, busy, total)
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn claim_slot_with_imgs(
+        &self,
+        pick: impl FnOnce(&[(usize, &[u32], Option<&[u64]>, u64)], &[usize], usize) -> Option<usize>,
     ) -> Option<usize> {
         let mut guard = self.inner.lock().unwrap();
         let now = Instant::now();
@@ -2784,10 +2819,10 @@ impl EngineBus {
             }
         }
         let choice = {
-            let mut free: Vec<(usize, &[u32], u64)> = Vec::new();
+            let mut free: Vec<(usize, &[u32], Option<&[u64]>, u64)> = Vec::new();
             for (s, st) in guard.slot.iter().enumerate() {
                 if !st.busy {
-                    free.push((s, st.held.as_slice(), st.last_use));
+                    free.push((s, st.held.as_slice(), st.held_imgs.as_deref(), st.last_use));
                 }
             }
             if free.is_empty() {
@@ -2887,6 +2922,15 @@ impl EngineBus {
 
     /// A slot whose BDONE its own request read: free, holding `held`.
     pub(crate) fn release_done(&self, slot: usize, held: Vec<u32>) {
+        self.release_done_imgs(slot, held, Some(Vec::new()));
+    }
+
+    pub(crate) fn release_done_imgs(
+        &self,
+        slot: usize,
+        held: Vec<u32>,
+        held_imgs: Option<Vec<u64>>,
+    ) {
         let mut guard = self.inner.lock().unwrap();
         if let Some(st) = guard.slot.get_mut(slot) {
             st.busy = false;
@@ -2897,6 +2941,12 @@ impl EngineBus {
             st.orphan_since = None;
             st.held_stream.clear();
             st.tail.clear();
+            st.releasing_imgs = Some(Vec::new());
+            st.held_imgs = if held.is_empty() {
+                Some(Vec::new())
+            } else {
+                held_imgs
+            };
             st.held = held;
         }
         self.signal.notify_all();
@@ -2905,7 +2955,17 @@ impl EngineBus {
     /// A slot's consumer left (its `BSTOP` is the caller's to send): take over the bookkeeping.
     /// Any of its lines still queued are consumed here - with its BDONE among them the slot is
     /// free on the spot (`true`); otherwise the router frees it at the BDONE still to come.
+    #[allow(dead_code)] // called directly by unit tests
     pub(crate) fn begin_release(&self, slot: usize, stream: Vec<u32>) -> bool {
+        self.begin_release_imgs(slot, stream, Some(Vec::new()))
+    }
+
+    pub(crate) fn begin_release_imgs(
+        &self,
+        slot: usize,
+        stream: Vec<u32>,
+        held_imgs: Option<Vec<u64>>,
+    ) -> bool {
         let mut guard = self.inner.lock().unwrap();
         if slot >= guard.nslots {
             return true;
@@ -2914,6 +2974,7 @@ impl EngineBus {
         st.claimed = false;
         st.releasing = true;
         st.held_stream = stream;
+        st.releasing_imgs = held_imgs;
         let mut done = None;
         while let Some(line) = guard.q[slot].pop_front() {
             let head = line.split_whitespace().next().unwrap_or("");
@@ -4327,10 +4388,12 @@ impl StdioSubprocessEngine {
             groups: self.batch_groups(),
         };
         let is_stop = |t: u32| self.tok.is_stop_token(t) || req.stop_tokens.contains(&t);
-        client.admit(
+        let req_imgs = parse_req_img_keys(req);
+        client.admit_with_imgs(
             &cmd,
             frame.as_deref().map(|v| v.as_slice()),
             prompt,
+            req_imgs.as_deref(),
             slot_hint,
             reserve,
             yield_way,
@@ -4425,9 +4488,11 @@ impl StdioSubprocessEngine {
         } else {
             None
         };
-        let res = client.pump(
+        let req_imgs = parse_req_img_keys(req);
+        let res = client.pump_with_imgs(
             leg.slot,
             prompt,
+            req_imgs.as_deref(),
             &emitted,
             cancel,
             &mut |t| {
@@ -4555,6 +4620,7 @@ impl StdioSubprocessEngine {
         bus: &Arc<EngineBus>,
         sink: &StdinSink,
         prompt: &[u32],
+        prompt_imgs: Option<&[u64]>,
         cancel: &AtomicBool,
         slot: &mut Option<ProcGuard<'a>>,
     ) -> Result<usize, EngineError> {
@@ -4563,12 +4629,12 @@ impl StdioSubprocessEngine {
             sink,
             groups: self.batch_groups(),
         };
-        if let Some(s) = picker.try_pick(prompt) {
+        if let Some(s) = picker.try_pick_imgs(prompt, prompt_imgs) {
             return Ok(s);
         }
         std::mem::drop(slot.take());
         let s = loop {
-            if let Some(s) = picker.try_pick(prompt) {
+            if let Some(s) = picker.try_pick_imgs(prompt, prompt_imgs) {
                 break s;
             }
             if cancel.load(Ordering::Relaxed) {
@@ -5021,6 +5087,7 @@ impl Engine for StdioSubprocessEngine {
                     }
                 }
             } else {
+                let req_imgs = parse_req_img_keys(req);
                 let mut res = self.admit_slot(
                     &bus,
                     &sink,
@@ -5028,7 +5095,16 @@ impl Engine for StdioSubprocessEngine {
                     &prompt,
                     max_new,
                     slot_hint.take(),
-                    &mut || self.reserve_slot(&bus, &sink, &prompt, &cancel, &mut slot),
+                    &mut || {
+                        self.reserve_slot(
+                            &bus,
+                            &sink,
+                            &prompt,
+                            req_imgs.as_deref(),
+                            &cancel,
+                            &mut slot,
+                        )
+                    },
                     Some(&|| self.admit_yields_to(req, prompt.len(), yields)),
                     &cancel,
                     on_token,
@@ -5045,7 +5121,16 @@ impl Engine for StdioSubprocessEngine {
                         &prompt,
                         max_new,
                         None,
-                        &mut || self.reserve_slot(&bus, &sink, &prompt, &cancel, &mut slot),
+                        &mut || {
+                            self.reserve_slot(
+                                &bus,
+                                &sink,
+                                &prompt,
+                                req_imgs.as_deref(),
+                                &cancel,
+                                &mut slot,
+                            )
+                        },
                         Some(&|| self.admit_yields_to(req, prompt.len(), yields)),
                         &cancel,
                         on_token,
