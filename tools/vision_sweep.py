@@ -547,6 +547,27 @@ def cmd_report(args):
             elif ph == "conc-img2" and "conc-solo-img2" in solo_hashes:
                 par = "PASS" if last.get("reply_sha256") == solo_hashes["conc-solo-img2"] else "FAIL"
             print(f"| {ph} | {sz} | {f(ptok)} | {f(ctok)} | {f(tt)} | {f(tot)} | {f(vms)} | {par} |")
+        print("\n* `phase` - step in the batch matrix: `mt-*` tests interleaved multi-turn slot reuse "
+              "(Turn 1 image A, interleaved text, Turn 2 text-only, second interleave, Turn 2 with "
+              "new image B, and identical-text/dims image B collision check); `conc-*` tests cold "
+              "solo baselines against four staggered concurrent slots (two long texts plus two "
+              "distinct images, `cache_prompt=false`).")
+        print("* `size` - synthetic photo pixel dimensions (`text` for text-only interleaved or "
+              "concurrent text legs).")
+        print("* `prompt tok` - total prompt tokens reported by the server (`usage.prompt_tokens`), "
+              "including any cached prefix tokens.")
+        print("* `cached tok` - prefix tokens reused from KV/slot cache (`usage.prompt_tokens_details.cached_tokens`): "
+              "expected >0 on `mt-turn2-*` and 0 on `mt-collision` (distinct `img_keys` must miss).")
+        print("* `TTFT s` - client-measured time to first non-empty content or reasoning delta, "
+              "median across samples in that phase.")
+        print("* `total s` - client-measured end-to-end request duration from send to `[DONE]`, "
+              "median across samples in that phase.")
+        print("* `vision ms` - engine-reported `timings.vision_ms` (median): ~0 ms when cached/below "
+              "`resume`, single-image encode cost on `mt-turn2-img2` (imgA skipped), and row-cache "
+              "hit latency on `conc-img1`/`conc-img2` after their cold solo baselines.")
+        print("* `parity` - exact SHA-256 match of the full streamed reply (`reasoning_content` + "
+              "`content`) between each concurrent `BPREFILL` image leg (`conc-img1`/`conc-img2`) "
+              "and its greedy cold solo baseline (`conc-solo-img1`/`conc-solo-img2`).")
         if batch_summaries:
             bs = batch_summaries[-1]
             print(f"\nconcurrent 4-slot wall: {f(bs.get('conc_wall_s'))} s, "
