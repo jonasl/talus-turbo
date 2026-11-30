@@ -234,6 +234,7 @@ pub struct TkP4MtpView {
     pub n_src: *mut i64,
     pub ple_prev: *mut i32,
     pub ple_on: i32,
+    pub mrope_offset: i32,
     pub ple_ss: *mut c_void,
 }
 
@@ -2596,7 +2597,7 @@ impl RustMtp {
                 *st.add(2) = ((cell + 1) / 4) as i32;
                 *st.add(3) = (cell + 1) as i32;
                 for h in 0..nh {
-                    *v.h_pos.add(ti * nh + h) = cell as i32;
+                    *v.h_pos.add(ti * nh + h) = cell as i32 + v.mrope_offset;
                 }
             }
             let ok = hipMemcpyAsync(
@@ -2673,7 +2674,7 @@ impl RustMtp {
         *s.add(3) = (cell + 1) as i32;
         let nh = v.n_head as usize;
         for h in 0..nh {
-            *v.h_pos.add(row * nh + h) = cell as i32;
+            *v.h_pos.add(row * nh + h) = cell as i32 + v.mrope_offset;
         }
     }
 

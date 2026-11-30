@@ -673,6 +673,7 @@ typedef struct tk_qwen4exp_p4_mtp_view {
     double* ms_draft; double* ms_src; int64_t* rounds; int64_t* n_src;
     int32_t* ple_prev;         // the PLE session's [2] (null: no PLE)
     int32_t ple_on;
+    int32_t mrope_offset;
     void* ple_ss;
 } tk_qwen4exp_p4_mtp_view_t;
 

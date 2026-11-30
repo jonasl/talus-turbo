@@ -180,6 +180,7 @@ struct Qwen4expP4Access {
         const bool ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
         o->ple_prev = pss != nullptr ? pss->ple_prev : nullptr;
         o->ple_on = ple ? 1 : 0;
+        o->mrope_offset = m.mrope_offset_;
         o->ple_ss = pss;
         return 0;
     }

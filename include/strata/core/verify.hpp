@@ -209,6 +209,8 @@ public:
     bool commit_slot_prefixes(const int* keep, std::string& err);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
+    /// --vision + --batch: bank stride (in cells) in d_mrope; slot b reads bank b + 1, main/prefill reads bank 0.
+    void set_mrope_stride(int64_t stride) { mrope_stride_ = stride; if (next_) next_->set_mrope_stride(stride); }
 
     // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP
     // [base, base + S) is launched on ONE stage with its commit right behind it on the stage's stream (a batch window
@@ -530,6 +532,7 @@ private:
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    int64_t mrope_stride_ = 0;
     friend struct Qwen4expP4Access;   // ---- qwen4exp-p4: src/program/qwen4exp_p4.cpp hands the Rust host plane these members ----
     friend struct Qwen4expR2vAccess;   // ---- qwen4exp-r2v: src/program/qwen4exp_r2v.cpp (the Rust setup) ----
 };

@@ -3464,18 +3464,28 @@ static int qwen4exp_engine_main(int argc, char** argv) {
     strata::kernels::native_rope_set_enabled(o.native_rope);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
+    // With --batch > 0, bank 0 belongs to the main/prefill path (ss / sp) and bank b + 1 belongs to BSlot b,
+    // so concurrent BPREFILL and active image-slot batch_step() windows never overwrite each other's positions.
     int32_t* d_mrope = nullptr;
     std::vector<int32_t> mrope_host;
+    int64_t mrope_cells = 0;
+    int64_t mrope_banks = 1;
     if (o.vision) {
-        const int64_t cells = o.max_context + 64;
-        mrope_host.resize((size_t) cells * 3);
-        for (int64_t c = 0; c < cells; ++c)
+        mrope_cells = o.max_context + 64;
+        mrope_banks = o.batch > 0 ? (1 + (int64_t) o.batch) : 1;
+        mrope_host.resize((size_t) mrope_cells * 3);
+        for (int64_t c = 0; c < mrope_cells; ++c)
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-        if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
-            cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
-                cudaSuccess) {
+        if (cudaMalloc(&d_mrope, (size_t) mrope_banks * mrope_host.size() * sizeof(int32_t)) != cudaSuccess) {
             std::fprintf(stderr, "talus generate: cannot allocate the image position table\n");
             return 1;
+        }
+        for (int64_t bk = 0; bk < mrope_banks; ++bk) {
+            if (cudaMemcpy(d_mrope + (size_t) bk * mrope_host.size(), mrope_host.data(),
+                           mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                std::fprintf(stderr, "talus generate: cannot allocate the image position table\n");
+                return 1;
+            }
         }
         strata::kernels::mrope_table_set(d_mrope);
     }
@@ -3904,11 +3914,16 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
         // kernel its stage runs - set before any of its graphs is captured
         if (o.vision) {
-            if (cudaMalloc(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
-                cudaMemcpy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
-                    cudaSuccess) {
+            if (cudaMalloc(&st.mrope, (size_t) mrope_banks * mrope_host.size() * sizeof(int32_t)) != cudaSuccess) {
                 std::fprintf(stderr, "talus generate: layer split, CUDA%d: the image position table failed\n", st.dev);
                 return 1;
+            }
+            for (int64_t bk = 0; bk < mrope_banks; ++bk) {
+                if (cudaMemcpy(st.mrope + (size_t) bk * mrope_host.size(), mrope_host.data(),
+                               mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    std::fprintf(stderr, "talus generate: layer split, CUDA%d: the image position table failed\n", st.dev);
+                    return 1;
+                }
             }
             strata::kernels::mrope_table_set(st.mrope);
         }
@@ -5010,6 +5025,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 d->set_max_drafts(1);   // the first candidate verifies one proposal per slot
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
+                if (o.vision && o.batch > 0) d->set_mrope_offset((int32_t) ((b + 1) * mrope_cells));
                 slot_mtp.push_back(std::move(d));
             }
             if (!slot_mtp.empty()) {
@@ -8633,6 +8649,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
                 strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                if (o.vision) vk.set_mrope_stride(mrope_cells);
                 if (!vk.init_slots(ptrs, err)) {
                     std::fprintf(stderr, "talus serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
                     return 1;
@@ -10452,6 +10469,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
         const int64_t kImagePad = g.image_token_id;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
         bool mrope_identity = true;
+        std::vector<bool> mrope_slot_identity((size_t) std::max(o.batch, 0), true);
         bool rust_images_set = false;   // w3 rust-port S12-v: serve_ctx.set_images ran for the next begin_request
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
@@ -13064,6 +13082,38 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             kv_pool.release(*bslot_ss[0][(size_t) b]);
             pool_report();
         };
+        auto upload_mrope_bank = [&](int bank) -> bool {
+            if (d_mrope == nullptr || bank < 0 || (int64_t) bank >= mrope_banks) return true;
+            const size_t bank_elems = mrope_host.size();
+            const size_t bank_off = (size_t) bank * bank_elems;
+            bool ok = cudaMemcpy(d_mrope + bank_off, mrope_host.data(), bank_elems * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice) == cudaSuccess;
+            for (auto& st : stages) {
+                const strata::core::OnDevice on(st->dev);
+                cudaDeviceSynchronize();
+                ok = ok && cudaMemcpy(st->mrope + bank_off, mrope_host.data(), bank_elems * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            return ok;
+        };
+        auto copy_mrope_bank = [&](int src_bank, int dst_bank) -> bool {
+            if (d_mrope == nullptr || src_bank == dst_bank ||
+                src_bank < 0 || (int64_t) src_bank >= mrope_banks ||
+                dst_bank < 0 || (int64_t) dst_bank >= mrope_banks) return true;
+            const size_t bank_elems = mrope_host.size();
+            const size_t src_off = (size_t) src_bank * bank_elems;
+            const size_t dst_off = (size_t) dst_bank * bank_elems;
+            bool ok = cudaDeviceSynchronize() == cudaSuccess &&
+                      cudaMemcpy(d_mrope + dst_off, d_mrope + src_off, bank_elems * sizeof(int32_t),
+                                 cudaMemcpyDeviceToDevice) == cudaSuccess;
+            for (auto& st : stages) {
+                const strata::core::OnDevice on(st->dev);
+                ok = ok && cudaDeviceSynchronize() == cudaSuccess &&
+                           cudaMemcpy(st->mrope + dst_off, st->mrope + src_off, bank_elems * sizeof(int32_t),
+                                      cudaMemcpyDeviceToDevice) == cudaSuccess;
+            }
+            return ok;
+        };
         auto start_slot_prefill = [&](const std::string& cmd_line) -> bool {
             char* e1 = nullptr;
             const long slot_l = std::strtol(cmd_line.c_str() + 9, &e1, 10);
@@ -13142,21 +13192,29 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     return false;
                 }
             }
-            if (!mrope_identity) {
-                const int64_t cells = (int64_t) mrope_host.size() / 3;
-                for (int64_t c = 0; c < cells; ++c) {
-                    mrope_host[(size_t) c * 3] = (int32_t) c;
-                    mrope_host[(size_t) c * 3 + 1] = (int32_t) c;
-                    mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+            if (o.vision && (!mrope_identity || !mrope_slot_identity[(size_t) slot])) {
+                if (!mrope_identity) {
+                    const int64_t cells = (int64_t) mrope_host.size() / 3;
+                    for (int64_t c = 0; c < cells; ++c) {
+                        mrope_host[(size_t) c * 3] = (int32_t) c;
+                        mrope_host[(size_t) c * 3 + 1] = (int32_t) c;
+                        mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+                    }
+                    if (cudaDeviceSynchronize() != cudaSuccess || !upload_mrope_bank(0)) {
+                        std::printf("BPERR %d resetting mrope identity failed\n", slot);
+                        std::fflush(stdout);
+                        return false;
+                    }
+                    mrope_identity = true;
                 }
-                cudaDeviceSynchronize();
-                if (cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
-                               cudaMemcpyHostToDevice) != cudaSuccess) {
-                    std::printf("BPERR %d resetting mrope identity failed\n", slot);
-                    std::fflush(stdout);
-                    return false;
+                if (!mrope_slot_identity[(size_t) slot]) {
+                    if (!copy_mrope_bank(0, slot + 1)) {
+                        std::printf("BPERR %d resetting slot mrope identity failed\n", slot);
+                        std::fflush(stdout);
+                        return false;
+                    }
+                    mrope_slot_identity[(size_t) slot] = true;
                 }
-                mrope_identity = true;
             }
             if (nan_flush) {
                 nan_flush = false;
@@ -14525,22 +14583,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 cudaDeviceSynchronize();
                 tr("device idle");
                 // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
-                auto upload_mrope = [&]() -> bool {
-                    bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
-                                         cudaMemcpyHostToDevice) == cudaSuccess;
-                    for (auto& st : stages) {
-                        const strata::core::OnDevice on(st->dev);
-                        cudaDeviceSynchronize();
-                        ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
-                                              cudaMemcpyHostToDevice) == cudaSuccess;
-                    }
-                    return ok;
-                };
-                if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";
+                if (ve.empty() && !upload_mrope_bank(0)) ve = "the image position upload failed";
                 if (!ve.empty()) {
                     // leave the table as the identity so the next text request is untouched
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
-                    upload_mrope();
+                    upload_mrope_bank(0);
                     mrope_identity = true;
                     std::printf("ERR %s\n", ve.c_str());
                     std::fflush(stdout);
@@ -16804,6 +16851,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
                 const auto tc0 = Clock::now();
+                if (cont && o.vision) {
+                    const bool has_img = !live_imgs.empty();
+                    if (has_img || !mrope_slot_identity[(size_t) admit_slot]) {
+                        if (!copy_mrope_bank(0, admit_slot + 1)) {
+                            std::fprintf(stderr, "talus serve: batch admission mrope copy failed\n");
+                            cont = false;
+                        } else {
+                            mrope_slot_identity[(size_t) admit_slot] = !has_img;
+                        }
+                    }
+                }
                 if (cont && !copy_to_slot(admit_slot, live, true, err)) {
                     std::fprintf(stderr, "talus serve: batch admission failed: %s\n", err.c_str());
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
