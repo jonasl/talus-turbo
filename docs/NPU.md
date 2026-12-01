@@ -87,14 +87,14 @@ TALUS_NPU_DIR=./tools/npu ./build/talus-cli ...
 | `TALUS_NPU_KERNEL_NAME` | `GEMM_4096_2560_1024` (multi-`M`) / `MLIR_AIE` (legacy) | Override primary kernel name inside the `.xclbin` |
 | `TALUS_NPU_MIN_T` | `3584` | Minimum chunk token count `t_n` eligible for NPU offload (clamped `>= 128`) |
 | `TALUS_NPU_MAX_GROUPS` | `4` | Maximum NPU groups per chunk (`1..4`, up to `16384` tokens) |
-| `TALUS_NPU_QKV_SLICES` | `-1` (auto, starts at `2`) | Fixed number of `1024`-col slices (`0..10`, auto-tunes `0..3`) offloaded for GDN `attn_qkv` |
-| `TALUS_NPU_Z_SLICES` | `-1` (auto, starts at `2`) | Fixed number of `1024`-col slices (`0..6`, auto-tunes `0..3`) offloaded for GDN `attn_gate` (`z`) |
-| `TALUS_NPU_Q_SLICES` | `-1` (auto, starts at `4`) | Fixed number of `1024`-col slices (`0..12`, auto-tunes `0..6`) offloaded for QSA `attn_q` / `qwen35` `wq` / `glm` `wq_a` |
+| `TALUS_NPU_QKV_SLICES` | `-1` (defaults to `1`) | Fixed number of `1024`-col slices (`0..10`, auto-tunes `0..3` when `TALUS_NPU_AUTO_TUNE=1`) offloaded for GDN `attn_qkv` |
+| `TALUS_NPU_Z_SLICES` | `-1` (defaults to `1`) | Fixed number of `1024`-col slices (`0..6`, auto-tunes `0..3` when `TALUS_NPU_AUTO_TUNE=1`) offloaded for GDN `attn_gate` (`z`) |
+| `TALUS_NPU_Q_SLICES` | `-1` (defaults to `2`) | Fixed number of `1024`-col slices (`0..12`, auto-tunes `0..6` when `TALUS_NPU_AUTO_TUNE=1`) offloaded for QSA `attn_q` / `qwen35` `wq` / `glm` `wq_a` |
 | `TALUS_NPU_FFN_SLICES` | `-1` (auto) | Fixed number of `1024`-col slices offloaded for `qwen35` dense `ffn_gate`/`ffn_up` and `glm` `ffn` `gate`/`up` |
 | `TALUS_NPU_OUT_SLICES` | `0` | Opt-in `1024`-col slices (`0..2`) for `K=6144` `ssm_out`/`attn_output` when `K=6144` kernels are present |
 | `TALUS_NPU_ACT_F16` | `0` | `0` = BF16 activation staging (`talus_npu_encode_activations_bf16`) in `NpuPrefill`, `1` = FP16 (`talus_npu_encode_activations_f16`) |
 | `TALUS_NPU_SHEXP` | `1` | `1` = offload MoE `ffn_gate_shexp` + `ffn_up_shexp` with fused SwiGLU, `0` = GPU |
-| `TALUS_NPU_AUTO_TUNE` | `1` | Dynamically adjusts `qkv_slices`, `z_slices`, and `q_slices` per token-length bucket based on `host_wait_us_total` |
+| `TALUS_NPU_AUTO_TUNE` | `0` | Opt-in (`1`) dynamic adjustment of `qkv_slices`, `z_slices`, and `q_slices` per token-length bucket based on `host_wait_us_total` (off by default for deterministic greedy outputs and zero cold-start slice drift) |
 | `TALUS_NPU_ISOLATE` | `0` | `0` = zero-copy `hipHostMallocMapped` shared BO, `1` = private XRT BO + `CopyPool` |
 | `TALUS_NPU_KEEPALIVE` | `1` | Idle-gated 2s heartbeat (fires for 5s after last NPU submit to avoid `D3hot` wakeups between chunks without stealing decode bandwidth; `0` = off) |
 | `TALUS_NPU_HW_WAIT` | `0` | `1` = use `hipStreamWaitValue32` on mapped completion counter when supported |
@@ -127,7 +127,7 @@ TALUS_NPU_DIR=./tools/npu ./build/talus-cli ...
 Both the Rust (`TALUS_FN_RUST=1`) and C++ (`TALUS_FN_RUST=0`) prompt paths integrate `PrefillNpu` at the same model seams (`n_embd = 2560`):
 
 - **Multi-`M` tile planning & GPU-tail hybrid dispatch (`PlanGroups`)**: When `talus_npu_aie2p.xclbin` is loaded, `PlanGroups` selects from `M = 4096, 2048, 1024, 512, 256, 128` per group for `K=2560` (and `4096, 2048, 1024, 512` for `K=6144`/`5120`/`2048`, up to `TALUS_NPU_MAX_GROUPS = 4`) to minimize padding overhead. On the Rust `prefill.rs` path (`npu_rows_out`), trailing remainders smaller than `min(TALUS_NPU_MIN_T, kGpuTailThreshold)` are dispatched to the GPU (`gemm_native` / `native_proj`); persistent `PleWorker` and `IssuerWorker` threads plus cached expert-stream templates (`TmplExpert`, `res_snapshot`, `cached_seq`) avoid per-chunk thread spawns and 24K-entry rebuilds.
-- **Per-bucket adaptive slice tuning**: `PrefillNpu` tracks `host_wait_us_total` independently across three token-length buckets (`< 1536`, `1536..3583`, `>= 3584`) and dynamically adjusts `qkv_slices`, `z_slices`, `q_slices`, and (when `K=6144` kernels are loaded) `out_slices`.
+- **Per-bucket slice tuning (`TALUS_NPU_AUTO_TUNE=1`)**: `PrefillNpu` defaults to fixed steady-state slices (`qkv=1`, `z=1`, `q=2`, `out=0`) for deterministic greedy outputs and zero cold-start drift; when `TALUS_NPU_AUTO_TUNE=1` is set, it tracks `host_wait_us_total` independently across three token-length buckets (`< 1536`, `1536..3583`, `>= 3584`) and dynamically adjusts `qkv_slices`, `z_slices`, `q_slices`, and (when `K=6144` kernels are loaded) `out_slices`.
 
 1. **GDN layers (36 of 48 layers) — `attn_qkv.weight` (width `10240`) + `attn_gate.weight` (`z`, width `6144`)**:
    - **Phase 1 (`StartGdnQkv` / `FinishGdnQkv`)**: Trailing `qkv_slices` (`1024` cols each) of `attn_qkv` are submitted to NPU (`C` pool slots `6..15`) while GPU computes the remaining `qkv_gpu_cols` columns of `attn_qkv`, `ssm_alpha`, `ssm_beta`, and `gdn_gates` (plus any `< 384`-token tail on Rust). Before `gdn_conv`, `FinishGdnQkv` waits for NPU and decodes the trailing `qkv` columns into `m.qkv`.

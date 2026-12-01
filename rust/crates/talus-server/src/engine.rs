@@ -4478,6 +4478,7 @@ impl StdioSubprocessEngine {
         prompt: &[u32],
         emitted_before: usize,
         pulls: usize,
+        pull_immediately: bool,
         cancel: &Arc<AtomicBool>,
         on_token: &mut dyn FnMut(u32, Option<TokenLogprob>) -> bool,
     ) -> Result<SlotOutcome, EngineError> {
@@ -4508,7 +4509,7 @@ impl StdioSubprocessEngine {
             None
         };
         let req_imgs = parse_req_img_keys(req);
-        let res = client.pump_with_imgs(
+        let res = client.pump_with_imgs_mode(
             leg.slot,
             prompt,
             req_imgs.as_deref(),
@@ -4522,6 +4523,7 @@ impl StdioSubprocessEngine {
                 }
             },
             pull_back.as_deref(),
+            pull_immediately,
         )?;
         let timings = self.slot_timings(&leg, res.produced, res.decode_ms, &res.finish, cancel)?;
         // The hand-over reads as one only if the engine ended the window the pull-back
@@ -5270,6 +5272,7 @@ impl Engine for StdioSubprocessEngine {
                 &prompt,
                 emitted_total,
                 pulls,
+                use_slot_prefill,
                 &cancel,
                 on_token,
             );

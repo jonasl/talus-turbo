@@ -150,9 +150,9 @@ struct PrefillNpu::Impl {
     bool auto_tune{true};
 
     struct TuneBucket {
-        uint32_t qkv_slices{2};
-        uint32_t z_slices{2};
-        uint32_t q_slices{4};
+        uint32_t qkv_slices{1};
+        uint32_t z_slices{1};
+        uint32_t q_slices{2};
         uint32_t out_slices{1};
         double qkv_wait_us{0.0};
         int qkv_samples{0};
@@ -606,7 +606,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     m.q_slices_cfg = EnvInt("TALUS_NPU_Q_SLICES", -1);
     m.out_slices_cfg = EnvInt("TALUS_NPU_OUT_SLICES", 0);
     m.shexp_on = EnvInt("TALUS_NPU_SHEXP", 1) != 0;
-    m.auto_tune = EnvInt("TALUS_NPU_AUTO_TUNE", 1) != 0;
+    m.auto_tune = EnvInt("TALUS_NPU_AUTO_TUNE", 0) != 0;
 
     for (auto& b : m.buckets) {
         if (m.qkv_slices_cfg >= 0) {

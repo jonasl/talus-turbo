@@ -604,9 +604,40 @@ impl<'a> BatchClient<'a> {
         on_token: &mut dyn FnMut(u32) -> bool,
         pull_back: PullBackRef<'_>,
     ) -> Result<Pumped, EngineError> {
+        self.pump_with_imgs_mode(
+            slot,
+            prompt,
+            prompt_imgs,
+            emitted,
+            cancel,
+            on_token,
+            pull_back,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pump_with_imgs_mode(
+        &self,
+        slot: usize,
+        prompt: &[u32],
+        prompt_imgs: Option<&[u64]>,
+        emitted: &[u32],
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+        pull_back: PullBackRef<'_>,
+        pull_immediately: bool,
+    ) -> Result<Pumped, EngineError> {
         let mut stop_sent = false;
         let mut pulled_back = false;
         let mut emitted: Vec<u32> = emitted.to_vec();
+        if pull_immediately
+            && !emitted.is_empty()
+            && pull_back.as_ref().is_some_and(|f| f(&emitted))
+        {
+            self.sink.send(&format!("BSTOP {slot}"), None)?;
+            pulled_back = true;
+        }
         loop {
             match self.bus.recv_slot(slot, SLOT_TICK)? {
                 BusLine::TimedOut => {

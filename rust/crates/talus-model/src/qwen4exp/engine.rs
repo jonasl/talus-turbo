@@ -2838,6 +2838,7 @@ unsafe extern "C" fn cb_run_serve_loop(
             pcie_frac: parsed.pcie_frac,
             spec_min_p: parsed.spec_min_p,
             aux_cpus: parsed.aux_cpus,
+            ignore_eos: i32::from(parsed.req_ignore_eos),
         };
 
         let mut resume = 0i64;

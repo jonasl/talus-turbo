@@ -11167,7 +11167,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 int k_acc = 1;
                 if (batch_mtp) {
                     for (int j = 0; j < nr - 1; ++j) {
-                        const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + j]) != o.eos_ids.end();
+                        const bool eos = !sl.pf_ignore_eos &&
+                            std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + j]) != o.eos_ids.end();
                         if (eos || sl.stop || sl.produced + k_acc + 1 > sl.max_new || sl.p + k_acc + 1 > o.max_context) break;
                         if (outb[i + j] != tok[i + j + 1]) break;
                         ++k_acc;
@@ -11211,7 +11212,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.ids.push_back(tok[first[t] + j]);
                     std::printf("BT %d %d\n", b, (int) y);
                     ++sl.produced;
-                    const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                    const bool eos = !sl.pf_ignore_eos &&
+                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
@@ -11553,7 +11555,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::printf("BT %d %d\n", gi * GS + t, (int) y);
                     ++sl.produced;
                     ++bt_rows;
-                    const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                    const bool eos = !sl.pf_ignore_eos &&
+                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     sl.ids.push_back(sl.x);
@@ -11719,6 +11722,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::thread adapt_thr;
                 bool adapt_ok = true;
                 strata::kernels::SamplerParams req_sp{};
+                bool req_ignore_eos = false;
                 int32_t last_out_tok = 0;
             } rreq;
 
@@ -12614,6 +12618,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 req_sp.penalty_present = sampling->penalty_present;
                 req_sp.counter = 0;
                 rreq.req_sp = req_sp;
+                rreq.req_ignore_eos = sampling->ignore_eos != 0;
                 rreq.last_out_tok = 0;
                 std::vector<float> req_bias;
                 if (bias != nullptr && n_bias > 0) req_bias.assign(bias, bias + n_bias);
@@ -12994,6 +12999,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         sl.p = p_end;
                         sl.produced = 1;
                         sl.max_new = admit_max_new;
+                        sl.pf_ignore_eos = rreq.req_ignore_eos;
                         sl.t0 = Clock::now();
                         sl.ids = live;
                         if (batch_mtp) {
@@ -18187,6 +18193,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.p = p;
                     sl.produced = 1;
                     sl.max_new = admit_max_new;
+                    sl.pf_ignore_eos = req_ignore_eos;
                     sl.t0 = Clock::now();
                     sl.ids = live;
                     if (batch_mtp) {

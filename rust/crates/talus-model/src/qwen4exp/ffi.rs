@@ -101,6 +101,7 @@ pub struct TkQwen4ExpReqSampling {
     pub pcie_frac: c_double,
     pub spec_min_p: c_double,
     pub aux_cpus: i32,
+    pub ignore_eos: i32,
 }
 
 #[repr(C)]

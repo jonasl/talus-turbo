@@ -212,6 +212,7 @@ typedef struct tk_qwen4exp_req_sampling {
     double pcie_frac;
     double spec_min_p;
     int32_t aux_cpus;
+    int32_t ignore_eos;
 } tk_qwen4exp_req_sampling_t;
 
 // Run the Flash-Next (qwen4exp) engine driven by the Rust host callbacks.
