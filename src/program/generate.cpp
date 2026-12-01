@@ -11360,9 +11360,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::condition_variable cv;
             std::thread thr;
             bool quit = false;
-            bool active = false;
+            std::atomic<bool> active{false};
             bool running = false;
+            bool force_step = false;
             std::atomic<bool> err{false};
+            std::atomic<uint64_t> seq{0};
 
             void start(const std::function<bool()>& step_fn, const std::function<bool()>& batch_on_fn,
                        std::atomic<double>& share_ref, std::mutex& batch_mu_ref, bool& in_prompt_read_ref) {
@@ -11371,13 +11373,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         const strata::core::OnDevice on_dev(0);
                         std::unique_lock<std::mutex> lk(mu);
                         for (;;) {
-                            cv.wait(lk, [&] { return quit || active; });
+                            cv.wait(lk, [&] { return quit || active.load(std::memory_order_relaxed); });
                             if (quit) break;
                             running = true;
-                            while (!quit && active) {
+                            while (!quit && active.load(std::memory_order_relaxed)) {
                                 const double share = share_ref.load(std::memory_order_acquire);
-                                if (share <= 0.0) {
-                                    cv.wait_for(lk, std::chrono::milliseconds(5), [&] { return quit || !active; });
+                                if (share <= 0.0 && !force_step) {
+                                    cv.wait_for(lk, std::chrono::milliseconds(5),
+                                                [&] { return quit || !active.load(std::memory_order_relaxed) || force_step; });
                                     continue;
                                 }
                                 lk.unlock();
@@ -11394,20 +11397,25 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                     }
                                 }
                                 lk.lock();
+                                force_step = false;
                                 if (!bok) {
                                     err.store(true, std::memory_order_release);
-                                    active = false;
+                                    active.store(false, std::memory_order_release);
+                                    cv.notify_all();
                                     break;
                                 }
                                 if (!ran) {
-                                    active = false;
+                                    active.store(false, std::memory_order_release);
+                                    cv.notify_all();
                                     break;
                                 }
+                                seq.fetch_add(1, std::memory_order_release);
+                                cv.notify_all();
                                 const double dt_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
-                                if (share < 0.5 && dt_ms > 0.0 && !quit && active) {
+                                if (share < 0.5 && dt_ms > 0.0 && !quit && active.load(std::memory_order_relaxed) && !force_step) {
                                     const double rem_ms = std::min(500.0, dt_ms * (1.0 - share) / share);
                                     cv.wait_for(lk, std::chrono::microseconds((int64_t) (rem_ms * 1000.0)),
-                                                [&] { return quit || !active; });
+                                                [&] { return quit || !active.load(std::memory_order_relaxed) || force_step; });
                                 }
                             }
                             running = false;
@@ -11417,14 +11425,30 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 std::lock_guard<std::mutex> lk(mu);
                 err.store(false, std::memory_order_release);
-                active = true;
+                force_step = false;
+                active.store(true, std::memory_order_release);
                 cv.notify_all();
+            }
+
+            void yield_point(void* cs) {
+                if (!active.load(std::memory_order_acquire)) return;
+                (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cs));
+                std::unique_lock<std::mutex> lk(mu);
+                if (!active.load(std::memory_order_acquire)) return;
+                const uint64_t s0 = seq.load(std::memory_order_acquire);
+                force_step = true;
+                cv.notify_all();
+                cv.wait_for(lk, std::chrono::milliseconds(400), [&] {
+                    return quit || !active.load(std::memory_order_relaxed) ||
+                           seq.load(std::memory_order_acquire) > s0;
+                });
             }
 
             void stop() {
                 if (!thr.joinable()) return;
                 std::unique_lock<std::mutex> lk(mu);
-                active = false;
+                active.store(false, std::memory_order_release);
+                force_step = false;
                 cv.notify_all();
                 cv.wait(lk, [&] { return !running; });
             }
@@ -11434,12 +11458,36 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     quit = true;
-                    active = false;
+                    active.store(false, std::memory_order_release);
                     cv.notify_all();
                 }
                 thr.join();
             }
         } ov_worker;
+        const int prefill_yield_layers = [] {
+            const char* v = std::getenv("TALUS_PREFILL_YIELD_LAYERS");
+            return v != nullptr ? std::atoi(v) : 4;
+        }();
+        struct LayerYieldGuard {
+            OverlapWorker* ov;
+            int every;
+            bool installed = false;
+            static void cb(void* u, void* cs, int32_t layer, int32_t n_layers) {
+                auto* self = static_cast<LayerYieldGuard*>(u);
+                if (!self || self->every <= 0 || ((layer + 1) % self->every) != 0 || (layer + 1) >= n_layers)
+                    return;
+                self->ov->yield_point(cs);
+            }
+            LayerYieldGuard(OverlapWorker* w, int k, bool on) : ov(w), every(k) {
+                if (on && every > 0) {
+                    tk_qwen4exp_p2_set_layer_yield(&LayerYieldGuard::cb, this);
+                    installed = true;
+                }
+            }
+            ~LayerYieldGuard() {
+                if (installed) tk_qwen4exp_p2_set_layer_yield(nullptr, nullptr);
+            }
+        };
         // ---- --batch-groups: the slot groups pipelined through the stages (--batch-groups G > 1 with a layer split)
         const int n_pipe = (int) stages.size() + 1;
         const bool piped = o.batch > 0 && o.batch_groups > 1 && n_pipe > 1;
@@ -11885,7 +11933,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     }
                 } og{ov_worker, ov};
                 if (ov) ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read);
-                const bool ok = sp.run(cur.data() + a0, b0 - a0, a0, e);
+                const bool ok = [&] {
+                    LayerYieldGuard ly(&ov_worker, prefill_yield_layers, ov);
+                    return sp.run(cur.data() + a0, b0 - a0, a0, e);
+                }();
                 if (ov) {
                     ov_worker.stop();
                     if (ov_worker.err.load(std::memory_order_acquire)) {
@@ -13968,7 +14019,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read);
                 }
                 std::string rerr;
-                const bool ok = sp.run(sl.pf_ids.data() + at, to - at, at, rerr);
+                const bool ok = [&] {
+                    LayerYieldGuard ly(&ov_worker, prefill_yield_layers, overlap_active);
+                    return sp.run(sl.pf_ids.data() + at, to - at, at, rerr);
+                }();
                 if (overlap_active) ov_worker.stop();
                 if (overlap_active && ov_worker.err.load(std::memory_order_acquire)) {
                     if (out_read_at) *out_read_at = sl.pf_read_at;
@@ -15214,7 +15268,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
 
             std::string rerr;
-            const bool ok = sp.run(sl.pf_ids.data() + sl.pf_read_at, to - sl.pf_read_at, sl.pf_read_at, rerr);
+            const bool ok = [&] {
+                LayerYieldGuard ly(&ov_worker, prefill_yield_layers, overlap_active);
+                return sp.run(sl.pf_ids.data() + sl.pf_read_at, to - sl.pf_read_at, sl.pf_read_at, rerr);
+            }();
             if (overlap_active) ov_worker.stop();
             if (overlap_active && ov_worker.err.load(std::memory_order_acquire)) return false;
 

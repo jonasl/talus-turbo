@@ -953,4 +953,21 @@ void tk_qwen4exp_p2_npu_end_chunk(void) {
 #endif
 }
 
+namespace {
+std::atomic<tk_qwen4exp_p2_layer_yield_fn> g_layer_yield_cb{nullptr};
+std::atomic<void*> g_layer_yield_user{nullptr};
+}  // namespace
+
+void tk_qwen4exp_p2_set_layer_yield(tk_qwen4exp_p2_layer_yield_fn cb, void* user) {
+    g_layer_yield_user.store(user, std::memory_order_relaxed);
+    g_layer_yield_cb.store(cb, std::memory_order_release);
+}
+
+void tk_qwen4exp_p2_layer_yield(void* cs, int32_t layer, int32_t n_layers) {
+    auto cb = g_layer_yield_cb.load(std::memory_order_acquire);
+    if (cb != nullptr) {
+        cb(g_layer_yield_user.load(std::memory_order_relaxed), cs, layer, n_layers);
+    }
+}
+
 }  // extern "C"

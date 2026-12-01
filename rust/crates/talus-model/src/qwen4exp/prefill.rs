@@ -1294,6 +1294,14 @@ struct NpuFfi {
     end_chunk: unsafe extern "C" fn(),
 }
 
+fn layer_yield_fn() -> Option<unsafe extern "C" fn(*mut c_void, c_int, c_int)> {
+    static F: OnceLock<Option<unsafe extern "C" fn(*mut c_void, c_int, c_int)>> = OnceLock::new();
+    *F.get_or_init(|| unsafe {
+        let lib = talus_kernels_sys::LibTalusKernels::load_default().ok()?;
+        lib.resolve_symbol("tk_qwen4exp_p2_layer_yield").ok()
+    })
+}
+
 fn npu_ffi() -> Option<&'static NpuFfi> {
     static F: OnceLock<Option<NpuFfi>> = OnceLock::new();
     F.get_or_init(|| unsafe {
@@ -3676,6 +3684,11 @@ unsafe fn run_chunks(
                         format!("prefill_p{p0}_l{l:02}_R")
                     };
                     dump(&tag, l as i32);
+                }
+            }
+            if t_n >= 1024 {
+                if let Some(ly) = layer_yield_fn() {
+                    (ly)(cs, l as c_int, le as c_int);
                 }
             }
         }

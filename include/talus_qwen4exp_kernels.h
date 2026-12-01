@@ -2009,6 +2009,9 @@ int tk_qwen4exp_p2_npu_moe_shexp_start(void* cs, void* gemm, int64_t layer, cons
                                        int64_t* npu_rows_out);
 int tk_qwen4exp_p2_npu_moe_shexp_finish(void* cs, uint16_t* sh_h_dev, int64_t t_n);
 void tk_qwen4exp_p2_npu_end_chunk(void);
+typedef void (*tk_qwen4exp_p2_layer_yield_fn)(void* user, void* cs, int32_t layer, int32_t n_layers);
+void tk_qwen4exp_p2_set_layer_yield(tk_qwen4exp_p2_layer_yield_fn cb, void* user);
+void tk_qwen4exp_p2_layer_yield(void* cs, int32_t layer, int32_t n_layers);
 // ---- qwen4exp-p2 end ----
 
 // ---- qwen4exp-r1 begin ----
