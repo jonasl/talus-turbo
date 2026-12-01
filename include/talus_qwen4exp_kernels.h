@@ -1180,6 +1180,7 @@ int tk_qwen4exp_p3_qsa_block_scores(const void* g, void* ss, int64_t qi, const f
 int tk_qwen4exp_p3_qsa_block_topk(const void* g, const float* scores, const int32_t* steps, int64_t n, int64_t max_blocks, int64_t cap, int32_t* sel, void* s);
 int tk_qwen4exp_p3_qsa_kv_resolve(const void* g, void* ss, int64_t qi, const int32_t* sel, const int32_t* steps, int64_t n, int64_t cap, void* s);
 int tk_qwen4exp_p3_qsa_attn(const void* g, void* ss, int64_t qi, const float* q, const int32_t* sel, const int32_t* steps, int64_t cap, float* scratch, float* attn, int64_t n, void* s);
+int tk_qwen4exp_p3_qsa_attn_shared(const void* g, void* ss, int64_t qi, const float* q, const int32_t* sel, const int32_t* steps, int64_t cap, float* scratch, float* attn, int64_t n, void* s);
 int tk_qwen4exp_p3_qsa_gate(const float* attn, const float* qfull, float* out, int rows, int head_dim, int native, const void* g, void* s);
 int tk_qwen4exp_p3_router_top10_multi(const float* logits, int32_t* ids, float* w, int n, void* s);
 int tk_qwen4exp_p3_moe_route_row(const void* wt, const void* g, void* ss, int64_t layer, int64_t k, const float* x, float* logits, int32_t* ids, float* w, void* s);

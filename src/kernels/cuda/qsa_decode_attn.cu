@@ -699,47 +699,112 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_shared_kernel(const float*
     const int hd = head_of_lane(lane);
 #endif
 
-    // Score phase: load K once per cell, dot against all K query rows (q via __ldg, L2-resident).
-    for (int c = warp; c < CHUNK; c += WARPS) {
-        if (c >= n_here || srow[c] < 0) {
-            if (lane < G) {
+    // Score phase: load K once per cell (4 cells batched per warp step), dot against all K query rows.
+    constexpr int kScoreNC = 4;
+    for (int i = 0; i < CHUNK / WARPS; i += kScoreNC) {
+        int cc[kScoreNC];
+        bool all_ok = true;
 #pragma unroll
-                for (int qi = 0; qi < K; ++qi) spt[qi][c][lane] = -FLT_MAX;
-            }
-            continue;
+        for (int j = 0; j < kScoreNC; ++j) {
+            cc[j] = warp + WARPS * (i + j);
+            all_ok = all_ok && cc[j] < n_here && srow[cc[j]] >= 0;
         }
-        float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
-        const uint8_t m = smask[c];
-        for (int qi = 0; qi < K; ++qi) {
-            if (!(m & (1u << qi))) {
-                if (lane < G) spt[qi][c][lane] = -FLT_MAX;
-            } else {
+        if (all_ok) {
+            float kk[kScoreNC][8];
+            uint8_t m[kScoreNC];
+#pragma unroll
+            for (int j = 0; j < kScoreNC; ++j) {
+                load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
+                m[j] = smask[cc[j]];
+            }
+            for (int qi = 0; qi < K; ++qi) {
+                const uint8_t qbit = (uint8_t) (1u << qi);
+                bool any_q = false;
+#pragma unroll
+                for (int j = 0; j < kScoreNC; ++j) any_q = any_q || ((m[j] & qbit) != 0);
+                if (!any_q) {
+                    if (lane < G) {
+#pragma unroll
+                        for (int j = 0; j < kScoreNC; ++j) spt[qi][cc[j]][lane] = -FLT_MAX;
+                    }
+                    continue;
+                }
                 const float* q_qi = q + (size_t) qi * (size_t) (n_kv_heads * G) * HD + (size_t) (kvh * G) * HD;
-#if defined(STRATA_ATTN_PRE75_BUILT)
-                float part[16];
+                float pp[kScoreNC][16];
 #pragma unroll
                 for (int h = 0; h < G; ++h) {
                     const float4 qa = __ldg(reinterpret_cast<const float4*>(&q_qi[h * HD + lane * 8]));
                     const float4 qb = __ldg(reinterpret_cast<const float4*>(&q_qi[h * HD + lane * 8 + 4]));
-                    part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
-                              k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+#pragma unroll
+                    for (int j = 0; j < kScoreNC; ++j) {
+                        pp[j][h] = kk[j][0] * qa.x + kk[j][1] * qa.y + kk[j][2] * qa.z + kk[j][3] * qa.w +
+                                   kk[j][4] * qb.x + kk[j][5] * qb.y + kk[j][6] * qb.z + kk[j][7] * qb.w;
+                    }
                 }
 #pragma unroll
-                for (int h = G; h < 16; ++h) part[h] = 0.0f;
-                const float sj = reduce12<kUseDpp>(part, lane);
-                if ((lane & 1) == 0 && hd < G) spt[qi][c][hd] = sj * scale;
+                for (int j = 0; j < kScoreNC; ++j) {
+                    if (!(m[j] & qbit)) {
+                        if (lane < G) spt[qi][cc[j]][lane] = -FLT_MAX;
+                    } else {
+#if defined(STRATA_ATTN_PRE75_BUILT)
+#pragma unroll
+                        for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
+                        const float sj = reduce12<kUseDpp>(pp[j], lane);
+                        if ((lane & 1) == 0 && hd < G) spt[qi][cc[j]][hd] = sj * scale;
 #else
 #pragma unroll
-                for (int h = 0; h < G; ++h) {
-                    const float4 qa = __ldg(reinterpret_cast<const float4*>(&q_qi[h * HD + lane * 8]));
-                    const float4 qb = __ldg(reinterpret_cast<const float4*>(&q_qi[h * HD + lane * 8 + 4]));
-                    float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
-                              k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
-                    s = warp_sum(s);
-                    if (lane == 0) spt[qi][c][h] = s * scale;
-                }
+                        for (int h = 0; h < G; ++h) {
+                            const float sj = warp_sum(pp[j][h]);
+                            if (lane == 0) spt[qi][cc[j]][h] = sj * scale;
+                        }
 #endif
+                    }
+                }
+            }
+        } else {
+            for (int j = 0; j < kScoreNC; ++j) {
+                const int c = cc[j];
+                if (c >= n_here || srow[c] < 0) {
+                    if (lane < G) {
+#pragma unroll
+                        for (int qi = 0; qi < K; ++qi) spt[qi][c][lane] = -FLT_MAX;
+                    }
+                    continue;
+                }
+                float k8[8];
+                load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+                const uint8_t m = smask[c];
+                for (int qi = 0; qi < K; ++qi) {
+                    if (!(m & (1u << qi))) {
+                        if (lane < G) spt[qi][c][lane] = -FLT_MAX;
+                    } else {
+                        const float* q_qi = q + (size_t) qi * (size_t) (n_kv_heads * G) * HD + (size_t) (kvh * G) * HD;
+#if defined(STRATA_ATTN_PRE75_BUILT)
+                        float part[16];
+#pragma unroll
+                        for (int h = 0; h < G; ++h) {
+                            const float4 qa = __ldg(reinterpret_cast<const float4*>(&q_qi[h * HD + lane * 8]));
+                            const float4 qb = __ldg(reinterpret_cast<const float4*>(&q_qi[h * HD + lane * 8 + 4]));
+                            part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                                      k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+                        }
+#pragma unroll
+                        for (int h = G; h < 16; ++h) part[h] = 0.0f;
+                        const float sj = reduce12<kUseDpp>(part, lane);
+                        if ((lane & 1) == 0 && hd < G) spt[qi][c][hd] = sj * scale;
+#else
+#pragma unroll
+                        for (int h = 0; h < G; ++h) {
+                            const float4 qa = __ldg(reinterpret_cast<const float4*>(&q_qi[h * HD + lane * 8]));
+                            const float4 qb = __ldg(reinterpret_cast<const float4*>(&q_qi[h * HD + lane * 8 + 4]));
+                            float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                                      k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+                            s = warp_sum(s);
+                            if (lane == 0) spt[qi][c][h] = s * scale;
+                        }
+#endif
+                    }
+                }
             }
         }
     }
@@ -1040,8 +1105,10 @@ uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
     return (uint64_t) chunks * (uint64_t) s.n_head * (HD + 2) + 64;
 }
 
+constexpr int kSharedLaunchMaxQ = 4;
+
 uint64_t qsa_decode_attn_shared_scratch_floats(int64_t max_q, int64_t cap, const QsaShapes& s) {
-    const int64_t mq = max_q < 1 ? 1 : (max_q > kSharedMaxQ ? kSharedMaxQ : max_q);
+    const int64_t mq = max_q < 1 ? 1 : (max_q > kSharedLaunchMaxQ ? kSharedLaunchMaxQ : max_q);
     const uint64_t max_u = (uint64_t) mq * (uint64_t) cap;
     const uint64_t hdr = 64 + ((max_u + 63) & ~63ull) + ((((max_u + 3) / 4) + 63) & ~63ull);
     const uint64_t max_chunks = (max_u + CHUNK - 1) / CHUNK;
@@ -1056,9 +1123,9 @@ void qsa_decode_attn_shared(const float* q, const QsaAttnPools& pools, const int
         qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, 1, stream);
         return;
     }
-    if (n_q > kSharedMaxQ) {
-        for (int64_t off = 0; off < n_q; off += kSharedMaxQ) {
-            const int64_t cur = std::min<int64_t>(kSharedMaxQ, n_q - off);
+    if (n_q > kSharedLaunchMaxQ) {
+        for (int64_t off = 0; off < n_q; off += kSharedLaunchMaxQ) {
+            const int64_t cur = std::min<int64_t>(kSharedLaunchMaxQ, n_q - off);
             qsa_decode_attn_shared(q + (size_t) off * (size_t) s.n_head * HD, pools, ids + (size_t) off * cap,
                                    steps + (size_t) off * kStepCount, cap, s, scratch,
                                    attn + (size_t) off * (size_t) s.n_head * HD, cur, stream);
@@ -1112,16 +1179,7 @@ void qsa_decode_attn_shared(const float* q, const QsaAttnPools& pools, const int
     };
     if (n_q == 2) launch_chunks(std::integral_constant<int, 2>{});
     else if (n_q == 3) launch_chunks(std::integral_constant<int, 3>{});
-    else if (n_q == 4) launch_chunks(std::integral_constant<int, 4>{});
-    else if (n_q == 5) launch_chunks(std::integral_constant<int, 5>{});
-    else {
-        // 6..8: split into two <=4 shared calls (reusing the same scratch sequentially)
-        qsa_decode_attn_shared(q, pools, ids, steps, cap, s, scratch, attn, 4, stream);
-        qsa_decode_attn_shared(q + (size_t) 4 * (size_t) s.n_head * HD, pools, ids + (size_t) 4 * cap,
-                               steps + (size_t) 4 * kStepCount, cap, s, scratch,
-                               attn + (size_t) 4 * (size_t) s.n_head * HD, n_q - 4, stream);
-        return;
-    }
+    else launch_chunks(std::integral_constant<int, 4>{});
 
     attn_merge_shared_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
         part_acc, part_m, part_l, u_n_dev, n_chunks, attn, stride);

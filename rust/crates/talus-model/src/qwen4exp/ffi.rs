@@ -1263,6 +1263,7 @@ p3_fns! {
     qsa_block_topk: fn(*const c_void, *const f32, *const i32, i64, i64, i64, *mut i32, S) -> c_int;
     qsa_kv_resolve: fn(*const c_void, *mut c_void, i64, *const i32, *const i32, i64, i64, S) -> c_int;
     qsa_attn: fn(*const c_void, *mut c_void, i64, *const f32, *const i32, *const i32, i64, *mut f32, *mut f32, i64, S) -> c_int;
+    qsa_attn_shared: fn(*const c_void, *mut c_void, i64, *const f32, *const i32, *const i32, i64, *mut f32, *mut f32, i64, S) -> c_int;
     qsa_gate: fn(*const f32, *const f32, *mut f32, c_int, c_int, c_int, *const c_void, S) -> c_int;
     router_top10_multi: fn(*const f32, *mut i32, *mut f32, c_int, S) -> c_int;
     moe_route_row: fn(*const c_void, *const c_void, *mut c_void, i64, i64, *const f32, *mut f32, *mut i32, *mut f32, S) -> c_int;

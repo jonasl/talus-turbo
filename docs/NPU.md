@@ -97,7 +97,7 @@ TALUS_NPU_DIR=./tools/npu ./build/talus-cli ...
 | `TALUS_NPU_AUTO_TUNE` | `0` | Opt-in (`1`) dynamic adjustment of `qkv_slices`, `z_slices`, and `q_slices` per token-length bucket based on `host_wait_us_total` (off by default for deterministic greedy outputs and zero cold-start slice drift) |
 | `TALUS_NPU_ISOLATE` | `0` | `0` = zero-copy `hipHostMallocMapped` shared BO, `1` = private XRT BO + `CopyPool` |
 | `TALUS_NPU_KEEPALIVE` | `1` | Idle-gated 2s heartbeat (fires for 5s after last NPU submit to avoid `D3hot` wakeups between chunks without stealing decode bandwidth; `0` = off) |
-| `TALUS_NPU_HW_WAIT` | `0` | `1` = use `hipStreamWaitValue32` on mapped completion counter when supported |
+| `TALUS_NPU_HW_WAIT` | `1` | Use `hipStreamWaitValue32` on coherent mapped completion counter when supported (`0` forces `hipLaunchHostFunc` fallback) |
 | `TALUS_NPU_TIMEOUT_MS` | `8000` | Per-run XRT wait timeout in milliseconds |
 | `TALUS_NPU_REQUIRE_HELD_FCLK` | `0` | `1` = require held `pp_dpm_fclk` (`manual` top level) before NPU init (legacy pre-`1.0.0.2c` safety guard) |
 | `TALUS_NPU_REQUIRED` | `0` | `1` = fail prompt instead of falling back to GPU if NPU initialization fails |

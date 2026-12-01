@@ -730,11 +730,11 @@ unsafe fn ver_init(f: &R2vFfi, ver: *mut c_void) -> Result<bool, String> {
     // E-6: device-planned resident layers (STRATA_VERIFY_DEVICE_PLAN=1, opt-in)
     let mut device_plan =
         !all_res && fa.always_publish == 0 && env_atoi_on("STRATA_VERIFY_DEVICE_PLAN");
-    // S26: the HC read's q8_1 group counters (STRATA_QFUSE=1; STRATA_QFUSE_HC, gfx12 default)
+    // S26: the HC read's q8_1 group counters (STRATA_QFUSE=1; STRATA_QFUSE_HC, gfx1151 & gfx12 default)
     let qfuse = env_atoi_on("STRATA_QFUSE");
     let qfuse_hc = match std::env::var("STRATA_QFUSE_HC") {
         Ok(v) => c_atoi(&v) != 0,
-        Err(_) => fa.is_gfx12 != 0,
+        Err(_) => fa.is_gfx12 != 0 || arch_is(f, "gfx1151"),
     };
     if qfuse || qfuse_hc {
         let bytes = 4 * (fa.n_embd / 32) as u64;

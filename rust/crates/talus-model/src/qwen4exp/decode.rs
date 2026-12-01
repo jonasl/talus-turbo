@@ -230,7 +230,8 @@ pub struct WindowEnv {
     pub lfuse: bool,
     pub lfuse_gate: bool,
     pub lfuse_pair: bool,
-    pub qdedup: bool,
+    pub qdedup_env: i32,
+    pub qsa_shared: bool,
     pub mmvq_il: bool,
     pub qfuse: bool,
     pub doorbell_store: bool,
@@ -271,7 +272,17 @@ impl WindowEnv {
             lfuse: env_eq1("STRATA_LFUSE"),
             lfuse_gate: env_not0_default_on("STRATA_LFUSE_GATE"),
             lfuse_pair: env_not0_default_on("STRATA_LFUSE_PAIR"),
-            qdedup: env_atoi_on("STRATA_VERIFY_QDEDUP"),
+            qdedup_env: match env("STRATA_VERIFY_QDEDUP") {
+                Some(v) => {
+                    if c_atoi(&v) != 0 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                None => -1,
+            },
+            qsa_shared: env_atoi_on("STRATA_QSA_SHARED"),
             mmvq_il: env_not0_default_on("STRATA_MMVQ_IL"),
             qfuse: env_atoi_on("STRATA_QFUSE"),
             doorbell_store: hip && env_on("STRATA_DOORBELL_STORE"),
@@ -1738,22 +1749,41 @@ impl<'a> WindowRecorder<'a> {
                     self,
                     (f.qsa_kv_resolve)(v.g, sx, qi, pf(v.sel, first * cap), steps_f, gn, cap, cs)
                 );
-                ck!(
-                    self,
-                    (f.qsa_attn)(
-                        v.g,
-                        sx,
-                        qi,
-                        pf(v.qcur, first * nh * hd),
-                        pf(v.sel, first * cap),
-                        steps_f,
-                        cap,
-                        pf(v.attn_scratch, first * v.attn_scratch_floats),
-                        pf(v.attn, first * nh * hd),
-                        gn,
-                        cs
-                    )
-                );
+                if e.qsa_shared && gn >= 2 {
+                    ck!(
+                        self,
+                        (f.qsa_attn_shared)(
+                            v.g,
+                            sx,
+                            qi,
+                            pf(v.qcur, first * nh * hd),
+                            pf(v.sel, first * cap),
+                            steps_f,
+                            cap,
+                            v.attn_scratch,
+                            pf(v.attn, first * nh * hd),
+                            gn,
+                            cs
+                        )
+                    );
+                } else {
+                    ck!(
+                        self,
+                        (f.qsa_attn)(
+                            v.g,
+                            sx,
+                            qi,
+                            pf(v.qcur, first * nh * hd),
+                            pf(v.sel, first * cap),
+                            steps_f,
+                            cap,
+                            pf(v.attn_scratch, first * v.attn_scratch_floats),
+                            pf(v.attn, first * nh * hd),
+                            gn,
+                            cs
+                        )
+                    );
+                }
             }
         } else {
             let steps = pf(v.step, tb * sc);
@@ -1789,22 +1819,41 @@ impl<'a> WindowRecorder<'a> {
                 self,
                 (f.qsa_kv_resolve)(v.g, v.ss, qi, pf(v.sel, tb * cap), steps, n as i64, cap, cs)
             );
-            ck!(
-                self,
-                (f.qsa_attn)(
-                    v.g,
-                    v.ss,
-                    qi,
-                    pf(v.qcur, tb * nh * hd),
-                    pf(v.sel, tb * cap),
-                    steps,
-                    cap,
-                    pf(v.attn_scratch, tb * v.attn_scratch_floats),
-                    pf(v.attn, tb * nh * hd),
-                    n as i64,
-                    cs
-                )
-            );
+            if e.qsa_shared && n >= 2 {
+                ck!(
+                    self,
+                    (f.qsa_attn_shared)(
+                        v.g,
+                        v.ss,
+                        qi,
+                        pf(v.qcur, tb * nh * hd),
+                        pf(v.sel, tb * cap),
+                        steps,
+                        cap,
+                        v.attn_scratch,
+                        pf(v.attn, tb * nh * hd),
+                        n as i64,
+                        cs
+                    )
+                );
+            } else {
+                ck!(
+                    self,
+                    (f.qsa_attn)(
+                        v.g,
+                        v.ss,
+                        qi,
+                        pf(v.qcur, tb * nh * hd),
+                        pf(v.sel, tb * cap),
+                        steps,
+                        cap,
+                        pf(v.attn_scratch, tb * v.attn_scratch_floats),
+                        pf(v.attn, tb * nh * hd),
+                        n as i64,
+                        cs
+                    )
+                );
+            }
         }
         if st.kv_rot != 0 || st.kv_hybrid != 0 {
             ck!(
@@ -1883,6 +1932,14 @@ impl<'a> WindowRecorder<'a> {
         let q8_ffn = self.gr_read_group(l, grp, 1, true, v.inj, v.inj2)?;
         let w = self.layers[l as usize];
         let xm = pf(v.mixed, tb * nn);
+        let n_q8 = (nn / 32) * 36;
+        let qdedup = v.native_layout != 0 && (e.qdedup_env > 0 || (e.qdedup_env < 0 && q8_ffn));
+        if qdedup && !q8_ffn {
+            ck!(
+                self,
+                (f.quantize_q8_1_rows)(xm, n as i64, nn, pf(v.nat_xq, tb * n_q8).cast(), cs)
+            );
+        }
         let sh_fork = e.sh_stream && v.prof_on == 0 && v.sh_fork_ready != 0;
         let sh_fork_late = sh_fork && e.sh_fork_late_env && v.ar_on == 0;
         let sh_stream = if sh_fork { v.sh_cs } else { cs };
@@ -2069,15 +2126,7 @@ impl<'a> WindowRecorder<'a> {
             }
         }
         // the shared expert
-        let n_q8 = (nn / 32) * 36;
         let q8_1 = if sh_fork { v.sh_xq } else { v.xq };
-        let qdedup = e.qdedup && !sh_fork && v.native_layout != 0;
-        if qdedup && !q8_ffn {
-            ck!(
-                self,
-                (f.quantize_q8_1_rows)(xm, n as i64, nn, pf(v.nat_xq, tb * n_q8).cast(), cs)
-            );
-        }
         if !rt.shared_native_bf16 {
             if e.dec_batch {
                 ck!(
@@ -2690,5 +2739,18 @@ mod tests {
         let f = RtFlags::from_bits((1 << 0) | (1 << 9) | (1 << 12));
         assert!(f.native_router && f.nan_guard && f.hip);
         assert!(!f.native_qsa && !f.gfx906);
+    }
+
+    #[test]
+    fn window_env_qsa_shared_and_qdedup_defaults() {
+        let rt = RtFlags::from_bits(1 << 12);
+        let env = WindowEnv::from_env(&rt);
+        // Only assert invariants when the caller did not override these vars externally.
+        if std::env::var_os("STRATA_QSA_SHARED").is_none() {
+            assert!(!env.qsa_shared);
+        }
+        if std::env::var_os("STRATA_VERIFY_QDEDUP").is_none() {
+            assert_eq!(env.qdedup_env, -1);
+        }
     }
 }

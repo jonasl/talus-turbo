@@ -744,8 +744,9 @@ std::unique_ptr<NpuGemm> NpuGemm::Create(const Config& config, std::string* erro
         }
     }
 
-    // Optional hardware wait support via hipStreamWaitValue32 (opt-in when TALUS_NPU_HW_WAIT=1)
-    if (const char* hw = std::getenv("TALUS_NPU_HW_WAIT"); hw != nullptr && hw[0] == '1') {
+    // Hardware-assisted stream wait via hipStreamWaitValue32 (default on when supported; TALUS_NPU_HW_WAIT=0 disables)
+    const char* hw = std::getenv("TALUS_NPU_HW_WAIT");
+    if (hw == nullptr || hw[0] != '0') {
         int dev = 0;
         int can_wait = 0;
         (void)hipGetDevice(&dev);
@@ -754,12 +755,52 @@ std::unique_ptr<NpuGemm> NpuGemm::Create(const Config& config, std::string* erro
         if (fn != nullptr) {
             void* flag_h = nullptr;
             void* flag_d = nullptr;
-            if (hipHostMalloc(&flag_h, 64, hipHostMallocMapped) == hipSuccess &&
+            if ((hipHostMalloc(&flag_h, 64, hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess ||
+                 hipHostMalloc(&flag_h, 64, hipHostMallocMapped) == hipSuccess) &&
                 hipHostGetDevicePointer(&flag_d, flag_h, 0) == hipSuccess) {
+                auto wait_fn = reinterpret_cast<Impl::HipStreamWaitValue32Fn>(fn);
+                auto* host_u32 = static_cast<std::uint32_t*>(flag_h);
                 std::memset(flag_h, 0, 64);
-                i.done_flag_host = static_cast<std::uint32_t*>(flag_h);
-                i.done_flag_dev = flag_d;
-                i.hip_stream_wait_u32 = reinterpret_cast<Impl::HipStreamWaitValue32Fn>(fn);
+                __atomic_store_n(host_u32, 1u, __ATOMIC_RELEASE);
+                bool verified = false;
+                bool wait_enqueued = false;
+                hipStream_t probe_s = nullptr;
+                if (hipStreamCreateWithFlags(&probe_s, hipStreamNonBlocking) == hipSuccess) {
+                    if (wait_fn(probe_s, flag_d, 1u, hipStreamWaitValueGte, 0xFFFFFFFFu) == hipSuccess) {
+                        wait_enqueued = true;
+                        const auto t_start = std::chrono::steady_clock::now();
+                        for (;;) {
+                            const hipError_t q = hipStreamQuery(probe_s);
+                            if (q == hipSuccess) {
+                                verified = true;
+                                break;
+                            }
+                            if (q != hipErrorNotReady) {
+                                (void)hipGetLastError();
+                                break;
+                            }
+                            if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t_start)
+                                    .count() >= 5) {
+                                break;
+                            }
+                            std::this_thread::yield();
+                        }
+                    } else {
+                        (void)hipGetLastError();
+                    }
+                    if (verified || !wait_enqueued) {
+                        (void)hipStreamDestroy(probe_s);
+                    }
+                }
+                if (verified) {
+                    __atomic_store_n(host_u32, 0u, __ATOMIC_RELEASE);
+                    i.done_flag_host = host_u32;
+                    i.done_flag_dev = flag_d;
+                    i.hip_stream_wait_u32 = wait_fn;
+                } else if (!wait_enqueued) {
+                    (void)hipHostFree(flag_h);
+                }
             } else if (flag_h != nullptr) {
                 (void)hipHostFree(flag_h);
             }

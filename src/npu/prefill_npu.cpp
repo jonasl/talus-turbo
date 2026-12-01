@@ -179,6 +179,7 @@ struct PrefillNpu::Impl {
     // Active in-flight tracking for current half-layer
     std::atomic<bool> op_inflight{false};
     std::vector<GroupPlan> active_plan;
+    std::vector<GroupPlan> plan_scratch;
     int64_t active_npu_rows{0};
     int active_bucket{2};
     uint32_t active_qkv_gpu_cols{kQkvCols};
@@ -701,15 +702,15 @@ bool PrefillNpu::StartGdnQkv(
     const uint32_t slices = m.buckets[static_cast<size_t>(bucket)].qkv_slices;
     if (slices == 0) return false;
 
-    std::vector<GroupPlan> plan;
+    m.plan_scratch.clear();
     int64_t npu_rows = 0;
-    if (!m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &plan, &npu_rows)) return false;
-    if (!m.EnsureCapacity(static_cast<int64_t>(plan.size()))) return false;
+    if (!m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &m.plan_scratch, &npu_rows)) return false;
+    if (!m.EnsureCapacity(static_cast<int64_t>(m.plan_scratch.size()))) return false;
 
     const uint32_t gpu_cols = kQkvCols - slices * kNpuN;
     const uint32_t slice0 = kQkvSlicesMax - slices;
 
-    std::vector<int32_t> b_ids(slices);
+    int32_t b_ids[kPoolSlices] = {};
     for (uint32_t s = 0; s < slices; ++s) {
         const uint32_t row0 = gpu_cols + s * kNpuN;
         const int32_t bid = m.EnsureWeightSlice(cs, gemm, layer, OpKind::GdnQkv, slice0 + s, row0, kNpuN, kNpuK, wqkv);
@@ -722,25 +723,25 @@ bool PrefillNpu::StartGdnQkv(
     if (hipEventRecord(ready_ev, static_cast<hipStream_t>(cs)) != hipSuccess) return false;
     if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
 
-    for (size_t g = 0; g < plan.size(); ++g) {
-        const GroupPlan& gp = plan[g];
+    for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
+        const GroupPlan& gp = m.plan_scratch[g];
         const int32_t a_id = m.a_bufs[g];
         const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * kNpuK;
         talus_npu_encode_activations_f16(
             x_g, kNpuK, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK, talus_npu_device_ptr(m.ctx, a_id), stage);
 
-        std::vector<int32_t> c_ids(slices);
+        int32_t c_ids[kPoolSlices] = {};
         for (uint32_t s = 0; s < slices; ++s) {
             c_ids[s] = m.c_pool[g * kPoolSlices + kQkvPoolOffset + s];
         }
-        if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, stage, a_id, b_ids.data(), c_ids.data(), static_cast<int32_t>(slices)) == 0) {
+        if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, stage, a_id, b_ids, c_ids, static_cast<int32_t>(slices)) == 0) {
             if (g > 0) (void)talus_npu_wait(m.ctx, cs);
             return false;
         }
     }
 
     m.op_inflight.store(true);
-    m.active_plan = std::move(plan);
+    m.active_plan.swap(m.plan_scratch);
     m.active_npu_rows = npu_rows;
     m.active_bucket = bucket;
     m.active_qkv_gpu_cols = gpu_cols;
@@ -803,10 +804,10 @@ bool PrefillNpu::StartGdnZ(
         return false;
     }
 
-    std::vector<GroupPlan> plan;
+    m.plan_scratch.clear();
     int64_t npu_rows = 0;
-    if (!m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &plan, &npu_rows)) return false;
-    if (!m.EnsureCapacity(static_cast<int64_t>(plan.size()))) return false;
+    if (!m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &m.plan_scratch, &npu_rows)) return false;
+    if (!m.EnsureCapacity(static_cast<int64_t>(m.plan_scratch.size()))) return false;
 
     const bool reuse_a = (m.cached_a_layer == layer && m.cached_a_tn == t_n && m.cached_a_npu_rows == npu_rows);
     m.cached_a_layer = -1;
@@ -816,7 +817,7 @@ bool PrefillNpu::StartGdnZ(
     const uint32_t gpu_cols = kZCols - slices * kNpuN;
     const uint32_t slice0 = kZSlicesMax - slices;
 
-    std::vector<int32_t> b_ids(slices);
+    int32_t b_ids[kPoolSlices] = {};
     for (uint32_t s = 0; s < slices; ++s) {
         const uint32_t row0 = gpu_cols + s * kNpuN;
         const int32_t bid = m.EnsureWeightSlice(cs, gemm, layer, OpKind::GdnZ, slice0 + s, row0, kNpuN, kNpuK, wg);
@@ -832,8 +833,8 @@ bool PrefillNpu::StartGdnZ(
         if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
     }
 
-    for (size_t g = 0; g < plan.size(); ++g) {
-        const GroupPlan& gp = plan[g];
+    for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
+        const GroupPlan& gp = m.plan_scratch[g];
         const int32_t a_id = m.a_bufs[g];
         if (!reuse_a) {
             const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * kNpuK;
@@ -841,19 +842,19 @@ bool PrefillNpu::StartGdnZ(
                 x_g, kNpuK, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK, talus_npu_device_ptr(m.ctx, a_id), stage);
         }
 
-        std::vector<int32_t> c_ids(slices);
+        int32_t c_ids[kPoolSlices] = {};
         for (uint32_t s = 0; s < slices; ++s) {
             c_ids[s] = m.c_pool[g * kPoolSlices + s];
         }
-        if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, stage, a_id, b_ids.data(), c_ids.data(), static_cast<int32_t>(slices)) == 0) {
+        if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, stage, a_id, b_ids, c_ids, static_cast<int32_t>(slices)) == 0) {
             if (g > 0) (void)talus_npu_wait(m.ctx, cs);
             return false;
         }
     }
 
     m.op_inflight.store(true);
-    m.active_z_group_tokens = plan[0].kernel_rows;
-    m.active_plan = std::move(plan);
+    m.active_z_group_tokens = m.plan_scratch[0].kernel_rows;
+    m.active_plan.swap(m.plan_scratch);
     m.active_npu_rows = npu_rows;
     m.active_bucket = bucket;
     m.active_z_gpu_cols = gpu_cols;
@@ -925,15 +926,15 @@ bool PrefillNpu::StartQsaQ(
     const uint32_t slices = m.buckets[static_cast<size_t>(bucket)].q_slices;
     if (slices == 0) return false;
 
-    std::vector<GroupPlan> plan;
+    m.plan_scratch.clear();
     int64_t npu_rows = 0;
-    if (!m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &plan, &npu_rows)) return false;
-    if (!m.EnsureCapacity(static_cast<int64_t>(plan.size()))) return false;
+    if (!m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &m.plan_scratch, &npu_rows)) return false;
+    if (!m.EnsureCapacity(static_cast<int64_t>(m.plan_scratch.size()))) return false;
 
     const uint32_t gpu_cols = kQCols - slices * kNpuN;
     const uint32_t slice0 = kQSlicesMax - slices;
 
-    std::vector<int32_t> b_ids(slices);
+    int32_t b_ids[kPoolSlices] = {};
     for (uint32_t s = 0; s < slices; ++s) {
         const uint32_t row0 = gpu_cols + s * kNpuN;
         const int32_t bid = m.EnsureWeightSlice(cs, gemm, layer, OpKind::QsaQ, slice0 + s, row0, kNpuN, kNpuK, wq);
@@ -946,25 +947,25 @@ bool PrefillNpu::StartQsaQ(
     if (hipEventRecord(ready_ev, static_cast<hipStream_t>(cs)) != hipSuccess) return false;
     if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
 
-    for (size_t g = 0; g < plan.size(); ++g) {
-        const GroupPlan& gp = plan[g];
+    for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
+        const GroupPlan& gp = m.plan_scratch[g];
         const int32_t a_id = m.a_bufs[g];
         const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * kNpuK;
         talus_npu_encode_activations_f16(
             x_g, kNpuK, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK, talus_npu_device_ptr(m.ctx, a_id), stage);
 
-        std::vector<int32_t> c_ids(slices);
+        int32_t c_ids[kPoolSlices] = {};
         for (uint32_t s = 0; s < slices; ++s) {
             c_ids[s] = m.c_pool[g * kPoolSlices + s];
         }
-        if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, stage, a_id, b_ids.data(), c_ids.data(), static_cast<int32_t>(slices)) == 0) {
+        if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, stage, a_id, b_ids, c_ids, static_cast<int32_t>(slices)) == 0) {
             if (g > 0) (void)talus_npu_wait(m.ctx, cs);
             return false;
         }
     }
 
     m.op_inflight.store(true);
-    m.active_plan = std::move(plan);
+    m.active_plan.swap(m.plan_scratch);
     m.active_npu_rows = npu_rows;
     m.active_bucket = bucket;
     m.active_q_gpu_cols = gpu_cols;
@@ -1025,20 +1026,21 @@ bool PrefillNpu::StartOutProj(
     const uint32_t slices = m.buckets[static_cast<size_t>(bucket)].out_slices;
     if (slices == 0) return false;
 
-    std::vector<GroupPlan> plan;
+    m.plan_scratch.clear();
     int64_t npu_rows = 0;
-    if (!m.PlanGroups(t_n, kNpuOutK, npu_rows_out != nullptr, &plan, &npu_rows)) return false;
+    if (!m.PlanGroups(t_n, kNpuOutK, npu_rows_out != nullptr, &m.plan_scratch, &npu_rows)) return false;
     if (ldx > 0 && ldx != static_cast<int64_t>(kNpuOutK) && npu_rows < t_n && (t_n - npu_rows) < 64) {
         // Gemm::native padded-X path requires T >= 64 for the GPU tail slice; cover all rows on NPU instead.
-        if (!m.PlanGroups(t_n, kNpuOutK, false, &plan, &npu_rows)) return false;
+        m.plan_scratch.clear();
+        if (!m.PlanGroups(t_n, kNpuOutK, false, &m.plan_scratch, &npu_rows)) return false;
     }
-    if (!m.EnsureCapacity(static_cast<int64_t>(plan.size()))) return false;
+    if (!m.EnsureCapacity(static_cast<int64_t>(m.plan_scratch.size()))) return false;
 
     const uint32_t gpu_cols = kOutCols - slices * kNpuN;
     const uint32_t slice0 = kOutSlicesMax - slices;
     const size_t stride_x = (ldx > 0) ? static_cast<size_t>(ldx) : static_cast<size_t>(kNpuOutK);
 
-    std::vector<int32_t> b_ids(slices);
+    int32_t b_ids[kPoolSlices] = {};
     for (uint32_t s = 0; s < slices; ++s) {
         const uint32_t row0 = gpu_cols + s * kNpuN;
         const int32_t bid = m.EnsureWeightSlice(cs, gemm, layer, OpKind::OutProj, slice0 + s, row0, kNpuN, kNpuOutK, wo);
@@ -1051,26 +1053,26 @@ bool PrefillNpu::StartOutProj(
     if (hipEventRecord(ready_ev, static_cast<hipStream_t>(cs)) != hipSuccess) return false;
     if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
 
-    for (size_t g = 0; g < plan.size(); ++g) {
-        const GroupPlan& gp = plan[g];
+    for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
+        const GroupPlan& gp = m.plan_scratch[g];
         const int32_t a_id = m.a_bufs[g];
         const uint16_t* x_g = act_h + static_cast<size_t>(gp.row_offset) * stride_x;
         talus_npu_encode_activations_f16(
             x_g, stride_x, gp.kernel_rows, gp.valid_rows, kNpuOutK, 0, kNpuOutK,
             talus_npu_device_ptr(m.ctx, a_id), stage);
 
-        std::vector<int32_t> c_ids(slices);
+        int32_t c_ids[kPoolSlices] = {};
         for (uint32_t s = 0; s < slices; ++s) {
             c_ids[s] = m.c_pool[g * kPoolSlices + s];
         }
-        if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, stage, a_id, b_ids.data(), c_ids.data(), static_cast<int32_t>(slices)) == 0) {
+        if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, stage, a_id, b_ids, c_ids, static_cast<int32_t>(slices)) == 0) {
             if (g > 0) (void)talus_npu_wait(m.ctx, cs);
             return false;
         }
     }
 
     m.op_inflight.store(true);
-    m.active_plan = std::move(plan);
+    m.active_plan.swap(m.plan_scratch);
     m.active_npu_rows = npu_rows;
     m.active_bucket = bucket;
     m.active_out_gpu_cols = gpu_cols;
@@ -1126,10 +1128,10 @@ bool PrefillNpu::StartMoeShexp(
     m.cached_a_tn = 0;
     m.cached_a_npu_rows = 0;
 
-    std::vector<GroupPlan> plan;
+    m.plan_scratch.clear();
     int64_t npu_rows = 0;
-    if (!m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &plan, &npu_rows)) return false;
-    if (!m.EnsureCapacity(static_cast<int64_t>(plan.size()))) return false;
+    if (!m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &m.plan_scratch, &npu_rows)) return false;
+    if (!m.EnsureCapacity(static_cast<int64_t>(m.plan_scratch.size()))) return false;
 
     const int32_t bg = m.EnsureWeightSlice(cs, gemm, layer, OpKind::ShexpGate, 0, 0, kShexpCols, kNpuK, wsg);
     const int32_t bu = m.EnsureWeightSlice(cs, gemm, layer, OpKind::ShexpUp, 0, 0, kShexpCols, kNpuK, wsu);
@@ -1141,8 +1143,8 @@ bool PrefillNpu::StartMoeShexp(
     if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
 
     const int32_t b_ids[2] = {bg, bu};
-    for (size_t g = 0; g < plan.size(); ++g) {
-        const GroupPlan& gp = plan[g];
+    for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
+        const GroupPlan& gp = m.plan_scratch[g];
         const int32_t a_id = m.a_bufs[g];
         const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * kNpuK;
         talus_npu_encode_activations_f16(
@@ -1159,7 +1161,7 @@ bool PrefillNpu::StartMoeShexp(
     }
 
     m.op_inflight.store(true);
-    m.active_plan = std::move(plan);
+    m.active_plan.swap(m.plan_scratch);
     m.active_npu_rows = npu_rows;
     m.active_bucket = BucketForTokens(t_n);
     if (npu_rows_out) *npu_rows_out = npu_rows;

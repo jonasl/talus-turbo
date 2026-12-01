@@ -184,13 +184,22 @@ struct Qwen4expR2vAccess {
         o->ng_hc_dim = strata::kernels::NG_HC_DIM;
         const WeightRef* wo = v.wt_->find("output.weight");
         o->n_vocab = wo ? wo->ne1 : -1;
+        const int T = v.max_t_ > 0 ? v.max_t_ : 1;
         const strata::kernels::QsaShapes s = qsa_shapes(g);
         o->max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
         o->idx_block = s.idx_block;
         o->cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-        o->attn_scratch_floats = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(o->cap, s);
+        const uint64_t single_asf = strata::kernels::qsa_decode_attn_scratch_floats(o->cap, s);
+        const char* qs_env = std::getenv("STRATA_QSA_SHARED");
+        if (qs_env != nullptr && std::atoi(qs_env) != 0) {
+            const uint64_t shared_asf =
+                strata::kernels::qsa_decode_attn_shared_scratch_floats(std::min<int64_t>(T, 4), o->cap, s);
+            const uint64_t shared_per_row = (shared_asf + (uint64_t) T - 1) / (uint64_t) T;
+            o->attn_scratch_floats = (int64_t) std::max<uint64_t>(single_asf, shared_per_row);
+        } else {
+            o->attn_scratch_floats = (int64_t) single_asf;
+        }
         o->max_blob = (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
-        const int T = v.max_t_ > 0 ? v.max_t_ : 1;
         const int max_in = (int) std::max<int64_t>(std::max<int64_t>(g.n_embd, g.ssm_value_dim), g.n_head * g.head_dim);
         o->q8_1_bytes = (uint64_t) strata::kernels::native_q8_1_bytes(max_in, T);
         o->q8_1_il_bytes = (uint64_t) strata::kernels::native_q8_1_il_bytes(max_in, 4);

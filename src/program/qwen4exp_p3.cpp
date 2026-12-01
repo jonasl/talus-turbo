@@ -677,6 +677,11 @@ int tk_qwen4exp_p3_qsa_attn(const void* g, void* ss, int64_t qi, const float* q,
     const QsaAttnPools pools = strata::core::qwen4exp_r2::qsa_attn_pools(QST(ss, qi));   // qwen4exp-r2
     P3_TRY(qsa_decode_attn_batch(q, pools, sel, steps, cap, qsa_shapes(G(g)), scratch, attn, n, s))
 }
+int tk_qwen4exp_p3_qsa_attn_shared(const void* g, void* ss, int64_t qi, const float* q, const int32_t* sel,
+                                   const int32_t* steps, int64_t cap, float* scratch, float* attn, int64_t n, void* s) {
+    const QsaAttnPools pools = strata::core::qwen4exp_r2::qsa_attn_pools(QST(ss, qi));   // qwen4exp-r2
+    P3_TRY(qsa_decode_attn_shared(q, pools, sel, steps, cap, qsa_shapes(G(g)), scratch, attn, n, s))
+}
 int tk_qwen4exp_p3_qsa_gate(const float* attn, const float* qfull, float* out, int rows, int head_dim, int native,
                             const void* g, void* s) {
     P3_TRY(if (native) native_qsa_gate_apply(attn, qfull, out, rows, head_dim, s);
