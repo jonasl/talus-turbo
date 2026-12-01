@@ -11106,6 +11106,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             ++nr;
                         }
                     }
+                    bt_tokens += nr - 1;   // a slot-window proposes every drafted token (the base row is not a proposal)
                     packed_rows[A++] = nr;
                 }
             }
@@ -11374,10 +11375,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
                     if (!pr.empty()) std::fprintf(stderr, "strata batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
                 }
-                if (batch_mtp)   // each slot-window offers one proposal and yields 1 + (accepted) tokens
+                if (batch_mtp)   // a slot-window offers nr-1 proposals and yields 1 + (accepted) tokens; bt_tokens counts proposals made
                     std::fprintf(stderr, "talus batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
-                                 (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
-                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
+                                 (long long) bt_accepted, (long long) bt_tokens,
+                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_tokens, 1));
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
             }
