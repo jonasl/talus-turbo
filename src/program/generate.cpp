@@ -11394,9 +11394,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             bool force_step = false;
             std::atomic<bool> err{false};
             std::atomic<uint64_t> seq{0};
+            std::atomic<double>* decode_share = nullptr;   // set by start() (the session's STRATA_BATCH_DECODE_SHARE)
 
             void start(const std::function<bool()>& step_fn, const std::function<bool()>& batch_on_fn,
                        std::atomic<double>& share_ref, std::mutex& batch_mu_ref, bool& in_prompt_read_ref) {
+                decode_share = &share_ref;
                 if (!thr.joinable()) {
                     thr = std::thread([this, step_fn, batch_on_fn, &share_ref, &batch_mu_ref, &in_prompt_read_ref] {
                         const strata::core::OnDevice on_dev(0);
@@ -11459,18 +11461,28 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 cv.notify_all();
             }
 
-            void yield_point(void* cs) {
+            // Hand the GPU to the decode worker for the yield: drain the prefill stream, then let windows run.
+            // `quantum_ms` is the prefill time elapsed since the last yield; the decode share buys
+            // `share * quantum_ms` of windows (one window at least, none of it when the quantum is unmeasured).
+            void yield_point(void* cs, double quantum_ms) {
                 if (!active.load(std::memory_order_acquire)) return;
                 (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cs));
                 std::unique_lock<std::mutex> lk(mu);
                 if (!active.load(std::memory_order_acquire)) return;
+                const double share = decode_share != nullptr ? decode_share->load(std::memory_order_acquire) : 0.0;
+                const double budget_ms = quantum_ms > 0.0 && share > 0.0 ? share * quantum_ms : 0.0;
                 const uint64_t s0 = seq.load(std::memory_order_acquire);
-                force_step = true;
-                cv.notify_all();
-                cv.wait_for(lk, std::chrono::milliseconds(400), [&] {
-                    return quit || !active.load(std::memory_order_relaxed) ||
-                           seq.load(std::memory_order_acquire) > s0;
-                });
+                const auto t0 = Clock::now();
+                for (int w = 0; w < 16; ++w) {
+                    force_step = true;
+                    cv.notify_all();
+                    const bool woke = cv.wait_for(lk, std::chrono::milliseconds(400), [&] {
+                        return quit || !active.load(std::memory_order_relaxed) ||
+                               seq.load(std::memory_order_acquire) > s0 + (uint64_t) w;
+                    });
+                    if (!woke || !active.load(std::memory_order_relaxed) || budget_ms <= 0.0) break;
+                    if (std::chrono::duration<double, std::milli>(Clock::now() - t0).count() >= budget_ms) break;
+                }
             }
 
             void stop() {
@@ -11495,20 +11507,40 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         } ov_worker;
         const int prefill_yield_layers = [] {
             const char* v = std::getenv("TALUS_PREFILL_YIELD_LAYERS");
-            return v != nullptr ? std::atoi(v) : 4;
+            return v != nullptr ? std::atoi(v) : 0;   // >0: a fixed K; 0 (default): the token-adaptive cadence below; <0: off
         }();
+        const int64_t prefill_yield_tokens = [] {
+            const char* v = std::getenv("TALUS_PREFILL_YIELD_TOKENS");
+            return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 16384;
+        }();   // tokens per prefill quantum: at ~15 ms per 1024-token layer the yield lands every ~120-250 ms,
+               // so K = 2 at T = 8192, 4 at 4096, 8 at 2048 - a smooth cadence instead of one fixed K per chunk size
         struct LayerYieldGuard {
             OverlapWorker* ov;
-            int every;
+            int every;             // the fixed K (TALUS_PREFILL_YIELD_LAYERS > 0), or 0 for K = yield_tokens / tokens
+            int64_t yield_tokens;
             bool installed = false;
-            static void cb(void* u, void* cs, int32_t layer, int32_t n_layers) {
+            Clock::time_point quantum_t{};   // the last yield's end: the ruler for the prefill time until the next one
+            bool quantum_open = false;
+            static void cb(void* u, void* cs, int32_t layer, int32_t n_layers, int64_t tokens) {
                 auto* self = static_cast<LayerYieldGuard*>(u);
-                if (!self || self->every <= 0 || ((layer + 1) % self->every) != 0 || (layer + 1) >= n_layers)
-                    return;
-                self->ov->yield_point(cs);
+                if (!self) return;
+                const int every = self->every > 0 ? self->every
+                                                  : (int) std::max<int64_t>(1, self->yield_tokens / std::max<int64_t>(tokens, 1));
+                // The hook fires with `layer` run and `layer + 1`'s mixer on the NPU; hold the yield off the chunk's
+                // last layer, where the drain and the windows would only delay the chunk's end
+                if (every <= 0 || ((layer + 1) % every) != 0 || (layer + 2) >= n_layers) return;
+                const auto now = Clock::now();
+                const double quantum_ms = self->quantum_open
+                                              ? std::chrono::duration<double, std::milli>(now - self->quantum_t).count()
+                                              : 0.0;
+                self->quantum_open = true;
+                self->ov->yield_point(cs, quantum_ms);
+                self->quantum_t = Clock::now();   // stamped after the windows: the grant must not measure itself (the legacy
+                                                  // interleave reset pf_chunk_t0 once its windows ran; without this, share=0.5
+                                                  // compounds w = share*L/(1-share) and the cadence drifts back to ~2*L)
             }
-            LayerYieldGuard(OverlapWorker* w, int k, bool on) : ov(w), every(k) {
-                if (on && every > 0) {
+            LayerYieldGuard(OverlapWorker* w, int k, int64_t tk, bool on) : ov(w), every(k), yield_tokens(tk) {
+                if (on && (every > 0 || (every == 0 && yield_tokens > 0))) {
                     tk_qwen4exp_p2_set_layer_yield(&LayerYieldGuard::cb, this);
                     installed = true;
                 }
@@ -11965,7 +11997,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 } og{ov_worker, ov};
                 if (ov) ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read);
                 const bool ok = [&] {
-                    LayerYieldGuard ly(&ov_worker, prefill_yield_layers, ov);
+                    LayerYieldGuard ly(&ov_worker, prefill_yield_layers, prefill_yield_tokens, ov);
                     return sp.run(cur.data() + a0, b0 - a0, a0, e);
                 }();
                 if (ov) {
@@ -14054,7 +14086,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 std::string rerr;
                 const bool ok = [&] {
-                    LayerYieldGuard ly(&ov_worker, prefill_yield_layers, overlap_active);
+                    LayerYieldGuard ly(&ov_worker, prefill_yield_layers, prefill_yield_tokens, overlap_active);
                     return sp.run(sl.pf_ids.data() + at, to - at, at, rerr);
                 }();
                 if (overlap_active) ov_worker.stop();
@@ -15305,7 +15337,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
 
             std::string rerr;
             const bool ok = [&] {
-                LayerYieldGuard ly(&ov_worker, prefill_yield_layers, overlap_active);
+                LayerYieldGuard ly(&ov_worker, prefill_yield_layers, prefill_yield_tokens, overlap_active);
                 return sp.run(sl.pf_ids.data() + sl.pf_read_at, to - sl.pf_read_at, sl.pf_read_at, rerr);
             }();
             if (overlap_active) ov_worker.stop();

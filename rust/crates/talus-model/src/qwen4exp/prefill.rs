@@ -1294,8 +1294,9 @@ struct NpuFfi {
     end_chunk: unsafe extern "C" fn(),
 }
 
-fn layer_yield_fn() -> Option<unsafe extern "C" fn(*mut c_void, c_int, c_int)> {
-    static F: OnceLock<Option<unsafe extern "C" fn(*mut c_void, c_int, c_int)>> = OnceLock::new();
+fn layer_yield_fn() -> Option<unsafe extern "C" fn(*mut c_void, c_int, c_int, i64)> {
+    static F: OnceLock<Option<unsafe extern "C" fn(*mut c_void, c_int, c_int, i64)>> =
+        OnceLock::new();
     *F.get_or_init(|| unsafe {
         let lib = talus_kernels_sys::LibTalusKernels::load_default().ok()?;
         lib.resolve_symbol("tk_qwen4exp_p2_layer_yield").ok()
@@ -2426,6 +2427,13 @@ unsafe fn run_chunks(
                                 n
                             })
                     });
+                    // The yield lands here rather than at the layer's end: the qkv projection is off to the NPU and
+                    // the GPU tail is not yet queued, so a decode window run by the listener overlaps the NPU work.
+                    if t_n >= 1024 {
+                        if let Some(ly) = layer_yield_fn() {
+                            (ly)(cs, (l - 1) as c_int, le as c_int, t_n);
+                        }
+                    }
                     let mut z_gpu_cols = zv;
                     let mut npu_z_rows = t_n;
                     let npu_z: Option<&'static NpuFfi> = if let Some(n_qkv) = npu_qkv {
@@ -2737,6 +2745,13 @@ unsafe fn run_chunks(
                                 n
                             })
                     });
+                    // the QSA yield lands with the same shape as the GDN one above: q is off to the NPU, the k/v/q
+                    // GEMMs are not yet queued, and the decode window runs against the NPU
+                    if t_n >= 1024 {
+                        if let Some(ly) = layer_yield_fn() {
+                            (ly)(cs, (l - 1) as c_int, le as c_int, t_n);
+                        }
+                    }
                     c.native_proj(
                         &wk,
                         m.mixed_h,
@@ -3684,11 +3699,6 @@ unsafe fn run_chunks(
                         format!("prefill_p{p0}_l{l:02}_R")
                     };
                     dump(&tag, l as i32);
-                }
-            }
-            if t_n >= 1024 {
-                if let Some(ly) = layer_yield_fn() {
-                    (ly)(cs, l as c_int, le as c_int);
                 }
             }
         }

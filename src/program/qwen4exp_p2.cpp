@@ -963,10 +963,10 @@ void tk_qwen4exp_p2_set_layer_yield(tk_qwen4exp_p2_layer_yield_fn cb, void* user
     g_layer_yield_cb.store(cb, std::memory_order_release);
 }
 
-void tk_qwen4exp_p2_layer_yield(void* cs, int32_t layer, int32_t n_layers) {
+void tk_qwen4exp_p2_layer_yield(void* cs, int32_t layer, int32_t n_layers, int64_t tokens) {
     auto cb = g_layer_yield_cb.load(std::memory_order_acquire);
     if (cb != nullptr) {
-        cb(g_layer_yield_user.load(std::memory_order_relaxed), cs, layer, n_layers);
+        cb(g_layer_yield_user.load(std::memory_order_relaxed), cs, layer, n_layers, tokens);
     }
 }
 
