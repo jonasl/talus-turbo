@@ -5,9 +5,12 @@
 #include "image_prep.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #define STBI_NO_STDIO
 #define STB_IMAGE_STATIC            // private to this file: the mtmd build of strata-vision has its own copy of stb_image
@@ -60,6 +63,50 @@ Size2 smart_resize(int width, int height, int align, int min_pixels, int max_pix
 }
 
 namespace {
+
+// The number of threads the loops below claim to work on: the hardware's, capped at 16 (this is an APU
+// serving requests; a picture's resize does not get to freeze the box), and STRATA_VISION_THREADS=<n> overrides it.
+// =1 is the serial control arm: every loop below partitions only INDEPENDENT output elements (rows, pixels),
+// so each element's fixed-point or float inner accumulation runs in the same order either way and the threaded
+// path is bit-identical to the serial one by construction.
+int vision_threads() {
+    static const int n = [] {
+        if (const char* e = std::getenv("STRATA_VISION_THREADS")) {
+            const int v = std::atoi(e);
+            if (v > 0) return v;
+        }
+        const int hw = (int) std::thread::hardware_concurrency();
+        return hw < 1 ? 1 : std::min(hw, 16);
+    }();
+    return n;
+}
+
+// Runs f(lo, hi) over a partition of [0, n) into contiguous chunks claimed from an atomic counter (vit_ref.cpp's
+// parallel_for idiom, in range form so a range can hoist its own scratch out of the element loop; dynamic
+// claiming so a slow core holds the wall clock up to neither the chunk count nor its own core count).
+template <class F>
+void parallel_ranges(size_t n, F f) {
+    const size_t nth = (size_t) vision_threads();
+    if (nth <= 1 || n <= 1) {
+        f(0, n);
+        return;
+    }
+    const size_t chunk = (n + nth * 4 - 1) / (nth * 4);
+    const size_t nchunks = (n + chunk - 1) / chunk;
+    const size_t workers = std::min(nth, nchunks);
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+        for (size_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < nchunks;) {
+            const size_t lo = c * chunk;
+            f(lo, std::min(n, lo + chunk));
+        }
+    };
+    std::vector<std::thread> ts;
+    ts.reserve(workers - 1);
+    for (size_t t = 1; t < workers; ++t) ts.emplace_back(worker);
+    worker();
+    for (auto& t : ts) t.join();
+}
 
 const int PRECISION_BITS = 32 - 8 - 2;   // 22 fractional bits: 32 - 8 (uint8 pixels) - 2 (headroom for the accumulation)
 
@@ -115,7 +162,8 @@ int precompute_weights(int in_size, int out_size, std::vector<int>& bounds, std:
 std::vector<uint8_t> resample_horizontal(const uint8_t* src, int in_nx, int in_ny, int out_nx, int ksize, const std::vector<int>& bounds,
                                          const std::vector<int32_t>& weights) {
     std::vector<uint8_t> out((size_t) out_nx * in_ny * 3);
-    for (int yy = 0; yy < in_ny; ++yy) {
+    parallel_ranges((size_t) in_ny, [&](size_t y0, size_t y1) {
+    for (int yy = (int) y0; yy < (int) y1; ++yy) {
         const uint8_t* src_row = src + (size_t) yy * in_nx * 3;
         uint8_t* dst_row = out.data() + (size_t) yy * out_nx * 3;
         for (int xx = 0; xx < out_nx; ++xx) {
@@ -134,6 +182,7 @@ std::vector<uint8_t> resample_horizontal(const uint8_t* src, int in_nx, int in_n
             dst_row[xx * 3 + 2] = clip8(ss2 >> PRECISION_BITS);
         }
     }
+    });
     return out;
 }
 
@@ -141,8 +190,9 @@ std::vector<uint8_t> resample_vertical(const uint8_t* src, int in_nx, int out_ny
                                        const std::vector<int32_t>& weight) {
     const size_t row_elems = (size_t) in_nx * 3;
     std::vector<uint8_t> out(row_elems * out_ny);
-    std::vector<int32_t> acc(row_elems);
-    for (int yy = 0; yy < out_ny; ++yy) {
+    parallel_ranges((size_t) out_ny, [&](size_t y0, size_t y1) {
+        std::vector<int32_t> acc(row_elems);   // one accumulator per worker range, hoisted out of the row loop
+    for (int yy = (int) y0; yy < (int) y1; ++yy) {
         const int ymin = bounds[(size_t) yy * 2 + 0], ycnt = bounds[(size_t) yy * 2 + 1];
         const int32_t* k = &weight[(size_t) yy * ksize];
         std::fill(acc.begin(), acc.end(), 1 << (PRECISION_BITS - 1));
@@ -154,6 +204,7 @@ std::vector<uint8_t> resample_vertical(const uint8_t* src, int in_nx, int out_ny
         uint8_t* dst_row = out.data() + (size_t) yy * row_elems;
         for (size_t i = 0; i < row_elems; ++i) dst_row[i] = clip8(acc[i] >> PRECISION_BITS);
     }
+    });
     return out;
 }
 
@@ -196,9 +247,11 @@ void resize_pad_ceil(const ImageU8& src, ImageU8& dst, Size2 target) {
     out.h = target.h;
     out.rgb.assign((size_t) target.w * target.h * 3, 0);   // black canvas
     const int ox = (target.w - new_w) / 2, oy = (target.h - new_h) / 2;
-    for (int y = 0; y < new_h; ++y) {
-        std::memcpy(&out.rgb[((size_t) (y + oy) * target.w + ox) * 3], &resized.rgb[(size_t) y * new_w * 3], (size_t) new_w * 3);
-    }
+    parallel_ranges((size_t) new_h, [&](size_t y0, size_t y1) {
+        for (int y = (int) y0; y < (int) y1; ++y) {
+            std::memcpy(&out.rgb[((size_t) (y + oy) * target.w + ox) * 3], &resized.rgb[(size_t) y * new_w * 3], (size_t) new_w * 3);
+        }
+    });
     dst = std::move(out);
 }
 
@@ -219,8 +272,10 @@ bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int
     out.h = t.h;
     const size_t n = (size_t) t.w * t.h;
     out.chw.resize(3 * n);
-    for (size_t i = 0; i < n; ++i)
+    parallel_ranges(n, [&](size_t i0, size_t i1) {   // pixels are independent: the divide, subtract, and scale per element are bit-identical serial or not
+    for (size_t i = i0; i < i1; ++i)
         for (int c = 0; c < 3; ++c) out.chw[c * n + i] = ((float) r.rgb[i * 3 + c] / 255.0f - g.mean[c]) / g.stdv[c];
+    });
     if (resized) *resized = std::move(r);
     return true;
 }
