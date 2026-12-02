@@ -20,7 +20,12 @@ int main() {
     uint64_t r = 9876543219876ull;
 
     int fails = 0;
-    for (const auto sh : std::vector<std::pair<int, int>>{{2048, 768}, {2048, 2048}, {2048, 2048}}) {
+    // The gate's live served set: the three bound drafter copies, the declined classes (which must
+    // decline, not corrupt), and the drafter's shared-expert classes whether they ride the main model's
+    // registry entries or get packed here. n_ff 5120/10240 both, whichever way the geometry resolves.
+    for (const auto sh : std::vector<std::pair<int, int>>{{2048, 768},    {2560, 2560},   {2560, 12288},
+                                                           {2560, 5120},   {2560, 10240}, {5120, 2560},
+                                                           {10240, 2560}, {2560, 1024}}) {
         const int n_in = sh.first, n_out = sh.second;
         // Q8_0 weight blocks: half d at 0, 32 int8 codes after. Valid halves: NaN makes bitwise compare ambiguous.
         std::vector<uint8_t> h(std::size_t(n_in / 32) * n_out * 34);
@@ -63,8 +68,10 @@ int main() {
         run(1); run(2); run(3); run(4);
         a = b;
         const bool packed = strata::kernels::native_q8_0_pack(w, n_in, n_out, "smoke");
-        std::printf("pack %dx%d: %s\n", n_out, n_in, packed ? "packed" : "declined");
-        if (!packed && n_out >= 2048) { ++fails; }   // below that the eligibility rule declines on purpose
+        const bool elig = strata::kernels::native_q8_0_packed_eligible(n_in, n_out);
+        std::printf("pack %dx%d: %s%s\n", n_out, n_in, packed ? "packed" : "declined",
+                    elig ? "" : " (the eligibility rule's own call: declined)");
+        if (packed != elig) { ++fails; }   // pack must pack exactly what the eligibility rule permits
         else {
             run(1); run(2); run(3); run(4);
             const bool bit = std::memcmp(a.data(), b.data(), a.size() * 4) == 0;

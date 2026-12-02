@@ -182,6 +182,11 @@ int main(int argc, char** argv) {
         {768, 2048, 2},   {2048, 512, 4},                         // o_proj and the router
         {4096, 4096, 2},  {4096, 1024, 4}, {1024, 4096, 3},       // the 4096-class family
         {2048, 2048, 1},                                          // nc 1: the fall-through, exact as well
+        // The gate's live served shapes (the f683c74 set), for the IL-vs-w32-routed arbitration:
+        {2560, 2560, 2},  {2560, 2560, 3},  {2560, 2560, 4},       // the drafter's square class, every width
+        {2560, 12288, 2}, {2560, 12288, 3}, {2560, 12288, 4},      // q_proj and the draft head's 12288 rows
+        {2560, 10240, 2}, {10240, 2560, 3}, {2560, 6144, 4},       // the shared-expert and o_proj classes
+        {2560, 40960, 2},                                           // the verify head's full-vocabulary width
     };
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench") || !std::strcmp(argv[i], "--emit-table")) do_bench = true;
