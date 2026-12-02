@@ -2133,6 +2133,7 @@ impl talus_server::Engine for Q36HttpServerEngine {
         });
         let prompt_fresh = ds.prompt_tokens.saturating_sub(ds.reuse);
         Ok(talus_server::EngineTimings {
+            slot: 0,
             cache_n: ds.reuse,
             prompt_n: prompt_fresh,
             prompt_ms: ds.prompt_ms,

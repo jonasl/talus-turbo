@@ -1904,9 +1904,10 @@ fn handle_get(
             let cache_n = m.last_timings.as_ref().map(|t| t.cache_n).unwrap_or(0);
             drop(m);
             let n_slots = state.config.n_parallel.max(1);
+            let active_slots = state.running_requests.load(Ordering::Relaxed);
             let mut slots = Vec::with_capacity(n_slots);
             for slot_id in 0..n_slots {
-                let slot_busy = slot_id == 0 && busy;
+                let slot_busy = slot_id < active_slots;
                 slots.push(JsonValue::obj(vec![
                     ("id", JsonValue::from(slot_id)),
                     ("id_task", JsonValue::from(0)),
@@ -2895,6 +2896,7 @@ impl<'a> RequestTracker<'a> {
             &timings.finish_reason,
         );
         let mut h = JsonValue::obj(vec![
+            ("slot", JsonValue::from(timings.slot as u64)),
             ("prompt_tokens", JsonValue::from(self.prompt_tokens)),
             ("reused", JsonValue::from(timings.cache_n)),
             ("output_tokens", JsonValue::from(timings.predicted_n)),

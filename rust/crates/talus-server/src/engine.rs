@@ -396,6 +396,7 @@ impl KvPoolMetrics {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineTimings {
+    pub slot: usize,
     pub cache_n: usize,
     pub prompt_n: usize,
     pub prompt_ms: f64,
@@ -421,6 +422,7 @@ pub(crate) fn parse_tail_ms(f: &[&str], key: &str) -> Option<f64> {
 impl Default for EngineTimings {
     fn default() -> Self {
         Self {
+            slot: 0,
             cache_n: 0,
             prompt_n: 0,
             prompt_ms: 1.0,
@@ -1514,6 +1516,7 @@ impl ScriptedMockEngine {
                     return Ok(composed(
                         &carry,
                         EngineTimings {
+                            slot: leg.slot,
                             cache_n,
                             prompt_n: read.saturating_sub(cache_n),
                             prompt_ms: yield_prompt_ms,
@@ -1540,6 +1543,7 @@ impl ScriptedMockEngine {
                     &carry,
                     finalize_prompt_timings(
                         EngineTimings {
+                            slot: leg.slot,
                             cache_n: leg.reused,
                             prompt_n: leg.prompt_n,
                             prompt_ms: leg.prompt_ms,
@@ -1569,6 +1573,7 @@ impl ScriptedMockEngine {
                     &carry,
                     finalize_prompt_timings(
                         EngineTimings {
+                            slot: leg.slot,
                             cache_n: leg.reused,
                             prompt_n: leg.prompt_n,
                             prompt_ms: leg.prompt_ms,
@@ -1635,6 +1640,7 @@ impl ScriptedMockEngine {
             };
             let timings = finalize_prompt_timings(
                 EngineTimings {
+                    slot: leg.slot,
                     cache_n: leg.reused,
                     prompt_n: leg.prompt_n,
                     prompt_ms: leg.prompt_ms,
@@ -1805,6 +1811,7 @@ impl ScriptedMockEngine {
                 b.bus.drain_ctl();
                 let cache_n = reused.min(prompt_tokens);
                 let timings = EngineTimings {
+                    slot: 0,
                     cache_n,
                     prompt_n: prompt_tokens.saturating_sub(cache_n),
                     prompt_ms,
@@ -2305,6 +2312,7 @@ impl Engine for ScriptedMockEngine {
         };
 
         Ok(EngineTimings {
+            slot: 0,
             cache_n: reused,
             prompt_n,
             prompt_ms,
@@ -4305,6 +4313,7 @@ impl StdioSubprocessEngine {
                 let cache_n = done_reused.min(prompt_tokens);
                 let prompt_n = prompt_tokens.saturating_sub(cache_n);
                 let timings = EngineTimings {
+                    slot: 0,
                     cache_n,
                     prompt_n,
                     prompt_ms,
@@ -4560,6 +4569,7 @@ impl StdioSubprocessEngine {
         }
         let cache_n = leg.done_reused.unwrap_or(leg.reused).min(leg.prompt_n);
         Ok(EngineTimings {
+            slot: leg.slot,
             cache_n,
             prompt_n: leg.prompt_n.saturating_sub(cache_n),
             prompt_ms: leg.prompt_ms,
@@ -5783,6 +5793,7 @@ mod solo_policy_tests {
         finish: &str,
     ) -> EngineTimings {
         EngineTimings {
+            slot: 0,
             cache_n,
             prompt_n,
             prompt_ms,
