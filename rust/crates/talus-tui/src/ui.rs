@@ -599,13 +599,18 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
                     0.0
                 };
                 let remaining = target.saturating_sub(done);
-                // Time remaining only when there is a measured rate to divide by;
-                // the engine's chunk-window rate is gone from the server too, so
-                // this division never inherits an inflated one.
+                // The server divides done/total by the rate measured in the
+                // same pass it reported them, so its estimate is coherent.
+                // The client-side division survives only for servers that
+                // predate the field; it can no longer inherit a rate from a
+                // different sample than the progress it describes.
                 let eta = slot
-                    .prompt_tps
-                    .filter(|r| *r > 0.0)
-                    .map(|r| remaining as f64 / r)
+                    .prefill_eta_s
+                    .or_else(|| {
+                        slot.prompt_tps
+                            .filter(|r| *r > 0.0)
+                            .map(|r| remaining as f64 / r)
+                    })
                     .filter(|s_left| *s_left >= 1.0);
                 let text = match eta {
                     Some(s_left) => {
@@ -1397,12 +1402,15 @@ fn draw_bench(f: &mut Frame, area: Rect, app: &App) {
 
 /// "N served · R running · W waiting", plus engine crashes/restarts and why it is down, when there were any.
 fn requests_line(s: &Snapshot) -> Vec<Span<'static>> {
-    // The server's counter counts open streams: a leg that has given way to
-    // another request (BYIELD) or waits for its slot back stays in flight
-    // without owning one, so this can exceed the slot count. Actual engine
-    // occupancy is the Slots pane and the "(N slots active)" figure.
+    // The first figure is the engine's own counter: streams that have crossed
+    // the engine's door, a count held up across yield and park, so a leg that
+    // gave way mid-decode keeps counting while it holds no slot - this can
+    // exceed the slot count. The second is every accepted stream minus that:
+    // requests the server holds but has not yet handed over, waiting *for the
+    // engine* in the strict sense. Parked legs are not in it; they are inside.
+    // Actual hardware occupancy is the Slots pane and its "(N slots active)".
     let mut v = vec![Span::raw(format!(
-        "{} served · {} in flight · {} waiting",
+        "{} served · {} in engine · {} waiting",
         s.totals.requests, s.running, s.queued
     ))];
     if s.engine_crashes > 0 {

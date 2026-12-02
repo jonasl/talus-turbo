@@ -95,6 +95,11 @@ pub struct SlotInfo {
     pub decode_tps: Option<f64>,
     pub ttft_ms: Option<f64>,
     pub acceptance: Option<f64>,
+    /// Seconds until the running prefill finishes, from the server's own
+    /// coherent sample (done/total/rate measured together). None = no
+    /// server-side estimate, which the bar shows as no ETA rather than a
+    /// client-side division of numbers that never shared a clock.
+    pub prefill_eta_s: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -278,16 +283,23 @@ pub fn parse_status(v: &Value) -> Snapshot {
             .and_then(Value::as_u64)
             .unwrap_or(0);
 
+        // Context occupancy in the KV bar's own units: the slot's POOL cell
+        // count first (server-measured, and the reason the slot rows add up
+        // to the bar), then the pool snapshot from the status payload, and
+        // only for a running slot the token count as a last leg. Idle slots
+        // that own no cells report zero rather than a remembered figure.
+        let kv_cells = slot_obj
+            .and_then(|sv| sv.get("kv_cells"))
+            .and_then(Value::as_u64)
+            .filter(|c| *c > 0);
         let pool_cells = kv_pool
             .as_ref()
             .and_then(|p| p.slots.get(i).copied())
             .unwrap_or(0);
-        let in_use = if pool_cells > 0 {
-            pool_cells
-        } else if is_processing {
-            slot_prompt
-        } else {
-            0
+        let in_use = match kv_cells.or((pool_cells > 0).then_some(pool_cells)) {
+            Some(cells) => cells,
+            None if is_processing => slot_prompt,
+            None => 0,
         };
 
         let last_req = recent.iter().find(|r| r.slot == i);
@@ -316,6 +328,10 @@ pub fn parse_status(v: &Value) -> Snapshot {
         } else {
             None
         };
+        let prefill_eta_s = slot_obj
+            .and_then(|sv| sv.get("prefill_eta_s"))
+            .and_then(Value::as_f64)
+            .filter(|s| *s >= 0.0);
 
         // The slot's latest MTP acceptance rate from its most recent speculative request
         let acceptance = recent
@@ -366,6 +382,7 @@ pub fn parse_status(v: &Value) -> Snapshot {
             decode_tps,
             ttft_ms,
             acceptance,
+            prefill_eta_s,
         });
     }
 
@@ -383,6 +400,7 @@ pub fn parse_status(v: &Value) -> Snapshot {
             decode_tps: None,
             ttft_ms: None,
             acceptance: None,
+            prefill_eta_s: None,
         });
     }
 
@@ -582,7 +600,7 @@ mod tests {
             "live": {"generated": 50, "prompt_tokens": 1000},
             "slots": [
                 {"id": 0, "is_processing": true, "state": 1, "decode_tps": 50.0},
-                {"id": 1, "is_processing": false, "state": 0},
+                {"id": 1, "is_processing": false, "state": 0, "kv_cells": 65536, "prefill_eta_s": 12.5},
                 {"id": 2, "is_processing": false, "state": 0},
                 {"id": 3, "is_processing": false, "state": 0}
             ],
@@ -608,6 +626,9 @@ mod tests {
         assert_eq!(s.slots[1].status, SlotStatus::Idle);
         assert_eq!(s.slots[1].ctx_in_use, 65536);
         assert_eq!(s.slots[1].decode_tps, None);
+        // kv_cells is the KV bar's unit and wins the occupancy field; the
+        // eta arrives as the server measured it, unparsed further.
+        assert_eq!(s.slots[1].prefill_eta_s, Some(12.5));
         assert_eq!(s.slots[4].name, "Main   ");
     }
 
