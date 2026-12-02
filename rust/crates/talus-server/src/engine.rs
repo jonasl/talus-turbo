@@ -2727,8 +2727,25 @@ impl EngineBus {
                         } else if head == "BPP" || head == "BPADMIT" || head == "BPRESUME" {
                             st.busy = true;
                             st.prefilling = true;
-                            st.gen_tokens = 0;
                             st.decode_started_at = None;
+                            if head == "BPP" {
+                                let f: Vec<&str> = line.split_whitespace().collect();
+                                // BPP <slot> <done> <total> <ms> <tps>
+                                if let (Some(done), Some(total)) = (
+                                    f.get(2).and_then(|x| x.parse::<usize>().ok()),
+                                    f.get(3).and_then(|x| x.parse::<usize>().ok()),
+                                ) {
+                                    st.gen_tokens = done;
+                                    st.prompt_tokens = total;
+                                }
+                                if let Some(rate) = f.get(5).and_then(|x| x.parse::<f64>().ok()) {
+                                    if rate > 0.0 {
+                                        st.last_prompt_tps = Some(rate);
+                                    }
+                                }
+                            } else {
+                                st.gen_tokens = 0;
+                            }
                             if st.prefill_started_at.is_none() {
                                 st.prefill_started_at = Some(Instant::now());
                             }
