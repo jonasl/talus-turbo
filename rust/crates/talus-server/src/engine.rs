@@ -2496,6 +2496,19 @@ struct SlotState {
     /// until a fresh stream takes the slot. Rates are never derived from the
     /// engine's own per-chunk timings, which exclude the admission gaps.
     last_decode_tps: Option<f64>,
+    /// Monotonic claim generation: incremented on each claim so a waiter can
+    /// detect if a slot was ever reclaimed under it.
+    claim_gen: u64,
+}
+
+impl SlotState {
+    fn is_free(&self) -> bool {
+        !self.busy && !self.claimed && !self.releasing && self.park_until.is_none()
+    }
+
+    fn is_active_owner(&self) -> bool {
+        self.busy || self.claimed || self.releasing
+    }
 }
 
 struct BusInner {
@@ -2608,6 +2621,7 @@ impl EngineBus {
                         prefill_started_at: None,
                         decode_started_at: None,
                         last_decode_tps: None,
+                        claim_gen: 0,
                     })
                     .collect(),
                 nslots,
@@ -2641,7 +2655,8 @@ impl EngineBus {
         (0..inner.nslots)
             .map(|s| {
                 let st = &inner.slot[s];
-                let (status, live_decode, live_prompt, prefill_eta_s) = if st.busy {
+                let active = st.busy && (st.claimed || st.releasing);
+                let (status, live_decode, live_prompt, prefill_eta_s) = if active {
                     if st.prefilling {
                         // Tokens ingested (BPP's running total, restore included) over
                         // the wall clock since the prefill was handed to the engine.
@@ -2670,7 +2685,7 @@ impl EngineBus {
                     .map(|cells| (*cells).max(0) as usize);
                 SlotTelemetry {
                     slot_id: s,
-                    is_processing: st.busy,
+                    is_processing: active,
                     status: status.to_string(),
                     n_prompt_tokens: st.prompt_tokens,
                     cache_n: st.held.len(),
@@ -2740,7 +2755,6 @@ impl EngineBus {
                     if s < inner.nslots {
                         let st = &mut inner.slot[s];
                         if head == "BT" || head == "BPT" {
-                            st.busy = true;
                             st.prefilling = false;
                             if st.decode_started_at.is_none() {
                                 st.decode_started_at = Some(Instant::now());
@@ -2749,7 +2763,6 @@ impl EngineBus {
                                 st.gen_tokens += 1;
                             }
                         } else if head == "BPP" || head == "BPADMIT" || head == "BPRESUME" {
-                            st.busy = true;
                             // A resume returns to a stream that has already crossed
                             // prefill - it decodes from restored context, and the
                             // engine writes BPP lines again only when the yield
@@ -2791,7 +2804,9 @@ impl EngineBus {
                             }
                         } else if head == "BDONE" {
                             // BDONE <slot> <produced> <finish> <decode_ms>
-                            st.busy = false;
+                            // Ownership (`st.busy` / `st.claimed`) stays with the
+                            // request until `release_done_imgs` (or `finish_release`
+                            // when releasing) consumes the `BDONE` from `q[s]`.
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
                             let produced =
@@ -2809,8 +2824,8 @@ impl EngineBus {
                             // stream, so it says nothing about answer speed; and the
                             // rate derived from pf_ms would hide any tokens a checkpoint
                             // restore brought in. Record the ground truth of the totals
-                            // only.
-                            st.busy = false;
+                            // only; ownership stays with `admit_slot_prefill` until
+                            // `BPADMIT` settles the slot.
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
                             if let Some(pf_n) = f.get(2).and_then(|x| x.parse::<usize>().ok()) {
@@ -2880,12 +2895,30 @@ impl EngineBus {
         }
     }
 
-    fn recv_from(&self, sel: Sel, timeout: Option<Duration>) -> Result<BusLine, EngineError> {
+    fn recv_from(
+        &self,
+        sel: Sel,
+        expected_gen: Option<u64>,
+        timeout: Option<Duration>,
+    ) -> Result<BusLine, EngineError> {
         let mut guard = self.inner.lock().unwrap();
         let deadline = timeout.map(|d| Instant::now() + d);
         loop {
             if let Some(line) = Self::pop_sel(&mut guard, sel) {
                 return Ok(BusLine::Line(line));
+            }
+            if let (Sel::Slot(s), Some(want_gen)) = (sel, expected_gen) {
+                if let Some(st) = guard.slot.get(s) {
+                    if st.claim_gen != want_gen {
+                        let actual_gen = st.claim_gen;
+                        eprintln!(
+                            "[talus-server] slot {s} gen {want_gen}->{actual_gen} while waiting"
+                        );
+                        return Err(EngineError::InvalidRequest(format!(
+                            "slot {s} generation changed while waiting ({want_gen}->{actual_gen})"
+                        )));
+                    }
+                }
             }
             if guard.ended {
                 return match self.read_err.lock().unwrap().as_ref() {
@@ -2908,14 +2941,34 @@ impl EngineBus {
         }
     }
 
+    pub(crate) fn slot_gen(&self, slot: usize) -> u64 {
+        self.inner
+            .lock()
+            .unwrap()
+            .slot
+            .get(slot)
+            .map_or(0, |st| st.claim_gen)
+    }
+
     /// The next control line, `TimedOut` after `None` of waiting (`None`: wait as long as it takes).
     pub(crate) fn recv_ctl(&self, timeout: Option<Duration>) -> Result<BusLine, EngineError> {
-        self.recv_from(Sel::Ctl, timeout)
+        self.recv_from(Sel::Ctl, None, timeout)
     }
 
     /// One slot's next line: `BT`/`BDONE` the router kept for it, waiting up to `timeout`.
+    #[allow(dead_code)] // used directly by tests
     pub(crate) fn recv_slot(&self, slot: usize, timeout: Duration) -> Result<BusLine, EngineError> {
-        self.recv_from(Sel::Slot(slot), Some(timeout))
+        self.recv_from(Sel::Slot(slot), None, Some(timeout))
+    }
+
+    /// One slot's next line guarded by its claim generation `expected_gen`.
+    pub(crate) fn recv_slot_gen(
+        &self,
+        slot: usize,
+        expected_gen: u64,
+        timeout: Duration,
+    ) -> Result<BusLine, EngineError> {
+        self.recv_from(Sel::Slot(slot), Some(expected_gen), Some(timeout))
     }
 
     /// The next engine line, waiting while none has arrived. `Ok(None)` means stdout hit EOF and
@@ -2938,7 +2991,7 @@ impl EngineBus {
     /// thread can have one line in flight when an eviction `STOP` lands; those few lines
     /// belong to the finished leg, and its promotion must not read them as its own.
     pub(crate) fn drain_ctl(&self) {
-        self.inner.lock().unwrap().q[0].clear();
+        self.inner.lock().unwrap().ctl.clear();
     }
 
     /// Empty one slot's queue - required before a `BGEN`, or the new request reads the lines its
@@ -2959,7 +3012,13 @@ impl EngineBus {
     /// an admission holds counts as busy, which is what keeps a promoted leg and an arrival
     /// from both deciding the window is free).
     pub(crate) fn slots_idle(&self) -> bool {
-        !self.inner.lock().unwrap().slot.iter().any(|st| st.busy)
+        !self
+            .inner
+            .lock()
+            .unwrap()
+            .slot
+            .iter()
+            .any(|st| st.is_active_owner())
     }
 
     /// True when `slot` alone is busy: server.py's `sum(self.slot_busy) == 1`, read by
@@ -2967,11 +3026,11 @@ impl EngineBus {
     /// decoding beside it, and no admission is queued for the control lines.
     pub(crate) fn only_busy_is(&self, slot: usize) -> bool {
         let g = self.inner.lock().unwrap();
-        g.slot.get(slot).is_some_and(|st| st.busy)
+        g.slot.get(slot).is_some_and(|st| st.is_active_owner())
             && g.slot
                 .iter()
                 .enumerate()
-                .all(|(i, st)| i == slot || !st.busy)
+                .all(|(i, st)| i == slot || !st.is_active_owner())
     }
 
     /// Claim a slot chosen among the free ones by `pick`. The park sweep and the #1603
@@ -3012,7 +3071,7 @@ impl EngineBus {
         let choice = {
             let mut free: Vec<(usize, &[u32], Option<&[u64]>, u64)> = Vec::new();
             for (s, st) in guard.slot.iter().enumerate() {
-                if !st.busy {
+                if st.is_free() {
                     free.push((s, st.held.as_slice(), st.held_imgs.as_deref(), st.last_use));
                 }
             }
@@ -3020,10 +3079,10 @@ impl EngineBus {
                 None
             } else {
                 let busy: Vec<usize> = (0..guard.slot.len())
-                    .filter(|s| guard.slot[*s].busy)
+                    .filter(|s| !guard.slot[*s].is_free())
                     .collect();
                 pick(&free, &busy, guard.slot.len())
-                    .filter(|s| *s < guard.slot.len() && !guard.slot[*s].busy)
+                    .filter(|s| *s < guard.slot.len() && guard.slot[*s].is_free())
             }
         };
         if let Some(s) = choice {
@@ -3032,29 +3091,41 @@ impl EngineBus {
             let st = &mut guard.slot[s];
             st.busy = true;
             st.claimed = true;
+            st.claim_gen += 1;
             st.orphan_since = None;
             st.last_use = seq;
             return Some(s);
         }
+        let mut reaped = None;
         for (s, st) in guard.slot.iter_mut().enumerate() {
             if st.busy && !st.claimed && !st.releasing && st.park_until.is_none() {
                 match st.orphan_since {
                     None => st.orphan_since = Some(now),
                     Some(t) if now.duration_since(t) >= orphan => {
-                        eprintln!(
-                            "[talus-server] parallel: slot {s} was marked busy with no request \
-                             using it; freed (issue #1603)"
-                        );
-                        st.busy = false;
-                        st.orphan_since = None;
-                        self.signal.notify_all();
-                        return Some(s);
+                        reaped = Some(s);
+                        break;
                     }
                     _ => {}
                 }
             } else {
                 st.orphan_since = None;
             }
+        }
+        if let Some(s) = reaped {
+            eprintln!(
+                "[talus-server] parallel: slot {s} was marked busy with no request \
+                 using it; freed (issue #1603)"
+            );
+            let seq = guard.use_seq + 1;
+            guard.use_seq = seq;
+            let st = &mut guard.slot[s];
+            st.busy = true;
+            st.claimed = true;
+            st.claim_gen += 1;
+            st.orphan_since = None;
+            st.last_use = seq;
+            self.signal.notify_all();
+            return Some(s);
         }
         None
     }

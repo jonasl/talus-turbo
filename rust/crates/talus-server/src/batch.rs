@@ -421,6 +421,7 @@ impl<'a> BatchClient<'a> {
         let mut refused = 0usize;
         'outer: loop {
             let slot = reserve()?;
+            let gen = self.bus.slot_gen(slot);
             self.bus.drain_slot(slot);
             self.bus.mark_slot_active(slot, prompt.len());
             self.bus.set_slot_prefilling(slot, true);
@@ -440,7 +441,7 @@ impl<'a> BatchClient<'a> {
             let mut stop_sent = false;
             let mut aborted = false;
             loop {
-                match self.bus.recv_slot(slot, CTL_POLL)? {
+                match self.bus.recv_slot_gen(slot, gen, CTL_POLL)? {
                     BusLine::TimedOut => {
                         if (cancel.load(Ordering::Relaxed) || aborted) && !stop_sent {
                             if let Err(e) = self.sink.send(&format!("BSTOP {slot}"), None) {
@@ -546,7 +547,7 @@ impl<'a> BatchClient<'a> {
                                 .split_once(' ')
                                 .map(|(_, msg)| msg.trim())
                                 .unwrap_or(rest.trim());
-                            if why.contains("is busy")
+                            if (why.contains("is busy") || why.contains("is already busy"))
                                 && refused < BGEN_REFUSALS_MAX
                                 && !cancel.load(Ordering::Relaxed)
                                 && !aborted
@@ -630,6 +631,7 @@ impl<'a> BatchClient<'a> {
         pull_back: PullBackRef<'_>,
         pull_immediately: bool,
     ) -> Result<Pumped, EngineError> {
+        let gen = self.bus.slot_gen(slot);
         let mut stop_sent = false;
         let mut pulled_back = false;
         let mut emitted: Vec<u32> = emitted.to_vec();
@@ -641,7 +643,7 @@ impl<'a> BatchClient<'a> {
             pulled_back = true;
         }
         loop {
-            match self.bus.recv_slot(slot, SLOT_TICK)? {
+            match self.bus.recv_slot_gen(slot, gen, SLOT_TICK)? {
                 BusLine::TimedOut => {
                     if cancel.load(Ordering::Relaxed) && !stop_sent {
                         self.sink.send(&format!("BSTOP {slot}"), None)?;
@@ -719,13 +721,14 @@ impl<'a> BatchClient<'a> {
         emitted: &[u32],
         why: &str,
     ) -> Result<Pumped, EngineError> {
+        let gen = self.bus.slot_gen(slot);
         let mut tail = emitted.to_vec();
         let deadline = Instant::now() + BDONE_AFTER_EOS;
         loop {
             let left = deadline
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1));
-            match self.bus.recv_slot(slot, left)? {
+            match self.bus.recv_slot_gen(slot, gen, left)? {
                 BusLine::TimedOut => break,
                 BusLine::Ended => break, // the engine is gone; a restart rebuilds the slots anyway
                 BusLine::Line(raw) => {
@@ -1930,5 +1933,333 @@ mod tests {
             client.try_pick_imgs(&[10, 11, 12, 99, 101], Some(&[0xabcd1234])),
             Some(0)
         );
+    }
+
+    #[test]
+    fn bpdone_and_bdone_keep_slot_claimed_until_owner_consumes_them() {
+        let (bus, feeder) = EngineBus::manual(2);
+        // Slot 0 claimed by request A; slot 1 claimed by request B.
+        assert_eq!(take_free(&bus), Some(0));
+        bus.mark_slot_active(0, 16);
+        assert_eq!(take_free(&bus), Some(1));
+        bus.mark_slot_active(1, 16);
+
+        // Request A finishes prefill (`BPT` + `BPDONE`) before reading `BPADMIT` from q[0]:
+        // slot 0 is still owned by request A, so a concurrent claimer cannot steal it,
+        // `slots_idle()` stays false, and `only_busy_is(1)` stays false.
+        feeder.push("BPT 0 77");
+        feeder.push("BPDONE 0 16 10.0 1.0 length 0 16");
+        assert!(!bus.slots_idle());
+        assert!(!bus.only_busy_is(1));
+        assert_eq!(take_free(&bus), None);
+
+        // Same after `BPADMIT 0 1` -> `BT` -> `BDONE`: slot 0 remains claimed until
+        // request A pops `BDONE` and calls `release_done`.
+        feeder.push("BPADMIT 0 1");
+        feeder.push("BT 0 78");
+        feeder.push("BDONE 0 2 stop 2.0");
+        assert!(!bus.slots_idle());
+        assert!(!bus.only_busy_is(1));
+        assert_eq!(take_free(&bus), None);
+
+        bus.release_done(0, vec![1, 2, 3]);
+        assert!(bus.only_busy_is(1));
+        assert_eq!(take_free(&bus), Some(0));
+    }
+
+    #[test]
+    fn concurrent_admit_prefill_cannot_lose_bpt_or_bpadmit_on_bpdone() {
+        let (bus, feeder) = EngineBus::manual(1);
+        let (tx, rx) = mpsc::channel::<String>();
+        let sink = ScriptSink(tx);
+        let prompt = vec![10u32, 11, 12];
+        let b_waiting = Arc::new(AtomicBool::new(false));
+        let b_waiting_engine = b_waiting.clone();
+
+        std::thread::spawn(move || {
+            let cmd_a = rx.recv().unwrap();
+            assert!(cmd_a.starts_with("BPREFILL 0 "));
+            // Wait until B is parked in `wait_slot` so BPDONE's notify_all wakes B.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !b_waiting_engine.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            feeder.push("BPRESUME 0 0");
+            feeder.push("BPP 0 2 3 10.0 200.0");
+            feeder.push("BPT 0 77");
+            feeder.push("BPDONE 0 3 15.0 2.0 length 0 3");
+            // Simulate batch-MTP draft_first / stdout flush gap between BPDONE and BPADMIT.
+            std::thread::sleep(Duration::from_millis(30));
+            feeder.push("BPADMIT 0 0");
+
+            let cmd_b = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("B sends BPREFILL 0");
+            assert!(cmd_b.starts_with("BPREFILL 0 "));
+            feeder.push("BPRESUME 0 0");
+            feeder.push("BPT 0 88");
+            feeder.push("BPDONE 0 3 15.0 2.0 length 0 3");
+            feeder.push("BPADMIT 0 0");
+        });
+
+        let a = {
+            let bus = bus.clone();
+            let sink = ScriptSink(sink.0.clone());
+            let prompt = prompt.clone();
+            std::thread::spawn(move || {
+                let client = BatchClient {
+                    bus: &bus,
+                    sink: &sink,
+                    groups: 1,
+                };
+                let cancel = AtomicBool::new(false);
+                let mut toks = Vec::new();
+                let leg = client
+                    .admit_prefill(
+                        &|s| format!("BPREFILL {s} 1 10,11,12"),
+                        &prompt,
+                        &mut || loop {
+                            if let Some(s) = client.try_pick(&prompt) {
+                                return Ok(s);
+                            }
+                            bus.wait_slot(Duration::from_millis(20));
+                        },
+                        None,
+                        &cancel,
+                        &mut |t, _| {
+                            toks.push(t);
+                            true
+                        },
+                        &mut |_, _| {},
+                    )
+                    .unwrap();
+                (leg, toks)
+            })
+        };
+
+        // Let A claim slot 0 and send its BPREFILL first.
+        while bus.slots_idle() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let b = {
+            let bus = bus.clone();
+            let sink = ScriptSink(sink.0.clone());
+            let prompt = prompt.clone();
+            std::thread::spawn(move || {
+                let client = BatchClient {
+                    bus: &bus,
+                    sink: &sink,
+                    groups: 1,
+                };
+                let cancel = AtomicBool::new(false);
+                let mut toks = Vec::new();
+                let leg = client
+                    .admit_prefill(
+                        &|s| format!("BPREFILL {s} 1 10,11,12"),
+                        &prompt,
+                        &mut || {
+                            b_waiting.store(true, Ordering::SeqCst);
+                            loop {
+                                if let Some(s) = client.try_pick(&prompt) {
+                                    return Ok(s);
+                                }
+                                bus.wait_slot(Duration::from_millis(20));
+                            }
+                        },
+                        None,
+                        &cancel,
+                        &mut |t, _| {
+                            toks.push(t);
+                            true
+                        },
+                        &mut |_, _| {},
+                    )
+                    .unwrap();
+                (leg, toks)
+            })
+        };
+
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let ra = a.join().unwrap();
+            let rb = b.join().unwrap();
+            let _ = done_tx.send((ra, rb));
+        });
+        let ((leg_a, toks_a), (leg_b, toks_b)) = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("neither request wedged");
+        assert!(!leg_a.cont);
+        assert!(!leg_b.cont);
+        assert_eq!(toks_a, vec![77]);
+        assert_eq!(toks_b, vec![88]);
+        assert!(bus.slots_idle());
+    }
+
+    #[test]
+    fn concurrent_pump_cannot_lose_bdone_to_wait_slot_claimer() {
+        let (bus, feeder) = EngineBus::manual(1);
+        let (tx, rx) = mpsc::channel::<String>();
+        let sink = ScriptSink(tx);
+        let prompt = vec![10u32, 11, 12];
+        let b_waiting = Arc::new(AtomicBool::new(false));
+        let b_waiting_engine = b_waiting.clone();
+
+        std::thread::spawn(move || {
+            let cmd_a = rx.recv().unwrap();
+            assert!(cmd_a.starts_with("BPREFILL 0 "));
+            feeder.push("BPRESUME 0 0");
+            feeder.push("BPT 0 77");
+            feeder.push("BPDONE 0 3 10.0 1.0 length 0 3");
+            feeder.push("BPADMIT 0 1");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !b_waiting_engine.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            feeder.push("BT 0 78");
+            feeder.push("BDONE 0 2 stop 2.0");
+
+            let cmd_b = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("B sends BPREFILL 0");
+            assert!(cmd_b.starts_with("BPREFILL 0 "));
+            feeder.push("BPRESUME 0 0");
+            feeder.push("BPT 0 88");
+            feeder.push("BPDONE 0 3 10.0 1.0 length 0 3");
+            feeder.push("BPADMIT 0 0");
+        });
+
+        let a = {
+            let bus = bus.clone();
+            let sink = ScriptSink(sink.0.clone());
+            let prompt = prompt.clone();
+            std::thread::spawn(move || {
+                let client = BatchClient {
+                    bus: &bus,
+                    sink: &sink,
+                    groups: 1,
+                };
+                let cancel = AtomicBool::new(false);
+                let mut toks = Vec::new();
+                let leg = client
+                    .admit_prefill(
+                        &|s| format!("BPREFILL {s} 4 10,11,12"),
+                        &prompt,
+                        &mut || Ok(client.try_pick(&prompt).unwrap()),
+                        None,
+                        &cancel,
+                        &mut |t, _| {
+                            toks.push(t);
+                            true
+                        },
+                        &mut |_, _| {},
+                    )
+                    .unwrap();
+                assert!(leg.cont);
+                let init = toks.clone();
+                let pumped = client
+                    .pump(
+                        leg.slot,
+                        &prompt,
+                        &init,
+                        &cancel,
+                        &mut |t| {
+                            toks.push(t);
+                            true
+                        },
+                        None,
+                    )
+                    .unwrap();
+                (pumped, toks)
+            })
+        };
+
+        while bus.slots_idle() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let b = {
+            let bus = bus.clone();
+            let sink = ScriptSink(sink.0.clone());
+            let prompt = prompt.clone();
+            std::thread::spawn(move || {
+                let client = BatchClient {
+                    bus: &bus,
+                    sink: &sink,
+                    groups: 1,
+                };
+                let cancel = AtomicBool::new(false);
+                let mut toks = Vec::new();
+                let leg = client
+                    .admit_prefill(
+                        &|s| format!("BPREFILL {s} 1 10,11,12"),
+                        &prompt,
+                        &mut || {
+                            b_waiting.store(true, Ordering::SeqCst);
+                            loop {
+                                if let Some(s) = client.try_pick(&prompt) {
+                                    return Ok(s);
+                                }
+                                bus.wait_slot(Duration::from_millis(20));
+                            }
+                        },
+                        None,
+                        &cancel,
+                        &mut |t, _| {
+                            toks.push(t);
+                            true
+                        },
+                        &mut |_, _| {},
+                    )
+                    .unwrap();
+                (leg, toks)
+            })
+        };
+
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let ra = a.join().unwrap();
+            let rb = b.join().unwrap();
+            let _ = done_tx.send((ra, rb));
+        });
+        let ((pumped_a, toks_a), (leg_b, toks_b)) = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("neither request wedged");
+        assert_eq!(pumped_a.finish, "stop");
+        assert_eq!(toks_a, vec![77, 78]);
+        assert!(!leg_b.cont);
+        assert_eq!(toks_b, vec![88]);
+        assert!(bus.slots_idle());
+    }
+
+    #[test]
+    fn recv_slot_gen_errors_instead_of_hanging_on_foreign_claim() {
+        let (bus, _feeder) = EngineBus::manual(1);
+        assert_eq!(take_free(&bus), Some(0));
+        let stale_gen = bus.slot_gen(0);
+        // Simulate a foreign release + reclaim advancing slot 0's generation.
+        bus.release_done(0, Vec::new());
+        assert_eq!(take_free(&bus), Some(0));
+        let err = bus
+            .recv_slot_gen(0, stale_gen, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(err.to_string().contains("generation changed"));
+    }
+
+    #[test]
+    fn drain_ctl_preserves_slot_zero_queue() {
+        let (bus, feeder) = EngineBus::manual(1);
+        feeder.push("DONE 1 1 1.0 1.0 stop");
+        feeder.push("BT 0 42");
+        bus.drain_ctl();
+        assert!(matches!(
+            bus.recv_ctl(Some(Duration::from_millis(10))),
+            Ok(BusLine::TimedOut)
+        ));
+        match bus.recv_slot(0, Duration::from_millis(10)).unwrap() {
+            BusLine::Line(l) => assert_eq!(l.trim(), "BT 0 42"),
+            other => panic!("expected BT 0 42 on slot 0, got {other:?}"),
+        }
     }
 }
