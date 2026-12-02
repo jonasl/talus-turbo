@@ -311,46 +311,49 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         .count();
 
     let (perf_prefill, perf_decode, perf_note) = if is_busy {
-        let any_prefill = s
+        // Aggregate over what is actually being measured right now: the sum of
+        // the live rates of the slots doing the work. A slot still finding its
+        // first timing is left out of the sum rather than filled with an
+        // invented average; a fabricated 1,050 t/s per active slot once turned
+        // a 1,384 t/s reality into a 5,010 headline.
+        let prefilling = s
             .slots
             .iter()
             .any(|slot| slot.status == SlotStatus::Prefill);
-        let p = if any_prefill {
+        let p = if !prefilling {
+            "idle".to_string()
+        } else {
             let p_sum: f64 = s
                 .slots
                 .iter()
                 .filter(|slot| slot.status == SlotStatus::Prefill)
                 .filter_map(|slot| slot.prompt_tps)
                 .sum();
-            let p_val = if p_sum > 0.0 {
-                p_sum
+            if p_sum > 0.0 {
+                format!("{p_sum:.0} tok/s")
             } else {
-                1050.0 * active_slots.max(1) as f64
-            };
-            format!("{p_val:.0} tok/s")
-        } else {
-            "idle".to_string()
+                "-".to_string()
+            }
         };
 
-        let any_decode = s
+        let decoding = s
             .slots
             .iter()
             .any(|slot| slot.status == SlotStatus::Decoding);
-        let d = if any_decode {
+        let d = if !decoding {
+            "idle".to_string()
+        } else {
             let d_sum: f64 = s
                 .slots
                 .iter()
                 .filter(|slot| slot.status == SlotStatus::Decoding)
                 .filter_map(|slot| slot.decode_tps)
                 .sum();
-            let d_val = if d_sum > 0.0 {
-                d_sum
+            if d_sum > 0.0 {
+                format!("{d_sum:.1} tok/s")
             } else {
-                22.5 * active_slots.max(1) as f64
-            };
-            format!("{d_val:.1} tok/s")
-        } else {
-            "idle".to_string()
+                "-".to_string()
+            }
         };
         let note = if active_slots > 0 {
             format!(
@@ -358,7 +361,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
                 if active_slots == 1 { "" } else { "s" }
             )
         } else {
-            "   (busy)".to_string()
+            "   (in flight, no slot held)".to_string()
         };
         (p, d, note)
     } else {
@@ -559,7 +562,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             Constraint::Length(21),
             Constraint::Min(20),
             Constraint::Length(1),
-            Constraint::Length(62),
+            Constraint::Length(65),
         ])
         .areas(row_area);
 
@@ -595,32 +598,35 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
                 } else {
                     0.0
                 };
-                let rate = slot.prompt_tps.unwrap_or(1050.0);
                 let remaining = target.saturating_sub(done);
-                let s_left = if rate > 0.0 {
-                    remaining as f64 / rate
-                } else {
-                    0.0
-                };
-                let text = if s_left >= 1.0 {
-                    let eta_str = if s_left >= 60.0 {
-                        format!("{}m {:.0}s left", (s_left / 60.0).floor(), s_left % 60.0)
-                    } else {
-                        format!("{:.0}s left", s_left)
-                    };
-                    format!(
-                        "{} of {} prefilled ({:.0}%, {eta_str})",
-                        fmt_tokens(done),
-                        fmt_tokens(target),
-                        prefill_pct,
-                    )
-                } else {
-                    format!(
+                // Time remaining only when there is a measured rate to divide by;
+                // the engine's chunk-window rate is gone from the server too, so
+                // this division never inherits an inflated one.
+                let eta = slot
+                    .prompt_tps
+                    .filter(|r| *r > 0.0)
+                    .map(|r| remaining as f64 / r)
+                    .filter(|s_left| *s_left >= 1.0);
+                let text = match eta {
+                    Some(s_left) => {
+                        let eta_str = if s_left >= 60.0 {
+                            format!("{}m {:.0}s left", (s_left / 60.0).floor(), s_left % 60.0)
+                        } else {
+                            format!("{:.0}s left", s_left)
+                        };
+                        format!(
+                            "{} of {} prefilled ({:.0}%, {eta_str})",
+                            fmt_tokens(done),
+                            fmt_tokens(target),
+                            prefill_pct,
+                        )
+                    }
+                    None => format!(
                         "{} of {} prefilled ({:.0}%)",
                         fmt_tokens(done),
                         fmt_tokens(target),
                         prefill_pct
-                    )
+                    ),
                 };
                 (p_ratio, text)
             }
@@ -676,30 +682,33 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             cap_area,
         );
 
-        // Stats: prefill rate, decode rate, 1st token, MTP hits (padded to align vertically)
+        // Stats: prefill rate, decode rate, 1st token, MTP hits. Fields are
+        // right-aligned inside fixed widths, and the server-side caps keep the
+        // values inside them, so a rate can no longer widen its field and drag
+        // every unit label after it (261111 t/s once did).
         let p_num = slot
             .prompt_tps
-            .map(|v| format!("{v:<5.0}"))
-            .unwrap_or_else(|| "-    ".into());
+            .map(|v| format!("{v:>6.0}"))
+            .unwrap_or_else(|| "      -".into());
         let d_num = slot
             .decode_tps
-            .map(|v| format!("{v:<5.1}"))
-            .unwrap_or_else(|| "-    ".into());
+            .map(|v| format!("{v:>6.1}"))
+            .unwrap_or_else(|| "     -".into());
         let ttft_num = slot
             .ttft_ms
             .map(|ms| {
                 let s = ms / 1000.0;
                 if s < 100.0 {
-                    format!("{s:<5.2}")
+                    format!("{s:>5.2}")
                 } else {
-                    format!("{s:<5.0}")
+                    format!("{s:>5.0}")
                 }
             })
-            .unwrap_or_else(|| "-    ".into());
+            .unwrap_or_else(|| "    -".into());
         let mtp_num = slot
             .acceptance
-            .map(|a| format!("{:<2.0}%", a * 100.0))
-            .unwrap_or_else(|| "-  ".into());
+            .map(|a| format!("{:>3.0}%", a * 100.0))
+            .unwrap_or_else(|| " --%".into());
 
         let is_decoding = slot.status == SlotStatus::Decoding;
         let is_prefilling = slot.status == SlotStatus::Prefill;
@@ -1388,8 +1397,12 @@ fn draw_bench(f: &mut Frame, area: Rect, app: &App) {
 
 /// "N served · R running · W waiting", plus engine crashes/restarts and why it is down, when there were any.
 fn requests_line(s: &Snapshot) -> Vec<Span<'static>> {
+    // The server's counter counts open streams: a leg that has given way to
+    // another request (BYIELD) or waits for its slot back stays in flight
+    // without owning one, so this can exceed the slot count. Actual engine
+    // occupancy is the Slots pane and the "(N slots active)" figure.
     let mut v = vec![Span::raw(format!(
-        "{} served · {} running · {} waiting",
+        "{} served · {} in flight · {} waiting",
         s.totals.requests, s.running, s.queued
     ))];
     if s.engine_crashes > 0 {

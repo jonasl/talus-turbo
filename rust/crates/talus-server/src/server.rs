@@ -1936,15 +1936,27 @@ fn handle_get(
                     ("n_prompt_tokens", JsonValue::from(in_use)),
                     ("gen_tokens", JsonValue::from(gen)),
                     ("cache_n", JsonValue::from(cache_n)),
-                    ("decode_tps", dec_tps.map(JsonValue::from).unwrap_or(JsonValue::Null)),
-                    ("prompt_tps", p_tps.map(JsonValue::from).unwrap_or(JsonValue::Null)),
+                    (
+                        "decode_tps",
+                        dec_tps.map(JsonValue::from).unwrap_or(JsonValue::Null),
+                    ),
+                    (
+                        "prompt_tps",
+                        p_tps.map(JsonValue::from).unwrap_or(JsonValue::Null),
+                    ),
                     // POOL cells owned by this slot, the KV bar's unit; null
                     // when the engine has no --kv-pool-tokens.
-                    ("kv_cells", kv_cells.map(JsonValue::from).unwrap_or(JsonValue::Null)),
+                    (
+                        "kv_cells",
+                        kv_cells.map(JsonValue::from).unwrap_or(JsonValue::Null),
+                    ),
                     // Seconds to prefill completion at the rate reported in
                     // this same sample; null unless a prefill is running with
                     // a measured rate.
-                    ("prefill_eta_s", eta.map(JsonValue::from).unwrap_or(JsonValue::Null)),
+                    (
+                        "prefill_eta_s",
+                        eta.map(JsonValue::from).unwrap_or(JsonValue::Null),
+                    ),
                 ]));
             }
             write_json(stream, 200, &JsonValue::Array(slots), &[])

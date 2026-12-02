@@ -2650,9 +2650,8 @@ impl EngineBus {
                             (elapsed > 0.05 && st.gen_tokens > 0)
                                 .then(|| (st.gen_tokens as f64) / elapsed)
                         });
-                        let eta = rate.map(|r| {
-                            st.prompt_tokens.saturating_sub(st.gen_tokens) as f64 / r
-                        });
+                        let eta =
+                            rate.map(|r| st.prompt_tokens.saturating_sub(st.gen_tokens) as f64 / r);
                         ("prefill", None, rate, eta)
                     } else {
                         let rate = st.decode_started_at.and_then(|t| {
@@ -2814,9 +2813,7 @@ impl EngineBus {
                             st.busy = false;
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
-                            if let Some(pf_n) =
-                                f.get(2).and_then(|x| x.parse::<usize>().ok())
-                            {
+                            if let Some(pf_n) = f.get(2).and_then(|x| x.parse::<usize>().ok()) {
                                 st.prompt_tokens = pf_n;
                             }
                             st.prefill_started_at = None;

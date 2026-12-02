@@ -17,17 +17,30 @@ pub struct Request {
     pub finish: String,
 }
 
+/// Physical ceilings for the rates the TUI renders, generous by design: a
+/// figure past these means the timing it was derived from excludes part of
+/// the request (a queue, park or checkpoint window the millisecond fields
+/// never covered), so the rate is not shown rather than shown wrong. On this
+/// APU a full cold prefill runs at ~1,500 t/s and MTP-boosted decode peaks
+/// near 300 t/s.
+pub const MAX_PROMPT_TPS: f64 = 4000.0;
+pub const MAX_DECODE_TPS: f64 = 1000.0;
+
 impl Request {
-    /// Answer (decode) speed in tokens per second.
+    /// Answer (decode) speed in tokens per second, plausibility-filtered.
     pub fn decode_tps(&self) -> Option<f64> {
         (self.decode_ms > 0.0 && self.output_tokens > 1)
             .then(|| self.output_tokens as f64 * 1000.0 / self.decode_ms)
+            .filter(|v| *v <= MAX_DECODE_TPS)
     }
 
-    /// Prompt reading speed over the tokens actually read (reused tokens excluded).
+    /// Prompt reading speed over the tokens actually read (reused tokens
+    /// excluded), plausibility-filtered.
     pub fn prompt_tps(&self) -> Option<f64> {
         let fresh = self.prompt_tokens.saturating_sub(self.reused);
-        (self.prompt_ms > 0.0 && fresh > 0).then(|| fresh as f64 * 1000.0 / self.prompt_ms)
+        (self.prompt_ms > 0.0 && fresh > 0)
+            .then(|| fresh as f64 * 1000.0 / self.prompt_ms)
+            .filter(|v| *v <= MAX_PROMPT_TPS)
     }
 
     pub fn acceptance(&self) -> Option<f64> {
@@ -280,25 +293,28 @@ pub fn parse_status(v: &Value) -> Snapshot {
         let last_req = recent.iter().find(|r| r.slot == i);
         let live_slot_decode = slot_obj
             .and_then(|sv| sv.get("decode_tps"))
-            .and_then(Value::as_f64);
+            .and_then(Value::as_f64)
+            .filter(|v| *v > 0.0 && *v <= MAX_DECODE_TPS);
         let live_slot_prompt = slot_obj
             .and_then(|sv| sv.get("prompt_tps"))
-            .and_then(Value::as_f64);
+            .and_then(Value::as_f64)
+            .filter(|v| *v > 0.0 && *v <= MAX_PROMPT_TPS);
 
+        // A slot's rates are its own live measurements and nothing else. A
+        // history rate or an invented average rendered against an idle or
+        // just-admitted slot reads as current and lies (the sticky 261,111 t/s
+        // prefill figure was a history fallback; the 23,105 t/s decode was the
+        // engine's prefill-commit step time mistaken for an answer stream).
+        // Per-request figures belong to the Recent table.
         let decode_tps = if status == SlotStatus::Decoding {
             live_slot_decode
-                .or_else(|| last_req.and_then(|r| r.decode_tps()))
-                .or(Some(22.5))
         } else {
-            last_req.and_then(|r| r.decode_tps())
+            None
         };
-
         let prompt_tps = if status == SlotStatus::Prefill {
             live_slot_prompt
-                .or_else(|| last_req.and_then(|r| r.prompt_tps()))
-                .or(Some(1050.0))
         } else {
-            last_req.and_then(|r| r.prompt_tps())
+            None
         };
 
         // The slot's latest MTP acceptance rate from its most recent speculative request
@@ -565,7 +581,7 @@ mod tests {
             },
             "live": {"generated": 50, "prompt_tokens": 1000},
             "slots": [
-                {"id": 0, "is_processing": true, "state": 1},
+                {"id": 0, "is_processing": true, "state": 1, "decode_tps": 50.0},
                 {"id": 1, "is_processing": false, "state": 0},
                 {"id": 2, "is_processing": false, "state": 0},
                 {"id": 3, "is_processing": false, "state": 0}
@@ -593,6 +609,28 @@ mod tests {
         assert_eq!(s.slots[1].ctx_in_use, 65536);
         assert_eq!(s.slots[1].decode_tps, None);
         assert_eq!(s.slots[4].name, "Main   ");
+    }
+
+    #[test]
+    fn implausible_derived_rates_are_dropped() {
+        // The field figures behind the two bad numbers: a 223,746-token prompt
+        // timed at 857 ms (261,111 t/s - the engine's chunk window, missing the
+        // 260 s of queue that led to it), and a 1,585-token answer timed at
+        // 68.6 ms (23,105 t/s - the prefill's commit step, not a decode).
+        let r = Request {
+            slot: 1,
+            prompt_tokens: 223_746,
+            reused: 0,
+            output_tokens: 1_585,
+            prompt_ms: 857.0,
+            decode_ms: 68.6,
+            ttft_ms: 260_900.0,
+            drafts: 0,
+            accepted: 0,
+            finish: "stop".to_string(),
+        };
+        assert_eq!(r.prompt_tps(), None);
+        assert_eq!(r.decode_tps(), None);
     }
 
     #[test]
