@@ -1121,6 +1121,34 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_keeps_the_stream_its_own_counters() {
+        // BYIELD hands the slot to another conversation, but the parked
+        // stream is still the same stream: what it produced by the yield
+        // is still what it produced. When the resume branch cleared the
+        // produced count, every re-admission read `decoding, 0, -` until
+        // its first post-yield token, and re-arming the decode clock made
+        // the next sample divide the whole stream's tokens by the seconds
+        // since its return.
+        let (bus, feeder) = EngineBus::manual(1);
+        assert_eq!(take_free(&bus), Some(0));
+        bus.mark_slot_active(0, 120);
+        for _ in 0..5 {
+            feeder.push("BT 0 11");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "decoding");
+        assert!(tele[0].decode_tps.is_some(), "a decoding stream shows a rate");
+        let produced = tele[0].gen_tokens;
+        feeder.push("BPRESUME 0");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "decoding", "a resume does not claim prefill");
+        assert_eq!(tele[0].gen_tokens, produced, "the produced count survives the yield");
+        assert!(tele[0].decode_tps.is_some(), "and so does its rate, never a dash");
+    }
+
+    #[test]
     fn logprobs_requests_stay_off_the_slots() {
         // The mock gates like the stdio engine: `L` lines carry no slot number, so a request
         // that wants them never admits - and a batch script left waiting proves no slot ran.

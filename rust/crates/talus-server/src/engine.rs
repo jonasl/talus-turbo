@@ -2766,24 +2766,21 @@ impl EngineBus {
                                 st.gen_tokens += 1;
                             }
                         } else if head == "BPP" || head == "BPADMIT" || head == "BPRESUME" {
-                            // A resume returns to a stream that has already crossed
-                            // prefill - it decodes from restored context, and the
-                            // engine writes BPP lines again only when the yield
-                            // caught the prefill mid-flight. So the prefill bar is
-                            // BPP's and BPADMIT's word: a resume earns prefill status
-                            // back on the first progress line rather than asserting
-                            // it, which is what lets /slots tell a prefilling slot
-                            // from a resumed one without re-deriving it from n_prompt.
+                            // A resume returns to a stream that has already
+                            // crossed prefill - it decodes from restored
+                            // context, and the engine writes BPP lines again
+                            // only when the yield caught the prefill
+                            // mid-flight. So the prefill bar is BPP's and
+                            // BPADMIT's word: a resume earns prefill status
+                            // back on the first progress line rather than
+                            // asserting it. Both clocks stay where they were
+                            // set for BPRESUME too: the prefill base must
+                            // cover the restored tokens BPP recounts (a
+                            // re-based one read 140K restores as 80,000 t/s),
+                            // and the decode counts belong to the returning
+                            // stream as much as to the yielding one.
                             st.prefilling = head != "BPRESUME";
-                            if head == "BPRESUME" {
-                                // The arrival clock stays where the claim set
-                                // it: a resumed leg re-prefilling from a
-                                // checkpoint counts its restored tokens (BPP
-                                // includes them) against the full wait, so
-                                // re-basing here made 140K restored tokens
-                                // read as 80,000 t/s.
-                                st.decode_started_at = Some(Instant::now());
-                            } else {
+                            if head != "BPRESUME" {
                                 st.decode_started_at = None;
                             }
                             if head == "BPP" {
@@ -2802,10 +2799,18 @@ impl EngineBus {
                                     st.prompt_tokens = total;
                                 }
                             } else {
-                                // A fresh stream takes the slot: nothing measured of
-                                // the previous one may still show against it.
-                                st.gen_tokens = 0;
-                                st.last_decode_tps = None;
+                                // BPADMIT: a fresh stream takes the slot, so
+                                // nothing measured of the previous one may
+                                // still show against it. The same branch for
+                                // BPRESUME was the persistent dash: zeroing a
+                                // resumed stream's produced count left the
+                                // rate gate (`gen > 0`) shut until its first
+                                // post-yield token, reading as `decoding, 0,
+                                // -` under yield-heavy traffic.
+                                if head == "BPADMIT" {
+                                    st.gen_tokens = 0;
+                                    st.last_decode_tps = None;
+                                }
                             }
                             if st.prefill_started_at.is_none() {
                                 st.prefill_started_at = Some(Instant::now());
