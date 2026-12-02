@@ -535,10 +535,18 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
     let slot_rows = Layout::vertical(row_constraints).split(slots_inner);
 
     for (slot, row_area) in s.slots.iter().zip(slot_rows.iter().copied()) {
-        let (status_text, status_col) = match slot.status {
-            SlotStatus::Idle => ("● idle", DIM),
-            SlotStatus::Prefill => ("● prefill", WARN),
-            SlotStatus::Decoding => ("● decoding", GOOD),
+        let (status_text, status_col) = if slot.name.starts_with("Main") {
+            if slot.ctx_in_use > 0 {
+                ("● cached", DIM)
+            } else {
+                ("● empty", DIM)
+            }
+        } else {
+            match slot.status {
+                SlotStatus::Idle => ("● idle", DIM),
+                SlotStatus::Prefill => ("● prefill", WARN),
+                SlotStatus::Decoding => ("● decoding", GOOD),
+            }
         };
 
         let [id_area, gauge_area, cap_area, stats_area] = Layout::horizontal([
@@ -711,20 +719,27 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             Style::new().fg(DIM)
         };
 
-        let stats_line = Line::from(vec![
-            Span::styled("  prefill ", Style::new().fg(DIM)),
-            Span::styled(p_num, p_style),
-            Span::styled(" t/s", Style::new().fg(DIM)),
-            Span::styled("   decode ", Style::new().fg(DIM)),
-            Span::styled(d_num, d_style),
-            Span::styled(" t/s", Style::new().fg(DIM)),
-            Span::styled("  1st ", Style::new().fg(DIM)),
-            Span::styled(ttft_num, num_style),
-            Span::styled(" s", Style::new().fg(DIM)),
-            Span::styled("   MTP ", Style::new().fg(DIM)),
-            Span::styled(mtp_num, num_style),
-            Span::raw(" "),
-        ]);
+        let stats_line = if slot.name.starts_with("Main") {
+            Line::from(vec![Span::styled(
+                "  shared prompt prefix cache (reused across slots)",
+                Style::new().fg(DIM),
+            )])
+        } else {
+            Line::from(vec![
+                Span::styled("  prefill ", Style::new().fg(DIM)),
+                Span::styled(p_num, p_style),
+                Span::styled(" t/s", Style::new().fg(DIM)),
+                Span::styled("   decode ", Style::new().fg(DIM)),
+                Span::styled(d_num, d_style),
+                Span::styled(" t/s", Style::new().fg(DIM)),
+                Span::styled("  1st ", Style::new().fg(DIM)),
+                Span::styled(ttft_num, num_style),
+                Span::styled(" s", Style::new().fg(DIM)),
+                Span::styled("   MTP ", Style::new().fg(DIM)),
+                Span::styled(mtp_num, num_style),
+                Span::raw(" "),
+            ])
+        };
         f.render_widget(Paragraph::new(stats_line), stats_area);
     }
 
