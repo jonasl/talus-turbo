@@ -136,7 +136,7 @@ the sampled text differs; we keep it off by default.
 | Dense MMQ prompt path | `STRATA_DENSE_MMQ=0` |
 | K-quant MMQ | `STRATA_MMQ_KQ=0` |
 | Repacked Q8_0 decode weights | `STRATA_Q8_PACKED=0` |
-| Packed copies of the MTP drafter's own dense matrices and shared expert, on the same switch; `STRATA_Q8P_SELFTEST=1` binds them only after a bitwise check against the plain ones | `STRATA_Q8_PACKED=0` |
+| Packed copies of the MTP drafter's own dense matrices and shared expert, on the same switch; `STRATA_Q8P_SELFTEST=1` binds them only after a bitwise check against the plain ones; `STRATA_MTP_Q8=0` skips just the drafter's copies | `STRATA_Q8_PACKED=0` |
 | Interleaved multi-column decode mat-vec (one 16-byte load reads a position of every column; rows-per-warp tables per card, docs/MMVQ_IL_TABLE.md; opt-in on wave32 until the verify-side numerics call, `STRATA_MMVQ_IL_HIP=1` to try) | `STRATA_MMVQ_IL=0` |
 | Wave32 decode matvec | `STRATA_MMVQ_W32=0` |
 | 16-row verify windows | `STRATA_Q36_VERIFY16=0` or `--no-v16` (8 rows) |

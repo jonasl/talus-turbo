@@ -82,8 +82,8 @@ std::string compare_one(int type, int n_in, int n_out, int nc, bool verbose) {
     check(cudaMalloc(&dx, x_bytes), "malloc x");
     check(cudaMalloc(&dw, hw.size()), "malloc w");
     check(cudaMalloc(&dxil, native_q8_1_il_bytes(n_in, nc)), "malloc xil");
-    check(cudaMalloc(&dy_plain, nq * 4), "malloc y plain");
-    check(cudaMalloc(&dy_il, nq * 4), "malloc y il");
+    check(cudaMalloc(&dy_plain, std::size_t(16) * n_out * 4), "malloc y plain");   // slot (nc-1) * 4 * n_out, as
+    check(cudaMalloc(&dy_il, std::size_t(16) * n_out * 4), "malloc y il");          //   the selftest's: 12 was short
     check(cudaMemcpy(dx, hx.data(), x_bytes, cudaMemcpyHostToDevice), "copy x");
     check(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "copy w");
     if (nc >= 2) native_q8_1_interleave(dx, dxil, n_in, nc, cs);

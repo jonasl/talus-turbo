@@ -530,6 +530,30 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                      files_s > 0 ? ((double) g.n_expert * strata::kernels::cpu::BLOB + (double) tensors_.back().off) /
                                        1048576.0 / files_s : 0.0);
     }
+    // STRATA_Q8_PACKED=1: the drafter's own dense projections are Q8_0 (wq), so an owned packed copy turns
+        // every draft GEMV - solo and draft_slots_batch - into the packed wave32 kernel's. The --mtp-q4 drafter
+        // (Q4_0 copies) and the shapes the packed eligibility declines report and pack nothing. The shared expert's
+        // three travel with them: the same wq() pointers the draft graphs hand to native_mmvq every step.
+    const char* mtp_q8 = std::getenv("STRATA_MTP_Q8");   // =0: skip the drafter's packing only (isolation lever)
+    if (strata::kernels::native_q8_0_packed_enabled() && (mtp_q8 == nullptr || mtp_q8[0] != '0')) {
+            // (load takes the geometry as its g parameter)
+            const auto pack_q8 = [this](const char* name, int n_in, int n_out) {
+                    int type = -1;
+                    const void* w = wq(name, type);
+                    if (type == GGML_Q8_0 && strata::kernels::native_q8_0_pack(w, n_in, n_out, name)) q8_packed_.push_back(w);
+                };
+                const int n_embd = (int) g.n_embd, n_ff = (int) g.n_ff;
+                pack_q8("fc_embedding.weight", n_embd, n_embd);
+                pack_q8("fc_hidden.weight", n_embd, n_embd);
+                pack_q8("self_attn.q_proj.weight", n_embd, (int) (g.n_head * 2 * g.head_dim));
+                pack_q8("self_attn.k_proj.weight", n_embd, (int) (g.n_head_kv * g.head_dim));
+                pack_q8("self_attn.v_proj.weight", n_embd, (int) (g.n_head_kv * g.head_dim));
+                pack_q8("self_attn.o_proj.weight", (int) (g.n_head * g.head_dim), n_embd);
+                pack_q8("mlp.shared_expert.gate_proj.weight", n_embd, n_ff);
+                pack_q8("mlp.shared_expert.up_proj.weight", n_embd, n_ff);
+                pack_q8("mlp.shared_expert.down_proj.weight", n_ff, n_embd);
+            }
+
     return true;
 }
 
@@ -760,28 +784,6 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                                                   "MTP draft head");
         }
     }
-// STRATA_Q8_PACKED=1: the drafter's own dense projections are Q8_0 (wq), so an owned packed copy turns
-    // every draft GEMV - solo and draft_slots_batch - into the packed wave32 kernel's. The --mtp-q4 drafter
-    // (Q4_0 copies) and the shapes the packed eligibility declines report and pack nothing. The shared expert's
-    // three travel with them: the same wq() pointers the draft graphs hand to native_mmvq every step.
-        if (strata::kernels::native_q8_0_packed_enabled()) {
-        const ModelGeometry& g = *g_;
-        const auto pack_q8 = [this](const char* name, int n_in, int n_out) {
-                int type = -1;
-                const void* w = wq(name, type);
-                if (type == GGML_Q8_0 && strata::kernels::native_q8_0_pack(w, n_in, n_out, name)) q8_packed_.push_back(w);
-            };
-            const int n_embd = (int) g.n_embd, n_ff = (int) g.n_ff;
-            pack_q8("fc_embedding.weight", n_embd, n_embd);
-            pack_q8("fc_hidden.weight", n_embd, n_embd);
-            pack_q8("self_attn.q_proj.weight", n_embd, (int) (g.n_head * 2 * g.head_dim));
-            pack_q8("self_attn.k_proj.weight", n_embd, (int) (g.n_head_kv * g.head_dim));
-            pack_q8("self_attn.v_proj.weight", n_embd, (int) (g.n_head_kv * g.head_dim));
-            pack_q8("self_attn.o_proj.weight", (int) (g.n_head * g.head_dim), n_embd);
-            pack_q8("mlp.shared_expert.gate_proj.weight", n_embd, n_ff);
-            pack_q8("mlp.shared_expert.up_proj.weight", n_embd, n_ff);
-            pack_q8("mlp.shared_expert.down_proj.weight", n_ff, n_embd);
-        }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
     return true;
 }

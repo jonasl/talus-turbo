@@ -2115,6 +2115,7 @@ bool native_q8_0_pack(const void* weights, int n_in, int n_out, const char* what
     std::vector<uint8_t> host(nb * sizeof(Q80Block));
     if (cudaMemcpy(host.data(), weights, host.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
         cudaGetLastError();
+        std::fprintf(stderr, "talus: STRATA_Q8_PACKED: the %s readback failed - the plain path stays\n", what);
         return false;
     }
     const std::size_t total = std::size_t(n_in) * std::size_t(n_out) + nb * sizeof(half);   // the qs | d planes
@@ -2123,6 +2124,7 @@ bool native_q8_0_pack(const void* weights, int n_in, int n_out, const char* what
     void* dev = nullptr;
     if (cudaMalloc(&dev, total) != cudaSuccess) {
         cudaGetLastError();
+        std::fprintf(stderr, "talus: STRATA_Q8_PACKED: no room for the %s copy - the plain path stays\n", what);
         return false;
     }
     if (cudaMemcpy(dev, planes.data(), total, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -2151,20 +2153,25 @@ bool native_q8_0_pack(const void* weights, int n_in, int n_out, const char* what
         float* ya = nullptr;
         float* yb = nullptr;
         cudaMalloc(&dx, hx.size() * sizeof(Q81Block));
-        cudaMalloc(&ya, std::size_t(4) * n_out * 4);
-        cudaMalloc(&yb, std::size_t(4) * n_out * 4);
+        cudaMalloc(&ya, std::size_t(16) * n_out * 4);   // the nc-th call lands at (nc-1) * 4 * n_out: four columns
+        cudaMalloc(&yb, std::size_t(16) * n_out * 4);   //   need sixteen slots, not the twelve the old arena had
         cudaMemcpy(dx, hx.data(), hx.size() * sizeof(Q81Block), cudaMemcpyHostToDevice);
-        std::vector<float> a(std::size_t(4) * n_out), c(std::size_t(4) * n_out);
         for (int nc = 1; nc <= 4; ++nc)
-            native_q8_0_mmvq(weights, dx, ya + std::size_t(nc - 1) * n_out, n_in, n_out, nc, s);
+            native_q8_0_mmvq(weights, dx, ya + std::size_t(nc - 1) * 4 * n_out, n_in, n_out, nc, s);
         cudaStreamSynchronize(s);
         native_q8_0_packed_register(weights, dev, n_in, n_out);
         for (int nc = 1; nc <= 4; ++nc)
-            native_q8_0_mmvq(weights, dx, yb + std::size_t(nc - 1) * n_out, n_in, n_out, nc, s);
+            native_q8_0_mmvq(weights, dx, yb + std::size_t(nc - 1) * 4 * n_out, n_in, n_out, nc, s);
         cudaStreamSynchronize(s);
-        cudaMemcpy(a.data(), ya, std::size_t(4) * n_out * 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(c.data(), yb, std::size_t(4) * n_out * 4, cudaMemcpyDeviceToHost);
-        const bool same = std::memcmp(a.data(), c.data(), std::size_t(4) * n_out * 4) == 0;
+        bool same = true;
+        std::vector<float> pa(std::size_t(4) * n_out), pb(std::size_t(4) * n_out);
+        for (int nc = 1; nc <= 4 && same; ++nc) {   // each nc compared on its own: the four column counts share
+            cudaMemcpy(pa.data(), ya + std::size_t(nc - 1) * 4 * n_out, std::size_t(nc) * n_out * 4,
+                       cudaMemcpyDeviceToHost);         //   the arena by slot, and ten slots' worth of readback
+            cudaMemcpy(pb.data(), yb + std::size_t(nc - 1) * 4 * n_out, std::size_t(nc) * n_out * 4,
+                       cudaMemcpyDeviceToHost);         //   never fit the four a tight packing would need
+            same = std::memcmp(pa.data(), pb.data(), std::size_t(nc) * n_out * 4) == 0;
+        }
         cudaFree(dx); cudaFree(ya); cudaFree(yb);
         if (s) cudaStreamDestroy(s);
         if (!same) {
