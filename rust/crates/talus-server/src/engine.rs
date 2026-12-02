@@ -394,6 +394,18 @@ impl KvPoolMetrics {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlotTelemetry {
+    pub slot_id: usize,
+    pub is_processing: bool,
+    pub status: String,
+    pub n_prompt_tokens: usize,
+    pub cache_n: usize,
+    pub gen_tokens: usize,
+    pub decode_tps: Option<f64>,
+    pub prompt_tps: Option<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineTimings {
     pub slot: usize,
@@ -587,6 +599,11 @@ pub trait Engine: Send + Sync {
     /// The engine's last `POOL` line (`--kv-pool-tokens`), for `/metrics` `live.kv_pool`.
     fn kv_pool(&self) -> Option<KvPoolMetrics> {
         None
+    }
+
+    /// Live telemetry per slot (`/slots`), including ongoing decode tok/s.
+    fn slots_telemetry(&self) -> Vec<SlotTelemetry> {
+        Vec::new()
     }
 
     /// Stop the engine for good and wait until it has exited (its memory is free), before the server replaces
@@ -2462,6 +2479,12 @@ struct SlotState {
     last_use: u64,
     /// True while a `BPREFILL` is running in this slot (for adaptive decode-share queueing).
     prefilling: bool,
+    prompt_tokens: usize,
+    gen_tokens: usize,
+    prefill_started_at: Option<Instant>,
+    decode_started_at: Option<Instant>,
+    last_decode_tps: Option<f64>,
+    last_prompt_tps: Option<f64>,
 }
 
 struct BusInner {
@@ -2569,6 +2592,12 @@ impl EngineBus {
                         releasing_imgs: Some(Vec::new()),
                         last_use: 0,
                         prefilling: false,
+                        prompt_tokens: 0,
+                        gen_tokens: 0,
+                        prefill_started_at: None,
+                        decode_started_at: None,
+                        last_decode_tps: None,
+                        last_prompt_tps: None,
                     })
                     .collect(),
                 nslots,
@@ -2581,6 +2610,56 @@ impl EngineBus {
             slot_park_ns: AtomicU64::new(Duration::from_secs(2).as_nanos() as u64),
             pool,
         }
+    }
+
+    pub(crate) fn mark_slot_active(&self, slot: usize, prompt_tokens: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(st) = inner.slot.get_mut(slot) {
+            st.busy = true;
+            st.prefilling = true;
+            st.prompt_tokens = prompt_tokens;
+            st.gen_tokens = 0;
+            st.prefill_started_at = Some(Instant::now());
+            st.decode_started_at = None;
+        }
+    }
+
+    pub(crate) fn slot_live_telemetry(&self) -> Vec<SlotTelemetry> {
+        let inner = self.inner.lock().unwrap();
+        (0..inner.nslots)
+            .map(|s| {
+                let st = &inner.slot[s];
+                let (status, live_decode, live_prompt) = if st.busy {
+                    if st.prefilling {
+                        let rate = st.prefill_started_at.and_then(|t| {
+                            let elapsed = t.elapsed().as_secs_f64();
+                            (elapsed > 0.05 && st.prompt_tokens > 0)
+                                .then(|| (st.prompt_tokens as f64) / elapsed)
+                        });
+                        ("prefill", None, rate)
+                    } else {
+                        let rate = st.decode_started_at.and_then(|t| {
+                            let elapsed = t.elapsed().as_secs_f64();
+                            (elapsed > 0.05 && st.gen_tokens > 0)
+                                .then(|| (st.gen_tokens as f64) / elapsed)
+                        });
+                        ("decoding", rate, None)
+                    }
+                } else {
+                    ("idle", None, None)
+                };
+                SlotTelemetry {
+                    slot_id: s,
+                    is_processing: st.busy,
+                    status: status.to_string(),
+                    n_prompt_tokens: st.prompt_tokens,
+                    cache_n: st.held.len(),
+                    gen_tokens: st.gen_tokens,
+                    decode_tps: live_decode.or(st.last_decode_tps),
+                    prompt_tps: live_prompt.or(st.last_prompt_tps),
+                }
+            })
+            .collect()
     }
 
     /// Shorten the park and the reap (tests, so neither sleeps seconds; their Python original
@@ -2637,6 +2716,42 @@ impl EngineBus {
                     .and_then(|x| x.parse::<usize>().ok())
                 {
                     if s < inner.nslots {
+                        let st = &mut inner.slot[s];
+                        if head == "BT" || head == "BPT" {
+                            st.busy = true;
+                            st.prefilling = false;
+                            st.gen_tokens += 1;
+                            if st.decode_started_at.is_none() {
+                                st.decode_started_at = Some(Instant::now());
+                            }
+                        } else if head == "BPP" || head == "BPADMIT" || head == "BPRESUME" {
+                            st.busy = true;
+                            st.prefilling = true;
+                            st.gen_tokens = 0;
+                            st.decode_started_at = None;
+                            if st.prefill_started_at.is_none() {
+                                st.prefill_started_at = Some(Instant::now());
+                            }
+                        } else if head == "BDONE" || head == "BPDONE" {
+                            st.busy = false;
+                            st.prefilling = false;
+                            let f: Vec<&str> = line.split_whitespace().collect();
+                            let produced =
+                                f.get(2).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+                            let dms = f.get(4).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                            if dms > 0.0 && produced > 1 {
+                                st.last_decode_tps = Some(produced as f64 * 1000.0 / dms);
+                            }
+                            if let Some(t) = st.prefill_started_at {
+                                let dt = t.elapsed().as_secs_f64();
+                                if dt > 0.05 && st.prompt_tokens > 0 {
+                                    st.last_prompt_tps = Some(st.prompt_tokens as f64 / dt);
+                                }
+                            }
+                            st.prefill_started_at = None;
+                            st.decode_started_at = None;
+                        }
+
                         if inner.slot[s].releasing {
                             if head == "BT" {
                                 if let Some(t) = line
@@ -4728,6 +4843,15 @@ impl Engine for StdioSubprocessEngine {
 
     fn kv_pool(&self) -> Option<KvPoolMetrics> {
         self.pool.lock().unwrap().clone()
+    }
+
+    fn slots_telemetry(&self) -> Vec<SlotTelemetry> {
+        if let Ok(mut slot) = self.proc.lock() {
+            if let Ok(handle) = self.running(&mut slot) {
+                return handle.bus.slot_live_telemetry();
+            }
+        }
+        Vec::new()
     }
 
     fn shutdown(&self) {

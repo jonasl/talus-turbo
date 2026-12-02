@@ -198,6 +198,7 @@ impl<'a> BatchClient<'a> {
             // Required before the send: otherwise the new request reads what its predecessor
             // left in the queue.
             self.bus.drain_slot(slot);
+            self.bus.mark_slot_active(slot, prompt.len());
             let mut last_share = share_update.and_then(|f| f());
             let line = cmd(slot);
             self.sink.send(&line, frame)?;
@@ -421,6 +422,7 @@ impl<'a> BatchClient<'a> {
         'outer: loop {
             let slot = reserve()?;
             self.bus.drain_slot(slot);
+            self.bus.mark_slot_active(slot, prompt.len());
             self.bus.set_slot_prefilling(slot, true);
             let mut last_share = share_update.and_then(|f| f());
             let line = cmd(slot);

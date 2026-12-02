@@ -1894,29 +1894,46 @@ fn handle_get(
                 return write_json(stream, 200, &JsonValue::empty_arr(), &[]);
             }
             let ctx = state.reported_ctx();
-            let busy = state.running_requests.load(Ordering::Relaxed) > 0;
-            let m = state.metrics.lock().unwrap();
-            let in_use = if busy {
-                state.active_prompt_tokens.load(Ordering::Relaxed)
-            } else {
-                m.last_prompt_tokens
-            };
-            let cache_n = m.last_timings.as_ref().map(|t| t.cache_n).unwrap_or(0);
-            drop(m);
             let n_slots = state.config.n_parallel.max(1);
-            let active_slots = state.running_requests.load(Ordering::Relaxed);
+            let telem = state.engine.slots_telemetry();
             let mut slots = Vec::with_capacity(n_slots);
             for slot_id in 0..n_slots {
-                let slot_busy = slot_id < active_slots;
+                let (busy, status_str, dec_tps, p_tps, in_use, cache_n, gen) =
+                    if let Some(t) = telem.get(slot_id) {
+                        (
+                            t.is_processing,
+                            t.status.as_str(),
+                            t.decode_tps,
+                            t.prompt_tps,
+                            t.n_prompt_tokens,
+                            t.cache_n,
+                            t.gen_tokens,
+                        )
+                    } else {
+                        let busy = slot_id < state.running_requests.load(Ordering::Relaxed);
+                        (
+                            busy,
+                            if busy { "decoding" } else { "idle" },
+                            None,
+                            None,
+                            0,
+                            0,
+                            0,
+                        )
+                    };
                 slots.push(JsonValue::obj(vec![
                     ("id", JsonValue::from(slot_id)),
                     ("id_task", JsonValue::from(0)),
                     ("n_ctx", JsonValue::from(ctx)),
                     ("speculative", JsonValue::from(state.config.draft_max > 0)),
-                    ("is_processing", JsonValue::from(slot_busy)),
-                    ("state", JsonValue::from(if slot_busy { 1 } else { 0 })),
+                    ("is_processing", JsonValue::from(busy)),
+                    ("status", JsonValue::from(status_str)),
+                    ("state", JsonValue::from(if busy { 1 } else { 0 })),
                     ("n_prompt_tokens", JsonValue::from(in_use)),
+                    ("gen_tokens", JsonValue::from(gen)),
                     ("cache_n", JsonValue::from(cache_n)),
+                    ("decode_tps", dec_tps.map(JsonValue::from).unwrap_or(JsonValue::Null)),
+                    ("prompt_tps", p_tps.map(JsonValue::from).unwrap_or(JsonValue::Null)),
                 ]));
             }
             write_json(stream, 200, &JsonValue::Array(slots), &[])
