@@ -689,9 +689,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             .ttft_ms
             .map(|ms| {
                 let s = ms / 1000.0;
-                if s < 10.0 {
-                    format!("{s:<5.2}")
-                } else if s < 100.0 {
+                if s < 100.0 {
                     format!("{s:<5.2}")
                 } else {
                     format!("{s:<5.0}")
