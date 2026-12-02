@@ -1932,8 +1932,14 @@ fn handle_get(
                     ("n_prompt_tokens", JsonValue::from(in_use)),
                     ("gen_tokens", JsonValue::from(gen)),
                     ("cache_n", JsonValue::from(cache_n)),
-                    ("decode_tps", dec_tps.map(JsonValue::from).unwrap_or(JsonValue::Null)),
-                    ("prompt_tps", p_tps.map(JsonValue::from).unwrap_or(JsonValue::Null)),
+                    (
+                        "decode_tps",
+                        dec_tps.map(JsonValue::from).unwrap_or(JsonValue::Null),
+                    ),
+                    (
+                        "prompt_tps",
+                        p_tps.map(JsonValue::from).unwrap_or(JsonValue::Null),
+                    ),
                 ]));
             }
             write_json(stream, 200, &JsonValue::Array(slots), &[])

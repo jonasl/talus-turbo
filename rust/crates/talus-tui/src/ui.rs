@@ -311,7 +311,10 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         .count();
 
     let (perf_prefill, perf_decode, perf_note) = if is_busy {
-        let any_prefill = s.slots.iter().any(|slot| slot.status == SlotStatus::Prefill);
+        let any_prefill = s
+            .slots
+            .iter()
+            .any(|slot| slot.status == SlotStatus::Prefill);
         let p = if any_prefill {
             let p_sum: f64 = s
                 .slots
@@ -329,7 +332,10 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             "idle".to_string()
         };
 
-        let any_decode = s.slots.iter().any(|slot| slot.status == SlotStatus::Decoding);
+        let any_decode = s
+            .slots
+            .iter()
+            .any(|slot| slot.status == SlotStatus::Decoding);
         let d = if any_decode {
             let d_sum: f64 = s
                 .slots

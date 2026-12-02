@@ -236,7 +236,10 @@ pub fn parse_status(v: &Value) -> Snapshot {
             .and_then(Value::as_bool)
             .unwrap_or(i < active_slots);
 
-        let status = match slot_obj.and_then(|sv| sv.get("status")).and_then(Value::as_str) {
+        let status = match slot_obj
+            .and_then(|sv| sv.get("status"))
+            .and_then(Value::as_str)
+        {
             Some("decoding") => SlotStatus::Decoding,
             Some("prefill") => SlotStatus::Prefill,
             Some("idle") => SlotStatus::Idle,
@@ -262,7 +265,10 @@ pub fn parse_status(v: &Value) -> Snapshot {
             .and_then(Value::as_u64)
             .unwrap_or(0);
 
-        let pool_cells = kv_pool.as_ref().and_then(|p| p.slots.get(i).copied()).unwrap_or(0);
+        let pool_cells = kv_pool
+            .as_ref()
+            .and_then(|p| p.slots.get(i).copied())
+            .unwrap_or(0);
         let in_use = if pool_cells > 0 {
             pool_cells
         } else if is_processing {
@@ -272,8 +278,12 @@ pub fn parse_status(v: &Value) -> Snapshot {
         };
 
         let last_req = recent.iter().find(|r| r.slot == i);
-        let live_slot_decode = slot_obj.and_then(|sv| sv.get("decode_tps")).and_then(Value::as_f64);
-        let live_slot_prompt = slot_obj.and_then(|sv| sv.get("prompt_tps")).and_then(Value::as_f64);
+        let live_slot_decode = slot_obj
+            .and_then(|sv| sv.get("decode_tps"))
+            .and_then(Value::as_f64);
+        let live_slot_prompt = slot_obj
+            .and_then(|sv| sv.get("prompt_tps"))
+            .and_then(Value::as_f64);
 
         let decode_tps = if status == SlotStatus::Decoding {
             live_slot_decode

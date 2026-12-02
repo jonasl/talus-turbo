@@ -2782,9 +2782,7 @@ impl EngineBus {
                             st.busy = false;
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
-                            if let Some(pf_n) =
-                                f.get(2).and_then(|x| x.parse::<usize>().ok())
-                            {
+                            if let Some(pf_n) = f.get(2).and_then(|x| x.parse::<usize>().ok()) {
                                 st.prompt_tokens = pf_n;
                             }
                             st.prefill_started_at = None;
