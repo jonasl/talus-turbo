@@ -404,6 +404,15 @@ pub struct SlotTelemetry {
     pub gen_tokens: usize,
     pub decode_tps: Option<f64>,
     pub prompt_tps: Option<f64>,
+    /// Cells the slot's KV cache currently owns (`POOL` line's per-slot count),
+    /// the same unit as the instance's KV bar, so the slot rows and the bar add
+    /// up. None when the engine runs without `--kv-pool-tokens`.
+    pub kv_cells: Option<usize>,
+    /// Seconds until the in-flight prefill completes at its present rate,
+    /// measured in this same pass as `gen_tokens` and `prompt_tps` so the bar's
+    /// done/total/rate/eta come from one coherent sample rather than four
+    /// clocks. None when not prefilling or before a first rate exists.
+    pub prefill_eta_s: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2628,10 +2637,11 @@ impl EngineBus {
 
     pub(crate) fn slot_live_telemetry(&self) -> Vec<SlotTelemetry> {
         let inner = self.inner.lock().unwrap();
+        let pool = self.pool.lock().unwrap();
         (0..inner.nslots)
             .map(|s| {
                 let st = &inner.slot[s];
-                let (status, live_decode, live_prompt) = if st.busy {
+                let (status, live_decode, live_prompt, prefill_eta_s) = if st.busy {
                     if st.prefilling {
                         // Tokens ingested (BPP's running total, restore included) over
                         // the wall clock since the prefill was handed to the engine.
@@ -2640,18 +2650,25 @@ impl EngineBus {
                             (elapsed > 0.05 && st.gen_tokens > 0)
                                 .then(|| (st.gen_tokens as f64) / elapsed)
                         });
-                        ("prefill", None, rate)
+                        let eta = rate.map(|r| {
+                            st.prompt_tokens.saturating_sub(st.gen_tokens) as f64 / r
+                        });
+                        ("prefill", None, rate, eta)
                     } else {
                         let rate = st.decode_started_at.and_then(|t| {
                             let elapsed = t.elapsed().as_secs_f64();
                             (elapsed > 0.05 && st.gen_tokens > 0)
                                 .then(|| (st.gen_tokens as f64) / elapsed)
                         });
-                        ("decoding", rate, None)
+                        ("decoding", rate, None, None)
                     }
                 } else {
-                    ("idle", None, None)
+                    ("idle", None, None, None)
                 };
+                let kv_cells = pool
+                    .as_ref()
+                    .and_then(|p| p.slots.get(s))
+                    .map(|cells| (*cells).max(0) as usize);
                 SlotTelemetry {
                     slot_id: s,
                     is_processing: st.busy,
@@ -2661,6 +2678,8 @@ impl EngineBus {
                     gen_tokens: st.gen_tokens,
                     decode_tps: live_decode.or(st.last_decode_tps),
                     prompt_tps: live_prompt,
+                    kv_cells,
+                    prefill_eta_s,
                 }
             })
             .collect()
@@ -2732,8 +2751,21 @@ impl EngineBus {
                             }
                         } else if head == "BPP" || head == "BPADMIT" || head == "BPRESUME" {
                             st.busy = true;
-                            st.prefilling = true;
-                            st.decode_started_at = None;
+                            // A resume returns to a stream that has already crossed
+                            // prefill - it decodes from restored context, and the
+                            // engine writes BPP lines again only when the yield
+                            // caught the prefill mid-flight. So the prefill bar is
+                            // BPP's and BPADMIT's word: a resume earns prefill status
+                            // back on the first progress line rather than asserting
+                            // it, which is what lets /slots tell a prefilling slot
+                            // from a resumed one without re-deriving it from n_prompt.
+                            st.prefilling = head != "BPRESUME";
+                            if head == "BPRESUME" {
+                                st.prefill_started_at = None;
+                                st.decode_started_at = Some(Instant::now());
+                            } else {
+                                st.decode_started_at = None;
+                            }
                             if head == "BPP" {
                                 let f: Vec<&str> = line.split_whitespace().collect();
                                 // BPP <slot> <done> <total> <ms> <tps>: the progress
@@ -2782,7 +2814,9 @@ impl EngineBus {
                             st.busy = false;
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
-                            if let Some(pf_n) = f.get(2).and_then(|x| x.parse::<usize>().ok()) {
+                            if let Some(pf_n) =
+                                f.get(2).and_then(|x| x.parse::<usize>().ok())
+                            {
                                 st.prompt_tokens = pf_n;
                             }
                             st.prefill_started_at = None;

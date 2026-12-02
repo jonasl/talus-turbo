@@ -1898,7 +1898,7 @@ fn handle_get(
             let telem = state.engine.slots_telemetry();
             let mut slots = Vec::with_capacity(n_slots);
             for slot_id in 0..n_slots {
-                let (busy, status_str, dec_tps, p_tps, in_use, cache_n, gen) =
+                let (busy, status_str, dec_tps, p_tps, in_use, cache_n, gen, kv_cells, eta) =
                     if let Some(t) = telem.get(slot_id) {
                         (
                             t.is_processing,
@@ -1908,6 +1908,8 @@ fn handle_get(
                             t.n_prompt_tokens,
                             t.cache_n,
                             t.gen_tokens,
+                            t.kv_cells,
+                            t.prefill_eta_s,
                         )
                     } else {
                         let busy = slot_id < state.running_requests.load(Ordering::Relaxed);
@@ -1919,6 +1921,8 @@ fn handle_get(
                             0,
                             0,
                             0,
+                            None,
+                            None,
                         )
                     };
                 slots.push(JsonValue::obj(vec![
@@ -1932,14 +1936,15 @@ fn handle_get(
                     ("n_prompt_tokens", JsonValue::from(in_use)),
                     ("gen_tokens", JsonValue::from(gen)),
                     ("cache_n", JsonValue::from(cache_n)),
-                    (
-                        "decode_tps",
-                        dec_tps.map(JsonValue::from).unwrap_or(JsonValue::Null),
-                    ),
-                    (
-                        "prompt_tps",
-                        p_tps.map(JsonValue::from).unwrap_or(JsonValue::Null),
-                    ),
+                    ("decode_tps", dec_tps.map(JsonValue::from).unwrap_or(JsonValue::Null)),
+                    ("prompt_tps", p_tps.map(JsonValue::from).unwrap_or(JsonValue::Null)),
+                    // POOL cells owned by this slot, the KV bar's unit; null
+                    // when the engine has no --kv-pool-tokens.
+                    ("kv_cells", kv_cells.map(JsonValue::from).unwrap_or(JsonValue::Null)),
+                    // Seconds to prefill completion at the rate reported in
+                    // this same sample; null unless a prefill is running with
+                    // a measured rate.
+                    ("prefill_eta_s", eta.map(JsonValue::from).unwrap_or(JsonValue::Null)),
                 ]));
             }
             write_json(stream, 200, &JsonValue::Array(slots), &[])
