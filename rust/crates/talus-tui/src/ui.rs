@@ -694,7 +694,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         let p_num = slot
             .prompt_tps
             .map(|v| format!("{v:>6.0}"))
-            .unwrap_or_else(|| "      -".into());
+            .unwrap_or_else(|| "     -".into());
         let d_num = slot
             .decode_tps
             .map(|v| format!("{v:>6.1}"))
