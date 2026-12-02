@@ -2483,8 +2483,10 @@ struct SlotState {
     gen_tokens: usize,
     prefill_started_at: Option<Instant>,
     decode_started_at: Option<Instant>,
+    /// The answer rate of this slot's last completed generation (`BDONE`), held
+    /// until a fresh stream takes the slot. Rates are never derived from the
+    /// engine's own per-chunk timings, which exclude the admission gaps.
     last_decode_tps: Option<f64>,
-    last_prompt_tps: Option<f64>,
 }
 
 struct BusInner {
@@ -2597,7 +2599,6 @@ impl EngineBus {
                         prefill_started_at: None,
                         decode_started_at: None,
                         last_decode_tps: None,
-                        last_prompt_tps: None,
                     })
                     .collect(),
                 nslots,
@@ -2619,7 +2620,7 @@ impl EngineBus {
             st.prefilling = true;
             st.prompt_tokens = prompt_tokens;
             st.gen_tokens = 0;
-            st.last_prompt_tps = None;
+            st.last_decode_tps = None;
             st.prefill_started_at = Some(Instant::now());
             st.decode_started_at = None;
         }
@@ -2632,12 +2633,12 @@ impl EngineBus {
                 let st = &inner.slot[s];
                 let (status, live_decode, live_prompt) = if st.busy {
                     if st.prefilling {
-                        let rate = st.last_prompt_tps.or_else(|| {
-                            st.prefill_started_at.and_then(|t| {
-                                let elapsed = t.elapsed().as_secs_f64();
-                                (elapsed > 0.05 && st.gen_tokens > 0)
-                                    .then(|| (st.gen_tokens as f64) / elapsed)
-                            })
+                        // Tokens ingested (BPP's running total, restore included) over
+                        // the wall clock since the prefill was handed to the engine.
+                        let rate = st.prefill_started_at.and_then(|t| {
+                            let elapsed = t.elapsed().as_secs_f64();
+                            (elapsed > 0.05 && st.gen_tokens > 0)
+                                .then(|| (st.gen_tokens as f64) / elapsed)
                         });
                         ("prefill", None, rate)
                     } else {
@@ -2659,7 +2660,7 @@ impl EngineBus {
                     cache_n: st.held.len(),
                     gen_tokens: st.gen_tokens,
                     decode_tps: live_decode.or(st.last_decode_tps),
-                    prompt_tps: live_prompt.or(st.last_prompt_tps),
+                    prompt_tps: live_prompt,
                 }
             })
             .collect()
@@ -2735,7 +2736,12 @@ impl EngineBus {
                             st.decode_started_at = None;
                             if head == "BPP" {
                                 let f: Vec<&str> = line.split_whitespace().collect();
-                                // BPP <slot> <done> <total> <ms> <tps>
+                                // BPP <slot> <done> <total> <ms> <tps>: the progress
+                                // counters only. The <tps> the engine prints spans the
+                                // chunk's compute window (and excludes the admission
+                                // and yield gaps), so it reads far above any real
+                                // average; the telemetry answers with wall-clock
+                                // tokens-done/elapsed instead.
                                 if let (Some(done), Some(total)) = (
                                     f.get(2).and_then(|x| x.parse::<usize>().ok()),
                                     f.get(3).and_then(|x| x.parse::<usize>().ok()),
@@ -2743,36 +2749,43 @@ impl EngineBus {
                                     st.gen_tokens = done;
                                     st.prompt_tokens = total;
                                 }
-                                if let Some(rate) = f.get(5).and_then(|x| x.parse::<f64>().ok()) {
-                                    if rate > 0.0 {
-                                        st.last_prompt_tps = Some(rate);
-                                    }
-                                }
                             } else {
+                                // A fresh stream takes the slot: nothing measured of
+                                // the previous one may still show against it.
                                 st.gen_tokens = 0;
-                                st.last_prompt_tps = None;
+                                st.last_decode_tps = None;
                             }
                             if st.prefill_started_at.is_none() {
                                 st.prefill_started_at = Some(Instant::now());
                             }
-                        } else if head == "BDONE" || head == "BPDONE" {
+                        } else if head == "BDONE" {
+                            // BDONE <slot> <produced> <finish> <decode_ms>
                             st.busy = false;
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
                             let produced =
                                 f.get(2).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
-                            let pf_ms = f.get(3).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
                             let dms = f.get(4).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
                             if dms > 0.0 && produced > 1 {
                                 st.last_decode_tps = Some(produced as f64 * 1000.0 / dms);
                             }
-                            if pf_ms > 0.0 && st.prompt_tokens > 0 {
-                                st.last_prompt_tps = Some(st.prompt_tokens as f64 * 1000.0 / pf_ms);
-                            } else if let Some(t) = st.prefill_started_at {
-                                let dt = t.elapsed().as_secs_f64();
-                                if dt > 0.05 && st.prompt_tokens > 0 {
-                                    st.last_prompt_tps = Some(st.prompt_tokens as f64 / dt);
-                                }
+                            st.prefill_started_at = None;
+                            st.decode_started_at = None;
+                        } else if head == "BPDONE" {
+                            // BPDONE <slot> <pf_n> <pf_ms> <dec_ms> <finish> <resume> <fresh>:
+                            // the prefill committed and produced its first token. The
+                            // <dec_ms> field is that single commit step, not a decode
+                            // stream, so it says nothing about answer speed; and the
+                            // rate derived from pf_ms would hide any tokens a checkpoint
+                            // restore brought in. Record the ground truth of the totals
+                            // only.
+                            st.busy = false;
+                            st.prefilling = false;
+                            let f: Vec<&str> = line.split_whitespace().collect();
+                            if let Some(pf_n) =
+                                f.get(2).and_then(|x| x.parse::<usize>().ok())
+                            {
+                                st.prompt_tokens = pf_n;
                             }
                             st.prefill_started_at = None;
                             st.decode_started_at = None;
