@@ -437,6 +437,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         let total_slot_tokens: u64 = s
             .slots
             .iter()
+            .filter(|sl| sl.name.starts_with("Slot"))
             .map(|sl| sl.ctx_in_use)
             .sum();
         let ratio = if pool.cells > 0 {
@@ -525,7 +526,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
     );
 
     // Slots
-    let slots_title = format!(" Slots ({n_slots}) ");
+    let slots_title = format!(" Slots ({}) ", s.n_parallel);
     let slots_block = Block::bordered().title(slots_title);
     let slots_inner = slots_block.inner(slots_area);
     f.render_widget(slots_block, slots_area);

@@ -97,6 +97,7 @@ pub struct Snapshot {
     pub ctx_max: u64,
     pub ctx_in_use: u64,
     pub kv_pool: Option<KvPoolSnapshot>,
+    pub n_parallel: usize,
     pub slots: Vec<SlotInfo>,
     pub live_decode_tps: Option<f64>,
     pub live_prompt_tps: Option<f64>,
@@ -342,6 +343,23 @@ pub fn parse_status(v: &Value) -> Snapshot {
         });
     }
 
+    if let Some(p) = &kv_pool {
+        slots.push(SlotInfo {
+            id: n_slots,
+            name: "Main   ".to_string(),
+            status: SlotStatus::Idle,
+            ctx_in_use: p.main,
+            ctx_max,
+            cache_reused: p.main,
+            prompt_tokens: p.main,
+            gen_tokens: 0,
+            prompt_tps: None,
+            decode_tps: None,
+            ttft_ms: None,
+            acceptance: None,
+        });
+    }
+
     let agg_decode_tps = live_decode.or_else(|| {
         let sum: f64 = slots
             .iter()
@@ -373,6 +391,7 @@ pub fn parse_status(v: &Value) -> Snapshot {
         ctx_max,
         ctx_in_use,
         kv_pool,
+        n_parallel: n_slots,
         slots,
         live_decode_tps,
         live_prompt_tps,
@@ -551,7 +570,8 @@ mod tests {
         assert_eq!(pool.cells, 786432);
         assert_eq!(pool.free, 344064);
         assert_eq!(pool.slots.len(), 4);
-        assert_eq!(s.slots.len(), 4);
+        assert_eq!(s.n_parallel, 4);
+        assert_eq!(s.slots.len(), 5);
         assert_eq!(s.slots[0].id, 0);
         assert_eq!(s.slots[0].status, SlotStatus::Decoding);
         assert_eq!(s.slots[0].ctx_in_use, 32768);
@@ -562,6 +582,7 @@ mod tests {
         assert_eq!(s.slots[1].status, SlotStatus::Idle);
         assert_eq!(s.slots[1].ctx_in_use, 65536);
         assert_eq!(s.slots[1].decode_tps, None);
+        assert_eq!(s.slots[4].name, "Main   ");
     }
 
     #[test]

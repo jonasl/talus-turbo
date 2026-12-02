@@ -222,20 +222,29 @@ fn print_once(client: &Client) -> i32 {
                 sum.n
             );
             if !s.slots.is_empty() {
-                println!("slots     {} configured", s.slots.len());
+                println!("slots     {} configured", s.n_parallel);
                 for slot in &s.slots {
                     let st = match slot.status {
                         SlotStatus::Idle => "idle",
                         SlotStatus::Prefill => "prefill",
                         SlotStatus::Decoding => "decoding",
                     };
-                    println!(
-                        "  slot {}  {:<8} {} of {} tokens",
-                        slot.id,
-                        st,
-                        fmt_tokens(slot.ctx_in_use),
-                        fmt_tokens(slot.ctx_max)
-                    );
+                    if slot.name.starts_with("Main") {
+                        println!(
+                            "  main     {:<8} {} of {} tokens",
+                            st,
+                            fmt_tokens(slot.ctx_in_use),
+                            fmt_tokens(slot.ctx_max)
+                        );
+                    } else {
+                        println!(
+                            "  slot {}  {:<8} {} of {} tokens",
+                            slot.id,
+                            st,
+                            fmt_tokens(slot.ctx_in_use),
+                            fmt_tokens(slot.ctx_max)
+                        );
+                    }
                 }
             }
             println!(
