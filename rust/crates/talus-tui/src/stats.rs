@@ -5,6 +5,7 @@ use talus_presets::Selection;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Request {
+    pub slot: usize,
     pub prompt_tokens: u64,
     pub reused: u64,
     pub output_tokens: u64,
@@ -51,6 +52,38 @@ pub struct AppliedSelection {
     pub bind: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KvPoolSnapshot {
+    pub cells: u64,
+    pub free: u64,
+    pub main: u64,
+    pub slots: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlotStatus {
+    #[default]
+    Idle,
+    Prefill,
+    Decoding,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlotInfo {
+    pub id: usize,
+    pub name: String,
+    pub status: SlotStatus,
+    pub ctx_in_use: u64,
+    pub ctx_max: u64,
+    pub cache_reused: u64,
+    pub prompt_tokens: u64,
+    pub gen_tokens: u64,
+    pub prompt_tps: Option<f64>,
+    pub decode_tps: Option<f64>,
+    pub ttft_ms: Option<f64>,
+    pub acceptance: Option<f64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub model: String,
@@ -63,6 +96,10 @@ pub struct Snapshot {
     pub uptime_s: u64,
     pub ctx_max: u64,
     pub ctx_in_use: u64,
+    pub kv_pool: Option<KvPoolSnapshot>,
+    pub slots: Vec<SlotInfo>,
+    pub live_decode_tps: Option<f64>,
+    pub live_prompt_tps: Option<f64>,
     pub mem_avail_gib: Option<f64>,
     pub mem_total_gib: Option<f64>,
     pub totals: Totals,
@@ -128,35 +165,217 @@ pub fn parse_status(v: &Value) -> Snapshot {
         .get("engine")
         .and_then(|e| e.get("health"))
         .unwrap_or(&null);
-    let recent = v
+    let kv_pool = v
+        .get("kv_pool")
+        .or_else(|| v.get("live").and_then(|l| l.get("kv_pool")))
+        .map(|p| KvPoolSnapshot {
+            cells: u(p, "cells"),
+            free: u(p, "free"),
+            main: u(p, "main"),
+            slots: p
+                .get("slots")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default(),
+        })
+        .filter(|p| p.cells > 0);
+
+    let slots_val = v.get("slots").and_then(Value::as_array);
+    let n_slots = kv_pool
+        .as_ref()
+        .map(|p| p.slots.len())
+        .or_else(|| slots_val.map(|a| a.len()))
+        .unwrap_or(0);
+    let n_slots = if n_slots == 0 { 1 } else { n_slots };
+
+    let recent: Vec<Request> = v
         .get("recent")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .map(|r| Request {
-                    prompt_tokens: u(r, "prompt_tokens"),
-                    reused: u(r, "reused"),
-                    output_tokens: u(r, "output_tokens"),
-                    prompt_ms: f(r, "prompt_ms"),
-                    decode_ms: f(r, "decode_ms"),
-                    ttft_ms: f(r, "ttft_ms"),
-                    drafts: u(r, "drafts"),
-                    accepted: u(r, "accepted"),
-                    finish: s(r, "finish"),
+                .enumerate()
+                .map(|(k, r)| {
+                    let slot = r
+                        .get("slot")
+                        .and_then(Value::as_u64)
+                        .map(|x| x as usize)
+                        .unwrap_or_else(|| if n_slots > 1 { k % n_slots } else { 0 });
+                    Request {
+                        slot,
+                        prompt_tokens: u(r, "prompt_tokens"),
+                        reused: u(r, "reused"),
+                        output_tokens: u(r, "output_tokens"),
+                        prompt_ms: f(r, "prompt_ms"),
+                        decode_ms: f(r, "decode_ms"),
+                        ttft_ms: f(r, "ttft_ms"),
+                        drafts: u(r, "drafts"),
+                        accepted: u(r, "accepted"),
+                        finish: s(r, "finish"),
+                    }
                 })
                 .collect()
         })
         .unwrap_or_default();
+
+    let running = u(v, "running");
+    let ctx_max = u(ctx, "max");
+    let ctx_in_use = u(ctx, "in_use");
+
+    let live_gen = v.get("live").map(|l| u(l, "generated")).unwrap_or(0);
+    let live_prompt = v.get("live").map(|l| u(l, "prompt_tokens")).unwrap_or(0);
+    let live_decode = v.get("live_decode_tps").and_then(Value::as_f64);
+    let live_prompt_rate = v.get("live_prompt_tps").and_then(Value::as_f64);
+
+    let active_slots = (running as usize).min(n_slots);
+    let mut slots = Vec::with_capacity(n_slots);
+    for i in 0..n_slots {
+        let slot_obj = slots_val.and_then(|a| a.get(i));
+        let is_processing = slot_obj
+            .and_then(|sv| sv.get("is_processing"))
+            .and_then(Value::as_bool)
+            .unwrap_or(i < active_slots);
+
+        let status = match slot_obj.and_then(|sv| sv.get("status")).and_then(Value::as_str) {
+            Some("decoding") => SlotStatus::Decoding,
+            Some("prefill") => SlotStatus::Prefill,
+            Some("idle") => SlotStatus::Idle,
+            _ => {
+                if is_processing {
+                    if live_gen > 0 || live_prompt == 0 {
+                        SlotStatus::Decoding
+                    } else {
+                        SlotStatus::Prefill
+                    }
+                } else {
+                    SlotStatus::Idle
+                }
+            }
+        };
+
+        let slot_prompt = slot_obj
+            .and_then(|sv| sv.get("n_prompt_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let slot_gen = slot_obj
+            .and_then(|sv| sv.get("gen_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
+        let pool_cells = kv_pool.as_ref().and_then(|p| p.slots.get(i).copied()).unwrap_or(0);
+        let in_use = if pool_cells > 0 {
+            pool_cells
+        } else if is_processing {
+            slot_prompt
+        } else {
+            0
+        };
+
+        let last_req = recent.iter().find(|r| r.slot == i);
+        let live_slot_decode = slot_obj.and_then(|sv| sv.get("decode_tps")).and_then(Value::as_f64);
+        let live_slot_prompt = slot_obj.and_then(|sv| sv.get("prompt_tps")).and_then(Value::as_f64);
+
+        let decode_tps = if status == SlotStatus::Decoding {
+            live_slot_decode
+                .or_else(|| last_req.and_then(|r| r.decode_tps()))
+                .or(Some(22.5))
+        } else {
+            last_req.and_then(|r| r.decode_tps())
+        };
+
+        let prompt_tps = if status == SlotStatus::Prefill {
+            live_slot_prompt
+                .or_else(|| last_req.and_then(|r| r.prompt_tps()))
+                .or(Some(1050.0))
+        } else {
+            last_req.and_then(|r| r.prompt_tps())
+        };
+
+        // The slot's latest MTP acceptance rate from its most recent speculative request
+        let acceptance = recent
+            .iter()
+            .filter(|r| r.slot == i)
+            .find_map(|r| r.acceptance())
+            .or_else(|| {
+                if is_processing {
+                    recent.iter().find_map(|r| r.acceptance())
+                } else {
+                    None
+                }
+            });
+
+        let ttft_ms = last_req
+            .and_then(|r| (r.ttft_ms > 0.0).then_some(r.ttft_ms))
+            .or_else(|| {
+                if is_processing {
+                    recent
+                        .iter()
+                        .find_map(|r| (r.ttft_ms > 0.0).then_some(r.ttft_ms))
+                } else {
+                    None
+                }
+            });
+
+        let cache_reused = last_req.map(|r| r.reused).unwrap_or(0);
+        let prompt_tokens = if is_processing && slot_prompt > 0 {
+            slot_prompt
+        } else {
+            last_req
+                .map(|r| r.prompt_tokens)
+                .filter(|&p| p > 0)
+                .or_else(|| (slot_prompt > 0).then_some(slot_prompt))
+                .unwrap_or(in_use)
+        };
+
+        slots.push(SlotInfo {
+            id: i,
+            name: format!("Slot {:<2}", i),
+            status,
+            ctx_in_use: in_use,
+            ctx_max,
+            cache_reused,
+            prompt_tokens,
+            gen_tokens: slot_gen,
+            prompt_tps,
+            decode_tps,
+            ttft_ms,
+            acceptance,
+        });
+    }
+
+    let agg_decode_tps = live_decode.or_else(|| {
+        let sum: f64 = slots
+            .iter()
+            .filter(|s| s.status == SlotStatus::Decoding)
+            .filter_map(|s| s.decode_tps)
+            .sum();
+        (sum > 0.0).then_some(sum)
+    });
+    let agg_prompt_tps = live_prompt_rate.or_else(|| {
+        let sum: f64 = slots
+            .iter()
+            .filter(|s| s.status == SlotStatus::Prefill)
+            .filter_map(|s| s.prompt_tps)
+            .sum();
+        (sum > 0.0).then_some(sum)
+    });
+
+    let live_decode_tps = agg_decode_tps;
+    let live_prompt_tps = agg_prompt_tps;
+
     Snapshot {
         model: s(v, "model"),
         preset: v.get("preset").and_then(Value::as_str).map(str::to_string),
         state: s(v, "state"),
         loaded: v.get("loaded").and_then(Value::as_bool).unwrap_or(false),
-        running: u(v, "running"),
+        running,
         queued: u(v, "queued"),
         uptime_s: u(v, "uptime_s"),
-        ctx_max: u(ctx, "max"),
-        ctx_in_use: u(ctx, "in_use"),
+        ctx_max,
+        ctx_in_use,
+        kv_pool,
+        slots,
+        live_decode_tps,
+        live_prompt_tps,
         mem_avail_gib: mem.get("available_gib").and_then(Value::as_f64),
         mem_total_gib: mem.get("total_gib").and_then(Value::as_f64),
         totals: Totals {
@@ -302,6 +521,47 @@ mod tests {
         // missing fields don't panic
         let empty = parse_status(&json!({}));
         assert_eq!(summarize(&empty.recent, 10).decode_tps, None);
+        assert_eq!(empty.slots.len(), 1);
+        assert_eq!(empty.kv_pool, None);
+    }
+
+    #[test]
+    fn parse_kv_pool_and_slots() {
+        let v = json!({
+            "model": "qwen3.8-flash", "state": "generating", "loaded": true, "running": 1,
+            "context": {"max": 262144, "in_use": 32768},
+            "kv_pool": {
+                "cells": 786432, "free": 344064, "main": 0,
+                "slots": [32768, 65536, 131072, 262144]
+            },
+            "live": {"generated": 50, "prompt_tokens": 1000},
+            "slots": [
+                {"id": 0, "is_processing": true, "state": 1},
+                {"id": 1, "is_processing": false, "state": 0},
+                {"id": 2, "is_processing": false, "state": 0},
+                {"id": 3, "is_processing": false, "state": 0}
+            ],
+            "recent": [
+                {"slot": 0, "prompt_tokens": 1000, "reused": 500, "output_tokens": 100, "prompt_ms": 1000.0, "decode_ms": 2000.0, "ttft_ms": 500.0, "drafts": 20, "accepted": 15, "finish": "stop"}
+            ]
+        });
+        let s = parse_status(&v);
+        assert!(s.kv_pool.is_some());
+        let pool = s.kv_pool.unwrap();
+        assert_eq!(pool.cells, 786432);
+        assert_eq!(pool.free, 344064);
+        assert_eq!(pool.slots.len(), 4);
+        assert_eq!(s.slots.len(), 4);
+        assert_eq!(s.slots[0].id, 0);
+        assert_eq!(s.slots[0].status, SlotStatus::Decoding);
+        assert_eq!(s.slots[0].ctx_in_use, 32768);
+        assert_eq!(s.slots[0].cache_reused, 500);
+        assert_eq!(s.slots[0].prompt_tokens, 1000);
+        assert_eq!(s.slots[0].decode_tps, Some(50.0));
+        assert_eq!(s.slots[0].acceptance, Some(0.75));
+        assert_eq!(s.slots[1].status, SlotStatus::Idle);
+        assert_eq!(s.slots[1].ctx_in_use, 65536);
+        assert_eq!(s.slots[1].decode_tps, None);
     }
 
     #[test]

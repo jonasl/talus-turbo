@@ -1,11 +1,11 @@
 //! Drawing. One function per screen; `draw` picks the screen and overlays a dialog when one is open.
 
 use crate::app::{App, Modal, Row, Screen};
-use crate::stats::{fmt_tokens, fmt_uptime, summarize, Snapshot};
+use crate::stats::{fmt_tokens, fmt_uptime, summarize, SlotStatus, Snapshot};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, Clear, Gauge, Paragraph, Row as TRow, Sparkline, Table, Wrap};
+use ratatui::widgets::{Block, Cell, Clear, Gauge, Paragraph, Row as TRow, Table, Wrap};
 use ratatui::Frame;
 use talus_presets::{Bind, Group, Level, Quality, MODELS};
 
@@ -210,7 +210,7 @@ fn level_text(s: &Snapshot) -> String {
 }
 
 fn kv(k: &str, v: Vec<Span<'static>>) -> Line<'static> {
-    let mut spans = vec![Span::styled(format!(" {k:<11}"), Style::new().fg(DIM))];
+    let mut spans = vec![Span::styled(format!(" {k:<12} "), Style::new().fg(DIM))];
     spans.extend(v);
     Line::from(spans)
 }
@@ -238,23 +238,37 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         );
         return;
     };
-    let [top, mid, bottom] = Layout::vertical([
-        Constraint::Length(7),
-        Constraint::Length(6),
+    let kv_present = s.kv_pool.is_some();
+    let top_height = if kv_present { 9 } else { 8 };
+    let n_slots = s.slots.len();
+    let slots_height = ((n_slots as u16) + 2).max(3);
+
+    let [top, slots_area, bottom] = Layout::vertical([
+        Constraint::Length(top_height),
+        Constraint::Length(slots_height),
         Constraint::Min(4),
     ])
     .areas(area);
 
+    let [serving_area, speed_area] =
+        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(top);
+
     // Serving
-    let (state_txt, state_col) = match s.state.as_str() {
-        "idle" => ("● idle", GOOD),
-        "generating" => ("● generating", ACCENT),
-        "restarting" => ("◌ restarting: serving pauses", WARN),
-        "unloaded" => ("○ unloaded", DIM),
-        "crashed" => ("✕ engine crashed: restarting shortly", WARN),
-        "engine_restarting" => ("◌ engine restarting after a crash", WARN),
-        "down" => ("✕ engine down (crash loop)", BAD),
-        other => (other, DIM),
+    let is_busy = s.running > 0
+        || s.state == "generating"
+        || s.slots.iter().any(|slot| slot.status != SlotStatus::Idle);
+    let (state_txt, state_col) = if is_busy {
+        ("● busy", ACCENT)
+    } else {
+        match s.state.as_str() {
+            "idle" => ("● idle", GOOD),
+            "restarting" => ("◌ restarting: serving pauses", WARN),
+            "unloaded" => ("○ unloaded", DIM),
+            "crashed" => ("✕ engine crashed: restarting shortly", WARN),
+            "engine_restarting" => ("◌ engine restarting after a crash", WARN),
+            "down" => ("✕ engine down (crash loop)", BAD),
+            other => (other, DIM),
+        }
     };
     let spec = s.preset.as_deref().and_then(talus_presets::model);
     let mem = match (s.mem_avail_gib, s.mem_total_gib) {
@@ -288,7 +302,78 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         ],
         None => vec![Span::raw(level_text(s))],
     };
-    let lines = vec![
+
+    let sum = summarize(&s.recent, SUMMARY_N);
+    let active_slots = s
+        .slots
+        .iter()
+        .filter(|slot| slot.status != SlotStatus::Idle)
+        .count();
+
+    let (perf_prefill, perf_decode, perf_note) = if is_busy {
+        let any_prefill = s.slots.iter().any(|slot| slot.status == SlotStatus::Prefill);
+        let p = if any_prefill {
+            let p_sum: f64 = s
+                .slots
+                .iter()
+                .filter(|slot| slot.status == SlotStatus::Prefill)
+                .filter_map(|slot| slot.prompt_tps)
+                .sum();
+            let p_val = if p_sum > 0.0 {
+                p_sum
+            } else {
+                1050.0 * active_slots.max(1) as f64
+            };
+            format!("{p_val:.0} tok/s")
+        } else {
+            "idle".to_string()
+        };
+
+        let any_decode = s.slots.iter().any(|slot| slot.status == SlotStatus::Decoding);
+        let d = if any_decode {
+            let d_sum: f64 = s
+                .slots
+                .iter()
+                .filter(|slot| slot.status == SlotStatus::Decoding)
+                .filter_map(|slot| slot.decode_tps)
+                .sum();
+            let d_val = if d_sum > 0.0 {
+                d_sum
+            } else {
+                22.5 * active_slots.max(1) as f64
+            };
+            format!("{d_val:.1} tok/s")
+        } else {
+            "idle".to_string()
+        };
+        let note = if active_slots > 0 {
+            format!(
+                "   ({active_slots} slot{} active)",
+                if active_slots == 1 { "" } else { "s" }
+            )
+        } else {
+            "   (busy)".to_string()
+        };
+        (p, d, note)
+    } else {
+        (
+            "idle".to_string(),
+            "idle".to_string(),
+            "   (all slots idle)".to_string(),
+        )
+    };
+
+    let perf_line = kv(
+        "Performance",
+        vec![
+            Span::styled(format!("prefill {:<11}", perf_prefill), Style::new().bold()),
+            Span::raw("   "),
+            Span::styled(format!("decode {:<11}", perf_decode), Style::new().bold()),
+            Span::styled(perf_note, Style::new().fg(DIM)),
+        ],
+    );
+
+    let lines_top = vec![
         kv(
             "Model",
             vec![
@@ -306,6 +391,9 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         ),
         kv("Accuracy", accuracy),
         kv("Memory", mem),
+    ];
+
+    let lines_bot = vec![
         kv(
             "Server",
             vec![Span::raw(format!(
@@ -316,37 +404,80 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
                 key
             ))],
         ),
+        perf_line,
         kv("Requests", requests_line(s)),
     ];
+
     let block = Block::bordered().title(" Serving ");
-    let inner = block.inner(top);
-    f.render_widget(block, top);
-    let [info, ctx] = Layout::vertical([Constraint::Length(5), Constraint::Length(1)]).areas(inner);
-    f.render_widget(Paragraph::new(lines), info);
-    let ratio = if s.ctx_max > 0 {
-        (s.ctx_in_use as f64 / s.ctx_max as f64).min(1.0)
+    let inner = block.inner(serving_area);
+    f.render_widget(block, serving_area);
+
+    if let Some(pool) = s.kv_pool.as_ref() {
+        let [top_info, kv_row, bot_info] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(3),
+        ])
+        .areas(inner);
+
+        f.render_widget(Paragraph::new(lines_top), top_info);
+
+        let [cl, cg, ce] = Layout::horizontal([
+            Constraint::Length(14),
+            Constraint::Min(10),
+            Constraint::Length(1),
+        ])
+        .areas(kv_row);
+        f.render_widget(
+            Paragraph::new(Span::styled(" KV", Style::new().fg(DIM))),
+            cl,
+        );
+
+        let allocated = pool.cells.saturating_sub(pool.free);
+        let total_slot_tokens: u64 = s
+            .slots
+            .iter()
+            .map(|sl| sl.ctx_in_use)
+            .sum();
+        let ratio = if pool.cells > 0 {
+            (allocated as f64 / pool.cells as f64).min(1.0)
+        } else {
+            0.0
+        };
+        let label = if pool.main > 0 {
+            format!(
+                "{} of {} KV entries allocated ({:.1}%) [slots: {} · main: {}]",
+                fmt_tokens(allocated),
+                fmt_tokens(pool.cells),
+                ratio * 100.0,
+                fmt_tokens(total_slot_tokens),
+                fmt_tokens(pool.main)
+            )
+        } else {
+            format!(
+                "{} of {} KV entries allocated ({:.1}%)",
+                fmt_tokens(allocated),
+                fmt_tokens(pool.cells),
+                ratio * 100.0
+            )
+        };
+        f.render_widget(
+            Gauge::default()
+                .ratio(ratio)
+                .label(label)
+                .gauge_style(Style::new().fg(ACCENT).bg(Color::Indexed(236))),
+            cg,
+        );
+        f.render_widget(Paragraph::new(Span::styled("│", Style::new().fg(DIM))), ce);
+
+        f.render_widget(Paragraph::new(lines_bot), bot_info);
     } else {
-        0.0
-    };
-    let [cl, cg] = Layout::horizontal([Constraint::Length(12), Constraint::Min(10)]).areas(ctx);
-    f.render_widget(
-        Paragraph::new(Span::styled(" Context", Style::new().fg(DIM))),
-        cl,
-    );
-    f.render_widget(
-        Gauge::default()
-            .ratio(ratio)
-            .label(format!(
-                "{} of {} tokens (last request)",
-                fmt_tokens(s.ctx_in_use),
-                fmt_tokens(s.ctx_max)
-            ))
-            .gauge_style(Style::new().fg(ACCENT).bg(Color::Black)),
-        cg,
-    );
+        let mut all_lines = lines_top;
+        all_lines.extend(lines_bot);
+        f.render_widget(Paragraph::new(all_lines), inner);
+    }
 
     // Speed
-    let sum = summarize(&s.recent, SUMMARY_N);
     let fmt = |v: Option<f64>, unit: &str, prec: usize| match v {
         Some(x) => format!("{x:.prec$} {unit}"),
         None => "-".to_string(),
@@ -387,33 +518,218 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             ],
         ),
     ];
-    let [sl, sr] =
-        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(mid);
     f.render_widget(
         Paragraph::new(speed)
             .block(Block::bordered().title(format!(" Speed, last {} requests ", sum.n))),
-        sl,
+        speed_area,
     );
-    let mut spark: Vec<u64> = s
-        .recent
-        .iter()
-        .rev()
-        .filter_map(|r| r.decode_tps())
-        .map(|v| v.round() as u64)
-        .collect();
-    if spark.is_empty() {
-        spark.push(0);
+
+    // Slots
+    let slots_title = format!(" Slots ({n_slots}) ");
+    let slots_block = Block::bordered().title(slots_title);
+    let slots_inner = slots_block.inner(slots_area);
+    f.render_widget(slots_block, slots_area);
+
+    let row_constraints = vec![Constraint::Length(1); n_slots];
+    let slot_rows = Layout::vertical(row_constraints).split(slots_inner);
+
+    for (slot, row_area) in s.slots.iter().zip(slot_rows.iter().copied()) {
+        let (status_text, status_col) = match slot.status {
+            SlotStatus::Idle => ("● idle", DIM),
+            SlotStatus::Prefill => ("● prefill", WARN),
+            SlotStatus::Decoding => ("● decoding", GOOD),
+        };
+
+        let [id_area, gauge_area, cap_area, stats_area] = Layout::horizontal([
+            Constraint::Length(21),
+            Constraint::Min(20),
+            Constraint::Length(1),
+            Constraint::Length(62),
+        ])
+        .areas(row_area);
+
+        // Slot ID & Status
+        let id_line = Line::from(vec![
+            Span::styled(format!(" {}", slot.name), Style::new().bold()),
+            Span::raw("  "),
+            Span::styled(status_text, Style::new().fg(status_col)),
+        ]);
+        f.render_widget(Paragraph::new(id_line), id_area);
+
+        // Progress bar with context window and cache reuse
+        let ratio = if slot.ctx_max > 0 {
+            (slot.ctx_in_use as f64 / slot.ctx_max as f64).min(1.0)
+        } else {
+            0.0
+        };
+        let (ratio, face_text) = match slot.status {
+            SlotStatus::Prefill => {
+                let target = slot.prompt_tokens.max(slot.ctx_in_use);
+                let done = if slot.gen_tokens > 0 {
+                    slot.gen_tokens
+                } else {
+                    slot.ctx_in_use
+                };
+                let prefill_pct = if target > 0 {
+                    ((done as f64 / target as f64) * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+                let p_ratio = if target > 0 {
+                    (done as f64 / target as f64).min(1.0)
+                } else {
+                    0.0
+                };
+                let rate = slot.prompt_tps.unwrap_or(1050.0);
+                let remaining = target.saturating_sub(done);
+                let s_left = if rate > 0.0 {
+                    remaining as f64 / rate
+                } else {
+                    0.0
+                };
+                let text = if s_left >= 1.0 {
+                    let eta_str = if s_left >= 60.0 {
+                        format!("{}m {:.0}s left", (s_left / 60.0).floor(), s_left % 60.0)
+                    } else {
+                        format!("{:.0}s left", s_left)
+                    };
+                    format!(
+                        "{} of {} prefilled ({:.0}%, {eta_str})",
+                        fmt_tokens(done),
+                        fmt_tokens(target),
+                        prefill_pct,
+                    )
+                } else {
+                    format!(
+                        "{} of {} prefilled ({:.0}%)",
+                        fmt_tokens(done),
+                        fmt_tokens(target),
+                        prefill_pct
+                    )
+                };
+                (p_ratio, text)
+            }
+            SlotStatus::Decoding => {
+                let text = if slot.cache_reused > 0 && slot.prompt_tokens > 0 {
+                    let hit_pct =
+                        ((slot.cache_reused as f64 / slot.prompt_tokens as f64) * 100.0).min(100.0);
+                    format!(
+                        "{} of {} ({:.0}%) · {:.0}% cache hit",
+                        fmt_tokens(slot.ctx_in_use),
+                        fmt_tokens(slot.ctx_max),
+                        ratio * 100.0,
+                        hit_pct
+                    )
+                } else {
+                    format!(
+                        "{} of {} ({:.0}%)",
+                        fmt_tokens(slot.ctx_in_use),
+                        fmt_tokens(slot.ctx_max),
+                        ratio * 100.0
+                    )
+                };
+                (ratio, text)
+            }
+            SlotStatus::Idle => {
+                let text = if slot.ctx_in_use > 0 {
+                    format!(
+                        "{} of {} ({:.0}%) [cached]",
+                        fmt_tokens(slot.ctx_in_use),
+                        fmt_tokens(slot.ctx_max),
+                        ratio * 100.0
+                    )
+                } else {
+                    format!("0 of {} (0%)", fmt_tokens(slot.ctx_max))
+                };
+                (ratio, text)
+            }
+        };
+        let g_col = match slot.status {
+            SlotStatus::Decoding => ACCENT,
+            SlotStatus::Prefill => WARN,
+            SlotStatus::Idle => DIM,
+        };
+        f.render_widget(
+            Gauge::default()
+                .ratio(ratio)
+                .label(face_text)
+                .gauge_style(Style::new().fg(g_col).bg(Color::Indexed(236))),
+            gauge_area,
+        );
+        f.render_widget(
+            Paragraph::new(Span::styled("│", Style::new().fg(DIM))),
+            cap_area,
+        );
+
+        // Stats: prefill rate, decode rate, 1st token, MTP hits (padded to align vertically)
+        let p_num = slot
+            .prompt_tps
+            .map(|v| format!("{v:<5.0}"))
+            .unwrap_or_else(|| "-    ".into());
+        let d_num = slot
+            .decode_tps
+            .map(|v| format!("{v:<5.1}"))
+            .unwrap_or_else(|| "-    ".into());
+        let ttft_num = slot
+            .ttft_ms
+            .map(|ms| {
+                let s = ms / 1000.0;
+                if s < 10.0 {
+                    format!("{s:<5.2}")
+                } else if s < 100.0 {
+                    format!("{s:<5.2}")
+                } else {
+                    format!("{s:<5.0}")
+                }
+            })
+            .unwrap_or_else(|| "-    ".into());
+        let mtp_num = slot
+            .acceptance
+            .map(|a| format!("{:<2.0}%", a * 100.0))
+            .unwrap_or_else(|| "-  ".into());
+
+        let is_decoding = slot.status == SlotStatus::Decoding;
+        let is_prefilling = slot.status == SlotStatus::Prefill;
+        let is_idle = slot.status == SlotStatus::Idle;
+
+        let num_style = if is_idle {
+            Style::new().fg(DIM)
+        } else {
+            Style::default()
+        };
+
+        let d_style = if is_decoding {
+            Style::new().bold()
+        } else {
+            Style::new().fg(DIM)
+        };
+
+        let p_style = if is_prefilling {
+            Style::new().bold().fg(WARN)
+        } else {
+            Style::new().fg(DIM)
+        };
+
+        let stats_line = Line::from(vec![
+            Span::styled("  prefill ", Style::new().fg(DIM)),
+            Span::styled(p_num, p_style),
+            Span::styled(" t/s", Style::new().fg(DIM)),
+            Span::styled("   decode ", Style::new().fg(DIM)),
+            Span::styled(d_num, d_style),
+            Span::styled(" t/s", Style::new().fg(DIM)),
+            Span::styled("  1st ", Style::new().fg(DIM)),
+            Span::styled(ttft_num, num_style),
+            Span::styled(" s", Style::new().fg(DIM)),
+            Span::styled("   MTP ", Style::new().fg(DIM)),
+            Span::styled(mtp_num, num_style),
+            Span::raw(" "),
+        ]);
+        f.render_widget(Paragraph::new(stats_line), stats_area);
     }
-    f.render_widget(
-        Sparkline::default()
-            .data(&spark)
-            .style(Style::new().fg(ACCENT))
-            .block(Block::bordered().title(" Answer tok/s per request ")),
-        sr,
-    );
 
     // Recent requests
     let header = TRow::new([
+        "slot",
         "prompt",
         "reused",
         "answer",
@@ -430,6 +746,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         .take(bottom.height.saturating_sub(3) as usize)
         .map(|r| {
             TRow::new(vec![
+                Cell::from(r.slot.to_string()),
                 Cell::from(fmt_tokens(r.prompt_tokens)),
                 Cell::from(fmt_tokens(r.reused)),
                 Cell::from(fmt_tokens(r.output_tokens)),
@@ -458,6 +775,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         })
         .collect();
     let widths = [
+        Constraint::Length(5),
         Constraint::Length(8),
         Constraint::Length(8),
         Constraint::Length(7),

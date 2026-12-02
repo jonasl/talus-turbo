@@ -38,7 +38,7 @@ pub fn config_dir() -> Option<PathBuf> {
 }
 
 pub fn clamp_interval(ms: u64) -> u64 {
-    ms.clamp(1000, 10_000)
+    ms.clamp(250, 10_000)
 }
 
 impl Settings {
@@ -159,7 +159,7 @@ mod tests {
         });
         let s = Settings::from_json(&v);
         assert_eq!(s.server, "http://box:8000");
-        assert_eq!(s.interval_ms, 1000);
+        assert_eq!(s.interval_ms, 250);
         assert_eq!(s.models.len(), 2);
         let q = &s.models["qwen3.8-27b"];
         assert_eq!(

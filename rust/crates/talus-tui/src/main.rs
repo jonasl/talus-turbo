@@ -10,7 +10,7 @@ use talus_tui::app::{Action, App, Modal, Screen};
 use talus_tui::client::{error_message, Client};
 use talus_tui::fake::{self, FakeState};
 use talus_tui::settings::{self, clamp_interval, Settings};
-use talus_tui::stats::{self, fmt_tokens, summarize, Snapshot};
+use talus_tui::stats::{self, fmt_tokens, summarize, SlotStatus, Snapshot};
 use talus_tui::ui;
 
 const USAGE: &str = "\
@@ -143,10 +143,45 @@ fn main() {
     }
 }
 
+fn fetch_snapshot(c: &Client) -> Result<Snapshot, String> {
+    match c.get("/v1/talus/status") {
+        Ok((200, mut v)) => {
+            if v.get("kv_pool").is_none() {
+                if let Ok((200, mv)) = c.get("/metrics") {
+                    if let Some(pool) = mv.get("live").and_then(|l| l.get("kv_pool")) {
+                        if let Value::Object(ref mut map) = v {
+                            map.insert("kv_pool".to_string(), pool.clone());
+                        }
+                    }
+                    if let Some(live) = mv.get("live") {
+                        if let Value::Object(ref mut map) = v {
+                            map.insert("live".to_string(), live.clone());
+                        }
+                    }
+                }
+            }
+            if v.get("slots").is_none() {
+                if let Ok((200, sv)) = c.get("/slots") {
+                    if let Value::Object(ref mut map) = v {
+                        map.insert("slots".to_string(), sv);
+                    }
+                }
+            }
+
+            Ok(stats::parse_status(&v))
+        }
+        Ok((401, _)) => {
+            Err("the server wants an API key (set TALUS_API_KEY or --api-key-file)".into())
+        }
+        Ok((404, _)) => Err("this server has no /v1/talus/status (an older talus-server?)".into()),
+        Ok((code, v)) => Err(format!("status {code}: {}", error_message(&v))),
+        Err(e) => Err(e),
+    }
+}
+
 fn print_once(client: &Client) -> i32 {
-    match client.get("/v1/talus/status") {
-        Ok((200, v)) => {
-            let s = stats::parse_status(&v);
+    match fetch_snapshot(client) {
+        Ok(s) => {
             let sum = summarize(&s.recent, ui::SUMMARY_N);
             let name = s
                 .preset
@@ -154,7 +189,11 @@ fn print_once(client: &Client) -> i32 {
                 .and_then(talus_presets::model)
                 .map(|m| m.name.to_string())
                 .unwrap_or(s.model.clone());
-            println!("model     {name} ({})", s.state);
+            let is_busy = s.running > 0
+                || s.state == "generating"
+                || s.slots.iter().any(|slot| slot.status != SlotStatus::Idle);
+            let state_str = if is_busy { "busy" } else { &s.state };
+            println!("model     {name} ({state_str})");
             println!(
                 "level     {}",
                 s.selection
@@ -162,11 +201,14 @@ fn print_once(client: &Client) -> i32 {
                     .map(|x| x.level.as_str())
                     .unwrap_or("balanced")
             );
-            println!(
-                "context   {} of {} tokens",
-                fmt_tokens(s.ctx_in_use),
-                fmt_tokens(s.ctx_max)
-            );
+            if let Some(pool) = &s.kv_pool {
+                let alloc = pool.cells.saturating_sub(pool.free);
+                println!(
+                    "kv        {} of {} KV entries allocated",
+                    fmt_tokens(alloc),
+                    fmt_tokens(pool.cells)
+                );
+            }
             if let Some(a) = s.mem_avail_gib {
                 println!("memory    {a:.1} GiB free");
             }
@@ -179,6 +221,23 @@ fn print_once(client: &Client) -> i32 {
                 f(sum.acceptance.map(|a| a * 100.0)),
                 sum.n
             );
+            if !s.slots.is_empty() {
+                println!("slots     {} configured", s.slots.len());
+                for slot in &s.slots {
+                    let st = match slot.status {
+                        SlotStatus::Idle => "idle",
+                        SlotStatus::Prefill => "prefill",
+                        SlotStatus::Decoding => "decoding",
+                    };
+                    println!(
+                        "  slot {}  {:<8} {} of {} tokens",
+                        slot.id,
+                        st,
+                        fmt_tokens(slot.ctx_in_use),
+                        fmt_tokens(slot.ctx_max)
+                    );
+                }
+            }
             println!(
                 "control   {}",
                 if s.control_enabled {
@@ -191,14 +250,6 @@ fn print_once(client: &Client) -> i32 {
                 println!("last change failed: {e}");
             }
             0
-        }
-        Ok((code, v)) => {
-            eprintln!(
-                "talus-tui: {} answered {code}: {}",
-                client.url(),
-                error_message(&v)
-            );
-            1
         }
         Err(e) => {
             eprintln!("talus-tui: {e}");
@@ -228,17 +279,7 @@ fn run(mut app: App, client: Client) -> std::io::Result<()> {
         let mut n: u64 = 0;
         loop {
             let c = pc.lock().unwrap().clone();
-            let status = match c.get("/v1/talus/status") {
-                Ok((200, v)) => Ok(stats::parse_status(&v)),
-                Ok((401, _)) => {
-                    Err("the server wants an API key (set TALUS_API_KEY or --api-key-file)".into())
-                }
-                Ok((404, _)) => {
-                    Err("this server has no /v1/talus/status (an older talus-server?)".into())
-                }
-                Ok((code, v)) => Err(format!("status {code}: {}", error_message(&v))),
-                Err(e) => Err(e),
-            };
+            let status = fetch_snapshot(&c);
             let ok = status.is_ok();
             if tx.send(Msg::Status(Box::new(status))).is_err() {
                 return;
