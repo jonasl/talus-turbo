@@ -229,6 +229,34 @@ ids clustering inside the reference's neighborhood — the difference between
 
 ## Journal entries
 
+### 2026-12-02 — gemma4: talus-server smoke, the stdio wire tap
+
+- `talus-server` integration needs no engine allow-list: the server
+  spawns `--serve` as a stdio subprocess from `exe`+`args` in the run
+  config and the CLI self-detects the arch from the GGUF. Three real
+  integration bugs surfaced in the first end-to-end curl, none visible
+  in engine-level tests:
+  1. `tk_prefill_mmq` refuses row counts off its 256-row panel grid;
+     chat prompts are never 256-multiples, so *every* server prefill
+     died with `invalid dimensions` while the CLI probe (n ≤ 8, matvec
+     path) was clean. Ragged counts now route to the exact matvec.
+  2. The server's tokenizer loader is SentencePiece-style: it demands
+     `vocab.json`+`merges.txt`, which fast-tokenizer repos don't ship.
+     Synthesize both from `tokenizer.json` next to the checkpoint.
+  3. The server's thinking splitter is armed by default and parks
+     marker-less answers in `reasoning_content`; non-thinking models
+     need `enable_thinking: false` per request (client-side; config
+     docs updated).
+- When a stdio engine "returns nothing" through the server but is
+  healthy standalone, wire-tap the pipe: a 25-line python relay as
+  `exe` logs both directions with timestamps (`/tmp/opencode/serve_
+  relay.py`). The engine↔server conversation is the ground truth; the
+  server log and the response envelope both lied about where the
+  failure was. Don't hand-build relay tooling twice, though: the
+  `pkill -f <pattern>` used to clean the relay killed its own wrapper
+  shell twice because the pattern text was in that shell's argv —
+  bracket the last character (`serve_rela[y]`).
+
 ### 2026-12-02 — gemma4: golden parity, the dump-race, and the text-quality verdict
 
 - The HF golden reference at t=1 (§ The golden-reference pattern) plus the
