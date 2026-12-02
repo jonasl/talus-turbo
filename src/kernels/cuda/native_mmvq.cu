@@ -29,9 +29,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "s26_tsum.cuh"
-#if !defined(__HIPCC__)
-#include "q8_1_il.cuh"
-#endif
+#include "q8_1_il.cuh"   // Talus #6: the HIP IL path needs the parts splitter too
 #include "talus_iq_split.cuh"   // Talus: i-quant / Q2_K batch traits (MiMo)
 #include "strata/kernels/talus_wide_fmt.hpp"   // the wide tiles' formats (after ggml-common.h: grids)
 #include "strata/kernels/pdl.hpp"
@@ -1423,7 +1421,10 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
     }
 }
 
-#if !defined(__HIPCC__)   // CUDA only: the HIP paths keep native_mmvq's kernels
+#if 1   // CUDA always; HIP for the gfx11 wmma family that compiles this build for wave32 (il_cc reports 0
+        // elsewhere, and native_mmvq's own kernels stand). Fork F4 (Eddoursul); the HIP branch is gated by the
+        // opt-in in il_cc() until gfx1151's parity against the w32 sums is measured (the rd-fnrec note: the w32
+        // multi's sums differ from these in the last bits).
 // ============================ ncols = 2..4 from interleaved activations (fork F4, Eddoursul) ============================
 //
 // `native_quantize_q8_1_il` also writes the columns interleaved (native_mmvq.hpp), so one load reads the same int of
@@ -2097,6 +2098,98 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
 
 void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
 
+namespace {
+// The packed copies native_q8_0_pack owns and hands back through native_q8_0_unpack, keyed by the GGUF-layout
+// pointer they shadow. Owners that bring an arena of their own (the qwen4exp loader) register through
+// native_q8_0_packed_register and are not in here.
+std::unordered_map<const void*, void*>& q8_packed_owned() {
+    static std::unordered_map<const void*, void*> owned;
+    return owned;
+}
+}  // namespace
+
+bool native_q8_0_pack(const void* weights, int n_in, int n_out, const char* what) {
+    if (!weights || !native_q8_0_packed_enabled() || !native_q8_0_packed_eligible(n_in, n_out)) return false;
+    if (q8_packed_registry().count(weights) || q8_packed_owned().count(weights)) return true;
+    const std::size_t nb = std::size_t(n_in / 32) * std::size_t(n_out);
+    std::vector<uint8_t> host(nb * sizeof(Q80Block));
+    if (cudaMemcpy(host.data(), weights, host.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    const std::size_t total = std::size_t(n_in) * std::size_t(n_out) + nb * sizeof(half);   // the qs | d planes
+    std::vector<uint8_t> planes(total);
+    native_q8_0_pack_host(host.data(), planes.data(), n_in, n_out);
+    void* dev = nullptr;
+    if (cudaMalloc(&dev, total) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (cudaMemcpy(dev, planes.data(), total, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(dev);
+        cudaGetLastError();
+        return false;
+    }
+    // STRATA_Q8P_SELFTEST=1: the plain outputs of four synthesised column counts, recorded before the registration
+    // stands (the plain path is unreachable afterwards), then the packed ones - every bit must match or the plain
+    // path stays. The q6_k pack's selftest is the pattern.
+    if (const char* v = std::getenv("STRATA_Q8P_SELFTEST"); v && v[0] == '1') {
+        cudaStream_t s = nullptr;
+        cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+        const int nq = n_in / Q8K;
+        std::vector<Q81Block> hx(std::size_t(4) * nq);
+        uint32_t r = 20001u;
+        for (auto& blk : hx) {
+            for (auto& q : blk.qs) {
+                r = r * 1664525u + 1013904223u;
+                q = int8_t(int((r >> 24) & 255u) - 128);
+            }
+            r = r * 1664525u + 1013904223u;
+            blk.ds = __floats2half2_rn(0.001f + float(r >> 8) * 1e-9f, 0.0f);
+        }
+        void* dx = nullptr;
+        float* ya = nullptr;
+        float* yb = nullptr;
+        cudaMalloc(&dx, hx.size() * sizeof(Q81Block));
+        cudaMalloc(&ya, std::size_t(4) * n_out * 4);
+        cudaMalloc(&yb, std::size_t(4) * n_out * 4);
+        cudaMemcpy(dx, hx.data(), hx.size() * sizeof(Q81Block), cudaMemcpyHostToDevice);
+        std::vector<float> a(std::size_t(4) * n_out), c(std::size_t(4) * n_out);
+        for (int nc = 1; nc <= 4; ++nc)
+            native_q8_0_mmvq(weights, dx, ya + std::size_t(nc - 1) * n_out, n_in, n_out, nc, s);
+        cudaStreamSynchronize(s);
+        native_q8_0_packed_register(weights, dev, n_in, n_out);
+        for (int nc = 1; nc <= 4; ++nc)
+            native_q8_0_mmvq(weights, dx, yb + std::size_t(nc - 1) * n_out, n_in, n_out, nc, s);
+        cudaStreamSynchronize(s);
+        cudaMemcpy(a.data(), ya, std::size_t(4) * n_out * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(c.data(), yb, std::size_t(4) * n_out * 4, cudaMemcpyDeviceToHost);
+        const bool same = std::memcmp(a.data(), c.data(), std::size_t(4) * n_out * 4) == 0;
+        cudaFree(dx); cudaFree(ya); cudaFree(yb);
+        if (s) cudaStreamDestroy(s);
+        if (!same) {
+            native_q8_0_packed_unregister(weights);
+            cudaFree(dev);
+            std::fprintf(stderr, "talus: STRATA_Q8P_SELFTEST: %s packed copy differs - the plain path stays\n", what);
+            return false;
+        }
+    } else {
+        native_q8_0_packed_register(weights, dev, n_in, n_out);
+    }
+    q8_packed_owned()[weights] = dev;
+    std::fprintf(stderr, "talus: STRATA_Q8_PACKED=1 packed the %s (%d x %d, +%.1f MiB)\n", what, n_out, n_in,
+                 double(total) / 1048576.0);
+    return true;
+}
+
+void native_q8_0_unpack(const void* weights) {
+    const auto it = q8_packed_owned().find(weights);
+    if (it == q8_packed_owned().end()) return;
+    native_q8_0_packed_unregister(weights);
+    cudaFree(it->second);
+    q8_packed_owned().erase(it);
+}
+
 bool native_q6_k_packed_enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_Q6_PACKED");
@@ -2663,7 +2756,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     }
 }
 
-#if !defined(__HIPCC__)
+#if 1   // Talus #6: HIP compiles these too, with il_cc() gating the IL kernels on the gfx11 wmma family
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
     validate_shape(n_in, ncols);
     return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + sizeof(float));
@@ -2707,6 +2800,14 @@ constexpr IlRows kIlRowsShared[] = {   // sm_86 + sm_120, and the fallback for e
 // Volta (sm_70): read off mmvq_il_parity --bench on a V100-SXM2-32GB (two runs, mean), the same rule - per cell the
 // rows count whose every measured shape takes at least 3% off native_mmvq's time (e.g. the Q5_K head at 3 columns
 // 1094 -> 821 us, Q6_K 12288 rows 68.9 -> 47.9 us), else 0; unmeasured classes take a neighbour's value (PR 1401)
+// gfx1151 (Strix Halo, wave32), seeded from kIlRowsShared until mmvq_il_parity --bench --emit-table on the card
+// replaces it (docs/MMVQ_IL_TABLE.md); every choice is bitwise the same output, so the table is only speed.
+constexpr IlRows kIlRows_1151[] = {
+    {23, {{0, 2, 2, 4, 4}, {0, 2, 2, 2, 2}, {0, 1, 2, 2, 2}}},   // IQ4_XS
+    {12, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
+};
 constexpr IlRows kIlRows_70[] = {
     {23, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 4, 2, 2, 2}}},   // IQ4_XS
     {12, {{0, 2, 2, 4, 4}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q4_K
@@ -2771,6 +2872,7 @@ constexpr IlArch kIlArch[] = {
     {61, kIlRows_61, sizeof(kIlRows_61) / sizeof(IlRows)},   // Pascal with dp4a: measured on a Tesla P40
     {70, kIlRows_70, sizeof(kIlRows_70) / sizeof(IlRows)},   // Volta: PR 1401, measured on a V100-SXM2
     {86, kIlRows_86, sizeof(kIlRows_86) / sizeof(IlRows)},   // 143-dense: RTX A4000 with the real shapes (Q3_K added)
+    {1151, kIlRows_1151, sizeof(kIlRows_1151) / sizeof(IlRows)},   // gfx1151 via il_cc()'s pseudo cc, seeded
 };
 // STRATA_MMVQ_IL_ROWS="type:ncols:r0,r1,r2,r3,r4;..." overrides single rows of the table for every card (type = ggml
 // type 23/12/13/14, ncols 2-4, r* = rows a warp 0/1/2/4 for the five n_out classes).  Parsed once.
@@ -2830,6 +2932,25 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
 }
 namespace {
 int il_cc() {
+#if defined(__HIPCC__)
+    // The interleaved kernels want WARP = 32, which this HIP build targets on the gfx11 wmma family only; any
+    // other card reports 0 and keeps native_mmvq's kernels. STRATA_MMVQ_IL_HIP=1 opts the family in: IL's sums
+    // are native_mmvq_multi_kernel's order, and the gfx11 w32 kernels' differ from it in the last bits (the
+    // rd-fnrec note), so the opt-in stands until the in-engine parity gate lifts. Pseudo compute capability
+    // 1151 keys the tables below the same way sm_ numbers key the CUDA ones.
+    static const int hip_cc = [] {
+        int r = 0;
+        cudaDeviceProp p;
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess)
+            r = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ? 1151 : 0;
+        else
+            cudaGetLastError();
+        const char* e = std::getenv("STRATA_MMVQ_IL_HIP");
+        return (r == 1151 && e && e[0] == '1') ? r : 0;
+    }();
+    return hip_cc;
+#else
     static int cc[16] = {};   // by device ordinal, 0 unknown
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
@@ -2840,6 +2961,7 @@ int il_cc() {
         cc[dev] = maj * 10 + mnr;
     }
     return cc[dev];
+#endif
 }
 int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
 int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
@@ -2862,12 +2984,16 @@ bool il_arch_ok() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
     if (ok[dev] == 0) {
+#if defined(__HIPCC__)
+        ok[dev] = il_cc() ? 1 : -1;   // the gfx11 wmma family and the STRATA_MMVQ_IL_HIP opt-in, decided once
+#else
         int major = 0;
         int minor = 0;
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         ok[dev] = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                    (major >= 8 || (major == 7 && minor == 0 && sm70_opt_in()) || (major == 6 && minor == 0 && sm60_table_on()) ||
                     (major == 6 && minor == 1 && sm61_table_on()))) ? 1 : -1;
+#endif
     }
     return ok[dev] > 0;
 }
@@ -2903,19 +3029,8 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     launch_check();
 }
 
-#else  // HIP: no interleaved path
-std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
-void native_q8_1_interleave(const void*, void*, int, int, void*) {
-    throw std::invalid_argument("native_q8_1_interleave is CUDA only");
-}
-bool native_mmvq_il_supported(int, int, int) { return false; }
-int native_mmvq_il_rows_for(int, int, int, int) { return 0; }
-void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void*, float* y, int n_in, int n_out,
-                    int ncols, void* stream) {
-    native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
-}
-void native_mmvq_il_tune(int) {}
-#endif  // !__HIPCC__
+#endif  // the interleaved path: CUDA, and HIP on the gfx11 wmma family as il_cc() gates it
+
 
 // Laguna: mat-vec over experts chosen ON THE DEVICE, llama.cpp's mul_mat_vec_q with ids.  Block (x, y) computes
 // ROWS rows of expert ids[y]: its weights at w + ids[y]*expert_bytes, its input column y when x_per_id (else column

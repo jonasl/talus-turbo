@@ -136,6 +136,8 @@ the sampled text differs; we keep it off by default.
 | Dense MMQ prompt path | `STRATA_DENSE_MMQ=0` |
 | K-quant MMQ | `STRATA_MMQ_KQ=0` |
 | Repacked Q8_0 decode weights | `STRATA_Q8_PACKED=0` |
+| Packed copies of the MTP drafter's own dense matrices and shared expert, on the same switch; `STRATA_Q8P_SELFTEST=1` binds them only after a bitwise check against the plain ones | `STRATA_Q8_PACKED=0` |
+| Interleaved multi-column decode mat-vec (one 16-byte load reads a position of every column; rows-per-warp tables per card, docs/MMVQ_IL_TABLE.md; opt-in on wave32 until the verify-side numerics call, `STRATA_MMVQ_IL_HIP=1` to try) | `STRATA_MMVQ_IL=0` |
 | Wave32 decode matvec | `STRATA_MMVQ_W32=0` |
 | 16-row verify windows | `STRATA_Q36_VERIFY16=0` or `--no-v16` (8 rows) |
 | Wide verify tiles: the 12-16-row windows' IQ4_XS / IQ3_S / IQ3_XXS / IQ2_S / IQ2_XS mat-vecs and the 8-16-row Q4_K / Q5_K ones on the matrix cores (16 rows x 16 columns a tile), every row bitwise the 1-row result; gfx1151 (served edit mix at 256K: 109.4 tok/s with the tiles, 87.9 tok/s without) | `TALUS_MMVQ_WIDE=0` |

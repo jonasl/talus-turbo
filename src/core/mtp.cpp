@@ -161,6 +161,7 @@ MtpDrafter::~MtpDrafter() {
     if (b_arena_) cudaFree(b_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
+    for (const void* w : q8_packed_) strata::kernels::native_q8_0_unpack(w);   // STRATA_Q8_PACKED=1
     if (owns_draft_head_ && dhead_) { strata::kernels::native_q6_k_unpack(dhead_); cudaFree(dhead_); }
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
@@ -558,6 +559,7 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
     }
     // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
     // the split scratch (64 lists of 64 entries at most) and the parameters
+    
     if (coupled_draft_env() && cparams_ == nullptr)
         bytes += (uint64_t) n_vocab * 4 + (uint64_t) (kCoupledHistCap + max_t_) * 4 + 64ull * 64ull * 8ull + 4096;
     return bytes;
@@ -758,6 +760,28 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                                                   "MTP draft head");
         }
     }
+// STRATA_Q8_PACKED=1: the drafter's own dense projections are Q8_0 (wq), so an owned packed copy turns
+    // every draft GEMV - solo and draft_slots_batch - into the packed wave32 kernel's. The --mtp-q4 drafter
+    // (Q4_0 copies) and the shapes the packed eligibility declines report and pack nothing. The shared expert's
+    // three travel with them: the same wq() pointers the draft graphs hand to native_mmvq every step.
+        if (strata::kernels::native_q8_0_packed_enabled()) {
+        const ModelGeometry& g = *g_;
+        const auto pack_q8 = [this](const char* name, int n_in, int n_out) {
+                int type = -1;
+                const void* w = wq(name, type);
+                if (type == GGML_Q8_0 && strata::kernels::native_q8_0_pack(w, n_in, n_out, name)) q8_packed_.push_back(w);
+            };
+            const int n_embd = (int) g.n_embd, n_ff = (int) g.n_ff;
+            pack_q8("fc_embedding.weight", n_embd, n_embd);
+            pack_q8("fc_hidden.weight", n_embd, n_embd);
+            pack_q8("self_attn.q_proj.weight", n_embd, (int) (g.n_head * 2 * g.head_dim));
+            pack_q8("self_attn.k_proj.weight", n_embd, (int) (g.n_head_kv * g.head_dim));
+            pack_q8("self_attn.v_proj.weight", n_embd, (int) (g.n_head_kv * g.head_dim));
+            pack_q8("self_attn.o_proj.weight", (int) (g.n_head * g.head_dim), n_embd);
+            pack_q8("mlp.shared_expert.gate_proj.weight", n_embd, n_ff);
+            pack_q8("mlp.shared_expert.up_proj.weight", n_embd, n_ff);
+            pack_q8("mlp.shared_expert.down_proj.weight", n_ff, n_embd);
+        }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
     return true;
 }

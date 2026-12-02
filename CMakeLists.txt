@@ -710,6 +710,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(talus-npu-bench PRIVATE talus_kernels ${_strata_gpu_runtime_target})
     target_include_directories(talus-npu-bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     set_target_properties(talus-npu-bench PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+    # native_mmvq's interleaved multi-column path, bitwise against native_mmvq on the card it runs on (fork F4;
+    # the #6 HIP wave wave32 port). Manual, not ctest: exit 3 asks (no IL path on this device), 1 mismatched, 0 matched.
+    add_executable(mmvq_il_parity src/kernels/mmvq_il_parity.cpp)
+    target_link_libraries(mmvq_il_parity PRIVATE talus_kernels ${_strata_gpu_runtime_target})
+    target_include_directories(mmvq_il_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # The owned packed-Q8 copies' contract standalone: pack, bitwise against the plain path, unpack (Talus #6)
+    add_executable(q8p_smoke tests/hip/q8p_smoke.cpp)
+    target_link_libraries(q8p_smoke PRIVATE talus_kernels ${_strata_gpu_runtime_target})
+    target_include_directories(q8p_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
 
   # the matrix-core prompt attention parity tool without the test suite (W2 A7: QA_PIPE=1 bitwise check)

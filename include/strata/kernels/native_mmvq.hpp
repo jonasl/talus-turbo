@@ -103,6 +103,13 @@ bool native_q8_0_packed_eligible(int n_in, int n_out);
 void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out);
 void native_q8_0_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out);
 void native_q8_0_packed_unregister(const void* gguf_weights);
+/// An owned packed copy for owners that bring no arena of their own (the MTP drafter): repack a device-resident
+/// Q8_0 matrix the way native_q6_k_pack does for Q6_K (DtoH, planes on the host, HtoD) and register the copy under
+/// `weights`. False: off (the env), an ineligible shape, or a failed copy, and nothing changed.
+/// native_q8_0_unpack unregisters and frees it. STRATA_Q8P_SELFTEST=1 checks the packed outputs bitwise against the
+/// plain ones (1..4 columns) before the registration stands.
+bool native_q8_0_pack(const void* weights, int n_in, int n_out, const char* what);
+void native_q8_0_unpack(const void* weights);
 
 /// STRATA_Q6_PACKED=1 (opt-in): a packed copy of a Q6_K matrix (the output heads) - the same bytes as ql / qh /
 /// scales / d planes - that native_q6_k_mmvq calls on `weights` read instead (bitwise equal outputs). The copy is
