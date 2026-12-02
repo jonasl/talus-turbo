@@ -533,7 +533,10 @@ impl Gemma4Engine {
         n_tok: usize,
     ) -> Result<()> {
         let q = quant_type_to_tk(w.qtype);
-        if n_tok <= K_MMVQ_MAX {
+        // `tk_prefill_mmq` tiles rows in 256-row panels and refuses a ragged
+        // row count; anything off its grid (short prompts, chunk tails)
+        // falls to the exact matvec path.
+        if n_tok <= K_MMVQ_MAX || n_tok % 256 != 0 {
             self.call(|c, s| unsafe {
                 (self.tk.tk_mmvq)(
                     c,
