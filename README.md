@@ -147,6 +147,7 @@ One model runs at a time; the machine serves nothing else.
 | GLM-5.3-Flash | MoE, MLA attention | our mixed 4-bit quant ("a4e3s") | built-in NextN MTP layer, 64K draft vocabulary |
 | MiMo-V2.6-Flash | MoE | 4-bit mixed quant ("MOPD-a4-x") | DFlash drafter (Q8_0), 64K draft vocabulary |
 | Laguna-S-2.1 | MoE, sliding-window attention | 4-bit quant ("Q4-lean") | DFlash drafter (Q8_0) + prompt lookup |
+| Gemma-4-26B-A4B | MoE, sliding-window attention | 4-bit quant ("UD-Q4_K_XL") | none in v1 (Next-N drafter staged) |
 
 Files, defaults, switches and memory per model: [docs/MODELS.md](docs/MODELS.md).
 

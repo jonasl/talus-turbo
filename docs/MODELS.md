@@ -520,6 +520,28 @@ survives restarts and model switches (on by default; see [Prompt cache on disk](
 **Memory.** Weights about 68 GB; 256K of q8 KV for the full-attention layers fits in the rest. Lowest
 `MemAvailable` in the v0.1.3 release run on our desktop: 36 GiB.
 
+## Gemma-4-26B-A4B
+
+Mixture-of-experts model from google with sliding-window attention in every layer and a full-attention layer every sixth, served by engine `gemma4`. v1: GPU-only (no NPU), no drafter, native vision pending.
+
+| | |
+|---|---|
+| Weights | `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf` ([Unsloth's UD-Q4_K_XL of `google/gemma-4-26B-A4B-it`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF)), one file about 15 GB: Q4_K gate/up experts and projections, Q5_1 id-path down experts, Q8_0 token embeddings (the tied output head reads the same rows) |
+| Companions | `mmproj-BF16.gguf` (native vision tower + merger, staged for phase 2) and `MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf` (next-n drafter, staged), neither wired in v1 |
+| Geometry | 30 layers, hidden 2816, 16 query heads; window layers head-256 with 8 KV heads and a 1024-token ring, the 5 full layers head-512 with 2 KV heads whose values are the (weightless-normed) raw keys; top-8 of 128 experts plus one dense shared expert at ffn 2112; logits softcapped at 30 |
+| Context / KV | `--max-context 16384` in the serve config (engine default 8192); the window rings are fixed at 1024 tokens per layer, so only the 5 full layers grow with the context |
+| Stop tokens | `--eos-ids 106,1` — token 1 (`<eos>` sibling) and 50 are ordinary frequent vocabulary entries in probes, so `--tokens` runs should pass an explicit list |
+| Serving notes | talus-server needs a `tokenizer` dir carrying `vocab.json` and `merges.txt`; the HF repo ships only the fast `tokenizer.json`, so synthesize the two (token→id map, and `tokenizer.json`'s merge list split per line) next to it. Chat requests should set `"enable_thinking": false`: the server's thinking splitter otherwise parks marker-less answers in `reasoning_content`. v1's serve loop is stateless across turns (full re-prefill; `SAVE`/`LOAD`/`RESUME` conversation-cache verbs are not implemented yet), and prefix reuse inside a request is capped at 256-token blocks. |
+| License | Gemma license |
+
+Shipped arguments:
+
+```
+--model gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf --max-context 16384 --eos-ids 106,1
+```
+
+No environment variables are needed. `TALUS_GEMMA4_HOST_ATTN=1` swaps in a slow reference attention for forensics; the oracle dump hooks (`TALUS_GEMMA4_STREAM_DUMP`/`_LOGITS_DUMP`/`_AUX_DUMP`) are documented in `docs/ENGINE-BRINGUP.md`.
+
 ## Pinned model files
 
 Talus reads each repository at a fixed commit, not at `main`, because a repository's files can change under a release. On

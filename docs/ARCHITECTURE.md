@@ -49,6 +49,7 @@ Exported names:
 | `tk_mmvq*`, `tk_attn_*`, `tk_moe_*`, `tk_gdn_*`, `tk_prefill_*` | shared decode and prompt kernels |
 | `tk_q36_*` | Qwen3.8-27B (dense, gated delta net + attention) kernels |
 | `tk_laguna_*` | Laguna-S-2.1 kernels |
+| `tk_gemma4_*` | Gemma-4 fused RoPE-norm and windowed/global attention |
 | `talus_pf_*` | prompt kernels: int8 GEMM on expanded weights, grouped MoE GEMM, SwiGLU into q8_1, prompt flash attention, W4A4 |
 
 Two models have their own headers. `include/talus_glm_kernels.h` (`tkg_*`, versioned with `tkg_abi_version()`) holds
@@ -112,6 +113,7 @@ To build the kernels for more than one target, pass the list to CMake (for examp
 | `qwen4exp` (or `--pack`) | `qwen4exp` | Qwen3.8-Flash-Next |
 | `glm5-next` | `glm` | GLM-5.3-Flash |
 | `laguna` | `laguna` | Laguna-S-2.1 |
+| `gemma4` | `gemma4` | Gemma-4-26B-A4B |
 | `mimo2` | `mimo` | MiMo-V2.6-Flash |
 | anything else | `qwen35` | Qwen3.8-27B (and other Qwen3.5/3.6 family models) |
 
@@ -170,7 +172,13 @@ the speculative-decoding service, the prompt cache and the protocol. What each e
 - **`laguna` (Laguna-S-2.1, MoE with sliding-window layers).** The sliding-window layers keep a ring buffer, so only the
   full-attention layers grow with the context. Block-sparse attention for long contexts, prompt-lookup speculation,
   graph-captured decode with routing on the device. A verify window ends before the point where block-sparse attention
-  starts, so its rows get the same attention as decoding them one by one (from v0.1.6).
+  starts, so its rows get the same attention as decoding them one by one (from v0.1.6).- **`gemma4` (Gemma-4-26B-A4B, MoE with sliding-window layers).** Every layer attends through a 1024-token ring; a
+  full-attention layer every sixth keeps keys *and* the weightless-normed raw keys as values. Routing is a
+  weightless-normalised softmax over 128 experts with the per-column gate scales and the root-size temperature folded
+  in at load; the per-layer output scales apply directly, and the tied Q8_0 head's logits are softcapped host-side.
+  Reuses the shared `tk_mmvq`/`tk_prefill_mmq` projection kernels rather than a private kernel family. GPU-only in v1:
+  hidden 2816 matches no shipped NPU kernel width, and the Next-N drafter and native vision tower are staged but off.
+
 
 Every model's defaults, opt-ins and kill switches are in [MODELS.md](MODELS.md).
 
