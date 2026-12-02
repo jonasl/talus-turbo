@@ -2218,6 +2218,89 @@ pub fn kv_flag_warning(engine: &str, cfg: &CliConfig) -> Option<&'static str> {
     }
 }
 
+/// Runs the Gemma 4 26B A4B (`gemma4`) path.  v1: serving only — the engine
+/// speaks the stdio protocol (`gemma4::serve`); interactive probes land with
+/// the MTP drafter.  Softcap/sampling knobs ride the GEN line or
+/// `TALUS_GEMMA4_*` env inside the engine.
+pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
+    let mut opts = talus_model::gemma4::Gemma4Options::default();
+    opts.model_path = std::path::PathBuf::from(
+        <std::path::Path as AsRef<std::path::Path>>::as_ref(model_path),
+    );
+    if cfg.ctx_explicit {
+        opts.max_ctx = cfg.max_context.max(256) as usize;
+    }
+    if let Some(p) = cfg.mtp_gguf.as_deref() {
+        opts.mtp_path = Some(std::path::PathBuf::from(p));
+    }
+    let mut engine = match talus_model::gemma4::Gemma4Engine::new(opts) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("talus-gemma4: {e}");
+            return 1;
+        }
+    };
+    if cfg.serve {
+        return match talus_model::gemma4::serve(&mut engine, &cfg.eos_ids) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("talus-gemma4: {e}");
+                return 1;
+            }
+        };
+    }
+    let spec = match cfg.tokens.as_deref().map(parse_ids_arg) {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => {
+            eprintln!("{e}");
+            return 1;
+        }
+        None => Vec::new(),
+    };
+    if spec.is_empty() {
+        eprintln!(
+            "talus-gemma4: v1 serves via talus-server (--serve); pass --tokens id,id,… to probe"
+        );
+        return 2;
+    }
+    let mut gen = cfg.generate.max(1) as usize;
+    let cap = engine.meta().logit_softcap;
+    let mut toks = spec.clone();
+    let mut logits = match engine.generate_prefill(&toks) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("talus-gemma4: {e}");
+            return 1;
+        }
+    };
+    let mut out = Vec::new();
+    while gen > 0 {
+        talus_model::gemma4::serve_softcap(&mut logits, cap);
+        let next = talus_spec::sampling::greedy_argmax(&logits);
+        if cfg.eos_ids.contains(&next) {
+            break;
+        }
+        out.push(next);
+        toks.push(next);
+        gen -= 1;
+        match engine.decode(next) {
+            Ok(l) => logits = l,
+            Err(e) => {
+                eprintln!("talus-gemma4: {e}");
+                return 1;
+            }
+        }
+    }
+    println!(
+        "{}",
+        out.iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    0
+}
+
 pub fn run_mimo_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
     if let Some(w) = kv_flag_warning("mimo", cfg) {
         eprintln!("{w}");
@@ -2851,6 +2934,10 @@ pub fn run_cli(cfg: &CliConfig) -> i32 {
 
     if is_laguna_model(Path::new(model_path)) {
         return run_laguna_cli(cfg, Path::new(model_path));
+    }
+
+    if talus_model::gemma4::is_gemma4_gguf(Path::new(model_path)) {
+        return run_gemma4_cli(cfg, Path::new(model_path));
     }
 
     if is_mimo_model(Path::new(model_path)) {

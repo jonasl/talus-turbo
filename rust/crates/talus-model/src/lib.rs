@@ -22,6 +22,7 @@
     clippy::unnecessary_cast
 )]
 
+pub mod gemma4;
 pub mod glm;
 pub mod laguna;
 pub mod mimo;

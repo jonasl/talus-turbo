@@ -1,0 +1,1387 @@
+//! Gemma 4 26B A4B executor: pure-Rust host loop over the shared HIP kernels.
+//!
+//! Per-layer block semantics (FP32 streams; weights quantized verbatim from
+//! the GGUF, norm weights carry the `+1` offset baked):
+//!
+//! ```text
+//! h = rmsnorm(x, attn_norm)
+//! q,k[=v] = W{q,k,v}·h → per-head rmsnorm(q̂,q_norm) ⊗ rope … (NEOX tables)
+//! o = attn(q, ring) → W_o·o ;  x += γ·rmsnorm(o, post_attention_norm)
+//! d = W_down·silu_mul(W_gate·n, W_up·n), n = rmsnorm(x, ffn_norm)
+//! r = rmsnorm0(x)·pre_ffw_norm_2 → router logits (W folded) → softmax → top8 → renorm
+//! e = Σₑ wₑ·scaleₑ·W_downₑ·silu_mul(W_gateₑ·r, W_upₑ·r)
+//! x += γ·rmsnorm(rmsnorm₁(d) + rmsnorm₂(e), post_ffw_norm)
+//! x ×= layer_output_scale                     (folded into running γ, below)
+//! ```
+//!
+//! Every consumer reads the stream through a *weightless* RMSNorm (scale
+//! invariant), so the per-layer `layer_output_scale` multiply is deferred into
+//! a running `γ = Πₗ sₗ`; contributions are added with their layer's γ and the
+//! final normalized row carries the total γ once (`axpy` alias trick:
+//! `y += (γ−1)·y`). The reconstruction is algebraically identical to eager.
+//!
+//! KV: the 25 sliding-window layers keep an exact-window ring (capacity =
+//! window = 1024): attention always scans all *filled* rows and the kernel
+//! derives each row's logical age from the ring offset, masking entries
+//! older than the window (see `tk_gemma4_attn_*`). The 5 global layers store
+//! one full-context pool where V aliases K (unified `attn_k_eq_v`): the pool
+//! row holds the normed, rope'd key, which *is* the value.
+//!
+//! `TALUS_GEMMA4_HOST_ATTN=1` swaps in [`Gemma4Engine::host_attn`] — a slow
+//! FP32 oracle with identical ring/window semantics used for bring-up parity.
+
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use talus_core_api::{CoreError, Result};
+use talus_kernels::{quant_type_to_tk, FfiConfig, FfiKernelBackend};
+use talus_kernels_sys::*;
+
+use crate::gemma4::weights::{
+    DevTensor, Gemma4Layer, Gemma4Meta, Gemma4Model, EMBD_SCALE, K_TOP_K, Q_HEADS,
+};
+
+/// Sliding-window ring capacity — exactly the window (set semantics).
+pub const SWA_RING: usize = 1024;
+/// Prefill chunk cap (≤ ring ⇒ at most one wrap per chunk).
+pub const MAX_CHUNK: usize = 1024;
+/// Default global-layer KV pool rows.
+pub const DEFAULT_MAX_CTX: usize = 8192;
+/// Verify windows of `n_tok <= K_MMVQ_MAX` run through `tk_mmvq` (ncols>1);
+/// larger token counts go to `tk_prefill_mmq`.
+const K_MMVQ_MAX: usize = 8;
+
+#[inline]
+fn invalid(reason: impl Into<std::string::String>) -> CoreError {
+    CoreError::InvalidArgument {
+        reason: reason.into(),
+    }
+}
+
+#[inline]
+fn ck(tk: &LibTalusKernels, ctx: *mut tk_ctx, st: tk_status) -> Result<()> {
+    if st != TK_OK {
+        let msg = unsafe {
+            let p = (tk.tk_last_error)(ctx);
+            if p.is_null() {
+                std::string::String::new()
+            } else {
+                std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        return Err(CoreError::KernelError {
+            code: st,
+            message: msg,
+        });
+    }
+    Ok(())
+}
+
+#[inline]
+fn by_f32(v: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
+#[inline]
+fn by_f32_mut(v: &mut [f32]) -> &mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) }
+}
+
+#[inline]
+fn by_i32(v: &[i32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
+fn hip_alloc(nbytes: usize) -> Result<*mut c_void> {
+    let mut p: *mut c_void = std::ptr::null_mut();
+    let e = unsafe { hip_sys::hipMalloc(&mut p, nbytes.max(64)) };
+    if e != hip_sys::hipSuccess {
+        return Err(CoreError::HipError {
+            code: e.0,
+            message: format!("hipMalloc({nbytes})"),
+        });
+    }
+    Ok(p)
+}
+fn hip_h2d(dst: *mut c_void, src: &[u8]) -> Result<()> {
+    let e = unsafe {
+        hip_sys::hipMemcpy(
+            dst,
+            src.as_ptr() as *const c_void,
+            src.len(),
+            hip_sys::hipMemcpyHostToDevice,
+        )
+    };
+    if e != hip_sys::hipSuccess {
+        return Err(CoreError::HipError {
+            code: e.0,
+            message: "hipMemcpy H2D".into(),
+        });
+    }
+    Ok(())
+}
+fn hip_d2d(dst: *mut c_void, src: *const c_void, nbytes: usize) -> Result<()> {
+    if nbytes == 0 {
+        return Ok(());
+    }
+    let e = unsafe { hip_sys::hipMemcpy(dst, src, nbytes, hip_sys::hipMemcpyDeviceToDevice) };
+    if e != hip_sys::hipSuccess {
+        return Err(CoreError::HipError {
+            code: e.0,
+            message: "hipMemcpy D2D".into(),
+        });
+    }
+    Ok(())
+}
+fn hip_d2h(dst: &mut [u8], src: *const c_void) -> Result<()> {
+    let e = unsafe {
+        hip_sys::hipMemcpy(
+            dst.as_mut_ptr() as *mut c_void,
+            src,
+            dst.len(),
+            hip_sys::hipMemcpyDeviceToHost,
+        )
+    };
+    if e != hip_sys::hipSuccess {
+        return Err(CoreError::HipError {
+            code: e.0,
+            message: "hipMemcpy D2H".into(),
+        });
+    }
+    Ok(())
+}
+
+#[inline]
+fn f32s<'a>(dev: *const c_void, len: usize) -> &'a [f32] {
+    unsafe { std::slice::from_raw_parts(dev as *const f32, len) }
+}
+
+/// Bytes for `ncols` column-major Q8_1 blocks of `n_in` elements.
+#[inline]
+fn q8_1_bytes(n_in: usize, ncols: usize) -> usize {
+    (n_in.div_ceil(32) * 36).next_multiple_of(16) * ncols.max(1)
+}
+
+/// Device buffer with RAII free.
+pub struct DevBuf {
+    pub dev: *mut c_void,
+    pub nbytes: usize,
+}
+
+impl DevBuf {
+    #[inline]
+    pub fn alloc(nbytes: usize) -> Result<Self> {
+        Ok(Self {
+            dev: hip_alloc(nbytes)?,
+            nbytes,
+        })
+    }
+    #[inline]
+    pub fn off(&self, elems: usize) -> *mut c_void {
+        unsafe { (self.dev as *mut f32).add(elems) as *mut c_void }
+    }
+    #[inline]
+    pub fn f32s(&self) -> &[f32] {
+        f32s(self.dev as *const c_void, self.nbytes / 4)
+    }
+}
+
+// SAFETY: single-owner device allocation.
+unsafe impl Send for DevBuf {}
+unsafe impl Sync for DevBuf {}
+
+impl Drop for DevBuf {
+    fn drop(&mut self) {
+        unsafe { hip_sys::hipFree(self.dev) };
+    }
+}
+
+/// Per-layer KV pools (FP32 rows `[rows, n_kv * head_dim]`).
+struct KvPools {
+    k: DevBuf,
+    /// `None` on global layers: V ≡ K.
+    v: Option<DevBuf>,
+    rows: usize,
+    /// Next physical row (write cursor, mod `rows`).
+    next: usize,
+    /// Logical tokens ever stored (uncapped; ring-valid count = `min(rows, .)`).
+    stored: usize,
+}
+
+impl KvPools {
+    /// Scan width the attention kernels see: ring-full or partial.
+    #[inline]
+    fn filled(&self) -> usize {
+        self.stored.min(self.rows)
+    }
+}
+
+/// Engine construction options.
+#[derive(Debug, Clone)]
+pub struct Gemma4Options {
+    /// Target-model GGUF (`general.architecture == "gemma4"`).
+    pub model_path: PathBuf,
+    /// Optional MTP drafter GGUF (`gemma4-assistant`).
+    pub mtp_path: Option<PathBuf>,
+    /// Optional vision mmproj GGUF.
+    pub mmproj_path: Option<PathBuf>,
+    /// Global-layer KV pool rows.
+    pub max_ctx: usize,
+    /// Prefill chunk size (≤ [`MAX_CHUNK`]).
+    pub chunk: usize,
+    /// HIP device ordinal.
+    pub device: i32,
+}
+
+impl Default for Gemma4Options {
+    fn default() -> Self {
+        Self {
+            model_path: PathBuf::new(),
+            mtp_path: None,
+            mmproj_path: None,
+            max_ctx: DEFAULT_MAX_CTX,
+            chunk: 1024,
+            device: 0,
+        }
+    }
+}
+
+/// Step scratch (sized for one chunk of ≤ `MAX_CHUNK` tokens).
+struct Scratch {
+    stream: DevBuf,
+    normed: DevBuf,
+    q: DevBuf,
+    k: DevBuf,
+    v: DevBuf,
+    o: DevBuf,
+    aux: DevBuf,
+    aux2: DevBuf,
+    xq: DevBuf,
+    router: DevBuf,
+    router_host: Vec<f32>,
+    ein: DevBuf,
+    /// Routed gate/up activations per expert slot: `[t][K_TOP_K][n_ffn_expert]`.
+    gu: DevBuf,
+    gu_up: DevBuf,
+    gu_q: DevBuf,
+    eo: DevBuf,
+    eo_host: Vec<f32>,
+    /// `[MAX_CHUNK, K_TOP_K]` routing ids (device) + host mirror.
+    ids: DevBuf,
+    ids_host: Vec<i32>,
+    /// Per-token (q, k) fused norm+rope uses logical pos (global) / physical
+    /// (SWA): single i32 array, device + host.
+    pos: DevBuf,
+    pos_host: Vec<i32>,
+    /// Device-side copy of the input token ids for `tk_embed_q8_0`'s gather
+    /// (which dereferences `tok_dev` on the GPU).
+    tok: DevBuf,
+    weights_host: Vec<f32>,
+    attn_scratch: DevBuf,
+    logits: DevBuf,
+    logits_host: Vec<f32>,
+}
+
+/// Gemma 4 26B A4B engine (single-sequence, v1).
+pub struct Gemma4Engine {
+    opts: Gemma4Options,
+    /// The backend is retained purely for its RAII lifetime; `tk`, `ctx`
+    /// and `stream` are borrowed from it.
+    _kb: Arc<FfiKernelBackend>,
+    tk: Arc<LibTalusKernels>,
+    ctx: *mut tk_ctx,
+    stream: tk_stream,
+    /// Device weight catalog.
+    pub model: Gemma4Model,
+    pools: Vec<KvPools>,
+    sc: Scratch,
+    /// ω (inverse-frequency) vectors per layer type (index = is_full):
+    /// `[head_dim/2]` f32, first `rope_angles` entries nonzero (p-RoPE), the
+    /// identity tail zero.  RoPE itself runs with runtime sincos on device.
+    rope_dev: [Option<DevBuf>; 2],
+    /// Logical tokens processed since `reset`.
+    n_seen: usize,
+    host_attn: bool,
+}
+
+// SAFETY: the serve loop drives one engine from one thread.
+unsafe impl Send for Gemma4Engine {}
+
+impl Gemma4Engine {
+    /// Opens the kernel context, loads weights, allocates pools and RoPE tables.
+    pub fn new(opts: Gemma4Options) -> Result<Self> {
+        let kb = Arc::new(FfiKernelBackend::open_default(
+            opts.device,
+            Option::<&FfiConfig>::None,
+            talus_core_api::StreamHandle::null(talus_core_api::DeviceId(opts.device as u32)),
+        )?);
+        let tk = kb.lib().clone();
+        let ctx = kb.raw_ctx();
+        let stream = kb.stream().raw as tk_stream;
+        let model = Gemma4Model::load(&opts.model_path, opts.device)?;
+        let max_ctx = opts.max_ctx.max(SWA_RING * 8);
+        let pools = Self::alloc_pools(&model.meta, max_ctx)?;
+        let sc = Self::alloc_scratch(&model.meta)?;
+        eprintln!("gemma4-dbg: engine meta.n_vocab {}", model.meta.n_vocab);
+        let host_attn = std::env::var_os("TALUS_GEMMA4_HOST_ATTN").is_some_and(|v| v != "0");
+        let mut eng = Self {
+            opts,
+            _kb: kb,
+            tk,
+            ctx,
+            stream,
+            model,
+            pools,
+            sc,
+            rope_dev: [None, None],
+            n_seen: 0,
+            host_attn,
+        };
+        eng.build_rope_tables()?;
+        Ok(eng)
+    }
+
+    /// Metadata (layer geometry, caps).
+    #[inline]
+    pub fn meta(&self) -> &Gemma4Meta {
+        &self.model.meta
+    }
+
+    /// Context tokens since `reset`.
+    #[inline]
+    pub fn n_seen(&self) -> usize {
+        self.n_seen
+    }
+
+    /// Invalidates all KV state.
+    pub fn reset(&mut self) {
+        self.n_seen = 0;
+        for p in &mut self.pools {
+            p.next = 0;
+            p.stored = 0;
+        }
+    }
+
+    /// Construction options (chunk size, context window).
+    #[inline]
+    pub fn opts(&self) -> &Gemma4Options {
+        &self.opts
+    }
+
+    /// Total KV-pool bytes across all layers (reported in the INFO line).
+    pub fn kv_bytes(&self) -> usize {
+        self.pools
+            .iter()
+            .map(|p| p.k.nbytes + p.v.as_ref().map_or(0, |b| b.nbytes))
+            .sum()
+    }
+
+    /// Host logits of the most recent emitted step (`[n_vocab]`).
+    pub fn last_logits(&self) -> Vec<f32> {
+        self.sc.logits_host.clone()
+    }
+
+    /// Runs one already-sized chunk and returns its last-token logits;
+    /// `serve` uses it to emit per-chunk `PP` progress.
+    pub fn prefill_chunk(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        self.forward(tokens, true)?;
+        Ok(self.sc.logits_host.clone())
+    }
+
+    fn alloc_pools(meta: &Gemma4Meta, max_ctx: usize) -> Result<Vec<KvPools>> {
+        let (hd_s, kv_s) = (meta.head_dim(0), meta.n_head_kv(0));
+        let (hd_f, kv_f) = (meta.head_dim(29), meta.n_head_kv(29));
+        meta.is_full
+            .iter()
+            .map(|&full| {
+                let (rows, rb) = if full {
+                    (max_ctx, kv_f * hd_f * 4)
+                } else {
+                    (SWA_RING, kv_s * hd_s * 4)
+                };
+                let k = DevBuf::alloc(rows * rb)?;
+                // Global layers carry a real V pool too: HF's "k_eq_v" value is
+                // the *weightless-normed, un-roped* raw k_proj row, not the
+                // norm+rope'd key.
+                let v = Some(DevBuf::alloc(rows * rb)?);
+                Ok(KvPools {
+                    k,
+                    v,
+                    rows,
+                    next: 0,
+                    stored: 0,
+                })
+            })
+            .collect()
+    }
+
+    fn alloc_scratch(meta: &Gemma4Meta) -> Result<Scratch> {
+        let t = MAX_CHUNK;
+        let h = meta.n_embd;
+        let ne = meta.n_experts;
+        let e = K_TOP_K;
+        let f = meta.n_ffn_expert;
+        let row = |n: usize| n * 4;
+        Ok(Scratch {
+            stream: DevBuf::alloc(row(t * h))?,
+            normed: DevBuf::alloc(row(t * h))?,
+            q: DevBuf::alloc(row(t * Q_HEADS * 512))?,
+            k: DevBuf::alloc(row(t * 16 * 512))?,
+            v: DevBuf::alloc(row(t * 8 * 256))?,
+            o: DevBuf::alloc(row(t * h))?,
+            aux: DevBuf::alloc(row(t * h))?,
+            aux2: DevBuf::alloc(row(t * h))?,
+            xq: DevBuf::alloc(
+                q8_1_bytes(h, t) + q8_1_bytes(2112, t) + q8_1_bytes(8192, t) + row(h * t) * 2,
+            )?,
+            router: DevBuf::alloc(row(t * ne))?,
+            router_host: vec![0f32; t * ne],
+            ein: DevBuf::alloc(row(t * h))?,
+            gu: DevBuf::alloc(row(t * e * f))?,
+            gu_up: DevBuf::alloc(row(t * e * f))?,
+            gu_q: DevBuf::alloc(q8_1_bytes(f, e) * t)?,
+            eo: DevBuf::alloc(row(t * e * h))?,
+            eo_host: vec![0f32; t * e * h],
+            ids: DevBuf::alloc(row(t * e))?,
+            ids_host: vec![0i32; t * e],
+            pos: DevBuf::alloc(row(t))?,
+            pos_host: vec![0i32; t],
+            tok: DevBuf::alloc(row(t))?,
+            weights_host: vec![0f32; t * e],
+            attn_scratch: DevBuf::alloc(4 << 20)?,
+            logits: DevBuf::alloc(row(meta.n_vocab))?,
+            logits_host: vec![0f32; meta.n_vocab],
+        })
+    }
+
+    /// Uploads the ω (inverse-frequency) vectors — cos/sin are computed on
+    /// device at runtime, so absolute positions need no host-side table.
+    fn build_rope_tables(&mut self) -> Result<()> {
+        let tabs = self.model.meta.rope_tables();
+        for (slot, il) in [(0usize, 0usize), (1, 29)] {
+            let omega = &tabs[il];
+            let dev = DevBuf::alloc(omega.len() * 4)?;
+            hip_h2d(dev.dev, by_f32(omega))?;
+            self.rope_dev[slot] = Some(dev);
+        }
+        Ok(())
+    }
+
+    // ---- kernel shims ----------------------------------------------------
+
+    #[inline]
+    fn call(&self, f: impl FnOnce(*mut tk_ctx, tk_stream) -> tk_status) -> Result<()> {
+        ck(&self.tk, self.ctx, f(self.ctx, self.stream))
+    }
+
+    fn rms_norm(&self, x: *mut c_void, w: Option<&DevBuf>, rows: usize, cols: usize) -> Result<()> {
+        let wp = w.map_or(std::ptr::null(), |v| v.dev as *const f32);
+        let eps = self.model.meta.rms_eps;
+        self.call(|c, s| unsafe {
+            (self.tk.tk_rms_norm)(c, x as *mut f32, wp, rows as i64, cols as i64, eps, s)
+        })
+    }
+
+    fn rms_norm_to(
+        &self,
+        dst: *mut c_void,
+        src: *const c_void,
+        w: &DevBuf,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        let eps = self.model.meta.rms_eps;
+        self.call(|c, s| unsafe {
+            (self.tk.tk_rms_norm_to)(
+                c,
+                dst as *mut f32,
+                src as *const f32,
+                w.dev as *const f32,
+                rows as i32,
+                cols as i32,
+                eps,
+                s,
+            )
+        })
+    }
+
+    fn axpy(&self, y: *mut c_void, x: *const c_void, alpha: f32, n: usize) -> Result<()> {
+        self.call(|c, s| unsafe {
+            (self.tk.tk_axpy)(c, y as *mut f32, x as *const f32, alpha, n as i32, s)
+        })
+    }
+
+    fn silu_mul(&self, gate: *mut c_void, up: *const c_void, n: usize) -> Result<()> {
+        self.call(|c, s| unsafe {
+            (self.tk.tk_silu_mul)(c, gate as *mut f32, up as *const f32, n as i64, s)
+        })
+    }
+
+    fn quantize(&self, x: *const f32, dst: *mut c_void, n_in: usize, ncols: usize) -> Result<()> {
+        self.call(|c, s| unsafe {
+            (self.tk.tk_quantize_q8_1)(c, x, dst, n_in as i32, ncols as i32, s)
+        })
+    }
+
+    /// `tk_mmvq` (ncols ≤ 8) or `tk_prefill_mmq`, per `n_tok`.
+    fn project(
+        &self,
+        w: &DevTensor,
+        x_q8: *const c_void,
+        y: *mut c_void,
+        n_tok: usize,
+    ) -> Result<()> {
+        let q = quant_type_to_tk(w.qtype);
+        if n_tok <= K_MMVQ_MAX {
+            self.call(|c, s| unsafe {
+                (self.tk.tk_mmvq)(
+                    c,
+                    q,
+                    w.dev,
+                    x_q8 as *mut c_void,
+                    y as *mut f32,
+                    w.n_in as i32,
+                    w.n_out as i32,
+                    n_tok as i32,
+                    s,
+                )
+            })
+        } else {
+            self.call(|c, s| unsafe {
+                (self.tk.tk_prefill_mmq)(
+                    c,
+                    q,
+                    w.dev,
+                    x_q8 as *mut c_void,
+                    y as *mut f32,
+                    n_tok as i64,
+                    w.n_out as i64,
+                    w.n_in as i64,
+                    w.n_out as i64,
+                    s,
+                )
+            })
+        }
+    }
+
+    fn head_norm_rope(
+        &self,
+        x: *mut c_void,
+        w: &DevBuf,
+        rows: usize,
+        head_dim: usize,
+        pos_div: usize,
+    ) -> Result<()> {
+        let omega = self.rope_omega_ptr(head_dim);
+        let eps = self.model.meta.rms_eps;
+        let pos = self.sc.pos.dev as *const i32;
+        self.call(|c, s| unsafe {
+            (self
+                .tk
+                .tk_gemma4_head_norm_rope
+                .expect("gemma4 rope kernel missing: rebuild libtalus_kernels"))(
+                c,
+                x as *mut f32,
+                w.dev as *const f32,
+                rows as i32,
+                eps,
+                head_dim as i32,
+                omega,
+                pos,
+                pos_div as i32,
+                s,
+            )
+        })
+    }
+
+    /// Weightless per-head RMSNorm (HF `v_norm`, `with_scale=False`): the same
+    /// kernel as `head_norm_rope` with null gain, null omega, null positions.
+    pub fn head_norm_weightless(&self, x: *mut c_void, rows: usize, head_dim: usize) -> Result<()> {
+        let eps = self.model.meta.rms_eps;
+        self.call(|c, s| unsafe {
+            (self
+                .tk
+                .tk_gemma4_head_norm_rope
+                .expect("gemma4 rope kernel missing: rebuild libtalus_kernels"))(
+                c,
+                x as *mut f32,
+                std::ptr::null(),
+                rows as i32,
+                eps,
+                head_dim as i32,
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                s,
+            )
+        })
+    }
+
+    /// Slot 0 = SWA (head_dim 256), slot 1 = global (512).
+    fn rope_omega_ptr(&self, head_dim: usize) -> *const f32 {
+        let slot = usize::from(head_dim == 512);
+        self.rope_dev[slot].as_ref().expect("rope omega built").dev as *const f32
+    }
+
+    // ---- forward pass ----------------------------------------------------
+
+    /// Prefills `tokens` then decodes nothing further; returns the last
+    /// token's logits (`[n_vocab]`, softcap *not* applied).
+    pub fn generate_prefill(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        let n = self.model.meta.n_vocab;
+        if self.sc.logits_host.len() != n {
+            self.sc.logits_host = vec![0f32; n];
+        }
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let take = (tokens.len() - off).min(self.opts.chunk.min(MAX_CHUNK));
+            let last = off + take == tokens.len();
+            self.forward(&tokens[off..off + take], last)?;
+            off += take;
+        }
+        Ok(self.sc.logits_host.clone())
+    }
+
+    /// Appends one token and returns its logits.
+    pub fn decode(&mut self, token: i32) -> Result<Vec<f32>> {
+        self.forward(&[token], true)?;
+        Ok(self.sc.logits_host.clone())
+    }
+
+    /// Runs one chunk (prefill when `tokens.len() > 1`). When `emit`, the
+    /// final token's logits are staged to the host mirror.
+    fn forward(&mut self, tokens: &[i32], emit: bool) -> Result<()> {
+        let t = tokens.len();
+        let meta = self.model.meta.clone();
+        let h = meta.n_embd;
+
+        // Physical positions (ring for SWA, direct for globals; kernels
+        // translate via `filled`/`rows`, so upload the *logical* position).
+        for (i, ph) in self.sc.pos_host[..t].iter_mut().enumerate() {
+            *ph = (self.n_seen + i) as i32;
+        }
+        hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..t]))?;
+
+        // Embedding: pre-scaled Q8_0 table (delta × sqrt(n_embd)); the raw
+        // (γ-scaled) residual stream starts here.  `tok_dev` must be on-device.
+        hip_h2d(self.sc.tok.dev, by_i32(tokens))?;
+        self.call(|c, s| unsafe {
+            (self.tk.tk_embed_q8_0)(
+                c,
+                self.model.token_embd.dev,
+                self.sc.tok.dev as *const i32,
+                self.sc.stream.dev as *mut f32,
+                h as i32,
+                t as i32,
+                s,
+            )
+        })?;
+
+        let mut gamma = 1.0f32; // carried for the debug line only: HF applies
+                                // the learned per-layer `layer_output_scale` (0.07..0.56 here) to the
+                                // block output directly; the earlier "deferred gamma" scheme kept the
+                                // residual mixture h_L coefficient at Gamma_{L-1} where HF needs
+                                // Gamma_L / Gamma_{L-1}, so stream norms drifted ~1e3 vs ~1e2.
+        for il in 0..meta.n_layer {
+            let g0 = 1.0f32;
+            self.attn_layer(il, t, g0)?;
+            if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && il == 1 {
+                let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
+                let n0 = sn.iter().filter(|v| v.is_nan()).count();
+                let m = sn
+                    .iter()
+                    .filter(|v| !v.is_nan())
+                    .map(|v| v.abs())
+                    .fold(0f32, |a, v| a.max(v));
+                eprintln!(
+                    "gemma4-dbg: il 1 PRE-MLP stream nan {n0} maxabs {m:.4?} tok0 [{}] tok1 [{}]",
+                    &format!("{:?}", &sn[..4.min(sn.len())]),
+                    &format!("{:?}", sn.get(h..h + 4).unwrap_or(&[]))
+                );
+            }
+            self.mlp_layer(il, t, g0)?;
+            // in-place x *= s: aliased axpy y += (s-1)*y
+            let s = self.model.layers[il].layer_scalar;
+            self.axpy(
+                self.sc.stream.dev,
+                self.sc.stream.dev as *const c_void,
+                s - 1.0,
+                t * h,
+            )?;
+            gamma *= s;
+            if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() {
+                let probe_n = (4096).min(t * h);
+                let probe = f32s(self.sc.stream.dev as *const c_void, probe_n);
+                let nn = probe.iter().filter(|v| v.is_nan()).count();
+                let am = probe
+                    .iter()
+                    .filter(|v| !v.is_nan())
+                    .map(|v| v.abs())
+                    .fold(0f32, |a, v| a.max(v));
+                eprintln!(
+                    "gemma4-dbg: layer {il} done gamma {gamma:.5?} nan/4096 {nn} maxabs {am:.4?}"
+                );
+                if t == 1 {
+                    if let Ok(path) = std::env::var("TALUS_GEMMA4_STREAM_DUMP") {
+                        unsafe { hip_sys::hipDeviceSynchronize() };
+                        let row = f32s(self.sc.stream.dev as *const c_void, h);
+                        use std::io::Write as _;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                        {
+                            let _ = f.write_all(by_f32(row));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Final row (logical last token) → output_norm → tied head.  The
+        // stream is in HF units (per-layer scalars applied in place), so the
+        // head is literally the reference: rmsnorm, gain, tied projection.
+        let last_off = (t - 1) * h;
+        let row = self.sc.stream.off(last_off);
+        self.rms_norm(row, Some(&self.model.output_norm), 1, h)?;
+        if emit {
+            self.quantize(row as *const f32, self.sc.xq.dev, h, 1)?;
+            self.project(
+                &self.model.token_embd,
+                self.sc.xq.dev as *const c_void,
+                self.sc.logits.dev,
+                1,
+            )?;
+            hip_d2h(by_f32_mut(&mut self.sc.logits_host), self.sc.logits.dev)?;
+            if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() {
+                let l = &self.sc.logits_host;
+                let mx = l.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
+                let mn = l.iter().fold(f32::INFINITY, |a, &v| a.min(v));
+                let am = l
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i);
+                let mean: f64 = l.iter().map(|&v| v as f64).sum::<f64>() / l.len() as f64;
+                let nan = l.iter().any(|v| v.is_nan());
+                let mut t: Vec<(usize, f32)> = l.iter().cloned().enumerate().collect();
+                t.sort_by(|a, b| b.1.total_cmp(&a.1));
+                t.truncate(5);
+                eprintln!("gemma4-dbg: logits min {mn:+.4?} max {mx:+.4?} mean {mean:+.4?} argmax {am:?} nan {nan} top5 {t:?}");
+                if let Ok(path) = std::env::var("TALUS_GEMMA4_LOGITS_DUMP") {
+                    unsafe { hip_sys::hipDeviceSynchronize() };
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        let _ = f.write_all(by_f32(&self.sc.logits_host));
+                    }
+                }
+            }
+            // Table deltas are pre-scaled by EMBD_SCALE; undo (softcap is
+            // applied downstream in host sampling).
+            for v in self.sc.logits_host.iter_mut() {
+                *v /= EMBD_SCALE;
+            }
+        }
+        self.n_seen += t;
+        Ok(())
+    }
+
+    /// Attention sub-layer for chunk `tokens[..t]` at layer `il`.
+    fn attn_layer(&mut self, il: usize, t: usize, gamma: f32) -> Result<()> {
+        let meta = self.model.meta.clone();
+        let full = meta.is_full(il);
+        let hd = meta.head_dim(il);
+        let n_kv = meta.n_head_kv(il);
+        let h = meta.n_embd;
+        // Raw pointer: subsequent `&mut self` calls (store_kv, host_attn)
+        // must not collide with a borrow of `self.model.layers[il]`.
+        let layer: *const Gemma4Layer = &self.model.layers[il];
+
+        let normed = self.sc.normed.dev;
+        self.rms_norm_to(
+            normed,
+            self.sc.stream.dev,
+            unsafe { &(*layer).attn_norm },
+            t,
+            h,
+        )?;
+        let xq = self.sc.xq.dev;
+        self.quantize(normed as *const f32, xq, h, t)?;
+        let (q, k, v) = (self.sc.q.dev, self.sc.k.dev, self.sc.v.dev);
+        self.project(unsafe { &(*layer).attn_q }, xq as *const c_void, q, t)?;
+        self.project(unsafe { &(*layer).attn_k }, xq as *const c_void, k, t)?;
+        if !full {
+            self.project(
+                unsafe { (*layer).attn_v.as_ref() }.ok_or_else(|| invalid("swa w/o attn_v"))?,
+                xq as *const c_void,
+                v,
+                t,
+            )?;
+        }
+
+        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+            let q0 = f32s(q as *const c_void, t * 16 * hd);
+            let k0 = f32s(k as *const c_void, t * n_kv * hd);
+            let str0 = f32s(self.sc.stream.dev as *const c_void, 4).to_vec();
+            let str1 = unsafe { f32s(self.sc.stream.dev.add(h * 4) as *const c_void, 4) }.to_vec();
+            eprintln!("gemma4-dbg: il {il} PRE-ATTN q nan {} maxabs {:.4?} | k nan {} | stream0 {str0:?} stream1 {str1:?}",
+                    q0.iter().filter(|v| v.is_nan()).count(),
+                    q0.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).fold(0f32, |a, v| a.max(v)),
+                    k0.iter().filter(|v| v.is_nan()).count());
+        }
+        // Fused per-head RMSNorm + NEOX RoPE (pos_dev[row / pos_div]).
+        if full {
+            // HF binds value_states = key_states BEFORE k_norm/rope: the value
+            // row of a global layer is the raw k_proj output, weightless-
+            // normed later.  Stage it now, before K is overwritten in place.
+            hip_d2d(self.sc.v.dev, k, t * n_kv * hd * 4)?;
+        }
+        self.head_norm_rope(
+            q,
+            unsafe { &(*layer).attn_q_norm },
+            t * Q_HEADS,
+            hd,
+            Q_HEADS,
+        )?;
+        self.head_norm_rope(k, unsafe { &(*layer).attn_k_norm }, t * n_kv, hd, n_kv)?;
+        // HF v_norm: weightless per-head RMSNorm on the value row (SWA: the
+        // v_proj output; global: the staged raw K), pre-store.
+        self.head_norm_weightless(self.sc.v.dev, t * n_kv, hd)?;
+
+        // Store K (global: the rope'd K row *is* V) and V (SWA only).
+        let (p0, _wrapped) = self.store_kv(il, k, self.sc.v.dev, t)?;
+
+        // Attention → `o`.
+        let o = self.sc.o.dev;
+        let (cos_unused, _) = (0usize, 0usize);
+        let _ = (cos_unused, p0);
+        let (kv_stride, filled) = (self.pools[il].rows, self.pools[il].filled());
+        let (kp, vp) = (
+            self.pools[il].k.dev,
+            self.pools[il].v.as_ref().expect("v pool").dev,
+        );
+        let window = if full { 0 } else { meta.swa_window };
+        let pos = self.sc.pos.dev as *const i32;
+        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+            let qn = f32s(q as *const c_void, t * 16 * hd);
+            let kn = f32s(k as *const c_void, t * n_kv * hd);
+            eprintln!(
+                "gemma4-dbg: il {il} POST-NORMROPE q nan {} maxabs {:.4?} | k nan {} maxabs {:.4?}",
+                qn.iter().filter(|v| v.is_nan()).count(),
+                qn.iter()
+                    .filter(|v| !v.is_nan())
+                    .map(|v| v.abs())
+                    .fold(0f32, |a, v| a.max(v)),
+                kn.iter().filter(|v| v.is_nan()).count(),
+                kn.iter()
+                    .filter(|v| !v.is_nan())
+                    .map(|v| v.abs())
+                    .fold(0f32, |a, v| a.max(v))
+            );
+        }
+        if self.host_attn {
+            self.host_attn(il, t, o)?;
+        } else if t <= K_MMVQ_MAX {
+            if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() {
+                eprintln!("gemma4-dbg: attn_decode il {il} t {t} n_kv {n_kv} hd {hd} stride {kv_stride} win {window} filled {filled} host_mapped_v {:?}", !full);
+            }
+            self.call(|c, s| unsafe {
+                (self
+                    .tk
+                    .tk_gemma4_attn_decode
+                    .expect("gemma4 attn kernels missing: rebuild libtalus_kernels"))(
+                    c,
+                    q as *const f32,
+                    kp,
+                    vp,
+                    o as *mut f32,
+                    self.sc.attn_scratch.dev as *mut f32,
+                    t as i32,
+                    Q_HEADS as i32,
+                    n_kv as i32,
+                    hd as i32,
+                    kv_stride as i32,
+                    window,
+                    filled as i32,
+                    1.0,
+                    pos,
+                    s,
+                )
+            })?;
+        } else {
+            self.call(|c, s| unsafe {
+                (self
+                    .tk
+                    .tk_gemma4_attn_prefill
+                    .expect("gemma4 attn kernels missing: rebuild libtalus_kernels"))(
+                    c,
+                    q as *const f32,
+                    kp,
+                    vp,
+                    o as *mut f32,
+                    t as i32,
+                    Q_HEADS as i32,
+                    n_kv as i32,
+                    hd as i32,
+                    p0 as i32,
+                    window,
+                    filled as i32,
+                    1.0,
+                    std::ptr::null_mut(), // causal (drafter passes a mask later)
+                    s,
+                )
+            })?;
+        }
+
+        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+            let on = f32s(o as *const c_void, t * 16 * hd);
+            eprintln!(
+                "gemma4-dbg: il {il} POST-ATTN o nan {} maxabs {:.4?} head16 {:?}",
+                on.iter().filter(|v| v.is_nan()).count(),
+                on.iter()
+                    .filter(|v| !v.is_nan())
+                    .map(|v| v.abs())
+                    .fold(0f32, |a, v| a.max(v)),
+                &on[..on.len().min(8)]
+            );
+        }
+        // O-projection and γ-folded residual add.
+        // The O-projection input has n_q(il) columns (up to 8192), far wider
+        // than the hidden-width scratch; quantize it into the wide region
+        // reserved at the tail of `xq` so rows never overrun neighbours.
+        let oq = self.sc.xq.off((q8_1_bytes(h, t) + q8_1_bytes(2112, t)) / 4);
+        self.quantize(o as *const f32, oq, meta.n_q(il), t)?;
+
+        self.project(
+            unsafe { &(*layer).attn_output },
+            oq as *const c_void,
+            self.sc.aux.dev,
+            t,
+        )?;
+        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+            let an = f32s(self.sc.aux.dev as *const c_void, t * h);
+            eprintln!(
+                "gemma4-dbg: il {il} POST-O-PROJ aux nan {} maxabs {:.4?}",
+                an.iter().filter(|v| v.is_nan()).count(),
+                an.iter()
+                    .filter(|v| !v.is_nan())
+                    .map(|v| v.abs())
+                    .fold(0f32, |a, v| a.max(v))
+            );
+        }
+        if t == 1 {
+            if let Ok(path) = std::env::var("TALUS_GEMMA4_AUX_DUMP") {
+                unsafe { hip_sys::hipDeviceSynchronize() };
+                let row = f32s(self.sc.aux.dev as *const c_void, h);
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = f.write_all(by_f32(row));
+                }
+            }
+        }
+        self.rms_norm(
+            self.sc.aux.dev,
+            Some(unsafe { &(*layer).post_attention_norm }),
+            t,
+            h,
+        )?;
+        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && il == 1 {
+            let an = f32s(self.sc.aux.dev as *const c_void, t * h);
+            let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
+            eprintln!("gemma4-dbg: il 1 POST-RMS-POSTATTN aux nan {} tok0 [{}:{:?}] | stream-pre-axpy nan {} maxabs {:.4?}",
+                an.iter().filter(|v| v.is_nan()).count(), 0, &an[..2],
+                sn.iter().filter(|v| v.is_nan()).count(),
+                sn.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).fold(0f32, |a, v| a.max(v)));
+        }
+        self.axpy(self.sc.stream.dev, self.sc.aux.dev, gamma, t * h)?;
+        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+            let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
+            let row1 = f32s(self.sc.stream.dev as *const c_void, t * h).to_vec();
+            eprintln!(
+                "gemma4-dbg: il {il} POST-RESID stream nan {} tok1-head {:?}",
+                sn.iter().filter(|v| v.is_nan()).count(),
+                &row1[(t - 1) * h..((t - 1) * h + 4).min(row1.len())]
+            );
+        }
+        Ok(())
+    }
+
+    /// Stores `t` KV rows at the layer's write cursor; returns
+    /// `(p0, wrapped)`. Global layers alias V≡K (single pool row).
+    fn store_kv(
+        &mut self,
+        il: usize,
+        k: *mut c_void,
+
+        v: *mut c_void,
+        t: usize,
+    ) -> Result<(usize, bool)> {
+        let meta = self.model.meta.clone();
+        let row_bytes = meta.n_head_kv(il) * meta.head_dim(il) * 4;
+        let (p0, rows) = (self.pools[il].next, self.pools[il].rows);
+        let wrapped = p0 + t > rows;
+        let seg1 = (rows - p0).min(t);
+        let kd = self.pools[il].k.dev as *mut u8;
+        let vd = self.pools[il].v.as_ref().expect("v pool").dev as *mut u8;
+        unsafe {
+            hip_d2d(kd.cast(), k.cast(), seg1 * row_bytes)?;
+            if !vd.is_null() {
+                hip_d2d(vd.cast(), v.cast(), seg1 * row_bytes)?;
+            }
+            if t > seg1 {
+                let seg2 = t - seg1;
+                hip_d2d(kd.cast(), k.add(seg1 * row_bytes).cast(), seg2 * row_bytes)?;
+                if !vd.is_null() {
+                    hip_d2d(vd.cast(), v.add(seg1 * row_bytes).cast(), seg2 * row_bytes)?;
+                }
+            }
+        }
+        self.pools[il].next = (p0 + t) % rows;
+        self.pools[il].stored += t;
+        Ok((p0, wrapped))
+    }
+
+    // ---- MoE sub-layer ---------------------------------------------------
+
+    /// MoE sub-layer: shared dense FFN, weight-folded router, top-8 routed
+    /// experts (`tk_mmvq_ids` chains, `w2`/`y2` fusing gate *and* up into one
+    /// launch), and the HF triple-norm combination
+    /// `x += γ·rmsnorm(h1 + rmsnorm₂(Σₑ wₑ·scaleₑ·downₑ), post_ffw_norm)`.
+    fn mlp_layer(&mut self, il: usize, t: usize, gamma: f32) -> Result<()> {
+        let meta = self.model.meta.clone();
+        let h = meta.n_embd;
+        let f = meta.n_ffn_expert;
+        let layer: *const Gemma4Layer = &self.model.layers[il];
+        let down_scale = unsafe { (*layer).exp_down.expert_scale.clone() };
+        let xq = self.sc.xq.dev;
+
+        // Shared dense expert: h1 = rmsnorm₁(down(silu(gate)·up)).
+        let n = self.sc.normed.dev;
+        self.rms_norm_to(n, self.sc.stream.dev, unsafe { &(*layer).ffn_norm }, t, h)?;
+        self.quantize(n as *const f32, xq, h, t)?;
+        let g = self.sc.aux.dev;
+        let u = self.sc.aux2.dev;
+        self.project(unsafe { &(*layer).sh_gate }, xq as *const c_void, g, t)?;
+        self.project(
+            unsafe { &(*layer).sh_up },
+            xq as *const c_void,
+            self.sc.eo.dev,
+            t,
+        )?;
+        self.silu_mul(g, self.sc.eo.dev as *const c_void, t * meta.n_ffn_shared)?;
+        self.quantize(g as *const f32, xq, meta.n_ffn_shared, t)?;
+        self.project(unsafe { &(*layer).sh_down }, xq as *const c_void, u, t)?;
+        self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm_1 }), t, h)?; // u = h1
+
+        // Router and experts consume `ein = rmsnorm(stream, pre_ffw_norm_2)`;
+        // the router's `scale` and `hidden^-0.5` gains are folded into its
+        // projection columns at load time.
+        let ein = self.sc.ein.dev;
+        self.rms_norm_to(
+            ein,
+            self.sc.stream.dev,
+            unsafe { &(*layer).pre_ffw_norm_2 },
+            t,
+            h,
+        )?;
+        // HF's router norm is WEIGHTLESS (router.norm has no gain vector); its
+        // `scale` vector and the 1/sqrt(hidden) temperature ride the
+        // projection columns (folded at load).  `normed` is free here: the
+        // dense FFN consumed and re-quantized it above.
+        let rn = self.sc.normed.dev;
+        hip_d2d(rn, self.sc.stream.dev, t * h * 4)?;
+        self.rms_norm(rn, None, t, h)?;
+        // Router logits via the FP32 matvec family (`tk_mmvq` has no F32
+        // path); the experts quantize their own inputs from `ein` below.
+        let rl = self.sc.router.dev;
+        let rp = unsafe { (*layer).router.dev } as *const f32;
+        let ne = meta.n_experts;
+        let ne_i = ne as i32;
+        if t <= 8 {
+            self.call(|c, s| unsafe {
+                (self.tk.tk_f32_matvec_rows_n)(
+                    c,
+                    rp,
+                    rn as *const f32,
+                    rl as *mut f32,
+                    h as i32,
+                    ne_i,
+                    t as i32,
+                    s,
+                )
+            })?;
+        } else {
+            self.call(|c, s| unsafe {
+                (self.tk.tk_f32_matmul)(
+                    c,
+                    rp,
+                    rn as *const f32,
+                    rl as *mut f32,
+                    h as i32,
+                    ne_i,
+                    t as i32,
+                    s,
+                )
+            })?;
+        }
+        hip_d2h(by_f32_mut(&mut self.sc.router_host[..t * ne]), rl)?;
+        self.route_topk(t);
+
+        // Routed experts, per token: one fused gate+up `mmvq_ids` (shared
+        // input column, `w2` = up rows of the same slab), flat silu-mul, then
+        // the down `mmvq_ids` with per-id input columns. v1 correctness over
+        // launch economy — a grouped prefill path is a follow-up.
+        let expert_bytes_gu =
+            unsafe { (*layer).exp_gate_up.nbytes / (*layer).exp_gate_up.n_experts };
+        let expert_bytes_dn = unsafe { (*layer).exp_down.nbytes / (*layer).exp_down.n_experts };
+        let gu_q_stride = q8_1_bytes(f, K_TOP_K);
+        let gu_row_bytes = unsafe { (*layer).exp_gate_up.row_bytes };
+        unsafe { hip_sys::hipMemset(self.sc.eo.dev, 0, (t * K_TOP_K * h * 4) as _) };
+        for tt in 0..t {
+            let row = self.sc.ein.off(tt * h);
+            let gu_q: *mut c_void =
+                unsafe { self.sc.gu_q.dev.cast::<c_void>().add(tt * gu_q_stride) };
+            self.quantize(row as *const f32, gu_q, h, 1)?;
+            let y1 = self.sc.gu.off(tt * K_TOP_K * f);
+            let y2 = self.sc.gu_up.off(tt * K_TOP_K * f);
+            self.call(|c, s| unsafe {
+                (self.tk.tk_mmvq_ids)(
+                    c,
+                    quant_type_to_tk((*layer).exp_gate_up.qtype),
+                    (*layer).exp_gate_up.dev,
+                    expert_bytes_gu,
+                    self.sc.ids.dev.add(tt * K_TOP_K) as *const i32,
+                    K_TOP_K as i32,
+                    gu_q as *const c_void,
+                    false,
+                    y1 as *mut f32,
+                    h as i32,
+                    f as i32,
+                    // up rows start at row f of every expert slab; the
+                    // per-expert stride still spans all 2f rows.
+                    ((*layer).exp_gate_up.dev as *mut u8).add(f * gu_row_bytes) as *const c_void,
+                    y2 as *mut f32,
+                    s,
+                )
+            })?;
+            self.silu_mul(y1, y2 as *const c_void, K_TOP_K * f)?;
+            self.quantize(y1 as *const f32, gu_q, f, K_TOP_K)?;
+            let eo = self.sc.eo.off(tt * K_TOP_K * h);
+            let dbg_q: tk_qtype = quant_type_to_tk(unsafe { (*layer).exp_down.qtype });
+            self.call(|c, s| unsafe {
+                (self.tk.tk_mmvq_ids)(
+                    c,
+                    dbg_q,
+                    (*layer).exp_down.dev,
+                    expert_bytes_dn,
+                    self.sc.ids.dev.add(tt * K_TOP_K) as *const i32,
+                    K_TOP_K as i32,
+                    gu_q as *const c_void,
+                    true,
+                    eo as *mut f32,
+                    f as i32,
+                    h as i32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    s,
+                )
+            })?;
+        }
+
+        // Host fold Σ wₑ·gainₑ·eoₑ → routed rows → h₂ = rmsnorm₂(routed);
+        // then x += γ·rmsnorm(h1 + h₂, post_ffw_norm).
+        let n_eo = t * K_TOP_K * h;
+        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && il <= 1 {
+            let rh = &self.sc.router_host[..t * ne];
+            let en = self.sc.eo_host[..n_eo]
+                .iter()
+                .filter(|v| v.is_nan())
+                .count();
+            let emx = self.sc.eo_host[..n_eo]
+                .iter()
+                .filter(|v| !v.is_nan())
+                .map(|v| v.abs())
+                .fold(0f32, |a, v| a.max(v));
+            let wh = &self.sc.weights_host[..t * K_TOP_K];
+            let ds_nan = down_scale
+                .as_ref()
+                .map_or(0, |v| v.iter().filter(|x| x.is_nan()).count());
+            let ds_mx = down_scale.as_ref().map_or(0f32, |v| {
+                v.iter()
+                    .filter(|x| !x.is_nan())
+                    .map(|x| x.abs())
+                    .fold(0f32, |a, b| a.max(b))
+            });
+            eprintln!(
+                "gemma4-ckpt il {il} down_scale nan {ds_nan} maxabs {ds_mx:.4?} selected {:?}",
+                down_scale
+                    .as_ref()
+                    .map(|v| self.sc.ids_host[..t * K_TOP_K]
+                        .iter()
+                        .map(|&i| v[i as usize])
+                        .collect::<Vec<_>>())
+                    .unwrap_or_default()
+            );
+            eprintln!("gemma4-ckpt il {il} router nan {}/{} maxabs {:.4?} | eo nan {n_eo} {en} maxabs {:.4?} | w nan {:?} ids {:?}",
+                rh.iter().filter(|v| v.is_nan()).count(), rh.len(),
+                rh.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).fold(0f32, |a, v| a.max(v)),
+                emx,
+                wh.iter().filter(|v| v.is_nan()).count(),
+                &self.sc.ids_host[..t * K_TOP_K]);
+        }
+        let eo_dev = self.sc.eo.dev;
+        let eo_slice = unsafe {
+            std::slice::from_raw_parts_mut(self.sc.eo_host.as_mut_ptr() as *mut u8, n_eo * 4)
+        };
+        hip_d2h(eo_slice, eo_dev)?;
+        let mut routed = vec![0f32; t * h];
+        for tt in 0..t {
+            for j in 0..K_TOP_K {
+                let id = self.sc.ids_host[tt * K_TOP_K + j] as usize;
+                let w = self.sc.weights_host[tt * K_TOP_K + j]
+                    * down_scale.as_ref().map_or(1.0, |s| s[id]);
+                for d in 0..h {
+                    routed[tt * h + d] += w * self.sc.eo_host[tt * K_TOP_K * h + j * h + d];
+                }
+            }
+        }
+        let rbuf = self.sc.ein.dev; // ein dead after expert gate/up quant
+        hip_h2d(rbuf, by_f32(&routed))?;
+        self.rms_norm(rbuf, Some(unsafe { &(*layer).post_ffw_norm_2 }), t, h)?; // h2
+        self.axpy(u, rbuf, 1.0, t * h)?; // u = h1 + h2
+        self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm }), t, h)?;
+        self.axpy(self.sc.stream.dev, u, gamma, t * h)?;
+        Ok(())
+    }
+
+    /// Host softmax→top-8→renorm over the router logits; fills `ids`
+    /// (device-uploaded) and `weights_host`.
+    fn route_topk(&mut self, t: usize) {
+        let ne = self.model.meta.n_experts;
+        for tt in 0..t {
+            let mut pairs: Vec<(f32, usize)> = self.sc.router_host[tt * ne..(tt + 1) * ne]
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i))
+                .collect();
+            pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            // softmax over full row, renormalize over the top-8 survivors:
+            let mx = pairs[0].0;
+            let sum: f64 = self.sc.router_host[tt * ne..(tt + 1) * ne]
+                .iter()
+                .map(|&v| ((v - mx) as f64).exp())
+                .sum();
+            let top: f64 = pairs[..K_TOP_K]
+                .iter()
+                .map(|&(v, _)| ((v - mx) as f64).exp())
+                .sum();
+            let scale = (top / sum.max(1e-30)) as f32;
+            let _ = scale; // renorm = Σ over selected probs = top/sum (renormalized ⇒ each p̂/Σ̂)
+            let mut acc = 0f32;
+            for j in 0..K_TOP_K {
+                let p = ((pairs[j].0 - mx) as f64).exp() as f32 / sum as f32;
+                self.sc.weights_host[tt * K_TOP_K + j] = p;
+                self.sc.ids_host[tt * K_TOP_K + j] = pairs[j].1 as i32;
+                acc += p;
+            }
+            let inv = 1.0 / acc.max(1e-30);
+            for j in 0..K_TOP_K {
+                self.sc.weights_host[tt * K_TOP_K + j] *= inv;
+            }
+        }
+        let n = t * K_TOP_K;
+        let e = unsafe {
+            hip_sys::hipMemcpy(
+                self.sc.ids.dev,
+                self.sc.ids_host.as_ptr() as *const c_void,
+                n * 4,
+                hip_sys::hipMemcpyHostToDevice,
+            )
+        };
+        debug_assert_eq!(e, hip_sys::hipSuccess);
+    }
+
+    // ---- host attention oracle -------------------------------------------
+
+    /// FP32 single-thread attention over the same ring/window semantics as
+    /// `tk_gemma4_attn_*` (bring-up parity; `TALUS_GEMMA4_HOST_ATTN=1`).
+    fn host_attn(&mut self, il: usize, t: usize, o: *mut c_void) -> Result<()> {
+        let meta = self.model.meta.clone();
+        let full = meta.is_full(il);
+        let hd = meta.head_dim(il);
+        let n_kv = meta.n_head_kv(il);
+        let g = Q_HEADS / n_kv;
+        let pool = &self.pools[il];
+        let cap = pool.filled();
+        let total = pool.stored; // after this chunk's store
+        let kpool = pool.k.f32s();
+        let vpool: &[f32] = match &pool.v {
+            Some(b) => b.f32s(),
+            None => kpool,
+        };
+        let nq_rows = t * Q_HEADS;
+        let qs = f32s(self.sc.q.dev as *const c_void, nq_rows * hd);
+        let mut out = vec![0f32; t * Q_HEADS * hd];
+        let window = if full {
+            i64::MAX
+        } else {
+            meta.swa_window as i64
+        };
+        for tok in 0..t {
+            let q_logical = (total - t + tok) as i64;
+            for kvh in 0..n_kv {
+                for gi in 0..g {
+                    let qi = tok * Q_HEADS + kvh * g + gi;
+                    let qrow = &qs[qi * hd..qi * hd + hd];
+                    let mut m = f32::NEG_INFINITY;
+                    let mut acc = vec![0f32; hd];
+                    let mut sum = 0f32;
+                    for r in 0..cap {
+                        // Newest logical token parked on physical row r:
+                        let l =
+                            (total - 1 - ((total + pool.rows - 1 - r) % pool.rows.max(1))) as i64;
+                        if l > q_logical || q_logical - l > window {
+                            continue;
+                        }
+                        let kr = &kpool[(r * n_kv + kvh) * hd..(r * n_kv + kvh + 1) * hd];
+                        let s: f32 = qrow.iter().zip(kr).map(|(&a, &b)| a * b).sum();
+                        // Online softmax against the NEW running max: with
+                        // `p = exp(s - m_old)` an emerging max overflows FP32
+                        // (`exp(+Δ)`) long before scores reach 88.
+                        let nm = m.max(s);
+                        let p = (s - nm).exp();
+                        let rescale = if m == f32::NEG_INFINITY {
+                            1.0
+                        } else {
+                            (m - nm).exp()
+                        };
+                        for a in acc.iter_mut() {
+                            *a *= rescale;
+                        }
+                        sum = sum * rescale + p;
+                        m = nm;
+                        let vr = &vpool[(r * n_kv + kvh) * hd..(r * n_kv + kvh + 1) * hd];
+                        for d in 0..hd {
+                            acc[d] += p * vr[d];
+                        }
+                    }
+                    let inv = 1.0 / sum.max(1e-30);
+                    let orow = &mut out[(tok * Q_HEADS + kvh * g + gi) * hd..][..hd];
+                    for d in 0..hd {
+                        orow[d] = acc[d] * inv;
+                    }
+                }
+            }
+        }
+        hip_h2d(o, by_f32(&out))
+    }
+}

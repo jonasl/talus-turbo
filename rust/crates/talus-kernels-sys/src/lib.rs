@@ -1405,6 +1405,53 @@ extern "C" {
         stream: tk_stream,
     ) -> tk_status;
     pub fn tk_mmq_q8_buf_registered(xq: *const c_void) -> i32;
+    pub fn tk_gemma4_attn_decode(
+        ctx: *mut tk_ctx,
+        q: *const f32,
+        k_pool: *const c_void,
+        v_pool: *const c_void,
+        out: *mut f32,
+        scratch: *mut f32,
+        n_tok: i32,
+        n_head: i32,
+        n_kv: i32,
+        head_dim: i32,
+        kv_stride: i32,
+        window: i32,
+        filled: i32,
+        scale: f32,
+        pos_dev: *const i32,
+        stream: tk_stream,
+    ) -> tk_status;
+    pub fn tk_gemma4_attn_prefill(
+        ctx: *mut tk_ctx,
+        q: *const f32,
+        k_pool: *const c_void,
+        v_pool: *const c_void,
+        out: *mut f32,
+        n_tok: i32,
+        n_head: i32,
+        n_kv: i32,
+        head_dim: i32,
+        p0: i32,
+        window: i32,
+        filled: i32,
+        scale: f32,
+        mask: *const f32,
+        stream: tk_stream,
+    ) -> tk_status;
+    pub fn tk_gemma4_head_norm_rope(
+        ctx: *mut tk_ctx,
+        x: *mut f32,
+        w: *const f32,
+        rows: i32,
+        eps: f32,
+        head_dim: i32,
+        omega: *const f32,
+        pos_dev: *const i32,
+        pos_div: i32,
+        stream: tk_stream,
+    ) -> tk_status;
     pub fn tk_prefill_moe_mmq_iq(
         ctx: *mut tk_ctx,
         gu_qtype: tk_qtype,
@@ -3509,6 +3556,65 @@ pub struct LibTalusKernels {
         ) -> tk_status,
     >,
     pub tk_mmq_q8_buf_registered: Option<unsafe extern "C" fn(*const c_void) -> i32>,
+    /// Gemma 4 windowed-ring decode attention (optional: absent on .so
+    /// builds predating `src/kernels/cuda/gemma4_attn.cu`).
+    #[allow(clippy::type_complexity)]
+    pub tk_gemma4_attn_decode: Option<
+        unsafe extern "C" fn(
+            *mut tk_ctx,
+            *const f32,
+            *const c_void,
+            *const c_void,
+            *mut f32,
+            *mut f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f32,
+            *const i32,
+            tk_stream,
+        ) -> tk_status,
+    >,
+    /// Gemma 4 chunked causal prefill attention (optional, as above).
+    #[allow(clippy::type_complexity)]
+    pub tk_gemma4_attn_prefill: Option<
+        unsafe extern "C" fn(
+            *mut tk_ctx,
+            *const f32,
+            *const c_void,
+            *const c_void,
+            *mut f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f32,
+            *const f32,
+            tk_stream,
+        ) -> tk_status,
+    >,
+    #[allow(clippy::type_complexity)]
+    pub tk_gemma4_head_norm_rope: Option<
+        unsafe extern "C" fn(
+            *mut tk_ctx,
+            *mut f32,
+            *const f32,
+            i32,
+            f32,
+            i32,
+            *const f32,
+            *const i32,
+            i32,
+            tk_stream,
+        ) -> tk_status,
+    >,
     pub tk_prefill_moe_mmq_iq: unsafe extern "C" fn(
         *mut tk_ctx,
         tk_qtype,
@@ -5258,6 +5364,9 @@ impl LibTalusKernels {
                     tk_prefill_moe_mmq_gu_l: load_sym(handle, "tk_prefill_moe_mmq_gu_l").ok(),
                     tk_prefill_moe_mmq_gu_q8_l: load_sym(handle, "tk_prefill_moe_mmq_gu_q8_l").ok(),
                     tk_mmq_q8_buf_registered: load_sym(handle, "tk_mmq_q8_buf_registered").ok(),
+                    tk_gemma4_attn_decode: load_sym(handle, "tk_gemma4_attn_decode").ok(),
+                    tk_gemma4_attn_prefill: load_sym(handle, "tk_gemma4_attn_prefill").ok(),
+                    tk_gemma4_head_norm_rope: load_sym(handle, "tk_gemma4_head_norm_rope").ok(),
                     tk_prefill_moe_mmq_iq: load_sym(handle, "tk_prefill_moe_mmq_iq")?,
 
                     tk_q8_1_bytes: load_sym(handle, "tk_q8_1_bytes")?,
@@ -5538,6 +5647,9 @@ impl LibTalusKernels {
             tk_prefill_moe_mmq_gu_l: Some(tk_prefill_moe_mmq_gu_l),
             tk_prefill_moe_mmq_gu_q8_l: Some(tk_prefill_moe_mmq_gu_q8_l),
             tk_mmq_q8_buf_registered: Some(tk_mmq_q8_buf_registered),
+            tk_gemma4_attn_decode: Some(tk_gemma4_attn_decode),
+            tk_gemma4_attn_prefill: Some(tk_gemma4_attn_prefill),
+            tk_gemma4_head_norm_rope: Some(tk_gemma4_head_norm_rope),
             tk_prefill_moe_mmq_iq,
             tk_q8_1_bytes,
             tk_swiglu_quantize_q8_1,
@@ -6115,6 +6227,9 @@ tk_status tk_prefill_moe_mmq_gu_q8_l(tk_ctx* ctx, const tk_moe_mmq_product* gate
     return tk_prefill_moe_mmq_gu_q8(ctx, gate, w_up, swiglu_limit, down_qtype, xq_out, xq_rows, stream);
 }
 int32_t tk_mmq_q8_buf_registered(const void* xq) { (void)xq; return 0; }
+tk_status tk_gemma4_attn_decode(tk_ctx* ctx, const float* q, const void* k_pool, const void* v_pool, float* out, float* scratch, int32_t n_tok, int32_t n_head, int32_t n_kv, int32_t head_dim, int32_t kv_stride, int32_t window, int32_t filled, float scale, const int32_t* pos_dev, tk_stream stream) { (void)ctx; (void)q; (void)k_pool; (void)v_pool; (void)out; (void)scratch; (void)n_tok; (void)n_head; (void)n_kv; (void)head_dim; (void)kv_stride; (void)window; (void)filled; (void)scale; (void)pos_dev; (void)stream; return TK_OK; }
+tk_status tk_gemma4_attn_prefill(tk_ctx* ctx, const float* q, const void* k_pool, const void* v_pool, float* out, int32_t n_tok, int32_t n_head, int32_t n_kv, int32_t head_dim, int32_t p0, int32_t window, int32_t filled, float scale, const float* mask, tk_stream stream) { (void)ctx; (void)q; (void)k_pool; (void)v_pool; (void)out; (void)n_tok; (void)n_head; (void)n_kv; (void)head_dim; (void)p0; (void)window; (void)filled; (void)scale; (void)mask; (void)stream; return TK_OK; }
+tk_status tk_gemma4_head_norm_rope(tk_ctx* ctx, float* x, const float* w, int32_t rows, float eps, int32_t head_dim, const float* omega, const int32_t* pos_dev, int32_t pos_div, tk_stream stream) { (void)ctx; (void)x; (void)w; (void)rows; (void)eps; (void)head_dim; (void)omega; (void)pos_dev; (void)pos_div; (void)stream; return TK_OK; }
 tk_status tk_prefill_moe_mmq_iq(tk_ctx* ctx, tk_qtype gu_qtype, tk_qtype down_qtype, const void* const* expert_blobs, int32_t e0, int32_t e1, int32_t n_expert, int64_t n_routed_rows, int64_t n_embd, int64_t n_ff, const void* group_scratch, const void* x_act, const int32_t* src_rows_dev, void* h_act, float* down_out, tk_stream stream) {
     (void)ctx; (void)gu_qtype; (void)down_qtype; (void)expert_blobs; (void)e0; (void)e1; (void)n_expert; (void)n_routed_rows; (void)n_embd; (void)n_ff; (void)group_scratch; (void)x_act; (void)src_rows_dev; (void)h_act; (void)down_out; (void)stream;
     return TK_OK;

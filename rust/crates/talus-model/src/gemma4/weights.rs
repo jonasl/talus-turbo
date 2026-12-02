@@ -1,0 +1,799 @@
+//! GGUF metadata + device weight catalog for Gemma 4 26B A4B (`gemma4`).
+//!
+//! Tensor roles follow the Unsloth/`llama.cpp` export of the upstream
+//! `Gemma4ForConditionalGeneration` checkpoint:
+//!
+//! ```text
+//! blk.{i}.attn_q|attn_k|attn_v|attn_output.weight   attn_{q,k}_norm.weight   attn_norm.weight
+//! blk.{i}.post_attention_norm.weight                ffn_norm.weight          post_ffw_norm.weight
+//! blk.{i}.post_ffw_norm_{1,2}.weight  pre_ffw_norm_2.weight   layer_output_scale.weight [1]
+//! blk.{i}.ffn_{gate,up,down}.weight                  (dense shared expert, 2112)
+//! blk.{i}.ffn_gate_inp.{weight,scale}                (router proj [128, 2816] + scale)
+//! blk.{i}.ffn_gate_up_exps.weight [128, 1408, 2816]  ffn_down_exps.{weight,scale} [128, ...]
+//! token_embd.weight  output_norm.weight  rope_freqs.weight [256]
+//! ```
+//!
+//! Sliding-window layers carry a separate `attn_v` projection; the five global
+//! layers omit it (`attn_k_eq_v`), so their KV cache entry aliases K as both
+//! key and value pool. Norm weights are read as FP32 (the export keeps them
+//! unquantized) and carry the Gemma `+ 1.0` offset baked in: `Gemma4Model::load`
+//! sanity-checks that means stay in the positive `(≈1+w)` band.
+
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::path::Path;
+
+use talus_core_api::{CoreError, QuantType, Result};
+use talus_gguf::{GgufFile, GgufValue, TensorEntry};
+
+use crate::gemma4::engine::DevBuf;
+
+/// `general.architecture` for the target model.
+pub const ARCH_NAME: &str = "gemma4";
+/// `general.architecture` for the MTP draft assistant (`nextn.*`).
+pub const ASSISTANT_ARCH: &str = "gemma4-assistant";
+
+/// Transformer block count (25 sliding-window + 5 global).
+pub const K_LAYERS: usize = 30;
+/// Global (full attention) layers: `sliding_window_pattern` zeros.
+pub const FULL_LAYER_COUNT: usize = 5;
+/// Sliding-window size in KV cells.
+pub const SWA_WINDOW: i32 = 1024;
+/// Routed-expert count.
+pub const K_EXPERTS: usize = 128;
+/// Routed experts selected per token.
+pub const K_TOP_K: usize = 8;
+/// Active routed experts per token (`expert_used_count`).
+pub const K_EXPERT_USED: usize = K_TOP_K;
+/// Sliding-window head dimension (`gemma4.attention.key_length_swa`).
+pub const HEAD_DIM: usize = 256;
+/// Global-layer unified head dimension (`gemma4.attention.key_length`).
+pub const GLOBAL_HEAD_DIM: usize = 512;
+/// KV heads on sliding-window layers.
+pub const KV_HEADS_SWA: usize = 8;
+/// KV heads on global layers (unified K=V).
+pub const KV_HEADS_GLOBAL: usize = 2;
+/// Query heads on every layer.
+pub const Q_HEADS: usize = 16;
+/// Embedding scale (`Gemma4TextScaledWordEmbedding`): `sqrt(2816)`.
+pub const EMBD_SCALE: f32 = 53.066_f32;
+
+/// Derived GGUF metadata for one `gemma4` file.
+#[derive(Debug, Clone)]
+pub struct Gemma4Meta {
+    pub n_layer: usize,
+    pub n_ctx_train: usize,
+    pub n_vocab: usize,
+    pub n_embd: usize,
+    pub n_ffn_shared: usize,
+    pub n_ffn_expert: usize,
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub rms_eps: f32,
+    pub logit_softcap: f32,
+    pub swa_window: i32,
+    /// `true` for global full-attention layers (index 0..n_layer).
+    pub is_full: Vec<bool>,
+    /// KV head count per layer (8 swa, 2 global).
+    pub n_head_kv: Vec<usize>,
+    /// Head dimension per layer (256 swa, 512 global).
+    pub head_dim: Vec<usize>,
+    /// RoPE frequency-table entries rotated per layer (128 swa, 256 global,
+    /// of which only `rope_angles` = 64 pairs carry nonzero frequencies on
+    /// global layers; the remainder are NoPE identity pairs).
+    pub rope_pairs: Vec<usize>,
+    /// Nonzero frequency-pair count per layer.
+    pub rope_angles: Vec<usize>,
+    /// `gemma4.rope.freq_base` (global layers, 1e6).
+    pub freq_base: f64,
+    /// `gemma4.rope.freq_base_swa` (sliding layers, 1e4).
+    pub freq_base_swa: f64,
+}
+
+impl Gemma4Meta {
+    /// Parses `general.architecture == "gemma4"` metadata, validating the
+    /// heterogeneous per-layer arrays against the constants this engine was
+    /// written for.
+    pub fn from_gguf(f: &GgufFile) -> Result<Self> {
+        let want = f
+            .get_str("general.architecture")
+            .ok_or_else(|| invalid("missing general.architecture".to_string()))?;
+        if want != ARCH_NAME {
+            return Err(invalid(format!(
+                "not a Gemma 4 GGUF (architecture {want:?})"
+            )));
+        }
+        let k = |key: &str| -> Result<u64> {
+            f.get_u64(key)
+                .ok_or_else(|| invalid(format!("missing {key}")))
+        };
+        let kf = |key: &str| -> Result<f64> {
+            f.get_f64(key)
+                .ok_or_else(|| invalid(format!("missing {key}")))
+        };
+        // Arrays hold scalar values; `sliding_window_pattern` is BOOL-typed,
+        // `head_count_kv` integer-typed. Map either to i64.
+        let arr = |key: &str| -> Result<Vec<i64>> {
+            let vals = f
+                .get_metadata(key)
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| invalid(format!("gemma4: missing array {key}")))?;
+            vals.iter()
+                .map(|e| {
+                    e.as_i64()
+                        .or_else(|| e.as_bool().map(<bool>::into))
+                        .ok_or_else(|| {
+                            invalid(format!("gemma4: array {key} has non-scalar entries"))
+                        })
+                })
+                .collect()
+        };
+
+        let n_layer = k("gemma4.block_count")? as usize;
+        if n_layer != K_LAYERS && n_layer != 4 {
+            return Err(invalid(format!(
+                "gemma4: expected {K_LAYERS} layers (4 for the assistant), got {n_layer}"
+            )));
+        }
+        let pattern = arr("gemma4.attention.sliding_window_pattern")?;
+        if pattern.len() != n_layer {
+            return Err(invalid(format!(
+                "sliding_window_pattern len {} != {n_layer}",
+                pattern.len()
+            )));
+        }
+        let kv = arr("gemma4.attention.head_count_kv")?;
+        if kv.len() != n_layer {
+            return Err(invalid(format!(
+                "head_count_kv len {} != {n_layer}",
+                kv.len()
+            )));
+        }
+        let is_full: Vec<bool> = pattern.iter().map(|&swa| swa == 0).collect();
+        let head_dim: Vec<usize> = is_full
+            .iter()
+            .map(|&full| if full { GLOBAL_HEAD_DIM } else { HEAD_DIM })
+            .collect();
+        // `rope.dimension_count{,_swa}` are head dimensions; the rotary table
+        // covers half of them in frequency pairs, with only
+        // `partial_rotary_factor` (0.25 on globals) nonzero entries.
+        let rope_dim = |key: &str, alt: usize| -> Result<usize> {
+            Ok(f.get_u64(key).map(|v| v as usize).unwrap_or(alt))
+        };
+        let rd_full = rope_dim("gemma4.rope.dimension_count", GLOBAL_HEAD_DIM)?;
+        let rd_swa = rope_dim("gemma4.rope.dimension_count_swa", HEAD_DIM)?;
+        if rd_full != GLOBAL_HEAD_DIM || rd_swa != HEAD_DIM {
+            return Err(invalid(format!(
+                "gemma4: unexpected rope dimension_count {rd_full}/{rd_swa}"
+            )));
+        }
+        let rope_pairs: Vec<usize> = head_dim.iter().map(|&h| h / 2).collect();
+        let rope_angles: Vec<usize> = rope_pairs
+            .iter()
+            .zip(is_full.iter())
+            .map(|(&p, &full)| {
+                if full {
+                    (p as f64 * 0.25).round() as usize
+                } else {
+                    p
+                }
+            })
+            .collect();
+        for (il, (&kv_n, &full)) in kv.iter().zip(is_full.iter()).enumerate() {
+            let want_kv = if full { KV_HEADS_GLOBAL } else { KV_HEADS_SWA };
+            if kv_n as usize != want_kv {
+                return Err(invalid(format!(
+                    "gemma4: layer {il} head_count_kv={kv_n}, expected {want_kv}"
+                )));
+            }
+        }
+        Ok(Gemma4Meta {
+            n_layer,
+            n_ctx_train: k("gemma4.context_length")? as usize,
+            n_vocab: f
+                .get_metadata("tokenizer.ggml.tokens")
+                .and_then(|v| v.as_array())
+                .map(<[GgufValue]>::len)
+                .unwrap_or(0),
+            n_embd: k("gemma4.embedding_length")? as usize,
+            n_ffn_shared: k("gemma4.feed_forward_length")? as usize,
+            n_ffn_expert: k("gemma4.expert_feed_forward_length").unwrap_or(0) as usize,
+            n_experts: k("gemma4.expert_count")? as usize,
+            top_k: k("gemma4.expert_used_count")? as usize,
+            rms_eps: kf("gemma4.attention.layer_norm_rms_epsilon")? as f32,
+            logit_softcap: f.get_f64("gemma4.final_logit_softcapping").unwrap_or(0.0) as f32,
+            swa_window: f
+                .get_u64("gemma4.attention.sliding_window")
+                .unwrap_or(SWA_WINDOW as u64) as i32,
+            is_full,
+            n_head_kv: kv.iter().map(|&v| v as usize).collect(),
+            head_dim,
+            rope_pairs,
+            rope_angles,
+            freq_base: kf("gemma4.rope.freq_base")?,
+            freq_base_swa: kf("gemma4.rope.freq_base_swa")?,
+        })
+    }
+
+    #[inline]
+    pub fn head_dim(&self, il: usize) -> usize {
+        self.head_dim[il]
+    }
+    #[inline]
+    pub fn n_head_kv(&self, il: usize) -> usize {
+        self.n_head_kv[il]
+    }
+    #[inline]
+    pub fn is_full(&self, il: usize) -> bool {
+        self.is_full[il]
+    }
+    /// Q projection width.
+    #[inline]
+    pub fn n_q(&self, il: usize) -> usize {
+        Q_HEADS * self.head_dim(il)
+    }
+    /// K (=V on global layers) projection width.
+    #[inline]
+    pub fn n_kv(&self, il: usize) -> usize {
+        self.n_head_kv(il) * self.head_dim(il)
+    }
+    /// Host-computed NEOX frequency tables: `2 * pairs` cos/sin columns worth
+    /// of `inv_freq` where the trailing (NoPE) entries are zero. Global
+    /// layers use `freq_base` with only `rope_angles` nonzero entries;
+    /// sliding layers use `freq_base_swa` fully populated.
+    pub fn rope_tables(&self) -> Vec<Vec<f32>> {
+        (0..self.n_layer)
+            .map(|il| {
+                let full = self.is_full(il);
+                let pairs = self.rope_pairs[il];
+                let angles = self.rope_angles[il];
+                let dim = self.head_dim(il) as f64;
+                let base = if full {
+                    self.freq_base
+                } else {
+                    self.freq_base_swa
+                };
+                (0..pairs)
+                    .map(|j| {
+                        if j < angles {
+                            (base.powf(-2.0 * j as f64 / dim)) as f32
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+// ---- device catalog ------------------------------------------------------
+
+/// A quantized tensor resident on the HIP device.
+pub struct DevTensor {
+    pub dev: *mut c_void,
+    pub qtype: QuantType,
+    /// Expert count for 3-D tensors, else 1.
+    pub n_experts: usize,
+    pub n_in: usize,
+    pub n_out: usize,
+    pub nbytes: usize,
+    pub row_bytes: usize,
+    /// Per-expert dequant gain (`ffn_down_exps.scale`), else all 1.
+    pub expert_scale: Option<Box<[f32]>>,
+}
+
+// SAFETY: single-owner device pointers, freed in `Gemma4Model::free`.
+unsafe impl Send for DevTensor {}
+unsafe impl Sync for DevTensor {}
+
+impl DevTensor {
+    #[inline]
+    pub fn as_f32(&self) -> *const f32 {
+        self.dev as *const f32
+    }
+    #[inline]
+    pub fn as_u8(&self) -> *const u8 {
+        self.dev as *const u8
+    }
+}
+
+/// One transformer block.
+pub struct Gemma4Layer {
+    pub attn_q: DevTensor,
+    pub attn_k: DevTensor,
+    /// Absent on global layers (unified K=V).
+    pub attn_v: Option<DevTensor>,
+    pub attn_output: DevTensor,
+    /// `[head_dim]` each, on device (`upload_gains`).
+    pub attn_q_norm: DevBuf,
+    /// Raw gain (no baked +1; see `host_f32_raw`).
+    pub attn_k_norm: DevBuf,
+    pub attn_norm: DevBuf,
+    pub post_attention_norm: DevBuf,
+    pub ffn_norm: DevBuf,
+    pub post_ffw_norm: DevBuf,
+    pub post_ffw_norm_1: DevBuf,
+    pub post_ffw_norm_2: DevBuf,
+    pub pre_ffw_norm_2: DevBuf,
+    pub layer_scalar: f32,
+    /// Shared-expert FFN (gate/up fused width 2*n_ffn_shared via separate
+    /// tensors, down n_ffn_shared).
+    pub sh_gate: DevTensor,
+    pub sh_up: DevTensor,
+    pub sh_down: DevTensor,
+    /// Router projection with `ffn_gate_inp.scale` folded column-wise, FP32
+    /// `[n_experts, n_embd]` on device.
+    pub router: DevTensor,
+    pub router_scale: Box<[f32]>,
+    pub per_expert_scale: Box<[f32]>,
+    /// `[n_experts, 2*n_ffn_expert, n_embd]` fused gate/up slab.
+    pub exp_gate_up: DevTensor,
+    /// `[n_experts, n_embd, n_ffn_expert]`.
+    pub exp_down: DevTensor,
+}
+
+/// Target-model device catalog.
+pub struct Gemma4Model {
+    pub meta: Gemma4Meta,
+    pub layers: Vec<Gemma4Layer>,
+    pub token_embd: DevTensor,
+    pub output_norm: DevBuf,
+}
+
+// The `+1.0`-baked norm convention, checked at load: mean of `w` over a
+// healthy Gemma norm must be positive and its minimum not far negative.
+fn check_baked_norm(name: &str, w: &[f32]) -> Result<()> {
+    let mut mn = f32::INFINITY;
+    let mut mx = f32::NEG_INFINITY;
+    for &v in w {
+        mn = mn.min(v);
+        mx = mx.max(v);
+    }
+    let _ = mx;
+    // Baked norms are ≥ +1 near the init constants and larger where trained;
+    // only a near-zero mean betrays the +1 offset being absent (an unbaked
+    // init constant). Trained baked norms legitimately carry negative
+    // entries, so the spread is not a usable signal — the mean is.
+    let mean: f32 = w.iter().sum::<f32>() / w.len() as f32;
+    if mean < 0.2 {
+        return Err(invalid(format!(
+            "gemma4: {name} looks like an unbaked (raw w, mean {mean:+.3}, min {mn:+.3}) norm; \
+             expected the +1.0 offset baked into the GGUF"
+        )));
+    }
+    Ok(())
+}
+
+impl Gemma4Model {
+    /// Loads and uploads the catalog. All large weights keep their GGUF
+    /// quantization; norms, router fold and scalars become host FP32.
+    pub fn load(path: &Path, device: i32) -> Result<Self> {
+        let file = GgufFile::open(path)?;
+        let mut meta = Gemma4Meta::from_gguf(&file)?;
+        let _ = device; // hipMalloc honors the current device set by talus-hip.
+
+        let n_vocab = meta.n_vocab;
+        let mut by_name: BTreeMap<&str, &TensorEntry> = BTreeMap::new();
+        for t in file.tensors() {
+            by_name.insert(t.name.as_str(), t);
+        }
+        let tensor = |name: &str| -> Result<&TensorEntry> {
+            by_name
+                .get(name)
+                .copied()
+                .ok_or_else(|| invalid(format!("gemma4: missing tensor {name}")))
+        };
+        let host_f32 = |name: &str| -> Result<Box<[f32]>> {
+            let t = tensor(name)?;
+            let raw = file.tensor_data(t)?;
+            let n = t.elements() as usize;
+            let mut v = vec![0f32; n];
+            dequant_row(t.qtype, raw, &mut v)?;
+            check_baked_norm(name, &v)?;
+            Ok(v.into_boxed_slice())
+        };
+        // `attn_k_norm.weight` ships as the RAW gain (constant ≈0.12/0.06, no
+        // +1 offset): a weightless RMSNorm times w is its final form, so the
+        // per-head norm+rope fold must NOT assume the baked parameterization.
+        let host_f32_raw = |name: &str| -> Result<Box<[f32]>> {
+            let t = tensor(name)?;
+            let raw = file.tensor_data(t)?;
+            let n = t.elements() as usize;
+            let mut v = vec![0f32; n];
+            dequant_row(t.qtype, raw, &mut v)?;
+            Ok(v.into_boxed_slice())
+        };
+        let upload = |name: &str, scale_tensor: Option<&str>| -> Result<DevTensor> {
+            let t = tensor(name)?;
+            upload_tensor(&file, t, scale_tensor.map(tensor).transpose()?)
+        };
+        let upload_opt = |name: &str| -> Result<Option<DevTensor>> {
+            match by_name.get(name) {
+                Some(_) => upload(name, None).map(Some),
+                None => Ok(None),
+            }
+        };
+
+        let n_e = meta.n_experts;
+        let mut layers = Vec::with_capacity(meta.n_layer);
+        for il in 0..meta.n_layer {
+            let b = |s: &str| format!("blk.{il}.{s}");
+            let head_dim = meta.head_dim(il);
+            let attn_q_norm = host_f32(&b("attn_q_norm.weight"))?;
+            if attn_q_norm.len() != head_dim {
+                return Err(invalid(format!(
+                    "gemma4: blk.{il} attn_q_norm len {} != head_dim {head_dim}",
+                    attn_q_norm.len()
+                )));
+            }
+            let router_scale = host_f32(&b("ffn_gate_inp.scale"))?;
+            let proj_t = tensor(&b("ffn_gate_inp.weight"))?;
+            let mut router_h = vec![0f32; meta.n_embd * n_e];
+            dequant_row(proj_t.qtype, file.tensor_data(proj_t)?, &mut router_h)?;
+            // Fold `router.scale` column-wise so the normed stream needs no
+            // separate elementwise multiply (`y = h·(W ⊙ s)^T`).
+            if router_scale.len() == meta.n_embd {
+                for e in 0..n_e {
+                    for j in 0..meta.n_embd {
+                        router_h[e * meta.n_embd + j] *= router_scale[j];
+                    }
+                }
+            }
+            // HF: expert_scores = proj(h * scale) * hidden^-0.5 - the
+            // scalar_root_size is a SOFTMAX TEMPERATURE, not decoration;
+            // omitting it sharpens the routing distribution ~sqrt(h)x hot.
+            let root = 1f32 / (meta.n_embd as f32).sqrt();
+            for v in router_h.iter_mut() {
+                *v *= root;
+            }
+            let per_expert_scale = match by_name.get(b("ffn_gate_inp.per_expert_scale").as_str()) {
+                Some(t) => {
+                    let raw = file.tensor_data(t)?;
+                    let mut v = vec![1f32; n_e];
+                    dequant_row(t.qtype, raw, &mut v)?;
+                    v
+                }
+                None => vec![1f32; n_e],
+            };
+            let gate_up = upload(&b("ffn_gate_up_exps.weight"), None)?;
+            if gate_up.n_experts != n_e {
+                return Err(invalid(format!(
+                    "gemma4: blk.{il} expert slab count {} != {n_e}",
+                    gate_up.n_experts
+                )));
+            }
+            let exp_down = upload(&b("ffn_down_exps.weight"), Some(&b("ffn_down_exps.scale")))?;
+
+            layers.push(Gemma4Layer {
+                attn_q: upload(&b("attn_q.weight"), None)?,
+                attn_k: upload(&b("attn_k.weight"), None)?,
+                attn_v: upload_opt(&b("attn_v.weight"))?,
+                attn_output: upload(&b("attn_output.weight"), None)?,
+                attn_k_norm: upload_gains(&host_f32_raw(&b("attn_k_norm.weight"))?)?,
+                attn_q_norm: upload_gains(&attn_q_norm)?,
+                attn_norm: upload_gains(&host_f32(&b("attn_norm.weight"))?)?,
+                post_attention_norm: upload_gains(&host_f32(&b("post_attention_norm.weight"))?)?,
+                ffn_norm: upload_gains(&host_f32(&b("ffn_norm.weight"))?)?,
+                post_ffw_norm: upload_gains(&host_f32(&b("post_ffw_norm.weight"))?)?,
+                post_ffw_norm_1: upload_gains(&host_f32(&b("post_ffw_norm_1.weight"))?)?,
+                post_ffw_norm_2: upload_gains(&host_f32(&b("post_ffw_norm_2.weight"))?)?,
+                pre_ffw_norm_2: upload_gains(&host_f32(&b("pre_ffw_norm_2.weight"))?)?,
+                layer_scalar: host_f32_raw(&b("layer_output_scale.weight"))?[0],
+                sh_gate: upload(&b("ffn_gate.weight"), None)?,
+                sh_up: upload(&b("ffn_up.weight"), None)?,
+                sh_down: upload(&b("ffn_down.weight"), None)?,
+                router: DevTensor {
+                    dev: hip_alloc_bytes(router_h.len() * 4)?,
+                    qtype: QuantType::F32,
+                    n_experts: 1,
+                    n_in: meta.n_embd,
+                    n_out: n_e,
+                    nbytes: router_h.len() * 4,
+                    row_bytes: meta.n_embd * 4,
+                    expert_scale: None,
+                },
+                router_scale,
+                per_expert_scale: per_expert_scale.into_boxed_slice(),
+                exp_gate_up: gate_up,
+                exp_down,
+            });
+            // Upload the folded router after constructing its DevTensor slot.
+            let l = layers.last_mut().unwrap();
+            hip_write(l.router.dev, by_bytes(&router_h))?;
+            // Global layers must omit `attn_v` (k_eq_v) and swa layers must
+            // carry it; the alias decision at forward time keys off this.
+            if meta.is_full(il) {
+                if layers[il].attn_v.is_some() {
+                    return Err(invalid(format!(
+                        "gemma4: global layer {il} unexpectedly carries attn_v"
+                    )));
+                }
+            } else if layers[il].attn_v.is_none() {
+                return Err(invalid(format!(
+                    "gemma4: sliding layer {il} is missing attn_v"
+                )));
+            }
+        }
+
+        let emb_t = tensor("token_embd.weight")?;
+        if meta.n_vocab == 0 {
+            // `tokenizer.ggml.tokens` absent: recover the table height.
+            meta.n_vocab = emb_t.shape().get(1).copied().unwrap_or(0) as usize;
+        }
+        // `TextScaledWordEmbedding`: fold `sqrt(n_embd)` into the Q8_0 block
+        // deltas so `tk_embed_q8_0` yields the scaled stream directly; the
+        // tied-head logits are unscaled by the same constant before the
+        // softcap (engine).
+        // Some exports omit or store the tokenizer array in a shape the
+        // generic accessor misses; the embedding table is authoritative for
+        // output width either way.
+        let emb_rows = emb_t.dims[1] as usize;
+        if meta.n_vocab != 0 && meta.n_vocab != emb_rows {
+            return Err(invalid(format!(
+                "gemma4: tokenizer n_vocab {} != token_embd rows {emb_rows}",
+                meta.n_vocab
+            )));
+        }
+        meta.n_vocab = emb_rows;
+        eprintln!(
+            "gemma4-dbg: n_vocab {emb_rows} (tokenizer {})",
+            if meta.n_vocab == 0 { 0 } else { emb_rows }
+        );
+        let token_embd = if emb_t.qtype == QuantType::Q8_0 {
+            upload_prescaled_q8(&file, emb_t, EMBD_SCALE)?
+        } else {
+            upload("token_embd.weight", None)?
+        };
+        let _ = n_vocab;
+
+        Ok(Gemma4Model {
+            meta,
+            layers,
+            token_embd,
+            output_norm: upload_gains(&host_f32("output_norm.weight")?)?,
+        })
+    }
+}
+
+/// Uploads a Q8_0 tensor with every block's FP16 delta pre-multiplied by
+/// `factor` (quant codes untouched). Delta rounding (~2^-11 relative) is far
+/// below Q8_0's own quantization step.
+fn upload_prescaled_q8(file: &GgufFile, t: &TensorEntry, factor: f32) -> Result<DevTensor> {
+    use talus_kernels::f32_to_f16;
+    let shape = t.shape();
+    if shape.len() != 2 {
+        return upload_tensor(file, t, None);
+    }
+    let (n_in, n_out) = (shape[0] as usize, shape[1] as usize);
+    let row_bytes = block_bytes(QuantType::Q8_0, n_in)?;
+    let nbytes = n_out * row_bytes;
+    let mut buf = file.tensor_data(t)?[..nbytes].to_vec();
+    for blk in buf.chunks_exact_mut(34) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        blk[0..2].copy_from_slice(&f32_to_f16(d * factor).to_le_bytes());
+    }
+    let dev = hip_alloc_bytes(nbytes)?;
+    hip_write(dev, &buf)?;
+    Ok(DevTensor {
+        dev,
+        qtype: QuantType::Q8_0,
+        n_experts: 1,
+        n_in,
+        n_out,
+        nbytes,
+        row_bytes,
+        expert_scale: None,
+    })
+}
+
+// ---- helpers -------------------------------------------------------------
+
+/// Host dequantizer for the small FP32-destination loads (norms, router,
+/// scalars, embedding). Mirrors `laguna::weights::dequant_embd_row`.
+pub fn dequant_row(qtype: QuantType, raw: &[u8], dst: &mut [f32]) -> Result<()> {
+    use QuantType::*;
+    let n = dst.len();
+    match qtype {
+        F32 => {
+            let need = n * 4;
+            if raw.len() < need {
+                return Err(invalid("dequant F32: short data"));
+            }
+            for i in 0..n {
+                dst[i] = f32::from_le_bytes([
+                    raw[i * 4],
+                    raw[i * 4 + 1],
+                    raw[i * 4 + 2],
+                    raw[i * 4 + 3],
+                ]);
+            }
+            Ok(())
+        }
+        F16 => {
+            for i in 0..n {
+                let bits = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                dst[i] = f16_to_f32(bits);
+            }
+            Ok(())
+        }
+        BF16 => {
+            for i in 0..n {
+                let bits = (raw[i * 2] as u32) | ((raw[i * 2 + 1] as u32) << 8);
+                dst[i] = f32::from_bits(bits << 16);
+            }
+            Ok(())
+        }
+        Q8_0 => {
+            const BS: usize = 32;
+            let blocks = n / BS + usize::from(n % BS != 0);
+            if raw.len() < blocks * (2 + BS) {
+                return Err(invalid("dequant Q8_0: short data"));
+            }
+            let mut off = 0usize;
+            for b in 0..blocks {
+                let d = f16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
+                off += 2;
+                let lim = (n - b * BS).min(BS);
+                for j in 0..BS {
+                    let q = raw[off + j] as i8 as f32;
+                    if j < lim {
+                        dst[b * BS + j] = d * q;
+                    }
+                    // always advance: all 32 bytes are on the wire
+                }
+                off += BS;
+            }
+            Ok(())
+        }
+        other => Err(invalid(format!(
+            "gemma4: host dequant unsupported for {other:?}"
+        ))),
+    }
+}
+
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = (bits >> 10) & 0x1f;
+    let man = (bits & 0x3ff) as u32;
+    if exp == 0 {
+        if man == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut e = 127 - 15 + 1;
+        let mut m = man;
+        while m & 0x400 == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x3ff;
+        f32::from_bits(sign | ((e as u32) << 23) | (m << 13))
+    } else if exp == 0x1f {
+        f32::from_bits(sign | 0x7f80_0000 | (man << 13))
+    } else {
+        f32::from_bits(sign | (((exp as u32) + 127 - 15) << 23) | (man << 13))
+    }
+}
+
+/// Uploads one GGUF tensor to the device verbatim, resolving optional
+/// per-expert FP32 scale sidecars (e.g. `ffn_down_exps.scale`).
+fn upload_tensor(
+    file: &GgufFile,
+    t: &TensorEntry,
+    scale: Option<&TensorEntry>,
+) -> Result<DevTensor> {
+    // GGUF dims are innermost-first: 2-D is `(K, N)`, 3-D expert slabs are
+    // `(K, N, E)` with each expert a contiguous `(N, K)` row-major block.
+    let shape = t.shape();
+    let (n_experts, n_out, n_in) = match shape.len() {
+        2 => (1usize, shape[1] as usize, shape[0] as usize),
+        3 => (shape[2] as usize, shape[1] as usize, shape[0] as usize),
+        _ => {
+            return Err(invalid(format!(
+                "gemma4: tensor {} has {} dims, expected 2 or 3",
+                t.name,
+                shape.len()
+            )))
+        }
+    };
+    let total = n_experts * n_out;
+    let row_bytes = block_bytes(t.qtype, n_in)?;
+    let nbytes = total * row_bytes;
+    let raw = file.tensor_data(t)?;
+    if raw.len() < nbytes {
+        return Err(invalid(format!(
+            "gemma4: tensor {} short by {} bytes",
+            t.name,
+            nbytes - raw.len()
+        )));
+    }
+    let dev = hip_alloc_bytes(nbytes)?;
+    hip_write(dev, raw)?;
+    let expert_scale = match scale {
+        Some(s) => {
+            let mut v = vec![1f32; n_experts];
+            dequant_row(s.qtype, file.tensor_data(s)?, &mut v)?;
+            Some(v.into_boxed_slice())
+        }
+        None => None,
+    };
+    Ok(DevTensor {
+        dev,
+        qtype: t.qtype,
+        n_experts,
+        n_in,
+        n_out,
+        nbytes,
+        row_bytes,
+        expert_scale,
+    })
+}
+
+/// Bytes per row of `n_in` elements for a quantized/unquantized GGML type.
+/// Requires `n_in` to be a multiple of the type's block size (guaranteed by
+/// `talus_gguf::compute_tensor_byte_size` at header parse time; re-checked
+/// here so per-expert row addressing can never silently truncate).
+pub fn block_bytes(qtype: QuantType, n_in: usize) -> Result<usize> {
+    let (bs, ts) = talus_gguf::block_geometry(qtype);
+    let (bs, ts) = (bs as usize, ts as usize);
+    if bs == 0 || n_in % bs != 0 {
+        return Err(invalid(format!(
+            "gemma4: n_in={n_in} not divisible by {qtype:?} block size {bs}"
+        )));
+    }
+    Ok(n_in / bs * ts)
+}
+
+#[inline]
+fn by_bytes(v: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
+/// `CoreError::InvalidArgument` shorthand (the enum has no plain `Invalid`).
+#[inline]
+fn invalid(reason: impl Into<String>) -> CoreError {
+    CoreError::InvalidArgument {
+        reason: reason.into(),
+    }
+}
+
+/// Uploads a host FP32 gain vector to an RAII device buffer.  The RMSNorm
+/// and fused norm+rope kernels dereference their weight arrays on the GPU,
+/// so every `*_norm` gain must be device-resident before the forward pass.
+fn upload_gains(v: &[f32]) -> Result<DevBuf> {
+    let buf = DevBuf::alloc(v.len() * 4)?;
+    let raw = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+    hip_write(buf.dev, raw)?;
+    Ok(buf)
+}
+
+// Thin hip_sys wrappers so tests can override allocations if needed.
+fn hip_alloc_bytes(n: usize) -> Result<*mut c_void> {
+    let mut p: *mut c_void = std::ptr::null_mut();
+    let err = unsafe { hip_sys::hipMalloc(&mut p, n) };
+    if err != hip_sys::hipSuccess {
+        return Err(CoreError::HipError {
+            code: err.0,
+            message: format!("gemma4: hipMalloc({n}) failed"),
+        });
+    }
+    Ok(p)
+}
+fn hip_write(dst: *mut c_void, src: &[u8]) -> Result<()> {
+    let err = unsafe {
+        hip_sys::hipMemcpy(
+            dst,
+            src.as_ptr() as *const c_void,
+            src.len(),
+            hip_sys::hipMemcpyHostToDevice,
+        )
+    };
+    if err != hip_sys::hipSuccess {
+        return Err(CoreError::HipError {
+            code: err.0,
+            message: "gemma4: hipMemcpy H2D failed".to_string(),
+        });
+    }
+    Ok(())
+}
