@@ -1,0 +1,284 @@
+# Engine bring-up journal
+
+A working log for agents adding a **new model family** to Talus. It is written
+by the person doing a bring-up, for the next one. It records what actually
+worked, in what order, and the traps that cost hours. The four completed
+bring-ups (qwen4exp, mimo, qwen35moe, gemma4) all followed roughly the arc
+below; every one of them also hit at least three of the pitfalls.
+
+This is NOT `ARCHITECTURE.md` (that describes the settled design) and NOT
+`METHODOLOGY.md` (that describes benchmark doctrine). When a note here
+outlives its incident, promote it into one of those.
+
+## The arc that works
+
+1. **Audit the tensors before writing a line of code.** Dump every GGUF
+   tensor's name, qtype, and shape to a file (`tools/gguf_reader.py`) and read
+   the whole listing. Geometry constants (head_dim per layer class, expert
+   counts, vocab, tied embeddings, per-layer scalars) come off this dump, not
+   from the HF config — the quantizer and the exporter both lie sometimes, the
+   file does not. The dump is also the spec you keep re-reading when a loader
+   assertion fires at 2 a.m.
+2. **Reverse-engineer the number conventions from the file, not the paper.**
+   Which norms have gains, which are weightless, whether `+1` is baked into a
+   norm gain, whether per-layer output scales are folded or live, whether the
+   LM head is tied and how the softcap is placed — all of these are *observed*
+   properties of a checkpoint. Load slices as f32 and measure (see
+   [[Measure, don't infer]]). An assumed convention is the most expensive bug
+   class in a bring-up: every downstream number is subtly wrong and nothing
+   crashes.
+3. **Fork the nearest engine, don't compose one.** The engine crates are
+   deliberately similar (weights.rs / engine.rs / serve.rs / mtp.rs). Forking
+   keeps the serve protocol and lifecycle correct by construction; you spend
+   the saved time on the forward pass. Divergences (new kernels) come later,
+   once a reference implementation on the host proves what the kernel must
+   compute.
+4. **Host-oracle first, kernels second.** Implement every novel numeric path
+   twice: once in the device kernel, once as a dead-simple host loop behind an
+   env flag (`TALUS_<ARCH>_HOST_ATTN=1`). Parity between them is the bring-up's
+   spine. Until parity, the *oracle* is the engine; after parity, the kernel is.
+   Never debug a kernel against expected outputs; debug oracle-vs-kernel — the
+   oracle is boring enough to be right.
+5. **Prove numerics bottom-up with checkpoints, not top-down with loss.**
+   A `dbg_probe(tag, dev_ptr, n)` that syncs and reports `nan-count/maxabs` at
+   each stage boundary catches everything, because NaN is loud. Finiteness
+   first, magnitudes second, exactness third: a stage whose maxabs is 100× its
+   reference is wrong in exactly the way logits-with-softcap hide.
+6. **Microtest kernels standalone as soon as they exist.** A ~60-line python
+   ctypes script against `libtalus_kernels.so` (synthetic blocks in, dot out)
+   iterates in seconds instead of minutes per engine run and has no model to
+   blame. Every kernel in gemma4 got one; every "impossible" engine bug
+   dissolved at this level.
+
+## Forensics patterns that paid
+
+- **Measure, don't infer.** Slice the GGUF tensor file at computed byte
+  offsets (`tools/gguf_reader.py` knows block geometries), reinterpret as f16/f32,
+  and print mean/max/NaN-bit-pattern counts. Three conventions were *decided*
+  this way for gemma4: (a) q_norm gains contain +1 baked (mean ≈ 1.02 — a bare
+  gain vector would be ≈ 0; the guard "fires only if mean < 0.2"), (b) the Q5_1
+  down-expert blocks are canonical 24 B, verified by scanning file bytes for
+  NaN half-patterns at stride 24 vs 26 — zero hits at 24, ~496k at 26, (c) the
+  layer_output_scale vectors ship raw (γ-folded ones would land ~1, raw ones
+  measured ~0.07, matching an active-scaling schedule).
+- **Determinism before parity.** Two identical runs must produce bit-identical
+  logits (fp32 atomics in MoE accumulation can silently make a run-to-run
+  differ). Diff two same-config dumps before interpreting any oracle-vs-kernel
+  delta; a "structural" bug at cos=0.95 can be routing jitter at
+  cos=0.999 + luck.
+- **Harness bugs are bugs too.** A parity microtest that fails has three
+  suspects — kernel, reference, and harness. The Q5_1 kernel looked wrong for
+  hours while the python harness built Q8_1 activation blocks as
+  `d+qs+pad`; the *kernel* was right and the "missing quarter of the dot"
+  signature is exactly what that harness error produces. Suspect the harness
+  with equal vigor: its inputs are the only part not production-reviewed.
+- **Bisect with env, not with commits.** `TALUS_<ARCH>_DOWN_Q=8` (force a
+  qtype), `ZERO_X` (zero an input), per-layer checkpoint probes — a binary
+  search through subsystems via env flags found the gemma4 NaN source in
+  ~30 min after a night of reading code didn't.
+- **The "exactly half" and "all NaN" signatures are diagnostic.** All-NaN from
+  a quant path = reading fp8/int8 bytes through fp16 (d,min) halves (NaN
+  nibbles in the high half). Exactly-half coverage = a word-stride bug
+  (stride-2 indexing of stride-1 data). Exactly-1-ulp drift on int dots = the
+  scale/offset convention, not the packing.
+
+## Pitfalls (each one cost time; each is a sentence)
+
+1. **Q8_1 GGML block is `d(f16) + pad(f16) + qs(32×i8)`** — the padding sits
+   between scale and codes; there is no trailing pad. (Q8_0 has none because
+   2+32=34... the pad exists to keep 32-byte code alignment; do not "clean it
+   up" in python.)
+2. **Q5_1 is 24 B = `d,m halves + qh[4] + qs[16]`** (ggml enum **7**, which is
+   also the `native_mmvq` dispatch case); its fp5 bit-plane (`qh`) holds bit 4
+   of each 5-bit code, so decoding needs per-bit extraction — the
+   `(qh >> 4W) & 0x11111111` shortcut picks elements `W, W+8, W+16, W+24`, not
+   four consecutive ones (it *looks* like it works; it misses 20/32 products).
+3. **`tk_*` entry points have non-obvious input residency contracts** — e.g.
+   `tk_embed_q8_0` wants a *device* token-id array (upload into a scratch
+   `tok` buffer first), and `tk_mmvq_ids`' `x_per_id` indexes activation
+   *columns* by `ids[k]`, so a synthetic test passing `ids=[1]` with one x
+   column reads past the buffer and "works" (garbage) on some shapes, halves
+   on others.
+4. **Scratch-region arithmetic is a memory-corruption minefield.** The gemma4
+   O-proj needs Q8_1 quantized rows of width up to `16·512=8192`; writing them
+   into the base scratch region overran the residual stream (NaN that
+   *migrated* — appeared in layers 1+ after layer 0 was probed clean). Wide
+   tensors get a dedicated scratch offset computed from the *other* residents'
+   sizes, not `base + guess`.
+5. **A weightless final RMSNorm cancels a global gain** — the running
+   `layer_output_scale` product γ needs no application at the head *because*
+   every consumer is behind an un-gained RMSNorm. Applying it there corrupted
+   logits by γ (tiny) while every intermediate probe stayed clean: "γ cancels
+   by construction" must be checked at every consumer, one norm at a time.
+6. **Softcap saturating ties reorder argmax.** At ±100k raw logits with
+   `tanh` cap 30, every large positive logit lands on *exactly* +30.0 — the
+   argmax then returns the lowest tied *index*, i.e. token id 1, which looked
+   like "the model only emits EOS". Check the raw scale before the sampler.
+7. **Engine probe code is itself code** — debug probes slicing
+   `stream[..4096]` crashed the bring-up at t=1 (length 2816). Bound probes by
+   `t*h`.
+8. **`export FOO=bar ./build.sh` is not a prefix assignment** — bash parses
+   `export FOO=x command` as "export a variable named `command`". Put the
+   assignment on its own, or `FOO=x ./build.sh`.
+9. **build.sh can exit 1 with no `error:` line** (grep the full log, not
+   `error:`, and check object-file mtimes before believing a kernel edit
+   landed).
+10. **The host oracle must share the kernel's side effects.** A prefill kernel
+    that *also* stores K/V (rope epilogue) makes the oracle path silently skip
+    the store — oracle-vs-kernel deltas then live in cache state, not in the
+    attention math, and they appear only from token 2 onward (or, if the
+    oracle reads back what a *previous* layer's kernel stored, from layer 2
+    onward: the t=1 gemma4 delta). An oracle should call the same store
+    kernels; if it can't, probe the cache rows in both modes.
+
+## gemma4 quick facts (this tree)
+
+- Geometry: 30 layers, hidden 2816, 16 Q-heads; SWA layers head_dim 256 /
+  8 KV / window 1024 (ring capacity == window); global layers (every 6th,
+  5..29) head_dim 512 / 2 KV and **V ≡ K** (normed, rope'd, shared). top-8 of
+  128 experts, ffn_expert 704, vocab 262144 (token_embd rows authoritative),
+  tied head + tanh softcap 30, embedding pre-scale √2816 folded into Q8_0
+  deltas (divide logits by it host-side before sampling).
+- p-RoPE, no cos/sin tables: engine uploads ω vectors only (global base 1e6 →
+  64 of 256 pairs nonzero; SWA base 1e4 → fully populated). ω=0 ⇒ identity, so
+  one kernel handles both layer classes; rotation via
+  `tk_gemma4_head_norm_rope` (laguna's `tk_head_norm_rope` is hardwired 128).
+- Kernels: `tk_gemma4_attn_{decode,prefill}` (FP32, templated NH ∈ {1,2} for
+  the 512-dim two-half case), `tk_gemma4_head_norm_rope`; Q5_1 ids path in
+  `native_mmvq` (dispatch case 7, `tk_qtype_block_size` → 32).
+- Bring-up envs (strip before commit): `TALUS_GEMMA4_{HOST_ATTN, DEBUG,
+  DETECT_DEBUG, PROBE_SYNC, PROBE_HEX, ZERO_X, DOWN_Q, LOGITS_DUMP}`.
+
+## The golden-reference pattern
+
+Parity against YOUR OWN oracle proves the kernel matches YOUR understanding.
+The checkpoint's reference implementation is the only judge of the
+UNDERSTANDING. The move that broke the gemma4 logit mystery for good: run the
+HF checkpoint (safetensors + transformers modeling code) on CPU torch, hook
+every block, dump last-token hidden states to `.npz`, compare per-layer cos
+against env-var engine dumps.  It located the divergence at layer 0
+immediately after two sessions of engine-internal parity had said "everything
+is fine".  The reference script is ~60 lines (`AutoModelForCausalLM` +
+`register_forward_hook` + `np.savez`); a 26B-A4B MoE runs 5 CPU tokens in
+minutes.  Read the actual `forward()` in site-packages before guessing about
+scale factors, softcaps, or which norms have gains — it is the documentation
+the export tool cannot falsify.
+
+Pitfalls hit doing this:
+- **Zero-copy device slices race the async kernels.** On a unified-memory APU
+  a debug dump like `f32s(dev_buf, n)` (a host slice over device memory)
+  reads whenever the queue drains, NOT when your code line executes.  Layer-0
+  attention output dumped as exact zeros while the real kernel consumed the
+  correct data — "the aux is zero, the stream is fine, the logits are fine"
+  was three days of confusion traceable to one unsynchronised slice.  Every
+  debug-dump site needs `hipDeviceSynchronize()` before it reads, and every
+  debug-file write needs `rm -f` before the run (append-mode + reuse across
+  runs produced 92-million-element dumps and prefill/decode rows compared
+  against the wrong golden — both passes dump at t=1, 60 rows where 30 are
+  meaningful).
+- forward hooks can receive EMPTY positional tuples (callers pass everything
+  as kwargs) — capture what you need from `out`, or reconstruct inputs with
+  a manual micro-forward from safetensors.
+- the default attention interface may be flash-attn, which returns
+  `attn_weights=None`; pass `attn_implementation='eager'` when the weight
+  tensor itself is the lie detector (t=1 with N>1 weights ⇒ cache
+  contamination in the reference, not in the engine).
+- ForConditionalGeneration may forward the text tower more than once per
+  call, silently overwriting hook captures; run the forward twice and assert
+  logit identity before trusting any golden vector.
+- numpy has no bfloat16: read BF16 as uint16 and `<< 16` into float32.
+
+## The convention-audit checklist (gemma4 session 3 climax)
+
+When the reference implementation exists, do not port YOUR architecture
+template and then hunt for the differences one dump at a time.  Sit down
+with the modeling file and the checkpoint tensor index open side by side and
+enumerate EVERY op class the reference forward performs, before writing or
+accepting a single kernel.  For gemma4 the audit that should have happened on
+day one found four convention violations in one sitting, all invisible to
+kernel-vs-oracle parity:
+
+1. **Learned scalars are not 1.0.** `layer_scalar` (GGUF
+   `layer_output_scale`) is per-layer residual damping trained to 0.07-0.56.
+   The engine "deferred" it into a running gamma product because RMSNorms are
+   scale-invariant — but the residual stream is a MIXTURE: the coefficient
+   for h_j inside layer L must be prod(s_k, k=j..L), while the deferral gave
+   prod(s_k, k&lt;j).  Stream norms exploded ~1e3 vs the reference's ~1e2, and
+   logits lost ~3 orders of magnitude.  Apply per-layer scalars directly (an
+   aliased axpy is an in-place multiply); the deferral micro-optimization
+   buys one kernel launch per layer and costs a session.
+2. **Norm classes have per-site constructors.** `router.norm` is
+   `RMSNorm(with_scale=False)` — weightless — while the adjacent
+   `pre_feedforward_layernorm_2` sharing its input HAS a gain.  Feeding one
+   normed tensor to both was wrong; the GGUF carries no tensor for the
+   weightless one (see previous section).
+3. **Hidden constants are temperature.** The router multiplies logits by
+   `hidden^-0.5` BEFORE softmax.  Folded-away weights made routing ~53x too
+   hot — top-8 renormalized weights collapsed onto one expert.  The
+   per-element `router.scale` (mean 32!) folded fine and hid the missing
+   global factor next door.
+4. **Dual-branch FFNs need every norm in the combiner.** The block is
+   dense-MLP and MoE in parallel with FOUR norms (post_ffw_1 on the dense
+   leg, pre/post_ffw_2 on the routed leg, post_ffw on the sum).  The
+   exporter preserved all seven per-layer norms; porting a laguna-shaped
+   two-norm block would have silently dropped five.
+
+After the fixes the t=1 logits went from max +0.005 to ±500 with the top-5
+ids clustering inside the reference's neighborhood — the difference between
+"a model" and "noise shaped like a model".
+
+## Journal entries
+
+### 2026-12-02 — gemma4: golden parity, the dump-race, and the text-quality verdict
+
+- The HF golden reference at t=1 (§ The golden-reference pattern) plus the
+  convention audit (§ checklist) closed the four real bugs: deferred-γ
+  residual mixture (must apply `layer_scalar` per layer, directly), two
+  weightless norms missing (v_norm on value rows — global layers now carry
+  a real V pool; router input norm separate from the gained FFN-2 norm),
+  and the router `scalar_root_size` fold (it is a softmax temperature:
+  1/√2816, fold with `scale` column-wise at load).
+- The single worst forensics tax of the whole bring-up: `f32s()` debug
+  dumps are zero-copy host slices over APU unified device memory. Every
+  dump taken without a preceding `hipDeviceSynchronize()` races the async
+  kernels and manufactures phantom bugs — a layer-0 aux "cos 0.24" that
+  was pure race, and a real-seeming 0.2% logits delta that hid the actual
+  ranking picture. Post-sync truth at t=1: stream cos 0.97→0.91→…→0.95,
+  logits cos 0.962. A parity harness that dumps device memory must sync
+  first; treat unsynchronized dumps as evidence of nothing.
+- Q8_0 `tk_mmvq` was exonerated by a ctypes unit harness against the
+  kernel's own bit-layout (`/tmp/opencode/mmvq_q8_probe3.py`, all widths
+  1024–8192 OK) after a week of suspicion; the "wrong" o-proj numbers were
+  the racing dumps. The probe is the reusable pattern for settling kernel
+  vs. caller disputes without a Rust rebuild per hypothesis.
+- Text-quality adjudication: **accept v1**. HF bf16 greedy from the same
+  prompts is itself degenerate without a chat template (`hi` loops
+  2202-forever at a 1.4-raw-logit margin; the France prompt self-rolls
+  into ```/"I'm sorry" loops). With measured logits RMS-noise ~2.4 raw
+  (cos 0.962 × RMS 12.4), argmax parity is only adjudicable at margins
+  ≳5; both systems sit inside the same knife-edge distribution and share
+  attractor families (`is`, `a`, digits, punctuation). Token-by-token
+  divergence between a bf16 and a Q4 run is not a bug report here.
+  If quality ever needs a stronger oracle, verify per-step top-5
+  *containment* against HF step logs — containment survives noise where
+  argmax does not.
+- All `TALUS_GEMMA4_*` scaffolding stripped except the three canonical
+  oracle dump hooks (`..._STREAM_DUMP`/`_LOGITS_DUMP`/`_AUX_DUMP`) and
+  `..._HOST_ATTN`; stripped binary re-generates bit-identical output.
+
+### 2026-12-01 — gemma4 bring-up, through "first finite logits"
+
+- The arc above IS the path taken; it took ~3 sessions of a person-hour-plus
+  each, mostly in the forensics patterns section.
+- Q4_K gate-up experts + Q5_1 down experts *mixed per projection* is a real
+  thing this checkpoint does — the ids path needed Q5_1 support end-to-end
+  (`tk_qtype_block_size`, `tk_is_supported_ids_qtype`, dispatch, CMakeLists)
+  in ONE build: a kernel shipped without its C-ABI whitelist fails with a
+  cryptic `unsupported qtype` at first forward, hours after the relevant edit.
+- The serve-protocol fork is nearly free: gemma4/serve.rs is laguna's with
+  geometry renamed. The CLI `--tokens` probe loop must NOT inherit
+  `laguna::DEFAULT_EOS_IDS` blindly — token 1 is EOS in laguna and an
+  ordinary (and popular, see softcap ties above) vocabulary entry here.
+- Standing TODOs live in the engine crate's module docs; the bring-up's own
+  bookkeeping lives in `/tmp/opencode/gemma4-park-notes.md` (ephemeral) — this
+  file is the part worth keeping.
