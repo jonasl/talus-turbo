@@ -2690,7 +2690,10 @@ impl EngineBus {
                     n_prompt_tokens: st.prompt_tokens,
                     cache_n: st.held.len(),
                     gen_tokens: st.gen_tokens,
-                    decode_tps: live_decode.or(st.last_decode_tps),
+                    // The last BDONE's rate bridges only the window where a
+                    // stream has committed its answer but the slot is still
+                    // held; an idle slot never wears its predecessor's rate.
+                    decode_tps: live_decode.or(active.then_some(st.last_decode_tps).flatten()),
                     prompt_tps: live_prompt,
                     kv_cells,
                     prefill_eta_s,
@@ -2773,7 +2776,12 @@ impl EngineBus {
                             // from a resumed one without re-deriving it from n_prompt.
                             st.prefilling = head != "BPRESUME";
                             if head == "BPRESUME" {
-                                st.prefill_started_at = None;
+                                // The arrival clock stays where the claim set
+                                // it: a resumed leg re-prefilling from a
+                                // checkpoint counts its restored tokens (BPP
+                                // includes them) against the full wait, so
+                                // re-basing here made 140K restored tokens
+                                // read as 80,000 t/s.
                                 st.decode_started_at = Some(Instant::now());
                             } else {
                                 st.decode_started_at = None;
@@ -2832,7 +2840,13 @@ impl EngineBus {
                                 st.prompt_tokens = pf_n;
                             }
                             st.prefill_started_at = None;
-                            st.decode_started_at = None;
+                            // BPDONE says the prefill produced its first token:
+                            // that token is the first of the answer stream, so
+                            // arm the decode clock here. Leaving it unset made
+                            // the slot read `decoding, 0, -` until the next BT
+                            // re-armed it a moment later.
+                            st.gen_tokens = 1;
+                            st.decode_started_at = Some(Instant::now());
                         }
 
                         if inner.slot[s].releasing {
