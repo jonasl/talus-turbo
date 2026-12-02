@@ -2619,6 +2619,7 @@ impl EngineBus {
             st.prefilling = true;
             st.prompt_tokens = prompt_tokens;
             st.gen_tokens = 0;
+            st.last_prompt_tps = None;
             st.prefill_started_at = Some(Instant::now());
             st.decode_started_at = None;
         }
@@ -2631,10 +2632,12 @@ impl EngineBus {
                 let st = &inner.slot[s];
                 let (status, live_decode, live_prompt) = if st.busy {
                     if st.prefilling {
-                        let rate = st.prefill_started_at.and_then(|t| {
-                            let elapsed = t.elapsed().as_secs_f64();
-                            (elapsed > 0.05 && st.prompt_tokens > 0)
-                                .then(|| (st.prompt_tokens as f64) / elapsed)
+                        let rate = st.last_prompt_tps.or_else(|| {
+                            st.prefill_started_at.and_then(|t| {
+                                let elapsed = t.elapsed().as_secs_f64();
+                                (elapsed > 0.05 && st.gen_tokens > 0)
+                                    .then(|| (st.gen_tokens as f64) / elapsed)
+                            })
                         });
                         ("prefill", None, rate)
                     } else {
@@ -2720,9 +2723,11 @@ impl EngineBus {
                         if head == "BT" || head == "BPT" {
                             st.busy = true;
                             st.prefilling = false;
-                            st.gen_tokens += 1;
                             if st.decode_started_at.is_none() {
                                 st.decode_started_at = Some(Instant::now());
+                                st.gen_tokens = 1;
+                            } else {
+                                st.gen_tokens += 1;
                             }
                         } else if head == "BPP" || head == "BPADMIT" || head == "BPRESUME" {
                             st.busy = true;
@@ -2745,6 +2750,7 @@ impl EngineBus {
                                 }
                             } else {
                                 st.gen_tokens = 0;
+                                st.last_prompt_tps = None;
                             }
                             if st.prefill_started_at.is_none() {
                                 st.prefill_started_at = Some(Instant::now());
@@ -2755,11 +2761,14 @@ impl EngineBus {
                             let f: Vec<&str> = line.split_whitespace().collect();
                             let produced =
                                 f.get(2).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+                            let pf_ms = f.get(3).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
                             let dms = f.get(4).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
                             if dms > 0.0 && produced > 1 {
                                 st.last_decode_tps = Some(produced as f64 * 1000.0 / dms);
                             }
-                            if let Some(t) = st.prefill_started_at {
+                            if pf_ms > 0.0 && st.prompt_tokens > 0 {
+                                st.last_prompt_tps = Some(st.prompt_tokens as f64 * 1000.0 / pf_ms);
+                            } else if let Some(t) = st.prefill_started_at {
                                 let dt = t.elapsed().as_secs_f64();
                                 if dt > 0.05 && st.prompt_tokens > 0 {
                                     st.last_prompt_tps = Some(st.prompt_tokens as f64 / dt);
