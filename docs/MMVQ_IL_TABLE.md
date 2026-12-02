@@ -42,7 +42,27 @@ is a numerics decision, not a free performance one.
 the shared table's larger-shape preferences), not measured. A `mmvq_il_parity --bench` on a quiet card,
 checked against the seeded table for the served shapes, is the standing follow-up; until then every seeded
 row is "expected fine, not known best". The harness's first run on the card: 77 comparisons, 0 mismatches,
-IL's own kernels for all four table types at 2..4 columns.
+IL's own kernels for all four table types at 2..4 columns. The harness extended to the gate's served shape
+classes since: 147 comparisons, 0 mismatches — and the w32-on observation recorded concretely: 62 of the
+147 differ from the live wave32 routing, all four table types at every multi-column class. Enabling IL is
+therefore an engine-wide change of reduction order when a card routes through the wave32 tiles, every
+family self-consistent against its own single-column path.
+
+## The 1151 in-engine verdict — 2026-12-02
+
+The flag spent a day on the served gate at full strength: packed-Q8 with its load-time selftest, IL on,
+co-resident harness traffic replaying its conversations verbatim across boots (the prefix-reuse lines are
+the fingerprint). Aggregate: 71062 of 102451 drafts accepted over 149 requests, against the packed-era
+IL-off baseline of 943 of 1544 on this same harness. Acceptance did not collapse when the verify and
+draft graphs moved off the wave32 order onto the interleaved one; it rose. The path earns its keep —
+as an opt-in: the shipped default still flips only by a release run, not by one card's served day.
+
+Two honest scoping notes. The crash that ended the era was the talus-mem pressure guard's last-resort
+`_exit(3)` (MemAvailable twice below 7936 MiB after shedding and failing requests): a capacity decision
+orthogonal to this file's subject, and IL's post-restart engine generation served the rest of the day.
+And the speed case stays open on this card — per-request decode rates are load-mixed on a shared gate;
+a same-conversation replay across an IL-off boot is the standing measurement, with the accept aggregates
+above as the numerics tripwire.
 
 `STRATA_Q8P_SELFTEST=1` belongs to this file's subject only by adjacency: it is the packed-Q8 path's
 load-time bitwise self-check, not an IL knob.
