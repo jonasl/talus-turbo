@@ -119,6 +119,18 @@ struct Q50Block {
     uint8_t qh[4];
     uint8_t qs[16];
 };
+// GGUF block_q5_1 layout: {d, dmin} halfs, then 5-bit codes.  The halfs are
+// stored as raw u16s: AMDGCN's `_Float16` is 4-byte aligned, and a `half`
+// member would pad qh to offset 8.  Size is the canonical GGUF 24 bytes; the
+// static_assert below pins that (a stale 26-byte variant with a phantom tail
+// desynchronized every block past the first and produced NaN down outputs).
+struct Q51Block {
+    uint16_t ds[2];  // [0]=d, [1]=min
+    uint8_t qh[4];
+    uint8_t qs[16];
+};
+static_assert(sizeof(Q51Block) == 24 && alignof(Q51Block) == 2 &&
+              offsetof(Q51Block, qh) == 4 && offsetof(Q51Block, qs) == 8);
 struct Q80Block {
     half d;
     int8_t qs[32];
@@ -1185,6 +1197,60 @@ struct SmallTraits<Q50Block, 4> {
         }
         const float2 ds = __half22float2(x->ds);
         return r.d * (sumi * ds.x - 8 * ds.y);
+    }
+};
+
+// Q5_1 mirrors the Q5_0 code unpack but dequantizes asymmetrically:
+// d·Σ q·y + m·Σ min(y) (cf. cpu/kq_avx2.cpp q5_1_dot).
+template<>
+struct SmallTraits<Q51Block, 4> {
+    using Block = Q51Block;
+    // T=2 threads per 32-code weight block.  Indexing note: an x-word W
+    // (`x->qs[W]`) is four activation bytes = elements 4W..4W+3, whose nibbles
+    // live in qs bytes 2W..2W+1; a b2-load word of qs spans *eight* elements,
+    // so the Q4-family template's shared word index silently skipped half the
+    // block (observed: gemma4 down-expert dots exactly half, then all-NaN via
+    // the Q4_1 (d,min) x-decode).  Pair explicitly in x-word space instead.
+    static constexpr int DIV = 32, T = 2, KBY = 1, BPI = 2 * WARPS * WARP / 4;
+    __device__ static int kqs(int tid) { return (tid % 2) * 4; }  // x-word base
+    struct W { int vi0[4], vi1[4]; float d; float m; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+        const uint8_t* __restrict__ qs = w->qs;
+        const int qh = static_cast<int>(w->qh[0]) | static_cast<int>(w->qh[1]) << 8 |
+                       static_cast<int>(w->qh[2]) << 16 | static_cast<int>(w->qh[3]) << 24;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int a = qs[2 * (iqs + i)];
+            const int b = qs[2 * (iqs + i) + 1];
+            r.vi0[i] = static_cast<int>(a & 0x0f) | static_cast<int>(a & 0xf0) << 4 |
+                       static_cast<int>(b & 0x0f) << 16 | static_cast<int>(b >> 4) << 24;
+            // Bit-plane: element e's fifth bit becomes 16 in byte (e−4W),
+            // i.e. shift 4+8k for consecutive elements e0..e0+3.  (A
+            // (qh>>4W)&0x11111111 shortcut picks elements W,W+8,W+16,W+24
+            // instead and misses 20/32 products.)
+            const int e0 = 4 * (iqs + i);
+            r.vi1[i] = static_cast<int>((qh >> e0) & 1) << 4 |
+                       static_cast<int>((qh >> (e0 + 1)) & 1) << 12 |
+                       static_cast<int>((qh >> (e0 + 2)) & 1) << 20 |
+                       static_cast<int>((qh >> (e0 + 3)) & 1) << 28;
+        }
+        r.d = __ushort_as_half(w->ds[0]);
+        r.m = __ushort_as_half(w->ds[1]);
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        int sumi = 0;
+        int ssum = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int xv = reinterpret_cast<const int*>(x->qs)[iqs + i];
+            sumi = STRATA_DP4A(r.vi0[i], xv, sumi);
+            sumi = STRATA_DP4A(r.vi1[i], xv, sumi);
+            ssum = STRATA_DP4A(0x01010101, xv, ssum);
+        }
+        return __low2float(x->ds) *
+               (r.d * static_cast<float>(sumi) + r.m * static_cast<float>(ssum));
     }
 };
 
@@ -3428,6 +3494,7 @@ void native_mmvq_ids(int ggml_type, const void* weights, std::size_t expert_byte
     case 13: validate_shape(n_in, 1, 256); launch_ids<Q5KTraits>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, s, weights2, y2); break;
     case 14: validate_shape(n_in, 1, 256); launch_ids<Q6KTraits>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, s, weights2, y2); break;
     case 8:  validate_shape(n_in, 1, 32);  launch_ids<SmallTraits<Q80Block, 8>>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, s, weights2, y2); break;
+    case 7:  validate_shape(n_in, 1, 32);  launch_ids<SmallTraits<Q51Block, 4>>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, s, weights2, y2); break;  // Q5_1 (gemma4 down slabs)
     default: throw std::invalid_argument("native_mmvq_ids: ggml type " + std::to_string(ggml_type) + " not covered");
     }
     launch_check();

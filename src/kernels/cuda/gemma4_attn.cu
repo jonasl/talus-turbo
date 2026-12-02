@@ -1,0 +1,374 @@
+// src/kernels/cuda/gemma4_attn.cu - Gemma 4 26B A4B attention over FP32 KV
+// pools (windowed ring + full context); see include/strata/kernels/gemma4_attn.hpp.
+//
+// Copyright (c) 2026 Niko1221 and the Strata contributors
+// SPDX-License-Identifier: MIT
+
+#include "strata/kernels/gemma4_attn.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+
+namespace strata::kernels {
+namespace {
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+// 8 elements [d0, d0+8) of physical row `phys`, KV head `kvh`, from an FP32
+// pool of rows x n_kv x head_dim floats.
+__device__ __forceinline__ void ld8(const float* pool, int kvh, int phys, int head_dim, int row_elems, int d0,
+                                    float* out) {
+    const float* p = pool + static_cast<long long>(phys) * row_elems + kvh * head_dim + d0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) out[i] = p[i];
+}
+
+// ---- decode ----------------------------------------------------------------
+// Warp = (token, head); lanes hold an 8-wide slice of the head dim.  Two
+// passes over the (windowed) row set — scores to a fixed (m, l), then p
+// recomputed bit-identically and folded into V — matching the engine's host
+// oracle up to FP32 re-association.  Pools carry rows by logical age
+// ℓ(r) = (r - base + rows) % rows; a null `v_pool` means the pool is global
+// (V ≡ K).  Block: (n_tok, n_kv, subgroup), 32·⌈G/n_sub⌉ threads; the warp
+// at slot `s = threadIdx.x/32` takes head kvh·G + s (n_sub = 1 unless G ≥ 16).
+template <int G, int NH>
+__global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* __restrict__ k_pool,
+                                     const float* __restrict__ v_pool, float* __restrict__ out,
+                                     const int32_t* __restrict__ pos_dev, const int n_head, const int n_kv,
+                                     const int head_dim, const int rows, const int window, const int base,
+                                     const float scale) {
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x, kvh = blockIdx.y;
+    const int d0 = lane * 8;
+    const int h = kvh * G + static_cast<int>(blockIdx.z) * (static_cast<int>(blockDim.x) >> 5) +
+                  static_cast<int>(threadIdx.x >> 5);  // heads ride blockIdx.z when blockDim can't host G warps  // lane-8 mapping: head_dim ≤ 256·NH
+
+    const int row_elems = n_kv * head_dim;
+    const bool full = (v_pool == nullptr);
+    const float* const vp = full ? k_pool : v_pool;
+    const int hi = full ? rows - 1 : window;
+
+    float qv[NH][8];
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+        const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+        if (dd < head_dim) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) qv[ih][i] = q[(static_cast<long long>(b) * n_head + h) * head_dim + dd + i];
+        }
+    }
+
+    const int pos = pos_dev[b];
+    float m = -FLT_MAX, l = 0.f;
+
+    for (int r = 0; r < rows; ++r) {
+        const int age = (r - base + rows) % rows;
+        if (age > pos || pos - age > hi) continue;
+        float s = 0.f;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+            if (dd >= head_dim) continue;
+            float kv[8];
+            ld8(k_pool, kvh, r, head_dim, row_elems, dd, kv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s += qv[ih][i] * kv[i];
+        }
+        s = warp_sum(s) * scale;
+        const float mx = fmaxf(m, warp_max(s));
+        l = l * __expf(m - mx) + __expf(s - mx);
+        m = mx;
+    }
+    if (l == 0.f) {  // empty causal set (fresh-sequence edge)
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+            if (dd >= head_dim) continue;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) out[(static_cast<long long>(b) * n_head + h) * head_dim + dd + i] = 0.f;
+        }
+        return;
+    }
+    float acc[NH][8];
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[ih][i] = 0.f;
+
+    for (int r = 0; r < rows; ++r) {
+        const int age = (r - base + rows) % rows;
+        if (age > pos || pos - age > hi) continue;
+        float s = 0.f;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+            if (dd >= head_dim) continue;
+            float kv[8];
+            ld8(k_pool, kvh, r, head_dim, row_elems, dd, kv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s += qv[ih][i] * kv[i];
+        }
+        const float p = __expf(warp_sum(s) * scale - m);
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+            if (dd >= head_dim) continue;
+            float vv[8];
+            ld8(vp, kvh, r, head_dim, row_elems, dd, vv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[ih][i] += p * vv[i];
+        }
+    }
+    const float inv = 1.f / l;
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+        const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+        if (dd >= head_dim) continue;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[(static_cast<long long>(b) * n_head + h) * head_dim + dd + i] = acc[ih][i] * inv;
+    }
+}
+
+// ---- prefill ---------------------------------------------------------------
+// Query rows ARE part of the pool: their logical ages are the consecutive
+// span `age0 + b`, `age0 = filled - n_tok`.  Causality and the window bind
+// on ages — the ring scrambles physical order, so rows are scanned with
+// `continue`, never `break`.  Online softmax per warp; optional
+// [n_tok, n_tok] FP32 mask biases (null = pure causal).
+// Block: (⌈n_tok/Q_TILE⌉, n_kv, subgroup), 32·Q_TILE·⌈G/n_sub⌉ threads; a
+// warp takes the head kvh·G + (wid/Q_TILE) and the query row
+// b = blockIdx.x·Q_TILE + wid%Q_TILE.
+template <int G, int Q_TILE, int NH>
+__global__ void gemma4_prefill_kernel(const float* __restrict__ q, const float* __restrict__ k_pool,
+                                      const float* __restrict__ v_pool, float* __restrict__ out,
+                                      const float* __restrict__ mask, const int n_tok, const int n_head,
+                                      const int n_kv, const int head_dim, const int rows, const int window,
+                                      const int base, const int age0, const float scale) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int tile = blockIdx.x, kvh = blockIdx.y;
+    const int d0 = lane * 8;
+    const int head = kvh * G + (static_cast<int>(blockIdx.z) * (static_cast<int>(blockDim.x) >> 5) + wid) / Q_TILE;
+    if (d0 >= head_dim || head >= (kvh + 1) * G) return;
+
+    const int b = tile * Q_TILE + wid % Q_TILE;
+    if (b >= n_tok) return;
+    const int row_elems = n_kv * head_dim;
+    const bool full = (v_pool == nullptr);
+    const float* const vp = full ? k_pool : v_pool;
+    const int age_query = age0 + b;
+
+    float qq[NH][8];
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+        const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+        if (dd < head_dim) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) qq[ih][i] = q[(static_cast<long long>(b) * n_head + head) * head_dim + dd + i];
+        }
+    }
+
+    float m = -FLT_MAX, l = 0.f;
+    float acc[NH][8];
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[ih][i] = 0.f;
+
+    for (int r = 0; r < rows; ++r) {
+        const int age = (r - base + rows) % rows;
+        if (age > age_query) continue;
+        if (window > 0 && age_query - age > window) continue;
+        float s = 0.f;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+            if (dd >= head_dim) continue;
+            float kv[8];
+            ld8(k_pool, kvh, r, head_dim, row_elems, dd, kv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s += qq[ih][i] * kv[i];
+        }
+        s = warp_sum(s) * scale;
+        if (mask) s += mask[static_cast<long long>(b) * n_tok + r];
+        const float mx = fmaxf(m, warp_max(s));
+        const float corr = __expf(m - mx);
+        const float p = __expf(s - mx);
+        m = mx;
+        l = l * corr + p;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+            if (dd >= head_dim) continue;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                acc[ih][i] = acc[ih][i] * corr + p * vp[static_cast<long long>(r) * row_elems + kvh * head_dim + dd + i];
+        }
+    }
+    const float inv = l > 0.f ? 1.f / l : 0.f;
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+        const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+        if (dd >= head_dim) continue;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[(static_cast<long long>(b) * n_head + head) * head_dim + dd + i] = acc[ih][i] * inv;
+    }
+}
+
+// ---- head norm + p-RoPE -----------------------------------------------------
+// One block per (token, head) row; blockDim.x == head_dim ∈ {256, 512}.
+// RMSNorm the row, then NEOX-rotate the halves with per-pair frequencies read
+// from `omega` (`sincosf` at runtime, so positions need no host-side table
+// up to max_ctx).  `omega` holds head_dim/2 entries: the first
+// `rope_angles` (64) carry base^(-2j/head_dim), the identity tail is zero —
+// `sincosf(p·0)` is exactly (cos, sin) = (1, 0).  Positions are de-muxed
+// GQA-style: row r belongs to token r / pos_div.
+__global__ void __launch_bounds__(512) gemma4_head_norm_rope_kernel(float* __restrict__ x,
+                                                                     const float* __restrict__ w, const float eps,
+                                                                     const int head_dim,
+                                                                     const float* __restrict__ omega,
+                                                                     const int32_t* __restrict__ pos,
+                                                                     const int pos_div) {
+    __shared__ float red[16];
+    const int r = blockIdx.x, d = threadIdx.x;
+    float* row = x + static_cast<size_t>(r) * head_dim;
+    const float v = row[d];
+    float ss = v * v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o, 32);
+    const int nw = head_dim >> 5;
+    if ((d & 31) == 0) red[d >> 5] = ss;
+    __syncthreads();
+    if (d == 0) {
+        float t = 0.f;
+        for (int i = 0; i < nw; ++i) t += red[i];
+        red[0] = t;
+    }
+    __syncthreads();
+    const float y = v * rsqrtf(red[0] / static_cast<float>(head_dim) + eps) * (w ? w[d] : 1.f);
+    row[d] = y;
+    __syncthreads();
+    const int half = head_dim >> 1;
+    if (d < half && omega && pos) {  // null omega/pos = value-vector call: norm only
+                                     // (HF Gemma4TextAttention applies its weightless
+                                     // v_norm to raw v / raw-k-as-v before any rope)
+        const int p = pos[pos_div > 0 ? r / pos_div : 0];
+        float c = 1.f, sn = 0.f;
+        sincosf(static_cast<float>(p) * omega[d], &sn, &c);
+        const float a = row[d], b = row[d + half];
+        row[d] = a * c - b * sn;
+        row[d + half] = a * sn + b * c;
+    }
+}
+
+}  // namespace
+
+void gemma4_attn_decode_step(const float* q, const void* k_pool, const void* v_pool, float* out, float* scratch,
+                             int n_tok, int n_head, int n_kv, int head_dim, int kv_stride, int window, int filled,
+                             float scale, const int32_t* pos_dev, void* stream) {
+    (void) scratch;
+    const int rows = kv_stride;
+    const int base = std::max(0, filled - rows);
+    const int G = n_head / n_kv;
+    const int n_sub = G >= 16 ? 1 : G;  // >16 heads in flight per warp spills
+    const int threads = 32 * ((G + n_sub - 1) / n_sub);
+    const dim3 grid(static_cast<unsigned>(n_tok), static_cast<unsigned>(n_kv), static_cast<unsigned>(n_sub));
+    const auto kp = static_cast<const float*>(k_pool);
+    const auto vp = v_pool == k_pool ? static_cast<const float*>(nullptr) : static_cast<const float*>(v_pool);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (G) {
+        case 2:
+            if (head_dim > 256)
+                gemma4_decode_kernel<2, 2><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
+                                                                     rows, window, base, scale);
+            else
+                gemma4_decode_kernel<2, 1><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
+                                                                    rows, window, base, scale);
+            break;
+        case 8:
+            if (head_dim > 256)
+                gemma4_decode_kernel<8, 2><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
+                                                                     rows, window, base, scale);
+            else
+                gemma4_decode_kernel<8, 1><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
+                                                                    rows, window, base, scale);
+            break;
+        default:
+            if (head_dim > 256)
+                gemma4_decode_kernel<16, 2><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
+                                                                      rows, window, base, scale);
+            else
+                gemma4_decode_kernel<16, 1><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
+                                                                     rows, window, base, scale);
+    }
+}
+
+void gemma4_attn_prefill_step(const float* q, const void* k_pool, const void* v_pool, float* out, int n_tok,
+                              int n_head, int n_kv, int head_dim, int p0, int window, int filled, float scale,
+                              const float* mask, void* stream) {
+    (void) p0;  // ages, not physical offsets, carry the causality
+    // Capacity from the pool gap when V is separate; aliased (global) pools
+    // are exactly full on this path (filled == rows).
+    const auto* kp = static_cast<const float*>(k_pool);
+    const auto* vp = static_cast<const float*>(v_pool);
+    const long long gap = vp ? vp - kp : 0;
+    const int rows = (vp && gap > 0) ? static_cast<int>(gap / (n_kv * head_dim)) : filled;
+    const int base = std::max(0, filled - rows);
+    const int age0 = filled - n_tok;
+    const int G = n_head / n_kv;
+    const int n_sub = G >= 16 ? 1 : G;
+    constexpr int Q_TILE = 8;
+    const int threads = 32 * Q_TILE * ((G + n_sub - 1) / n_sub);
+    const dim3 grid(static_cast<unsigned>((n_tok + Q_TILE - 1) / Q_TILE), static_cast<unsigned>(n_kv),
+                    static_cast<unsigned>(n_sub));
+    const float* const vpv = (vp && gap > 0) ? vp : nullptr;
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (G) {
+        case 2:
+            if (head_dim > 256)
+                gemma4_prefill_kernel<2, Q_TILE, 2><<<grid, threads, 0, s>>>(
+                    q, kp, vpv, out, mask, n_tok, n_head, n_kv, head_dim, rows, window, base, age0, scale);
+            else
+                gemma4_prefill_kernel<2, Q_TILE, 1><<<grid, threads, 0, s>>>(q, kp, vpv, out, mask, n_tok, n_head,
+                                                                              n_kv, head_dim, rows, window, base,
+                                                                              age0, scale);
+            break;
+        case 8:
+            if (head_dim > 256)
+                gemma4_prefill_kernel<8, Q_TILE, 2><<<grid, threads, 0, s>>>(
+                    q, kp, vpv, out, mask, n_tok, n_head, n_kv, head_dim, rows, window, base, age0, scale);
+            else
+                gemma4_prefill_kernel<8, Q_TILE, 1><<<grid, threads, 0, s>>>(q, kp, vpv, out, mask, n_tok, n_head,
+                                                                              n_kv, head_dim, rows, window, base,
+                                                                              age0, scale);
+            break;
+        default:
+            if (head_dim > 256)
+                gemma4_prefill_kernel<16, Q_TILE, 2><<<grid, threads, 0, s>>>(
+                    q, kp, vpv, out, mask, n_tok, n_head, n_kv, head_dim, rows, window, base, age0, scale);
+            else
+                gemma4_prefill_kernel<16, Q_TILE, 1><<<grid, threads, 0, s>>>(q, kp, vpv, out, mask, n_tok, n_head,
+                                                                               n_kv, head_dim, rows, window, base,
+                                                                               age0, scale);
+    }
+}
+
+void gemma4_head_norm_rope(float* x, const float* w, int rows, float eps, int head_dim, const float* omega,
+                           const int32_t* pos, int pos_div, void* stream) {
+    gemma4_head_norm_rope_kernel<<<rows, static_cast<unsigned>(head_dim), 0, (cudaStream_t)stream>>>(
+        x, w, eps, head_dim, omega, pos, pos_div);
+}
+
+}  // namespace strata::kernels

@@ -1,0 +1,57 @@
+#pragma once
+// include/strata/kernels/gemma4_attn.hpp - Gemma 4 26B A4B attention over FP32
+// KV pools.  Both pool flavours address rows by *logical age*:
+//
+//     base = max(0, filled - rows);  row r holds logical token
+//     ℓ(r) = (r - base) mod rows.
+//
+// `filled` counts every row written since sequence start, `rows` is the pool
+// capacity, and the newest chunk (the one the caller just stored) occupies
+// logical ages [filled - n_tok, filled).  Global layers (head_dim 512, V ≡ K
+// via a null `v_pool`) keep every age ≤ the query's; sliding-window layers
+// (head_dim 256) additionally require `ℓ(q) - ℓ(row) ≤ window`.
+//
+// Two passes per row (scores → softmax → V) keep results equal to the
+// engine's FP32 host oracle up to re-association; no tensor cores until
+// parity is signed off.
+//
+// Copyright (c) 2026 Niko1221 and the Strata contributors
+// SPDX-License-Identifier: MIT
+
+#include <cstdint>
+
+namespace strata::kernels {
+
+/// Decode-style attention (query rows are not in the pool's counted range):
+/// pass `filled` = rows stored BEFORE the current chunk was written.
+///
+/// `q`       [n_tok, n_head, head_dim] FP32 (normed + rope'd)
+/// `pos_dev` [n_tok] device array with each query's logical position
+/// `out`     [n_tok, n_head, head_dim] FP32
+/// `scratch` reserved (v0: unused)
+void gemma4_attn_decode_step(const float* q, const void* k_pool, const void* v_pool, float* out, float* scratch,
+                             int n_tok, int n_head, int n_kv, int head_dim, int kv_stride, int window, int filled,
+                             float scale, const int32_t* pos_dev, void* stream);
+
+/// Chunked causal prefill: the chunk's rows ARE counted (`filled` includes
+/// them; `p0` is the physical offset the chunk was written at, so the chunk
+/// spans ages [filled - n_tok, filled)).  Queries attend to every pool row
+/// whose logical age is ≤ their own, modulo the SWA window.  `mask` optionally
+/// adds [n_tok, n_tok] FP32 biases (null = pure causal).
+///
+/// The pool capacity is recovered from `(v_pool - k_pool)/sizeof(float)/
+/// (n_kv*head_dim)` when `v_pool` is non-null; a null `v_pool` means the pool
+/// is exactly full (SWA cannot prefill before `filled == rows` on that path).
+void gemma4_attn_prefill_step(const float* q, const void* k_pool, const void* v_pool, float* out, int n_tok,
+                              int n_head, int n_kv, int head_dim, int p0, int window, int filled, float scale,
+                              const float* mask, void* stream);
+
+/// In-place per-head RMSNorm + NEOX p-RoPE over rows [rows, head_dim] FP32.
+/// `omega` carries head_dim/2 pair frequencies (identity tail = 0.0); the
+/// rotation is computed with runtime `sincosf`, so positions need no table.
+/// Row `r` belongs to token `r / pos_div` (GQA de-mux); positions are
+/// absolute logical ages — SWA and global layers alike.
+void gemma4_head_norm_rope(float* x, const float* w, int rows, float eps, int head_dim, const float* omega,
+                           const int32_t* pos, int pos_div, void* stream);
+
+}  // namespace strata::kernels

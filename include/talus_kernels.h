@@ -843,6 +843,77 @@ tk_status tk_attn_decode(
     tk_stream stream) TK_NOEXCEPT;
 
 /**
+ * Gemma 4 26B A4B decode attention over FP32 KV pools (`gemma4_attn.cu`).
+ * Rows are addressed by logical age `l(r) = (r - max(0, filled - kv_stride) +
+ * kv_stride) % kv_stride`; a query at position `pos` attends to rows with
+ * `l <= pos` and, on sliding-window layers, `pos - l <= window`.  Global
+ * layers pass `window = 0` and may alias `v_pool` to `k_pool` (V == K); SWA
+ * layers pass `window = 1024` with a separate V pool.  `filled` counts rows
+ * written BEFORE the current chunk was stored; `pos_dev` [n_tok] carries each
+ * query's logical position.  [CAPTURABLE]
+ */
+tk_status tk_gemma4_attn_decode(
+    tk_ctx* ctx,
+    const float* q,
+    const void* k_pool,
+    const void* v_pool,
+    float* out,
+    float* scratch,
+    int32_t n_tok,
+    int32_t n_head,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t kv_stride,
+    int32_t window,
+    int32_t filled,
+    float scale,
+    const int32_t* pos_dev,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
+ * Gemma 4 chunked causal prefill attention: as tk_gemma4_attn_decode but the
+ * chunk has ALREADY been stored at physical cursor `p0`, so `filled` counts
+ * rows including it and queries attend to pool rows by logical causality
+ * `l(row) <= filled - n_tok + row_in_chunk` (plus the window).  Optional
+ * `mask` adds [n_tok, n_tok] FP32 biases.  Pool capacity is derived from the
+ * k/v pool gap; aliased pools must be exactly full (`filled == rows`).
+ */
+tk_status tk_gemma4_attn_prefill(
+    tk_ctx* ctx,
+    const float* q,
+    const void* k_pool,
+    const void* v_pool,
+    float* out,
+    int32_t n_tok,
+    int32_t n_head,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t p0,
+    int32_t window,
+    int32_t filled,
+    float scale,
+    const float* mask,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
+ * In-place per-head RMSNorm + NEOX p-RoPE (`strata::kernels::gemma4_head_norm_rope`):
+ * rows of `head_dim` FP32, rotated with runtime sincos over `omega`
+ * [head_dim/2] pair frequencies (zero entries are identity).  Row r uses
+ * position `pos_dev[r / pos_div]`; positions are absolute logical ages.
+ */
+tk_status tk_gemma4_head_norm_rope(
+    tk_ctx* ctx,
+    float* x,
+    const float* w,
+    int32_t rows,
+    float eps,
+    int32_t head_dim,
+    const float* omega,
+    const int32_t* pos_dev,
+    int32_t pos_div,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
  * Prompt chunk causal flash attention on WMMA (`strata::prefill::fattn::attend`).
  * Caller MUST zero K and V padding cells `[p0 + n_tok, kv_padded(p0 + n_tok))` before launch so
  * WMMA `P * V` products over masked cells cannot read stale cache values (commit 468e5be1).

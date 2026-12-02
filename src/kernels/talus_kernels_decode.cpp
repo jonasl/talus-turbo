@@ -10,6 +10,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/gdn.hpp"
+#include "strata/kernels/gemma4_attn.hpp"
 #include "strata/kernels/mimo_kernels.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_gdn.hpp"
@@ -137,7 +138,9 @@ inline int32_t tk_qtype_block_size(tk_qtype qtype) noexcept {
     switch (qtype) {
         case TK_QTYPE_Q4_0:
         case TK_QTYPE_Q5_0:
+        case TK_QTYPE_Q5_1:
         case TK_QTYPE_Q8_0:
+        case TK_QTYPE_Q8_1:
         case TK_QTYPE_IQ4_NL:
             return 32;
         case TK_QTYPE_Q2_0:
@@ -166,6 +169,7 @@ inline bool tk_is_supported_ids_qtype(tk_qtype qtype) noexcept {
         case TK_QTYPE_Q2_K:
         case TK_QTYPE_Q4_K:
         case TK_QTYPE_Q5_K:
+        case TK_QTYPE_Q5_1:  // gemma4 routed down slabs; native_mmvq_ids case 7
         case TK_QTYPE_Q6_K:
         case TK_QTYPE_Q8_0:
         case TK_QTYPE_IQ2_XXS:
@@ -2014,6 +2018,120 @@ tk_status tk_mmvq_batch(
     }
     TK_TRY_BEGIN
     strata::kernels::native_mmvq_batch(native_items, n_items, tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
+// ---- Gemma 4 26B A4B attention (FP32 pools; see cuda/gemma4_attn.cu) --------
+
+tk_status tk_gemma4_attn_decode(
+    tk_ctx*          ctx,
+    const float*     q,
+    const void*      k_pool,
+    const void*      v_pool,
+    float*           out,
+    float*           scratch,
+    int32_t          n_tok,
+    int32_t          n_head,
+    int32_t          n_kv,
+    int32_t          head_dim,
+    int32_t          kv_stride,
+    int32_t          window,     // 0 = full-context pool (V aliases K)
+    int32_t          filled,     // rows written BEFORE this chunk was stored
+    float            scale,
+    const int32_t*   pos_dev,
+    tk_stream        stream) TK_NOEXCEPT {
+    if (ctx == nullptr || q == nullptr || k_pool == nullptr || out == nullptr || pos_dev == nullptr) {
+        return tk_null_err(ctx, "tk_gemma4_attn_decode: null pointer argument");
+    }
+    if (n_tok <= 0 || n_head <= 0 || n_kv <= 0 || (n_head % n_kv) != 0 || head_dim < 64 ||
+        head_dim > 512 || (head_dim & 7) != 0 || kv_stride <= 0 || filled < 0 || !(scale > 0.0f)) {
+        return tk_arg_err(ctx, "tk_gemma4_attn_decode: invalid dimensions (head_dim must be in [64, 512], %8)");
+    }
+    if (v_pool == nullptr) {
+        if (window != 0) {
+            return tk_arg_err(ctx, "tk_gemma4_attn_decode: window must be 0 when V aliases K");
+        }
+        v_pool = k_pool;  // signals the global (V ≡ K) pool layout
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_attn_decode: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_attn_decode_step(q, k_pool, v_pool, out, scratch, n_tok, n_head, n_kv, head_dim,
+                                             kv_stride, window, filled, scale, pos_dev,
+                                             tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
+tk_status tk_gemma4_attn_prefill(
+    tk_ctx*          ctx,
+    const float*     q,
+    const void*      k_pool,
+    const void*      v_pool,
+    float*           out,
+    int32_t          n_tok,
+    int32_t          n_head,
+    int32_t          n_kv,
+    int32_t          head_dim,
+    int32_t          p0,         // physical write cursor of the stored chunk
+    int32_t          window,     // 0 = full-context pool
+    int32_t          filled,     // rows written INCLUDING the chunk
+    float            scale,
+    const float*     mask,       // optional [n_tok, n_tok] FP32 biases
+    tk_stream        stream) TK_NOEXCEPT {
+    if (ctx == nullptr || q == nullptr || k_pool == nullptr || out == nullptr) {
+        return tk_null_err(ctx, "tk_gemma4_attn_prefill: null pointer argument");
+    }
+    if (n_tok <= 0 || n_head <= 0 || n_kv <= 0 || (n_head % n_kv) != 0 || head_dim < 64 ||
+        head_dim > 512 || (head_dim & 7) != 0 || filled < n_tok || p0 < 0 || !(scale > 0.0f)) {
+        return tk_arg_err(ctx, "tk_gemma4_attn_prefill: invalid dimensions (head_dim must be in [64, 512], %8)");
+    }
+    if (v_pool == nullptr) {
+        if (window != 0) {
+            return tk_arg_err(ctx, "tk_gemma4_attn_prefill: window must be 0 when V aliases K");
+        }
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_attn_prefill: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_attn_prefill_step(q, k_pool, v_pool, out, n_tok, n_head, n_kv, head_dim, p0, window,
+                                              filled, scale, mask, tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
+tk_status tk_gemma4_head_norm_rope(
+    tk_ctx*        ctx,
+    float*         x,
+    const float*   w,
+    int32_t        rows,
+    float          eps,
+    int32_t        head_dim,   // 256 (SWA) or 512 (global)
+    const float*   omega,      // [head_dim/2] pair frequencies (0 ⇒ identity)
+    const int32_t* pos_dev,
+    int32_t        pos_div,
+    tk_stream      stream) TK_NOEXCEPT {
+    if (ctx == nullptr || x == nullptr) {
+        return tk_null_err(ctx, "tk_gemma4_head_norm_rope: null pointer argument");
+    }
+    // w/omega/pos_dev are OPTIONAL: a null w is the weightless per-head norm
+    // HF applies to value rows (Gemma4TextAttention v_norm, with_scale=False);
+    // null omega+pos skip the rope epilogue entirely.
+    if ((omega == nullptr) != (pos_dev == nullptr)) {
+        return tk_arg_err(ctx, "tk_gemma4_head_norm_rope: omega and pos_dev must be null together");
+    }
+    if (rows <= 0 || head_dim < 64 || head_dim > 512 || (head_dim & 1) != 0 || pos_div < 0) {
+        return tk_arg_err(ctx, "tk_gemma4_head_norm_rope: invalid dimensions");
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_head_norm_rope: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_head_norm_rope(x, w, rows, eps, head_dim, omega, pos_dev, pos_div,
+                                           tk_effective_stream(stream));
     return TK_OK;
     TK_TRY_END(ctx)
 }
