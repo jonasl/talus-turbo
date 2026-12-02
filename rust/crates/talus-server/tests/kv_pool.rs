@@ -403,3 +403,119 @@ for raw in sys.stdin:
     assert!(matches!(err, EngineError::PoolFull(_)), "{err:?}");
     engine.shutdown();
 }
+
+#[test]
+fn slot_waiters_count_as_waiting_until_claimed_and_admit_in_fifo_order() {
+    // 1-slot engine with slot_prefill=1. Request 1 holds the slot while requests 2 and 3
+    // queue in reserve_slot_no_proc: running ("in engine") must stay 1 and waiting 2,
+    // and requests 2 and 3 must enter the slot in strict FIFO arrival order.
+    let script = r#"
+import sys, time
+print("INFO batch_slots=1 slot_cache=1 slot_prefill=1", flush=True)
+print("READY 8192 151645", flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    if line == "QUIT":
+        break
+    if line.startswith("BPREFILL "):
+        parts = line.split()
+        slot = int(parts[1])
+        ids = parts[-1]
+        tok = int(ids.split(",")[0])
+        print(f"BPRESUME {slot} 0", flush=True)
+        time.sleep(0.15)
+        print(f"BPT {slot} {tok}", flush=True)
+        print(f"BPDONE {slot} 1100 10.0 1.0 length 0 1100", flush=True)
+        print(f"BPADMIT {slot} 0", flush=True)
+"#;
+    let engine = Arc::new(
+        StdioSubprocessEngine::spawn(
+            "python3",
+            &["-u".to_string(), "-c".to_string(), script.to_string()],
+            &[],
+            8192,
+        )
+        .expect("spawn python slot_prefill mock"),
+    );
+    let cfg = ServerConfig {
+        port: 0,
+        n_parallel: 1,
+        ..ServerConfig::default()
+    };
+    let state = Arc::new(ServiceState::new(
+        cfg,
+        Arc::clone(&engine) as Arc<dyn Engine>,
+        ByteTokenizer::new(),
+    ));
+    let srv = TalusServer::bind(Arc::clone(&state)).unwrap();
+    let port = srv.port();
+    let mut handle = srv.start_background();
+
+    let send_prompt = |len: usize| {
+        let prompt: Vec<u32> = (0..len as u32).collect();
+        let ids_json = prompt
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = format!(
+            "{{\"prompt\":[{ids_json}],\"max_tokens\":1,\"stream\":false,\"temperature\":0.0}}"
+        );
+        std::thread::spawn(move || post(port, "/v1/completions", &body))
+    };
+
+    let h1 = send_prompt(1100);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.queue_counts().0 < 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let h2 = send_prompt(1101);
+    while state
+        .running_requests
+        .load(std::sync::atomic::Ordering::SeqCst)
+        < 2
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Give req 2 a brief moment to enter reserve_slot_no_proc's FIFO wait queue before req 3 arrives.
+    std::thread::sleep(Duration::from_millis(20));
+    let h3 = send_prompt(1102);
+    while state
+        .running_requests
+        .load(std::sync::atomic::Ordering::SeqCst)
+        < 3
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(20));
+
+    let (running, waiting) = state.queue_counts();
+    assert_eq!(
+        running, 1,
+        "only the slot-owning request should be in engine"
+    );
+    assert_eq!(
+        waiting, 2,
+        "both slot-waiting requests should count as waiting"
+    );
+
+    let (st1, _, _) = h1.join().unwrap();
+    let (st2, _, _) = h2.join().unwrap();
+    let (st3, _, _) = h3.join().unwrap();
+    assert_eq!((st1, st2, st3), (200, 200, 200));
+
+    let (mst, mbody) = get(port, "/metrics");
+    assert_eq!(mst, 200);
+    let mv = JsonValue::parse(&mbody).unwrap();
+    assert_eq!(mv.get("live").and_then(|l| l.get_i64("running")), Some(0));
+    assert_eq!(mv.get("live").and_then(|l| l.get_i64("waiting")), Some(0));
+    let reqs = mv.get("requests").and_then(|r| r.as_array()).unwrap();
+    let lens: Vec<Option<i64>> = reqs.iter().map(|r| r.get_i64("prompt_tokens")).collect();
+    // Most recent first in /metrics history: req 3 (1102), then req 2 (1101), then req 1 (1100).
+    assert_eq!(lens, vec![Some(1102), Some(1101), Some(1100)]);
+    handle.stop();
+}

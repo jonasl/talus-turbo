@@ -1490,21 +1490,25 @@ impl ScriptedMockEngine {
                             sink: &sink,
                             groups: 1,
                         };
-                        if let Some(s) = picker.try_pick(&prompt) {
+                        if let Some(s) = picker.try_pick_imgs_for(None, &prompt, Some(&[])) {
                             if admit_guard.is_none() {
                                 admit_guard = Some(mock_take_admit(&b));
                             }
                             return Ok(s);
                         }
                         admit_guard = None;
+                        let mut waiter = b.bus.register_slot_wait();
                         let s = loop {
-                            if let Some(s) = picker.try_pick(&prompt) {
+                            if let Some(s) =
+                                picker.try_pick_imgs_for(Some(waiter.id()), &prompt, Some(&[]))
+                            {
+                                waiter.disarm();
                                 break s;
                             }
                             if cancel.load(Ordering::Relaxed) {
                                 return Err(EngineError::Cancelled);
                             }
-                            b.bus.wait_slot(crate::batch::CLAIM_WAIT);
+                            b.bus.wait_slot_for(waiter.id(), crate::batch::CLAIM_WAIT);
                         };
                         admit_guard = Some(mock_take_admit(&b));
                         Ok(s)
@@ -2520,6 +2524,35 @@ struct BusInner {
     ended: bool,
     /// Counts slot claims, so `last_use` orders them without wall-clock ties.
     use_seq: u64,
+    /// FIFO queue of waiters blocked on a free slot (`wait_seq` assigns tickets).
+    wait_queue: std::collections::VecDeque<u64>,
+    wait_seq: u64,
+}
+
+/// RAII ticket in `EngineBus`'s FIFO slot wait queue. Dropping without disarming
+/// removes the ticket (e.g. on cancellation) and wakes the next waiter.
+pub(crate) struct SlotWaiter<'a> {
+    bus: &'a EngineBus,
+    id: u64,
+    done: bool,
+}
+
+impl SlotWaiter<'_> {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for SlotWaiter<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.bus.cancel_slot_wait(self.id);
+        }
+    }
 }
 
 /// Every engine line after `READY` reaches its consumer through here: a dedicated reader thread
@@ -2627,6 +2660,8 @@ impl EngineBus {
                 nslots,
                 ended: false,
                 use_seq: 0,
+                wait_queue: std::collections::VecDeque::new(),
+                wait_seq: 0,
             }),
             signal: std::sync::Condvar::new(),
             read_err: Mutex::new(None),
@@ -3074,6 +3109,15 @@ impl EngineBus {
         &self,
         pick: impl FnOnce(&[(usize, &[u32], Option<&[u64]>, u64)], &[usize], usize) -> Option<usize>,
     ) -> Option<usize> {
+        self.claim_slot_with_imgs_for(None, pick)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn claim_slot_with_imgs_for(
+        &self,
+        waiter_id: Option<u64>,
+        pick: impl FnOnce(&[(usize, &[u32], Option<&[u64]>, u64)], &[usize], usize) -> Option<usize>,
+    ) -> Option<usize> {
         let mut guard = self.inner.lock().unwrap();
         let now = Instant::now();
         let orphan = Duration::from_nanos(self.orphan_slot_ns.load(Ordering::Relaxed));
@@ -3086,6 +3130,13 @@ impl EngineBus {
                     }
                 }
             }
+        }
+        let allowed = match waiter_id {
+            None => guard.wait_queue.is_empty(),
+            Some(id) => guard.wait_queue.front() == Some(&id),
+        };
+        if !allowed {
+            return None;
         }
         let choice = {
             let mut free: Vec<(usize, &[u32], Option<&[u64]>, u64)> = Vec::new();
@@ -3113,6 +3164,12 @@ impl EngineBus {
             st.claim_gen += 1;
             st.orphan_since = None;
             st.last_use = seq;
+            if let Some(id) = waiter_id {
+                if guard.wait_queue.front() == Some(&id) {
+                    guard.wait_queue.pop_front();
+                    self.signal.notify_all();
+                }
+            }
             return Some(s);
         }
         let mut reaped = None;
@@ -3143,17 +3200,87 @@ impl EngineBus {
             st.claim_gen += 1;
             st.orphan_since = None;
             st.last_use = seq;
+            if let Some(id) = waiter_id {
+                if guard.wait_queue.front() == Some(&id) {
+                    guard.wait_queue.pop_front();
+                }
+            }
             self.signal.notify_all();
             return Some(s);
         }
         None
     }
 
+    pub(crate) fn register_slot_wait(&self) -> SlotWaiter<'_> {
+        let mut guard = self.inner.lock().unwrap();
+        guard.wait_seq += 1;
+        let id = guard.wait_seq;
+        guard.wait_queue.push_back(id);
+        SlotWaiter {
+            bus: self,
+            id,
+            done: false,
+        }
+    }
+
+    fn cancel_slot_wait(&self, id: u64) {
+        let mut guard = self.inner.lock().unwrap();
+        let was_front = guard.wait_queue.front() == Some(&id);
+        guard.wait_queue.retain(|&x| x != id);
+        if was_front {
+            self.signal.notify_all();
+        }
+    }
+
     /// Sleep up to `timeout` for a slot to come free (the claim loop's wait; the claim re-runs on
     /// wake and on deadline).
+    #[allow(dead_code)] // used directly by tests
     pub(crate) fn wait_slot(&self, timeout: Duration) {
         let guard = self.inner.lock().unwrap();
         let _ = self.signal.wait_timeout(guard, timeout);
+    }
+
+    /// Wait up to `timeout` until this FIFO ticket reaches the head of `wait_queue` and
+    /// a slot is free (or a parked/orphan slot is ready to be checked).
+    pub(crate) fn wait_slot_for(&self, waiter_id: u64, timeout: Duration) {
+        let mut guard = self.inner.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            let orphan = Duration::from_nanos(self.orphan_slot_ns.load(Ordering::Relaxed));
+            let mut ready = false;
+            let mut wake_at = deadline;
+            for st in guard.slot.iter_mut() {
+                if let Some(d) = st.park_until {
+                    if now >= d {
+                        st.park_until = None;
+                        if !st.claimed && !st.releasing {
+                            st.busy = false;
+                        }
+                    } else if d < wake_at {
+                        wake_at = d;
+                    }
+                }
+                if st.is_free()
+                    || (st.busy
+                        && !st.claimed
+                        && !st.releasing
+                        && st.park_until.is_none()
+                        && st
+                            .orphan_since
+                            .is_some_and(|t| now.duration_since(t) >= orphan))
+                {
+                    ready = true;
+                }
+            }
+            if guard.ended || (guard.wait_queue.front() == Some(&waiter_id) && ready) {
+                return;
+            }
+            if now >= deadline {
+                return;
+            }
+            guard = self.signal.wait_timeout(guard, wake_at - now).unwrap().0;
+        }
     }
 
     /// The engine refused a BGEN (their #1994): keep the slot busy with no owner until the park
@@ -3708,6 +3835,24 @@ struct BusyGuard<'a>(&'a AtomicUsize);
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Temporarily pauses `busy` while a request is parked waiting for a slot or `proc`
+/// (not progressing), so `/metrics` `running` ("in engine") counts only requests
+/// actively progressing and `waiting` counts those queued.
+struct PauseBusyGuard<'a>(&'a AtomicUsize);
+
+impl<'a> PauseBusyGuard<'a> {
+    fn new(busy: &'a AtomicUsize) -> Self {
+        busy.fetch_sub(1, Ordering::SeqCst);
+        Self(busy)
+    }
+}
+
+impl Drop for PauseBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -4933,21 +5078,32 @@ impl StdioSubprocessEngine {
             sink,
             groups: self.batch_groups(),
         };
-        if let Some(s) = picker.try_pick_imgs(prompt, prompt_imgs) {
+        if let Some(s) = picker.try_pick_imgs_for(None, prompt, prompt_imgs) {
             return Ok(s);
         }
         std::mem::drop(slot.take());
+        let _pause = PauseBusyGuard::new(&self.busy);
+        let mut waiter = bus.register_slot_wait();
         let s = loop {
-            if let Some(s) = picker.try_pick_imgs(prompt, prompt_imgs) {
+            if let Some(s) = picker.try_pick_imgs_for(Some(waiter.id()), prompt, prompt_imgs) {
+                waiter.disarm();
                 break s;
             }
             if cancel.load(Ordering::Relaxed) {
                 return Err(EngineError::Cancelled);
             }
-            bus.wait_slot(crate::batch::CLAIM_WAIT);
+            bus.wait_slot_for(waiter.id(), crate::batch::CLAIM_WAIT);
         };
-        *slot = Some(self.lock_proc(cancel)?);
-        Ok(s)
+        match self.lock_proc(cancel) {
+            Ok(g) => {
+                *slot = Some(g);
+                Ok(s)
+            }
+            Err(e) => {
+                bus.release_claim(s);
+                Err(e)
+            }
+        }
     }
 
     fn reserve_slot_no_proc(
@@ -4963,14 +5119,20 @@ impl StdioSubprocessEngine {
             sink,
             groups: self.batch_groups(),
         };
+        if let Some(s) = picker.try_pick_imgs_for(None, prompt, prompt_imgs) {
+            return Ok(s);
+        }
+        let _pause = PauseBusyGuard::new(&self.busy);
+        let mut waiter = bus.register_slot_wait();
         loop {
-            if let Some(s) = picker.try_pick_imgs(prompt, prompt_imgs) {
+            if let Some(s) = picker.try_pick_imgs_for(Some(waiter.id()), prompt, prompt_imgs) {
+                waiter.disarm();
                 return Ok(s);
             }
             if cancel.load(Ordering::Relaxed) {
                 return Err(EngineError::Cancelled);
             }
-            bus.wait_slot(crate::batch::CLAIM_WAIT);
+            bus.wait_slot_for(waiter.id(), crate::batch::CLAIM_WAIT);
         }
     }
 
@@ -5327,6 +5489,7 @@ impl Engine for StdioSubprocessEngine {
                         // already queued - the shorter ones it yielded to admit
                         // first - before the read goes on in its slot.
                         std::mem::drop(slot.take());
+                        let _pause = PauseBusyGuard::new(&self.busy);
                         let _t =
                             re_take_turn(&self.waiters, &self.admit_epoch, &cancel, prompt.len());
                         slot = match self.lock_proc(&cancel) {
@@ -5383,7 +5546,9 @@ impl Engine for StdioSubprocessEngine {
                     on_progress,
                 );
                 if never_reached_engine(res.as_ref().err()) {
+                    let _pause = PauseBusyGuard::new(&self.busy);
                     let mut guard = self.lock_proc(&cancel)?;
+                    drop(_pause);
                     self.settle_after_error(&mut guard, res.as_ref().err());
                     let handle = self.running(&mut guard)?;
                     bus = handle.bus.clone();
@@ -5498,6 +5663,7 @@ impl Engine for StdioSubprocessEngine {
                     return composed(&carry, Ok(t));
                 }
                 std::mem::drop(slot.take());
+                let _pause = PauseBusyGuard::new(&self.busy);
                 let _t = re_take_turn(&self.waiters, &self.admit_epoch, &cancel, prompt.len());
                 slot = match self.lock_proc(&cancel) {
                     Ok(g) => Some(g),
@@ -5587,7 +5753,9 @@ impl Engine for StdioSubprocessEngine {
                     emitted_total += emitted.len();
                     prompt.extend(emitted);
                     pulls += 1;
+                    let _pause = PauseBusyGuard::new(&self.busy);
                     slot = Some(self.lock_proc(&cancel)?);
+                    drop(_pause);
                     continue;
                 }
                 other => composed(

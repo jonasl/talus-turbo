@@ -791,14 +791,24 @@ impl<'a> BatchClient<'a> {
         prompt: &[u32],
         prompt_imgs: Option<&[u64]>,
     ) -> Option<usize> {
-        self.bus.claim_slot_with_imgs(|free, busy, total| {
-            let gs = if self.groups > 1 && total.is_multiple_of(self.groups) {
-                total / self.groups
-            } else {
-                0
-            };
-            pick_slot_index_with_imgs(free, busy, total, self.groups, gs, prompt, prompt_imgs)
-        })
+        self.try_pick_imgs_for(None, prompt, prompt_imgs)
+    }
+
+    pub(crate) fn try_pick_imgs_for(
+        &self,
+        waiter_id: Option<u64>,
+        prompt: &[u32],
+        prompt_imgs: Option<&[u64]>,
+    ) -> Option<usize> {
+        self.bus
+            .claim_slot_with_imgs_for(waiter_id, |free, busy, total| {
+                let gs = if self.groups > 1 && total.is_multiple_of(self.groups) {
+                    total / self.groups
+                } else {
+                    0
+                };
+                pick_slot_index_with_imgs(free, busy, total, self.groups, gs, prompt, prompt_imgs)
+            })
     }
 }
 
@@ -1138,14 +1148,26 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(80));
         let tele = bus.slot_live_telemetry();
         assert_eq!(tele[0].status, "decoding");
-        assert!(tele[0].decode_tps.is_some(), "a decoding stream shows a rate");
+        assert!(
+            tele[0].decode_tps.is_some(),
+            "a decoding stream shows a rate"
+        );
         let produced = tele[0].gen_tokens;
         feeder.push("BPRESUME 0");
         std::thread::sleep(std::time::Duration::from_millis(80));
         let tele = bus.slot_live_telemetry();
-        assert_eq!(tele[0].status, "decoding", "a resume does not claim prefill");
-        assert_eq!(tele[0].gen_tokens, produced, "the produced count survives the yield");
-        assert!(tele[0].decode_tps.is_some(), "and so does its rate, never a dash");
+        assert_eq!(
+            tele[0].status, "decoding",
+            "a resume does not claim prefill"
+        );
+        assert_eq!(
+            tele[0].gen_tokens, produced,
+            "the produced count survives the yield"
+        );
+        assert!(
+            tele[0].decode_tps.is_some(),
+            "and so does its rate, never a dash"
+        );
     }
 
     #[test]
@@ -2289,5 +2311,60 @@ mod tests {
             BusLine::Line(l) => assert_eq!(l.trim(), "BT 0 42"),
             other => panic!("expected BT 0 42 on slot 0, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fifo_slot_waiters_claim_in_arrival_order_and_skip_cancelled_head() {
+        let (bus, _feeder) = EngineBus::manual(1);
+        // Slot 0 is occupied.
+        assert_eq!(take_free(&bus), Some(0));
+
+        // Register three waiters in FIFO order: w1, w2, w3.
+        let mut w1 = bus.register_slot_wait();
+        let w2 = bus.register_slot_wait();
+        let mut w3 = bus.register_slot_wait();
+
+        // While waiters are queued, unqueued claims and non-head waiters cannot jump ahead.
+        assert_eq!(take_free(&bus), None);
+
+        bus.release_done(0, Vec::new());
+        assert_eq!(take_free(&bus), None);
+        assert_eq!(
+            bus.claim_slot_with_imgs_for(Some(w2.id()), |free, _, _| {
+                free.first().map(|(s, _, _, _)| *s)
+            }),
+            None
+        );
+        assert_eq!(
+            bus.claim_slot_with_imgs_for(Some(w3.id()), |free, _, _| {
+                free.first().map(|(s, _, _, _)| *s)
+            }),
+            None
+        );
+
+        // Head waiter w1 claims slot 0.
+        assert_eq!(
+            bus.claim_slot_with_imgs_for(Some(w1.id()), |free, _, _| {
+                free.first().map(|(s, _, _, _)| *s)
+            }),
+            Some(0)
+        );
+        w1.disarm();
+
+        // Cancel w2 while w1 holds slot 0; w3 becomes the new head.
+        drop(w2);
+        bus.release_done(0, Vec::new());
+
+        assert_eq!(take_free(&bus), None);
+        assert_eq!(
+            bus.claim_slot_with_imgs_for(Some(w3.id()), |free, _, _| {
+                free.first().map(|(s, _, _, _)| *s)
+            }),
+            Some(0)
+        );
+        w3.disarm();
+
+        bus.release_done(0, Vec::new());
+        assert_eq!(take_free(&bus), Some(0));
     }
 }
