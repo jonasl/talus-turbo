@@ -248,20 +248,20 @@ and chat UIs connect to it directly.
 - **Tool calls** in the model's own format (Qwen XML, GLM `<arg_key>`/`<arg_value>`, JSON), returned as typed
   OpenAI or Anthropic tool calls, for requests that declare tools. A request with no `tools` gets text. With
   `"tool_call_recovery": true` (the default) a declared tool's `<function=NAME>` without `<tool_call>` around it, or a
-  call missing its `</tool_call>`, still counts as the call.
+  call missing its `</tool_call>`, still counts as the call; `"tool_call_recovery_tight": true` (enabled on the
+  agent-serving configs) ignores `<tool_call>` and bare `<function=...>` examples inside Markdown code spans or fences.
 - **`max_tokens`** past the context is shortened to the room left. `reasoning_budget_tokens` is ignored, with a warning
   in the server log.
 - **Thinking control:** `enable_thinking` and `reasoning_effort` through `chat_template_kwargs` or top-level fields,
   and through Anthropic's `thinking` object.
-- **Thought repair** (`"think_repair": true`, for agent-serving configs): a model reaching for its
-  closer can write it as literal text inside a code fence, or let end-of-sequence speak first. The
-  repair reopens the thought, refeeds the closer as body text, and hands the tokens back so the model
-  finishes the thought in its own words; an end-of-sequence inside an unanswered thought writes the
-  ender's own text back as plain tokens with the closer it was reaching for appended, while a stop
-  word's write-back leaves the thought open. Sixty-four swaps and two ender write-backs per request;
-  requests ending on a stop word join the repairable deaths when their thoughts never closed. The
-  forced closer of `#1814` remains the fallback remedy and signs itself with `thinking_continuations`
-  in the response; repairs leave that field absent.
+- **Thought repair** (`"think_repair": true`, for agent-serving configs): when a model's `</think>`
+  special token arrives inside a Markdown code span or fence (or in answer content), it is swapped
+  for plain text tokens and generation resumes with thinking still open (`#1886`, up to 64 swaps per
+  request). When end-of-sequence stops inside an open code span in reasoning, the stop marker's text
+  is written back as plain tokens with thinking kept open (`#1178`). Plain unclosed-thought ends
+  fall back to `#1814`'s forced `REASONING_CLOSE` (`\n</think>\n\n`), capped at two end-of-pass
+  continuations per request and signed with `thinking_continuations` in the response; repairs leave
+  that field absent.
 - **Prompt cache:** a new request reuses the longest cached prefix of an earlier conversation and reads only the rest.
   The usage reports the reused tokens (`usage.prompt_tokens_details.cached_tokens`). An exact repeat or resend of a
   request gives the same answer as reading it cold (checked on all five models: Qwen3.8-27B, Qwen3.8-Flash-Next,

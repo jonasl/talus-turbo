@@ -18,6 +18,28 @@ fn think_repair_is_read_from_the_run_config() {
 }
 
 #[test]
+fn agent_configs_enable_think_repair_and_tight_tool_recovery() {
+    let off = ServerConfig::from_json(&JsonValue::parse(r#"{"model_name":"m"}"#).unwrap()).unwrap();
+    assert!(!off.tool_call_recovery_tight);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for name in [
+        "configs/mimo-v2.6-flash.example.json",
+        "configs/mimo-v2.6-flash.strix-halo.json",
+        "configs/qwen3.8-27b.example.json",
+        "configs/qwen3.8-27b.strix-halo.depth.json",
+        "configs/qwen3.8-27b.strix-halo.dflash.json",
+        "configs/qwen3.8-27b.strix-halo.json",
+    ] {
+        let cfg = ServerConfig::from_json_file(&root.join(name)).unwrap();
+        assert!(cfg.think_repair, "{name}: expected think_repair: true");
+        assert!(
+            cfg.tool_call_recovery_tight,
+            "{name}: expected tool_call_recovery_tight: true"
+        );
+    }
+}
+
+#[test]
 fn native_vision_configures_the_engine_and_keeps_batch_slots() {
     let cfg = ServerConfig::from_json(
         &JsonValue::parse(
