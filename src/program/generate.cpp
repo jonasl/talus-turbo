@@ -6938,7 +6938,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
     // Initialised unconditionally, including under --no-pool: the loop validates the scratch it is handed, so
     // passing a default-constructed one is an error rather than a fallback.  (It was, and the guard caught it -
     // which is the point of the guard.)  One allocation at setup either way.
-    if (!loop_scratch.init((size_t) K * g.n_embd * 4, err)) {
+    // Defer host pinning until residency is known: 100% VRAM-resident runs never call ExpertPool during
+    // decode/verify, so pinning core 0 only forces spawned helper threads onto core 0 unnecessarily.
+    if (!loop_scratch.init((size_t) K * g.n_embd * 4, err, /*pin_host=*/false)) {
         std::fprintf(stderr, "talus generate: %s\n", err.c_str());
         return 1;
     }
@@ -6962,6 +6964,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
     strata::core::TokenHits thits;
+    int64_t resident_experts = 0;
     const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;
     if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
         host_res.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
@@ -6973,6 +6976,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != strata::core::kNotResident) ++resident;
             }
+        resident_experts = resident;
         if (qwen4exp_p1_on() && !multi_gpu) {   // qwen4exp-p1: d_res is Rust's
             if (!qwen4exp_p1::res_create(host_res, d_res, d_hit_count, err)) {
                 std::fprintf(stderr, "talus generate: %s\n", err.c_str());
@@ -7032,6 +7036,18 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         drive.d.host_res = host_res.data();
         std::fprintf(stderr, "talus generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
+    }
+    {
+        const bool all_experts_resident = !host_res.empty() && resident_experts == g.n_layers * g.n_expert;
+        if (!o.no_pool && !all_experts_resident) {
+            loop_scratch.pin_host();
+            if (!strata::aux_cpus::configured_explicitly() && !strata::aux_cpus::plan().empty()) {
+                strata::aux_cpus::set_enabled(true);
+                std::fprintf(stderr, "talus generate: host pinned for CPU expert pool; aux cpus enabled automatically\n");
+            }
+        } else if (all_experts_resident) {
+            std::fprintf(stderr, "talus generate: 100%% VRAM resident: host thread left unpinned\n");
+        }
     }
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
         (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages

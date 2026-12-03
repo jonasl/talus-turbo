@@ -374,8 +374,12 @@ struct SessionLoopScratch {
     strata::kernels::cpu::ThreadAffinity pinned_core{};  ///< affinity to restore, or invalid if the host was not pinned
     bool pinned = false;
 
-    /// Allocates the buffers and pins the host thread.  Call ONCE, at session setup.
-    bool init(size_t parts_bytes_in, std::string& err);
+    /// Allocates the buffers and optionally pins the host thread. Call ONCE, at session setup.
+    bool init(size_t parts_bytes_in, std::string& err, bool pin_host = true);
+    /// Pins the host thread to `planned_host_core()` if not already pinned.
+    void pin_host();
+    /// Restores the host thread's affinity if `pin_host` pinned it.
+    void unpin_host();
     /// Frees everything and restores the affinity.  Safe to call twice, or on a default-constructed object.
     void free();
 };

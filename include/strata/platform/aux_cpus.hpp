@@ -129,6 +129,7 @@ inline std::vector<int> restrict_list(const std::vector<int>& list, const std::v
 /// What `--aux-cpus` / STRATA_AUX_CPUS said.  `on`: placed from the start-up; `use_list`: the list, not `auto`.
 struct Config {
     bool on = false;
+    bool explicit_off = false;
     bool use_list = false;
     std::vector<int> list;
 };
@@ -136,7 +137,8 @@ struct Config {
 /// "" and "off": off at start (a request can still turn it on with `auto`); "auto"; or a CPU list.
 inline bool parse_spec(const std::string& spec, Config& cfg, std::string& err) {
     cfg = Config{};
-    if (spec.empty() || spec == "off") return true;
+    if (spec.empty()) return true;
+    if (spec == "off") { cfg.explicit_off = true; return true; }
     if (spec == "auto") { cfg.on = true; return true; }
     if (!parse_cpu_list(spec, cfg.list)) {
         err = "--aux-cpus takes off, auto or a CPU list such as 24,26 or 24-27 (got '" + spec + "')";
@@ -285,6 +287,11 @@ inline void set_enabled(bool on) {
 }
 
 inline bool enabled() { return detail::state().enabled.load(std::memory_order_acquire); }
+inline bool configured_explicitly() {
+    detail::State& s = detail::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.cfg.on || s.cfg.explicit_off;
+}
 
 /// The aux CPUs of the plan ({} when there is none).
 inline std::vector<int> plan() {

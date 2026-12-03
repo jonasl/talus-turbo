@@ -527,7 +527,7 @@ void session_graphs_free(SessionGraphs& gr) {
     gr.captured = false;
 }
 
-bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
+bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err, bool do_pin) {
     if (y_miss != nullptr || probe != nullptr) {
         err = "SessionLoopScratch::init: already initialised";
         return false;
@@ -544,6 +544,13 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
         free();
         return false;
     }
+    if (do_pin) pin_host();
+    strata::aux_cpus::note_owned_thread();   // the host: --aux-cpus leaves it where it is
+    return true;
+}
+
+void SessionLoopScratch::pin_host() {
+    if (pinned) return;
     // **PIN THE HOST ONCE, NOT ONCE PER TOKEN.**  `ExpertPool` builds its workers from `physical_cores(true)`,
     // which drops the first physical core so the host loop can spin without taking a worker's cycles - and
     // nothing in the pool can pin the host, so if this does not happen the spin is free to land on a worker's
@@ -562,18 +569,21 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
             pinned = pinned_core.valid;
         }
     }
-    strata::aux_cpus::note_owned_thread();   // the host: --aux-cpus leaves it where it is
-    return true;
+    strata::aux_cpus::note_owned_thread();
 }
 
-void SessionLoopScratch::free() {
-    // Restores the caller's affinity on every path, including teardown: a library that silently leaves its
-    // caller's thread nailed to one core is worse than one that never pinned at all.
+void SessionLoopScratch::unpin_host() {
     if (pinned) {
         strata::kernels::cpu::restore_thread_affinity(pinned_core);
         pinned = false;
         pinned_core = {};
     }
+}
+
+void SessionLoopScratch::free() {
+    // Restores the caller's affinity on every path, including teardown: a library that silently leaves its
+    // caller's thread nailed to one core is worse than one that never pinned at all.
+    unpin_host();
     if (probe != nullptr) { cudaEventDestroy(probe); probe = nullptr; }
     if (y_miss != nullptr) { cudaFreeHost(y_miss); y_miss = nullptr; }
     parts_bytes = 0;
