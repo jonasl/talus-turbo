@@ -3,6 +3,21 @@ use crate::config::ServerConfig;
 use crate::json::JsonValue;
 
 #[test]
+fn think_repair_is_read_from_the_run_config() {
+    let off = ServerConfig::from_json(&JsonValue::parse(r#"{"model_name":"m"}"#).unwrap()).unwrap();
+    assert!(!off.think_repair, "the repair turned itself on by default");
+    let on = ServerConfig::from_json(
+        &JsonValue::parse(r#"{"model_name":"m","think_repair":true}"#).unwrap(),
+    )
+    .unwrap();
+    assert!(on.think_repair, "the config key answers to another name");
+    let bad = ServerConfig::from_json(
+        &JsonValue::parse(r#"{"model_name":"m","think_repair":"yes"}"#).unwrap(),
+    );
+    assert!(bad.is_err(), "a word joined the boolean without a fight");
+}
+
+#[test]
 fn native_vision_configures_the_engine_and_keeps_batch_slots() {
     let cfg = ServerConfig::from_json(
         &JsonValue::parse(

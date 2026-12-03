@@ -18,6 +18,7 @@
  "cwd": "/path/to/talus",
  "tokenizer": "/path/to/MiMo-V2.6-Flash-a4-x-00001-of-00003.gguf",
  "model_name": "mimo-v2.6-flash",
+ "think_repair": true,
  "stop_tokens": [
   "<|im_end|>",
   "<|endoftext|>"

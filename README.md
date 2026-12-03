@@ -252,7 +252,16 @@ and chat UIs connect to it directly.
 - **`max_tokens`** past the context is shortened to the room left. `reasoning_budget_tokens` is ignored, with a warning
   in the server log.
 - **Thinking control:** `enable_thinking` and `reasoning_effort` through `chat_template_kwargs` or top-level fields,
-  or Anthropic's `thinking` object.
+  and through Anthropic's `thinking` object.
+- **Thought repair** (`"think_repair": true`, for agent-serving configs): a model reaching for its
+  closer can write it as literal text inside a code fence, or let end-of-sequence speak first. The
+  repair reopens the thought, refeeds the closer as body text, and hands the tokens back so the model
+  finishes the thought in its own words; an end-of-sequence inside an unanswered thought writes the
+  ender's own text back as plain tokens with the closer it was reaching for appended, while a stop
+  word's write-back leaves the thought open. Sixty-four swaps and two ender write-backs per request;
+  requests ending on a stop word join the repairable deaths when their thoughts never closed. The
+  forced closer of `#1814` remains the fallback remedy and signs itself with `thinking_continuations`
+  in the response; repairs leave that field absent.
 - **Prompt cache:** a new request reuses the longest cached prefix of an earlier conversation and reads only the rest.
   The usage reports the reused tokens (`usage.prompt_tokens_details.cached_tokens`). An exact repeat or resend of a
   request gives the same answer as reading it cold (checked on all five models: Qwen3.8-27B, Qwen3.8-Flash-Next,

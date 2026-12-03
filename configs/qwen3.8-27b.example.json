@@ -18,6 +18,7 @@
  "cwd": "/path/to/talus",
  "tokenizer": "/path/to/Qwen3.8-27B-UD-IQ4_XS.gguf",
  "model_name": "qwen3.8-27b",
+ "think_repair": true,
  "stop_tokens": [
   "<|im_end|>"
  ],
