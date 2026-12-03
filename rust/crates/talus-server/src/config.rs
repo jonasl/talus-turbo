@@ -57,6 +57,12 @@ pub struct ServerConfig {
     /// turn is dispatched as a call rather than streaming out as thinking text; a budget stop
     /// (length or pool) declines the rescue, as the call would be incomplete.
     pub reasoning_recovery: bool,
+    /// Repair a thought that ends on its own closer written as literal text
+    /// (#1840/#1178, default off): reopen the thinking channel, refeed the
+    /// closer as ordinary text, and hand the tokens back so the model keeps
+    /// writing. Mid-pass swaps are capped at 64 per request; end-of-pass
+    /// write-backs share the #1814 continuation budget.
+    pub think_repair: bool,
     /// Read a bare `<function=` of a declared tool, or a call missing its `</tool_call>`, as the call (default on).
     pub tool_call_recovery: bool,
     /// Tighter `tool_call_recovery` (default off): a bare `<function=` only at the start of a line and outside code, a
@@ -134,6 +140,7 @@ impl Default for ServerConfig {
             reasoning_effort: "high".to_string(),
             reasoning_budget: 0,
             reasoning_recovery: true,
+            think_repair: false,
             tool_call_recovery: true,
             tool_call_recovery_tight: false,
             fit_max_tokens: false,
@@ -317,6 +324,7 @@ impl ServerConfig {
         // a value that is not a boolean ("false" as a string) used to be ignored, leaving the switch on
         for (key, slot) in [
             ("reasoning_recovery", &mut cfg.reasoning_recovery),
+            ("think_repair", &mut cfg.think_repair),
             ("tool_call_recovery", &mut cfg.tool_call_recovery),
             (
                 "tool_call_recovery_tight",

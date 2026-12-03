@@ -1478,6 +1478,40 @@ pub enum ParserState {
 /// whose calls the rescue dispatched is answered and stays silent. Content state with no answer
 /// is the same end from the other side: the model wrote the closer as ordinary text, the parser
 /// took it as the marker, and nothing followed it.
+/// A control token's text is shaped `<|tag|>`: one `|>` closer and no
+/// nested opener. Literal text that merely mentions a marker does not
+/// decode to this shape; the guard's own refeed may, and is capped.
+pub fn looks_special(text: &str) -> bool {
+    text.len() >= 4
+        && text.starts_with("<|")
+        && text.ends_with("|>")
+        && !text[2..text.len() - 2].contains("<|")
+}
+
+#[cfg(test)]
+mod looks_special_tests {
+    use super::looks_special as special;
+
+    #[test]
+    fn control_shape_is_recognised() {
+        assert!(special("<|im_end|>"));
+        assert!(special("<|endoftext|>"));
+    }
+
+    #[test]
+    fn text_that_quotes_a_marker_is_not_one() {
+        assert!(!special("see <|im_end|> here"));
+        assert!(!special("<|im_end|"));
+        assert!(!special("im_end|>"));
+        assert!(!special(""));
+    }
+
+    #[test]
+    fn doubled_markers_are_not_one_token() {
+        assert!(!special("<|a|><|b|>"));
+    }
+}
+
 pub fn ended_inside_thinking(
     thinking: bool,
     finish: &str,
@@ -1738,6 +1772,19 @@ impl OutputParser {
     pub fn with_reasoning_rescue(mut self, on: bool) -> Self {
         self.reasoning_rescue = on;
         self
+    }
+
+    /// Flip a committed thinking close back to the open channel (#1840):
+    /// the closer arrives in the next prompt as written text, the model
+    /// keeps writing, and the request's next EOS is the next verdict.
+    pub fn reopen_reasoning(&mut self) {
+        self.state = ParserState::Reasoning;
+    }
+
+    /// The next emitted character falls inside a code fence or inline
+    /// code: the fence state a written closer is measured against (#1886).
+    pub fn in_code(&self) -> bool {
+        self.code.in_code()
     }
 
     /// Text fed but not emitted yet: a possible tag, or a tool call still being read.
