@@ -582,9 +582,16 @@ pub fn openai_to_messages_with_effort(
                 }
             }
             let content_str = content_txt.as_str().unwrap_or("");
-            if content_str.contains(THINK_CLOSE) && !msg.contains_key("reasoning_content") {
+            if content_str.trim_start().starts_with(THINK_OPEN)
+                && content_str.contains(THINK_CLOSE)
+                && !msg.contains_key("reasoning_content")
+            {
                 if let Some((before, after)) = content_str.split_once(THINK_CLOSE) {
-                    let r = before.trim_start_matches(THINK_OPEN).trim();
+                    let r = before
+                        .trim_start()
+                        .strip_prefix(THINK_OPEN)
+                        .unwrap_or(before)
+                        .trim();
                     msg.insert("reasoning_content", JsonValue::from(r));
                     msg.insert("content", JsonValue::from(after.trim_start()));
                 }
@@ -1755,6 +1762,13 @@ impl OutputParser {
         None
     }
 
+    /// Reasoning text emitted so far feeds `code` so streaming code spans
+    /// stay accurate across piece boundaries for `thinking_opener` and `in_code`.
+    fn sent_reasoning(&mut self, text: String) -> Event {
+        self.code.push(&text);
+        Event::reasoning(text)
+    }
+
     /// What follows a call starts a new line of the answer.
     fn call_ended(&mut self) {
         if self.tight {
@@ -1806,40 +1820,45 @@ impl OutputParser {
         loop {
             match self.state {
                 ParserState::Reasoning => {
+                    // Strip leading <think> if model emitted it redundantly
+                    if let Some(stripped) = self.buf.strip_prefix(THINK_OPEN) {
+                        self.buf = stripped.to_string();
+                    }
+                    let think_pos = self.buf.find(THINK_CLOSE);
                     // A call opened inside the thinking region is followed now rather than waited
                     // for: the end of sequence may beat a think closer. It continues the thinking
                     // rather than ending it, and a backticked example opens nothing; see
-                    // thinking_opener.
+                    // thinking_opener. Never jump past an earlier `</think>`.
                     if self.has_tools && self.reasoning_rescue {
-                        if let Some(pos) = self.thinking_opener() {
+                        if let Some(pos) = self
+                            .thinking_opener()
+                            .filter(|&p| think_pos.is_none_or(|th| p < th))
+                        {
                             let text = self.buf[..pos].to_string();
                             self.buf.drain(..pos + TOOL_OPEN.len());
                             self.scan = CallScan::default();
                             self.bare = false;
                             self.state = ParserState::ReasoningCall;
                             if !text.is_empty() {
-                                out.push(Event::reasoning(text));
+                                out.push(self.sent_reasoning(text));
                             }
                             continue;
                         }
                     }
-                    if let Some(pos) = self.buf.find(THINK_CLOSE) {
+                    if let Some(pos) = think_pos {
                         let before = self.buf[..pos].to_string();
                         self.buf.drain(..pos + THINK_CLOSE.len());
                         let clean = before.strip_prefix(THINK_OPEN).unwrap_or(&before);
                         if !clean.is_empty() {
-                            out.push(Event::reasoning(clean));
+                            out.push(self.sent_reasoning(clean.to_string()));
                         }
+                        self.code = CodeSpans::default();
                         self.lead = true;
                         self.state = ParserState::Content;
                         continue;
                     }
-                    // Strip leading <think> if model emitted it redundantly
-                    if let Some(stripped) = self.buf.strip_prefix(THINK_OPEN) {
-                        self.buf = stripped.to_string();
-                    }
                     // The start of a `<tool_call>` is held just as the think closers are:
-                    // flushing ``<tool` out as prose would strand the opener's other half.
+                    // flushing `<tool` out as prose would strand the opener's other half.
                     let mut hold_tags: Vec<&str> = vec![THINK_CLOSE, THINK_OPEN];
                     if self.has_tools && self.reasoning_rescue {
                         hold_tags.push(TOOL_OPEN);
@@ -1849,7 +1868,7 @@ impl OutputParser {
                     if emit_len > 0 && self.buf.is_char_boundary(emit_len) {
                         let text = self.buf[..emit_len].to_string();
                         self.buf.drain(..emit_len);
-                        out.push(Event::reasoning(text));
+                        out.push(self.sent_reasoning(text));
                     }
                     break;
                 }
@@ -1945,11 +1964,11 @@ impl OutputParser {
                                 let raw_call = self.buf[..th].to_string();
                                 self.buf.drain(..th + THINK_CLOSE.len());
                                 let open = if self.bare { "" } else { TOOL_OPEN };
-                                out.push(Event::reasoning(format!(
-                                    concat!("{open}{raw_call}", "</thi", "n>"),
-                                    open = open,
-                                    raw_call = raw_call
-                                )));
+                                let text = format!("{open}{raw_call}");
+                                if !text.is_empty() {
+                                    out.push(Event::reasoning(text));
+                                }
+                                self.code = CodeSpans::default();
                                 self.lead = true;
                                 self.state = ParserState::Content;
                                 continue;
@@ -1969,7 +1988,11 @@ impl OutputParser {
                             out.push(Event::tool_start(start_call.clone()));
                             out.push(Event::tool_args(args_json, start_call));
                             out.push(Event::tool_call(call));
-                            self.call_ended();
+                            if in_thinking {
+                                self.code.push("\n");
+                            } else {
+                                self.call_ended();
+                            }
                         } else {
                             let open = if self.tight && self.bare {
                                 ""
@@ -1978,7 +2001,7 @@ impl OutputParser {
                             };
                             let text = format!("{open}{raw_call}{TOOL_CLOSE}");
                             if in_thinking {
-                                out.push(Event::reasoning(text));
+                                out.push(self.sent_reasoning(text));
                             } else {
                                 let ev = self.sent_content(text);
                                 out.push(ev);
@@ -2001,13 +2024,17 @@ impl OutputParser {
                                 out.push(Event::tool_start(start_call.clone()));
                                 out.push(Event::tool_args(args_json, start_call));
                                 out.push(Event::tool_call(call));
-                                self.call_ended();
+                                if in_thinking {
+                                    self.code.push("\n");
+                                } else {
+                                    self.call_ended();
+                                }
                             } else {
                                 // not a call after all: the text it is (it used to vanish)
                                 let open = if self.bare { "" } else { TOOL_OPEN };
                                 let text = format!("{open}{raw_call}");
                                 if in_thinking {
-                                    out.push(Event::reasoning(text));
+                                    out.push(self.sent_reasoning(text));
                                 } else {
                                     let ev = self.sent_content(text);
                                     out.push(ev);
@@ -2980,21 +3007,63 @@ mod thinking_call_tests {
             all.contains("bare shape") && all.contains(TOOL_OPEN),
             "events {evs:?}"
         );
+        assert!(
+            !all.contains("</thin>"),
+            "mangled closer leaked into reasoning: {evs:?}"
+        );
     }
 
     #[test]
     fn a_quoted_call_example_in_thinking_stays_reasoning_text() {
         let tick = char::from_u32(96).expect("tick").to_string();
-        let text = format!("try {tick}{TOOL_OPEN}{tick} like this");
-        let evs = kinds(&run(&text, text.len()));
-        assert!(
-            evs.iter().all(|(k, _)| *k == EventKind::Reasoning),
+        for text in [
+            format!("try {tick}{TOOL_OPEN}{tick} like this"),
+            format!("{tick}{tick}{tick}xml\n{TOOL_OPEN}\n{tick}{tick}{tick}\nmore"),
+        ] {
+            for step in [text.len(), 1, 3] {
+                let evs = kinds(&run(&text, step));
+                assert!(
+                    evs.iter().all(|(k, _)| *k == EventKind::Reasoning),
+                    "step {step} events {evs:?}"
+                );
+                let joined: String = evs.iter().map(|(_, t)| t.as_str()).collect();
+                assert!(joined.contains(TOOL_OPEN), "step {step} events {evs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_closer_before_a_call_in_one_chunk_closes_thinking_first() {
+        let full = format!(
+            "done{THINK_CLOSE}\n{TOOL_OPEN}{FUNC_OPEN}f>{PARA_OPEN}a>1{PARA_CLOSE}{FUNC_CLOSE}\n{TOOL_CLOSE}"
+        );
+        let evs = kinds(&run(&full, full.len()));
+        assert_eq!(
+            evs.iter()
+                .filter(|(k, _)| *k == EventKind::ToolCall)
+                .count(),
+            1,
             "events {evs:?}"
         );
-        let joined: String = evs.iter().map(|(_, t)| t.as_str()).collect();
+        let reasoning: String = evs
+            .iter()
+            .filter(|(k, _)| *k == EventKind::Reasoning)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert_eq!(reasoning, "done", "events {evs:?}");
+    }
+
+    #[test]
+    fn history_split_does_not_split_content_quoting_think_close() {
+        let req = JsonValue::parse(&format!(
+            r#"{{"messages":[{{"role":"assistant","content":"Use `{THINK_CLOSE}` in prose."}},{{"role":"user","content":"next"}}]}}"#
+        ))
+        .unwrap();
+        let (msgs, _, _) = openai_to_messages(&req).unwrap();
+        assert!(msgs[0].get("reasoning_content").is_none(), "{msgs:?}");
         assert!(
-            joined.contains(TOOL_OPEN) && joined.contains("like this"),
-            "events {evs:?}"
+            msgs[0].get_str("content").unwrap().contains(THINK_CLOSE),
+            "{msgs:?}"
         );
     }
 

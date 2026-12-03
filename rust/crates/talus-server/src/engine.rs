@@ -2316,6 +2316,7 @@ impl Engine for ScriptedMockEngine {
 
         let mut predicted_n = 0usize;
         let mut finish_reason = "length".to_string();
+        let mut stop_tok: Option<u32> = None;
         let mut generated_ids: Vec<u32> = Vec::new();
         let t0 = Instant::now();
 
@@ -2360,6 +2361,7 @@ impl Engine for ScriptedMockEngine {
                     thread::sleep(self.delay);
                 }
                 if self.tok.is_stop_token(tok_id) || req.stop_tokens.contains(&tok_id) {
+                    stop_tok = Some(tok_id);
                     finish_reason = "stop".to_string();
                     break;
                 }
@@ -2422,7 +2424,7 @@ impl Engine for ScriptedMockEngine {
             vision_ms: None,
             finish_reason,
             truncated,
-            stop_token_id: None,
+            stop_token_id: stop_tok,
         })
     }
 
