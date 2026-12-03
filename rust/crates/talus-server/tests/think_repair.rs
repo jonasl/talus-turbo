@@ -106,6 +106,72 @@ fn writeback_finishes_a_thought_the_model_cut_short() {
     );
 }
 
+/// The death's tool-call twin: the turn dies unclosed, and what emerges
+/// on top of the repair is a call, not prose.
+fn call_death_scripts() -> Vec<String> {
+    // The death above, but the continuation the repair buys reaches
+    // for the tool call the thought had been building toward. Qwen
+    // XML in split-tag pieces: the transport cannot carry a close
+    // tag whole, and neither can a byte-token roundtrip of "<|..|>"
+    // text carrying an unregistered special.
+    let mut call = String::new();
+    call = call + "<tool_cal" + "l>\n";
+    call = call + "<function=" + "shell>\n";
+    call = call + "<parameter=command" + ">\nls /tmp\n";
+    call = call + "</parameter" + ">\n";
+    call = call + "</function" + ">\n";
+    call = call + "</tool_cal" + "l>";
+    vec!["I should list the directory.<|im_end|>".to_string(), call]
+}
+
+/// The OpenCode failure mode end to end: the turn dies unclosed, the
+/// repair reopens it, and what emerges on top of the repair is not
+/// prose but a structured call. The hand-over must keep its shape:
+/// `finish_reason: "tool_calls"`, parsed arguments, the call markup
+/// nowhere in the content channel.
+#[test]
+fn a_repaired_turn_still_hands_over_its_tool_call() {
+    let srv = start(true, call_death_scripts());
+    let (_, body) = http(
+        srv.port(),
+        r#"{"model": "think-repair", "messages": [{"role": "user", "content": "list it"}], "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": true}, "tools": [{"type": "function", "function": {"name": "shell", "description": "Run a command.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}]}"#,
+    );
+    let choice = body
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .unwrap_or(&JsonValue::Null);
+    assert_eq!(
+        choice.get_str("finish_reason"),
+        Some("tool_calls"),
+        "the repaired turn never reached its call: {body:?}"
+    );
+    let call = choice
+        .get("message")
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(|t| t.as_array())
+        .and_then(|a| a.first());
+    let name = call
+        .and_then(|c| c.get("function"))
+        .and_then(|f| f.get("name"))
+        .and_then(|n| n.as_str());
+    let args = call
+        .and_then(|c| c.get("function"))
+        .and_then(|f| f.get("arguments"))
+        .and_then(|n| n.as_str());
+    assert_eq!(name, Some("shell"), "the call arrived unnamed: {body:?}");
+    let parsed = JsonValue::parse(args.unwrap_or("null")).unwrap_or(JsonValue::Null);
+    assert_eq!(
+        parsed.get_str("command"),
+        Some("ls /tmp"),
+        "the call's arguments were mangled past the repair: {body:?}"
+    );
+    assert!(
+        !message(&body, "content").contains("<tool_call>"),
+        "call markup rode out on the content channel: {body:?}"
+    );
+}
+
 /// The same death without the flag: the forced continuation answers, and
 /// the report reflects the final pass — a rescued turn reports nothing,
 /// while `thinking_continuations` stays the fingerprint of the forced
