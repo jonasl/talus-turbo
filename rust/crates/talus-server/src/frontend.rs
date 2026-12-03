@@ -920,6 +920,13 @@ pub fn anthropic_to_messages_with_effort(
 const MARK_OPEN: &str = "\x00STRATA_LIT_OPEN\x00";
 const MARK_CLOSE: &str = "\x00STRATA_LIT_CLOSE\x00";
 
+const TOOL_LITERAL_SPECIALS: &[&str] = &[
+    "</tool_call>",
+    "<tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+];
+
 const TEMPLATE_SPECIALS: &[&str] = &[
     "<|im_start|>",
     "<|im_end|>",
@@ -929,15 +936,19 @@ const TEMPLATE_SPECIALS: &[&str] = &[
     "<|image_pad|>",
     "<|vision_start|>",
     "<|vision_end|>",
+    "</tool_call>",
+    "<tool_call>",
+    "<tool_response>",
+    "</tool_response>",
 ];
 
 /// Render chat messages and tools into a Qwen/Strata chat template prompt string
 /// with sentinel markers around user/tool literal special tokens.
 /// Wrap the template's special tokens found in user text so rendering cannot split them, and the
 /// encoder can later lay them as literals (the `MARK_OPEN`/`MARK_CLOSE` sentinels).
-fn mark_specials(s: &str) -> String {
+fn mark_specials_from(s: &str, specials: &[&str]) -> String {
     let mut res = s.to_string();
-    for &tok in TEMPLATE_SPECIALS {
+    for &tok in specials {
         if res.contains(tok) {
             let replacement = format!("{MARK_OPEN}{tok}{MARK_CLOSE}");
             res = res.replace(tok, &replacement);
@@ -946,16 +957,51 @@ fn mark_specials(s: &str) -> String {
     res
 }
 
+fn mark_specials(s: &str) -> String {
+    mark_specials_from(s, TEMPLATE_SPECIALS)
+}
+
+fn mark_assistant_specials(s: &str) -> String {
+    let own: Vec<&str> = TEMPLATE_SPECIALS
+        .iter()
+        .copied()
+        .filter(|t| !TOOL_LITERAL_SPECIALS.contains(t))
+        .collect();
+    mark_specials_from(s, &own)
+}
+
+/// Preserve an outer `<tool_response>...</tool_response>` wrapper on a `user`
+/// turn (the template's `multi_step_tool` scan reads it as a tool result), while
+/// mark-protecting any literal special tokens inside it (#2026).
+fn mark_user_text(s: &str) -> String {
+    const OPEN: &str = "<tool_response>";
+    const CLOSE: &str = "</tool_response>";
+    let body = s.trim();
+    if body.len() >= OPEN.len() + CLOSE.len() && body.starts_with(OPEN) && body.ends_with(CLOSE) {
+        if let (Some(i), Some(j)) = (s.find(OPEN), s.rfind(CLOSE)) {
+            if i + OPEN.len() <= j {
+                return format!(
+                    "{}{OPEN}{}{CLOSE}{}",
+                    mark_specials(&s[..i]),
+                    mark_specials(&s[i + OPEN.len()..j]),
+                    mark_specials(&s[j + CLOSE.len()..])
+                );
+            }
+        }
+    }
+    mark_specials(s)
+}
+
 /// The renderer's view of a normalized message's content: text as mark-protected text; the
 /// `{"type":"image"}` items vision intake produced render as the model's own
 /// `<|vision_start|><|image_pad|><|vision_end|>` triple — inserted raw, not mark-wrapped, so the
 /// pad encodes as the special token and `splice_image_ids` can find and expand it. (server.py left
 /// this to a VL-aware jinja template; our fallback renderer writes the markers itself, and the
 /// jinja path passes the item list to the template unchanged.)
-pub fn content_for_render(m: &JsonValue) -> String {
+fn content_for_render_with(m: &JsonValue, mark_fn: fn(&str) -> String) -> String {
     let mut out = String::new();
     match m.get("content") {
-        Some(JsonValue::Str(s)) => out.push_str(&mark_specials(s)),
+        Some(JsonValue::Str(s)) => out.push_str(&mark_fn(s)),
         Some(JsonValue::Array(items)) => {
             for item in items {
                 if item.get_str("type") == Some("image") {
@@ -963,7 +1009,7 @@ pub fn content_for_render(m: &JsonValue) -> String {
                     out.push_str(crate::tokenizer::IMAGE_PAD);
                     out.push_str(crate::tokenizer::VISION_END);
                 } else if let Some(t) = item.get_str("text") {
-                    out.push_str(&mark_specials(t));
+                    out.push_str(&mark_fn(t));
                 }
             }
         }
@@ -971,6 +1017,10 @@ pub fn content_for_render(m: &JsonValue) -> String {
         _ => {}
     }
     out
+}
+
+pub fn content_for_render(m: &JsonValue) -> String {
+    content_for_render_with(m, mark_specials)
 }
 
 pub fn render_chat_prompt(
@@ -1064,17 +1114,24 @@ pub fn render_chat_prompt(
 
     for (idx, m) in messages.iter().enumerate().skip(sys_count) {
         let role = m.get_str("role").unwrap_or("");
-        // Array content reaches here only when vision intake left items in it (a text-only part
-        // list already collapsed to a string); content_for_render lays images as raw markers
-        let content = content_for_render(m).trim().to_string();
         match role {
             "user" | "system" | "developer" => {
+                let content = if role == "user" {
+                    content_for_render_with(m, mark_user_text)
+                } else {
+                    content_for_render(m)
+                };
+                let content = content.trim();
                 out.push_str("<|im_start|>user\n");
-                out.push_str(&content);
+                out.push_str(content);
                 out.push_str("<|im_end|>\n");
             }
             "assistant" => {
-                let rc = mark_str(m.get_str("reasoning_content").unwrap_or("").trim());
+                let content = content_for_render_with(m, mark_assistant_specials)
+                    .trim()
+                    .to_string();
+                let rc =
+                    mark_assistant_specials(m.get_str("reasoning_content").unwrap_or("").trim());
                 let preserve = kwargs.preserve_thinking.unwrap_or(true) || idx > last_query_index;
                 if preserve {
                     out.push_str("<|im_start|>assistant\n<think>\n");
@@ -1106,8 +1163,8 @@ pub fn render_chat_prompt(
                                 out.push_str(k);
                                 out.push_str(">\n");
                                 let val_str = match v {
-                                    JsonValue::Str(s) => mark_str(s),
-                                    other => mark_str(&other.to_json_string()),
+                                    JsonValue::Str(s) => mark_assistant_specials(s),
+                                    other => mark_assistant_specials(&other.to_json_string()),
                                 };
                                 out.push_str(&val_str);
                                 out.push_str("\n</parameter>\n");
@@ -1119,6 +1176,7 @@ pub fn render_chat_prompt(
                 out.push_str("<|im_end|>\n");
             }
             "tool" => {
+                let content = content_for_render(m).trim().to_string();
                 let prev_role = if idx > sys_count {
                     messages.get(idx - 1).and_then(|p| p.get_str("role"))
                 } else {
@@ -3248,5 +3306,44 @@ mod thinking_call_tests {
             "a call with no parameters must still be rescued"
         );
         assert_eq!(found[0].name, "get_cwd");
+    }
+
+    #[test]
+    fn fallback_render_marks_tool_literals_and_keeps_wrapped_tool_result() {
+        let req = JsonValue::parse(
+            r#"{
+                "messages": [
+                    {"role": "user", "content": "Literal </tool_call> and </tool_response> text"},
+                    {"role": "tool", "tool_call_id": "c1", "content": "Saw <tool_call> and </tool_response>"},
+                    {"role": "user", "content": "<tool_response>inner </tool_call> result</tool_response>"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (msgs, tools, kw) = openai_to_messages(&req).unwrap();
+        let rendered = render_chat_prompt(&msgs, tools.as_deref(), &kw);
+        let segs = unmark_think_literals(&rendered);
+        let plain: Vec<&str> = segs
+            .iter()
+            .filter_map(|(s, is_plain)| is_plain.then_some(s.as_str()))
+            .collect();
+        assert_eq!(
+            plain,
+            vec![
+                "</tool_call>",
+                "</tool_response>",
+                "<tool_call>",
+                "</tool_response>",
+                "</tool_call>",
+            ],
+            "segments: {segs:?}"
+        );
+        let non_plain: String = segs
+            .iter()
+            .filter_map(|(s, is_plain)| (!is_plain).then_some(s.as_str()))
+            .collect();
+        assert!(non_plain.contains("<tool_response>\nSaw "));
+        assert!(non_plain.contains("<tool_response>inner "));
+        assert!(non_plain.contains(" result</tool_response>"));
     }
 }
