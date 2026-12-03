@@ -3843,6 +3843,11 @@ fn prepare_chat(
     })
 }
 
+/// How many extra passes a reported open-thought end (#1814) may buy: the engine is
+/// re-entered with the closer of the thinking forced into the prompt, and decoding
+/// continues where it stopped. Upstream #1840 caps the courtesy at two; so do we.
+const MAX_THINKING_CONTINUATIONS: usize = 2;
+
 struct ChatRunOutput {
     events: Vec<Event>,
     completion_tokens: usize,
@@ -3857,6 +3862,9 @@ struct ChatRunOutput {
     /// The #1814 report: this reply ended on a natural stop inside open thinking and dispatched
     /// nothing as an answer or a call. Metadata for the client (a response field); repairs nothing.
     ended_inside_thinking: bool,
+    /// Extra passes the continuation bought on this reply (#1814 remedy); a reader
+    /// tells from it whether the reply survived its first death.
+    continuations: usize,
 }
 
 impl ChatRunOutput {
@@ -3948,7 +3956,7 @@ where
         } else {
             Some(StopMatcher::new(prep.stops.clone()))
         };
-    let mut tracker = RequestTracker::begin(state, prep.ids.len());
+    let mut tracker = std::cell::RefCell::new(RequestTracker::begin(state, prep.ids.len()));
     let gen_req = GenerateRequest {
         prompt_ids: prep.ids.clone(),
         max_new_tokens: prep.max_new,
@@ -4011,153 +4019,232 @@ where
     };
 
     let mut channels = crate::logprobs::ChannelTracker::default();
-    let mut timings = if client_aborted {
-        EngineTimings::default()
-    } else {
-        state.engine.generate_with_logprobs(
-            &gen_req,
-            cancel.clone(),
-            &mut |tok_id, lp| {
-                out_tokens += 1;
-                tracker.on_token(out_tokens);
-                let piece = detok.push(tok_id);
-                // A declared stop word inside an open call body ends generation there; the held
-                // tail is fed to the parser, whose natural-stop rescue then closes the call.
-                if let Some(ref mut sm) = call_stops {
-                    if matches!(parser.state, ParserState::Call | ParserState::ReasoningCall) {
-                        let (held, hit) = sm.push(&piece);
-                        if hit.is_some() {
-                            if !held.is_empty() {
-                                for ev in parser.feed(&held) {
-                                    if !on_event(&ev) {
-                                        client_aborted = true;
-                                        return false;
+    // #1814, the third verb: a reported open-thought end is not repaired by the parser
+    // (it has no structure to rescue) but by the engine - re-enter with the thinking's
+    // closer forced into the prompt, so the KV covers prompt plus everything decoded
+    // plus the closer, and decoding resumes one position past where the thought died.
+    // The parser receives the same literal textually, exactly as if the model had
+    // typed it. Capped: a second death is reported (and logged) rather than chased.
+    // Vision requests re-send their pictures each pass; that route is text-first
+    // and unverified there.
+    let mut pass_tokens: Vec<u32> = Vec::new();
+    let mut pass_req = gen_req.clone();
+    let mut continuations = 0usize;
+    // loop-carried values: their initial binding is a formality, every pass
+    // overwrites before any read except at the loop's own edges
+    #[allow(unused_assignments)]
+    let mut ended_in_thinking = false;
+    let mut timings = EngineTimings::default();
+    #[allow(unused_assignments)]
+    let mut reasoning_share = 0f64;
+    loop {
+        pass_tokens.clear();
+        if continuations > 0 {
+            pass_req.prompt_ids = prep.ids.clone();
+            pass_req.prompt_ids.extend(&pass_tokens);
+            // The engine's stop intercept (both the batch pump and the solo stream)
+            // consumes the end-of-sequence without delivering it, so the token list
+            // lacks the terminator the model actually spoke; restore it unless the
+            // budget ended the pass, where every token was delivered.
+            if timings.finish_reason == "stop" {
+                pass_req
+                    .prompt_ids
+                    .extend(state.tokenizer.stop_tokens.first());
+            }
+            pass_req
+                .prompt_ids
+                .extend(state.tokenizer.encode(crate::tokenizer::THINK_CLOSE, true));
+            pass_req.max_new_tokens = prep.max_new.saturating_sub(out_tokens).max(16);
+        }
+        let pass_timings = if client_aborted {
+            EngineTimings::default()
+        } else {
+            state.engine.generate_with_logprobs(
+                &pass_req,
+                cancel.clone(),
+                &mut |tok_id, lp| {
+                    out_tokens += 1;
+                    pass_tokens.push(tok_id);
+                    tracker.borrow_mut().on_token(pass_tokens.len());
+                    let piece = detok.push(tok_id);
+                    // A declared stop word inside an open call body ends generation there; the held
+                    // tail is fed to the parser, whose natural-stop rescue then closes the call.
+                    if let Some(ref mut sm) = call_stops {
+                        if matches!(parser.state, ParserState::Call | ParserState::ReasoningCall) {
+                            let (held, hit) = sm.push(&piece);
+                            if hit.is_some() {
+                                if !held.is_empty() {
+                                    for ev in parser.feed(&held) {
+                                        if !on_event(&ev) {
+                                            client_aborted = true;
+                                            return false;
+                                        }
+                                        all_events.push(ev);
                                     }
-                                    all_events.push(ev);
                                 }
+                                return false;
                             }
-                            return false;
                         }
                     }
+                    let evs = parser.feed(&piece);
+                    let now = Instant::now();
+                    t_first.get_or_insert(now);
+                    t_last = Some(now);
+                    let has_reasoning = evs.iter().any(|e| e.kind == EventKind::Reasoning);
+                    let in_call =
+                        matches!(parser.state, ParserState::Call | ParserState::ReasoningCall);
+                    let is_answer = in_call || evs.iter().any(|e| e.kind != EventKind::Reasoning);
+                    if is_answer {
+                        t_answer.get_or_insert(now);
+                    }
+                    if has_reasoning {
+                        reasoning_tokens += 1;
+                    } else if is_answer {
+                        answer_tokens += 1 + std::mem::take(&mut held_answer_tokens);
+                    } else if parser.state == ParserState::Content && parser.holds_text() {
+                        held_answer_tokens += 1;
+                    }
+                    if let Some(lp) = lp {
+                        let r = evs.iter().any(|e| e.kind == EventKind::Reasoning);
+                        let a = evs.iter().any(|e| e.kind != EventKind::Reasoning);
+                        let ch = channels.channel(r, a, prep.thinking);
+                        prep.lp_entries
+                            .borrow_mut()
+                            .push(crate::logprobs::entry_json(
+                                &state.tokenizer,
+                                tok_id,
+                                &lp,
+                                ch,
+                            ));
+                    }
+                    if !emit_filtered(
+                        evs,
+                        &mut stop_matcher,
+                        &mut stopped_by_word,
+                        &mut all_events,
+                        &mut on_event,
+                    ) {
+                        client_aborted = true;
+                        cancel.store(true, Ordering::SeqCst);
+                        return false;
+                    }
+                    stopped_by_word.is_none()
+                },
+                &mut |_read, _total| {},
+            )?
+        };
+        timings = pass_timings;
+
+        if !client_aborted && stopped_by_word.is_none() {
+            let tail = detok.flush();
+            if !tail.is_empty() {
+                let evs = parser.feed(&tail);
+                if evs.iter().any(|e| e.kind != EventKind::Reasoning) {
+                    answer_tokens += std::mem::take(&mut held_answer_tokens);
                 }
-                let evs = parser.feed(&piece);
-                let now = Instant::now();
-                t_first.get_or_insert(now);
-                t_last = Some(now);
-                let has_reasoning = evs.iter().any(|e| e.kind == EventKind::Reasoning);
-                let in_call =
-                    matches!(parser.state, ParserState::Call | ParserState::ReasoningCall);
-                let is_answer = in_call || evs.iter().any(|e| e.kind != EventKind::Reasoning);
-                if is_answer {
-                    t_answer.get_or_insert(now);
-                }
-                if has_reasoning {
-                    reasoning_tokens += 1;
-                } else if is_answer {
-                    answer_tokens += 1 + std::mem::take(&mut held_answer_tokens);
-                } else if parser.state == ParserState::Content && parser.holds_text() {
-                    held_answer_tokens += 1;
-                }
-                if let Some(lp) = lp {
-                    let r = evs.iter().any(|e| e.kind == EventKind::Reasoning);
-                    let a = evs.iter().any(|e| e.kind != EventKind::Reasoning);
-                    let ch = channels.channel(r, a, prep.thinking);
-                    prep.lp_entries
-                        .borrow_mut()
-                        .push(crate::logprobs::entry_json(
-                            &state.tokenizer,
-                            tok_id,
-                            &lp,
-                            ch,
-                        ));
-                }
-                if !emit_filtered(
+                let _ = emit_filtered(
                     evs,
                     &mut stop_matcher,
                     &mut stopped_by_word,
                     &mut all_events,
                     &mut on_event,
-                ) {
-                    client_aborted = true;
-                    cancel.store(true, Ordering::SeqCst);
-                    return false;
-                }
-                stopped_by_word.is_none()
-            },
-            &mut |_read, _total| {},
-        )?
-    };
-
-    if !client_aborted && stopped_by_word.is_none() {
-        let tail = detok.flush();
-        if !tail.is_empty() {
-            let evs = parser.feed(&tail);
-            if evs.iter().any(|e| e.kind != EventKind::Reasoning) {
+                );
+            }
+        }
+        if !client_aborted {
+            let end_evs = parser.finish_with_reason(&timings.finish_reason);
+            if end_evs.iter().any(|e| e.kind != EventKind::Reasoning) {
                 answer_tokens += std::mem::take(&mut held_answer_tokens);
             }
             let _ = emit_filtered(
-                evs,
+                end_evs,
                 &mut stop_matcher,
                 &mut stopped_by_word,
                 &mut all_events,
                 &mut on_event,
             );
-        }
-    }
-    if !client_aborted {
-        let end_evs = parser.finish_with_reason(&timings.finish_reason);
-        if end_evs.iter().any(|e| e.kind != EventKind::Reasoning) {
-            answer_tokens += std::mem::take(&mut held_answer_tokens);
-        }
-        let _ = emit_filtered(
-            end_evs,
-            &mut stop_matcher,
-            &mut stopped_by_word,
-            &mut all_events,
-            &mut on_event,
-        );
-        if stopped_by_word.is_none() {
-            if let Some(ref mut sm) = stop_matcher {
-                let held = sm.flush();
-                if !held.is_empty() {
-                    let cev = Event::content(held);
-                    let _ = on_event(&cev);
-                    all_events.push(cev);
+            if stopped_by_word.is_none() {
+                if let Some(ref mut sm) = stop_matcher {
+                    let held = sm.flush();
+                    if !held.is_empty() {
+                        let cev = Event::content(held);
+                        let _ = on_event(&cev);
+                        all_events.push(cev);
+                    }
                 }
             }
         }
-    }
 
-    if stopped_by_word.is_some() {
-        timings.finish_reason = "stop".to_string();
-    }
-    timings.predicted_n = out_tokens;
-    // The #1814 report: a natural end inside open thinking that dispatched nothing. Metadata
-    // only; the field rides beside timings on the response, and this line makes the class
-    // countable in the server log, which so far carried boot banners alone.
-    let ended_in_thinking = crate::frontend::ended_inside_thinking(
-        prep.thinking,
-        &timings.finish_reason,
-        &parser.state,
-        all_events.iter().any(|e| e.kind != EventKind::Reasoning),
-        stopped_by_word.is_some(),
-        client_aborted,
-    );
-    if ended_in_thinking {
-        eprintln!(
-            "talus: the reply ended inside its thinking with no answer ({out_tokens} tokens generated): nothing to rescue (#1814)"
-        );
-    }
-    let reasoning_share = match (t_first, t_answer, t_last) {
-        _ if reasoning_tokens == 0 => 0.0,
-        (_, None, _) => 1.0,
-        (Some(a), Some(b), Some(c)) if c > a => {
-            b.saturating_duration_since(a).as_secs_f64() / (c - a).as_secs_f64()
+        let rescued = parser.recovered_from_reasoning as u64;
+        if stopped_by_word.is_some() {
+            timings.finish_reason = "stop".to_string();
         }
-        _ => reasoning_tokens as f64 / out_tokens.max(1) as f64,
-    };
-    let rescued = parser.recovered_from_reasoning as u64;
-    tracker.finish(&timings, rescued);
+        timings.predicted_n = out_tokens;
+        reasoning_share = match (t_first, t_answer, t_last) {
+            _ if reasoning_tokens == 0 => 0.0,
+            (_, None, _) => 1.0,
+            (Some(a), Some(b), Some(c)) if c > a => {
+                b.saturating_duration_since(a).as_secs_f64() / (c - a).as_secs_f64()
+            }
+            _ => reasoning_tokens as f64 / out_tokens.max(1) as f64,
+        };
+        // The #1814 report, decided per pass: a continuation that dies again reports,
+        // and dies capped.
+        ended_in_thinking = crate::frontend::ended_inside_thinking(
+            prep.thinking,
+            &timings.finish_reason,
+            &parser.state,
+            all_events.iter().any(|e| e.kind != EventKind::Reasoning),
+            stopped_by_word.is_some(),
+            client_aborted,
+        );
+        if ended_in_thinking {
+            eprintln!(
+                    "talus: the reply ended inside its thinking with no answer ({out_tokens} tokens generated): nothing to rescue (#1814)"
+                );
+        }
+        if ended_in_thinking && continuations < MAX_THINKING_CONTINUATIONS {
+            continuations += 1;
+            eprintln!(
+                    "talus: continuing the thought: pass {continuations}, closer forced after {out_tokens} tokens (#1814)"
+                );
+            // The pass ends where a turn would have: held bytes flush as if
+            // the turn had ended, and a half-matched stop word starts a clean pass.
+            let held = detok.flush();
+            if !held.is_empty() {
+                for ev in parser.feed(&held) {
+                    let _ = on_event(&ev);
+                    all_events.push(ev);
+                }
+            }
+            for ev in parser.feed(crate::tokenizer::THINK_CLOSE) {
+                let _ = on_event(&ev);
+                all_events.push(ev);
+            }
+            stop_matcher = if prep.stops.is_empty() {
+                None
+            } else {
+                Some(StopMatcher::new(prep.stops.clone()))
+            };
+            call_stops =
+                if prep.stops.is_empty() || !prep.tools.as_ref().is_some_and(|t| !t.is_empty()) {
+                    None
+                } else {
+                    Some(StopMatcher::new(prep.stops.clone()))
+                };
+        } else {
+            // the request ends here: metrics are written once, and the
+            // move-receiver finish() takes the tracker out of its cell;
+            // the dummy it replaces it with is never looked at again.
+            std::mem::replace(
+                &mut tracker,
+                std::cell::RefCell::new(RequestTracker::begin(state, prep.ids.len())),
+            )
+            .into_inner()
+            .finish(&timings, rescued);
+            break;
+        }
+    }
 
     Ok(ChatRunOutput {
         events: all_events,
@@ -4168,6 +4255,7 @@ where
         timings,
         stop_sequence: stopped_by_word,
         ended_inside_thinking: ended_in_thinking,
+        continuations,
     })
 }
 
@@ -4600,6 +4688,13 @@ fn handle_openai_chat(
         if out.ended_inside_thinking {
             body.insert("ended_inside_thinking", JsonValue::from(true));
         }
+        if out.continuations > 0 {
+            // the reply survived a forced thought-closer; say how many it took
+            body.insert(
+                "thinking_continuations",
+                JsonValue::from(out.continuations as u64),
+            );
+        }
         write_json(stream, 200, &body, &[])
     } else {
         write_sse_headers(stream)?;
@@ -4802,6 +4897,12 @@ fn handle_openai_chat(
         }
         if out.ended_inside_thinking {
             last_chunk.insert("ended_inside_thinking", JsonValue::from(true));
+        }
+        if out.continuations > 0 {
+            last_chunk.insert(
+                "thinking_continuations",
+                JsonValue::from(out.continuations as u64),
+            );
         }
         let _ = stream.write_all(format!("data: {}\n\n", last_chunk.to_json_string()).as_bytes());
         let _ = stream.write_all(b"data: [DONE]\n\n");
