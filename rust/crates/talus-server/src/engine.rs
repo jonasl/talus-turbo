@@ -456,6 +456,10 @@ pub struct EngineTimings {
     pub predicted_ms: f64,
     pub draft_n: Option<usize>,
     pub draft_accepted: Option<usize>,
+    /// Which token ended the run: the id a stop decision acted on,
+    /// `None` when generation ended without one (length, pool,
+    /// cancel). #1178's write-back needs exactly this identity.
+    pub stop_token_id: Option<u32>,
     pub finish_reason: String,
     pub truncated: bool,
     /// Vision-tower encode cost in ms for this request, when the engine reported it
@@ -483,6 +487,7 @@ impl Default for EngineTimings {
             draft_n: None,
             draft_accepted: None,
             finish_reason: "stop".to_string(),
+            stop_token_id: None,
             truncated: false,
             vision_ms: None,
         }
@@ -1604,6 +1609,7 @@ impl ScriptedMockEngine {
                             vision_ms: leg.vision_ms,
                             truncated: false,
                             finish_reason: "cancel".to_string(),
+                            stop_token_id: leg.stop_token_id,
                         },
                     ));
                 }
@@ -1635,6 +1641,7 @@ impl ScriptedMockEngine {
                             } else {
                                 "cancel".to_string()
                             },
+                            stop_token_id: leg.stop_token_id,
                         },
                         orig_prompt_len,
                         &mut reused_at_start,
@@ -1669,6 +1676,7 @@ impl ScriptedMockEngine {
                             } else {
                                 leg.finish
                             },
+                            stop_token_id: leg.stop_token_id,
                         },
                         orig_prompt_len,
                         &mut reused_at_start,
@@ -1732,6 +1740,7 @@ impl ScriptedMockEngine {
                     } else {
                         res.finish.clone()
                     },
+                    stop_token_id: leg.stop_token_id,
                 },
                 orig_prompt_len,
                 &mut reused_at_start,
@@ -1778,6 +1787,7 @@ impl ScriptedMockEngine {
             .join(",");
         sink.send(&format!("GEN {max_new}{keys} {csv}"), None)?;
         let mut emitted: Vec<u32> = Vec::new();
+        let mut stop_tok: Option<u32> = None;
         let mut stop_sent = false;
         let mut evicted = false;
         let mut reused = 0usize;
@@ -1849,6 +1859,7 @@ impl ScriptedMockEngine {
                 if (self.tok.is_stop_token(tok) || req.stop_tokens.contains(&tok))
                     && !req.sampling.ignore_eos
                 {
+                    stop_tok.get_or_insert(tok);
                     if !stop_sent {
                         sink.send("STOP", None)?;
                         stop_sent = true;
@@ -1913,6 +1924,7 @@ impl ScriptedMockEngine {
                     } else {
                         finish
                     },
+                    stop_token_id: stop_tok,
                 };
                 if gave_way {
                     return Ok(SoloOutcome::Yielded {
@@ -2410,6 +2422,7 @@ impl Engine for ScriptedMockEngine {
             vision_ms: None,
             finish_reason,
             truncated,
+            stop_token_id: None,
         })
     }
 
@@ -4646,6 +4659,7 @@ impl StdioSubprocessEngine {
         }
 
         let mut reused = 0usize;
+        let mut stop_tok: Option<u32> = None;
         let mut stop_sent = false;
         let mut evicted = false;
         let mut emitted: Vec<u32> = Vec::new();
@@ -4758,6 +4772,7 @@ impl StdioSubprocessEngine {
                     if (self.tok.is_stop_token(tok_id) || req.stop_tokens.contains(&tok_id))
                         && !req.sampling.ignore_eos
                     {
+                        stop_tok.get_or_insert(tok_id);
                         if !stop_sent {
                             if let Ok(mut stdin) = handle.stdin.lock() {
                                 let _ = stdin.write_all(b"STOP\n");
@@ -4844,6 +4859,7 @@ impl StdioSubprocessEngine {
                     } else {
                         finish.clone()
                     },
+                    stop_token_id: stop_tok,
                 };
                 if let (Some(s), Some(n)) = (reserved, yielded) {
                     return Ok(SoloOutcome::Yielded {
@@ -4916,9 +4932,10 @@ impl StdioSubprocessEngine {
             sink,
             groups: self.batch_groups(),
         };
+        let mut stop_tok: Option<u32> = None;
         let is_stop = |t: u32| self.tok.is_stop_token(t) || req.stop_tokens.contains(&t);
         let req_imgs = parse_req_img_keys(req);
-        client.admit_with_imgs(
+        let mut leg = client.admit_with_imgs(
             &cmd,
             frame.as_deref().map(|v| v.as_slice()),
             prompt,
@@ -4930,13 +4947,16 @@ impl StdioSubprocessEngine {
             cancel,
             &mut |t, lp| {
                 if is_stop(t) && !req.sampling.ignore_eos {
+                    stop_tok = Some(t);
                     false // the solo path suppresses the stop token too, and never yields it
                 } else {
                     on_token(t, lp)
                 }
             },
             on_progress,
-        )
+        )?;
+        leg.stop_token_id = stop_tok;
+        Ok(leg)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4966,9 +4986,10 @@ impl StdioSubprocessEngine {
             sink,
             groups: self.batch_groups(),
         };
+        let mut stop_tok: Option<u32> = None;
         let is_stop = |t: u32| self.tok.is_stop_token(t) || req.stop_tokens.contains(&t);
         let req_imgs = parse_req_img_keys(req);
-        client.admit_prefill_with_imgs(
+        let mut leg = client.admit_prefill_with_imgs(
             &cmd,
             frame.as_deref().map(|v| v.as_slice()),
             prompt,
@@ -4978,13 +4999,16 @@ impl StdioSubprocessEngine {
             cancel,
             &mut |t, lp| {
                 if is_stop(t) && !req.sampling.ignore_eos {
+                    stop_tok = Some(t);
                     false
                 } else {
                     on_token(t, lp)
                 }
             },
             on_progress,
-        )
+        )?;
+        leg.stop_token_id = stop_tok;
+        Ok(leg)
     }
 
     /// Read the slot's leg to its `BDONE` and assemble the figures. The pump holds neither
@@ -5009,6 +5033,7 @@ impl StdioSubprocessEngine {
             groups: self.batch_groups(),
         };
         let emitted: Vec<u32> = leg.admission.into_iter().collect();
+        let mut stop_tok: Option<u32> = None;
         let is_stop = |t: u32| self.tok.is_stop_token(t) || req.stop_tokens.contains(&t);
         // server.py's `_may_go_solo`: a slot that finds itself alone ends its window and
         // lets the request continue on the solo path, where the MTP drafts run. Not for
@@ -5038,6 +5063,7 @@ impl StdioSubprocessEngine {
             cancel,
             &mut |t| {
                 if is_stop(t) && !req.sampling.ignore_eos {
+                    stop_tok = Some(t);
                     false
                 } else {
                     on_token(t, None)
@@ -5046,7 +5072,9 @@ impl StdioSubprocessEngine {
             pull_back.as_deref(),
             pull_immediately,
         )?;
-        let timings = self.slot_timings(&leg, res.produced, res.decode_ms, &res.finish, cancel)?;
+        let mut timings =
+            self.slot_timings(&leg, res.produced, res.decode_ms, &res.finish, cancel)?;
+        timings.stop_token_id = stop_tok;
         // The hand-over reads as one only if the engine ended the window the pull-back
         // asked for: a `cancel` the consumer did not cause, with the request unspent.
         if res.pulled_back
@@ -5102,6 +5130,7 @@ impl StdioSubprocessEngine {
             } else {
                 finish.to_string()
             },
+            stop_token_id: leg.stop_token_id,
         })
     }
 
@@ -6354,6 +6383,7 @@ mod solo_policy_tests {
             vision_ms: None,
             truncated: finish == "pool",
             finish_reason: finish.to_string(),
+            stop_token_id: None,
         }
     }
 

@@ -2144,6 +2144,7 @@ impl talus_server::Engine for Q36HttpServerEngine {
             finish_reason: ds.finish.to_string(),
             truncated: ds.finish == "pool",
             vision_ms: writer.vms,
+            stop_token_id: None,
         })
     }
 }

@@ -78,6 +78,9 @@ pub(crate) struct Leg {
     /// `None` when no tower ran for the leg or the engine predates the field.
     pub(crate) vision_ms: Option<f64>,
     /// The finish word of the admission's `DONE` line (`stop`/`length`/`cancel`/`nonfinite`/empty).
+    /// The token id a stop decision acted on for this leg; `None` when the
+    /// leg ended for another reason. Mirrors `EngineTimings::stop_token_id`.
+    pub(crate) stop_token_id: Option<u32>,
     pub(crate) finish: String,
     /// The prompt read gave way (`BYIELD` -> `YIELDED`, server.py's #656): the engine
     /// stopped the read at this many tokens and keeps the part read in the slot - which
@@ -205,6 +208,7 @@ impl<'a> BatchClient<'a> {
             let written_at = Instant::now();
             let mut answered = false;
             let mut leg = Leg {
+                stop_token_id: None,
                 slot,
                 ..Default::default()
             };
@@ -435,6 +439,7 @@ impl<'a> BatchClient<'a> {
             let written_at = Instant::now();
             let mut answered = false;
             let mut leg = Leg {
+                stop_token_id: None,
                 slot,
                 ..Default::default()
             };
