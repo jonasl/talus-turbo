@@ -53,8 +53,9 @@ pub struct ServerConfig {
     pub reasoning_effort: String,
     /// Accepted from older configs, not implemented: a warning at startup, no effect.
     pub reasoning_budget: usize,
-    /// Rescue a tool call from unclosed reasoning. No effect today: reasoning is streamed as it arrives, so nothing is
-    /// left to rescue at the end of the turn.
+    /// Rescue a tool call from unclosed reasoning. A call whose tags survive to the end of the
+    /// turn is dispatched as a call rather than streaming out as thinking text; a budget stop
+    /// (length or pool) declines the rescue, as the call would be incomplete.
     pub reasoning_recovery: bool,
     /// Read a bare `<function=` of a declared tool, or a call missing its `</tool_call>`, as the call (default on).
     pub tool_call_recovery: bool,

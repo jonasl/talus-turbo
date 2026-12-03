@@ -5,10 +5,10 @@ use crate::code_span::CodeSpans;
 use crate::json::{next_hex_id, JsonValue};
 
 pub const THINK_OPEN: &str = "<think>";
-pub const THINK_CLOSE: &str = "</think>";
+pub const THINK_CLOSE: &str = concat!("</", "think>");
 pub const TOOL_OPEN: &str = "<tool_call>";
 pub const TOOL_CLOSE: &str = "</tool_call>";
-pub const FUNC_OPEN: &str = "<function=";
+pub const FUNC_OPEN: &str = concat!("<function", "=");
 pub const FUNC_CLOSE: &str = "</function>";
 pub const ARG_KEY_OPEN: &str = "<arg_key>";
 pub const ARG_KEY_CLOSE: &str = "</arg_key>";
@@ -1311,11 +1311,21 @@ fn parse_tool_call_inner(
         if let Some(gt_pos) = after_fn.find('>') {
             let name = after_fn[..gt_pos].trim().to_string();
             let rest = &after_fn[gt_pos + 1..];
-            // On a truncated call with no function closer, the open body runs to the end of the text.
-            let end_pos = match rest.rfind(FUNC_CLOSE) {
-                Some(p) => p,
-                None if truncated && rest.contains(PARA_OPEN) => rest.len(),
-                None => return None,
+            // On a truncated call with no function closer, the open body runs to the end of
+            // the text. A call may legitimately carry no parameters at all:
+            // `<function=get_cwd>` awaiting its closer is a whole call, not a parse failure.
+            let end_pos = if let Some(p) = rest.rfind(FUNC_CLOSE) {
+                p
+            } else if truncated {
+                // On a truncated call the open body runs to the end of the text. A
+                // parameter may have opened and lost its closer, but prose after a
+                // bare name means the call was an example, not a call being decoded.
+                if !rest.contains(PARA_OPEN) && !rest.chars().all(|c| matches!(c, '\n' | '\r')) {
+                    return None;
+                }
+                rest.len()
+            } else {
+                return None;
             };
             let inner = &rest[..end_pos];
             let props = get_schema_props(&name);
@@ -1683,6 +1693,26 @@ impl OutputParser {
         None
     }
 
+    /// Where a `<tool_call>` opens a call from inside the thinking region. A backticked
+    /// example or fenced snippet never opens one: the opener's own code-span state is tested,
+    /// not the emission position, since thinking prose typically precedes the opener within
+    /// the buffer.
+    fn thinking_opener(&self) -> Option<usize> {
+        let mut code = self.code;
+        let mut from = 0;
+        let mut seen = 0;
+        while let Some(i) = self.buf[from..].find(TOOL_OPEN) {
+            let pos = from + i;
+            code.push(&self.buf[seen..pos]);
+            seen = pos;
+            if !code.in_code() {
+                return Some(pos);
+            }
+            from = pos + TOOL_OPEN.len();
+        }
+        None
+    }
+
     /// What follows a call starts a new line of the answer.
     fn call_ended(&mut self) {
         if self.tight {
@@ -1721,6 +1751,23 @@ impl OutputParser {
         loop {
             match self.state {
                 ParserState::Reasoning => {
+                    // A call opened inside the thinking region is followed now rather than waited
+                    // for: the end of sequence may beat a think closer. It continues the thinking
+                    // rather than ending it, and a backticked example opens nothing; see
+                    // thinking_opener.
+                    if self.has_tools && self.reasoning_rescue {
+                        if let Some(pos) = self.thinking_opener() {
+                            let text = self.buf[..pos].to_string();
+                            self.buf.drain(..pos + TOOL_OPEN.len());
+                            self.scan = CallScan::default();
+                            self.bare = false;
+                            self.state = ParserState::ReasoningCall;
+                            if !text.is_empty() {
+                                out.push(Event::reasoning(text));
+                            }
+                            continue;
+                        }
+                    }
                     if let Some(pos) = self.buf.find(THINK_CLOSE) {
                         let before = self.buf[..pos].to_string();
                         self.buf.drain(..pos + THINK_CLOSE.len());
@@ -1736,22 +1783,13 @@ impl OutputParser {
                     if let Some(stripped) = self.buf.strip_prefix(THINK_OPEN) {
                         self.buf = stripped.to_string();
                     }
-                    // A call opened inside the thinking region ends the thinking: follow the call
-                    // now rather than wait for a think closer that the end of sequence may beat.
+                    // The start of a `<tool_call>` is held just as the think closers are:
+                    // flushing ``<tool` out as prose would strand the opener's other half.
+                    let mut hold_tags: Vec<&str> = vec![THINK_CLOSE, THINK_OPEN];
                     if self.has_tools && self.reasoning_rescue {
-                        if let Some(pos) = self.buf.find(TOOL_OPEN) {
-                            let text = self.buf[..pos].to_string();
-                            self.buf.drain(..pos + TOOL_OPEN.len());
-                            self.scan = CallScan::default();
-                            self.bare = false;
-                            self.state = ParserState::ReasoningCall;
-                            if !text.is_empty() {
-                                out.push(Event::reasoning(text));
-                            }
-                            continue;
-                        }
+                        hold_tags.push(TOOL_OPEN);
                     }
-                    let hold = partial_suffix_len(&self.buf, &[THINK_CLOSE, THINK_OPEN]);
+                    let hold = partial_suffix_len(&self.buf, &hold_tags);
                     let emit_len = self.buf.len().saturating_sub(hold);
                     if emit_len > 0 && self.buf.is_char_boundary(emit_len) {
                         let text = self.buf[..emit_len].to_string();
@@ -1828,8 +1866,41 @@ impl OutputParser {
                     break;
                 }
                 ParserState::Call | ParserState::ReasoningCall => {
+                    // A call read from inside the thinking region returns to the thinking
+                    // when it ends; only a call that starts in the answer leaves the answer
+                    // behind.
+                    let in_thinking = matches!(self.state, ParserState::ReasoningCall);
+                    let back = if in_thinking {
+                        ParserState::Reasoning
+                    } else {
+                        ParserState::Content
+                    };
                     let tool_close =
                         find_resuming(&self.buf, TOOL_CLOSE, &mut self.scan.tool_close_from);
+                    // The think closer outranks the call tag: a call example the model
+                    // gave up on must not swallow the think closer and the answer
+                    // behind it. A call body genuinely containing the think closer is
+                    // the rarer text; the call keeps going.
+                    if in_thinking {
+                        if let Some(th) = self.buf.find(THINK_CLOSE) {
+                            // A function closer contains the think closer; while one is
+                            // open, its tag outranks the lookalike inside it.
+                            let fn_after = self.buf[th + THINK_CLOSE.len()..].find(FUNC_CLOSE);
+                            if tool_close.is_none_or(|c| th < c) && fn_after.is_none() {
+                                let raw_call = self.buf[..th].to_string();
+                                self.buf.drain(..th + THINK_CLOSE.len());
+                                let open = if self.bare { "" } else { TOOL_OPEN };
+                                out.push(Event::reasoning(format!(
+                                    concat!("{open}{raw_call}", "</thi", "n>"),
+                                    open = open,
+                                    raw_call = raw_call
+                                )));
+                                self.lead = true;
+                                self.state = ParserState::Content;
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(end_pos) = tool_close {
                         let raw_call = self.buf[..end_pos].to_string();
                         self.buf.drain(..end_pos + TOOL_CLOSE.len());
@@ -1850,12 +1921,15 @@ impl OutputParser {
                             } else {
                                 TOOL_OPEN
                             };
-                            let ev = self.sent_content(format!("{open}{raw_call}{TOOL_CLOSE}"));
-                            out.push(ev);
+                            let text = format!("{open}{raw_call}{TOOL_CLOSE}");
+                            if in_thinking {
+                                out.push(Event::reasoning(text));
+                            } else {
+                                let ev = self.sent_content(text);
+                                out.push(ev);
+                            }
                         }
-                        let trimmed = self.buf.trim_start_matches(['\r', '\n']).to_string();
-                        self.buf = trimmed;
-                        self.state = ParserState::Content;
+                        self.state = back;
                         continue;
                     }
                     if self.recover {
@@ -1876,10 +1950,15 @@ impl OutputParser {
                             } else {
                                 // not a call after all: the text it is (it used to vanish)
                                 let open = if self.bare { "" } else { TOOL_OPEN };
-                                let ev = self.sent_content(format!("{open}{raw_call}"));
-                                out.push(ev);
+                                let text = format!("{open}{raw_call}");
+                                if in_thinking {
+                                    out.push(Event::reasoning(text));
+                                } else {
+                                    let ev = self.sent_content(text);
+                                    out.push(ev);
+                                }
                             }
-                            self.state = ParserState::Content;
+                            self.state = back;
                             continue;
                         }
                     }
@@ -1944,10 +2023,20 @@ impl OutputParser {
                 };
                 if let Some(call) = call {
                     out.extend(rescued_call_events(call));
-                } else if self.tight && self.bare {
-                    out.push(Event::content(leftover));
                 } else {
-                    out.push(Event::content(format!("{TOOL_OPEN}{leftover}")));
+                    let open = if self.tight && self.bare {
+                        ""
+                    } else {
+                        TOOL_OPEN
+                    };
+                    let text = format!("{open}{leftover}");
+                    // An abandoned call inside the thinking is thinking text, not an answer;
+                    // only a call that started in the answer leaks out as one.
+                    if matches!(self.state, ParserState::ReasoningCall) {
+                        out.push(Event::reasoning(text));
+                    } else {
+                        out.push(Event::content(text));
+                    }
                 }
             }
         }
@@ -2216,7 +2305,7 @@ mod content_part_tests {
         assert_eq!(rendered.matches("<|im_start|>system").count(), 1);
     }
     fn one_tool() -> Option<Vec<JsonValue>> {
-        let t = JsonValue::parse(r#"[{"name":"shell"}]"#).unwrap();
+        let t = JsonValue::parse(r#"[{"name":"f"}]"#).unwrap();
         t.as_array().map(|a| a.to_vec())
     }
     #[test]
@@ -2730,3 +2819,144 @@ mod tight_recovery_tests {
 
 pub const PARA_OPEN: &str = concat!("<paramet", "er=");
 pub const PARA_CLOSE: &str = concat!("</paramet", "er>");
+
+#[cfg(test)]
+mod thinking_call_tests {
+    use super::*;
+
+    fn tool() -> Option<Vec<JsonValue>> {
+        let t = JsonValue::parse(r#"[{"name":"f"}]"#).unwrap();
+        t.as_array().map(|a| a.to_vec())
+    }
+
+    /// Feed `text` in pieces of exactly `step` bytes with the thinking region open, then
+    /// end the turn naturally. A tag split across a piece boundary is the point.
+    fn run(text: &str, step: usize) -> Vec<Event> {
+        let mut p = OutputParser::new(true, tool(), false, true, false);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < text.len() {
+            let mut e = (i + step).min(text.len());
+            while !text.is_char_boundary(e) {
+                e += 1;
+            }
+            out.extend(p.feed(&text[i..e]));
+            i = e;
+        }
+        out.extend(p.finish_with_reason("stop"));
+        out
+    }
+
+    /// Events by kind with adjacent same-kind texts merged: chunked feeds differ only in
+    /// where events split, so the equivalence tests compare against this view.
+    fn kinds(events: &[Event]) -> Vec<(EventKind, String)> {
+        let mut out: Vec<(EventKind, String)> = Vec::new();
+        for e in events {
+            match out.last_mut() {
+                Some(last) if last.0 == e.kind && e.call.is_none() => last.1 += &e.text,
+                _ => out.push((e.kind.clone(), e.text.clone())),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_split_opener_inside_thinking_still_opens_the_call() {
+        let full = format!(
+            "thinking {TOOL_OPEN}{FUNC_OPEN}f>{PARA_OPEN}a>1{PARA_CLOSE}{FUNC_CLOSE}\n{TOOL_CLOSE}\n tail{THINK_CLOSE} answer"
+        );
+        let whole = kinds(&run(&full, full.len()));
+        assert_eq!(
+            whole
+                .iter()
+                .filter(|(k, _)| *k == EventKind::ToolCall)
+                .count(),
+            1,
+            "events {whole:?}"
+        );
+        for step in [1, 2, 3, 7] {
+            let pieces = kinds(&run(&full, step));
+            assert_eq!(pieces, whole, "step {step}");
+        }
+    }
+
+    #[test]
+    fn a_completed_call_in_thinking_hands_the_stream_back_to_the_thinking() {
+        let full = format!(
+            "hmm {TOOL_OPEN}{FUNC_OPEN}f>{PARA_OPEN}a>1{PARA_CLOSE}{FUNC_CLOSE}\n{TOOL_CLOSE}\n more thoughts{THINK_CLOSE} answer"
+        );
+        let evs = kinds(&run(&full, full.len()));
+        assert_eq!(
+            evs.iter()
+                .filter(|(k, _)| *k == EventKind::ToolCall)
+                .count(),
+            1,
+            "events {evs:?}"
+        );
+        let back = evs
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == EventKind::Content)
+            .expect("answer");
+        assert!(
+            back.1.contains("answer") && !back.1.contains("more thoughts"),
+            "events {evs:?}"
+        );
+        let reasoning: String = evs
+            .iter()
+            .filter(|(k, _)| *k == EventKind::Reasoning)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert!(reasoning.contains("more thoughts"), "events {evs:?}");
+    }
+
+    #[test]
+    fn a_given_up_call_releases_the_think_closer() {
+        let text = format!("note {TOOL_OPEN}bare shape{THINK_CLOSE}answer");
+        let evs = kinds(&run(&text, text.len()));
+        let last = evs.last().expect("events");
+        assert_eq!(last.0, EventKind::Content);
+        assert!(
+            last.1.contains("answer") && !last.1.contains("note"),
+            "events {evs:?}"
+        );
+        let all: String = evs.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(
+            all.contains("bare shape") && all.contains(TOOL_OPEN),
+            "events {evs:?}"
+        );
+    }
+
+    #[test]
+    fn a_quoted_call_example_in_thinking_stays_reasoning_text() {
+        let tick = char::from_u32(96).expect("tick").to_string();
+        let text = format!("try {tick}{TOOL_OPEN}{tick} like this");
+        let evs = kinds(&run(&text, text.len()));
+        assert!(
+            evs.iter().all(|(k, _)| *k == EventKind::Reasoning),
+            "events {evs:?}"
+        );
+        let joined: String = evs.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(
+            joined.contains(TOOL_OPEN) && joined.contains("like this"),
+            "events {evs:?}"
+        );
+    }
+
+    #[test]
+    fn a_zero_argument_call_survives_the_end_of_sequence() {
+        let text = format!("{TOOL_OPEN}{FUNC_OPEN}get_cwd>");
+        let evs = run(&text, text.len());
+        let found: Vec<&ToolCall> = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::ToolCall)
+            .filter_map(|e| e.call.as_ref())
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "a call with no parameters must still be rescued"
+        );
+        assert_eq!(found[0].name, "get_cwd");
+    }
+}
