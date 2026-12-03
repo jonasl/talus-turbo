@@ -13,18 +13,28 @@ use talus_server::json::JsonValue;
 use talus_server::server::{ServerHandle, ServiceState, TalusServer};
 use talus_server::tokenizer::ByteTokenizer;
 
-fn http(port: u16, body: &str) -> (u16, JsonValue) {
+fn http_req(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let req = match body {
+        Some(b) => format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        ),
+        None => format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    };
     s.write_all(req.as_bytes()).unwrap();
     let mut resp = String::new();
     s.read_to_string(&mut resp).unwrap();
     let code = resp.split_whitespace().nth(1).unwrap().parse().unwrap();
     let (_head, payload) = resp.split_once("\r\n\r\n").unwrap();
-    (code, JsonValue::parse(payload).unwrap_or(JsonValue::Null))
+    (code, payload.to_string())
+}
+
+fn http(port: u16, body: &str) -> (u16, JsonValue) {
+    let (code, payload) = http_req(port, "POST", "/v1/chat/completions", Some(body));
+    (code, JsonValue::parse(&payload).unwrap_or(JsonValue::Null))
 }
 
 fn start_with_engine(
@@ -273,4 +283,105 @@ fn client_stop_word_is_not_overridden_by_think_repair() {
     assert_eq!(code, 200, "{body:?}");
     assert_eq!(message(&body, "content"), "Hello ", "{body:?}");
     assert_eq!(body.get_usize("thinking_continuations"), None, "{body:?}");
+}
+
+/// #1814 / #1886 telemetry lands in `/metrics`, `/metrics?format=prometheus`,
+/// and `/metrics/prometheus`.
+#[test]
+fn metrics_record_ended_inside_thinking_swaps_writes_and_continuations() {
+    let srv = start(
+        true,
+        vec![
+            "Computing:\n```\n</think>".to_string(),
+            "\n```\nMarker: `<|im_end|>".to_string(),
+            "` done.</think>\n\n42".to_string(),
+            "Thinking it over.<|im_end|>".to_string(),
+            "<|im_end|>".to_string(),
+            "<|im_end|>".to_string(),
+        ],
+    );
+    let (code, _) = http(srv.port(), THINKING);
+    assert_eq!(code, 200);
+    let (code, capped) = http(srv.port(), THINKING);
+    assert_eq!(code, 200);
+    assert_eq!(capped.get_bool("ended_inside_thinking"), Some(true));
+    assert_eq!(capped.get_usize("thinking_continuations"), Some(2));
+
+    let (mcode, mraw) = http_req(srv.port(), "GET", "/metrics", None);
+    assert_eq!(mcode, 200);
+    let metrics = JsonValue::parse(&mraw).unwrap();
+    let totals = metrics.get("totals").unwrap();
+    assert_eq!(totals.get_u64("ended_inside_thinking"), Some(4));
+    assert_eq!(totals.get_u64("think_repair_swaps"), Some(1));
+    assert_eq!(totals.get_u64("think_repair_writes"), Some(1));
+    assert_eq!(totals.get_u64("thinking_continuations"), Some(2));
+
+    for path in ["/metrics?format=prometheus", "/metrics/prometheus"] {
+        let (pcode, praw) = http_req(srv.port(), "GET", path, None);
+        assert_eq!(pcode, 200, "{path}");
+        assert!(
+            praw.contains("strata:totals_ended_inside_thinking_total")
+                && praw.contains("strata:totals_think_repair_swaps_total")
+                && praw.contains("strata:totals_think_repair_writes_total")
+                && praw.contains("strata:totals_thinking_continuations_total"),
+            "{path}: {praw}"
+        );
+    }
+}
+
+/// `/v1/responses` and `/v1/messages` (sync and streaming) expose
+/// `ended_inside_thinking` and `thinking_continuations` just like chat completions.
+#[test]
+fn responses_and_messages_expose_thinking_metadata() {
+    // 1. /v1/responses non-streaming and streaming (forced continuation -> answer)
+    let srv = start(true, death_scripts());
+    let r_req = r#"{"model": "think-repair", "input": "answer me", "max_output_tokens": 200}"#;
+    let (code, r_raw) = http_req(srv.port(), "POST", "/v1/responses", Some(r_req));
+    assert_eq!(code, 200, "{r_raw}");
+    let r_json = JsonValue::parse(&r_raw).unwrap();
+    assert_eq!(
+        r_json.get_usize("thinking_continuations"),
+        Some(1),
+        "{r_raw}"
+    );
+    assert_eq!(r_json.get_bool("ended_inside_thinking"), None, "{r_raw}");
+
+    let srv_s = start(
+        true,
+        vec!["Stuck.<|im_end|>".to_string(), "<|im_end|>".to_string()],
+    );
+    let r_stream = r#"{"model": "think-repair", "input": "answer me", "max_output_tokens": 200, "stream": true}"#;
+    let (code, s_raw) = http_req(srv_s.port(), "POST", "/v1/responses", Some(r_stream));
+    assert_eq!(code, 200, "{s_raw}");
+    assert!(
+        s_raw.contains(r#""ended_inside_thinking": true"#)
+            && s_raw.contains(r#""thinking_continuations": 2"#),
+        "{s_raw}"
+    );
+
+    // 2. /v1/messages non-streaming and streaming
+    let srv_m = start(true, death_scripts());
+    let m_req = r#"{"model": "think-repair", "messages": [{"role": "user", "content": "answer me"}], "max_tokens": 200, "thinking": {"type": "enabled"}}"#;
+    let (code, m_raw) = http_req(srv_m.port(), "POST", "/v1/messages", Some(m_req));
+    assert_eq!(code, 200, "{m_raw}");
+    let m_json = JsonValue::parse(&m_raw).unwrap();
+    assert_eq!(
+        m_json.get_usize("thinking_continuations"),
+        Some(1),
+        "{m_raw}"
+    );
+    assert_eq!(m_json.get_bool("ended_inside_thinking"), None, "{m_raw}");
+
+    let srv_ms = start(
+        true,
+        vec!["Stuck.<|im_end|>".to_string(), "<|im_end|>".to_string()],
+    );
+    let m_stream = r#"{"model": "think-repair", "messages": [{"role": "user", "content": "answer me"}], "max_tokens": 200, "thinking": {"type": "enabled"}, "stream": true}"#;
+    let (code, ms_raw) = http_req(srv_ms.port(), "POST", "/v1/messages", Some(m_stream));
+    assert_eq!(code, 200, "{ms_raw}");
+    assert!(
+        ms_raw.contains(r#""ended_inside_thinking": true"#)
+            && ms_raw.contains(r#""thinking_continuations": 2"#),
+        "{ms_raw}"
+    );
 }

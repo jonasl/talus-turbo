@@ -51,6 +51,10 @@ pub struct MetricsState {
     pub drafts_accepted_total: u64,
     pub reasoning_recoveries_total: u64,
     pub tool_calls_from_reasoning_total: u64,
+    pub ended_inside_thinking_total: u64,
+    pub think_repair_swaps_total: u64,
+    pub think_repair_writes_total: u64,
+    pub thinking_continuations_total: u64,
     pub last_prompt_tokens: usize,
     pub last_generated_tokens: usize,
     pub last_timings: Option<EngineTimings>,
@@ -271,6 +275,10 @@ impl ServiceState {
             drafts_accepted_total: m.drafts_accepted_total,
             reasoning_recoveries_total: m.reasoning_recoveries_total,
             tool_calls_from_reasoning_total: m.tool_calls_from_reasoning_total,
+            ended_inside_thinking_total: m.ended_inside_thinking_total,
+            think_repair_swaps_total: m.think_repair_swaps_total,
+            think_repair_writes_total: m.think_repair_writes_total,
+            thinking_continuations_total: m.thinking_continuations_total,
             histograms: m.histograms.clone(),
         }
     }
@@ -346,6 +354,22 @@ impl ServiceState {
                     ("decode_ms", JsonValue::from(m.decode_ms_total)),
                     ("drafts_offered", JsonValue::from(m.drafts_offered_total)),
                     ("drafts_accepted", JsonValue::from(m.drafts_accepted_total)),
+                    (
+                        "ended_inside_thinking",
+                        JsonValue::from(m.ended_inside_thinking_total),
+                    ),
+                    (
+                        "think_repair_swaps",
+                        JsonValue::from(m.think_repair_swaps_total),
+                    ),
+                    (
+                        "think_repair_writes",
+                        JsonValue::from(m.think_repair_writes_total),
+                    ),
+                    (
+                        "thinking_continuations",
+                        JsonValue::from(m.thinking_continuations_total),
+                    ),
                 ]),
             ),
             (
@@ -2871,6 +2895,14 @@ fn parse_prompt_ids(
     Err("prompt must be a string or array of token IDs".to_string())
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ThinkingTelemetry {
+    ended_inside_thinking: u64,
+    swaps: u64,
+    writes: u64,
+    continuations: u64,
+}
+
 struct RequestTracker<'a> {
     state: &'a ServiceState,
     start: Instant,
@@ -2904,6 +2936,15 @@ impl<'a> RequestTracker<'a> {
     }
 
     fn finish(self, timings: &EngineTimings, rescued_tool_calls: u64) {
+        self.finish_with_thinking(timings, rescued_tool_calls, ThinkingTelemetry::default());
+    }
+
+    fn finish_with_thinking(
+        self,
+        timings: &EngineTimings,
+        rescued_tool_calls: u64,
+        thinking: ThinkingTelemetry,
+    ) {
         let e2e_s = self.start.elapsed().as_secs_f64();
         let ttft_s = self
             .first_token_at
@@ -2925,6 +2966,10 @@ impl<'a> RequestTracker<'a> {
             m.drafts_accepted_total += a as u64;
         }
         m.tool_calls_from_reasoning_total += rescued_tool_calls;
+        m.ended_inside_thinking_total += thinking.ended_inside_thinking;
+        m.think_repair_swaps_total += thinking.swaps;
+        m.think_repair_writes_total += thinking.writes;
+        m.thinking_continuations_total += thinking.continuations;
         m.last_prompt_tokens = self.prompt_tokens;
         m.last_generated_tokens = timings.predicted_n;
         m.last_timings = Some(timings.clone());
@@ -2959,6 +3004,15 @@ impl<'a> RequestTracker<'a> {
         ]);
         if let Some(v) = timings.vision_ms {
             h.insert("vision_ms", JsonValue::from(EngineTimings::round1(v)));
+        }
+        if thinking.ended_inside_thinking > 0 {
+            h.insert("ended_inside_thinking", JsonValue::from(true));
+        }
+        if thinking.continuations > 0 {
+            h.insert(
+                "thinking_continuations",
+                JsonValue::from(thinking.continuations),
+            );
         }
         m.history.push(h);
         if m.history.len() > 100 {
@@ -4051,6 +4105,7 @@ where
     let mut pass_req = gen_req.clone();
     let mut continuations = 0usize;
     let mut end_passes = 0usize;
+    let mut ended_inside_thinking_events = 0u64;
     // #1840/#1178/#1886 repair state: swaps count across the request's passes,
     // write-backs share the end-of-pass cap with #1814's forced continuations.
     let mut guard_swaps = 0usize;
@@ -4321,6 +4376,7 @@ where
             client_aborted,
         );
         if ended_in_thinking {
+            ended_inside_thinking_events += 1;
             eprintln!(
                     "talus: the reply ended inside its thinking with no answer ({out_tokens} tokens generated): nothing to rescue (#1814)"
                 );
@@ -4423,12 +4479,18 @@ where
                 }
             }
             if client_aborted {
+                let tt = ThinkingTelemetry {
+                    ended_inside_thinking: ended_inside_thinking_events,
+                    swaps: guard_swaps as u64,
+                    writes: marker_writes as u64,
+                    continuations: continuations as u64,
+                };
                 std::mem::replace(
                     &mut tracker,
                     std::cell::RefCell::new(RequestTracker::begin(state, prep.ids.len())),
                 )
                 .into_inner()
-                .finish(&timings, rescued);
+                .finish_with_thinking(&timings, rescued, tt);
                 break;
             }
             stop_matcher = if prep.stops.is_empty() {
@@ -4440,12 +4502,18 @@ where
             // the request ends here: metrics are written once, and the
             // move-receiver finish() takes the tracker out of its cell;
             // the dummy it replaces it with is never looked at again.
+            let tt = ThinkingTelemetry {
+                ended_inside_thinking: ended_inside_thinking_events,
+                swaps: guard_swaps as u64,
+                writes: marker_writes as u64,
+                continuations: continuations as u64,
+            };
             std::mem::replace(
                 &mut tracker,
                 std::cell::RefCell::new(RequestTracker::begin(state, prep.ids.len())),
             )
             .into_inner()
-            .finish(&timings, rescued);
+            .finish_with_thinking(&timings, rescued, tt);
             break;
         }
     }
@@ -5195,10 +5263,19 @@ fn handle_responses(
             out.timings.cache_n,
             out.reasoning_tokens,
         ));
-        let Some(resp_obj) = collect_responses(&all_sse) else {
+        let Some(mut resp_obj) = collect_responses(&all_sse) else {
             let body = responses_error_body("empty response", "server_error", None, None);
             return write_json(stream, 500, &body, &[]);
         };
+        if out.ended_inside_thinking {
+            resp_obj.insert("ended_inside_thinking", JsonValue::from(true));
+        }
+        if out.continuations > 0 {
+            resp_obj.insert(
+                "thinking_continuations",
+                JsonValue::from(out.continuations as u64),
+            );
+        }
         write_json(stream, 200, &resp_obj, &[])
     } else {
         write_sse_headers(stream)?;
@@ -5241,12 +5318,28 @@ fn handle_responses(
             return Ok(());
         }
 
-        for ev in asm.finish(
+        for mut ev in asm.finish(
             &out.timings.finish_reason,
             out.completion_tokens,
             out.timings.cache_n,
             out.reasoning_tokens,
         ) {
+            if matches!(
+                ev.get_str("type"),
+                Some("response.completed" | "response.incomplete")
+            ) {
+                if let Some(resp) = ev.get_mut("response") {
+                    if out.ended_inside_thinking {
+                        resp.insert("ended_inside_thinking", JsonValue::from(true));
+                    }
+                    if out.continuations > 0 {
+                        resp.insert(
+                            "thinking_continuations",
+                            JsonValue::from(out.continuations as u64),
+                        );
+                    }
+                }
+            }
             if !write_ev(stream, &ev) {
                 break;
             }
@@ -5597,30 +5690,37 @@ fn handle_anthropic_messages(
     };
 
     let reused = out.timings.cache_n.min(prompt_len.saturating_sub(1));
-    tail_events.push((
-        "message_delta".to_string(),
-        JsonValue::obj(vec![
-            ("type", JsonValue::from("message_delta")),
-            (
-                "delta",
-                JsonValue::obj(vec![
-                    ("stop_reason", JsonValue::from(stop_reason)),
-                    (
-                        "stop_sequence",
-                        JsonValue::from(out.stop_sequence.as_deref()),
-                    ),
-                ]),
-            ),
-            (
-                "usage",
-                JsonValue::obj(vec![
-                    ("input_tokens", JsonValue::from(prompt_len - reused)),
-                    ("cache_read_input_tokens", JsonValue::from(reused)),
-                    ("output_tokens", JsonValue::from(out.completion_tokens)),
-                ]),
-            ),
-        ]),
-    ));
+    let mut msg_delta = JsonValue::obj(vec![
+        ("type", JsonValue::from("message_delta")),
+        (
+            "delta",
+            JsonValue::obj(vec![
+                ("stop_reason", JsonValue::from(stop_reason)),
+                (
+                    "stop_sequence",
+                    JsonValue::from(out.stop_sequence.as_deref()),
+                ),
+            ]),
+        ),
+        (
+            "usage",
+            JsonValue::obj(vec![
+                ("input_tokens", JsonValue::from(prompt_len - reused)),
+                ("cache_read_input_tokens", JsonValue::from(reused)),
+                ("output_tokens", JsonValue::from(out.completion_tokens)),
+            ]),
+        ),
+    ]);
+    if out.ended_inside_thinking {
+        msg_delta.insert("ended_inside_thinking", JsonValue::from(true));
+    }
+    if out.continuations > 0 {
+        msg_delta.insert(
+            "thinking_continuations",
+            JsonValue::from(out.continuations as u64),
+        );
+    }
+    tail_events.push(("message_delta".to_string(), msg_delta));
     tail_events.push((
         "message_stop".to_string(),
         JsonValue::obj(vec![("type", JsonValue::from("message_stop"))]),
@@ -5711,6 +5811,12 @@ fn anthropic_collect(events: &[(String, JsonValue)]) -> JsonValue {
                         cur_usage.insert(k.clone(), v.clone());
                     }
                     msg.insert("usage", cur_usage);
+                }
+                if e.get_bool("ended_inside_thinking") == Some(true) {
+                    msg.insert("ended_inside_thinking", JsonValue::from(true));
+                }
+                if let Some(c) = e.get_u64("thinking_continuations") {
+                    msg.insert("thinking_continuations", JsonValue::from(c));
                 }
             }
             _ => {}

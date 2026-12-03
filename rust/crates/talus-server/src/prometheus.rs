@@ -110,6 +110,10 @@ pub struct PrometheusSnapshot {
     pub drafts_accepted_total: u64,
     pub reasoning_recoveries_total: u64,
     pub tool_calls_from_reasoning_total: u64,
+    pub ended_inside_thinking_total: u64,
+    pub think_repair_swaps_total: u64,
+    pub think_repair_writes_total: u64,
+    pub thinking_continuations_total: u64,
     pub histograms: LatencyHistograms,
 }
 
@@ -358,6 +362,46 @@ pub fn render_prometheus(snap: &PrometheusSnapshot) -> String {
     );
     metric(
         &mut out,
+        "strata:totals_ended_inside_thinking_total",
+        "counter",
+        "Ends inside thinking with no answer (totals.ended_inside_thinking).",
+        &[format!(
+            "strata:totals_ended_inside_thinking_total{{model_name=\"{m}\"}} {}",
+            snap.ended_inside_thinking_total
+        )],
+    );
+    metric(
+        &mut out,
+        "strata:totals_think_repair_swaps_total",
+        "counter",
+        "Mid-pass </think> token swaps inside code spans or content (totals.think_repair_swaps).",
+        &[format!(
+            "strata:totals_think_repair_swaps_total{{model_name=\"{m}\"}} {}",
+            snap.think_repair_swaps_total
+        )],
+    );
+    metric(
+        &mut out,
+        "strata:totals_think_repair_writes_total",
+        "counter",
+        "Open-thought stop-token write-backs inside code spans (totals.think_repair_writes).",
+        &[format!(
+            "strata:totals_think_repair_writes_total{{model_name=\"{m}\"}} {}",
+            snap.think_repair_writes_total
+        )],
+    );
+    metric(
+        &mut out,
+        "strata:totals_thinking_continuations_total",
+        "counter",
+        "Forced thinking-closer continuations (#1814, totals.thinking_continuations).",
+        &[format!(
+            "strata:totals_thinking_continuations_total{{model_name=\"{m}\"}} {}",
+            snap.thinking_continuations_total
+        )],
+    );
+    metric(
+        &mut out,
         "talus:engine_crashes_total",
         "counter",
         "Engine processes that exited on their own.",
@@ -479,6 +523,30 @@ pub fn render_llamacpp_prometheus(snap: &PrometheusSnapshot) -> String {
             "counter",
             "Speculative draft tokens accepted",
             snap.drafts_accepted_total.to_string(),
+        ),
+        (
+            "strata:totals_ended_inside_thinking_total",
+            "counter",
+            "Ends inside thinking with no answer (totals.ended_inside_thinking)",
+            snap.ended_inside_thinking_total.to_string(),
+        ),
+        (
+            "strata:totals_think_repair_swaps_total",
+            "counter",
+            "Mid-pass </think> token swaps (totals.think_repair_swaps)",
+            snap.think_repair_swaps_total.to_string(),
+        ),
+        (
+            "strata:totals_think_repair_writes_total",
+            "counter",
+            "Open-thought stop-token write-backs (totals.think_repair_writes)",
+            snap.think_repair_writes_total.to_string(),
+        ),
+        (
+            "strata:totals_thinking_continuations_total",
+            "counter",
+            "Forced thinking-closer continuations (totals.thinking_continuations)",
+            snap.thinking_continuations_total.to_string(),
         ),
         (
             "strata:model_loaded",
