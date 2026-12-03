@@ -1462,6 +1462,52 @@ pub enum ParserState {
     ReasoningCall,
 }
 
+/// The #1814 end: a quoted protocol marker (a closing think tag, a code delimiter) is what the
+/// model was reaching for when the end of sequence came instead, stopping the turn inside the
+/// thinking. Describes the end, repairs nothing: the caller reports it as metadata, and a reply
+/// whose calls the rescue dispatched is answered and stays silent. Content state with no answer
+/// is the same end from the other side: the model wrote the closer as ordinary text, the parser
+/// took it as the marker, and nothing followed it.
+pub fn ended_inside_thinking(
+    thinking: bool,
+    finish: &str,
+    state: &ParserState,
+    answered: bool,
+    stopped_by_word: bool,
+    aborted: bool,
+) -> bool {
+    thinking
+        && finish == "stop"
+        && matches!(state, ParserState::Reasoning | ParserState::Content)
+        && !answered
+        && !stopped_by_word
+        && !aborted
+}
+
+#[cfg(test)]
+mod ended_report_tests {
+    use super::ended_inside_thinking as ended;
+    use super::ParserState::{Call, Content, Reasoning};
+
+    #[test]
+    fn open_thought_ending_reports() {
+        assert!(ended(true, "stop", &Reasoning, false, false, false));
+        // the closer written as text, the parser flipped, nothing followed
+        assert!(ended(true, "stop", &Content, false, false, false));
+    }
+
+    #[test]
+    fn every_other_end_stays_silent() {
+        assert!(!ended(true, "length", &Reasoning, false, false, false)); // the budget owns it
+        assert!(!ended(true, "pool", &Reasoning, false, false, false)); // likewise the pool
+        assert!(!ended(true, "stop", &Reasoning, true, false, false)); // an answer or call came
+        assert!(!ended(true, "stop", &Call, false, false, false)); // the rescue owns that end
+        assert!(!ended(true, "stop", &Content, false, true, false)); // a client stop word hit
+        assert!(!ended(true, "stop", &Reasoning, false, false, true)); // the client left
+        assert!(!ended(false, "stop", &Content, false, false, false)); // no thinking, no inside
+    }
+}
+
 /// A longer `<function=...` with no `>` is not a tool's name.
 const MAX_TOOL_NAME: usize = 256;
 

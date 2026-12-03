@@ -3854,6 +3854,9 @@ struct ChatRunOutput {
     reasoning_share: f64,
     timings: EngineTimings,
     stop_sequence: Option<String>,
+    /// The #1814 report: this reply ended on a natural stop inside open thinking and dispatched
+    /// nothing as an answer or a call. Metadata for the client (a response field); repairs nothing.
+    ended_inside_thinking: bool,
 }
 
 impl ChatRunOutput {
@@ -3939,11 +3942,12 @@ where
 
     // A second matcher for stop strings inside call bodies: the event-layer matcher only
     // sees Content events, and an opened call's text becomes ToolArgs events it never reads.
-    let mut call_stops = if prep.stops.is_empty() || !prep.tools.as_ref().is_some_and(|t| !t.is_empty()) {
-        None
-    } else {
-        Some(StopMatcher::new(prep.stops.clone()))
-    };
+    let mut call_stops =
+        if prep.stops.is_empty() || !prep.tools.as_ref().is_some_and(|t| !t.is_empty()) {
+            None
+        } else {
+            Some(StopMatcher::new(prep.stops.clone()))
+        };
     let mut tracker = RequestTracker::begin(state, prep.ids.len());
     let gen_req = GenerateRequest {
         prompt_ids: prep.ids.clone(),
@@ -4128,6 +4132,22 @@ where
         timings.finish_reason = "stop".to_string();
     }
     timings.predicted_n = out_tokens;
+    // The #1814 report: a natural end inside open thinking that dispatched nothing. Metadata
+    // only; the field rides beside timings on the response, and this line makes the class
+    // countable in the server log, which so far carried boot banners alone.
+    let ended_in_thinking = crate::frontend::ended_inside_thinking(
+        prep.thinking,
+        &timings.finish_reason,
+        &parser.state,
+        all_events.iter().any(|e| e.kind != EventKind::Reasoning),
+        stopped_by_word.is_some(),
+        client_aborted,
+    );
+    if ended_in_thinking {
+        eprintln!(
+            "talus: the reply ended inside its thinking with no answer ({out_tokens} tokens generated): nothing to rescue (#1814)"
+        );
+    }
     let reasoning_share = match (t_first, t_answer, t_last) {
         _ if reasoning_tokens == 0 => 0.0,
         (_, None, _) => 1.0,
@@ -4147,6 +4167,7 @@ where
         reasoning_share,
         timings,
         stop_sequence: stopped_by_word,
+        ended_inside_thinking: ended_in_thinking,
     })
 }
 
@@ -4576,6 +4597,9 @@ fn handle_openai_chat(
         if out.timings.truncated {
             body.insert("truncated", JsonValue::from(true));
         }
+        if out.ended_inside_thinking {
+            body.insert("ended_inside_thinking", JsonValue::from(true));
+        }
         write_json(stream, 200, &body, &[])
     } else {
         write_sse_headers(stream)?;
@@ -4775,6 +4799,9 @@ fn handle_openai_chat(
         last_chunk.insert("timings", timings_json);
         if out.timings.truncated {
             last_chunk.insert("truncated", JsonValue::from(true));
+        }
+        if out.ended_inside_thinking {
+            last_chunk.insert("ended_inside_thinking", JsonValue::from(true));
         }
         let _ = stream.write_all(format!("data: {}\n\n", last_chunk.to_json_string()).as_bytes());
         let _ = stream.write_all(b"data: [DONE]\n\n");
