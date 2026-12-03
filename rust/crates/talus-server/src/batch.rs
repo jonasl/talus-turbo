@@ -644,6 +644,13 @@ impl<'a> BatchClient<'a> {
             && !emitted.is_empty()
             && pull_back.as_ref().is_some_and(|f| f(&emitted))
         {
+            // The window ends before the engine's next answer: the claim has
+            // done its admission work, and the request continues down the
+            // solo path.  A busy cell would flash the slot pane with a
+            // request that never runs on this slot, so the cell stands down
+            // for the claim's remaining seconds - ownership untouched, the
+            // pull-back's own gate having just passed on it.
+            self.bus.suppress_slot_display(slot);
             self.sink.send(&format!("BSTOP {slot}"), None)?;
             pulled_back = true;
         }
@@ -2020,6 +2027,31 @@ mod tests {
         bus.release_done(0, vec![1, 2, 3]);
         assert!(bus.only_busy_is(1));
         assert_eq!(take_free(&bus), Some(0));
+    }
+
+    #[test]
+    fn a_suppressed_claim_stays_out_of_the_slot_display_and_keeps_ownership() {
+        let (bus, _feeder) = EngineBus::manual(2);
+        assert_eq!(take_free(&bus), Some(0));
+        bus.mark_slot_active(0, 24);
+        assert_eq!(bus.slot_live_telemetry()[0].status, "prefill");
+
+        // The pull-back's wind-down: the cell stands down while the leg ends
+        // its window, so the pane shows no flash of a request leaving.
+        bus.suppress_slot_display(0);
+        assert_eq!(bus.slot_live_telemetry()[0].status, "idle");
+
+        // Ownership is untouched: the gates and the claimer read the claim
+        // exactly as before, so nothing else can take the slot mid-wind-down -
+        // the claimer walks past the hidden slot zero to the free one.
+        assert!(!bus.slots_idle());
+        assert!(bus.only_busy_is(0));
+        assert_eq!(take_free(&bus), Some(1));
+        assert_eq!(take_free(&bus), None);
+
+        // A leg that commits puts the cell back on duty.
+        bus.mark_slot_active(0, 24);
+        assert_eq!(bus.slot_live_telemetry()[0].status, "prefill");
     }
 
     #[test]

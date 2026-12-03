@@ -286,9 +286,11 @@ pub struct VisionRowCache {
     /// Rows served without a tower pass, since the engine loaded.
     hits: u64,
     /// The tower's resident device bytes, and the pressure-floor claim it
-    /// causes, both fixed once the tower is loaded. Nonzero tower bytes
-    /// enable the `VROW` wire line: residency is what makes the numbers worth
-    /// shipping, so a cache with no tower loaded stays quiet.
+    /// causes, both fixed once the tower is loaded.  `VROW` reporting turns on
+    /// when either claim is real: a loaded tower, or a row cache with capacity,
+    /// since the cache's footprint is measured independently of the tower and
+    /// the subprocess encoder's mode has a live cache with no engine-side
+    /// tower at all.
     tower_bytes: u64,
     floor_bytes: u64,
     wire: bool,
@@ -317,14 +319,14 @@ impl VisionRowCache {
     }
 
     /// Record what the vision tower holds resident and the pressure-floor
-    /// claim it caused, both engine-side measurements. Loading a tower (any
-    /// nonzero hold) is what turns on `VROW` reporting; until then the cache
-    /// reports nothing, so the server never shows a cache with an unknown
-    /// residency claim.
+    /// claim it caused, both engine-side measurements.  Reporting turns on if
+    /// either claim is real - a loaded tower, or this cache having capacity at
+    /// all - so the server never shows a cache with an unknown residency, and
+    /// never hides one whose footprint is being measured.
     pub fn set_residency(&mut self, tower_bytes: u64, floor_bytes: u64) {
         self.tower_bytes = tower_bytes;
         self.floor_bytes = floor_bytes;
-        self.wire = tower_bytes > 0;
+        self.wire = tower_bytes > 0 || self.cap > 0;
         self.emit();
     }
 
@@ -357,6 +359,14 @@ impl VisionRowCache {
     #[allow(dead_code)] // the wire line is this number's production delivery
     pub fn stats(&self) -> (usize, usize, u64) {
         (self.bytes, self.held.len(), self.hits)
+    }
+
+    /// Whether this cache reports on `VROW` - true once a tower is loaded or
+    /// the cache has capacity.  Read by tests; the emit gate itself is private
+    /// and speaks only through stdout.
+    #[allow(dead_code)] // the wire line is this flag's production delivery
+    pub fn wired(&self) -> bool {
+        self.wire
     }
 
     pub fn get(&mut self, key: u64) -> Option<(i64, i64, i64, std::sync::Arc<MappedRows>)> {
@@ -1469,5 +1479,23 @@ mod tests {
         assert!(cache.get(8).is_none());
         assert!(cache.peek(7).is_some());
         assert_eq!(cache.stats().2, 1);
+    }
+
+    #[test]
+    fn vrow_reporting_turns_on_for_either_measured_claim() {
+        // The subprocess encoder's mode: no engine-side tower, but a cache
+        // whose footprint is measured - dark reporting would hide a live one.
+        let mut cached = VisionRowCache::new(64);
+        cached.set_residency(0, 0);
+        assert!(cached.wired());
+
+        // A loaded tower turns reporting on even with the cache disabled.
+        let mut off = VisionRowCache::new(0);
+        assert!(!off.wired());
+        off.set_residency(4096, 4608);
+        assert!(off.wired());
+
+        // Neither claim: the cache is dark, and absence never reads as zero.
+        assert!(!VisionRowCache::new(0).wired());
     }
 }

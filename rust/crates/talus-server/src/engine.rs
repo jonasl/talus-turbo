@@ -2542,6 +2542,14 @@ struct SlotState {
     busy: bool,
     /// A request owns this slot, through an admission or a slot pump.
     claimed: bool,
+    /// While set, the slot's display cell stands down: the claim stands,
+    /// ownership and the pull-back gates read it as before, but the slot pane
+    /// shows idle.  A leg that ends its window before the engine answers -
+    /// the immediate solo pull-back - sets it, so a claim that will hand the
+    /// request to the solo path doesn't flash a cell for a request that
+    /// never runs there.  `mark_slot_active` restores the cell once the leg
+    /// commits; claims and releases clear it.
+    suppressed: bool,
     /// Its consumer left: the router eats the slot's remaining lines and frees the slot at its
     /// BDONE - the inline version of the Python client's background BDONE wait.
     releasing: bool,
@@ -2723,6 +2731,7 @@ impl EngineBus {
                     .map(|_| SlotState {
                         busy: false,
                         claimed: false,
+                        suppressed: false,
                         releasing: false,
                         held_stream: Vec::new(),
                         tail: Vec::new(),
@@ -2760,6 +2769,7 @@ impl EngineBus {
         let mut inner = self.inner.lock().unwrap();
         if let Some(st) = inner.slot.get_mut(slot) {
             st.busy = true;
+            st.suppressed = false;
             st.prefilling = true;
             st.prompt_tokens = prompt_tokens;
             st.gen_tokens = 0;
@@ -2775,7 +2785,7 @@ impl EngineBus {
         (0..inner.nslots)
             .map(|s| {
                 let st = &inner.slot[s];
-                let active = st.busy && (st.claimed || st.releasing);
+                let active = st.busy && (st.claimed || st.releasing) && !st.suppressed;
                 let (status, live_decode, live_prompt, prefill_eta_s) = if active {
                     if st.prefilling {
                         // Tokens ingested (BPP's running total, restore included) over
@@ -3181,6 +3191,16 @@ impl EngineBus {
                 .all(|(i, st)| i == slot || !st.is_active_owner())
     }
 
+    /// Stand the slot's display cell down while its claim lives.  Read only
+    /// by the slot pane's telemetry: `slots_idle`, `only_busy_is`, and
+    /// claiming all keep reading the ownership flags untouched, so the gate
+    /// a pull-back passed on remains passed - only the picture changes.
+    pub(crate) fn suppress_slot_display(&self, slot: usize) {
+        if let Some(st) = self.inner.lock().unwrap().slot.get_mut(slot) {
+            st.suppressed = true;
+        }
+    }
+
     /// Claim a slot chosen among the free ones by `pick`. The park sweep and the #1603
     /// orphan-age fallback are the machinery behind every claim, shared: `pick` sees
     /// the free slots - index, held conversation, and the claim-sequence stamp of their last
@@ -3255,6 +3275,7 @@ impl EngineBus {
             let st = &mut guard.slot[s];
             st.busy = true;
             st.claimed = true;
+            st.suppressed = false;
             st.claim_gen += 1;
             st.orphan_since = None;
             st.last_use = seq;
@@ -3291,6 +3312,7 @@ impl EngineBus {
             let st = &mut guard.slot[s];
             st.busy = true;
             st.claimed = true;
+            st.suppressed = false;
             st.claim_gen += 1;
             st.orphan_since = None;
             st.last_use = seq;
@@ -3401,6 +3423,7 @@ impl EngineBus {
         if let Some(st) = guard.slot.get_mut(slot) {
             st.claimed = false;
             st.busy = true;
+            st.suppressed = false;
             st.prefilling = false;
             st.park_until = Some(
                 Instant::now() + Duration::from_nanos(self.slot_park_ns.load(Ordering::Relaxed)),
@@ -3417,6 +3440,7 @@ impl EngineBus {
         if let Some(st) = guard.slot.get_mut(slot) {
             st.busy = false;
             st.claimed = false;
+            st.suppressed = false;
             st.prefilling = false;
         }
         self.signal.notify_all();
@@ -3437,6 +3461,7 @@ impl EngineBus {
         if let Some(st) = guard.slot.get_mut(slot) {
             st.busy = false;
             st.claimed = false;
+            st.suppressed = false;
             st.releasing = false;
             st.prefilling = false;
             st.park_until = None;

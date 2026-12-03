@@ -664,8 +664,9 @@ impl VisionEncoder {
 
     /// Entries held and the configured cap of the server's picture cache -
     /// what the `/v1/talus/status` `vision` object reports beside the engine's
-    /// row cache. These entries are `.sve` files on disk: they spare an
-    /// encode pass, not unified memory.
+    /// row cache.  Native mode's entries are in-RAM geometry records; the
+    /// subprocess encoder's are backed by `.sve` files on disk.  In either
+    /// mode an entry spares an encode pass; only the second costs disk.
     pub fn cache_stats(&self) -> (usize, usize) {
         let st = self.state.lock().unwrap();
         (st.cache.len(), self.cfg.cache_entries)
@@ -675,6 +676,38 @@ impl VisionEncoder {
     /// subprocess writing `.sve` files.
     pub fn is_native(&self) -> bool {
         self.cfg.native
+    }
+
+    /// What the picture cache's entries physically are: `files` when a
+    /// subprocess encoder has them as `.sve` records on disk, `ram` when
+    /// native mode keeps only geometry.  The same count in both modes; only
+    /// `files` costs disk.
+    pub fn picture_store(&self) -> &'static str {
+        if self.cfg.native {
+            "ram"
+        } else {
+            "files"
+        }
+    }
+
+    /// The cache directory's bytes, the footprint a `files` store's entries
+    /// actually occupy.  The directory holds at most one record per cached
+    /// picture plus the combine files, so the entry cap bounds the walk; a
+    /// file that vanishes mid-read (an eviction) simply contributes nothing
+    /// to a figure that is a point-in-time measurement anyway.  `None` for
+    /// native mode, which owns no bytes, and for an unreadable directory.
+    pub fn cache_disk_bytes(&self) -> Option<u64> {
+        if self.cfg.native {
+            return None;
+        }
+        let entries = std::fs::read_dir(&self.dir).ok()?;
+        Some(
+            entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.len())
+                .sum(),
+        )
     }
 
     /// Fetch an image's bytes (data URL, `file://`, `http(s)://` via curl, or a plain path) under

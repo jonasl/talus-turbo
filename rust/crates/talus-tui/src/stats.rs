@@ -58,8 +58,9 @@ impl Request {
 /// device corner. Every field is absent until its measurement exists: the
 /// row and tower figures require the engine to report (`VROW`, emitted when
 /// the tower loads), the picture counts a configured server-side encoder.
-/// The picture cache itself is `.sve` files on disk: it spares an encode
-/// pass, not RAM.
+/// The picture cache spares an encode pass either way; `picture_store` says what
+/// its entries physically are (`files` on disk, `ram` geometry) and
+/// `picture_bytes` exists only where they cost disk.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VisionInfo {
     pub row_bytes: Option<u64>,
@@ -70,6 +71,10 @@ pub struct VisionInfo {
     pub floor_bytes: Option<u64>,
     pub picture_entries: Option<u64>,
     pub picture_cap: Option<u64>,
+    /// `files` or `ram`: what the picture cache's entries physically are.
+    pub picture_store: Option<String>,
+    /// The cache directory's bytes; only a `files` store has them.
+    pub picture_bytes: Option<u64>,
     /// Which encoder the server runs: `native` (the engine's own tower) or
     /// `subprocess` (a helper writing `.sve` files).
     pub encoder: Option<String>,
@@ -98,6 +103,17 @@ pub struct KvPoolSnapshot {
     pub free: u64,
     pub main: u64,
     pub slots: Vec<u64>,
+}
+
+impl KvPoolSnapshot {
+    /// The cells the pool itself attributes to slot sessions, summed over its
+    /// per-slot array - the same commit ledger the `allocated` gauge figure is
+    /// read from, which is the ledger the gauge's bracket quotes.  `None`
+    /// when the engine's POOL line carried no per-slot array at all:
+    /// absence, not zero.
+    pub fn held(&self) -> Option<u64> {
+        (!self.slots.is_empty()).then(|| self.slots.iter().sum())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -224,6 +240,11 @@ pub fn parse_status(v: &Value) -> Snapshot {
         floor_bytes: ou(vi, "floor_bytes"),
         picture_entries: ou(vi, "picture_cache"),
         picture_cap: ou(vi, "picture_cache_cap"),
+        picture_store: vi
+            .get("picture_store")
+            .and_then(Value::as_str)
+            .map(|x| x.to_string()),
+        picture_bytes: ou(vi, "picture_bytes"),
         encoder: vi
             .get("encoder_mode")
             .and_then(Value::as_str)
@@ -697,7 +718,8 @@ mod tests {
                 "encoder": true,
                 "picture_cache": 12, "picture_cache_cap": 64, "encoder_mode": "native",
                 "row_bytes": 1048576, "row_cap": 268435456, "row_entries": 3, "row_hits": 41,
-                "tower_bytes": 956301312, "floor_bytes": 1610612736
+                "tower_bytes": 956301312, "floor_bytes": 1610612736,
+                "picture_store": "ram"
             }
         });
         let vis = parse_status(&v).vision.expect("vision object parsed");
@@ -708,6 +730,8 @@ mod tests {
         assert_eq!(vis.floor_bytes, Some(1610612736));
         assert_eq!(vis.picture_entries, Some(12));
         assert_eq!(vis.encoder.as_deref(), Some("native"));
+        assert_eq!(vis.picture_store.as_deref(), Some("ram"));
+        assert_eq!(vis.picture_bytes, None);
 
         // A server with an encoder but no tower loaded yet: the picture
         // counts are real, the row-cache figures simply have not happened.

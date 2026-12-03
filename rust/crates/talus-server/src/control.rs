@@ -87,7 +87,8 @@ pub fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
 
 /// What the vision path holds, as the engine and the server measured it. The
 /// row-cache figures arrive on the engine's `VROW` wire line and are absent
-/// until the engine reports one; the picture-cache count is the server's own.
+/// until the engine reports one; the picture-cache count, its store kind,
+/// and the disk footprint of a `files` store are the server's own.
 fn vision_json(state: &ServiceState) -> JsonValue {
     let mut fields: Vec<(&str, JsonValue)> = Vec::new();
     fields.push(("encoder", JsonValue::from(state.vision.is_some())));
@@ -95,6 +96,10 @@ fn vision_json(state: &ServiceState) -> JsonValue {
         let (entries, cap) = v.cache_stats();
         fields.push(("picture_cache", JsonValue::from(entries as i64)));
         fields.push(("picture_cache_cap", JsonValue::from(cap as i64)));
+        fields.push(("picture_store", JsonValue::from(v.picture_store())));
+        if let Some(b) = v.cache_disk_bytes() {
+            fields.push(("picture_bytes", JsonValue::from(b as i64)));
+        }
         fields.push((
             "encoder_mode",
             JsonValue::from(if v.is_native() {

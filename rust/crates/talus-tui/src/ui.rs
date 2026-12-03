@@ -238,7 +238,10 @@ fn vision_gauge_row(f: &mut Frame, row: Rect, vr: &VisionRow) {
         Constraint::Length(1),
     ])
     .areas(row);
-    f.render_widget(Paragraph::new(Span::styled(" Vision", Style::new().fg(DIM))), lab);
+    f.render_widget(
+        Paragraph::new(Span::styled(" Vision", Style::new().fg(DIM))),
+        lab,
+    );
     f.render_widget(
         Gauge::default()
             .ratio(vr.ratio)
@@ -246,7 +249,10 @@ fn vision_gauge_row(f: &mut Frame, row: Rect, vr: &VisionRow) {
             .gauge_style(Style::new().fg(ACCENT).bg(Color::Indexed(236))),
         bar,
     );
-    f.render_widget(Paragraph::new(Span::styled("│", Style::new().fg(DIM))), edge_col);
+    f.render_widget(
+        Paragraph::new(Span::styled("│", Style::new().fg(DIM))),
+        edge_col,
+    );
 }
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
@@ -451,9 +457,18 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         let mut face = String::new();
         let mut bracket: Vec<String> = Vec::new();
         if let (Some(b), Some(cap)) = (vi.row_bytes, vi.row_cap) {
-            let r = if cap > 0 { (b as f64 / cap as f64).min(1.0) } else { 0.0 };
+            let r = if cap > 0 {
+                (b as f64 / cap as f64).min(1.0)
+            } else {
+                0.0
+            };
             ratio = Some(r);
-            face = format!("{:.1} of {:.0} MiB rows ({:.1}%)", mib(b), mib(cap), r * 100.0);
+            face = format!(
+                "{:.1} of {:.0} MiB rows ({:.1}%)",
+                mib(b),
+                mib(cap),
+                r * 100.0
+            );
             bracket.push(format!("{} kept", vi.row_entries.unwrap_or(0)));
             bracket.push(format!("{} hits", vi.row_hits.unwrap_or(0)));
         }
@@ -463,11 +478,17 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             }
         }
         if let (Some(e), Some(cap)) = (vi.picture_entries, vi.picture_cap) {
-            bracket.push(match vi.encoder.as_deref() {
-                Some("native") => format!("grid {e}/{cap}"),
-                Some("subprocess") => format!("sve {e}/{cap}"),
-                _ => format!("cache {e}/{cap}"),
-            });
+            let disk = vi.picture_bytes.map(|b| format!(" {:.1}G", gib(b)));
+            bracket.push(
+                match vi.picture_store.as_deref().or(vi.encoder.as_deref()) {
+                    Some("ram") | Some("native") => format!("grid {e}/{cap}"),
+                    Some("files") | Some("subprocess") => match disk {
+                        Some(g) => format!("sve {e}/{cap}{g}"),
+                        None => format!("sve {e}/{cap}"),
+                    },
+                    _ => format!("cache {e}/{cap}"),
+                },
+            );
         }
         (!face.is_empty() || !bracket.is_empty()).then(|| VisionRow {
             ratio: ratio.unwrap_or(0.0),
@@ -521,34 +542,30 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         );
 
         let allocated = pool.cells.saturating_sub(pool.free);
-        let total_slot_tokens: u64 = s
-            .slots
-            .iter()
-            .filter(|sl| sl.name.starts_with("Slot"))
-            .map(|sl| sl.ctx_in_use)
-            .sum();
         let ratio = if pool.cells > 0 {
             (allocated as f64 / pool.cells as f64).min(1.0)
         } else {
             0.0
         };
-        let label = if pool.main > 0 {
-            format!(
-                "{} of {} KV entries allocated ({:.1}%) [slots: {} · main: {}]",
-                fmt_tokens(allocated),
-                fmt_tokens(pool.cells),
-                ratio * 100.0,
-                fmt_tokens(total_slot_tokens),
-                fmt_tokens(pool.main)
-            )
-        } else {
-            format!(
-                "{} of {} KV entries allocated ({:.1}%)",
-                fmt_tokens(allocated),
-                fmt_tokens(pool.cells),
-                ratio * 100.0
-            )
+        // One clock for the bracket: the pool's own per-slot held cells come
+        // from the same ledger `allocated` is read from, while the slot
+        // endpoint's `ctx_in_use` is a claim with a prompt-count fallback -
+        // two systems that legitimately disagree mid-prefill, which is why
+        // the gauge stopped quoting it.
+        let held = pool.held().map(|h| format!("slots: {}", fmt_tokens(h)));
+        let main = (pool.main > 0).then(|| format!("main: {}", fmt_tokens(pool.main)));
+        let bracket = match (held, main) {
+            (Some(h), Some(m)) => format!(" [{h} · {m}]"),
+            (Some(h), None) => format!(" [{h}]"),
+            (None, Some(m)) => format!(" [{m}]"),
+            (None, None) => String::new(),
         };
+        let label = format!(
+            "{} of {} KV entries allocated ({:.1}%){bracket}",
+            fmt_tokens(allocated),
+            fmt_tokens(pool.cells),
+            ratio * 100.0
+        );
         f.render_widget(
             Gauge::default()
                 .ratio(ratio)
@@ -559,11 +576,8 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         f.render_widget(Paragraph::new(Span::styled("│", Style::new().fg(DIM))), ce);
 
         if let Some(vr) = vision_row.as_ref() {
-            let [vis_row, bot_rest] = Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Length(3),
-            ])
-            .areas(bot_info);
+            let [vis_row, bot_rest] =
+                Layout::vertical([Constraint::Length(1), Constraint::Length(3)]).areas(bot_info);
             vision_gauge_row(f, vis_row, vr);
             f.render_widget(Paragraph::new(lines_bot), bot_rest);
         } else {
