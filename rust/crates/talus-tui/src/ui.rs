@@ -215,6 +215,40 @@ fn kv(k: &str, v: Vec<Span<'static>>) -> Line<'static> {
     Line::from(spans)
 }
 
+/// One Serving-pane line for the vision path: a row-cache utilisation gauge
+/// in the KV row's geometry - the full bar run, carrying the whole reading on
+/// its face.  The face leads with the moving ledger (bytes in use and the
+/// percentage of capacity), then brackets hold the row cache's counters like
+/// KV's slot breakdown, the tower's static reservation as one held/fenced
+/// pair, and the server's picture cache last.  The gauge clamps its face to
+/// the bar's run when the pane narrows and clips from the tail, so that order
+/// is also the degradation order: the cache count goes first.
+struct VisionRow {
+    ratio: f64,
+    label: String,
+}
+
+/// Draw the `Vision` gauge line in the KV row's geometry: label column, full
+/// gauge run, pane edge.  Same allocation and same widget the KV row uses for
+/// its `N of M ... [bracket]` reading, so both bars mean the same thing.
+fn vision_gauge_row(f: &mut Frame, row: Rect, vr: &VisionRow) {
+    let [lab, bar, edge_col] = Layout::horizontal([
+        Constraint::Length(14),
+        Constraint::Min(10),
+        Constraint::Length(1),
+    ])
+    .areas(row);
+    f.render_widget(Paragraph::new(Span::styled(" Vision", Style::new().fg(DIM))), lab);
+    f.render_widget(
+        Gauge::default()
+            .ratio(vr.ratio)
+            .label(vr.label.clone())
+            .gauge_style(Style::new().fg(ACCENT).bg(Color::Indexed(236))),
+        bar,
+    );
+    f.render_widget(Paragraph::new(Span::styled("│", Style::new().fg(DIM))), edge_col);
+}
+
 fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
     let Some(s) = app.snapshot.as_ref() else {
         let mut lines = vec![
@@ -402,50 +436,52 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         kv("Memory", mem),
     ];
 
-    // The vision path's claim on unified memory, in one line: row-cache bytes
-    // and the tower's residency as the engine measured them (`VROW`), the
-    // picture cache as the server counted it. A segment appears only once its
-    // measurement exists.
-    let vision_line = s.vision.as_ref().and_then(|vi| {
+    // The vision path's claim on unified memory, in the KV idiom: one gauge
+    // over the one ledger that moves - the row cache's utilisation, filling
+    // with picture traffic and draining on evictions - with the rest of the
+    // reading on the bar's face after it, in brackets.  Counters first like
+    // KV's slot breakdown, then the tower's static reservation as a
+    // held/fenced pair, then the server's picture cache; the gauge clamps
+    // tail-first, so that order is the degradation order.  A clause appears
+    // only once its measurement exists.
+    let vision_row = s.vision.as_ref().and_then(|vi| {
         let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
         let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
-        let mut seg: Vec<String> = Vec::new();
+        let mut ratio: Option<f64> = None;
+        let mut face = String::new();
+        let mut bracket: Vec<String> = Vec::new();
         if let (Some(b), Some(cap)) = (vi.row_bytes, vi.row_cap) {
-            let hits = vi.row_hits.unwrap_or(0);
-            let entries = vi.row_entries.unwrap_or(0);
-            seg.push(format!(
-                "rows {:.1} of {:.0} MiB, {entries} kept, {hits} hits",
-                mib(b),
-                mib(cap)
-            ));
+            let r = if cap > 0 { (b as f64 / cap as f64).min(1.0) } else { 0.0 };
+            ratio = Some(r);
+            face = format!("{:.1} of {:.0} MiB rows ({:.1}%)", mib(b), mib(cap), r * 100.0);
+            bracket.push(format!("{} kept", vi.row_entries.unwrap_or(0)));
+            bracket.push(format!("{} hits", vi.row_hits.unwrap_or(0)));
         }
-        if let (Some(t), Some(floor)) = (vi.tower_bytes, vi.floor_bytes) {
-            seg.push(format!(
-                "tower {:.0} MiB held, {:.1} GiB kept clear",
-                mib(t),
-                gib(floor)
-            ));
+        if let (Some(t), Some(fence)) = (vi.tower_bytes, vi.floor_bytes) {
+            if t > 0 {
+                bracket.push(format!("tower {:.1}/{:.1}G", gib(t), gib(fence)));
+            }
         }
         if let (Some(e), Some(cap)) = (vi.picture_entries, vi.picture_cap) {
-            seg.push(format!("pictures {e} of {cap} on disk"));
+            bracket.push(match vi.encoder.as_deref() {
+                Some("native") => format!("grid {e}/{cap}"),
+                Some("subprocess") => format!("sve {e}/{cap}"),
+                _ => format!("cache {e}/{cap}"),
+            });
         }
-        let mode = match vi.encoder.as_deref() {
-            Some("native") => " [native tower]",
-            Some("subprocess") => " [subprocess encoder]",
-            _ => "",
-        };
-        (!seg.is_empty()).then(|| {
-            kv(
-                "Vision",
-                vec![Span::styled(
-                    format!("{}{mode}", seg.join("   ·   ")),
-                    Style::new().fg(DIM),
-                )],
-            )
+        (!face.is_empty() || !bracket.is_empty()).then(|| VisionRow {
+            ratio: ratio.unwrap_or(0.0),
+            label: if bracket.is_empty() {
+                face
+            } else if face.is_empty() {
+                format!("[{}]", bracket.join(" · "))
+            } else {
+                format!("{} [{}]", face, bracket.join(" · "))
+            },
         })
     });
 
-    let mut lines_bot = vec![
+    let lines_bot = vec![
         kv(
             "Server",
             vec![Span::raw(format!(
@@ -459,10 +495,6 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         perf_line,
         kv("Requests", requests_line(s)),
     ];
-    if let Some(l) = vision_line {
-        lines_bot.push(l);
-    }
-
     let block = Block::bordered().title(" Serving ");
     let inner = block.inner(serving_area);
     f.render_widget(block, serving_area);
@@ -526,6 +558,26 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         );
         f.render_widget(Paragraph::new(Span::styled("│", Style::new().fg(DIM))), ce);
 
+        if let Some(vr) = vision_row.as_ref() {
+            let [vis_row, bot_rest] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(3),
+            ])
+            .areas(bot_info);
+            vision_gauge_row(f, vis_row, vr);
+            f.render_widget(Paragraph::new(lines_bot), bot_rest);
+        } else {
+            f.render_widget(Paragraph::new(lines_bot), bot_info);
+        }
+    } else if let Some(vr) = vision_row.as_ref() {
+        let [top_info, vis_row, bot_info] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(3),
+        ])
+        .areas(inner);
+        f.render_widget(Paragraph::new(lines_top), top_info);
+        vision_gauge_row(f, vis_row, vr);
         f.render_widget(Paragraph::new(lines_bot), bot_info);
     } else {
         let mut all_lines = lines_top;
