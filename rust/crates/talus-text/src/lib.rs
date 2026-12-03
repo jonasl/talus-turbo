@@ -16,9 +16,10 @@ pub use parser::{
 };
 pub use template::{
     anthropic_to_messages, budget_effort, default_literal_tags, effort_kwargs, has_image,
-    images_of, literal_tags, mark_think_literals, openai_to_messages, pin_billing_stamp,
-    strip_generation_tags, text_of, to_python_json, tool_arguments, unmark_think_literals,
-    ChatTemplate, TemplateCapabilities, TemplateError, TemplateRequestError, CONTROL_MARK0,
+    has_think_literals, images_of, literal_tags, mark_think_literals, openai_to_messages,
+    pin_billing_stamp, strip_generation_tags, text_of, to_python_json, tool_arguments,
+    unmark_think_literals, ChatTemplate, TemplateCapabilities, TemplateError, TemplateRequestError,
+    CONTROL_MARK0,
 };
 pub use tokenizer::{
     bytes_to_unicode, pre_patterns, read_gguf_tokenizer_metadata, Detokenizer,

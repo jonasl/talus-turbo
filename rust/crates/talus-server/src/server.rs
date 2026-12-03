@@ -3751,6 +3751,45 @@ fn attach_pictures(
     }))
 }
 
+fn convert_messages_parallel(messages: &[JsonValue]) -> Vec<serde_json::Value> {
+    if messages.len() < 16 {
+        return messages
+            .iter()
+            .map(crate::frontend::to_serde_value)
+            .collect();
+    }
+    let nth = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(messages.len() / 8)
+        .max(1);
+    if nth <= 1 {
+        return messages
+            .iter()
+            .map(crate::frontend::to_serde_value)
+            .collect();
+    }
+    let chunk_size = messages.len().div_ceil(nth);
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = messages
+            .chunks(chunk_size)
+            .map(|ch| {
+                sc.spawn(move || {
+                    ch.iter()
+                        .map(crate::frontend::to_serde_value)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(messages.len());
+        for h in handles {
+            out.extend(h.join().unwrap_or_default());
+        }
+        out
+    })
+}
+
 fn render_and_encode_ids(
     messages: &[JsonValue],
     tools: Option<&[JsonValue]>,
@@ -3759,14 +3798,9 @@ fn render_and_encode_ids(
     force: Option<&str>,
 ) -> Result<(Vec<u32>, bool), String> {
     if let Some(ref tpl) = state.chat_template {
-        let s_msgs: Vec<serde_json::Value> = messages
-            .iter()
-            .map(crate::frontend::to_serde_value)
-            .collect();
+        let s_msgs = convert_messages_parallel(messages);
         let s_tools: Option<Vec<serde_json::Value>> =
             tools.map(|ts| ts.iter().map(crate::frontend::to_serde_value).collect());
-        let (marked_msgs, marked_tools, changed) =
-            talus_text::mark_think_literals(&s_msgs, s_tools.as_deref(), Some(&state.literal_tags));
         let mut kw_map = serde_json::Map::new();
         if let Some(et) = kw.enable_thinking {
             kw_map.insert("enable_thinking".to_string(), serde_json::Value::Bool(et));
@@ -3780,14 +3814,34 @@ fn render_and_encode_ids(
         if let Some(pt) = kw.preserve_thinking {
             kw_map.insert("preserve_thinking".to_string(), serde_json::Value::Bool(pt));
         }
-        let mut rendered = tpl
-            .render(
-                &marked_msgs,
-                marked_tools.as_deref(),
-                kw.add_generation_prompt,
-                Some(&kw_map),
-            )
-            .map_err(|e| e.to_string())?;
+        let has_literals =
+            talus_text::has_think_literals(&s_msgs, s_tools.as_deref(), Some(&state.literal_tags));
+        let (mut rendered, changed) = if has_literals {
+            let (marked_msgs, marked_tools, changed) = talus_text::mark_think_literals(
+                &s_msgs,
+                s_tools.as_deref(),
+                Some(&state.literal_tags),
+            );
+            let r = tpl
+                .render(
+                    &marked_msgs,
+                    marked_tools.as_deref(),
+                    kw.add_generation_prompt,
+                    Some(&kw_map),
+                )
+                .map_err(|e| e.to_string())?;
+            (r, changed)
+        } else {
+            let r = tpl
+                .render(
+                    &s_msgs,
+                    s_tools.as_deref(),
+                    kw.add_generation_prompt,
+                    Some(&kw_map),
+                )
+                .map_err(|e| e.to_string())?;
+            (r, false)
+        };
         let thinking = kw.thinking_enabled();
         if let Some(f) = force {
             if !thinking {

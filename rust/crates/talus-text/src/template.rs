@@ -1078,6 +1078,25 @@ fn keep_tool_result_wrap(content: Option<&Value>, tags: &[(String, String)]) -> 
     Some(Value::Array(out))
 }
 
+/// Returns `true` if any string inside `messages` or `tools` contains a literal tag that
+/// [`mark_think_literals`] would protect.
+pub fn has_think_literals(
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    tags: Option<&[(String, String)]>,
+) -> bool {
+    let default_tags;
+    let tags = match tags {
+        Some(t) => t,
+        None => {
+            default_tags = default_literal_tags();
+            &default_tags
+        }
+    };
+    messages.iter().any(|m| has_tag(m, tags))
+        || tools.is_some_and(|t| t.iter().any(|x| has_tag(x, tags)))
+}
+
 /// Swap literal `<think>`, `</think>`, vision tags, tool tags, and optional control tokens inside
 /// `messages` and `tools` with private-use markers so they are not tokenized as special tokens.
 ///
@@ -1096,9 +1115,7 @@ pub fn mark_think_literals(
         }
     };
 
-    let msgs_have = messages.iter().any(|m| has_tag(m, tags));
-    let tools_have = tools.is_some_and(|t| t.iter().any(|x| has_tag(x, tags)));
-    if !msgs_have && !tools_have {
+    if !has_think_literals(messages, tools, Some(tags)) {
         return (messages.to_vec(), tools.map(|t| t.to_vec()), false);
     }
 
@@ -1157,27 +1174,73 @@ pub fn mark_think_literals(
     (out_msgs, out_tools, true)
 }
 
+static DEFAULT_UNMARK_AC: LazyLock<Option<(aho_corasick::AhoCorasick, Vec<String>)>> =
+    LazyLock::new(|| {
+        let tags = default_literal_tags();
+        let marks: Vec<&str> = tags.iter().map(|(_, m)| m.as_str()).collect();
+        let tag_strs: Vec<String> = tags.iter().map(|(t, _)| t.clone()).collect();
+        let ac = AhoCorasickBuilder::new()
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(&marks)
+            .ok()?;
+        Some((ac, tag_strs))
+    });
+
 /// Restore private-use markers in the rendered `prompt` back to their literal tag text, returning
 /// `(unmarked_prompt, plain_byte_spans)` for [`crate::tokenizer::Tokenizer::encode_with_plain`].
 pub fn unmark_think_literals(
     prompt: &str,
     tags: Option<&[(String, String)]>,
 ) -> (String, Vec<(usize, usize)>) {
-    let default_tags;
-    let tags = match tags {
-        Some(t) => t,
-        None => {
-            default_tags = default_literal_tags();
-            &default_tags
+    if tags.is_none() {
+        let Some((ref ac, ref tag_strs)) = *DEFAULT_UNMARK_AC else {
+            return (prompt.to_string(), Vec::new());
+        };
+        let mut out = String::with_capacity(prompt.len());
+        let mut spans = Vec::new();
+        let mut pos = 0;
+        for m in ac.find_iter(prompt) {
+            out.push_str(&prompt[pos..m.start()]);
+            let tag = &tag_strs[m.pattern().as_usize()];
+            let start_byte = out.len();
+            out.push_str(tag);
+            spans.push((start_byte, start_byte + tag.len()));
+            pos = m.end();
         }
-    };
+        out.push_str(&prompt[pos..]);
+        return (out, spans);
+    }
+    let tags = tags.unwrap();
     let marks: Vec<&str> = tags.iter().map(|(_, m)| m.as_str()).collect();
     let tag_strs: Vec<&str> = tags.iter().map(|(t, _)| t.as_str()).collect();
-    let Ok(ac) = AhoCorasickBuilder::new()
-        .match_kind(MatchKind::LeftmostFirst)
-        .build(&marks)
-    else {
-        return (prompt.to_string(), Vec::new());
+    type CustomUnmarkCache = Option<(Vec<(String, String)>, aho_corasick::AhoCorasick)>;
+    static CUSTOM_UNMARK_AC: LazyLock<Mutex<CustomUnmarkCache>> =
+        LazyLock::new(|| Mutex::new(None));
+    let ac = {
+        let mut guard = CUSTOM_UNMARK_AC.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_tags, cached_ac)) = guard.as_ref() {
+            if cached_tags.as_slice() == tags {
+                cached_ac.clone()
+            } else {
+                let Ok(built) = AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::LeftmostFirst)
+                    .build(&marks)
+                else {
+                    return (prompt.to_string(), Vec::new());
+                };
+                *guard = Some((tags.to_vec(), built.clone()));
+                built
+            }
+        } else {
+            let Ok(built) = AhoCorasickBuilder::new()
+                .match_kind(MatchKind::LeftmostFirst)
+                .build(&marks)
+            else {
+                return (prompt.to_string(), Vec::new());
+            };
+            *guard = Some((tags.to_vec(), built.clone()));
+            built
+        }
     };
 
     let mut out = String::with_capacity(prompt.len());
