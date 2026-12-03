@@ -786,13 +786,7 @@ impl IssuerWorker {
                 let sh = &job.sh;
                 let ring = job.issue.ring;
                 for idx in 0..sq.len() {
-                    while idx >= sh.consumed.load(Ordering::Acquire) + ring {
-                        if sh.stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        std::thread::yield_now();
-                    }
-                    if sh.stop.load(Ordering::Acquire) {
+                    if !sh.wait_ring_room(idx, ring) {
                         break;
                     }
                     let (t, was_dma) = unsafe { job.issue.issue(idx, &sq[idx]) };
@@ -801,7 +795,7 @@ impl IssuerWorker {
                     if was_dma {
                         dma += 1;
                     }
-                    sh.issued.store(idx + 1, Ordering::Release);
+                    sh.mark_issued(idx + 1);
                 }
                 g = st2.mu.lock().unwrap_or_else(|e| e.into_inner());
                 g.done = Some((ms, streamed, dma));
@@ -972,6 +966,101 @@ struct IssuerShared {
     issued: AtomicUsize,
     consumed: AtomicUsize,
     stop: AtomicBool,
+    wait_issued_n: AtomicUsize,
+    wait_consumed_n: AtomicUsize,
+    mu: Mutex<()>,
+    cv_issued: Condvar,
+    cv_consumed: Condvar,
+}
+
+impl IssuerShared {
+    fn new() -> Self {
+        Self {
+            issued: AtomicUsize::new(0),
+            consumed: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+            wait_issued_n: AtomicUsize::new(0),
+            wait_consumed_n: AtomicUsize::new(0),
+            mu: Mutex::new(()),
+            cv_issued: Condvar::new(),
+            cv_consumed: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn mark_issued(&self, n: usize) {
+        self.issued.store(n, Ordering::SeqCst);
+        if self.wait_issued_n.load(Ordering::SeqCst) > 0 {
+            let _g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv_issued.notify_all();
+        }
+    }
+
+    #[inline]
+    fn mark_consumed(&self, upto: usize) {
+        self.consumed.store(upto, Ordering::SeqCst);
+        if self.wait_consumed_n.load(Ordering::SeqCst) > 0 {
+            let _g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv_consumed.notify_all();
+        }
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv_issued.notify_all();
+        self.cv_consumed.notify_all();
+    }
+
+    #[inline]
+    fn wait_issued(&self, k: usize) {
+        if self.issued.load(Ordering::Acquire) > k {
+            return;
+        }
+        for _ in 0..64 {
+            std::hint::spin_loop();
+            if self.issued.load(Ordering::Acquire) > k {
+                return;
+            }
+        }
+        self.wait_issued_n.fetch_add(1, Ordering::SeqCst);
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while self.issued.load(Ordering::SeqCst) <= k && !self.stop.load(Ordering::SeqCst) {
+            g = self.cv_issued.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(g);
+        self.wait_issued_n.fetch_sub(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn wait_ring_room(&self, idx: usize, ring: usize) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if idx < self.consumed.load(Ordering::Acquire) + ring {
+            return true;
+        }
+        for _ in 0..64 {
+            std::hint::spin_loop();
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            if idx < self.consumed.load(Ordering::Acquire) + ring {
+                return true;
+            }
+        }
+        self.wait_consumed_n.fetch_add(1, Ordering::SeqCst);
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while idx >= self.consumed.load(Ordering::SeqCst) + ring
+            && !self.stop.load(Ordering::SeqCst)
+        {
+            g = self.cv_consumed.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        let ok = !self.stop.load(Ordering::SeqCst);
+        drop(g);
+        self.wait_consumed_n.fetch_sub(1, Ordering::Release);
+        ok
+    }
 }
 
 /// What an early return must settle before the caller refills the borrowed slots (prefill.cpp's destructors).
@@ -986,7 +1075,7 @@ struct Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         if let Some((st, sh)) = self.issuer.take() {
-            sh.stop.store(true, Ordering::Release);
+            sh.request_stop();
             let _ = IssuerWorker::wait_state(&st);
         }
         if self.stager_layer || self.stager_chunk {
@@ -1912,11 +2001,7 @@ unsafe fn run_chunks(
         let mut consumed = 0usize;
         // D-5: the stream is issued by its own host thread (STRATA_PREFILL_ISSUER=0: inline)
         let threaded_issue = stream_all && e.issuer_on;
-        let shared = Arc::new(IssuerShared {
-            issued: AtomicUsize::new(0),
-            consumed: AtomicUsize::new(0),
-            stop: AtomicBool::new(false),
-        });
+        let shared = Arc::new(IssuerShared::new());
         let issuer_ctx = IssueCtx { f, m, pf, ring };
         if threaded_issue {
             let st = IssuerWorker::submit_state(
@@ -1950,16 +2035,14 @@ unsafe fn run_chunks(
         // the consumer's side: entry k's copy is on the copy stream, then k is given back
         let wait_issued = |k: usize| {
             if threaded_issue {
-                while shared.issued.load(Ordering::Acquire) <= k {
-                    std::thread::yield_now();
-                }
+                shared.wait_issued(k);
             }
         };
         macro_rules! give_back {
             ($upto:expr) => {{
                 let upto: usize = $upto;
                 if threaded_issue {
-                    shared.consumed.store(upto, Ordering::Release);
+                    shared.mark_consumed(upto);
                 } else {
                     issue_until(upto + ring, c, &mut issued);
                 }
@@ -3484,7 +3567,7 @@ unsafe fn run_chunks(
                                 wait_issued: &wait_issued,
                                 give_back: &mut |upto: usize, c: &mut Ctx| {
                                     if threaded_issue {
-                                        shared.consumed.store(upto, Ordering::Release);
+                                        shared.mark_consumed(upto);
                                     } else {
                                         issue_until(upto + ring, c, &mut issued);
                                     }
@@ -5003,5 +5086,35 @@ mod tests {
         assert_eq!(std::mem::size_of::<TkP2ExpertFmt>(), 96);
         assert_eq!(std::mem::size_of::<crate::qwen4exp::ffi::TkP2Stats>(), 80);
         assert_eq!(std::mem::size_of::<TkP2StagerJob>(), 32);
+    }
+
+    #[test]
+    fn issuer_shared_condvar_wakes_consumer_and_producer() {
+        let sh = Arc::new(IssuerShared::new());
+        let ring = 4usize;
+        let total = 24usize;
+        let sh_prod = Arc::clone(&sh);
+        let producer = std::thread::spawn(move || {
+            for idx in 0..total {
+                assert!(sh_prod.wait_ring_room(idx, ring));
+                sh_prod.mark_issued(idx + 1);
+            }
+        });
+        for k in 0..total {
+            sh.wait_issued(k);
+            sh.mark_consumed(k + 1);
+        }
+        producer.join().unwrap();
+        assert_eq!(sh.issued.load(Ordering::Acquire), total);
+        assert_eq!(sh.consumed.load(Ordering::Acquire), total);
+
+        let sh2 = Arc::new(IssuerShared::new());
+        let sh2_wait = Arc::clone(&sh2);
+        let blocker = std::thread::spawn(move || {
+            assert!(!sh2_wait.wait_ring_room(4, 4));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        sh2.request_stop();
+        blocker.join().unwrap();
     }
 }

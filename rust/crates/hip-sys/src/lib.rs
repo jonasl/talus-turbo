@@ -149,6 +149,7 @@ impl hipError_t {
             702 => c"hipErrorLaunchTimeOut",
             704 => c"hipErrorPeerAccessAlreadyEnabled",
             705 => c"hipErrorPeerAccessNotEnabled",
+            708 => c"hipErrorSetOnActiveProcess",
             712 => c"hipErrorHostMemoryAlreadyRegistered",
             713 => c"hipErrorHostMemoryNotRegistered",
             719 => c"hipErrorLaunchFailure",
@@ -213,6 +214,7 @@ pub const hipErrorPeerAccessNotEnabled: hipError_t = hipError_t(705);
 pub const hipErrorHostMemoryAlreadyRegistered: hipError_t = hipError_t(712);
 pub const hipErrorHostMemoryNotRegistered: hipError_t = hipError_t(713);
 pub const hipErrorLaunchFailure: hipError_t = hipError_t(719);
+pub const hipErrorSetOnActiveProcess: hipError_t = hipError_t(708);
 pub const hipErrorNotPermitted: hipError_t = hipError_t(800);
 pub const hipErrorNotSupported: hipError_t = hipError_t(801);
 pub const hipErrorStreamCaptureUnsupported: hipError_t = hipError_t(900);
@@ -274,6 +276,13 @@ pub struct hipGraphExec {
 }
 /// HIP executable graph handle (`hipGraphExec_t`).
 pub type hipGraphExec_t = *mut hipGraphExec;
+
+/// Device scheduling flags (`hipSetDeviceFlags`).
+pub const hipDeviceScheduleAuto: c_uint = 0x00;
+pub const hipDeviceScheduleSpin: c_uint = 0x01;
+pub const hipDeviceScheduleYield: c_uint = 0x02;
+pub const hipDeviceScheduleBlockingSync: c_uint = 0x04;
+pub const hipDeviceScheduleMask: c_uint = 0x07;
 
 /// Stream creation flags.
 pub const hipStreamDefault: c_uint = 0x00;
@@ -608,6 +617,7 @@ pub mod linked_ffi {
         pub fn hipInit(flags: c_uint) -> hipError_t;
         pub fn hipGetDeviceCount(count: *mut c_int) -> hipError_t;
         pub fn hipSetDevice(deviceId: hipDevice_t) -> hipError_t;
+        pub fn hipSetDeviceFlags(flags: c_uint) -> hipError_t;
         pub fn hipGetDevice(deviceId: *mut hipDevice_t) -> hipError_t;
         pub fn hipDeviceSynchronize() -> hipError_t;
         pub fn hipGetDevicePropertiesR0600(
@@ -715,6 +725,7 @@ pub mod linked_ffi {
 type FnHipInit = unsafe extern "C" fn(c_uint) -> hipError_t;
 type FnHipGetDeviceCount = unsafe extern "C" fn(*mut c_int) -> hipError_t;
 type FnHipSetDevice = unsafe extern "C" fn(hipDevice_t) -> hipError_t;
+type FnHipSetDeviceFlags = unsafe extern "C" fn(c_uint) -> hipError_t;
 type FnHipGetDevice = unsafe extern "C" fn(*mut hipDevice_t) -> hipError_t;
 type FnHipDeviceSynchronize = unsafe extern "C" fn() -> hipError_t;
 type FnHipGetDeviceProperties =
@@ -788,6 +799,7 @@ pub struct HipDynamicTable {
     pub hipInit: FnHipInit,
     pub hipGetDeviceCount: FnHipGetDeviceCount,
     pub hipSetDevice: FnHipSetDevice,
+    pub hipSetDeviceFlags: FnHipSetDeviceFlags,
     pub hipGetDevice: FnHipGetDevice,
     pub hipDeviceSynchronize: FnHipDeviceSynchronize,
     pub hipGetDeviceProperties: FnHipGetDeviceProperties,
@@ -940,6 +952,7 @@ impl HipDynamicTable {
             hipInit: Self::sym(handle, c"hipInit")?,
             hipGetDeviceCount: Self::sym(handle, c"hipGetDeviceCount")?,
             hipSetDevice: Self::sym(handle, c"hipSetDevice")?,
+            hipSetDeviceFlags: Self::sym(handle, c"hipSetDeviceFlags")?,
             hipGetDevice: Self::sym(handle, c"hipGetDevice")?,
             hipDeviceSynchronize: Self::sym(handle, c"hipDeviceSynchronize")?,
             hipGetDeviceProperties: get_props,
@@ -1416,6 +1429,19 @@ impl HipRuntime {
                 }
                 SIM_CURRENT_DEVICE.with(|c| c.set(device_id));
                 hipSuccess
+            }
+        }
+    }
+
+    pub unsafe fn hipSetDeviceFlags(&self, flags: c_uint) -> hipError_t {
+        match &self.inner {
+            RuntimeInner::Dynamic(d) => (d.hipSetDeviceFlags)(flags),
+            RuntimeInner::Simulated(_) => {
+                if (flags & !hipDeviceScheduleMask) != 0 {
+                    sim_record_status(hipErrorInvalidValue)
+                } else {
+                    hipSuccess
+                }
             }
         }
     }
@@ -2478,6 +2504,10 @@ pub unsafe extern "C" fn hipSetDevice(deviceId: hipDevice_t) -> hipError_t {
     HipRuntime::global().hipSetDevice(deviceId)
 }
 
+pub unsafe extern "C" fn hipSetDeviceFlags(flags: c_uint) -> hipError_t {
+    HipRuntime::global().hipSetDeviceFlags(flags)
+}
+
 pub unsafe extern "C" fn hipGetDevice(deviceId: *mut hipDevice_t) -> hipError_t {
     HipRuntime::global().hipGetDevice(deviceId)
 }
@@ -2905,6 +2935,11 @@ mod tests {
         let rt = HipRuntime::simulated();
         unsafe {
             assert_eq!(rt.hipSetDevice(0), hipSuccess);
+            assert_eq!(
+                rt.hipSetDeviceFlags(hipDeviceScheduleBlockingSync),
+                hipSuccess
+            );
+            assert_eq!(rt.hipSetDeviceFlags(0x80), hipErrorInvalidValue);
 
             let mut stream: hipStream_t = ptr::null_mut();
             assert_eq!(

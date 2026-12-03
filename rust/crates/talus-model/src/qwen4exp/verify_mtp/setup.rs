@@ -20,11 +20,11 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use hip_sys::{
-    hipDeviceSynchronize, hipEventCreateWithFlags, hipEventDisableTiming, hipEvent_t, hipFree,
-    hipGetLastError, hipHostGetDevicePointer, hipHostMalloc, hipHostMallocCoherent,
-    hipHostMallocMapped, hipHostMallocPortable, hipMalloc, hipMemGetInfo, hipMemcpy,
-    hipMemcpyHostToDevice, hipMemset, hipStreamCreateWithFlags, hipStreamNonBlocking, hipStream_t,
-    hipSuccess,
+    hipDeviceSynchronize, hipEventBlockingSync, hipEventCreateWithFlags, hipEventDisableTiming,
+    hipEvent_t, hipFree, hipGetLastError, hipHostGetDevicePointer, hipHostMalloc,
+    hipHostMallocCoherent, hipHostMallocMapped, hipHostMallocPortable, hipMalloc, hipMemGetInfo,
+    hipMemcpy, hipMemcpyHostToDevice, hipMemset, hipStreamCreateWithFlags, hipStreamNonBlocking,
+    hipStream_t, hipSuccess,
 };
 
 use super::{env_flag, hip_err_str, put_c_err};
@@ -368,6 +368,17 @@ fn event_nt() -> Option<hipEvent_t> {
     (unsafe { hipEventCreateWithFlags(&mut e, hipEventDisableTiming) } == hipSuccess).then_some(e)
 }
 
+fn event_blocking() -> Option<hipEvent_t> {
+    let spin = env_flag("TALUS_HIP_SPIN") || env_flag("STRATA_HIP_SPIN");
+    let flags = if spin {
+        hipEventDisableTiming
+    } else {
+        hipEventDisableTiming | hipEventBlockingSync
+    };
+    let mut e: hipEvent_t = std::ptr::null_mut();
+    (unsafe { hipEventCreateWithFlags(&mut e, flags) } == hipSuccess).then_some(e)
+}
+
 fn arch_is(f: &R2vFfi, prefix: &str) -> bool {
     let c = CString::new(prefix).unwrap_or_default();
     unsafe { (f.arch_is)(c.as_ptr()) != 0 }
@@ -670,7 +681,7 @@ unsafe fn ver_init(f: &R2vFfi, ver: *mut c_void) -> Result<bool, String> {
             return Err("verify: stream create failed".into());
         }
     }
-    match (event_nt(), event_nt(), event_nt()) {
+    match (event_blocking(), event_nt(), event_nt()) {
         (Some(a), Some(b), Some(c)) => {
             st.commit_done = a.cast();
             st.ev_fork = b.cast();

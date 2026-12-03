@@ -42,6 +42,7 @@
 #include <exception>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <vector>
 #if defined(_WIN32)
 #include <intrin.h>
@@ -66,6 +67,25 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
 
 namespace strata::core {
 namespace {
+
+bool mtp_hip_spin() {
+    static const bool on = [] {
+        const char* t = std::getenv("TALUS_HIP_SPIN");
+        const char* s = std::getenv("STRATA_HIP_SPIN");
+        return (t != nullptr && t[0] == '1') || (s != nullptr && s[0] == '1');
+    }();
+    return on;
+}
+
+void mtp_spin_backoff(uint32_t& spins) {
+    if (spins++ < 2048u || mtp_hip_spin()) {
+#if defined(_WIN32) || defined(__x86_64__)
+        _mm_pause();
+#endif
+    } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+}
 
 constexpr float EPS = 1e-6f;
 
@@ -1850,10 +1870,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         for (int j = 0; j + 1 < max_steps; ++j) {
             uint32_t spins = 0;
             while (((volatile int32_t*) h_out_)[j] < 0) {
-#if defined(_WIN32) || defined(__x86_64__)
-                _mm_pause();
-#endif
-                if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+                mtp_spin_backoff(spins);
+                if (((spins & 1023u) == 0 || spins >= 2048u) && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
             }
             drafts[j] = ((volatile int32_t*) h_out_)[j];
             if (probs) probs[j] = ((volatile float*) h_prob_)[j];
@@ -1886,10 +1904,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         auto wait_step = [&](int j) {
             uint32_t spins = 0;
             while (((volatile int32_t*) h_out_)[j] < 0) {
-#if defined(_WIN32) || defined(__x86_64__)
-                _mm_pause();
-#endif
-                if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+                mtp_spin_backoff(spins);
+                if (((spins & 1023u) == 0 || spins >= 2048u) && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
             }
         };
         tl = Clock::now();
@@ -2351,10 +2367,8 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
         for (int i = 0; i < n_slots; ++i) {
             uint32_t spins = 0;
             while (((volatile int32_t*) b_h_out_)[base + i] < 0) {
-#if defined(_WIN32) || defined(__x86_64__)
-                _mm_pause();
-#endif
-                if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+                mtp_spin_backoff(spins);
+                if (((spins & 1023u) == 0 || spins >= 2048u) && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
             }
         }
     };

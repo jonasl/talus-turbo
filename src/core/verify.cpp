@@ -81,6 +81,35 @@ bool window_copy_logits(void* w, int t, float* host);
 }  // namespace strata::metal_engine
 #endif
 
+namespace {
+bool hip_spin_requested() {
+    static const bool on = [] {
+        const char* t = std::getenv("TALUS_HIP_SPIN");
+        const char* s = std::getenv("STRATA_HIP_SPIN");
+        return (t != nullptr && t[0] == '1') || (s != nullptr && s[0] == '1');
+    }();
+    return on;
+}
+unsigned blocking_event_flags() {
+    return hip_spin_requested() ? cudaEventDisableTiming : (cudaEventDisableTiming | cudaEventBlockingSync);
+}
+void spin_backoff(uint32_t& spins) {
+    if (spins++ < 2048u || hip_spin_requested()) {
+        _mm_pause();
+    } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+}
+cudaError_t sync_stream_blocking(cudaStream_t cs, cudaEvent_t ev) {
+    if (ev != nullptr && !hip_spin_requested()) {
+        const cudaError_t re = cudaEventRecord(ev, cs);
+        if (re != cudaSuccess) return re;
+        return cudaEventSynchronize(ev);
+    }
+    return cudaStreamSynchronize(cs);
+}
+}  // namespace
+
 namespace strata::core {
 // ---- qwen4exp-p3 begin ---- set by tk_qwen4exp_p3_set_window_recorder (src/program/qwen4exp_p3.cpp)
 using Qwen4expP3Recorder = int (*)(void* user, void* ver, int t, void* stream, char* err, size_t cap);
@@ -826,7 +855,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
-    if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
+    const unsigned blk_flags = blocking_event_flags();
+    if (cudaEventCreateWithFlags(&commit_done_, blk_flags) != cudaSuccess ||
+        (ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, blk_flags) != cudaSuccess) ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "verify: event create failed";
@@ -2345,8 +2376,8 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
     const Clock::time_point t0 = Clock::now();
     uint32_t spins = 0;
     while (adapt_gate_->reached() < layer) {
-        _mm_pause();
-        if ((++spins & 1023u) != 0) continue;
+        spin_backoff(spins);
+        if ((spins & 1023u) != 0 && spins < 2048u) continue;
         if (Clock::now() - t0 > std::chrono::seconds(20)) {
             err = "verify: the adaptive tier's copies for layer " + std::to_string(layer) + " never landed" +
                   released_note(release_gpu_waits(5000));
@@ -2462,8 +2493,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         uint32_t spins = 0;
         progress_at("verify window: waiting for the GPU to reach layer", l);
         while (*seq < want) {
-            _mm_pause();
-            if ((++spins & 1023u) != 0) continue;
+            spin_backoff(spins);
+            if ((spins & 1023u) != 0 && spins < 2048u) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
@@ -2559,7 +2590,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
 #endif
     trace_ev("SYNC", -1, -1, 0);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = sync_stream_blocking(cs_, ev_done_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
@@ -3196,7 +3227,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             _mm_sfence();
             *flag = 1;
         }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
+        const cudaError_t se = sync_stream_blocking(cs_, ev_done_);
         if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
         cudaStreamSynchronize(copy_);
         if (prof_on_) collect_profile();
@@ -3217,8 +3248,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         uint32_t spins = 0;
         progress_at("verify batch: waiting for the GPU to reach layer", l);
         while (*seq < want) {
-            _mm_pause();
-            if ((++spins & 1023u) != 0) continue;
+            spin_backoff(spins);
+            if ((spins & 1023u) != 0 && spins < 2048u) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
@@ -3260,7 +3291,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = sync_stream_blocking(cs_, ev_done_);
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
     cudaStreamSynchronize(copy_);
     if (prof_on_) collect_profile();
@@ -3537,8 +3568,9 @@ bool Verifier::capture_all(std::string& err) {
     for (int T = 1; T <= max_t_; ++T)
         if (!capture(T, err)) return false;
     if (!capture_commit(err)) return false;
-    if ((ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) ||
-        (ev_commit_ == nullptr && cudaEventCreateWithFlags(&ev_commit_, cudaEventDisableTiming) != cudaSuccess)) {
+    const unsigned blk_flags = blocking_event_flags();
+    if ((ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, blk_flags) != cudaSuccess) ||
+        (ev_commit_ == nullptr && cudaEventCreateWithFlags(&ev_commit_, blk_flags) != cudaSuccess)) {
         err = "verify: event create failed";
         return false;
     }
@@ -3768,8 +3800,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     if (commit_exec_ == nullptr || ev_commit_ == nullptr) { err = "verify: pipelined commit not prepared"; return false; }
     const Clock::time_point t0 = Clock::now();
     if (commit_live_) {   // its graph reads the words below when it starts: the previous one has (a window ago)
-        cudaError_t q;
-        while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) _mm_pause();
+        const cudaError_t q = cudaEventSynchronize(ev_commit_);
         if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
     }
     h_commit_[0] = n_keep;

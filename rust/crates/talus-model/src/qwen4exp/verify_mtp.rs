@@ -41,10 +41,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use hip_sys::{
-    hipErrorNotReady, hipError_t, hipEventRecord, hipEventSynchronize, hipEvent_t,
-    hipGetErrorString, hipGetLastError, hipGraphExec_t, hipGraphLaunch, hipMalloc, hipMemcpy,
-    hipMemcpyAsync, hipMemcpyDeviceToDevice, hipMemcpyDeviceToHost, hipMemcpyHostToDevice,
-    hipSetDevice, hipStreamQuery, hipStreamSynchronize, hipStream_t, hipSuccess,
+    hipErrorNotReady, hipError_t, hipEventBlockingSync, hipEventCreateWithFlags, hipEventDestroy,
+    hipEventDisableTiming, hipEventRecord, hipEventSynchronize, hipEvent_t, hipGetErrorString,
+    hipGetLastError, hipGraphExec_t, hipGraphLaunch, hipMalloc, hipMemcpy, hipMemcpyAsync,
+    hipMemcpyDeviceToDevice, hipMemcpyDeviceToHost, hipMemcpyHostToDevice, hipSetDevice,
+    hipStreamQuery, hipStreamSynchronize, hipStream_t, hipSuccess,
 };
 
 use crate::qwen4exp::ffi::{load_sym_from, Qwen4ExpKernels, TkQwen4ExpGenCtx, TkQwen4ExpServeCtx};
@@ -1052,6 +1053,49 @@ fn cpu_pause() {
     std::hint::spin_loop();
 }
 
+#[inline]
+fn hip_spin_requested() -> bool {
+    static SPIN: OnceLock<bool> = OnceLock::new();
+    *SPIN.get_or_init(|| env_flag("TALUS_HIP_SPIN") || env_flag("STRATA_HIP_SPIN"))
+}
+
+/// Spins briefly on `cpu_pause()` for sub-100us GPU steps, then backs off to a 50us sleep so
+/// longer GPU phases do not pin a host core at 100%.
+#[inline(always)]
+fn spin_backoff(spins: &mut u32) {
+    let s = *spins;
+    *spins = s.wrapping_add(1);
+    if s < 2048 || hip_spin_requested() {
+        cpu_pause();
+    } else {
+        std::thread::sleep(Duration::from_micros(50));
+    }
+}
+
+unsafe fn sync_stream_blocking(cs: hipStream_t, ev_slot: &mut Option<hipEvent_t>) -> hipError_t {
+    if hip_spin_requested() {
+        return hipStreamSynchronize(cs);
+    }
+    if ev_slot.is_none() {
+        let mut ev: hipEvent_t = std::ptr::null_mut();
+        if hipEventCreateWithFlags(&mut ev, hipEventDisableTiming | hipEventBlockingSync)
+            == hipSuccess
+        {
+            *ev_slot = Some(ev);
+        } else {
+            let _ = hipGetLastError();
+        }
+    }
+    if let Some(ev) = *ev_slot {
+        let re = hipEventRecord(ev, cs);
+        if re != hipSuccess {
+            return re;
+        }
+        return hipEventSynchronize(ev);
+    }
+    hipStreamSynchronize(cs)
+}
+
 #[inline(always)]
 fn store_fence() {
     #[cfg(target_arch = "x86_64")]
@@ -1172,6 +1216,17 @@ pub struct RustVerifier {
     commit_timing: CommitTiming,
     cap: Option<TkP4CaptureView>,
     layer_is_qsa: Vec<u8>,
+    sync_ev: Option<hipEvent_t>,
+}
+
+impl Drop for RustVerifier {
+    fn drop(&mut self) {
+        if let Some(ev) = self.sync_ev.take() {
+            unsafe {
+                let _ = hipEventDestroy(ev);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1226,6 +1281,7 @@ impl RustVerifier {
             commit_timing: CommitTiming::default(),
             cap: None,
             layer_is_qsa: Vec::new(),
+            sync_ev: None,
         })
     }
 
@@ -1370,9 +1426,8 @@ impl RustVerifier {
         };
         let mut spins = 0u32;
         while reached() < layer {
-            cpu_pause();
-            spins = spins.wrapping_add(1);
-            if spins & 1023 != 0 {
+            spin_backoff(&mut spins);
+            if spins & 1023 != 0 && spins < 2048 {
                 continue;
             }
             if t0.elapsed() > Duration::from_secs(20) {
@@ -1946,9 +2001,8 @@ impl RustVerifier {
                 let mut spins = 0u32;
                 self.progress("reach", l);
                 while vload_u32(v.h_seq) < want {
-                    cpu_pause();
-                    spins = spins.wrapping_add(1);
-                    if spins & 1023 != 0 {
+                    spin_backoff(&mut spins);
+                    if spins & 1023 != 0 && spins < 2048 {
                         continue;
                     }
                     let now = Instant::now();
@@ -2027,7 +2081,7 @@ impl RustVerifier {
             }
         }
         self.progress("finish", t as i64);
-        let se = hipStreamSynchronize(cs);
+        let se = sync_stream_blocking(cs, &mut self.sync_ev);
         if se != hipSuccess {
             return Err(format!("verify: {}", hip_err_str(se)));
         }
@@ -2749,9 +2803,8 @@ impl RustMtp {
         let cs = self.v.stream as hipStream_t;
         let mut spins = 0u32;
         while std::ptr::read_volatile(self.v.h_out.add(j)) < 0 {
-            cpu_pause();
-            spins = spins.wrapping_add(1);
-            if spins & 1023 == 0 && hipStreamQuery(cs) != hipErrorNotReady {
+            spin_backoff(&mut spins);
+            if (spins & 1023 == 0 || spins >= 2048) && hipStreamQuery(cs) != hipErrorNotReady {
                 break;
             }
         }
@@ -3104,9 +3157,10 @@ impl RustMtp {
             for i in 0..n_slots {
                 let mut spins = 0u32;
                 while std::ptr::read_volatile(bv.b_h_out.add(base + i)) < 0 {
-                    std::hint::spin_loop();
-                    spins = spins.wrapping_add(1);
-                    if (spins & 1023) == 0 && hipStreamQuery(cs) != hipErrorNotReady {
+                    spin_backoff(&mut spins);
+                    if (spins & 1023 == 0 || spins >= 2048)
+                        && hipStreamQuery(cs) != hipErrorNotReady
+                    {
                         break;
                     }
                 }

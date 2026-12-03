@@ -2072,6 +2072,28 @@ static int qwen4exp_engine_main(int argc, char** argv) {
 #endif
         break;
     }
+    // Apply blocking GPU wait scheduling before any device context work so cudaStreamSynchronize /
+    // hipStreamSynchronize yield/block instead of spinning a host core at 100% (TALUS_HIP_SPIN=1 keeps spin).
+    {
+        const char* spin_t = std::getenv("TALUS_HIP_SPIN");
+        const char* spin_s = std::getenv("STRATA_HIP_SPIN");
+        const bool want_spin = (spin_t != nullptr && spin_t[0] == '1') || (spin_s != nullptr && spin_s[0] == '1');
+        const unsigned flags = want_spin ? cudaDeviceScheduleSpin : cudaDeviceScheduleBlockingSync;
+        int n_dev = 0;
+        if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev > 0) {
+            int prev_dev = 0;
+            const bool have_prev = cudaGetDevice(&prev_dev) == cudaSuccess;
+            for (int d = 0; d < n_dev; ++d) {
+                if (cudaSetDevice(d) == cudaSuccess) {
+                    const cudaError_t fe = cudaSetDeviceFlags(flags);
+                    if (fe != cudaSuccess && fe != cudaErrorSetOnActiveProcess) (void) cudaGetLastError();
+                }
+            }
+            if (have_prev) (void) cudaSetDevice(prev_dev);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
 #if defined(STRATA_HAVE_QWEN35)
     // **THE FAMILY SWITCH.**  A Qwen3.6-35B-A3B file (GGUF architecture qwen35moe) runs on its own engine path
     // (src/qwen35), decided here from the file's header before any of this engine's state exists; every other file

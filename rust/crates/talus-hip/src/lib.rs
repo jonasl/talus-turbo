@@ -10,7 +10,8 @@ use std::ptr;
 use std::slice;
 
 use hip_sys::{
-    hipDeviceProp_t, hipDeviceSynchronize, hipDevice_t, hipErrorNotReady, hipError_t,
+    hipDeviceProp_t, hipDeviceScheduleBlockingSync, hipDeviceScheduleSpin, hipDeviceSynchronize,
+    hipDevice_t, hipErrorNotReady, hipErrorSetOnActiveProcess, hipError_t, hipEventBlockingSync,
     hipEventCreateWithFlags, hipEventDefault, hipEventDestroy, hipEventDisableTiming,
     hipEventElapsedTime, hipEventQuery, hipEventRecord, hipEventSynchronize, hipEvent_t, hipFree,
     hipGetDeviceCount, hipGetDeviceProperties, hipGetLastError, hipGraphDestroy,
@@ -18,7 +19,7 @@ use hip_sys::{
     hipGraph_t, hipHostFree, hipHostGetDevicePointer, hipHostMalloc, hipHostMallocMapped, hipInit,
     hipMalloc, hipMemGetInfo, hipMemcpy, hipMemcpyAsync, hipMemcpyDeviceToDevice,
     hipMemcpyDeviceToHost, hipMemcpyHostToDevice, hipMemset, hipMemsetAsync, hipSetDevice,
-    hipStreamBeginCapture, hipStreamCaptureMode, hipStreamCaptureModeGlobal,
+    hipSetDeviceFlags, hipStreamBeginCapture, hipStreamCaptureMode, hipStreamCaptureModeGlobal,
     hipStreamCaptureModeRelaxed, hipStreamCaptureModeThreadLocal, hipStreamCaptureStatus,
     hipStreamCaptureStatusActive, hipStreamCaptureStatusNone, hipStreamCreateWithFlags,
     hipStreamDefault, hipStreamDestroy, hipStreamEndCapture, hipStreamIsCapturing,
@@ -170,11 +171,35 @@ fn ensure_same_device(expected: DeviceId, actual: DeviceId, operation: &'static 
 }
 
 #[inline]
+fn hip_spin_requested() -> bool {
+    let check = |key: &str| std::env::var(key).ok().is_some_and(|v| v.trim() == "1");
+    check("TALUS_HIP_SPIN") || check("STRATA_HIP_SPIN")
+}
+
+#[inline]
 fn set_active_device(device: DeviceId) -> Result<()> {
     let ordinal = c_int::try_from(device.0).map_err(|_| HipError::InvalidArgument {
         reason: format!("device id {} overflows c_int", device.0),
     })?;
     check_hip(unsafe { hipSetDevice(ordinal) }, "hipSetDevice")
+}
+
+#[inline]
+fn apply_default_device_schedule_flags() -> Result<()> {
+    let flags = if hip_spin_requested() {
+        hipDeviceScheduleSpin
+    } else {
+        hipDeviceScheduleBlockingSync
+    };
+    let rc = unsafe { hipSetDeviceFlags(flags) };
+    if rc == hipSuccess || rc == hipErrorSetOnActiveProcess {
+        if rc == hipErrorSetOnActiveProcess {
+            let _ = unsafe { hipGetLastError() };
+        }
+        Ok(())
+    } else {
+        Err(HipError::from_raw(rc, "hipSetDeviceFlags"))
+    }
 }
 
 // ============================================================================
@@ -200,6 +225,7 @@ impl Device {
     pub fn new(id: DeviceId) -> Result<Self> {
         check_hip(unsafe { hipInit(0) }, "hipInit")?;
         set_active_device(id)?;
+        apply_default_device_schedule_flags()?;
         let ordinal = id.0 as hipDevice_t;
         let mut prop = hipDeviceProp_t::default();
         check_hip(
@@ -474,6 +500,16 @@ impl Event {
     /// Create a lightweight synchronization-only event with timing disabled (`hipEventDisableTiming`).
     pub fn disable_timing(device: DeviceId) -> Result<Self> {
         Self::with_flags(device, hipEventDisableTiming, false)
+    }
+
+    /// Create a synchronization-only event that blocks the calling thread (`hipEventBlockingSync | hipEventDisableTiming`).
+    pub fn blocking(device: DeviceId) -> Result<Self> {
+        let flags = if hip_spin_requested() {
+            hipEventDisableTiming
+        } else {
+            hipEventDisableTiming | hipEventBlockingSync
+        };
+        Self::with_flags(device, flags, false)
     }
 
     fn with_flags(device: DeviceId, flags: u32, timing_enabled: bool) -> Result<Self> {
@@ -1281,17 +1317,21 @@ mod tests {
         let ev_start = Event::new(dev).expect("start event");
         let ev_stop = Event::new(dev).expect("stop event");
         let ev_notime = Event::disable_timing(dev).expect("disable_timing event");
+        let ev_block = Event::blocking(dev).expect("blocking event");
 
         assert!(ev_start.timing_enabled());
         assert!(!ev_notime.timing_enabled());
+        assert!(!ev_block.timing_enabled());
 
         ev_start.record(&nb_stream).expect("record start");
         ev_stop.record(&nb_stream).expect("record stop");
         ev_notime.record(&nb_stream).expect("record notime");
+        ev_block.record(&nb_stream).expect("record blocking");
 
         nb_stream.wait_event(&ev_stop).expect("stream wait_event");
         nb_stream.synchronize().expect("stream sync");
         ev_stop.synchronize().expect("event sync");
+        ev_block.synchronize().expect("blocking event sync");
         assert!(ev_stop.query().expect("event query"));
 
         let ms = ev_start.elapsed_ms(&ev_stop).expect("elapsed_ms");
