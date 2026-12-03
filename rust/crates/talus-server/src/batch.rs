@@ -1183,6 +1183,41 @@ mod tests {
     }
 
     #[test]
+    fn a_prefill_rate_holds_its_last_figure_into_the_decode_phase() {
+        // The intake rate died at the first token: through the whole answer
+        // the column read a dash, and what the prefill ran at became
+        // something to remember.  It now holds its final figure the way the
+        // decode rate does - shaded as history by the pane's own rule - and
+        // goes when the stream does.
+        let (bus, feeder) = EngineBus::manual(1);
+        assert_eq!(take_free(&bus), Some(0));
+        bus.mark_slot_active(0, 600);
+        feeder.push("BPP 0 400 600 12 4000");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "prefill");
+        assert!(
+            tele[0].prompt_tps.is_some(),
+            "the gauge runs live while the prefill does"
+        );
+
+        // The first token closes the prefill window; the figure does not.
+        feeder.push("BT 0 10");
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "decoding");
+        assert!(
+            tele[0].prompt_tps.is_some(),
+            "the prefill rate outlives its own window, never a dash"
+        );
+
+        // The hold belongs to the stream that measured it: idle sheds it,
+        // and a fresh stream would have found it cleared at BPADMIT anyway.
+        feeder.push("BDONE 0 40 stop 1000.0");
+        bus.release_done(0, vec![10]);
+        assert_eq!(bus.slot_live_telemetry()[0].prompt_tps, None);
+    }
+
+    #[test]
     fn logprobs_requests_stay_off_the_slots() {
         // The mock gates like the stdio engine: `L` lines carry no slot number, so a request
         // that wants them never admits - and a batch script left waiting proves no slot ran.

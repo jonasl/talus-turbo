@@ -2580,12 +2580,32 @@ struct SlotState {
     /// until a fresh stream takes the slot. Rates are never derived from the
     /// engine's own per-chunk timings, which exclude the admission gaps.
     last_decode_tps: Option<f64>,
+    /// The prefill gauge's final figure for the stream that last ran on this
+    /// slot, sampled at the instant that stream left the prefill phase.  The
+    /// decode rate's twin: the gauge has no live reading during the answer, so
+    /// the field holds what the gauge last showed rather than letting the
+    /// intake rate become something to remember.  A fresh stream's `BPADMIT`
+    /// or `mark_slot_active` clears it; an idle slot never wears it.
+    last_prompt_tps: Option<f64>,
     /// Monotonic claim generation: incremented on each claim so a waiter can
     /// detect if a slot was ever reclaimed under it.
     claim_gen: u64,
 }
 
 impl SlotState {
+    /// What the prefill gauge reads: tokens ingested since the prefill clock
+    /// was armed, over wall clock.  One expression for the gauge's live
+    /// branch and for the flip sites that retire it, so a held figure is
+    /// exactly what the gauge last showed.  The elapsed gate keeps a sample
+    /// taken before the clock has meaningfully run out of the noise it would
+    /// otherwise read as thousands of t/s.
+    fn prefill_sample(&self) -> Option<f64> {
+        self.prefill_started_at.and_then(|t| {
+            let elapsed = t.elapsed().as_secs_f64();
+            (elapsed > 0.05 && self.gen_tokens > 0).then(|| (self.gen_tokens as f64) / elapsed)
+        })
+    }
+
     fn is_free(&self) -> bool {
         !self.busy && !self.claimed && !self.releasing && self.park_until.is_none()
     }
@@ -2747,6 +2767,7 @@ impl EngineBus {
                         prefill_started_at: None,
                         decode_started_at: None,
                         last_decode_tps: None,
+                        last_prompt_tps: None,
                         claim_gen: 0,
                     })
                     .collect(),
@@ -2774,6 +2795,7 @@ impl EngineBus {
             st.prompt_tokens = prompt_tokens;
             st.gen_tokens = 0;
             st.last_decode_tps = None;
+            st.last_prompt_tps = None;
             st.prefill_started_at = Some(Instant::now());
             st.decode_started_at = None;
         }
@@ -2790,11 +2812,7 @@ impl EngineBus {
                     if st.prefilling {
                         // Tokens ingested (BPP's running total, restore included) over
                         // the wall clock since the prefill was handed to the engine.
-                        let rate = st.prefill_started_at.and_then(|t| {
-                            let elapsed = t.elapsed().as_secs_f64();
-                            (elapsed > 0.05 && st.gen_tokens > 0)
-                                .then(|| (st.gen_tokens as f64) / elapsed)
-                        });
+                        let rate = st.prefill_sample();
                         let eta =
                             rate.map(|r| st.prompt_tokens.saturating_sub(st.gen_tokens) as f64 / r);
                         ("prefill", None, rate, eta)
@@ -2824,7 +2842,12 @@ impl EngineBus {
                     // stream has committed its answer but the slot is still
                     // held; an idle slot never wears its predecessor's rate.
                     decode_tps: live_decode.or(active.then_some(st.last_decode_tps).flatten()),
-                    prompt_tps: live_prompt,
+                    // The prefill gauge has no live reading while the stream
+                    // answers, so the field falls back to what the gauge last
+                    // showed for this stream: the pane shades it as history.
+                    // The same active-window rule as the decode rate holds it
+                    // through the wind-down and no further.
+                    prompt_tps: live_prompt.or(active.then_some(st.last_prompt_tps).flatten()),
                     kv_cells,
                     prefill_eta_s,
                 }
@@ -2897,6 +2920,9 @@ impl EngineBus {
                     if s < inner.nslots {
                         let st = &mut inner.slot[s];
                         if head == "BT" || head == "BPT" {
+                            if st.prefilling {
+                                st.last_prompt_tps = st.prefill_sample();
+                            }
                             st.prefilling = false;
                             if st.decode_started_at.is_none() {
                                 st.decode_started_at = Some(Instant::now());
@@ -2918,6 +2944,9 @@ impl EngineBus {
                             // re-based one read 140K restores as 80,000 t/s),
                             // and the decode counts belong to the returning
                             // stream as much as to the yielding one.
+                            if head == "BPRESUME" && st.prefilling {
+                                st.last_prompt_tps = st.prefill_sample();
+                            }
                             st.prefilling = head != "BPRESUME";
                             if head != "BPRESUME" {
                                 st.decode_started_at = None;
@@ -2949,6 +2978,7 @@ impl EngineBus {
                                 if head == "BPADMIT" {
                                     st.gen_tokens = 0;
                                     st.last_decode_tps = None;
+                                    st.last_prompt_tps = None;
                                 }
                             }
                             if st.prefill_started_at.is_none() {
@@ -2959,6 +2989,9 @@ impl EngineBus {
                             // Ownership (`st.busy` / `st.claimed`) stays with the
                             // request until `release_done_imgs` (or `finish_release`
                             // when releasing) consumes the `BDONE` from `q[s]`.
+                            if st.prefilling {
+                                st.last_prompt_tps = st.prefill_sample();
+                            }
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
                             let produced =
@@ -2978,6 +3011,9 @@ impl EngineBus {
                             // restore brought in. Record the ground truth of the totals
                             // only; ownership stays with `admit_slot_prefill` until
                             // `BPADMIT` settles the slot.
+                            if st.prefilling {
+                                st.last_prompt_tps = st.prefill_sample();
+                            }
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
                             if let Some(pf_n) = f.get(2).and_then(|x| x.parse::<usize>().ok()) {
