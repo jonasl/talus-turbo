@@ -85,6 +85,36 @@ pub fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
     Some((field("MemAvailable:")?, field("MemTotal:")?))
 }
 
+/// What the vision path holds, as the engine and the server measured it. The
+/// row-cache figures arrive on the engine's `VROW` wire line and are absent
+/// until the engine reports one; the picture-cache count is the server's own.
+fn vision_json(state: &ServiceState) -> JsonValue {
+    let mut fields: Vec<(&str, JsonValue)> = Vec::new();
+    fields.push(("encoder", JsonValue::from(state.vision.is_some())));
+    if let Some(v) = state.vision.as_ref() {
+        let (entries, cap) = v.cache_stats();
+        fields.push(("picture_cache", JsonValue::from(entries as i64)));
+        fields.push(("picture_cache_cap", JsonValue::from(cap as i64)));
+        fields.push((
+            "encoder_mode",
+            JsonValue::from(if v.is_native() {
+                "native"
+            } else {
+                "subprocess"
+            }),
+        ));
+    }
+    if let Some(r) = state.engine.vision_rowcache() {
+        fields.push(("row_bytes", JsonValue::from(r.row_bytes as i64)));
+        fields.push(("row_cap", JsonValue::from(r.row_cap as i64)));
+        fields.push(("row_entries", JsonValue::from(r.entries as i64)));
+        fields.push(("row_hits", JsonValue::from(r.hits as i64)));
+        fields.push(("tower_bytes", JsonValue::from(r.tower_bytes as i64)));
+        fields.push(("floor_bytes", JsonValue::from(r.floor_bytes as i64)));
+    }
+    JsonValue::obj(fields)
+}
+
 fn memory_json() -> JsonValue {
     match std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -264,6 +294,7 @@ pub fn status_json(state: &ServiceState) -> JsonValue {
             ]),
         ),
         ("memory", memory_json()),
+        ("vision", vision_json(state)),
         ("totals", totals),
         ("recent", JsonValue::Array(recent)),
         (

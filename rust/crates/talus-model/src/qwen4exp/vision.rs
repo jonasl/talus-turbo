@@ -283,6 +283,15 @@ pub struct VisionRowCache {
     cap: usize,
     bytes: usize,
     seq: u64,
+    /// Rows served without a tower pass, since the engine loaded.
+    hits: u64,
+    /// The tower's resident device bytes, and the pressure-floor claim it
+    /// causes, both fixed once the tower is loaded. Nonzero tower bytes
+    /// enable the `VROW` wire line: residency is what makes the numbers worth
+    /// shipping, so a cache with no tower loaded stays quiet.
+    tower_bytes: u64,
+    floor_bytes: u64,
+    wire: bool,
 }
 
 struct VisionRowEntry {
@@ -300,11 +309,54 @@ impl VisionRowCache {
             cap: cap_bytes,
             bytes: 0,
             seq: 0,
+            hits: 0,
+            tower_bytes: 0,
+            floor_bytes: 0,
+            wire: false,
+        }
+    }
+
+    /// Record what the vision tower holds resident and the pressure-floor
+    /// claim it caused, both engine-side measurements. Loading a tower (any
+    /// nonzero hold) is what turns on `VROW` reporting; until then the cache
+    /// reports nothing, so the server never shows a cache with an unknown
+    /// residency claim.
+    pub fn set_residency(&mut self, tower_bytes: u64, floor_bytes: u64) {
+        self.tower_bytes = tower_bytes;
+        self.floor_bytes = floor_bytes;
+        self.wire = tower_bytes > 0;
+        self.emit();
+    }
+
+    /// `VROW <row_bytes> <row_cap> <entries> <hits> <tower_bytes> <floor_bytes>`,
+    /// bytes throughout. Emitted on load and on every event that moves the
+    /// cache's footprint or its hit count, so the server's copy never needs a
+    /// clock of its own to stay current.
+    fn emit(&self) {
+        if self.wire {
+            println!(
+                "VROW {} {} {} {} {} {}",
+                self.bytes,
+                self.cap,
+                self.held.len(),
+                self.hits,
+                self.tower_bytes,
+                self.floor_bytes
+            );
         }
     }
 
     pub fn cap(&self) -> usize {
         self.cap
+    }
+
+    /// The engine's own view of what the cache is holding - bytes, entries,
+    /// and rows served without a tower pass - the same figures the serve loop
+    /// ships on `VROW`. Read by tests; the serve loop reads nothing, it
+    /// reports.
+    #[allow(dead_code)] // the wire line is this number's production delivery
+    pub fn stats(&self) -> (usize, usize, u64) {
+        (self.bytes, self.held.len(), self.hits)
     }
 
     pub fn get(&mut self, key: u64) -> Option<(i64, i64, i64, std::sync::Arc<MappedRows>)> {
@@ -314,7 +366,12 @@ impl VisionRowCache {
         let e = self.held.get_mut(&key)?;
         self.seq = self.seq.wrapping_add(1);
         e.seq = self.seq;
-        Some((e.n, e.nx, e.ny, std::sync::Arc::clone(&e.rows)))
+        let hit = (e.n, e.nx, e.ny, std::sync::Arc::clone(&e.rows));
+        // The report moves only the hit counter, and `e`'s borrow has ended by
+        // now; emitting after materialising the tuple keeps the two apart.
+        self.hits = self.hits.wrapping_add(1);
+        self.emit();
+        Some(hit)
     }
 
     pub fn peek(&self, key: u64) -> Option<(i64, i64, i64, std::sync::Arc<MappedRows>)> {
@@ -360,6 +417,7 @@ impl VisionRowCache {
                 self.bytes = self.bytes.saturating_sub(old.rows.byte_len());
             }
         }
+        self.emit();
     }
 
     pub fn put(&mut self, key: u64, n: i64, nx: i64, ny: i64, rows: &[f32]) {
@@ -1393,5 +1451,23 @@ mod tests {
         assert!(cache.get(1).is_none());
         assert!(cache.get(3).is_none());
         assert_eq!(cache.get(4).map(|(.., r)| r.len()), Some(8));
+    }
+
+    #[test]
+    fn vision_row_cache_counts_only_what_the_tower_did_not_do() {
+        let mut cache = VisionRowCache::new(64);
+        cache.put(7, 1, 1, 1, &[1.0, 2.0]);
+        let (bytes, entries, hits) = cache.stats();
+        assert_eq!(bytes, 8);
+        assert_eq!(entries, 1);
+        assert_eq!(hits, 0);
+        // A hit is the tower not running: it counts, once per serve.
+        assert!(cache.get(7).is_some());
+        assert_eq!(cache.stats().2, 1);
+        // A miss is not a hit, and peek (the geometry probe) does not claim
+        // credit: the wire figure must stay a measurement, not a wish.
+        assert!(cache.get(8).is_none());
+        assert!(cache.peek(7).is_some());
+        assert_eq!(cache.stats().2, 1);
     }
 }

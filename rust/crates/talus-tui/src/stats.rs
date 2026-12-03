@@ -12,6 +12,9 @@ pub struct Request {
     pub prompt_ms: f64,
     pub decode_ms: f64,
     pub ttft_ms: f64,
+    /// The engine's measured time inside the vision path for this request
+    /// (`vision_ms` on the `BPDONE` wire token), absent for text-only ones.
+    pub vision_ms: f64,
     pub drafts: u64,
     pub accepted: u64,
     pub finish: String,
@@ -46,6 +49,30 @@ impl Request {
     pub fn acceptance(&self) -> Option<f64> {
         (self.drafts > 0).then(|| self.accepted as f64 / self.drafts as f64)
     }
+}
+
+/// What the vision path holds in unified memory. The row cache's pages and
+/// the tower's residency are host-backed on the APU, so these are claims on
+/// the same pool the KV cells and the OS `MemAvailable` figure draw from -
+/// which is why the pane shows them beside the memory line and not in a
+/// device corner. Every field is absent until its measurement exists: the
+/// row and tower figures require the engine to report (`VROW`, emitted when
+/// the tower loads), the picture counts a configured server-side encoder.
+/// The picture cache itself is `.sve` files on disk: it spares an encode
+/// pass, not RAM.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VisionInfo {
+    pub row_bytes: Option<u64>,
+    pub row_cap: Option<u64>,
+    pub row_entries: Option<u64>,
+    pub row_hits: Option<u64>,
+    pub tower_bytes: Option<u64>,
+    pub floor_bytes: Option<u64>,
+    pub picture_entries: Option<u64>,
+    pub picture_cap: Option<u64>,
+    /// Which encoder the server runs: `native` (the engine's own tower) or
+    /// `subprocess` (a helper writing `.sve` files).
+    pub encoder: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -121,6 +148,11 @@ pub struct Snapshot {
     pub live_prompt_tps: Option<f64>,
     pub mem_avail_gib: Option<f64>,
     pub mem_total_gib: Option<f64>,
+    /// What the vision path holds in unified memory, as reported on the
+    /// engine's `VROW` wire line and the server's own counts (status `vision`).
+    /// Every field is absent until its measurement exists: no engine report
+    /// before the tower loads, no picture cache until an encoder is configured.
+    pub vision: Option<VisionInfo>,
     pub totals: Totals,
     /// Newest first.
     pub recent: Vec<Request>,
@@ -145,6 +177,12 @@ fn u(v: &Value, k: &str) -> u64 {
 
 fn f(v: &Value, k: &str) -> f64 {
     v.get(k).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+/// Optional unsigned field: absent is absent, not zero. The vision surface
+/// shows `-` for figures its reporter has not taken yet.
+fn ou(v: &Value, k: &str) -> Option<u64> {
+    v.get(k).and_then(Value::as_u64)
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -177,6 +215,20 @@ pub fn parse_status(v: &Value) -> Snapshot {
     let null = Value::Null;
     let ctx = v.get("context").unwrap_or(&null);
     let mem = v.get("memory").unwrap_or(&null);
+    let vision = v.get("vision").map(|vi| VisionInfo {
+        row_bytes: ou(vi, "row_bytes"),
+        row_cap: ou(vi, "row_cap"),
+        row_entries: ou(vi, "row_entries"),
+        row_hits: ou(vi, "row_hits"),
+        tower_bytes: ou(vi, "tower_bytes"),
+        floor_bytes: ou(vi, "floor_bytes"),
+        picture_entries: ou(vi, "picture_cache"),
+        picture_cap: ou(vi, "picture_cache_cap"),
+        encoder: vi
+            .get("encoder_mode")
+            .and_then(Value::as_str)
+            .map(|x| x.to_string()),
+    });
     let tot = v.get("totals").unwrap_or(&null);
     let srv = v.get("server").unwrap_or(&null);
     let ctl = v.get("control").unwrap_or(&null);
@@ -227,6 +279,7 @@ pub fn parse_status(v: &Value) -> Snapshot {
                         prompt_ms: f(r, "prompt_ms"),
                         decode_ms: f(r, "decode_ms"),
                         ttft_ms: f(r, "ttft_ms"),
+                        vision_ms: f(r, "vision_ms"),
                         drafts: u(r, "drafts"),
                         accepted: u(r, "accepted"),
                         finish: s(r, "finish"),
@@ -441,6 +494,7 @@ pub fn parse_status(v: &Value) -> Snapshot {
         live_prompt_tps,
         mem_avail_gib: mem.get("available_gib").and_then(Value::as_f64),
         mem_total_gib: mem.get("total_gib").and_then(Value::as_f64),
+        vision,
         totals: Totals {
             requests: u(tot, "requests"),
             prompt_tokens: u(tot, "prompt_tokens"),
@@ -633,6 +687,42 @@ mod tests {
     }
 
     #[test]
+    fn parse_vision_keeps_absent_measurements_absent() {
+        // The engine reported its tower (row and tower figures arrive on the
+        // `VROW` wire line), and the server its picture cache: each figure
+        // travels with its own report, and one missing does not borrow
+        // another's clock or default to zero.
+        let v = json!({
+            "vision": {
+                "encoder": true,
+                "picture_cache": 12, "picture_cache_cap": 64, "encoder_mode": "native",
+                "row_bytes": 1048576, "row_cap": 268435456, "row_entries": 3, "row_hits": 41,
+                "tower_bytes": 956301312, "floor_bytes": 1610612736
+            }
+        });
+        let vis = parse_status(&v).vision.expect("vision object parsed");
+        assert_eq!(vis.row_bytes, Some(1048576));
+        assert_eq!(vis.row_entries, Some(3));
+        assert_eq!(vis.row_hits, Some(41));
+        assert_eq!(vis.tower_bytes, Some(956301312));
+        assert_eq!(vis.floor_bytes, Some(1610612736));
+        assert_eq!(vis.picture_entries, Some(12));
+        assert_eq!(vis.encoder.as_deref(), Some("native"));
+
+        // A server with an encoder but no tower loaded yet: the picture
+        // counts are real, the row-cache figures simply have not happened.
+        let v =
+            json!({ "vision": { "encoder": true, "picture_cache": 2, "picture_cache_cap": 64 } });
+        let vis = parse_status(&v).vision.unwrap();
+        assert_eq!(vis.picture_entries, Some(2));
+        assert_eq!(vis.row_bytes, None);
+        assert_eq!(vis.encoder, None);
+
+        // And a server predating the key parses to no vision, quietly.
+        assert!(parse_status(&json!({})).vision.is_none());
+    }
+
+    #[test]
     fn implausible_derived_rates_are_dropped() {
         // The field figures behind the two bad numbers: a 223,746-token prompt
         // timed at 857 ms (261,111 t/s - the engine's chunk window, missing the
@@ -646,6 +736,7 @@ mod tests {
             prompt_ms: 857.0,
             decode_ms: 68.6,
             ttft_ms: 260_900.0,
+            vision_ms: 0.0,
             drafts: 0,
             accepted: 0,
             finish: "stop".to_string(),

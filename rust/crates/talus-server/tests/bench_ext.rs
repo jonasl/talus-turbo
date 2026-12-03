@@ -94,8 +94,8 @@ fn status_build_engine_energy() {
         keys(&st),
         [
             "service", "model", "preset", "state", "loaded", "running", "queued", "uptime_s",
-            "context", "memory", "totals", "recent", "server", "control", "engine", "build",
-            "energy"
+            "context", "memory", "vision", "totals", "recent", "server", "control", "engine",
+            "build", "energy"
         ]
     );
     assert_eq!(

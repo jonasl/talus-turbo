@@ -662,6 +662,21 @@ impl VisionEncoder {
         &self.dir
     }
 
+    /// Entries held and the configured cap of the server's picture cache -
+    /// what the `/v1/talus/status` `vision` object reports beside the engine's
+    /// row cache. These entries are `.sve` files on disk: they spare an
+    /// encode pass, not unified memory.
+    pub fn cache_stats(&self) -> (usize, usize) {
+        let st = self.state.lock().unwrap();
+        (st.cache.len(), self.cfg.cache_entries)
+    }
+
+    /// Whether the engine's own tower encodes (native), rather than a
+    /// subprocess writing `.sve` files.
+    pub fn is_native(&self) -> bool {
+        self.cfg.native
+    }
+
     /// Fetch an image's bytes (data URL, `file://`, `http(s)://` via curl, or a plain path) under
     /// this encoder's fetch timeout — the frontend's intake, so a slow image host costs this
     /// request its own time, not the encoder's `ENC` clock.

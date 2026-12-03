@@ -415,6 +415,37 @@ pub struct SlotTelemetry {
     pub prefill_eta_s: Option<f64>,
 }
 
+/// What the vision path holds in memory, as the engine last reported it on
+/// `VROW <row_bytes> <row_cap> <entries> <hits> <tower_bytes> <floor_bytes>`.
+/// Row-cache figures move with every picture admitted; the tower hold and the
+/// pressure-floor claim it causes are fixed once the tower is loaded. All
+/// bytes, and all measured engine-side: this is a copy, not a derivation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisionRowReport {
+    pub row_bytes: u64,
+    pub row_cap: u64,
+    pub entries: u64,
+    pub hits: u64,
+    pub tower_bytes: u64,
+    pub floor_bytes: u64,
+}
+
+impl VisionRowReport {
+    /// Parse the tail of a `VROW` line (everything after the prefix).
+    pub fn parse_vrow_line(rest: &str) -> Option<Self> {
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let n = |i: usize| f.get(i).and_then(|x| x.parse::<u64>().ok());
+        Some(Self {
+            row_bytes: n(0)?,
+            row_cap: n(1)?,
+            entries: n(2)?,
+            hits: n(3)?,
+            tower_bytes: n(4)?,
+            floor_bytes: n(5)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineTimings {
     pub slot: usize,
@@ -610,6 +641,12 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// The engine's last `VROW` line: what the vision path holds in unified
+    /// memory, for `/v1/talus/status`'s `vision` object.
+    fn vision_rowcache(&self) -> Option<VisionRowReport> {
+        None
+    }
+
     /// Live telemetry per slot (`/slots`), including ongoing decode tok/s.
     fn slots_telemetry(&self) -> Vec<SlotTelemetry> {
         Vec::new()
@@ -749,6 +786,9 @@ pub struct ScriptedMockEngine {
     next_error: Mutex<Option<(EngineError, bool)>>,
     forced_finish: Mutex<Option<String>>,
     kv_pool_metrics: Mutex<Option<KvPoolMetrics>>,
+    /// What a scripted `VROW` line (or `set_vision_rowcache`) leaves behind,
+    /// mirrored by the real engine's stdout router.
+    vision_rowcache: Mutex<Option<VisionRowReport>>,
 }
 
 /// The mock's deterministic logprobs for generated step `step` (0-based) choosing `tok`: the token is the top-1.
@@ -825,6 +865,7 @@ impl ScriptedMockEngine {
             next_error: Mutex::new(None),
             forced_finish: Mutex::new(None),
             kv_pool_metrics: Mutex::new(None),
+            vision_rowcache: Mutex::new(None),
         }
     }
 
@@ -893,6 +934,12 @@ impl ScriptedMockEngine {
 
     pub fn set_kv_pool(&self, pool: Option<KvPoolMetrics>) {
         *self.kv_pool_metrics.lock().unwrap() = pool;
+    }
+
+    /// Seed what `/v1/talus/status`'s `vision` object reports, the way a real
+    /// engine's `VROW` line would.
+    pub fn set_vision_rowcache(&self, report: Option<VisionRowReport>) {
+        *self.vision_rowcache.lock().unwrap() = report;
     }
 
     pub fn with_delay(mut self, delay: Duration) -> Self {
@@ -1761,6 +1808,12 @@ impl ScriptedMockEngine {
                 }
             };
             let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("VROW ") {
+                if let Some(m) = VisionRowReport::parse_vrow_line(rest) {
+                    *self.vision_rowcache.lock().unwrap() = Some(m);
+                }
+                continue;
+            }
             if let Some(rest) = trimmed.strip_prefix("POOL ") {
                 if let Some(m) = KvPoolMetrics::parse_pool_line(rest) {
                     *self.kv_pool_metrics.lock().unwrap() = Some(m);
@@ -2122,6 +2175,10 @@ impl Engine for ScriptedMockEngine {
 
     fn kv_pool(&self) -> Option<KvPoolMetrics> {
         self.kv_pool_metrics.lock().unwrap().clone()
+    }
+
+    fn vision_rowcache(&self) -> Option<VisionRowReport> {
+        self.vision_rowcache.lock().unwrap().clone()
     }
 
     fn generate(
@@ -2573,6 +2630,9 @@ pub(crate) struct EngineBus {
     /// Where the engine's unsolicited `POOL` lines (`--kv-pool-tokens`) land: shared with the
     /// engine, which reads it for `/metrics`. A `POOL` line routes no queue; a pump would else eat it.
     pool: Arc<Mutex<Option<KvPoolMetrics>>>,
+    /// The same routing for the engine's unsolicited `VROW` line (`--vision`): what the
+    /// vision path holds in unified memory, shared with the engine for its status payloads.
+    vision: Arc<Mutex<Option<VisionRowReport>>>,
 }
 
 /// Which queue a receive reads: the engine's control lines, or one batch slot's own lines.
@@ -2590,8 +2650,9 @@ impl EngineBus {
         reader: BufReader<R>,
         nslots: usize,
         pool: Arc<Mutex<Option<KvPoolMetrics>>>,
+        vision: Arc<Mutex<Option<VisionRowReport>>>,
     ) -> Arc<EngineBus> {
-        let bus = Arc::new(EngineBus::new_with_pool(nslots, pool));
+        let bus = Arc::new(EngineBus::new_with_pool(nslots, pool, vision));
         let feeding = Arc::clone(&bus);
         let result = thread::Builder::new()
             .name("talus-engine-stdout".to_string())
@@ -2623,14 +2684,22 @@ impl EngineBus {
     /// A bus fed by hand - what the mock engine's scripted responder and the bus tests use where
     /// a pipe would be.
     pub(crate) fn manual(nslots: usize) -> (Arc<EngineBus>, BusFeeder) {
-        let bus = Arc::new(EngineBus::new_with_pool(nslots, Arc::new(Mutex::new(None))));
+        let bus = Arc::new(EngineBus::new_with_pool(
+            nslots,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        ));
         let feeder = BusFeeder {
             bus: Arc::clone(&bus),
         };
         (bus, feeder)
     }
 
-    fn new_with_pool(nslots: usize, pool: Arc<Mutex<Option<KvPoolMetrics>>>) -> EngineBus {
+    fn new_with_pool(
+        nslots: usize,
+        pool: Arc<Mutex<Option<KvPoolMetrics>>>,
+        vision: Arc<Mutex<Option<VisionRowReport>>>,
+    ) -> EngineBus {
         EngineBus {
             inner: Mutex::new(BusInner {
                 ctl: std::collections::VecDeque::new(),
@@ -2668,6 +2737,7 @@ impl EngineBus {
             orphan_slot_ns: AtomicU64::new(Duration::from_secs(3).as_nanos() as u64),
             slot_park_ns: AtomicU64::new(Duration::from_secs(2).as_nanos() as u64),
             pool,
+            vision,
         }
     }
 
@@ -2749,6 +2819,15 @@ impl EngineBus {
 
     /// Deliver one engine line to its queue, swallowing the releasing slots' own lines.
     fn route(&self, line: String) {
+        if let Some(rest) = line.strip_prefix("VROW ") {
+            // What the vision path holds in unified memory (`--vision`): row-cache
+            // bytes/cap/entries/hits, the tower's device hold, and the pressure-floor
+            // claim it causes. Instance-level like POOL: a VROW line routes no queue.
+            if let Some(m) = VisionRowReport::parse_vrow_line(rest.trim_end_matches(['\r', '\n'])) {
+                *self.vision.lock().unwrap() = Some(m);
+            }
+            return;
+        }
         if let Some(rest) = line.strip_prefix("POOL ") {
             // The engine's unsolicited pool figures: they belong to the engine's `/metrics`
             // cell, not to a queue; the old pump read them off the same stream.
@@ -3721,6 +3800,9 @@ pub struct StdioSubprocessEngine {
     stop_token: Option<u32>,
     info: HashMap<String, String>,
     pool: Arc<Mutex<Option<KvPoolMetrics>>>,
+    /// The engine's side of the `VROW`-line routing: what the vision path holds
+    /// in unified memory, surfaced through `/v1/talus/status`.
+    vision: Arc<Mutex<Option<VisionRowReport>>>,
     /// The running engine process; None after `unload` until the next `load` or request.
     proc: Mutex<Option<SubprocessHandle>>,
     /// Pid of the running process, 0 while unloaded.
@@ -3996,6 +4078,7 @@ impl StdioSubprocessEngine {
         let exe_path = exe.as_ref().to_path_buf();
         let stderr_tail = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let pool = Arc::new(Mutex::new(None));
+        let vision = Arc::new(Mutex::new(None));
         let (handle, ready) = Self::start(
             &exe_path,
             args,
@@ -4005,6 +4088,7 @@ impl StdioSubprocessEngine {
             default_ctx,
             &stderr_tail,
             &pool,
+            &vision,
         )?;
         let mut tok = ByteTokenizer::new();
         tok.stop_tokens = ready.stop_token.into_iter().collect();
@@ -4034,6 +4118,7 @@ impl StdioSubprocessEngine {
             stop_token: ready.stop_token,
             info: ready.info,
             pool,
+            vision,
             proc: Mutex::new(None),
             pid: std::sync::atomic::AtomicU32::new(0),
             stdin_cancel: Mutex::new(None),
@@ -4062,6 +4147,7 @@ impl StdioSubprocessEngine {
         default_ctx: usize,
         stderr_tail: &Arc<Mutex<std::collections::VecDeque<String>>>,
         pool: &Arc<Mutex<Option<KvPoolMetrics>>>,
+        vision: &Arc<Mutex<Option<VisionRowReport>>>,
     ) -> Result<(SubprocessHandle, Ready), EngineError> {
         let log_file = log.and_then(|p| match open_engine_log(p) {
             Ok(f) => Some(f),
@@ -4144,6 +4230,13 @@ impl StdioSubprocessEngine {
                         info.insert(k.to_string(), v.to_string());
                     }
                 }
+            } else if let Some(rest) = trimmed.strip_prefix("VROW ") {
+                // The tower loads during engine init, so its `VROW` can land
+                // before READY; a handshake that dropped it would leave the
+                // residency claim invisible until the first picture moved.
+                if let Some(m) = VisionRowReport::parse_vrow_line(rest) {
+                    *vision.lock().unwrap() = Some(m);
+                }
             } else if let Some(rest) = trimmed.strip_prefix("READY") {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
                 if let Some(first) = parts.first() {
@@ -4170,7 +4263,7 @@ impl StdioSubprocessEngine {
             SubprocessHandle {
                 child,
                 stdin: Arc::new(Mutex::new(EngineStdin(Some(stdin)))),
-                bus: EngineBus::spawn(reader, nslots, Arc::clone(pool)),
+                bus: EngineBus::spawn(reader, nslots, Arc::clone(pool), Arc::clone(vision)),
                 _keeper: keeper,
             },
             Ready {
@@ -4242,6 +4335,7 @@ impl StdioSubprocessEngine {
                 self.default_ctx,
                 &self.stderr_tail,
                 &self.pool,
+                &self.vision,
             )
             .and_then(|(mut handle, ready)| {
                 if ready.max_context != self.max_context || ready.stop_token != self.stop_token {
@@ -5163,6 +5257,10 @@ impl Engine for StdioSubprocessEngine {
 
     fn kv_pool(&self) -> Option<KvPoolMetrics> {
         self.pool.lock().unwrap().clone()
+    }
+
+    fn vision_rowcache(&self) -> Option<VisionRowReport> {
+        self.vision.lock().unwrap().clone()
     }
 
     fn slots_telemetry(&self) -> Vec<SlotTelemetry> {
@@ -6124,6 +6222,7 @@ mod engine_bus_tests {
             BufReader::new(std::io::Cursor::new(data)),
             0,
             std::sync::Arc::new(std::sync::Mutex::new(None)),
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
         );
         assert_eq!(bus.recv().unwrap().as_deref(), Some("T 1\n"));
         assert_eq!(bus.recv().unwrap().as_deref(), Some("T 2\n"));
@@ -6162,6 +6261,7 @@ mod engine_bus_tests {
         let bus = EngineBus::spawn(
             BufReader::new(inner),
             0,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
             std::sync::Arc::new(std::sync::Mutex::new(None)),
         );
         assert_eq!(bus.recv().unwrap().as_deref(), Some("T 1\n"));
@@ -6343,5 +6443,42 @@ mod solo_policy_tests {
             assert_eq!(w.count(), 1);
         });
         assert_eq!(w.count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod vrow_tests {
+    use super::{EngineBus, VisionRowReport};
+
+    #[test]
+    fn vrow_line_parses_six_numbers_or_nothing() {
+        let v = VisionRowReport::parse_vrow_line("134217728 268435456 7 41 956301312 1610612736")
+            .expect("a full VROW parses");
+        assert_eq!(v.row_bytes, 134217728);
+        assert_eq!(v.row_cap, 268435456);
+        assert_eq!(v.entries, 7);
+        assert_eq!(v.hits, 41);
+        assert_eq!(v.tower_bytes, 956301312);
+        assert_eq!(v.floor_bytes, 1610612736);
+        // A short or malformed tail is not a partial report: a half-read line
+        // would else publish zeroed claims as measurements.
+        assert!(VisionRowReport::parse_vrow_line("1 2").is_none());
+        assert!(VisionRowReport::parse_vrow_line("1 2 3 4 5 x").is_none());
+    }
+
+    #[test]
+    fn vrow_lands_in_the_engines_copy_without_queueing() {
+        let (bus, feeder) = EngineBus::manual(1);
+        assert!(bus.vision.lock().unwrap().is_none());
+        feeder.push("VROW 100 200 3 41 900 1200");
+        let v = bus.vision.lock().unwrap().clone().expect("VROW stored");
+        assert_eq!(v.row_bytes, 100);
+        assert_eq!(v.tower_bytes, 900);
+        assert_eq!(v.floor_bytes, 1200);
+        // A bad line leaves the last good report standing, and the control
+        // queue stays empty: a VROW routes no queue.
+        feeder.push("VROW 1 2");
+        assert_eq!(bus.vision.lock().unwrap().clone().unwrap().row_bytes, 100);
+        assert_eq!(bus.inner.lock().unwrap().ctl.len(), 0);
     }
 }

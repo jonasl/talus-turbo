@@ -2298,6 +2298,8 @@ unsafe extern "C" fn cb_run_serve_loop(
     let mut vision_note: Option<String> = None;
     // pressure-floor bump for the native tower's device bytes (unified memory: they are host pages)
     let mut vision_floor_bump: u64 = 0;
+    // the native tower's resident bytes, reported to the row cache for `VROW`
+    let mut vision_tower_bytes: u64 = 0;
     if vision {
         if let Some(dir) = std::env::var_os("TALUS_VISION_MOCK") {
             encoder = Some(Box::new(crate::qwen4exp::vision::MockEncoder::new(
@@ -2317,6 +2319,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                     .unwrap_or(16384),
             ) {
                 Ok(enc) => {
+                    vision_tower_bytes = enc.device_bytes();
                     vision_floor_bump = enc.floor_claim();
                     eprintln!(
                         "talus-qwen4exp: native vision tower: width {}, {} MiB on device (pressure floor +{} MiB)",
@@ -2347,6 +2350,9 @@ unsafe extern "C" fn cb_run_serve_loop(
     let mut vision_rows = crate::qwen4exp::vision::VisionRowCache::new(
         (info.vision_rows_mib.max(0) as usize).saturating_mul(1048576),
     );
+    // The tower's residency is a load-time fact; the row cache reports it, and
+    // its own footprint, on `VROW` for the server's memory-facing surfaces.
+    vision_rows.set_residency(vision_tower_bytes, vision_floor_bump);
     let _ = state.rust_engine.piece1_weights.sync_from_ctx(&k, ctx);
     let _ = state
         .rust_engine

@@ -212,6 +212,22 @@ fn print_once(client: &Client) -> i32 {
             if let Some(a) = s.mem_avail_gib {
                 println!("memory    {a:.1} GiB free");
             }
+            if let Some(v) = &s.vision {
+                let d = |x: Option<f64>| x.map(|x| format!("{x:.1}")).unwrap_or_else(|| "-".into());
+                let du = |x: Option<u64>| x.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
+                println!(
+                    "vision    rows {} of {} MiB · {} kept · {} hits · tower {} MiB · keeps {} GiB clear · pictures {}/{} · {}",
+                    d(v.row_bytes.map(|b| b as f64 / (1024.0 * 1024.0))),
+                    d(v.row_cap.map(|b| b as f64 / (1024.0 * 1024.0))),
+                    du(v.row_entries),
+                    du(v.row_hits),
+                    d(v.tower_bytes.map(|b| b as f64 / (1024.0 * 1024.0))),
+                    d(v.floor_bytes.map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0))),
+                    du(v.picture_entries),
+                    du(v.picture_cap),
+                    v.encoder.as_deref().unwrap_or("no encoder"),
+                );
+            }
             let f = |v: Option<f64>| v.map(|x| format!("{x:.1}")).unwrap_or_else(|| "-".into());
             println!(
                 "speed     answer {} tok/s · prompt {} tok/s · 1st token {} s · accepted {} %  (last {} requests)",

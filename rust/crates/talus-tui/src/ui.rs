@@ -239,7 +239,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         return;
     };
     let kv_present = s.kv_pool.is_some();
-    let top_height = if kv_present { 9 } else { 8 };
+    let top_height = if kv_present { 10 } else { 9 };
     let n_slots = s.slots.len();
     let slots_height = ((n_slots as u16) + 2).max(3);
 
@@ -402,7 +402,50 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         kv("Memory", mem),
     ];
 
-    let lines_bot = vec![
+    // The vision path's claim on unified memory, in one line: row-cache bytes
+    // and the tower's residency as the engine measured them (`VROW`), the
+    // picture cache as the server counted it. A segment appears only once its
+    // measurement exists.
+    let vision_line = s.vision.as_ref().and_then(|vi| {
+        let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+        let mut seg: Vec<String> = Vec::new();
+        if let (Some(b), Some(cap)) = (vi.row_bytes, vi.row_cap) {
+            let hits = vi.row_hits.unwrap_or(0);
+            let entries = vi.row_entries.unwrap_or(0);
+            seg.push(format!(
+                "rows {:.1} of {:.0} MiB, {entries} kept, {hits} hits",
+                mib(b),
+                mib(cap)
+            ));
+        }
+        if let (Some(t), Some(floor)) = (vi.tower_bytes, vi.floor_bytes) {
+            seg.push(format!(
+                "tower {:.0} MiB held, {:.1} GiB kept clear",
+                mib(t),
+                gib(floor)
+            ));
+        }
+        if let (Some(e), Some(cap)) = (vi.picture_entries, vi.picture_cap) {
+            seg.push(format!("pictures {e} of {cap} on disk"));
+        }
+        let mode = match vi.encoder.as_deref() {
+            Some("native") => " [native tower]",
+            Some("subprocess") => " [subprocess encoder]",
+            _ => "",
+        };
+        (!seg.is_empty()).then(|| {
+            kv(
+                "Vision",
+                vec![Span::styled(
+                    format!("{}{mode}", seg.join("   ·   ")),
+                    Style::new().fg(DIM),
+                )],
+            )
+        })
+    });
+
+    let mut lines_bot = vec![
         kv(
             "Server",
             vec![Span::raw(format!(
@@ -416,6 +459,9 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         perf_line,
         kv("Requests", requests_line(s)),
     ];
+    if let Some(l) = vision_line {
+        lines_bot.push(l);
+    }
 
     let block = Block::bordered().title(" Serving ");
     let inner = block.inner(serving_area);
@@ -425,7 +471,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         let [top_info, kv_row, bot_info] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Length(1),
-            Constraint::Length(3),
+            Constraint::Length(4),
         ])
         .areas(inner);
 
@@ -770,6 +816,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         "prompt tok/s",
         "answer tok/s",
         "1st token",
+        "vision",
         "accepted",
         "end",
     ])
@@ -799,6 +846,13 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
                 } else {
                     "-".into()
                 }),
+                // Engine-measured time inside the vision path for this
+                // request; a dash means the request carried no pictures.
+                Cell::from(if r.vision_ms > 0.0 {
+                    format!("{:.0} ms", r.vision_ms)
+                } else {
+                    "-".into()
+                }),
                 Cell::from(
                     r.acceptance()
                         .map(|a| format!("{:.0}%", a * 100.0))
@@ -816,6 +870,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         Constraint::Length(13),
         Constraint::Length(13),
         Constraint::Length(10),
+        Constraint::Length(8),
         Constraint::Length(9),
         Constraint::Min(6),
     ];
