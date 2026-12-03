@@ -1586,8 +1586,12 @@ pub struct OutputParser {
     /// Calls only for tools the request declared.
     strict: bool,
     /// `tool_call_recovery_tight`: a bare `<function=` opens a call only at the start of a line and outside code, a
-    /// `<tool_call>` only outside code. `code` follows the answer text sent so far.
+    /// `<tool_call>` only outside code. `code` follows the text sent so far.
     tight: bool,
+    /// When true, `</think>` transitions are driven by `end_thinking()` from
+    /// token IDs rather than scanning decoded text for `THINK_CLOSE` (#1886).
+    token_aware: bool,
+    last_reasoning_char: Option<char>,
     code: CodeSpans,
     pub rescued: usize,
     pub refused: usize,
@@ -1650,6 +1654,8 @@ impl OutputParser {
             bare: false,
             strict: strict_tool_names,
             tight: false,
+            token_aware: false,
+            last_reasoning_char: None,
             code: CodeSpans::default(),
             rescued: 0,
             refused: 0,
@@ -1766,6 +1772,9 @@ impl OutputParser {
     /// stay accurate across piece boundaries for `thinking_opener` and `in_code`.
     fn sent_reasoning(&mut self, text: String) -> Event {
         self.code.push(&text);
+        if let Some(ch) = text.chars().next_back() {
+            self.last_reasoning_char = Some(ch);
+        }
         Event::reasoning(text)
     }
 
@@ -1796,17 +1805,112 @@ impl OutputParser {
         self
     }
 
+    /// Drive thinking-close transitions by token identity via `end_thinking()`
+    /// rather than text matching `</think>` (#1886).
+    pub fn with_token_aware(mut self, on: bool) -> Self {
+        self.token_aware = on;
+        self
+    }
+
+    pub fn is_token_aware(&self) -> bool {
+        self.token_aware
+    }
+
+    /// Consume the model's end-of-thinking special token by identity (#1886).
+    /// Outside reasoning, its spelling is ordinary output text.
+    pub fn end_thinking(&mut self) -> Vec<Event> {
+        let mut out = self.feed("");
+        match self.state {
+            ParserState::Reasoning => {
+                let mut rest = std::mem::take(&mut self.buf);
+                if let Some(stripped) = rest.strip_prefix(THINK_OPEN) {
+                    rest = stripped.to_string();
+                }
+                if !rest.is_empty() {
+                    out.push(self.sent_reasoning(rest));
+                }
+                self.code = CodeSpans::default();
+                self.lead = true;
+                self.state = ParserState::Content;
+            }
+            ParserState::ReasoningCall => {
+                if self.recover
+                    && self.buf.contains(FUNC_CLOSE)
+                    && parse_tool_call(&self.buf, self.tools.as_deref()).is_some()
+                {
+                    // Leave a valid call open for its </tool_call> or finish_with_reason.
+                    return out;
+                }
+                let raw_call = std::mem::take(&mut self.buf);
+                self.scan = CallScan::default();
+                let open = if self.bare { "" } else { TOOL_OPEN };
+                let text = format!("{open}{raw_call}");
+                if !text.is_empty() {
+                    out.push(Event::reasoning(text));
+                }
+                self.code = CodeSpans::default();
+                self.lead = true;
+                self.state = ParserState::Content;
+            }
+            ParserState::Content | ParserState::Call => {
+                out.extend(self.feed(THINK_CLOSE));
+            }
+        }
+        out
+    }
+
+    /// Fallback for non-token-aware streams (#537): whether `THINK_CLOSE` at
+    /// `self.buf[i]` is quoted or inside an open code fence/inline code span.
+    /// Returns `None` while waiting for the character after `THINK_CLOSE`.
+    fn quoted_think_end(&self, i: usize) -> Option<bool> {
+        let mut code_at = self.code;
+        code_at.push(&self.buf[..i]);
+        if code_at.in_fence() {
+            return Some(true);
+        }
+        let after = &self.buf[i + THINK_CLOSE.len()..];
+        let before = if i > 0 {
+            self.buf[..i].chars().next_back()
+        } else {
+            self.last_reasoning_char
+        };
+        if let Some(q) = before.filter(|c| matches!(c, '"' | '\'' | '`')) {
+            if q == '`' {
+                if code_at.in_code() {
+                    let first_after = after.chars().next()?;
+                    return Some(!matches!(first_after, '\r' | '\n'));
+                }
+            } else {
+                let mut chars_before = self.buf[..i].chars().rev();
+                let prev_char = if i > 0 {
+                    let _ = chars_before.next();
+                    chars_before.next().or(self.last_reasoning_char)
+                } else {
+                    None
+                };
+                if !prev_char.is_some_and(|c| c.is_alphanumeric()) {
+                    let first_after = after.chars().next()?;
+                    return Some(!matches!(first_after, '\r' | '\n'));
+                }
+            }
+        }
+        Some(false)
+    }
+
     /// Flip a committed thinking close back to the open channel (#1840):
     /// the closer arrives in the next prompt as written text, the model
     /// keeps writing, and the request's next EOS is the next verdict.
     pub fn reopen_reasoning(&mut self) {
         self.state = ParserState::Reasoning;
+        self.lead = false;
     }
 
     /// The next emitted character falls inside a code fence or inline
     /// code: the fence state a written closer is measured against (#1886).
     pub fn in_code(&self) -> bool {
-        self.code.in_code()
+        let mut c = self.code;
+        c.push(&self.buf);
+        c.in_code()
     }
 
     /// Text fed but not emitted yet: a possible tag, or a tool call still being read.
@@ -1824,7 +1928,11 @@ impl OutputParser {
                     if let Some(stripped) = self.buf.strip_prefix(THINK_OPEN) {
                         self.buf = stripped.to_string();
                     }
-                    let think_pos = self.buf.find(THINK_CLOSE);
+                    let think_pos = if self.token_aware {
+                        None
+                    } else {
+                        self.buf.find(THINK_CLOSE)
+                    };
                     // A call opened inside the thinking region is followed now rather than waited
                     // for: the end of sequence may beat a think closer. It continues the thinking
                     // rather than ending it, and a backticked example opens nothing; see
@@ -1846,20 +1954,43 @@ impl OutputParser {
                         }
                     }
                     if let Some(pos) = think_pos {
-                        let before = self.buf[..pos].to_string();
-                        self.buf.drain(..pos + THINK_CLOSE.len());
-                        let clean = before.strip_prefix(THINK_OPEN).unwrap_or(&before);
-                        if !clean.is_empty() {
-                            out.push(self.sent_reasoning(clean.to_string()));
+                        match self.quoted_think_end(pos) {
+                            None => {
+                                if pos > 0 {
+                                    let prefix = self.buf[..pos].to_string();
+                                    self.buf.drain(..pos);
+                                    out.push(self.sent_reasoning(prefix));
+                                }
+                                break;
+                            }
+                            Some(true) => {
+                                let end_pos = pos + THINK_CLOSE.len();
+                                let chunk = self.buf[..end_pos].to_string();
+                                self.buf.drain(..end_pos);
+                                out.push(self.sent_reasoning(chunk));
+                                continue;
+                            }
+                            Some(false) => {
+                                let before = self.buf[..pos].to_string();
+                                self.buf.drain(..pos + THINK_CLOSE.len());
+                                let clean = before.strip_prefix(THINK_OPEN).unwrap_or(&before);
+                                if !clean.is_empty() {
+                                    out.push(self.sent_reasoning(clean.to_string()));
+                                }
+                                self.code = CodeSpans::default();
+                                self.lead = true;
+                                self.state = ParserState::Content;
+                                continue;
+                            }
                         }
-                        self.code = CodeSpans::default();
-                        self.lead = true;
-                        self.state = ParserState::Content;
-                        continue;
                     }
                     // The start of a `<tool_call>` is held just as the think closers are:
                     // flushing `<tool` out as prose would strand the opener's other half.
-                    let mut hold_tags: Vec<&str> = vec![THINK_CLOSE, THINK_OPEN];
+                    let mut hold_tags: Vec<&str> = if self.token_aware {
+                        vec![THINK_OPEN]
+                    } else {
+                        vec![THINK_CLOSE, THINK_OPEN]
+                    };
                     if self.has_tools && self.reasoning_rescue {
                         hold_tags.push(TOOL_OPEN);
                     }
@@ -1955,7 +2086,7 @@ impl OutputParser {
                     // gave up on must not swallow the think closer and the answer
                     // behind it. A call body genuinely containing the think closer is
                     // the rarer text; the call keeps going.
-                    if in_thinking {
+                    if in_thinking && !self.token_aware {
                         if let Some(th) = self.buf.find(THINK_CLOSE) {
                             // A function closer contains the think closer; while one is
                             // open, its tag outranks the lookalike inside it.
@@ -3065,6 +3196,41 @@ mod thinking_call_tests {
             msgs[0].get_str("content").unwrap().contains(THINK_CLOSE),
             "{msgs:?}"
         );
+    }
+
+    #[test]
+    fn token_aware_ignores_spelled_think_close_until_end_thinking() {
+        let mut p = OutputParser::new(true, None, false, true, false).with_token_aware(true);
+        let spelled = format!("In prose `{THINK_CLOSE}` and {THINK_CLOSE} plain. ");
+        let mut evs = Vec::new();
+        for b in spelled.as_bytes() {
+            evs.extend(p.feed(std::str::from_utf8(&[*b]).unwrap()));
+        }
+        assert_eq!(p.state, ParserState::Reasoning);
+        evs.extend(p.end_thinking());
+        assert_eq!(p.state, ParserState::Content);
+        evs.extend(p.feed("42"));
+        evs.extend(p.finish_with_reason("stop"));
+        let merged = kinds(&evs);
+        assert_eq!(merged[0].0, EventKind::Reasoning);
+        assert!(merged[0].1.contains(THINK_CLOSE));
+        assert_eq!(merged.last().unwrap(), &(EventKind::Content, "42".into()));
+    }
+
+    #[test]
+    fn fallback_quoted_think_end_preserves_backticked_closer() {
+        let tick = "`";
+        let text = format!("Use {tick}{THINK_CLOSE}{tick} here.{THINK_CLOSE}\n\n42");
+        for step in [text.len(), 1, 3] {
+            let evs = kinds(&run(&text, step));
+            assert_eq!(evs[0].0, EventKind::Reasoning, "step {step}: {evs:?}");
+            assert!(evs[0].1.contains(THINK_CLOSE), "step {step}: {evs:?}");
+            assert_eq!(
+                evs.last().unwrap(),
+                &(EventKind::Content, "42".into()),
+                "step {step}: {evs:?}"
+            );
+        }
     }
 
     #[test]

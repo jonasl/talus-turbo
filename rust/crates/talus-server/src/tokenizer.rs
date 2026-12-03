@@ -194,6 +194,22 @@ impl ByteTokenizer {
         self.stop_tokens.contains(&id)
     }
 
+    /// Single non-stop token ID for `</think>`, when the tokenizer defines one.
+    pub fn think_end_id(&self) -> Option<u32> {
+        if let Some(ref real) = self.real {
+            return real
+                .token_to_id(THINK_CLOSE)
+                .filter(|id| !self.is_stop_token(*id));
+        }
+        Some(ID_THINK_CLOSE)
+    }
+
+    /// Encode `text` purely as ordinary BPE/byte tokens without matching any
+    /// type-3 or type-4 special tokens.
+    pub fn encode_plain(&self, text: &str) -> Vec<u32> {
+        self.encode_with_plain_spans(text, true, &[(0, text.len())])
+    }
+
     pub fn specials(&self) -> &[(String, u32)] {
         &self.specials
     }

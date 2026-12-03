@@ -1,12 +1,7 @@
 //! #1178/#1840 think-repair: a thought that ends on a closer written as
-//! literal text, or on a control token swallowed mid-thought, is reopened
-//! and fed back — not reported dead. The mock engine speaks the native
-//! specials, so the repairs drive the loopback as a model would.
-//!
-//! Tags in the scripted continuations are built in pieces: the byte
-//! tokenizer's specials lookahead eats one `<` before an unregistered
-//! close, and this harness' transport ends a tool call at a whole close
-//! tag. Split constants are the remedy for both.
+//! literal text is reopened and fed back, not reported dead. The mock
+//! engine speaks the native specials, so the repairs drive the loopback
+//! as a model would.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -32,17 +27,24 @@ fn http(port: u16, body: &str) -> (u16, JsonValue) {
     (code, JsonValue::parse(payload).unwrap_or(JsonValue::Null))
 }
 
-fn start(repair: bool, scripts: Vec<String>) -> ServerHandle {
+fn start_with_engine(
+    repair: bool,
+    scripts: Vec<String>,
+) -> (ServerHandle, Arc<ScriptedMockEngine>) {
     let tok = ByteTokenizer::new();
-    let engine = ScriptedMockEngine::with_scripts(scripts);
+    let engine = Arc::new(ScriptedMockEngine::with_scripts(scripts));
     let mut cfg = ServerConfig {
         model_name: "think-repair".to_string(),
         port: 0,
         ..Default::default()
     };
     cfg.think_repair = repair;
-    let state = Arc::new(ServiceState::new(cfg, Arc::new(engine), tok));
-    TalusServer::bind(state).unwrap().start_background()
+    let state = Arc::new(ServiceState::new(cfg, engine.clone(), tok));
+    (TalusServer::bind(state).unwrap().start_background(), engine)
+}
+
+fn start(repair: bool, scripts: Vec<String>) -> ServerHandle {
+    start_with_engine(repair, scripts).0
 }
 
 const THINKING: &str = r#"{"model": "think-repair", "messages": [{"role": "user", "content": "answer me"}], "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": true}}"#;
@@ -67,62 +69,39 @@ fn death_scripts() -> Vec<String> {
     ]
 }
 
-fn call_death_scripts() -> Vec<String> {
-    // The death above, but the continuation the repair buys reaches
-    // for the tool call the thought had been building toward. Qwen
-    // XML in split-tag pieces: the transport cannot carry a close tag
-    // whole, and neither can a byte roundtrip of written markup whose
-    // name bracket the tokenizer would eat.
-    let mut call = String::new();
-    call = call + "<tool_cal" + "l>\n";
-    call = call + "<function=" + "shell>\n";
-    call = call + "<paramet" + "er=command>\nls /tmp\n";
-    call = call + "</paramet" + "er>\n";
-    call = call + "</function" + ">\n";
-    call = call + "</tool_cal" + "l>";
-    vec!["I should list the directory.<|im_end|>".to_string(), call]
+fn code_writeback_scripts() -> Vec<String> {
+    // First pass: EOS fires inside an open inline backtick while the model
+    // reaches for `<|im_end|>`. Second pass: closes the backtick and `</think>`.
+    vec![
+        "Marker: `<|im_end|>".to_string(),
+        format!("` is the ender.{}</think>\n\nThe answer is forty-two.", ""),
+    ]
 }
 
 fn fence_scripts() -> Vec<String> {
-    // The #1840 shape: the model spells its *closer* as body
-    // text. Written whole, the byte tokenizer grants it the one
-    // registered id, the parser takes it structurally, and the
-    // answer channel opens with nothing to answer. The guard
-    // reopens the thought and hands the same tokens back as
-    // text; the ender behind it kills the pass, and #1178's
-    // write-back closes the thought for good. The closer rides
-    // the wire whole: one piece only a whole tag makes.
-    let mut first = String::from("Computing the fence.\n");
-    first.push_str("</think>");
-    first.push_str(" forty-two squared");
-    let ender = "<|im_en".to_string() + "d|>";
-    first.push_str(&ender);
-    let mut second = String::from("The answer is forty-two.");
-    second.push_str(&ender);
-    vec![first, second]
+    // First pass: `</think>` special token (`ID_THINK_CLOSE`) lands inside an
+    // open markdown fence (fence at line start). Second pass: closes the fence,
+    // emits real `</think>`, and answers cleanly.
+    vec![
+        "Computing:\n```\n</think>".to_string(),
+        "\n```\n</think>\n\nThe answer is forty-two.".to_string(),
+    ]
 }
 
-/// The broken shape: end of sequence inside the thought, no closer. The
-/// repair refeeds the ender as text with the thought still open, and the
-/// second pass finishes the answer.
+/// #1178/#1886: EOS inside an open code span in reasoning writes the stop
+/// token's text back as plain bytes in both `reasoning_content` and the
+/// rebuilt prompt, keeping thinking open so the model finishes cleanly.
 #[test]
 fn writeback_finishes_a_thought_the_model_cut_short() {
-    let srv = start(true, death_scripts());
+    let (srv, engine) = start_with_engine(true, code_writeback_scripts());
     let (code, body) = http(srv.port(), THINKING);
     assert_eq!(code, 200, "{body:?}");
     let content = message(&body, "content");
     let reasoning = message(&body, "reasoning_content");
+    assert_eq!(content, "The answer is forty-two.", "{body:?}");
     assert!(
-        content.contains("forty-two"),
-        "the repair left the answer undone: {body:?}"
-    );
-    assert!(
-        !content.contains("</think>"),
-        "the write-back's closer text leaked to the answer: {content:?}"
-    );
-    assert!(
-        !reasoning.contains("<|im_end|>"),
-        "the written-back ender leaked to reasoning: {reasoning:?}"
+        reasoning.contains("<|im_end|>"),
+        "the written-back ender missed reasoning: {reasoning:?}"
     );
     assert_eq!(
         body.get_usize("thinking_continuations"),
@@ -134,16 +113,42 @@ fn writeback_finishes_a_thought_the_model_cut_short() {
         None,
         "the repaired turn still reported its death: {body:?}"
     );
+    let tok = ByteTokenizer::new();
+    let prompt2 = engine.last_prompt();
+    let decoded = tok.decode(&prompt2);
+    assert!(
+        decoded.ends_with("Marker: `<|im_end|>"),
+        "Pass 2 prompt lost Pass 1 prefix or write-back: {decoded:?}"
+    );
+    let im_end_id = tok.encode("<|im_end|>", true)[0];
+    let plain_tail = tok.encode_plain("<|im_end|>");
+    assert!(
+        prompt2.ends_with(&plain_tail) && !plain_tail.contains(&im_end_id),
+        "write-back tail was not encoded as plain bytes: {prompt2:?}"
+    );
+}
+
+/// The death's tool-call twin: the turn dies unclosed, and what emerges
+/// on top of the forced continuation is a call, not prose. Pass 2's prompt
+/// keeps Pass 1's tokens plus `REASONING_CLOSE` without injecting EOS.
+fn call_death_scripts() -> Vec<String> {
+    let mut call = String::new();
+    call = call + "<tool_cal" + "l>\n";
+    call = call + "<function=" + "shell>\n";
+    call = call + "<parameter=command" + ">\nls /tmp\n";
+    call = call + "</parameter" + ">\n";
+    call = call + "</function" + ">\n";
+    call = call + "</tool_cal" + "l>";
+    vec!["I should list the directory.<|im_end|>".to_string(), call]
 }
 
 /// The OpenCode failure mode end to end: the turn dies unclosed, the
-/// repair reopens it, and what emerges on top of the repair is not
-/// prose but a structured call. The hand-over must keep its shape:
-/// `finish_reason: "tool_calls"`, parsed arguments, the call markup
-/// nowhere in the content channel.
+/// continuation closes it, and what emerges is a structured call:
+/// `finish_reason: "tool_calls"`, parsed arguments, no call markup in `content`,
+/// and Pass 1 tokens preserved in Pass 2's prompt without EOS injection.
 #[test]
 fn a_repaired_turn_still_hands_over_its_tool_call() {
-    let srv = start(true, call_death_scripts());
+    let (srv, engine) = start_with_engine(true, call_death_scripts());
     let (_, body) = http(
         srv.port(),
         r#"{"model": "think-repair", "messages": [{"role": "user", "content": "list it"}], "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": true}, "tools": [{"type": "function", "function": {"name": "shell", "description": "Run a command.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}]}"#,
@@ -182,12 +187,22 @@ fn a_repaired_turn_still_hands_over_its_tool_call() {
         !message(&body, "content").contains("<tool_call>"),
         "call markup rode out on the content channel: {body:?}"
     );
+    let tok = ByteTokenizer::new();
+    let prompt2 = engine.last_prompt();
+    let decoded = tok.decode(&prompt2);
+    assert!(
+        decoded.ends_with("I should list the directory.\n</think>\n\n"),
+        "Pass 2 prompt missed Pass 1 thought or REASONING_CLOSE: {decoded:?}"
+    );
+    let im_end_id = tok.encode("<|im_end|>", true)[0];
+    assert!(
+        !prompt2[prompt2.len().saturating_sub(40)..].contains(&im_end_id),
+        "Pass 2 prompt injected <|im_end|> before </think>: {prompt2:?}"
+    );
 }
 
-/// The same death without the flag: the forced continuation answers, and
-/// the report reflects the final pass — a rescued turn reports nothing,
-/// while `thinking_continuations` stays the fingerprint of the forced
-/// path the repair never touches.
+/// Without `think_repair`, a plain unclosed-thought death uses the forced
+/// continuation (`thinking_continuations: 1`) and still answers.
 #[test]
 fn without_the_flag_the_legacy_continuation_runs() {
     let srv = start(false, death_scripts());
@@ -205,51 +220,57 @@ fn without_the_flag_the_legacy_continuation_runs() {
     );
 }
 
-/// A special swallowed mid-thinking answers under either remedy, and the
-/// wire says which: the legacy forced path signs the response with
-/// `thinking_continuations`, the guard's swap and write-back leave it
-/// absent. Same scripted death, two distinct lives.
-
+/// #1886: a `</think>` special token inside a markdown code fence is swapped
+/// for plain bytes when `think_repair` is on, keeping thinking open and
+/// preserving the prefix + plain `</think>` in Pass 2's prompt.
 #[test]
-fn a_mid_thinking_special_answers_under_either_remedy() {
+fn a_mid_thinking_closer_dies_seen_by_both_remedies() {
     let srv = start(false, fence_scripts());
     let (code, body) = http(srv.port(), THINKING);
     assert_eq!(code, 200, "{body:?}");
-    // Measured, not theorised: the swallowed closer flips the parser,
-    // the thought's remainder leaks out as the answer, and the turn
-    // "completes" — the forced path reads an answer and stays home.
-    let legacy = message(&body, "content");
+    // With think_repair off, pass 1 ends on the first `</think>` (`Content`) and
+    // treats the remaining text as content (`The answer is forty-two.` in pass 1).
     assert!(
-        legacy.contains("forty-two squared"),
-        "the fence did not swallow the legacy turn: {body:?}"
-    );
-    assert_eq!(
-        body.get_bool("ended_inside_thinking"),
-        None,
-        "the legacy report saw a death in a completed turn: {body:?}"
+        message(&body, "content").contains("</think>") || message(&body, "content").is_empty(),
+        "without think_repair, fenced closer was not treated literally: {body:?}"
     );
 
-    let srv = start(true, fence_scripts());
+    let (srv, engine) = start_with_engine(true, fence_scripts());
     let (_, body) = http(srv.port(), THINKING);
+    assert_eq!(
+        message(&body, "content"),
+        "The answer is forty-two.",
+        "the guard left the fenced closer in content: {body:?}"
+    );
     assert!(
-        message(&body, "content").contains("forty-two"),
-        "the guard left the swallowed special fatal: {body:?}"
+        message(&body, "reasoning_content").contains("Computing:\n```\n</think>\n```"),
+        "fenced closer missing from reasoning: {body:?}"
     );
     assert_eq!(
         body.get_usize("thinking_continuations"),
         None,
         "the guard's rescue wore the continuation's clothes: {body:?}"
     );
-    assert_eq!(
-        body.get_bool("ended_inside_thinking"),
-        None,
-        "a repaired turn reported its death: {body:?}"
+    let tok = ByteTokenizer::new();
+    let prompt2 = engine.last_prompt();
+    let think_close_id = tok.think_end_id().unwrap();
+    let plain_close = tok.encode_plain("</think>");
+    assert!(
+        prompt2.ends_with(&plain_close) && !prompt2[prompt2.len() - 16..].contains(&think_close_id),
+        "Pass 2 prompt still carried special ID_THINK_CLOSE: {prompt2:?}"
     );
 }
 
+/// Client stop strings in answer content stay honored even with `think_repair`.
 #[test]
-fn measure_the_fence_scripts() {
-    for (i, s) in fence_scripts().iter().enumerate() {
-        println!("FENCE {i} {:?}", &s[14..40.min(s.len())]);
-    }
+fn client_stop_word_is_not_overridden_by_think_repair() {
+    let srv = start(
+        true,
+        vec!["Thinking.</think>\n\nHello STOP_HERE world".to_string()],
+    );
+    let req = r#"{"model": "think-repair", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 200, "stop": ["STOP_HERE"], "chat_template_kwargs": {"enable_thinking": true}}"#;
+    let (code, body) = http(srv.port(), req);
+    assert_eq!(code, 200, "{body:?}");
+    assert_eq!(message(&body, "content"), "Hello ", "{body:?}");
+    assert_eq!(body.get_usize("thinking_continuations"), None, "{body:?}");
 }

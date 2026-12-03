@@ -3911,17 +3911,17 @@ impl ChatRunOutput {
     }
 }
 
-/// Where a thought that died at the pass boundary re-enters the engine.
+/// Where a thought that died or hit a literal closer re-enters the engine.
 enum Carry {
-    /// #1814: replay the request prompt and everything generated, restore
-    /// the intercepted terminator, and inject the closer as control tokens
-    /// the engine cannot misread.
+    /// #1886: special `</think>` landed inside a code span (or content); replace
+    /// it with plain BPE tokens and continue without closing thinking.
+    SwapThinkClose { tail: Vec<u32> },
+    /// #1178: an open-thought EOS inside a code span; write the stop token's
+    /// text back as plain BPE tokens and continue with thinking still open.
+    WriteBack { tail: Vec<u32>, text: String },
+    /// #1053 / #1814: close thinking with `REASONING_CLOSE` (`\n</think>\n\n`)
+    /// and continue so the model outputs its answer or tool call.
     Forced,
-    /// #1178: the ender written back as literal text, plus the closer it
-    /// was reaching for. `closed` tells the wire whether the thought ends
-    /// thereby: a native ender's text stands for the close; a stop word's
-    /// write-back leaves the thought open and reclaims the parser.
-    WriteBack { tail: Vec<u32>, closed: bool },
 }
 
 fn run_chat_generation<F>(
@@ -3933,6 +3933,7 @@ fn run_chat_generation<F>(
 where
     F: FnMut(&Event) -> bool,
 {
+    let think_end_id = state.tokenizer.think_end_id();
     let mut parser = OutputParser::new(
         prep.thinking,
         prep.tools.clone(),
@@ -3941,7 +3942,8 @@ where
         true,
     )
     .with_reasoning_rescue(state.config.reasoning_recovery)
-    .with_tight_recovery(state.config.tool_call_recovery_tight);
+    .with_tight_recovery(state.config.tool_call_recovery_tight)
+    .with_token_aware(think_end_id.is_some());
     let mut detok = Detokenizer::new(&state.tokenizer);
     let mut stop_matcher = if prep.stops.is_empty() {
         None
@@ -4048,8 +4050,9 @@ where
     let mut pass_tokens: Vec<u32> = Vec::new();
     let mut pass_req = gen_req.clone();
     let mut continuations = 0usize;
-    // #1840/#1178 repair state: swaps count across the request's passes,
-    // write-backs spend #1814's budget one repair at a time.
+    let mut end_passes = 0usize;
+    // #1840/#1178/#1886 repair state: swaps count across the request's passes,
+    // write-backs share the end-of-pass cap with #1814's forced continuations.
     let mut guard_swaps = 0usize;
     let mut marker_writes = 0usize;
     let think_repair = state.config.think_repair;
@@ -4059,17 +4062,23 @@ where
     let mut reasoning_share: f64;
     loop {
         pass_tokens.clear();
+        let mut swap_tail: Option<Vec<u32>> = None;
         if let Some(plan) = carry.take() {
             match plan {
                 // #1814: continue from the generated thinking prefix (without
                 // the intercepted stop token) and append the thinking closer.
                 Carry::Forced => {
-                    let close_ids = state.tokenizer.encode(REASONING_CLOSE, true);
-                    all_gen_tokens.extend_from_slice(&close_ids);
+                    if think_end_id.is_some_and(|id| all_gen_tokens.last() == Some(&id)) {
+                        let sep = state.tokenizer.encode("\n\n", true);
+                        all_gen_tokens.extend_from_slice(&sep);
+                    } else {
+                        let close_ids = state.tokenizer.encode(REASONING_CLOSE, true);
+                        all_gen_tokens.extend_from_slice(&close_ids);
+                    }
                 }
-                // #1178: append the written-back ender (and closer, if any)
-                // onto the accumulated tokens from earlier passes.
-                Carry::WriteBack { tail, .. } => {
+                // #1886 / #1178: append the plain-encoded replacement tokens onto
+                // the accumulated tokens from earlier passes.
+                Carry::SwapThinkClose { tail } | Carry::WriteBack { tail, .. } => {
                     all_gen_tokens.extend_from_slice(&tail);
                 }
             }
@@ -4084,33 +4093,102 @@ where
                 &pass_req,
                 cancel.clone(),
                 &mut |tok_id, lp| {
+                    // #1886: when the model's `</think>` special token arrives inside a
+                    // reasoning code span (or in content) with `think_repair` enabled,
+                    // stop before accepting it and replace it with plain BPE tokens.
+                    if think_end_id == Some(tok_id) {
+                        let utf8_prefix = detok.flush();
+                        if !utf8_prefix.is_empty() {
+                            let pre_evs = parser.feed(&utf8_prefix);
+                            let now = Instant::now();
+                            t_first.get_or_insert(now);
+                            t_last = Some(now);
+                            if !emit_filtered(
+                                pre_evs,
+                                &mut stop_matcher,
+                                &mut stopped_by_word,
+                                &mut all_events,
+                                &mut on_event,
+                            ) {
+                                client_aborted = true;
+                                cancel.store(true, Ordering::SeqCst);
+                                return false;
+                            }
+                            if stopped_by_word.is_some() {
+                                return false;
+                            }
+                        }
+                        if think_repair
+                            && guard_swaps < MAX_LITERAL_SWAPS
+                            && (matches!(parser.state, ParserState::Content)
+                                || (matches!(parser.state, ParserState::Reasoning)
+                                    && parser.in_code()))
+                        {
+                            let plain = state.tokenizer.encode_plain(crate::tokenizer::THINK_CLOSE);
+                            if !plain.is_empty()
+                                && !plain.contains(&tok_id)
+                                && prep.max_new.saturating_sub(all_gen_tokens.len()) > plain.len()
+                            {
+                                guard_swaps += 1;
+                                swap_tail = Some(plain);
+                                return false;
+                            }
+                        }
+                        out_tokens += 1;
+                        pass_tokens.push(tok_id);
+                        all_gen_tokens.push(tok_id);
+                        tracker.borrow_mut().on_token(out_tokens);
+                        let evs = parser.end_thinking();
+                        let now = Instant::now();
+                        t_first.get_or_insert(now);
+                        t_last = Some(now);
+                        let has_reasoning = evs.iter().any(|e| e.kind == EventKind::Reasoning);
+                        let in_call =
+                            matches!(parser.state, ParserState::Call | ParserState::ReasoningCall);
+                        let is_answer =
+                            in_call || evs.iter().any(|e| e.kind != EventKind::Reasoning);
+                        if is_answer {
+                            t_answer.get_or_insert(now);
+                        }
+                        if has_reasoning {
+                            reasoning_tokens += 1;
+                        } else if is_answer {
+                            answer_tokens += 1 + std::mem::take(&mut held_answer_tokens);
+                        } else if parser.state == ParserState::Content && parser.holds_text() {
+                            held_answer_tokens += 1;
+                        }
+                        if let Some(lp) = lp {
+                            let r = evs.iter().any(|e| e.kind == EventKind::Reasoning);
+                            let a = evs.iter().any(|e| e.kind != EventKind::Reasoning);
+                            let ch = channels.channel(r, a, prep.thinking);
+                            prep.lp_entries
+                                .borrow_mut()
+                                .push(crate::logprobs::entry_json(
+                                    &state.tokenizer,
+                                    tok_id,
+                                    &lp,
+                                    ch,
+                                ));
+                        }
+                        if !emit_filtered(
+                            evs,
+                            &mut stop_matcher,
+                            &mut stopped_by_word,
+                            &mut all_events,
+                            &mut on_event,
+                        ) {
+                            client_aborted = true;
+                            cancel.store(true, Ordering::SeqCst);
+                            return false;
+                        }
+                        return stopped_by_word.is_none();
+                    }
                     out_tokens += 1;
                     pass_tokens.push(tok_id);
                     all_gen_tokens.push(tok_id);
                     tracker.borrow_mut().on_token(out_tokens);
                     let piece = detok.push(tok_id);
-                    // #1840: a control token landing in an open thought can be
-                    // the model spelling its closer as body text the parser
-                    // takes structurally. Hand it back: reopen the channel and
-                    // refeed the marker as ordinary text, so the tokens the
-                    // model gets back describe a thought still open. The swap
-                    // replaces the flip's events before any of them are seen.
-                    let pre_open = matches!(parser.state, ParserState::Reasoning);
-                    let mut evs = parser.feed(&piece);
-                    if think_repair
-                        && pre_open
-                        && guard_swaps < MAX_LITERAL_SWAPS
-                        && parser.state != ParserState::Reasoning
-                        && crate::frontend::looks_special(&piece)
-                    {
-                        guard_swaps += 1;
-                        parser.reopen_reasoning();
-                        evs = parser.feed(&piece);
-                        eprintln!(
-                            "talus: reopened the thought: swap {guard_swaps}, \
-                             the model's closer became body text (#1840)"
-                        );
-                    }
+                    let evs = parser.feed(&piece);
                     let now = Instant::now();
                     t_first.get_or_insert(now);
                     t_last = Some(now);
@@ -4158,6 +4236,26 @@ where
             )?
         };
         timings = pass_timings;
+
+        if let Some(plain) = swap_tail.take() {
+            let evs = parser.feed(crate::tokenizer::THINK_CLOSE);
+            if !emit_filtered(
+                evs,
+                &mut stop_matcher,
+                &mut stopped_by_word,
+                &mut all_events,
+                &mut on_event,
+            ) {
+                client_aborted = true;
+            }
+            if !client_aborted && stopped_by_word.is_none() {
+                eprintln!(
+                    "talus: replaced special </think> inside code/content with plain text ({guard_swaps} of {MAX_LITERAL_SWAPS}, think_repair)"
+                );
+                carry = Some(Carry::SwapThinkClose { tail: plain });
+                continue;
+            }
+        }
 
         if !client_aborted && stopped_by_word.is_none() {
             let tail = detok.flush();
@@ -4227,48 +4325,41 @@ where
                     "talus: the reply ended inside its thinking with no answer ({out_tokens} tokens generated): nothing to rescue (#1814)"
                 );
         }
-        // Where the request goes next: a thought that died at the boundary
-        // spends #1178's write-backs first — the ender written back as
-        // literal text, its closer to follow on the model's own terms —
-        // then #1814's forced closer, until that cap ends the request.
-        let word_unclosed = stopped_by_word.is_some()
-            && matches!(parser.state, ParserState::Reasoning)
-            && !all_events.iter().any(|e| e.kind != EventKind::Reasoning);
-        let unclosed = ended_in_thinking || word_unclosed;
-        if unclosed && continuations < MAX_THINKING_CONTINUATIONS {
-            if think_repair && marker_writes < MAX_MARKER_WRITES {
-                let mut closed = ended_in_thinking;
-                let mut tail = match (&stopped_by_word, timings.stop_token_id) {
-                    (Some(word), _) => state.tokenizer.encode(word, false),
-                    (None, Some(id)) => state
-                        .tokenizer
-                        .encode(&state.tokenizer.decode(&[id]), false),
-                    // A silent engine: the configured terminator is the
-                    // ender by office, and it is an id, not text to restore.
-                    (None, None) => {
-                        closed = true;
-                        state
-                            .tokenizer
-                            .stop_tokens
-                            .first()
-                            .into_iter()
-                            .copied()
-                            .collect()
+        // Where the request goes next: if EOS stopped inside an open code span
+        // inside reasoning (#1178/#1886), write the stop marker's text back as
+        // plain BPE tokens and keep thinking open; otherwise close thinking once
+        // via #1814's `REASONING_CLOSE` so the model answers or calls a tool.
+        if ended_in_thinking && end_passes < MAX_THINKING_CONTINUATIONS {
+            let mut wrote_back = false;
+            if think_repair
+                && marker_writes < MAX_MARKER_WRITES
+                && matches!(parser.state, ParserState::Reasoning)
+                && parser.in_code()
+            {
+                if let Some(id) = timings.stop_token_id {
+                    let marker_text = state.tokenizer.decode(&[id]);
+                    if !marker_text.is_empty() {
+                        let tail = state.tokenizer.encode_plain(&marker_text);
+                        if !tail.is_empty()
+                            && !tail.contains(&id)
+                            && prep.max_new.saturating_sub(all_gen_tokens.len()) > tail.len()
+                        {
+                            marker_writes += 1;
+                            end_passes += 1;
+                            wrote_back = true;
+                            carry = Some(Carry::WriteBack {
+                                tail,
+                                text: marker_text,
+                            });
+                        }
                     }
-                };
-                if closed {
-                    // A native ender's text stands in for the closer in the
-                    // prompt; a stop word's does not, and cannot.
-                    tail.extend(state.tokenizer.encode(REASONING_CLOSE, true));
                 }
-                if prep.max_new.saturating_sub(all_gen_tokens.len()) > tail.len() {
-                    marker_writes += 1;
-                    carry = Some(Carry::WriteBack { tail, closed });
-                }
-            } else if ended_in_thinking {
+            }
+            if !wrote_back {
                 let extra_len = state.tokenizer.encode(REASONING_CLOSE, true).len();
                 if prep.max_new.saturating_sub(all_gen_tokens.len()) > extra_len {
                     continuations += 1;
+                    end_passes += 1;
                     carry = Some(Carry::Forced);
                 }
             }
@@ -4278,10 +4369,10 @@ where
                 Carry::Forced => eprintln!(
                     "talus: continuing the thought: pass {continuations}, closer forced after {out_tokens} tokens (#1814)"
                 ),
-                Carry::WriteBack { closed, .. } => eprintln!(
-                    "talus: writing the ender back: repair {marker_writes}, {out_tokens} tokens in; the thought {} (#1178/#1840)",
-                    if *closed { "closes on paper" } else { "stays open" }
+                Carry::WriteBack { .. } => eprintln!(
+                    "talus: writing the ender back: repair {marker_writes}, {out_tokens} tokens in; the thought stays open (#1178/#1886)"
                 ),
+                Carry::SwapThinkClose { .. } => {}
             }
             // The pass ends where a turn would have: held bytes flush as if
             // the turn had ended, and a half-matched stop word starts a clean pass.
@@ -4296,12 +4387,31 @@ where
                 }
             }
             if !client_aborted {
-                // The next pass always writes inside the thought; reopen now,
-                // and let the closer read as the structural flip it stands for.
-                parser.reopen_reasoning();
                 match plan {
-                    Carry::Forced | Carry::WriteBack { closed: true, .. } => {
-                        for ev in parser.feed(REASONING_CLOSE) {
+                    Carry::Forced => {
+                        let already_closed =
+                            think_end_id.is_some_and(|id| all_gen_tokens.last() == Some(&id));
+                        if !already_closed {
+                            parser.reopen_reasoning();
+                            let close_evs = if parser.is_token_aware() {
+                                let mut evs = parser.feed("\n");
+                                evs.extend(parser.end_thinking());
+                                evs.extend(parser.feed("\n\n"));
+                                evs
+                            } else {
+                                parser.feed(REASONING_CLOSE)
+                            };
+                            for ev in close_evs {
+                                if !on_event(&ev) {
+                                    client_aborted = true;
+                                    break;
+                                }
+                                all_events.push(ev);
+                            }
+                        }
+                    }
+                    Carry::WriteBack { text, .. } => {
+                        for ev in parser.feed(text) {
                             if !on_event(&ev) {
                                 client_aborted = true;
                                 break;
@@ -4309,9 +4419,7 @@ where
                             all_events.push(ev);
                         }
                     }
-                    // A word's write-back leaves the thought open on the wire;
-                    // the next pass continues it with no closer in between.
-                    Carry::WriteBack { closed: false, .. } => {}
+                    Carry::SwapThinkClose { .. } => {}
                 }
             }
             if client_aborted {

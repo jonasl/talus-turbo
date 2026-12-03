@@ -75,6 +75,11 @@ impl CodeSpans {
         self.fence != 0 || !(self.ticks + self.line_ticks).is_multiple_of(2)
     }
 
+    /// The next character is inside an open fenced code block (` ``` ` or `~~~`).
+    pub fn in_fence(&self) -> bool {
+        self.fence != 0
+    }
+
     /// The next character starts a line (after any indent), outside a code fence and inline code.
     pub fn at_line_start_outside_code(&self) -> bool {
         self.fence == 0 && !self.nonblank && self.ticks.is_multiple_of(2)
