@@ -3948,14 +3948,6 @@ where
         }
     }
 
-    // A second matcher for stop strings inside call bodies: the event-layer matcher only
-    // sees Content events, and an opened call's text becomes ToolArgs events it never reads.
-    let mut call_stops =
-        if prep.stops.is_empty() || !prep.tools.as_ref().is_some_and(|t| !t.is_empty()) {
-            None
-        } else {
-            Some(StopMatcher::new(prep.stops.clone()))
-        };
     let mut tracker = std::cell::RefCell::new(RequestTracker::begin(state, prep.ids.len()));
     let gen_req = GenerateRequest {
         prompt_ids: prep.ids.clone(),
@@ -4067,25 +4059,6 @@ where
                     pass_tokens.push(tok_id);
                     tracker.borrow_mut().on_token(pass_tokens.len());
                     let piece = detok.push(tok_id);
-                    // A declared stop word inside an open call body ends generation there; the held
-                    // tail is fed to the parser, whose natural-stop rescue then closes the call.
-                    if let Some(ref mut sm) = call_stops {
-                        if matches!(parser.state, ParserState::Call | ParserState::ReasoningCall) {
-                            let (held, hit) = sm.push(&piece);
-                            if hit.is_some() {
-                                if !held.is_empty() {
-                                    for ev in parser.feed(&held) {
-                                        if !on_event(&ev) {
-                                            client_aborted = true;
-                                            return false;
-                                        }
-                                        all_events.push(ev);
-                                    }
-                                }
-                                return false;
-                            }
-                        }
-                    }
                     let evs = parser.feed(&piece);
                     let now = Instant::now();
                     t_first.get_or_insert(now);
@@ -4226,12 +4199,6 @@ where
             } else {
                 Some(StopMatcher::new(prep.stops.clone()))
             };
-            call_stops =
-                if prep.stops.is_empty() || !prep.tools.as_ref().is_some_and(|t| !t.is_empty()) {
-                    None
-                } else {
-                    Some(StopMatcher::new(prep.stops.clone()))
-                };
         } else {
             // the request ends here: metrics are written once, and the
             // move-receiver finish() takes the tracker out of its cell;
