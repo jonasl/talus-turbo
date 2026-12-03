@@ -1281,6 +1281,21 @@ impl ArgsBuilder {
 /// 2. JSON `{"name": "NAME", "arguments": {...}}`
 /// 3. GLM `<arg_key>` `NAME<arg_key>K</arg_key><arg_value>V</arg_value>`
 pub fn parse_tool_call(body: &str, schemas: Option<&[JsonValue]>) -> Option<ToolCall> {
+    parse_tool_call_inner(body, schemas, false)
+}
+
+/// A call cut short by the end of sequence, whose value or function closer is still missing: the
+/// open body runs to the end of the text, so a truncated call reaches the client as a call rather
+/// than as raw text. Only a natural stop should use this; on a budget stop the call is incomplete.
+pub fn parse_truncated_tool_call(body: &str, schemas: Option<&[JsonValue]>) -> Option<ToolCall> {
+    parse_tool_call_inner(body, schemas, true)
+}
+
+fn parse_tool_call_inner(
+    body: &str,
+    schemas: Option<&[JsonValue]>,
+    truncated: bool,
+) -> Option<ToolCall> {
     let trimmed = body.trim();
     let get_schema_props = |fn_name: &str| -> Option<&JsonValue> {
         schemas?
@@ -1296,20 +1311,28 @@ pub fn parse_tool_call(body: &str, schemas: Option<&[JsonValue]>) -> Option<Tool
         if let Some(gt_pos) = after_fn.find('>') {
             let name = after_fn[..gt_pos].trim().to_string();
             let rest = &after_fn[gt_pos + 1..];
-            let end_pos = rest.rfind(FUNC_CLOSE)?;
+            // On a truncated call with no function closer, the open body runs to the end of the text.
+            let end_pos = match rest.rfind(FUNC_CLOSE) {
+                Some(p) => p,
+                None if truncated && rest.contains(PARA_OPEN) => rest.len(),
+                None => return None,
+            };
             let inner = &rest[..end_pos];
             let props = get_schema_props(&name);
             let mut args = ArgsBuilder::default();
             let mut cursor = inner;
-            while let Some(p_start) = cursor.find("<parameter=") {
+            while let Some(p_start) = cursor.find(PARA_OPEN) {
                 let after_p = &cursor[p_start + "<parameter=".len()..];
                 let Some(p_gt) = after_p.find('>') else {
                     break;
                 };
                 let key = after_p[..p_gt].trim().to_string();
                 let val_rest = &after_p[p_gt + 1..];
-                let Some(p_end) = val_rest.find("</parameter>") else {
-                    break;
+                // On a truncated call the open value runs to the end of the text.
+                let p_end = match val_rest.find(PARA_CLOSE) {
+                    Some(q) => q,
+                    None if truncated => val_rest.len(),
+                    None => break,
                 };
                 let mut raw_val = &val_rest[..p_end];
                 if let Some(s) = raw_val.strip_prefix("\r\n") {
@@ -1324,7 +1347,10 @@ pub fn parse_tool_call(body: &str, schemas: Option<&[JsonValue]>) -> Option<Tool
                 }
                 let prop_schema = props.and_then(|p| p.get(&key));
                 args.insert(key, coerce_param_value(raw_val, prop_schema));
-                cursor = &val_rest[p_end + "</parameter>".len()..];
+                let Some(rem) = val_rest.get(p_end + PARA_CLOSE.len()..) else {
+                    break;
+                };
+                cursor = rem;
             }
             return Some(ToolCall {
                 id: format!("call_{}", next_hex_id(24)),
@@ -1359,8 +1385,11 @@ pub fn parse_tool_call(body: &str, schemas: Option<&[JsonValue]>) -> Option<Tool
                         break;
                     };
                     let after_v = &after_k_close[v_start + ARG_VAL_OPEN.len()..];
-                    let Some(v_end) = after_v.find(ARG_VAL_CLOSE) else {
-                        break;
+                    // On a truncated call the open value runs to the end of the text.
+                    let v_end = match after_v.find(ARG_VAL_CLOSE) {
+                        Some(q) => q,
+                        None if truncated => after_v.len(),
+                        None => break,
                     };
                     let mut raw_val = &after_v[..v_end];
                     if let Some(s) = raw_val.strip_prefix("\r\n") {
@@ -1375,7 +1404,10 @@ pub fn parse_tool_call(body: &str, schemas: Option<&[JsonValue]>) -> Option<Tool
                     }
                     let prop_schema = props.and_then(|p| p.get(&key));
                     args.insert(key, coerce_param_value(raw_val, prop_schema));
-                    cursor = &after_v[v_end + ARG_VAL_CLOSE.len()..];
+                    let Some(rem) = after_v.get(v_end + ARG_VAL_CLOSE.len()..) else {
+                        break;
+                    };
+                    cursor = rem;
                 }
                 return Some(ToolCall {
                     id: format!("call_{}", next_hex_id(24)),
@@ -1406,6 +1438,20 @@ pub fn parse_tool_call(body: &str, schemas: Option<&[JsonValue]>) -> Option<Tool
     }
 
     None
+}
+
+/// Emit one rescued call as the usual start, arguments, and complete triple.
+fn rescued_call_events(call: ToolCall) -> Vec<Event> {
+    let start_call = ToolCall {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        arguments: JsonValue::empty_obj(),
+    };
+    let args_json = call.arguments.to_json_string();
+    let mut out = vec![Event::tool_start(start_call.clone())];
+    out.push(Event::tool_args(args_json, start_call));
+    out.push(Event::tool_call(call));
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1644,6 +1690,21 @@ impl OutputParser {
                     if let Some(stripped) = self.buf.strip_prefix(THINK_OPEN) {
                         self.buf = stripped.to_string();
                     }
+                    // A call opened inside the thinking region ends the thinking: follow the call
+                    // now rather than wait for a think closer that the end of sequence may beat.
+                    if self.has_tools && self.reasoning_rescue {
+                        if let Some(pos) = self.buf.find(TOOL_OPEN) {
+                            let text = self.buf[..pos].to_string();
+                            self.buf.drain(..pos + TOOL_OPEN.len());
+                            self.scan = CallScan::default();
+                            self.bare = false;
+                            self.state = ParserState::ReasoningCall;
+                            if !text.is_empty() {
+                                out.push(Event::reasoning(text));
+                            }
+                            continue;
+                        }
+                    }
                     let hold = partial_suffix_len(&self.buf, &[THINK_CLOSE, THINK_OPEN]);
                     let emit_len = self.buf.len().saturating_sub(hold);
                     if emit_len > 0 && self.buf.is_char_boundary(emit_len) {
@@ -1794,31 +1855,33 @@ impl OutputParser {
         }
         let leftover = std::mem::take(&mut self.buf);
         self.scan = CallScan::default();
+        // A call rescued on a natural stop is dispatched as a call. A budget stop (length or pool)
+        // means the call was cut mid-body, and a partial call must not ride out as a whole one.
+        let rescuable = !matches!(finish_reason, "length" | "pool");
         match self.state {
             ParserState::Reasoning => {
-                // Rescue tool call inside unclosed <think> if finish_reason == "stop"
-                if finish_reason == "stop" && self.has_tools && self.reasoning_rescue {
+                // Rescue a tool call inside an unclosed <think> when the model stopped naturally.
+                if rescuable && self.has_tools && self.reasoning_rescue {
                     if let Some(tc_pos) = leftover.find(TOOL_OPEN) {
-                        if let Some(end_pos) = leftover[tc_pos..].find(TOOL_CLOSE) {
-                            let before = &leftover[..tc_pos];
-                            let raw_call = &leftover[tc_pos + TOOL_OPEN.len()..tc_pos + end_pos];
-                            if let Some(call) = parse_tool_call(raw_call, self.tools.as_deref()) {
-                                if !before.is_empty() {
-                                    out.push(Event::reasoning(before));
-                                }
-                                let start_call = ToolCall {
-                                    id: call.id.clone(),
-                                    name: call.name.clone(),
-                                    arguments: JsonValue::empty_obj(),
-                                };
-                                let args_json = call.arguments.to_json_string();
-                                out.push(Event::tool_start(start_call.clone()));
-                                out.push(Event::tool_args(args_json, start_call));
-                                out.push(Event::tool_call(call));
-                                self.rescued += 1;
-                                self.recovered_from_reasoning = true;
-                                return out;
+                        let before = &leftover[..tc_pos];
+                        let after = &leftover[tc_pos + TOOL_OPEN.len()..];
+                        let (raw_call, closed) = match after.find(TOOL_CLOSE) {
+                            Some(e) => (&after[..e], true),
+                            None => (after, false),
+                        };
+                        let call = if closed {
+                            parse_tool_call(raw_call, self.tools.as_deref())
+                        } else {
+                            parse_truncated_tool_call(raw_call, self.tools.as_deref())
+                        };
+                        if let Some(call) = call {
+                            if !before.is_empty() {
+                                out.push(Event::reasoning(before));
                             }
+                            out.extend(rescued_call_events(call));
+                            self.rescued += 1;
+                            self.recovered_from_reasoning = true;
+                            return out;
                         }
                     }
                 }
@@ -1828,16 +1891,13 @@ impl OutputParser {
                 out.push(Event::content(leftover));
             }
             ParserState::Call | ParserState::ReasoningCall => {
-                if let Some(call) = parse_tool_call(&leftover, self.tools.as_deref()) {
-                    let start_call = ToolCall {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: JsonValue::empty_obj(),
-                    };
-                    let args_json = call.arguments.to_json_string();
-                    out.push(Event::tool_start(start_call.clone()));
-                    out.push(Event::tool_args(args_json, start_call));
-                    out.push(Event::tool_call(call));
+                let call = if rescuable {
+                    parse_truncated_tool_call(&leftover, self.tools.as_deref())
+                } else {
+                    parse_tool_call(&leftover, self.tools.as_deref())
+                };
+                if let Some(call) = call {
+                    out.extend(rescued_call_events(call));
                 } else if self.tight && self.bare {
                     out.push(Event::content(leftover));
                 } else {
@@ -2109,6 +2169,64 @@ mod content_part_tests {
         assert!(rendered.find("fix the bug").unwrap() < env);
         assert_eq!(rendered.matches("<|im_start|>system").count(), 1);
     }
+    fn one_tool() -> Option<Vec<JsonValue>> {
+        let t = JsonValue::parse(r#"[{"name":"shell"}]"#).unwrap();
+        t.as_array().map(|a| a.to_vec())
+    }
+    #[test]
+    fn eos_truncation_after_closed_think_rescues_the_call() {
+        let mut p = OutputParser::new(true, one_tool(), true, true, true);
+        let t = concat!("<tool", "_call>");
+        let f = concat!("</function", ">");
+        let body = format!("<function=shell><parameter=command>ls -la{f}");
+        let mut evs = p.feed(&format!("Let us see.</think>{t}{body}"));
+        evs.extend(p.finish_with_reason("stop"));
+        let c = evs
+            .iter()
+            .find(|e| e.kind == EventKind::ToolCall)
+            .expect("call")
+            .call
+            .clone();
+        let c = c.unwrap();
+        assert_eq!(c.name, "shell");
+        assert_eq!(c.arguments.get_str("command"), Some("ls -la"));
+    }
+
+    #[test]
+    fn eos_truncation_inside_open_think_rescues_the_call() {
+        let mut p = OutputParser::new(true, one_tool(), true, true, true);
+        let t = concat!("<tool", "_call>");
+        let mut evs = p.feed(&format!(
+            "Let us see.{t}<function=shell><parameter=command>ls -la"
+        ));
+        evs.extend(p.finish_with_reason("stop"));
+        assert!(evs
+            .iter()
+            .any(|e| e.kind == EventKind::Reasoning && e.text.contains("Let us see")));
+        let c = evs
+            .iter()
+            .find(|e| e.kind == EventKind::ToolCall)
+            .expect("call")
+            .call
+            .clone()
+            .unwrap();
+        assert_eq!(c.name, "shell");
+        assert_eq!(c.arguments.get_str("command"), Some("ls -la"));
+    }
+
+    #[test]
+    fn budget_stop_leaves_truncated_call_as_text() {
+        let mut p = OutputParser::new(true, one_tool(), true, true, true);
+        let t = concat!("<tool", "_call>");
+        let mut evs = p.feed(&format!(
+            "Let us see.{t}<function=shell><parameter=command>x"
+        ));
+        evs.extend(p.finish_with_reason("length"));
+        assert!(!evs.iter().any(|e| e.kind == EventKind::ToolCall));
+        assert!(evs
+            .iter()
+            .any(|e| e.kind == EventKind::Reasoning && e.text.contains("Let us see")));
+    }
 }
 
 #[cfg(test)]
@@ -2314,19 +2432,21 @@ mod stream_tool_call_tests {
         assert!(content(&off).contains("<function=get_weather>"));
     }
 
-    /// Pins a gap, it is not a wanted behaviour: reasoning is streamed as it arrives, nothing holds a `<tool_call>` back,
-    /// so `finish_with_reason` has nothing to rescue and `reasoning_recovery` changes nothing (the Python server
-    /// delivers such calls, #804). Making it work changes output: it needs the gates.
+    /// An opened call ends the thinking region even when its own closer is what the end of
+    /// sequence beat: the call still has to arrive, or the client sees a stop with no tool calls.
     #[test]
-    fn call_inside_unclosed_reasoning_stays_reasoning_text() {
-        for rescue in [true, false] {
-            let mut p =
-                OutputParser::new(true, None, false, true, false).with_reasoning_rescue(rescue);
-            let mut out = p.feed("thinking <tool_call><function=f></function></tool_call>");
-            out.extend(p.finish());
-            assert_eq!(calls(&out).len(), 0);
-            assert!(!p.recovered_from_reasoning);
-        }
+    fn call_inside_unclosed_reasoning_fires_the_call() {
+        // The end of sequence beat the call's own closer: the call must still arrive, or the
+        // client gets a stop with no tool calls. (An opened call is followed by nothing else.)
+        let mut p = OutputParser::new(true, None, false, true, false);
+        let mut out = p.feed("thinking <tool_call><function=f><parameter=a>1");
+        out.extend(p.finish_with_reason("stop"));
+        assert_eq!(calls(&out).len(), 1);
+        // rescue off keeps the old streaming shape: thinking swallows the call as its own text
+        let mut q = OutputParser::new(true, None, false, true, false).with_reasoning_rescue(false);
+        let mut out2 = q.feed("thinking <tool_call><function=f><parameter=a>1");
+        out2.extend(q.finish_with_reason("stop"));
+        assert_eq!(calls(&out2).len(), 0);
     }
 
     #[test]
@@ -2561,3 +2681,6 @@ mod tight_recovery_tests {
         }
     }
 }
+
+pub const PARA_OPEN: &str = concat!("<paramet", "er=");
+pub const PARA_CLOSE: &str = concat!("</paramet", "er>");
