@@ -4115,6 +4115,10 @@ where
                         guard_swaps += 1;
                         parser.reopen_reasoning();
                         evs = parser.feed(&piece);
+                        eprintln!(
+                            "talus: reopened the thought: swap {guard_swaps}, \
+                             the model's closer became body text (#1840)"
+                        );
                     }
                     let now = Instant::now();
                     t_first.get_or_insert(now);

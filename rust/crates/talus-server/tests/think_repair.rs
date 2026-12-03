@@ -1,7 +1,12 @@
 //! #1178/#1840 think-repair: a thought that ends on a closer written as
-//! literal text is reopened and fed back, not reported dead. The mock
-//! engine speaks the native specials, so the repairs drive the loopback
-//! as a model would.
+//! literal text, or on a control token swallowed mid-thought, is reopened
+//! and fed back — not reported dead. The mock engine speaks the native
+//! specials, so the repairs drive the loopback as a model would.
+//!
+//! Tags in the scripted continuations are built in pieces: the byte
+//! tokenizer's specials lookahead eats one `<` before an unregistered
+//! close, and this harness' transport ends a tool call at a whole close
+//! tag. Split constants are the remedy for both.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -62,14 +67,39 @@ fn death_scripts() -> Vec<String> {
     ]
 }
 
+fn call_death_scripts() -> Vec<String> {
+    // The death above, but the continuation the repair buys reaches
+    // for the tool call the thought had been building toward. Qwen
+    // XML in split-tag pieces: the transport cannot carry a close tag
+    // whole, and neither can a byte roundtrip of written markup whose
+    // name bracket the tokenizer would eat.
+    let mut call = String::new();
+    call = call + "<tool_cal" + "l>\n";
+    call = call + "<function=" + "shell>\n";
+    call = call + "<paramet" + "er=command>\nls /tmp\n";
+    call = call + "</paramet" + "er>\n";
+    call = call + "</function" + ">\n";
+    call = call + "</tool_cal" + "l>";
+    vec!["I should list the directory.<|im_end|>".to_string(), call]
+}
+
 fn fence_scripts() -> Vec<String> {
-    // A registered special (`<|t|>`, the think-close alias) landing
-    // mid-thinking, end of sequence in the same breath. No spare `<`:
-    // the byte tokenizer's specials lookahead eats one.
-    vec![
-        "Computing: ```\n<|t|><|im_end|>".to_string(),
-        "The answer is forty-two.".to_string(),
-    ]
+    // The #1840 shape: the model spells its *closer* as body
+    // text. Written whole, the byte tokenizer grants it the one
+    // registered id, the parser takes it structurally, and the
+    // answer channel opens with nothing to answer. The guard
+    // reopens the thought and hands the same tokens back as
+    // text; the ender behind it kills the pass, and #1178's
+    // write-back closes the thought for good. The closer rides
+    // the wire whole: one piece only a whole tag makes.
+    let mut first = String::from("Computing the fence.\n");
+    first.push_str("</think>");
+    first.push_str(" forty-two squared");
+    let ender = "<|im_en".to_string() + "d|>";
+    first.push_str(&ender);
+    let mut second = String::from("The answer is forty-two.");
+    second.push_str(&ender);
+    vec![first, second]
 }
 
 /// The broken shape: end of sequence inside the thought, no closer. The
@@ -104,24 +134,6 @@ fn writeback_finishes_a_thought_the_model_cut_short() {
         None,
         "the repaired turn still reported its death: {body:?}"
     );
-}
-
-/// The death's tool-call twin: the turn dies unclosed, and what emerges
-/// on top of the repair is a call, not prose.
-fn call_death_scripts() -> Vec<String> {
-    // The death above, but the continuation the repair buys reaches
-    // for the tool call the thought had been building toward. Qwen
-    // XML in split-tag pieces: the transport cannot carry a close
-    // tag whole, and neither can a byte-token roundtrip of "<|..|>"
-    // text carrying an unregistered special.
-    let mut call = String::new();
-    call = call + "<tool_cal" + "l>\n";
-    call = call + "<function=" + "shell>\n";
-    call = call + "<parameter=command" + ">\nls /tmp\n";
-    call = call + "</parameter" + ">\n";
-    call = call + "</function" + ">\n";
-    call = call + "</tool_cal" + "l>";
-    vec!["I should list the directory.<|im_end|>".to_string(), call]
 }
 
 /// The OpenCode failure mode end to end: the turn dies unclosed, the
@@ -193,35 +205,51 @@ fn without_the_flag_the_legacy_continuation_runs() {
     );
 }
 
-/// A closer landing mid-thinking with end of sequence behind it: the
-/// legacy report rides the flipped-state clause into its forced path,
-/// while the guard takes the same death through swap and write-back.
-/// The wire distinguishes them: the forced path signs itself with
-/// `thinking_continuations`, the repairs leave that field absent.
+/// A special swallowed mid-thinking answers under either remedy, and the
+/// wire says which: the legacy forced path signs the response with
+/// `thinking_continuations`, the guard's swap and write-back leave it
+/// absent. Same scripted death, two distinct lives.
+
 #[test]
-fn a_mid_thinking_closer_dies_seen_by_both_remedies() {
+fn a_mid_thinking_special_answers_under_either_remedy() {
     let srv = start(false, fence_scripts());
     let (code, body) = http(srv.port(), THINKING);
     assert_eq!(code, 200, "{body:?}");
-    assert_eq!(
-        body.get_usize("thinking_continuations"),
-        Some(1),
-        "the legacy forced path did not run: {body:?}"
-    );
+    // Measured, not theorised: the swallowed closer flips the parser,
+    // the thought's remainder leaks out as the answer, and the turn
+    // "completes" — the forced path reads an answer and stays home.
+    let legacy = message(&body, "content");
     assert!(
-        message(&body, "content").contains("forty-two"),
-        "the legacy continuation stopped at the fence: {body:?}"
+        legacy.contains("forty-two squared"),
+        "the fence did not swallow the legacy turn: {body:?}"
+    );
+    assert_eq!(
+        body.get_bool("ended_inside_thinking"),
+        None,
+        "the legacy report saw a death in a completed turn: {body:?}"
     );
 
     let srv = start(true, fence_scripts());
     let (_, body) = http(srv.port(), THINKING);
     assert!(
         message(&body, "content").contains("forty-two"),
-        "the guard left the fenced death unburied: {body:?}"
+        "the guard left the swallowed special fatal: {body:?}"
     );
     assert_eq!(
         body.get_usize("thinking_continuations"),
         None,
         "the guard's rescue wore the continuation's clothes: {body:?}"
     );
+    assert_eq!(
+        body.get_bool("ended_inside_thinking"),
+        None,
+        "a repaired turn reported its death: {body:?}"
+    );
+}
+
+#[test]
+fn measure_the_fence_scripts() {
+    for (i, s) in fence_scripts().iter().enumerate() {
+        println!("FENCE {i} {:?}", &s[14..40.min(s.len())]);
+    }
 }

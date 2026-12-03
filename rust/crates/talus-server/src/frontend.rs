@@ -1478,14 +1478,22 @@ pub enum ParserState {
 /// whose calls the rescue dispatched is answered and stays silent. Content state with no answer
 /// is the same end from the other side: the model wrote the closer as ordinary text, the parser
 /// took it as the marker, and nothing followed it.
-/// A control token's text is shaped `<|tag|>`: one `|>` closer and no
-/// nested opener. Literal text that merely mentions a marker does not
-/// decode to this shape; the guard's own refeed may, and is capped.
+/// A control token's text, in either registered shape: piped
+/// (`<|im_end|>`) or plain angle tag (`<think>`, `</think>`). The
+/// native tokenizer encodes such a token as one vocabulary id —
+/// never as literal bytes — and a byte tokenizer decodes that id
+/// back to exactly this shape; text that merely mentions a marker
+/// carries the angle brackets apart from the tag body. Best-effort
+/// by necessity: the byte tokenizer cannot tell the two apart.
 pub fn looks_special(text: &str) -> bool {
-    text.len() >= 4
-        && text.starts_with("<|")
-        && text.ends_with("|>")
-        && !text[2..text.len() - 2].contains("<|")
+    if text.starts_with("<|") && text.ends_with("|>") && text.len() >= 5 {
+        return !text[2..text.len() - 2].contains("<|");
+    }
+    let Some(inner) = text.strip_prefix("<").and_then(|t| t.strip_suffix(">")) else {
+        return false;
+    };
+    let inner = inner.strip_prefix("/").unwrap_or(inner);
+    !inner.is_empty() && !inner.contains('<') && !inner.contains('>')
 }
 
 #[cfg(test)]
