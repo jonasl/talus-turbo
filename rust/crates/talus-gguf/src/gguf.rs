@@ -798,6 +798,14 @@ impl GgufFile {
         self.backing.len()
     }
 
+    /// Base address of the OS mapping, when there is one. Pairs with
+    /// [`Self::mapped_len`] and stays valid for the file's lifetime because
+    /// `Mmap` never remaps.
+    #[inline]
+    pub fn mapped_base(&self) -> Option<*mut u8> {
+        self.backing.base_ptr()
+    }
+
     /// Underlying mapped or in-memory bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {

@@ -339,6 +339,33 @@ pub struct Gemma4Model {
     pub layers: Vec<Gemma4Layer>,
     pub token_embd: DevTensor,
     pub output_norm: DevBuf,
+    /// Declared last so its munmap runs after every field that aliases its
+    /// pages; zero-copy weight pointers reference this mapping directly.
+    file: GgufFile,
+    /// Base of the GGUF mapping registered with the runtime, when zero-copy
+    /// weight residency is active.
+    zero_copy: Option<*mut u8>,
+}
+
+// SAFETY: registration is process-wide and the model owns the mapping its
+// weight pointers alias, so moving it between threads is fine.
+unsafe impl Send for Gemma4Model {}
+
+impl Drop for Gemma4Model {
+    fn drop(&mut self) {
+        if let Some(base) = self.zero_copy.take() {
+            // SAFETY: registered once in `load` for this base; kernels are
+            // drained well before model teardown.
+            unsafe {
+                let _ = hip_sys::hipHostUnregister(base as *mut c_void);
+                let _ = hip_sys::hipGetLastError();
+            }
+            eprintln!(
+                "gemma4: unregistered {:.1} GiB weight mapping",
+                self.file.mapped_len() as f64 / (1 << 30) as f64
+            );
+        }
+    }
 }
 
 // The `+1.0`-baked norm convention, checked at load: mean of `w` over a
@@ -371,6 +398,42 @@ impl Gemma4Model {
     pub fn load(path: &Path, device: i32) -> Result<Self> {
         let file = GgufFile::open(path)?;
         let mut meta = Gemma4Meta::from_gguf(&file)?;
+        // On an APU "device memory" *is* GTT-mapped system memory, so a
+        // registered file mapping is already device-resident: kernels read
+        // the file's own pages and the classic upload's weight copy (15.8
+        // GiB here) collapses to driver bookkeeping (~1.5 GiB measured on
+        // this driver, flat under kernel reads). Registered pages are pinned
+        // like `mlock`, but the copy pinned them twice over: GTT pages plus
+        // the page cache holding the file's. `TALUS_GEMMA4_COPY_WEIGHTS`
+        // forces the copy path for A/B checks.
+        let zero_copy = match (
+            std::env::var_os("TALUS_GEMMA4_COPY_WEIGHTS").is_none(),
+            file.mapped_base(),
+        ) {
+            (true, Some(base)) => {
+                let flags = hip_sys::hipHostRegisterMapped | hip_sys::hipHostRegisterPortable;
+                // SAFETY: registers the whole mapping; `file` is stored
+                // ahead of the weight fields so every derived pointer
+                // outlives it.
+                let err = unsafe {
+                    hip_sys::hipHostRegister(base as *mut c_void, file.mapped_len(), flags)
+                };
+                if err == hip_sys::hipSuccess {
+                    eprintln!(
+                        "gemma4: {:.1} GiB of weights mapped zero-copy",
+                        file.mapped_len() as f64 / (1 << 30) as f64
+                    );
+                    Some(base)
+                } else {
+                    unsafe {
+                        let _ = hip_sys::hipGetLastError();
+                    }
+                    eprintln!("gemma4: registration refused; copying weights to GTT");
+                    None
+                }
+            }
+            _ => None,
+        };
         let _ = device; // hipMalloc honors the current device set by talus-hip.
 
         let n_vocab = meta.n_vocab;
@@ -406,7 +469,7 @@ impl Gemma4Model {
         };
         let upload = |name: &str, scale_tensor: Option<&str>| -> Result<DevTensor> {
             let t = tensor(name)?;
-            upload_tensor(&file, t, scale_tensor.map(tensor).transpose()?)
+            upload_tensor(&file, t, scale_tensor.map(tensor).transpose()?, zero_copy)
         };
         let upload_opt = |name: &str| -> Result<Option<DevTensor>> {
             match by_name.get(name) {
@@ -552,6 +615,8 @@ impl Gemma4Model {
             layers,
             token_embd,
             output_norm: upload_gains(&host_f32("output_norm.weight")?)?,
+            file,
+            zero_copy,
         })
     }
 }
@@ -563,7 +628,7 @@ fn upload_prescaled_q8(file: &GgufFile, t: &TensorEntry, factor: f32) -> Result<
     use talus_kernels::f32_to_f16;
     let shape = t.shape();
     if shape.len() != 2 {
-        return upload_tensor(file, t, None);
+        return upload_tensor(file, t, None, None);
     }
     let (n_in, n_out) = (shape[0] as usize, shape[1] as usize);
     let row_bytes = block_bytes(QuantType::Q8_0, n_in)?;
@@ -682,6 +747,7 @@ fn upload_tensor(
     file: &GgufFile,
     t: &TensorEntry,
     scale: Option<&TensorEntry>,
+    zero_copy: Option<*mut u8>,
 ) -> Result<DevTensor> {
     // GGUF dims are innermost-first: 2-D is `(K, N)`, 3-D expert slabs are
     // `(K, N, E)` with each expert a contiguous `(N, K)` row-major block.
@@ -708,8 +774,16 @@ fn upload_tensor(
             nbytes - raw.len()
         )));
     }
-    let dev = hip_alloc_bytes(nbytes)?;
-    hip_write(dev, raw)?;
+    // With a registered mapping the tensor's bytes are already device
+    // readable, so the "upload" is the slice pointer itself.
+    let dev = match zero_copy {
+        Some(_) => raw.as_ptr() as *mut c_void,
+        None => {
+            let d = hip_alloc_bytes(nbytes)?;
+            hip_write(d, raw)?;
+            d
+        }
+    };
     let expert_scale = match scale {
         Some(s) => {
             let mut v = vec![1f32; n_experts];

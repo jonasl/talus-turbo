@@ -305,6 +305,18 @@ impl Backing {
     pub fn is_empty(&self) -> bool {
         self.as_slice().is_empty()
     }
+
+    /// Raw base address of an OS mapping; `None` for an owned buffer.
+    ///
+    /// A `Vec`'s data pointer moves with its owner, so only the mapping's
+    /// address is stable long enough for GPU registration or aliasing.
+    #[inline]
+    pub fn base_ptr(&self) -> Option<*mut u8> {
+        match self {
+            Self::Mmap(m) => Some(m.ptr.as_ptr()),
+            Self::Owned(_) => None,
+        }
+    }
 }
 
 impl Deref for Backing {

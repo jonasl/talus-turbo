@@ -229,6 +229,40 @@ ids clustering inside the reference's neighborhood — the difference between
 
 ## Journal entries
 
+### 2026-12-02 — gemma4: APU weight residency, the two-GiB server
+
+- Platform facts, measured (probe at `/tmp/opencode/mmap_read.cu`, built
+  `hipcc -x hip --offload-arch=gfx1151`): on this Strix, "device memory" is
+  GTT-mapped system RAM — `mem_info_vram_total` is a 0.5 GiB BAR while
+  `mem_info_gtt_total` tracks box RAM, and the sysfs nodes report *bytes*,
+  not KiB; the APU is `card1`. A plain `mmap` pointer **faults** inside a
+  kernel (`HSA_STATUS_ERROR_MEMORY_FAULT`), but the same pointer after
+  `hipHostRegister(MAPPED | PORTABLE)` reads fine, and registering sixteen
+  GiB of file-backed pages charged the driver's GTT counter by ~1.5 GiB.
+  Pinned pages are not charged pages: the file's pages *become* the device's.
+- The classic load path therefore double-charges: 1013 per-tensor
+  `hipMalloc` + copy bills GTT pages for the copy *and* leaves the file's
+  pages behind in the page cache. That arithmetic (~thirty GiB per engine,
+  not fifteen) plus a long-running co-tenant is what OOM-killed production;
+  the engine never *used* sixty-seven GiB, it *charged* it.
+- Fix: `Gemma4Model::load` registers the GGUF mapping once and
+  `upload_tensor` hands back the file-slice pointer instead of a copy
+  (`TALUS_GEMMA4_COPY_WEIGHTS=1` restores the copy path for A/B). Weight
+  footprint drops from ~thirty GiB to ~eighteen; the serving process shows
+  0.24 GiB RSS because the weights are no longer *in* it. `Drop`
+  unregisters and prints the released GiB — which also makes the RAII
+  lifetime field count as read.
+- Rust edges hit: `*mut u8` does not coerce to `*mut c_void` at the FFI
+  boundary (cast at the call, the `as` form is house idiom); moving a
+  RAII-lifetime field out of a struct literal *before* a later field's
+  borrow of it is E0505 — declare such fields last, which also gets drop
+  order right (munmap after the fields aliasing it); a held-only-for-
+  lifetime field trips `dead_code` unless something reads it.
+- Live, orthogonal: the server's thinking splitter is still Qwen's
+  two-backtick dialect and eats gemma4 answers into `reasoning_content`.
+  Memory work unblocked the engine; nothing renders clean until the
+  splitter learns the `<|channel>thought`…`<channel|>` dialect.
+
 ### 2026-12-02 — gemma4: talus-server smoke, the stdio wire tap
 
 - `talus-server` integration needs no engine allow-list: the server
