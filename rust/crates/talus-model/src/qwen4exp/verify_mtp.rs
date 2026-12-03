@@ -3169,12 +3169,13 @@ impl RustMtp {
 
         wait_step_j(0);
         let mut any_alive = false;
+        let mut pending_ple = [-1i32; K_BATCH_MAX];
         for (i, req) in reqs.iter().enumerate() {
             let d = std::ptr::read_volatile(bv.b_h_out.add(i));
             let p = std::ptr::read_volatile(bv.b_h_prob.add(i));
             *req.drafts = d;
             slot_n[i] = 1;
-            prefetch_ple_i(i, d);
+            pending_ple[i] = d;
             if req.max_drafts <= 1 || (req.min_p > 0.0 && p < req.min_p) {
                 slot_alive[i] = false;
             } else {
@@ -3188,6 +3189,13 @@ impl RustMtp {
                 return Err(launch_err("mtp batch step"));
             }
             let _ = hipStreamQuery(cs);
+            for (i, slot_tok) in pending_ple[..n_slots].iter_mut().enumerate() {
+                let tok = *slot_tok;
+                if tok >= 0 {
+                    prefetch_ple_i(i, tok);
+                    *slot_tok = -1;
+                }
+            }
             wait_step_j(j);
             any_alive = false;
             let base = j * n_slots;
@@ -3199,7 +3207,7 @@ impl RustMtp {
                 let p = std::ptr::read_volatile(bv.b_h_prob.add(base + i));
                 *req.drafts.add(slot_n[i] as usize) = d;
                 slot_n[i] += 1;
-                prefetch_ple_i(i, d);
+                pending_ple[i] = d;
                 if (j as i32 + 1) >= req.max_drafts || (req.min_p > 0.0 && p < req.min_p) {
                     slot_alive[i] = false;
                 } else {
@@ -3207,6 +3215,11 @@ impl RustMtp {
                 }
             }
             j += 1;
+        }
+        for (i, &tok) in pending_ple.iter().enumerate().take(n_slots) {
+            if tok >= 0 {
+                prefetch_ple_i(i, tok);
+            }
         }
         if hipStreamSynchronize(cs) != hipSuccess {
             return Err(launch_err("mtp batch"));

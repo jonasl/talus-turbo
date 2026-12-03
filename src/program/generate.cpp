@@ -11073,6 +11073,54 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
+        struct PostEmitWorker {
+            std::mutex mu;
+            std::condition_variable cv;
+            std::thread thr;
+            std::function<void()> fn;
+            bool busy = false;
+            bool quit = false;
+            void start_if_needed() {
+                if (thr.joinable()) return;
+                thr = std::thread([this] {
+                    strata::aux_cpus::pin_current_thread();
+                    std::unique_lock<std::mutex> lk(mu);
+                    for (;;) {
+                        cv.wait(lk, [&] { return quit || busy; });
+                        if (quit && !busy) break;
+                        auto task = std::move(fn);
+                        lk.unlock();
+                        if (task) task();
+                        lk.lock();
+                        busy = false;
+                        cv.notify_all();
+                    }
+                });
+            }
+            void submit(std::function<void()> task) {
+                start_if_needed();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    fn = std::move(task);
+                    busy = true;
+                }
+                cv.notify_one();
+            }
+            void wait() {
+                if (!thr.joinable()) return;
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return !busy; });
+            }
+            ~PostEmitWorker() {
+                if (!thr.joinable()) return;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    quit = true;
+                }
+                cv.notify_all();
+                thr.join();
+            }
+        } post_emit;
         auto batch_step = [&]() -> bool {
             int S = 0;
             int rows[strata::kernels::kVerifyMaxTBase] = {};
@@ -11236,6 +11284,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
             int release_slots[strata::kernels::kVerifyMaxTBase] = {};
             int n_release = 0;
+            struct EmitBt { int slot; int32_t tok; int32_t out; };
+            struct EmitDone { int slot; int64_t produced; const char* reason; double ms; bool clear_cache; };
+            std::vector<EmitBt> emit_bts;
+            std::vector<EmitDone> emit_dones;
+            emit_bts.reserve((size_t) S);
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
@@ -11246,18 +11299,16 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
                                  (long long) pos[first[t]]);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
+                    emit_dones.push_back({b, sl.produced, "nonfinite", ms, true});
                     sl.active = false;
                     sl.cached = false;
-                    sl.checks.clear();
                     release_slots[n_release++] = b;
                     nan_flush = true;
                     continue;
                 }
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
-                    sl.ids.push_back(tok[first[t] + j]);
-                    std::printf("BT %d %d\n", b, (int) y);
+                    emit_bts.push_back({b, tok[first[t] + j], y});
                     ++sl.produced;
                     const bool eos = !sl.pf_ignore_eos &&
                         std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
@@ -11265,13 +11316,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.tainted;
                         sl.used = ++slot_clock;
+                        emit_dones.push_back({b, sl.produced, fin, ms, !sl.cached});
                         if (!sl.cached) {   // holds nothing worth keeping: its checkpoints (up to --prompt-cache of them) go too
-                            sl.imgs.clear();
-                            sl.checks.clear();
                             release_slots[n_release++] = b;
                         }
                         break;
@@ -11280,11 +11329,40 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.p += 1;
                 }
             }
+            struct PostEmitGuard {
+                PostEmitWorker* w;
+                ~PostEmitGuard() { if (w) w->wait(); }
+            } post_guard{nullptr};
+            auto run_post_emit = [&]() {
+                for (const EmitBt& eb : emit_bts) {
+                    bs[(size_t) eb.slot].ids.push_back(eb.tok);
+                    std::printf("BT %d %d\n", eb.slot, (int) eb.out);
+                }
+                for (const EmitDone& ed : emit_dones) {
+                    std::printf("BDONE %d %lld %s %.1f\n", ed.slot, (long long) ed.produced, ed.reason, ed.ms);
+                    if (ed.clear_cache) {
+                        BSlot& sl = bs[(size_t) ed.slot];
+                        sl.imgs.clear();
+                        sl.checks.clear();
+                    }
+                }
+                for (int ri = 0; ri < n_release; ++ri) {
+                    kv_pool.release(*bslot_ss[0][(size_t) release_slots[ri]]);
+                }
+                pool_report();
+                std::fflush(stdout);
+            };
             if (batch_mtp) {
                 int still_t[strata::kernels::kVerifyMaxTBase] = {};
                 int n_still = 0;
                 for (int t = 0; t < A; ++t) {
                     if (bs[(size_t) active[t]].active) still_t[n_still++] = t;
+                }
+                if (n_still > 0) {
+                    post_emit.submit(run_post_emit);
+                    post_guard.w = &post_emit;
+                } else {
+                    run_post_emit();
                 }
                 int active_after = 0;
                 for (const BSlot& sl : bs) if (sl.active) ++active_after;
@@ -11347,6 +11425,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         sl.draft_ready = true;
                     }
                 }
+            } else {
+                run_post_emit();
             }
             {
                 const Clock::time_point wc0 = Clock::now();
@@ -11356,11 +11436,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 bt_commit += msd(wc0, Clock::now());
             }
-            for (int ri = 0; ri < n_release; ++ri) {
-                kv_pool.release(*bslot_ss[0][(size_t) release_slots[ri]]);
+            if (post_guard.w) {
+                post_guard.w->wait();
+                post_guard.w = nullptr;
             }
-            pool_report();
-            std::fflush(stdout);
             bt_emit += msd(w2, Clock::now());
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();

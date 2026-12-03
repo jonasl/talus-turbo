@@ -3123,8 +3123,29 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     return true;
 }
 
+bool Verifier::gather_batch_ple(const int* rows, int S, const int32_t* tokens, std::string& err) {
+    using namespace strata::kernels;
+    if (!(ss_->ple.ready() && ple_stage())) return true;
+    const Clock::time_point tp = Clock::now();
+    uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
+    for (int t = 0; t < S; ++t) {
+        const SessionState& sx = *slots_[(size_t) rows[t]];
+        int32_t prev[2] = {sx.ple_prev[0], sx.ple_prev[1]};
+        if (t > 0 && rows[t] == rows[t - 1]) {
+            prev[0] = t > 1 && rows[t - 2] == rows[t] ? tokens[t - 2] : sx.ple_prev[1];
+            prev[1] = tokens[t - 1];
+        }
+        ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
+    }
+    if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    _mm_sfence();
+    ms_host += ms_since(tp);
+    return true;
+}
+
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
-                           std::string& err) {
+                           std::string& err, bool gather_ple) {
     using namespace strata::kernels;
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyMaxT rows (a stage that hands rows on or takes them)
@@ -3162,19 +3183,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = mpos;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = mpos;
     }
-    if (ss_->ple.ready() && ple_stage()) {
-        uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
-        for (int t = 0; t < S; ++t) {
-            const SessionState& sx = *slots_[(size_t) rows[t]];
-            int32_t prev[2] = {sx.ple_prev[0], sx.ple_prev[1]};
-            if (t > 0 && rows[t] == rows[t - 1]) {
-                prev[0] = t > 1 && rows[t - 2] == rows[t] ? tokens[t - 2] : sx.ple_prev[1];
-                prev[1] = tokens[t - 1];
-            }
-            ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
-        }
-        if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
-    }
+    if (gather_ple && !gather_batch_ple(rows, S, tokens, err)) return false;
     // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
     // decoding may change the prefix length after comparing the draft with these picks.
     const int64_t CB = 2 + max_t_;
@@ -3206,7 +3215,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
-    if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+    if (!stage_batch(rows, S, 0, tokens, pos, err, /*gather_ple=*/false)) return false;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -3216,15 +3225,14 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // #646: a stage whose every expert is resident plans on the device and raises no host doorbells, so the
     // per-layer spin below has nothing to wait for: without the PLE flag the graph finishes with the ring silent
     // ("verify batch: layer K never rang (graph finished)" - K is that stage's first layer), and with it the graph
-    // sits on the PLE wait until the 20 s timeout.  As run() does: raise the PLE flag the graph's first wait reads,
-    // let the graph run to the end, and skip the host's per-layer service (there is nothing to serve).
+    // sits on the PLE wait until the 20 s timeout.  As run() does: gather PLE while layer 0 executes on the GPU,
+    // raise the PLE flag the graph's first wait reads, and wait for completion.
     // #646 + #871: the skip is per-window (ar_on), not per-process (all_resident_): a stage that was 100%
     // resident at init takes the doorbell graph while a prompt loan/shrink/swap is in flight (ar_off_), and that
     // graph waits on host doorbells the skipped service never raises (GPU at 100%, host in the sync below).
     if (ar_on()) {
         if (ss_->ple.ready() && ple_stage()) {
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            _mm_sfence();
+            if (!gather_batch_ple(rows, S, tokens, err)) return false;
             *flag = 1;
         }
         const cudaError_t se = sync_stream_blocking(cs_, ev_done_);
@@ -3287,6 +3295,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
         }
+        if (k == 0 && !gather_batch_ple(rows, S, tokens, err)) return false;
         *flag = want;
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
@@ -3369,7 +3378,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
                                        m_out_ + t, cs_);
         any = true;
     }
-    if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+    if (any && sync_stream_blocking(cs_, ev_done_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 }
 

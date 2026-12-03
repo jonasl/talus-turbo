@@ -1595,27 +1595,57 @@ impl PleTable {
         let n = n_tokens * PLE_N_HEADS;
         let rb = m.rb as usize;
         if !m.mmap_mode {
-            if m.n_prefetch >= n_tokens && n_tokens <= MAX_PREFETCH {
-                let exact = (0..n_tokens).all(|t| {
-                    m.prefetch_keys[t][..] == rows[t * PLE_N_HEADS..(t + 1) * PLE_N_HEADS]
-                });
-                if exact {
-                    for i in 0..m.n_prefetch {
-                        if let Err(e) = m.reader.collect(m.prefetch_tickets[i]) {
-                            m.n_prefetch = 0;
-                            return Err(e);
-                        }
+            if m.n_prefetch > 0 {
+                let mut match_slot = vec![-1isize; n_tokens];
+                let mut n_matched = 0usize;
+                for t in 0..n_tokens {
+                    let key = &rows[t * PLE_N_HEADS..(t + 1) * PLE_N_HEADS];
+                    if let Some(p) = (0..m.n_prefetch).find(|&p| m.prefetch_keys[p][..] == *key) {
+                        match_slot[t] = p as isize;
+                        n_matched += 1;
                     }
-                    m.n_prefetch = 0;
-                    for t in 0..n_tokens {
+                }
+                self.wait_prefetches();
+                if n_matched > 0 {
+                    let m = self.m();
+                    for (t, &slot) in match_slot.iter().enumerate() {
+                        if slot < 0 {
+                            continue;
+                        }
+                        let p = slot as usize;
                         for h in 0..PLE_N_HEADS {
-                            let at = t * PLE_N_HEADS * PLE_ROW_BYTES_MAX + h * rb;
-                            let row = &self.m().prefetch_raw[at..at + rb];
+                            let at = p * PLE_N_HEADS * PLE_ROW_BYTES_MAX + h * rb;
+                            let row = &m.prefetch_raw[at..at + rb];
                             let o = (t * PLE_N_HEADS + h) * PLE_HEAD_DIM;
                             self.decode(row, &mut out[o..o + PLE_HEAD_DIM]);
                         }
                     }
-                    self.m().bytes_read += (n * rb) as u64;
+                    m.bytes_read += (n_matched * PLE_N_HEADS * rb) as u64;
+                    if n_matched == n_tokens {
+                        return Ok(());
+                    }
+                    let n_miss = n_tokens - n_matched;
+                    let miss_rows_n = n_miss * PLE_N_HEADS;
+                    let mut miss_rows = Vec::with_capacity(miss_rows_n);
+                    let mut miss_toks = Vec::with_capacity(n_miss);
+                    for (t, &slot) in match_slot.iter().enumerate() {
+                        if slot >= 0 {
+                            continue;
+                        }
+                        miss_toks.push(t);
+                        miss_rows.extend_from_slice(&rows[t * PLE_N_HEADS..(t + 1) * PLE_N_HEADS]);
+                    }
+                    let mut raw = vec![0u8; miss_rows_n * rb];
+                    let ticket = unsafe { m.reader.issue(&miss_rows, raw.as_mut_ptr()) };
+                    m.reader.collect(ticket)?;
+                    for (k, &t) in miss_toks.iter().enumerate() {
+                        for h in 0..PLE_N_HEADS {
+                            let at = (k * PLE_N_HEADS + h) * rb;
+                            let o = (t * PLE_N_HEADS + h) * PLE_HEAD_DIM;
+                            self.decode(&raw[at..at + rb], &mut out[o..o + PLE_HEAD_DIM]);
+                        }
+                    }
+                    self.m().bytes_read += (miss_rows_n * rb) as u64;
                     return Ok(());
                 }
             }
@@ -1786,5 +1816,41 @@ mod tests {
         assert!(c.find(12345).is_some());
         assert_eq!(c.used, 1);
         assert!(c.find(1).is_none());
+    }
+
+    #[test]
+    fn gather_batch_hits_rotated_prefetch_slots() {
+        let pt = PleTable::new(None, None);
+        {
+            let m = pt.m();
+            m.mmap_mode = false;
+            m.fmt = &PLE_FORMATS[0]; // IQ4_NL
+            m.rb = 90;
+            m.n_prefetch = 2;
+            for p in 0..2 {
+                for h in 0..PLE_N_HEADS {
+                    m.prefetch_keys[p][h] = (p as u32 + 1) * 100 + h as u32;
+                    let at = p * PLE_N_HEADS * PLE_ROW_BYTES_MAX + h * 90;
+                    for b in 0..5 {
+                        m.prefetch_raw[at + b * 18] = 0x00;
+                        m.prefetch_raw[at + b * 18 + 1] = 0x3c; // d = 1.0
+                        let code = if p == 0 { 0x88 } else { 0x99 };
+                        for j in 0..16 {
+                            m.prefetch_raw[at + b * 18 + 2 + j] = code;
+                        }
+                    }
+                }
+            }
+        }
+        // Request the two tokens in reversed order relative to prefetch_keys.
+        let mut rows = vec![0u32; 2 * PLE_N_HEADS];
+        for h in 0..PLE_N_HEADS {
+            rows[h] = 200 + h as u32;
+            rows[PLE_N_HEADS + h] = 100 + h as u32;
+        }
+        let mut out = vec![0f32; 2 * PLE_N_HEADS * PLE_HEAD_DIM];
+        pt.gather_batch(&rows, 2, &mut out).unwrap();
+        assert_eq!(out[0], 13.0); // code 9 -> kIq4Nl[9] = 13
+        assert_eq!(out[PLE_N_HEADS * PLE_HEAD_DIM], 1.0); // code 8 -> kIq4Nl[8] = 1
     }
 }

@@ -546,31 +546,56 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
-        // Fast path: if all requested tokens match our in-flight/completed prefetch slots, collect them directly
-        // without issuing a second PleReader ticket or copying through RowCache.
-        if (impl_->n_prefetch >= n_tokens && n_tokens <= Impl::kMaxPrefetch) {
-            bool exact_match = true;
+        // Fast path: match each requested token against any in-flight/completed prefetch slot regardless of order
+        // (rotated --batch-mtp windows change slot order between draft prefetch and verify gather).
+        if (impl_->n_prefetch > 0) {
+            std::vector<int> match_slot(n_tokens, -1);
+            size_t n_matched = 0;
             for (size_t t = 0; t < n_tokens; ++t) {
-                if (std::memcmp(impl_->prefetch_keys[t], rows + t * PLE_N_HEADS, sizeof(uint32_t) * PLE_N_HEADS) != 0) {
-                    exact_match = false;
-                    break;
-                }
-            }
-            if (exact_match) {
-                for (size_t i = 0; i < impl_->n_prefetch; ++i) {
-                    if (!impl_->reader.collect(impl_->prefetch_tickets[i], err)) {
-                        impl_->n_prefetch = 0;
-                        return false;
+                for (size_t p = 0; p < impl_->n_prefetch; ++p) {
+                    if (std::memcmp(impl_->prefetch_keys[p], rows + t * PLE_N_HEADS,
+                                    sizeof(uint32_t) * PLE_N_HEADS) == 0) {
+                        match_slot[t] = (int) p;
+                        ++n_matched;
+                        break;
                     }
                 }
-                impl_->n_prefetch = 0;
+            }
+            wait_prefetches();
+            if (n_matched > 0) {
                 for (size_t t = 0; t < n_tokens; ++t) {
+                    if (match_slot[t] < 0) continue;
+                    const size_t p = (size_t) match_slot[t];
                     for (int h = 0; h < PLE_N_HEADS; ++h) {
-                        impl_->decode(impl_->prefetch_raw[t] + (size_t) h * impl_->rb,
+                        impl_->decode(impl_->prefetch_raw[p] + (size_t) h * impl_->rb,
                                       out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
                     }
                 }
-                impl_->bytes_read += (uint64_t) n * impl_->rb;
+                impl_->bytes_read += (uint64_t) (n_matched * PLE_N_HEADS) * impl_->rb;
+                if (n_matched == n_tokens) return true;
+                const size_t n_miss = n_tokens - n_matched;
+                const size_t miss_rows_n = n_miss * (size_t) PLE_N_HEADS;
+                std::vector<uint32_t> miss_rows(miss_rows_n);
+                std::vector<size_t> miss_toks(n_miss);
+                size_t mi = 0;
+                for (size_t t = 0; t < n_tokens; ++t) {
+                    if (match_slot[t] >= 0) continue;
+                    miss_toks[mi] = t;
+                    std::memcpy(miss_rows.data() + mi * PLE_N_HEADS, rows + t * PLE_N_HEADS,
+                                sizeof(uint32_t) * PLE_N_HEADS);
+                    ++mi;
+                }
+                std::vector<uint8_t> raw(miss_rows_n * impl_->rb);
+                const auto ticket = impl_->reader.issue(miss_rows.data(), miss_rows_n, raw.data());
+                if (!impl_->reader.collect(ticket, err)) return false;
+                for (size_t k = 0; k < n_miss; ++k) {
+                    const size_t t = miss_toks[k];
+                    for (int h = 0; h < PLE_N_HEADS; ++h) {
+                        impl_->decode(raw.data() + (k * PLE_N_HEADS + (size_t) h) * impl_->rb,
+                                      out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                    }
+                }
+                impl_->bytes_read += (uint64_t) miss_rows_n * impl_->rb;
                 return true;
             }
         }

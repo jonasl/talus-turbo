@@ -2375,12 +2375,14 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
 
     wait_step_j(0);
     bool any_alive = false;
+    int32_t pending_ple[strata::kernels::kVerifyMaxT] = {};
+    for (int i = 0; i < n_slots; ++i) pending_ple[i] = -1;
     for (int i = 0; i < n_slots; ++i) {
         const int32_t d = ((volatile int32_t*) b_h_out_)[i];
         const float p = ((volatile float*) b_h_prob_)[i];
         reqs[i].drafts[0] = d;
         slot_n[i] = 1;
-        prefetch_ple_i(i, d);
+        pending_ple[i] = d;
         if (reqs[i].max_drafts <= 1 || (reqs[i].min_p > 0.0f && p < reqs[i].min_p)) {
             slot_alive[i] = false;
         } else {
@@ -2394,6 +2396,12 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
             return false;
         }
         (void) cudaStreamQuery(cs_);
+        for (int i = 0; i < n_slots; ++i) {
+            if (pending_ple[i] >= 0) {
+                prefetch_ple_i(i, pending_ple[i]);
+                pending_ple[i] = -1;
+            }
+        }
         wait_step_j(j);
         any_alive = false;
         const int base = j * n_slots;
@@ -2402,13 +2410,16 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
             const int32_t d = ((volatile int32_t*) b_h_out_)[base + i];
             const float p = ((volatile float*) b_h_prob_)[base + i];
             reqs[i].drafts[slot_n[i]++] = d;
-            prefetch_ple_i(i, d);
+            pending_ple[i] = d;
             if (j + 1 >= reqs[i].max_drafts || (reqs[i].min_p > 0.0f && p < reqs[i].min_p)) {
                 slot_alive[i] = false;
             } else {
                 any_alive = true;
             }
         }
+    }
+    for (int i = 0; i < n_slots; ++i) {
+        if (pending_ple[i] >= 0) prefetch_ple_i(i, pending_ple[i]);
     }
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
