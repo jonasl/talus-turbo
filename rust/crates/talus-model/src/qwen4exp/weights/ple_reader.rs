@@ -1089,8 +1089,8 @@ impl PleReader {
             g.keep_us > 0.0 && (g.last_issue_us <= 0.0 || now - g.last_issue_us > g.keep_window_us);
         g.last_issue_us = now;
         g.tickets.insert(id, 0);
-        let mut by_page: HashMap<u64, usize> = HashMap::new();
-        let mut jobs: Vec<Job> = Vec::new();
+        let mut by_page: HashMap<u64, usize> = HashMap::with_capacity(rows.len());
+        let mut jobs: Vec<Job> = Vec::with_capacity(rows.len());
         let rb = g.row_bytes;
         for (i, &row) in rows.iter().enumerate() {
             let dst = out_raw.add(i * rb as usize);
@@ -1131,7 +1131,7 @@ impl PleReader {
                 ..Job::default()
             });
         }
-        jobs.sort_by_key(|j| j.offset);
+        jobs.sort_unstable_by_key(|j| j.offset);
         let n_jobs = jobs.len() as u32;
         g.tickets.insert(id, n_jobs);
         let has_jobs = n_jobs > 0;
@@ -1654,9 +1654,45 @@ impl PleTable {
             let mut raw = vec![0u8; n * rb];
             let ticket = unsafe { m.reader.issue(&rows[..n], raw.as_mut_ptr()) };
             m.reader.collect(ticket)?;
+            let dequant = m.fmt.dequant;
+            let scale = m.scale;
+            if n >= 2048 {
+                let nth = std::thread::available_parallelism()
+                    .map(|p| p.get())
+                    .unwrap_or(4)
+                    .min(8)
+                    .min(n / 1024);
+                if nth > 1 {
+                    let rows_per_thr = n.div_ceil(nth);
+                    let pin = self.pin_aux.map(|f| f as usize);
+                    std::thread::scope(|sc| {
+                        for (raw_chunk, out_chunk) in raw
+                            .chunks(rows_per_thr * rb)
+                            .zip(out[..n * PLE_HEAD_DIM].chunks_mut(rows_per_thr * PLE_HEAD_DIM))
+                        {
+                            sc.spawn(move || {
+                                if let Some(f) = pin {
+                                    let f: unsafe extern "C" fn() =
+                                        unsafe { std::mem::transmute(f) };
+                                    unsafe { f() };
+                                }
+                                for (r, o) in raw_chunk
+                                    .chunks_exact(rb)
+                                    .zip(out_chunk.chunks_exact_mut(PLE_HEAD_DIM))
+                                {
+                                    dequant(r, scale, o);
+                                }
+                            });
+                        }
+                    });
+                    self.m().bytes_read += (n * rb) as u64;
+                    return Ok(());
+                }
+            }
             for i in 0..n {
-                self.decode(
+                dequant(
                     &raw[i * rb..(i + 1) * rb],
+                    scale,
                     &mut out[i * PLE_HEAD_DIM..(i + 1) * PLE_HEAD_DIM],
                 );
             }

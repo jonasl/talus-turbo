@@ -2382,40 +2382,47 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     auto ple_gather = [&m, &ss, tokens, n, prev0](int64_t c0, int buf, std::string& e) -> bool {
         const int64_t T = std::min(m.T, n - c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
-        int32_t pv[2] = {at(c0), at(c0 + 1)};
-        for (int64_t t = 0; t < T; ++t) {
-            const int32_t tok = (int32_t) tokens[c0 + t];
-            strata::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
-                                        m.ple_rows[buf].data() + t * strata::kernels::PLE_N_HEADS);
-            pv[0] = pv[1];
-            pv[1] = tok;
-        }
-        // Talus: a mapped table (--ple-io mmap / ram) is read with plain loads, single-threaded that was
-        // ~0.2 s at 8K and ~0.5 s at 16K of the first chunk's layer-1 wait: the rows are gathered by several threads
-        // (disjoint token ranges, the same rows and bytes). Direct I/O keeps one call (its reader batches the reads).
         static const int ple_threads = [] {
             const char* v = std::getenv("STRATA_PLE_GATHER_THREADS");
             return v ? std::max(1, std::min(32, std::atoi(v))) : 8;
         }();
-        if (ss.ple.table->mode() != strata::kernels::PleIo::Direct && ple_threads > 1 && T >= 512) {
+        auto hash_range = [&](int64_t a, int64_t b) {
+            int32_t pv[2] = {at(c0 + a), at(c0 + a + 1)};
+            for (int64_t t = a; t < b; ++t) {
+                const int32_t tok = (int32_t) tokens[c0 + t];
+                strata::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
+                                            m.ple_rows[buf].data() + t * strata::kernels::PLE_N_HEADS);
+                pv[0] = pv[1];
+                pv[1] = tok;
+            }
+        };
+        if (ple_threads > 1 && T >= 512) {
             const int nth = (int) std::min<int64_t>(ple_threads, T / 256);
             std::vector<std::thread> th;
+            const bool is_direct = ss.ple.table->mode() == strata::kernels::PleIo::Direct;
             std::vector<std::string> errs((size_t) nth);
             std::vector<char> oks((size_t) nth, 1);
             for (int k = 0; k < nth; ++k) {
                 const int64_t a = T * k / nth, b = T * (k + 1) / nth;
-                th.emplace_back([&, k, a, b] {
-                    oks[(size_t) k] = ss.ple.table->gather_batch(m.ple_rows[buf].data() + a * strata::kernels::PLE_N_HEADS,
-                                                                 (size_t) (b - a),
-                                                                 m.ple_emb_host[buf] + a * strata::kernels::NG_N_EMBD,
-                                                                 errs[(size_t) k]);
+                th.emplace_back([&, k, a, b, is_direct] {
+                    strata::aux_cpus::pin_current_thread();
+                    hash_range(a, b);
+                    if (!is_direct) {
+                        oks[(size_t) k] = ss.ple.table->gather_batch(
+                            m.ple_rows[buf].data() + a * strata::kernels::PLE_N_HEADS, (size_t) (b - a),
+                            m.ple_emb_host[buf] + a * strata::kernels::NG_N_EMBD, errs[(size_t) k]);
+                    }
                 });
             }
             for (auto& x : th) x.join();
-            for (int k = 0; k < nth; ++k)
-                if (!oks[(size_t) k]) { e = errs[(size_t) k]; return false; }
-            return true;
+            if (!is_direct) {
+                for (int k = 0; k < nth; ++k)
+                    if (!oks[(size_t) k]) { e = errs[(size_t) k]; return false; }
+                return true;
+            }
+            return ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
         }
+        hash_range(0, T);
         return ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
     };
     std::string ple_next_err;

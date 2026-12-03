@@ -7,6 +7,7 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/ngram/ple_reader.hpp"
+#include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cerrno>
@@ -603,6 +604,25 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
+        if (n >= 2048) {
+            const unsigned hw = std::thread::hardware_concurrency();
+            const size_t nth = std::min<size_t>({hw > 0 ? (size_t) hw : 4u, 8u, n / 1024});
+            if (nth > 1) {
+                std::vector<std::thread> ts;
+                ts.reserve(nth);
+                for (size_t k = 0; k < nth; ++k) {
+                    const size_t a = n * k / nth, b = n * (k + 1) / nth;
+                    ts.emplace_back([this, &raw, out, a, b] {
+                        strata::aux_cpus::pin_current_thread();
+                        for (size_t i = a; i < b; ++i)
+                            impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
+                    });
+                }
+                for (auto& t : ts) t.join();
+                impl_->bytes_read += (uint64_t) n * impl_->rb;
+                return true;
+            }
+        }
         for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;

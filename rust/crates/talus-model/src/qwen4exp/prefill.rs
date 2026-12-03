@@ -1231,17 +1231,19 @@ fn ple_gather(
             unsafe { *tokens.get().add((i - 2) as usize) as i32 }
         }
     };
-    let mut pv = [at(c0), at(c0 + 1)];
-    for t in 0..t_n {
-        let tok = unsafe { *tokens.get().add((c0 + t) as usize) as i32 };
-        // SAFETY: `rows` holds t_n * ple_n_heads (16) rows; this thread owns the window's slice.
-        let out = unsafe {
-            std::slice::from_raw_parts_mut(rows.get().add((t * ple_n_heads) as usize), 16)
-        };
-        super::weights::ngram_rows_one(tok, pv, out);
-        pv[0] = pv[1];
-        pv[1] = tok;
-    }
+    let hash_range = |a: i64, b: i64| {
+        let mut pv = [at(c0 + a), at(c0 + a + 1)];
+        for t in a..b {
+            let tok = unsafe { *tokens.get().add((c0 + t) as usize) as i32 };
+            // SAFETY: `rows` holds t_n * ple_n_heads (16) rows; each thread owns disjoint slices.
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(rows.get().add((t * ple_n_heads) as usize), 16)
+            };
+            super::weights::ngram_rows_one(tok, pv, out);
+            pv[0] = pv[1];
+            pv[1] = tok;
+        }
+    };
     let gather = |a: i64, b: i64| -> Result<(), String> {
         let mut eb = [0 as c_char; 512];
         let ok = unsafe {
@@ -1259,14 +1261,22 @@ fn ple_gather(
         }
         Ok(())
     };
-    if !direct && threads > 1 && t_n >= 512 {
+    if threads > 1 && t_n >= 512 {
         let nth = threads.min(t_n / 256);
         let results: Vec<Result<(), String>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..nth)
                 .map(|k| {
                     let (a, b) = (t_n * k / nth, t_n * (k + 1) / nth);
+                    let hr = &hash_range;
                     let g = &gather;
-                    sc.spawn(move || g(a, b))
+                    sc.spawn(move || {
+                        hr(a, b);
+                        if !direct {
+                            g(a, b)
+                        } else {
+                            Ok(())
+                        }
+                    })
                 })
                 .collect();
             hs.into_iter()
@@ -1279,7 +1289,11 @@ fn ple_gather(
         for r in results {
             r?;
         }
-        return Ok(());
+        if !direct {
+            return Ok(());
+        }
+    } else {
+        hash_range(0, t_n);
     }
     gather(0, t_n)
 }
