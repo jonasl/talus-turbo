@@ -1530,9 +1530,27 @@ fn requests_line(s: &Snapshot) -> Vec<Span<'static>> {
     // requests the server holds but has not yet handed over, waiting *for the
     // engine* in the strict sense. Parked legs are not in it; they are inside.
     // Actual hardware occupancy is the Slots pane and its "(N slots active)".
+    // The two counts can legitimately disagree for a moment's wind-down:
+    // a cancelled stream leaves the server's books the instant the cancel
+    // lands, but it keeps its slot - and the engine's breath - until the
+    // engine's own `BDONE` retires it. Neither count lies; together they
+    // date the discrepancy, so the pane states both when they differ
+    // rather than letting the reader audit the arithmetic alone.
+    let busy_slots = s
+        .slots
+        .iter()
+        .filter(|sl| sl.status != SlotStatus::Idle)
+        .count();
     let mut v = vec![Span::raw(format!(
-        "{} served · {} in engine · {} waiting",
-        s.totals.requests, s.running, s.queued
+        "{} served · {} in engine · {} waiting{}",
+        s.totals.requests,
+        s.running,
+        s.queued,
+        if (busy_slots as u64) == s.running {
+            String::new()
+        } else {
+            format!(" ({} slots busy)", busy_slots)
+        }
     ))];
     if s.engine_crashes > 0 {
         v.push(Span::styled(
