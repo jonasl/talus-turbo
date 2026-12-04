@@ -381,7 +381,7 @@ private:
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
     bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err,
-                     bool gather_ple = true);
+                     bool gather_ple = true, bool capture_graphs = true);
     bool gather_batch_ple(const int* rows, int S, const int32_t* tokens, std::string& err);
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
@@ -427,7 +427,11 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
-    bool record_window(int T, cudaStream_t cs, std::string& err);
+    bool record_window(int T, cudaStream_t cs, std::string& err, bool use_npu = false);
+    bool npu_verify_active(int T) const;
+    bool ensure_npu_split_scratch(size_t floats, std::string& err);
+    float* npu_split_scratch_ = nullptr;
+    size_t npu_split_floats_ = 0;
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;

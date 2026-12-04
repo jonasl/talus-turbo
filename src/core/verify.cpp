@@ -49,6 +49,7 @@
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/small_npu_ops.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/verify_wide.hpp"
@@ -200,6 +201,25 @@ inline bool g_qsa_shared() {
         return e != nullptr && std::atoi(e) != 0;
     }();
     return on;
+}
+inline bool g_npu_verify_spec() {
+    static const bool on = [] {
+        const char* e = std::getenv("TALUS_NPU_VERIFY_SPEC");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return on;
+}
+inline int g_npu_verify_min_t() {
+    static const int v = [] {
+        const char* e = std::getenv("TALUS_NPU_VERIFY_MIN_T");
+        return e != nullptr ? std::clamp(std::atoi(e), 1, 512) : 8;
+    }();
+    return v;
+}
+inline int g_npu_verify_slices(const char* name, int def) {
+    const char* e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0') return def;
+    return std::clamp(std::atoi(e), 0, 12);
 }
 // S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
@@ -563,6 +583,7 @@ Verifier::~Verifier() {
     if (qcnt_) cudaFree(qcnt_);
     if (d_spec_) cudaFree(d_spec_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
+    if (npu_split_scratch_) cudaFree(npu_split_scratch_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
@@ -943,7 +964,28 @@ const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) 
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
-bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+bool Verifier::npu_verify_active(int T) const {
+    return g_npu_verify_spec() && g_ != nullptr && ar_on() && T >= g_npu_verify_min_t() && T <= 512 &&
+           !prof_on_ && !trace_m_ && g_small_npu_ops.has_small_kernel != nullptr &&
+           g_small_npu_ops.has_small_kernel(64, static_cast<uint32_t>(g_->n_embd));
+}
+
+bool Verifier::ensure_npu_split_scratch(size_t floats, std::string& err) {
+    if (npu_split_floats_ >= floats && npu_split_scratch_ != nullptr) return true;
+    if (npu_split_scratch_ != nullptr) {
+        (void) cudaFree(npu_split_scratch_);
+        npu_split_scratch_ = nullptr;
+        npu_split_floats_ = 0;
+    }
+    if (cudaMalloc((void**) &npu_split_scratch_, floats * sizeof(float)) != cudaSuccess) {
+        err = "verify: failed to allocate NPU split scratch";
+        return false;
+    }
+    npu_split_floats_ = floats;
+    return true;
+}
+
+bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_npu) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const WeightTable& wt = *wt_;
@@ -994,7 +1036,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // makes side i depend on everything captured on `cs` so far, join(i) makes `cs` depend on everything captured on
     // side i: a branch never races with what came before its fork or after its join.  Not in a split or batch window,
     // nor under the stage profiler (whose stamps are on `cs`).
-    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_;
+    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !use_npu;
+    auto mm_gpu_leading = [&](int w_type, const void* w_ptr, float* dst, int n_in, int gpu_cols, int full_cols,
+                              int n_tok) -> bool {
+        if (gpu_cols <= 0) return true;
+        if (gpu_cols == full_cols || n_tok == 1) {
+            native_mmvq(w_type, w_ptr, xq_, dst, n_in, gpu_cols, n_tok, cs);
+            return true;
+        }
+        const size_t need = (size_t) n_tok * (size_t) gpu_cols;
+        if (!ensure_npu_split_scratch(need, err)) return false;
+        native_mmvq(w_type, w_ptr, xq_, npu_split_scratch_, n_in, gpu_cols, n_tok, cs);
+        if (cudaMemcpy2DAsync(dst, (size_t) full_cols * sizeof(float), npu_split_scratch_,
+                              (size_t) gpu_cols * sizeof(float), (size_t) gpu_cols * sizeof(float),
+                              (size_t) n_tok, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            err = "verify: NPU split leading copy failed";
+            return false;
+        }
+        return true;
+    };
     auto fork = [&](int i) {
         cudaEventRecord(df_fork_, cs);
         cudaStreamWaitEvent(df_side_[i], df_fork_, 0);
@@ -1249,8 +1309,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                 df_side_[1]);
                 }
-                const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_;
-                mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !use_npu;
+                bool qkv_on_npu = false;
+                if (use_npu && g_small_npu_ops.start_small_proj != nullptr && C >= 2048) {
+                    const int qkv_slices = std::min<int>(g_npu_verify_slices("TALUS_NPU_VERIFY_QKV_SLICES", 4),
+                                                        (int) (C / 1024));
+                    const int gpu_qkv_cols = (int) C - qkv_slices * 1024;
+                    if (qkv_slices > 0 &&
+                        g_small_npu_ops.start_small_proj(cs, wqkv->native_data, wqkv->native_type, nullptr, false, N, C,
+                                                         (uint32_t) gpu_qkv_cols, (uint32_t) qkv_slices, xm, nullptr,
+                                                         (int64_t) n, false)) {
+                        qkv_on_npu = true;
+                        if (!mm_gpu_leading(wqkv->native_type, wqkv->native_data, qkv + (size_t) tb * C, (int) N,
+                                            gpu_qkv_cols, (int) C, n))
+                            return false;
+                    }
+                }
+                if (!qkv_on_npu) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                if (qkv_on_npu && !g_small_npu_ops.finish_small_proj(cs, qkv + (size_t) tb * C, (uint32_t) C)) {
+                    err = "verify: NPU FinishSmallProj failed on attn_qkv";
+                    return false;
+                }
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // all slots' conv rows in one launch (bitwise identical to per-slot calls)
                     GdnConvBatchSlots cslots;
@@ -1359,6 +1438,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
                 const bool qbr = br && qb;
+                bool q_on_npu = false;
+                const int64_t q_cols = NH * 2 * HD;
+                if (!qbr && use_npu && g_small_npu_ops.start_small_proj != nullptr && q_cols >= 2048) {
+                    const int q_slices = std::min<int>(g_npu_verify_slices("TALUS_NPU_VERIFY_Q_SLICES", 4),
+                                                      (int) (q_cols / 1024));
+                    const int gpu_q_cols = (int) q_cols - q_slices * 1024;
+                    if (q_slices > 0 &&
+                        g_small_npu_ops.start_small_proj(cs, wq->native_data, wq->native_type, nullptr, false, N,
+                                                         q_cols, (uint32_t) gpu_q_cols, (uint32_t) q_slices, xm,
+                                                         nullptr, (int64_t) n, false)) {
+                        q_on_npu = true;
+                    }
+                }
                 if (qbr) {
                     fork(0);
                     native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -1485,7 +1577,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (qbr) {
                     join(1);   // the indexer query, for the block scores
                 } else {
-                mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                if (q_on_npu) {
+                    const int q_slices = std::min<int>(g_npu_verify_slices("TALUS_NPU_VERIFY_Q_SLICES", 4),
+                                                      (int) (q_cols / 1024));
+                    const int gpu_q_cols = (int) q_cols - q_slices * 1024;
+                    if (!mm_gpu_leading(wq->native_type, wq->native_data, qfull_ + tb * q_cols, (int) N, gpu_q_cols,
+                                        (int) q_cols, n))
+                        return false;
+                    if (!g_small_npu_ops.finish_small_proj(cs, qfull_ + tb * q_cols, (uint32_t) q_cols)) {
+                        err = "verify: NPU FinishSmallProj failed on attn_q";
+                        return false;
+                    }
+                } else {
+                    mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                }
                 if (qb) {
                     if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                         native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
@@ -1952,7 +2057,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (head_ != nullptr && head_->loaded()) {
             try {
                 native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
-                if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) T, (int) n_vocab_)) {
+                bool head_on_npu = false;
+                if (use_npu && g_small_npu_ops.start_small_proj != nullptr && n_vocab_ >= 2048) {
+                    const int head_slices = std::min<int>(g_npu_verify_slices("TALUS_NPU_VERIFY_HEAD_SLICES", 8),
+                                                          (int) (n_vocab_ / 1024));
+                    const int gpu_h_cols = (int) n_vocab_ - head_slices * 1024;
+                    if (head_slices > 0 &&
+                        g_small_npu_ops.start_small_proj(cs, head_->weights(), head_->type(), nullptr, false, N,
+                                                         n_vocab_, (uint32_t) gpu_h_cols, (uint32_t) head_slices,
+                                                         head_mixed_, nullptr, (int64_t) T, false)) {
+                        head_on_npu = true;
+                        if (!mm_gpu_leading(head_->type(), head_->weights(), head_logits_, (int) N, gpu_h_cols,
+                                            (int) n_vocab_, T))
+                            return false;
+                    }
+                }
+                if (head_on_npu) {
+                    if (!g_small_npu_ops.finish_small_proj(cs, head_logits_, (uint32_t) n_vocab_)) {
+                        err = "verify: NPU FinishSmallProj failed on LM head";
+                        return false;
+                    }
+                } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) T, (int) n_vocab_)) {
                     if (T >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) T, cs);
                     strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, head_logits_, (int) N,
                                                     (int) n_vocab_, (int) T, cs);
@@ -2421,7 +2546,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     refresh_ar();
-    if (!capture(T, err) || !capture_commit(err)) return false;
+    const bool use_npu = npu_verify_active(T);
+    if (use_npu) {
+        if (!capture_commit(err)) return false;
+    } else {
+        if (!capture(T, err) || !capture_commit(err)) return false;
+    }
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     if (!staged_) stage_inputs(T, tokens, pos0);
@@ -2446,6 +2576,69 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+    if (use_npu) {
+        if (do_ple) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            _mm_sfence();
+            ms_host += ms_since(tp);
+        }
+        *h_flag_ = 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!record_window(T, cs_, err, /*use_npu=*/true)) return false;
+        const cudaError_t se = sync_stream_blocking(cs_, ev_done_);
+        if (se != cudaSuccess) { err = std::string("verify (npu): ") + cudaGetErrorString(se); return false; }
+        if (h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {
+            *(volatile uint32_t*) h_plan_err_ = 0;
+            err = "verify: the all-resident plan met an expert that is not in VRAM";
+            return false;
+        }
+        commit_pending_ = false;
+        if (le_ < g.n_layers) {
+            ++windows;
+            return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
+        }
+        const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+        if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+            SamplerParams sp = sampling_;
+            sp.counter = (uint64_t) pos0;
+            bool judged = false;
+            if (sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT) {
+                if (d_spec_ == nullptr &&
+                    cudaMalloc((void**) &d_spec_,
+                               (size_t) kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
+                        cudaSuccess) {
+                    (void) cudaGetLastError();
+                    d_spec_ = nullptr;
+                }
+                if (d_spec_ != nullptr) {
+                    const int nq = std::min(spec_nq_, T - 1);
+                    int32_t* d_q = d_spec_ + kVerifyMaxT;
+                    if (cudaMemcpyAsync(d_spec_, tokens + 1, (size_t) (T - 1) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, cs_) == cudaSuccess &&
+                        cudaMemcpyAsync(d_q, spec_q_, (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, cs_) == cudaSuccess)
+                        judged = sample_tokens_spec(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, d_spec_,
+                                                    d_q, nq, m_out_, cs_);
+                }
+            }
+            spec_q_ = nullptr;
+            spec_nq_ = 0;
+            if (judged) ++spec_windows;
+            else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "verify: the head sampling failed";
+                return false;
+            }
+        }
+        for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        note_nonfinite(T, nullptr);
+        ++windows;
+        progress_at("decode");
+        progress_beat();
+        return true;
+    }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
     static const bool threaded_launch = [] {
@@ -3145,7 +3338,7 @@ bool Verifier::gather_batch_ple(const int* rows, int S, const int32_t* tokens, s
 }
 
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
-                           std::string& err, bool gather_ple) {
+                           std::string& err, bool gather_ple, bool capture_graphs) {
     using namespace strata::kernels;
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyMaxT rows (a stage that hands rows on or takes them)
@@ -3170,7 +3363,11 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         !evict_batch_graph(key, evicted, err))
         return false;
     bm_used_[key] = ++bm_tick_;
-    if (!capture_batch(rows, S, hbase, err) || !capture_commit_batch(rows, S, hbase, err)) return false;
+    if (capture_graphs) {
+        if (!capture_batch(rows, S, hbase, err) || !capture_commit_batch(rows, S, hbase, err)) return false;
+    } else {
+        if (!capture_commit_batch(rows, S, hbase, err)) return false;
+    }
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < S; ++t) {
@@ -3215,7 +3412,34 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
-    if (!stage_batch(rows, S, 0, tokens, pos, err, /*gather_ple=*/false)) return false;
+    refresh_ar();
+    const bool use_npu = npu_verify_active(S);
+    if (!stage_batch(rows, S, 0, tokens, pos, err, /*gather_ple=*/false, /*capture_graphs=*/!use_npu)) return false;
+    if (use_npu) {
+        if (ss_->ple.ready() && ple_stage()) {
+            if (!gather_batch_ple(rows, S, tokens, err)) return false;
+        }
+        *h_flag_ = 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        batch_rec_ = true;
+        row_base_ = 0;
+        for (int t = 0; t < S; ++t) brow_[t] = rows[t];
+        const bool ok = record_window(S, cs_, err, /*use_npu=*/true);
+        batch_rec_ = false;
+        row_base_ = 0;
+        if (!ok) return false;
+        const cudaError_t se = sync_stream_blocking(cs_, ev_done_);
+        if (se != cudaSuccess) { err = std::string("verify batch (npu): ") + cudaGetErrorString(se); return false; }
+        cudaStreamSynchronize(copy_);
+        ++windows;
+        if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+        if (!sample_rows(S, err)) return false;
+        for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        note_nonfinite(S, last_pos_b_);
+        progress_at("decode");
+        progress_beat();
+        return true;
+    }
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);

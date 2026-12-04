@@ -4665,6 +4665,29 @@ fn with_reg<R>(f: impl FnOnce(&mut P4Registry) -> R) -> Option<R> {
     Some(f(&mut g))
 }
 
+fn parse_npu_verify_gate(spec_val: Option<&str>, min_t_val: Option<&str>, t: i32) -> bool {
+    let on = spec_val
+        .map(|s| !s.trim().is_empty() && s.trim() != "0")
+        .unwrap_or(false);
+    if !on {
+        return false;
+    }
+    let min_t = min_t_val
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .map(|v| v.clamp(1, 512))
+        .unwrap_or(8);
+    t >= min_t && t <= 512
+}
+
+fn npu_verify_delegate(t: c_int, n_embd: u32) -> bool {
+    let spec = std::env::var("TALUS_NPU_VERIFY_SPEC").ok();
+    let min_t = std::env::var("TALUS_NPU_VERIFY_MIN_T").ok();
+    if !parse_npu_verify_gate(spec.as_deref(), min_t.as_deref(), t) {
+        return false;
+    }
+    crate::npu_prefill::NpuPrefill::global().is_some_and(|n| n.has_kernel(64, n_embd))
+}
+
 unsafe extern "C" fn cb_ver_run(
     _user: *mut c_void,
     ver: *mut c_void,
@@ -4687,6 +4710,9 @@ unsafe extern "C" fn cb_ver_run(
                 .entry(ver as usize)
                 .or_insert_with(|| RustVerifier::of_ptr(f, ver));
             let Some(rv) = slot.as_mut() else { return 0 };
+            if npu_verify_delegate(t, rv.v.n_embd.max(0) as u32) {
+                return 0;
+            }
             if t < 1 || t as usize > K_VERIFY_MAX_T {
                 put_c_err("verify: window size out of range", err, cap);
                 return -1;
@@ -5184,5 +5210,12 @@ mod tests {
         assert!(!parse_npu_spec_gate(Some("1"), Some("4"), 3));
         assert!(parse_npu_spec_gate(Some("1"), Some("4"), 4));
         assert!(parse_npu_spec_gate(Some("1"), Some("999"), 512));
+
+        assert!(!parse_npu_verify_gate(None, None, 16));
+        assert!(!parse_npu_verify_gate(Some("0"), None, 16));
+        assert!(!parse_npu_verify_gate(Some("1"), None, 7));
+        assert!(parse_npu_verify_gate(Some("1"), None, 8));
+        assert!(parse_npu_verify_gate(Some("1"), Some("16"), 16));
+        assert!(!parse_npu_verify_gate(Some("1"), Some("16"), 15));
     }
 }
