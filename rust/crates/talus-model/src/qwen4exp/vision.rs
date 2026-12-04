@@ -442,6 +442,18 @@ impl VisionRowCache {
             std::sync::Arc::new(MappedRows::from_slice(rows)),
         );
     }
+
+    /// Drop all cached image rows and report the bytes released (emitting an updated `VROW` line).
+    pub fn clear(&mut self) -> usize {
+        let freed = self.bytes;
+        if self.held.is_empty() && freed == 0 {
+            return 0;
+        }
+        self.held.clear();
+        self.bytes = 0;
+        self.emit();
+        freed
+    }
 }
 
 pub trait ImageEncoder: Send {
@@ -1523,5 +1535,16 @@ mod tests {
 
         // Neither claim: the cache is dark, and absence never reads as zero.
         assert!(!VisionRowCache::new(0).wired());
+    }
+
+    #[test]
+    fn vision_row_cache_clear_releases_bytes_and_entries() {
+        let mut cache = VisionRowCache::new(64);
+        cache.put(1, 1, 1, 1, &[1.0, 2.0, 3.0]);
+        cache.put(2, 1, 1, 1, &[4.0, 5.0]);
+        assert_eq!(cache.stats(), (20, 2, 0));
+        assert_eq!(cache.clear(), 20);
+        assert_eq!(cache.stats(), (0, 0, 0));
+        assert_eq!(cache.clear(), 0);
     }
 }

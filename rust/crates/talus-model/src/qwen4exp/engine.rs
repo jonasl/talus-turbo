@@ -1709,6 +1709,72 @@ struct PendingVisionSlot {
     cancelled: bool,
 }
 
+/// Rebuildable-cache shedder for `qwen4exp` serve loop (`vision_rows`, parked/idle KV state, host heap).
+struct Qwen4ExpShed<'a> {
+    vision_rows: &'a mut crate::qwen4exp::vision::VisionRowCache,
+    conv_serve: Option<&'a mut crate::qwen4exp::conv_state::serve::ConvServe>,
+    pre_command: crate::qwen4exp::ffi::FnServePreCommand,
+    ctx: *mut TkQwen4ExpServeCtx,
+    allow_cpp_evict: bool,
+}
+
+impl talus_mem::pressure::Shed for Qwen4ExpShed<'_> {
+    fn shed(&mut self, class: talus_mem::pressure::ShedClass) -> u64 {
+        use talus_mem::pressure::ShedClass;
+        match class {
+            ShedClass::DecodeGraphs => 0,
+            ShedClass::TransientArenas => talus_mem::pressure::trim_host_heap(),
+            ShedClass::PromptCacheRam => {
+                let mut freed = self.vision_rows.clear() as u64;
+                if let Some(conv) = self.conv_serve.as_deref_mut() {
+                    let rb = conv.conversations.retained_bytes();
+                    if rb > 0 {
+                        drop(conv.conversations.take_reuse());
+                        freed += rb as u64;
+                    }
+                    let cb = conv.conversations.bytes();
+                    conv.conversations.clear();
+                    freed += cb as u64;
+                } else if self.allow_cpp_evict && !self.ctx.is_null() {
+                    let before = talus_mem::pressure::global()
+                        .map(|p| p.available())
+                        .unwrap_or(0);
+                    let _ = unsafe { (self.pre_command)(self.ctx, std::ptr::null(), 2) };
+                    let after = talus_mem::pressure::global()
+                        .map(|p| p.available())
+                        .unwrap_or(0);
+                    freed = freed.saturating_add(after.saturating_sub(before));
+                }
+                freed
+            }
+            ShedClass::PromptSnapshots => {
+                if !self.allow_cpp_evict {
+                    return 0;
+                }
+                if let Some(conv) = self.conv_serve.as_deref_mut() {
+                    let mut freed = 0u64;
+                    conv.checks.retain(|c| {
+                        if c.pinned {
+                            true
+                        } else {
+                            freed += c.bytes() as u64;
+                            false
+                        }
+                    });
+                    if freed > 0 {
+                        conv.live_ok = false;
+                        conv.live.clear();
+                        conv.live_imgs.clear();
+                    }
+                    freed
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
 struct BatchRuntime<'a> {
     k: &'a Qwen4ExpKernels,
     ctx: *mut TkQwen4ExpServeCtx,
@@ -1964,6 +2030,21 @@ impl<'a> BatchRuntime<'a> {
             let _ = std::io::stdout().flush();
             return false;
         }
+        let allow_cpp_evict = !self.any_prefilling()
+            && !self.any_vision_pending()
+            && (self.k.serve_batch_active)(self.ctx) == 0;
+        let mut shed = Qwen4ExpShed {
+            vision_rows: self.vision_rows,
+            conv_serve: None,
+            pre_command: self.k.serve_pre_command,
+            ctx: self.ctx,
+            allow_cpp_evict,
+        };
+        if let Err(e) = talus_mem::pressure::admit(&mut shed) {
+            println!("BPERR {slot} {e}");
+            let _ = std::io::stdout().flush();
+            return false;
+        }
 
         if parsed.gen.geni && parsed.gen.pixels {
             let vms_t0 = Instant::now();
@@ -2110,6 +2191,7 @@ impl<'a> BatchRuntime<'a> {
     }
 
     unsafe fn step_slot_prefill(&mut self) -> bool {
+        let _ = talus_mem::pressure::check_mid_request(&mut talus_mem::pressure::NoShed);
         self.poll_vision_done();
         let mut p_slot: Option<usize> = None;
         let mut best_rem = i64::MAX;
@@ -2489,12 +2571,15 @@ unsafe extern "C" fn cb_run_serve_loop(
     // expert cache / checkpoints are not shed here).  Option C: with the native vision tower loaded,
     // its device bytes are host pages on the Halo and its encode needs host working set, so the floor
     // rises by the tower's claim (the MiMo load-time-floor precedent, sized by measurement not guesswork).
-    talus_mem::pressure::install(
+    let pressure = talus_mem::pressure::install(
         talus_mem::pressure::PressureConfig::from_env(
             talus_mem::DEFAULT_FLOOR_BYTES as u64 + vision_floor_bump,
         ),
         "talus-qwen4exp",
     );
+    if let Some((avail, _)) = pressure.below_hard_exit() {
+        pressure.exit_on_pressure(avail);
+    }
 
     let mut slot_pf: Vec<Option<SlotPrefillState>> =
         (0..info.batch.max(0) as usize).map(|_| None).collect();
@@ -2909,8 +2994,15 @@ unsafe extern "C" fn cb_run_serve_loop(
             let _ = std::io::stdout().flush();
             continue;
         }
-        // #40: refuse just this request when the host is under the MemAvailable floor
-        if let Err(e) = talus_mem::pressure::admit(&mut talus_mem::pressure::NoShed) {
+        // #40: shed rebuildable caches and refuse just this request when the host is under the MemAvailable floor
+        let mut shed = Qwen4ExpShed {
+            vision_rows: &mut vision_rows,
+            conv_serve: state.rust_engine.piece5_conv_state.serve.as_deref_mut(),
+            pre_command: k.serve_pre_command,
+            ctx,
+            allow_cpp_evict: !any_pf && !any_vp && !batch_active,
+        };
+        if let Err(e) = talus_mem::pressure::admit(&mut shed) {
             println!("{}", talus_mem::pressure::err_line(&e.to_string()));
             let _ = std::io::stdout().flush();
             continue;
@@ -3009,6 +3101,7 @@ unsafe extern "C" fn cb_run_serve_loop(
             if to <= at {
                 continue;
             }
+            let _ = talus_mem::pressure::check_mid_request(&mut talus_mem::pressure::NoShed);
             // generate.cpp windows_ok: picture rows need the batched path
             let has_pic = req_pictures.as_ref().is_some_and(|pc| {
                 (at..to).any(|i| pc.row_of.get(i as usize).is_some_and(|&r| r >= 0))
@@ -3866,6 +3959,23 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
         }
     }
 
+    if argv.iter().any(|a| a.as_ref() == "--serve") {
+        let cfg =
+            talus_mem::pressure::PressureConfig::from_env(talus_mem::DEFAULT_FLOOR_BYTES as u64);
+        if cfg.hard_exit > 0 {
+            let avail = cfg.probe_available();
+            if avail != u64::MAX && avail < cfg.hard_exit {
+                eprintln!(
+                    "talus-qwen4exp: MEMORY PRESSURE: MemAvailable {} MiB < last-resort limit {} MiB (floor {} MiB) while idle or starting (no requests shed): exiting",
+                    avail >> 20,
+                    cfg.hard_exit >> 20,
+                    cfg.floor >> 20,
+                );
+                return 3;
+            }
+        }
+    }
+
     let kernels = match Qwen4ExpKernels::load(None) {
         Ok(k) => k,
         Err(e) => {
@@ -4053,5 +4163,30 @@ mod rd_draft_tests {
         fc.observe(7, 0);
         assert_eq!(fc.reject_streak, 0);
         assert_eq!(fc.wide_cap(&long, 15, 1), 15);
+    }
+
+    #[test]
+    fn qwen4exp_shed_clears_vision_rows() {
+        use talus_mem::pressure::{Shed, ShedClass};
+        unsafe extern "C" fn noop_pre(
+            _: *mut TkQwen4ExpServeCtx,
+            _: *const c_char,
+            _: c_int,
+        ) -> c_int {
+            0
+        }
+        let mut vrows = crate::qwen4exp::vision::VisionRowCache::new(64);
+        vrows.put(42, 1, 1, 1, &[1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(vrows.stats().0, 16);
+        let mut shed = Qwen4ExpShed {
+            vision_rows: &mut vrows,
+            conv_serve: None,
+            pre_command: noop_pre,
+            ctx: std::ptr::null_mut(),
+            allow_cpp_evict: false,
+        };
+        assert_eq!(shed.shed(ShedClass::DecodeGraphs), 0);
+        assert_eq!(shed.shed(ShedClass::PromptCacheRam), 16);
+        assert_eq!(vrows.stats().0, 0);
     }
 }
