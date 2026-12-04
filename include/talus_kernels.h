@@ -2857,11 +2857,23 @@ int talus_pf_i8gemm_swiglu_q8(
     int32_t layout,
     void* stream) TK_NOEXCEPT;
 
+int talus_pf_w4_act_group(void) TK_NOEXCEPT;
+
 int talus_pf_w4_pack(
     const float* x,
     int32_t T,
     int32_t k,
     int64_t ldx,
+    const int8_t* signs,
+    uint8_t* xq,
+    float* xs,
+    void* stream) TK_NOEXCEPT;
+
+int talus_pf_w4_pack_swiglu(
+    const float* g,
+    const float* u,
+    int32_t T,
+    int32_t k,
     const int8_t* signs,
     uint8_t* xq,
     float* xs,

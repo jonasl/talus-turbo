@@ -3519,6 +3519,15 @@ pub fn talus_pf_swiglu_q8_mmq(
 }
 
 #[inline]
+pub fn talus_pf_w4_act_group() -> i32 {
+    if let Ok(kern) = load_kernels_once() {
+        unsafe { (kern.lib.talus_pf_w4_act_group)() }
+    } else {
+        256
+    }
+}
+
+#[inline]
 pub fn talus_pf_w4_pack(
     x: *const f32,
     t: i32,
@@ -3531,6 +3540,24 @@ pub fn talus_pf_w4_pack(
 ) -> bool {
     if let Ok(kern) = load_kernels_once() {
         unsafe { (kern.lib.talus_pf_w4_pack)(x, t, k, ldx, signs, xq, xs, stream) == 0 }
+    } else {
+        false
+    }
+}
+
+#[inline]
+pub fn talus_pf_w4_pack_swiglu(
+    g: *const f32,
+    u: *const f32,
+    t: i32,
+    k: i32,
+    signs: *const i8,
+    xq: *mut u8,
+    xs: *mut f32,
+    stream: *mut c_void,
+) -> bool {
+    if let Ok(kern) = load_kernels_once() {
+        unsafe { (kern.lib.talus_pf_w4_pack_swiglu)(g, u, t, k, signs, xq, xs, stream) == 0 }
     } else {
         false
     }

@@ -79,8 +79,11 @@ private:
 }  // namespace talus::prefill
 
 extern "C" {
-/// C ABI (Rust port) of w4_pack / w4_gemm.  Return 0 on success, -1 when unsupported.
+/// C ABI (Rust port) of w4_act_group / w4_pack / w4_pack_swiglu / w4_gemm.  Return 0 on success, -1 when unsupported.
+int talus_pf_w4_act_group();
 int talus_pf_w4_pack(const float* x, int T, int k, int64_t ldx, const int8_t* signs, uint8_t* xq, float* xs, void* stream);
+int talus_pf_w4_pack_swiglu(const float* g, const float* u, int T, int k, const int8_t* signs, uint8_t* xq, float* xs,
+                            void* stream);
 int talus_pf_w4_gemm(const uint8_t* wq, const float* ws, int n, int k, const uint8_t* xq, const float* xs, int T,
                      float* dst, int64_t ld_dst, void* stream);
 }

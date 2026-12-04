@@ -447,10 +447,21 @@ bool W4Sidecar::open(const std::string& path, void* stream) {
 
 }  // namespace talus::prefill
 
+extern "C" int talus_pf_w4_act_group() {
+    return talus::prefill::w4_act_group();
+}
+
 extern "C" int talus_pf_w4_pack(const float* x, int T, int k, int64_t ldx, const int8_t* signs, uint8_t* xq, float* xs,
                                 void* stream) {
     if (k % talus::prefill::kW4Group != 0) return -1;
     talus::prefill::w4_pack(x, T, k, ldx, signs, xq, xs, stream);
+    return 0;
+}
+
+extern "C" int talus_pf_w4_pack_swiglu(const float* g, const float* u, int T, int k, const int8_t* signs, uint8_t* xq,
+                                       float* xs, void* stream) {
+    if (k % talus::prefill::kW4Group != 0) return -1;
+    talus::prefill::w4_pack_swiglu(g, u, T, k, signs, xq, xs, stream);
     return 0;
 }
 
@@ -462,6 +473,7 @@ extern "C" int talus_pf_w4_gemm(const uint8_t* wq, const float* ws, int n, int k
     m.s = ws;
     m.n = n;
     m.k = k;
+    m.wg = talus::prefill::kW4Group;
     talus::prefill::w4_gemm(m, xq, xs, T, dst, ld_dst, stream);
     return 0;
 }

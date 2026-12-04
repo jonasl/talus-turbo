@@ -195,6 +195,23 @@ pub fn plane_selected(spec: &str, layer: usize, plane: usize) -> bool {
     false
 }
 
+/// Apply `TALUS_Q27_W4I_SKIP` exclusion filter on top of `plane_selected`, so outlier-sensitive
+/// layers/planes stay on exact INT8/NPU while tolerant FFN projections stay on W4A4.
+pub fn plane_selected_filtered(
+    include_spec: &str,
+    skip_spec: Option<&str>,
+    layer: usize,
+    plane: usize,
+) -> bool {
+    if !plane_selected(include_spec, layer, plane) {
+        return false;
+    }
+    !skip_spec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|skip| plane_selected(skip, layer, plane))
+}
+
 #[derive(Debug, Clone)]
 pub struct W4iEntry {
     pub name: String,
@@ -292,6 +309,7 @@ pub fn resolve(
         // tg2k); silent when absent; a v1/v2 file stays off by default (opt in with `auto`)
         "" | "default" => next_to(".w4i").map(|p| (p, "ffn:48-63", "default")),
         "auto" | "1" | "on" => next_to(".w4i").map(|p| (p, "ffn:48-63", "auto")),
+        "selective" => next_to(".w4i").map(|p| (p, "in:24-61+dn:48-61", "selective")),
         "fast" => next_to(".fast.w4i").map(|p| (p, "ffn:0-63", "fast")),
         p => Some((std::path::PathBuf::from(p), "ffn:0-9999", "path")),
     }
@@ -387,5 +405,34 @@ mod tests {
             Path::new("/x/y.w4i")
         );
         assert!(resolve(None, None).is_none());
+        let sel = resolve(Some("selective"), Some(g)).unwrap();
+        assert_eq!(sel.0, Path::new("/m/Qwen3.8-27B-UD-IQ4_XS.w4i"));
+        assert_eq!((sel.1, sel.2), ("in:24-61+dn:48-61", "selective"));
+    }
+
+    #[test]
+    fn selective_and_skip_filter() {
+        use super::plane_selected_filtered;
+        assert!(plane_selected_filtered("in:24-61+dn:48-61", None, 30, 0));
+        assert!(!plane_selected_filtered("in:24-61+dn:48-61", None, 30, 1));
+        assert!(!plane_selected_filtered("in:24-61+dn:48-61", None, 63, 0));
+        assert!(!plane_selected_filtered(
+            "ffn:48-63",
+            Some("dn:48-51,ffn:63"),
+            49,
+            1
+        ));
+        assert!(plane_selected_filtered(
+            "ffn:48-63",
+            Some("dn:48-51,ffn:63"),
+            49,
+            0
+        ));
+        assert!(!plane_selected_filtered(
+            "ffn:48-63",
+            Some("dn:48-51,ffn:63"),
+            63,
+            0
+        ));
     }
 }

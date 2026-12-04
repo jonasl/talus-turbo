@@ -2512,11 +2512,22 @@ extern "C" {
         layout: i32,
         stream: *mut c_void,
     ) -> c_int;
+    pub fn talus_pf_w4_act_group() -> i32;
     pub fn talus_pf_w4_pack(
         x: *const f32,
         T: i32,
         k: i32,
         ldx: i64,
+        signs: *const i8,
+        xq: *mut u8,
+        xs: *mut f32,
+        stream: *mut c_void,
+    ) -> c_int;
+    pub fn talus_pf_w4_pack_swiglu(
+        g: *const f32,
+        u: *const f32,
+        T: i32,
+        k: i32,
         signs: *const i8,
         xq: *mut u8,
         xs: *mut f32,
@@ -4543,11 +4554,22 @@ pub struct LibTalusKernels {
         i32,
         *mut c_void,
     ) -> c_int,
+    pub talus_pf_w4_act_group: unsafe extern "C" fn() -> i32,
     pub talus_pf_w4_pack: unsafe extern "C" fn(
         *const f32,
         i32,
         i32,
         i64,
+        *const i8,
+        *mut u8,
+        *mut f32,
+        *mut c_void,
+    ) -> c_int,
+    pub talus_pf_w4_pack_swiglu: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        i32,
+        i32,
         *const i8,
         *mut u8,
         *mut f32,
@@ -5121,6 +5143,22 @@ impl LibTalusKernels {
                 return Err(format!("dlopen({path_str}) failed: {msg}"));
             }
 
+            unsafe extern "C" fn fallback_talus_pf_w4_act_group() -> i32 {
+                256
+            }
+            unsafe extern "C" fn fallback_talus_pf_w4_pack_swiglu(
+                _: *const f32,
+                _: *const f32,
+                _: i32,
+                _: i32,
+                _: *const i8,
+                _: *mut u8,
+                _: *mut f32,
+                _: *mut c_void,
+            ) -> c_int {
+                -1
+            }
+
             let load_all = || -> Result<Self, String> {
                 Ok(Self {
                     handle,
@@ -5346,7 +5384,11 @@ impl LibTalusKernels {
                     talus_pf_swiglu_q8_mmq: load_sym(handle, "talus_pf_swiglu_q8_mmq")?,
                     talus_pf_i8gemm_swiglu_q8: load_sym(handle, "talus_pf_i8gemm_swiglu_q8")
                         .unwrap_or(fallback_talus_pf_i8gemm_swiglu_q8),
+                    talus_pf_w4_act_group: load_sym(handle, "talus_pf_w4_act_group")
+                        .unwrap_or(fallback_talus_pf_w4_act_group),
                     talus_pf_w4_pack: load_sym(handle, "talus_pf_w4_pack")?,
+                    talus_pf_w4_pack_swiglu: load_sym(handle, "talus_pf_w4_pack_swiglu")
+                        .unwrap_or(fallback_talus_pf_w4_pack_swiglu),
                     talus_pf_w4_gemm: load_sym(handle, "talus_pf_w4_gemm")?,
                     fnp_qsa_tile_attn_i8: load_sym(handle, "fnp_qsa_tile_attn_i8")
                         .unwrap_or(fallback_fnp_qsa_tile_attn_i8),
@@ -5610,7 +5652,9 @@ impl LibTalusKernels {
             talus_pf_moe_gemm,
             talus_pf_swiglu_q8_mmq,
             talus_pf_i8gemm_swiglu_q8,
+            talus_pf_w4_act_group,
             talus_pf_w4_pack,
+            talus_pf_w4_pack_swiglu,
             talus_pf_w4_gemm,
             fnp_qsa_tile_attn_i8,
             fnp_qsa_tile_scratch_bytes_c,
@@ -6499,8 +6543,13 @@ int talus_pf_i8gemm_swiglu_q8(const int8_t* qs, const float* ws, int32_t n, int3
     (void)qs; (void)ws; (void)n; (void)k; (void)mode; (void)xq; (void)T; (void)g; (void)ldg; (void)yq; (void)layout; (void)stream;
     return -1;
 }
+int talus_pf_w4_act_group(void) { return 256; }
 int talus_pf_w4_pack(const float* x, int32_t T, int32_t k, int64_t ldx, const int8_t* signs, uint8_t* xq, float* xs, void* stream) {
     (void)x; (void)T; (void)k; (void)ldx; (void)signs; (void)xq; (void)xs; (void)stream;
+    return 0;
+}
+int talus_pf_w4_pack_swiglu(const float* g, const float* u, int32_t T, int32_t k, const int8_t* signs, uint8_t* xq, float* xs, void* stream) {
+    (void)g; (void)u; (void)T; (void)k; (void)signs; (void)xq; (void)xs; (void)stream;
     return 0;
 }
 int talus_pf_w4_gemm(const uint8_t* wq, const float* ws, int32_t n, int32_t k, const uint8_t* xq, const float* xs, int32_t T, float* dst, int64_t ld_dst, void* stream) {

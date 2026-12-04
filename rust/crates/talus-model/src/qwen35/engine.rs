@@ -1995,6 +1995,7 @@ pub(crate) fn w4i_select(model: &Q36Model, rows: i32, quiet: bool) -> Option<W4i
         return None;
     }
     let planes = std::env::var("TALUS_Q27_W4I_PLANES").unwrap_or_else(|_| def_planes.to_string());
+    let skip_planes = std::env::var("TALUS_Q27_W4I_SKIP").ok();
     let mut f = match std::fs::File::open(&path) {
         Ok(f) => f,
         Err(e) => {
@@ -2042,7 +2043,9 @@ pub(crate) fn w4i_select(model: &Q36Model, rows: i32, quiet: bool) -> Option<W4i
             (2, "ffn_up", &L.ffn_up_mat),
             (1, "ffn_down", &L.ffn_down_mat),
         ] {
-            if w.is_null() || !super::w4i::plane_selected(&planes, li, plane) {
+            if w.is_null()
+                || !super::w4i::plane_selected_filtered(&planes, skip_planes.as_deref(), li, plane)
+            {
                 continue;
             }
             let name = format!("blk.{li}.{nm}.weight");
@@ -2717,10 +2720,15 @@ impl Q36Engine {
             .max(1);
         let _ = self.budget.mark_materialized(guard.id());
         self.w4i.budget_guard = Some(guard);
+        let ag = talus_pf_w4_act_group();
+        let skip_note = std::env::var("TALUS_Q27_W4I_SKIP")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!(", skip {s}"))
+            .unwrap_or_default();
         eprintln!(
-            "talus-cli: W4A4 (tp_w4i, quality-gated, not bit-exact) FFN prompt GEMMs on {} matrices ({}, {mode}: {path}), {:.2} GiB sidecar, chunks of >= {} rows",
+            "talus-cli: W4A4 (tp_w4i, quality-gated, not bit-exact, w4a4_ag={ag}) FFN prompt GEMMs on {} matrices ({planes}{skip_note}, {mode}: {path}), {:.2} GiB sidecar, chunks of >= {} rows",
             self.w4i.mats.len(),
-            planes,
             (self.w4i.bytes as f64) / ((1usize << 30) as f64),
             self.w4i.min_rows
         );
