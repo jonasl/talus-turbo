@@ -506,6 +506,37 @@ pub fn copy_env_f64(name: &str) -> Option<f64> {
         .and_then(|v| v.trim().parse::<f64>().ok())
 }
 
+/// Compute the adaptive draft-token budget (excluding the `rows` already in the verify window)
+/// based on match length, recent accepted run-length, and consecutive partial rejections.
+#[allow(clippy::too_many_arguments)]
+pub fn adaptive_copy_window_cap(
+    match_len: usize,
+    resumed: bool,
+    base_rows: usize,
+    mid_rows: usize,
+    max_rows: usize,
+    last_accepted_run: usize,
+    reject_streak: u32,
+    long_ok: bool,
+    rows: usize,
+) -> usize {
+    let total_cap = if resumed || reject_streak >= 2 {
+        base_rows
+    } else if reject_streak == 1 {
+        last_accepted_run.max(base_rows).min(mid_rows)
+    } else if long_ok {
+        max_rows
+    } else if match_len < 32 && last_accepted_run < base_rows {
+        let extra = match_len
+            .saturating_sub(12)
+            .min(mid_rows.saturating_sub(base_rows));
+        (base_rows + extra).min(mid_rows)
+    } else {
+        mid_rows
+    };
+    total_cap.saturating_sub(rows)
+}
+
 /// [`CopyCfg::default`] with any `TALUS_COPY_MIN`, `TALUS_COPY_SMIN`, `TALUS_COPY_RESUME`, `TALUS_COPY_MAXMATCH`
 /// overrides.
 pub fn copy_cfg_from_env() -> CopyCfg {
@@ -685,5 +716,34 @@ mod tests {
             d.observe(&m, 7, 1, false);
         }
         assert!(d.choose_len(&m, 7, 0.3, 0.03) < 3);
+    }
+
+    #[test]
+    fn adaptive_window_cap_ramps_and_backs_off() {
+        // Short fresh match (len=14) starts near base_rows=8 (10 total -> 9 drafts after row 0)
+        assert_eq!(
+            adaptive_copy_window_cap(14, false, 8, 16, 32, 0, 0, false, 1),
+            9
+        );
+        // Long fresh match (len=40) opens to mid_rows=16 (15 drafts)
+        assert_eq!(
+            adaptive_copy_window_cap(40, false, 8, 16, 32, 0, 0, false, 1),
+            15
+        );
+        // After whole-mid acceptance (long_ok=true), opens to max_rows=32 (31 drafts)
+        assert_eq!(
+            adaptive_copy_window_cap(40, false, 8, 16, 32, 16, 0, true, 1),
+            31
+        );
+        // Single partial rejection (accepted 10 tokens) clamps next window to 10 total (9 drafts)
+        assert_eq!(
+            adaptive_copy_window_cap(40, false, 8, 16, 32, 10, 1, false, 1),
+            9
+        );
+        // Two consecutive rejections back off to base_rows=8 (7 drafts)
+        assert_eq!(
+            adaptive_copy_window_cap(40, false, 8, 16, 32, 10, 2, false, 1),
+            7
+        );
     }
 }

@@ -277,6 +277,9 @@ struct FnCopy {
     mid_rows: usize,
     long_ok: bool,
     ramp: bool,
+    adapt: bool,
+    last_accepted_run: usize,
+    reject_streak: u32,
     /// `TALUS_COPY_LOG=1`: round time sums / counts by window size and kind (0 MTP, 1 copy, 2 MTP + copy)
     log: bool,
     tsum: [[f64; K_VERIFY_MAX_T + 1]; 3],
@@ -304,6 +307,9 @@ impl FnCopy {
             mid_rows: K_COPY_MID_ROWS,
             long_ok: false,
             ramp: flag("WIDE_RAMP"),
+            adapt: flag("ADAPT"),
+            last_accepted_run: 0,
+            reject_streak: 0,
             log: copy_env_f64("LOG").is_some_and(|v| v != 0.0),
             tsum: [[0.0; K_VERIFY_MAX_T + 1]; 3],
             tn: [[0; K_VERIFY_MAX_T + 1]; 3],
@@ -325,8 +331,24 @@ impl FnCopy {
         } else {
             avail.min(self.base_rows.saturating_sub(rows))
         };
-        if self.ramp && !self.long_ok && rows + cap > self.mid_rows {
+        let cap = if self.ramp && !self.long_ok && rows + cap > self.mid_rows {
             cap.min(self.mid_rows.saturating_sub(rows))
+        } else {
+            cap
+        };
+        if self.adapt {
+            let adapt_cap = talus_spec::copy::adaptive_copy_window_cap(
+                m.len,
+                m.resumed,
+                self.base_rows,
+                self.mid_rows,
+                K_VERIFY_MAX_T,
+                self.last_accepted_run,
+                self.reject_streak,
+                self.long_ok,
+                rows,
+            );
+            cap.min(adapt_cap)
         } else {
             cap
         }
@@ -339,6 +361,8 @@ impl FnCopy {
         self.next = None;
         self.cur = None;
         self.long_ok = false;
+        self.last_accepted_run = 0;
+        self.reject_streak = 0;
         let _ = self.cp.take_stats();
     }
 
@@ -420,7 +444,16 @@ impl FnCopy {
         if let Some((m, k, chained)) = self.cur.take() {
             let mtp_rows = if chained { (t_mtp - 1).max(0) } else { 0 };
             // the window's rows: the verify row, the MTP's drafts (chained), the copy
-            self.long_ok = a >= mtp_rows + k as i32 && 1 + mtp_rows as usize + k >= self.mid_rows;
+            let whole = a >= mtp_rows + k as i32;
+            self.long_ok = whole && 1 + mtp_rows as usize + k >= self.mid_rows;
+            if whole {
+                self.reject_streak = 0;
+                self.last_accepted_run = 1 + mtp_rows as usize + k;
+            } else {
+                self.reject_streak = self.reject_streak.saturating_add(1);
+                let acc_win = 1 + a.max(0) as usize;
+                self.last_accepted_run = acc_win.max(self.base_rows);
+            }
             if chained {
                 if a >= mtp_rows {
                     self.cp.observe(&m, k, (a - mtp_rows) as usize, true);
@@ -428,6 +461,9 @@ impl FnCopy {
             } else {
                 self.cp.observe(&m, k, a.max(0) as usize, false);
             }
+        } else {
+            self.reject_streak = 0;
+            self.last_accepted_run = 0;
         }
     }
 
@@ -3980,5 +4016,42 @@ mod rd_draft_tests {
         assert_eq!(fc.wide_cap(&resumed, 11, 4), 4);
         // a copy that fits the release width is never cut
         assert_eq!(fc.wide_cap(&resumed, 5, 1), 5);
+    }
+
+    #[test]
+    fn adaptive_copy_verify_ramps_on_short_matches_and_backs_off_on_rejections() {
+        let Some(mut fc) = FnCopy::from_env() else {
+            return;
+        };
+        fc.wide_q = 0.9;
+        fc.base_rows = 8;
+        fc.adapt = true;
+        // Short fresh match (len=14): starts at base_rows+2=10 total (9 drafts), not 16
+        let short = CopyMatch {
+            start: 0,
+            len: 14,
+            resumed: false,
+        };
+        assert_eq!(fc.wide_cap(&short, 15, 1), 9);
+        // Partial rejection on a 15-draft copy (only 9 accepted -> 10 total): next clamps to 9 drafts
+        let long = CopyMatch {
+            start: 0,
+            len: 60,
+            resumed: false,
+        };
+        fc.cur = Some((long, 15, false));
+        fc.observe(9, 0);
+        assert_eq!(fc.reject_streak, 1);
+        assert_eq!(fc.wide_cap(&long, 15, 1), 9);
+        // Second consecutive partial rejection backs off to base_rows=8 (7 drafts)
+        fc.cur = Some((long, 9, false));
+        fc.observe(4, 0);
+        assert_eq!(fc.reject_streak, 2);
+        assert_eq!(fc.wide_cap(&long, 15, 1), 7);
+        // Whole acceptance clears rejection streak
+        fc.cur = Some((long, 7, false));
+        fc.observe(7, 0);
+        assert_eq!(fc.reject_streak, 0);
+        assert_eq!(fc.wide_cap(&long, 15, 1), 15);
     }
 }
