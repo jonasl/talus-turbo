@@ -37,7 +37,8 @@ pub use mtp::{Gemma4Mtp, MTP_DRAFT_LAYERS};
 pub use serve::{serve, serve_main, serve_softcap};
 pub use weights::{
     Gemma4Meta, Gemma4Model, ARCH_NAME, ASSISTANT_ARCH, FULL_LAYER_COUNT, GLOBAL_HEAD_DIM,
-    HEAD_DIM, K_EXPERTS, K_EXPERT_USED, K_LAYERS, K_TOP_K, SWA_WINDOW,
+    HEAD_DIM, K_EXPERTS, K_EXPERT_USED, K_LAYERS, K_TOP_K, SWA_WINDOW, TOK_CHANNEL_CLOSE,
+    TOK_CHANNEL_OPEN, TOK_THINK, TOK_THOUGHT, TOK_TURN,
 };
 
 use std::path::Path;

@@ -30,6 +30,16 @@ use crate::gemma4::engine::DevBuf;
 
 /// `general.architecture` for the target model.
 pub const ARCH_NAME: &str = "gemma4";
+
+/// Control token ids from the checkpoint's `tokenizer.json` `added_tokens`
+/// map (`decode()` masks them, so they are metadata, never stream text).
+/// `<eos>` (1) and `<turn|>` (106) arrive via `--eos-ids`; `thought` labels
+/// the thinking channel the budget cap in `serve` enforces.
+pub const TOK_THINK: i32 = 98;
+pub const TOK_CHANNEL_OPEN: i32 = 100;
+pub const TOK_CHANNEL_CLOSE: i32 = 101;
+pub const TOK_TURN: i32 = 106;
+pub const TOK_THOUGHT: i32 = 45518;
 /// `general.architecture` for the MTP draft assistant (`nextn.*`).
 pub const ASSISTANT_ARCH: &str = "gemma4-assistant";
 

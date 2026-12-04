@@ -617,6 +617,30 @@ impl Tokenizer {
                                 }
                             }
                             token_type = Some(tt);
+                        } else if let Some(serde_json::Value::Array(added)) =
+                            cfg.get("added_tokens")
+                        {
+                            // A stock HF `tokenizer.json` lists its control tokens as an array of
+                            // {id, content, special} objects. Without this branch the extracted-
+                            // directory loader learns *no* specials, and a chat template's turn
+                            // and channel markers BPE into character confetti on the wire. Map
+                            // flagged entries to USER_DEFINED (4), matching how the GGUF path
+                            // types Qwen's `think` family: matched under both encode modes and
+                            // kept by decode, so rendering splices real ids and the output
+                            // splitter still sees the markers as text.
+                            let mut tt = vec![1i32; tokens.len()];
+                            for info in added {
+                                let Some(idx) = info.get("id").and_then(|v| v.as_u64()) else {
+                                    continue;
+                                };
+                                let idx = idx as usize;
+                                if idx < tt.len()
+                                    && info.get("special").and_then(|v| v.as_bool()) == Some(true)
+                                {
+                                    tt[idx] = 4;
+                                }
+                            }
+                            token_type = Some(tt);
                         }
                     }
                 }

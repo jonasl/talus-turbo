@@ -2444,14 +2444,6 @@ fn handle_post(
         }
     };
 
-    if json_body.contains_key("reasoning_budget_tokens")
-        && !BUDGET_WARNED.swap(true, Ordering::Relaxed)
-    {
-        eprintln!(
-            "[talus-server] warning: a request set reasoning_budget_tokens: this server does not implement it and ignores it"
-        );
-    }
-
     if req.path.starts_with("/v1/responses/") {
         let body = responses_error_body(
             "this server keeps no responses (stateless); send the whole conversation to POST /v1/responses",
@@ -2733,9 +2725,6 @@ fn engine_http_status(e: &EngineError) -> (u16, Option<&'static str>) {
     };
     (status, code)
 }
-
-/// `reasoning_budget_tokens` in a request is warned about once per server run.
-static BUDGET_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// What a streaming client is told when generation fails after the 200 went out.
 fn stream_error_message(e: &EngineError) -> String {
@@ -3041,6 +3030,28 @@ fn parse_sampling_from_req(
                 return Err("top_k: must be >= -1".to_string());
             }
             s.top_k = i;
+        }
+    }
+    if let Some(v) = req.get("reasoning_budget_tokens") {
+        if !v.is_null() {
+            let i = v
+                .as_i64()
+                .ok_or_else(|| "reasoning_budget_tokens: must be an integer".to_string())?;
+            if i < 0 {
+                return Err("reasoning_budget_tokens: must be >= 0".to_string());
+            }
+            s.reasoning_budget_tokens = Some(i);
+        }
+    }
+    if let Some(v) = req.get("max_thinking_tokens") {
+        if !v.is_null() {
+            let i = v
+                .as_i64()
+                .ok_or_else(|| "max_thinking_tokens: must be an integer".to_string())?;
+            if i < 0 {
+                return Err("max_thinking_tokens: must be >= 0".to_string());
+            }
+            s.reasoning_budget_tokens = Some(i);
         }
     }
     if let Some(v) = req.get("min_p") {
@@ -4523,6 +4534,11 @@ where
         true,
     )
     .with_reasoning_rescue(state.config.reasoning_recovery)
+    .with_think_dialect(
+        state.config.think_open.clone(),
+        state.config.think_close.clone(),
+        state.config.thinking_tagged,
+    )
     .with_tight_recovery(state.config.tool_call_recovery_tight)
     .with_think_dialect(
         state.config.think_open.clone(),

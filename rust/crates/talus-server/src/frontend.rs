@@ -3692,13 +3692,13 @@ impl OutputParser {
                             &mut self.scan.dsml_close_from,
                         );
                         if in_thinking && !self.token_aware {
-                            if let Some(th) = self.buf.find(THINK_CLOSE) {
+                            if let Some(th) = self.buf.find(self.think_close.as_str()) {
                                 let has_invoke_after =
-                                    find_next_dsml_tag(&self.buf, th + THINK_CLOSE.len())
+                                    find_next_dsml_tag(&self.buf, th + self.think_close.len())
                                         .is_some_and(|t| t.is_close && t.name == "invoke");
                                 if dsml_close.is_none_or(|(c, _)| th < c) && !has_invoke_after {
                                     let raw_call = self.buf[..th].to_string();
-                                    self.buf.drain(..th + THINK_CLOSE.len());
+                                    self.buf.drain(..th + self.think_close.len());
                                     let text = format!("{}{}", dsml.open_text, raw_call);
                                     if !text.is_empty() {
                                         out.push(Event::reasoning(text));
@@ -3789,13 +3789,13 @@ impl OutputParser {
                     // behind it. A call body genuinely containing the think closer is
                     // the rarer text; the call keeps going.
                     if in_thinking && !self.token_aware {
-                        if let Some(th) = self.buf.find(THINK_CLOSE) {
+                        if let Some(th) = self.buf.find(self.think_close.as_str()) {
                             // A function closer contains the think closer; while one is
                             // open, its tag outranks the lookalike inside it.
-                            let fn_after = self.buf[th + THINK_CLOSE.len()..].find(FUNC_CLOSE);
+                            let fn_after = self.buf[th + self.think_close.len()..].find(FUNC_CLOSE);
                             if tool_close.is_none_or(|c| th < c) && fn_after.is_none() {
                                 let raw_call = self.buf[..th].to_string();
-                                self.buf.drain(..th + THINK_CLOSE.len());
+                                self.buf.drain(..th + self.think_close.len());
                                 let open = if is_bare { "" } else { TOOL_OPEN };
                                 let text = format!("{open}{raw_call}");
                                 if !text.is_empty() {
@@ -5657,5 +5657,104 @@ mod thinking_call_tests {
             .map(|e| e.text.as_str())
             .collect();
         assert_eq!(content, ignored);
+    }
+}
+
+#[cfg(test)]
+mod think_dialect_tests {
+    use super::*;
+
+    /// Drives `text` through a parser armed with a gemma4-style channel
+    /// dialect (arm-on-encounter), returning (kind, text) pairs with
+    /// neighbouring kinds joined.
+    fn run_tagged(text: &str) -> Vec<(EventKind, String)> {
+        let mut p = OutputParser::new(true, None, true, false, true).with_think_dialect(
+            "<|channel>thought\n".to_string(),
+            "<channel|>".to_string(),
+            true,
+        );
+        let mut evs = p.feed(text);
+        evs.extend(p.finish());
+        let mut out: Vec<(EventKind, String)> = Vec::new();
+        for ev in evs {
+            match out.last_mut() {
+                Some(last) if last.0 == ev.kind => last.1.push_str(&ev.text),
+                _ => out.push((ev.kind, ev.text)),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_channel_arms_reasoning_and_the_closer_returns_to_content() {
+        let evs =
+            run_tagged("<|channel>thought\nthree plus four is seven<channel|>The answer is 7.");
+        assert_eq!(
+            evs,
+            vec![
+                (EventKind::Reasoning, "three plus four is seven".to_string()),
+                (EventKind::Content, "The answer is 7.".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_marker_free_stream_never_arms_and_stays_content() {
+        // The whole point of arm-on-encounter: a thinking-off generation is
+        // clean `content` end to end even though the parser was armed.
+        assert_eq!(
+            run_tagged("Paris."),
+            vec![(EventKind::Content, "Paris.".to_string())]
+        );
+    }
+
+    #[test]
+    fn content_before_the_opener_is_emitted_then_the_channel_arms() {
+        let evs = run_tagged("Short. <|channel>thought\nwhy it adds up<channel|>Done.");
+        assert_eq!(
+            evs,
+            vec![
+                (EventKind::Content, "Short. ".to_string()),
+                (EventKind::Reasoning, "why it adds up".to_string()),
+                (EventKind::Content, "Done.".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn dialect_markers_split_across_feeds_still_arm() {
+        // Feed boundaries may fall anywhere inside a marker; the hold-back
+        // must keep the partial suffix out of `content`.
+        let mut p = OutputParser::new(true, None, true, false, true).with_think_dialect(
+            "<|channel>thought\n".to_string(),
+            "<channel|>".to_string(),
+            true,
+        );
+        let mut got: Vec<(EventKind, String)> = Vec::new();
+        for piece in [
+            "Par",
+            "is.",
+            "<|chan",
+            "nel>thoug",
+            "ht\nbecause<cha",
+            "nnel|>",
+            "Seven.",
+        ] {
+            for ev in p.feed(piece) {
+                match got.last_mut() {
+                    Some(last) if last.0 == ev.kind => last.1.push_str(&ev.text),
+                    _ => got.push((ev.kind, ev.text)),
+                }
+            }
+        }
+        got.extend(p.finish().into_iter().map(|ev| (ev.kind, ev.text)));
+        assert_eq!(
+            got,
+            vec![
+                (EventKind::Content, "Paris.".to_string()),
+                (EventKind::Reasoning, "because".to_string()),
+                (EventKind::Content, "Seven.".to_string()),
+            ]
+        );
     }
 }

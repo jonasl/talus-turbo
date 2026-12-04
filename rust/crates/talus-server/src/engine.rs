@@ -147,6 +147,9 @@ impl SamplingParams {
             };
             keys.push_str(&format!(" penalty_last_n={pln}"));
         }
+        if let Some(budget) = self.reasoning_budget_tokens {
+            keys.push_str(&format!(" max_thinking_tokens={budget}"));
+        }
         if let Some(seed) = self.seed {
             if seed > 0 {
                 keys.push_str(&format!(" seed={seed}"));

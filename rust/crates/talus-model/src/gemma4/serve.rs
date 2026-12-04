@@ -17,6 +17,7 @@ use talus_core_api::Result;
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
 
 use crate::gemma4::engine::{Gemma4Engine, Gemma4Options, MAX_CHUNK};
+use crate::gemma4::weights::{TOK_CHANNEL_CLOSE, TOK_CHANNEL_OPEN, TOK_THOUGHT};
 
 /// Writes one protocol line to stdout and flushes (serving is line-sync).
 macro_rules! emit {
@@ -127,6 +128,69 @@ pub fn serve_softcap(logits: &mut [f32], cap: f32) {
 }
 
 /// Serves the stdio protocol until `QUIT` or stdin EOF.
+/// Thought-channel budget tracker for `max_thinking_tokens`.
+///
+/// Watches the *output* id stream: `<|channel>` opens a channel, the `thought`
+/// label token is free, and after `budget` body tokens the tracker asks to
+/// force `<channel|>` in place of the next sample. A natural close that arrives
+/// first wins, a reopened channel re-arms, and a negative budget never fires.
+/// Enforcement lives here because the server's stop matching is text-side and
+/// never sees a token.
+#[derive(Default)]
+struct ThinkTracker {
+    budget: i64,
+    open: bool,
+    used: i64,
+    force: bool,
+}
+
+impl ThinkTracker {
+    fn new(budget: i64) -> Self {
+        Self {
+            budget,
+            ..Self::default()
+        }
+    }
+
+    /// The channel-close token if the budget was spent on the previous step.
+    /// The caller must feed the returned token to the engine in place of a
+    /// sample, exactly as if it had been drawn.
+    fn take_forced(&mut self) -> Option<i32> {
+        if self.force {
+            self.force = false;
+            Some(TOK_CHANNEL_CLOSE)
+        } else {
+            None
+        }
+    }
+
+    /// Advance the machine over one emitted token.
+    fn observe(&mut self, tok: i32) {
+        if tok == TOK_CHANNEL_OPEN {
+            self.open = true;
+            self.used = 0;
+            return;
+        }
+        if !self.open {
+            return;
+        }
+        if tok == TOK_CHANNEL_CLOSE {
+            self.open = false;
+        } else if tok == TOK_THOUGHT && self.used == 0 {
+            // Channel label, not thought content; a zero budget asked for a
+            // pre-closed channel, i.e. no thinking at all.
+            if self.budget == 0 {
+                self.force = true;
+            }
+        } else if self.budget >= 0 {
+            self.used += 1;
+            if self.used >= self.budget {
+                self.force = true;
+            }
+        }
+    }
+}
+
 pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
     let v_len = engine.meta().n_vocab;
     let cap = engine.meta().logit_softcap;
@@ -181,6 +245,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             continue;
         };
         // Optional key=value knobs, then the final comma list of prompt tokens.
+        let mut think_budget = -1i64;
         let mut prompt: Vec<i32> = Vec::new();
         let mut keys_ok = true;
         for tok in it.by_ref() {
@@ -189,6 +254,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                     "temperature" => samp.temp = v.parse().unwrap_or(samp.temp),
                     "top_p" => samp.top_p = v.parse().unwrap_or(samp.top_p),
                     "top_k" => samp.top_k = v.parse().unwrap_or(samp.top_k),
+                    "max_thinking_tokens" => think_budget = v.parse().unwrap_or(-1),
                     _ => {}
                 }
                 continue;
@@ -251,6 +317,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let mut gen = 0i64;
+        let mut think = ThinkTracker::new(think_budget);
         let d0 = std::time::Instant::now();
         if pp_ok && !cached.is_empty() {
             let mut logits = engine.last_logits();
@@ -260,11 +327,15 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                     finish = "cancel";
                     break;
                 }
-                let next = sample_from_logits(&logits, &samp, &cached, &mut rng);
+                let next = match think.take_forced() {
+                    Some(id) => id,
+                    None => sample_from_logits(&logits, &samp, &cached, &mut rng),
+                };
                 if eos_ids.contains(&next) {
                     finish = "eos";
                     break;
                 }
+                think.observe(next);
                 cached.push(next);
                 gen += 1;
                 emit!(out, "T {next}");
@@ -309,4 +380,86 @@ pub fn serve_main(mut args: impl Iterator<Item = String>) -> Result<i32> {
     let mut engine = Gemma4Engine::new(opts)?;
     serve(&mut engine, &[1])?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod think_tracker_tests {
+    use super::*;
+
+    /// True once the tracker asks for a forced close, consuming the request.
+    fn forced(t: &mut ThinkTracker) -> bool {
+        t.take_forced() == Some(TOK_CHANNEL_CLOSE)
+    }
+
+    #[test]
+    fn a_negative_budget_never_fires() {
+        let mut t = ThinkTracker::new(-1);
+        for tok in [TOK_CHANNEL_OPEN, TOK_THOUGHT, 500, 501, 502, 503] {
+            t.observe(tok);
+            assert!(!forced(&mut t));
+        }
+    }
+
+    #[test]
+    fn the_budget_closes_after_that_many_body_tokens() {
+        let mut t = ThinkTracker::new(3);
+        t.observe(TOK_CHANNEL_OPEN);
+        t.observe(TOK_THOUGHT); // label is free
+        for body in [500, 501] {
+            t.observe(body);
+            assert!(!forced(&mut t));
+        }
+        t.observe(502); // third body token spends the budget
+        assert!(forced(&mut t));
+        assert!(!forced(&mut t)); // and only once
+    }
+
+    #[test]
+    fn a_natural_close_wins_first_and_tokens_outside_are_free() {
+        let mut t = ThinkTracker::new(2);
+        for tok in [
+            TOK_CHANNEL_OPEN,
+            TOK_THOUGHT,
+            500,
+            TOK_CHANNEL_CLOSE,
+            501,
+            502,
+            503,
+        ] {
+            t.observe(tok);
+            assert!(!forced(&mut t));
+        }
+    }
+
+    #[test]
+    fn a_zero_budget_pre_closes_the_channel() {
+        let mut t = ThinkTracker::new(0);
+        t.observe(TOK_CHANNEL_OPEN);
+        t.observe(TOK_THOUGHT);
+        assert!(forced(&mut t)); // empty thought, exactly the off-state prefill
+    }
+
+    #[test]
+    fn a_reopened_channel_rearms_the_budget() {
+        let mut t = ThinkTracker::new(1);
+        t.observe(TOK_CHANNEL_OPEN);
+        t.observe(TOK_THOUGHT);
+        t.observe(500);
+        assert!(forced(&mut t));
+        t.observe(TOK_CHANNEL_CLOSE);
+        t.observe(TOK_CHANNEL_OPEN);
+        t.observe(TOK_THOUGHT);
+        t.observe(501);
+        assert!(forced(&mut t));
+    }
+
+    #[test]
+    fn a_late_thought_word_counts_as_body_not_label() {
+        let mut t = ThinkTracker::new(2);
+        t.observe(TOK_CHANNEL_OPEN);
+        t.observe(TOK_THOUGHT); // label position: free
+        t.observe(500);
+        t.observe(TOK_THOUGHT); // same id mid-thought: ordinary body now
+        assert!(forced(&mut t));
+    }
 }

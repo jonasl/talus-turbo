@@ -229,6 +229,71 @@ ids clustering inside the reference's neighborhood — the difference between
 
 ## Journal entries
 
+### 2026-12-03 — gemma4: thinking plumbing end-to-end, the confetti-prompt root cause, and the day the oracle confessed to salad too
+
+- **The confetti root cause (headline).** Since bring-up the server encoded
+  chat-template output with *no special-token knowledge at all*: talus-text's
+  `Tokenizer::from_dir` learns specials from the extracted-sidecar formats
+  (`token_type.json`, `added_tokens_decoder`), while a stock HF drop carries
+  its control tokens in `tokenizer.json`'s `added_tokens` array — a file the
+  loader opened, parsed, and never consulted for that key. Every request
+  therefore shipped the template's `<|turn>`/`<turn|>` markers to the engine
+  as character confetti (`236820 '<'` plus fragments), and every reply was
+  salad the golden sessions had excused as "argmax near-misses". Fixed by
+  mapping `added_tokens` entries flagged `special` to USER_DEFINED (type 4:
+  matched under both encode modes, kept by decode — the same treatment the
+  GGUF path gives Qwen's `think` family). The wire prompt tail now reads
+  `[100, 45518, 247723, 101]` — the literal `<|channel>thought\n<channel|>`
+  ghost pre-fill arriving as single ids as the checkpoint intends. Folding
+  alone trimmed ~12 tokens per prompt.
+- **The oracle confesses.** With a correctly-rendered prompt the open
+  question was engine-versus-weights for the numeric-garbage replies. HF
+  bf16 greedy (`/tmp/opencode/gemma4_greedy.py`; 51.6 GiB of genuine bf16
+  confirmed against the shard index) streams the *same* garbage band
+  (`-of-to1-…`) on the same fixed prompt. The old "HF-degenerate-class
+  parity" verdict thus retroactively explains itself: the checkpoint is a
+  greedy-salad kind under this template, and the engine was never the defect.
+  Do not chase salad in this tree; chase divergence only.
+- **Thinking non-compliance is the checkpoint's, and it is symmetric.** The
+  `98` toggle (`<|think|>` in the system turn) is confirmed wire-visible when
+  `chat_template_kwargs.enable_thinking` rides the request — the render path
+  was fine all along. Yet neither talus nor HF opens a thought channel within
+  64 greedy tokens, not even with "careful reasoner" system conditioning. The
+  plumbing below is done and tested; thinking *quality* waits on a better
+  checkpoint or quant.
+- **The plumbing, in shipping order.** Run-config keys `think_open`,
+  `think_close`, `thinking_tagged` (defaults preserve Qwen's `<think>`
+  behaviour byte-for-byte, so production is untouched);
+  `OutputParser::with_think_dialect`, where a tagged armed stream emits as
+  content and arms reasoning only on *encountering* the open marker — so a
+  thinking-off generation is clean `content` without the client-side
+  `enable_thinking:false` workaround MODELS.md used to prescribe. Client
+  fields `reasoning_budget_tokens` (alias `max_thinking_tokens`) populate
+  `SamplingParams` and travel as the GEN key `max_thinking_tokens=`; the
+  server's once-per-run "this server does not implement it" warning retired
+  with them. Engine side, `ThinkTracker` watches the *output* id stream and,
+  once `budget` body tokens are spent inside `<|channel>thought`, forces
+  `<channel|>` (id 101) in place of the next sample: the `thought` label
+  token is free, `N=0` reproduces the off-state pre-closed channel, a natural
+  close wins first, a reopen re-arms, `-1` never fires. Six unit tests for
+  the tracker, four for the splitter dialect (including markers split across
+  feed boundaries).
+- Budget enforcement lives engine-side because the server's stop matching is
+  text-side and never sees a token — remember this when the next protocol
+  feature wants token-level semantics.
+- **Memory discipline, learned via OOM.** The dbg wire-tap instance pins
+  15.8 GiB of zero-copy weights — unreclaimable by design — while production
+  qwen4's own host-streamed pins leave the 125 GiB box with roughly 35 GiB of
+  headroom. My restart dance leaked instances: a `setsid`-detached server
+  survived pkills aimed at the relay pattern, pins stacked, and the kernel
+  chose victims — among them the tmux session hosting this agent. The dbg
+  restart recipe is now: kill by pidfile, pkilled relay second, then *verify*
+  the port stopped listening before starting the next instance; one instance
+  at a time, kill it when done. (The "phantom deaths" seen at checkpoints
+  earlier this session were the same killer collecting the leftovers.)
+- Gates: ci.sh red only on the two known talus-hip device-memory tests;
+  claims at 700; fmt clean.
+
 ### 2026-12-02 — gemma4: APU weight residency, the two-GiB server
 
 - Platform facts, measured (probe at `/tmp/opencode/mmap_read.cu`, built
@@ -259,7 +324,7 @@ ids clustering inside the reference's neighborhood — the difference between
   order right (munmap after the fields aliasing it); a held-only-for-
   lifetime field trips `dead_code` unless something reads it.
 - Live, orthogonal: the server's thinking splitter is still Qwen's
-  two-backtick dialect and eats gemma4 answers into `reasoning_content`.
+  `<think>` dialect and eats gemma4 answers into `reasoning_content`.
   Memory work unblocked the engine; nothing renders clean until the
   splitter learns the `<|channel>thought`…`<channel|>` dialect.
 
