@@ -11525,9 +11525,15 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::atomic<bool> active{false};
             bool running = false;
             bool force_step = false;
+            std::atomic<bool> yield_engaged{false};
+            std::atomic<int64_t> last_yield_ms{0};
             std::atomic<bool> err{false};
             std::atomic<uint64_t> seq{0};
             std::atomic<double>* decode_share = nullptr;   // set by start() (the session's STRATA_BATCH_DECODE_SHARE)
+
+            static int64_t now_ms() {
+                return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+            }
 
             void start(const std::function<bool()>& step_fn, const std::function<bool()>& batch_on_fn,
                        std::atomic<double>& share_ref, std::mutex& batch_mu_ref, bool& in_prompt_read_ref) {
@@ -11547,6 +11553,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                                 [&] { return quit || !active.load(std::memory_order_relaxed) || force_step; });
                                     continue;
                                 }
+                                if (yield_engaged.load(std::memory_order_acquire) && !force_step) {
+                                    const int64_t elapsed = now_ms() - last_yield_ms.load(std::memory_order_acquire);
+                                    if (elapsed < 300) {
+                                        cv.wait_for(lk, std::chrono::milliseconds(300 - elapsed), [&] {
+                                            return quit || !active.load(std::memory_order_relaxed) || force_step ||
+                                                   !yield_engaged.load(std::memory_order_relaxed);
+                                        });
+                                        continue;
+                                    }
+                                }
+                                const bool was_forced = force_step;
                                 lk.unlock();
                                 const auto td0 = Clock::now();
                                 bool ran = false;
@@ -11576,7 +11593,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                 seq.fetch_add(1, std::memory_order_release);
                                 cv.notify_all();
                                 const double dt_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
-                                if (share < 0.5 && dt_ms > 0.0 && !quit && active.load(std::memory_order_relaxed) && !force_step) {
+                                if (!was_forced && share < 1.0 && share > 0.0 && dt_ms > 0.0 && !quit &&
+                                    active.load(std::memory_order_relaxed) && !force_step) {
                                     const double rem_ms = std::min(500.0, dt_ms * (1.0 - share) / share);
                                     cv.wait_for(lk, std::chrono::microseconds((int64_t) (rem_ms * 1000.0)),
                                                 [&] { return quit || !active.load(std::memory_order_relaxed) || force_step; });
@@ -11590,6 +11608,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(mu);
                 err.store(false, std::memory_order_release);
                 force_step = false;
+                yield_engaged.store(false, std::memory_order_release);
+                last_yield_ms.store(now_ms(), std::memory_order_release);
                 active.store(true, std::memory_order_release);
                 cv.notify_all();
             }
@@ -11599,11 +11619,16 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             // `share * quantum_ms` of windows (one window at least, none of it when the quantum is unmeasured).
             void yield_point(void* cs, double quantum_ms) {
                 if (!active.load(std::memory_order_acquire)) return;
+                const double share = decode_share != nullptr ? decode_share->load(std::memory_order_acquire) : 0.0;
+                if (share <= 0.0) return;
+                yield_engaged.store(true, std::memory_order_release);
+                last_yield_ms.store(now_ms(), std::memory_order_release);
                 (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cs));
                 std::unique_lock<std::mutex> lk(mu);
                 if (!active.load(std::memory_order_acquire)) return;
-                const double share = decode_share != nullptr ? decode_share->load(std::memory_order_acquire) : 0.0;
-                const double budget_ms = quantum_ms > 0.0 && share > 0.0 ? share * quantum_ms : 0.0;
+                const double cur_share = decode_share != nullptr ? decode_share->load(std::memory_order_acquire) : 0.0;
+                if (cur_share <= 0.0) return;
+                const double budget_ms = quantum_ms > 0.0 ? cur_share * quantum_ms : 0.0;
                 const uint64_t s0 = seq.load(std::memory_order_acquire);
                 const auto t0 = Clock::now();
                 for (int w = 0; w < 16; ++w) {
@@ -11616,6 +11641,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (!woke || !active.load(std::memory_order_relaxed) || budget_ms <= 0.0) break;
                     if (std::chrono::duration<double, std::milli>(Clock::now() - t0).count() >= budget_ms) break;
                 }
+                last_yield_ms.store(now_ms(), std::memory_order_release);
             }
 
             void stop() {
@@ -11623,6 +11649,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::unique_lock<std::mutex> lk(mu);
                 active.store(false, std::memory_order_release);
                 force_step = false;
+                yield_engaged.store(false, std::memory_order_release);
                 cv.notify_all();
                 cv.wait(lk, [&] { return !running; });
             }

@@ -3484,6 +3484,19 @@ impl EngineBus {
             .count()
     }
 
+    pub(crate) fn has_long_prefill_after(&self, min_elapsed: Duration) -> bool {
+        self.inner.lock().unwrap().slot.iter().any(|st| {
+            st.prefilling
+                && st
+                    .prefill_started_at
+                    .is_some_and(|t| t.elapsed() >= min_elapsed)
+        })
+    }
+
+    pub(crate) fn has_long_prefill(&self) -> bool {
+        self.has_long_prefill_after(Duration::from_secs(3))
+    }
+
     pub(crate) fn unclaim_park(&self, slot: usize) {
         let mut guard = self.inner.lock().unwrap();
         if let Some(st) = guard.slot.get_mut(slot) {
@@ -4078,7 +4091,8 @@ impl StdioSubprocessEngine {
         if !self.adaptive_decode_share.load(Ordering::Relaxed) {
             return None;
         }
-        let queued = self.waiters.count() > 0 || bus.is_some_and(|b| b.prefilling_count() > 1);
+        let queued = self.waiters.count() > 0
+            || bus.is_some_and(|b| b.prefilling_count() > 1 || b.has_long_prefill());
         Some(if queued {
             self.queued_decode_share
         } else {
@@ -6646,5 +6660,26 @@ mod vrow_tests {
         feeder.push("VROW 1 2");
         assert_eq!(bus.vision.lock().unwrap().clone().unwrap().row_bytes, 100);
         assert_eq!(bus.inner.lock().unwrap().ctl.len(), 0);
+    }
+
+    #[test]
+    fn long_prefill_triggers_adaptive_pressure_when_slot_runs_past_threshold() {
+        use std::time::{Duration, Instant};
+
+        let (bus, feeder) = EngineBus::manual(2);
+        bus.mark_slot_active(0, 200_000);
+        assert_eq!(bus.prefilling_count(), 1);
+        assert!(!bus.has_long_prefill_after(Duration::from_secs(3)));
+
+        {
+            let mut inner = bus.inner.lock().unwrap();
+            inner.slot[0].prefill_started_at = Some(Instant::now() - Duration::from_secs(4));
+        }
+        assert!(bus.has_long_prefill_after(Duration::from_secs(3)));
+
+        // Once the slot finishes prefill (BPDONE), long-prefill pressure clears.
+        feeder.push("BPDONE 0 200000 1000.0 5.0 length 0 200000");
+        assert_eq!(bus.prefilling_count(), 0);
+        assert!(!bus.has_long_prefill_after(Duration::from_secs(3)));
     }
 }
