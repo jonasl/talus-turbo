@@ -3978,12 +3978,49 @@ pub const ENGINE_DOWN: &str = "the engine is down";
 /// At most this many automatic restarts within [`RESTART_WINDOW`]; one more crash and the engine stays down.
 pub const MAX_RESTARTS: usize = 3;
 pub const RESTART_WINDOW: Duration = Duration::from_secs(600);
-/// Least time from a crash to its restart, so a crash loop does not spend the whole cap in an instant.
+/// Least time from a crash to its first restart, so a crash loop does not spend the whole cap in an instant.
 pub const RESTART_DELAY: Duration = Duration::from_secs(2);
+/// Exponential backoff across consecutive restarts within [`RESTART_WINDOW`].
+const RESTART_BACKOFF: [Duration; 3] = [
+    RESTART_DELAY,
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+/// Extra host `MemAvailable` headroom (MiB) required before restarting after a memory-pressure exit.
+const MEMORY_PRESSURE_MARGIN_MIB: u64 = 2048;
 /// Longest wait for a dying engine to finish exiting (its GPU memory is torn down before it can be waited for).
 const EXIT_WAIT: Duration = Duration::from_secs(60);
 /// Stderr lines kept for a crash report.
 const STDERR_TAIL_LINES: usize = 20;
+
+fn host_mem_available_mib() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let (avail_kib, _) = crate::control::parse_meminfo(&text)?;
+    Some(avail_kib / 1024)
+}
+
+/// Extract `(avail_mib, last_resort_limit_mib)` from a `talus-mem` last-resort exit line in `stderr_tail`.
+fn parse_memory_pressure_crash(tail: &[String]) -> Option<(u64, u64)> {
+    const MARKER: &str = "MEMORY PRESSURE: MemAvailable ";
+    const LIMIT_MARKER: &str = " MiB < last-resort limit ";
+    for line in tail.iter().rev() {
+        let Some(idx) = line.find(MARKER) else {
+            continue;
+        };
+        let rest = &line[idx + MARKER.len()..];
+        let Some((avail_str, after_avail)) = rest.split_once(LIMIT_MARKER) else {
+            continue;
+        };
+        let limit_str = after_avail.split_whitespace().next()?;
+        if let (Ok(avail), Ok(limit)) = (
+            avail_str.trim().parse::<u64>(),
+            limit_str.trim().parse::<u64>(),
+        ) {
+            return Some((avail, limit));
+        }
+    }
+    None
+}
 
 #[derive(Default)]
 struct CrashState {
@@ -4003,9 +4040,44 @@ struct CrashState {
     free_restart: bool,
     down: Option<String>,
     last_crash: Option<String>,
+    /// Host `MemAvailable` (MiB) sampled right before the most recent engine start.
+    last_start_avail_mib: Option<u64>,
+    /// Host `MemAvailable` drop (MiB) observed across a successful load (footprint proxy on unified memory).
+    measured_footprint_mib: Option<u64>,
+    /// When the last crash was a memory-pressure exit, gate automatic restarts until `MemAvailable` reaches this (MiB).
+    min_avail_mib: Option<u64>,
+    /// Suppress repeated log lines while waiting for host memory to recover.
+    pressure_wait_logged: bool,
 }
 
 impl CrashState {
+    fn restart_delay(&self) -> Duration {
+        RESTART_BACKOFF[self.restarts.len().min(RESTART_BACKOFF.len() - 1)]
+    }
+
+    fn required_avail_mib(&self, crash_avail_mib: u64, limit_mib: u64) -> u64 {
+        let from_last_start = self.last_start_avail_mib.map(|start| {
+            start
+                .saturating_add(limit_mib.saturating_sub(crash_avail_mib))
+                .saturating_add(MEMORY_PRESSURE_MARGIN_MIB)
+        });
+        let from_footprint = self.measured_footprint_mib.map(|fp| {
+            fp.saturating_add(limit_mib)
+                .saturating_add(MEMORY_PRESSURE_MARGIN_MIB)
+        });
+        let floor_min = limit_mib.saturating_add(MEMORY_PRESSURE_MARGIN_MIB);
+        from_last_start
+            .into_iter()
+            .chain(from_footprint)
+            .fold(floor_min, u64::max)
+    }
+
+    fn record_memory_pressure(&mut self, crash_avail_mib: u64, limit_mib: u64) {
+        let req = self.required_avail_mib(crash_avail_mib, limit_mib);
+        self.min_avail_mib = Some(self.min_avail_mib.unwrap_or(0).max(req));
+        self.pressure_wait_logged = false;
+    }
+
     /// Crash-loop cap: with MAX_RESTARTS automatic restarts already used within RESTART_WINDOW, the engine stays down.
     /// Returns the reason once down.
     fn trip_if_over_cap(&mut self) -> Option<String> {
@@ -4208,6 +4280,7 @@ impl StdioSubprocessEngine {
         let stderr_tail = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let pool = Arc::new(Mutex::new(None));
         let vision = Arc::new(Mutex::new(None));
+        let start_avail = host_mem_available_mib();
         let (handle, ready) = Self::start(
             &exe_path,
             args,
@@ -4219,6 +4292,16 @@ impl StdioSubprocessEngine {
             &pool,
             &vision,
         )?;
+        let after_avail = host_mem_available_mib();
+        let measured_footprint_mib = start_avail
+            .zip(after_avail)
+            .map(|(before, after)| before.saturating_sub(after))
+            .filter(|&delta| delta >= 512);
+        let crash = CrashState {
+            last_start_avail_mib: start_avail,
+            measured_footprint_mib,
+            ..Default::default()
+        };
         let mut tok = ByteTokenizer::new();
         tok.stop_tokens = ready.stop_token.into_iter().collect();
         let base_decode_share = env
@@ -4252,7 +4335,7 @@ impl StdioSubprocessEngine {
             pid: std::sync::atomic::AtomicU32::new(0),
             stdin_cancel: Mutex::new(None),
             stderr_tail,
-            crash: Mutex::new(CrashState::default()),
+            crash: Mutex::new(crash),
             busy: AtomicUsize::new(0),
             waiters: Waiters::default(),
             admit_epoch: AtomicU64::new(0),
@@ -4348,9 +4431,20 @@ impl StdioSubprocessEngine {
                 .read_line(&mut line)
                 .map_err(|e| EngineError::EngineDied(format!("reading engine stdout: {e}")))?;
             if n == 0 {
-                return Err(EngineError::EngineDied(
-                    "engine exited before READY".to_string(),
-                ));
+                let status = child
+                    .wait()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|_| "unknown status".to_string());
+                std::thread::sleep(Duration::from_millis(100));
+                let tail: Vec<String> = stderr_tail.lock().unwrap().iter().cloned().collect();
+                let detail = if tail.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    tail.join(" | ")
+                };
+                return Err(EngineError::EngineDied(format!(
+                    "engine exited before READY ({status}); last stderr: {detail}"
+                )));
             }
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("INFO ") {
@@ -4430,15 +4524,24 @@ impl StdioSubprocessEngine {
                     if let Some(why) = c.trip_if_over_cap() {
                         return Err(EngineError::EngineDied(format!("{ENGINE_DOWN}: {why}")));
                     }
-                    c.crashed_at.map_or(Duration::ZERO, |t| {
-                        RESTART_DELAY.saturating_sub(t.elapsed())
-                    })
+                    if let Some(need) = c.min_avail_mib {
+                        if let Some(avail) = host_mem_available_mib().filter(|&a| a < need) {
+                            return Err(EngineError::EngineDied(format!(
+                                "insufficient_memory: waiting for host MemAvailable >= {need} MiB before restarting engine (now {avail} MiB)"
+                            )));
+                        }
+                    }
+                    let wait = c.restart_delay();
+                    c.crashed_at
+                        .map_or(Duration::ZERO, |t| wait.saturating_sub(t.elapsed()))
                 }
             };
             std::thread::sleep(delay);
+            let start_avail = host_mem_available_mib();
             let was_restart = {
                 let mut c = self.crash.lock().unwrap();
                 let was = c.pending_restart;
+                c.last_start_avail_mib = start_avail;
                 if was {
                     if !std::mem::take(&mut c.free_restart) {
                         c.restarts.push_back(Instant::now());
@@ -4477,14 +4580,36 @@ impl StdioSubprocessEngine {
                 Ok(handle)
             });
             {
+                let after_avail = if started.is_ok() {
+                    host_mem_available_mib()
+                } else {
+                    None
+                };
+                let tail: Vec<String> = if started.is_err() {
+                    self.stderr_tail.lock().unwrap().iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
                 let mut c = self.crash.lock().unwrap();
                 c.restarting = false;
-                if let (true, Err(e)) = (was_restart, started.as_ref()) {
+                if started.is_ok() {
+                    c.min_avail_mib = None;
+                    c.pressure_wait_logged = false;
+                    if let (Some(before), Some(after)) = (start_avail, after_avail) {
+                        let delta = before.saturating_sub(after);
+                        if delta >= 512 {
+                            c.measured_footprint_mib = Some(delta);
+                        }
+                    }
+                } else if let (true, Err(e)) = (was_restart, started.as_ref()) {
                     // a restart that does not come up counts against the cap like a crash
                     eprintln!("[talus-server] engine restart failed: {e}");
                     c.last_crash = Some(format!("restart failed: {e}"));
                     c.pending_restart = true;
                     c.crashed_at = Some(Instant::now());
+                    if let Some((avail, limit)) = parse_memory_pressure_crash(&tail) {
+                        c.record_memory_pressure(avail, limit);
+                    }
                     let _ = c.trip_if_over_cap();
                 }
             }
@@ -4555,6 +4680,11 @@ impl StdioSubprocessEngine {
         c.last_crash = Some(report);
         c.pending_restart = true;
         c.crashed_at = Some(Instant::now());
+        if status.code() == Some(3) {
+            if let Some((avail, limit)) = parse_memory_pressure_crash(&tail) {
+                c.record_memory_pressure(avail, limit);
+            }
+        }
         let _ = c.trip_if_over_cap();
     }
 
@@ -5455,6 +5585,8 @@ impl Engine for StdioSubprocessEngine {
         let mut slot = self.proc.lock().unwrap();
         {
             let mut c = self.crash.lock().unwrap();
+            c.min_avail_mib = None;
+            c.pressure_wait_logged = false;
             if c.down.take().is_some() {
                 eprintln!(
                     "[talus-server] engine was down after a crash loop; POST /load starts it again"
@@ -5473,11 +5605,47 @@ impl Engine for StdioSubprocessEngine {
         };
         self.reap_if_crashed(&mut slot);
         let due = {
-            let c = self.crash.lock().unwrap();
-            c.pending_restart
-                && c.down.is_none()
-                && !c.stopped
-                && c.crashed_at.is_none_or(|t| t.elapsed() >= RESTART_DELAY)
+            let mut c = self.crash.lock().unwrap();
+            if c.stopped {
+                false
+            } else {
+                if c.down.is_some() {
+                    if let Some(need) = c.min_avail_mib {
+                        let cooled = c
+                            .crashed_at
+                            .is_none_or(|t| t.elapsed() >= RESTART_BACKOFF[2]);
+                        if cooled {
+                            if let Some(avail) = host_mem_available_mib().filter(|&a| a >= need) {
+                                eprintln!(
+                                    "[talus-server] host MemAvailable recovered to {avail} MiB (>= {need} MiB); clearing memory-pressure down state to restart"
+                                );
+                                c.down = None;
+                                c.restarts.clear();
+                                c.pending_restart = true;
+                            }
+                        }
+                    }
+                }
+                if !c.pending_restart || c.down.is_some() {
+                    false
+                } else if let Some(need) = c.min_avail_mib {
+                    if let Some(avail) = host_mem_available_mib().filter(|&a| a < need) {
+                        if !c.pressure_wait_logged {
+                            eprintln!(
+                                "[talus-server] waiting for MemAvailable >= {need} MiB before restarting after memory-pressure exit (now {avail} MiB)"
+                            );
+                            c.pressure_wait_logged = true;
+                        }
+                        false
+                    } else {
+                        c.crashed_at
+                            .is_none_or(|t| t.elapsed() >= c.restart_delay())
+                    }
+                } else {
+                    c.crashed_at
+                        .is_none_or(|t| t.elapsed() >= c.restart_delay())
+                }
+            }
         };
         if due {
             if let Err(e) = self.running(&mut slot) {
@@ -6704,5 +6872,59 @@ mod vrow_tests {
         feeder.push("BPT 0 42");
         assert_eq!(bus.prefilling_count(), 0);
         assert_eq!(bus.slot_live_telemetry()[0].status, "decoding");
+    }
+}
+
+#[cfg(test)]
+mod crash_recovery_tests {
+    use super::{
+        parse_memory_pressure_crash, CrashState, MEMORY_PRESSURE_MARGIN_MIB, RESTART_BACKOFF,
+    };
+    use std::time::Instant;
+
+    #[test]
+    fn parses_memory_pressure_exit_lines() {
+        let legacy = vec![
+            "unrelated stderr".to_string(),
+            "talus-qwen4exp: MEMORY PRESSURE: MemAvailable 4456 MiB < last-resort limit 7936 MiB (floor 9984 MiB) after shedding and failing requests: exiting".to_string(),
+        ];
+        assert_eq!(parse_memory_pressure_crash(&legacy), Some((4456, 7936)));
+
+        let startup = vec![
+            "talus-qwen4exp: MEMORY PRESSURE: MemAvailable 5552 MiB < last-resort limit 7936 MiB (floor 9984 MiB) while idle or starting (no requests shed): exiting".to_string(),
+        ];
+        assert_eq!(parse_memory_pressure_crash(&startup), Some((5552, 7936)));
+
+        let other = vec!["mock engine: simulated crash on GEN".to_string()];
+        assert_eq!(parse_memory_pressure_crash(&other), None);
+    }
+
+    #[test]
+    fn crash_backoff_scales_and_pressure_gate_ratchets() {
+        let mut c = CrashState::default();
+        assert_eq!(c.restart_delay(), RESTART_BACKOFF[0]);
+        c.restarts.push_back(Instant::now());
+        assert_eq!(c.restart_delay(), RESTART_BACKOFF[1]);
+        c.restarts.push_back(Instant::now());
+        assert_eq!(c.restart_delay(), RESTART_BACKOFF[2]);
+        c.restarts.push_back(Instant::now());
+        assert_eq!(c.restart_delay(), RESTART_BACKOFF[2]);
+
+        c.measured_footprint_mib = Some(60_000);
+        c.last_start_avail_mib = Some(71_000);
+        // From footprint: 60000 + 7936 + 2048 = 69984.
+        // From last start: 71000 + (7936 - 4456) + 2048 = 76528 (wins).
+        c.record_memory_pressure(4456, 7936);
+        assert_eq!(
+            c.min_avail_mib,
+            Some(71_000 + (7936 - 4456) + MEMORY_PRESSURE_MARGIN_MIB)
+        );
+        // Never shrinks below an earlier recorded requirement.
+        c.last_start_avail_mib = Some(64_000);
+        c.record_memory_pressure(7500, 7936);
+        assert_eq!(
+            c.min_avail_mib,
+            Some(71_000 + (7936 - 4456) + MEMORY_PRESSURE_MARGIN_MIB)
+        );
     }
 }
