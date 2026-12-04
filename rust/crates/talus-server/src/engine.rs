@@ -2950,8 +2950,8 @@ impl EngineBus {
                     if s < inner.nslots {
                         let st = &mut inner.slot[s];
                         if head == "BT" || head == "BPT" {
-                            if st.prefilling {
-                                st.last_prompt_tps = st.prefill_sample();
+                            if let Some(rate) = st.prefill_sample() {
+                                st.last_prompt_tps = Some(rate);
                             }
                             st.prefilling = false;
                             if st.decode_started_at.is_none() {
@@ -2996,6 +2996,23 @@ impl EngineBus {
                                 ) {
                                     st.gen_tokens = done;
                                     st.prompt_tokens = total;
+                                    // The engine can speak a stream's
+                                    // first token before its own progress
+                                    // recount, so the phase's end is not
+                                    // a reliable moment to read the
+                                    // gauge.  Every progress line
+                                    // refreshes the held figure instead:
+                                    // whatever the gauge last actually
+                                    // showed is what survives the
+                                    // transition, whenever it comes.  A
+                                    // sample the clock's own gate
+                                    // rejects - a re-armed base, a
+                                    // stalled stream - keeps the last
+                                    // accepted figure rather than
+                                    // erasing it.
+                                    if let Some(rate) = st.prefill_sample() {
+                                        st.last_prompt_tps = Some(rate);
+                                    }
                                 }
                             } else {
                                 // BPADMIT: a fresh stream takes the slot, so
@@ -3020,8 +3037,8 @@ impl EngineBus {
                             // Ownership (`st.busy` / `st.claimed`) stays with the
                             // request until `release_done_imgs` (or `finish_release`
                             // when releasing) consumes the `BDONE` from `q[s]`.
-                            if st.prefilling {
-                                st.last_prompt_tps = st.prefill_sample();
+                            if let Some(rate) = st.prefill_sample() {
+                                st.last_prompt_tps = Some(rate);
                             }
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
@@ -3042,8 +3059,8 @@ impl EngineBus {
                             // restore brought in. Record the ground truth of the totals
                             // only; ownership stays with `admit_slot_prefill` until
                             // `BPADMIT` settles the slot.
-                            if st.prefilling {
-                                st.last_prompt_tps = st.prefill_sample();
+                            if let Some(rate) = st.prefill_sample() {
+                                st.last_prompt_tps = Some(rate);
                             }
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
