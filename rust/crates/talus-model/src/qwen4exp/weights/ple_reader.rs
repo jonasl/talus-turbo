@@ -1093,6 +1093,9 @@ impl PleReader {
             g.keep_us > 0.0 && (g.last_issue_us <= 0.0 || now - g.last_issue_us > g.keep_window_us);
         g.last_issue_us = now;
         g.tickets.insert(id, 0);
+        if !g.error.is_empty() || g.stop {
+            return id;
+        }
         let mut by_page: HashMap<u64, usize> = HashMap::with_capacity(rows.len());
         let mut jobs: Vec<Job> = Vec::with_capacity(rows.len());
         let rb = g.row_bytes;
@@ -1167,19 +1170,26 @@ impl PleReader {
         if g.threaded {
             g = sh
                 .cv_done
-                .wait_while(g, |s| s.tickets.get(&t).is_some_and(|&p| p != 0))
+                .wait_while(g, |s| {
+                    s.error.is_empty() && !s.stop && s.tickets.get(&t).is_some_and(|&p| p != 0)
+                })
                 .unwrap_or_else(|e| e.into_inner());
+            if !g.error.is_empty() {
+                g.tickets.remove(&t);
+                return Err(g.error.clone());
+            }
+            if g.stop {
+                g.tickets.remove(&t);
+                return Err("PleReader: closed".into());
+            }
             if !g.tickets.contains_key(&t) {
                 return Err("PleReader: unknown ticket".into());
-            }
-            if !g.error.is_empty() {
-                return Err(g.error.clone());
             }
             g.stats.wait_us += now_us() - start;
             g.tickets.remove(&t);
             return Ok(());
         }
-        while g.tickets.get(&t).is_some_and(|&p| p > 0) {
+        while g.error.is_empty() && !g.stop && g.tickets.get(&t).is_some_and(|&p| p > 0) {
             let drained = g.drain(-1, &sh.file);
             if !drained && g.error.is_empty() {
                 g.error = "PleReader: read failed".into();
@@ -1189,7 +1199,12 @@ impl PleReader {
             }
         }
         if !g.error.is_empty() {
+            g.tickets.remove(&t);
             return Err(g.error.clone());
+        }
+        if g.stop {
+            g.tickets.remove(&t);
+            return Err("PleReader: closed".into());
         }
         g.stats.wait_us += now_us() - start;
         g.tickets.remove(&t);
@@ -1340,7 +1355,7 @@ impl PleTable {
     }
 
     fn close_locked(&self, b: &mut IoBacking) {
-        self.drain_prefetches_with(&b.reader);
+        let _ = self.drain_prefetches_with(&b.reader);
         b.reader.close();
         {
             let mut s = lk(&self.single);
@@ -1487,20 +1502,32 @@ impl PleTable {
         Ok(())
     }
 
-    fn drain_prefetches_with(&self, reader: &PleReader) {
+    fn drain_prefetches_with(&self, reader: &PleReader) -> Result<(), String> {
         let mut p = lk(&self.prefetch);
         if p.n_prefetch == 0 {
-            return;
+            return Ok(());
         }
+        let mut first_err: Option<String> = None;
         for i in 0..p.n_prefetch {
-            let _ = reader.collect(p.prefetch_tickets[i]);
+            let ticket = p.prefetch_tickets[i];
+            if ticket != 0 {
+                if let Err(e) = reader.collect(ticket) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
         }
         p.n_prefetch = 0;
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub fn wait_prefetches(&self) {
         let b = self.rd();
-        self.drain_prefetches_with(&b.reader);
+        let _ = self.drain_prefetches_with(&b.reader);
     }
 
     pub fn prefetch_rows(&self, rows16: &[u32; PLE_N_HEADS]) {
@@ -1511,10 +1538,17 @@ impl PleTable {
                 return;
             }
             if p.n_prefetch >= MAX_PREFETCH {
+                let mut had_err = false;
                 for i in 0..p.n_prefetch {
-                    let _ = b.reader.collect(p.prefetch_tickets[i]);
+                    let ticket = p.prefetch_tickets[i];
+                    if ticket != 0 && b.reader.collect(ticket).is_err() {
+                        had_err = true;
+                    }
                 }
                 p.n_prefetch = 0;
+                if had_err {
+                    return;
+                }
             }
             let slot = p.n_prefetch;
             let raw = unsafe {
@@ -1583,7 +1617,7 @@ impl PleTable {
 
     pub fn issue(&self, rows16: &[u32; PLE_N_HEADS]) -> bool {
         let b = self.rd();
-        self.drain_prefetches_with(&b.reader);
+        let _ = self.drain_prefetches_with(&b.reader);
         let mut s = lk(&self.single);
         s.rows = *rows16;
         if !b.mmap_mode {
@@ -1657,10 +1691,21 @@ impl PleTable {
                             n_matched += 1;
                         }
                     }
+                    let mut first_err: Option<String> = None;
                     for i in 0..p.n_prefetch {
-                        let _ = b.reader.collect(p.prefetch_tickets[i]);
+                        let ticket = p.prefetch_tickets[i];
+                        if ticket != 0 {
+                            if let Err(e) = b.reader.collect(ticket) {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
                     }
                     p.n_prefetch = 0;
+                    if let Some(e) = first_err {
+                        return Err(e);
+                    }
                     if n_matched > 0 {
                         for (t, &slot) in match_slot.iter().enumerate() {
                             if slot < 0 {
@@ -1758,7 +1803,7 @@ impl PleTable {
                 .fetch_add((n * rb) as u64, Ordering::Relaxed);
             return Ok(());
         }
-        self.drain_prefetches_with(&b.reader);
+        self.drain_prefetches_with(&b.reader)?;
         const WIN: usize = 4096;
         let data = b.data;
         let n_rows = b.n_rows;
@@ -1997,5 +2042,93 @@ mod tests {
         t1.join().unwrap();
         t2.join().unwrap();
         assert!(lk(&pt.prefetch).n_prefetch <= MAX_PREFETCH);
+    }
+
+    #[test]
+    fn ple_reader_fails_fast_when_error_or_stop_is_set() {
+        let sh = Arc::new(ReaderShared {
+            file: DirectFile::new(),
+            mu: Mutex::new(ReaderInner {
+                n_rows: 100,
+                row_bytes: PLE_ROW_BYTES,
+                threaded: true,
+                error: "injected read error".into(),
+                ..ReaderInner::default()
+            }),
+            cv_work: Condvar::new(),
+            cv_done: Condvar::new(),
+        });
+        let reader = PleReader {
+            sh: Some(sh.clone()),
+            worker: None,
+        };
+        let mut raw = [0u8; PLE_ROW_BYTES as usize];
+        let ticket = unsafe { reader.issue(&[1], raw.as_mut_ptr()) };
+        assert_ne!(ticket, 0);
+        let err = reader.collect(ticket).unwrap_err();
+        assert_eq!(err, "injected read error");
+
+        // Also wake and fail if a ticket is already in flight when an error arrives.
+        {
+            let mut g = lk(&sh.mu);
+            g.error.clear();
+            g.tickets.insert(42, 1);
+        }
+        let sh2 = sh.clone();
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            {
+                let mut g = lk(&sh2.mu);
+                g.error = "late worker error".into();
+            }
+            sh2.cv_done.notify_all();
+        });
+        let err = reader.collect(42).unwrap_err();
+        assert_eq!(err, "late worker error");
+        notifier.join().unwrap();
+    }
+
+    #[test]
+    fn gather_batch_propagates_prefetch_error() {
+        let sh = Arc::new(ReaderShared {
+            file: DirectFile::new(),
+            mu: Mutex::new(ReaderInner {
+                n_rows: 100,
+                row_bytes: PLE_ROW_BYTES,
+                threaded: true,
+                error: "prefetch io failed".into(),
+                ..ReaderInner::default()
+            }),
+            cv_work: Condvar::new(),
+            cv_done: Condvar::new(),
+        });
+        let pt = PleTable::new(None, None);
+        {
+            let mut b = pt.wr();
+            b.mmap_mode = false;
+            b.fmt = &PLE_FORMATS[0];
+            b.rb = PLE_ROW_BYTES;
+            b.reader = PleReader {
+                sh: Some(sh),
+                worker: None,
+            };
+        }
+        let mut rows = [0u32; PLE_N_HEADS];
+        for (h, r) in rows.iter_mut().enumerate() {
+            *r = h as u32 + 1;
+        }
+        {
+            let mut p = lk(&pt.prefetch);
+            p.n_prefetch = 1;
+            p.prefetch_keys[0] = rows;
+            p.prefetch_tickets[0] = 7;
+            lk(&pt.rd().reader.sh.as_ref().unwrap().mu)
+                .tickets
+                .insert(7, 1);
+        }
+        let mut out = vec![0f32; PLE_N_HEADS * PLE_HEAD_DIM];
+        let err = pt.gather_batch(&rows, 1, &mut out).unwrap_err();
+        assert_eq!(err, "prefetch io failed");
+        assert_eq!(lk(&pt.prefetch).n_prefetch, 0);
     }
 }

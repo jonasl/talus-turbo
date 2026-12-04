@@ -230,12 +230,21 @@ struct PleTable::Impl {
     std::mutex single_mu;
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
 
-    void drain_prefetches_locked() {
+    bool drain_prefetches_locked(std::string* out_err = nullptr) {
         std::lock_guard<std::mutex> plk(prefetch_mu);
-        if (n_prefetch == 0) return;
-        std::string dummy;
-        for (size_t i = 0; i < n_prefetch; ++i) (void) reader.collect(prefetch_tickets[i], dummy);
+        if (n_prefetch == 0) return true;
+        std::string first_err;
+        for (size_t i = 0; i < n_prefetch; ++i) {
+            if (prefetch_tickets[i].id == 0) continue;
+            std::string e;
+            if (!reader.collect(prefetch_tickets[i], e) && first_err.empty()) first_err = std::move(e);
+        }
         n_prefetch = 0;
+        if (!first_err.empty()) {
+            if (out_err != nullptr) *out_err = std::move(first_err);
+            return false;
+        }
+        return true;
     }
 
     void read_row_locked(uint32_t row, float* out160) const {
@@ -476,9 +485,14 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         for (size_t i = 0; i < impl_->n_prefetch; ++i)
             if (std::memcmp(impl_->prefetch_keys[i], rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
         if (impl_->n_prefetch >= Impl::kMaxPrefetch) {
+            bool had_err = false;
             std::string dummy;
-            for (size_t i = 0; i < impl_->n_prefetch; ++i) (void) impl_->reader.collect(impl_->prefetch_tickets[i], dummy);
+            for (size_t i = 0; i < impl_->n_prefetch; ++i) {
+                if (impl_->prefetch_tickets[i].id != 0 && !impl_->reader.collect(impl_->prefetch_tickets[i], dummy))
+                    had_err = true;
+            }
             impl_->n_prefetch = 0;
+            if (had_err) return;
         }
         const size_t slot = impl_->n_prefetch;
         std::memcpy(impl_->prefetch_keys[slot], rows16, sizeof(uint32_t) * PLE_N_HEADS);
@@ -628,9 +642,18 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                         }
                     }
                 }
-                std::string dummy;
-                for (size_t i = 0; i < impl_->n_prefetch; ++i) (void) impl_->reader.collect(impl_->prefetch_tickets[i], dummy);
+                std::string first_err;
+                for (size_t i = 0; i < impl_->n_prefetch; ++i) {
+                    if (impl_->prefetch_tickets[i].id == 0) continue;
+                    std::string e;
+                    if (!impl_->reader.collect(impl_->prefetch_tickets[i], e) && first_err.empty())
+                        first_err = std::move(e);
+                }
                 impl_->n_prefetch = 0;
+                if (!first_err.empty()) {
+                    err = std::move(first_err);
+                    return false;
+                }
                 if (n_matched > 0) {
                     for (size_t t = 0; t < n_tokens; ++t) {
                         if (match_slot[t] < 0) continue;
@@ -697,7 +720,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         impl_->bytes_read.fetch_add((uint64_t) n * impl_->rb, std::memory_order_relaxed);
         return true;
     }
-    impl_->drain_prefetches_locked();
+    if (!impl_->drain_prefetches_locked(&err)) return false;
     // #1984 #1971: a mapped table that is not in the file cache served this loop as serial demand faults, one random
     // 4 KiB page at a time (16 rows a token, 16 x the chunk's tokens for a prompt), and the first chunk of a prompt has
     // only layer 0 to hide it behind: a cold 27 GB table at ~0.2-1 ms a fault is minutes with no progress mark, which

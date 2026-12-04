@@ -429,6 +429,10 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
     m.last_issue_us = now;
     TicketState& ts = m.tickets[id];
+    if (!m.error.empty() || m.stop) {
+        ts.pending = 0;
+        return Ticket{id};
+    }
     std::unordered_map<uint64_t, size_t> by_page;     // aligned offset -> index in `jobs`
     by_page.reserve(n);
     std::vector<Job> jobs;
@@ -492,25 +496,44 @@ bool PleReader::collect(Ticket t, std::string& err) {
         auto it = m.tickets.find(t.id);
         if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
         m.cv_done.wait(lk, [&] {
+            if (!m.error.empty() || m.stop) return true;
             const auto current = m.tickets.find(t.id);
             return current == m.tickets.end() || current->second.pending == 0;
         });
         it = m.tickets.find(t.id);
+        if (!m.error.empty()) {
+            err = m.error;
+            if (it != m.tickets.end()) m.tickets.erase(it);
+            return false;
+        }
+        if (m.stop) {
+            err = "PleReader: closed";
+            if (it != m.tickets.end()) m.tickets.erase(it);
+            return false;
+        }
         if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-        if (!m.error.empty()) { err = m.error; return false; }
         m.stats.wait_us += now_us() - start;
         m.tickets.erase(it);
         return true;
     }
     auto it = m.tickets.find(t.id);
     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-    while (it->second.pending > 0) {
+    while (m.error.empty() && !m.stop && it->second.pending > 0) {
         const bool drained = m.drain(-1);
         if (!drained && m.error.empty()) m.error = "PleReader: read failed";
         it = m.tickets.find(t.id);
         if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
     }
-    if (!m.error.empty()) { err = m.error; return false; }
+    if (!m.error.empty()) {
+        err = m.error;
+        m.tickets.erase(it);
+        return false;
+    }
+    if (m.stop) {
+        err = "PleReader: closed";
+        m.tickets.erase(it);
+        return false;
+    }
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);
     return true;
