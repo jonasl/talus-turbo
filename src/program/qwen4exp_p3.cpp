@@ -544,19 +544,40 @@ int tk_qwen4exp_p3_kv_append_batch_slots(const void* g, void* const* slot_ss, in
                                          const int32_t* step, int step_stride, const float* kcur, const float* vcur,
                                          int cur_stride, void* s) {
     if (n_tok < 1 || n_tok > KvQ8BatchSlots::kMax || slot_ss == nullptr) return 0;
+    bool all_vram_q8 = true, all_vram_k8v4 = true;
     KvQ8BatchSlots kslots;
+    KvQ4BatchSlots vslots;
     for (int i = 0; i < n_tok; ++i) {
         if (slot_ss[i] == nullptr) return 0;
         const QsaState& sx = QST(slot_ss[i], qi);
-        if (!sx.kv_int8 || sx.kv_hybrid || sx.kv_q4 || sx.host.present()) return 0;
-        kslots.k_q[i] = sx.k_q;
-        kslots.v_q[i] = sx.v_q;
-        kslots.k_scale[i] = sx.k_scale;
-        kslots.v_scale[i] = sx.v_scale;
-        kslots.page_table[i] = sx.page_table;
+        if (!sx.kv_int8 || sx.kv_hybrid || sx.kv_q4 || sx.host.present()) {
+            all_vram_q8 = false;
+        } else {
+            kslots.k_q[i] = sx.k_q;
+            kslots.v_q[i] = sx.v_q;
+            kslots.k_scale[i] = sx.k_scale;
+            kslots.v_scale[i] = sx.v_scale;
+            kslots.page_table[i] = sx.page_table;
+        }
+        if (!sx.kv_hybrid || sx.kv_q4 || sx.kv_int8 || sx.host.present()) {
+            all_vram_k8v4 = false;
+        } else {
+            kslots.k_q[i] = sx.k_q;
+            kslots.k_scale[i] = sx.k_scale;
+            kslots.page_table[i] = sx.page_table;
+            vslots.v_q4[i] = sx.v_q4;
+            vslots.page_table[i] = sx.page_table;
+        }
     }
+    if (!all_vram_q8 && !all_vram_k8v4) return 0;
     try {
-        kv_append_q8_batch_slots(kslots, step, step_stride, kcur, vcur, cur_stride, n_tok, qsa_shapes(G(g)), s);
+        const QsaShapes sh = qsa_shapes(G(g));
+        if (all_vram_q8) {
+            kv_append_q8_batch_slots(kslots, step, step_stride, kcur, vcur, cur_stride, n_tok, sh, s);
+        } else {
+            kv_append_q8_k_batch_slots(kslots, step, step_stride, kcur, cur_stride, n_tok, sh, s);
+            kv_append_q4_v_batch_slots(vslots, step, step_stride, vcur, cur_stride, n_tok, sh, s);
+        }
         return 1;
     } catch (const std::exception& e) {
         g_err = e.what();

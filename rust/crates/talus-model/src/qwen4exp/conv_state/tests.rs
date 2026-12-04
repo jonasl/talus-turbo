@@ -377,3 +377,76 @@ fn save_reclaim_keeps_selected_and_pins() {
     assert!(chain.iter().any(|c| c.pinned));
     assert!(freed.checkpoints >= 1);
 }
+
+#[test]
+fn k8v4_snapshot_and_ring_round_trip() {
+    let mut a = Fake::new(7);
+    let mut b = Fake::new(99);
+    // Switch QSA layers in both Fake layouts to hybrid K8V4 (`kv_hybrid = 1`, `kv_format = 3`):
+    // K is INT8 (`64 B` + `2 B` scale per cell), V is Q4_0 (`36 B` per cell at `head_dim = 64`).
+    for (idx, fake) in [&mut a, &mut b].into_iter().enumerate() {
+        for q in &mut fake.layout.qsa[..2] {
+            q.kv_int8 = 0;
+            q.kv_q4 = 0;
+            q.kv_hybrid = 1;
+            q.kv_format = 3;
+            q.pools[3] = std::ptr::null_mut();
+        }
+        // Also exercise a `kv_mode == 2` ring with `kv_hybrid = 1` on the draft slot (`idx == 0` & `1`).
+        fake.layout.draft.kv_int8 = 0;
+        fake.layout.draft.kv_q4 = 0;
+        fake.layout.draft.kv_hybrid = 1;
+        fake.layout.draft.kv_format = 3;
+        fake.layout.draft.kv_mode = 2;
+        fake.layout.draft.host_present = 1;
+        fake.layout.draft.ring_ok = 1;
+        fake.layout.draft.pools[3] = std::ptr::null_mut();
+        let _ = idx;
+    }
+    let da = a.dev();
+    let db = b.dev();
+    let live: Vec<i32> = (0..40).collect();
+    let view = ConvView {
+        ids: &live,
+        images: &[],
+        checkpoints: &[],
+        cvec: false,
+    };
+    let mut reused = 0usize;
+    let img = snapshot_save(
+        &view,
+        &a.layout,
+        &da,
+        Some(&a.layout.draft),
+        KvReuse::default(),
+        &mut reused,
+    )
+    .expect("k8v4 snapshot_save");
+    assert_eq!(img.kv.len(), 3);
+    assert_eq!(img.kv[0].format, 3);
+    assert_eq!(img.kv[2].format, 3);
+    // 48 cells (3 pages of 16) * (64 K + 36 V + 2 K-scale) = 48 * 102 B vs INT8's 48 * 132 B.
+    assert_eq!(img.kv[0].k.size(), 48 * 64);
+    assert_eq!(img.kv[0].v.size(), 48 * 36);
+    assert_eq!(img.kv[0].k_scale.size(), 48 * 2);
+    assert_eq!(img.kv[0].v_scale.size(), 0);
+    snapshot_validate(&img, &b.layout, Some(&b.layout.draft)).expect("k8v4 snapshot_validate");
+    let (ok, err) = snapshot_restore(&img, &b.layout, &db, Some(&b.layout.draft));
+    assert_eq!(ok, RestoreOutcome::Restored);
+    assert!(err.is_empty(), "unexpected k8v4 restore error: {err:?}");
+    let img2 = snapshot_save(
+        &view,
+        &b.layout,
+        &db,
+        Some(&b.layout.draft),
+        KvReuse::default(),
+        &mut reused,
+    )
+    .expect("k8v4 round-trip snapshot_save");
+    for (x, y) in img2.kv.iter().zip(img.kv.iter()) {
+        assert_eq!(
+            (&x.k, &x.v, &x.k_scale, &x.v_scale),
+            (&y.k, &y.v, &y.k_scale, &y.v_scale)
+        );
+    }
+}

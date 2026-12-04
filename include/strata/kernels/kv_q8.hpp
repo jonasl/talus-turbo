@@ -43,6 +43,8 @@ struct KvQ8BatchSlots {
 };
 void kv_append_q8_batch_slots(const KvQ8BatchSlots& slots, const int32_t* step, int step_stride, const float* kcur,
                               const float* vcur, int cur_stride, int n_tok, const QsaShapes& s, void* stream);
+void kv_append_q8_k_batch_slots(const KvQ8BatchSlots& slots, const int32_t* step, int step_stride, const float* kcur,
+                                int cur_stride, int n_tok, const QsaShapes& s, void* stream);
 void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                        const KvHostPools* host = nullptr);

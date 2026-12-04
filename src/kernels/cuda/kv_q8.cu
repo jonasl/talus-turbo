@@ -108,6 +108,38 @@ __global__ void kv_append_q8_batch_slots_kernel(KvQ8BatchSlots slots, const int3
     }
 }
 
+__global__ void kv_append_q8_k_batch_slots_kernel(KvQ8BatchSlots slots, const int32_t* __restrict__ step,
+                                                  const float* __restrict__ kcur, int kv_heads, int head_dim,
+                                                  int page_size, int step_stride, int cur_stride) {
+    const int j = blockIdx.z;
+    step += (size_t) j * step_stride;
+    kcur += (size_t) j * cur_stride;
+    const long long pos = (long long) __ldg(step + kStepPos);
+    const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float x = kcur[h * head_dim + g * KV_Q8_GROUP + t];
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    __shared__ float warp_max[2];
+    if ((t & 31) == 0) warp_max[t >> 5] = a;
+    __syncthreads();
+    const float amax = fmaxf(warp_max[0], warp_max[1]);
+    const uint16_t sbits = f16_from_f32(amax / 127.0f);
+    const float sf = f32_from_f16(sbits);
+    int q = 0;
+    if (sf > 0.0f) {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    const int32_t* const table = slots.page_table[j];
+    const long long page = (long long) table[pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        slots.k_q[j][row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) slots.k_scale[j][row * groups + g] = sbits;
+    }
+}
+
 // One thread = 4 consecutive values of one cell and head (as the FP16 gather does with uint2).
 __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
                                     const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
@@ -174,6 +206,16 @@ void kv_append_q8_batch_slots(const KvQ8BatchSlots& slots, const int32_t* step, 
     kv_append_q8_batch_slots_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         slots, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, step_stride, cur_stride);
     check("kv_append_q8 (batch_slots) launch");
+}
+
+void kv_append_q8_k_batch_slots(const KvQ8BatchSlots& slots, const int32_t* step, int step_stride, const float* kcur,
+                                int cur_stride, int n_tok, const QsaShapes& s, void* stream) {
+    validate(s, "kv_append_q8_k (batch_slots)");
+    if (n_tok < 1 || n_tok > KvQ8BatchSlots::kMax) return;
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) n_tok);
+    kv_append_q8_k_batch_slots_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+        slots, step, kcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, step_stride, cur_stride);
+    check("kv_append_q8_k (batch_slots) launch");
 }
 
 void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_scale, const uint16_t* v_scale,

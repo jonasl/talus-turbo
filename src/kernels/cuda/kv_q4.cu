@@ -118,6 +118,20 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
                  b, t, d, byte);
 }
 
+__global__ void kv_append_q4_v_batch_slots_kernel(KvQ4BatchSlots slots, const int32_t* __restrict__ step,
+                                                    const float* __restrict__ vcur, int kv_heads, int head_dim,
+                                                    int page_size, int step_stride, int cur_stride) {
+    const int step_idx = (int) blockIdx.z;
+    const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
+    const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const long long step_off = (long long) step_idx * cur_stride;
+    const float x = vcur[step_off + h * head_dim + b * QK4_0 + t];
+    uint8_t byte;
+    const uint16_t d = q4_group(x, t, byte);
+    const long long page = (long long) slots.page_table[step_idx][pos / page_size];
+    if (page >= 0) q4_store(slots.v_q4[step_idx], (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+}
+
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
 __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                           const int32_t* __restrict__ table, int64_t pos0,
@@ -213,6 +227,16 @@ void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, 
                        const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                        const KvHostPools* host) {
     kv_append_q4_steps(k_q4, v_q4, page_table, step, 0, 1, kcur, vcur, s, stream, host);
+}
+
+void kv_append_q4_v_batch_slots(const KvQ4BatchSlots& slots, const int32_t* step, int step_stride, const float* vcur,
+                                int cur_stride, int n_tok, const QsaShapes& s, void* stream) {
+    if (n_tok < 1 || n_tok > KvQ4BatchSlots::kMax) return;
+    need_256(s, "kv_append_q4_v (batch_slots)");
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) n_tok);
+    kv_append_q4_v_batch_slots_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+        slots, step, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, step_stride, cur_stride);
+    check("kv_append_q4_v (batch_slots) launch");
 }
 
 void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T, const float* K,

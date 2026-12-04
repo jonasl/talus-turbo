@@ -1515,24 +1515,40 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
                 } else {
                     bool kv_batched = false;
                     if (batch_rec_ && !g_no_batch_kv && n <= KvQ8BatchSlots::kMax) {
-                        bool all_vram_q8 = true;
+                        bool all_vram_q8 = true, all_vram_k8v4 = true;
                         KvQ8BatchSlots kslots;
+                        KvQ4BatchSlots vslots;
                         for (int t = tb; t < te; ++t) {
                             const QsaState& sx = slot_ss(t).qsa_states[qi];
+                            const int j = t - tb;
                             if (!sx.kv_int8 || sx.kv_hybrid || sx.kv_q4 || sx.host.present()) {
                                 all_vram_q8 = false;
-                                break;
+                            } else {
+                                kslots.k_q[j] = sx.k_q;
+                                kslots.v_q[j] = sx.v_q;
+                                kslots.k_scale[j] = sx.k_scale;
+                                kslots.v_scale[j] = sx.v_scale;
+                                kslots.page_table[j] = sx.page_table;
                             }
-                            const int j = t - tb;
-                            kslots.k_q[j] = sx.k_q;
-                            kslots.v_q[j] = sx.v_q;
-                            kslots.k_scale[j] = sx.k_scale;
-                            kslots.v_scale[j] = sx.v_scale;
-                            kslots.page_table[j] = sx.page_table;
+                            if (!sx.kv_hybrid || sx.kv_q4 || sx.kv_int8 || sx.host.present()) {
+                                all_vram_k8v4 = false;
+                            } else {
+                                kslots.k_q[j] = sx.k_q;
+                                kslots.k_scale[j] = sx.k_scale;
+                                kslots.page_table[j] = sx.page_table;
+                                vslots.v_q4[j] = sx.v_q4;
+                                vslots.page_table[j] = sx.page_table;
+                            }
                         }
                         if (all_vram_q8) {
                             kv_append_q8_batch_slots(kslots, step_ + tb * kStepCount, kStepCount, kcur_ + tb * NKV * HD,
                                                      vcur_ + tb * NKV * HD, (int) (NKV * HD), n, s, cs);
+                            kv_batched = true;
+                        } else if (all_vram_k8v4) {
+                            kv_append_q8_k_batch_slots(kslots, step_ + tb * kStepCount, kStepCount,
+                                                       kcur_ + tb * NKV * HD, (int) (NKV * HD), n, s, cs);
+                            kv_append_q4_v_batch_slots(vslots, step_ + tb * kStepCount, kStepCount,
+                                                       vcur_ + tb * NKV * HD, (int) (NKV * HD), n, s, cs);
                             kv_batched = true;
                         }
                     }

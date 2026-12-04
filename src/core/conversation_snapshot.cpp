@@ -28,8 +28,8 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
     if (!valid_extent(st, upto, error)) return false;
-    if (st.kv_hybrid && (st.kv_mode == 2 || st.kv_q4 || st.kv_int8)) {   // a streamed one reads its host copy
-        error = "conversation snapshot: hybrid K8V4 cannot be a ring and needs distinct format flags";
+    if (st.kv_hybrid && (st.kv_q4 || st.kv_int8)) {
+        error = "conversation snapshot: hybrid K8V4 cannot combine with Q4_0 or INT8 flags";
         return false;
     }
     const auto s = strata::kernels::qsa_real_shapes();
@@ -102,8 +102,10 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
         }
     }
     if (st.kv_mode == 2 && (!st.page_table ||
-        (st.kv_q4 ? !st.k_q4 || !st.v_q4 : st.kv_int8 ? !st.k_q || !st.v_q || !st.k_scale || !st.v_scale
-                                                    : !st.k_pool || !st.v_pool))) {
+        (st.kv_hybrid ? !st.k_q || !st.v_q4 || !st.k_scale
+                      : st.kv_q4 ? !st.k_q4 || !st.v_q4
+                                 : st.kv_int8 ? !st.k_q || !st.v_q || !st.k_scale || !st.v_scale
+                                              : !st.k_pool || !st.v_pool))) {
         error = "conversation snapshot: invalid draft ring";
         return false;
     }

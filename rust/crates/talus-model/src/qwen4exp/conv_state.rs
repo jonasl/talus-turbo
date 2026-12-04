@@ -776,9 +776,9 @@ fn kv_layout(st: &P5Qsa, l: &P5Layout, upto: i64, index: bool) -> Result<KvLayou
         return Err(snap_fail("invalid K/V extent"));
     }
     let (q4, int8, hybrid) = (st.kv_q4 != 0, st.kv_int8 != 0, st.kv_hybrid != 0);
-    if hybrid && (st.kv_mode == 2 || q4 || int8) {
+    if hybrid && (q4 || int8) {
         return Err(snap_fail(
-            "hybrid K8V4 cannot be a ring and needs distinct format flags",
+            "hybrid K8V4 cannot combine with Q4_0 or INT8 flags",
         ));
     }
     let int8_keys = int8 || hybrid;
