@@ -1457,6 +1457,43 @@ impl RustVerifier {
         }
     }
 
+    unsafe fn prepare_npu(
+        &mut self,
+        t: i32,
+    ) -> Result<Option<&'static crate::npu_prefill::NpuPrefill>, String> {
+        let spec = std::env::var("TALUS_NPU_VERIFY_SPEC").ok();
+        let min_t = std::env::var("TALUS_NPU_VERIFY_MIN_T").ok();
+        if !parse_npu_verify_gate(spec.as_deref(), min_t.as_deref(), t) {
+            return Ok(None);
+        }
+        if verify_env().capture_cpp {
+            return Ok(None);
+        }
+        if self.cap.is_none() {
+            let mut cv: TkP4CaptureView = std::mem::zeroed();
+            if (self.f.cap_view)(self.v.ver, &mut cv) != 0 {
+                return Err("verify: the capture view is not available".into());
+            }
+            self.layer_is_qsa =
+                std::slice::from_raw_parts(cv.layer_is_qsa, self.v.n_layers as usize).to_vec();
+            self.cap = Some(cv);
+        }
+        let cv = self.cap.unwrap();
+        self.refresh_ar(&cv);
+        let ar_on = *cv.all_resident != 0 && *cv.ar_off == 0;
+        if !ar_on || !super::decode::npu_recorder_supported(self.v.ver, t) {
+            return Ok(None);
+        }
+        let n_embd = self.v.n_embd.max(0) as u32;
+        let Some(npu) =
+            crate::npu_prefill::NpuPrefill::global().filter(|n| n.has_kernel(64, n_embd))
+        else {
+            return Ok(None);
+        };
+        self.capture_commit(&cv)?;
+        Ok(Some(npu))
+    }
+
     /// refresh_ar + capture(T) + capture_commit: the window graph `run` launches and whether it is the
     /// zero-doorbell (all-resident) one.  TALUS_P4_CAPTURE_CPP=1 (or STRATA_VERIFY_NODES) keeps the C++ capture.
     unsafe fn prepare(&mut self, t: i32) -> Result<(*mut c_void, bool), String> {
@@ -1939,7 +1976,12 @@ impl RustVerifier {
             return Err("verify: the window runs past the context".into());
         }
         let tu = t as usize;
-        let (exec, ar_on) = self.prepare(t)?;
+        let npu_opt = self.prepare_npu(t)?;
+        let (exec, ar_on) = if npu_opt.is_some() {
+            (std::ptr::null_mut(), true)
+        } else {
+            self.prepare(t)?
+        };
         let t0 = Instant::now();
         if *v.staged == 0 {
             self.stage_inputs(tu, tokens, pos0);
@@ -1965,119 +2007,147 @@ impl RustVerifier {
             }
         }
         let cs = v.stream as hipStream_t;
-        let le = hipGraphLaunch(exec as hipGraphExec_t, cs);
-        if le != hipSuccess {
-            return Err(format!("verify: launch: {}", hip_err_str(le)));
-        }
-        let _ = hipStreamQuery(cs);
-        let gg = *v.groups.add(tu);
-        let g = if gg > 0 { gg as usize } else { 1 };
-        let half = (tu + 1) / 2;
-        let gtb = [0usize, half];
-        let gte = [if g == 2 { half } else { tu }, tu];
-        let steps = (v.le - v.lb) as i64 * g as i64;
         let env = verify_env();
         let test_stall = env.test_stall > 0 && *v.windows + 1 == env.test_stall;
-        let n_embd = v.n_embd as usize;
-        let k = v.k as usize;
-        if ar_on && !test_stall {
-            if do_ple {
-                let tp = Instant::now();
-                self.gather_ple(tu)?;
-                fence(Ordering::SeqCst);
-                store_fence();
-                vstore_u32(v.h_flag, 1);
-                *v.ms_host += ms_since(tp);
-            } else {
-                vstore_u32(v.h_flag, 1);
-            }
-        } else {
-            for kk in 0..steps {
-                let l = v.lb as i64 + kk / g as i64;
-                let grp = (kk % g as i64) as usize;
-                let want = (kk + 1) as u32;
-                let a = Instant::now();
-                let mut last_flush = a;
-                let mut spins = 0u32;
-                self.progress("reach", l);
-                while vload_u32(v.h_seq) < want {
-                    spin_backoff(&mut spins);
-                    if spins & 1023 != 0 && spins < 2048 {
-                        continue;
-                    }
-                    let now = Instant::now();
-                    if now.duration_since(last_flush) > Duration::from_micros(2000) {
-                        last_flush = now;
-                        let q = hipStreamQuery(cs);
-                        if q != hipErrorNotReady && vload_u32(v.h_seq) < want {
-                            return Err(format!(
-                                "verify: layer {l} never rang ({})",
-                                if q == hipSuccess {
-                                    "graph finished".to_string()
-                                } else {
-                                    hip_err_str(q)
-                                }
-                            ));
-                        }
-                    }
-                    if now.duration_since(a) > Duration::from_secs(20) {
-                        let drained = (self.f.ver_release)(v.ver, 5000) != 0;
-                        return Err(format!(
-                            "verify: timed out at layer {l}{}",
-                            released_note(drained)
-                        ));
-                    }
-                }
-                let b = Instant::now();
-                if let Some(ref gv) = gate {
-                    if l >= 0 && (l as usize) < gv.n_has && *gv.has.add(l as usize) != 0 {
-                        self.adapt_gate_wait(gv, l as i32)?;
-                    }
-                }
-                *v.cur_layer = want - 1;
-                self.set_plan_slot(grp);
-                let tb = gtb[grp];
-                let n = gte[grp] - gtb[grp];
-                self.progress("experts", l);
-                if let Some(pf) = pool {
-                    pf(
-                        user,
-                        v.h_x.add(tb * n_embd),
-                        v.h_ids.add(tb * k),
-                        n as i64,
-                        k as i64,
-                        v.h_ymiss.add(tb * k * n_embd),
-                        l,
-                    );
-                }
-                (self.f.progress)(std::ptr::null(), 0, 1);
-                fence(Ordering::SeqCst);
-                store_fence();
-                if vload_u32(v.h_flag_a) != want {
-                    // the pool did not publish a plan: an empty one
-                    let sink = self.sink();
-                    *sink.counts = 0;
-                    *sink.counts.add(1) = 0;
-                    *sink.counts.add(2) = 0;
-                    *sink.start = 0;
-                    *sink.start2 = 0;
-                    fence(Ordering::SeqCst);
-                    vstore_u32(v.h_flag_a, want);
-                    raise_flag(v.h_flag_b, want);
-                }
-                // the PLE rows are gathered while layer 0 is served (after its plan is out, before flag 1)
-                if kk == 0 && do_ple {
+        if let Some(npu) = npu_opt {
+            if !test_stall {
+                if do_ple {
                     let tp = Instant::now();
                     self.gather_ple(tu)?;
                     fence(Ordering::SeqCst);
                     store_fence();
                     *v.ms_host += ms_since(tp);
                 }
-                if !(test_stall && kk + 1 == steps) {
-                    vstore_u32(v.h_flag, want);
+                vstore_u32(v.h_flag, 1);
+                let mut eb = err_buf();
+                let rc = super::decode::record_direct_npu(
+                    v.ver,
+                    t,
+                    cs as *mut c_void,
+                    npu,
+                    eb.as_mut_ptr(),
+                    eb.len(),
+                );
+                if rc < 0 {
+                    return Err(err_from(&eb));
                 }
-                *v.ms_wait += b.duration_since(a).as_secs_f64() * 1000.0;
-                *v.ms_pool += ms_since(b);
+                if rc == 0 {
+                    return Err("verify: Rust NPU window recorder declined".into());
+                }
+            }
+        } else {
+            let le = hipGraphLaunch(exec as hipGraphExec_t, cs);
+            if le != hipSuccess {
+                return Err(format!("verify: launch: {}", hip_err_str(le)));
+            }
+            let _ = hipStreamQuery(cs);
+            let gg = *v.groups.add(tu);
+            let g = if gg > 0 { gg as usize } else { 1 };
+            let half = (tu + 1) / 2;
+            let gtb = [0usize, half];
+            let gte = [if g == 2 { half } else { tu }, tu];
+            let steps = (v.le - v.lb) as i64 * g as i64;
+            let n_embd = v.n_embd as usize;
+            let k = v.k as usize;
+            if ar_on && !test_stall {
+                if do_ple {
+                    let tp = Instant::now();
+                    self.gather_ple(tu)?;
+                    fence(Ordering::SeqCst);
+                    store_fence();
+                    vstore_u32(v.h_flag, 1);
+                    *v.ms_host += ms_since(tp);
+                } else {
+                    vstore_u32(v.h_flag, 1);
+                }
+            } else {
+                for kk in 0..steps {
+                    let l = v.lb as i64 + kk / g as i64;
+                    let grp = (kk % g as i64) as usize;
+                    let want = (kk + 1) as u32;
+                    let a = Instant::now();
+                    let mut last_flush = a;
+                    let mut spins = 0u32;
+                    self.progress("reach", l);
+                    while vload_u32(v.h_seq) < want {
+                        spin_backoff(&mut spins);
+                        if spins & 1023 != 0 && spins < 2048 {
+                            continue;
+                        }
+                        let now = Instant::now();
+                        if now.duration_since(last_flush) > Duration::from_micros(2000) {
+                            last_flush = now;
+                            let q = hipStreamQuery(cs);
+                            if q != hipErrorNotReady && vload_u32(v.h_seq) < want {
+                                return Err(format!(
+                                    "verify: layer {l} never rang ({})",
+                                    if q == hipSuccess {
+                                        "graph finished".to_string()
+                                    } else {
+                                        hip_err_str(q)
+                                    }
+                                ));
+                            }
+                        }
+                        if now.duration_since(a) > Duration::from_secs(20) {
+                            let drained = (self.f.ver_release)(v.ver, 5000) != 0;
+                            return Err(format!(
+                                "verify: timed out at layer {l}{}",
+                                released_note(drained)
+                            ));
+                        }
+                    }
+                    let b = Instant::now();
+                    if let Some(ref gv) = gate {
+                        if l >= 0 && (l as usize) < gv.n_has && *gv.has.add(l as usize) != 0 {
+                            self.adapt_gate_wait(gv, l as i32)?;
+                        }
+                    }
+                    *v.cur_layer = want - 1;
+                    self.set_plan_slot(grp);
+                    let tb = gtb[grp];
+                    let n = gte[grp] - gtb[grp];
+                    self.progress("experts", l);
+                    if let Some(pf) = pool {
+                        pf(
+                            user,
+                            v.h_x.add(tb * n_embd),
+                            v.h_ids.add(tb * k),
+                            n as i64,
+                            k as i64,
+                            v.h_ymiss.add(tb * k * n_embd),
+                            l,
+                        );
+                    }
+                    (self.f.progress)(std::ptr::null(), 0, 1);
+                    fence(Ordering::SeqCst);
+                    store_fence();
+                    if vload_u32(v.h_flag_a) != want {
+                        // the pool did not publish a plan: an empty one
+                        let sink = self.sink();
+                        *sink.counts = 0;
+                        *sink.counts.add(1) = 0;
+                        *sink.counts.add(2) = 0;
+                        *sink.start = 0;
+                        *sink.start2 = 0;
+                        fence(Ordering::SeqCst);
+                        vstore_u32(v.h_flag_a, want);
+                        raise_flag(v.h_flag_b, want);
+                    }
+                    // the PLE rows are gathered while layer 0 is served (after its plan is out, before flag 1)
+                    if kk == 0 && do_ple {
+                        let tp = Instant::now();
+                        self.gather_ple(tu)?;
+                        fence(Ordering::SeqCst);
+                        store_fence();
+                        *v.ms_host += ms_since(tp);
+                    }
+                    if !(test_stall && kk + 1 == steps) {
+                        vstore_u32(v.h_flag, want);
+                    }
+                    *v.ms_wait += b.duration_since(a).as_secs_f64() * 1000.0;
+                    *v.ms_pool += ms_since(b);
+                }
             }
         }
         self.progress("finish", t as i64);
@@ -4675,17 +4745,8 @@ fn parse_npu_verify_gate(spec_val: Option<&str>, min_t_val: Option<&str>, t: i32
     let min_t = min_t_val
         .and_then(|s| s.trim().parse::<i32>().ok())
         .map(|v| v.clamp(1, 512))
-        .unwrap_or(8);
+        .unwrap_or(32);
     t >= min_t && t <= 512
-}
-
-fn npu_verify_delegate(t: c_int, n_embd: u32) -> bool {
-    let spec = std::env::var("TALUS_NPU_VERIFY_SPEC").ok();
-    let min_t = std::env::var("TALUS_NPU_VERIFY_MIN_T").ok();
-    if !parse_npu_verify_gate(spec.as_deref(), min_t.as_deref(), t) {
-        return false;
-    }
-    crate::npu_prefill::NpuPrefill::global().is_some_and(|n| n.has_kernel(64, n_embd))
 }
 
 unsafe extern "C" fn cb_ver_run(
@@ -4710,9 +4771,6 @@ unsafe extern "C" fn cb_ver_run(
                 .entry(ver as usize)
                 .or_insert_with(|| RustVerifier::of_ptr(f, ver));
             let Some(rv) = slot.as_mut() else { return 0 };
-            if npu_verify_delegate(t, rv.v.n_embd.max(0) as u32) {
-                return 0;
-            }
             if t < 1 || t as usize > K_VERIFY_MAX_T {
                 put_c_err("verify: window size out of range", err, cap);
                 return -1;
@@ -5211,10 +5269,10 @@ mod tests {
         assert!(parse_npu_spec_gate(Some("1"), Some("4"), 4));
         assert!(parse_npu_spec_gate(Some("1"), Some("999"), 512));
 
-        assert!(!parse_npu_verify_gate(None, None, 16));
-        assert!(!parse_npu_verify_gate(Some("0"), None, 16));
-        assert!(!parse_npu_verify_gate(Some("1"), None, 7));
-        assert!(parse_npu_verify_gate(Some("1"), None, 8));
+        assert!(!parse_npu_verify_gate(None, None, 32));
+        assert!(!parse_npu_verify_gate(Some("0"), None, 32));
+        assert!(!parse_npu_verify_gate(Some("1"), None, 31));
+        assert!(parse_npu_verify_gate(Some("1"), None, 32));
         assert!(parse_npu_verify_gate(Some("1"), Some("16"), 16));
         assert!(!parse_npu_verify_gate(Some("1"), Some("16"), 15));
     }

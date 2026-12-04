@@ -35,13 +35,98 @@
 //! with native packs; proposed to drop with Group B.
 
 use core::ffi::{c_char, c_int, c_void};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
+use crate::npu_prefill::NpuPrefill;
 use crate::qwen4exp::ffi::{
     Fnp3Fns, Qwen4ExpKernels, TkP3GrArgs, TkP3HeadWeights, TkP3LayerWeights, TkP3QsaView,
     TkP3WindowView, TkQwen4ExpGenCtx,
 };
 use crate::qwen4exp::skeleton::Qwen4ExpModelConfig;
+
+#[cfg(unix)]
+extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+type FnHipMemcpy2DAsync = unsafe extern "C" fn(
+    dst: *mut c_void,
+    dpitch: usize,
+    src: *const c_void,
+    spitch: usize,
+    width: usize,
+    height: usize,
+    kind: hip_sys::hipMemcpyKind,
+    stream: hip_sys::hipStream_t,
+) -> hip_sys::hipError_t;
+
+fn resolve_hip_memcpy_2d_async() -> Option<FnHipMemcpy2DAsync> {
+    static SYM: OnceLock<Option<FnHipMemcpy2DAsync>> = OnceLock::new();
+    *SYM.get_or_init(|| {
+        #[cfg(unix)]
+        unsafe {
+            let sym = dlsym(std::ptr::null_mut(), c"hipMemcpy2DAsync".as_ptr());
+            if sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, FnHipMemcpy2DAsync>(sym))
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    })
+}
+
+struct NpuSplitScratch {
+    ptr: *mut f32,
+    floats: usize,
+}
+
+unsafe impl Send for NpuSplitScratch {}
+
+fn with_npu_split_scratch<R>(
+    need_floats: usize,
+    f: impl FnOnce(*mut f32) -> Result<R, String>,
+) -> Result<R, String> {
+    static SCRATCH: OnceLock<Mutex<NpuSplitScratch>> = OnceLock::new();
+    let m = SCRATCH.get_or_init(|| {
+        Mutex::new(NpuSplitScratch {
+            ptr: std::ptr::null_mut(),
+            floats: 0,
+        })
+    });
+    let mut g = m
+        .lock()
+        .map_err(|_| "npu split scratch lock poisoned".to_string())?;
+    if g.floats < need_floats || g.ptr.is_null() {
+        unsafe {
+            if !g.ptr.is_null() {
+                let _ = hip_sys::hipFree(g.ptr.cast());
+                g.ptr = std::ptr::null_mut();
+                g.floats = 0;
+            }
+            let mut p: *mut c_void = std::ptr::null_mut();
+            if hip_sys::hipMalloc(&mut p, need_floats * std::mem::size_of::<f32>())
+                != hip_sys::hipSuccess
+            {
+                return Err("verify: failed to allocate NPU split scratch".into());
+            }
+            g.ptr = p.cast();
+            g.floats = need_floats;
+        }
+    }
+    f(g.ptr)
+}
+
+fn npu_verify_slices(name: &str, default_slices: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|v| v.min(12))
+        .unwrap_or(default_slices)
+}
 
 /// Piece 3 single-token decode state owned by `Qwen4ExpRustEngine`.
 #[derive(Clone, Debug)]
@@ -359,7 +444,40 @@ pub unsafe fn record_direct(
     if !RECORDER_INSTALLED.load(std::sync::atomic::Ordering::Relaxed) {
         return 0;
     }
-    recorder_cb(std::ptr::null_mut(), ver, t, stream, err, cap)
+    recorder_cb_impl(ver, t, stream, None, err, cap)
+}
+
+/// Uncaptured Rust window execution with XDNA2 NPU small-M splits (`TALUS_NPU_VERIFY_SPEC=1`).
+///
+/// # Safety
+/// `ver` must point to a live `Verifier`, `stream` must be its uncaptured compute stream,
+/// and `err` must hold `cap` bytes.
+pub unsafe fn record_direct_npu(
+    ver: *mut c_void,
+    t: c_int,
+    stream: *mut c_void,
+    npu: &'static NpuPrefill,
+    err: *mut c_char,
+    cap: usize,
+) -> c_int {
+    recorder_cb_impl(ver, t, stream, Some(npu), err, cap)
+}
+
+/// Returns whether `WindowRecorder` supports uncaptured NPU execution for `(ver, t)`.
+///
+/// # Safety
+/// `ver` must point to a live `Verifier`.
+pub unsafe fn npu_recorder_supported(ver: *mut c_void, t: i32) -> bool {
+    let Ok(st) = global_recorder() else {
+        return false;
+    };
+    let (rt, wenv) = *st.flags.get_or_init(|| {
+        let rt = RtFlags::from_bits((st.fns.runtime_flags)());
+        (rt, WindowEnv::from_env(&rt))
+    });
+    WindowRecorder::bind(&st.fns, ver, rt, wenv)
+        .map(|r| r.decline_reason_npu(t).is_none())
+        .unwrap_or(false)
 }
 
 unsafe extern "C" fn recorder_cb(
@@ -367,6 +485,17 @@ unsafe extern "C" fn recorder_cb(
     ver: *mut c_void,
     t: c_int,
     stream: *mut c_void,
+    err: *mut c_char,
+    cap: usize,
+) -> c_int {
+    recorder_cb_impl(ver, t, stream, None, err, cap)
+}
+
+unsafe fn recorder_cb_impl(
+    ver: *mut c_void,
+    t: c_int,
+    stream: *mut c_void,
+    npu: Option<&'static NpuPrefill>,
     err: *mut c_char,
     cap: usize,
 ) -> c_int {
@@ -385,7 +514,13 @@ unsafe extern "C" fn recorder_cb(
             (rt, WindowEnv::from_env(&rt))
         });
         let mut rec = WindowRecorder::bind(&st.fns, ver, rt, wenv)?;
-        if let Some(why) = rec.decline_reason(t) {
+        rec.npu = npu;
+        let decline = if npu.is_some() {
+            rec.decline_reason_npu(t)
+        } else {
+            rec.decline_reason(t)
+        };
+        if let Some(why) = decline {
             if std::env::var_os("TALUS_FN_P3_TRACE").is_some() {
                 eprintln!("qwen4exp-p3: the {t}-token window is recorded by C++ ({why})");
             }
@@ -393,7 +528,14 @@ unsafe extern "C" fn recorder_cb(
         }
         rec.record_window(t, stream)?;
         if std::env::var_os("TALUS_FN_P3_TRACE").is_some() {
-            eprintln!("qwen4exp-p3: recorded the {t}-token window from Rust");
+            eprintln!(
+                "qwen4exp-p3: {} the {t}-token window from Rust",
+                if npu.is_some() {
+                    "ran (npu)"
+                } else {
+                    "recorded"
+                }
+            );
         }
         Ok(true)
     });
@@ -442,6 +584,7 @@ pub struct WindowRecorder<'a> {
     fuse_head_gr: bool,
     sg_gated: [bool; 2],
     cs: *mut c_void,
+    npu: Option<&'static NpuPrefill>,
 }
 
 macro_rules! ck {
@@ -505,7 +648,38 @@ impl<'a> WindowRecorder<'a> {
             fuse_head_gr: false,
             sg_gated: [false; 2],
             cs: std::ptr::null_mut(),
+            npu: None,
         })
+    }
+
+    pub fn decline_reason_npu(&self, t: i32) -> Option<&'static str> {
+        let v = &self.v;
+        let e = &self.env;
+        if t < 1 || (t as i64) > v.max_t || t > 512 {
+            return Some("window size outside 1..512");
+        }
+        if v.batch_rec != 0 {
+            return Some("batch window");
+        }
+        if v.lb != 0 || v.le != v.n_layers || v.has_hand_in != 0 {
+            return Some("layer-split stage");
+        }
+        if v.prof_on != 0 || v.trace_on != 0 {
+            return Some("stage profiler / trace stamps");
+        }
+        if v.remote_opt != 0 {
+            return Some("remote expert helper");
+        }
+        if v.df_branch != 0 {
+            return Some("STRATA_DF_BRANCH side streams");
+        }
+        if e.route_prior > 0.0 || e.route_resident > 0.0 {
+            return Some("STRATA_ROUTE_PRIOR / STRATA_ROUTE_RESIDENT");
+        }
+        if self.rt.gfx906 {
+            return Some("gfx906 router path");
+        }
+        None
     }
 
     fn last_error(&self, what: &str) -> String {
@@ -560,7 +734,12 @@ impl<'a> WindowRecorder<'a> {
 
     /// Records the whole window on `stream` (inside the caller's capture): the C++ `record_window`'s sequence.
     pub fn record_window(&mut self, t: i32, stream: *mut c_void) -> Result<(), String> {
-        if let Some(why) = self.decline_reason(t) {
+        let decline = if self.npu.is_some() {
+            self.decline_reason_npu(t)
+        } else {
+            self.decline_reason(t)
+        };
+        if let Some(why) = decline {
             return Err(format!("window not supported by the Rust recorder: {why}"));
         }
         self.load_weights()?;
@@ -613,7 +792,7 @@ impl<'a> WindowRecorder<'a> {
         self.t = t;
         self.cs = stream;
         self.ple_on = v.ple_ready != 0 && v.ple_stage != 0;
-        self.groups = if v.split != 0 && t >= 2 && v.batch_rec == 0 {
+        self.groups = if v.split != 0 && t >= 2 && v.batch_rec == 0 && self.npu.is_none() {
             2
         } else {
             1
@@ -721,7 +900,7 @@ impl<'a> WindowRecorder<'a> {
         let (tb, te) = (self.tb[grp as usize] as i64, self.te[grp as usize] as i64);
         let n = te - tb;
         let n_q8 = (v.n_embd / 32) * 36;
-        let mut fa = [TkP3GrArgs::default(); 8];
+        let mut fa = vec![TkP3GrArgs::default(); n as usize];
         for t in tb..te {
             let a = &mut fa[(t - tb) as usize];
             a.r = self.rt_row(t);
@@ -813,6 +992,48 @@ impl<'a> WindowRecorder<'a> {
             );
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mm_gpu_leading(
+        &self,
+        il_ready: &mut bool,
+        ty: i32,
+        w: *const c_void,
+        dst: *mut f32,
+        n_in: i64,
+        gpu_cols: i64,
+        full_cols: i64,
+        n: i32,
+    ) -> Result<(), String> {
+        if gpu_cols <= 0 {
+            return Ok(());
+        }
+        if gpu_cols == full_cols || n == 1 {
+            return self.mm(il_ready, ty, w, dst, n_in, gpu_cols, n);
+        }
+        let need = (n as usize) * (gpu_cols as usize);
+        let copy2d = resolve_hip_memcpy_2d_async()
+            .ok_or_else(|| "verify: hipMemcpy2DAsync symbol unavailable".to_string())?;
+        with_npu_split_scratch(need, |scratch| {
+            self.mm(il_ready, ty, w, scratch, n_in, gpu_cols, n)?;
+            let rc = unsafe {
+                copy2d(
+                    dst.cast(),
+                    full_cols as usize * std::mem::size_of::<f32>(),
+                    scratch.cast(),
+                    gpu_cols as usize * std::mem::size_of::<f32>(),
+                    gpu_cols as usize * std::mem::size_of::<f32>(),
+                    n as usize,
+                    hip_sys::hipMemcpyDeviceToDevice,
+                    self.cs as hip_sys::hipStream_t,
+                )
+            };
+            if rc != hip_sys::hipSuccess {
+                return Err("verify: NPU split leading copy failed".into());
+            }
+            Ok(())
+        })
     }
 
     /// The PLE block at layer 1 (with the previous layer's FFN write folded in), row by row or as one pass.
@@ -1099,8 +1320,74 @@ impl<'a> WindowRecorder<'a> {
         if !q8_attn {
             ck!(self, (f.quantize_q8_1)(xm, v.xq.cast(), nn as c_int, n, cs));
         }
-        let fuse_ab = e.fuse_convab && v.batch_rec == 0 && v.prof_on == 0;
-        self.mm(il_ready, w.qkv_type, w.qkv, pf(qkv, tb * c), nn, c, n)?;
+        let npu_op = if let Some(npu) = self.npu {
+            if c >= 2048 {
+                let def_slices = if n >= 128 { 4 } else { 2 };
+                let qkv_slices = npu_verify_slices("TALUS_NPU_VERIFY_QKV_SLICES", def_slices)
+                    .min((c / 1024) as usize);
+                let gpu_qkv_cols = c - (qkv_slices as i64) * 1024;
+                if qkv_slices > 0 {
+                    unsafe {
+                        npu.start_small_proj(
+                            cs,
+                            w.qkv,
+                            w.qkv_type,
+                            nn as usize,
+                            c as usize,
+                            gpu_qkv_cols as usize,
+                            qkv_slices,
+                            xm,
+                            std::ptr::null(),
+                            n as usize,
+                            false,
+                        )
+                        .map(|op| (npu, op, gpu_qkv_cols))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let fuse_ab = e.fuse_convab && v.batch_rec == 0 && v.prof_on == 0 && npu_op.is_none();
+        if let Some((npu, ref op, gpu_qkv_cols)) = npu_op {
+            self.mm_gpu_leading(
+                il_ready,
+                w.qkv_type,
+                w.qkv,
+                pf(qkv, tb * c),
+                nn,
+                gpu_qkv_cols,
+                c,
+                n,
+            )?;
+            // Overlap GDN a/b + z projection with in-flight NPU qkv slices before draining NPU.
+            ck!(
+                self,
+                (f.gdn_ab_multi)(
+                    xm,
+                    w.alpha,
+                    w.beta,
+                    w.dt,
+                    w.ssm_a,
+                    pf(gate, tb * hv),
+                    pf(beta, tb * hv),
+                    nn as c_int,
+                    hv as c_int,
+                    n,
+                    cs
+                )
+            );
+            self.mm(il_ready, w.gate_type, w.gate, pf(v.z, tb * zv), nn, zv, n)?;
+            unsafe {
+                npu.finish_proj(cs, op, pf(qkv, tb * c), c as usize);
+            }
+        } else {
+            self.mm(il_ready, w.qkv_type, w.qkv, pf(qkv, tb * c), nn, c, n)?;
+        }
         if v.batch_rec != 0 {
             let conv_off = v.state_size * v.v_heads * v.state_size;
             let mut hists = [std::ptr::null::<f32>(); 8];
@@ -1193,24 +1480,28 @@ impl<'a> WindowRecorder<'a> {
                     cs
                 )
             );
-            ck!(
-                self,
-                (f.gdn_ab_multi)(
-                    xm,
-                    w.alpha,
-                    w.beta,
-                    w.dt,
-                    w.ssm_a,
-                    pf(gate, tb * hv),
-                    pf(beta, tb * hv),
-                    nn as c_int,
-                    hv as c_int,
-                    n,
-                    cs
-                )
-            );
+            if npu_op.is_none() {
+                ck!(
+                    self,
+                    (f.gdn_ab_multi)(
+                        xm,
+                        w.alpha,
+                        w.beta,
+                        w.dt,
+                        w.ssm_a,
+                        pf(gate, tb * hv),
+                        pf(beta, tb * hv),
+                        nn as c_int,
+                        hv as c_int,
+                        n,
+                        cs
+                    )
+                );
+            }
         }
-        self.mm(il_ready, w.gate_type, w.gate, pf(v.z, tb * zv), nn, zv, n)?;
+        if npu_op.is_none() {
+            self.mm(il_ready, w.gate_type, w.gate, pf(v.z, tb * zv), nn, zv, n)?;
+        }
         // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
         let n_keep = if self.self_commit {
             v.one as *const i32
@@ -1393,6 +1684,39 @@ impl<'a> WindowRecorder<'a> {
         if !q8_attn {
             ck!(self, (f.quantize_q8_1)(xm, v.xq.cast(), nn as c_int, n, cs));
         }
+        let q_cols = nh * 2 * hd;
+        let q_npu_op = if let Some(npu) = self.npu {
+            if q_cols >= 2048 {
+                let def_slices = if n >= 128 { 4 } else { 2 };
+                let q_slices = npu_verify_slices("TALUS_NPU_VERIFY_Q_SLICES", def_slices)
+                    .min((q_cols / 1024) as usize);
+                let gpu_q_cols = q_cols - (q_slices as i64) * 1024;
+                if q_slices > 0 {
+                    unsafe {
+                        npu.start_small_proj(
+                            cs,
+                            w.q,
+                            w.q_type,
+                            nn as usize,
+                            q_cols as usize,
+                            gpu_q_cols as usize,
+                            q_slices,
+                            xm,
+                            std::ptr::null(),
+                            n as usize,
+                            false,
+                        )
+                        .map(|op| (npu, op, gpu_q_cols))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if qb {
             ck!(
                 self,
@@ -1594,15 +1918,31 @@ impl<'a> WindowRecorder<'a> {
                 )
             );
         }
-        self.mm(
-            il_ready,
-            w.q_type,
-            w.q,
-            pf(v.qfull, tb * nh * 2 * hd),
-            nn,
-            nh * 2 * hd,
-            n,
-        )?;
+        if let Some((npu, ref op, gpu_q_cols)) = q_npu_op {
+            self.mm_gpu_leading(
+                il_ready,
+                w.q_type,
+                w.q,
+                pf(v.qfull, tb * q_cols),
+                nn,
+                gpu_q_cols,
+                q_cols,
+                n,
+            )?;
+            unsafe {
+                npu.finish_proj(cs, op, pf(v.qfull, tb * q_cols), q_cols as usize);
+            }
+        } else {
+            self.mm(
+                il_ready,
+                w.q_type,
+                w.q,
+                pf(v.qfull, tb * q_cols),
+                nn,
+                q_cols,
+                n,
+            )?;
+        }
         if qb {
             if fuse_nr {
                 ck!(
@@ -2563,7 +2903,7 @@ impl<'a> WindowRecorder<'a> {
         ck!(self, (f.head_weights)(v.wt, &mut hw));
         let head = v.head_loaded != 0;
         let mix_q8 = !hw.q8_down.is_null() && !hw.q8_up.is_null() && head;
-        let mut fa = [TkP3GrArgs::default(); 8];
+        let mut fa = vec![TkP3GrArgs::default(); t_rows as usize];
         let mut fill = |apply: bool, q8: bool, inject_out: *mut f32| {
             for t in 0..t_rows {
                 let a = &mut fa[t as usize];
@@ -2632,7 +2972,53 @@ impl<'a> WindowRecorder<'a> {
                 self,
                 (f.quantize_q8_1)(v.head_mixed, v.xq.cast(), nn as c_int, tr, cs)
             );
-            if e.mmvq_il
+            let head_npu_op = if let Some(npu) = self.npu {
+                if v.n_vocab >= 2048 {
+                    let head_slices = npu_verify_slices("TALUS_NPU_VERIFY_HEAD_SLICES", 8)
+                        .min((v.n_vocab / 1024) as usize);
+                    let gpu_h_cols = v.n_vocab - (head_slices as i64) * 1024;
+                    if head_slices > 0 {
+                        unsafe {
+                            npu.start_small_proj(
+                                cs,
+                                v.head_weights,
+                                v.head_type,
+                                nn as usize,
+                                v.n_vocab as usize,
+                                gpu_h_cols as usize,
+                                head_slices,
+                                v.head_mixed,
+                                std::ptr::null(),
+                                tr as usize,
+                                false,
+                            )
+                            .map(|op| (npu, op, gpu_h_cols))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((npu, ref op, gpu_h_cols)) = head_npu_op {
+                let mut head_il_ready = false;
+                self.mm_gpu_leading(
+                    &mut head_il_ready,
+                    v.head_type,
+                    v.head_weights,
+                    v.head_logits,
+                    nn,
+                    gpu_h_cols,
+                    v.n_vocab,
+                    tr,
+                )?;
+                unsafe {
+                    npu.finish_proj(cs, op, v.head_logits, v.n_vocab as usize);
+                }
+            } else if e.mmvq_il
                 && unsafe { (f.mmvq_il_supported)(v.head_type, tr, v.n_vocab as c_int) } != 0
             {
                 if tr >= 2 {
