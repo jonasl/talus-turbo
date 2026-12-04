@@ -719,6 +719,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(q8p_smoke tests/hip/q8p_smoke.cpp)
     target_link_libraries(q8p_smoke PRIVATE talus_kernels ${_strata_gpu_runtime_target})
     target_include_directories(q8p_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # Hybrid k8v4 STRATA_HIP_WMMA prompt attention parity & speedup check
+    add_executable(qsa_k8v4_wmma_test tests/hip/qsa_k8v4_wmma_test.cpp)
+    set_source_files_properties(tests/hip/qsa_k8v4_wmma_test.cpp PROPERTIES LANGUAGE HIP)
+    target_link_libraries(qsa_k8v4_wmma_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    target_include_directories(qsa_k8v4_wmma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
 
   # the matrix-core prompt attention parity tool without the test suite (W2 A7: QA_PIPE=1 bitwise check)
