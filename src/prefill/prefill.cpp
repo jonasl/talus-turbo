@@ -470,7 +470,15 @@ inline int pf_hcdown_mode() {   // 0 off, 1 forced, 2 auto
     return v;
 }
 inline int64_t pf_hcdown_min() {
-    static const int64_t v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN_MIN"); return e ? (int64_t) std::atoll(e) : (int64_t) 16384; }();
+    static const int64_t v = [] {
+        if (const char* e = std::getenv("STRATA_PF_HCDOWN_MIN")) {
+            const int64_t parsed = (int64_t) std::atoll(e);
+            return parsed > 0 ? parsed : (int64_t) 1;
+        }
+        const char* opt4k = std::getenv("STRATA_PF_HCDOWN_4K");
+        if (opt4k != nullptr && opt4k[0] != '\0' && opt4k[0] != '0') return (int64_t) 4096;
+        return (int64_t) 16384;
+    }();
     return v;
 }
 bool g_hcd_now = false;   // this prompt's decision (Prefill::run_impl); the prompt stream is serial

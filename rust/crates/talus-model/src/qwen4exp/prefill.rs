@@ -381,6 +381,16 @@ struct Env {
     debug: Option<&'static str>,
 }
 
+pub(crate) fn resolve_pf_hcdown_min(min_env: Option<&str>, opt4k_env: Option<&str>) -> i64 {
+    if let Some(v) = min_env {
+        return c_atoll(v).max(1);
+    }
+    if opt4k_env.is_some_and(|v| !v.is_empty() && !v.starts_with('0')) {
+        return 4096;
+    }
+    16384
+}
+
 fn env() -> &'static Env {
     static E: OnceLock<Env> = OnceLock::new();
     E.get_or_init(|| {
@@ -420,9 +430,10 @@ fn env() -> &'static Env {
         });
         Env {
             pf_hcdown_mode,
-            pf_hcdown_min: env_str("STRATA_PF_HCDOWN_MIN")
-                .map(|v| c_atoll(&v))
-                .unwrap_or(16384),
+            pf_hcdown_min: resolve_pf_hcdown_min(
+                env_str("STRATA_PF_HCDOWN_MIN").as_deref(),
+                env_str("STRATA_PF_HCDOWN_4K").as_deref(),
+            ),
             hcd_exact: env_first_is("STRATA_HCD_EXACT", b'1'),
             gr_unfused: env_first_is("STRATA_GR_UNFUSED", b'1'),
             // #12: MoE combine + HC write + next norm in one launch (bitwise; =0 two launches)
@@ -5130,5 +5141,14 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         sh2.request_stop();
         blocker.join().unwrap();
+    }
+
+    #[test]
+    fn hcdown_min_threshold_and_opt_in() {
+        assert_eq!(resolve_pf_hcdown_min(None, None), 16384);
+        assert_eq!(resolve_pf_hcdown_min(None, Some("0")), 16384);
+        assert_eq!(resolve_pf_hcdown_min(None, Some("1")), 4096);
+        assert_eq!(resolve_pf_hcdown_min(Some("8192"), Some("1")), 8192);
+        assert_eq!(resolve_pf_hcdown_min(Some("0"), None), 1);
     }
 }

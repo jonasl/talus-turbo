@@ -2510,8 +2510,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 !(all != nullptr && all[0] == '0')) {
                 setenv("STRATA_PF_HCDOWN", "auto", 0);
                 const char* mn = std::getenv("STRATA_PF_HCDOWN_MIN");
+                const char* opt4k = std::getenv("STRATA_PF_HCDOWN_4K");
+                const char* mn_eff = mn ? mn : ((opt4k != nullptr && opt4k[0] != '\0' && opt4k[0] != '0') ? "4096" : "16384");
                 std::fprintf(stderr, "talus: gfx1151 (Strix Halo): STRATA_PF_HCDOWN=auto by default: prompts of %s+ tokens "
-                                     "(rounding-level; STRATA_PF_HCDOWN=0 for the exact reference path)\n", mn ? mn : "16384");
+                                     "(rounding-level; STRATA_PF_HCDOWN=0 for the exact reference path)\n", mn_eff);
             }
         } else {
             (void) cudaGetLastError();
