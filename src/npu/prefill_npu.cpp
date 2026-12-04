@@ -23,6 +23,7 @@ namespace talus::npu {
 namespace {
 
 constexpr uint32_t kNpuMaxTokens = 4096;
+constexpr uint32_t kSmallMaxTokens = 512;
 constexpr uint32_t kNpuK = 2560;
 constexpr uint32_t kNpuK5120 = 5120;
 constexpr uint32_t kNpuK2048 = 2048;
@@ -190,6 +191,8 @@ struct PrefillNpu::Impl {
     int64_t alloc_groups{0};
     std::vector<int32_t> a_bufs;   // [alloc_groups]
     std::vector<int32_t> c_pool;   // [alloc_groups * kPoolSlices]
+    int32_t small_a_buf{-1};
+    std::vector<int32_t> small_c_pool;  // [kPoolSlices]
     const uint8_t** z_ptrs_host{nullptr};
     const uint8_t** z_ptrs_dev{nullptr};
     uint16_t* w_scratch_f16{nullptr};
@@ -204,6 +207,10 @@ struct PrefillNpu::Impl {
     std::atomic<bool> op_inflight{false};
     std::vector<GroupPlan> active_plan;
     std::vector<GroupPlan> plan_scratch;
+    std::atomic<bool> small_inflight{false};
+    std::vector<GroupPlan> small_plan_scratch;
+    GroupPlan small_active_plan{};
+    bool small_plan_valid{false};
     int64_t active_npu_rows{0};
     int active_bucket{2};
     uint32_t active_qkv_gpu_cols{kQkvCols};
@@ -403,6 +410,29 @@ struct PrefillNpu::Impl {
                 z_ptrs_host[g * kZSlicesMax + s] =
                     static_cast<const uint8_t*>(talus_npu_staged_ptr(ctx, c_id));
             }
+        }
+        return true;
+    }
+
+    bool EnsureSmallCapacity() {
+        if (small_a_buf >= 0 && small_c_pool.size() == kPoolSlices) return true;
+        char err[256] = {};
+        const size_t max_a_bytes = static_cast<size_t>(kSmallMaxTokens) * max_k / 8 * kBytesPer8;
+        const size_t max_c_bytes = static_cast<size_t>(kSmallMaxTokens) * kNpuN / 8 * kBytesPer8;
+        if (small_a_buf < 0) {
+            small_a_buf = talus_npu_alloc_buffer(ctx, max_a_bytes, err, sizeof(err));
+            if (small_a_buf < 0) {
+                std::fprintf(stderr, "talus npu: alloc small A failed: %s\n", err);
+                return false;
+            }
+        }
+        while (small_c_pool.size() < kPoolSlices) {
+            int32_t c_id = talus_npu_alloc_buffer(ctx, max_c_bytes, err, sizeof(err));
+            if (c_id < 0) {
+                std::fprintf(stderr, "talus npu: alloc small C failed: %s\n", err);
+                return false;
+            }
+            small_c_pool.push_back(c_id);
         }
         return true;
     }
@@ -1282,20 +1312,22 @@ bool PrefillNpu::StartSmallProj(
     const std::lock_guard lock(impl_->mutex);
     Impl& m = *impl_;
     if (m.KernelsForK(k_dim).empty()) return false;
+    // Never preempt or overwrite an active prefill NPU op (e.g. OverlapWorker during layer_yield);
+    // falling back to GPU keeps the prefill projection and its buffers/plan intact.
+    if (m.op_inflight.load(std::memory_order_acquire)) return false;
 
-    m.plan_scratch.clear();
+    m.small_plan_scratch.clear();
     int64_t npu_rows = 0;
-    if (!m.PlanGroups(t_n, k_dim, false, &m.plan_scratch, &npu_rows, 1) || m.plan_scratch.size() != 1) {
+    if (!m.PlanGroups(t_n, k_dim, false, &m.small_plan_scratch, &npu_rows, 1) || m.small_plan_scratch.size() != 1) {
         return false;
     }
-    if (!m.EnsureCapacity(1)) return false;
+    const GroupPlan gp = m.small_plan_scratch[0];
+    if (gp.kernel_rows > kSmallMaxTokens || !m.EnsureSmallCapacity()) return false;
 
-    if (m.op_inflight.exchange(false)) {
+    if (m.small_inflight.exchange(false)) {
         (void)talus_npu_wait(m.ctx, cs);
     }
-    m.cached_a_layer = -1;
-    m.cached_a_tn = 0;
-    m.cached_a_npu_rows = 0;
+    m.small_plan_valid = false;
 
     int32_t b_ids[kPoolSlices] = {};
     uint32_t vcols[kPoolSlices] = {};
@@ -1347,8 +1379,7 @@ bool PrefillNpu::StartSmallProj(
     }
     if (actual_slices == 0) return false;
 
-    const GroupPlan& gp = m.plan_scratch[0];
-    const int32_t a_id = m.a_bufs[0];
+    const int32_t a_id = m.small_a_buf;
     const bool reuse_a = reuse_act && m.cached_small_x == act_ptr && m.cached_small_tn == t_n && m.cached_small_k == k_dim;
     void* stage = talus_npu_stage_stream(m.ctx);
     if (!reuse_a) {
@@ -1363,6 +1394,7 @@ bool PrefillNpu::StartSmallProj(
             const size_t need = static_cast<size_t>(t_n) * k_dim;
             if (m.small_x_u16_elems < need || m.small_x_u16 == nullptr) {
                 if (m.small_x_u16) {
+                    (void)hipStreamSynchronize(static_cast<hipStream_t>(stage));
                     (void)hipFree(m.small_x_u16);
                     m.small_x_u16 = nullptr;
                     m.small_x_u16_elems = 0;
@@ -1382,7 +1414,7 @@ bool PrefillNpu::StartSmallProj(
 
     int32_t c_ids[kPoolSlices] = {};
     for (uint32_t s = 0; s < actual_slices; ++s) {
-        c_ids[s] = m.c_pool[s];
+        c_ids[s] = m.small_c_pool[s];
     }
     if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, reuse_a ? nullptr : stage, a_id, b_ids, c_ids,
                                 static_cast<int32_t>(actual_slices)) == 0) {
@@ -1390,9 +1422,9 @@ bool PrefillNpu::StartSmallProj(
         return false;
     }
 
-    m.op_inflight.store(true);
-    m.active_plan.swap(m.plan_scratch);
-    m.active_npu_rows = npu_rows;
+    m.small_inflight.store(true, std::memory_order_release);
+    m.small_active_plan = gp;
+    m.small_plan_valid = true;
     m.active_small_row0 = row0_start;
     m.active_small_slices = actual_slices;
     for (uint32_t s = 0; s < actual_slices; ++s) {
@@ -1405,12 +1437,13 @@ bool PrefillNpu::FinishSmallProj(void* cs, float* y_dev, uint32_t out_cols) {
     if (!impl_ || !impl_->ctx || y_dev == nullptr) return false;
     const std::lock_guard lock(impl_->mutex);
     Impl& m = *impl_;
-    m.op_inflight.store(false);
+    m.small_inflight.store(false, std::memory_order_release);
+    if (!m.small_plan_valid) return false;
+    const GroupPlan gp = m.small_active_plan;
+    m.small_plan_valid = false;
     if (talus_npu_wait(m.ctx, cs) == 0) return false;
-    if (m.active_plan.empty()) return false;
-    const GroupPlan& gp = m.active_plan[0];
     for (uint32_t s = 0; s < m.active_small_slices; ++s) {
-        const int32_t c_id = m.c_pool[s];
+        const int32_t c_id = m.small_c_pool[s];
         const uint32_t col0 = m.active_small_row0 + s * kNpuN;
         const uint32_t vc = m.active_small_valid_cols[s];
         talus_npu_decode_output(
