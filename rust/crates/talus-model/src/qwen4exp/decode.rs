@@ -128,6 +128,33 @@ fn npu_verify_slices(name: &str, default_slices: usize) -> usize {
         .unwrap_or(default_slices)
 }
 
+fn verify_row_chunks(
+    n: i32,
+    mut f: impl FnMut(i32, i32) -> Result<(), String>,
+) -> Result<(), String> {
+    fn cut(
+        base: i32,
+        m: i32,
+        f: &mut impl FnMut(i32, i32) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if m <= 8 {
+            return f(base, m);
+        }
+        let a = (m + 1) / 2;
+        if a <= 8 {
+            f(base, a)?;
+        } else {
+            cut(base, a, f)?;
+        }
+        if m - a <= 8 {
+            f(base + a, m - a)
+        } else {
+            cut(base + a, m - a, f)
+        }
+    }
+    cut(0, n, &mut f)
+}
+
 /// Piece 3 single-token decode state owned by `Qwen4ExpRustEngine`.
 #[derive(Clone, Debug)]
 pub struct Piece3Decode {
@@ -885,6 +912,112 @@ impl<'a> WindowRecorder<'a> {
             && self.rt.shared_native_bf16
     }
 
+    fn fused_gr_read_wide(
+        &self,
+        fa: &mut [TkP3GrArgs],
+        xn: *mut f32,
+        xn_row: i64,
+    ) -> Result<bool, String> {
+        let n = fa.len() as i32;
+        if n <= 8 {
+            let rc = ck!(
+                self,
+                (self.f.fused_gr_read_multi)(fa.as_ptr(), n as c_int, xn, self.cs)
+            );
+            return Ok(rc > 0);
+        }
+        for a in fa.iter_mut() {
+            a.q8_mixed = std::ptr::null_mut();
+            a.q8_cnt = std::ptr::null_mut();
+        }
+        verify_row_chunks(n, |c0, c| {
+            ck!(
+                self,
+                (self.f.fused_gr_read_multi)(
+                    fa.as_ptr().add(c0 as usize),
+                    c as c_int,
+                    pf(xn, c0 as i64 * xn_row),
+                    self.cs
+                )
+            );
+            Ok(())
+        })?;
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bf16_gemv_wide(
+        &self,
+        x: *const f32,
+        ldx: i64,
+        w: *const u16,
+        y: *mut f32,
+        ldy: i64,
+        n_in: i64,
+        n_out: i64,
+        n: i32,
+    ) -> Result<(), String> {
+        verify_row_chunks(n, |c0, c| {
+            ck!(
+                self,
+                (self.f.bf16_gemv_multi)(
+                    pc(x, c0 as i64 * ldx),
+                    ldx,
+                    w,
+                    pf(y, c0 as i64 * ldy),
+                    ldy,
+                    n_in,
+                    n_out,
+                    c as c_int,
+                    self.cs
+                )
+            );
+            Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bf16_gemv_aux_wide(
+        &self,
+        x: *const f32,
+        ldx: i64,
+        w: *const u16,
+        y: *mut f32,
+        ldy: i64,
+        n_in: i64,
+        n_out: i64,
+        n: i32,
+        w_aux: *const u16,
+        y_aux: *mut f32,
+        ldy_aux: i64,
+    ) -> Result<bool, String> {
+        let mut all_ok = true;
+        verify_row_chunks(n, |c0, c| {
+            let rc = ck!(
+                self,
+                (self.f.bf16_gemv_multi_aux)(
+                    pc(x, c0 as i64 * ldx),
+                    ldx,
+                    w,
+                    pf(y, c0 as i64 * ldy),
+                    ldy,
+                    n_in,
+                    n_out,
+                    c as c_int,
+                    w_aux,
+                    pf(y_aux, c0 as i64 * ldy_aux),
+                    ldy_aux,
+                    self.cs
+                )
+            );
+            if rc <= 0 {
+                all_ok = false;
+            }
+            Ok(())
+        })?;
+        Ok(all_ok)
+    }
+
     /// One group's hyper-connection read (`gr_read_group`): returns whether the read also wrote the consumer's q8_1.
     fn gr_read_group(
         &self,
@@ -930,16 +1063,7 @@ impl<'a> WindowRecorder<'a> {
                 }
             }
         }
-        let rc = ck!(
-            self,
-            (self.f.fused_gr_read_multi)(
-                fa.as_ptr(),
-                n as c_int,
-                pf(v.xn, tb * v.hc * v.n_embd),
-                self.cs
-            )
-        );
-        Ok(rc > 0)
+        self.fused_gr_read_wide(&mut fa, pf(v.xn, tb * v.hc * v.n_embd), v.hc * v.n_embd)
     }
 
     /// A native projection of the group's `xq_` columns (`mm`): the interleaved form where it applies.
@@ -1072,50 +1196,38 @@ impl<'a> WindowRecorder<'a> {
             && (v.ple_key_bf16 != 0 || nkey)
             && rt.ple_native_bf16;
         if ple_batch_kv {
-            ck!(
-                self,
-                (f.bf16_gemv_multi)(
+            self.bf16_gemv_wide(
+                pf(v.ple, tb * nn),
+                nn,
+                v.ple_w_key_bf16,
+                pf(v.xn, tb * hc * nn),
+                hc * nn,
+                nn,
+                hc * nn,
+                n,
+            )?;
+            self.bf16_gemv_wide(
+                pf(v.ple, tb * nn),
+                nn,
+                v.ple_w_value_bf16,
+                pf(v.z, tb * nn),
+                nn,
+                nn,
+                nn,
+                n,
+            )?;
+        } else if batched {
+            if !v.ple_w_key_bf16.is_null() {
+                self.bf16_gemv_wide(
                     pf(v.ple, tb * nn),
                     nn,
                     v.ple_w_key_bf16,
-                    pf(v.xn, tb * hc * nn),
-                    hc * nn,
+                    pf(v.ple_key, tb * hcd),
+                    hcd,
                     nn,
-                    hc * nn,
+                    hcd,
                     n,
-                    cs
-                )
-            );
-            ck!(
-                self,
-                (f.bf16_gemv_multi)(
-                    pf(v.ple, tb * nn),
-                    nn,
-                    v.ple_w_value_bf16,
-                    pf(v.z, tb * nn),
-                    nn,
-                    nn,
-                    nn,
-                    n,
-                    cs
-                )
-            );
-        } else if batched {
-            if !v.ple_w_key_bf16.is_null() {
-                ck!(
-                    self,
-                    (f.bf16_gemv_multi)(
-                        pf(v.ple, tb * nn),
-                        nn,
-                        v.ple_w_key_bf16,
-                        pf(v.ple_key, tb * hcd),
-                        hcd,
-                        nn,
-                        hcd,
-                        n,
-                        cs
-                    )
-                );
+                )?;
             } else {
                 ck!(
                     self,
@@ -1135,20 +1247,16 @@ impl<'a> WindowRecorder<'a> {
                     )
                 );
             }
-            ck!(
-                self,
-                (f.bf16_gemv_multi)(
-                    pf(v.ple, tb * nn),
-                    nn,
-                    v.ple_w_value_bf16,
-                    pf(v.ple_val, tb * nn),
-                    nn,
-                    nn,
-                    nn,
-                    n,
-                    cs
-                )
-            );
+            self.bf16_gemv_wide(
+                pf(v.ple, tb * nn),
+                nn,
+                v.ple_w_value_bf16,
+                pf(v.ple_val, tb * nn),
+                nn,
+                nn,
+                nn,
+                n,
+            )?;
         }
         let ple_post = ple_batch_kv && e.ple_post_env && v.batch_rec == 0;
         let multi_write = !ple_post && e.dec_batch && !e.no_multi_gr && n > 1;
@@ -1718,20 +1826,16 @@ impl<'a> WindowRecorder<'a> {
             None
         };
         if qb {
-            ck!(
-                self,
-                (f.bf16_gemv_multi)(
-                    pf(v.mixed, tb * nn),
-                    nn,
-                    w.idx_k,
-                    pf(idx_raw, tb * id),
-                    id,
-                    nn,
-                    id,
-                    n,
-                    cs
-                )
-            );
+            self.bf16_gemv_wide(
+                pf(v.mixed, tb * nn),
+                nn,
+                w.idx_k,
+                pf(idx_raw, tb * id),
+                id,
+                nn,
+                id,
+                n,
+            )?;
         } else {
             for t in tb..te {
                 ck!(
@@ -1986,20 +2090,16 @@ impl<'a> WindowRecorder<'a> {
                     (f.fwht256)(pf(v.qcur, tb * nh * hd), n as i64 * nh, cs)
                 );
             }
-            ck!(
-                self,
-                (f.bf16_gemv_multi)(
-                    pf(v.mixed, tb * nn),
-                    nn,
-                    w.idx_q,
-                    pf(v.qidx, tb * iq * id),
-                    iq * id,
-                    nn,
-                    iq * id,
-                    n,
-                    cs
-                )
-            );
+            self.bf16_gemv_wide(
+                pf(v.mixed, tb * nn),
+                nn,
+                w.idx_q,
+                pf(v.qidx, tb * iq * id),
+                iq * id,
+                nn,
+                iq * id,
+                n,
+            )?;
             norm_rope(
                 pf(v.qidx, tb * iq * id),
                 w.iq_norm,
@@ -2294,29 +2394,22 @@ impl<'a> WindowRecorder<'a> {
         let mut sg_ready = false;
         if e.dec_batch && n > 1 && !w.router.is_null() && rt.native_router && ne == 512 && k == 10 {
             if !w_sgi.is_null() {
-                sg_ready = ck!(
-                    self,
-                    (f.bf16_gemv_multi_aux)(
-                        xm,
-                        nn,
-                        w.router,
-                        pf(v.logits, tb * ne),
-                        ne,
-                        nn,
-                        ne,
-                        n,
-                        w_sgi,
-                        pf(v.sh_g, tb),
-                        1,
-                        cs
-                    )
-                ) > 0;
+                sg_ready = self.bf16_gemv_aux_wide(
+                    xm,
+                    nn,
+                    w.router,
+                    pf(v.logits, tb * ne),
+                    ne,
+                    nn,
+                    ne,
+                    n,
+                    w_sgi,
+                    pf(v.sh_g, tb),
+                    1,
+                )?;
             }
             if !sg_ready {
-                ck!(
-                    self,
-                    (f.bf16_gemv_multi)(xm, nn, w.router, pf(v.logits, tb * ne), ne, nn, ne, n, cs)
-                );
+                self.bf16_gemv_wide(xm, nn, w.router, pf(v.logits, tb * ne), ne, nn, ne, n)?;
             }
             ck!(
                 self,
@@ -2930,25 +3023,16 @@ impl<'a> WindowRecorder<'a> {
         };
         if mix_q8 {
             fill(false, true, std::ptr::null_mut());
-            ck!(
-                self,
-                (f.fused_gr_read_multi)(fa.as_ptr(), t_rows as c_int, v.xn, cs)
-            );
+            let _ = self.fused_gr_read_wide(&mut fa, v.xn, v.hc * nn)?;
         } else if self.fuse_head_gr {
             fill(true, false, v.head_inj);
-            ck!(
-                self,
-                (f.fused_gr_read_multi)(fa.as_ptr(), t_rows as c_int, v.xn, cs)
-            );
+            let _ = self.fused_gr_read_wide(&mut fa, v.xn, v.hc * nn)?;
         } else if e.head_mix_multi && head {
             if hw.forms_ok == 0 {
                 return Err("verify: the output_hc_* weights have the wrong engine forms".into());
             }
             fill(false, false, std::ptr::null_mut());
-            ck!(
-                self,
-                (f.fused_gr_read_multi)(fa.as_ptr(), t_rows as c_int, v.xn, cs)
-            );
+            let _ = self.fused_gr_read_wide(&mut fa, v.xn, v.hc * nn)?;
         } else {
             for t in 0..t_rows {
                 ck!(
