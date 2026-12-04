@@ -2962,23 +2962,24 @@ impl EngineBus {
                             }
                         } else if head == "BPP" || head == "BPADMIT" || head == "BPRESUME" {
                             // A resume returns to a stream that has already
-                            // crossed prefill - it decodes from restored
-                            // context, and the engine writes BPP lines again
-                            // only when the yield caught the prefill
-                            // mid-flight. So the prefill bar is BPP's and
-                            // BPADMIT's word: a resume earns prefill status
-                            // back on the first progress line rather than
-                            // asserting it. Both clocks stay where they were
-                            // set for BPRESUME too: the prefill base must
-                            // cover the restored tokens BPP recounts (a
-                            // re-based one read 140K restores as 80,000 t/s),
-                            // and the decode counts belong to the returning
-                            // stream as much as to the yielding one.
-                            if head == "BPRESUME" && st.prefilling {
-                                st.last_prompt_tps = st.prefill_sample();
-                            }
-                            st.prefilling = head != "BPRESUME";
-                            if head != "BPRESUME" {
+                            // crossed prefill (`decode_started_at.is_some()`) -
+                            // it decodes from restored context, and the engine
+                            // writes BPP lines again only when the yield caught
+                            // the prefill mid-flight.  By contrast, a fresh
+                            // `BPREFILL` (`decode_started_at.is_none()`) emits
+                            // `BPRESUME <slot> <resume>` before its first chunk
+                            // finishes, so it must keep `st.prefilling = true`
+                            // until `BPT`/`BPDONE` rather than flashing
+                            // `decoding, 0` while chunk 1 is still running.
+                            if head == "BPRESUME" {
+                                if st.decode_started_at.is_some() {
+                                    if st.prefilling {
+                                        st.last_prompt_tps = st.prefill_sample();
+                                    }
+                                    st.prefilling = false;
+                                }
+                            } else {
+                                st.prefilling = true;
                                 st.decode_started_at = None;
                             }
                             if head == "BPP" {
@@ -6681,5 +6682,27 @@ mod vrow_tests {
         feeder.push("BPDONE 0 200000 1000.0 5.0 length 0 200000");
         assert_eq!(bus.prefilling_count(), 0);
         assert!(!bus.has_long_prefill_after(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn bpresume_keeps_prefill_status_during_bprefill_first_chunk() {
+        let (bus, feeder) = EngineBus::manual(2);
+        {
+            let mut inner = bus.inner.lock().unwrap();
+            inner.slot[0].claimed = true;
+        }
+        bus.mark_slot_active(0, 219_688);
+        assert_eq!(bus.slot_live_telemetry()[0].status, "prefill");
+
+        // BPREFILL emits `BPRESUME <slot> <resume>` before its first `BPP`:
+        // the slot must stay in `prefill` rather than flashing `decoding`.
+        feeder.push("BPRESUME 0 0");
+        assert_eq!(bus.prefilling_count(), 1);
+        assert_eq!(bus.slot_live_telemetry()[0].status, "prefill");
+
+        // Once `BPT` / `BPDONE` arrives, it transitions to `decoding`.
+        feeder.push("BPT 0 42");
+        assert_eq!(bus.prefilling_count(), 0);
+        assert_eq!(bus.slot_live_telemetry()[0].status, "decoding");
     }
 }
