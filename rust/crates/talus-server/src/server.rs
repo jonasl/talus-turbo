@@ -3965,11 +3965,32 @@ const REASONING_CLOSE: &str = "\n</think>\n\n";
 /// that keeps writing its closer as body text earns a stream rejoin, not a
 /// loop; the counter spans the request's passes.
 const MAX_LITERAL_SWAPS: usize = 64;
-/// #1178: most stop-marker write-backs at a pass end. Once these are spent,
-/// the #1814 closer injection follows as the forced remedy; each write-back
-/// is a repair, each forced injection a continuation, and #1814's cap still
-/// bounds the passes either way.
-const MAX_MARKER_WRITES: usize = 2;
+/// #1178: at most one stop-marker write-back per reply, budgeted separately
+/// from `MAX_THINKING_CONTINUATIONS` so a write-back that still ends inside
+/// thinking immediately falls back to `#1814`'s forced `REASONING_CLOSE`.
+const MAX_MARKER_WRITES: usize = 1;
+
+fn reasoning_ends_with_closing_tag(events: &[Event]) -> bool {
+    let mut tail = String::new();
+    for ev in events.iter().rev() {
+        if ev.kind == EventKind::Reasoning {
+            tail.insert_str(0, &ev.text);
+            if tail.len() >= 32 {
+                break;
+            }
+        }
+    }
+    let trimmed = tail.trim_end();
+    [
+        concat!("</tool", "_call>"),
+        "</invoke>",
+        "</function>",
+        concat!("</paramet", "er>"),
+        crate::frontend::THINK_CLOSE,
+    ]
+    .iter()
+    .any(|tag| trimmed.ends_with(tag))
+}
 
 struct ChatRunOutput {
     events: Vec<Event>,
@@ -4161,10 +4182,9 @@ where
     let mut pass_tokens: Vec<u32> = Vec::new();
     let mut pass_req = gen_req.clone();
     let mut continuations = 0usize;
-    let mut end_passes = 0usize;
     let mut ended_inside_thinking_events = 0u64;
     // #1840/#1178/#1886 repair state: swaps count across the request's passes,
-    // write-backs share the end-of-pass cap with #1814's forced continuations.
+    // while `marker_writes` is budgeted independently from `continuations`.
     let mut guard_swaps = 0usize;
     let mut swapped_in_fence = false;
     let mut marker_writes = 0usize;
@@ -4447,16 +4467,18 @@ where
                     "talus: the reply ended inside its thinking with no answer ({out_tokens} tokens generated): nothing to rescue (#1814)"
                 );
         }
-        // Where the request goes next: if EOS stopped inside an open code span
-        // inside reasoning (#1178/#1886), write the stop marker's text back as
-        // plain BPE tokens and keep thinking open; otherwise close thinking once
-        // via #1814's `REASONING_CLOSE` so the model answers or calls a tool.
-        if ended_in_thinking && end_passes < MAX_THINKING_CONTINUATIONS {
+        // Where the request goes next: if EOS stopped inside an active fence
+        // or same-line inline code span (#1178/#1886) and not after a structural
+        // closing tag, write the stop marker's text back once and keep thinking
+        // open; otherwise fall back to #1814's `REASONING_CLOSE` so the model
+        // answers or calls a tool.
+        if ended_in_thinking {
             let mut wrote_back = false;
             if think_repair
                 && marker_writes < MAX_MARKER_WRITES
                 && matches!(parser.state, ParserState::Reasoning)
-                && parser.in_code()
+                && (parser.in_fence() || parser.in_line_code())
+                && !reasoning_ends_with_closing_tag(&all_events)
             {
                 if let Some(id) = timings.stop_token_id {
                     let marker_text = state.tokenizer.decode(&[id]);
@@ -4467,7 +4489,6 @@ where
                             && prep.max_new.saturating_sub(all_gen_tokens.len()) > tail.len()
                         {
                             marker_writes += 1;
-                            end_passes += 1;
                             wrote_back = true;
                             carry = Some(Carry::WriteBack {
                                 tail,
@@ -4477,11 +4498,10 @@ where
                     }
                 }
             }
-            if !wrote_back {
+            if !wrote_back && continuations < MAX_THINKING_CONTINUATIONS {
                 let extra_len = state.tokenizer.encode(REASONING_CLOSE, true).len();
                 if prep.max_new.saturating_sub(all_gen_tokens.len()) > extra_len {
                     continuations += 1;
-                    end_passes += 1;
                     carry = Some(Carry::Forced);
                 }
             }

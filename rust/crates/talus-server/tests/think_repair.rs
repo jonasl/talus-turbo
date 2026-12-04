@@ -435,3 +435,55 @@ fn earlier_backtick_and_forgotten_fence_do_not_trap_think_close() {
         .clone();
     assert_eq!(totals_f.get_u64("think_repair_swaps"), Some(1), "{mraw_f}");
 }
+
+/// If `WriteBack` fires once and the model still emits `<|im_end|>`, it must
+/// never emit `<|im_end|><|im_end|>` or lock out `Carry::Forced`, and EOS
+/// right after a closing XML tag skips `WriteBack` straight to `Carry::Forced`.
+#[test]
+fn writeback_never_repeats_or_starves_forced_continuation() {
+    // 1. Same-line inline backtick triggers 1 write-back, then immediately falls
+    // back to Forced when Pass 2 also ends on `<|im_end|>`.
+    let srv = start(
+        true,
+        vec![
+            "Marker: `<|im_end|>".to_string(),
+            "<|im_end|>".to_string(),
+            "The answer is 42.".to_string(),
+        ],
+    );
+    let (code, body) = http(srv.port(), THINKING);
+    assert_eq!(code, 200, "{body:?}");
+    assert_eq!(message(&body, "content"), "The answer is 42.", "{body:?}");
+    assert_eq!(
+        body.get_usize("thinking_continuations"),
+        Some(1),
+        "{body:?}"
+    );
+    let reasoning = message(&body, "reasoning_content");
+    assert_eq!(
+        reasoning.matches("<|im_end|>").count(),
+        1,
+        "write-back duplicated <|im_end|>: {reasoning:?}"
+    );
+
+    // 2. Unclosed fence + `</invoke><|im_end|>` skips WriteBack and uses Forced.
+    let srv2 = start(
+        true,
+        vec![
+            "```c\n#if X\n</invoke><|im_end|>".to_string(),
+            "The answer is 42.".to_string(),
+        ],
+    );
+    let (code, body2) = http(srv2.port(), THINKING);
+    assert_eq!(code, 200, "{body2:?}");
+    assert_eq!(message(&body2, "content"), "The answer is 42.", "{body2:?}");
+    assert_eq!(
+        body2.get_usize("thinking_continuations"),
+        Some(1),
+        "{body2:?}"
+    );
+    assert!(
+        !message(&body2, "reasoning_content").contains("<|im_end|>"),
+        "write-back fired after </invoke>: {body2:?}"
+    );
+}
