@@ -11,14 +11,18 @@
 //! its scale, Q5_1, Q8_0, Q4_0, BF16), so the floats handed to the PLE block are the same bits.
 //!
 //! The C++ `PleTable` adopts a handle to this object (`PleTable::adopt_rust`, `qwen4exp-r1` lines in ngram.cpp) and
-//! forwards every method. Like the C++ table it is not internally synchronized: one thread at a time asks for rows.
+//! forwards every method. Internal locking (`RwLock` on the open backing, dedicated mutexes for prefetch slots and
+//! single-token flight) allows prefill (`PleWorker`) and overlapped batch decode (`OverlapWorker`) to share the table
+//! concurrently without blocking large chunk reads or racing on prefetch state.
 
 #![allow(clippy::missing_safety_doc)]
 
 use core::ffi::{c_int, c_void};
-use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -1239,31 +1243,45 @@ pub struct PleIoOptions {
 
 const MAX_PREFETCH: usize = 16;
 
-struct TableInner {
+struct IoBacking {
     file: Option<talus_gguf::GgufFile>,
     data: *const u8,
     n_rows: u64,
     fmt: &'static PleFormat,
-    bytes_read: u64,
     mmap_mode: bool,
     reader: PleReader,
-    ticket: u32,
-    pending: bool,
     locked: bool,
     lock_range: (usize, usize),
-    rows: [u32; PLE_N_HEADS],
-    raw: Vec<u8>,
-    n_prefetch: usize,
-    prefetch_tickets: [u32; MAX_PREFETCH],
-    prefetch_keys: [[u32; PLE_N_HEADS]; MAX_PREFETCH],
-    prefetch_raw: Vec<u8>,
     scale: f32,
     rb: u32,
 }
 
+impl IoBacking {
+    fn decode(&self, row: &[u8], out160: &mut [f32]) {
+        (self.fmt.dequant)(row, self.scale, out160);
+    }
+}
+
+struct PrefetchState {
+    n_prefetch: usize,
+    prefetch_tickets: [u32; MAX_PREFETCH],
+    prefetch_keys: [[u32; PLE_N_HEADS]; MAX_PREFETCH],
+    prefetch_raw: Vec<u8>,
+}
+
+struct SingleFlightState {
+    ticket: u32,
+    pending: bool,
+    rows: [u32; PLE_N_HEADS],
+    raw: Vec<u8>,
+}
+
 /// `strata::kernels::PleTable`.
 pub struct PleTable {
-    t: UnsafeCell<TableInner>,
+    backing: RwLock<IoBacking>,
+    prefetch: Mutex<PrefetchState>,
+    single: Mutex<SingleFlightState>,
+    bytes_read: AtomicU64,
     pin_aux: Option<unsafe extern "C" fn()>,
     prefetch_enabled: Option<unsafe extern "C" fn() -> c_int>,
 }
@@ -1277,35 +1295,42 @@ impl PleTable {
         prefetch_enabled: Option<unsafe extern "C" fn() -> c_int>,
     ) -> Self {
         Self {
-            t: UnsafeCell::new(TableInner {
+            backing: RwLock::new(IoBacking {
                 file: None,
                 data: std::ptr::null(),
                 n_rows: 0,
                 fmt: &PLE_FORMATS[0],
-                bytes_read: 0,
                 mmap_mode: true,
                 reader: PleReader::new(),
-                ticket: 0,
-                pending: false,
                 locked: false,
                 lock_range: (0, 0),
-                rows: [0; PLE_N_HEADS],
-                raw: vec![0; PLE_N_HEADS * PLE_ROW_BYTES_MAX],
+                scale: 1.0,
+                rb: PLE_ROW_BYTES,
+            }),
+            prefetch: Mutex::new(PrefetchState {
                 n_prefetch: 0,
                 prefetch_tickets: [0; MAX_PREFETCH],
                 prefetch_keys: [[0; PLE_N_HEADS]; MAX_PREFETCH],
                 prefetch_raw: vec![0; MAX_PREFETCH * PLE_N_HEADS * PLE_ROW_BYTES_MAX],
-                scale: 1.0,
-                rb: PLE_ROW_BYTES,
             }),
+            single: Mutex::new(SingleFlightState {
+                ticket: 0,
+                pending: false,
+                rows: [0; PLE_N_HEADS],
+                raw: vec![0; PLE_N_HEADS * PLE_ROW_BYTES_MAX],
+            }),
+            bytes_read: AtomicU64::new(0),
             pin_aux,
             prefetch_enabled,
         }
     }
 
-    #[allow(clippy::mut_from_ref)]
-    fn m(&self) -> &mut TableInner {
-        unsafe { &mut *self.t.get() }
+    fn rd(&self) -> RwLockReadGuard<'_, IoBacking> {
+        self.backing.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wr(&self) -> RwLockWriteGuard<'_, IoBacking> {
+        self.backing.write().unwrap_or_else(|e| e.into_inner())
     }
 
     fn ple_prefetch(&self) -> bool {
@@ -1314,9 +1339,33 @@ impl PleTable {
             .unwrap_or(true)
     }
 
+    fn close_locked(&self, b: &mut IoBacking) {
+        self.drain_prefetches_with(&b.reader);
+        b.reader.close();
+        {
+            let mut s = lk(&self.single);
+            s.pending = false;
+            s.ticket = 0;
+        }
+        if b.locked {
+            unsafe {
+                let _ = munlock(b.lock_range.0 as *const c_void, b.lock_range.1);
+            }
+        }
+        b.locked = false;
+        b.mmap_mode = true;
+        b.file = None;
+        b.data = std::ptr::null();
+        b.n_rows = 0;
+        b.rb = PLE_ROW_BYTES;
+        b.fmt = &PLE_FORMATS[0];
+        b.scale = 1.0;
+        self.bytes_read.store(0, Ordering::Relaxed);
+    }
+
     pub fn open(&self, path: &str, io: &PleIoOptions) -> Result<(), String> {
-        self.close();
-        let m = self.m();
+        let mut b = self.wr();
+        self.close_locked(&mut b);
         let file = talus_gguf::GgufFile::open(path).map_err(|e| e.to_string())?;
         let Some(t) = file.find_tensor("per_layer_token_embd.weight").cloned() else {
             return Err(format!("per_layer_token_embd.weight is not in {path}"));
@@ -1366,14 +1415,14 @@ impl PleTable {
             }
             return Err(err);
         }
-        m.fmt = fmt;
-        m.rb = rb;
-        m.scale = scale;
-        m.n_rows = n_rows;
+        b.fmt = fmt;
+        b.rb = rb;
+        b.scale = scale;
+        b.n_rows = n_rows;
         if !io.mmap {
             let table_offset = file.data_start() + t.offset;
             drop(file);
-            m.reader.open(
+            b.reader.open(
                 path,
                 table_offset,
                 n_rows,
@@ -1383,9 +1432,9 @@ impl PleTable {
                 rb,
                 self.pin_aux,
             )?;
-            m.reader
+            b.reader
                 .set_keepalive(io.keepalive_ms, io.keepalive_window_s);
-            m.mmap_mode = false;
+            b.mmap_mode = false;
             return Ok(());
         }
         let data = unsafe {
@@ -1393,8 +1442,8 @@ impl PleTable {
                 .as_ptr()
                 .add((file.data_start() + t.offset) as usize)
         };
-        m.data = data;
-        m.file = Some(file);
+        b.data = data;
+        b.file = Some(file);
         if io.lock {
             let a0 = data as usize & !(PAGE as usize - 1);
             let a1 = data as usize + need as usize;
@@ -1425,8 +1474,8 @@ impl PleTable {
                 }
             });
             if unsafe { mlock(a0 as *const c_void, a1 - a0) } == 0 {
-                m.locked = true;
-                m.lock_range = (a0, a1 - a0);
+                b.locked = true;
+                b.lock_range = (a0, a1 - a0);
             } else {
                 eprintln!(
                     "talus: PLE table mlock failed ({}; raise `ulimit -l`): its pages stay faulted in but may be reclaimed",
@@ -1434,147 +1483,145 @@ impl PleTable {
                 );
             }
         }
-        m.mmap_mode = true;
+        b.mmap_mode = true;
         Ok(())
     }
 
-    pub fn wait_prefetches(&self) {
-        let m = self.m();
-        if m.n_prefetch == 0 {
+    fn drain_prefetches_with(&self, reader: &PleReader) {
+        let mut p = lk(&self.prefetch);
+        if p.n_prefetch == 0 {
             return;
         }
-        for i in 0..m.n_prefetch {
-            let _ = m.reader.collect(m.prefetch_tickets[i]);
+        for i in 0..p.n_prefetch {
+            let _ = reader.collect(p.prefetch_tickets[i]);
         }
-        m.n_prefetch = 0;
+        p.n_prefetch = 0;
+    }
+
+    pub fn wait_prefetches(&self) {
+        let b = self.rd();
+        self.drain_prefetches_with(&b.reader);
     }
 
     pub fn prefetch_rows(&self, rows16: &[u32; PLE_N_HEADS]) {
-        let m = self.m();
-        if !m.mmap_mode && m.reader.is_open() {
-            if m.prefetch_keys[..m.n_prefetch].iter().any(|k| k == rows16) {
+        let b = self.rd();
+        if !b.mmap_mode && b.reader.is_open() {
+            let mut p = lk(&self.prefetch);
+            if p.prefetch_keys[..p.n_prefetch].iter().any(|k| k == rows16) {
                 return;
             }
-            if m.n_prefetch >= MAX_PREFETCH {
-                self.wait_prefetches();
+            if p.n_prefetch >= MAX_PREFETCH {
+                for i in 0..p.n_prefetch {
+                    let _ = b.reader.collect(p.prefetch_tickets[i]);
+                }
+                p.n_prefetch = 0;
             }
-            let m = self.m();
-            let slot = m.n_prefetch;
-            m.n_prefetch += 1;
-            m.prefetch_keys[slot] = *rows16;
+            let slot = p.n_prefetch;
             let raw = unsafe {
-                m.prefetch_raw
+                p.prefetch_raw
                     .as_mut_ptr()
                     .add(slot * PLE_N_HEADS * PLE_ROW_BYTES_MAX)
             };
-            m.prefetch_tickets[slot] = unsafe { m.reader.issue(&m.prefetch_keys[slot], raw) };
+            let ticket = unsafe { b.reader.issue(rows16, raw) };
+            p.prefetch_keys[slot] = *rows16;
+            p.prefetch_tickets[slot] = ticket;
+            p.n_prefetch = slot + 1;
         }
     }
 
     pub fn close(&self) {
-        self.wait_prefetches();
-        let m = self.m();
-        m.reader.close();
-        m.pending = false;
-        if m.locked {
-            unsafe {
-                let _ = munlock(m.lock_range.0 as *const c_void, m.lock_range.1);
-            }
-        }
-        m.locked = false;
-        m.mmap_mode = true;
-        m.file = None;
-        m.data = std::ptr::null();
-        m.n_rows = 0;
-        m.rb = PLE_ROW_BYTES;
-        m.fmt = &PLE_FORMATS[0];
-        m.scale = 1.0;
-        m.bytes_read = 0;
+        let mut b = self.wr();
+        self.close_locked(&mut b);
     }
 
     pub fn is_open(&self) -> bool {
-        let m = self.m();
-        !m.data.is_null() || m.reader.is_open()
+        let b = self.rd();
+        !b.data.is_null() || b.reader.is_open()
     }
     pub fn locked(&self) -> bool {
-        self.m().locked
+        self.rd().locked
     }
     pub fn format_index(&self) -> u32 {
-        self.m().fmt.index
+        self.rd().fmt.index
     }
     pub fn mmap_mode(&self) -> bool {
-        self.m().mmap_mode
+        self.rd().mmap_mode
     }
     pub fn rows(&self) -> u64 {
-        self.m().n_rows
+        self.rd().n_rows
     }
     pub fn bytes_read(&self) -> u64 {
-        self.m().bytes_read
+        self.bytes_read.load(Ordering::Relaxed)
     }
 
-    fn decode(&self, row: &[u8], out160: &mut [f32]) {
-        let m = self.m();
-        (m.fmt.dequant)(row, m.scale, out160);
-    }
-
-    pub fn read_row(&self, row: u32, out160: &mut [f32]) {
-        let m = self.m();
-        let rb = m.rb as usize;
-        if !m.mmap_mode && m.reader.is_open() {
+    fn read_row_with(&self, b: &IoBacking, row: u32, out160: &mut [f32]) {
+        let rb = b.rb as usize;
+        if !b.mmap_mode && b.reader.is_open() {
             let mut raw = [0u8; PLE_ROW_BYTES_MAX];
-            let t = unsafe { m.reader.issue(&[row], raw.as_mut_ptr()) };
-            if m.reader.collect(t).is_err() {
+            let t = unsafe { b.reader.issue(&[row], raw.as_mut_ptr()) };
+            if b.reader.collect(t).is_err() {
                 out160[..PLE_HEAD_DIM].fill(0.0);
                 return;
             }
-            self.decode(&raw[..rb], out160);
-            self.m().bytes_read += rb as u64;
+            b.decode(&raw[..rb], out160);
+            self.bytes_read.fetch_add(rb as u64, Ordering::Relaxed);
             return;
         }
-        if m.data.is_null() || row as u64 >= m.n_rows {
+        if b.data.is_null() || row as u64 >= b.n_rows {
             out160[..PLE_HEAD_DIM].fill(0.0);
             return;
         }
-        let s = unsafe { std::slice::from_raw_parts(m.data.add(row as usize * rb), rb) };
-        self.decode(s, out160);
-        self.m().bytes_read += rb as u64;
+        let s = unsafe { std::slice::from_raw_parts(b.data.add(row as usize * rb), rb) };
+        b.decode(s, out160);
+        self.bytes_read.fetch_add(rb as u64, Ordering::Relaxed);
+    }
+
+    pub fn read_row(&self, row: u32, out160: &mut [f32]) {
+        let b = self.rd();
+        self.read_row_with(&b, row, out160);
     }
 
     pub fn issue(&self, rows16: &[u32; PLE_N_HEADS]) -> bool {
-        self.wait_prefetches();
-        let m = self.m();
-        m.rows = *rows16;
-        if !m.mmap_mode {
-            if m.pending {
+        let b = self.rd();
+        self.drain_prefetches_with(&b.reader);
+        let mut s = lk(&self.single);
+        s.rows = *rows16;
+        if !b.mmap_mode {
+            if s.pending {
                 return false;
             }
-            m.ticket = unsafe { m.reader.issue(&m.rows, m.raw.as_mut_ptr()) };
-            m.pending = true;
+            let raw = s.raw.as_mut_ptr();
+            s.ticket = unsafe { b.reader.issue(rows16, raw) };
+            s.pending = true;
             return true;
         }
-        m.pending = true;
+        s.pending = true;
         true
     }
 
     pub fn collect(&self, out2560: &mut [f32]) -> Result<(), String> {
-        let m = self.m();
-        if !m.pending {
+        let b = self.rd();
+        let mut s = lk(&self.single);
+        if !s.pending {
             return Err("PleTable::collect without issue".into());
         }
-        m.pending = false;
-        let rb = m.rb as usize;
-        if !m.mmap_mode {
-            m.reader.collect(m.ticket)?;
+        s.pending = false;
+        let rb = b.rb as usize;
+        if !b.mmap_mode {
+            b.reader.collect(s.ticket)?;
             for h in 0..PLE_N_HEADS {
-                let row = &self.m().raw[h * rb..(h + 1) * rb];
-                self.decode(row, &mut out2560[h * PLE_HEAD_DIM..(h + 1) * PLE_HEAD_DIM]);
+                let row = &s.raw[h * rb..(h + 1) * rb];
+                b.decode(row, &mut out2560[h * PLE_HEAD_DIM..(h + 1) * PLE_HEAD_DIM]);
             }
-            self.m().bytes_read += (PLE_N_HEADS * rb) as u64;
+            self.bytes_read
+                .fetch_add((PLE_N_HEADS * rb) as u64, Ordering::Relaxed);
             return Ok(());
         }
-        let rows = m.rows;
+        let rows = s.rows;
+        drop(s);
         for h in 0..PLE_N_HEADS {
-            self.read_row(
+            self.read_row_with(
+                &b,
                 rows[h],
                 &mut out2560[h * PLE_HEAD_DIM..(h + 1) * PLE_HEAD_DIM],
             );
@@ -1588,74 +1635,84 @@ impl PleTable {
         n_tokens: usize,
         out: &mut [f32],
     ) -> Result<(), String> {
-        let m = self.m();
-        if m.pending {
+        let b = self.rd();
+        if lk(&self.single).pending {
             return Err("PleTable::gather_batch while a token is in flight".into());
         }
         let n = n_tokens * PLE_N_HEADS;
-        let rb = m.rb as usize;
-        if !m.mmap_mode {
-            if m.n_prefetch > 0 {
-                let mut match_slot = vec![-1isize; n_tokens];
-                let mut n_matched = 0usize;
-                for t in 0..n_tokens {
-                    let key = &rows[t * PLE_N_HEADS..(t + 1) * PLE_N_HEADS];
-                    if let Some(p) = (0..m.n_prefetch).find(|&p| m.prefetch_keys[p][..] == *key) {
-                        match_slot[t] = p as isize;
-                        n_matched += 1;
-                    }
-                }
-                self.wait_prefetches();
-                if n_matched > 0 {
-                    let m = self.m();
-                    for (t, &slot) in match_slot.iter().enumerate() {
-                        if slot < 0 {
-                            continue;
-                        }
-                        let p = slot as usize;
-                        for h in 0..PLE_N_HEADS {
-                            let at = p * PLE_N_HEADS * PLE_ROW_BYTES_MAX + h * rb;
-                            let row = &m.prefetch_raw[at..at + rb];
-                            let o = (t * PLE_N_HEADS + h) * PLE_HEAD_DIM;
-                            self.decode(row, &mut out[o..o + PLE_HEAD_DIM]);
+        let rb = b.rb as usize;
+        if !b.mmap_mode {
+            let mut match_slot = Vec::new();
+            let mut n_matched = 0usize;
+            {
+                let mut p = lk(&self.prefetch);
+                if p.n_prefetch > 0 {
+                    match_slot.resize(n_tokens, -1isize);
+                    for t in 0..n_tokens {
+                        let key = &rows[t * PLE_N_HEADS..(t + 1) * PLE_N_HEADS];
+                        if let Some(slot) =
+                            (0..p.n_prefetch).find(|&slot| p.prefetch_keys[slot][..] == *key)
+                        {
+                            match_slot[t] = slot as isize;
+                            n_matched += 1;
                         }
                     }
-                    m.bytes_read += (n_matched * PLE_N_HEADS * rb) as u64;
-                    if n_matched == n_tokens {
-                        return Ok(());
+                    for i in 0..p.n_prefetch {
+                        let _ = b.reader.collect(p.prefetch_tickets[i]);
                     }
-                    let n_miss = n_tokens - n_matched;
-                    let miss_rows_n = n_miss * PLE_N_HEADS;
-                    let mut miss_rows = Vec::with_capacity(miss_rows_n);
-                    let mut miss_toks = Vec::with_capacity(n_miss);
-                    for (t, &slot) in match_slot.iter().enumerate() {
-                        if slot >= 0 {
-                            continue;
-                        }
-                        miss_toks.push(t);
-                        miss_rows.extend_from_slice(&rows[t * PLE_N_HEADS..(t + 1) * PLE_N_HEADS]);
-                    }
-                    let mut raw = vec![0u8; miss_rows_n * rb];
-                    let ticket = unsafe { m.reader.issue(&miss_rows, raw.as_mut_ptr()) };
-                    m.reader.collect(ticket)?;
-                    for (k, &t) in miss_toks.iter().enumerate() {
-                        for h in 0..PLE_N_HEADS {
-                            let at = (k * PLE_N_HEADS + h) * rb;
-                            let o = (t * PLE_N_HEADS + h) * PLE_HEAD_DIM;
-                            self.decode(&raw[at..at + rb], &mut out[o..o + PLE_HEAD_DIM]);
+                    p.n_prefetch = 0;
+                    if n_matched > 0 {
+                        for (t, &slot) in match_slot.iter().enumerate() {
+                            if slot < 0 {
+                                continue;
+                            }
+                            let slot = slot as usize;
+                            for h in 0..PLE_N_HEADS {
+                                let at = slot * PLE_N_HEADS * PLE_ROW_BYTES_MAX + h * rb;
+                                let row = &p.prefetch_raw[at..at + rb];
+                                let o = (t * PLE_N_HEADS + h) * PLE_HEAD_DIM;
+                                b.decode(row, &mut out[o..o + PLE_HEAD_DIM]);
+                            }
                         }
                     }
-                    self.m().bytes_read += (miss_rows_n * rb) as u64;
-                    return Ok(());
                 }
             }
-            self.wait_prefetches();
-            let m = self.m();
+            if n_matched > 0 {
+                self.bytes_read
+                    .fetch_add((n_matched * PLE_N_HEADS * rb) as u64, Ordering::Relaxed);
+                if n_matched == n_tokens {
+                    return Ok(());
+                }
+                let n_miss = n_tokens - n_matched;
+                let miss_rows_n = n_miss * PLE_N_HEADS;
+                let mut miss_rows = Vec::with_capacity(miss_rows_n);
+                let mut miss_toks = Vec::with_capacity(n_miss);
+                for (t, &slot) in match_slot.iter().enumerate() {
+                    if slot >= 0 {
+                        continue;
+                    }
+                    miss_toks.push(t);
+                    miss_rows.extend_from_slice(&rows[t * PLE_N_HEADS..(t + 1) * PLE_N_HEADS]);
+                }
+                let mut raw = vec![0u8; miss_rows_n * rb];
+                let ticket = unsafe { b.reader.issue(&miss_rows, raw.as_mut_ptr()) };
+                b.reader.collect(ticket)?;
+                for (k, &t) in miss_toks.iter().enumerate() {
+                    for h in 0..PLE_N_HEADS {
+                        let at = (k * PLE_N_HEADS + h) * rb;
+                        let o = (t * PLE_N_HEADS + h) * PLE_HEAD_DIM;
+                        b.decode(&raw[at..at + rb], &mut out[o..o + PLE_HEAD_DIM]);
+                    }
+                }
+                self.bytes_read
+                    .fetch_add((miss_rows_n * rb) as u64, Ordering::Relaxed);
+                return Ok(());
+            }
             let mut raw = vec![0u8; n * rb];
-            let ticket = unsafe { m.reader.issue(&rows[..n], raw.as_mut_ptr()) };
-            m.reader.collect(ticket)?;
-            let dequant = m.fmt.dequant;
-            let scale = m.scale;
+            let ticket = unsafe { b.reader.issue(&rows[..n], raw.as_mut_ptr()) };
+            b.reader.collect(ticket)?;
+            let dequant = b.fmt.dequant;
+            let scale = b.scale;
             if n >= 2048 {
                 let nth = std::thread::available_parallelism()
                     .map(|p| p.get())
@@ -1685,7 +1742,8 @@ impl PleTable {
                             });
                         }
                     });
-                    self.m().bytes_read += (n * rb) as u64;
+                    self.bytes_read
+                        .fetch_add((n * rb) as u64, Ordering::Relaxed);
                     return Ok(());
                 }
             }
@@ -1696,19 +1754,20 @@ impl PleTable {
                     &mut out[i * PLE_HEAD_DIM..(i + 1) * PLE_HEAD_DIM],
                 );
             }
-            self.m().bytes_read += (n * rb) as u64;
+            self.bytes_read
+                .fetch_add((n * rb) as u64, Ordering::Relaxed);
             return Ok(());
         }
-        self.wait_prefetches();
+        self.drain_prefetches_with(&b.reader);
         const WIN: usize = 4096;
-        let data = m.data;
-        let n_rows = m.n_rows;
+        let data = b.data;
+        let n_rows = b.n_rows;
         let hint_on = self.ple_prefetch();
-        let hint = |a: usize, b: usize| {
+        let hint = |a: usize, c: usize| {
             if data.is_null() || !hint_on {
                 return;
             }
-            for &r in &rows[a..b] {
+            for &r in &rows[a..c] {
                 if r as u64 >= n_rows {
                     continue;
                 }
@@ -1727,7 +1786,11 @@ impl PleTable {
             }
             let e = n.min(w + WIN);
             for i in w..e {
-                self.read_row(rows[i], &mut out[i * PLE_HEAD_DIM..(i + 1) * PLE_HEAD_DIM]);
+                self.read_row_with(
+                    &b,
+                    rows[i],
+                    &mut out[i * PLE_HEAD_DIM..(i + 1) * PLE_HEAD_DIM],
+                );
             }
             w += WIN;
         }
@@ -1735,15 +1798,15 @@ impl PleTable {
     }
 
     pub fn set_injected_delay_us(&self, us: f64) {
-        self.m().reader.set_injected_delay_us(us);
+        self.rd().reader.set_injected_delay_us(us);
     }
 
     pub fn io_report(&self) -> String {
-        let m = self.m();
-        if m.mmap_mode || !m.reader.is_open() {
+        let b = self.rd();
+        if b.mmap_mode || !b.reader.is_open() {
             return String::new();
         }
-        let s = m.reader.snapshot();
+        let s = b.reader.snapshot();
         let mut out = format!(
             "ple io: {} rows, {:.1}% row-cache hits, {} SSD reads ({:.1} MB), read p50 {:.0} us p99 {:.0} us, blocked \
              {:.3} ms total (submit {:.3} ms), cache {}/{} rows",
@@ -1755,8 +1818,8 @@ impl PleTable {
             s.percentile(0.99),
             s.wait_us / 1000.0,
             s.submit_us / 1000.0,
-            m.reader.cache_size(),
-            m.reader.cache_capacity()
+            b.reader.cache_size(),
+            b.reader.cache_capacity()
         );
         if s.keepalive_reads > 0 {
             out.push_str(&format!(
@@ -1769,7 +1832,8 @@ impl PleTable {
     }
 
     pub fn gather(&self, rows16: &[u32; PLE_N_HEADS], out2560: &mut [f32]) {
-        if !self.m().mmap_mode {
+        let mmap_mode = self.mmap_mode();
+        if !mmap_mode {
             let ok = self.issue(rows16);
             let r = if ok {
                 self.collect(out2560)
@@ -1789,8 +1853,10 @@ impl PleTable {
             }
             return;
         }
+        let b = self.rd();
         for h in 0..PLE_N_HEADS {
-            self.read_row(
+            self.read_row_with(
+                &b,
                 rows16[h],
                 &mut out2560[h * PLE_HEAD_DIM..(h + 1) * PLE_HEAD_DIM],
             );
@@ -1858,21 +1924,24 @@ mod tests {
     fn gather_batch_hits_rotated_prefetch_slots() {
         let pt = PleTable::new(None, None);
         {
-            let m = pt.m();
-            m.mmap_mode = false;
-            m.fmt = &PLE_FORMATS[0]; // IQ4_NL
-            m.rb = 90;
-            m.n_prefetch = 2;
-            for p in 0..2 {
+            let mut b = pt.wr();
+            b.mmap_mode = false;
+            b.fmt = &PLE_FORMATS[0]; // IQ4_NL
+            b.rb = 90;
+        }
+        {
+            let mut p = lk(&pt.prefetch);
+            p.n_prefetch = 2;
+            for slot in 0..2 {
                 for h in 0..PLE_N_HEADS {
-                    m.prefetch_keys[p][h] = (p as u32 + 1) * 100 + h as u32;
-                    let at = p * PLE_N_HEADS * PLE_ROW_BYTES_MAX + h * 90;
-                    for b in 0..5 {
-                        m.prefetch_raw[at + b * 18] = 0x00;
-                        m.prefetch_raw[at + b * 18 + 1] = 0x3c; // d = 1.0
-                        let code = if p == 0 { 0x88 } else { 0x99 };
+                    p.prefetch_keys[slot][h] = (slot as u32 + 1) * 100 + h as u32;
+                    let at = slot * PLE_N_HEADS * PLE_ROW_BYTES_MAX + h * 90;
+                    for blk in 0..5 {
+                        p.prefetch_raw[at + blk * 18] = 0x00;
+                        p.prefetch_raw[at + blk * 18 + 1] = 0x3c; // d = 1.0
+                        let code = if slot == 0 { 0x88 } else { 0x99 };
                         for j in 0..16 {
-                            m.prefetch_raw[at + b * 18 + 2 + j] = code;
+                            p.prefetch_raw[at + blk * 18 + 2 + j] = code;
                         }
                     }
                 }
@@ -1888,5 +1957,45 @@ mod tests {
         pt.gather_batch(&rows, 2, &mut out).unwrap();
         assert_eq!(out[0], 13.0); // code 9 -> kIq4Nl[9] = 13
         assert_eq!(out[PLE_N_HEADS * PLE_HEAD_DIM], 1.0); // code 8 -> kIq4Nl[8] = 1
+    }
+
+    #[test]
+    fn concurrent_prefetch_and_gather_batch_do_not_overflow_or_race() {
+        let pt = Arc::new(PleTable::new(None, None));
+        {
+            let mut b = pt.wr();
+            b.mmap_mode = false;
+            b.fmt = &PLE_FORMATS[0];
+            b.rb = 90;
+        }
+        let pt1 = Arc::clone(&pt);
+        let t1 = std::thread::spawn(move || {
+            for i in 0..200u32 {
+                let mut rows16 = [0u32; PLE_N_HEADS];
+                for (h, r) in rows16.iter_mut().enumerate() {
+                    *r = i * 16 + h as u32;
+                }
+                pt1.prefetch_rows(&rows16);
+                if i % 5 == 0 {
+                    pt1.wait_prefetches();
+                }
+            }
+        });
+        let pt2 = Arc::clone(&pt);
+        let t2 = std::thread::spawn(move || {
+            let mut out = vec![0f32; 2 * PLE_N_HEADS * PLE_HEAD_DIM];
+            for i in 0..200u32 {
+                let mut rows = [0u32; 2 * PLE_N_HEADS];
+                for h in 0..PLE_N_HEADS {
+                    rows[h] = i * 16 + h as u32;
+                    rows[PLE_N_HEADS + h] = (i + 1) * 16 + h as u32;
+                }
+                // Reader is closed so miss reads return Err, but prefetch state stays bounded/valid.
+                let _ = pt2.gather_batch(&rows, 2, &mut out);
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(lk(&pt.prefetch).n_prefetch <= MAX_PREFETCH);
     }
 }

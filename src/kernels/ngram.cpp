@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <vector>
 #include <stdexcept>
@@ -207,7 +208,7 @@ struct PleTable::Impl {
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
     const PleFormatInfo* fmt = &ple_format_info(PleFormat::IQ4_NL);   // the table's format (#296: Q5_0 is one of them)
-    mutable uint64_t bytes_read = 0;
+    mutable std::atomic<uint64_t> bytes_read{0};
     // Direct mode (plan v0.3 P2): the mapping above is released after the header parse and every row comes
     // from an unbuffered SSD read into `raw`.
     PleIo mode = PleIo::Mmap;
@@ -224,8 +225,59 @@ struct PleTable::Impl {
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
-    std::mutex mu;
+    mutable std::shared_mutex backing_mu;
+    std::mutex prefetch_mu;
+    std::mutex single_mu;
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+
+    void drain_prefetches_locked() {
+        std::lock_guard<std::mutex> plk(prefetch_mu);
+        if (n_prefetch == 0) return;
+        std::string dummy;
+        for (size_t i = 0; i < n_prefetch; ++i) (void) reader.collect(prefetch_tickets[i], dummy);
+        n_prefetch = 0;
+    }
+
+    void read_row_locked(uint32_t row, float* out160) const {
+        if (mode == PleIo::Direct && reader.is_open()) {
+            uint8_t rbuf[PLE_ROW_BYTES_MAX];
+            std::string err;
+            const auto t = const_cast<strata::ngram::PleReader&>(reader).issue(&row, 1, rbuf);
+            if (!const_cast<strata::ngram::PleReader&>(reader).collect(t, err)) {
+                std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                return;
+            }
+            decode(rbuf, out160);
+            bytes_read.fetch_add(rb, std::memory_order_relaxed);
+            return;
+        }
+        if (data == nullptr || row >= n_rows) {
+            std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+            return;
+        }
+        decode(data + (size_t) row * rb, out160);
+        bytes_read.fetch_add(rb, std::memory_order_relaxed);
+    }
+
+    void close_locked() {
+        drain_prefetches_locked();
+        reader.close();
+        {
+            std::lock_guard<std::mutex> slk(single_mu);
+            pending = false;
+            ticket = {};
+        }
+        locked = false;   // the unmap below releases the lock
+        mode = PleIo::Mmap;
+        delete file;
+        file = nullptr;
+        data = nullptr;
+        n_rows = 0;
+        rb = PLE_ROW_BYTES;
+        fmt = &ple_format_info(PleFormat::IQ4_NL);
+        scale = 1.0f;
+        bytes_read.store(0, std::memory_order_relaxed);
+    }
 };
 
 PleTable::PleTable() : impl_(new Impl) {}
@@ -253,7 +305,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         if (r1_->open(r1h_, gguf_path.c_str(), &p, e, sizeof e) != 0) { err = e; return false; }
         return true;
     }   // qwen4exp-r1
-    close();
+    std::unique_lock<std::shared_mutex> wlk(impl_->backing_mu);
+    impl_->close_locked();
     try {
         impl_->file = new GgufFile(gguf_path);
     } catch (const std::exception& e) {
@@ -263,13 +316,13 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     const TensorInfo* t = impl_->file->find("per_layer_token_embd.weight");
     if (t == nullptr) {
         err = "per_layer_token_embd.weight is not in " + gguf_path;
-        close();
+        impl_->close_locked();
         return false;
     }
     // [160, 320001536]: ne0 = 160 is the FAST axis, so the ROW index is shape[1] and a row is contiguous.
     if (t->shape.size() != 2 || t->shape[0] != (uint64_t) PLE_HEAD_DIM) {
         err = "per_layer_token_embd.weight has an unexpected shape";
-        close();
+        impl_->close_locked();
         return false;
     }
     // The table's type is looked up in the format list (ple_formats()): IQ4_NL (ISTA-DASLab's shard 2, the original's
@@ -278,7 +331,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     const PleFormatInfo* fmt = ple_format_for_type(t->type_name());
     if (fmt == nullptr) {
         err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not " + ple_format_list();
-        close();
+        impl_->close_locked();
         return false;
     }
     if (fmt->needs_scale) {
@@ -286,7 +339,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         const MetaValue* s = impl_->file->get("strata.ple.scale");
         if (f == nullptr || f->s != "f8_e4m3" || s == nullptr || !(s->num() > 0.0)) {
             err = "per_layer_token_embd.weight is I8 without strata.ple.format = f8_e4m3 and a positive strata.ple.scale";
-            close();
+            impl_->close_locked();
             return false;
         }
         impl_->scale = (float) s->num();
@@ -311,7 +364,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     if (impl_->n_rows > std::numeric_limits<uint64_t>::max() / impl_->rb ||
         impl_->file->data_start() > impl_->file->file_size()) {
         err = "PLE table size overflow or invalid data offset in " + gguf_path;
-        close();
+        impl_->close_locked();
         return false;
     }
     const uint64_t need = impl_->n_rows * (uint64_t) impl_->rb;
@@ -328,7 +381,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         err = buf;
         if (alone && have > need)   // #657: extra bytes after the table: a damaged or wrong file, not a format question
             err += "; the file is longer than its table - delete it and its .done mark and run setup again";
-        close();
+        impl_->close_locked();
         return false;
     }
     impl_->data = impl_->file->tensor_data(*t);        // only a table that fits the file is mapped
@@ -342,7 +395,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->data = nullptr;
         if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
                                 impl_->rb)) {
-            close();
+            impl_->close_locked();
             return false;
         }
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
@@ -411,21 +464,26 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
 
 void PleTable::wait_prefetches() {
     if (r1_ != nullptr) { r1_->wait_prefetches(r1h_); return; }   // qwen4exp-r1
-    if (impl_->n_prefetch == 0) return;
-    std::string dummy;
-    for (size_t i = 0; i < impl_->n_prefetch; ++i) (void) impl_->reader.collect(impl_->prefetch_tickets[i], dummy);
-    impl_->n_prefetch = 0;
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
+    impl_->drain_prefetches_locked();
 }
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
     if (r1_ != nullptr) { r1_->prefetch_rows(r1h_, rows16); return; }   // qwen4exp-r1
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
+        std::lock_guard<std::mutex> plk(impl_->prefetch_mu);
         for (size_t i = 0; i < impl_->n_prefetch; ++i)
             if (std::memcmp(impl_->prefetch_keys[i], rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
-        if (impl_->n_prefetch >= Impl::kMaxPrefetch) wait_prefetches();
-        const size_t slot = impl_->n_prefetch++;
+        if (impl_->n_prefetch >= Impl::kMaxPrefetch) {
+            std::string dummy;
+            for (size_t i = 0; i < impl_->n_prefetch; ++i) (void) impl_->reader.collect(impl_->prefetch_tickets[i], dummy);
+            impl_->n_prefetch = 0;
+        }
+        const size_t slot = impl_->n_prefetch;
         std::memcpy(impl_->prefetch_keys[slot], rows16, sizeof(uint32_t) * PLE_N_HEADS);
         impl_->prefetch_tickets[slot] = impl_->reader.issue(impl_->prefetch_keys[slot], PLE_N_HEADS, impl_->prefetch_raw[slot]);
+        impl_->n_prefetch = slot + 1;
         return;
     }
 #if defined(_WIN32)
@@ -445,53 +503,50 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 
 void PleTable::close() {
     if (r1_ != nullptr) { r1_->close(r1h_); return; }   // qwen4exp-r1
-    wait_prefetches();
-    impl_->reader.close();
-    impl_->pending = false;
-    impl_->locked = false;   // the unmap below releases the lock
-    impl_->mode = PleIo::Mmap;
-    delete impl_->file;
-    impl_->file = nullptr;
-    impl_->data = nullptr;
-    impl_->n_rows = 0;
-    impl_->rb = PLE_ROW_BYTES;
-    impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
-    impl_->scale = 1.0f;
-    impl_->bytes_read = 0;
+    std::unique_lock<std::shared_mutex> wlk(impl_->backing_mu);
+    impl_->close_locked();
 }
 
-bool PleTable::is_open() const { return r1_ ? r1_->stat(r1h_, TK_R1_PLE_IS_OPEN) != 0 : impl_->data != nullptr || impl_->reader.is_open(); }   // qwen4exp-r1
-bool PleTable::locked() const { return r1_ ? r1_->stat(r1h_, TK_R1_PLE_LOCKED) != 0 : impl_->locked; }   // qwen4exp-r1
-const char* PleTable::format() const { return r1_ ? ple_format_info((PleFormat) r1_->stat(r1h_, TK_R1_PLE_FORMAT)).name : impl_->fmt->name; }   // qwen4exp-r1
-PleIo PleTable::mode() const { return r1_ ? (r1_->stat(r1h_, TK_R1_PLE_MMAP) ? PleIo::Mmap : PleIo::Direct) : impl_->mode; }   // qwen4exp-r1
-uint64_t PleTable::rows() const { return r1_ ? r1_->stat(r1h_, TK_R1_PLE_ROWS) : impl_->n_rows; }   // qwen4exp-r1
-uint64_t PleTable::bytes_read() const { return r1_ ? r1_->stat(r1h_, TK_R1_PLE_BYTES_READ) : impl_->bytes_read; }   // qwen4exp-r1
+bool PleTable::is_open() const {
+    if (r1_) return r1_->stat(r1h_, TK_R1_PLE_IS_OPEN) != 0;
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
+    return impl_->data != nullptr || impl_->reader.is_open();
+}
+bool PleTable::locked() const {
+    if (r1_) return r1_->stat(r1h_, TK_R1_PLE_LOCKED) != 0;
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
+    return impl_->locked;
+}
+const char* PleTable::format() const {
+    if (r1_) return ple_format_info((PleFormat) r1_->stat(r1h_, TK_R1_PLE_FORMAT)).name;
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
+    return impl_->fmt->name;
+}
+PleIo PleTable::mode() const {
+    if (r1_) return r1_->stat(r1h_, TK_R1_PLE_MMAP) ? PleIo::Mmap : PleIo::Direct;
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
+    return impl_->mode;
+}
+uint64_t PleTable::rows() const {
+    if (r1_) return r1_->stat(r1h_, TK_R1_PLE_ROWS);
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
+    return impl_->n_rows;
+}
+uint64_t PleTable::bytes_read() const {
+    return r1_ ? r1_->stat(r1h_, TK_R1_PLE_BYTES_READ) : impl_->bytes_read.load(std::memory_order_relaxed);
+}
 
 void PleTable::read_row(uint32_t row, float* out160) const {
     if (r1_ != nullptr) { r1_->read_row(r1h_, row, out160); return; }   // qwen4exp-r1
-    if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
-        uint8_t raw[PLE_ROW_BYTES_MAX];
-        std::string err;
-        const auto t = impl_->reader.issue(&row, 1, raw);
-        if (!impl_->reader.collect(t, err)) {
-            std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
-            return;
-        }
-        impl_->decode(raw, out160);
-        impl_->bytes_read += impl_->rb;
-        return;
-    }
-    if (impl_->data == nullptr || row >= impl_->n_rows) {
-        std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
-        return;
-    }
-    impl_->decode(impl_->data + (size_t) row * impl_->rb, out160);
-    impl_->bytes_read += impl_->rb;
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
+    impl_->read_row_locked(row, out160);
 }
 
 bool PleTable::issue(const uint32_t* rows16) {
     if (r1_ != nullptr) return r1_->issue(r1h_, rows16) != 0;   // qwen4exp-r1
-    wait_prefetches();
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
+    impl_->drain_prefetches_locked();
+    std::lock_guard<std::mutex> slk(impl_->single_mu);
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
         if (impl_->pending) return false;              // one token in flight per table
@@ -523,16 +578,21 @@ bool PleTable::collect(float* out2560, std::string& err) {
         err = e;
         return false;
     }   // qwen4exp-r1
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
+    std::unique_lock<std::mutex> slk(impl_->single_mu);
     if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
     impl_->pending = false;
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(impl_->ticket, err)) return false;
         for (int h = 0; h < PLE_N_HEADS; ++h)
             impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
-        impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
+        impl_->bytes_read.fetch_add((uint64_t) PLE_N_HEADS * impl_->rb, std::memory_order_relaxed);
         return true;
     }
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+    uint32_t rows_copy[PLE_N_HEADS];
+    std::memcpy(rows_copy, impl_->rows, sizeof rows_copy);
+    slk.unlock();
+    for (int h = 0; h < PLE_N_HEADS; ++h) impl_->read_row_locked(rows_copy[h], out2560 + (size_t) h * PLE_HEAD_DIM);
     return true;
 }
 
@@ -543,64 +603,74 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         err = e;
         return false;
     }   // qwen4exp-r1
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
+    {
+        std::lock_guard<std::mutex> slk(impl_->single_mu);
+        if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
+    }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
         // Fast path: match each requested token against any in-flight/completed prefetch slot regardless of order
         // (rotated --batch-mtp windows change slot order between draft prefetch and verify gather).
-        if (impl_->n_prefetch > 0) {
-            std::vector<int> match_slot(n_tokens, -1);
-            size_t n_matched = 0;
-            for (size_t t = 0; t < n_tokens; ++t) {
-                for (size_t p = 0; p < impl_->n_prefetch; ++p) {
-                    if (std::memcmp(impl_->prefetch_keys[p], rows + t * PLE_N_HEADS,
-                                    sizeof(uint32_t) * PLE_N_HEADS) == 0) {
-                        match_slot[t] = (int) p;
-                        ++n_matched;
-                        break;
-                    }
-                }
-            }
-            wait_prefetches();
-            if (n_matched > 0) {
+        std::vector<int> match_slot;
+        size_t n_matched = 0;
+        {
+            std::lock_guard<std::mutex> plk(impl_->prefetch_mu);
+            if (impl_->n_prefetch > 0) {
+                match_slot.assign(n_tokens, -1);
                 for (size_t t = 0; t < n_tokens; ++t) {
-                    if (match_slot[t] < 0) continue;
-                    const size_t p = (size_t) match_slot[t];
-                    for (int h = 0; h < PLE_N_HEADS; ++h) {
-                        impl_->decode(impl_->prefetch_raw[p] + (size_t) h * impl_->rb,
-                                      out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                    for (size_t p = 0; p < impl_->n_prefetch; ++p) {
+                        if (std::memcmp(impl_->prefetch_keys[p], rows + t * PLE_N_HEADS,
+                                        sizeof(uint32_t) * PLE_N_HEADS) == 0) {
+                            match_slot[t] = (int) p;
+                            ++n_matched;
+                            break;
+                        }
                     }
                 }
-                impl_->bytes_read += (uint64_t) (n_matched * PLE_N_HEADS) * impl_->rb;
-                if (n_matched == n_tokens) return true;
-                const size_t n_miss = n_tokens - n_matched;
-                const size_t miss_rows_n = n_miss * (size_t) PLE_N_HEADS;
-                std::vector<uint32_t> miss_rows(miss_rows_n);
-                std::vector<size_t> miss_toks(n_miss);
-                size_t mi = 0;
-                for (size_t t = 0; t < n_tokens; ++t) {
-                    if (match_slot[t] >= 0) continue;
-                    miss_toks[mi] = t;
-                    std::memcpy(miss_rows.data() + mi * PLE_N_HEADS, rows + t * PLE_N_HEADS,
-                                sizeof(uint32_t) * PLE_N_HEADS);
-                    ++mi;
-                }
-                std::vector<uint8_t> raw(miss_rows_n * impl_->rb);
-                const auto ticket = impl_->reader.issue(miss_rows.data(), miss_rows_n, raw.data());
-                if (!impl_->reader.collect(ticket, err)) return false;
-                for (size_t k = 0; k < n_miss; ++k) {
-                    const size_t t = miss_toks[k];
-                    for (int h = 0; h < PLE_N_HEADS; ++h) {
-                        impl_->decode(raw.data() + (k * PLE_N_HEADS + (size_t) h) * impl_->rb,
-                                      out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                std::string dummy;
+                for (size_t i = 0; i < impl_->n_prefetch; ++i) (void) impl_->reader.collect(impl_->prefetch_tickets[i], dummy);
+                impl_->n_prefetch = 0;
+                if (n_matched > 0) {
+                    for (size_t t = 0; t < n_tokens; ++t) {
+                        if (match_slot[t] < 0) continue;
+                        const size_t p = (size_t) match_slot[t];
+                        for (int h = 0; h < PLE_N_HEADS; ++h) {
+                            impl_->decode(impl_->prefetch_raw[p] + (size_t) h * impl_->rb,
+                                          out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                        }
                     }
                 }
-                impl_->bytes_read += (uint64_t) miss_rows_n * impl_->rb;
-                return true;
             }
         }
-        wait_prefetches();
+        if (n_matched > 0) {
+            impl_->bytes_read.fetch_add((uint64_t) (n_matched * PLE_N_HEADS) * impl_->rb, std::memory_order_relaxed);
+            if (n_matched == n_tokens) return true;
+            const size_t n_miss = n_tokens - n_matched;
+            const size_t miss_rows_n = n_miss * (size_t) PLE_N_HEADS;
+            std::vector<uint32_t> miss_rows(miss_rows_n);
+            std::vector<size_t> miss_toks(n_miss);
+            size_t mi = 0;
+            for (size_t t = 0; t < n_tokens; ++t) {
+                if (match_slot[t] >= 0) continue;
+                miss_toks[mi] = t;
+                std::memcpy(miss_rows.data() + mi * PLE_N_HEADS, rows + t * PLE_N_HEADS,
+                            sizeof(uint32_t) * PLE_N_HEADS);
+                ++mi;
+            }
+            std::vector<uint8_t> raw(miss_rows_n * impl_->rb);
+            const auto ticket = impl_->reader.issue(miss_rows.data(), miss_rows_n, raw.data());
+            if (!impl_->reader.collect(ticket, err)) return false;
+            for (size_t k = 0; k < n_miss; ++k) {
+                const size_t t = miss_toks[k];
+                for (int h = 0; h < PLE_N_HEADS; ++h) {
+                    impl_->decode(raw.data() + (k * PLE_N_HEADS + (size_t) h) * impl_->rb,
+                                  out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                }
+            }
+            impl_->bytes_read.fetch_add((uint64_t) miss_rows_n * impl_->rb, std::memory_order_relaxed);
+            return true;
+        }
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
@@ -619,15 +689,15 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                     });
                 }
                 for (auto& t : ts) t.join();
-                impl_->bytes_read += (uint64_t) n * impl_->rb;
+                impl_->bytes_read.fetch_add((uint64_t) n * impl_->rb, std::memory_order_relaxed);
                 return true;
             }
         }
         for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
-        impl_->bytes_read += (uint64_t) n * impl_->rb;
+        impl_->bytes_read.fetch_add((uint64_t) n * impl_->rb, std::memory_order_relaxed);
         return true;
     }
-    wait_prefetches();
+    impl_->drain_prefetches_locked();
     // #1984 #1971: a mapped table that is not in the file cache served this loop as serial demand faults, one random
     // 4 KiB page at a time (16 rows a token, 16 x the chunk's tokens for a prompt), and the first chunk of a prompt has
     // only layer 0 to hide it behind: a cold 27 GB table at ~0.2-1 ms a fault is minutes with no progress mark, which
@@ -659,13 +729,14 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
         const size_t e = std::min(n, w + kWin);
-        for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
+        for (size_t i = w; i < e; ++i) impl_->read_row_locked(rows[i], out + i * PLE_HEAD_DIM);
     }
     return true;
 }
 
 void PleTable::set_injected_delay_us(double us) {
     if (r1_ != nullptr) { r1_->set_injected_delay_us(r1h_, us); return; }   // qwen4exp-r1
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
     impl_->reader.set_injected_delay_us(us);
 }
 
@@ -675,6 +746,7 @@ std::string PleTable::io_report() const {
         (void) r1_->io_report(r1h_, b, sizeof b);
         return b;
     }   // qwen4exp-r1
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
     const strata::ngram::ReaderStats s = impl_->reader.snapshot();
     char buf[400];
@@ -693,7 +765,7 @@ std::string PleTable::io_report() const {
 
 void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     if (r1_ != nullptr) { r1_->gather(r1h_, rows16, out2560); return; }   // qwen4exp-r1
-    if (impl_->mode == PleIo::Direct) {
+    if (mode() == PleIo::Direct) {
         // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
         PleTable* self = const_cast<PleTable*>(this);
         std::string err;
@@ -703,6 +775,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
         }
         return;
     }
+    std::shared_lock<std::shared_mutex> rlk(impl_->backing_mu);
     // ================================ SIXTEEN SERIAL PAGE FAULTS, MEASURED ================================
     //
     // **THIS COST 2.10-2.61 ms PER TOKEN AND HAD NEVER BEEN IN THE PLAN'S BUDGET AT ALL.**  The round-309
@@ -733,7 +806,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+    for (int h = 0; h < PLE_N_HEADS; ++h) impl_->read_row_locked(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM);
 }
 
 }  // namespace strata::kernels
