@@ -609,3 +609,15 @@ fn test_q27_auto_context_64gb_and_128gb_with_default_sidecar() {
         h += 0.05 * GIB_F;
     }
 }
+
+#[test]
+fn test_dflash_npu_slice_tuning_clamps_and_defaults() {
+    use super::graphs::{parse_dflash_slices, DFlash};
+    assert_eq!(parse_dflash_slices(None, 4), 4);
+    assert_eq!(parse_dflash_slices(Some("0"), 4), 0);
+    assert_eq!(parse_dflash_slices(Some("6"), 4), 6);
+    assert_eq!(parse_dflash_slices(Some("99"), 4), 12);
+    assert_eq!(parse_dflash_slices(Some("bad"), 2), 2);
+    let df = DFlash::default();
+    assert!(!df.npu_active());
+}

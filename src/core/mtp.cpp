@@ -4,6 +4,7 @@
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/small_npu_ops.hpp"
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -66,7 +67,32 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
 #endif
 
 namespace strata::core {
+
+SmallNpuOps g_small_npu_ops;
+
 namespace {
+
+bool mtp_npu_spec_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("TALUS_NPU_SPEC");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+int mtp_npu_spec_min_t() {
+    static const int v = [] {
+        const char* e = std::getenv("TALUS_NPU_SPEC_MIN_T");
+        return e != nullptr ? std::clamp(std::atoi(e), 1, 512) : 1;
+    }();
+    return v;
+}
+
+int mtp_npu_spec_slices(const char* name, int def) {
+    const char* e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0') return def;
+    return std::clamp(std::atoi(e), 0, 12);
+}
 
 bool mtp_hip_spin() {
     static const bool on = [] {
@@ -186,6 +212,7 @@ MtpDrafter::~MtpDrafter() {
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
+    if (npu_split_scratch_) cudaFree(npu_split_scratch_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_,
                      b_h_step_, b_h_pos_, b_h_row_, b_h_out_, b_h_prob_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
@@ -1304,8 +1331,29 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     return true;
 }
 
+bool MtpDrafter::npu_spec_active(int n_slots) const {
+    return mtp_npu_spec_env() && g_ != nullptr && n_slots >= mtp_npu_spec_min_t() &&
+           g_small_npu_ops.has_small_kernel != nullptr &&
+           g_small_npu_ops.has_small_kernel(64, static_cast<uint32_t>(g_->n_embd));
+}
+
+bool MtpDrafter::ensure_npu_split_scratch(size_t floats, std::string& err) {
+    if (npu_split_floats_ >= floats && npu_split_scratch_ != nullptr) return true;
+    if (npu_split_scratch_ != nullptr) {
+        (void) cudaFree(npu_split_scratch_);
+        npu_split_scratch_ = nullptr;
+        npu_split_floats_ = 0;
+    }
+    if (cudaMalloc((void**) &npu_split_scratch_, floats * sizeof(float)) != cudaSuccess) {
+        err = "mtp: failed to allocate NPU split scratch";
+        return false;
+    }
+    npu_split_floats_ = floats;
+    return true;
+}
+
 bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter* const* slot_mtps, cudaStream_t cs,
-                                   std::string& err) {
+                                   std::string& err, bool use_npu) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const int T = n_slots;
@@ -1317,8 +1365,46 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
     const void* wp_q_proj = wq("self_attn.q_proj.weight", wt_q_proj);
     const void* wp_o_proj = wq("self_attn.o_proj.weight", wt_o_proj);
     const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
+    auto mm_gpu_leading = [&](int w_type, const void* w_ptr, float* dst, int n_in, int gpu_cols, int full_cols) -> bool {
+        if (gpu_cols <= 0) return true;
+        if (gpu_cols == full_cols || T == 1) {
+            native_mmvq(w_type, w_ptr, xq_, dst, n_in, gpu_cols, T, cs);
+            return true;
+        }
+        const size_t need = (size_t) T * (size_t) gpu_cols;
+        if (!ensure_npu_split_scratch(need, err)) return false;
+        native_mmvq(w_type, w_ptr, xq_, npu_split_scratch_, n_in, gpu_cols, T, cs);
+        if (cudaMemcpy2DAsync(dst, (size_t) full_cols * sizeof(float), npu_split_scratch_,
+                              (size_t) gpu_cols * sizeof(float), (size_t) gpu_cols * sizeof(float),
+                              (size_t) T, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            err = "mtp: NPU split leading copy failed";
+            return false;
+        }
+        return true;
+    };
     try {
-        native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        const int64_t q_cols = NH * 2 * HD;
+        bool q_on_npu = false;
+        if (use_npu && g_small_npu_ops.start_small_proj != nullptr && q_cols >= 2048) {
+            const int q_slices = std::min<int>(mtp_npu_spec_slices("TALUS_NPU_SPEC_Q_SLICES", 4), (int) (q_cols / 1024));
+            const int gpu_q_cols = (int) q_cols - q_slices * 1024;
+            int npu_q_type = GGML_Q8_0;
+            const void* npu_q_ptr = wq("self_attn.q_proj.weight", npu_q_type);
+            if (q_slices > 0 && npu_q_ptr != nullptr &&
+                g_small_npu_ops.start_small_proj(cs, npu_q_ptr, npu_q_type, nullptr, false, N, q_cols,
+                                                 (uint32_t) gpu_q_cols, (uint32_t) q_slices, mixed_, nullptr,
+                                                 (int64_t) T, false)) {
+                q_on_npu = true;
+                if (!mm_gpu_leading(wt_q_proj, wp_q_proj, qfull_, (int) N, gpu_q_cols, (int) q_cols)) return false;
+            }
+        }
+        if (!q_on_npu) {
+            native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) q_cols, T, cs);
+        }
+        if (q_on_npu && !g_small_npu_ops.finish_small_proj(cs, qfull_, (uint32_t) q_cols)) {
+            err = "mtp: NPU FinishSmallProj failed on q_proj";
+            return false;
+        }
         if (fuse_nr) {
             native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
                                      (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos, cs);
@@ -1451,8 +1537,26 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
         native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        const int h_type = sub ? dhead_type_ : head_->type();
+        const void* h_ptr = sub ? dhead_ : head_->weights();
+        bool head_on_npu = false;
+        if (use_npu && g_small_npu_ops.start_small_proj != nullptr && nv >= 2048) {
+            const int head_slices = std::min<int>(mtp_npu_spec_slices("TALUS_NPU_SPEC_HEAD_SLICES", 4), (int) (nv / 1024));
+            const int gpu_h_cols = (int) nv - head_slices * 1024;
+            if (head_slices > 0 && h_ptr != nullptr &&
+                g_small_npu_ops.start_small_proj(cs, h_ptr, h_type, nullptr, false, N, nv, (uint32_t) gpu_h_cols,
+                                                 (uint32_t) head_slices, sample_, nullptr, (int64_t) T, false)) {
+                head_on_npu = true;
+                if (!mm_gpu_leading(h_type, h_ptr, head_logits_, (int) N, gpu_h_cols, (int) nv)) return false;
+            }
+        }
+        if (!head_on_npu) {
+            native_mmvq(h_type, h_ptr, xq_, head_logits_, (int) N, (int) nv, T, cs);
+        }
+        if (head_on_npu && !g_small_npu_ops.finish_small_proj(cs, head_logits_, (uint32_t) nv)) {
+            err = "mtp: NPU FinishSmallProj failed on draft head";
+            return false;
+        }
         if (argmax_rows_wanted()) {
             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
         } else {
@@ -2285,12 +2389,17 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
         return true;
     }
 
-    cudaGraphExec_t round_g = capture_batch_round(S_front, n_slots, slot_ids, slot_mtps, keeps, err);
-    if (!round_g) return false;
-    std::vector<cudaGraphExec_t> step_gs((size_t) max_steps, nullptr);
-    for (int j = 1; j < max_steps; ++j) {
-        step_gs[(size_t) j] = capture_batch_step(j, n_slots, slot_ids, slot_mtps, err);
-        if (!step_gs[(size_t) j]) return false;
+    const bool use_npu = npu_spec_active(n_slots);
+    cudaGraphExec_t round_g = nullptr;
+    std::vector<cudaGraphExec_t> step_gs;
+    if (!use_npu) {
+        round_g = capture_batch_round(S_front, n_slots, slot_ids, slot_mtps, keeps, err);
+        if (!round_g) return false;
+        step_gs.assign((size_t) max_steps, nullptr);
+        for (int j = 1; j < max_steps; ++j) {
+            step_gs[(size_t) j] = capture_batch_step(j, n_slots, slot_ids, slot_mtps, err);
+            if (!step_gs[(size_t) j]) return false;
+        }
     }
 
     const Clock::time_point t0 = Clock::now();
@@ -2351,7 +2460,34 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
         pss_arr[i]->ple.table->prefetch_rows(rows16);
     };
 
-    if (cudaGraphLaunch(round_g, cs_) != cudaSuccess) {
+    if (use_npu) {
+        using namespace strata::kernels;
+        const int64_t N = g_->n_embd, HC = g_->hc;
+        copy_i32_from_mapped(tok_, m_tok_, S_front, cs_);
+        copy_i32_from_mapped(b_step_, b_m_step_, (int64_t) S_front * 4, cs_);
+        copy_i32_from_mapped(b_pos_, b_m_pos_, (int64_t) S_front * NH, cs_);
+        copy_i32_from_mapped(b_row_, b_m_row_, n_slots, cs_);
+        copy_i32_from_mapped(b_step_ + (size_t) kBatchStepBase * 4, b_m_step_ + (size_t) kBatchStepBase * 4,
+                             (int64_t) n_slots * 4, cs_);
+        copy_i32_from_mapped(b_pos_ + (size_t) kBatchStepBase * NH, b_m_pos_ + (size_t) kBatchStepBase * NH,
+                             (int64_t) n_slots * NH, cs_);
+        if (!record_front_batch(S_front, 0, slot_mtps, keeps, n_slots, cs_, err)) return false;
+        if (S_front > n_slots) {
+            compact_mtp_rows(b_row_, n_slots, R_, HCN, Rin_, inj_, HC, inj2_, mixed_, N, e2_, cs_);
+            if (cudaMemcpyAsync(R_, Rin_, (size_t) n_slots * (size_t) HCN * sizeof(float), cudaMemcpyDeviceToDevice, cs_) !=
+                    cudaSuccess ||
+                cudaMemcpyAsync(inj_, inj2_, (size_t) n_slots * (size_t) HC * sizeof(float), cudaMemcpyDeviceToDevice, cs_) !=
+                    cudaSuccess ||
+                cudaMemcpyAsync(mixed_, e2_, (size_t) n_slots * (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, cs_) !=
+                    cudaSuccess) {
+                err = "mtp batch round: compact copy failed";
+                return false;
+            }
+            native_quantize_q8_1(mixed_, xq_, (int) N, n_slots, cs_);
+        }
+        if (!record_rest_batch(n_slots, kBatchStepBase, slot_mtps, cs_, err, /*use_npu=*/true)) return false;
+        mtp_select_batch(n_slots, R_, HCN, out_ids_, Rin_, tok_, b_m_out_, 0, cs_, probs_, b_m_prob_);
+    } else if (cudaGraphLaunch(round_g, cs_) != cudaSuccess) {
         err = std::string("mtp batch round: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -2390,8 +2526,20 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
         }
     }
 
+    int ones[strata::kernels::kVerifyMaxT] = {};
+    for (int i = 0; i < n_slots; ++i) ones[i] = 1;
     for (int j = 1; j < max_steps && any_alive; ++j) {
-        if (cudaGraphLaunch(step_gs[(size_t) j], cs_) != cudaSuccess) {
+        if (use_npu) {
+            using namespace strata::kernels;
+            const int row0 = kBatchStepBase + j * n_slots;
+            copy_i32_from_mapped(b_step_ + (size_t) row0 * 4, b_m_step_ + (size_t) row0 * 4, (int64_t) n_slots * 4, cs_);
+            copy_i32_from_mapped(b_pos_ + (size_t) row0 * NH, b_m_pos_ + (size_t) row0 * NH, (int64_t) n_slots * NH, cs_);
+            if (!record_front_batch(n_slots, row0, slot_mtps, ones, n_slots, cs_, err) ||
+                !record_rest_batch(n_slots, row0, slot_mtps, cs_, err, /*use_npu=*/true)) {
+                return false;
+            }
+            mtp_select_batch(n_slots, R_, HCN, out_ids_, Rin_, tok_, b_m_out_, j * n_slots, cs_, probs_, b_m_prob_);
+        } else if (cudaGraphLaunch(step_gs[(size_t) j], cs_) != cudaSuccess) {
             err = std::string("mtp batch step: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }

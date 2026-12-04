@@ -1276,6 +1276,10 @@ pub struct DFlash {
     /// The widest window the engine runs as a verify pass (its `gemm_t`), set by the engine before `init`. A
     /// longer block than the file's is taken only up to this (0 = not told: the file's block only).
     pub verify_rows: i32,
+    pub npu: Option<&'static crate::npu_prefill::NpuPrefill>,
+    pub npu_dflash: bool,
+    npu_split_buf: *mut f32,
+    npu_split_cap: usize,
     tk_ptr: *mut talus_kernels_sys::tk_ctx,
     allocs: Vec<*mut c_void>,
     hallocs: Vec<*mut c_void>,
@@ -1296,6 +1300,18 @@ pub enum DflBlockAsk {
     /// A longer block than the engine verifies in one verify pass (ignored with a notice): its windows would
     /// run as prompt chunks, which do not keep the verify rules for the recurrent state.
     TooWide(i32),
+}
+
+/// Parse `TALUS_NPU_DFLASH_*_SLICES` override (`0..=12`, falling back to `default`).
+pub fn parse_dflash_slices(val: Option<&str>, default: usize) -> usize {
+    val.and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|v| v.min(12))
+        .unwrap_or(default.min(12))
+}
+
+fn dflash_env_slices(name: &str, default: usize) -> usize {
+    let v = std::env::var(name).ok();
+    parse_dflash_slices(v.as_deref(), default)
 }
 
 /// The block length asked for with `TALUS_Q27_DFL_BLOCK`, from the variable's text, the drafter file's block and
@@ -1709,7 +1725,136 @@ impl DFlash {
             }
         }
         self.hallocs.clear();
+        if !self.npu_split_buf.is_null() {
+            unsafe {
+                let _ = hipFree(self.npu_split_buf.cast::<c_void>());
+            }
+            self.npu_split_buf = ptr::null_mut();
+            self.npu_split_cap = 0;
+        }
         self.ready = false;
+    }
+
+    pub fn set_npu(&mut self, npu: Option<&'static crate::npu_prefill::NpuPrefill>) {
+        self.npu = npu;
+        self.npu_dflash = npu.is_some()
+            && std::env::var("TALUS_NPU_DFLASH")
+                .map(|v| !v.trim().is_empty() && v.trim() != "0")
+                .unwrap_or(false);
+    }
+
+    #[inline]
+    pub fn npu_active(&self) -> bool {
+        self.ready
+            && self.npu_dflash
+            && self
+                .npu
+                .is_some_and(|n| n.has_kernel(64, self.mdl.d_model.max(0) as u32))
+    }
+
+    fn ensure_npu_split_buf(&mut self, need: usize) -> bool {
+        if self.npu_split_cap >= need && !self.npu_split_buf.is_null() {
+            return true;
+        }
+        if !self.npu_split_buf.is_null() {
+            unsafe {
+                let _ = hipFree(self.npu_split_buf.cast::<c_void>());
+            }
+            self.npu_split_buf = ptr::null_mut();
+            self.npu_split_cap = 0;
+        }
+        let Ok(p) = hip_malloc_bytes(need * 4) else {
+            return false;
+        };
+        self.npu_split_buf = p.cast::<f32>();
+        self.npu_split_cap = need;
+        true
+    }
+
+    fn apply_mm_preq8_cols(
+        &mut self,
+        w: &Mat,
+        out: *mut f32,
+        gpu_cols: i32,
+        rows: i32,
+        stream: hipStream_t,
+    ) {
+        if gpu_cols <= 0 || rows <= 0 || w.is_null() {
+            return;
+        }
+        if gpu_cols == w.n_out || rows == 1 {
+            let s = stream.cast::<c_void>();
+            unsafe {
+                let col_bytes = tk_q8_1_bytes(w.n_in, 1);
+                let cmax = if tk_mmvq_w32_active() != 0 { 16 } else { 8 };
+                let mut t0 = 0i32;
+                while t0 < rows {
+                    let chunk = (rows - t0).min(cmax);
+                    let chunk_x = self
+                        .x_q8
+                        .cast::<u8>()
+                        .add((t0 as usize) * col_bytes)
+                        .cast::<c_void>();
+                    let chunk_y = out.add((t0 as usize) * (w.n_out as usize));
+                    let _ = tk_mmvq(
+                        self.tk_ptr,
+                        w.tk_qtype(),
+                        w.d.cast::<c_void>(),
+                        chunk_x,
+                        chunk_y,
+                        w.n_in,
+                        gpu_cols,
+                        chunk,
+                        s,
+                    );
+                    t0 += chunk;
+                }
+            }
+            return;
+        }
+        let need = (rows as usize) * (gpu_cols as usize);
+        if !self.ensure_npu_split_buf(need) {
+            self.apply_mm_preq8(w, out, rows, stream);
+            return;
+        }
+        let s = stream.cast::<c_void>();
+        unsafe {
+            let col_bytes = tk_q8_1_bytes(w.n_in, 1);
+            let cmax = if tk_mmvq_w32_active() != 0 { 16 } else { 8 };
+            let mut t0 = 0i32;
+            while t0 < rows {
+                let chunk = (rows - t0).min(cmax);
+                let chunk_x = self
+                    .x_q8
+                    .cast::<u8>()
+                    .add((t0 as usize) * col_bytes)
+                    .cast::<c_void>();
+                let chunk_y = self.npu_split_buf.add((t0 as usize) * (gpu_cols as usize));
+                let _ = tk_mmvq(
+                    self.tk_ptr,
+                    w.tk_qtype(),
+                    w.d.cast::<c_void>(),
+                    chunk_x,
+                    chunk_y,
+                    w.n_in,
+                    gpu_cols,
+                    chunk,
+                    s,
+                );
+                t0 += chunk;
+            }
+            for t in 0..(rows as usize) {
+                let _ = hipMemcpyAsync(
+                    out.add(t * (w.n_out as usize)).cast::<c_void>(),
+                    self.npu_split_buf
+                        .add(t * (gpu_cols as usize))
+                        .cast::<c_void>(),
+                    (gpu_cols as usize) * 4,
+                    HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    stream,
+                );
+            }
+        }
     }
 
     pub fn reset(&mut self) {
@@ -1854,9 +1999,49 @@ impl DFlash {
         let eps = self.mdl.rms_eps;
         let s = stream.cast::<c_void>();
 
+        let inject_slices = if self.npu_active() && n >= 8 && E >= 2048 {
+            dflash_env_slices("TALUS_NPU_DFLASH_INJECT_SLICES", 2)
+                .min((E as usize) / (crate::npu_prefill::NPU_N as usize))
+        } else {
+            0
+        };
         for j in 0..K_DFLASH_TAPS {
             let src = unsafe { self.tap_buf[j].add((r0 as usize) * (E as usize)) };
-            self.apply_mm(&self.mdl.tap_proj[j], src, self.ctx_part[j], n, stream);
+            let w = self.mdl.tap_proj[j];
+            let npu_op = if inject_slices > 0 && n <= 512 {
+                let gpu_cols = (E as usize)
+                    .saturating_sub(inject_slices * (crate::npu_prefill::NPU_N as usize));
+                self.npu
+                    .and_then(|npu| unsafe {
+                        npu.start_small_proj(
+                            s,
+                            w.d.cast::<c_void>(),
+                            w.raw_qtype(),
+                            E as usize,
+                            E as usize,
+                            gpu_cols,
+                            inject_slices,
+                            src,
+                            ptr::null(),
+                            n as usize,
+                            false,
+                        )
+                    })
+                    .map(|op| (op, gpu_cols as i32))
+            } else {
+                None
+            };
+            if let Some((op, gpu_cols)) = npu_op {
+                unsafe {
+                    let _ = tk_quantize_q8_1(self.tk_ptr, src, self.x_q8, E, n, s);
+                }
+                self.apply_mm_preq8_cols(&w, self.ctx_part[j], gpu_cols, n, stream);
+                if let Some(npu) = self.npu {
+                    unsafe { npu.finish_proj(s, &op, self.ctx_part[j], E as usize) };
+                }
+            } else {
+                self.apply_mm(&w, src, self.ctx_part[j], n, stream);
+            }
         }
         let ys: [*const f32; K_DFLASH_TAPS] = [
             self.ctx_part[0],
@@ -2173,13 +2358,50 @@ impl DFlash {
             eps,
             s,
         );
-        self.apply_mm_preq8(&self.shared_head, self.logits, B, stream);
+        let head_slices = if self.npu_active() && B <= 512 && self.shared_head.n_out >= 2048 {
+            dflash_env_slices("TALUS_NPU_DFLASH_HEAD_SLICES", 4)
+                .min((self.shared_head.n_out as usize) / (crate::npu_prefill::NPU_N as usize))
+        } else {
+            0
+        };
+        let head_op = if head_slices > 0 {
+            let gpu_cols = (self.shared_head.n_out as usize)
+                .saturating_sub(head_slices * (crate::npu_prefill::NPU_N as usize));
+            self.npu
+                .and_then(|npu| unsafe {
+                    npu.start_small_proj(
+                        s,
+                        self.shared_head.d.cast::<c_void>(),
+                        self.shared_head.raw_qtype(),
+                        E as usize,
+                        self.shared_head.n_out as usize,
+                        gpu_cols,
+                        head_slices,
+                        self.h_q,
+                        ptr::null(),
+                        B as usize,
+                        false,
+                    )
+                })
+                .map(|op| (op, gpu_cols as i32))
+        } else {
+            None
+        };
         self.apply_mm_preq8(
             &self.mdl.sel_hidden,
             self.mdl.trans_gate.cast_mut(),
             B,
             stream,
         );
+        if let Some((op, gpu_cols)) = head_op {
+            let sh = self.shared_head;
+            self.apply_mm_preq8_cols(&sh, self.logits, gpu_cols, B, stream);
+            if let Some(npu) = self.npu {
+                unsafe { npu.finish_proj(s, &op, self.logits, sh.n_out as usize) };
+            }
+        } else {
+            self.apply_mm_preq8(&self.shared_head, self.logits, B, stream);
+        }
         let _ = tk_q36_dflash_top16(
             self.tk_ptr,
             self.logits,
@@ -3960,7 +4182,7 @@ impl Q36Engine {
             }
         }
 
-        if use_dflash && self.df.ready {
+        if use_dflash && self.df.ready && !self.df.npu_active() {
             let E = self.d_model() as usize;
             if self.gDs.is_null() {
                 let exec = self.capture_graph(|eng| {
@@ -4178,7 +4400,7 @@ impl Q36Engine {
             self.forward_mtp_batch(1, p0 as i64, self.h_mtp, false, false, ptr::null_mut(), -1);
         }
         self.dfl_samp_prep();
-        if self.opts.use_graph && !self.gDs.is_null() {
+        if self.opts.use_graph && !self.df.npu_active() && !self.gDs.is_null() {
             unsafe {
                 let _ = self.launch_graph(self.gDs);
             }
@@ -4401,7 +4623,7 @@ impl Q36Engine {
             } else {
                 self.gD0[t_idx].is_null()
             };
-            if self.opts.use_graph && !self.model().hybrid && slot_null {
+            if self.opts.use_graph && !self.model().hybrid && !self.df.npu_active() && slot_null {
                 if let Ok(exec) = self.capture_graph(|eng| {
                     let stream = eng.s_main.cast::<c_void>();
                     eng.df.inject(T, eng.pos0_d, eng.s_main);
@@ -4440,7 +4662,7 @@ impl Q36Engine {
             } else {
                 self.gD0[t_idx]
             };
-            if self.opts.use_graph && !gx.is_null() {
+            if self.opts.use_graph && !self.df.npu_active() && !gx.is_null() {
                 unsafe {
                     let _ = self.launch_graph(gx);
                 }
@@ -4498,7 +4720,7 @@ impl Q36Engine {
             } else {
                 self.gD[t_idx].is_null()
             };
-            if self.opts.use_graph && !self.model().hybrid && slot_null {
+            if self.opts.use_graph && !self.model().hybrid && !self.df.npu_active() && slot_null {
                 if let Ok(exec) = self.capture_graph(|eng| {
                     let stream = eng.s_main.cast::<c_void>();
                     eng.df.inject(T, eng.pos0_d, eng.s_main);
@@ -4539,7 +4761,7 @@ impl Q36Engine {
             } else {
                 self.gD[t_idx]
             };
-            if self.opts.use_graph && !gx.is_null() {
+            if self.opts.use_graph && !self.df.npu_active() && !gx.is_null() {
                 unsafe {
                     let _ = self.launch_graph(gx);
                 }
@@ -4667,7 +4889,7 @@ impl Q36Engine {
             } else {
                 self.gB0[t_idx].is_null()
             };
-            if self.opts.use_graph && !self.model().hybrid && slot_null {
+            if self.opts.use_graph && !self.model().hybrid && !self.df.npu_active() && slot_null {
                 if let Ok(exec) = self.capture_graph(|eng| {
                     let stream = eng.s_main.cast::<c_void>();
                     if inj {
@@ -4706,7 +4928,7 @@ impl Q36Engine {
             } else {
                 self.gB0[t_idx]
             };
-            if self.opts.use_graph && !gx.is_null() {
+            if self.opts.use_graph && !self.df.npu_active() && !gx.is_null() {
                 unsafe {
                     let _ = self.launch_graph(gx);
                 }

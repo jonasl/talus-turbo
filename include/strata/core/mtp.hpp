@@ -198,7 +198,9 @@ private:
     bool record_front_batch(int T, int row0, const MtpDrafter* const* slot_mtps, const int* row_counts, int n_slots,
                             cudaStream_t cs, std::string& err);
     bool record_rest_batch(int n_slots, int step_row0, const MtpDrafter* const* slot_mtps, cudaStream_t cs,
-                           std::string& err);
+                           std::string& err, bool use_npu = false);
+    bool npu_spec_active(int n_slots) const;
+    bool ensure_npu_split_scratch(size_t floats, std::string& err);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
@@ -327,6 +329,8 @@ private:
     int32_t *b_h_step_ = nullptr, *b_m_step_ = nullptr, *b_h_pos_ = nullptr, *b_m_pos_ = nullptr;
     int32_t *b_h_row_ = nullptr, *b_m_row_ = nullptr, *b_h_out_ = nullptr, *b_m_out_ = nullptr;
     float *b_h_prob_ = nullptr, *b_m_prob_ = nullptr;
+    float* npu_split_scratch_ = nullptr;
+    size_t npu_split_floats_ = 0;
     bool ensure_batch_buffers(std::string& err);
     float* sh_scratch_ = nullptr;
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;

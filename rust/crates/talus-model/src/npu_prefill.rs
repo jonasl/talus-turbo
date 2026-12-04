@@ -586,6 +586,15 @@ pub struct NpuPrefill {
     tunables: NpuSliceTunables,
 }
 
+impl std::fmt::Debug for NpuPrefill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NpuPrefill")
+            .field("min_t", &self.min_t)
+            .field("max_groups", &self.max_groups)
+            .finish()
+    }
+}
+
 static NPU_SINGLETON: OnceLock<std::result::Result<Option<NpuPrefill>, String>> = OnceLock::new();
 
 impl NpuPrefill {

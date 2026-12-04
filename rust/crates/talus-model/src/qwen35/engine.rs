@@ -1560,6 +1560,7 @@ impl Q36Engine {
                 self.use_dflash = false;
             }
             if self.use_dflash {
+                self.df.set_npu(self.npu);
                 if self.df.mdl.has_own_head || head_ok(&model.head) {
                     self.df.configure_target_head(&model.head, &model.dv_ids)?;
                 } else {

@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "strata/core/small_npu_ops.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "talus_npu.h"
@@ -1457,5 +1458,62 @@ void PrefillNpu::EndChunk() {
         b.out_samples = 0;
     }
 }
+
+namespace {
+
+bool small_npu_enabled_in_env() {
+    return PrefillNpu::EnabledInEnv();
+}
+
+bool small_npu_has_kernel(uint32_t m, uint32_t k_dim) {
+    if (!PrefillNpu::EnabledInEnv()) return false;
+    PrefillNpu* npu = PrefillNpu::GetOrCreate(nullptr);
+    return npu != nullptr && npu->HasSmallKernel(m, k_dim);
+}
+
+bool small_npu_start_proj(
+    void* cs,
+    const void* native_data,
+    int native_type,
+    const void* bf16_data,
+    bool is_bf16,
+    int64_t ne0,
+    int64_t ne1,
+    uint32_t row0_start,
+    uint32_t n_slices,
+    const float* x_f32,
+    const uint16_t* x_f16,
+    int64_t t_n,
+    bool reuse_act
+) {
+    PrefillNpu* npu = PrefillNpu::GetOrCreate(nullptr);
+    if (npu == nullptr) return false;
+    WeightDesc w{};
+    w.native_data = native_data;
+    w.native_type = native_type;
+    w.bf16_data = bf16_data;
+    w.is_bf16 = is_bf16;
+    w.ne0 = ne0;
+    w.ne1 = ne1;
+    return npu->StartSmallProj(cs, w, row0_start, n_slices, x_f32, x_f16, t_n, reuse_act);
+}
+
+bool small_npu_finish_proj(void* cs, float* y_dev, uint32_t out_cols) {
+    PrefillNpu* npu = PrefillNpu::GetOrCreate(nullptr);
+    return npu != nullptr && npu->FinishSmallProj(cs, y_dev, out_cols);
+}
+
+struct SmallNpuRegistrar {
+    SmallNpuRegistrar() {
+        strata::core::g_small_npu_ops.enabled_in_env = &small_npu_enabled_in_env;
+        strata::core::g_small_npu_ops.has_small_kernel = &small_npu_has_kernel;
+        strata::core::g_small_npu_ops.start_small_proj = &small_npu_start_proj;
+        strata::core::g_small_npu_ops.finish_small_proj = &small_npu_finish_proj;
+    }
+};
+
+const SmallNpuRegistrar g_small_npu_registrar;
+
+}  // namespace
 
 }  // namespace talus::npu

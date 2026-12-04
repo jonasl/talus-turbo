@@ -4956,6 +4956,29 @@ unsafe extern "C" fn cb_mtp_set_draft_history(
     .unwrap_or(0)
 }
 
+fn parse_npu_spec_gate(spec_val: Option<&str>, min_t_val: Option<&str>, n_slots: i32) -> bool {
+    let on = spec_val
+        .map(|s| !s.trim().is_empty() && s.trim() != "0")
+        .unwrap_or(false);
+    if !on {
+        return false;
+    }
+    let min_t = min_t_val
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .map(|v| v.clamp(1, 512))
+        .unwrap_or(1);
+    n_slots >= min_t
+}
+
+fn npu_spec_batch_delegate(n_slots: c_int, n_embd: u32) -> bool {
+    let spec = std::env::var("TALUS_NPU_SPEC").ok();
+    let min_t = std::env::var("TALUS_NPU_SPEC_MIN_T").ok();
+    if !parse_npu_spec_gate(spec.as_deref(), min_t.as_deref(), n_slots) {
+        return false;
+    }
+    crate::npu_prefill::NpuPrefill::global().is_some_and(|n| n.has_kernel(64, n_embd))
+}
+
 unsafe extern "C" fn cb_mtp_draft_slots_batch(
     _user: *mut c_void,
     mtp: *mut c_void,
@@ -4973,6 +4996,9 @@ unsafe extern "C" fn cb_mtp_draft_slots_batch(
                 .or_insert_with(|| RustMtp::of_ptr(f, mtp));
             let Some(rm) = slot.as_mut() else { return 0 };
             rm.refresh();
+            if npu_spec_batch_delegate(n_slots, (rm.v.hcn / 4).max(0) as u32) {
+                return 0;
+            }
             if n_slots < 1 || reqs.is_null() {
                 put_c_err("mtp batch: slot count out of range", err, cap);
                 return -1;
@@ -5148,5 +5174,15 @@ mod tests {
         assert!(p[8].starts_with("2:"));
         assert!(p[9].starts_with("1:"));
         assert!(window_logprob_line(&row, 0, 9, -1, 0).is_none());
+    }
+
+    #[test]
+    fn npu_spec_gate_respects_opt_in_and_min_t() {
+        assert!(!parse_npu_spec_gate(None, None, 4));
+        assert!(!parse_npu_spec_gate(Some("0"), None, 4));
+        assert!(parse_npu_spec_gate(Some("1"), None, 1));
+        assert!(!parse_npu_spec_gate(Some("1"), Some("4"), 3));
+        assert!(parse_npu_spec_gate(Some("1"), Some("4"), 4));
+        assert!(parse_npu_spec_gate(Some("1"), Some("999"), 512));
     }
 }
