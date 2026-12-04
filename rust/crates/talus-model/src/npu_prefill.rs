@@ -24,6 +24,7 @@ pub const NPU_MAX_TOKENS: u32 = 4096;
 const MAX_GROUPS_CAP: usize = 4;
 const MAX_C_SLOTS_PER_GROUP: usize = 24;
 const READY_EV_POOL_SIZE: usize = 256;
+const TAIL_THRESHOLD_TINY: i64 = 48;
 const TAIL_THRESHOLD_SMALL: i64 = 128;
 const TAIL_THRESHOLD_LARGE: i64 = 384;
 
@@ -179,7 +180,9 @@ pub fn plan_groups_from_kernels(
         return None;
     }
     let min_m = kernels.last()?.m as usize;
-    let tail_thresh = if min_m <= 256 {
+    let tail_thresh = if min_m <= 64 {
+        TAIL_THRESHOLD_TINY as usize
+    } else if min_m <= 256 {
         TAIL_THRESHOLD_SMALL as usize
     } else {
         TAIL_THRESHOLD_LARGE as usize
@@ -208,7 +211,12 @@ pub fn plan_groups_from_kernels(
             .find(|ke| (ke.m as usize) >= rem)
             .copied()
         {
-            if rem >= tail_thresh || plan.is_empty() && rem >= (min_m / 2).max(128) {
+            let floor = if min_m <= 64 {
+                32
+            } else {
+                (min_m / 2).max(128)
+            };
+            if rem >= tail_thresh || (plan.is_empty() && rem >= floor) {
                 plan.push(GroupPlan {
                     row_offset: off,
                     valid_rows: rem as u32,
@@ -348,7 +356,7 @@ impl NpuRuntimeState {
 
         if use_multi {
             if let Some(d) = dir.as_deref() {
-                for &mm in &[2048u32, 1024, 512, 256, 128] {
+                for &mm in &[2048u32, 1024, 512, 256, 128, 64] {
                     let ip = multi_kernel_insts_path(d, mm, 2560, NPU_N);
                     if Path::new(&ip).exists() {
                         let kn = format!("GEMM_{mm}_2560_{NPU_N}");
@@ -361,8 +369,12 @@ impl NpuRuntimeState {
                         }
                     }
                 }
-                for &kk in &[6144u32, 5120, 2048] {
-                    for &mm in &[4096u32, 2048, 1024, 512] {
+                for &(kk, ms) in &[
+                    (6144u32, &[4096u32, 2048, 1024, 512][..]),
+                    (5120u32, &[4096u32, 2048, 1024, 512, 64][..]),
+                    (2048u32, &[4096u32, 2048, 1024, 512, 64][..]),
+                ] {
+                    for &mm in ms {
                         let ip = multi_kernel_insts_path(d, mm, kk, NPU_N);
                         if Path::new(&ip).exists() {
                             let kn = format!("GEMM_{mm}_{kk}_{NPU_N}");
@@ -399,7 +411,7 @@ impl NpuRuntimeState {
         }
 
         let default_min_t = 3584;
-        let min_t = env_i32("TALUS_NPU_MIN_T").unwrap_or(default_min_t).max(128) as usize;
+        let min_t = env_i32("TALUS_NPU_MIN_T").unwrap_or(default_min_t).max(64) as usize;
         let max_groups = env_i32("TALUS_NPU_MAX_GROUPS")
             .unwrap_or(MAX_GROUPS_CAP as i32)
             .clamp(1, MAX_GROUPS_CAP as i32) as usize;
@@ -633,6 +645,12 @@ impl NpuPrefill {
         self.kernels_by_k.contains_key(&k_dim)
     }
 
+    pub fn has_kernel(&self, m: u32, k_dim: u32) -> bool {
+        self.kernels_by_k
+            .get(&k_dim)
+            .is_some_and(|ks| ks.iter().any(|ke| ke.m == m))
+    }
+
     pub fn eligible(&self, t_n: usize, k_dim: u32) -> bool {
         t_n >= self.min_t && t_n <= self.max_groups * (NPU_MAX_TOKENS as usize) && self.has_k(k_dim)
     }
@@ -664,18 +682,87 @@ impl NpuPrefill {
         allow_tail: bool,
         reuse_act: bool,
     ) -> Option<PendingNpuOp> {
-        if n_slices == 0
-            || w_ptr.is_null()
-            || !npu_weight_type_supported(ggml_type)
-            || row0_start >= n_out
-            || t_n < self.min_t
-            || t_n > self.max_groups * (NPU_MAX_TOKENS as usize)
-        {
+        if t_n < self.min_t || t_n > self.max_groups * (NPU_MAX_TOKENS as usize) {
             return None;
         }
         let k_dim = u32::try_from(n_in).ok()?;
         let kernels = self.kernels_by_k.get(&k_dim)?;
         let (plan, npu_rows) = plan_groups_from_kernels(t_n, kernels, self.max_groups, allow_tail)?;
+        self.start_proj_with_plan(
+            stream, w_ptr, ggml_type, n_in, n_out, row0_start, n_slices, x_f32, x_f16, t_n, plan,
+            npu_rows, reuse_act,
+        )
+    }
+
+    /// Explicit small-batch NPU offload (`1 <= t_n <= 512`, e.g. `M=64` speculative / DFlash2 blocks),
+    /// bypassing `TALUS_NPU_MIN_T` by selecting the smallest registered tile `>= t_n`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn start_small_proj(
+        &self,
+        stream: *mut c_void,
+        w_ptr: *const c_void,
+        ggml_type: i32,
+        n_in: usize,
+        n_out: usize,
+        row0_start: usize,
+        n_slices: usize,
+        x_f32: *const f32,
+        x_f16: *const u16,
+        t_n: usize,
+        reuse_act: bool,
+    ) -> Option<PendingNpuOp> {
+        if t_n == 0 || t_n > 512 {
+            return None;
+        }
+        let k_dim = u32::try_from(n_in).ok()?;
+        let kernels = self.kernels_by_k.get(&k_dim)?;
+        let best = kernels
+            .iter()
+            .rev()
+            .find(|ke| (ke.m as usize) >= t_n)
+            .copied()?;
+        if best.m > 512 {
+            return None;
+        }
+        let plan = vec![GroupPlan {
+            row_offset: 0,
+            valid_rows: t_n as u32,
+            kernel_rows: best.m,
+            kernel_id: best.id,
+        }];
+        self.start_proj_with_plan(
+            stream, w_ptr, ggml_type, n_in, n_out, row0_start, n_slices, x_f32, x_f16, t_n, plan,
+            t_n, reuse_act,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn start_proj_with_plan(
+        &self,
+        stream: *mut c_void,
+        w_ptr: *const c_void,
+        ggml_type: i32,
+        n_in: usize,
+        n_out: usize,
+        row0_start: usize,
+        n_slices: usize,
+        x_f32: *const f32,
+        x_f16: *const u16,
+        _t_n: usize,
+        plan: Vec<GroupPlan>,
+        npu_rows: usize,
+        reuse_act: bool,
+    ) -> Option<PendingNpuOp> {
+        if n_slices == 0
+            || w_ptr.is_null()
+            || !npu_weight_type_supported(ggml_type)
+            || row0_start >= n_out
+            || plan.is_empty()
+            || npu_rows == 0
+        {
+            return None;
+        }
+        let k_dim = u32::try_from(n_in).ok()?;
         if n_slices > MAX_C_SLOTS_PER_GROUP {
             return None;
         }
@@ -946,6 +1033,18 @@ mod tests {
         assert_eq!(r4, 1536);
         assert_eq!(p4.len(), 1);
         assert_eq!((p4[0].kernel_rows, p4[0].valid_rows), (2048, 1536));
+
+        let mut k2560_64 = k2560;
+        k2560_64.push(KernelEntry {
+            m: 64,
+            k: 2560,
+            id: 6,
+        });
+        let (p5, r5) = plan_groups_from_kernels(48, &k2560_64, 4, true).unwrap();
+        assert_eq!(r5, 48);
+        assert_eq!(p5.len(), 1);
+        assert_eq!((p5[0].kernel_rows, p5[0].valid_rows), (64, 48));
+        assert!(plan_groups_from_kernels(24, &k2560_64, 4, true).is_none());
     }
 
     #[test]

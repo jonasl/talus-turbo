@@ -86,6 +86,26 @@ struct CachedWeight {
     int src_type{-1};
 };
 
+struct SmallWeightKey {
+    const void* src_ptr{nullptr};
+    int src_type{-1};
+    uint32_t row0{0};
+    uint32_t valid_cols{0};
+    uint32_t k_dim{0};
+    bool operator==(const SmallWeightKey& o) const noexcept {
+        return src_ptr == o.src_ptr && src_type == o.src_type && row0 == o.row0 &&
+               valid_cols == o.valid_cols && k_dim == o.k_dim;
+    }
+};
+
+struct SmallWeightKeyHash {
+    size_t operator()(const SmallWeightKey& k) const noexcept {
+        return reinterpret_cast<size_t>(k.src_ptr) ^ (static_cast<size_t>(k.src_type) << 4) ^
+               (static_cast<size_t>(k.row0) << 12) ^ (static_cast<size_t>(k.k_dim) << 24) ^
+               static_cast<size_t>(k.valid_cols);
+    }
+};
+
 struct GroupPlan {
     int64_t row_offset{0};
     uint32_t valid_rows{0};
@@ -172,9 +192,12 @@ struct PrefillNpu::Impl {
     const uint8_t** z_ptrs_host{nullptr};
     const uint8_t** z_ptrs_dev{nullptr};
     uint16_t* w_scratch_f16{nullptr};
+    uint16_t* small_x_u16{nullptr};
+    size_t small_x_u16_elems{0};
 
     const void* current_wt{nullptr};
     std::unordered_map<SliceKey, CachedWeight, SliceKeyHash> weight_cache;
+    std::unordered_map<SmallWeightKey, int32_t, SmallWeightKeyHash> small_weight_cache;
 
     // Active in-flight tracking for current half-layer
     std::atomic<bool> op_inflight{false};
@@ -190,6 +213,12 @@ struct PrefillNpu::Impl {
     uint32_t active_q_slices{0};
     uint32_t active_out_gpu_cols{kOutCols};
     uint32_t active_out_slices{0};
+    uint32_t active_small_row0{0};
+    uint32_t active_small_slices{0};
+    uint32_t active_small_valid_cols[kPoolSlices]{};
+    const void* cached_small_x{nullptr};
+    int64_t cached_small_tn{0};
+    uint32_t cached_small_k{0};
     int64_t cached_a_layer{-1};
     int64_t cached_a_tn{0};
     int64_t cached_a_npu_rows{0};
@@ -202,6 +231,7 @@ struct PrefillNpu::Impl {
 
     ~Impl() {
         if (w_scratch_f16) (void)hipFree(w_scratch_f16);
+        if (small_x_u16) (void)hipFree(small_x_u16);
         if (z_ptrs_host) (void)hipHostFree(const_cast<uint8_t**>(z_ptrs_host));
         for (hipEvent_t ev : ready_evs) {
             if (ev) (void)hipEventDestroy(ev);
@@ -248,14 +278,15 @@ struct PrefillNpu::Impl {
         return -1;
     }
 
-    bool PlanGroups(int64_t t_n, uint32_t k_dim, bool allow_gpu_tail, std::vector<GroupPlan>* out, int64_t* total_rows_out) const {
+    bool PlanGroups(int64_t t_n, uint32_t k_dim, bool allow_gpu_tail, std::vector<GroupPlan>* out, int64_t* total_rows_out, int64_t min_t_override = -1) const {
         out->clear();
         const auto& ks = KernelsForK(k_dim);
-        if (ks.empty() || t_n < min_t) return false;
+        const int64_t eff_min_t = min_t_override > 0 ? min_t_override : min_t;
+        if (ks.empty() || t_n < eff_min_t) return false;
 
         int64_t rem = t_n;
         int64_t row0 = 0;
-        const int64_t tail_thresh = std::min<int64_t>(min_t, kGpuTailThreshold);
+        const int64_t tail_thresh = eff_min_t <= 64 ? 48 : std::min<int64_t>(eff_min_t, kGpuTailThreshold);
         for (int64_t g = 0; g < max_groups && rem > 0; ++g) {
             if (allow_gpu_tail && g > 0 && rem < tail_thresh) {
                 break;
@@ -281,8 +312,12 @@ struct PrefillNpu::Impl {
                     kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 1024), &km);
                 } else if (rem >= 384) {
                     kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 512), &km);
-                } else if (rem >= 192 && min_t <= 256) {
+                } else if (rem >= 192 && eff_min_t <= 256) {
                     kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 256), &km);
+                } else if (rem >= 96 && eff_min_t <= 128) {
+                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 128), &km);
+                } else if (rem >= 48 && eff_min_t <= 64) {
+                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 64), &km);
                 } else if (rem >= tail_thresh || !allow_gpu_tail) {
                     kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 128), &km);
                 }
@@ -522,7 +557,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     m.k2560_kernels.push_back(KernelEntry{kNpuMaxTokens, kNpuK, 0});
 
     if (use_multi) {
-        constexpr std::array<uint32_t, 5> kExtraM2560 = {2048, 1024, 512, 256, 128};
+        constexpr std::array<uint32_t, 6> kExtraM2560 = {2048, 1024, 512, 256, 128, 64};
         for (uint32_t mm : kExtraM2560) {
             char kbuf[64], ibuf[512], ebuf[256] = {};
             std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_2560_1024", mm);
@@ -552,7 +587,8 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
                 }
             }
         }
-        for (uint32_t mm : kM6144) {
+        constexpr std::array<uint32_t, 5> kM5120_2048 = {4096, 2048, 1024, 512, 64};
+        for (uint32_t mm : kM5120_2048) {
             char kbuf[64], ibuf[512], ebuf[256] = {};
             std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_5120_1024", mm);
             std::snprintf(ibuf, sizeof(ibuf), "%s/insts_%ux5120x1024.bin", dir.c_str(), mm);
@@ -567,7 +603,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
                 }
             }
         }
-        for (uint32_t mm : kM6144) {
+        for (uint32_t mm : kM5120_2048) {
             char kbuf[64], ibuf[512], ebuf[256] = {};
             std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_2048_1024", mm);
             std::snprintf(ibuf, sizeof(ibuf), "%s/insts_%ux2048x1024.bin", dir.c_str(), mm);
@@ -600,7 +636,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     }
 
     const int default_min_t = 3584;
-    m.min_t = std::max(128, EnvInt("TALUS_NPU_MIN_T", default_min_t));
+    m.min_t = std::max(64, EnvInt("TALUS_NPU_MIN_T", default_min_t));
     m.max_groups = std::clamp(EnvInt("TALUS_NPU_MAX_GROUPS", static_cast<int>(kMaxGroups)), 1, static_cast<int>(kMaxGroups));
     m.qkv_slices_cfg = EnvInt("TALUS_NPU_QKV_SLICES", -1);
     m.z_slices_cfg = EnvInt("TALUS_NPU_Z_SLICES", -1);
@@ -631,7 +667,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     std::fprintf(
         stderr,
         "talus npu: enabled (%s, kernels=%zu+%zu+%zu+%zu, min_T=%lld, qkv_slices=%u%s, z_slices=%u%s, q_slices=%u%s, out_slices=%u%s, shexp=%s, %s)\n",
-        use_multi ? "multi-M 128..4096x{2048,2560,5120,6144}x1024" : "4096x2560x1024",
+        use_multi ? "multi-M 64..4096x{2048,2560,5120,6144}x1024" : "4096x2560x1024",
         m.k2560_kernels.size(), m.k6144_kernels.size(), m.k5120_kernels.size(), m.k2048_kernels.size(),
         static_cast<long long>(m.min_t),
         m.buckets[2].qkv_slices, m.qkv_slices_cfg < 0 && m.auto_tune ? " auto" : "",
@@ -654,6 +690,15 @@ bool PrefillNpu::Eligible(int64_t t_n) const noexcept {
     if (!Available()) return false;
     if (t_n < impl_->min_t) return false;
     return t_n <= impl_->max_groups * static_cast<int64_t>(kNpuMaxTokens);
+}
+
+bool PrefillNpu::HasSmallKernel(uint32_t m, uint32_t k_dim) const noexcept {
+    if (!Available()) return false;
+    const auto& ks = impl_->KernelsForK(k_dim);
+    for (const auto& e : ks) {
+        if (e.m == m) return true;
+    }
+    return false;
 }
 
 void PrefillNpu::SetContext(const void* wt_ptr) {
@@ -1195,6 +1240,166 @@ bool PrefillNpu::FinishMoeShexp(void* cs, uint16_t* sh_h_dev, [[maybe_unused]] i
     return true;
 }
 
+bool PrefillNpu::StartSmallProj(
+    void* cs,
+    const WeightDesc& w,
+    uint32_t row0_start,
+    uint32_t n_slices,
+    const float* x_f32,
+    const uint16_t* x_f16,
+    int64_t t_n,
+    bool reuse_act
+) {
+    if (!Available() || t_n <= 0 || t_n > 512 || n_slices == 0 || n_slices > kPoolSlices) return false;
+    if (row0_start >= static_cast<uint32_t>(w.ne1)) return false;
+    const void* src_ptr = w.native_data ? w.native_data : w.bf16_data;
+    const int src_type = w.native_data ? w.native_type : (w.is_bf16 ? 30 : -1);
+    if (!src_ptr || src_type < 0 || w.ne0 <= 0) return false;
+    const uint32_t k_dim = static_cast<uint32_t>(w.ne0);
+    const void* act_ptr = x_f16 ? static_cast<const void*>(x_f16) : static_cast<const void*>(x_f32);
+    if (act_ptr == nullptr) return false;
+
+    const std::lock_guard lock(impl_->mutex);
+    Impl& m = *impl_;
+    if (m.KernelsForK(k_dim).empty()) return false;
+
+    m.plan_scratch.clear();
+    int64_t npu_rows = 0;
+    if (!m.PlanGroups(t_n, k_dim, false, &m.plan_scratch, &npu_rows, 1) || m.plan_scratch.size() != 1) {
+        return false;
+    }
+    if (!m.EnsureCapacity(1)) return false;
+
+    if (m.op_inflight.exchange(false)) {
+        (void)talus_npu_wait(m.ctx, cs);
+    }
+    m.cached_a_layer = -1;
+    m.cached_a_tn = 0;
+    m.cached_a_npu_rows = 0;
+
+    int32_t b_ids[kPoolSlices] = {};
+    uint32_t vcols[kPoolSlices] = {};
+    uint32_t actual_slices = 0;
+    for (uint32_t s = 0; s < n_slices; ++s) {
+        const uint32_t row0 = row0_start + s * kNpuN;
+        if (row0 >= static_cast<uint32_t>(w.ne1)) break;
+        const uint32_t valid_cols = std::min<uint32_t>(kNpuN, static_cast<uint32_t>(w.ne1) - row0);
+        const SmallWeightKey skey{src_ptr, src_type, row0, valid_cols, k_dim};
+        int32_t bid = -1;
+        auto it = m.small_weight_cache.find(skey);
+        if (it != m.small_weight_cache.end()) {
+            bid = it->second;
+        } else {
+            char err[256] = {};
+            const size_t b_bytes = static_cast<size_t>(k_dim) * kNpuN / 8 * kBytesPer8;
+            bid = talus_npu_alloc_buffer(m.ctx, b_bytes, err, sizeof(err));
+            if (bid < 0) return false;
+            void* dst_dev = talus_npu_staged_ptr(m.ctx, bid);
+            void* stream_use = m.weight_stream;
+            if (src_type == 8 && w.native_data != nullptr) {
+                talus_npu_encode_weights_q8(
+                    w.native_data, k_dim, row0, kNpuN, valid_cols, k_dim, 0, k_dim, dst_dev, stream_use);
+            } else if (src_type == 1) {
+                talus_npu_encode_weights_f16(
+                    static_cast<const uint16_t*>(src_ptr), k_dim, row0, kNpuN, valid_cols,
+                    k_dim, 0, k_dim, dst_dev, stream_use);
+            } else if (src_type == 30) {
+                talus_npu_encode_weights_bf16(
+                    static_cast<const uint16_t*>(src_ptr), k_dim, row0, kNpuN, valid_cols,
+                    k_dim, 0, k_dim, dst_dev, stream_use);
+            } else {
+                if (m.w_scratch_f16 == nullptr) {
+                    if (hipMalloc(&m.w_scratch_f16, static_cast<size_t>(kNpuN) * m.max_k * sizeof(uint16_t)) != hipSuccess) {
+                        return false;
+                    }
+                }
+                strata::kernels::dequant_f16(src_type, src_ptr, row0, valid_cols, k_dim, m.w_scratch_f16, stream_use);
+                talus_npu_encode_weights_f16(
+                    m.w_scratch_f16, k_dim, 0, kNpuN, valid_cols, k_dim, 0, k_dim, dst_dev, stream_use);
+            }
+            if (hipStreamSynchronize(static_cast<hipStream_t>(stream_use)) != hipSuccess) return false;
+            talus_npu_finalize_weights(m.ctx, bid);
+            m.small_weight_cache[skey] = bid;
+        }
+        b_ids[actual_slices] = bid;
+        vcols[actual_slices] = valid_cols;
+        ++actual_slices;
+    }
+    if (actual_slices == 0) return false;
+
+    const GroupPlan& gp = m.plan_scratch[0];
+    const int32_t a_id = m.a_bufs[0];
+    const bool reuse_a = reuse_act && m.cached_small_x == act_ptr && m.cached_small_tn == t_n && m.cached_small_k == k_dim;
+    void* stage = talus_npu_stage_stream(m.ctx);
+    if (!reuse_a) {
+        hipEvent_t ready_ev = m.NextReadyEvent();
+        if (hipEventRecord(ready_ev, static_cast<hipStream_t>(cs)) != hipSuccess) return false;
+        if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
+        if (x_f16 != nullptr) {
+            talus_npu_encode_activations_f16(
+                x_f16, k_dim, gp.kernel_rows, gp.valid_rows, k_dim, 0, k_dim,
+                talus_npu_device_ptr(m.ctx, a_id), stage);
+        } else {
+            const size_t need = static_cast<size_t>(t_n) * k_dim;
+            if (m.small_x_u16_elems < need || m.small_x_u16 == nullptr) {
+                if (m.small_x_u16) {
+                    (void)hipFree(m.small_x_u16);
+                    m.small_x_u16 = nullptr;
+                    m.small_x_u16_elems = 0;
+                }
+                if (hipMalloc(&m.small_x_u16, need * sizeof(uint16_t)) != hipSuccess) return false;
+                m.small_x_u16_elems = need;
+            }
+            talus_npu_f32_to_bf16(x_f32, m.small_x_u16, static_cast<int64_t>(need), stage);
+            talus_npu_encode_activations_bf16(
+                m.small_x_u16, k_dim, gp.kernel_rows, gp.valid_rows, k_dim, 0, k_dim,
+                talus_npu_device_ptr(m.ctx, a_id), stage);
+        }
+        m.cached_small_x = act_ptr;
+        m.cached_small_tn = t_n;
+        m.cached_small_k = k_dim;
+    }
+
+    int32_t c_ids[kPoolSlices] = {};
+    for (uint32_t s = 0; s < actual_slices; ++s) {
+        c_ids[s] = m.c_pool[s];
+    }
+    if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, reuse_a ? nullptr : stage, a_id, b_ids, c_ids,
+                                static_cast<int32_t>(actual_slices)) == 0) {
+        m.cached_small_x = nullptr;
+        return false;
+    }
+
+    m.op_inflight.store(true);
+    m.active_plan.swap(m.plan_scratch);
+    m.active_npu_rows = npu_rows;
+    m.active_small_row0 = row0_start;
+    m.active_small_slices = actual_slices;
+    for (uint32_t s = 0; s < actual_slices; ++s) {
+        m.active_small_valid_cols[s] = vcols[s];
+    }
+    return true;
+}
+
+bool PrefillNpu::FinishSmallProj(void* cs, float* y_dev, uint32_t out_cols) {
+    if (!impl_ || !impl_->ctx || y_dev == nullptr) return false;
+    const std::lock_guard lock(impl_->mutex);
+    Impl& m = *impl_;
+    m.op_inflight.store(false);
+    if (talus_npu_wait(m.ctx, cs) == 0) return false;
+    if (m.active_plan.empty()) return false;
+    const GroupPlan& gp = m.active_plan[0];
+    for (uint32_t s = 0; s < m.active_small_slices; ++s) {
+        const int32_t c_id = m.c_pool[s];
+        const uint32_t col0 = m.active_small_row0 + s * kNpuN;
+        const uint32_t vc = m.active_small_valid_cols[s];
+        talus_npu_decode_output(
+            talus_npu_device_ptr(m.ctx, c_id), y_dev, gp.kernel_rows, gp.valid_rows, kNpuN,
+            out_cols, col0, 0, vc, cs);
+    }
+    return true;
+}
+
 void PrefillNpu::EndChunk() {
     if (!impl_) return;
     const std::lock_guard lock(impl_->mutex);
@@ -1202,6 +1407,9 @@ void PrefillNpu::EndChunk() {
     m.cached_a_layer = -1;
     m.cached_a_tn = 0;
     m.cached_a_npu_rows = 0;
+    m.cached_small_x = nullptr;
+    m.cached_small_tn = 0;
+    m.cached_small_k = 0;
     if (m.op_inflight.exchange(false) && m.ctx != nullptr) {
         (void)talus_npu_wait(m.ctx, nullptr);
     }

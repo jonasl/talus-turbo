@@ -43,7 +43,7 @@ constexpr int t = 8;
 constexpr int vec = 64;
 
 static_assert(m * rho == M_TILE && k == 64 && (n % (2 * t)) == 0);
-static_assert(rho == 2 || rho == 4);
+static_assert(rho == 1 || rho == 2 || rho == 4);
 static_assert((m % (2 * r)) == 0);
 
 #if RHO == 4

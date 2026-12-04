@@ -74,8 +74,8 @@ __global__ void __launch_bounds__(256)
 NpuEncodeActivationsKernel(const std::uint16_t* __restrict__ x, std::uint8_t* __restrict__ out,
                            std::uint32_t valid_tokens, std::uint32_t k_slice, std::uint32_t k_offset,
                            std::uint32_t k_valid, std::size_t ldx) {
-    static_assert(TM == 128 || TM == 64 || TM == 32);
-    constexpr int kIters = TM / 32;  // 4 for 128, 2 for 64, 1 for 32
+    static_assert(TM == 128 || TM == 64 || TM == 32 || TM == 16);
+    constexpr int kIters = TM >= 32 ? (TM / 32) : 1;  // 4 for 128, 2 for 64, 1 for 32/16
     __shared__ __align__(16) std::uint16_t tile[TM * kNpuTileK];
     __shared__ __align__(16) std::uint8_t staged[TM * kNpuTileK / 8 * 9];
     const std::uint32_t tiles_k = k_slice / kNpuTileK;
@@ -86,6 +86,9 @@ NpuEncodeActivationsKernel(const std::uint16_t* __restrict__ x, std::uint8_t* __
 #pragma unroll
     for (int j = 0; j < kIters; ++j) {
         const std::uint32_t row = (t >> 3) + 32 * j;
+        if constexpr (TM < 32) {
+            if (row >= TM) continue;
+        }
         const std::uint32_t vec = t & 7;
         const std::uint32_t col = tile_col * kNpuTileK + vec * 8;
         const std::uint32_t global_row = tile_row * TM + row;
@@ -101,6 +104,9 @@ NpuEncodeActivationsKernel(const std::uint16_t* __restrict__ x, std::uint8_t* __
 #pragma unroll
     for (int j = 0; j < kIters; ++j) {
         const std::uint32_t gi = t + 256 * j;
+        if constexpr (TM < 32) {
+            if (gi >= TM * kNpuTileK / 8) continue;
+        }
         const std::uint32_t rib = gi & 7;
         const std::uint32_t block = (gi >> 3) & 1;
         const std::uint32_t sc = (gi >> 4) & 7;
@@ -377,7 +383,12 @@ void LaunchEncodeActivationsImpl(const std::uint16_t* x, std::size_t ldx,
                                  std::uint32_t k_valid, void* dst, hipStream_t stream) {
     const std::uint32_t vt = valid_tokens == 0 ? tokens : valid_tokens;
     const std::uint32_t tiles_k = k_slice / kNpuTileK;
-    if (tokens == 128) {
+    if (tokens == 64) {
+        hipLaunchKernelGGL(
+            (NpuEncodeActivationsKernel<16, BF16>),
+            dim3((tokens / 16u) * tiles_k), dim3(kThreads), 0, stream,
+            x, static_cast<std::uint8_t*>(dst), vt, k_slice, k_offset, k_valid, ldx);
+    } else if (tokens == 128) {
         hipLaunchKernelGGL(
             (NpuEncodeActivationsKernel<32, BF16>),
             dim3((tokens / 32u) * tiles_k), dim3(kThreads), 0, stream,

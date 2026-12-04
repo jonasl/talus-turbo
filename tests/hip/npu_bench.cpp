@@ -96,9 +96,9 @@ bool TestStagingAndPacking(hipStream_t stream) {
     (void)hipFree(d_w);
     (void)hipFree(d_out);
 
-    // 3. Verify EncodeActivationsBF16 matches F16 bytes on exact BF16-representable values
-    {
-        const uint32_t M = 128, K_act = 128;
+    // 3. Verify EncodeActivationsBF16 matches F16 bytes on exact BF16-representable values (M=128 and M=64)
+    for (const uint32_t M : {128u, 64u}) {
+        const uint32_t K_act = 128;
         std::vector<uint16_t> h_bf16(M * K_act), h_f16(M * K_act);
         for (size_t i = 0; i < h_bf16.size(); ++i) {
             float v = 0.25f * static_cast<float>(static_cast<int>(i % 9) - 4);
@@ -127,7 +127,7 @@ bool TestStagingAndPacking(hipStream_t stream) {
         (void)hipFree(d_obf);
         (void)hipFree(d_of);
         if (obf != of) {
-            std::fprintf(stderr, "npu_bench: encode_activations_bf16 mismatch\n");
+            std::fprintf(stderr, "npu_bench: encode_activations_bf16 mismatch at M=%u\n", M);
             return false;
         }
     }

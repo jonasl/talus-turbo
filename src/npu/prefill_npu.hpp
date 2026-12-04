@@ -28,6 +28,7 @@ public:
 
     bool Available() const noexcept;
     bool Eligible(int64_t t_n) const noexcept;
+    bool HasSmallKernel(uint32_t m, uint32_t k_dim) const noexcept;
     void SetContext(const void* wt_ptr);
 
     // GDN: offloads trailing columns of `attn_qkv.weight` (`qkv`: [t_n, 10240]).
@@ -102,6 +103,20 @@ public:
         int64_t* npu_rows_out = nullptr
     );
     bool FinishMoeShexp(void* cs, uint16_t* sh_h_dev, int64_t t_n);
+
+    // Explicit small-batch projection offload (M <= 512, e.g. M=64 speculative verify/draft),
+    // independent of TALUS_NPU_MIN_T. Encodes `x_f32` to BF16 on `stage_stream` when `x_f16` is null.
+    bool StartSmallProj(
+        void* cs,
+        const WeightDesc& w,
+        uint32_t row0_start,
+        uint32_t n_slices,
+        const float* x_f32,
+        const uint16_t* x_f16,
+        int64_t t_n,
+        bool reuse_act = false
+    );
+    bool FinishSmallProj(void* cs, float* y_dev, uint32_t out_cols);
 
     void EndChunk();
 
