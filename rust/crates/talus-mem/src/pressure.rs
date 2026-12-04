@@ -186,6 +186,30 @@ impl PressureConfig {
     pub fn threshold(&self) -> u64 {
         self.floor + self.margin
     }
+
+    /// Read effective host memory available right now (without installing the global sampler).
+    pub fn probe_available(&self) -> u64 {
+        let probe = if self.limit_mib > 0 {
+            LinuxProcMemProbe::new().with_memory_limit_mib(self.limit_mib as usize)
+        } else {
+            LinuxProcMemProbe::new()
+        };
+        let a = match probe.mem_available_bytes() {
+            Ok(a) => a as u64,
+            Err(_) => return u64::MAX,
+        };
+        a.saturating_sub(sim_bytes_for(self))
+    }
+}
+
+fn sim_bytes_for(cfg: &PressureConfig) -> u64 {
+    let mut m = cfg.sim_mib;
+    if let Some(f) = &cfg.sim_file {
+        if let Ok(s) = std::fs::read_to_string(f) {
+            m += s.trim().parse::<u64>().unwrap_or(0);
+        }
+    }
+    m * MIB as u64
 }
 
 /// Result of one [`Pressure::relieve`].
@@ -365,13 +389,7 @@ impl Pressure {
     }
 
     fn sim_bytes(&self) -> u64 {
-        let mut m = self.cfg.sim_mib;
-        if let Some(f) = &self.cfg.sim_file {
-            if let Ok(s) = std::fs::read_to_string(f) {
-                m += s.trim().parse::<u64>().unwrap_or(0);
-            }
-        }
-        m * MIB as u64
+        sim_bytes_for(&self.cfg)
     }
 
     /// Fresh effective reading in bytes (host reading minus the simulated reservation); `u64::MAX` when the host
@@ -387,9 +405,45 @@ impl Pressure {
         a
     }
 
+    /// Returns `Some((available_bytes, hard_exit_bytes))` when `hard_exit > 0` and a fresh reading is already below it.
+    pub fn below_hard_exit(&self) -> Option<(u64, u64)> {
+        if self.cfg.hard_exit == 0 {
+            return None;
+        }
+        let a = self.available();
+        (a != u64::MAX && a < self.cfg.hard_exit).then_some((a, self.cfg.hard_exit))
+    }
+
     /// Lowest reading seen so far (bytes).
     pub fn min_seen(&self) -> u64 {
         self.min.load(Ordering::Relaxed)
+    }
+
+    fn exit_context_phrase(&self) -> &'static str {
+        let c = self.counters.lock().unwrap();
+        if !c.shed.is_empty() || c.rejected > 0 {
+            "after shedding and failing requests"
+        } else {
+            "while idle or starting (no requests shed)"
+        }
+    }
+
+    /// Log the last-resort memory-pressure line and immediately exit the process with code `3`.
+    pub fn exit_on_pressure(&self, avail: u64) -> ! {
+        let ctx = self.exit_context_phrase();
+        eprintln!(
+            "{}: MEMORY PRESSURE: MemAvailable {} MiB < last-resort limit {} MiB (floor {} MiB) {}: exiting",
+            self.tag,
+            mib(avail),
+            mib(self.cfg.hard_exit),
+            mib(self.cfg.floor),
+            ctx
+        );
+        unsafe extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        // SAFETY: immediate process exit; the driver releases the GPU memory.
+        unsafe { _exit(3) };
     }
 
     fn sampler(&self) {
@@ -408,19 +462,7 @@ impl Pressure {
             if self.cfg.hard_exit > 0 && a < self.cfg.hard_exit {
                 low += 1;
                 if low >= 2 {
-                    eprintln!(
-                        "{}: MEMORY PRESSURE: MemAvailable {} MiB < last-resort limit {} MiB (floor {} MiB) after \
-                         shedding and failing requests: exiting",
-                        self.tag,
-                        mib(a),
-                        mib(self.cfg.hard_exit),
-                        mib(self.cfg.floor)
-                    );
-                    unsafe extern "C" {
-                        fn _exit(code: i32) -> !;
-                    }
-                    // SAFETY: immediate process exit; the driver releases the GPU memory.
-                    unsafe { _exit(3) };
+                    self.exit_on_pressure(a);
                 }
             } else {
                 low = 0;
@@ -797,5 +839,33 @@ mod tests {
         assert_eq!(err_line("bad token"), "ERR bad token");
         assert!(!is_insufficient_memory("bad token"));
         assert!(is_insufficient_memory("x insufficient_memory: y"));
+    }
+
+    #[test]
+    fn below_hard_exit_and_context_phrase() {
+        let (mut p, mut o) = setup("hard-exit", 5500, &[(ShedClass::DecodeGraphs, 100)]);
+        assert_eq!(
+            p.below_hard_exit(),
+            Some((5500 * MIB as u64, 6 * GIB as u64))
+        );
+        assert_eq!(
+            p.exit_context_phrase(),
+            "while idle or starting (no requests shed)"
+        );
+
+        let _ = p.admit(&mut o);
+        assert_eq!(
+            p.exit_context_phrase(),
+            "after shedding and failing requests"
+        );
+
+        o.avail_kb = 7000 * 1024;
+        o.write();
+        assert_eq!(p.below_hard_exit(), None);
+
+        p.cfg.hard_exit = 0;
+        o.avail_kb = 1000 * 1024;
+        o.write();
+        assert_eq!(p.below_hard_exit(), None);
     }
 }
