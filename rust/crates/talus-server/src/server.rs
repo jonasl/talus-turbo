@@ -4438,7 +4438,6 @@ where
             }
         }
 
-        let rescued = parser.recovered_from_reasoning as u64;
         if stopped_by_word.is_some() {
             timings.finish_reason = "stop".to_string();
         }
@@ -4452,7 +4451,9 @@ where
             _ => reasoning_tokens as f64 / out_tokens.max(1) as f64,
         };
         // The #1814 report, decided per pass: a continuation that dies again reports,
-        // and dies capped.
+        // and dies capped. Before reporting or continuing, rescue any complete or
+        // EOS-truncated `<tool_call>` stranded at the tail of reasoning by an
+        // unclosed code fence.
         ended_in_thinking = crate::frontend::ended_inside_thinking(
             prep.thinking,
             &timings.finish_reason,
@@ -4461,6 +4462,28 @@ where
             stopped_by_word.is_some(),
             client_aborted,
         );
+        if ended_in_thinking
+            && state.config.reasoning_recovery
+            && prep.tools.as_ref().is_some_and(|t| !t.is_empty())
+        {
+            if let Some(call) =
+                crate::frontend::rescue_tail_tool_call(&all_events, prep.tools.as_deref(), true)
+            {
+                let rescue_evs = crate::frontend::rescued_call_events(call);
+                t_answer.get_or_insert_with(Instant::now);
+                answer_tokens += 1 + std::mem::take(&mut held_answer_tokens);
+                parser.recovered_from_reasoning = true;
+                let _ = emit_filtered(
+                    rescue_evs,
+                    &mut stop_matcher,
+                    &mut stopped_by_word,
+                    &mut all_events,
+                    &mut on_event,
+                );
+                ended_in_thinking = false;
+            }
+        }
+        let rescued = parser.recovered_from_reasoning as u64;
         if ended_in_thinking {
             ended_inside_thinking_events += 1;
             eprintln!(

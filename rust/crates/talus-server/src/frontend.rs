@@ -1515,8 +1515,61 @@ fn parse_tool_call_inner(
     None
 }
 
+/// Last-resort rescue when a thinking turn hits natural EOS (`"stop"`) with no
+/// answer or call dispatched because an open fence kept `thinking_opener` from
+/// opening a trailing `<tool_call>` block at line start. Only fires when
+/// nothing non-whitespace follows `</tool_call>` (or when truncated at EOS) and
+/// the parsed tool name is declared in `schemas`.
+pub fn rescue_tail_tool_call(
+    events: &[Event],
+    schemas: Option<&[JsonValue]>,
+    strict_tool_names: bool,
+) -> Option<ToolCall> {
+    let tools = schemas.filter(|t| !t.is_empty());
+    if strict_tool_names && tools.is_none() {
+        return None;
+    }
+    let mut text = String::new();
+    for ev in events {
+        if ev.kind == EventKind::Reasoning {
+            text.push_str(&ev.text);
+        } else {
+            text.clear();
+        }
+    }
+    let tc_pos = text.rfind(TOOL_OPEN)?;
+    let line_prefix = text[..tc_pos].rsplit('\n').next().unwrap_or("");
+    if !line_prefix.trim().is_empty() {
+        return None;
+    }
+    let after = &text[tc_pos + TOOL_OPEN.len()..];
+    let (raw_call, closed) = match after.find(TOOL_CLOSE) {
+        Some(end) => {
+            if !after[end + TOOL_CLOSE.len()..].trim().is_empty() {
+                return None;
+            }
+            (&after[..end], true)
+        }
+        None => (after, false),
+    };
+    let call = if closed {
+        parse_tool_call(raw_call, tools)
+    } else {
+        parse_truncated_tool_call(raw_call, tools)
+    }?;
+    if let Some(declared) = tools {
+        if !declared
+            .iter()
+            .any(|t| t.get_str("name") == Some(call.name.as_str()))
+        {
+            return None;
+        }
+    }
+    Some(call)
+}
+
 /// Emit one rescued call as the usual start, arguments, and complete triple.
-fn rescued_call_events(call: ToolCall) -> Vec<Event> {
+pub fn rescued_call_events(call: ToolCall) -> Vec<Event> {
     let start_call = ToolCall {
         id: call.id.clone(),
         name: call.name.clone(),

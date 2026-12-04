@@ -487,3 +487,64 @@ fn writeback_never_repeats_or_starves_forced_continuation() {
         "write-back fired after </invoke>: {body2:?}"
     );
 }
+
+/// A declared `<tool_call>` stranded at the tail of reasoning by a forgotten
+/// fence is rescued on natural EOS without extra passes, while an earlier fenced
+/// example followed by more prose is left untouched.
+#[test]
+fn tail_tool_call_stranded_by_forgotten_fence_is_rescued() {
+    let mut fenced_call = String::from("```c\n#define X 1\n\n");
+    fenced_call = fenced_call + "<tool_cal" + "l>\n";
+    fenced_call = fenced_call + "<function=" + "shell>\n";
+    fenced_call = fenced_call + "<parameter=command" + ">\necho ok\n";
+    fenced_call = fenced_call + "</parameter" + ">\n";
+    fenced_call = fenced_call + "</function" + ">\n";
+    fenced_call = fenced_call + "</tool_cal" + "l><|im_end|>";
+    let srv = start(true, vec![fenced_call]);
+    let (code, body) = http(
+        srv.port(),
+        r#"{"model": "think-repair", "messages": [{"role": "user", "content": "run"}], "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": true}, "tools": [{"type": "function", "function": {"name": "shell", "description": "Run", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}]}"#,
+    );
+    assert_eq!(code, 200, "{body:?}");
+    let choice = &body.get("choices").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        choice.get_str("finish_reason"),
+        Some("tool_calls"),
+        "{body:?}"
+    );
+    let call = &choice
+        .get("message")
+        .unwrap()
+        .get("tool_calls")
+        .unwrap()
+        .as_array()
+        .unwrap()[0];
+    assert_eq!(
+        call.get("function").unwrap().get_str("name"),
+        Some("shell"),
+        "{body:?}"
+    );
+    assert_eq!(body.get_usize("thinking_continuations"), None, "{body:?}");
+    assert_eq!(body.get_bool("ended_inside_thinking"), None, "{body:?}");
+
+    // Fenced example followed by closing fence + answer must NOT trigger rescue.
+    let mut fenced_doc = String::from("```xml\n");
+    fenced_doc =
+        fenced_doc + "<tool_cal" + "l>\n<function=shell></function></tool_cal" + "l>\n```\n";
+    fenced_doc = fenced_doc + "Not a call.</think>\n\nPlain answer.";
+    let srv_doc = start(true, vec![fenced_doc]);
+    let (_, body_doc) = http(
+        srv_doc.port(),
+        r#"{"model": "think-repair", "messages": [{"role": "user", "content": "explain"}], "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": true}, "tools": [{"type": "function", "function": {"name": "shell", "description": "Run", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}]}"#,
+    );
+    assert_eq!(
+        body_doc.get("choices").unwrap().as_array().unwrap()[0].get_str("finish_reason"),
+        Some("stop"),
+        "{body_doc:?}"
+    );
+    assert_eq!(
+        message(&body_doc, "content"),
+        "Plain answer.",
+        "{body_doc:?}"
+    );
+}
