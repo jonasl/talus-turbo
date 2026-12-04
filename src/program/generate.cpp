@@ -14306,6 +14306,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     return 0;
                 }
                 if (ver.nonfinite_in(0)) {
+                    std::fprintf(stderr, "talus batch: non-finite logits (#879) in slot %d at position %lld: it ends "
+                                         "(BPDONE nonfinite) and the next request reads its prompt from token 0\n",
+                                 slot, (long long) p);
+                    std::fflush(stderr);
                     nan_flush = true;
                     const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
                     char vms_buf[64];
@@ -15205,6 +15209,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 return false;
             }
             if (ver.nonfinite_in(0)) {
+                std::fprintf(stderr, "talus batch: non-finite logits (#879) in slot %d at position %lld: it ends "
+                                     "(BPDONE nonfinite) and the next request reads its prompt from token 0\n",
+                             p_slot, (long long) p);
+                std::fflush(stderr);
                 nan_flush = true;
                 const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
                 char vms_buf[64];
