@@ -733,7 +733,13 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
 }
 
 bool PrefillNpu::Available() const noexcept {
-    return impl_ && impl_->ctx && talus_npu_healthy(impl_->ctx) != 0;
+    if (!impl_ || !impl_->ctx) return false;
+    if (talus_npu_healthy(impl_->ctx) != 0) return true;
+    if (!impl_->op_inflight.load(std::memory_order_acquire) &&
+        !impl_->small_inflight.load(std::memory_order_acquire)) {
+        return talus_npu_try_recover(impl_->ctx) != 0;
+    }
+    return false;
 }
 
 bool PrefillNpu::Eligible(int64_t t_n) const noexcept {
@@ -854,7 +860,7 @@ bool PrefillNpu::FinishGdnQkv(void* cs, float* qkv_dev, [[maybe_unused]] int64_t
     const std::lock_guard lock(impl_->mutex);
     Impl& m = *impl_;
     m.op_inflight.store(false);
-    if (talus_npu_wait(m.ctx, cs) == 0) return false;
+    if (talus_npu_wait(m.ctx, cs) == 0 || talus_npu_healthy(m.ctx) == 0) return false;
     m.UpdateStatsDelta(StatOp::GdnQkv);
 
     for (size_t g = 0; g < m.active_plan.size(); ++g) {
@@ -1075,7 +1081,7 @@ bool PrefillNpu::FinishQsaQ(void* cs, float* qf_dev, [[maybe_unused]] int64_t t_
     const std::lock_guard lock(impl_->mutex);
     Impl& m = *impl_;
     m.op_inflight.store(false);
-    if (talus_npu_wait(m.ctx, cs) == 0) return false;
+    if (talus_npu_wait(m.ctx, cs) == 0 || talus_npu_healthy(m.ctx) == 0) return false;
     m.UpdateStatsDelta(StatOp::QsaQ);
 
     for (size_t g = 0; g < m.active_plan.size(); ++g) {
@@ -1182,7 +1188,7 @@ bool PrefillNpu::FinishOutProj(void* cs, float* bo_dev, [[maybe_unused]] int64_t
     const std::lock_guard lock(impl_->mutex);
     Impl& m = *impl_;
     m.op_inflight.store(false);
-    if (talus_npu_wait(m.ctx, cs) == 0) return false;
+    if (talus_npu_wait(m.ctx, cs) == 0 || talus_npu_healthy(m.ctx) == 0) return false;
     m.UpdateStatsDelta(StatOp::OutProj);
 
     for (size_t g = 0; g < m.active_plan.size(); ++g) {
@@ -1268,7 +1274,7 @@ bool PrefillNpu::FinishMoeShexp(void* cs, uint16_t* sh_h_dev, [[maybe_unused]] i
     const std::lock_guard lock(impl_->mutex);
     Impl& m = *impl_;
     m.op_inflight.store(false);
-    if (talus_npu_wait(m.ctx, cs) == 0) return false;
+    if (talus_npu_wait(m.ctx, cs) == 0 || talus_npu_healthy(m.ctx) == 0) return false;
     m.UpdateStatsDelta(StatOp::Shexp);
 
     for (size_t g = 0; g < m.active_plan.size(); ++g) {
@@ -1441,7 +1447,7 @@ bool PrefillNpu::FinishSmallProj(void* cs, float* y_dev, uint32_t out_cols) {
     if (!m.small_plan_valid) return false;
     const GroupPlan gp = m.small_active_plan;
     m.small_plan_valid = false;
-    if (talus_npu_wait(m.ctx, cs) == 0) return false;
+    if (talus_npu_wait(m.ctx, cs) == 0 || talus_npu_healthy(m.ctx) == 0) return false;
     for (uint32_t s = 0; s < m.active_small_slices; ++s) {
         const int32_t c_id = m.small_c_pool[s];
         const uint32_t col0 = m.active_small_row0 + s * kNpuN;
@@ -1465,6 +1471,10 @@ void PrefillNpu::EndChunk() {
     m.cached_small_k = 0;
     if (m.op_inflight.exchange(false) && m.ctx != nullptr) {
         (void)talus_npu_wait(m.ctx, nullptr);
+    }
+    if (m.ctx != nullptr && talus_npu_healthy(m.ctx) == 0 &&
+        !m.small_inflight.load(std::memory_order_acquire)) {
+        (void)talus_npu_try_recover(m.ctx);
     }
     if (!m.auto_tune) return;
 

@@ -81,6 +81,7 @@ pub struct NpuFns {
     ) -> i32,
     pub destroy: unsafe extern "C" fn(*mut talus_npu_ctx),
     pub healthy: unsafe extern "C" fn(*const talus_npu_ctx) -> i32,
+    pub try_recover: Option<unsafe extern "C" fn(*mut talus_npu_ctx) -> i32>,
     pub tokens: unsafe extern "C" fn(*const talus_npu_ctx) -> u32,
     pub k: unsafe extern "C" fn(*const talus_npu_ctx) -> u32,
     pub n: unsafe extern "C" fn(*const talus_npu_ctx) -> u32,
@@ -233,6 +234,7 @@ impl NpuFns {
                 create: lib.resolve_symbol("talus_npu_create").map_err(map_err)?,
                 destroy: lib.resolve_symbol("talus_npu_destroy").map_err(map_err)?,
                 healthy: lib.resolve_symbol("talus_npu_healthy").map_err(map_err)?,
+                try_recover: lib.resolve_symbol("talus_npu_try_recover").ok(),
                 tokens: lib.resolve_symbol("talus_npu_tokens").map_err(map_err)?,
                 k: lib.resolve_symbol("talus_npu_k").map_err(map_err)?,
                 n: lib.resolve_symbol("talus_npu_n").map_err(map_err)?,
@@ -378,6 +380,13 @@ impl NpuContext {
 
     pub fn healthy(&self) -> bool {
         unsafe { (self.fns.healthy)(self.ctx) != 0 }
+    }
+
+    pub fn try_recover(&mut self) -> bool {
+        match self.fns.try_recover {
+            Some(f) => unsafe { f(self.ctx) != 0 },
+            None => self.healthy(),
+        }
     }
 
     pub fn shape(&self) -> (u32, u32, u32) {

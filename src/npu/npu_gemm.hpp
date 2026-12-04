@@ -58,6 +58,8 @@ public:
     bool Wait(hipStream_t consumer_stream);
 
     bool Healthy() const noexcept;
+    bool TryRecover();
+    std::uint64_t InferenceErrors() const noexcept;
     std::uint32_t tokens() const noexcept;
     std::uint32_t k() const noexcept;
     std::uint32_t n() const noexcept;

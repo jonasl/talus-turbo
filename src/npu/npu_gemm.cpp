@@ -43,7 +43,21 @@ constexpr std::uint32_t kXrtBoHostOnly = 1u << 31;
 constexpr int kXclBoSyncToDevice = 0;
 constexpr int kXclBoSyncFromDevice = 1;
 constexpr int kErtCmdStateCompleted = 4;
-constexpr int kErtCmdStateTimeout = 5;
+constexpr int kErtCmdStateError = 5;
+constexpr int kErtCmdStateAbort = 6;
+constexpr int kErtCmdStateTimeout = 8;
+constexpr int kErtCmdStateNoResponse = 9;
+
+const char* ErtStateName(int state) noexcept {
+    switch (state) {
+        case kErtCmdStateCompleted: return "completed";
+        case kErtCmdStateError: return "error";
+        case kErtCmdStateAbort: return "abort";
+        case kErtCmdStateTimeout: return "timeout";
+        case kErtCmdStateNoResponse: return "no_response";
+        default: return "unknown";
+    }
+}
 
 std::int64_t NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -296,10 +310,20 @@ struct NpuGemm::Impl {
     xrt_abi::Pimpl device{};
     xrt_abi::Pimpl xclbin{};
     xrt_abi::Pimpl context{};
+    xrt_abi::Uuid reg_uuid{};
     int group_inst{1};
     int group_a{3};
     int group_b{4};
     int group_c{5};
+
+    struct KernelSpec {
+        std::string name;
+        std::string insts_path;
+        std::uint32_t tokens{0};
+        std::uint32_t k{0};
+        std::uint32_t n{0};
+    };
+    std::vector<KernelSpec> kernel_specs;
 
     struct KernelSlot {
         std::string name;
@@ -349,7 +373,15 @@ struct NpuGemm::Impl {
     std::uint64_t enqueued{0};
     std::uint64_t completed{0};
     bool worker_stop{false};
+    bool recovering{false};
+    bool in_process{false};
     std::atomic<bool> failed{false};
+    std::atomic<std::uint32_t> consecutive_failures{0};
+    std::atomic<std::uint32_t> total_recoveries{0};
+    std::atomic<std::uint64_t> inference_errors{0};
+    std::atomic<std::int64_t> last_failure_ms{0};
+    std::uint32_t max_recoveries{8};
+    std::mutex recover_mutex;
     std::atomic<std::int64_t> last_submit_ms{0};
     std::chrono::milliseconds run_timeout{8000};
     std::string last_error;
@@ -475,15 +507,256 @@ struct NpuGemm::Impl {
         copy_c_us += Since(t0);
     }
 
-    bool WaitRun(xrt_abi::Pimpl& run) {
+    bool WaitRun(xrt_abi::Pimpl& run, bool from_inference) {
         const int state = xrt.run_wait(&run, run_timeout);
-        if (state == kErtCmdStateCompleted) return true;
-        failed = true;
+        if (state == kErtCmdStateCompleted) {
+            consecutive_failures.store(0, std::memory_order_relaxed);
+            return true;
+        }
+        failed.store(true, std::memory_order_release);
+        last_failure_ms.store(NowMs(), std::memory_order_relaxed);
+        const std::uint32_t cf = consecutive_failures.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (from_inference) {
+            inference_errors.fetch_add(1, std::memory_order_relaxed);
+        }
         last_error = state == kErtCmdStateTimeout
-                         ? "NPU run timed out after " + std::to_string(run_timeout.count()) + " ms"
-                         : "NPU run did not complete (state=" + std::to_string(state) + ")";
-        std::fprintf(stderr, "talus npu: %s\n", last_error.c_str());
+                         ? "NPU run timed out after " + std::to_string(run_timeout.count()) + " ms (state=" +
+                               std::to_string(state) + ")"
+                         : "NPU run did not complete (state=" + std::to_string(state) + ", " +
+                               ErtStateName(state) + ")";
+        if (max_recoveries > 0 && cf <= max_recoveries) {
+            std::fprintf(stderr, "talus npu: %s (failure %u/%u; will attempt recovery)\n",
+                         last_error.c_str(), cf, max_recoveries);
+        } else {
+            std::fprintf(stderr, "talus npu: %s (recovery limit reached; falling back to GPU)\n",
+                         last_error.c_str());
+        }
         return false;
+    }
+
+    void AbortAndClearAbandoned() {
+        for (auto& r : abandoned) {
+            try {
+                if (r.ptr && xrt.run_abort) xrt.run_abort(&r);
+            } catch (...) {
+            }
+            try {
+                if (r.ptr) xrt.run_dtor(&r);
+            } catch (...) {
+            }
+        }
+        abandoned.clear();
+    }
+
+    void DestroyKernelsAndContext() {
+        pending.clear();
+        AbortAndClearAbandoned();
+        for (auto& ks : kernels) {
+            for (auto& r : ks.run_pool) {
+                try {
+                    if (r.ptr) xrt.run_dtor(&r);
+                } catch (...) {
+                }
+            }
+            ks.run_pool.clear();
+            try {
+                if (ks.instructions.ptr) xrt.bo_dtor(&ks.instructions);
+            } catch (...) {
+            }
+            ks.instructions = {};
+            try {
+                if (ks.kernel.ptr) xrt.kern_dtor(&ks.kernel);
+            } catch (...) {
+            }
+            ks.kernel = {};
+        }
+        kernels.clear();
+        if (context.ptr) {
+            try {
+                xrt.hwctx_dtor(&context);
+            } catch (...) {
+            }
+            context = {};
+        }
+    }
+
+    bool HeartbeatProbeLocked(std::string* err) {
+        if (heartbeat_a < 0 || heartbeat_b < 0 || heartbeat_c < 0 || kernels.empty() || kernels[0].run_pool.empty()) {
+            if (err) *err = "missing heartbeat buffers or kernels";
+            return false;
+        }
+        for (int id : {heartbeat_a, heartbeat_b}) {
+            std::memset(buffers[id].host, 0, buffers[id].bytes);
+            CopyToNpu(id);
+        }
+        try {
+            xrt_abi::Pimpl& r = kernels[0].run_pool[0];
+            xrt.run_set_bo(&r, 3, &buffers[heartbeat_a].bo);
+            xrt.run_set_bo(&r, 4, &buffers[heartbeat_b].bo);
+            xrt.run_set_bo(&r, 5, &buffers[heartbeat_c].bo);
+            xrt.run_start(&r);
+            const int state = xrt.run_wait(&r, run_timeout);
+            if (state == kErtCmdStateCompleted) {
+                return true;
+            }
+            if (r.ptr && xrt.run_abort) {
+                try {
+                    xrt.run_abort(&r);
+                } catch (...) {
+                }
+            }
+            if (err) {
+                *err = "recovery heartbeat state=" + std::to_string(state) + " (" + ErtStateName(state) + ")";
+            }
+            return false;
+        } catch (const std::exception& e) {
+            if (err) *err = e.what();
+            return false;
+        }
+    }
+
+    bool ResetXrtContextLocked(std::string* err) {
+        try {
+            DestroyKernelsAndContext();
+            xrt.hwctx_ctor(&context, &device, &reg_uuid, 0 /* shared */);
+            for (const auto& spec : kernel_specs) {
+                std::string kerr;
+                if (!LoadKernelSlot(spec.name, spec.insts_path, spec.tokens, spec.k, spec.n, &kerr)) {
+                    if (err) *err = kerr;
+                    return false;
+                }
+            }
+            for (std::size_t id = 0; id < buffers.size(); ++id) {
+                if (buffers[id].has_bo) {
+                    CopyToNpu(static_cast<int>(id));
+                }
+            }
+            return HeartbeatProbeLocked(err);
+        } catch (const std::exception& e) {
+            if (err) *err = std::string("hw_context reset failed: ") + e.what();
+            return false;
+        }
+    }
+
+    bool ReopenXrtDeviceLocked(std::string* err) {
+        try {
+            DestroyKernelsAndContext();
+            for (auto& b : buffers) {
+                if (b.has_bo) {
+                    try {
+                        xrt.bo_dtor(&b.bo);
+                    } catch (...) {
+                    }
+                    b.bo = {};
+                    b.has_bo = false;
+                    b.private_host = nullptr;
+                }
+            }
+            if (xclbin.ptr) {
+                reinterpret_cast<std::shared_ptr<void>*>(&xclbin)->~shared_ptr();
+                xclbin = {};
+            }
+            if (device.ptr) {
+                try {
+                    xrt.dev_dtor(&device);
+                } catch (...) {
+                }
+                device = {};
+            }
+
+            xrt.dev_ctor(&device, 0u);
+            std::string xcl_path = config.xclbin;
+            xrt.xcl_ctor_str(&xclbin, xcl_path);
+            reg_uuid = xrt.dev_reg_xclbin(&device, &xclbin);
+            xrt.hwctx_ctor(&context, &device, &reg_uuid, 0 /* shared */);
+            for (const auto& spec : kernel_specs) {
+                std::string kerr;
+                if (!LoadKernelSlot(spec.name, spec.insts_path, spec.tokens, spec.k, spec.n, &kerr)) {
+                    if (err) *err = kerr;
+                    return false;
+                }
+            }
+            for (auto& b : buffers) {
+                if (config.isolate) {
+                    xrt.bo_ctor_sz(&b.bo, &device, b.bytes, kXrtBoHostOnly, static_cast<std::uint32_t>(group_a));
+                    b.has_bo = true;
+                    b.private_host = xrt.bo_map(&b.bo);
+                } else {
+                    xrt.bo_ctor_ptr(&b.bo, &device, b.host, b.bytes, kXrtBoShareUserptr, static_cast<std::uint32_t>(group_a));
+                    b.has_bo = true;
+                }
+            }
+            for (std::size_t id = 0; id < buffers.size(); ++id) {
+                CopyToNpu(static_cast<int>(id));
+            }
+            return HeartbeatProbeLocked(err);
+        } catch (const std::exception& e) {
+            if (err) *err = std::string("device reopen failed: ") + e.what();
+            return false;
+        }
+    }
+
+    bool TryRecover() {
+        if (!failed.load(std::memory_order_acquire)) return true;
+        const std::uint32_t cf = consecutive_failures.load(std::memory_order_relaxed);
+        if (max_recoveries == 0 || cf > max_recoveries) return false;
+        const std::uint32_t shift = std::min<std::uint32_t>(cf > 0 ? cf - 1 : 0, 4);
+        const std::int64_t backoff_ms = std::min<std::int64_t>(30000, 1000LL << shift);
+        if (NowMs() - last_failure_ms.load(std::memory_order_relaxed) < backoff_ms) {
+            return false;
+        }
+        std::unique_lock rlk(recover_mutex, std::try_to_lock);
+        if (!rlk.owns_lock()) return false;
+        if (!failed.load(std::memory_order_acquire)) return true;
+        const std::uint32_t cf2 = consecutive_failures.load(std::memory_order_relaxed);
+        if (cf2 > max_recoveries) return false;
+        const std::uint32_t shift2 = std::min<std::uint32_t>(cf2 > 0 ? cf2 - 1 : 0, 4);
+        const std::int64_t backoff2 = std::min<std::int64_t>(30000, 1000LL << shift2);
+        if (NowMs() - last_failure_ms.load(std::memory_order_relaxed) < backoff2) {
+            return false;
+        }
+
+        {
+            std::unique_lock qlk(queue_mutex);
+            queue_idle.wait(qlk, [this] { return worker_stop || (!in_process && queue.empty()); });
+            if (worker_stop) return false;
+            recovering = true;
+        }
+
+        bool ok = false;
+        std::string rec_err;
+        {
+            const std::lock_guard lock(mutex);
+            ok = ResetXrtContextLocked(&rec_err);
+            if (!ok) {
+                std::string dev_err;
+                ok = ReopenXrtDeviceLocked(&dev_err);
+                if (!ok && !dev_err.empty()) {
+                    rec_err = rec_err.empty() ? dev_err : (rec_err + "; " + dev_err);
+                }
+            }
+            if (ok) {
+                failed.store(false, std::memory_order_release);
+                last_error.clear();
+                last_submit_ms.store(NowMs(), std::memory_order_relaxed);
+                const std::uint32_t rec = total_recoveries.fetch_add(1, std::memory_order_relaxed) + 1;
+                std::fprintf(stderr, "talus npu: recovered NPU context (total_recoveries=%u)\n", rec);
+            } else {
+                failed.store(true, std::memory_order_release);
+                last_failure_ms.store(NowMs(), std::memory_order_relaxed);
+                const std::uint32_t next_cf = consecutive_failures.fetch_add(1, std::memory_order_relaxed) + 1;
+                last_error = rec_err.empty() ? "NPU recovery failed" : rec_err;
+                std::fprintf(stderr, "talus npu: recovery failed (%u/%u): %s\n",
+                             next_cf, max_recoveries, last_error.c_str());
+            }
+        }
+
+        {
+            const std::lock_guard qlk(queue_mutex);
+            recovering = false;
+        }
+        queue_wake.notify_all();
+        return ok;
     }
 
     void ReapOldest() {
@@ -492,9 +765,15 @@ struct NpuGemm::Impl {
         Trace("reap_begin", p.c_id);
         const auto t0 = std::chrono::steady_clock::now();
         KernelSlot& ks = kernels[static_cast<std::size_t>(p.kernel_id)];
-        const bool ok = WaitRun(ks.run_pool[p.run_idx]);
+        const bool ok = WaitRun(ks.run_pool[p.run_idx], /*from_inference=*/true);
         run_wait_us += Since(t0);
         if (!ok) {
+            if (ks.run_pool[p.run_idx].ptr && xrt.run_abort) {
+                try {
+                    xrt.run_abort(&ks.run_pool[p.run_idx]);
+                } catch (...) {
+                }
+            }
             abandoned.push_back(ks.run_pool[p.run_idx]);
             ks.run_pool[p.run_idx] = {};
         }
@@ -506,7 +785,7 @@ struct NpuGemm::Impl {
 
     bool Heartbeat() {
         const std::lock_guard lock(mutex);
-        if (failed.load() || heartbeat_a < 0 || kernels.empty()) return false;
+        if (failed.load(std::memory_order_acquire) || heartbeat_a < 0 || kernels.empty()) return false;
         if (!pending.empty()) return true;
         const std::int64_t last_ms = last_submit_ms.load();
         const std::int64_t now_ms = NowMs();
@@ -520,9 +799,11 @@ struct NpuGemm::Impl {
             xrt.run_set_bo(&r, 4, &buffers[heartbeat_b].bo);
             xrt.run_set_bo(&r, 5, &buffers[heartbeat_c].bo);
             xrt.run_start(&r);
-            return WaitRun(r);
+            return WaitRun(r, /*from_inference=*/false);
         } catch (const std::exception& e) {
-            failed = true;
+            failed.store(true, std::memory_order_release);
+            last_failure_ms.store(NowMs(), std::memory_order_relaxed);
+            consecutive_failures.fetch_add(1, std::memory_order_relaxed);
             last_error = e.what();
             return false;
         }
@@ -549,13 +830,16 @@ struct NpuGemm::Impl {
     void WorkerLoop() {
         std::unique_lock lock(queue_mutex);
         for (;;) {
-            queue_wake.wait(lock, [this] { return worker_stop || !queue.empty(); });
-            if (queue.empty()) return;
+            queue_wake.wait(lock, [this] { return worker_stop || (!recovering && !queue.empty()); });
+            if (worker_stop && queue.empty()) return;
+            if (recovering || queue.empty()) continue;
             Call call = std::move(queue.front());
             queue.pop_front();
+            in_process = true;
             lock.unlock();
             Process(call);
             lock.lock();
+            in_process = false;
             ++completed;
             if (done_flag_host != nullptr) {
                 __atomic_store_n(done_flag_host, static_cast<std::uint32_t>(completed), __ATOMIC_RELEASE);
@@ -572,20 +856,24 @@ struct NpuGemm::Impl {
         const std::lock_guard lock(mutex);
         Trace("process_begin", call.a_id, static_cast<long>(call.b_ids.size()));
         last_submit_ms = NowMs();
-        if (failed.load()) return;
+        if (failed.load(std::memory_order_acquire)) return;
         try {
             if (call.kernel_id < 0 || static_cast<std::size_t>(call.kernel_id) >= kernels.size()) {
-                failed = true;
+                failed.store(true, std::memory_order_release);
+                last_failure_ms.store(NowMs(), std::memory_order_relaxed);
+                consecutive_failures.fetch_add(1, std::memory_order_relaxed);
+                inference_errors.fetch_add(1, std::memory_order_relaxed);
                 last_error = "invalid NPU kernel_id";
                 return;
             }
             KernelSlot& ks = kernels[static_cast<std::size_t>(call.kernel_id)];
             CopyToNpu(call.a_id, ks.a_bytes);
             std::size_t run_cursor = 0;
-            for (std::size_t i = 0; i < call.b_ids.size() && !failed.load(); ++i) {
+            for (std::size_t i = 0; i < call.b_ids.size() && !failed.load(std::memory_order_acquire); ++i) {
                 while (pending.size() >= kMaxInFlight) {
                     ReapOldest();
                 }
+                if (failed.load(std::memory_order_acquire)) break;
                 const auto t_launch = std::chrono::steady_clock::now();
                 const std::size_t ridx = (run_cursor++) % ks.run_pool.size();
                 xrt_abi::Pimpl& r = ks.run_pool[ridx];
@@ -601,7 +889,10 @@ struct NpuGemm::Impl {
                 ReapOldest();
             }
         } catch (const std::exception& e) {
-            failed = true;
+            failed.store(true, std::memory_order_release);
+            last_failure_ms.store(NowMs(), std::memory_order_relaxed);
+            consecutive_failures.fetch_add(1, std::memory_order_relaxed);
+            inference_errors.fetch_add(1, std::memory_order_relaxed);
             last_error = e.what();
             pending.clear();
         }
@@ -725,6 +1016,9 @@ std::unique_ptr<NpuGemm> NpuGemm::Create(const Config& config, std::string* erro
     i.config = config;
     i.run_timeout = std::chrono::milliseconds(std::max<std::uint32_t>(1, config.timeout_ms));
     i.print_stats = std::getenv("TALUS_NPU_STATS") != nullptr || std::getenv("GUFO_NPU_STATS") != nullptr;
+    if (const char* mr = std::getenv("TALUS_NPU_MAX_RECOVERIES")) {
+        i.max_recoveries = static_cast<std::uint32_t>(std::max(0, std::atoi(mr)));
+    }
 
     std::string xrt_err;
     if (!i.xrt.load(&xrt_err)) {
@@ -735,8 +1029,8 @@ std::unique_ptr<NpuGemm> NpuGemm::Create(const Config& config, std::string* erro
         i.xrt.dev_ctor(&i.device, 0u);
         std::string xcl_path = config.xclbin;
         i.xrt.xcl_ctor_str(&i.xclbin, xcl_path);
-        xrt_abi::Uuid uuid = i.xrt.dev_reg_xclbin(&i.device, &i.xclbin);
-        i.xrt.hwctx_ctor(&i.context, &i.device, &uuid, 0 /* shared */);
+        i.reg_uuid = i.xrt.dev_reg_xclbin(&i.device, &i.xclbin);
+        i.xrt.hwctx_ctor(&i.context, &i.device, &i.reg_uuid, 0 /* shared */);
         const char* k_env = std::getenv("TALUS_NPU_KERNEL_NAME");
         std::string kname = (k_env && k_env[0])
                                 ? std::string(k_env)
@@ -745,6 +1039,7 @@ std::unique_ptr<NpuGemm> NpuGemm::Create(const Config& config, std::string* erro
         if (!i.LoadKernelSlot(kname, config.insts, config.tokens, config.k, config.n, &kerr)) {
             return fail(kerr);
         }
+        i.kernel_specs.push_back(Impl::KernelSpec{kname, config.insts, config.tokens, config.k, config.n});
     } catch (const std::exception& e) {
         return fail(std::string("NPU setup failed: ") + e.what());
     }
@@ -849,7 +1144,11 @@ std::unique_ptr<NpuGemm> NpuGemm::Create(const Config& config, std::string* erro
                 impl->keepalive_wake.wait_for(lock, std::chrono::milliseconds(1000));
                 if (impl->keepalive_stop) break;
                 lock.unlock();
-                impl->Heartbeat();
+                if (impl->failed.load(std::memory_order_acquire)) {
+                    (void)impl->TryRecover();
+                } else {
+                    impl->Heartbeat();
+                }
                 lock.lock();
             }
         });
@@ -869,7 +1168,11 @@ std::size_t NpuGemm::CBytes() const noexcept {
 std::uint32_t NpuGemm::tokens() const noexcept { return impl_->config.tokens; }
 std::uint32_t NpuGemm::k() const noexcept { return impl_->config.k; }
 std::uint32_t NpuGemm::n() const noexcept { return impl_->config.n; }
-bool NpuGemm::Healthy() const noexcept { return !impl_->failed.load(); }
+bool NpuGemm::Healthy() const noexcept { return !impl_->failed.load(std::memory_order_acquire); }
+bool NpuGemm::TryRecover() { return impl_->TryRecover(); }
+std::uint64_t NpuGemm::InferenceErrors() const noexcept {
+    return impl_->inference_errors.load(std::memory_order_relaxed);
+}
 hipStream_t NpuGemm::StageStream() const noexcept { return impl_->stage_stream; }
 
 int NpuGemm::NewBuffer(std::size_t bytes, std::string* error) {
@@ -933,6 +1236,7 @@ int NpuGemm::RegisterKernel(
     if (!impl_->LoadKernelSlot(kernel_name, insts_path, tokens, k, n, error)) {
         return -1;
     }
+    impl_->kernel_specs.push_back(Impl::KernelSpec{kernel_name, insts_path, tokens, k, n});
     return static_cast<int>(impl_->kernels.size()) - 1;
 }
 
@@ -952,6 +1256,7 @@ bool NpuGemm::Submit(hipStream_t ready_stream, int a_id, const int* b_ids, const
 
 bool NpuGemm::SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, const int* b_ids, const int* c_ids, int count) {
     if (count <= 0) return true;
+    if (impl_->failed.load(std::memory_order_acquire)) return false;
     if (kernel_id < 0 || static_cast<std::size_t>(kernel_id) >= impl_->kernels.size()) return false;
     Trace("submit", a_id, count);
     hipEvent_t ev = nullptr;
@@ -985,11 +1290,11 @@ bool NpuGemm::Wait(hipStream_t consumer_stream) {
     }
     if (target == 0 || already_done) {
         impl_->stat_waits.fetch_add(1, std::memory_order_relaxed);
-        return true;
+        return Healthy();
     }
     if (consumer_stream == nullptr) {
         impl_->WaitTarget(target);
-        return true;
+        return Healthy();
     }
     if (impl_->hip_stream_wait_u32 != nullptr && impl_->done_flag_dev != nullptr) {
         if (impl_->hip_stream_wait_u32(consumer_stream, impl_->done_flag_dev,

@@ -60,6 +60,15 @@ void talus_npu_destroy(talus_npu_ctx* ctx);
 /** Non-zero while the NPU context has not suffered a timeout or fatal error. */
 int32_t talus_npu_healthy(const talus_npu_ctx* ctx);
 
+/**
+ * Attempt to recover an unhealthy NPU context after a transient command timeout/abort
+ * (subject to backoff and `TALUS_NPU_MAX_RECOVERIES`). Returns 1 if healthy or recovered, 0 otherwise.
+ */
+int32_t talus_npu_try_recover(talus_npu_ctx* ctx);
+
+/** Number of failed NPU inference submissions (excluding keepalive heartbeats). */
+uint64_t talus_npu_inference_errors(const talus_npu_ctx* ctx);
+
 uint32_t talus_npu_tokens(const talus_npu_ctx* ctx);
 uint32_t talus_npu_k(const talus_npu_ctx* ctx);
 uint32_t talus_npu_n(const talus_npu_ctx* ctx);

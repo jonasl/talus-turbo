@@ -777,7 +777,7 @@ impl NpuPrefill {
         }
 
         let mut st = self.inner.lock().ok()?;
-        if !st.ctx.healthy() {
+        if !st.ctx.healthy() && (st.op_inflight || !st.ctx.try_recover()) {
             return None;
         }
 

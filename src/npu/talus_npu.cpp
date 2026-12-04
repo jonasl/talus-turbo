@@ -123,6 +123,14 @@ int32_t talus_npu_healthy(const talus_npu_ctx* ctx) {
     return (ctx && ctx->gemm && ctx->gemm->Healthy()) ? 1 : 0;
 }
 
+int32_t talus_npu_try_recover(talus_npu_ctx* ctx) {
+    return (ctx && ctx->gemm && ctx->gemm->TryRecover()) ? 1 : 0;
+}
+
+uint64_t talus_npu_inference_errors(const talus_npu_ctx* ctx) {
+    return (ctx && ctx->gemm) ? ctx->gemm->InferenceErrors() : 0;
+}
+
 uint32_t talus_npu_tokens(const talus_npu_ctx* ctx) { return ctx && ctx->gemm ? ctx->gemm->tokens() : 0; }
 uint32_t talus_npu_k(const talus_npu_ctx* ctx) { return ctx && ctx->gemm ? ctx->gemm->k() : 0; }
 uint32_t talus_npu_n(const talus_npu_ctx* ctx) { return ctx && ctx->gemm ? ctx->gemm->n() : 0; }
