@@ -64,7 +64,9 @@ PARA = (
 
 SIZES = [
     (448, 448),      # ViT patch-grid reference
-    (512, 512),
+    (512, 512),      # nsbradley88/talus-public#3 matched row
+    (768, 768),      # nsbradley88/talus-public#3 matched row
+    (1024, 512),     # nsbradley88/talus-public#3 matched row (non-square)
     (1024, 1024),
     (1280, 720),
     (1920, 1080),    # common desktop/video
