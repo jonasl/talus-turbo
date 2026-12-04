@@ -1294,6 +1294,7 @@ impl RustVerifier {
                 c"verify window: waiting for the GPU to finish the window (flags A/B/M raised)"
             }
             "copies" => c"verify window: waiting for the expert copies",
+            "ple" => c"verify window: PLE",
             "decode" => c"decode",
             "mtp" => c"mtp draft: waiting for the GPU",
             _ => c"verify window",
@@ -2013,6 +2014,7 @@ impl RustVerifier {
             if !test_stall {
                 if do_ple {
                     let tp = Instant::now();
+                    self.progress("ple", t as i64);
                     self.gather_ple(tu)?;
                     fence(Ordering::SeqCst);
                     store_fence();
@@ -2052,6 +2054,7 @@ impl RustVerifier {
             if ar_on && !test_stall {
                 if do_ple {
                     let tp = Instant::now();
+                    self.progress("ple", t as i64);
                     self.gather_ple(tu)?;
                     fence(Ordering::SeqCst);
                     store_fence();
@@ -2980,6 +2983,7 @@ impl RustMtp {
             if hipStreamSynchronize(cs) != hipSuccess {
                 return Err(launch_err("mtp draft"));
             }
+            (self.f.progress)(c"decode".as_ptr(), -1, 0);
             let last = (max_steps - 1) as usize;
             drafts[last] = std::ptr::read_volatile(v.h_out.add(last));
             if let Some(pr) = probs.as_deref_mut() {
@@ -3033,6 +3037,7 @@ impl RustMtp {
             if hipStreamSynchronize(cs) != hipSuccess {
                 return Err(launch_err("mtp draft"));
             }
+            (self.f.progress)(c"decode".as_ptr(), -1, 0);
         }
         for j in n.max(0) as usize..(mt - 1).min(drafts.len()) {
             drafts[j] = 0;
@@ -3237,6 +3242,11 @@ impl RustMtp {
             }
         };
 
+        (self.f.progress)(
+            c"mtp draft (batch): waiting for the GPU".as_ptr(),
+            n_slots as i64,
+            0,
+        );
         wait_step_j(0);
         let mut any_alive = false;
         let mut pending_ple = [-1i32; K_BATCH_MAX];
@@ -3294,6 +3304,7 @@ impl RustMtp {
         if hipStreamSynchronize(cs) != hipSuccess {
             return Err(launch_err("mtp batch"));
         }
+        (self.f.progress)(c"decode".as_ptr(), -1, 0);
         for (i, req) in reqs.iter().enumerate() {
             if !req.n_drafts.is_null() {
                 *req.n_drafts = slot_n[i];

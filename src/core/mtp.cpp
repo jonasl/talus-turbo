@@ -1985,6 +1985,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        progress_at("decode");
         const int last = max_steps - 1;
         drafts[last] = ((volatile int32_t*) h_out_)[last];
         if (probs) probs[last] = ((volatile float*) h_prob_)[last];
@@ -2044,6 +2045,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        progress_at("decode");
         if (dt) {
             float ms = 0;
             double r = 0, s = 0, gp = 0;
@@ -2509,6 +2511,7 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
         }
     };
 
+    progress_at("mtp draft (batch): waiting for the GPU", n_slots);
     wait_step_j(0);
     bool any_alive = false;
     int32_t pending_ple[strata::kernels::kVerifyMaxT] = {};
@@ -2573,6 +2576,7 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
         err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    progress_at("decode");
     for (int i = 0; i < n_slots; ++i) {
         if (reqs[i].n_drafts) *reqs[i].n_drafts = slot_n[i];
     }

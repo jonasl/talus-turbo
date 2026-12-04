@@ -548,10 +548,16 @@ void Verifier::diag(std::FILE* f) const {
     auto rd = [](const uint32_t* p) { return p ? *(const volatile uint32_t*) p : 0u; };
     // #251: outside a verify stage these are the LAST window's numbers (it finished), not the stalled work's
     const char* where = progress().where.load();
-    const bool current = where != nullptr && std::strncmp(where, "verify window", 13) == 0;
-    std::fprintf(f, "  verify window%s: %d tokens at position %lld, host at layer step %u; the GPU rang %u; flags: "
-                    "served %u, plan (A) %u, copies (B) %u\n", current ? "" : " (last window, not the current stage)",
-                 last_t_, (long long) last_pos0_, cur_layer_ + 1, rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_));
+    const bool current = where != nullptr && (std::strncmp(where, "verify window", 13) == 0 ||
+                                              std::strncmp(where, "verify batch", 12) == 0);
+    const int64_t pos0 = last_batch_ ? last_pos_b_[0] : last_pos0_;
+    std::fprintf(f, "  verify %s%s: %d tokens at position %lld%s, host at layer step %u; the GPU rang %u; flags: "
+                    "served %u, plan (A) %u, copies (B) %u\n",
+                 last_batch_ ? "batch" : "window",
+                 current ? "" : " (last window, not the current stage)",
+                 last_t_, (long long) pos0,
+                 last_batch_ ? (" (slot " + std::to_string(last_rows_[0]) + ")").c_str() : "",
+                 cur_layer_ + 1, rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_));
     trace_dump(f);   // #649: STRATA_VERIFY_TRACE=1 only
 }
 
@@ -2595,6 +2601,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (use_npu) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
+            progress_at("verify window: PLE", (int64_t) T);
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             _mm_sfence();
@@ -2603,6 +2610,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         *h_flag_ = 1;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (!record_window(T, cs_, err, /*use_npu=*/true)) return false;
+        progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
         const cudaError_t se = sync_stream_blocking(cs_, ev_done_);
         if (se != cudaSuccess) { err = std::string("verify (npu): ") + cudaGetErrorString(se); return false; }
         if (h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {
@@ -2684,6 +2692,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (ar_on() && !test_stall) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
+            progress_at("verify window: PLE", (int64_t) T);
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             _mm_sfence();
@@ -3433,6 +3442,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (!stage_batch(rows, S, 0, tokens, pos, err, /*gather_ple=*/false, /*capture_graphs=*/!use_npu)) return false;
     if (use_npu) {
         if (ss_->ple.ready() && ple_stage()) {
+            progress_at("verify batch: PLE", (int64_t) S);
             if (!gather_batch_ple(rows, S, tokens, err)) return false;
         }
         *h_flag_ = 1;
@@ -3444,6 +3454,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         batch_rec_ = false;
         row_base_ = 0;
         if (!ok) return false;
+        progress_at("verify batch: waiting for the GPU", (int64_t) S);
         const cudaError_t se = sync_stream_blocking(cs_, ev_done_);
         if (se != cudaSuccess) { err = std::string("verify batch (npu): ") + cudaGetErrorString(se); return false; }
         cudaStreamSynchronize(copy_);
@@ -3472,9 +3483,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // graph waits on host doorbells the skipped service never raises (GPU at 100%, host in the sync below).
     if (ar_on()) {
         if (ss_->ple.ready() && ple_stage()) {
+            progress_at("verify batch: PLE", (int64_t) S);
             if (!gather_batch_ple(rows, S, tokens, err)) return false;
             *flag = 1;
         }
+        progress_at("verify batch: waiting for the GPU", (int64_t) S);
         const cudaError_t se = sync_stream_blocking(cs_, ev_done_);
         if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
         cudaStreamSynchronize(copy_);
