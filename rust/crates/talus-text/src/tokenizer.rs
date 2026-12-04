@@ -84,6 +84,16 @@ pub const TEKKEN_NUM3_PATTERN: &str = concat!(
     r"|\s+",
 );
 
+/// Gemma-pattern pre-tokenizer: HF's `Split(" ")` with `MergedWithPrevious`, the
+/// sentencepiece contract behind byte-fallback BPE vocabularies (`tokenizer.json`'s
+/// `pre_tokenizer`, house name `gemma`). Segments split *only* on the literal
+/// space, and each segment keeps its leading space attached (` systemd`) so the
+/// vocabulary's `Ġ`-prefixed pieces remain reachable by BPE; newlines and
+/// punctuation stay inside segments. Splitting spaces off as their own pieces —
+/// what every other house pattern does — strands `Ġ` tokens BPE can never fold
+/// back, and the model then reads its prompt one re-segmentation off training.
+pub const GEMMA_PATTERN: &str = r" ?[^ ]+| ?";
+
 /// Return the pre-tokenizer regex stages for a `tokenizer.ggml.pre` identifier.
 pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError> {
     match pre {
@@ -94,6 +104,7 @@ pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError
         "gpt2" => Ok(&[GPT2_PATTERN]),
         "tekken" | "pixtral" => Ok(&[TEKKEN_PATTERN]),
         "tekken-num3" => Ok(&[TEKKEN_NUM3_PATTERN]),
+        "gemma" | "gemma4" | "gemma3" => Ok(&[GEMMA_PATTERN]),
         other => Err(TokenizerError::UnknownPreTokenizer(other.to_string())),
     }
 }
@@ -139,9 +150,9 @@ pub struct GgufTokenizerMetadata {
 }
 
 /// Build the GPT-2 reversible byte-to-unicode mapping tables.
-pub fn bytes_to_unicode() -> ([char; 256], [Option<u8>; 324]) {
+pub fn bytes_to_unicode() -> ([char; 256], Vec<Option<u8>>) {
     let mut byte_to_char = ['\0'; 256];
-    let mut char_to_byte = [None; 324];
+    let mut char_to_byte = vec![None; 324];
     let mut n = 0u32;
 
     for b in 0u16..=255 {
@@ -162,6 +173,31 @@ pub fn bytes_to_unicode() -> ([char; 256], [Option<u8>; 324]) {
             char_to_byte[code as usize] = Some(byte);
         }
     }
+    (byte_to_char, char_to_byte)
+}
+
+/// Byte-to-unicode tables for sentencepiece-lineage byte-fallback BPE vocabularies
+/// (`tokenizer.ggml.pre == "gemma"`, Gemma-3/4 and kin): every byte maps to the
+/// unicode codepoint of the same value — plain identity — except 0x20, which the
+/// training contract spells with U+2581 (`▁`), the sentencepiece word marker that
+/// appears verbatim in the vocabulary pieces (`▁system`) and merge pairs. GPT-2's
+/// table would map the space to U+0120 (`Ġ`) and every newline to U+010A (`Ċ`);
+/// those chars also exist as byte-fallback entries in these vocabularies, so a
+/// wrong table does not error — it silently encodes the whole prompt one
+/// segmentation off training, which is what made Gemma-4 emit its byte-piece
+/// salad band (ids 236_746+) on every request.
+pub fn bytes_to_unicode_sentencepiece() -> ([char; 256], Vec<Option<u8>>) {
+    let mut byte_to_char = ['\0'; 256];
+    let space = '\u{2581}';
+    for b in 0u16..=255 {
+        byte_to_char[b as usize] = if b == 32 { space } else { char::from(b as u8) };
+    }
+    // Reverse map covers the identity range plus the space marker's codepoint.
+    let mut char_to_byte = vec![None; 0x2582];
+    for b in 0u16..=255 {
+        char_to_byte[b as usize] = Some(b as u8);
+    }
+    char_to_byte[space as usize] = Some(0x20);
     (byte_to_char, char_to_byte)
 }
 
@@ -411,7 +447,13 @@ impl Tokenizer {
         let special_matcher = SpecialMatcher::build(special);
         let all_special_matcher = SpecialMatcher::build(all_special);
 
-        let (byte_to_char, char_to_byte) = bytes_to_unicode();
+        // The byte table is dialect-owned: sentencepiece-lineage vocabularies
+        // spell the space `▁` (U+2581), GPT-2 lineages a byte-range codepoint.
+        let (byte_to_char, char_to_byte) = if pre.starts_with("gemma") {
+            bytes_to_unicode_sentencepiece()
+        } else {
+            bytes_to_unicode()
+        };
         let mut token_raw_bytes = Vec::with_capacity(tokens.len());
         for (i, s) in tokens.iter().enumerate() {
             if matches!(token_type[i], 3 | 4) {
@@ -541,7 +583,7 @@ impl Tokenizer {
         };
 
         let merges_path = dir.join("merges.txt");
-        let merges: Vec<String> = if merges_path.exists() {
+        let mut merges: Vec<String> = if merges_path.exists() {
             let content = std::fs::read_to_string(&merges_path)?;
             content
                 .lines()
@@ -573,6 +615,57 @@ impl Tokenizer {
                 {
                     if let Some(p_str) = cfg.get("pre").and_then(|v| v.as_str()) {
                         pre = p_str.to_string();
+                    }
+                    // A stock HF `tokenizer.json` describes its pre-tokenizer as an object,
+                    // which the sidecar-only `pre` string never conveys. Gemma's
+                    // Split-on-space with MergedWithPrevious maps onto the house `gemma`
+                    // pattern; without this the loader silently keeps the qwen35 default and
+                    // strand-splits every space, re-tokenizing the world out of distribution.
+                    if let Some(pt) = cfg.get("pre_tokenizer") {
+                        let split = pt.get("type").and_then(|v| v.as_str()) == Some("Split");
+                        let space = pt
+                            .get("pattern")
+                            .and_then(|p| p.get("String"))
+                            .and_then(|v| v.as_str())
+                            == Some(" ");
+                        let merged = pt.get("behavior").and_then(|v| v.as_str())
+                            == Some("MergedWithPrevious");
+                        if split && space && merged {
+                            pre = "gemma".to_string();
+                        }
+                    }
+                    // HF's stock `tokenizer.json` carries merges as an array of
+                    // `[first, second]` pairs — a richer format than the line-based
+                    // sidecar can round-trip: gemma-4's very first merges stitch
+                    // whitespace runs (`(\n×30, \n)`), whose embedded newlines shred
+                    // across lines on write and skew every rank of the text file.
+                    // Join pairs with one space — HF's own vocab proves no merge
+                    // piece contains U+0020 — and treat the vector as authoritative
+                    // over the lossy `merges.txt`, consumed via `new()`'s split_once.
+                    if let Some(model) = cfg.get("model") {
+                        if let Some(serde_json::Value::Array(ms)) = model.get("merges") {
+                            let mut joined = Vec::with_capacity(ms.len());
+                            let mut good = !ms.is_empty();
+                            for entry in ms {
+                                let Some(pair) = entry.as_array().filter(|p| p.len() == 2) else {
+                                    good = false;
+                                    break;
+                                };
+                                let (Some(a), Some(b)) = (pair[0].as_str(), pair[1].as_str())
+                                else {
+                                    good = false;
+                                    break;
+                                };
+                                if a.contains(' ') || b.contains(' ') {
+                                    good = false;
+                                    break;
+                                }
+                                joined.push(format!("{a} {b}"));
+                            }
+                            if good {
+                                merges = joined;
+                            }
+                        }
                     }
                     if let Some(serde_json::Value::Object(sp)) = cfg.get("special_ids") {
                         for (k, v) in sp {
@@ -1848,5 +1941,54 @@ mod gguf_reader_tests {
         let m = read(&b).unwrap();
         assert_eq!(m.tokens, ["a", "b"]);
         assert_eq!(m.chat_template.as_deref(), Some("{{}"));
+    }
+}
+
+#[cfg(test)]
+mod gemma_pre_tests {
+    use super::*;
+
+    #[test]
+    fn gemma_spaces_attach_forward_and_segments_survive() {
+        let tok = Tokenizer::new(
+            vec!["a".to_string(), "b".to_string()],
+            Vec::new(),
+            None,
+            "gemma",
+            std::collections::HashMap::new(),
+        )
+        .unwrap();
+        // The GPT-2-family patterns cut ' systemd' loose from its space and strand
+        // a stand-alone piece; gemma4's training contract keeps it fused.
+        let segs = tok.pre_tokenize("Explain systemd timers briefly.");
+        assert_eq!(segs, vec!["Explain", " systemd", " timers", " briefly."]);
+        // Newlines and punctuation stay inside segments; a doubled space leaves its
+        // extra one as its own piece, matching HF Split(" ") dropping empties.
+        assert_eq!(tok.pre_tokenize("a\nb  c"), vec!["a\nb", " ", " c"]);
+    }
+}
+
+#[cfg(test)]
+mod live_dir_discriminator {
+    use super::*;
+    #[test]
+    fn real_gemma4_dir_segments_with_fused_spaces() {
+        let dir = "/home/jlo/hf/google/gemma-4-26B-A4B-it";
+        if !std::path::Path::new(dir).exists() {
+            return;
+        }
+        let tok = Tokenizer::from_dir(dir).unwrap();
+        let segs = tok.pre_tokenize("Explain systemd timers briefly.");
+        println!("pre field behavior; segs = {segs:?}");
+        assert_eq!(segs, vec!["Explain", " systemd", " timers", " briefly."]);
+        // Full encode must equal the HF `tokenizers` oracle exactly:
+        // ['Explain', ' system', 'd', ' timers', ' briefly', '.']
+        let ids = tok.encode("Explain systemd timers briefly.", false);
+        assert_eq!(
+            ids,
+            vec![155_122u32, 1_458, 236_753, 114_839, 21_485, 236_761]
+        );
+        // and the sentencepiece space must detokenize back to U+0020, not U+2581
+        assert_eq!(tok.decode(&ids, false), "Explain systemd timers briefly.");
     }
 }

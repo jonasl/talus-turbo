@@ -229,6 +229,62 @@ ids clustering inside the reference's neighborhood — the difference between
 
 ## Journal entries
 
+### 2026-12-04 — gemma4: the sentencepiece byte table cures the prompt salad; HF speaks cleanly on our wire while the engine still does not — and the box cannot host torch next to qwen4
+
+- **The byte table was the whole prompt story (headline).** After the
+  special-token fix the wire still carried lone `Ġ` (245237) space pieces and
+  split `system`+`d`: the HF `tokenizers` oracle encodes
+  `Explain systemd timers briefly.` as six pieces
+  (`Explain`, ` system`, `d`, ` timers`, ` briefly`, `.`) where talus emitted
+  ten. Gemma-4's BPE world is *not* GPT-2 byte-mapped: its merges and vocab
+  pieces are sentencepiece-style — the space is `▁` (U+2581), newlines are raw
+  `\n` (id 107) — while GPT-2-shaped byte pieces also exist in the vocabulary
+  as byte-fallback decoys. A wrong byte table therefore does not error; it
+  re-segments the entire prompt one distribution off training, and the decoy
+  band (ids 236746+) is exactly the salad the model then generates from.
+  talus-text now (a) recognizes `pre_tokenizer: Split(" ")` with
+  `MergedWithPrevious` as the `gemma` dialect, (b) selects
+  `bytes_to_unicode_sentencepiece()` — identity byte map except 32→U+2581 —
+  for any `pre` starting with `gemma`, and (c) reads BPE merge ranks straight
+  from `tokenizer.json`'s `[first, second]` pair array: gemma-4's very first
+  merges stitch whitespace runs (`(\n×30, \n)` and kin), whose embedded
+  newlines shred across lines of a `merges.txt` sidecar and skew every rank
+  after. The live tokenizer directory now encodes to oracle ids exactly, and
+  the wire prompt for the systemd probe collapsed 22→18 ids.
+- **Fork proven: engine ≠ weights.** With the corrected 18-id prompt, the HF
+  bf16 oracle (`gemma4_greedy.py`, per-step top-5) writes textbook prose —
+  `**Systemd timers** are a modern alternative to traditional **cron jobs**.
+  They are used to schedule tasks (usually by triggering a specific
+  \`.service\` file) at specific times or intervals.` — while the engine emits
+  `ing than-to-to-to…` (a `-to` byte loop). Engine step-0 argmax is 522 `ing`
+  against HF's 1018 `**` with a 6.5-nat gap: not numeric drift, a wrong
+  distribution. Every earlier "greedy-salad is the checkpoint's property"
+  verdict was taken on confetti prompts where *both* engines ate identically —
+  that parity proved nothing. Next phase: numerics bisection against the
+  captured oracle trace, one layer at a time (`TALUS_GEMMA4_*_DUMP` hooks).
+- **Co-residency postmortem (cost: this very session).** The 125 GiB box
+  carries qwen4 production (:8081, ~58–63 GiB resident) as a permanent
+  co-tenant; a gemma4 instance adds ~17.8 GiB unreclaimable pins; the bf16
+  HF oracle needs ~52 GiB. Running torch while the gemma4 server was up drove
+  MemAvailable under qwen4's `talus-mem` pressure `hard_exit` floor (~8 GiB),
+  and the guard `_exit(3)`'d the production engine — the engine *hosting this
+  agent session*, whose supervisor tried three restarts in ten minutes and
+  went on strike. Recovery is `POST /load` to the :8081 talus-server, which
+  survives its engine (verified by inference probe, not just `/health`).
+  Rules: torch oracle runs happen with the gemma4 server down; never all
+  three at once; the resuscitated production answers `content: null` with the
+  reply in `reasoning_content` — that is the new production binary's own
+  thinking-default, not this branch.
+- **Cargo no-op trap.** Two consecutive `cargo build --release` runs finished
+  in ~16 s with zero `Compiling` lines after edits, and both server restarts
+  served byte-identical wires — the fix had never shipped. A `touch` of the
+  edited source produced the five expected `Compiling` lines and the wire
+  changed. `nm`-symbol checks on release binaries mislead (a small `pub fn`
+  cold-branch is inlined out of the final link; check the `.rlib` under
+  `target/release/deps` instead). Gate: after touching a dependency's source,
+  verify `Compiling` lines or `touch` before believing a behavior test.
+
+
 ### 2026-12-03 — gemma4: thinking plumbing end-to-end, the confetti-prompt root cause, and the day the oracle confessed to salad too
 
 - **The confetti root cause (headline).** Since bring-up the server encoded
