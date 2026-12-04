@@ -327,8 +327,8 @@ struct NpuGemm::Impl {
 
     hipStream_t stage_stream{nullptr};
     std::vector<hipEvent_t> event_pool;
+    std::vector<hipEvent_t> free_events;
     std::mutex event_mutex;
-    std::size_t event_cursor{0};
 
     struct PendingRun {
         int kernel_id{0};
@@ -432,11 +432,25 @@ struct NpuGemm::Impl {
         return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count();
     }
 
-    hipEvent_t NextEvent() {
+    hipEvent_t AcquireEvent() {
         const std::lock_guard lock(event_mutex);
-        hipEvent_t ev = event_pool[event_cursor % event_pool.size()];
-        event_cursor++;
+        if (!free_events.empty()) {
+            hipEvent_t ev = free_events.back();
+            free_events.pop_back();
+            return ev;
+        }
+        hipEvent_t ev = nullptr;
+        if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
+            return nullptr;
+        }
+        event_pool.push_back(ev);
         return ev;
+    }
+
+    void ReleaseEvent(hipEvent_t ev) {
+        if (ev == nullptr) return;
+        const std::lock_guard lock(event_mutex);
+        free_events.push_back(ev);
     }
 
     void CopyToNpu(int id, std::size_t sync_bytes = 0) {
@@ -553,6 +567,7 @@ struct NpuGemm::Impl {
     void Process(const Call& call) {
         if (call.ready_event != nullptr) {
             (void)hipEventSynchronize(call.ready_event);
+            ReleaseEvent(call.ready_event);
         }
         const std::lock_guard lock(mutex);
         Trace("process_begin", call.a_id, static_cast<long>(call.b_ids.size()));
@@ -738,10 +753,12 @@ std::unique_ptr<NpuGemm> NpuGemm::Create(const Config& config, std::string* erro
         return fail("hipStreamCreateWithFlags failed for NPU stage stream");
     }
     i.event_pool.resize(kEventPoolSize, nullptr);
+    i.free_events.reserve(kEventPoolSize);
     for (auto& ev : i.event_pool) {
         if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
             return fail("hipEventCreateWithFlags failed for NPU event pool");
         }
+        i.free_events.push_back(ev);
     }
 
     // Hardware-assisted stream wait via hipStreamWaitValue32 (default on when supported; TALUS_NPU_HW_WAIT=0 disables)
@@ -939,8 +956,11 @@ bool NpuGemm::SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, co
     Trace("submit", a_id, count);
     hipEvent_t ev = nullptr;
     if (ready_stream != nullptr) {
-        ev = impl_->NextEvent();
-        if (hipEventRecord(ev, ready_stream) != hipSuccess) return false;
+        ev = impl_->AcquireEvent();
+        if (ev == nullptr || hipEventRecord(ev, ready_stream) != hipSuccess) {
+            impl_->ReleaseEvent(ev);
+            return false;
+        }
     }
     const std::uint32_t seq = impl_->submit_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     Call call{ev, kernel_id, a_id, {b_ids, b_ids + count}, {c_ids, c_ids + count}, seq};

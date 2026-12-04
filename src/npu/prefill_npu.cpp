@@ -242,8 +242,27 @@ struct PrefillNpu::Impl {
     }
 
     hipEvent_t NextReadyEvent() {
-        hipEvent_t ev = ready_evs[ready_ev_cursor % ready_evs.size()];
-        ++ready_ev_cursor;
+        const size_t n = ready_evs.size();
+        for (size_t i = 0; i < n; ++i) {
+            const size_t idx = (ready_ev_cursor + i) % n;
+            hipEvent_t ev = ready_evs[idx];
+            const hipError_t q = hipEventQuery(ev);
+            if (q == hipSuccess) {
+                ready_ev_cursor = idx + 1;
+                return ev;
+            }
+            if (q != hipErrorNotReady) {
+                (void)hipGetLastError();
+            }
+        }
+        hipEvent_t ev = nullptr;
+        if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
+            hipEvent_t fallback = ready_evs[ready_ev_cursor % n];
+            ++ready_ev_cursor;
+            return fallback;
+        }
+        ready_evs.push_back(ev);
+        ready_ev_cursor = ready_evs.size();
         return ev;
     }
 

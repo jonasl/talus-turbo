@@ -443,9 +443,24 @@ bool TestNpuHardware(const std::string& xclbin, const std::string& insts, uint32
         talus_npu_destroy(ctx);
         return false;
     }
+    // Regression test for > kEventPoolSize (256) async submits without CPU stream sync
+    // (mirrors a 48-layer prefill chunk with TALUS_NPU_OUT_SLICES=1..2).
+    for (int i = 0; i < 300; ++i) {
+        if (talus_npu_submit(ctx, stage, a_id, b4.data(), c4.data(), 1) == 0 ||
+            talus_npu_wait(ctx, stream) == 0) {
+            std::fprintf(stderr, "npu_bench: >256 async submit/wait storm failed at %d\n", i);
+            talus_npu_destroy(ctx);
+            return false;
+        }
+    }
+    if (hipStreamSynchronize(stream) != hipSuccess) {
+        std::fprintf(stderr, "npu_bench: >256 async submit/wait storm stream sync failed\n");
+        talus_npu_destroy(ctx);
+        return false;
+    }
     (void)hipEventDestroy(ev0);
     (void)hipEventDestroy(ev1);
-    std::printf("[PASS] async interleaved stream/stage & two-phase a_id reuse parity\n");
+    std::printf("[PASS] async interleaved stream/stage, two-phase a_id reuse, & >256 event-pool storm parity\n");
 
     (void)hipFree(d_x);
     (void)hipFree(d_w);
