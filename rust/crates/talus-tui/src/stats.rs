@@ -377,31 +377,29 @@ pub fn parse_status(v: &Value) -> Snapshot {
         };
 
         let last_req = recent.iter().find(|r| r.slot == i);
-        let live_slot_decode = slot_obj
+        let wire_decode = slot_obj
             .and_then(|sv| sv.get("decode_tps"))
             .and_then(Value::as_f64)
             .filter(|v| *v > 0.0 && *v <= MAX_DECODE_TPS);
-        let live_slot_prompt = slot_obj
+        let wire_prompt = slot_obj
             .and_then(|sv| sv.get("prompt_tps"))
             .and_then(Value::as_f64)
             .filter(|v| *v > 0.0 && *v <= MAX_PROMPT_TPS);
 
-        // A slot's rates are its own live measurements and nothing else. A
-        // history rate or an invented average rendered against an idle or
-        // just-admitted slot reads as current and lies (the sticky 261,111 t/s
-        // prefill figure was a history fallback; the 23,105 t/s decode was the
-        // engine's prefill-commit step time mistaken for an answer stream).
-        // Per-request figures belong to the Recent table.
-        let decode_tps = if status == SlotStatus::Decoding {
-            live_slot_decode
-        } else {
-            None
-        };
-        let prompt_tps = if status == SlotStatus::Prefill {
-            live_slot_prompt
-        } else {
-            None
-        };
+        // A slot's rates are its own measurements and nothing else. The
+        // server sends a figure either while the phase that measured it runs
+        // - the pane's bold, current shading - or as the same stream's last
+        // held figure after that phase ends - the dimmed, historical one,
+        // which is how a prefill rate survives to be read during the answer
+        // it produced.  Never a previous stream's (the claim, `BPADMIT`'s
+        // clearing, and the active-window gate rule that out together), and
+        // never against a slot that isn't processing at all: the sticky
+        // 261,111 t/s figure was a history fallback read as current, the
+        // 23,105 t/s decode was a prefill-commit step mistaken for a
+        // stream, and both faults the server no longer commits still earn a
+        // cap.  Per-request figures belong to the Recent table.
+        let decode_tps = is_processing.then_some(wire_decode).flatten();
+        let prompt_tps = is_processing.then_some(wire_prompt).flatten();
         let prefill_eta_s = slot_obj
             .and_then(|sv| sv.get("prefill_eta_s"))
             .and_then(Value::as_f64)
@@ -676,8 +674,9 @@ mod tests {
             "slots": [
                 {"id": 0, "is_processing": true, "state": 1, "decode_tps": 50.0},
                 {"id": 1, "is_processing": false, "state": 0, "kv_cells": 65536, "prefill_eta_s": 12.5},
-                {"id": 2, "is_processing": false, "state": 0},
-                {"id": 3, "is_processing": false, "state": 0}
+                {"id": 2, "is_processing": true, "status": "prefill", "prompt_tps": 1800.0,
+                 "decode_tps": 40.0},
+                {"id": 3, "is_processing": false, "state": 0, "prompt_tps": 900.0}
             ],
             "recent": [
                 {"slot": 0, "prompt_tokens": 1000, "reused": 500, "output_tokens": 100, "prompt_ms": 1000.0, "decode_ms": 2000.0, "ttft_ms": 500.0, "drafts": 20, "accepted": 15, "finish": "stop"}
@@ -701,6 +700,13 @@ mod tests {
         assert_eq!(s.slots[1].status, SlotStatus::Idle);
         assert_eq!(s.slots[1].ctx_in_use, 65536);
         assert_eq!(s.slots[1].decode_tps, None);
+        // A held figure outlives its phase - the prefill rate belongs to the
+        // decoding row and the decode rate to the prefilling one, each read
+        // dimmed - but a slot that is not processing sheds both.
+        assert_eq!(s.slots[2].status, SlotStatus::Prefill);
+        assert_eq!(s.slots[2].prompt_tps, Some(1800.0));
+        assert_eq!(s.slots[2].decode_tps, Some(40.0));
+        assert_eq!(s.slots[3].prompt_tps, None);
         // kv_cells is the KV bar's unit and wins the occupancy field; the
         // eta arrives as the server measured it, unparsed further.
         assert_eq!(s.slots[1].prefill_eta_s, Some(12.5));
