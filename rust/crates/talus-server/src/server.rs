@@ -4166,6 +4166,7 @@ where
     // #1840/#1178/#1886 repair state: swaps count across the request's passes,
     // write-backs share the end-of-pass cap with #1814's forced continuations.
     let mut guard_swaps = 0usize;
+    let mut swapped_in_fence = false;
     let mut marker_writes = 0usize;
     let think_repair = state.config.think_repair;
     let mut carry: Option<Carry> = None;
@@ -4230,11 +4231,16 @@ where
                                 return false;
                             }
                         }
+                        let in_fence = parser.in_fence();
+                        if !in_fence {
+                            swapped_in_fence = false;
+                        }
+                        let should_swap_reasoning = matches!(parser.state, ParserState::Reasoning)
+                            && (parser.in_line_code() || (in_fence && !swapped_in_fence));
                         if think_repair
                             && guard_swaps < MAX_LITERAL_SWAPS
                             && (matches!(parser.state, ParserState::Content)
-                                || (matches!(parser.state, ParserState::Reasoning)
-                                    && parser.in_code()))
+                                || should_swap_reasoning)
                         {
                             let plain = state.tokenizer.encode_plain(crate::tokenizer::THINK_CLOSE);
                             if !plain.is_empty()
@@ -4242,6 +4248,9 @@ where
                                 && prep.max_new.saturating_sub(all_gen_tokens.len()) > plain.len()
                             {
                                 guard_swaps += 1;
+                                if in_fence && matches!(parser.state, ParserState::Reasoning) {
+                                    swapped_in_fence = true;
+                                }
                                 swap_tail = Some(plain);
                                 return false;
                             }

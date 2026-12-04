@@ -385,3 +385,53 @@ fn responses_and_messages_expose_thinking_metadata() {
         "{ms_raw}"
     );
 }
+
+/// An unclosed inline backtick on an earlier line must not trap `\n</think>`,
+/// and an unclosed fence swaps `</think>` at most once before allowing exit.
+#[test]
+fn earlier_backtick_and_forgotten_fence_do_not_trap_think_close() {
+    // 1. Unclosed inline backtick on previous line + `\n</think>\n\n42` -> 0 swaps.
+    let srv = start(
+        true,
+        vec!["Check `#if MMVQ\n</think>\n\nThe answer is 42.".to_string()],
+    );
+    let (code, body) = http(srv.port(), THINKING);
+    assert_eq!(code, 200, "{body:?}");
+    assert_eq!(message(&body, "content"), "The answer is 42.", "{body:?}");
+    assert_eq!(body.get_usize("thinking_continuations"), None, "{body:?}");
+    let (_, mraw) = http_req(srv.port(), "GET", "/metrics", None);
+    let totals = JsonValue::parse(&mraw)
+        .unwrap()
+        .get("totals")
+        .unwrap()
+        .clone();
+    assert_eq!(totals.get_u64("think_repair_swaps"), Some(0), "{mraw}");
+
+    // 2. Forgotten closing fence: 1st `</think>` swaps once, 2nd closes thinking.
+    let srv_f = start(
+        true,
+        vec![
+            "```c\n#if X\n</think>".to_string(),
+            "\n</think>\n\nThe answer is 42.".to_string(),
+        ],
+    );
+    let (code, body_f) = http(srv_f.port(), THINKING);
+    assert_eq!(code, 200, "{body_f:?}");
+    assert_eq!(
+        message(&body_f, "content"),
+        "The answer is 42.",
+        "{body_f:?}"
+    );
+    assert_eq!(
+        body_f.get_usize("thinking_continuations"),
+        None,
+        "{body_f:?}"
+    );
+    let (_, mraw_f) = http_req(srv_f.port(), "GET", "/metrics", None);
+    let totals_f = JsonValue::parse(&mraw_f)
+        .unwrap()
+        .get("totals")
+        .unwrap()
+        .clone();
+    assert_eq!(totals_f.get_u64("think_repair_swaps"), Some(1), "{mraw_f}");
+}

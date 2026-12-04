@@ -80,6 +80,11 @@ impl CodeSpans {
         self.fence != 0
     }
 
+    /// The next character is inside an inline backtick span opened on the current line.
+    pub fn in_line_code(&self) -> bool {
+        self.fence == 0 && !self.line_ticks.is_multiple_of(2)
+    }
+
     /// The next character starts a line (after any indent), outside a code fence and inline code.
     pub fn at_line_start_outside_code(&self) -> bool {
         self.fence == 0 && !self.nonblank && self.ticks.is_multiple_of(2)
@@ -111,6 +116,10 @@ mod tests {
         assert!(at("a `b\nc").in_code());
         assert!(!at("a `b\n\nc").in_code());
         assert!(!at("a `b` c").in_code());
+        assert!(at("a `b").in_line_code());
+        assert!(!at("a `b\n").in_line_code());
+        assert!(!at("```\n`b").in_line_code());
+        assert!(at("```\n`b").in_fence());
     }
 
     /// The reference: the tracker the server's other parser uses, on text cut in many ways.

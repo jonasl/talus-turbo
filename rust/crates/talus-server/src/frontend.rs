@@ -1971,6 +1971,20 @@ impl OutputParser {
         c.in_code()
     }
 
+    /// The next emitted character falls inside an open fenced code block (` ``` ` or `~~~`).
+    pub fn in_fence(&self) -> bool {
+        let mut c = self.code;
+        c.push(&self.buf);
+        c.in_fence()
+    }
+
+    /// The next emitted character falls inside an inline backtick span opened on the current line.
+    pub fn in_line_code(&self) -> bool {
+        let mut c = self.code;
+        c.push(&self.buf);
+        c.in_line_code()
+    }
+
     /// Text fed but not emitted yet: a possible tag, or a tool call still being read.
     pub fn holds_text(&self) -> bool {
         !self.buf.is_empty()
