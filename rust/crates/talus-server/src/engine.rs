@@ -465,6 +465,11 @@ pub struct EngineTimings {
     /// Vision-tower encode cost in ms for this request, when the engine reported it
     /// (a `vision_ms=` token on its `DONE`). `None` for text-only requests.
     pub vision_ms: Option<f64>,
+    /// The tower's own decode+resize part of `vision_ms` (a `vision_prep_ms=` tail token, or
+    /// the third `VMS` field), `None` when the engine never split it or no picture entered the
+    /// tower. `vision_ms - vision_prep_ms` is what an encoder fed already-resized pixels pays;
+    /// the matched-comparison figure against engines that start from device-resized frames.
+    pub vision_prep_ms: Option<f64>,
 }
 
 /// Scan a whitespace-split protocol tail for a `key=<f64>` token (the `DONE` line's
@@ -490,6 +495,7 @@ impl Default for EngineTimings {
             stop_token_id: None,
             truncated: false,
             vision_ms: None,
+            vision_prep_ms: None,
         }
     }
 }
@@ -558,6 +564,12 @@ impl EngineTimings {
         }
         if let Some(vision_ms) = self.vision_ms {
             obj.insert("vision_ms", JsonValue::from(Self::round1(vision_ms)));
+        }
+        if let Some(vision_prep_ms) = self.vision_prep_ms {
+            obj.insert(
+                "vision_prep_ms",
+                JsonValue::from(Self::round1(vision_prep_ms)),
+            );
         }
         obj
     }
@@ -1607,6 +1619,7 @@ impl ScriptedMockEngine {
                             draft_n: None,
                             draft_accepted: None,
                             vision_ms: leg.vision_ms,
+                            vision_prep_ms: leg.vision_prep_ms,
                             truncated: false,
                             finish_reason: "cancel".to_string(),
                             stop_token_id: leg.stop_token_id,
@@ -1635,6 +1648,7 @@ impl ScriptedMockEngine {
                             draft_n: None,
                             draft_accepted: None,
                             vision_ms: leg.vision_ms,
+                            vision_prep_ms: leg.vision_prep_ms,
                             truncated: false,
                             finish_reason: if leg.finish == "stop" {
                                 "stop".to_string()
@@ -1670,6 +1684,7 @@ impl ScriptedMockEngine {
                             draft_n: None,
                             draft_accepted: None,
                             vision_ms: leg.vision_ms,
+                            vision_prep_ms: leg.vision_prep_ms,
                             truncated: leg.finish == "pool",
                             finish_reason: if leg.finish.is_empty() {
                                 "length".to_string()
@@ -1734,6 +1749,7 @@ impl ScriptedMockEngine {
                     draft_n: None,
                     draft_accepted: None,
                     vision_ms: leg.vision_ms,
+                    vision_prep_ms: leg.vision_prep_ms,
                     truncated: res.finish == "pool",
                     finish_reason: if res.finish == "abort" {
                         "stop".to_string()
@@ -1794,6 +1810,7 @@ impl ScriptedMockEngine {
         let mut reserved: Option<usize> = None;
         let mut yielded: Option<usize> = None;
         let mut vms: Option<f64> = None; // `VMS <slot> <ms>`: tower cost spoken at intake
+        let mut vprep: Option<f64> = None; // the third VMS field: the tower's decode+resize share of it
         loop {
             if cancel.load(Ordering::Relaxed) && !stop_sent {
                 sink.send("STOP", None)?;
@@ -1886,6 +1903,17 @@ impl ScriptedMockEngine {
                 {
                     vms = Some(vms.unwrap_or(0.0) + ms);
                 }
+                // A third field, where the tower split its own encode, is the picture
+                // preparation part of the total: what an encoder fed already-resized
+                // pixels would not have paid.  It sums the same way, so hand-off legs
+                // add their shares of both.
+                if let Some(p) = rest
+                    .split_whitespace()
+                    .nth(2)
+                    .and_then(|x| x.parse::<f64>().ok())
+                {
+                    vprep = Some(vprep.unwrap_or(0.0) + p);
+                }
             } else if let Some(rest) = trimmed.strip_prefix("DONE ") {
                 let f: Vec<&str> = rest.split_whitespace().collect();
                 if f.len() < 5 {
@@ -1914,6 +1942,7 @@ impl ScriptedMockEngine {
                     draft_n: None,
                     draft_accepted: None,
                     vision_ms: parse_tail_ms(&f, "vision_ms=").or(vms),
+                    vision_prep_ms: parse_tail_ms(&f, "vision_prep_ms=").or(vprep),
                     truncated: finish == "pool",
                     finish_reason: if stop_sent && finish == "cancel" {
                         if cancel.load(Ordering::Relaxed) {
@@ -2422,6 +2451,7 @@ impl Engine for ScriptedMockEngine {
             draft_n,
             draft_accepted,
             vision_ms: None,
+            vision_prep_ms: None,
             finish_reason,
             truncated,
             stop_token_id: stop_tok,
@@ -3836,6 +3866,14 @@ fn compose_legs(first: &EngineTimings, last: EngineTimings) -> EngineTimings {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         },
+        // The prep share sums exactly as the total does: it is a part of it, and a leg
+        // with no sighting of the split contributes no part while the other leg's stands.
+        vision_prep_ms: match (first.vision_prep_ms, last.vision_prep_ms) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        },
         ..last
     }
 }
@@ -4735,6 +4773,7 @@ impl StdioSubprocessEngine {
         let mut answered = false;
         let written_at = Instant::now();
         let mut vms: Option<f64> = None; // `VMS <slot> <ms>`: tower cost spoken at intake
+        let mut vprep: Option<f64> = None; // the third VMS field: the tower's decode+resize share of it
         loop {
             if cancel.load(Ordering::Relaxed) && !stop_sent {
                 if let Ok(mut stdin) = handle.stdin.lock() {
@@ -4872,6 +4911,17 @@ impl StdioSubprocessEngine {
                 {
                     vms = Some(vms.unwrap_or(0.0) + ms);
                 }
+                // A third field, where the tower split its own encode, is the picture
+                // preparation part of the total: what an encoder fed already-resized
+                // pixels would not have paid.  It sums the same way, so hand-off legs
+                // add their shares of both.
+                if let Some(p) = rest
+                    .split_whitespace()
+                    .nth(2)
+                    .and_then(|x| x.parse::<f64>().ok())
+                {
+                    vprep = Some(vprep.unwrap_or(0.0) + p);
+                }
             } else if let Some(rest) = trimmed.strip_prefix("DONE ") {
                 let f: Vec<&str> = rest.split_whitespace().collect();
                 if f.len() < 5 {
@@ -4912,6 +4962,7 @@ impl StdioSubprocessEngine {
                     draft_n,
                     draft_accepted,
                     vision_ms: parse_tail_ms(&f, "vision_ms=").or(vms),
+                    vision_prep_ms: parse_tail_ms(&f, "vision_prep_ms=").or(vprep),
                     truncated: finish == "pool",
                     finish_reason: if stop_sent && finish == "cancel" {
                         if cancel.load(Ordering::Relaxed) {
@@ -5181,6 +5232,7 @@ impl StdioSubprocessEngine {
             draft_n: None,
             draft_accepted: None,
             vision_ms: leg.vision_ms,
+            vision_prep_ms: leg.vision_prep_ms,
             truncated: finish == "pool",
             finish_reason: if finish == "cancel" || finish == "abort" {
                 // The solo distinction: a request the client left reports `cancel`; one that
@@ -6444,6 +6496,7 @@ mod solo_policy_tests {
             draft_n: None,
             draft_accepted: None,
             vision_ms: None,
+            vision_prep_ms: None,
             truncated: finish == "pool",
             finish_reason: finish.to_string(),
             stop_token_id: None,
@@ -6453,7 +6506,8 @@ mod solo_policy_tests {
     #[test]
     fn a_tower_cost_sums_over_the_legs_and_survives_tail_parsing() {
         // A hand-over re-intakes, so it pays the tower twice; a leg whose engine predates the
-        // field contributes nothing, and a tail token on either leg is read by name.
+        // field contributes nothing, and a tail token on either leg is read by name.  The
+        // prep share composes by the same rule, as the part of the total it is.
         let mut first = leg(4, 66, 41.0, 3, 90.0, "cancel");
         first.vision_ms = Some(120.0);
         let mut last = leg(69, 2, 1.5, 4, 20.0, "length");
@@ -6461,11 +6515,30 @@ mod solo_policy_tests {
         assert_eq!(compose_legs(&first, last.clone()).vision_ms, Some(300.0));
         last.vision_ms = None;
         assert_eq!(compose_legs(&first, last.clone()).vision_ms, Some(120.0));
-        assert_eq!(compose_legs(&first.clone(), last).vision_ms, Some(120.0));
-        let f: Vec<&str> = "1 2 3.0 4.0 stop ... vision_ms=55.5"
+        assert_eq!(
+            compose_legs(&first.clone(), last.clone()).vision_ms,
+            Some(120.0)
+        );
+        first.vision_prep_ms = Some(20.0);
+        last.vision_prep_ms = Some(30.0);
+        last.vision_ms = Some(180.0);
+        assert_eq!(
+            compose_legs(&first, last.clone()).vision_prep_ms,
+            Some(50.0)
+        );
+        assert_eq!(compose_legs(&first, last.clone()).vision_ms, Some(300.0));
+        last.vision_prep_ms = None;
+        assert_eq!(
+            compose_legs(&first, last.clone()).vision_prep_ms,
+            Some(20.0)
+        );
+        first.vision_prep_ms = None;
+        assert_eq!(compose_legs(&first.clone(), last).vision_prep_ms, None);
+        let f: Vec<&str> = "1 2 3.0 4.0 stop ... vision_ms=55.5 vision_prep_ms=7.2"
             .split_whitespace()
             .collect();
         assert_eq!(parse_tail_ms(&f, "vision_ms="), Some(55.5));
+        assert_eq!(parse_tail_ms(&f, "vision_prep_ms="), Some(7.2));
         assert_eq!(parse_tail_ms(&f, "other="), None);
     }
 

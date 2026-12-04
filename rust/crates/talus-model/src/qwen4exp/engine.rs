@@ -1155,6 +1155,10 @@ struct PreparedVision {
     sve_rows: Vec<f32>,
     sve_ranges: Vec<(i64, i64, usize, usize)>,
     prep_elapsed: std::time::Duration,
+    /// The tower's own decode+resize time (ms) for this request's encodes, split out of
+    /// `prep_elapsed` by `tk_vision_last_phase_ms`; `None` when no picture entered the tower
+    /// (a row-cache hit, an SVE file, or a library predating the symbol).
+    prep_phase_ms: Option<f64>,
 }
 
 type VisionHitEntry = (
@@ -1189,6 +1193,9 @@ struct VisionJob {
 struct VisionJobResult {
     slot: Option<usize>,
     encoded: Result<Vec<(usize, VisionHitEntry)>, String>,
+    /// Sum of the tower's own prep-phase (decode+resize) times across the job's encodes, `None`
+    /// when none reported a split - the third `VMS` field's source.
+    prep_ms: Option<f64>,
 }
 
 struct VisionWorker {
@@ -1215,6 +1222,7 @@ impl VisionWorker {
                 while let Ok(job) = rx_job.recv() {
                     let mut out = Vec::with_capacity(job.items.len());
                     let mut err_out: Option<String> = None;
+                    let mut prep_ms: Option<f64> = None;
                     for (idx, item) in job.items {
                         let res = match item {
                             VisionWorkItem::Raw {
@@ -1246,7 +1254,14 @@ impl VisionWorker {
                             }
                         };
                         match res {
-                            Ok(entry) => out.push(entry),
+                            Ok(entry) => {
+                                out.push(entry);
+                                // The tower's decode+resize part of this encode, apart from its
+                                // matrix products: the split the VMS line carries third.
+                                if let Some(p) = encoder.last_prep_ms() {
+                                    prep_ms = Some(prep_ms.unwrap_or(0.0) + p);
+                                }
+                            }
                             Err(e) => {
                                 err_out = Some(e);
                                 break;
@@ -1261,6 +1276,7 @@ impl VisionWorker {
                         .send(VisionJobResult {
                             slot: job.slot,
                             encoded,
+                            prep_ms,
                         })
                         .is_err()
                     {
@@ -1294,14 +1310,17 @@ impl VisionWorker {
         &self,
         frame: Vec<u8>,
         items: Vec<(usize, VisionWorkItem)>,
-    ) -> Result<Vec<(usize, VisionHitEntry)>, String> {
+    ) -> Result<(Vec<(usize, VisionHitEntry)>, Option<f64>), String> {
         self.enqueue(VisionJob {
             slot: None,
             frame,
             items,
         })?;
         match self.rx.recv() {
-            Ok(res) => res.encoded,
+            Ok(res) => match res.encoded {
+                Ok(encs) => Ok((encs, res.prep_ms)),
+                Err(e) => Err(e),
+            },
             Err(_) => Err("vision worker stopped".to_string()),
         }
     }
@@ -1427,6 +1446,7 @@ fn finish_pixel_vision(
     max_rows: i64,
     vinfo: [i64; 4],
     prep_elapsed: std::time::Duration,
+    prep_phase_ms: Option<f64>,
 ) -> Result<PreparedVision, String> {
     let total: i64 = host_pics.iter().map(|p| p.0).sum();
     if total > max_rows {
@@ -1479,6 +1499,7 @@ fn finish_pixel_vision(
         sve_rows: Vec::new(),
         sve_ranges: Vec::new(),
         prep_elapsed,
+        prep_phase_ms,
     })
 }
 
@@ -1492,12 +1513,15 @@ fn prepare_request_vision(
 ) -> Result<PreparedVision, String> {
     let vms_t0 = Instant::now();
     if parsed.pixels {
+        // The tower's prep-phase split, carried out of the encode when one ran (None for a
+        // row-cache hit or an @px-only request: nothing entered the tower to measure).
+        let mut prep_phase: Option<f64> = None;
         let host_pics =
             match plan_pixel_vision(parsed, frame, vision_worker, vision_note, vision_rows)? {
                 VisionPlan::Ready(ready) => ready,
                 VisionPlan::NeedEncode { mut hits, misses } => {
                     let worker = vision_worker.expect("plan_pixel_vision checked vision_worker");
-                    let encs = worker.run_sync(frame.unwrap().to_vec(), misses)?;
+                    let (encs, phase_ms) = worker.run_sync(frame.unwrap().to_vec(), misses)?;
                     for (idx, entry) in encs {
                         vision_rows.put_mapped(
                             entry.3,
@@ -1508,11 +1532,19 @@ fn prepare_request_vision(
                         );
                         hits[idx] = Some(entry);
                     }
+                    prep_phase = phase_ms;
                     hits.into_iter().map(|h| h.unwrap()).collect()
                 }
             };
         let max_rows = vision_worker.map(|w| w.max_rows).unwrap_or(0);
-        finish_pixel_vision(parsed, host_pics, max_rows, vinfo, vms_t0.elapsed())
+        finish_pixel_vision(
+            parsed,
+            host_pics,
+            max_rows,
+            vinfo,
+            vms_t0.elapsed(),
+            prep_phase,
+        )
     } else {
         let pc = crate::qwen4exp::vision_req::build(
             &parsed.emb_path,
@@ -1541,6 +1573,7 @@ fn prepare_request_vision(
             sve_rows: pc.rows,
             sve_ranges,
             prep_elapsed: vms_t0.elapsed(),
+            prep_phase_ms: None,
         })
     }
 }
@@ -1554,12 +1587,13 @@ fn materialize_request_vision(
     (
         Option<crate::qwen4exp::vision::UploadedPictures>,
         Option<f64>,
+        Option<f64>,
     ),
     String,
 > {
     let has_pics = !prep.pics.is_empty() || !prep.sve_ranges.is_empty();
     if !has_pics {
-        return Ok((None, None));
+        return Ok((None, None, None));
     }
     let t_up0 = Instant::now();
     let uploaded = if !prep.pics.is_empty() {
@@ -1598,9 +1632,14 @@ fn materialize_request_vision(
         }
     };
     let vms_ms = (prep.prep_elapsed + t_up0.elapsed()).as_secs_f64() * 1000.0;
-    println!("VMS {vms_slot} {vms_ms:.1}");
+    // `VMS <slot> <ms> [<prep_ms>]`: the third field rides only when the tower split its own
+    // encode (a @raw sighting); the total never moves, so every old parser keeps its number.
+    match prep.prep_phase_ms {
+        Some(vprep_ms) => println!("VMS {vms_slot} {vms_ms:.1} {vprep_ms:.1}"),
+        None => println!("VMS {vms_slot} {vms_ms:.1}"),
+    }
     let _ = std::io::stdout().flush();
-    Ok((uploaded, Some(vms_ms)))
+    Ok((uploaded, Some(vms_ms), prep.prep_phase_ms))
 }
 
 struct SlotPrefillState {
@@ -1621,6 +1660,9 @@ struct SlotPrefillState {
     tail_saved: bool,
     pf_ms: f64,
     vision_ms: Option<f64>,
+    /// The tower-reported prep part of `vision_ms` when the split was known; both ride the
+    /// `serve_slot_prefill_finish` call to the engine's BPDONE tail tokens.
+    vision_prep_ms: Option<f64>,
     uploaded: Option<crate::qwen4exp::vision::UploadedPictures>,
 }
 
@@ -1717,9 +1759,9 @@ impl<'a> BatchRuntime<'a> {
             return false;
         }
 
-        let (uploaded, vision_ms) = if let Some(ref p) = prep {
+        let (uploaded, vision_ms, vision_prep_ms) = if let Some(ref p) = prep {
             match materialize_request_vision(p, resume, slot as i32, self.vinfo[2]) {
-                Ok((up, vms)) => (up, vms),
+                Ok((up, vms, vprep)) => (up, vms, vprep),
                 Err(e) => {
                     println!("BPERR {slot} {e}");
                     let _ = std::io::stdout().flush();
@@ -1731,12 +1773,13 @@ impl<'a> BatchRuntime<'a> {
                         0.0,
                         resume,
                         -1.0,
+                        -1.0,
                     );
                     return false;
                 }
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         println!("BPRESUME {slot} {resume}");
@@ -1780,6 +1823,7 @@ impl<'a> BatchRuntime<'a> {
             tail_saved: parsed.gen.req_ckpt == 0,
             pf_ms: 0.0,
             vision_ms,
+            vision_prep_ms,
             uploaded,
         });
         true
@@ -1795,6 +1839,7 @@ impl<'a> BatchRuntime<'a> {
             };
             let mut hits = pending.hits;
             let mut err_msg: Option<String> = None;
+            let prep_ms = res.prep_ms;
             match res.encoded {
                 Ok(encs) => {
                     for (idx, entry) in encs {
@@ -1828,6 +1873,7 @@ impl<'a> BatchRuntime<'a> {
                 max_rows,
                 self.vinfo,
                 pending.vms_t0.elapsed(),
+                prep_ms,
             ) {
                 Ok(prep) => {
                     let _ = self.admit_slot_prefill(pending.parsed, Some(prep));
@@ -1900,6 +1946,7 @@ impl<'a> BatchRuntime<'a> {
                         max_rows,
                         self.vinfo,
                         vms_t0.elapsed(),
+                        None,
                     ) {
                         Ok(prep) => return self.admit_slot_prefill(parsed, Some(prep)),
                         Err(e) => {
@@ -1981,6 +2028,7 @@ impl<'a> BatchRuntime<'a> {
             sl.pf_ms,
             sl.reached,
             sl.vision_ms.unwrap_or(-1.0),
+            sl.vision_prep_ms.unwrap_or(-1.0),
         );
     }
 
@@ -2010,6 +2058,7 @@ impl<'a> BatchRuntime<'a> {
                 sl.pf_ms,
                 sl.reached,
                 sl.vision_ms.unwrap_or(-1.0),
+                sl.vision_prep_ms.unwrap_or(-1.0),
             );
             return false;
         }
@@ -2018,6 +2067,7 @@ impl<'a> BatchRuntime<'a> {
             slot as c_int,
             sl.pf_ms,
             sl.vision_ms.unwrap_or(-1.0),
+            sl.vision_prep_ms.unwrap_or(-1.0),
         );
         drop(sl);
         rc >= 0
@@ -2885,7 +2935,7 @@ unsafe extern "C" fn cb_run_serve_loop(
 
         if let Some(ref prep) = prepared_vision {
             match materialize_request_vision(prep, read_from, -1, vinfo[2]) {
-                Ok((up_opt, _)) => {
+                Ok((up_opt, _, _)) => {
                     if let Some(up) = up_opt {
                         crate::qwen4exp::picture::set_device_pictures(Some(up.device_pictures()));
                         _pic_guard.0 = Some(up);

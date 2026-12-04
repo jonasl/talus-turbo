@@ -461,6 +461,7 @@ pub type FnServeSlotPrefillFinish = unsafe extern "C" fn(
     slot: c_int,
     pf_ms: c_double,
     vision_ms: c_double,
+    vision_prep_ms: c_double,
 ) -> c_int;
 pub type FnServeSlotPrefillCancel = unsafe extern "C" fn(
     ctx: *mut TkQwen4ExpServeCtx,
@@ -469,6 +470,7 @@ pub type FnServeSlotPrefillCancel = unsafe extern "C" fn(
     pf_ms: c_double,
     reached: i64,
     vision_ms: c_double,
+    vision_prep_ms: c_double,
 );
 
 pub type FnGenGetInfo =

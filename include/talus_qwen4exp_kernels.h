@@ -419,7 +419,8 @@ int tk_qwen4exp_serve_slot_prefill_finish(
     tk_qwen4exp_serve_ctx_t* ctx,
     int slot,
     double pf_ms,
-    double vision_ms
+    double vision_ms,
+    double vision_prep_ms
 );
 void tk_qwen4exp_serve_slot_prefill_cancel(
     tk_qwen4exp_serve_ctx_t* ctx,
@@ -427,7 +428,8 @@ void tk_qwen4exp_serve_slot_prefill_cancel(
     const char* reason,
     double pf_ms,
     int64_t reached,
-    double vision_ms
+    double vision_ms,
+    double vision_prep_ms
 );
 
 // Fine-grained C-ABI primitives for the pure-Rust single-request generate loop:

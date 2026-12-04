@@ -8,9 +8,16 @@
 #include "vit_gpu.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <string>
+
+namespace {
+double ms_since(const std::chrono::steady_clock::time_point& t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+}  // namespace
 
 struct tk_vision {
     strata_vit::Gguf gg;
@@ -19,6 +26,9 @@ struct tk_vision {
     // encode_raw's output: the rows land here so a caller that cannot size
     // its buffer before the decode still gets them; replaced by the next encode_raw on this handle.
     std::vector<float> scratch;
+    // The phase split of the last encode entry on this handle; see tk_vision_last_phase_ms.
+    double last_prep_ms = -1.0;
+    double last_tower_ms = -1.0;
 };
 
 namespace {
@@ -93,6 +103,8 @@ long tk_vision_encode(tk_vision_t* v, const uint8_t* rgb, long w, long h, float*
                         "tower must agree on smart_resize)");
         return -1;
     }
+    v->last_prep_ms = v->last_tower_ms = -1.0;
+    const auto t_prep = std::chrono::steady_clock::now();
     strata_vit::ImageU8 src;
     src.w = (int) w;
     src.h = (int) h;
@@ -102,15 +114,20 @@ long tk_vision_encode(tk_vision_t* v, const uint8_t* rgb, long w, long h, float*
     strata_vit::PreparedImage prep;
     std::string e;
     if (!prepare_image(src, v->geo, v->geo.min_tokens, v->geo.max_tokens, prep, e)) {
+        v->last_prep_ms = ms_since(t_prep);
         say(err, errlen, "vision: prepare failed: " + e);
         return -1;
     }
+    v->last_prep_ms = ms_since(t_prep);
     std::vector<float> out;
     int gx = 0, gy = 0;
+    const auto t_tower = std::chrono::steady_clock::now();
     if (!v->gpu.encode(prep, out, gx, gy, e)) {
+        v->last_tower_ms = ms_since(t_tower);
         say(err, errlen, "vision: encode failed: " + e);
         return -1;
     }
+    v->last_tower_ms = ms_since(t_tower);
     const size_t n = (size_t) gx * (size_t) gy;
     if (out.size() != n * (size_t) v->geo.out_dim) {
         say(err, errlen, "vision: the tower changed the grid under us");
@@ -128,23 +145,31 @@ long tk_vision_encode_raw(tk_vision_t* v, const uint8_t* data, long n, const flo
         say(err, errlen, "vision: bad encode_raw arguments");
         return -1;
     }
+    v->last_prep_ms = v->last_tower_ms = -1.0;
+    const auto t_prep = std::chrono::steady_clock::now();
     strata_vit::ImageU8 src;
     std::string e;
     if (!strata_vit::image_decode(data, (size_t) n, src, e)) {
+        v->last_prep_ms = ms_since(t_prep);
         say(err, errlen, "vision: decode failed: " + e);
         return -1;
     }
     strata_vit::PreparedImage prep;
     if (!prepare_image(src, v->geo, v->geo.min_tokens, v->geo.max_tokens, prep, e)) {
+        v->last_prep_ms = ms_since(t_prep);
         say(err, errlen, "vision: prepare failed: " + e);
         return -1;
     }
+    v->last_prep_ms = ms_since(t_prep);
     int gx = 0, gy = 0;
     // the tower fills the handle's scratch directly: it is what *rows_out will point at
+    const auto t_tower = std::chrono::steady_clock::now();
     if (!v->gpu.encode(prep, v->scratch, gx, gy, e)) {
+        v->last_tower_ms = ms_since(t_tower);
         say(err, errlen, "vision: encode failed: " + e);
         return -1;
     }
+    v->last_tower_ms = ms_since(t_tower);
     const size_t rows_n = (size_t) gx * (size_t) gy;
     if (v->scratch.size() != rows_n * (size_t) v->geo.out_dim) {
         say(err, errlen, "vision: the tower changed the grid under us");
@@ -169,6 +194,8 @@ long tk_vision_encode_dev(tk_vision_t* v, const uint8_t* rgb, long w, long h, fl
                         "tower must agree on smart_resize)");
         return -1;
     }
+    v->last_prep_ms = v->last_tower_ms = -1.0;
+    const auto t_prep = std::chrono::steady_clock::now();
     strata_vit::ImageU8 src;
     src.w = (int) w;
     src.h = (int) h;
@@ -176,14 +203,19 @@ long tk_vision_encode_dev(tk_vision_t* v, const uint8_t* rgb, long w, long h, fl
     strata_vit::PreparedImage prep;
     std::string e;
     if (!prepare_image(src, v->geo, v->geo.min_tokens, v->geo.max_tokens, prep, e)) {
+        v->last_prep_ms = ms_since(t_prep);
         say(err, errlen, "vision: prepare failed: " + e);
         return -1;
     }
+    v->last_prep_ms = ms_since(t_prep);
     int gx = 0, gy = 0;
+    const auto t_tower = std::chrono::steady_clock::now();
     if (!v->gpu.encode_to_dev(prep, dst_dev, gx, gy, e)) {
+        v->last_tower_ms = ms_since(t_tower);
         say(err, errlen, "vision: encode failed: " + e);
         return -1;
     }
+    v->last_tower_ms = ms_since(t_tower);
     const size_t n = (size_t) gx * (size_t) gy;
     if (nx) *nx = gx;
     if (ny) *ny = gy;
@@ -197,17 +229,22 @@ long tk_vision_encode_raw_dev(tk_vision_t* v, const uint8_t* data, long n,
         say(err, errlen, "vision: bad encode_raw_dev arguments");
         return -1;
     }
+    v->last_prep_ms = v->last_tower_ms = -1.0;
+    const auto t_prep = std::chrono::steady_clock::now();
     strata_vit::ImageU8 src;
     std::string e;
     if (!strata_vit::image_decode(data, (size_t) n, src, e)) {
+        v->last_prep_ms = ms_since(t_prep);
         say(err, errlen, "vision: decode failed: " + e);
         return -1;
     }
     strata_vit::PreparedImage prep;
     if (!prepare_image(src, v->geo, v->geo.min_tokens, v->geo.max_tokens, prep, e)) {
+        v->last_prep_ms = ms_since(t_prep);
         say(err, errlen, "vision: prepare failed: " + e);
         return -1;
     }
+    v->last_prep_ms = ms_since(t_prep);
     const int align = v->geo.align();
     const size_t pred_rows = (size_t) (prep.w / align) * (size_t) (prep.h / align);
     const size_t pred_floats = pred_rows * (size_t) v->geo.out_dim;
@@ -217,10 +254,13 @@ long tk_vision_encode_raw_dev(tk_vision_t* v, const uint8_t* data, long n,
         return -1;
     }
     int gx = 0, gy = 0;
+    const auto t_tower = std::chrono::steady_clock::now();
     if (!v->gpu.encode_to_dev(prep, dst_dev, gx, gy, e)) {
+        v->last_tower_ms = ms_since(t_tower);
         say(err, errlen, "vision: encode failed: " + e);
         return -1;
     }
+    v->last_tower_ms = ms_since(t_tower);
     const size_t rows_n = (size_t) gx * (size_t) gy;
     if (rows_n != pred_rows) {
         say(err, errlen, "vision: the tower changed the grid under us");
@@ -230,6 +270,11 @@ long tk_vision_encode_raw_dev(tk_vision_t* v, const uint8_t* data, long n,
     if (nx) *nx = gx;
     if (ny) *ny = gy;
     return (long) rows_n;
+}
+
+void tk_vision_last_phase_ms(const tk_vision_t* v, double* prep_ms, double* tower_ms) {
+    if (prep_ms) *prep_ms = v ? v->last_prep_ms : -1.0;
+    if (tower_ms) *tower_ms = v ? v->last_tower_ms : -1.0;
 }
 
 void tk_vision_destroy(tk_vision_t* v) { delete v; }

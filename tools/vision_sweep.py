@@ -2,7 +2,8 @@
 """vision_sweep - per-size vision encode time and TTFT against a live talus-server.
 
 The table the engine's own numbers tell: since the `vision_ms` plumbing landed (the engine
-speaks a `VMS` protocol line per request and the server surfaces `timings.vision_ms` on the
+speaks a `VMS` protocol line per request and the server surfaces `timings.vision_ms` - plus
+its decode+resize share as `timings.vision_prep_ms` where the tower split it - on the
 response), the encode column is a hard per-request measurement, not a TTFT delta. TTFT stays
 as the latency view; `vision_bench.py` next door covers the interference suite.
 
@@ -213,10 +214,15 @@ class Log:
                 f.write(json.dumps(row) + "\n")
             ttft = r["ttft_s"]
             vis = (r.get("timings") or {}).get("vision_ms")
+            vprep = (r.get("timings") or {}).get("vision_prep_ms")
+            # `px=` is what a tower fed already-resized pixels would have paid: the total
+            # without the decode+resize share.  It exists only where the engine split them.
+            px_seg = "" if vis is None or vprep is None else \
+                f" prep={format(vprep, '.1f')} px={format(vis - vprep, '.1f')}"
             cached = ((r.get("usage") or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
             cached_s = "" if cached is None else f" cached={cached}"
             print(f"{w}x{h} {phase:14s} ttft={'' if ttft is None else format(ttft * 1000, '.0f') + ' ms':>9s} "
-                  f"vision_ms={'' if vis is None else format(vis, '.1f'):>8s} "
+                  f"vision_ms={'' if vis is None else format(vis, '.1f'):>8s}{px_seg} "
                   f"prompt_n={'' if not r['usage'] else r['usage'].get('prompt_tokens')}{cached_s} err={r['err']}",
                   flush=True)
         return r
@@ -277,14 +283,19 @@ def cmd_run(args):
             vals = [r[key] * 1000 for r in rows if r.get(key)]
             return round(statistics.median(vals), 1) if vals else None
 
-        def med_v(rows):
-            vals = [(r.get("timings") or {}).get("vision_ms") for r in rows]
+        def med_v(rows, key="vision_ms"):
+            vals = [(r.get("timings") or {}).get(key) for r in rows]
             vals = [v for v in vals if v]
             return round(statistics.median(vals), 1) if vals else None
 
+        def sub(a, b):
+            return None if not a or not b else round(a - b, 1)
+
+        cold_v, cold_p = med_v([cold]), med_v([cold], "vision_prep_ms")
         log.row(w=w, h=h, kind="summary",
                 cold_ms=med([cold]), warm_ms=med(warms), cached_ms=med(cached),
-                cold_vision_ms=med_v([cold]), warm_vision_ms=med_v(warms), cached_vision_ms=med_v(cached),
+                cold_vision_ms=cold_v, warm_vision_ms=med_v(warms), cached_vision_ms=med_v(cached),
+                cold_vision_prep_ms=cold_p, cold_from_px_ms=sub(cold_v, cold_p),
                 cold_usage=cold.get("usage"), content_sample=cold.get("text"))
     print("SWEEP DONE", flush=True)
 
@@ -422,6 +433,9 @@ def cmd_batch(args):
     def vis_of(r):
         return (r.get("timings") or {}).get("vision_ms")
 
+    def vprep_of(r):
+        return (r.get("timings") or {}).get("vision_prep_ms")
+
     log.row(kind="batch_summary",
             mt_size=f"{mt_w}x{mt_h}",
             mt_turn1_prompt_n=(t1.get("usage") or {}).get("prompt_tokens"),
@@ -429,6 +443,7 @@ def cmd_batch(args):
             mt_turn2_text_vision_ms=vis_of(t2_txt),
             mt_turn2_img2_cached=cached_of(t2_img2),
             mt_turn2_img2_vision_ms=vis_of(t2_img2),
+            mt_turn2_img2_vision_prep_ms=vprep_of(t2_img2),
             mt_collision_cached=cached_of(coll),
             conc_wall_s=conc_wall_s,
             conc_img1_parity=p1,
@@ -471,8 +486,8 @@ def cmd_report(args):
         vals = [r["ttft_s"] for r in ph_rows if r.get("ttft_s")]
         return round(statistics.median(vals), 2) if vals else None
 
-    def enc(ph_rows):
-        vals = [(r.get("timings") or {}).get("vision_ms") for r in ph_rows]
+    def enc(ph_rows, key="vision_ms"):
+        vals = [(r.get("timings") or {}).get(key) for r in ph_rows]
         vals = [v for v in vals if v is not None]
         return round(statistics.median(vals) / 1000.0, 3) if vals else None
 
@@ -482,7 +497,8 @@ def cmd_report(args):
     print(f"<!-- source: {args.in_} -->\n")
     if sizes:
         hdr = ("size", "prompt tok", "cold TTFT s", "warm TTFT s", "cached TTFT s",
-               "encode cold s", "encode warm s", "encode cached s", "enc ms/tok")
+               "encode cold s", "encode warm s", "encode cached s", "enc ms/tok",
+               "prep cold s", "tower cold s")
         print("| " + " | ".join(hdr) + " |")
         print("|" + "---|" * len(hdr))
         for w, h in sizes:
@@ -490,8 +506,11 @@ def cmd_report(args):
                         if r.get("usage")), None)
             c, wm, cm = ttft(sel(w, h, "cold")), ttft(sel(w, h, "warm")), ttft(sel(w, h, "cached"))
             ec, ew, ev = enc(sel(w, h, "cold")), enc(sel(w, h, "warm")), enc(sel(w, h, "cached"))
+            ep = enc(sel(w, h, "cold"), "vision_prep_ms")
             msr = "-" if not ((ec or ew) and tok) else f"{(ec or ew) * 1000.0 / tok:.2f}"
-            print(f"| {w}x{h} | {f(tok)} | {f(c)} | {f(wm)} | {f(cm)} | {f(ec)} | {f(ew)} | {f(ev)} | {msr} |")
+            px = "-" if not ec or not ep else f"{ec - ep:.3f}"
+            print(f"| {w}x{h} | {f(tok)} | {f(c)} | {f(wm)} | {f(cm)} | {f(ec)} | {f(ew)} | {f(ev)} | {msr} | "
+                  f"{f(ep)} | {px} |")
         print("\n* `size` - the deterministic synthetic photo's pixel dimensions; grids beyond the "
               "4096-row smart_resize cap shrink before the tower, which is why large sizes plateau.")
         print("* `prompt tok` - prompt tokens of the fresh request: the picture's visual rows plus "
@@ -502,10 +521,17 @@ def cmd_report(args):
               "conversation cache busted, the row cache hit - a new conversation re-referencing a known picture.")
         print("* `cached TTFT s` - the cold request resent verbatim: a full conversation-prefix hit.")
         print("* `encode cold s` - the engine's self-reported `timings.vision_ms`, median of the cold "
-              "legs: the tower's own cost for a first-sighting encode.")
+              "legs: the tower's own cost for a first-sighting encode, full scope - the stb decode, "
+              "the resize and the matrix products together, exactly what the `@raw` entry point pays.")
         print("* `encode warm s` - the same over warm legs: a row-cache memcpy, not an encode, for a picture already seen.")
         print("* `encode cached s` - the same over cached legs; equality with `encode warm` is the "
               "invariant that the prefix-hit path no longer re-encodes.")
+        print("* `prep cold s` - `timings.vision_prep_ms`: the tower's decode+resize share of "
+              "`encode cold`, split out inside the engine (`tk_vision_last_phase_ms`). Absent on "
+              "engines predating the split, where the two columns below read `-`.")
+        print("* `tower cold s` - `encode cold` minus `prep cold`: what an encoder fed "
+              "already-resized pixels pays, the matched figure against engines that start from a "
+              "device-side resized frame.\n")
         print("* `enc ms/tok` divides by prompt tokens (image rows plus ~60 text tokens); the "
               "engine's `VMS` stderr traces carry exact row counts when needed.\n")
     for ph, label in (("text-busted", "busted"), ("text-cold", "cold"), ("text-cached", "cached")):
@@ -564,7 +590,9 @@ def cmd_report(args):
               "median across samples in that phase.")
         print("* `vision ms` - engine-reported `timings.vision_ms` (median): ~0 ms when cached/below "
               "`resume`, single-image encode cost on `mt-turn2-img2` (imgA skipped), and row-cache "
-              "hit latency on `conc-img1`/`conc-img2` after their cold solo baselines.")
+              "hit latency on `conc-img1`/`conc-img2` after their cold solo baselines.  Where the "
+              "engine split it (`vision_prep_ms` in the same `timings`), the decode+resize share rides "
+              "the jsonl for offline subtraction; the batch legs are row-cache paths and split rarely.")
         print("* `parity` - exact SHA-256 match of the full streamed reply (`reasoning_content` + "
               "`content`) between each concurrent `BPREFILL` image leg (`conc-img1`/`conc-img2`) "
               "and its greedy cold solo baseline (`conc-solo-img1`/`conc-solo-img2`).")

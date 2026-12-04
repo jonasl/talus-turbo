@@ -490,6 +490,14 @@ pub trait ImageEncoder: Send {
         let (n, nx, ny, rows) = self.encode_one_raw_host(im)?;
         Ok((n, nx, ny, std::sync::Arc::new(MappedRows::from_vec(rows))))
     }
+    /// The tower's own decode+resize time (ms) for the last `encode_one_*` on this encoder,
+    /// apart from the matrix products that follow it.  A host that times the whole intake
+    /// (the `VMS` line) publishes this split so a caller comparing against an encoder fed
+    /// already-resized pixels sees the same scope on both sides.  `None` for encoders with
+    /// no tower to ask (the mock) or a libtalus_kernels.so predating `tk_vision_last_phase_ms`.
+    fn last_prep_ms(&self) -> Option<f64> {
+        None
+    }
     /// Upload host rows for one picture to device memory owned until `release()`.
     fn upload_rows(
         &mut self,
@@ -841,6 +849,8 @@ type FnVisionEncodeRawDev = unsafe extern "C" fn(
     *mut core::ffi::c_char,
     usize,
 ) -> core::ffi::c_long;
+type FnVisionLastPhaseMs =
+    unsafe extern "C" fn(*const c_void, *mut core::ffi::c_double, *mut core::ffi::c_double);
 type FnVisionDestroy = unsafe extern "C" fn(*mut c_void);
 
 /// Native in-engine vision tower: the Strata vision tower compiled into
@@ -870,6 +880,9 @@ pub struct NativeEncoder {
     encode_raw_c: Option<FnVisionEncodeRaw>,
     encode_dev_c: Option<FnVisionEncodeDev>,
     encode_raw_dev_c: Option<FnVisionEncodeRawDev>,
+    /// absent on a libtalus_kernels.so predating tk_vision_last_phase_ms: the @raw path then
+    /// reports the engine-measured total alone, with no prep split
+    last_phase_c: Option<FnVisionLastPhaseMs>,
     destroy: FnVisionDestroy,
 }
 
@@ -909,6 +922,7 @@ impl NativeEncoder {
             let encode_dev_c: Option<FnVisionEncodeDev> = l(n, "tk_vision_encode_dev").ok();
             let encode_raw_dev_c: Option<FnVisionEncodeRawDev> =
                 l(n, "tk_vision_encode_raw_dev").ok();
+            let last_phase_c: Option<FnVisionLastPhaseMs> = l(n, "tk_vision_last_phase_ms").ok();
             let destroy: FnVisionDestroy = l(n, "tk_vision_destroy")?;
             let tower = load(path.as_ptr(), 0, err.as_mut_ptr(), VISION_ERRLEN);
             if tower.is_null() {
@@ -930,6 +944,7 @@ impl NativeEncoder {
                 encode_raw_c,
                 encode_dev_c,
                 encode_raw_dev_c,
+                last_phase_c,
                 destroy,
             })
         }
@@ -1175,6 +1190,17 @@ impl ImageEncoder for NativeEncoder {
             dump_sve(dir, im.key, n, nx, ny, self.n_embd, mr.as_slice());
         }
         Ok((n, nx, ny, std::sync::Arc::new(mr)))
+    }
+    /// The tower's phase split of its last encode: the preparation part, so the serve loop can
+    /// report what an encoder fed already-resized pixels would not have paid.  `None` when the
+    /// library predates the symbol or the tower never ran.
+    fn last_prep_ms(&self) -> Option<f64> {
+        let last_phase_c = self.last_phase_c?;
+        let mut prep = -1.0;
+        let mut tower = -1.0;
+        // SAFETY: dlsym'd tk_vision_last_phase_ms; it only reads the handle's two doubles.
+        unsafe { last_phase_c(self.tower as *const c_void, &mut prep, &mut tower) };
+        (prep >= 0.0).then_some(prep)
     }
     fn encode_one_raw_host(&mut self, im: &RawImage) -> Result<(i64, i64, i64, Vec<f32>), String> {
         let encode_raw_c = match self.encode_raw_c {

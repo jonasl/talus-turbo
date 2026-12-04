@@ -64,6 +64,16 @@ long tk_vision_encode_raw_dev(tk_vision_t* v, const uint8_t* data, long n,
                               tk_vision_alloc_dev_fn alloc_dev, void* alloc_ctx, long* nfloats,
                               long* nx, long* ny, char* err, size_t errlen);
 
+// The phase split of the last encode on this handle: the picture preparation (the stb decode,
+// the smart_resize / pad / normalise, i.e. everything before the tower's first kernel) and the
+// tower's own matrix products, both in milliseconds, written to the caller's doubles when those
+// are not NULL.  A host that reports one self-measured total (the engine's `VMS`) can publish
+// this split beside it, so a caller comparing against an encoder started from already-resized
+// pixels sees the same scope on both sides.  The values describe the last encode entry on this
+// handle - @raw covers decode+resize+tower, @px covers the (identity-resize) normalise+tower
+// phases - and are -1 before the first encode, with the untouched phases -1 after a failed one.
+void tk_vision_last_phase_ms(const tk_vision_t* v, double* prep_ms, double* tower_ms);
+
 // Frees the tower (device weights and arena included).  NULL is a no-op.
 void tk_vision_destroy(tk_vision_t* v);
 

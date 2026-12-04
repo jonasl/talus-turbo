@@ -2021,6 +2021,8 @@ impl talus_server::Engine for Q36HttpServerEngine {
             done: Option<DoneStats>,
             /// The `VMS` line's encode cost for this request (`None` without a tower).
             vms: Option<f64>,
+            /// The `VMS` line's optional third field: the tower's decode+resize share of `vms`.
+            vprep: Option<f64>,
         }
         impl Write for CallbackWriter<'_> {
             fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -2046,6 +2048,13 @@ impl talus_server::Engine for Q36HttpServerEngine {
                             .and_then(|x| x.parse::<f64>().ok())
                         {
                             self.vms = Some(self.vms.unwrap_or(0.0) + ms);
+                        }
+                        if let Some(p) = rest
+                            .split_whitespace()
+                            .nth(2)
+                            .and_then(|x| x.parse::<f64>().ok())
+                        {
+                            self.vprep = Some(self.vprep.unwrap_or(0.0) + p);
                         }
                     } else if let Some(rest) = line.strip_prefix("T ") {
                         if let Ok(tok) = rest.trim().parse::<i32>() {
@@ -2112,6 +2121,7 @@ impl talus_server::Engine for Q36HttpServerEngine {
             on_pp,
             done: None,
             vms: None,
+            vprep: None,
         };
         let mut guard = self.inner.lock().map_err(|_| {
             talus_server::EngineError::EngineDied("engine lock poisoned".to_string())
@@ -2144,6 +2154,7 @@ impl talus_server::Engine for Q36HttpServerEngine {
             finish_reason: ds.finish.to_string(),
             truncated: ds.finish == "pool",
             vision_ms: writer.vms,
+            vision_prep_ms: writer.vprep,
             stop_token_id: None,
         })
     }

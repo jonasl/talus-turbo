@@ -1926,8 +1926,8 @@ struct tk_qwen4exp_serve_ctx {
     std::function<int(int, int64_t, const int64_t*, size_t, int, int, int, int, int64_t, int64_t, float, float, int, float, int, float, float, float, uint64_t, const int32_t*, int64_t, const int64_t*, const uint64_t*, int64_t, int64_t*, int64_t*, int64_t*)> slot_prefill_begin;
     std::function<int(int, int64_t, int64_t, double, int, tk_qwen4exp_slot_chunk_cb_t, void*, int64_t*, int*)> slot_prefill_step;
     std::function<int(int, int64_t, int, int)> slot_checkpoint_at;
-    std::function<int(int, double, double)> slot_prefill_finish;
-    std::function<void(int, const char*, double, int64_t, double)> slot_prefill_cancel;
+    std::function<int(int, double, double, double)> slot_prefill_finish;
+    std::function<void(int, const char*, double, int64_t, double, double)> slot_prefill_cancel;
     tk_qwen4exp_p4_hooks* p4 = nullptr;   // qwen4exp-p4
 };
 
@@ -1991,6 +1991,18 @@ static bool vision_native_ensure(int64_t n_embd, std::string& err) {
     std::fprintf(stderr, "talus: native vision tower: width %ld, %ld MiB on device\n", info8[0],
                  dev >> 20);
     return true;
+}
+
+// The ` vision_ms=<ms>` / ` vision_prep_ms=<ms>` tail tokens of a DONE or BPDONE line, built
+// together: a slot that never touched the tower takes neither, one that saw the total but not
+// the tower's own phase split takes only the total.  Callers size `buf` at 64 bytes or more
+// (`" vision_ms=12345.6 vision_prep_ms=12345.6"` plus the NUL is 42).
+static void vms_tails(char* buf, size_t n, double vms, double vprep) {
+    buf[0] = '\0';
+    if (vms < 0.0) return;
+    const int used = std::snprintf(buf, n, " vision_ms=%.1f", vms);
+    if (used > 0 && (size_t) used < n && vprep >= 0.0)
+        std::snprintf(buf + used, n - (size_t) used, " vision_prep_ms=%.1f", vprep);
 }
 // ---- qwen4exp-p1 begin ----
 // Piece 1 runs in Rust when the Rust data plane is on (the driver owns the serve loop) and Rust registered its hooks.
@@ -10683,6 +10695,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::vector<float> pf_img_rows;
             std::vector<const float*> pf_row_ptr;
             double pf_vms = -1.0;
+            double pf_vprep = -1.0;
             strata::kernels::SamplerParams pf_sp{};
             Clock::time_point pf_t0{}, pf_chunk_t0{};
             double pf_ms = 0.0;
@@ -10718,12 +10731,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         Clock::time_point bt_start = Clock::now();
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
         long long admit_max_new = 0;
-        // ` vision_ms=<ms>` appended to the request's DONE: the `VMS` protocol line routes to
-        // the slot's consumer, but hand-off legs complete after that consumer is gone, so the
-        // number rides the request's own DONE as well - the designed fallback token of every
-        // DONE parser, matching the line's value (the parsers take it in preference, never a
-        // second one).
-        char vms_tail[32] = "";
+        // ` vision_ms=<ms>` [ ` vision_prep_ms=<ms>` ] appended to the request's DONE: the
+        // `VMS` protocol line routes to the slot's consumer, but hand-off legs complete after
+        // that consumer is gone, so the number rides the request's own DONE as well - the
+        // designed fallback token of every DONE parser, matching the line's value (the parsers
+        // take it in preference, never a second one).  The prep token only rides when the
+        // tower split its own encode (vms_tails).
+        char vms_tail[64] = "";
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
         int64_t slot_clock = 0;
         // --kv-pool-tokens: back cells [0, cells) of session `s` from the shared pool. When it is full idle slots give
@@ -14248,11 +14262,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 return 1;
             };
-            serve_ctx.slot_prefill_finish = [&](int slot, double pf_ms, double vision_ms) -> int {
+            serve_ctx.slot_prefill_finish = [&](int slot, double pf_ms, double vision_ms, double vision_prep_ms) -> int {
                 BSlot& sl = bs[(size_t) slot];
                 if (!sl.prefilling) return -1;
                 sl.pf_ms = pf_ms;
                 sl.pf_vms = vision_ms;
+
+                sl.pf_vprep = vision_prep_ms;
                 auto clear_pf = [&] {
                     sl.prefilling = false;
                     sl.cached = false;
@@ -14265,6 +14281,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.pf_img_rows.clear();
                     sl.pf_row_ptr.clear();
                     sl.pf_vms = -1.0;
+                    sl.pf_vprep = -1.0;
                     kv_pool.release(*bslot_ss[0][(size_t) slot]);
                     pool_report();
                 };
@@ -14289,8 +14306,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (ver.nonfinite_in(0)) {
                     nan_flush = true;
                     const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
-                    char vms_buf[64] = "";
-                    if (sl.pf_vms >= 0.0) std::snprintf(vms_buf, sizeof(vms_buf), " vision_ms=%.1f", sl.pf_vms);
+                    char vms_buf[64];
+                    vms_tails(vms_buf, sizeof(vms_buf), sl.pf_vms, sl.pf_vprep);
                     std::printf("BPDONE %d %lld %.1f 0.0 nonfinite %lld %lld%s\n", slot, (long long) sl.pf_n, sl.pf_ms,
                                 (long long) sl.pf_resume, (long long) fresh, vms_buf);
                     std::printf("BPADMIT %d 0\n", slot);
@@ -14311,8 +14328,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 const bool cont = !eos && sl.pf_max_new > 1 && sl.pf_n + 1 <= o.max_context;
                 const char* fin = eos ? "stop" : "length";
                 const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
-                char vms_buf[64] = "";
-                if (sl.pf_vms >= 0.0) std::snprintf(vms_buf, sizeof(vms_buf), " vision_ms=%.1f", sl.pf_vms);
+                char vms_buf[64];
+                vms_tails(vms_buf, sizeof(vms_buf), sl.pf_vms, sl.pf_vprep);
                 std::printf("BPT %d %d\n", slot, (int) out_tok);
                 std::printf("BPDONE %d %lld %.1f %.1f %s %lld %lld%s\n", slot, (long long) sl.pf_n, sl.pf_ms, dec_ms,
                             fin, (long long) sl.pf_resume, (long long) fresh, vms_buf);
@@ -14354,6 +14371,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.pf_img_rows.clear();
                     sl.pf_row_ptr.clear();
                     sl.pf_vms = -1.0;
+                    sl.pf_vprep = -1.0;
                     std::printf("BPADMIT %d 1\n", slot);
                 } else {
                     sl.prefilling = false;
@@ -14368,6 +14386,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.pf_img_rows.clear();
                     sl.pf_row_ptr.clear();
                     sl.pf_vms = -1.0;
+                    sl.pf_vprep = -1.0;
                     if (!sl.cached) {
                         sl.checks.clear();
                         kv_pool.release(*bslot_ss[0][(size_t) slot]);
@@ -14378,17 +14397,19 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::fflush(stdout);
                 return 1;
             };
-            serve_ctx.slot_prefill_cancel = [&](int slot, const char* reason, double pf_ms, int64_t reached, double vision_ms) {
+            serve_ctx.slot_prefill_cancel = [&](int slot, const char* reason, double pf_ms, int64_t reached, double vision_ms, double vision_prep_ms) {
                 std::lock_guard<std::mutex> lk(batch_mu);
                 BSlot& sl = bs[(size_t) slot];
                 if (!sl.prefilling) return;
                 sl.pf_ms = pf_ms;
                 sl.pf_reached = reached;
                 sl.pf_vms = vision_ms;
+
+                sl.pf_vprep = vision_prep_ms;
                 const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
                 const int64_t read_n = std::clamp<int64_t>(sl.pf_reached - sl.pf_resume, 0, fresh);
-                char vms_buf[64] = "";
-                if (sl.pf_vms >= 0.0) std::snprintf(vms_buf, sizeof(vms_buf), " vision_ms=%.1f", sl.pf_vms);
+                char vms_buf[64];
+                vms_tails(vms_buf, sizeof(vms_buf), sl.pf_vms, sl.pf_vprep);
                 std::printf("BPDONE %d %lld %.1f 0.0 %s %lld %lld%s\n", slot, (long long) sl.pf_n, sl.pf_ms,
                             reason ? reason : "cancel", (long long) sl.pf_resume, (long long) read_n, vms_buf);
                 std::printf("BPADMIT %d 0\n", slot);
@@ -14405,6 +14426,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 sl.pf_img_rows.clear();
                 sl.pf_row_ptr.clear();
                 sl.pf_vms = -1.0;
+                sl.pf_vprep = -1.0;
                 kv_pool.release(*bslot_ss[0][(size_t) slot]);
                 pool_report();
             };
@@ -14419,8 +14441,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (!sl.prefilling) return;
             const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
             const int64_t read_n = std::clamp<int64_t>(sl.pf_reached - sl.pf_resume, 0, fresh);
-            char vms_buf[64] = "";
-            if (sl.pf_vms >= 0.0) std::snprintf(vms_buf, sizeof(vms_buf), " vision_ms=%.1f", sl.pf_vms);
+            char vms_buf[64];
+            vms_tails(vms_buf, sizeof(vms_buf), sl.pf_vms, sl.pf_vprep);
             std::printf("BPDONE %d %lld %.1f 0.0 %s %lld %lld%s\n", b, (long long) sl.pf_n, sl.pf_ms,
                         reason, (long long) sl.pf_resume, (long long) read_n, vms_buf);
             std::printf("BPADMIT %d 0\n", b);
@@ -14437,6 +14459,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             sl.pf_img_rows.clear();
             sl.pf_row_ptr.clear();
             sl.pf_vms = -1.0;
+            sl.pf_vprep = -1.0;
             kv_pool.release(*bslot_ss[0][(size_t) b]);
             pool_report();
         };
@@ -14447,6 +14470,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         };
         struct VisionPrep {
             double prep_ms = 0.0;
+            // The tower's own decode+resize time for this intake's @raw encodes (the sum over
+            // its pictures, from tk_vision_last_phase_ms); -1 when no picture entered the tower.
+            double encode_prep_ms = -1.0;
             size_t n_pics = 0;
             bool has_rows = false;
             std::vector<int64_t> row_off;
@@ -14476,6 +14502,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             out_prep = VisionPrep{};
             ve.clear();
             const auto vms_t0 = Clock::now();
+            // The tower's own decode+resize time across this intake's @raw encodes; it stays
+            // -1 when no picture entered the tower, so an SVE-file intake reports no split.
+            double raw_prep_ms = -1.0;
             if (emb_path == "@raw") {
                 std::string ferr;
                 if (!vision_native_ensure(g.n_embd, ferr)) ve = ferr;
@@ -14509,6 +14538,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         ve = "@raw picture " + std::to_string(k + 1) + ": " + terr;
                         break;
                     }
+                    // The tower's phase split of this encode: the preparation is what an encoder
+                    // started from already-resized pixels does not pay, so it rides the VMS line
+                    // apart from the total.  Sum across the frame's pictures.
+                    double prep_ph = -1.0, tower_ph = -1.0;
+                    tk_vision_last_phase_ms(g_vision_tower, &prep_ph, &tower_ph);
+                    if (prep_ph >= 0.0) raw_prep_ms = (raw_prep_ms < 0.0 ? 0.0 : raw_prep_ms) + prep_ph;
                     const size_t off = out_img_rows.size(), cnt = (size_t) nf;
                     out_img_rows.resize(off + cnt);
                     std::memcpy(out_img_rows.data() + off, rows, cnt * sizeof(float));
@@ -14582,6 +14617,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 out_prep.n_pics = imgs.size();
                 out_prep.has_rows = !imgs.empty();
                 out_prep.prep_ms = std::chrono::duration<double, std::milli>(Clock::now() - vms_t0).count();
+                out_prep.encode_prep_ms = raw_prep_ms;
             }
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 if (ve.empty()) ve = "the image position sync failed";
@@ -14602,8 +14638,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                            int vms_slot,
                                            std::vector<float>& out_img_rows,
                                            std::vector<const float*>& out_row_ptr,
-                                           double& out_vms) {
-            out_vms = -1.0;
+                                           double& out_vms,
+                                           double& out_vprep) {
+            out_vms = out_vprep = -1.0;
             if (!prep.has_rows) {
                 out_row_ptr.clear();
                 return;
@@ -14625,7 +14662,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (row_off[p] >= 0) out_row_ptr[p] = out_img_rows.data() + (size_t) row_off[p];
             const double mat_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             out_vms = prep.prep_ms + mat_ms;
-            std::printf("VMS %d %.1f\n", vms_slot, out_vms);
+            out_vprep = prep.encode_prep_ms;   // -1: this intake never entered the tower (SVE rows, or an old .so)
+            if (out_vprep >= 0.0) std::printf("VMS %d %.1f %.1f\n", vms_slot, out_vms, out_vprep);
+            else std::printf("VMS %d %.1f\n", vms_slot, out_vms);
             std::fflush(stdout);
             static const bool vms_say = std::getenv("TALUS_FN_VISION_MS") != nullptr;
             if (vms_say)
@@ -14759,6 +14798,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::vector<const float*> pf_row_ptr;
             VisionPrep pf_prep;
             double pf_vms = -1.0;
+            double pf_vprep = -1.0;
             if (!emb_path.empty()) {
                 std::string ve;
                 if (!prepare_vision_inputs(ids, emb_path, cmd_frame, req_img_lens, req_img_keys,
@@ -15011,7 +15051,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (batch_mtp) slot_mtp[(size_t) slot]->set_prompt_len(n);
             }
             if (pf_prep.has_rows) {
-                materialize_vision_rows(pf_prep, resume, slot, pf_img_rows, pf_row_ptr, pf_vms);
+                materialize_vision_rows(pf_prep, resume, slot, pf_img_rows, pf_row_ptr, pf_vms, pf_vprep);
             }
 
             new_sl.checks.erase(std::remove_if(new_sl.checks.begin(), new_sl.checks.end(), [&](const ConvCheckpoint& c) {
@@ -15039,6 +15079,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             new_sl.pf_img_rows = std::move(pf_img_rows);
             new_sl.pf_row_ptr = std::move(pf_row_ptr);
             new_sl.pf_vms = pf_vms;
+            new_sl.pf_vprep = pf_vprep;
             new_sl.pf_live.reserve((size_t) n);
             for (int64_t i = 0; i < n - 1; ++i) new_sl.pf_live.push_back((int32_t) new_sl.pf_ids[(size_t) i]);
             new_sl.pf_sp.greedy = req_temperature <= 0.0f;
@@ -15139,6 +15180,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 sl.pf_img_rows.clear();
                 sl.pf_row_ptr.clear();
                 sl.pf_vms = -1.0;
+                sl.pf_vprep = -1.0;
                 kv_pool.release(*bslot_ss[0][(size_t) p_slot]);
                 pool_report();
             };
@@ -15163,8 +15205,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (ver.nonfinite_in(0)) {
                 nan_flush = true;
                 const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
-                char vms_buf[64] = "";
-                if (sl.pf_vms >= 0.0) std::snprintf(vms_buf, sizeof(vms_buf), " vision_ms=%.1f", sl.pf_vms);
+                char vms_buf[64];
+                vms_tails(vms_buf, sizeof(vms_buf), sl.pf_vms, sl.pf_vprep);
                 std::printf("BPDONE %d %lld %.1f 0.0 nonfinite %lld %lld%s\n", p_slot, (long long) sl.pf_n, sl.pf_ms,
                             (long long) sl.pf_resume, (long long) fresh, vms_buf);
                 std::printf("BPADMIT %d 0\n", p_slot);
@@ -15194,8 +15236,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             const bool cont = !eos && sl.pf_max_new > 1 && sl.pf_n + 1 <= o.max_context;
             const char* fin = eos ? "stop" : "length";
             const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
-            char vms_buf[64] = "";
-            if (sl.pf_vms >= 0.0) std::snprintf(vms_buf, sizeof(vms_buf), " vision_ms=%.1f", sl.pf_vms);
+            char vms_buf[64];
+            vms_tails(vms_buf, sizeof(vms_buf), sl.pf_vms, sl.pf_vprep);
             std::printf("BPT %d %d\n", p_slot, (int) out_tok);
             std::printf("BPDONE %d %lld %.1f %.1f %s %lld %lld%s\n", p_slot, (long long) sl.pf_n, sl.pf_ms, dec_ms,
                         fin, (long long) sl.pf_resume, (long long) fresh, vms_buf);
@@ -15222,6 +15264,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         sl.pf_img_rows.clear();
                         sl.pf_row_ptr.clear();
                         sl.pf_vms = -1.0;
+                        sl.pf_vprep = -1.0;
                         return false;
                     }
                     sl.draft_ready = true;
@@ -15243,6 +15286,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 sl.pf_img_rows.clear();
                 sl.pf_row_ptr.clear();
                 sl.pf_vms = -1.0;
+                sl.pf_vprep = -1.0;
                 std::printf("BPADMIT %d 1\n", p_slot);
             } else {
                 sl.prefilling = false;
@@ -15257,6 +15301,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 sl.pf_img_rows.clear();
                 sl.pf_row_ptr.clear();
                 sl.pf_vms = -1.0;
+                sl.pf_vprep = -1.0;
                 if (!sl.cached) {
                     sl.checks.clear();
                     kv_pool.release(*bslot_ss[0][(size_t) p_slot]);
@@ -16497,10 +16542,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (use_mtp) mtp.set_prompt_len(n);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             if (geni_prep.has_rows) {
-                double vms = -1.0;
-                materialize_vision_rows(geni_prep, read_from, admit_slot, img_rows, row_ptr, vms);
+                double vms = -1.0, vprep = -1.0;
+                materialize_vision_rows(geni_prep, read_from, admit_slot, img_rows, row_ptr, vms, vprep);
                 sp.embd_rows = row_ptr.data();
-                if (vms >= 0.0) std::snprintf(vms_tail, sizeof(vms_tail), " vision_ms=%.1f", vms);
+                vms_tails(vms_tail, sizeof(vms_tail), vms, vprep);
             }
             conversations.limit_reuse(read_from);
             pp_total = n;
@@ -20955,10 +21000,11 @@ extern "C" int tk_qwen4exp_serve_slot_prefill_finish(
     tk_qwen4exp_serve_ctx_t* ctx,
     int slot,
     double pf_ms,
-    double vision_ms
+    double vision_ms,
+    double vision_prep_ms
 ) {
     return (ctx && ctx->slot_prefill_finish)
-        ? ctx->slot_prefill_finish(slot, pf_ms, vision_ms)
+        ? ctx->slot_prefill_finish(slot, pf_ms, vision_ms, vision_prep_ms)
         : -1;
 }
 
@@ -20968,10 +21014,11 @@ extern "C" void tk_qwen4exp_serve_slot_prefill_cancel(
     const char* reason,
     double pf_ms,
     int64_t reached,
-    double vision_ms
+    double vision_ms,
+    double vision_prep_ms
 ) {
     if (ctx && ctx->slot_prefill_cancel)
-        ctx->slot_prefill_cancel(slot, reason, pf_ms, reached, vision_ms);
+        ctx->slot_prefill_cancel(slot, reason, pf_ms, reached, vision_ms, vision_prep_ms);
 }
 
 extern "C" void tk_qwen4exp_gen_get_info(

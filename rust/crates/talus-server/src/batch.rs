@@ -77,6 +77,9 @@ pub(crate) struct Leg {
     /// Vision-tower encode ms the leg's `DONE`/`BPDONE` carried (`vision_ms=` tail token),
     /// `None` when no tower ran for the leg or the engine predates the field.
     pub(crate) vision_ms: Option<f64>,
+    /// The tower's decode+resize part of `vision_ms` (the third `VMS` field, mirrored by a
+    /// `vision_prep_ms=` tail token), `None` when the engine never split it.
+    pub(crate) vision_prep_ms: Option<f64>,
     /// The finish word of the admission's `DONE` line (`stop`/`length`/`cancel`/`nonfinite`/empty).
     /// The token id a stop decision acted on for this leg; `None` when the
     /// leg ended for another reason. Mirrors `EngineTimings::stop_token_id`.
@@ -301,6 +304,14 @@ impl<'a> BatchClient<'a> {
                             {
                                 leg.vision_ms = Some(leg.vision_ms.unwrap_or(0.0) + ms);
                             }
+                            // The optional third field is the tower's decode+resize share.
+                            if let Some(p) = rest
+                                .split_whitespace()
+                                .nth(2)
+                                .and_then(|x| x.parse::<f64>().ok())
+                            {
+                                leg.vision_prep_ms = Some(leg.vision_prep_ms.unwrap_or(0.0) + p);
+                            }
                         } else if let Some(rest) = trimmed.strip_prefix("DONE ") {
                             let f: Vec<&str> = rest.split_whitespace().collect();
                             leg.prompt_n =
@@ -313,6 +324,9 @@ impl<'a> BatchClient<'a> {
                             leg.done_reused = f.get(7).and_then(|x| x.parse::<usize>().ok());
                             leg.vision_ms =
                                 crate::engine::parse_tail_ms(&f, "vision_ms=").or(leg.vision_ms);
+                            leg.vision_prep_ms =
+                                crate::engine::parse_tail_ms(&f, "vision_prep_ms=")
+                                    .or(leg.vision_prep_ms);
                         } else if let Some(rest) = trimmed.strip_prefix("BADM ") {
                             let f: Vec<&str> = rest.split_whitespace().collect();
                             leg.cont = f.get(1).is_some_and(|x| *x == "1");
@@ -511,6 +525,10 @@ impl<'a> BatchClient<'a> {
                             if let Some(ms) = f.get(1).and_then(|x| x.parse::<f64>().ok()) {
                                 leg.vision_ms = Some(leg.vision_ms.unwrap_or(0.0) + ms);
                             }
+                            // The optional third field is the tower's decode+resize share.
+                            if let Some(p) = f.get(2).and_then(|x| x.parse::<f64>().ok()) {
+                                leg.vision_prep_ms = Some(leg.vision_prep_ms.unwrap_or(0.0) + p);
+                            }
                         } else if let Some(rest) = trimmed.strip_prefix("BPDONE ") {
                             let f: Vec<&str> = rest.split_whitespace().collect();
                             leg.prompt_n =
@@ -523,6 +541,9 @@ impl<'a> BatchClient<'a> {
                             leg.done_reused = f.get(5).and_then(|x| x.parse::<usize>().ok());
                             leg.vision_ms =
                                 crate::engine::parse_tail_ms(&f, "vision_ms=").or(leg.vision_ms);
+                            leg.vision_prep_ms =
+                                crate::engine::parse_tail_ms(&f, "vision_prep_ms=")
+                                    .or(leg.vision_prep_ms);
                         } else if let Some(rest) = trimmed.strip_prefix("BPADMIT ") {
                             self.bus.set_slot_prefilling(slot, false);
                             let f: Vec<&str> = rest.split_whitespace().collect();
@@ -1975,11 +1996,11 @@ mod tests {
         std::thread::spawn(move || {
             let cmd = rx.recv().unwrap();
             assert!(cmd.starts_with("BPREFILL 0 4 img_keys=abcd1234 @raw 10,11,12"));
-            feeder.push("VMS 0 12.5");
+            feeder.push("VMS 0 12.5 2.5");
             feeder.push("BPRESUME 0 0");
             feeder.push("BPP 0 2 3 15.0 133.3");
             feeder.push("BPT 0 99");
-            feeder.push("BPDONE 0 3 20.0 2.0 length 0 3 vision_ms=12.5");
+            feeder.push("BPDONE 0 3 20.0 2.0 length 0 3 vision_ms=12.5 vision_prep_ms=2.5");
             feeder.push("BPADMIT 0 1");
             feeder.push("BT 0 100");
             feeder.push("BDONE 0 2 stop 4.0");
@@ -2003,6 +2024,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(leg.vision_ms, Some(12.5));
+        assert_eq!(leg.vision_prep_ms, Some(2.5));
         assert!(leg.cont);
         let initial = toks.clone();
         let pumped = client

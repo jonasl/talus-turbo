@@ -3005,6 +3005,9 @@ impl<'a> RequestTracker<'a> {
         if let Some(v) = timings.vision_ms {
             h.insert("vision_ms", JsonValue::from(EngineTimings::round1(v)));
         }
+        if let Some(v) = timings.vision_prep_ms {
+            h.insert("vision_prep_ms", JsonValue::from(EngineTimings::round1(v)));
+        }
         if thinking.ended_inside_thinking > 0 {
             h.insert("ended_inside_thinking", JsonValue::from(true));
         }
