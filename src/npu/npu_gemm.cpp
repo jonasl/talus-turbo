@@ -336,6 +336,7 @@ struct NpuGemm::Impl {
         xrt_abi::Pimpl instructions{};
         std::size_t instruction_words{0};
         std::vector<xrt_abi::Pimpl> run_pool;
+        std::size_t run_cursor{0};
     };
     std::vector<KernelSlot> kernels;
 
@@ -343,6 +344,7 @@ struct NpuGemm::Impl {
         void* host{nullptr};
         void* device{nullptr};
         std::size_t bytes{0};
+        std::size_t synced_bytes{0};
         xrt_abi::Pimpl bo{};
         bool has_bo{false};
         void* private_host{nullptr};
@@ -357,7 +359,10 @@ struct NpuGemm::Impl {
     struct PendingRun {
         int kernel_id{0};
         std::size_t run_idx{0};
+        int a_id{-1};
         int c_id{-1};
+        std::uint64_t call_seq{0};
+        bool last_of_call{false};
     };
     std::deque<PendingRun> pending;
     std::vector<xrt_abi::Pimpl> abandoned;
@@ -493,6 +498,7 @@ struct NpuGemm::Impl {
             copy_pool.Copy(b.private_host, b.host, bytes);
         }
         xrt.bo_sync(&b.bo, kXclBoSyncToDevice, bytes, 0);
+        b.synced_bytes = bytes;
         copy_a_us += Since(t0);
     }
 
@@ -649,6 +655,7 @@ struct NpuGemm::Impl {
                     }
                     b.bo = {};
                     b.has_bo = false;
+                    b.synced_bytes = 0;
                     b.private_host = nullptr;
                 }
             }
@@ -759,6 +766,18 @@ struct NpuGemm::Impl {
         return ok;
     }
 
+    void PublishCompleted(std::uint64_t seq) {
+        if (seq == 0) return;
+        const std::lock_guard qlk(queue_mutex);
+        if (seq > completed) {
+            completed = seq;
+            if (done_flag_host != nullptr) {
+                __atomic_store_n(done_flag_host, static_cast<std::uint32_t>(completed), __ATOMIC_RELEASE);
+            }
+            queue_idle.notify_all();
+        }
+    }
+
     void ReapOldest() {
         const PendingRun p = pending.front();
         pending.pop_front();
@@ -780,6 +799,9 @@ struct NpuGemm::Impl {
         Trace("reap_done", p.c_id, ok);
         if (ok) {
             CopyFromNpu(p.c_id, ks.c_bytes);
+        }
+        if (p.last_of_call) {
+            PublishCompleted(p.call_seq);
         }
     }
 
@@ -833,60 +855,131 @@ struct NpuGemm::Impl {
             queue_wake.wait(lock, [this] { return worker_stop || (!recovering && !queue.empty()); });
             if (worker_stop && queue.empty()) return;
             if (recovering || queue.empty()) continue;
-            Call call = std::move(queue.front());
-            queue.pop_front();
             in_process = true;
-            lock.unlock();
-            Process(call);
-            lock.lock();
-            in_process = false;
-            ++completed;
-            if (done_flag_host != nullptr) {
-                __atomic_store_n(done_flag_host, static_cast<std::uint32_t>(completed), __ATOMIC_RELEASE);
+            for (;;) {
+                // While NPU runs are in flight (pending non-empty), NEVER block on a queued
+                // Call's ready_event: that event may sit on stage_stream behind consumer_stream's
+                // Wait() for an in-flight Call (circular deadlock). Only pipeline the next Call
+                // when it has no ready_event (reuse_a) or hipEventQuery reports it is already done.
+                bool can_pop = !recovering && !queue.empty();
+                bool event_already_done = false;
+                if (can_pop) {
+                    hipEvent_t ev = queue.front().ready_event;
+                    if (ev != nullptr && !pending.empty()) {
+                        if (hipEventQuery(ev) == hipErrorNotReady) {
+                            can_pop = false;
+                        } else {
+                            event_already_done = true;
+                        }
+                    }
+                }
+                if (can_pop) {
+                    Call call = std::move(queue.front());
+                    queue.pop_front();
+                    lock.unlock();
+                    SubmitCall(call, event_already_done);
+                    lock.lock();
+                    continue;
+                }
+                if (!pending.empty()) {
+                    // Reap one in-flight slice (publishing done_flag_host on last_of_call), then
+                    // re-check whether the next queued Call's event has now completed.
+                    lock.unlock();
+                    {
+                        const std::lock_guard mlk(mutex);
+                        if (!pending.empty()) {
+                            ReapOldest();
+                        }
+                    }
+                    lock.lock();
+                    continue;
+                }
+                break;
             }
+            in_process = false;
             queue_idle.notify_all();
         }
     }
 
-    void Process(const Call& call) {
+    bool HasBufferHazardLocked(const Call& call, bool fresh_a) const noexcept {
+        for (const auto& p : pending) {
+            if (fresh_a && p.a_id == call.a_id) return true;
+            if (p.c_id == call.a_id) return true;
+            for (int cid : call.c_ids) {
+                if (p.c_id == cid || p.a_id == cid) return true;
+            }
+        }
+        return false;
+    }
+
+    void SubmitCall(const Call& call, bool event_already_done) {
+        const bool fresh_a = (call.ready_event != nullptr);
         if (call.ready_event != nullptr) {
-            (void)hipEventSynchronize(call.ready_event);
+            if (!event_already_done) {
+                (void)hipEventSynchronize(call.ready_event);
+            }
             ReleaseEvent(call.ready_event);
         }
         const std::lock_guard lock(mutex);
         Trace("process_begin", call.a_id, static_cast<long>(call.b_ids.size()));
         last_submit_ms = NowMs();
-        if (failed.load(std::memory_order_acquire)) return;
+        if (failed.load(std::memory_order_acquire) || call.b_ids.empty()) {
+            while (!pending.empty()) {
+                ReapOldest();
+            }
+            PublishCompleted(call.seq);
+            return;
+        }
         try {
             if (call.kernel_id < 0 || static_cast<std::size_t>(call.kernel_id) >= kernels.size()) {
+                while (!pending.empty()) {
+                    ReapOldest();
+                }
                 failed.store(true, std::memory_order_release);
                 last_failure_ms.store(NowMs(), std::memory_order_relaxed);
                 consecutive_failures.fetch_add(1, std::memory_order_relaxed);
                 inference_errors.fetch_add(1, std::memory_order_relaxed);
                 last_error = "invalid NPU kernel_id";
+                PublishCompleted(call.seq);
+                return;
+            }
+            while (!pending.empty() && HasBufferHazardLocked(call, fresh_a)) {
+                ReapOldest();
+            }
+            if (failed.load(std::memory_order_acquire)) {
+                while (!pending.empty()) {
+                    ReapOldest();
+                }
+                PublishCompleted(call.seq);
                 return;
             }
             KernelSlot& ks = kernels[static_cast<std::size_t>(call.kernel_id)];
-            CopyToNpu(call.a_id, ks.a_bytes);
-            std::size_t run_cursor = 0;
+            // Skip redundant bo_sync(TO_DEVICE) when reusing an already-synced activation buffer (reuse_a).
+            if (fresh_a || buffers[call.a_id].synced_bytes < ks.a_bytes) {
+                CopyToNpu(call.a_id, ks.a_bytes);
+            }
             for (std::size_t i = 0; i < call.b_ids.size() && !failed.load(std::memory_order_acquire); ++i) {
                 while (pending.size() >= kMaxInFlight) {
                     ReapOldest();
                 }
                 if (failed.load(std::memory_order_acquire)) break;
                 const auto t_launch = std::chrono::steady_clock::now();
-                const std::size_t ridx = (run_cursor++) % ks.run_pool.size();
+                const std::size_t ridx = (ks.run_cursor++) % ks.run_pool.size();
                 xrt_abi::Pimpl& r = ks.run_pool[ridx];
                 xrt.run_set_bo(&r, 3, &buffers[call.a_id].bo);
                 xrt.run_set_bo(&r, 4, &buffers[call.b_ids[i]].bo);
                 xrt.run_set_bo(&r, 5, &buffers[call.c_ids[i]].bo);
                 xrt.run_start(&r);
-                pending.push_back(PendingRun{call.kernel_id, ridx, call.c_ids[i]});
+                const bool is_last = (i + 1 == call.b_ids.size());
+                pending.push_back(PendingRun{call.kernel_id, ridx, call.a_id, call.c_ids[i], call.seq, is_last});
                 launch_us += Since(t_launch);
                 stat_slices.fetch_add(1, std::memory_order_relaxed);
             }
-            while (!pending.empty()) {
-                ReapOldest();
+            if (failed.load(std::memory_order_acquire)) {
+                while (!pending.empty()) {
+                    ReapOldest();
+                }
+                PublishCompleted(call.seq);
             }
         } catch (const std::exception& e) {
             failed.store(true, std::memory_order_release);
@@ -895,6 +988,7 @@ struct NpuGemm::Impl {
             inference_errors.fetch_add(1, std::memory_order_relaxed);
             last_error = e.what();
             pending.clear();
+            PublishCompleted(call.seq);
         }
         Trace("process_end", call.a_id);
     }
@@ -1267,12 +1361,11 @@ bool NpuGemm::SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, co
             return false;
         }
     }
-    const std::uint32_t seq = impl_->submit_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-    Call call{ev, kernel_id, a_id, {b_ids, b_ids + count}, {c_ids, c_ids + count}, seq};
+    Call call{ev, kernel_id, a_id, {b_ids, b_ids + count}, {c_ids, c_ids + count}, 0};
     {
         const std::lock_guard lock(impl_->queue_mutex);
+        call.seq = ++impl_->enqueued;
         impl_->queue.push_back(std::move(call));
-        ++impl_->enqueued;
     }
     impl_->queue_wake.notify_one();
     impl_->stat_submits.fetch_add(1, std::memory_order_relaxed);

@@ -112,7 +112,7 @@ public:
         return true;
     }
 
-    const TuningRow* closest(InputType type, int n, int k, int ldy, int t) const {
+    const TuningRow* closest_exact(InputType type, int n, int k, int ldy, int t) const {
         const TuningRow* best = nullptr;
         int64_t best_distance = std::numeric_limits<int64_t>::max();
         for (const auto& row : rows_) {
@@ -125,6 +125,13 @@ public:
             }
         }
         return best;
+    }
+
+    const TuningRow* closest(InputType type, int n, int k, int ldy, int t) const {
+        if (const TuningRow* exact = closest_exact(type, n, k, ldy, t)) return exact;
+        // Strided NPU-split GPU leading GEMM (n < ldy): fall back to full-width (ldy, k, ldy) entry.
+        if (n < ldy) return closest_exact(type, ldy, k, ldy, t);
+        return nullptr;
     }
 
     const std::vector<TuningRow>& rows() const { return rows_; }

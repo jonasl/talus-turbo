@@ -420,11 +420,7 @@ impl TuningTables {
         Ok(tables)
     }
 
-    /// Find the closest tuned row for `(dtype, n, k, ldy)` at token count `t`.
-    ///
-    /// Matches `Table::closest` in `src/prefill/hipblaslt_tuning.hpp`:
-    /// minimizes `|row.t_bucket - t|` and breaks ties toward the smaller `t_bucket`.
-    pub fn closest(
+    fn closest_exact(
         &self,
         dtype: TuningDtype,
         n: i32,
@@ -453,6 +449,29 @@ impl TuningTables {
             }
         }
         best
+    }
+
+    /// Find the closest tuned row for `(dtype, n, k, ldy)` at token count `t`.
+    ///
+    /// Matches `Table::closest` in `src/prefill/hipblaslt_tuning.hpp`:
+    /// minimizes `|row.t_bucket - t|` and breaks ties toward the smaller `t_bucket`.
+    /// When `n < ldy` (strided NPU-split GPU leading GEMM) has no exact row, falls
+    /// back to the full-width `(dtype, ldy, k, ldy)` entry.
+    pub fn closest(
+        &self,
+        dtype: TuningDtype,
+        n: i32,
+        k: i32,
+        ldy: i32,
+        t: i32,
+    ) -> Option<&TuningRow> {
+        if let Some(exact) = self.closest_exact(dtype, n, k, ldy, t) {
+            return Some(exact);
+        }
+        if n < ldy {
+            return self.closest_exact(dtype, ldy, k, ldy, t);
+        }
+        None
     }
 
     /// Return the tuned `solution_id` for `(dtype, n, k, ldy)` at token count `t`, if present.

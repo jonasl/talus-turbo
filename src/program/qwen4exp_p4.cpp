@@ -11,6 +11,7 @@
 
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/small_npu_ops.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -1128,4 +1129,8 @@ extern "C" int tk_qwen4exp_p4_env_mtp(void) {   // the kernel choices mtp.cpp re
     const char* nb = std::getenv("STRATA_NO_BATCH_KV_STEP");
     if (nb != nullptr && nb[0] != '\0' && nb[0] != '0') f |= 16;
     return f;
+}
+extern "C" int tk_qwen4exp_p4_npu_has_small_kernel(uint32_t m, uint32_t k_dim) {
+    if (strata::core::g_small_npu_ops.has_small_kernel == nullptr) return 0;
+    return strata::core::g_small_npu_ops.has_small_kernel(m, k_dim) ? 1 : 0;
 }

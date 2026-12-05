@@ -284,6 +284,21 @@ mod tests {
         assert_eq!(row_tie.t_bucket, 4096);
         assert_eq!(row_tie.solution_id, 1253);
 
+        // NPU-split strided f16 shapes in 100500 table (exact rows + n < ldy fallback)
+        assert_eq!(
+            t2.select_solution(TuningDtype::F16, 8192, 2560, 10240, 2048),
+            Some(2542)
+        );
+        assert_eq!(
+            t2.select_solution(TuningDtype::F16, 1536, 6144, 2560, 4096),
+            Some(2542)
+        );
+        // Unlisted strided slice n < ldy falls back to full-width (ldy, k, ldy)
+        assert_eq!(
+            t2.select_solution(TuningDtype::F16, 5120, 2560, 10240, 2048),
+            Some(2542)
+        );
+
         // Commit 5c7e9867 version-sibling fallback rule:
         // Pointing at 100401 file while runtime hipBLASLt is 100500 must fall back to sibling 100500 file!
         let fallback_to_100500 =

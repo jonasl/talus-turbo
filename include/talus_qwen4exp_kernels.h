@@ -996,6 +996,7 @@ int tk_qwen4exp_p4_g_copy_2d(void* dst, size_t dpitch, const void* src, size_t s
                              void* stream);
 int tk_qwen4exp_p4_g_gate_apply(const float* attn, const float* qfull, float* out, int n_head, int head_dim, void* stream);
 int tk_qwen4exp_p4_env_mtp(void);   // bit 0 native combine, 1 STRATA_FUSE_HEAD_GR, 2 head mix multi, 3 no multi GR,
+int tk_qwen4exp_p4_npu_has_small_kernel(uint32_t m, uint32_t k_dim);   // queries C++ PrefillNpu without opening a second XRT context
                                     // 4 no batched K/V step, 5 the shared expert's branch (CUDA)
 // ---- qwen4exp-p4 end ----
 

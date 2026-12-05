@@ -685,7 +685,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
         }
     }
 
-    const int default_min_t = 3584;
+    const int default_min_t = 512;
     m.min_t = std::max(64, EnvInt("TALUS_NPU_MIN_T", default_min_t));
     m.max_groups = std::clamp(EnvInt("TALUS_NPU_MAX_GROUPS", static_cast<int>(kMaxGroups)), 1, static_cast<int>(kMaxGroups));
     m.qkv_slices_cfg = EnvInt("TALUS_NPU_QKV_SLICES", -1);

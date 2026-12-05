@@ -744,6 +744,7 @@ struct P4Ffi {
     g_copy_2d: FnGCopy2d,
     g_gate_apply: FnGGate,
     env_mtp: FnEnvMtp,
+    npu_has_small_kernel: Option<unsafe extern "C" fn(u32, u32) -> c_int>,
 }
 
 unsafe impl Send for P4Ffi {}
@@ -813,6 +814,8 @@ fn p4_ffi(kernels: &Qwen4ExpKernels) -> Option<&'static P4Ffi> {
                     g_copy_2d: load_sym_from(h, "tk_qwen4exp_p4_g_copy_2d")?,
                     g_gate_apply: load_sym_from(h, "tk_qwen4exp_p4_g_gate_apply")?,
                     env_mtp: load_sym_from(h, "tk_qwen4exp_p4_env_mtp")?,
+                    npu_has_small_kernel: load_sym_from(h, "tk_qwen4exp_p4_npu_has_small_kernel")
+                        .ok(),
                 })
             })();
             match r {
@@ -5065,11 +5068,14 @@ fn parse_npu_spec_gate(spec_val: Option<&str>, min_t_val: Option<&str>, n_slots:
     n_slots >= min_t
 }
 
-fn npu_spec_batch_delegate(n_slots: c_int, n_embd: u32) -> bool {
+fn npu_spec_batch_delegate(f: &P4Ffi, n_slots: c_int, n_embd: u32) -> bool {
     let spec = std::env::var("TALUS_NPU_SPEC").ok();
     let min_t = std::env::var("TALUS_NPU_SPEC_MIN_T").ok();
     if !parse_npu_spec_gate(spec.as_deref(), min_t.as_deref(), n_slots) {
         return false;
+    }
+    if let Some(query) = f.npu_has_small_kernel {
+        return unsafe { query(64, n_embd) != 0 };
     }
     crate::npu_prefill::NpuPrefill::global().is_some_and(|n| n.has_kernel(64, n_embd))
 }
@@ -5091,7 +5097,7 @@ unsafe extern "C" fn cb_mtp_draft_slots_batch(
                 .or_insert_with(|| RustMtp::of_ptr(f, mtp));
             let Some(rm) = slot.as_mut() else { return 0 };
             rm.refresh();
-            if npu_spec_batch_delegate(n_slots, (rm.v.hcn / 4).max(0) as u32) {
+            if npu_spec_batch_delegate(f, n_slots, (rm.v.hcn / 4).max(0) as u32) {
                 return 0;
             }
             if n_slots < 1 || reqs.is_null() {

@@ -410,7 +410,7 @@ impl NpuRuntimeState {
             ready_evs.push(ev);
         }
 
-        let default_min_t = 3584;
+        let default_min_t = 512;
         let min_t = env_i32("TALUS_NPU_MIN_T").unwrap_or(default_min_t).max(64) as usize;
         let max_groups = env_i32("TALUS_NPU_MAX_GROUPS")
             .unwrap_or(MAX_GROUPS_CAP as i32)
