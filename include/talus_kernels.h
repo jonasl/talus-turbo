@@ -875,8 +875,8 @@ tk_status tk_gemma4_attn_decode(
  * chunk has ALREADY been stored at physical cursor `p0`, so `filled` counts
  * rows including it and queries attend to pool rows by logical causality
  * `l(row) <= filled - n_tok + row_in_chunk` (plus the window).  Optional
- * `mask` adds [n_tok, n_tok] FP32 biases.  Pool capacity is derived from the
- * k/v pool gap; aliased pools must be exactly full (`filled == rows`).
+ * `mask` adds [n_tok, n_tok] FP32 biases.  `pool_rows` is the ring capacity
+ * (0 falls back to the legacy k/v pointer-gap inference).
  */
 tk_status tk_gemma4_attn_prefill(
     tk_ctx* ctx,
@@ -891,6 +891,7 @@ tk_status tk_gemma4_attn_prefill(
     int32_t p0,
     int32_t window,
     int32_t filled,
+    int32_t pool_rows,
     float scale,
     const float* mask,
     tk_stream stream) TK_NOEXCEPT;

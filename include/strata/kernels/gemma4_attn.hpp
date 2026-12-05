@@ -43,8 +43,8 @@ void gemma4_attn_decode_step(const float* q, const void* k_pool, const void* v_p
 /// (n_kv*head_dim)` when `v_pool` is non-null; a null `v_pool` means the pool
 /// is exactly full (SWA cannot prefill before `filled == rows` on that path).
 void gemma4_attn_prefill_step(const float* q, const void* k_pool, const void* v_pool, float* out, int n_tok,
-                              int n_head, int n_kv, int head_dim, int p0, int window, int filled, float scale,
-                              const float* mask, void* stream);
+                              int n_head, int n_kv, int head_dim, int p0, int window, int filled, int pool_rows,
+                              float scale, const float* mask, void* stream);
 
 /// In-place per-head RMSNorm + NEOX p-RoPE over rows [rows, head_dim] FP32.
 /// `omega` carries head_dim/2 pair frequencies (identity tail = 0.0); the

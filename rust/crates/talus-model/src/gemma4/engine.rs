@@ -681,6 +681,21 @@ impl Gemma4Engine {
             )
         })?;
 
+        if let Ok(path) = std::env::var("TALUS_GEMMA4_EMBD_DUMP") {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            let row0 = f32s(self.sc.stream.dev as *const c_void, h);
+            let row = f32s(self.sc.stream.off((t - 1) * h) as *const c_void, h);
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = f.write_all(by_f32(row0));
+                let _ = f.write_all(by_f32(row));
+            }
+        }
+
         let mut gamma = 1.0f32; // carried for the debug line only: HF applies
                                 // the learned per-layer `layer_output_scale` (0.07..0.56 here) to the
                                 // block output directly; the earlier "deferred gamma" scheme kept the
@@ -725,16 +740,26 @@ impl Gemma4Engine {
                 eprintln!(
                     "gemma4-dbg: layer {il} done gamma {gamma:.5?} nan/4096 {nn} maxabs {am:.4?}"
                 );
-                if t == 1 {
+                if t == 1 || std::env::var_os("TALUS_GEMMA4_STREAM_DUMP_BATCH").is_some() {
                     if let Ok(path) = std::env::var("TALUS_GEMMA4_STREAM_DUMP") {
                         unsafe { hip_sys::hipDeviceSynchronize() };
-                        let row = f32s(self.sc.stream.dev as *const c_void, h);
+                        // Last *logical* row — for a batched prefill the row
+                        // answering the first generated token sits at (t-1)*h,
+                        // which coincides with the base exactly when t == 1.
+                        // Row 0 accompanies it: block-0 parity on row 0 is
+                        // position- and mask-independent, so the two rows
+                        // discriminate shared-path defects from per-position
+                        // ones (p-RoPE phase, window masks). On t == 1 both
+                        // writes are the same row — harmless duplication.
+                        let row0 = f32s(self.sc.stream.dev as *const c_void, h);
+                        let row = f32s(self.sc.stream.off((t - 1) * h) as *const c_void, h);
                         use std::io::Write as _;
                         if let Ok(mut f) = std::fs::OpenOptions::new()
                             .create(true)
                             .append(true)
                             .open(path)
                         {
+                            let _ = f.write_all(by_f32(row0));
                             let _ = f.write_all(by_f32(row));
                         }
                     }
@@ -934,6 +959,7 @@ impl Gemma4Engine {
                     p0 as i32,
                     window,
                     filled as i32,
+                    self.pools[il].rows as i32,
                     1.0,
                     std::ptr::null_mut(), // causal (drafter passes a mask later)
                     s,
@@ -1006,6 +1032,20 @@ impl Gemma4Engine {
                 sn.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).fold(0f32, |a, v| a.max(v)));
         }
         self.axpy(self.sc.stream.dev, self.sc.aux.dev, gamma, t * h)?;
+        if let Ok(path) = std::env::var("TALUS_GEMMA4_ATTN_EXIT_DUMP") {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            let row0 = f32s(self.sc.stream.dev as *const c_void, h);
+            let row = f32s(self.sc.stream.off((t - 1) * h) as *const c_void, h);
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = f.write_all(by_f32(row0));
+                let _ = f.write_all(by_f32(row));
+            }
+        }
         if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
             let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
             let row1 = f32s(self.sc.stream.dev as *const c_void, t * h).to_vec();
@@ -1084,6 +1124,20 @@ impl Gemma4Engine {
         self.quantize(g as *const f32, xq, meta.n_ffn_shared, t)?;
         self.project(unsafe { &(*layer).sh_down }, xq as *const c_void, u, t)?;
         self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm_1 }), t, h)?; // u = h1
+        if let Ok(path) = std::env::var("TALUS_GEMMA4_H1_DUMP") {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            let row0 = f32s(u as *const c_void, h);
+            let row = f32s(self.sc.aux2.off((t - 1) * h) as *const c_void, h);
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = f.write_all(by_f32(row0));
+                let _ = f.write_all(by_f32(row));
+            }
+        }
 
         // Router and experts consume `ein = rmsnorm(stream, pre_ffw_norm_2)`;
         // the router's `scale` and `hidden^-0.5` gains are folded into its
@@ -1137,7 +1191,29 @@ impl Gemma4Engine {
             })?;
         }
         hip_d2h(by_f32_mut(&mut self.sc.router_host[..t * ne]), rl)?;
+        if let Ok(path) = std::env::var("TALUS_GEMMA4_ROUTE_DUMP") {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = f.write_all(by_f32(&self.sc.router_host[..t * ne]));
+            }
+        }
         self.route_topk(t);
+        if let Ok(path) = std::env::var("TALUS_GEMMA4_EIN_DUMP") {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            let all = f32s(self.sc.ein.dev as *const c_void, t * h);
+            use std::io::Write as _;
+            if let Ok(mut fd) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = fd.write_all(by_f32(all));
+            }
+        }
 
         // Routed experts, per token: one fused gate+up `mmvq_ids` (shared
         // input column, `w2` = up rows of the same slab), flat silu-mul, then
@@ -1156,13 +1232,17 @@ impl Gemma4Engine {
             self.quantize(row as *const f32, gu_q, h, 1)?;
             let y1 = self.sc.gu.off(tt * K_TOP_K * f);
             let y2 = self.sc.gu_up.off(tt * K_TOP_K * f);
+            // `ids.dev` is a *mut c_void: its `.add` is BYTE arithmetic, so the
+            // tt-th selection needs 4 bytes per int32 — the element-wise add
+            // shifted every token's slab by six ids (tt=1 read ids[2..10]).
+            let ids_tt = unsafe { self.sc.ids.dev.cast::<i32>().add(tt * K_TOP_K) } as *const i32;
             self.call(|c, s| unsafe {
                 (self.tk.tk_mmvq_ids)(
                     c,
                     quant_type_to_tk((*layer).exp_gate_up.qtype),
                     (*layer).exp_gate_up.dev,
                     expert_bytes_gu,
-                    self.sc.ids.dev.add(tt * K_TOP_K) as *const i32,
+                    ids_tt,
                     K_TOP_K as i32,
                     gu_q as *const c_void,
                     false,
@@ -1177,7 +1257,52 @@ impl Gemma4Engine {
                 )
             })?;
             self.silu_mul(y1, y2 as *const c_void, K_TOP_K * f)?;
+            if let Ok(path) = std::env::var("TALUS_GEMMA4_ACT_DUMP") {
+                {
+                    let span = K_TOP_K * f;
+                    let mut buf = vec![0f32; span];
+                    unsafe { hip_sys::hipDeviceSynchronize() };
+                    hip_d2h(
+                        by_f32_mut(&mut buf),
+                        self.sc.gu.off(tt * K_TOP_K * f) as *const c_void,
+                    )?;
+                    use std::io::Write as _;
+                    if let Ok(mut fd) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        let _ = fd.write_all(by_f32(&buf));
+                    }
+                }
+            }
             self.quantize(y1 as *const f32, gu_q, f, K_TOP_K)?;
+            if tt == 0 || tt + 1 == t {
+                if let Ok(path) = std::env::var("TALUS_GEMMA4_GUQ_DUMP") {
+                    let span = q8_1_bytes(f, K_TOP_K);
+                    let mut buf = vec![0u8; span];
+                    unsafe { hip_sys::hipDeviceSynchronize() };
+                    unsafe {
+                        hip_d2h(
+                            &mut buf,
+                            self.sc
+                                .gu_q
+                                .dev
+                                .cast::<c_void>()
+                                .cast::<u8>()
+                                .add(tt * gu_q_stride) as *const c_void,
+                        )?
+                    };
+                    use std::io::Write as _;
+                    if let Ok(mut fd) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        let _ = fd.write_all(&buf);
+                    }
+                }
+            }
             let eo = self.sc.eo.off(tt * K_TOP_K * h);
             let dbg_q: tk_qtype = quant_type_to_tk(unsafe { (*layer).exp_down.qtype });
             self.call(|c, s| unsafe {
@@ -1186,7 +1311,7 @@ impl Gemma4Engine {
                     dbg_q,
                     (*layer).exp_down.dev,
                     expert_bytes_dn,
-                    self.sc.ids.dev.add(tt * K_TOP_K) as *const i32,
+                    ids_tt,
                     K_TOP_K as i32,
                     gu_q as *const c_void,
                     true,
@@ -1203,7 +1328,8 @@ impl Gemma4Engine {
         // Host fold Σ wₑ·gainₑ·eoₑ → routed rows → h₂ = rmsnorm₂(routed);
         // then x += γ·rmsnorm(h1 + h₂, post_ffw_norm).
         let n_eo = t * K_TOP_K * h;
-        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && il <= 1 {
+        let dbg_all = std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_some();
+        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (dbg_all || il <= 1) {
             let rh = &self.sc.router_host[..t * ne];
             let en = self.sc.eo_host[..n_eo]
                 .iter()
@@ -1234,11 +1360,12 @@ impl Gemma4Engine {
                         .collect::<Vec<_>>())
                     .unwrap_or_default()
             );
-            eprintln!("gemma4-ckpt il {il} router nan {}/{} maxabs {:.4?} | eo nan {n_eo} {en} maxabs {:.4?} | w nan {:?} ids {:?}",
+            eprintln!("gemma4-ckpt il {il} router nan {}/{} maxabs {:.4?} | eo nan {n_eo} {en} maxabs {:.4?} | w nan {:?} wv {:?} ids {:?}",
                 rh.iter().filter(|v| v.is_nan()).count(), rh.len(),
                 rh.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).fold(0f32, |a, v| a.max(v)),
                 emx,
                 wh.iter().filter(|v| v.is_nan()).count(),
+                wh.iter().map(|v| (v * 1e4).round() / 1e4).collect::<Vec<_>>(),
                 &self.sc.ids_host[..t * K_TOP_K]);
         }
         let eo_dev = self.sc.eo.dev;
@@ -1246,6 +1373,17 @@ impl Gemma4Engine {
             std::slice::from_raw_parts_mut(self.sc.eo_host.as_mut_ptr() as *mut u8, n_eo * 4)
         };
         hip_d2h(eo_slice, eo_dev)?;
+        if let Ok(path) = std::env::var("TALUS_GEMMA4_EO_DUMP") {
+            // All slot rows for this step: [t][K_TOP_K][h].
+            use std::io::Write as _;
+            if let Ok(mut fd) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = fd.write_all(by_f32(&self.sc.eo_host[..n_eo]));
+            }
+        }
         let mut routed = vec![0f32; t * h];
         for tt in 0..t {
             for j in 0..K_TOP_K {
@@ -1260,6 +1398,20 @@ impl Gemma4Engine {
         let rbuf = self.sc.ein.dev; // ein dead after expert gate/up quant
         hip_h2d(rbuf, by_f32(&routed))?;
         self.rms_norm(rbuf, Some(unsafe { &(*layer).post_ffw_norm_2 }), t, h)?; // h2
+        if let Ok(path) = std::env::var("TALUS_GEMMA4_H2_DUMP") {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            let row0 = f32s(rbuf as *const c_void, h);
+            let row = f32s(self.sc.ein.off((t - 1) * h) as *const c_void, h);
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = f.write_all(by_f32(row0));
+                let _ = f.write_all(by_f32(row));
+            }
+        }
         self.axpy(u, rbuf, 1.0, t * h)?; // u = h1 + h2
         self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm }), t, h)?;
         self.axpy(self.sc.stream.dev, u, gamma, t * h)?;

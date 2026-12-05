@@ -58,7 +58,11 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
     const int row_elems = n_kv * head_dim;
     const bool full = (v_pool == nullptr);
     const float* const vp = full ? k_pool : v_pool;
-    const int hi = full ? rows - 1 : window;
+    // `full` is the legacy V≡K pool sentinel; window <= 0 is the engine's
+    // signal for a global (non-sliding) layer whose V pool is a distinct
+    // allocation (HF k_eq_v values are norm-and-raw, K is roped — the two
+    // never alias in the new pools, so aliasing must not imply windowing).
+    const int hi = (full || window <= 0) ? rows - 1 : window;
 
     float qv[NH][8];
 #pragma unroll
@@ -286,7 +290,10 @@ void gemma4_attn_decode_step(const float* q, const void* k_pool, const void* v_p
     const int threads = 32 * ((G + n_sub - 1) / n_sub);
     const dim3 grid(static_cast<unsigned>(n_tok), static_cast<unsigned>(n_kv), static_cast<unsigned>(n_sub));
     const auto kp = static_cast<const float*>(k_pool);
-    const auto vp = v_pool == k_pool ? static_cast<const float*>(nullptr) : static_cast<const float*>(v_pool);
+    // Pass the V pool through verbatim: a distinct allocation is honoured
+    // even when it happens to equal `k_pool` numerically after pointer
+    // arithmetic would suggest aliasing; only a null V pool means V ≡ K.
+    const auto vp = static_cast<const float*>(v_pool);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (G) {
         case 2:
@@ -316,15 +323,18 @@ void gemma4_attn_decode_step(const float* q, const void* k_pool, const void* v_p
 }
 
 void gemma4_attn_prefill_step(const float* q, const void* k_pool, const void* v_pool, float* out, int n_tok,
-                              int n_head, int n_kv, int head_dim, int p0, int window, int filled, float scale,
-                              const float* mask, void* stream) {
+                              int n_head, int n_kv, int head_dim, int p0, int window, int filled, int pool_rows,
+                              float scale, const float* mask, void* stream) {
     (void) p0;  // ages, not physical offsets, carry the causality
-    // Capacity from the pool gap when V is separate; aliased (global) pools
-    // are exactly full on this path (filled == rows).
+    // Pool capacity is an explicit argument: pointer-arithmetic inference
+    // (the gap between V and K allocations) silently collapsed separate
+    // pools to V ≡ K whenever hipMalloc handed V an address *below* K.
     const auto* kp = static_cast<const float*>(k_pool);
     const auto* vp = static_cast<const float*>(v_pool);
     const long long gap = vp ? vp - kp : 0;
-    const int rows = (vp && gap > 0) ? static_cast<int>(gap / (n_kv * head_dim)) : filled;
+    const int rows = pool_rows > 0
+                         ? pool_rows
+                         : ((vp && gap > 0) ? static_cast<int>(gap / (n_kv * head_dim)) : filled);
     const int base = std::max(0, filled - rows);
     const int age0 = filled - n_tok;
     const int G = n_head / n_kv;
@@ -333,7 +343,7 @@ void gemma4_attn_prefill_step(const float* q, const void* k_pool, const void* v_
     const int threads = 32 * Q_TILE * ((G + n_sub - 1) / n_sub);
     const dim3 grid(static_cast<unsigned>((n_tok + Q_TILE - 1) / Q_TILE), static_cast<unsigned>(n_kv),
                     static_cast<unsigned>(n_sub));
-    const float* const vpv = (vp && gap > 0) ? vp : nullptr;
+    const float* const vpv = vp;
     const auto s = static_cast<cudaStream_t>(stream);
     switch (G) {
         case 2:

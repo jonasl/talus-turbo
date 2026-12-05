@@ -2078,6 +2078,7 @@ tk_status tk_gemma4_attn_prefill(
     int32_t          p0,         // physical write cursor of the stored chunk
     int32_t          window,     // 0 = full-context pool
     int32_t          filled,     // rows written INCLUDING the chunk
+    int32_t          pool_rows,  // ring capacity; 0 = infer from the V/K gap
     float            scale,
     const float*     mask,       // optional [n_tok, n_tok] FP32 biases
     tk_stream        stream) TK_NOEXCEPT {
@@ -2098,7 +2099,7 @@ tk_status tk_gemma4_attn_prefill(
     }
     TK_TRY_BEGIN
     strata::kernels::gemma4_attn_prefill_step(q, k_pool, v_pool, out, n_tok, n_head, n_kv, head_dim, p0, window,
-                                              filled, scale, mask, tk_effective_stream(stream));
+                                              filled, pool_rows, scale, mask, tk_effective_stream(stream));
     return TK_OK;
     TK_TRY_END(ctx)
 }
