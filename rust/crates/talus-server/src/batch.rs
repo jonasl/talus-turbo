@@ -1239,6 +1239,30 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_prefill_holds_the_engine_own_commit_figure() {
+        // A checkpoint restore commits atomically: no progress line ever
+        // speaks, our clock gauge never runs, and a hold built solely from
+        // samples denies a prefill that genuinely happened - the dash that
+        // outlived every other fix, riding on every cache-warm turn there
+        // was.  The commit line itself carries the engine's measurement,
+        // tokens over its own milliseconds, and that figure is as
+        // server-side single-measurement as any gauge's.
+        let (bus, feeder) = EngineBus::manual(1);
+        assert_eq!(take_free(&bus), Some(0));
+        bus.mark_slot_active(0, 120_000);
+        feeder.push("BPDONE 0 120000 900.5 stop 0 1 1");
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "decoding");
+        let held = tele[0]
+            .prompt_tps
+            .expect("the commit's own figure survives into the answer");
+        assert!(
+            (held - 120_000.0 * 1000.0 / 900.5).abs() < 1e-6,
+            "held at the engine's figure, not a recomputation"
+        );
+    }
+
+    #[test]
     fn a_decoding_leg_does_not_rewrite_its_own_prefill_history() {
         // The held rate is a measurement of a finished phase, so the
         // figure freezes when the phase does: a number that changes is

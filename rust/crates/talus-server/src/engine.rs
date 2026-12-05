@@ -3058,18 +3058,38 @@ impl EngineBus {
                             // BPDONE <slot> <pf_n> <pf_ms> <dec_ms> <finish> <resume> <fresh>:
                             // the prefill committed and produced its first token. The
                             // <dec_ms> field is that single commit step, not a decode
-                            // stream, so it says nothing about answer speed; and the
-                            // rate derived from pf_ms would hide any tokens a checkpoint
-                            // restore brought in. Record the ground truth of the totals
-                            // only; ownership stays with `admit_slot_prefill` until
+                            // stream, so it says nothing about answer speed; and pf_ms
+                            // is trusted only where our gauge fell silent, never
+                            // over a sample that ran. Record the ground truth of
+                            // the totals only; ownership stays with `admit_slot_prefill` until
                             // `BPADMIT` settles the slot.
+                            let f: Vec<&str> = line.split_whitespace().collect();
+                            let ground = match (
+                                f.get(2).and_then(|x| x.parse::<usize>().ok()),
+                                f.get(3).and_then(|x| x.parse::<f64>().ok()),
+                            ) {
+                                // The commit line carries the engine's own
+                                // figure for the window it is closing: to-
+                                // kens over milliseconds, no clock of ours
+                                // in it.  A checkpoint restore commits ato-
+                                // mically, says nothing through the pro-
+                                // gress lines, and leaves this the only
+                                // measurement of a prefill that genuinely
+                                // happened - which is why it was worth the
+                                // old distrust of pf_ms entire: the sample
+                                // answers wherever it ran, and this speaks
+                                // only into the silence it left behind.
+                                (Some(n), Some(ms)) if ms > 50.0 && n > 0 => {
+                                    Some(n as f64 * 1000.0 / ms)
+                                }
+                                _ => None,
+                            };
                             if st.prefilling {
-                                if let Some(rate) = st.prefill_sample() {
+                                if let Some(rate) = st.prefill_sample().or(ground) {
                                     st.last_prompt_tps = Some(rate);
                                 }
                             }
                             st.prefilling = false;
-                            let f: Vec<&str> = line.split_whitespace().collect();
                             if let Some(pf_n) = f.get(2).and_then(|x| x.parse::<usize>().ok()) {
                                 st.prompt_tokens = pf_n;
                             }
