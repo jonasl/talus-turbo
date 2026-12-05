@@ -10704,6 +10704,30 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             int64_t used = 0;              ///< when it last ended a request (--kv-pool-tokens gives way oldest first)
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        // True when moving `slot_idx` (or its checkpoint `sck`) into `main` strictly extends or supersedes `main`'s
+        // live conversation, so parking `main` first would only spend ~1 s copying a snapshot immediately made
+        // obsolete by the slot's own prefix and checkpoint chain.
+        auto slot_supersedes_live = [&](int slot_idx, const ConvCheckpoint* sck) -> bool {
+            if (slot_idx < 0 || (size_t) slot_idx >= bs.size() || !live_ok || live.empty()) return false;
+            const BSlot& sl = bs[(size_t) slot_idx];
+            if (sl.cvec != cvec_cached) return false;
+            const std::vector<int32_t>& s_ids = sck != nullptr ? sck->ids : sl.ids;
+            const std::vector<ImgKey>& s_imgs = sck != nullptr ? sck->imgs : sl.imgs;
+            if (s_ids.size() >= live.size() && std::equal(live.begin(), live.end(), s_ids.begin()) &&
+                imgs_below(s_imgs, (int64_t) live.size()) == live_imgs) {
+                return true;
+            }
+            const ConvCheckpoint* deepest = nullptr;
+            for (const ConvCheckpoint& c : checks) {
+                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+            }
+            if (!deepest || deepest->ids.empty() || deepest->pinned) return false;
+            if (s_ids == deepest->ids && s_imgs == deepest->imgs) return true;
+            for (const ConvCheckpoint& k : sl.checks) {
+                if (k.ids == deepest->ids && k.imgs == deepest->imgs) return true;
+            }
+            return false;
+        };
         static const double default_decode_share = [] {
             const char* v = std::getenv("STRATA_BATCH_DECODE_SHARE");
             return v != nullptr ? std::max(0.0, std::atof(v)) : 0.5;
@@ -12644,7 +12668,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         resume == req_pin && live_ok)
                         for (const ConvCheckpoint& c : checks)
                             if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
-                    if ((!from_live || incoming || slot_source >= 0) && !pin_sibling &&
+                    const bool slot_sup = !incoming && slot_supersedes_live(slot_source, slot_ck);
+                    if (slot_sup && conversations.enabled()) {
+                        std::fprintf(stderr, "talus serve: conversation cache: skip parking (superseded by slot %d; %zu -> %lld tokens)\n",
+                                     slot_source, live.size(), (long long) slot_tokens);
+                    }
+                    if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && !slot_sup &&
                         !park_current(incoming ? incoming->bytes() : 0)) {
                         std::printf("ERR %s\n", err.c_str());
                         return -1;
@@ -16367,7 +16396,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 resume == req_pin && live_ok)
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
-            if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && !park_current(incoming ? incoming->bytes() : 0)) {
+            const bool slot_sup = !incoming && slot_supersedes_live(slot_source, slot_ck);
+            if (slot_sup && conversations.enabled()) {
+                std::fprintf(stderr, "talus serve: conversation cache: skip parking (superseded by slot %d; %zu -> %lld tokens)\n",
+                             slot_source, live.size(), (long long) slot_tokens);
+            }
+            if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && !slot_sup &&
+                !park_current(incoming ? incoming->bytes() : 0)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }

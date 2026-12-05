@@ -9,6 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <utility>
 #include <vector>
 
@@ -363,6 +366,9 @@ public:
         bytes_ -= victim->bytes();
         entries_.erase(victim);
         ++evictions_;
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
         return true;
     }
 
@@ -373,6 +379,9 @@ public:
         entries_.clear();
         bytes_ = 0;
         drop_reuse();
+#if defined(__GLIBC__)
+        if (n > 0) malloc_trim(0);
+#endif
         return n;
     }
 
@@ -409,6 +418,9 @@ public:
             ++i;
         }
         superseded_ += dropped;
+#if defined(__GLIBC__)
+        if (dropped > 0) malloc_trim(0);
+#endif
         return dropped;
     }
     size_t superseded() const { return superseded_; }
