@@ -162,6 +162,22 @@ outlives its incident, promote it into one of those.
     EMBD_SCALE-hot.  Re-derive a dump's layout from the call site before interpreting a
     table from it — every confident wrong conclusion this session came from a
     correct number read with the wrong map.
+14. **Submodule-hook oracles inherit the architecture's naming lies.**  In the
+    gemma4 HF graph `post_attention_layernorm`/`post_feedforward_layernorm_{1,2}`
+    are *not* the residual-add contributions: the block identity
+    `F_L == F_{L−1} + A_L + H1_L + H2_L` fails to close at every layer and
+    sign (`‖F_L − F_{L−1} − A − H1 − H2‖ ≈ ‖A + H1 + H2‖` — the captured
+    "contributions" are off-path tensors of larger norm than the stream).
+    Submodule-level "golden stage vectors" must be validated against the
+    block-delta closure (`‖F_L − F_prev − Σ captured‖ ≈ 0`) *before* serving
+    as reference; the golden-reference pattern's muscle comes from capturing
+    block OUTPUTS and differencing them, never from trusting module names.
+15. **GGUF meta shapes are transposed relative to `dequantize` output.**
+    `token_embd.weight` reports its meta shape as (dim, vocab) while
+    `dequantize()` already returns the vocab-major (vocab, dim) array;
+    re-shaping "by the meta shape" and transposing fabricates a cos≈0.02
+    embedding-garbage verdict for every token.  Cross-check orientation
+    against a known HF row before believing any dequantized-table claim.
 
 ## gemma4 quick facts (this tree)
 
@@ -261,7 +277,73 @@ ids clustering inside the reference's neighborhood — the difference between
 
 ## Journal entries
 
-### 2026-12-05 — gemma4: the endpoint salad was a stale binary; what's left is a real DECODE-phase drift the prefill bisection never saw
+### 2026-12-05 — gemma4: the decode "drift" is prefill-phase; oracle self-noise floors settle chaos-vs-defect, and two token-class rows collapse outright
+
+- Yesterday's two "serving follow-ups" both dissolved under retest on a
+  correctly rebuilt `talus-server` (the **stale-binary trap struck a third
+  time** — `cargo build --release -p talus-server` needs the release binary
+  relinked, and every endpoint probe in the closing minutes of the MoE
+  session ran a `talus-model` from before the expert-id fix.  Fresh
+  binary: the served prompt is **bit-identical to the HF template
+  dialect** (`TALUS_DUMP_PROMPT=1` wire dump, zero positional diffs
+  against the oracle's own 22-token render) and the greedy answer on the
+  oracle prompt is a coherent `'The moon.'` — argmax-identical to HF for
+  the first two steps, splitting from `' orbits'` at the oracle's own
+  ~4-unit margin.
+- The logit-scale scare was a **dump artifact**: `LOGITS_DUMP` writes
+  before the `/EMBD_SCALE` undo loop, so dumps read by exactly
+  `EMBD_SCALE` hotter than the sampler ever sees.  Dump-vs-dump
+  comparisons must apply the inverse or the softcap-tie theory conjures
+  itself a defect.
+- **The oracle's submodule hooks lie** (new pitfall): gemma4's HF graph
+  does not add `post_attention_layernorm`/`post_feedforward_layernorm_*`
+  outputs to the residual — the block closure `F_L − F_{L−1} − A − H1 − H2`
+  fails at every layer, so every H1/H2-based "collapse" in the decode
+  ladders was comparing engine contributions to off-path tensors.  The
+  trustworthy instruments are block-output ladders (`stream post-L` vs
+  `F_L`) and logits, not submodule names.
+- **Oracle self-noise floor measured**: the same bf16 oracle recomputed
+  at 27 vs 41-token padding width agrees at cos 0.987–0.9999 on every
+  sys-prompt row (argmax flips only at p₁≈0.24/0.77 rows).  This is the
+  instrument that kills "quant chaos" hand-waving: the engine's
+  pure-PREFILL logit cos against the oracle sits at 0.91–0.97 across
+  sys-prompt rows 18–27 — decades past the oracle's own noise — so the
+  long-prompt salad is a **prefill-phase numerics gap**, not decode-path
+  drift, and not chaos.  (The 18-token wire prompt's 0.978 was the first
+  data point of the curve, not a clean baseline.)
+- Two sys-prompt rows (positions 22–23, the `107`/`100` turn-marker
+  class) collapse to cos 0.63/0.69 where the oracle is razor-sharp
+  (p₁=1.0, margins 17.9): the engine ranks the oracle's winner at 806th.
+  `TALUS_GEMMA4_HOST_ATTN=1` restores the oracle's argmax at row 23 but
+  only lifts cos 0.69→0.70 — the GPU attention contributes the argmax
+  flip; the residual ~0.3 distributional gap lives elsewhere.  Chat-
+  prompt scans at the same token class are in flight to separate token
+  identity from absolute position.
+- Embedding table re-verified innocent (cos 0.9999 for the marker
+  tokens); note the GGUF reader trap: `token_embd.weight`'s *meta* shape
+  is (dim, vocab) but `dequantize` output is already (vocab, dim) —
+  transposing "by the meta shape" silently fabricates an embedding
+  collapse (cos≈0.02 on every token).
+- **The discriminator ran** (2026-12-05): the HF bf16 model with every MoE
+  expert projection replaced by its GGUF Q4 dequant (60/60 tensors patched,
+  `hf_q4patch.py`) is *dramatically* closer to the bf16 oracle (cos ≥0.99 on
+  most rows) yet its row-wise argmax flips to **the engine's** answer on
+  exactly the collapsed rows (13/14) and agrees with the engine's shape
+  there (cos 0.76/0.62 where the bf16 oracle reads −0.26/−0.67).  The MoE
+  quantisation alone reproduces the collapse — the salad is substantially
+  *the checkpoint's own* q4 behaviour, not engine arithmetic; the engine's
+  residual gap to the q4-patched oracle (0.47–0.97 vs 0.99) is the genuine
+  engine-side remainder, concentrated on the `107`/`100` marker class where
+  even the q4-patched oracle diverges from itself — pointing at the
+  entangled/embedding-vision pathway the patch did not cover.
+- Tooling now canonical: `orc_width.py` (oracle row sharpness p₁),
+  oracle self-noise probe (run same ids at two pad widths),
+  `hf_greedy_sys.py` (oracle's own greedy tail on served prompts — the
+  served systemd prompt's oracle continuation is a perfectly coherent
+  `'While cron is a simple, widely-used tool…'`, so the checkpoint is
+  not self-degenerating and the engine's `-`/`{`/`}}` tail is its own).
+
+### 2026-12-05 (earlier, superseded by the entry above) — gemma4: the endpoint salad was a stale binary; the "DECODE-phase drift" this entry suspected turned out to be prefill-phase
 
 - Yesterday's two "serving follow-ups" both dissolved under retest on a
   correctly rebuilt `talus-server`: (the **stale-binary trap struck a third
