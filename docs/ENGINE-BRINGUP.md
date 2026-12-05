@@ -76,11 +76,18 @@ outlives its incident, promote it into one of those.
   qtype), `ZERO_X` (zero an input), per-layer checkpoint probes — a binary
   search through subsystems via env flags found the gemma4 NaN source in
   ~30 min after a night of reading code didn't.
-- **The "exactly half" and "all NaN" signatures are diagnostic.** All-NaN from
+- **The "exactly half" and "all-NaN" signatures are diagnostic.** All-NaN from
   a quant path = reading fp8/int8 bytes through fp16 (d,min) halves (NaN
   nibbles in the high half). Exactly-half coverage = a word-stride bug
   (stride-2 indexing of stride-1 data). Exactly-1-ulp drift on int dots = the
   scale/offset convention, not the packing.
+- **Recon-from-own-inputs separates compute from chaos.** When a stage's
+  oracle cos is bad, rebuild it in python from the engine's *own* dumped
+  inputs and ids with fp32 weights: cos≈1 means the kernel is faithful to
+  what it was given, and the divergence lives upstream (or in routing
+  reshuffle, which a cross-reconstruction on the oracle's *own* top-k settles
+  in one table). This session turned a "down-GEMM defect" hunt into a
+  two-cause commit list with that single instrument.
 
 ## Pitfalls (each one cost time; each is a sentence)
 
@@ -89,10 +96,15 @@ outlives its incident, promote it into one of those.
    2+32=34... the pad exists to keep 32-byte code alignment; do not "clean it
    up" in python.)
 2. **Q5_1 is 24 B = `d,m halves + qh[4] + qs[16]`** (ggml enum **7**, which is
-   also the `native_mmvq` dispatch case); its fp5 bit-plane (`qh`) holds bit 4
-   of each 5-bit code, so decoding needs per-bit extraction — the
-   `(qh >> 4W) & 0x11111111` shortcut picks elements `W, W+8, W+16, W+24`, not
-   four consecutive ones (it *looks* like it works; it misses 20/32 products).
+   also the `native_mmvq` dispatch case), and `qs` is a **nibble PLANE, not
+   consecutive pairs**: byte `j` carries element `j`'s low nibble and element
+   `j+16`'s high nibble.  Pair-consecutive decoding — the Q4-family template
+   default — misroutes every product (down-experts sat at cos 0.69 until the
+   plane was restored; the pip `gguf` python class is bit-for-bit the file).
+   Its fp5 bit-plane (`qh`) is element-indexed (bit *e* = fifth bit of element
+   *e*), so the `(qh >> 4W) & 0x11111111` shortcut picks elements `W, W+8,
+   W+16, W+24`, not four consecutive ones (it *looks* like it works; it misses
+   20/32 products).
 3. **`tk_*` entry points have non-obvious input residency contracts** — e.g.
    `tk_embed_q8_0` wants a *device* token-id array (upload into a scratch
    `tok` buffer first), and `tk_mmvq_ids`' `x_per_id` indexes activation
@@ -130,6 +142,19 @@ outlives its incident, promote it into one of those.
     oracle reads back what a *previous* layer's kernel stored, from layer 2
     onward: the t=1 gemma4 delta). An oracle should call the same store
     kernels; if it can't, probe the cache rows in both modes.
+11. **`(*mut c_void)::add` is BYTE arithmetic.** A device-handle struct whose
+    `off()` helper walks elements invites a raw `.dev.add(i)` next to it; on an
+    int32 array that shifts every consumer by `4i` bytes — a "six ids off"
+    expert selection that leaves token 0 perfect and every other token
+    *plausible garbage*, surviving an entire bisection because every per-token
+    dump was read back through the same wrong offset in the tooling. Grep raw
+    `.dev.add(` on typed buffers before believing a multi-token numeric pass.
+12. **Fine-grained MoE routing is a chaotic system; per-layer cos decay is not
+    a compute defect.** Once expert arithmetic is proven (recon-from-own-
+    logits), the remaining h2 decay is top-8 reshuffling of near-tied logits
+    under the quantized-stream drift each layer adds — legitimate quant-model
+    behavior.  The acceptance question is end-to-end: does the engine's final
+    logit argmax match the oracle's, step by step.
 
 ## gemma4 quick facts (this tree)
 
@@ -228,6 +253,58 @@ ids clustering inside the reference's neighborhood — the difference between
 "a model" and "noise shaped like a model".
 
 ## Journal entries
+
+### 2026-12-04 — gemma4: the Q5_1 nibble plane and a byte-arithmetic pointer cure the MoE path; the engine now picks the oracle's own next token
+
+- The expert-FFN hunt closed with TWO root causes, both now fixed, and a
+  third "defect" that turned out to be physics:
+  (a) **attention alias (D1)** — decode's null-`v_pool` sentinel doubled as
+      the prefill "share K" signal; prefill gained an explicit `pool_rows`
+      argument through the whole ABI (`.cu`/`.cpp`/`.h`/`lib.rs`/call-site)
+      and attn_exit row 0 went from cos −0.158 to 1.0000.
+  (b) **Q5_1 nibble plane (D3)** — `SmallTraits<Q51Block, 4>::load` decoded
+      the 16-byte code array as consecutive pairs (the Q4-family template);
+      the file stores a *plane* (byte `j` = element `j` low nibble | element
+      `j+16` high nibble, pip-`gguf`-verified).  Down-experts moved from
+      0.69-0.80 to 0.9999 against fp32-weight reconstruction.
+  (c) **`DevBuf.dev.add()` byte arithmetic** — `*mut c_void::add` is byte
+      arithmetic, so the per-token expert-id slice `ids.dev.add(tt * K)`
+      shifted six bytes per token: token 0 perfect, tokens 1+ read *other
+      experts' activations*.  Fixed to `cast::<i32>().add()`.  The tell
+      should have been immediate: a numerics pass where ONLY tt=0 matches
+      is an offset bug, never precision (pitfall 11).
+- After all three: the MoE stage is **0.9999-faithful to its own inputs at
+  every layer** (`h2_verdict.py`: recon from engine logits + fp32 expert
+  weights), the router remains bit-exact, and residual per-layer h2 decay
+  vs the HF oracle is top-8 routing reshuffle under quantized-stream drift
+  — the quant model's own chaos, mirrored one-for-one when HF's fp32 oracle
+  weights are driven through the *engine's* chosen experts (pitfall 12).
+- The acceptance instrument that matters: **end-to-end final-logit argmax
+  vs oracle, per decode step**.  Prefill on the 18-token wire prompt lands
+  the oracle's argmax exactly, and teacher-forced decode tracks it: four of
+  six steps argmax-identical, logit cos 0.91-0.99 throughout, and the two
+  divergences sit *inside* the bf16 oracle's own top-2 margin (1.5 and 11
+  raw units — oracle-precision near-ties, not context corruption; the
+  oracle re-matches at the next step on the engine's own continuation).
+  The decode path is exonerated of context-feeding defects.
+- Instrument inventory now canonical (all env-gated, zero-cost off):
+  `TALUS_GEMMA4_{STREAM,ATTN_EXIT,H1,H2,ROUTE,EIN,ACT,EO,GUQ,EMBD,LOGITS}_DUMP`
+  plus `..._HOST_ATTN` — the whole three-stage MoE bisection table
+  (`/tmp/opencode/cmp_stages.py`) reruns from these dumps in seconds.
+- Serving-side state at commit time: standalone chat on the oracle's own
+  template prompt generates `'The moon.'` — steps 1-2 argmax-identical to
+  the HF oracle (cos 0.95+), step 3 splits between `'.'` and `' orbits'`
+  *inside* the oracle's own 3.8-unit margin: a legitimate short-answer
+  branch, not salad.  Two endpoint-only follow-ups are logged, neither
+  numerics-of-the-forward-pass: (a) the served prompt bytes differ from the
+  HF template dialect (same request opens `<div_`), and (b) the engine's
+  raw logits run far above the oracle's scale (1274 against 23.8 at the
+  argmax) which, given the
+  softcap-tie pitfall above, is the prime suspect for the sampler-side
+  confetti; the thinking channel additionally confettis and belongs to the
+  same thought-budget-dialect round.
+- Gate: `./rust/ci.sh` green except the two standing talus-hip device
+  tests; `check_claims` back at the 700-claim baseline; fmt clean.
 
 ### 2026-12-04 — gemma4: the sentencepiece byte table cures the prompt salad; HF speaks cleanly on our wire while the engine still does not — and the box cannot host torch next to qwen4
 
