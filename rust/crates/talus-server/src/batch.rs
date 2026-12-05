@@ -1282,7 +1282,7 @@ mod tests {
         bus.mark_slot_active(0, 170_000);
         std::thread::sleep(std::time::Duration::from_millis(120));
         feeder.push("BPT 0 712");
-        feeder.push("BPDONE 0 170000 0.0 0.0 stop 0 1 1");
+        feeder.push("BPDONE 0 170000 0.0 0.0 stop 0 170000");
         let tele = bus.slot_live_telemetry();
         assert_eq!(tele[0].status, "decoding");
         let held = tele[0]
@@ -1291,6 +1291,91 @@ mod tests {
         assert!(
             held > 100_000.0,
             "a sub-second 170K restore reads replay-fast"
+        );
+    }
+
+    #[test]
+    fn the_gauge_divides_only_the_tokens_that_crossed_the_window() {
+        // A cache-hit leg is recounted into existence: BPRESUME's
+        // census says how many tokens the checkpoint brought in rather
+        // than the stream streamed, and they never traverse the window
+        // the old numerator divided them by.  The fleet lived by that
+        // fiction - 2.3x hardware on a 56%-hit leg, 25x on a 96% one,
+        // the 98,436 t/s the pane held all the way through a decode -
+        // while the engine's own <tps> print had been subtracting the
+        // resume for years.
+        let (bus, feeder) = EngineBus::manual(1);
+        assert_eq!(take_free(&bus), Some(0));
+        bus.mark_slot_active(0, 4000);
+        feeder.push("BPRESUME 0 3900");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        feeder.push("BPP 0 4000 4000 90 4000");
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "prefill");
+        let rate = tele[0]
+            .prompt_tps
+            .expect("the gauge runs on the fresh count");
+        assert!(
+            rate < 2_600.0,
+            "100 fresh tokens, not 4000 recounted: {rate}"
+        );
+        assert!(
+            rate > 300.0,
+            "and a real numerator, not a starved one: {rate}"
+        );
+    }
+
+    #[test]
+    fn the_commit_census_rates_the_window_not_the_headstart() {
+        // The commit closes with the engine's own division of the leg:
+        // <resume> rode in with the checkpoint, <fresh> crossed the
+        // window.  A restore's total divided by its wall is how a
+        // 176K-token leg commits at 1.5M t/s on the wire and a pane
+        // with replay latitude is obliged to print it as history.
+        let (bus, feeder) = EngineBus::manual(1);
+        assert_eq!(take_free(&bus), Some(0));
+        bus.mark_slot_active(0, 176_000);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        feeder.push("BPT 0 712");
+        feeder.push("BPDONE 0 176000 0.0 0.0 stop 169000 7000");
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "decoding");
+        let held = tele[0].prompt_tps.expect("the census fills the hold");
+        assert!(
+            held < 250_000.0,
+            "7000 fresh over ~0.12s, not 176000: {held}"
+        );
+        assert!(
+            held > 15_000.0,
+            "genuinely fresh, not a zeroed column: {held}"
+        );
+    }
+
+    #[test]
+    fn the_stream_end_boundary_forgets_what_the_re_admit_may_keep() {
+        // A re-admit is not a new owner of the held figure - that was
+        // 05f358b - but BDONE is the leg's funeral, and the boundary
+        // cannot stop at the mercy.  The next stream's claim arrives
+        // while the slot is still active on the wire; without a grave
+        // marker here, its column would wear the predecessor through
+        // the gap, which is what the BPADMIT wipe this replaced had
+        // been doing by brute force, legs of their own included.
+        let (bus, feeder) = EngineBus::manual(1);
+        assert_eq!(take_free(&bus), Some(0));
+        bus.mark_slot_active(0, 600);
+        feeder.push("BPP 0 400 600 12 4000");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        feeder.push("BPT 0 10");
+        assert!(
+            bus.slot_live_telemetry()[0].prompt_tps.is_some(),
+            "stamped once"
+        );
+        feeder.push("BDONE 0 12 stop 500.0");
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "decoding");
+        assert_eq!(
+            tele[0].prompt_tps, None,
+            "BDONE is where a held figure's owner actually dies"
         );
     }
 
@@ -1306,7 +1391,7 @@ mod tests {
         let (bus, feeder) = EngineBus::manual(1);
         assert_eq!(take_free(&bus), Some(0));
         bus.mark_slot_active(0, 120_000);
-        feeder.push("BPDONE 0 120000 900.5 stop 0 1 1");
+        feeder.push("BPDONE 0 120000 900.5 0.0 stop 0 120000");
         let tele = bus.slot_live_telemetry();
         assert_eq!(tele[0].status, "decoding");
         let held = tele[0]

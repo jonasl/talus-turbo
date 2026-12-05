@@ -2605,6 +2605,12 @@ struct SlotState {
     prompt_tokens: usize,
     gen_tokens: usize,
     prefill_started_at: Option<Instant>,
+    /// Tokens the checkpoint brought into the leg rather than streamed
+    /// through it, as `BPRESUME`'s census speaks them.  They inflate a
+    /// numerator but never cross the window they would be divided by:
+    /// a 56%-hit leg reads 2.3x hardware that way, and a 96% one read
+    /// the 98,436 t/s the pane watched a whole decode through.
+    prefill_resume: usize,
     decode_started_at: Option<Instant>,
     /// The answer rate of this slot's last completed generation (`BDONE`), held
     /// until a fresh stream takes the slot. Rates are never derived from the
@@ -2623,16 +2629,20 @@ struct SlotState {
 }
 
 impl SlotState {
-    /// What the prefill gauge reads: tokens ingested since the prefill clock
-    /// was armed, over wall clock.  One expression for the gauge's live
-    /// branch and for the flip sites that retire it, so a held figure is
-    /// exactly what the gauge last showed.  The elapsed gate keeps a sample
-    /// taken before the clock has meaningfully run out of the noise it would
-    /// otherwise read as thousands of t/s.
+    /// What the prefill gauge reads: the tokens that crossed the window -
+    /// `gen_tokens` less the census `BPRESUME` reported as checkpoint-
+    /// brought rather than stream-fed - over wall clock.  One expression
+    /// for the gauge's live branch and for the flip sites that retire it,
+    /// so a held figure is exactly what the gauge last showed.  The
+    /// elapsed gate keeps a sample taken before the clock has
+    /// meaningfully run out of the noise it would otherwise read as
+    /// thousands of t/s, and the subtraction is the engine's own law:
+    /// its <tps> print divides (done - resume) for the same reason.
     fn prefill_sample(&self) -> Option<f64> {
         self.prefill_started_at.and_then(|t| {
             let elapsed = t.elapsed().as_secs_f64();
-            (elapsed > 0.05 && self.gen_tokens > 0).then(|| (self.gen_tokens as f64) / elapsed)
+            let fresh = self.gen_tokens.saturating_sub(self.prefill_resume);
+            (elapsed > 0.05 && fresh > 0).then(|| (fresh as f64) / elapsed)
         })
     }
 
@@ -2795,6 +2805,7 @@ impl EngineBus {
                         prompt_tokens: 0,
                         gen_tokens: 0,
                         prefill_started_at: None,
+                        prefill_resume: 0,
                         decode_started_at: None,
                         last_decode_tps: None,
                         last_prompt_tps: None,
@@ -2974,6 +2985,17 @@ impl EngineBus {
                             // until `BPT`/`BPDONE` rather than flashing
                             // `decoding, 0` while chunk 1 is still running.
                             if head == "BPRESUME" {
+                                // BPRESUME <slot> <resume>: the engine's
+                                // own census of what the checkpoint
+                                // brought in, kept so the gauge can
+                                // divide only what the stream fed.
+                                if let Some(resume) = line
+                                    .split_whitespace()
+                                    .nth(2)
+                                    .and_then(|x| x.parse::<usize>().ok())
+                                {
+                                    st.prefill_resume = resume;
+                                }
                                 if st.decode_started_at.is_some() {
                                     if st.prefilling {
                                         // Same disease, rarer door: a sample the
@@ -2986,6 +3008,15 @@ impl EngineBus {
                                     }
                                     st.prefilling = false;
                                 }
+                            } else if head == "BPADMIT" {
+                                st.prefilling = true;
+                                st.decode_started_at = None;
+                                // A fresh census.  The leg about to run
+                                // speaks its own resume count a breath
+                                // later, on its own BPRESUME, if it has
+                                // one; a mid-flight re-entry re-learns
+                                // the old count from its re-emission.
+                                st.prefill_resume = 0;
                             } else {
                                 st.prefilling = true;
                                 st.decode_started_at = None;
@@ -3065,6 +3096,16 @@ impl EngineBus {
                                 }
                             }
                             st.prefilling = false;
+                            // The held prefill figure and the census
+                            // die with their stream.  A re-admit is not
+                            // a new owner of the leg's history - that
+                            // was 05f358b - but BDONE is the leg's
+                            // funeral, and the next stream's claim
+                            // arrives while the slot is still active:
+                            // the column would inherit the predecessor
+                            // across the gap nothing else clears.
+                            st.last_prompt_tps = None;
+                            st.prefill_resume = 0;
                             let f: Vec<&str> = line.split_whitespace().collect();
                             let produced =
                                 f.get(2).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
@@ -3081,13 +3122,31 @@ impl EngineBus {
                             // stream, so it says nothing about answer speed; and pf_ms
                             // is trusted only where our gauge fell silent, never
                             // over a sample that ran. Record the ground truth of
-                            // the totals only; ownership stays with `admit_slot_prefill` until
+                            // the window's own census; ownership stays with
+                            // `admit_slot_prefill` until
                             // `BPADMIT` settles the slot.
                             let f: Vec<&str> = line.split_whitespace().collect();
-                            let ground = match (
-                                f.get(2).and_then(|x| x.parse::<usize>().ok()),
-                                f.get(3).and_then(|x| x.parse::<f64>().ok()),
+                            // BPDONE closes with the engine's own
+                            // division of the leg: <resume> came with
+                            // the checkpoint, <fresh> crossed the
+                            // window.  Dividing the total read a 96%-
+                            // hit restore at a replay-scale 98,436
+                            // t/s the pane was obliged to believe; the
+                            // census divides what actually travelled,
+                            // as the host's own <tps> print does.
+                            let total = f.get(2).and_then(|x| x.parse::<usize>().ok());
+                            let fresh = match (
+                                f.get(7).and_then(|x| x.parse::<usize>().ok()),
+                                total,
+                                f.get(6).and_then(|x| x.parse::<usize>().ok()),
                             ) {
+                                (Some(census), _, _) => Some(census),
+                                (None, Some(n), Some(resume)) => Some(n.saturating_sub(resume)),
+                                (None, Some(n), None) => Some(n),
+                                _ => None,
+                            };
+                            let ground = match (fresh, f.get(3).and_then(|x| x.parse::<f64>().ok()))
+                            {
                                 // The commit line carries the engine's own
                                 // figure for the window it is closing: to-
                                 // kens over milliseconds, no clock of ours
