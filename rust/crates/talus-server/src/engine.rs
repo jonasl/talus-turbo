@@ -2976,7 +2976,13 @@ impl EngineBus {
                             if head == "BPRESUME" {
                                 if st.decode_started_at.is_some() {
                                     if st.prefilling {
-                                        st.last_prompt_tps = st.prefill_sample();
+                                        // Same disease, rarer door: a sample the
+                                        // clock's gate rejects must keep the last
+                                        // accepted figure, not assign a None straight
+                                        // over a held one.
+                                        if let Some(rate) = st.prefill_sample() {
+                                            st.last_prompt_tps = Some(rate);
+                                        }
                                     }
                                     st.prefilling = false;
                                 }
@@ -3028,7 +3034,21 @@ impl EngineBus {
                                 if head == "BPADMIT" {
                                     st.gen_tokens = 0;
                                     st.last_decode_tps = None;
-                                    st.last_prompt_tps = None;
+                                    // Not the prompt's: the arm of a
+                                    // decoding leg re-admits its own
+                                    // stream - the yield
+                                    // choreography does this to long
+                                    // answers of theirs - and a
+                                    // re-entry is not a new owner.
+                                    // The claim path zeroes a truly
+                                    // new stream's hold before the
+                                    // engine ever speaks, the
+                                    // active-window gate keeps an
+                                    // idle slot from wearing a
+                                    // predecessor's rate, so this
+                                    // line's only faithful work was
+                                    // erasing a completed prefill
+                                    // from the leg that measured it.
                                 }
                             }
                             if st.prefill_started_at.is_none() {

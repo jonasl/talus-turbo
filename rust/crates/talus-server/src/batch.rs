@@ -1239,6 +1239,37 @@ mod tests {
     }
 
     #[test]
+    fn a_yield_re_admit_during_the_answer_keeps_the_prefill_figure() {
+        // A long answer is yield-choreographed: the leg departs and
+        // re-enters the engine under `BPADMIT`, and the re-entry
+        // once cleared the held prefill figure it followed - the
+        // wipe that outlived every earlier fix because no synthetic
+        // replay emitted a decode-side admit, and the in-process
+        // wire never crossed a terminal where one could be watched.
+        // The re-admit rightly restarts the answer's count and
+        // clock; the prompt's measurement is not up for re-adoption.
+        let (bus, feeder) = EngineBus::manual(1);
+        assert_eq!(take_free(&bus), Some(0));
+        bus.mark_slot_active(0, 600);
+        feeder.push("BPP 0 400 600 12 4000");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        feeder.push("BPT 0 10");
+        let held = bus.slot_live_telemetry()[0].prompt_tps;
+        assert!(held.is_some(), "the flip stamps the figure once");
+
+        // The same leg re-enters: a fresh answer window, the same
+        // completed prefill behind it.
+        feeder.push("BPADMIT 0 0");
+        feeder.push("BT 0 11");
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "decoding");
+        assert_eq!(
+            tele[0].prompt_tps, held,
+            "a re-admit of the leg is not a new owner of its history"
+        );
+    }
+
+    #[test]
     fn a_silent_restore_holds_its_wall_window_after_an_early_flip() {
         // The real restore wire speaks `BPT` a breath before `BPDONE`,
         // so the phase is over - with the gauge still silent and
@@ -1911,7 +1942,7 @@ mod tests {
             feeder.push("BPP 1 9 10 20.0 450.0");
             feeder.push("BPT 1 77");
             feeder.push("BPDONE 1 10 25.0 3.0 length 0 10");
-            feeder.push("BPADMIT 1 1");
+            feeder.push("BPADMIT 0 0");
             feeder.push("BT 1 78");
             feeder.push("BDONE 1 2 stop 5.0");
 
