@@ -155,6 +155,13 @@ outlives its incident, promote it into one of those.
     under the quantized-stream drift each layer adds — legitimate quant-model
     behavior.  The acceptance question is end-to-end: does the engine's final
     logit argmax match the oracle's, step by step.
+13. **Stage-dump geometry is part of the dump's contract.** STREAM rows are
+    *post-layer* (prefill tables offset by L−1 to name them block_in); decode
+    forwards write a different block count than prefill's (t==1 gate);
+    LOGITS_DUMP fires before the `/EMBD_SCALE` undo and therefore reads
+    EMBD_SCALE-hot.  Re-derive a dump's layout from the call site before interpreting a
+    table from it — every confident wrong conclusion this session came from a
+    correct number read with the wrong map.
 
 ## gemma4 quick facts (this tree)
 
@@ -253,6 +260,39 @@ ids clustering inside the reference's neighborhood — the difference between
 "a model" and "noise shaped like a model".
 
 ## Journal entries
+
+### 2026-12-05 — gemma4: the endpoint salad was a stale binary; what's left is a real DECODE-phase drift the prefill bisection never saw
+
+- Yesterday's two "serving follow-ups" both dissolved under retest on a
+  correctly rebuilt `talus-server`: (the **stale-binary trap struck a third
+  time** — `cargo build --release -p talus-cli` does NOT relink
+  `talus-server`, so every endpoint probe in the closing minutes of the
+  MoE session ran a `talus-model` from before the expert-id fix.  Fresh
+  binary: the served prompt is **bit-identical to the HF template
+  dialect** (`TALUS_DUMP_PROMPT=1` wire dump, zero positional diffs
+  against the oracle's own 22-token render) and the greedy answer on the
+  oracle prompt is a coherent `'The moon.'` — argmax-identical to HF for
+  the first two steps, splitting from `' orbits'` at the oracle's own
+  ~4-unit margin.
+- The logit-scale scare was a **dump artifact**: `LOGITS_DUMP` writes
+  before the `/EMBD_SCALE` undo loop, so dumps read by exactly
+  `EMBD_SCALE` hotter than the sampler ever sees.  Dump-vs-dump
+  comparisons must apply the inverse or the softcap-tie theory conjures
+  itself a defect.
+- What IS real: teacher-forced per-step comparison on the served systemd
+  prompt (oracle capture `hf_layers39.py`, engine stage dumps,
+  decode forwards drift **immediately** — the post-layer-0 stream at the
+  second decode step is at cos 0.80 vs the oracle and never recovers above ~0.95;
+  attention contributions at L3 run visibly under-magnitude from step 1
+  (104.7 against 107.4).  Prefill is 0.999-clean at every stage; the DECODE
+  path (KV-append into window rings, position handling, or the t==1
+  attention kernel) carries the salad's remaining body.  The decode
+  three-stage ladder, the contribution-vs-F-diff comparison, and the
+  per-position oracle npz all exist and run in seconds — the bisection is
+  pre-built, only its verdict is missing.
+- Tooling pitfall logged below: the STREAM dump rows are **post-layer**,
+  not block_in (the prefill-era tables silently offset by L−1) — reading
+  row 0 of a decode forward as block_in produces confident nonsense.
 
 ### 2026-12-04 — gemma4: the Q5_1 nibble plane and a byte-arithmetic pointer cure the MoE path; the engine now picks the oracle's own next token
 

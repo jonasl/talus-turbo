@@ -4312,6 +4312,9 @@ fn render_and_encode_ids(
         } else {
             state.tokenizer.encode(&rendered, true)
         };
+        if std::env::var_os("TALUS_DUMP_PROMPT").is_some() {
+            eprintln!("talus-dbg: prompt {} toks {:?}", ids.len(), ids);
+        }
         Ok((ids, thinking))
     } else {
         let mut rendered = render_chat_prompt(messages, tools, kw);
