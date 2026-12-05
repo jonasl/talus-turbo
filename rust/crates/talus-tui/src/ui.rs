@@ -695,11 +695,16 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         let (ratio, face_text) = match slot.status {
             SlotStatus::Prefill => {
                 let target = slot.prompt_tokens.max(slot.ctx_in_use);
-                let done = if slot.gen_tokens > 0 {
-                    slot.gen_tokens
-                } else {
-                    slot.ctx_in_use
-                };
+                // The bar counts ingested tokens - the very numerator the
+                // intake rate divides by the clock - and nothing else.  The
+                // pool grants a large prompt's full cell bracket the moment
+                // it admits, before the engine has swallowed a single
+                // chunk, so credit the reservation and the row screams
+                // `prefilled 100%` for seconds, then slumps to single
+                // digits when the first progress line lands.  A checkpoint
+                // restore passes for true all the same: its recount lands
+                // with the next progress line, under one refresh away.
+                let done = slot.gen_tokens;
                 let prefill_pct = if target > 0 {
                     ((done as f64 / target as f64) * 100.0).min(100.0)
                 } else {
