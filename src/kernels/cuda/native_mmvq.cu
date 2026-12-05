@@ -1205,12 +1205,14 @@ struct SmallTraits<Q50Block, 4> {
 template<>
 struct SmallTraits<Q51Block, 4> {
     using Block = Q51Block;
-    // T=2 threads per 32-code weight block.  Indexing note: an x-word W
-    // (`x->qs[W]`) is four activation bytes = elements 4W..4W+3, whose nibbles
-    // live in qs bytes 2W..2W+1; a b2-load word of qs spans *eight* elements,
-    // so the Q4-family template's shared word index silently skipped half the
-    // block (observed: gemma4 down-expert dots exactly half, then all-NaN via
-    // the Q4_1 (d,min) x-decode).  Pair explicitly in x-word space instead.
+    // T=2 threads per 32-code weight block.  The (d, min) 32-value block stores a
+    // NIBBLE PLANE, not consecutive pairs: byte `j` carries element `j`'s low
+    // nibble and element `j + 16`'s high nibble (the converter's q5_1 packing,
+    // bit-for-bit confirmed against the HF fp32 oracle; pair-consecutive reads
+    // misroute every product and left the down-experts at cos 0.69).  An x-word
+    // W is four activation bytes = elements 4W..4W+3: plane elements 0..15 take
+    // the low nibbles of qs[0..15], elements 16..31 the high nibbles of the same
+    // bytes.  The qh bit-plane is element-indexed (bit e ⇒ value 16 on e).
     static constexpr int DIV = 32, T = 2, KBY = 1, BPI = 2 * WARPS * WARP / 4;
     __device__ static int kqs(int tid) { return (tid % 2) * 4; }  // x-word base
     struct W { int vi0[4], vi1[4]; float d; float m; };
@@ -1221,15 +1223,14 @@ struct SmallTraits<Q51Block, 4> {
                        static_cast<int>(w->qh[2]) << 16 | static_cast<int>(w->qh[3]) << 24;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int a = qs[2 * (iqs + i)];
-            const int b = qs[2 * (iqs + i) + 1];
-            r.vi0[i] = static_cast<int>(a & 0x0f) | static_cast<int>(a & 0xf0) << 4 |
-                       static_cast<int>(b & 0x0f) << 16 | static_cast<int>(b >> 4) << 24;
-            // Bit-plane: element e's fifth bit becomes 16 in byte (e−4W),
-            // i.e. shift 4+8k for consecutive elements e0..e0+3.  (A
-            // (qh>>4W)&0x11111111 shortcut picks elements W,W+8,W+16,W+24
-            // instead and misses 20/32 products.)
-            const int e0 = 4 * (iqs + i);
+            const int w_ = iqs + i;
+            const int shift = w_ >= 4 ? 4 : 0;   // plane half: low|high nibble
+            const int jb = 4 * (w_ & 3);         // qs byte base for this x-word
+            r.vi0[i] = static_cast<int>((qs[jb] >> shift) & 0x0f) |
+                       static_cast<int>((qs[jb + 1] >> shift) & 0x0f) << 8 |
+                       static_cast<int>((qs[jb + 2] >> shift) & 0x0f) << 16 |
+                       static_cast<int>((qs[jb + 3] >> shift) & 0x0f) << 24;
+            const int e0 = 4 * w_;
             r.vi1[i] = static_cast<int>((qh >> e0) & 1) << 4 |
                        static_cast<int>((qh >> (e0 + 1)) & 1) << 12 |
                        static_cast<int>((qh >> (e0 + 2)) & 1) << 20 |
