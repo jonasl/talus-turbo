@@ -485,7 +485,13 @@ __global__ void __launch_bounds__(THREADS) gr_down_v3_kernel(GrMulti m, float* _
     const bool active = nrows > 0;
     const uint16_t* wbase = inject_block ? m.a[0].w_inject : m.a[0].w_down;
     float ssp[MAX_T];
+#if defined(__HIPCC__)
+    // Avoid unrolling the outer token loop or the inner TQS weight loop at MAX_T >= 4 on wave32 HIP:
+    // full unrolling pushes gr_down_v3_kernel<1, 4..6, true> past 256 VGPRs (316-956 B scratch spills).
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int k = 0; k < MAX_T; ++k) {
         ssp[k] = 0.0f;
         if (!EXACT_T && k >= T) continue;
@@ -527,7 +533,11 @@ __global__ void __launch_bounds__(THREADS) gr_down_v3_kernel(GrMulti m, float* _
         float acc[MAX_T];
 #pragma unroll
         for (int k = 0; k < MAX_T; ++k) acc[k] = 0.0f;
+#if defined(__HIPCC__)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int q = 0; q < TQS; ++q) {
             const int j = lane + 32 * q;
             const Bf16x8 wvq = unpack8(__ldg(w4 + j));
