@@ -120,7 +120,11 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
         asm volatile("mov.f32 %0, %1;" : "=f"(bc) : "f"(bc));
 #endif
         out_row[pair] = fmaf(a, c, -bs);
+#if defined(__HIP_DEVICE_COMPILE__)
+        out_row[pair + half_rot] = fmaf(b, c, a * s);
+#else
         out_row[pair + half_rot] = fmaf(a, s, bc);
+#endif
     }
 }
 }

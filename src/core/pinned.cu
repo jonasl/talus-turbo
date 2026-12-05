@@ -286,14 +286,29 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         }
         std::fclose(f);
     }
-    const bool skip_thp_request = std::getenv("STRATA_NO_ARENA_THP") != nullptr || thp_mode == "always";
+    bool igpu_gfx11 = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.integrated != 0 && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0) {
+            igpu_gfx11 = true;
+        }
+        (void) cudaGetLastError();
+    }
+#endif
+    const bool skip_thp_igpu = igpu_gfx11 && std::getenv("STRATA_ARENA_THP") == nullptr;
+    const bool skip_thp_request = std::getenv("STRATA_NO_ARENA_THP") != nullptr || thp_mode == "always" || skip_thp_igpu;
     if (std::getenv("STRATA_NO_LARGEPAGES") == nullptr && skip_thp_request) {
         const std::string four_k = "; using 4 KB pages";
         if (note.size() >= four_k.size() && note.compare(note.size() - four_k.size(), four_k.size(), four_k) == 0)
             note.resize(note.size() - four_k.size());
         note += std::getenv("STRATA_NO_ARENA_THP") != nullptr
                     ? "; transparent huge pages skipped (STRATA_NO_ARENA_THP)"
-                    : "; transparent huge pages are on for every mapping (THP always): MADV_HUGEPAGE not requested";
+                    : skip_thp_igpu
+                        ? "; transparent huge pages skipped on Linux gfx11 iGPU (KFD eviction guard; STRATA_ARENA_THP=1 overrides)"
+                        : "; transparent huge pages are on for every mapping (THP always): MADV_HUGEPAGE not requested";
     } else if (std::getenv("STRATA_NO_LARGEPAGES") == nullptr && std::getenv("STRATA_ARENA_THP") == nullptr &&
                free_huge_bytes() < bytes / 2) {
         // #2126: THP "madvise" + defrag "madvise" makes every fault of a MADV_HUGEPAGE mapping reclaim and compact

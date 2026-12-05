@@ -19,6 +19,11 @@
 // AND IT IS PHASE 2, so hit rate is `h = 0` and the number it prints is slow on purpose
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include "strata/platform/memory.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -1859,8 +1864,8 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     const uint64_t n = t.rows();
     if (n < 4096) return -1.0;
     constexpr size_t kTok = 4;   // 64 rows a batch
-    std::vector<uint32_t> rows(kTok * 16);
-    std::vector<float> out(kTok * 2560);
+    std::vector<uint32_t> rows(kTok * (size_t) strata::kernels::PLE_N_HEADS);
+    std::vector<float> out(kTok * (size_t) strata::kernels::PLE_N_HEADS * (size_t) strata::kernels::PLE_HEAD_DIM);
     uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t done = 0;
@@ -6563,6 +6568,37 @@ static int qwen4exp_engine_main(int argc, char** argv) {
     }
 
     mem_mark("the expert cache and the graphs");
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    // Linux gfx11 KFD stability guards (Strata 87c9821bb, 0ee263992):
+    // 1. Disable NUMA balancing PROT_NONE page-scan evictions via MPOL_LOCAL when kernel.numa_balancing=1.
+    // 2. Drop model shard / pack page cache via posix_fadvise(POSIX_FADV_DONTNEED) once weights are loaded
+    //    into VRAM/arenas so kcompactd / co-tenant memory pressure does not trigger KFD queue evictions.
+    {
+        if (std::FILE* nf = std::fopen("/proc/sys/kernel/numa_balancing", "r")) {
+            int nb = 0;
+            if (std::fscanf(nf, "%d", &nb) == 1 && nb != 0) {
+#if defined(SYS_set_mempolicy)
+                (void) syscall(SYS_set_mempolicy, 4 /* MPOL_LOCAL */, nullptr, 0ul);
+#endif
+            }
+            std::fclose(nf);
+        }
+        const char* drop_env = std::getenv("STRATA_DROP_MODEL_PAGECACHE");
+        if (drop_env == nullptr || drop_env[0] != '0') {
+            auto drop_file = [](const std::string& p) {
+                if (p.empty()) return;
+                const int fd = ::open(p.c_str(), O_RDONLY);
+                if (fd >= 0) {
+                    (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                    ::close(fd);
+                }
+            };
+            if (!o.pack.empty()) drop_file(o.pack + "/experts.bin");
+            for (const std::string& sp : o.native_dense_gguf) drop_file(sp);
+            if (!o.native_head_gguf.empty()) drop_file(o.native_head_gguf);
+        }
+    }
+#endif
     std::fprintf(stderr, "talus generate: session is up (engine %s)\n", STRATA_VERSION);
     auto run_head = [&](void* stream) -> bool {
         if (!native_head.loaded())
