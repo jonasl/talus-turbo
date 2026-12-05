@@ -4204,7 +4204,7 @@ impl CrashState {
         RESTART_BACKOFF[self.restarts.len().min(RESTART_BACKOFF.len() - 1)]
     }
 
-    fn required_avail_mib(&self, crash_avail_mib: u64, limit_mib: u64) -> u64 {
+    fn required_avail_mib(&self, crash_avail_mib: u64, limit_mib: u64, pre_ready: bool) -> u64 {
         let from_last_start = self.last_start_avail_mib.map(|start| {
             start
                 .saturating_add(limit_mib.saturating_sub(crash_avail_mib))
@@ -4215,14 +4215,17 @@ impl CrashState {
                 .saturating_add(MEMORY_PRESSURE_MARGIN_MIB)
         });
         let floor_min = limit_mib.saturating_add(MEMORY_PRESSURE_MARGIN_MIB);
-        from_last_start
-            .into_iter()
-            .chain(from_footprint)
-            .fold(floor_min, u64::max)
+        match (pre_ready, from_footprint) {
+            (false, Some(fp_need)) => fp_need.max(floor_min),
+            _ => from_last_start
+                .into_iter()
+                .chain(from_footprint)
+                .fold(floor_min, u64::max),
+        }
     }
 
-    fn record_memory_pressure(&mut self, crash_avail_mib: u64, limit_mib: u64) {
-        let req = self.required_avail_mib(crash_avail_mib, limit_mib);
+    fn record_memory_pressure(&mut self, crash_avail_mib: u64, limit_mib: u64, pre_ready: bool) {
+        let req = self.required_avail_mib(crash_avail_mib, limit_mib, pre_ready);
         self.min_avail_mib = Some(self.min_avail_mib.unwrap_or(0).max(req));
         self.pressure_wait_logged = false;
     }
@@ -4757,7 +4760,7 @@ impl StdioSubprocessEngine {
                     c.pending_restart = true;
                     c.crashed_at = Some(Instant::now());
                     if let Some((avail, limit)) = parse_memory_pressure_crash(&tail) {
-                        c.record_memory_pressure(avail, limit);
+                        c.record_memory_pressure(avail, limit, true);
                     }
                     let _ = c.trip_if_over_cap();
                 }
@@ -4831,7 +4834,7 @@ impl StdioSubprocessEngine {
         c.crashed_at = Some(Instant::now());
         if status.code() == Some(3) {
             if let Some((avail, limit)) = parse_memory_pressure_crash(&tail) {
-                c.record_memory_pressure(avail, limit);
+                c.record_memory_pressure(avail, limit, false);
             }
         }
         let _ = c.trip_if_over_cap();
@@ -7060,17 +7063,27 @@ mod crash_recovery_tests {
         assert_eq!(c.restart_delay(), RESTART_BACKOFF[2]);
 
         c.measured_footprint_mib = Some(60_000);
+        c.last_start_avail_mib = Some(112_123);
+        // Post-READY exit with a measured footprint uses the footprint estimate rather than
+        // attributing an unrelated host memory spike to the engine.
+        c.record_memory_pressure(6514, 7936, false);
+        assert_eq!(
+            c.min_avail_mib,
+            Some(60_000 + 7936 + MEMORY_PRESSURE_MARGIN_MIB)
+        );
+
+        // Pre-READY exit uses last_start_avail_mib and ratchets upward.
         c.last_start_avail_mib = Some(71_000);
         // From footprint: 60000 + 7936 + 2048 = 69984.
         // From last start: 71000 + (7936 - 4456) + 2048 = 76528 (wins).
-        c.record_memory_pressure(4456, 7936);
+        c.record_memory_pressure(4456, 7936, true);
         assert_eq!(
             c.min_avail_mib,
             Some(71_000 + (7936 - 4456) + MEMORY_PRESSURE_MARGIN_MIB)
         );
         // Never shrinks below an earlier recorded requirement.
         c.last_start_avail_mib = Some(64_000);
-        c.record_memory_pressure(7500, 7936);
+        c.record_memory_pressure(7500, 7936, true);
         assert_eq!(
             c.min_avail_mib,
             Some(71_000 + (7936 - 4456) + MEMORY_PRESSURE_MARGIN_MIB)
