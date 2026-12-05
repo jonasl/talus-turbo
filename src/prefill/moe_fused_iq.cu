@@ -680,14 +680,23 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 #define NW_DROW(i, hi) (2 * (i) + (hi))
 #endif
 // The VGPR cap of the occupancy variant (amdgpu_waves_per_eu).  8 was measured against ROCm 7's clang; clang 22 (ROCm 7.10)
-// computes wrong results with it (#1180: gfx1100, every run), so there the cap is off.  -DSTRATA_W_LB=N sets it.
+// computes wrong results with it (#1180: gfx1100, every run), while clang 23/24 (ROCm 10+) fixed it.  -DSTRATA_W_LB=N sets it.
 #if defined(STRATA_W_LB)
 constexpr int NW_LB = STRATA_W_LB;
-#elif defined(__clang_major__) && __clang_major__ >= 22
+#elif defined(__clang_major__) && __clang_major__ == 22
 constexpr int NW_LB = 1;
 #else
 constexpr int NW_LB = 8;
 #endif
+__device__ __forceinline__ void nw_barrier() {
+#if STRATA_NAT_W11
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
 typedef int nw_i4 __attribute__((ext_vector_type(4)));
 typedef int nw_i2 __attribute__((ext_vector_type(2)));
 typedef int nw_i8 __attribute__((ext_vector_type(8)));
@@ -816,7 +825,6 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         };
         if (on) fetch_b(0, bq, bx, bsum);
         for (int s = 0; s < NS; ++s) {
-            __syncthreads();                                      // stage s's weights are in buffer s & 1
             nw_frag nbq[2][4];
             float2 nbx[2], nbsum[2];
             if (on && s + 1 < NS) fetch_b(s + 1, nbq, nbx, nbsum);
@@ -866,8 +874,8 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                 }
             }
             if (s + 1 < NS) {
-                put(raw, (s + 1) & 1);                            // the other buffer: its readers passed this barrier
-                __syncthreads();                                      // the writes of every thread are in LDS before the next stage reads them (#1180)
+                put(raw, (s + 1) & 1);                            // the other buffer: its readers passed the previous barrier
+                nw_barrier();                                     // LDS-only barrier: ensures writes land while keeping vmcnt in flight
                 if (s + 2 < NS) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
                 if (on) {
 #pragma unroll
