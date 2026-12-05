@@ -476,8 +476,8 @@ inline int64_t pf_hcdown_min() {
             return parsed > 0 ? parsed : (int64_t) 1;
         }
         const char* opt4k = std::getenv("STRATA_PF_HCDOWN_4K");
-        if (opt4k != nullptr && opt4k[0] != '\0' && opt4k[0] != '0') return (int64_t) 4096;
-        return (int64_t) 16384;
+        if (opt4k != nullptr && opt4k[0] == '0') return (int64_t) 16384;
+        return (int64_t) 4096;
     }();
     return v;
 }

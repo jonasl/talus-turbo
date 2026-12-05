@@ -385,10 +385,10 @@ pub(crate) fn resolve_pf_hcdown_min(min_env: Option<&str>, opt4k_env: Option<&st
     if let Some(v) = min_env {
         return c_atoll(v).max(1);
     }
-    if opt4k_env.is_some_and(|v| !v.is_empty() && !v.starts_with('0')) {
-        return 4096;
+    if opt4k_env.is_some_and(|v| v.starts_with('0')) {
+        return 16384;
     }
-    16384
+    4096
 }
 
 fn env() -> &'static Env {
@@ -5145,7 +5145,7 @@ mod tests {
 
     #[test]
     fn hcdown_min_threshold_and_opt_in() {
-        assert_eq!(resolve_pf_hcdown_min(None, None), 16384);
+        assert_eq!(resolve_pf_hcdown_min(None, None), 4096);
         assert_eq!(resolve_pf_hcdown_min(None, Some("0")), 16384);
         assert_eq!(resolve_pf_hcdown_min(None, Some("1")), 4096);
         assert_eq!(resolve_pf_hcdown_min(Some("8192"), Some("1")), 8192);

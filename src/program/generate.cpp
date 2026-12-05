@@ -2516,7 +2516,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 setenv("STRATA_PF_HCDOWN", "auto", 0);
                 const char* mn = std::getenv("STRATA_PF_HCDOWN_MIN");
                 const char* opt4k = std::getenv("STRATA_PF_HCDOWN_4K");
-                const char* mn_eff = mn ? mn : ((opt4k != nullptr && opt4k[0] != '\0' && opt4k[0] != '0') ? "4096" : "16384");
+                const char* mn_eff = mn ? mn : ((opt4k != nullptr && opt4k[0] == '0') ? "16384" : "4096");
                 std::fprintf(stderr, "talus: gfx1151 (Strix Halo): STRATA_PF_HCDOWN=auto by default: prompts of %s+ tokens "
                                      "(rounding-level; STRATA_PF_HCDOWN=0 for the exact reference path)\n", mn_eff);
             }
@@ -14764,7 +14764,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (out_vprep >= 0.0) std::printf("VMS %d %.1f %.1f\n", vms_slot, out_vms, out_vprep);
             else std::printf("VMS %d %.1f\n", vms_slot, out_vms);
             std::fflush(stdout);
-            static const bool vms_say = std::getenv("TALUS_FN_VISION_MS") != nullptr;
+            static const bool vms_say = [] {
+                const char* v = std::getenv("TALUS_FN_VISION_MS");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
             if (vms_say)
                 std::fprintf(stderr, "talus vision: %zu picture(s), %zu rows materialized in %.1f ms\n",
                              prep.n_pics, out_img_rows.size() / (size_t) g.n_embd, out_vms);

@@ -2964,7 +2964,7 @@ int il_cc() {
         else
             cudaGetLastError();
         const char* e = std::getenv("STRATA_MMVQ_IL_HIP");
-        return (r == 1151 && e && e[0] == '1') ? r : 0;
+        return (r == 1151 && (e == nullptr || e[0] != '0')) ? r : 0;
     }();
     return hip_cc;
 #else

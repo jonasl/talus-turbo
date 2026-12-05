@@ -75,7 +75,7 @@ namespace {
 bool mtp_npu_spec_env() {
     static const bool on = [] {
         const char* v = std::getenv("TALUS_NPU_SPEC");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        return v == nullptr || (v[0] != '\0' && v[0] != '0');
     }();
     return on;
 }
@@ -83,7 +83,7 @@ bool mtp_npu_spec_env() {
 int mtp_npu_spec_min_t() {
     static const int v = [] {
         const char* e = std::getenv("TALUS_NPU_SPEC_MIN_T");
-        return e != nullptr ? std::clamp(std::atoi(e), 1, 512) : 1;
+        return e != nullptr ? std::clamp(std::atoi(e), 1, 512) : 2;
     }();
     return v;
 }

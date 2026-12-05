@@ -85,7 +85,7 @@ TALUS_NPU_DIR=./tools/npu ./build/talus-cli ...
 | `TALUS_NPU_XCLBIN` | `<dir>/talus_npu_aie2p.xclbin` | Explicit path to `.xclbin` |
 | `TALUS_NPU_INSTS` | `<dir>/insts_4096x2560x1024.bin` | Explicit path to instruction stream file |
 | `TALUS_NPU_KERNEL_NAME` | `GEMM_4096_2560_1024` (multi-`M`) / `MLIR_AIE` (legacy) | Override primary kernel name inside the `.xclbin` |
-| `TALUS_NPU_MIN_T` | `3584` | Minimum chunk token count `t_n` eligible for NPU offload (clamped `>= 64`) |
+| `TALUS_NPU_MIN_T` | `512` | Minimum chunk token count `t_n` eligible for NPU offload (clamped `>= 64`) |
 | `TALUS_NPU_MAX_GROUPS` | `4` | Maximum NPU groups per chunk (`1..4`, up to `16384` tokens) |
 | `TALUS_NPU_QKV_SLICES` | `-1` (defaults to `1`) | Fixed number of `1024`-col slices (`0..10`, auto-tunes `0..3` when `TALUS_NPU_AUTO_TUNE=1`) offloaded for GDN `attn_qkv` |
 | `TALUS_NPU_Z_SLICES` | `-1` (defaults to `1`) | Fixed number of `1024`-col slices (`0..6`, auto-tunes `0..3` when `TALUS_NPU_AUTO_TUNE=1`) offloaded for GDN `attn_gate` (`z`) |
@@ -106,7 +106,7 @@ TALUS_NPU_DIR=./tools/npu ./build/talus-cli ...
 | `TALUS_NPU_TRACE` | unset | File path for timestamped NPU lifecycle trace lines |
 | `TALUS_PREFILL_YIELD_LAYERS` | `0` | Prefill yield cadence for `OverlapWorker` (`src/program/generate.cpp`, `LayerYieldGuard`): `0` = token-adaptive (`K = TALUS_PREFILL_YIELD_TOKENS / t_n` per yield), `>0` = a fixed K layers per yield, `<0` = off. The hook (`tk_qwen4exp_p2_layer_yield`) fires in `prefill.rs` right after `StartGdnQkv` / `StartQsaQ` submit for chunks with `t_n >= 1024`, so the decode window a yield runs overlaps the NPU's work on that layer |
 | `TALUS_PREFILL_YIELD_TOKENS` | `16384` | Tokens per prefill yield quantum at the adaptive cadence (`K = 2` at `T = 8192`, `4` at `4096`, `8` at `2048`); each yield then lets `OverlapWorker` run as many `batch_step()` decode windows as `STRATA_BATCH_DECODE_SHARE` of the elapsed prefill quantum buys (at least one). Dropping the budget to `8192` (`K = 1` at `T = 8192`) measurably compresses the overlapped ITL p95 (`264 → 169 ms`) but pays roughly nine percent of XL prompt wall time to the doubled yield-sync frequency, so the default keeps the TTFT band |
-| `TALUS_NPU_SPEC` | `0` | Opt-in (`1`) uncaptured `M=64` NPU offload in `qwen4exp` `MtpDrafter::draft_slots_batch` via `SmallNpuOps` (`TALUS_NPU_SPEC_MIN_T` default `1`; `TALUS_NPU_SPEC_MIN_T=2` validated for multi-slot `A=4` and overlap, `TALUS_NPU_SPEC_Q_SLICES` default `4`, `TALUS_NPU_SPEC_HEAD_SLICES` default `4`) |
+| `TALUS_NPU_SPEC` | `1` | Uncaptured `M=64` NPU offload in `qwen4exp` `MtpDrafter::draft_slots_batch` via `SmallNpuOps` when NPU is enabled (`0` disables; `TALUS_NPU_SPEC_MIN_T` default `2`, `TALUS_NPU_SPEC_Q_SLICES` default `4`, `TALUS_NPU_SPEC_HEAD_SLICES` default `4`) |
 | `TALUS_NPU_VERIFY_SPEC` | `0` | Opt-in (`1`) uncaptured `M=64` NPU split in `qwen4exp` `RustVerifier` / `WindowRecorder` (`TALUS_NPU_VERIFY_MIN_T` default `32`, `TALUS_NPU_VERIFY_QKV_SLICES` default `2`/`4`, `TALUS_NPU_VERIFY_Q_SLICES` default `2`/`4`, `TALUS_NPU_VERIFY_HEAD_SLICES` default `8`; kept `0` by default since zero-doorbell captured GPU graphs remain faster at `T <= 32`) |
 | `TALUS_NPU_DFLASH` | `0` | Opt-in (`1`) `M=64` NPU offload in `qwen35` `DFlash::draft` / `inject_rows` (`TALUS_NPU_DFLASH_HEAD_SLICES` default `4`, `TALUS_NPU_DFLASH_INJECT_SLICES` default `2`) |
 

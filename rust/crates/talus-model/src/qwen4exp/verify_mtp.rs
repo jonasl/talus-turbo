@@ -5057,14 +5057,14 @@ unsafe extern "C" fn cb_mtp_set_draft_history(
 fn parse_npu_spec_gate(spec_val: Option<&str>, min_t_val: Option<&str>, n_slots: i32) -> bool {
     let on = spec_val
         .map(|s| !s.trim().is_empty() && s.trim() != "0")
-        .unwrap_or(false);
+        .unwrap_or(true);
     if !on {
         return false;
     }
     let min_t = min_t_val
         .and_then(|s| s.trim().parse::<i32>().ok())
         .map(|v| v.clamp(1, 512))
-        .unwrap_or(1);
+        .unwrap_or(2);
     n_slots >= min_t
 }
 
@@ -5279,9 +5279,11 @@ mod tests {
 
     #[test]
     fn npu_spec_gate_respects_opt_in_and_min_t() {
-        assert!(!parse_npu_spec_gate(None, None, 4));
+        assert!(!parse_npu_spec_gate(None, None, 1));
+        assert!(parse_npu_spec_gate(None, None, 2));
+        assert!(parse_npu_spec_gate(None, None, 4));
         assert!(!parse_npu_spec_gate(Some("0"), None, 4));
-        assert!(parse_npu_spec_gate(Some("1"), None, 1));
+        assert!(parse_npu_spec_gate(Some("1"), Some("1"), 1));
         assert!(!parse_npu_spec_gate(Some("1"), Some("4"), 3));
         assert!(parse_npu_spec_gate(Some("1"), Some("4"), 4));
         assert!(parse_npu_spec_gate(Some("1"), Some("999"), 512));

@@ -32,11 +32,10 @@ keep a non-default `r` only where it wins by clearly more than the run-to-run no
 ## gfx1151 (Strix Halo, wave32)
 
 `il_cc()` reports the pseudo compute capability **1151** on the gfx11 wmma family (the same
-`gfx_arch_is_gfx11_wmma` detection the wave32 kernels use), and the IL kernels are compiled under HIP. The
-whole path stays **opt-in** there (`STRATA_MMVQ_IL_HIP=1`, default off) until an in-engine run says otherwise:
-the wave32 kernels' multi-column sums already differ from the interleaved ones in the last bits — the gate's
-own w32-on observation of that is the record — so replacing the w32 routing for the verify and draft graphs
-is a numerics decision, not a free performance one.
+`gfx_arch_is_gfx11_wmma` detection the wave32 kernels use), and the IL kernels are compiled under HIP.
+In Talus Turbo on Strix Halo (`gfx1151`), the path defaults **on** (`STRATA_MMVQ_IL_HIP=0` opts out) after
+full in-engine validation; the wave32 kernels' multi-column sums differ from the interleaved ones in the
+last bits, so `STRATA_MMVQ_IL_HIP=0` restores the wave32 reduction order when needed.
 
 `kIlRows_1151` is **seeded** from `kIlRowsShared`'s pattern (2 rows a warp across the board, IQ4_XS keeping
 the shared table's larger-shape preferences), not measured. A `mmvq_il_parity --bench` on a quiet card,
