@@ -38,5 +38,10 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
 /// through Alloc's 256-byte takes from a 256-aligned cache slot or cudaMalloc).
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream);
+/// STRATA_PF_DM16 (upstream 6e31946cb): the next experts_native call may write the down rows as FP16 (2,560 halves
+/// a row) instead of FP32 when its down runs on the w16 kernels; dm_f16_used() says which form the last call wrote
+/// (false on every other path), for moe_combine16.
+void want_dm_f16(bool on);
+bool dm_f16_used();
 
 }  // namespace strata::prefill::fused

@@ -2069,6 +2069,59 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
     p[pair] = a * c - b * s;
     p[pair + 32] = a * s + b * c;
 }
+// STRATA_QSA_FUSE_NR (default on, =0 runs the chain below as before; upstream 14a85eca9 + 66545a497):
+// rms_rows_kernel + rope_kernel (+ split_q_kernel for the query) in ONE pass over a head's row.  The same arithmetic
+// in the same order as the pair: the sum of squares goes through the same block_sum, the scaled value is (s * x) * w
+// as a float (the pair stored it and reloaded it), and a rotated pair is rotated with rope_kernel's own expressions.
+// What changes is the traffic: the q chain read and wrote the 24 heads' rows four times (split, norm read, norm
+// write, rope read/write); this reads the source once and writes the result once, and the rope runs in the block
+// that already holds the row instead of 32-thread blocks - about 1.1 GB -> 0.4 GB a QSA layer at 8K tokens.
+// Idea: halo-box/strix-llama.cpp #213 ("fused RMS norm + multi-section RoPE", MIT, The ggml authors); the kernel is ours.
+// in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be the same buffer (a block reads
+// its whole row before it writes).  dim <= 256 and >= 64; the first 64 dims are rotated (pair, pair + 32).
+template <bool TAB>
+__global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int64_t in_ts, int64_t in_hs, float* out,
+                                                            int64_t out_ts, const float* __restrict__ w, int64_t heads,
+                                                            int64_t dim, float eps, int64_t pos0, float theta_scale,
+                                                            float freq_scale, float corr_low, float corr_high,
+                                                            float ext_factor, float mscale,
+                                                            const int32_t* __restrict__ mtab,
+                                                            strata::kernels::RopeTab rt) {
+    __shared__ float sh[32];
+    __shared__ float sv[256];
+    const int64_t row = blockIdx.x;             // t * heads + h
+    const int64_t t = row / heads, h = row % heads;
+    const int tid = threadIdx.x;
+    const float x = tid < dim ? in[t * in_ts + h * in_hs + tid] : 0.0f;
+    // rms_rows_kernel: ss += r[c] * r[c] from 0, one column a thread (dim <= 256) = the rounded square.  The empty
+    // asm makes the square a value the compiler cannot fold into the first add of block_sum's butterfly (it did:
+    // fma(x, x, the other lane's square) is another rounding than the sum of two rounded squares; upstream's
+    // hip_qsa_nr_parity found it on gfx1151, and __fmul_rn does not stop it: it compiles to the same v_fmac).
+    float ss = x * x;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(ss));
+#endif
+    const float sc = rsqrtf(block_sum(ss, sh) / (float) dim + eps);
+    if (tid < dim) sv[tid] = sc * x * w[tid];
+    __syncthreads();
+    float* o = out + t * out_ts + h * dim;
+    if (tid < 32) {                             // rope_kernel: one thread a (pair, pair + 32)
+        const int pair = tid;
+        float c, s;
+        if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
+                                                  s))) {
+            const float theta_extrap =
+                (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+            strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                               pair, c, s);
+        }
+        const float a = sv[pair], b = sv[pair + 32];
+        o[pair] = a * c - b * s;
+        o[pair + 32] = a * s + b * c;
+    } else if (tid >= 64 && tid < dim) {
+        o[tid] = sv[tid];
+    }
+}
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * 24 * 256) return;
@@ -2163,7 +2216,9 @@ __device__ __forceinline__ um_f8 um_wmma(um_b16 a, um_b16 b, um_f8 c) {
     (void) a; (void) b; return c;   // not a gfx11 device pass: never launched (runtime gate)
 #endif
 }
-constexpr int UM_T = 128, UM_D = 16, UM_LD = LR + 8;   // a block: 128 tokens x 16 columns x the 4 streams
+// 512 threads (16 waves x 16 tokens = UM_T): staging the block's w_up rows once per 256 instead of 128 tokens
+// halves that staging traffic per token (upstream 09dc5c52b: 8K prefill gr_upmix ~0.55 -> 0.50 ms; bitwise the same)
+constexpr int UM_T = 256, UM_D = 16, UM_LD = LR + 8;   // a block: 256 tokens x 16 columns x the 4 streams
 __device__ __forceinline__ um_b16 um_frag(const uint16_t* p) {   // 16 BF16 (32 bytes, 16-byte aligned)
     const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
@@ -2172,7 +2227,7 @@ __device__ __forceinline__ um_b16 um_frag(const uint16_t* p) {   // 16 BF16 (32 
 // The block's w_up rows (16 columns x 4 streams x all 320 k) are staged in LDS once; each wave streams its own 16
 // tokens' lo16 rows from global memory (every A fragment feeds the 4 streams' WMMAs) - one barrier per block.
 template <int NTT>
-__global__ void __launch_bounds__(256) gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
+__global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
                                                        const float* __restrict__ R, const float* __restrict__ rs,
                                                        const float* __restrict__ w, float* __restrict__ mixed,
                                                        uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
@@ -2183,7 +2238,7 @@ __global__ void __launch_bounds__(256) gr_upmix_kernel(const uint16_t* __restric
     // along rows (token-tile fastest scattered them over 512 rows x 40 KB per block: 28 ms instead of 3.7 at 8K)
     const int64_t tb0 = (int64_t) blockIdx.y * UM_T * NTT + 16 * wave;
     const int d0 = blockIdx.x * UM_D;
-    for (int i = tid; i < HC * UM_D * (LR / 8); i += 256) {
+    for (int i = tid; i < HC * UM_D * (LR / 8); i += 512) {
         const int rr = i / (LR / 8), q = i % (LR / 8);
         const int c = rr / UM_D, dd = rr % UM_D;
         *reinterpret_cast<uint4*>(&sB[rr][8 * q]) = *reinterpret_cast<const uint4*>(wu + (size_t) (c * N + d0 + dd) * LR + 8 * q);
@@ -2373,7 +2428,7 @@ __global__ void gr16_mix_r_kernel(const uint16_t* __restrict__ R, const float* _
 #if defined(__HIPCC__)
 // gr_upmix_kernel with the epilogue's R read from 16-bit R (a copy; the FP32 kernel is untouched)
 template <int NTT, int RF>
-__global__ void __launch_bounds__(256) gr16_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
+__global__ void __launch_bounds__(512) gr16_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
                                                          const uint16_t* __restrict__ R, const float* __restrict__ rs,
                                                          const float* __restrict__ w, float* __restrict__ mixed,
                                                          uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
@@ -2382,7 +2437,7 @@ __global__ void __launch_bounds__(256) gr16_upmix_kernel(const uint16_t* __restr
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int64_t tb0 = (int64_t) blockIdx.y * UM_T * NTT + 16 * wave;
     const int d0 = blockIdx.x * UM_D;
-    for (int i = tid; i < HC * UM_D * (LR / 8); i += 256) {
+    for (int i = tid; i < HC * UM_D * (LR / 8); i += 512) {
         const int rr = i / (LR / 8), q = i % (LR / 8);
         const int c = rr / UM_D, dd = rr % UM_D;
         *reinterpret_cast<uint4*>(&sB[rr][8 * q]) = *reinterpret_cast<const uint4*>(wu + (size_t) (c * N + d0 + dd) * LR + 8 * q);
@@ -2492,13 +2547,13 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     // WMMAs and epilogue per output: the same bits); 1 = the original grid. gfx1151 8K: 454 -> 389 ms with 4
     static const int ntt = [] { const char* v = std::getenv("STRATA_HC_UPMIX_TT"); return v ? std::atoi(v) : 4; }();
     if (ntt == 4)
-        gr_upmix_kernel<4><<<dim3(N / UM_D, (unsigned) ((T + 4 * UM_T - 1) / (4 * UM_T))), 256, 0, (cudaStream_t) stream>>>(
+        gr_upmix_kernel<4><<<dim3(N / UM_D, (unsigned) ((T + 4 * UM_T - 1) / (4 * UM_T))), 512, 0, (cudaStream_t) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     else if (ntt == 2)
-        gr_upmix_kernel<2><<<dim3(N / UM_D, (unsigned) ((T + 2 * UM_T - 1) / (2 * UM_T))), 256, 0, (cudaStream_t) stream>>>(
+        gr_upmix_kernel<2><<<dim3(N / UM_D, (unsigned) ((T + 2 * UM_T - 1) / (2 * UM_T))), 512, 0, (cudaStream_t) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     else
-        gr_upmix_kernel<1><<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 256, 0, (cudaStream_t) stream>>>(
+        gr_upmix_kernel<1><<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (cudaStream_t) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     check("gr_upmix");
     return true;
@@ -2581,13 +2636,13 @@ bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, c
     const dim3 g(N / UM_D, (unsigned) ((T + nt * UM_T - 1) / (nt * UM_T)));
     cudaStream_t s = (cudaStream_t) stream;
     if (fmt == 1) {
-        if (nt == 4) gr16_upmix_kernel<4, 1><<<g, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-        else if (nt == 2) gr16_upmix_kernel<2, 1><<<g, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-        else gr16_upmix_kernel<1, 1><<<g, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        if (nt == 4) gr16_upmix_kernel<4, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        else if (nt == 2) gr16_upmix_kernel<2, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        else gr16_upmix_kernel<1, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     } else {
-        if (nt == 4) gr16_upmix_kernel<4, 2><<<g, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-        else if (nt == 2) gr16_upmix_kernel<2, 2><<<g, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-        else gr16_upmix_kernel<1, 2><<<g, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        if (nt == 4) gr16_upmix_kernel<4, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        else if (nt == 2) gr16_upmix_kernel<2, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        else gr16_upmix_kernel<1, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     }
     check("gr16_upmix");
     return true;
@@ -2949,6 +3004,38 @@ void peer_scatter_add(float* sum, const float* rows, const float* wk, const int3
     peer_scatter_add_kernel<<<blocks_for(n * N), 256, 0, (cudaStream_t) stream>>>(sum, rows, wk, pair, n);
     check("peer_scatter_add");
 }
+// moe_combine4_kernel with the expert rows as FP16 (fused::dm_f16_used(): the w16 down kernels wrote 2,560 halves a
+// row, upstream 6e31946cb): the same fmaf order, the rows widened to FP32 as they load. Half the bytes of the
+// layer's rows, written by the down and read once here. shared and bo must be 16-byte aligned (the float4 views).
+__global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                     const float* __restrict__ w, const float4* __restrict__ shared,
+                                     const float* __restrict__ sg, float4* __restrict__ bo, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // float4 index
+    if (i >= T * (N / 4)) return;
+    const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
+    uint2 raw[10];
+    float ww[10];
+#pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        ww[k] = w[t * 10 + k];
+        const int64_t r = slot[t * 10 + k];
+        raw[k] = *reinterpret_cast<const uint2*>(Dm + r * N + d);
+    }
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        const float a = __half2float(__ushort_as_half((unsigned short) (raw[k].x & 0xffffu))),
+                    b = __half2float(__ushort_as_half((unsigned short) (raw[k].x >> 16)));
+        const float c = __half2float(__ushort_as_half((unsigned short) (raw[k].y & 0xffffu))),
+                    e = __half2float(__ushort_as_half((unsigned short) (raw[k].y >> 16)));
+        s.x = fmaf(ww[k], a, s.x); s.y = fmaf(ww[k], b, s.y);
+        s.z = fmaf(ww[k], c, s.z); s.w = fmaf(ww[k], e, s.w);
+    }
+    const float g = sigm(sg[t]);
+    const float4 sh = shared[i];
+    bo[i] = make_float4(s.x + sh.x * g, s.y + sh.y * g, s.z + sh.z * g, s.w + sh.w * g);
+}
+
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd) {
 #ifndef STRATA_W_NO_COMB
@@ -2962,6 +3049,14 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
     moe_combine_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd);
     check("moe_combine");
 }
+void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg,
+                   float* bo, int64_t T, void* stream) {
+    if (T <= 0) return;
+    moe_combine16_kernel<<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+        Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
+    check("moe_combine16");
+}
+
 void moe_write_norm_rs(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* R,
                        const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
                        void* stream, uint16_t* xn16_lo, int64_t ldx) {
@@ -2995,6 +3090,31 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
             x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
             strata::kernels::mrope_table(), rt);
     check("rope");
+}
+void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w,
+                   int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0,
+                   const strata::kernels::RopeScaling& scaling, void* stream) {
+    if (T <= 0) return;
+    if (dim < 64 || dim > 256) {
+        std::fprintf(stderr, "prefill rms_rope_rows: dim %lld is outside 64..256\n", (long long) dim);
+        std::exit(1);
+    }
+    if (const char* why = strata::kernels::rope_scaling_invalid(scaling)) {
+        std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
+        std::exit(1);
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
+    const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);   // none: the identity constants
+    const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
+    if (rt.cos != nullptr)
+        rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
+            k.corr_high, k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    else
+        rms_rope_rows_kernel<false><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
+            k.corr_high, k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    check("rms_rope_rows");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);

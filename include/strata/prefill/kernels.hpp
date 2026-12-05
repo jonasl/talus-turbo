@@ -117,6 +117,10 @@ void moe_write_norm_rs(const float* Dm, const int32_t* slot, const float* w, con
                        void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0);
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd = nullptr);
+/// moe_combine with the expert rows as FP16, 2,560 halves a row (fused::dm_f16_used(), STRATA_PF_DM16); shared and
+/// bo 16-byte aligned. The same fmaf order as moe_combine, from half-precision rows (the rounding is the delta).
+void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg,
+                   float* bo, int64_t T, void* stream);
 /// --peer-device's prompt share as sums: bo[t, :] = (sum over the k with slot[t, k] < rows_local of w[t, k] *
 /// D[slot[t, k], :], in k order) + peer[t, :] + shared[t, :] * sigmoid(sg[t]).  `peer` (the peer's per-token sums)
 /// may be mapped host memory.
@@ -146,6 +150,12 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
 /// scaling (rope_scaling.hpp) rides in as the process config - none is today's arithmetic exactly.
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
           const strata::kernels::RopeScaling& scaling, void* stream);
+/// STRATA_QSA_FUSE_NR (default on): rms_rows + rope (+ split_q for the query) fused into one pass per head row:
+/// reads in[t * in_ts + h * in_hs + d] and writes out[t * out_ts + h * dim + d]; in == out is allowed (in-place).
+/// The first 64 dims of each row are rotated; 64 <= dim <= 256.  The same bits as the unfused chain.
+void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w,
+                   int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0,
+                   const strata::kernels::RopeScaling& scaling, void* stream);
 /// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
 /// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)

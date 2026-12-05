@@ -337,6 +337,13 @@ fn tp_moe_allowed(n_experts: i32, no_y_scale: bool) -> bool {
     *ON.get_or_init(|| !env_first_is("TALUS_PF_MOE", b'0')) && n_experts >= 1 && no_y_scale
 }
 
+/// STRATA_QSA_FUSE_NR (default on; =0 runs the split_q / rms_rows / rope chain): the fused norm + rope pass over the
+/// QSA layers' K, query and indexer-query rows.  It performs the same arithmetic in the same order - same bits.
+fn qsa_fuse_nr() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !env_first_is("STRATA_QSA_FUSE_NR", b'0'))
+}
+
 fn env_first_is(name: &str, c: u8) -> bool {
     env_str(name)
         .map(|v| v.as_bytes().first() == Some(&c))
@@ -354,6 +361,9 @@ struct Env {
     hcd_exact: bool,
     gr_unfused: bool,
     moe_fold: bool,
+    /// STRATA_PF_DM16 (gfx1151 default on): the w16 expert kernels write their down rows as FP16 and moe_combine16
+    /// reads them (half the bytes written and read). Needs the fused native path; the rounding changes the output.
+    pf_dm16: bool,
     hc_upmix: bool,
     pf_switch_min_t: i64,
     pf_pad: bool,
@@ -438,6 +448,7 @@ fn env() -> &'static Env {
             gr_unfused: env_first_is("STRATA_GR_UNFUSED", b'1'),
             // #12: MoE combine + HC write + next norm in one launch (bitwise; =0 two launches)
             moe_fold: !env_first_is("STRATA_PF_MOE_FOLD", b'0'),
+            pf_dm16: env_first_is("STRATA_PF_DM16", b'1'),
             hc_upmix: env_first_is("STRATA_HC_UPMIX", b'1'),
             pf_switch_min_t: env_str("STRATA_PF_SWITCH_MIN_T")
                 .map(|v| c_atoll(&v))
@@ -2946,8 +2957,25 @@ unsafe fn run_chunks(
                         m.mixed_bf_lo,
                         0,
                     )?;
-                    (f.rms_rows)(m.kc, wkn.data.cast(), t_n * qkv, hd, hd, eps, cs);
-                    (f.rope)(m.kc, t_n, qkv, hd, qkv * hd, p0, cs);
+                    if qsa_fuse_nr() {
+                        (f.rms_rope_rows)(
+                            m.kc.cast(),
+                            qkv * hd,
+                            hd,
+                            m.kc,
+                            qkv * hd,
+                            wkn.data.cast(),
+                            t_n,
+                            qkv,
+                            hd,
+                            eps,
+                            p0,
+                            cs,
+                        );
+                    } else {
+                        (f.rms_rows)(m.kc, wkn.data.cast(), t_n * qkv, hd, hd, eps, cs);
+                        (f.rope)(m.kc, t_n, qkv, hd, qkv * hd, p0, cs);
+                    }
                     let staged = st.kv_mode == 1;
                     let stage_pools = TkP2AttnPools {
                         k_pool: m.stage.k_pool,
@@ -3102,14 +3130,50 @@ unsafe fn run_chunks(
                             return Err("prefill: NPU QSA q_proj finish failed".into());
                         }
                     }
-                    (f.split_q)(m.qf, m.q, t_n, cs);
-                    (f.rms_rows)(m.q, wqn.data.cast(), t_n * qh, hd, hd, eps, cs);
-                    (f.rope)(m.q, t_n, qh, hd, qh * hd, p0, cs);
+                    if qsa_fuse_nr() {
+                        // qf [T, 24, 512] (q | gate): the split's row mapping rides in the strides (head stride 512
+                        // in, 256 out), and qf keeps the gate half that gate_attn reads later
+                        (f.rms_rope_rows)(
+                            m.qf.cast(),
+                            qh * 512,
+                            512,
+                            m.q,
+                            qh * hd,
+                            wqn.data.cast(),
+                            t_n,
+                            qh,
+                            hd,
+                            eps,
+                            p0,
+                            cs,
+                        );
+                    } else {
+                        (f.split_q)(m.qf, m.q, t_n, cs);
+                        (f.rms_rows)(m.q, wqn.data.cast(), t_n * qh, hd, hd, eps, cs);
+                        (f.rope)(m.q, t_n, qh, hd, qh * hd, p0, cs);
+                    }
                     if st.kv_rot != 0 {
                         (f.fwht256)(m.q, t_n * qh, cs);
                     }
-                    (f.rms_rows)(m.q_idx, wiqn.data.cast(), t_n * idxh, idxd, idxd, eps, cs);
-                    (f.rope)(m.q_idx, t_n, idxh, idxd, idxh * idxd, p0, cs);
+                    if qsa_fuse_nr() {
+                        (f.rms_rope_rows)(
+                            m.q_idx.cast(),
+                            idxh * idxd,
+                            idxd,
+                            m.q_idx,
+                            idxh * idxd,
+                            wiqn.data.cast(),
+                            t_n,
+                            idxh,
+                            idxd,
+                            eps,
+                            p0,
+                            cs,
+                        );
+                    } else {
+                        (f.rms_rows)(m.q_idx, wiqn.data.cast(), t_n * idxh, idxd, idxd, eps, cs);
+                        (f.rope)(m.q_idx, t_n, idxh, idxd, idxh * idxd, p0, cs);
+                    }
                     c.pt.mark(PF_QSA_IDX, cs);
                     let mut eb = [0 as c_char; 512];
                     if !e.indexer_per_token {
@@ -3488,6 +3552,12 @@ unsafe fn run_chunks(
                         (use_mmq || fused_only) && stream_all && native && fm.native_supported != 0;
                     let fused_l =
                         (use_mmq && stream_all && !native && (f.fused_enabled)() != 0) || fused_nat;
+                    // STRATA_PF_DM16: ask the w16 down for FP16 rows (they need the 16-byte alignment that the
+                    // float4 combine views require) and track whether the layer's batches actually delivered them
+                    let dm16_want = fused_nat
+                        && e.pf_dm16
+                        && (m.dm as usize | m.shared as usize | m.bo as usize) & 15 == 0;
+                    let mut dm16_used = dm16_want;
                     if !fused_l && m.fused_bufs != 0 && t_n >= m.stream_all_min {
                         return Err(format!(
                             "prefill: the fused layout's MoE buffers are too small for layer {l}'s expert path at a chunk of {t_n} tokens"
@@ -3559,8 +3629,12 @@ unsafe fn run_chunks(
                                 m.src_dev,
                                 m.h.cast(),
                                 m.dm,
+                                dm16_want as i32,
                                 cs,
                             );
+                            if (f.fused_dm_f16_used)() == 0 {
+                                dm16_used = false;
+                            }
                             for kk in k0..k {
                                 (f.event_record)(*m.used.add(kk % ring), cs);
                                 atomic_i32(m.used_of.add(kk % ring))
@@ -3653,13 +3727,27 @@ unsafe fn run_chunks(
                     };
                     // the combine waits for the write below when the two can share one launch
                     fold_pending = e.moe_fold
+                        && !dm16_used
                         && row_sd.is_null()
                         && dump_dir.is_none()
                         && (m.dm as usize | m.shared as usize) & 15 == 0;
                     if !fold_pending {
-                        (f.moe_combine)(
-                            m.dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, t_n, cs, row_sd,
-                        );
+                        if dm16_used {
+                            (f.moe_combine16)(
+                                m.dm.cast(),
+                                m.slot_dev,
+                                m.w,
+                                m.shared,
+                                m.sg,
+                                m.bo,
+                                t_n,
+                                cs,
+                            );
+                        } else {
+                            (f.moe_combine)(
+                                m.dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, t_n, cs, row_sd,
+                            );
+                        }
                     }
                 }
                 // ---- the hyper-connection write, fused with the next half's norm where it can be
@@ -4975,16 +5063,33 @@ unsafe fn draft_kv(
         // K and V into the drafter's cache, as the prompt path's QSA layers append theirs
         proj(mixed, mixed_h, info.w_k, kc, nb, kv, nn, 0);
         proj(mixed, mixed_h, info.w_v, vc, nb, kv, nn, 0);
-        (f.rms_rows)(
-            kc,
-            info.w_kn,
-            nb * m.n_head_kv,
-            m.head_dim,
-            m.head_dim,
-            eps,
-            cs,
-        );
-        (f.rope)(kc, nb, m.n_head_kv, m.head_dim, kv, c0, cs);
+        if qsa_fuse_nr() {
+            (f.rms_rope_rows)(
+                kc.cast(),
+                kv,
+                m.head_dim,
+                kc,
+                kv,
+                info.w_kn,
+                nb,
+                m.n_head_kv,
+                m.head_dim,
+                eps,
+                c0,
+                cs,
+            );
+        } else {
+            (f.rms_rows)(
+                kc,
+                info.w_kn,
+                nb * m.n_head_kv,
+                m.head_dim,
+                m.head_dim,
+                eps,
+                cs,
+            );
+            (f.rope)(kc, nb, m.n_head_kv, m.head_dim, kv, c0, cs);
+        }
         if st.kv_rot != 0 {
             (f.fwht256)(kc, nb * m.n_head_kv, cs);
             (f.fwht256)(vc, nb * m.n_head_kv, cs);

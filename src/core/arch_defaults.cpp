@@ -55,6 +55,10 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         {"STRATA_QFUSE", "1"},           // activation q8_1 images written by their producers (S26)
         {"STRATA_PLE_BATCH", "1"},       // the verify window's PLE key / value projections at once (S25)
         {"STRATA_SH_STREAM", "1"},       // the shared expert on its own stream: decode +1.8% / +6.7% (UD-Q4_K_XL) (140-m)
+        // upstream 6e31946cb (STRIX-FIT round 0215): the w16 expert kernels' down rows go to the combine as FP16
+        // (half the bytes written there and read in moe_combine16). 8K prompt pairs, same engine: IQ3_S x1.022,
+        // UD-IQ4_XS x1.026; the first-token KL is 1e-4 at 8K. STRATA_PF_DM16=0 turns it off.
+        {"STRATA_PF_DM16", "1"},
     };
     return t;
 }

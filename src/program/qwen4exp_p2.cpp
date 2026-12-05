@@ -399,6 +399,11 @@ void tk_qwen4exp_p2_rope(float* x, int64_t t, int64_t heads, int64_t dim, int64_
     pf::rope(x, t, heads, dim, ld, pos0, sk::rope_scaling(), stream);
 }
 void tk_qwen4exp_p2_split_q(const float* q_full, float* q, int64_t t, void* stream) { pf::split_q(q_full, q, t, stream); }
+void tk_qwen4exp_p2_rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts,
+                                  const float* w, int64_t t, int64_t heads, int64_t dim, float eps, int64_t pos0,
+                                  void* stream) {
+    pf::rms_rope_rows(in, in_ts, in_hs, out, out_ts, w, t, heads, dim, eps, pos0, sk::rope_scaling(), stream);
+}
 void tk_qwen4exp_p2_gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t t, void* stream,
                               int64_t ld16) {
     pf::gate_attn(attn, q_full, out16, t, stream, ld16);
@@ -530,6 +535,10 @@ void tk_qwen4exp_p2_moe_combine(const float* d, const int32_t* slot, const float
                                 const float* sg, float* bo, int64_t t, void* stream, const float* row_sd) {
     pf::moe_combine(d, slot, w, shared, sg, bo, t, stream, row_sd);
 }
+void tk_qwen4exp_p2_moe_combine16(const uint16_t* d16, const int32_t* slot, const float* w, const float* shared,
+                                  const float* sg, float* bo, int64_t t, void* stream) {
+    pf::moe_combine16(d16, slot, w, shared, sg, bo, t, stream);
+}
 int tk_qwen4exp_p2_expert_fmt(int64_t layer, tk_qwen4exp_p2_expert_fmt_t* out) {
     *out = tk_qwen4exp_p2_expert_fmt_t{};
     const sk::cpu::ExpertLayout& lay = sk::cpu::expert_layout();
@@ -569,7 +578,8 @@ void tk_qwen4exp_p2_fused_group(const int32_t* ids, int64_t n, int32_t k, int32_
 }
 void tk_qwen4exp_p2_fused_experts(int32_t native, const tk_qwen4exp_p2_expert_fmt_t* fmt, int32_t e0, int32_t e1,
                                   const uint8_t* const* blobs, int32_t n_expert, int64_t n, const void* scratch,
-                                  const void* xa, const int32_t* src, void* ha, float* dm, void* stream) {
+                                  const void* xa, const int32_t* src, void* ha, float* dm, int32_t want_dm16,
+                                  void* stream) {
     pf::fused::Batch b;
     b.e0 = e0;
     b.e1 = e1;
@@ -577,11 +587,14 @@ void tk_qwen4exp_p2_fused_experts(int32_t native, const tk_qwen4exp_p2_expert_fm
     if (native) {
         const pf::fused::NativeGeom ng{fmt->gu_type, fmt->d_type, (size_t) fmt->gu_row, (size_t) fmt->d_row,
                                        (size_t) fmt->up_off, (size_t) fmt->down_off};
+        pf::fused::want_dm_f16(want_dm16 != 0);   // STRATA_PF_DM16: ask for FP16 down rows (dm_f16_used reports)
         pf::fused::experts_native(b, ng, n_expert, n, scratch, xa, src, ha, dm, stream);
     } else {
+        pf::fused::want_dm_f16(false);
         pf::fused::experts(b, n_expert, n, scratch, xa, src, ha, dm, stream);
     }
 }
+int tk_qwen4exp_p2_fused_dm_f16_used(void) { return pf::fused::dm_f16_used() ? 1 : 0; }
 int32_t tk_qwen4exp_p2_fused_max_batch(void) { return pf::fused::kMaxBatch; }
 uint64_t tk_qwen4exp_p2_mmq_matrix_bytes(int32_t type, int64_t rows, int64_t cols) {
     return pf::mmq::matrix_bytes(type, rows, cols);

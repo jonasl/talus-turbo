@@ -1149,6 +1149,14 @@ bool launch70(const float*, const QsaAttnPools&, const int32_t*, const int32_t*,
 #define STRATA_PA_WMMA 0
 #define STRATA_PA_GFX11 0
 #endif
+// STRATA_PA_RPF (default on; =0 the previous issue order, upstream 2970fe74a's read-ahead for this loop shape):
+// the page-table read of chunk ci + 2 is issued at the head of chunk ci, ahead of its compute, instead of after
+// the chunk's softmax barrier.  The kernel takes it as an argument (rpf): it only moves a load, and the arithmetic,
+// its order and the output bits are the same either way.
+inline bool pa_rpf() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_PA_RPF"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
 #if STRATA_PA_GFX11
 constexpr int PA_KL = 16;
 #define PA_KOFF(half) 0
@@ -1459,10 +1467,23 @@ __device__ __forceinline__ void pa_share(wh8 own, int half, wh8& f0, wh8& f1) {
     f1 = __builtin_bit_cast(wh8, b);
 }
 __device__ __forceinline__ float pa_swapf(float x) { return __builtin_bit_cast(float, pa_swap(__builtin_bit_cast(uint32_t, x))); }
-template <bool SPLIT>
+// an all-zero FP16 WMMA fragment (TRIM: the padded rows' A operand)
+__device__ __forceinline__ wh8 pa_wh8_zero() {
+    wh8 z;
+#pragma unroll
+    for (int i = 0; i < PA_KL; ++i) z[i] = (_Float16) 0.0f;
+    return z;
+}
+// TRIM (STRATA_PA_TRIM, default on; upstream 2970fe74a's LDS level applied to this pipelined kernel): the score and
+// probability buffers hold the G = 12 real query rows instead of 16. The WMMA's rows 12..15 are zero queries whose
+// scores nothing reads: the q loader fills them with zeros, the epilogue skips them (row < G), and the fourth wave
+// of the online softmax has only of them and passes. part / ph go 16 -> 12 rows (LDS 20,176 -> 15,312 B a block),
+// which lifts the kernel's occupancy where LDS, not VGPRs, is the limit. The surviving rows see the same values in
+// the same order: bitwise the same output.
+template <bool SPLIT, bool TRIM>
 struct alignas(16) SmemPipe {
-    float part[4][16][36];                  // q.k per dim group (row stride 36: 16-byte aligned float4 reads)
-    _Float16 ph[SPLIT ? 2 : 1][4][16][40];  // p * (vs * vup) in FP16 per (hi/lo, group, row, cell)
+    float part[4][TRIM ? G : 16][36];         // q.k per dim group (row stride 36: 16-byte aligned float4 reads)
+    _Float16 ph[SPLIT ? 2 : 1][4][TRIM ? G : 16][40];  // p * (vs * vup) in FP16 per (hi/lo, group, row, cell)
     float vsv[4][WCH];                      // vs * vup per (group, cell)
     float qmax[4];
     float alpha[16];
@@ -1479,16 +1500,20 @@ struct alignas(16) SmemPipe {
 // and 32 fewer VGPRs. The WMMA operands are the same bits and each output element's WMMA order is unchanged. Rows < 0
 // (masked cells) read 0 through the buffers' bounds check (a negative row is a huge unsigned offset), and the page
 // size (a power of two: the launcher checks) is a shift.
-template <bool SPLIT, bool GATE, bool SHARE, bool K8V4 = false>
+// TRIM (STRATA_PA_TRIM, default on): SmemPipe holds the 12 real head rows; the softmax passes on rows 12..15 (the
+// whole fourth wave, so the shuffles stay uniform), the q.k stage skips their partial writes, and p.v's A-fragment
+// reads of those rows pick zeros. The kept rows' arithmetic and order are untouched: the same output bits.
+template <bool SPLIT, bool GATE, bool SHARE, bool K8V4 = false, bool TRIM = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                         const int32_t* __restrict__ ids,
                                                                         const int32_t* __restrict__ steps,
                                                                         int n_kv_heads, int page_size, float scale_log2,
                                                                         float* __restrict__ attn, int cap,
                                                                         const float* __restrict__ qf,
-                                                                        uint16_t* __restrict__ o16, int64_t ld16) {
+                                                                        uint16_t* __restrict__ o16, int64_t ld16,
+                                                                        bool rpf) {
 #if STRATA_PA_WMMA && STRATA_PA_GFX11
-    __shared__ SmemPipe<SPLIT> S;
+    __shared__ SmemPipe<SPLIT, TRIM> S;
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     if constexpr (GATE) {
@@ -1685,7 +1710,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
     for (int j = 0; j < 4; ++j) acc[j] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     for (int ci = 0; ci < n_chunks; ++ci) {
-        const int id_nn = load_id(ci + 2);   // two chunks ahead: its page is read after the softmax
+        const int id_nn = load_id(ci + 2);   // two chunks ahead; PA_RPF: its page reads here, before the compute
+        int pg_nn;
+        if (rpf) pg_nn = load_page(id_nn);
         // this wave's V scale over the chunk (as the old kernel's p.v step forms it) and vs * vup per cell
         float vmax = 0.0f;
         float vup = 0.0f, vdown = 0.0f;
@@ -1721,6 +1748,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
             const float ks0 = half ? kso : ksc[0], ks1 = half ? ksc[0] : kso;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
+                // TRIM: the WMMA's rows 12..15 are zero queries' - a constant-false guard per (i, half), no store
+                if (TRIM && PA_ROW(i, half) >= G) continue;
                 S.part[warp][PA_ROW(i, half)][col] = s0[i] * ks0;
                 S.part[warp][PA_ROW(i, half)][16 + col] = s1[i] * ks1;
             }
@@ -1735,7 +1764,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
                 if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
             }
 #pragma unroll
-            for (int i = 0; i < 8; ++i) S.part[warp][PA_ROW(i, half)][nt * 16 + col] = s[i] * ksc[nt];
+            for (int i = 0; i < 8; ++i) {
+                if (TRIM && PA_ROW(i, half) >= G) continue;
+                S.part[warp][PA_ROW(i, half)][nt * 16 + col] = s[i] * ksc[nt];
+            }
         }
         // next chunk: rows (its page was read a chunk ago), V scale and K fragments
         const int row_n = mk_row(id_n, pg_n);
@@ -1743,8 +1775,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
         load_k(row_n);
         __syncthreads();
         // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread; then p * (vs * vup) per
-        // group in FP16 (hi, and lo when SPLIT), as the old kernel's p.v step forms them
-        {
+        // group in FP16 (hi, and lo when SPLIT), as the old kernel's p.v step forms them.
+        // TRIM: threads on the padded rows 12..15 (a whole wave, so every shuffle stays uniform) pass
+        if (!TRIM || t < G * 8) {
             const int r = t >> 3, sub = t & 7;
             const float4 p0 = *reinterpret_cast<const float4*>(&S.part[0][r][sub * 4]);
             const float4 p1 = *reinterpret_cast<const float4*>(&S.part[1][r][sub * 4]);
@@ -1805,7 +1838,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
             }
         }
         __syncthreads();
-        const int pg_nn = load_page(id_nn);
+        if (!rpf) pg_nn = load_page(id_nn);   // STRATA_PA_RPF=0: the page read after the softmax barrier
         // p.v over this wave's 64 dims: tile j column col = dim dim0 + 4*col + j, 2 k-steps of 16 cells
         {
             wf8 tmp[4];
@@ -1827,13 +1860,16 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
                     }
                     return b;
                 };
+                // TRIM: rows 12..15 of the trimmed ph hold no data; their lanes take zero A fragments (the
+                // WMMA's rows are independent, and the epilogue drops those outputs)
+                const wh8 zero_h = pa_wh8_zero();
                 if constexpr (SHARE) {
-                    const wh8 ah0 = *reinterpret_cast<const wh8*>(&S.ph[0][0][col][0]);
-                    const wh8 ah1 = *reinterpret_cast<const wh8*>(&S.ph[0][0][col][16]);
+                    const wh8 ah0 = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[0][0][col][0]) : zero_h;
+                    const wh8 ah1 = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[0][0][col][16]) : zero_h;
                     wh8 al0, al1;
                     if constexpr (SPLIT) {
-                        al0 = *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][0][col][0]);
-                        al1 = *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][0][col][16]);
+                        al0 = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][0][col][0]) : zero_h;
+                        al1 = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][0][col][16]) : zero_h;
                     }
                     auto pv_tile = [&](wf8& tj, wh8 own) {
                         wh8 b0, b1;
@@ -1850,9 +1886,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
                 } else {
 #pragma unroll
                     for (int ks = 0; ks < 2; ++ks) {
-                        const wh8 ah = *reinterpret_cast<const wh8*>(&S.ph[0][0][col][ks * 16]);
+                        // TRIM: the padded rows' lanes take zero A fragments (see the SHARE path)
+                        const wh8 zero_h = pa_wh8_zero();
+                        const wh8 ah = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[0][0][col][ks * 16]) : zero_h;
                         wh8 al;
-                        if constexpr (SPLIT) al = *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][0][col][ks * 16]);
+                        if constexpr (SPLIT) al = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][0][col][ks * 16]) : zero_h;
                         const uint32_t* d = vd + ks * 16;
                         const float* sc = ds + ks * 16;
                         wh8 b;
@@ -1871,12 +1909,14 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
                     }
                 }
             } else if constexpr (SHARE) {
-                const wh8 ah0 = *reinterpret_cast<const wh8*>(&S.ph[0][warp][col][0]);
-                const wh8 ah1 = *reinterpret_cast<const wh8*>(&S.ph[0][warp][col][16]);
+                // TRIM: the padded rows' lanes take zero A fragments (see the K8V4 path)
+                const wh8 zero_h = pa_wh8_zero();
+                const wh8 ah0 = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[0][warp][col][0]) : zero_h;
+                const wh8 ah1 = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[0][warp][col][16]) : zero_h;
                 wh8 al0, al1;
                 if constexpr (SPLIT) {
-                    al0 = *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][warp][col][0]);
-                    al1 = *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][warp][col][16]);
+                    al0 = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][warp][col][0]) : zero_h;
+                    al1 = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][warp][col][16]) : zero_h;
                 }
                 auto pv_tile = [&](wf8& tj, wh8 own) {
                     wh8 b0, b1;
@@ -1893,9 +1933,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
             } else
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
-                const wh8 ah = *reinterpret_cast<const wh8*>(&S.ph[0][warp][col][ks * 16]);
+                // TRIM: the padded rows' lanes take zero A fragments (see the K8V4 path)
+                const wh8 zero_h = pa_wh8_zero();
+                const wh8 ah = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[0][warp][col][ks * 16]) : zero_h;
                 wh8 al;
-                if constexpr (SPLIT) al = *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][warp][col][ks * 16]);
+                if constexpr (SPLIT) al = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][warp][col][ks * 16]) : zero_h;
                 const uint32_t* d = vd + ks * 16;
                 wh8 b;
                 b = pa_v16_to_h<0>(d);
@@ -1913,7 +1955,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
             }
             float a[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) a[i] = S.alpha[PA_ROW(i, half)];
+            for (int i = 0; i < 8; ++i) {
+                // TRIM: rows 12..15 never take part in the softmax; keep their scale 0 so the discarded
+                // accumulator lanes stay finite rather than carrying an uninitialized LDS word
+                const int r = PA_ROW(i, half);
+                a[i] = !TRIM || r < G ? S.alpha[r] : 0.0f;
+            }
 #pragma unroll
             for (int j = 0; j < 4; ++j)
 #pragma unroll
@@ -2027,8 +2074,19 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         const float* gq = o16 ? qf + q0 * s.n_head * 2 * HD : nullptr;
         uint16_t* oo = o16 ? o16 + q0 * ld16 : nullptr;
         const bool k8v4 = (pools.v_q4 != nullptr && pools.v_q == nullptr);
-#define PA_LAUNCH_PIPE(SP, GT, SH) prompt_attn_wmma_pipe_kernel<SP, GT, SH, false><<<grid, THREADS, 0, st>>>(qq, pools, ii, ss, kvn, pl, scale_log2, at, ic, gq, oo, ld16)
-#define PA_LAUNCH_K8V4(SP, SH) prompt_attn_wmma_pipe_kernel<SP, false, SH, true><<<grid, THREADS, 0, st>>>(qq, pools, ii, ss, kvn, pl, scale_log2, at, ic, nullptr, nullptr, 0)
+        // STRATA_PA_TRIM (default on; =0 the 16-row buffers): the trimmed kernel keeps 12 rows of part / ph in LDS
+        static const bool pa_trim = [] { const char* e = std::getenv("STRATA_PA_TRIM"); return e == nullptr || e[0] != '0'; }();
+        const bool rpf = pa_rpf();
+#define PA_PIPE_ARGS qq, pools, ii, ss, kvn, pl, scale_log2, at, ic, gq, oo, ld16, rpf
+#define PA_K8V4_ARGS qq, pools, ii, ss, kvn, pl, scale_log2, at, ic, nullptr, nullptr, 0, rpf
+#define PA_LAUNCH_PIPE(SP, GT, SH) do { \
+        if (pa_trim) prompt_attn_wmma_pipe_kernel<SP, GT, SH, false, true><<<grid, THREADS, 0, st>>>(PA_PIPE_ARGS); \
+        else prompt_attn_wmma_pipe_kernel<SP, GT, SH, false, false><<<grid, THREADS, 0, st>>>(PA_PIPE_ARGS); \
+    } while (0)
+#define PA_LAUNCH_K8V4(SP, SH) do { \
+        if (pa_trim) prompt_attn_wmma_pipe_kernel<SP, false, SH, true, true><<<grid, THREADS, 0, st>>>(PA_K8V4_ARGS); \
+        else prompt_attn_wmma_pipe_kernel<SP, false, SH, true, false><<<grid, THREADS, 0, st>>>(PA_K8V4_ARGS); \
+    } while (0)
         // SPLIT keeps the unshared loads: the shared variant spills 45 VGPRs there and runs slower
         if (k8v4 && pipe == 2 && f) PA_LAUNCH_K8V4(false, true);
         else if (k8v4 && f) PA_LAUNCH_K8V4(false, false);

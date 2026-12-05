@@ -1866,6 +1866,7 @@ p2_ffi_table! {
     rms_rows: fn(Mf, Ef, i64, i64, i64, f32, Vp);
     rope: fn(Mf, i64, i64, i64, i64, i64, Vp);
     split_q: fn(Ef, Mf, i64, Vp);
+    rms_rope_rows: fn(Cvp, i64, i64, Mf, i64, Ef, i64, i64, i64, f32, i64, Vp);
     gate_attn: fn(Ef, Ef, Mh, i64, Vp, i64);
     fwht256: fn(Mf, i64, Vp);
     kv_stage_from_host: fn(Atp, Kvp, i32, i64, Shp, Vp);
@@ -1887,12 +1888,14 @@ p2_ffi_table! {
     copy_i32: fn(Mi, Ei, i64, Vp);
     gather_rows16: fn(Eh, Ei, Mh, i64, i64, Vp);
     moe_combine: fn(Ef, Ei, Ef, Ef, Ef, Mf, i64, Vp, Ef);
+    moe_combine16: fn(*const u16, Ei, Ef, Ef, Ef, Mf, i64, Vp);
     expert_fmt: fn(i64, *mut TkP2ExpertFmt) -> c_int;
     fused_native_supported: fn(i32, i32) -> c_int;
     fused_enabled: fn() -> c_int;
     fused_quantize_act: fn(Ef, i64, i64, Vp, Vp, i32);
     fused_group: fn(Ei, i64, i32, i32, Vp, Mi, Mi, Vp);
-    fused_experts: fn(i32, *const TkP2ExpertFmt, i32, i32, *const *const u8, i32, i64, Cvp, Cvp, Ei, Vp, Mf, Vp);
+    fused_experts: fn(i32, *const TkP2ExpertFmt, i32, i32, *const *const u8, i32, i64, Cvp, Cvp, Ei, Vp, Mf, i32, Vp);
+    fused_dm_f16_used: fn() -> c_int;
     fused_max_batch: fn() -> i32;
     mmq_matrix_bytes: fn(i32, i64, i64) -> u64;
     mmq_fp4_activations: fn(i32) -> c_int;

@@ -1029,6 +1029,18 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
                         for (int i = 0; i < 8; ++i) d16[2 * i] = (_Float16) acc[a][t][i];
                         continue;
                     }
+                    if (!MQ && mq.dst16) {
+                        // STRATA_PF_DM16 (upstream 6e31946cb): the down rows go out as FP16 (saturated at +-65504,
+                        // 2,560 halves a row, the same offsets in half units) for moe_combine16 - half the bytes
+                        // written here and read there
+                        _Float16* d16 = (_Float16*) dm + (size_t) (row0 + r) * 2560 + fb * WROWS + wv * 32 + 16 * a + hi;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float v = acc[a][t][i];
+                            d16[2 * i] = (_Float16) (v > 65504.0f ? 65504.0f : (v < -65504.0f ? -65504.0f : v));
+                        }
+                        continue;
+                    }
                     float* d = MQ ? mq.dst + (int64_t) (mq.ids ? mq.ids[row0 + r] : row0 + r) * mq.ldd + fb * WROWS + wv * 32 + 16 * a + hi
                                   : dm + (size_t) (row0 + r) * 2560 + fb * WROWS + wv * 32 + 16 * a + hi;
 #pragma unroll
@@ -1072,7 +1084,7 @@ bool w16_enabled(int gu_type, int d_type) {
 }
 
 bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                        const int32_t* src, void* ha, float* dm, void* stream, int phase, bool force) {
+                        const int32_t* src, void* ha, float* dm, void* stream, int phase, bool force, bool d16) {
     if (!(force || w16_enabled(g.gu_type, g.d_type)) || g.gu_type != T_IQ3_S || g.d_type != T_IQ4_NL) return false;
     if (b.e1 <= b.e0 || n <= 0) return true;
     const talus::prefill::TpTune& tu = talus::prefill::tp_tune_current();
@@ -1113,8 +1125,10 @@ bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64
     const int w16v = g_w16v;
     const uint8_t* xa8 = (const uint8_t*) xa;
     uint8_t* ha8 = (uint8_t*) ha;
+    MqArgs mq_d;   // STRATA_PF_DM16: dst16 routes the down rows out as FP16 (the store's native branch)
+    mq_d.dst16 = d16 ? 1 : 0;
 #define W16_GU(BM, H, DG) w16_kernel<T_IQ3_S, true, BM, H, DG><<<g_gu, 256, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr, MqArgs{})
-#define W16_D(BM, H, DG) w16_kernel<T_IQ4_NL, false, BM, H, DG><<<g_d, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{})
+#define W16_D(BM, H, DG) w16_kernel<T_IQ4_NL, false, BM, H, DG><<<g_d, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, mq_d)
     if (diag == 1 || diag == 2) {
         if (phase != 2) { if (diag == 1) W16_GU(128, true, 1); else W16_GU(128, true, 2); }
         if (phase != 1) { if (diag == 1) W16_D(128, true, 1); else W16_D(128, true, 2); }
@@ -1123,7 +1137,7 @@ bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64
         if (phase != 1) { if (bm_d == 128) W16_D(128, false, 0); else W16_D(64, false, 0); }
     } else if (w16v != 0) {
 #define W16_GUV(BM, VV) w16_kernel<T_IQ3_S, true, BM, true, 0, false, false, false, VV><<<g_gu, 256, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr, MqArgs{})
-#define W16_DV(BM, VV) w16_kernel<T_IQ4_NL, false, BM, true, 0, false, false, false, VV><<<g_d, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{})
+#define W16_DV(BM, VV) w16_kernel<T_IQ4_NL, false, BM, true, 0, false, false, false, VV><<<g_d, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, mq_d)
 #define W16_GUB(VV) { if (bm_gu == 128) W16_GUV(128, VV); else W16_GUV(64, VV); }
 #define W16_DB(VV) { if (bm_d == 128) W16_DV(128, VV); else W16_DV(64, VV); }
         if (phase != 2) switch (w16v) {

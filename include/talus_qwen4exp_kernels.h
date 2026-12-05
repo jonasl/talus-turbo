@@ -1862,6 +1862,11 @@ void tk_qwen4exp_p2_rms_rows(float* x, const float* w, int64_t rows, int64_t col
                              void* stream);
 void tk_qwen4exp_p2_rope(float* x, int64_t t, int64_t heads, int64_t dim, int64_t ld, int64_t pos0, void* stream);
 void tk_qwen4exp_p2_split_q(const float* q_full, float* q, int64_t t, void* stream);
+/* rms_rows + rope (and the query split's row mapping) in one pass: in[t * in_ts + h * in_hs + d] ->
+   out[t * out_ts + h * dim + d]; in == out is allowed. 64 <= dim <= 256, first 64 dims rotated. */
+void tk_qwen4exp_p2_rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts,
+                                  const float* w, int64_t t, int64_t heads, int64_t dim, float eps, int64_t pos0,
+                                  void* stream);
 void tk_qwen4exp_p2_gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t t, void* stream,
                               int64_t ld16);
 void tk_qwen4exp_p2_fwht256(float* x, int64_t rows, void* stream);
@@ -1915,6 +1920,11 @@ void tk_qwen4exp_p2_gather_rows16(const uint16_t* x16, const int32_t* src, uint1
                                   void* stream);
 void tk_qwen4exp_p2_moe_combine(const float* d, const int32_t* slot, const float* w, const float* shared,
                                 const float* sg, float* bo, int64_t t, void* stream, const float* row_sd);
+/* the moe_combine over FP16 down rows (tk_qwen4exp_p2_fused_dm_f16_used() == 1 after the experts); shared and bo
+   16-byte aligned */
+void tk_qwen4exp_p2_moe_combine16(const uint16_t* d16, const int32_t* slot, const float* w, const float* shared,
+                                  const float* sg, float* bo, int64_t t, void* stream);
+int tk_qwen4exp_p2_fused_dm_f16_used(void);
 int tk_qwen4exp_p2_expert_fmt(int64_t layer, tk_qwen4exp_p2_expert_fmt_t* out);
 int tk_qwen4exp_p2_fused_native_supported(int32_t gu_type, int32_t d_type);
 int tk_qwen4exp_p2_fused_enabled(void);
@@ -1926,7 +1936,7 @@ void tk_qwen4exp_p2_fused_group(const int32_t* ids, int64_t n, int32_t k, int32_
 /// [e0, e1) whose blobs are `blobs[0 .. e1 - e0)`
 void tk_qwen4exp_p2_fused_experts(int32_t native, const tk_qwen4exp_p2_expert_fmt_t* fmt, int32_t e0, int32_t e1,
                                   const uint8_t* const* blobs, int32_t n_expert, int64_t n, const void* scratch,
-                                  const void* xa, const int32_t* src, void* ha, float* dm, void* stream);
+                                  const void* xa, const int32_t* src, void* ha, float* dm, int32_t want_dm16, void* stream);
 int32_t tk_qwen4exp_p2_fused_max_batch(void);
 uint64_t tk_qwen4exp_p2_mmq_matrix_bytes(int32_t type, int64_t rows, int64_t cols);
 int tk_qwen4exp_p2_mmq_fp4_activations(int32_t type);

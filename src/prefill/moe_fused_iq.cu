@@ -1206,8 +1206,15 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
     ck(cudaGetLastError(), "quantize_act_native");
 }
 
+// STRATA_PF_DM16 (upstream 6e31946cb): the prompt path asks per call; dm_f16_used() reports what the last
+// experts_native call wrote to dm (FP16 rows only when the w16 down ran with the request)
+static bool g_dm16_want = false, g_dm16_used = false;
+void want_dm_f16(bool on) { g_dm16_want = on; }
+bool dm_f16_used() { return g_dm16_used; }
+
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
+    g_dm16_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
     if (!d.ok || !gu_covered(g.gu_type) || !d_covered(g.d_type)) {
@@ -1218,7 +1225,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
 #if defined(__HIPCC__)
     // STRATA_PF_W16=1: the bf16 kernels where covered (moe_w16.hpp)
-    if (experts_native_w16(b, g, n_expert, n, scratch, xa, src, ha, dm, stream)) return;
+    if (experts_native_w16(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, 0, false, g_dm16_want)) {
+        g_dm16_used = g_dm16_want;   // the down rows went out as FP16 (moe_combine16 reads them)
+        return;
+    }
     {
         const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
         // W (X1): LDS alias of the H tile + waves_per_eu(8) (192 VGPRs) + 4 blocks per WGP, only for the types whose

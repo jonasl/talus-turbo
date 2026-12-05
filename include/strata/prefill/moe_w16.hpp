@@ -20,9 +20,11 @@ bool w16_enabled(int gu_type, int d_type);
 
 /// experts_native's products on the bf16 kernels; false (nothing launched) when not covered.  phase: 0 both, 1 gate/up
 /// (+ SwiGLU + H) only, 2 down only (talus-pf-bench).  force: ignore STRATA_PF_W16 (talus-pf-bench).
+/// d16 (STRATA_PF_DM16): the down rows go to `dm` as FP16 (2,560 halves a row, saturated at +-65504) for
+/// moe_combine16 instead of FP32; only honoured when the w16 kernels actually run (fused::dm_f16_used()).
 bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch,
                         const void* xa, const int32_t* src, void* ha, float* dm, void* stream, int phase = 0,
-                        bool force = false);
+                        bool force = false, bool d16 = false);
 
 /// talus-pf-bench: the w16 kernel variant (TALUS_PF_W16_V), switched in-process for interleaved A/Bs.
 void w16_bench_set_v(int v);

@@ -273,6 +273,7 @@ from `TALUS_API_KEY` (or `TALUS_API_KEY_FILE`); run them from another machine, o
      logits dumped on the original FP8 weights and the quant lineage (GLM-5.3-Flash), or teacher-forced
      full logits (`--dump-full-logits`) at 2K and 32K, scored as KL(reference || build) against the reference build with
      numerics switches off (MiMo-V2.6-Flash and Laguna-S-2.1).
+The Flash-Next numerics switches the gates exercise bisect one by one: `STRATA_PA_TRIM=0` and `STRATA_PA_RPF=0` for the prompt attention's trimmed partial allocation and its hoisted page reads, `STRATA_QSA_FUSE_NR=0` for the fused rms_norm+rope kernel, and `STRATA_PF_DM16=0` for the FP16 MoE down-rows, the one switch in the set that changes rounding (it is on in the `gfx1151` defaults but needs its literal value `1`). `gr_upmix`'s 16-wave blocks carry no switch because they are bit-exact. The kernels that stand behind them have their own tests: `qsa_k8v4_wmma_test` and `talus-attn-bench` for the prompt attention, `talus-pf-bench` for the prompt GEMMs and the fused rows, and `STRATA_PREFILL_TIMING=1` names the phase whose cost moved.
 4. Compare cell by cell with the noise bands above. Compare `tg` cells across engines only on multi-prompt
    aggregates with the same prompts, and only on the same machine.
 
