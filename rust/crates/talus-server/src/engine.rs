@@ -2950,8 +2950,10 @@ impl EngineBus {
                     if s < inner.nslots {
                         let st = &mut inner.slot[s];
                         if head == "BT" || head == "BPT" {
-                            if let Some(rate) = st.prefill_sample() {
-                                st.last_prompt_tps = Some(rate);
+                            if st.prefilling {
+                                if let Some(rate) = st.prefill_sample() {
+                                    st.last_prompt_tps = Some(rate);
+                                }
                             }
                             st.prefilling = false;
                             if st.decode_started_at.is_none() {
@@ -3037,8 +3039,10 @@ impl EngineBus {
                             // Ownership (`st.busy` / `st.claimed`) stays with the
                             // request until `release_done_imgs` (or `finish_release`
                             // when releasing) consumes the `BDONE` from `q[s]`.
-                            if let Some(rate) = st.prefill_sample() {
-                                st.last_prompt_tps = Some(rate);
+                            if st.prefilling {
+                                if let Some(rate) = st.prefill_sample() {
+                                    st.last_prompt_tps = Some(rate);
+                                }
                             }
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
@@ -3059,8 +3063,10 @@ impl EngineBus {
                             // restore brought in. Record the ground truth of the totals
                             // only; ownership stays with `admit_slot_prefill` until
                             // `BPADMIT` settles the slot.
-                            if let Some(rate) = st.prefill_sample() {
-                                st.last_prompt_tps = Some(rate);
+                            if st.prefilling {
+                                if let Some(rate) = st.prefill_sample() {
+                                    st.last_prompt_tps = Some(rate);
+                                }
                             }
                             st.prefilling = false;
                             let f: Vec<&str> = line.split_whitespace().collect();

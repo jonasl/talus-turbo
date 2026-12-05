@@ -1239,6 +1239,40 @@ mod tests {
     }
 
     #[test]
+    fn a_decoding_leg_does_not_rewrite_its_own_prefill_history() {
+        // The held rate is a measurement of a finished phase, so the
+        // figure freezes when the phase does: a number that changes is
+        // being measured now, and nothing prefill-shaped runs during
+        // an answer.  The flip sites once filled the hold on every
+        // token line, which turned the held figure into a live divide
+        // of decode tokens by the stale prefill clock - a second
+        // decode rate wearing prefill's clothes, seen live as
+        // `prefill 28 t/s` chasing `decode 28.3 t/s` down a row.
+        let (bus, feeder) = EngineBus::manual(1);
+        assert_eq!(take_free(&bus), Some(0));
+        bus.mark_slot_active(0, 600);
+        feeder.push("BPP 0 400 600 12 4000");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        // A first token without a commit line leaves the prefill clock
+        // armed; the hold freezes at the flip all the same.
+        feeder.push("BPT 0 10");
+        let held = bus.slot_live_telemetry()[0].prompt_tps;
+        assert!(held.is_some(), "the flip stamps the figure once");
+
+        // Later tokens belong to the answer.  They may not touch it.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        feeder.push("BT 0 11");
+        feeder.push("BT 0 12");
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "decoding");
+        assert_eq!(
+            tele[0].prompt_tps, held,
+            "a held prefill figure is history, not a live gauge"
+        );
+    }
+
+    #[test]
     fn logprobs_requests_stay_off_the_slots() {
         // The mock gates like the stdio engine: `L` lines carry no slot number, so a request
         // that wants them never admits - and a batch script left waiting proves no slot ran.
