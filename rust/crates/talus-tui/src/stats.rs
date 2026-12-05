@@ -26,7 +26,22 @@ pub struct Request {
 /// never covered), so the rate is not shown rather than shown wrong. On this
 /// APU a full cold prefill runs at ~1,500 t/s and MTP-boosted decode peaks
 /// near 300 t/s.
-pub const MAX_PROMPT_TPS: f64 = 4000.0;
+// Two ceilings, two duties.  A DERIVED rate - history's token count
+// divided by history's stored milliseconds, the Recent table's raw
+// fields - is a claim about honest compute and stays bound to that
+// story: the 261,111 t/s figure was a chunk window missing the
+// queue that led to it, and no gauge ever showed it.  A MEASURED
+// figure, the gauge's own last reading held across the phase
+// boundary, answers to a different physics: a checkpoint restore
+// recounts a whole cached conversation through the very progress
+// lines the gauge divides, at replay speeds two orders of
+// magnitude above compute.  Held verbatim, replay is what the gauge
+// last showed; the wire's figures are the stream's own measurements
+// by construction (the clearing and the active-window rule see to
+// that), so a compute cap on them only strangles legitimate
+// history.  The measured bound sits an order past any replay seen.
+pub const MAX_PROMPT_TPS: f64 = 4_000.0;
+pub const MAX_REPLAY_PROMPT_TPS: f64 = 500_000.0;
 pub const MAX_DECODE_TPS: f64 = 1000.0;
 
 impl Request {
@@ -384,7 +399,7 @@ pub fn parse_status(v: &Value) -> Snapshot {
         let wire_prompt = slot_obj
             .and_then(|sv| sv.get("prompt_tps"))
             .and_then(Value::as_f64)
-            .filter(|v| *v > 0.0 && *v <= MAX_PROMPT_TPS);
+            .filter(|v| *v > 0.0 && *v <= MAX_REPLAY_PROMPT_TPS);
 
         // A slot's rates are its own measurements and nothing else. The
         // server sends a figure either while the phase that measured it runs
