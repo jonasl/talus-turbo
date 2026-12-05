@@ -3082,10 +3082,37 @@ impl EngineBus {
                                 (Some(n), Some(ms)) if ms > 50.0 && n > 0 => {
                                     Some(n as f64 * 1000.0 / ms)
                                 }
+                                // A checkpoint restore measures no
+                                // compute window at all - pf_ms is a
+                                // sum over chunk steps, and the restore
+                                // commits with none - so a reported
+                                // zero asks our own admit-to-commit
+                                // clock to divide the engine's count.
+                                // It is the same clock the gauge would
+                                // have ridden, over a window long
+                                // enough for the pane to have watched
+                                // the restore land.
+                                (Some(n), Some(0.0)) if n > 0 => {
+                                    st.prefill_started_at.and_then(|t| {
+                                        let secs = t.elapsed().as_secs_f64();
+                                        (secs > 0.05).then(|| n as f64 / secs)
+                                    })
+                                }
                                 _ => None,
                             };
                             if st.prefilling {
                                 if let Some(rate) = st.prefill_sample().or(ground) {
+                                    st.last_prompt_tps = Some(rate);
+                                }
+                            // The restore path speaks its first token
+                            // a breath before its commit line, so the
+                            // phase has already flipped by the time
+                            // the commit's figure could be trusted
+                            // with it.  A hold the gauge never filled
+                            // leaves room for the commit to fill it
+                            // alone; a sample that ran keeps it.
+                            } else if st.last_prompt_tps.is_none() {
+                                if let Some(rate) = ground {
                                     st.last_prompt_tps = Some(rate);
                                 }
                             }

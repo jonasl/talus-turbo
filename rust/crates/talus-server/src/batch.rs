@@ -1239,6 +1239,31 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_restore_holds_its_wall_window_after_an_early_flip() {
+        // The real restore wire speaks `BPT` a breath before `BPDONE`,
+        // so the phase is over - with the gauge still silent and
+        // pf_ms a measured nothing - before the commit line arrives.
+        // The hold must still materialise: the engine's count over
+        // the admit-to-commit wall, its zero window speaking for a
+        // restore that timed no chunks.
+        let (bus, feeder) = EngineBus::manual(1);
+        assert_eq!(take_free(&bus), Some(0));
+        bus.mark_slot_active(0, 170_000);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        feeder.push("BPT 0 712");
+        feeder.push("BPDONE 0 170000 0.0 0.0 stop 0 1 1");
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "decoding");
+        let held = tele[0]
+            .prompt_tps
+            .expect("the commit fills a hold the token line left empty");
+        assert!(
+            held > 100_000.0,
+            "a sub-second 170K restore reads replay-fast"
+        );
+    }
+
+    #[test]
     fn a_restore_prefill_holds_the_engine_own_commit_figure() {
         // A checkpoint restore commits atomically: no progress line ever
         // speaks, our clock gauge never runs, and a hold built solely from
