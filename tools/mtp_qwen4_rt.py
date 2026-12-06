@@ -81,6 +81,8 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--plus-one-norms", action="store_true",
                     help="GemmaRMSNorm weights are stored as w-1: add 1 before writing (the Flash-Next checkpoint's convention)")
+    ap.add_argument("--experts-format", choices=("q8_0", "q4_0", "q4_1", "q5_0", "q5_1"), default="q8_0",
+                    help="native expert quantization for experts.bin (default: q8_0; q4_0 halves draft bandwidth)")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -172,35 +174,52 @@ def main() -> int:
 
     dense_bytes = o.close()
 
-    # ---- routed experts: Q8_0 gate/up/down per expert -> the native [gate | up | down] blob
+    # ---- routed experts: gate/up/down per expert -> native [gate | up | down] blob
     gt, ut, dt = T["blk.40.ffn_gate_exps.weight"], T["blk.40.ffn_up_exps.weight"], T["blk.40.ffn_down_exps.weight"]
     for t, name in ((gt, "gate"), (ut, "up"), (dt, "down")):
         if int(t.tensor_type) != int(Q.Q8_0):
             raise SystemExit(f"{name} experts are {t.tensor_type}, not Q8_0")
     ne = int(gt.shape[2])
     h, ff = int(gt.shape[0]), int(gt.shape[1])
-    gu_row = (h // 32) * 34
-    d_row = (ff // 32) * 34
-    gbytes = np.ascontiguousarray(gt.data).reshape(ne, ff, gu_row)
-    ubytes = np.ascontiguousarray(ut.data).reshape(ne, ff, gu_row)
-    dbytes = np.ascontiguousarray(dt.data).reshape(ne, h, d_row)
+    src_gu_row = (h // 32) * 34
+    src_d_row = (ff // 32) * 34
+    gbytes = np.ascontiguousarray(gt.data).reshape(ne, ff, src_gu_row)
+    ubytes = np.ascontiguousarray(ut.data).reshape(ne, ff, src_gu_row)
+    dbytes = np.ascontiguousarray(dt.data).reshape(ne, h, src_d_row)
+
+    fmt_map = {
+        "q8_0": (Q.Q8_0, 34, "Q8_0"),
+        "q4_0": (Q.Q4_0, 18, "Q4_0"),
+        "q4_1": (Q.Q4_1, 20, "Q4_1"),
+        "q5_0": (Q.Q5_0, 22, "Q5_0"),
+        "q5_1": (Q.Q5_1, 24, "Q5_1"),
+    }
+    dst_q, bb, fmt_label = fmt_map[a.experts_format]
+    gu_row = (h // 32) * bb
+    d_row = (ff // 32) * bb
     blob = 2 * ff * gu_row + h * d_row
     with open(out / "experts.bin", "wb") as f:
-        for e in range(ne):
-            f.write(gbytes[e].tobytes())
-            f.write(ubytes[e].tobytes())
-            f.write(dbytes[e].tobytes())
+        if dst_q == Q.Q8_0:
+            for e in range(ne):
+                f.write(gbytes[e].tobytes())
+                f.write(ubytes[e].tobytes())
+                f.write(dbytes[e].tobytes())
+        else:
+            for e in range(ne):
+                for raw in (gbytes[e], ubytes[e], dbytes[e]):
+                    vals_f32 = gguf.quants.dequantize(raw.reshape(-1), Q.Q8_0).astype(np.float32)
+                    f.write(gguf.quants.quantize(vals_f32, dst_q).tobytes())
     (out / "experts.txt").write_text(
         "format native\n"
-        f"gu_type {int(Q.Q8_0)}\n"
-        f"d_type {int(Q.Q8_0)}\n"
+        f"gu_type {int(dst_q)}\n"
+        f"d_type {int(dst_q)}\n"
         f"n_expert {ne}\n"
         f"n_embd {h}\n"
         f"n_ff {ff}\n"
         f"blob_bytes {blob}\n",
         encoding="utf-8")
     print(f"wrote {out}: dense.bin {dense_bytes} B ({len(o.lines)} tensors), experts.bin {ne * blob} B "
-          f"({ne} x {blob} B Q8_0)")
+          f"({ne} x {blob} B {fmt_label})")
     return 0
 
 
