@@ -178,6 +178,14 @@ outlives its incident, promote it into one of those.
     re-shaping "by the meta shape" and transposing fabricates a cos≈0.02
     embedding-garbage verdict for every token.  Cross-check orientation
     against a known HF row before believing any dequantized-table claim.
+16. **A parity debug path needs its own parity proof before it may
+    instrument anything.**  `TALUS_GEMMA4_HOST_ATTN` claims FP32-oracle
+    attention yet diverges from the GPU kernel on single-token prefills,
+    where softmax over one key is the constant one — at t=1 the only
+    degrees of freedom are operand selection (V-pool choice, head
+    layout), so the disagreement indicts the oracle's own wiring and
+    every number measured through it is fiction until it is validated
+    against the kernel it exists to check.
 
 ## gemma4 quick facts (this tree)
 
@@ -187,6 +195,14 @@ outlives its incident, promote it into one of those.
   128 experts, ffn_expert 704, vocab 262144 (token_embd rows authoritative),
   tied head + tanh softcap 30, embedding pre-scale √2816 folded into Q8_0
   deltas (divide logits by it host-side before sampling).
+- UD-Q4_K_XL quantizes the 60 FFN expert tensors *only* (types Q4_K/Q5_K/
+  Q6_K family); attention, embeddings, and output ride the file as F16
+  (embeddings re-quantized engine-side to q8_0-prescaled; MMvQ activations
+  are q8_1-blocked per `native_quantize_q8_1_kernel`).  A Q8_K_XL twin
+  file exists alongside.
+- Memory discipline: the box co-hosts production qwen4 (~65 GiB) whose
+  watchdog `_exit(3)`s below ~8 GiB MemAvailable — any ≥40 GiB allocation
+  (HF oracles, Q8 loads) must self-gate on MemAvailable ≥ 66 GiB first.
 - p-RoPE, no cos/sin tables: engine uploads ω vectors only (global base 1e6 →
   64 of 256 pairs nonzero; SWA base 1e4 → fully populated). ω=0 ⇒ identity, so
   one kernel handles both layer classes; rotation via
@@ -276,6 +292,45 @@ ids clustering inside the reference's neighborhood — the difference between
 "a model" and "noise shaped like a model".
 
 ## Journal entries
+
+### 2026-12-05 (evening) — gemma4: the q4patch run killed production qwen4; quant-map audit says the residual is engine arithmetic, and the host-attn debug path is itself broken
+
+- **The incident**: `/tmp/opencode/hf_q4patch.py` (49 GiB bf16 model +
+  expert dequant transients) drove MemAvailable under the qwen4 server's
+  ~8 GiB watchdog threshold at 12:10:25; production `_exit(3)`'d.  The
+  discipline adopted in its place: every oracle-scale load is
+  self-gating — the successor script sleeps until MemAvailable ≥ 66 GiB
+  before allocating anything (codified in AGENTS.md).
+- **Quant map of UD-Q4_K_XL** (metadata audit, 658 tensors): only the 60
+  FFN expert tensors are quantized (types 7/12/13); attention, embeddings,
+  and the output projection ride the file as F16/F32.  The engine
+  re-quantizes the F16 embedding table to q8_0-prescaled on load, and
+  feeds every MMvQ a q8_1-quantized activation vector (`Q81Block`,
+  `native_quantize_q8_1_kernel`, amax/127 per block).
+- **Therefore the residual gap is arithmetic, not weights.**  Against
+  the q4-patched HF oracle the engine sits at logit cos 0.96–0.97 on all
+  quiet chat-prompt rows (6–10, 16–18, 22) — while the patch's own
+  deviation from bf16 there is only ~0.01.  Order-of-magnitude
+  attribution: per-projection activation-quant noise sub-percent × ~240
+  projections through a residual stream reproduces the observed
+  several-percent logit shift; that is the salad's engine-side share,
+  and its fix is a
+  precision knob (bf16 activations into MMvQ), a bandwidth dial on the
+  APU's hottest path.
+- **The `TALUS_GEMMA4_HOST_ATTN` debug path is broken, undiagnosed**: on
+  single-token prefills — where softmax over one key is the constant 1
+  and any attention must return the V row — it diverges from its own GPU
+  kernel (0.77 vs 0.98 against the oracle at row 0).  At t=1 the only
+  degrees of freedom are operand selection (V-pool choice, head layout),
+  so every attribution measured through it (this session's host-attn
+  table) is fiction.  Generalizes the session's lesson: a bring-up
+  *parity* path is a second implementation and needs its own parity
+  proof before it may serve as an instrument.
+- Acceptance enqueued (gated, unattended): q4-patched HF **greedy
+  generation** on both served prompts — coherent q4 greedy ⇒ the salad
+  is the engine's numerics to win; q4 greedy salad ⇒ the checkpoint
+  owns it and the fix is a better file.  Q8_K_XL ladder held for the
+  same memory window.
 
 ### 2026-12-05 — gemma4: the decode "drift" is prefill-phase; oracle self-noise floors settle chaos-vs-defect, and two token-class rows collapse outright
 

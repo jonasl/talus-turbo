@@ -21,5 +21,6 @@ Talus is a local LLM inference engine for AMD Strix Halo (`gfx1151`, RDNA 3.5 AP
 - Keep changes focused and preserve default numerical behavior unless explicitly gated and verified.
 - Run `./rust/ci.sh` and `python3 tools/check_claims.py check` before submitting changes.
 - Every performance or quality number in Markdown documentation must come from a verified release run via release placeholders in `docs/RESULTS.md` (`tools/check_claims.py`).
+- This box co-hosts production serving; the co-resident qwen4 server self-exits below ~8 GiB `MemAvailable`.  Any process allocating ≥40 GiB (HF torch oracles, large GGUF loads) must wait-gate on `MemAvailable` ≥ 66 GiB before allocating — check first, sleep-loop otherwise.
 - Never expose `talus-server` or `serve/server.py` beyond `127.0.0.1` without configuring `--api-key`.
 
