@@ -349,7 +349,17 @@ struct NpuGemm::Impl {
         bool has_bo{false};
         void* private_host{nullptr};
     };
-    std::vector<Buffer> buffers;
+    std::deque<Buffer> buffers;
+    mutable std::mutex buffers_mutex;
+
+    Buffer& Buf(int id) {
+        const std::lock_guard lock(buffers_mutex);
+        return buffers.at(static_cast<std::size_t>(id));
+    }
+    const Buffer& Buf(int id) const {
+        const std::lock_guard lock(buffers_mutex);
+        return buffers.at(static_cast<std::size_t>(id));
+    }
 
     hipStream_t stage_stream{nullptr};
     std::vector<hipEvent_t> event_pool;
@@ -429,7 +439,7 @@ struct NpuGemm::Impl {
                 }
             }
             new std::vector<xrt_abi::Pimpl>(std::move(abandoned));
-            new std::vector<Buffer>(std::move(buffers));
+            new std::deque<Buffer>(std::move(buffers));
             return;
         }
         for (auto& ks : kernels) {
@@ -492,7 +502,7 @@ struct NpuGemm::Impl {
 
     void CopyToNpu(int id, std::size_t sync_bytes = 0) {
         const auto t0 = std::chrono::steady_clock::now();
-        Buffer& b = buffers[id];
+        Buffer& b = Buf(id);
         const std::size_t bytes = (sync_bytes > 0 && sync_bytes < b.bytes) ? sync_bytes : b.bytes;
         if (config.isolate && b.private_host && b.host) {
             copy_pool.Copy(b.private_host, b.host, bytes);
@@ -504,7 +514,7 @@ struct NpuGemm::Impl {
 
     void CopyFromNpu(int id, std::size_t sync_bytes = 0) {
         const auto t0 = std::chrono::steady_clock::now();
-        Buffer& b = buffers[id];
+        Buffer& b = Buf(id);
         const std::size_t bytes = (sync_bytes > 0 && sync_bytes < b.bytes) ? sync_bytes : b.bytes;
         xrt.bo_sync(&b.bo, kXclBoSyncFromDevice, bytes, 0);
         if (config.isolate && b.private_host && b.host) {
@@ -592,14 +602,15 @@ struct NpuGemm::Impl {
             return false;
         }
         for (int id : {heartbeat_a, heartbeat_b}) {
-            std::memset(buffers[id].host, 0, buffers[id].bytes);
+            Buffer& b = Buf(id);
+            std::memset(b.host, 0, b.bytes);
             CopyToNpu(id);
         }
         try {
             xrt_abi::Pimpl& r = kernels[0].run_pool[0];
-            xrt.run_set_bo(&r, 3, &buffers[heartbeat_a].bo);
-            xrt.run_set_bo(&r, 4, &buffers[heartbeat_b].bo);
-            xrt.run_set_bo(&r, 5, &buffers[heartbeat_c].bo);
+            xrt.run_set_bo(&r, 3, &Buf(heartbeat_a).bo);
+            xrt.run_set_bo(&r, 4, &Buf(heartbeat_b).bo);
+            xrt.run_set_bo(&r, 5, &Buf(heartbeat_c).bo);
             xrt.run_start(&r);
             const int state = xrt.run_wait(&r, run_timeout);
             if (state == kErtCmdStateCompleted) {
@@ -817,9 +828,9 @@ struct NpuGemm::Impl {
         try {
             Trace("heartbeat_fire");
             xrt_abi::Pimpl& r = kernels[0].run_pool[0];
-            xrt.run_set_bo(&r, 3, &buffers[heartbeat_a].bo);
-            xrt.run_set_bo(&r, 4, &buffers[heartbeat_b].bo);
-            xrt.run_set_bo(&r, 5, &buffers[heartbeat_c].bo);
+            xrt.run_set_bo(&r, 3, &Buf(heartbeat_a).bo);
+            xrt.run_set_bo(&r, 4, &Buf(heartbeat_b).bo);
+            xrt.run_set_bo(&r, 5, &Buf(heartbeat_c).bo);
             xrt.run_start(&r);
             return WaitRun(r, /*from_inference=*/false);
         } catch (const std::exception& e) {
@@ -955,7 +966,8 @@ struct NpuGemm::Impl {
             }
             KernelSlot& ks = kernels[static_cast<std::size_t>(call.kernel_id)];
             // Skip redundant bo_sync(TO_DEVICE) when reusing an already-synced activation buffer (reuse_a).
-            if (fresh_a || buffers[call.a_id].synced_bytes < ks.a_bytes) {
+            Buffer& a_buf = Buf(call.a_id);
+            if (fresh_a || a_buf.synced_bytes < ks.a_bytes) {
                 CopyToNpu(call.a_id, ks.a_bytes);
             }
             for (std::size_t i = 0; i < call.b_ids.size() && !failed.load(std::memory_order_acquire); ++i) {
@@ -966,9 +978,9 @@ struct NpuGemm::Impl {
                 const auto t_launch = std::chrono::steady_clock::now();
                 const std::size_t ridx = (ks.run_cursor++) % ks.run_pool.size();
                 xrt_abi::Pimpl& r = ks.run_pool[ridx];
-                xrt.run_set_bo(&r, 3, &buffers[call.a_id].bo);
-                xrt.run_set_bo(&r, 4, &buffers[call.b_ids[i]].bo);
-                xrt.run_set_bo(&r, 5, &buffers[call.c_ids[i]].bo);
+                xrt.run_set_bo(&r, 3, &a_buf.bo);
+                xrt.run_set_bo(&r, 4, &Buf(call.b_ids[i]).bo);
+                xrt.run_set_bo(&r, 5, &Buf(call.c_ids[i]).bo);
                 xrt.run_start(&r);
                 const bool is_last = (i + 1 == call.b_ids.size());
                 pending.push_back(PendingRun{call.kernel_id, ridx, call.a_id, call.c_ids[i], call.seq, is_last});
@@ -1273,8 +1285,11 @@ int NpuGemm::NewBuffer(std::size_t bytes, std::string* error) {
     Impl& i = *impl_;
     void* host = nullptr;
     const unsigned flags = hipHostMallocMapped | (i.config.isolate ? hipHostMallocNonCoherent : 0u);
-    if (hipHostMalloc(&host, bytes, flags) != hipSuccess) {
-        if (error) *error = "hipHostMalloc failed for NPU buffer";
+    const hipError_t herr = hipHostMalloc(&host, bytes, flags);
+    if (herr != hipSuccess) {
+        if (error) {
+            *error = std::string("hipHostMalloc(") + std::to_string(bytes) + ") failed: " + hipGetErrorString(herr);
+        }
         return -1;
     }
     Impl::Buffer buf;
@@ -1294,18 +1309,23 @@ int NpuGemm::NewBuffer(std::size_t bytes, std::string* error) {
             i.xrt.bo_ctor_ptr(&buf.bo, &i.device, host, bytes, kXrtBoShareUserptr, static_cast<std::uint32_t>(i.group_a));
             buf.has_bo = true;
         }
-        i.buffers.push_back(std::move(buf));
+        int out_id = -1;
+        {
+            const std::lock_guard lock(i.buffers_mutex);
+            out_id = static_cast<int>(i.buffers.size());
+            i.buffers.push_back(std::move(buf));
+        }
+        return out_id;
     } catch (const std::exception& e) {
         (void)hipHostFree(host);
         if (error) *error = std::string("NPU buffer setup failed: ") + e.what();
         return -1;
     }
-    return static_cast<int>(i.buffers.size()) - 1;
 }
 
-void* NpuGemm::Host(int id) const { return impl_->buffers.at(id).host; }
-void* NpuGemm::Device(int id) const { return impl_->buffers.at(id).device; }
-void* NpuGemm::Staged(int id) const { return impl_->buffers.at(id).device; }
+void* NpuGemm::Host(int id) const { return impl_->Buf(id).host; }
+void* NpuGemm::Device(int id) const { return impl_->Buf(id).device; }
+void* NpuGemm::Staged(int id) const { return impl_->Buf(id).device; }
 
 void NpuGemm::FinalizeWeights(int id) {
     const std::lock_guard lock(impl_->mutex);
