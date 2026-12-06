@@ -291,15 +291,34 @@ bool sh_stream_on() {
 }
 
 // A one-token window always keeps its token, so its graph advances the sequence state itself (the GDN conv history
+// A one-token window always keeps its token, so its graph advances the sequence state itself (the GDN conv history
 // and recurrence state) and Verifier::commit launches no commit graph after it (eddoursul's fork, F7).  CUDA only:
 // HIP keeps the commit graph after every window (STRATA_ONE_TOKEN_COMMIT=0 does too).
 // The head's hyper-connection read for the window's tokens in one launch set (CUDA; HIP keeps gr_read per token;
 // STRATA_HEAD_MIX_MULTI=0 does too): bitwise the same sums.
+//
+// Rank 7 promotion: gfx1151_or_gfx12_dev() - a shared per-card answer for the window switches that are default ON
+// for gfx12 (RDNA4) and joined there by gfx1151 (Strix Halo), each measured on its own card (STRATA_FUSE_HITS
+// joins with this commit; the two launch-fusion switches here keep the same sums with fewer nodes).  Not
+// fuse_wait: measured on gfx12 only, and it stays out.
+bool gfx1151_or_gfx12_dev() {
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        cudaDeviceProp p;
+        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                       (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
+                        strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName)) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+
 bool head_mix_multi_enabled() {
 #if defined(STRATA_USE_HIP)
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");   // HIP: opt-in (=1)
-        return v != nullptr && std::atoi(v) != 0;
+        const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");   // HIP: opt-in; default on for gfx1151 / gfx12
+        return v != nullptr ? std::atoi(v) != 0 : gfx1151_or_gfx12_dev();
     }();
     return on;
 #else
@@ -345,19 +364,14 @@ bool fuse_convab_on() {
 #endif
 }
 
-// 143-amdk: STRATA_FUSE_HITS - moe_hit_add folded into the combine (gfx12 default; =0 / 1 forces off / on)
+// 143-amdk: STRATA_FUSE_HITS - moe_hit_add folded into the combine (gfx12 default, joined by gfx1151 with the
+// Rank 7 port: it saves 48 launches a window when not every expert is resident and is a no-op when all are;
+// =0 / 1 forces off / on)
 bool fuse_hits_on() {
 #if defined(STRATA_USE_HIP)
     static const int env = [] { const char* v = std::getenv("STRATA_FUSE_HITS"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        cudaDeviceProp p;
-        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
-    }
-    return per_dev[dev] == 2;
+    return gfx1151_or_gfx12_dev();
 #else
     return false;
 #endif
@@ -366,8 +380,8 @@ bool fuse_hits_on() {
 bool one_token_self_commit() {
 #if defined(STRATA_USE_HIP)
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");   // HIP: opt-in (=1)
-        return v != nullptr && std::atoi(v) != 0;
+        const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");   // HIP: opt-in; default on for gfx1151 / gfx12
+        return v != nullptr ? std::atoi(v) != 0 : gfx1151_or_gfx12_dev();
     }();
     return on;
 #else

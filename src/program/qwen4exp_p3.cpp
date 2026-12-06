@@ -171,6 +171,19 @@ bool gfx12_device() {
     return false;
 #endif
 }
+
+// Rank 7: the Strix Halo (gfx1151) joins gfx12 on the window launch-fusion defaults (STRATA_FUSE_HITS,
+// STRATA_ONE_TOKEN_COMMIT, STRATA_HEAD_MIX_MULTI); the Rust recorder asks for it as runtime-flag bit 13.
+bool gfx1151_device() {
+#if defined(STRATA_USE_HIP)
+    int dev = 0;
+    cudaDeviceProp p;
+    return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+           gfx_arch_is_gfx1151(p.gcnArchName);
+#else
+    return false;
+#endif
+}
 }  // namespace
 
 extern "C" {
@@ -204,6 +217,7 @@ uint64_t tk_qwen4exp_p3_runtime_flags(void) {
     if (gfx12_device()) f |= 1ull << 11;
 #if defined(STRATA_USE_HIP)
     f |= 1ull << 12;
+    if (gfx1151_device()) f |= 1ull << 13;
 #endif
 #if defined(STRATA_HIP_GFX906)
     f |= 1ull << 14;

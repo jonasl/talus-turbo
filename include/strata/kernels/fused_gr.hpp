@@ -45,6 +45,11 @@ struct FusedGrArgs {
     /// bytes native_quantize_q8_1 would write); q8_cnt = n_embd / 32 zeroed counters owned by the caller (token 0's)
     uint8_t* q8_mixed = nullptr;
     unsigned* q8_cnt = nullptr;
+    /// Upstream 0.2.18 (STRATA_HC_Q8 int8 variant): non-null when w_down / w_up hold int8 codes (same [row][col]
+    /// layout) with one fp32 scale per 32 values.  rdna_gr.cu's fused / A8 reads run on them; nothing in the fork
+    /// sets them yet (a BF16 pack leaves them null and the rdna read takes its two-kernel BF16 path).
+    const float* s_down = nullptr;
+    const float* s_up = nullptr;
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);

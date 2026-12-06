@@ -55,6 +55,17 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         {"STRATA_QFUSE", "1"},           // activation q8_1 images written by their producers (S26)
         {"STRATA_PLE_BATCH", "1"},       // the verify window's PLE key / value projections at once (S25)
         {"STRATA_SH_STREAM", "1"},       // the shared expert on its own stream: decode +1.8% / +6.7% (UD-Q4_K_XL) (140-m)
+        // Rank 7 (upstream d31256b79 et al.): the w32 GEMVs' tsum-epilogue twins for 2..8 columns (the verify
+        // window's and a batch's column counts).  Bitwise by construction; the 27B loader already opted in, this
+        // joins every other qwen4exp shape.  TALUS_MMVQ_W32_TS=0 is the kill switch.
+        {"TALUS_MMVQ_W32_TS", "1"},
+        // Rank 7: the RDNA3 / RDNA3.5 Wave32 DPP fast-decode kernels ported from upstream (src/kernels/cuda/
+        // rdna_gr.cu's hyper-connection read and rdna_mmvq.cu's GEMV / T=8..16 INT8 WMMA verify GEMM).  NOT
+        // bitwise: the HC read folds its split-K column sums in another order and the rdna GEMVs match the plain
+        // K-quant readers in another scale grouping; upstream measured +6..8% decode with top-1 exact on greedy
+        // and first-token KL 4e-11..8e-7, and fused_gr_check demotes any card where the HC read disagrees.
+        // STRATA_HIP_FAST_DEC=0 turns all of it off (STRATA_GR_RDNA / STRATA_RDNA_Q6K opt one or the other in).
+        {"STRATA_HIP_FAST_DEC", "1"},
         // Upstream 6e31946cb (STRIX-FIT round 0215) entered this table as {"STRATA_PF_DM16", "1"}: the w16 expert
         // kernels' down rows go to the combine as FP16 (half the bytes written there and read in moe_combine16),
         // with 8K prompt pairs claiming IQ3_S x1.022 and UD-IQ4_XS x1.026. Dropped after the 2x2 battery on the

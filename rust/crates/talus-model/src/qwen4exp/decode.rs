@@ -309,6 +309,7 @@ pub struct RtFlags {
     pub nan_guard: bool,
     pub pdl_supported: bool,
     pub gfx12: bool,
+    pub gfx1151: bool,
     pub hip: bool,
     pub gfx906: bool,
 }
@@ -330,6 +331,7 @@ impl RtFlags {
             pdl_supported: on(10),
             gfx12: on(11),
             hip: on(12),
+            gfx1151: on(13),
             gfx906: on(14),
         }
     }
@@ -369,7 +371,9 @@ pub struct WindowEnv {
 impl WindowEnv {
     pub fn from_env(rt: &RtFlags) -> Self {
         let hip = rt.hip;
-        // fuse_wait_on / fuse_hits_on: HIP: the env decides when set, else on for gfx12 (R9700); CUDA: off
+        // fuse_wait_on / fuse_hits_on: HIP: the env decides when set, else on for gfx12 (R9700); CUDA: off.
+        // Rank 7: STRATA_FUSE_HITS joins gfx1151 (Strix Halo) as default on too (verify.cpp's gfx1151_or_gfx12_dev);
+        // fuse_wait was measured on gfx12 only and stays there.
         let gfx12_or = |name: &str| -> bool {
             if !hip {
                 return false;
@@ -377,6 +381,15 @@ impl WindowEnv {
             match env(name) {
                 Some(v) => c_atoi(&v) != 0,
                 None => rt.gfx12,
+            }
+        };
+        let gfx1151_or_gfx12_or = |name: &str| -> bool {
+            if !hip {
+                return false;
+            }
+            match env(name) {
+                Some(v) => c_atoi(&v) != 0,
+                None => rt.gfx12 || rt.gfx1151,
             }
         };
         Self {
@@ -405,15 +418,21 @@ impl WindowEnv {
                 None => !hip,
             },
             head_mix_multi: if hip {
-                env_atoi_on("STRATA_HEAD_MIX_MULTI")
+                match env("STRATA_HEAD_MIX_MULTI") {
+                    Some(v) => c_atoi(&v) != 0,
+                    None => rt.gfx12 || rt.gfx1151,
+                }
             } else {
                 env_atoi_default_on("STRATA_HEAD_MIX_MULTI")
             },
             fuse_wait: gfx12_or("STRATA_FUSE_WAIT"),
             fuse_convab: hip && env_atoi_on("STRATA_FUSE_CONVAB"),
-            fuse_hits: gfx12_or("STRATA_FUSE_HITS"),
+            fuse_hits: gfx1151_or_gfx12_or("STRATA_FUSE_HITS"),
             one_token_commit: if hip {
-                env_atoi_on("STRATA_ONE_TOKEN_COMMIT")
+                match env("STRATA_ONE_TOKEN_COMMIT") {
+                    Some(v) => c_atoi(&v) != 0,
+                    None => rt.gfx12 || rt.gfx1151,
+                }
             } else {
                 env_atoi_default_on("STRATA_ONE_TOKEN_COMMIT")
             },
@@ -3212,6 +3231,9 @@ mod tests {
         let f = RtFlags::from_bits((1 << 0) | (1 << 9) | (1 << 12));
         assert!(f.native_router && f.nan_guard && f.hip);
         assert!(!f.native_qsa && !f.gfx906);
+        // Rank 7: gfx1151 (the Strix Halo) is runtime-flag bit 13.
+        let g = RtFlags::from_bits(1 << 13);
+        assert!(g.gfx1151 && !g.hip && !g.gfx12);
     }
 
     #[test]

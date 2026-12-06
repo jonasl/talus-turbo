@@ -20913,7 +20913,8 @@ extern "C" int tk_qwen4exp_serve_pre_command(
     const char* line,
     int is_quit
 ) {
-    return (ctx && ctx->pre_command) ? ctx->pre_command(line, is_quit) : -1;
+    int rc = (ctx && ctx->pre_command) ? ctx->pre_command(line, is_quit) : -1;
+    return rc;
 }
 
 extern "C" void tk_qwen4exp_serve_set_busy(
@@ -20941,10 +20942,11 @@ extern "C" int tk_qwen4exp_serve_begin_request(
     int64_t* out_pin_at,
     int64_t* out_resumed_checkpoint
 ) {
-    return (ctx && ctx->begin_request)
+    int rc = (ctx && ctx->begin_request)
         ? ctx->begin_request(ids, n_ids, req_cache, req_ckpt, req_pin, req_cvec, sampling, bias, n_bias,
                              out_resume, out_read_from, out_resumed_from0, out_reread_to, out_pin_at, out_resumed_checkpoint)
         : -1;
+    return rc;
 }
 
 extern "C" int tk_qwen4exp_serve_prefill_segment(
@@ -20955,9 +20957,10 @@ extern "C" int tk_qwen4exp_serve_prefill_segment(
     int* out_nf_hit,
     int* out_cancelled
 ) {
-    return (ctx && ctx->prefill_segment)
+    int rc = (ctx && ctx->prefill_segment)
         ? ctx->prefill_segment(at, to, use_windows, out_nf_hit, out_cancelled)
         : -1;
+    return rc;
 }
 
 extern "C" int tk_qwen4exp_serve_checkpoint_at(
@@ -20985,7 +20988,8 @@ extern "C" int tk_qwen4exp_serve_vision_info(tk_qwen4exp_serve_ctx_t* ctx, int64
 extern "C" int tk_qwen4exp_serve_prefill_finish(
     tk_qwen4exp_serve_ctx_t* ctx
 ) {
-    return (ctx && ctx->prefill_finish) ? ctx->prefill_finish() : -1;
+    int rc = (ctx && ctx->prefill_finish) ? ctx->prefill_finish() : -1;
+    return rc;
 }
 
 extern "C" int tk_qwen4exp_serve_verify_window(
@@ -20999,9 +21003,10 @@ extern "C" int tk_qwen4exp_serve_verify_window(
     size_t n_consumed,
     int32_t* out_tokens
 ) {
-    return (ctx && ctx->verify_window)
+    int rc = (ctx && ctx->verify_window)
         ? ctx->verify_window(t, t_mtp, from_sfx, pos, window, consumed, n_consumed, out_tokens)
         : -1;
+    return rc;
 }
 
 extern "C" int tk_qwen4exp_serve_copy_logits(
@@ -21019,7 +21024,8 @@ extern "C" int tk_qwen4exp_serve_commit_window(
     int first_window,
     int* out_nf_hit
 ) {
-    return (ctx && ctx->commit_window) ? ctx->commit_window(keep, rounds, first_window, out_nf_hit) : -1;
+    int rc = (ctx && ctx->commit_window) ? ctx->commit_window(keep, rounds, first_window, out_nf_hit) : -1;
+    return rc;
 }
 
 extern "C" int tk_qwen4exp_serve_draft_window(
@@ -21035,9 +21041,10 @@ extern "C" int tk_qwen4exp_serve_draft_window(
     int32_t* out_drafts,
     float* out_dprob
 ) {
-    return (ctx && ctx->draft_window)
+    int rc = (ctx && ctx->draft_window)
         ? ctx->draft_window(t, accepted, pos, need_draft, req_spec_min_p, out_tokens, consumed, n_consumed, out_drafts, out_dprob)
         : -1;
+    return rc;
 }
 
 extern "C" int tk_qwen4exp_serve_finish_request(
