@@ -118,7 +118,7 @@ __device__ __forceinline__ int reduce12_head_of_lane(int lane) {
 }
 
 template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false>
-__global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
+__device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
@@ -282,6 +282,35 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
+// The globals the host launches: the base kernel unchanged (the bodies above are bit-identical to what they ran),
+// and the multi-slot variant, where row blockIdx.z picks its pools out of the by-value slot array and shares the
+// rest of the arguments.  Same launch bounds as before, so register allocation and thus the arithmetic are too.
+template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false>
+__global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
+                                                             const int32_t* __restrict__ ids,
+                                                             const int32_t* __restrict__ step, int n_kv_heads,
+                                                             int page_size, float scale, float* __restrict__ part_acc,
+                                                             float* __restrict__ part_m, float* __restrict__ part_l,
+                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12>(q, p, ids, step, n_kv_heads, page_size, scale,
+                                                                  part_acc, part_m, part_l, n_chunks, cap,
+                                                                  scratch_stride);
+}
+
+template <int KV_MODE>
+__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_slots(const QsaAttnBatchSlots slots,
+                                                                   const float* __restrict__ q,
+                                                                   const int32_t* __restrict__ ids,
+                                                                   const int32_t* __restrict__ step, int n_kv_heads,
+                                                                   int page_size, float scale,
+                                                                   float* __restrict__ part_acc,
+                                                                   float* __restrict__ part_m,
+                                                                   float* __restrict__ part_l,
+                                                                   int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_body<KV_MODE, false, false, false>(q, slots.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+                                                  part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+
 // PR #540 (sskver): the same attention with fewer shuffles and less shared-memory traffic, bit for bit the kernel
 // above (same operands, same order); +7% prompt speed on a V100, where this kernel reads every prompt chunk.  It
 // uses more registers (80 vs 38 on sm_70), so on CUDA it runs on cards below sm_75 only, and exists only in the
@@ -368,7 +397,7 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
 }
 
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
-__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
+__device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
@@ -519,6 +548,33 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     }
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
+}
+
+// The pre75 globals, mirroring the base pair above: unchanged launches of the same body, plus the multi-slot
+// variant whose row blockIdx.z takes its pools from the by-value slot array.
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
+                                                             const int32_t* __restrict__ ids,
+                                                             const int32_t* __restrict__ step, int n_kv_heads,
+                                                             int page_size, float scale, float* __restrict__ part_acc,
+                                                             float* __restrict__ part_m, float* __restrict__ part_l,
+                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                                              n_chunks, cap, scratch_stride);
+}
+
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75_slots(const QsaAttnBatchSlots slots,
+                                                                         const float* __restrict__ q,
+                                                                         const int32_t* __restrict__ ids,
+                                                                         const int32_t* __restrict__ step,
+                                                                         int n_kv_heads, int page_size, float scale,
+                                                                         float* __restrict__ part_acc,
+                                                                         float* __restrict__ part_m,
+                                                                         float* __restrict__ part_l,
+                                                                         int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, slots.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+                                              part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 #endif  // STRATA_ATTN_PRE75_BUILT
 
@@ -999,11 +1055,17 @@ int pre75_attn_mode() {
 #define STRATA_ATTN_CHUNK(M) \
     (pre75_attn_mode() == 2 ? attn_chunk_kernel_pre75<M, 4, true> \
                             : (pre75_attn_mode() == 1 ? attn_chunk_kernel_pre75<M, 8, true> : attn_chunk_kernel<M>))
+#define STRATA_ATTN_CHUNK_SLOTS(M) \
+    (pre75_attn_mode() == 2 ? attn_chunk_kernel_pre75_slots<M, 4, true> \
+                            : (pre75_attn_mode() == 1 ? attn_chunk_kernel_pre75_slots<M, 8, true> \
+                                                      : attn_chunk_kernel_slots<M>))
 #else
 #define STRATA_ATTN_CHUNK(M) (pre75_attn_mode() ? attn_chunk_kernel_pre75<M> : attn_chunk_kernel<M>)
+#define STRATA_ATTN_CHUNK_SLOTS(M) (pre75_attn_mode() ? attn_chunk_kernel_pre75_slots<M> : attn_chunk_kernel_slots<M>)
 #endif
 #else
 #define STRATA_ATTN_CHUNK(M) attn_chunk_kernel<M>
+#define STRATA_ATTN_CHUNK_SLOTS(M) attn_chunk_kernel_slots<M>
 #endif
 
 }  // namespace
@@ -1097,6 +1159,68 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn_batch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+// The pool format one pool set is in, as the launch selection needs it: 0 fp16, 1 int8, 2 q4_0, 3 int8+q4_0 V.
+static int qsa_attn_kv_mode(const QsaAttnPools& pools) {
+    return pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
+                                       : (pools.k_q != nullptr ? 1 : 0));
+}
+
+void qsa_decode_attn_batch_slots(const float* q, const QsaAttnBatchSlots& slots, const int32_t* ids,
+                                 const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch,
+                                 float* attn, int64_t n_rows, void* stream) {
+    if (n_rows <= 0) return;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
+        std::fprintf(stderr, "qsa_decode_attn_batch_slots: unsupported geometry or missing buffers\n");
+        std::exit(1);
+    }
+    // The multi-slot kernel exists for the batch window's width and for pool formats all rows agree on; the
+    // env-gated single-pool paths (lane-cell scoring, the gfx906 query swizzle) have no slots form either.  All
+    // fall back to the per-row launches, which are what the old callers did: bit-identical, just not batched.
+    const int kv_mode = qsa_attn_kv_mode(slots.p[0]);
+    bool one_kernel = n_rows <= QsaAttnBatchSlots::kMax;
+    for (int64_t r = 0; r < n_rows && one_kernel; ++r)
+        one_kernel = slots.p[r].page_table != nullptr && qsa_attn_kv_mode(slots.p[r]) == kv_mode;
+    static const bool lane_cell = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
+#if defined(STRATA_HIP_GFX906)
+    static const bool query_swizzle = [] {
+        const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
+    }();
+    const bool use_query_swizzle = query_swizzle && !lane_cell && kv_mode == 1 && query_swizzle_gfx906_device();
+#else
+    const bool use_query_swizzle = false;
+#endif
+    if (!one_kernel || lane_cell || use_query_swizzle) {
+        for (int64_t r = 0; r < n_rows; ++r)
+            qsa_decode_attn_batch(q + (size_t) r * (size_t) s.n_head * HD, slots.p[r], ids + (size_t) r * (size_t) cap,
+                                  steps + (size_t) r * kStepCount, cap, s, scratch,
+                                  attn + (size_t) r * (size_t) s.n_head * HD, 1, stream);
+        return;
+    }
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    float* part_acc = scratch;
+    float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    const float scale = 1.0f / sqrtf((float) HD);
+    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_rows);
+    cudaStream_t st = (cudaStream_t) stream;
+#define STRATA_ATTN_LCS(M) \
+    STRATA_ATTN_CHUNK_SLOTS(M)<<<grid, THREADS, 0, st>>>(slots, q, ids, steps, (int) s.n_head_kv, (int) s.page_size, \
+                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+    if (kv_mode == 3) STRATA_ATTN_LCS(3);
+    else if (kv_mode == 2) STRATA_ATTN_LCS(2);
+    else if (kv_mode == 1) STRATA_ATTN_LCS(1);
+    else STRATA_ATTN_LCS(0);
+#undef STRATA_ATTN_LCS
+    attn_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_rows), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,
+                                                                                      attn, stride);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_batch_slots: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
 }

@@ -83,7 +83,10 @@ bool mtp_npu_spec_env() {
 int mtp_npu_spec_min_t() {
     static const int v = [] {
         const char* e = std::getenv("TALUS_NPU_SPEC_MIN_T");
-        return e != nullptr ? std::clamp(std::atoi(e), 1, 512) : 2;
+        // Default 8 (was 2): a batch window is at most kVerifyMaxTBase rows, and its captured-GPU graphs beat the
+        // eager NPU small-proj dispatch for every row count but a single full eight-row window.  The gate stays
+        // `>=`, so this keeps solo rounds and full windows on the NPU; TALUS_NPU_SPEC_MIN_T=2 restores the old one.
+        return e != nullptr ? std::clamp(std::atoi(e), 1, 512) : 8;
     }();
     return v;
 }
@@ -1518,14 +1521,15 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
             norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos, cs);
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
-        for (int i = 0; i < T; ++i) {
-            const QsaState& st_i = slot_mtps[i]->st_;
-            const QsaAttnPools pools_i = qsa_attn_pools(st_i);
-            int32_t* step_i = b_step_ + (step_row0 + i) * 4;
-            if (window_ > 0) window_ids(step_i, 1, (int) window_, ident_, cap_, cs);
-            qsa_decode_attn_batch(qcur_ + (size_t) i * NH * HD, pools_i, ident_, step_i, cap_, s, attn_scratch_,
-                                  attn_ + (size_t) i * NH * HD, 1, cs);
-        }
+        // The window's attention in one pair of launches: a window_ids fill of all T rows — when the drafter runs
+        // with a sliding window; without one, ident_'s T rows already hold the identity selection — and one
+        // multi-slot attn, whose row r attends over slot r's pools.  The per-row loop this replaces ran T pairs of
+        // launches per layer-window: the floor under the batch drafter's 12 ms/window.
+        int32_t* step0 = b_step_ + (size_t) step_row0 * 4;
+        if (window_ > 0) window_ids(step0, T, (int) window_, ident_, cap_, cs);
+        QsaAttnBatchSlots aslots;
+        for (int i = 0; i < T; ++i) aslots.p[(size_t) i] = qsa_attn_pools(slot_mtps[i]->st_);
+        qsa_decode_attn_batch_slots(qcur_, aslots, ident_, step0, cap_, s, b_attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
@@ -2340,6 +2344,10 @@ bool MtpDrafter::ensure_batch_buffers(std::string& err) {
         sh_g_ = b.take<float>(T_b);
         sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) std::max(N, FF), (int) T_b));
         b_x_bf16_ = b.take<uint16_t>(T_b * N);
+        // The multi-slot window attention: T_b scratch rows of the per-row partial layout (attn_scratch_floats_
+        // floats each), so its chunk kernel can write every row's partials in one launch.  The solo drafter's
+        // attn_scratch_ is a single such row; a batch window needs one per row, in one contiguous span.
+        b_attn_scratch_ = b.take<float>((uint64_t) T_b * (uint64_t) attn_scratch_floats_);
     };
     Bump cnt;
     carve_b(cnt);
@@ -2476,6 +2484,14 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
             return rc > 0;
         }
     }
+    // Defensive canonical form: the row layout of the window keys the drafter's captured round and step graphs,
+    // so order the requests by slot ID here rather than trust every caller to present one order per active set.
+    // Results flow back only through each request's own pointers, so drafting the copies drafts the slots.
+    SlotDraftReq sorted[strata::kernels::kVerifyMaxTBase];
+    for (int i = 0; i < n_slots; ++i) sorted[i] = reqs[i];
+    std::stable_sort(sorted, sorted + n_slots,
+                     [](const SlotDraftReq& a, const SlotDraftReq& b) { return a.slot < b.slot; });
+    reqs = sorted;
     const OnDevice on_device(device_);
     if (!ensure_batch_buffers(err)) return false;
     int S_front = 0, max_steps = 0;

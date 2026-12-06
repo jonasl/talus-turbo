@@ -336,6 +336,7 @@ private:
     int32_t *b_h_step_ = nullptr, *b_m_step_ = nullptr, *b_h_pos_ = nullptr, *b_m_pos_ = nullptr;
     int32_t *b_h_row_ = nullptr, *b_m_row_ = nullptr, *b_h_out_ = nullptr, *b_m_out_ = nullptr;
     float *b_h_prob_ = nullptr, *b_m_prob_ = nullptr;
+    float* b_attn_scratch_ = nullptr;   // kVerifyMaxTBase rows of the per-row attention partials (batch_slots attn)
     float* npu_split_scratch_ = nullptr;
     size_t npu_split_floats_ = 0;
     bool ensure_batch_buffers(std::string& err);

@@ -71,6 +71,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/batch_rows.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/prefill/prefill.hpp"
@@ -11269,7 +11270,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             err = "batch MTP: a live slot has no draft";
                             return false;
                         }
-                        const int cap = slot_row_cap(active_total, A);
+                        // Rank by slot ID among the active slots, not scan position: the +1-remainder depths of
+                        // slot_row_cap then belong to the same slots for one active set whatever rotation packed it,
+                        // so the window's canonical form (below) is one layout per set, not one per rotation.
+                        int rank = 0;
+                        for (int r = 0; r < b; ++r) if (bs[(size_t) r].active) ++rank;
+                        const int cap = slot_row_cap(active_total, rank);
                         const int avail = std::max(0, strata::kernels::kVerifyMaxTBase - S);
                         const int max_d = std::min({sl.n_drafts, cap - 1, avail});
                         for (int j = 0; j < max_d; ++j) {
@@ -11291,6 +11297,24 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     : ((size_t) active[0] + 1) % bs.size();
             }
             if (S == 0) return true;
+            // The window's canonical form.  The rotation above chose which slots get rows (and in which scan order
+            // the fairness state advances); from here on every consumer keys on the row layout itself — the
+            // Verifier's captured batch graphs and the MTP drafter's round and step graphs.  Sort the slot groups
+            // into ascending-ID order, permuting tok and pos with them, and rebuild first/active/packed_rows to
+            // match: every rotation of one active set now presents one layout, and hits one graph, for the rest of
+            // the session (batch_window_canonicalize).
+            strata::core::batch_window_canonicalize(rows, tok, pos, S);
+            {
+                int a2 = 0;
+                for (int t = 0; t < S;) {
+                    active[a2] = rows[t];
+                    first[a2] = t;
+                    const int t0 = t;
+                    while (t < S && rows[t] == active[a2]) ++t;
+                    packed_rows[a2++] = t - t0;
+                }
+                (void) a2;   // == A: canonicalizing permutes the groups, it never merges nor splits one
+            }
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
             drive.d.layers = 0;

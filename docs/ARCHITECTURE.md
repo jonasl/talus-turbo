@@ -142,11 +142,17 @@ the speculative-decoding service, the prompt cache and the protocol. What each e
   experts; see [NPU.md](NPU.md)) and native vision (`tk_vision`, with optional `K=1152`/`4352` NPU offload via
   `g_vit_npu_ops`; see [VISION-TOWER.md](VISION-TOWER.md)). Drafting: MTP with a
   window (adaptive depth in `--batch-mtp` when one slot is active, and `MtpDrafter::draft_slots_batch` / Rust
-  `qwen4exp-p4` `RustMtp::draft_slots_batch` across active multi-slot batches), plus a suffix drafter. Batch
+  `qwen4exp-p4` `RustMtp::draft_slots_batch` across active multi-slot batches, after the window and its draft requests settle into one canonical form: slot groups sorted by ascending slot ID
+  (`batch_window_canonicalize`, `include/strata/core/batch_rows.hpp`), so every scheduler rotation of the same active
+  set reuses the same captured graphs — `exec_bm_`/`commit_bm_` and the drafter's round and step graphs — instead of
+  capturing a fresh pair mid-decode, with `slot_row_cap`'s remainder depths ranked by slot ID for one layout per
+  active set), plus a suffix drafter. Batch
   verification (recorded on Rust via `qwen4exp-p3` `WindowRecorder` `batch_rec` as well as C++ `verify.cpp`) fuses
   per-slot GDN and QSA KV-append loops
   (`gdn_conv_l2_batch_slots`, `gdn_step_norm_batch_slots` with `STRATA_QFUSE` support, `kv_append_q8_batch_slots`),
-  groups same-slot QSA calls in `batch_rec_`, and enables `attn_chunk_kernel_pre75` (`NC=4` wave32 DPP register
+  groups same-slot QSA calls in `batch_rec_`, runs the batched drafter's window attention over the slots' own
+  pools in one launch pair (`qsa_decode_attn_batch_slots`, bit-exact to the per-row launches it replaces —
+  `tests/hip/qsa_attn_slots_parity_test.cpp`), and enables `attn_chunk_kernel_pre75` (`NC=4` wave32 DPP register
   reductions + 4-cell batched V loads) on `gfx11` alongside `qsa_decode_attn_shared` (`src/kernels/cuda/qsa_decode_attn.cu`;
   microbenchmark at `cap=2051`, `nq=1..8`, `max_diff=0`: `qsa_decode_attn_batch` improved from
   `52.8/84.5/171.1/182.1/289.3 us` to `30.7/48.1/76.3/94.1/141.4 us`). Copy windows (long runs of text repeated from

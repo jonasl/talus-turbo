@@ -727,6 +727,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_source_files_properties(tests/hip/qsa_k8v4_wmma_test.cpp PROPERTIES LANGUAGE HIP)
     target_link_libraries(qsa_k8v4_wmma_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     target_include_directories(qsa_k8v4_wmma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # The multi-slot batch window attention against the per-row launches it replaces: bit-exact row for row, every
+    # pool format, the mixed-format and identity-ids forms (GPU, hip).  Manual like the GPU neighbours above, not
+    # ctest; the binary exits 0 matched, 1 with the mismatched rows named.
+    add_executable(qsa_attn_slots_parity_test tests/hip/qsa_attn_slots_parity_test.cpp)
+    set_source_files_properties(tests/hip/qsa_attn_slots_parity_test.cpp PROPERTIES LANGUAGE HIP)
+    target_link_libraries(qsa_attn_slots_parity_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    target_include_directories(qsa_attn_slots_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
 
   # the matrix-core prompt attention parity tool without the test suite (W2 A7: QA_PIPE=1 bitwise check)

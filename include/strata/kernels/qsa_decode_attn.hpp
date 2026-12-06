@@ -32,6 +32,13 @@ struct QsaAttnPools {
     const int32_t* page_table = nullptr;
 };
 
+/// The K/V pools of the batch window's slots, one per row: the MTP drafter runs a window of up to
+/// `kVerifyMaxTBase` rows, and with per-slot drafting each row attends over its own slot's pools.
+struct QsaAttnBatchSlots {
+    static constexpr int64_t kMax = 8;   // kVerifyMaxTBase: the rows a batch window spans
+    QsaAttnPools p[(size_t) kMax];
+};
+
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s);
 
@@ -42,6 +49,16 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 /// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+
+/// A batch window whose rows span slots (the batched MTP drafter): row r (the chunk kernel's `blockIdx.z`) attends
+/// over `slots.p[r]` instead of one shared pool set, keeping rows, ids, steps, q, attn and scratch row-major as in
+/// `qsa_decode_attn_batch` (ids row r = `ids + r * cap`, step row r = `steps + r * kStepCount`, scratch row r = `r`
+/// strides).  Bit-for-bit what the per-row `qsa_decode_attn_batch` calls would produce, in one pair of launches.
+/// It falls back to exactly those per-row calls when the slots' pool formats differ, when more than kMax rows come
+/// or when an env-gated single-pool path (lane-cell scoring, the gfx906 query swizzle) would have applied.
+void qsa_decode_attn_batch_slots(const float* q, const QsaAttnBatchSlots& slots, const int32_t* ids,
+                                 const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch,
+                                 float* attn, int64_t n_rows, void* stream);
 
 /// Intra-slot speculative K/V sharing (`n_q` consecutive rows of the same sequence): merges sorted selections
 /// into a deduplicated union + per-cell bitmask so K and V are read once from global memory across all `n_q` rows.

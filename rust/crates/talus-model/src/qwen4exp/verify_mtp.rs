@@ -3061,6 +3061,13 @@ impl RustMtp {
         if n_slots < 1 || n_slots > K_BATCH_MAX {
             return Err("mtp batch: slot count out of range".into());
         }
+        // Defensive canonical form: the round and step graphs the drafter captures are keyed by the window's
+        // slot order, so sort requests by slot ID here rather than trust every caller to present one order per
+        // active set.  Results flow back only through each request's own pointers, so drafting the copies drafts
+        // the slots (mirrors mtp.cpp's draft_slots_batch).
+        let mut sorted = reqs.to_vec();
+        sorted.sort_by_key(|r| r.slot);
+        let reqs = sorted.as_slice();
         let mut eb = [0 as c_char; 512];
         let mut bv: TkP4MtpBatchView = std::mem::zeroed();
         if (self.f.mtp_batch_view)(self.v.mtp, 1, &mut bv, eb.as_mut_ptr(), eb.len()) != 0 {
@@ -5064,7 +5071,10 @@ fn parse_npu_spec_gate(spec_val: Option<&str>, min_t_val: Option<&str>, n_slots:
     let min_t = min_t_val
         .and_then(|s| s.trim().parse::<i32>().ok())
         .map(|v| v.clamp(1, 512))
-        .unwrap_or(2);
+        // Default 8 (was 2), mirroring mtp.cpp's mtp_npu_spec_min_t: the captured-GPU graphs of a batch window
+        // beat eager NPU dispatch for all row counts under a full kVerifyMaxTBase window.  TALUS_NPU_SPEC_MIN_T
+        // (and this twin of it) must stay in step with the C++ gate.
+        .unwrap_or(8);
     n_slots >= min_t
 }
 
@@ -5280,8 +5290,9 @@ mod tests {
     #[test]
     fn npu_spec_gate_respects_opt_in_and_min_t() {
         assert!(!parse_npu_spec_gate(None, None, 1));
-        assert!(parse_npu_spec_gate(None, None, 2));
-        assert!(parse_npu_spec_gate(None, None, 4));
+        // Default gate is 8: the C++ mtp_npu_spec_min_t twin, so a full window or more reaches the NPU.
+        assert!(!parse_npu_spec_gate(None, None, 7));
+        assert!(parse_npu_spec_gate(None, None, 8));
         assert!(!parse_npu_spec_gate(Some("0"), None, 4));
         assert!(parse_npu_spec_gate(Some("1"), Some("1"), 1));
         assert!(!parse_npu_spec_gate(Some("1"), Some("4"), 3));
