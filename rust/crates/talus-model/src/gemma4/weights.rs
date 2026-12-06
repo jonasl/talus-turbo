@@ -774,7 +774,14 @@ fn upload_tensor(
         }
     };
     let total = n_experts * n_out;
-    let row_bytes = block_bytes(t.qtype, n_in)?;
+    // Wire 30 is contested between BF16 (classical GGML) and Q8_K
+    // (llama.cpp current).  The file's own offsets disambiguate per tensor:
+    // a BF16 row is 2 B/elem, a quantised row strictly more; anything wider
+    // than 2 B/elem is not BF16 data regardless of the type tag.
+    let wire_bf16 =
+        t.qtype == QuantType::BF16 && file.tensor_data(t)?.len() <= n_experts * n_out * n_in * 2;
+    let qtype = if wire_bf16 { QuantType::Q8_0 } else { t.qtype };
+    let row_bytes = block_bytes(qtype, n_in)?;
     let nbytes = total * row_bytes;
     let raw = file.tensor_data(t)?;
     if raw.len() < nbytes {
@@ -784,9 +791,47 @@ fn upload_tensor(
             nbytes - raw.len()
         )));
     }
+    // No MMvQ or matvec lane speaks BF16 weights, and the checkpoints'
+    // BF16 rows (UD "Q8_K_XL" exports ship hot blocks this way) are
+    // exactly 2 B/elem.  Requantize host-side to Q8_0 — the format every
+    // lane already runs, the format the file's own projection tensors
+    // ride in, and one block format for q/k/v/gate/down *and* the
+    // 128-expert slabs.  Rows quantize on their own extents, so shared
+    // helpers (dequant_row on the golden path) see faithful magnitudes.
+    let mut cow;
+    let raw: &[u8] = if wire_bf16 {
+        use talus_kernels::f32_to_f16;
+        let elems = n_experts * n_out * n_in;
+        cow = Vec::with_capacity(nbytes);
+        for r in 0..(elems / 32) {
+            let mut amax = 0f32;
+            for i in 0..32 {
+                let bits =
+                    u32::from_le_bytes([raw[(r * 32 + i) * 2], raw[(r * 32 + i) * 2 + 1], 0, 0]);
+                let a = f32::from_bits(bits << 16).abs();
+                if a > amax {
+                    amax = a;
+                }
+            }
+            let delta = if amax == 0f32 { 1f32 } else { amax / 127f32 };
+            cow.extend_from_slice(&f32_to_f16(delta).to_le_bytes());
+            for i in 0..32 {
+                let bits =
+                    u32::from_le_bytes([raw[(r * 32 + i) * 2], raw[(r * 32 + i) * 2 + 1], 0, 0]);
+                let v = f32::from_bits(bits << 16);
+                let q = (v / delta).round().clamp(-127f32, 127f32) as i8;
+                cow.push(q as u8);
+            }
+        }
+        debug_assert_eq!(cow.len(), nbytes);
+        &cow
+    } else {
+        raw
+    };
     // With a registered mapping the tensor's bytes are already device
-    // readable, so the "upload" is the slice pointer itself.
-    let dev = match zero_copy {
+    // readable, so the "upload" is the slice pointer itself — except for
+    // host-requantised BF16, whose bytes exist only in the cow.
+    let dev = match zero_copy.filter(|_| !wire_bf16) {
         Some(_) => raw.as_ptr() as *mut c_void,
         None => {
             let d = hip_alloc_bytes(nbytes)?;
@@ -804,7 +849,7 @@ fn upload_tensor(
     };
     Ok(DevTensor {
         dev,
-        qtype: t.qtype,
+        qtype,
         n_experts,
         n_in,
         n_out,

@@ -611,6 +611,10 @@ impl GgufFile {
         let mut tensors = Vec::with_capacity(usize::try_from(tensor_count).unwrap_or(0));
         let mut tensor_index = BTreeMap::new();
 
+        // GGML wire type 30 is contested: classical numbering calls it BF16,
+        // current llama.cpp re-assigned it to Q8_K.  The two are separable by
+        // geometry — BF16 rows are 2 B/elem exactly, Q8_K is 292 B per 256 — so
+        // a single Q8_K-shaped carrier retags every 30 in the file.
         for _ in 0..tensor_count {
             let name = c.string("tensor name")?;
             if tensor_index.contains_key(&name) {
@@ -643,6 +647,10 @@ impl GgufFile {
             let offset = c.u64(&name)?;
             let byte_size =
                 compute_tensor_byte_size(qtype, &dims[..n_dims as usize], &display_path, &name)?;
+            // (Geometry probe for the llama.cpp-current numbering where 30
+            // is Q8_K; file-level retagging proved un sound — a single
+            // "Q8_K_XL" export mixes BF16-30 hot blocks with Q8_0-carrier
+            // 30s — so we no longer flag on it; kept for future writers.)
 
             let idx = tensors.len();
             tensor_index.insert(name.clone(), idx);

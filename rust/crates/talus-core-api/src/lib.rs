@@ -165,6 +165,10 @@ impl QuantType {
             7 => Some(Self::Q5_1),
             8 => Some(Self::Q8_0),
             9 => Some(Self::Q8_1),
+            // Classical GGML numbering: 10 is Q2_K here.  llama.cpp current
+            // spent this slot on Q8_K before renumbering it to 30 — a file
+            // that mixes both is out of range; talus-gguf resolves the
+            // surviving 30-contestation (BF16 vs Q8_K) by geometry.
             10 => Some(Self::Q2_K),
             11 => Some(Self::Q3_K),
             12 => Some(Self::Q4_K),
@@ -193,6 +197,10 @@ impl QuantType {
     }
 
     /// Return the numeric GGML type ID.
+    /// Raw GGML wire id.  Exact for every type except Q8_K, whose enum slot
+    /// (15) is the internal one — the wire writes 10; and Q2_K, which has no
+    /// wire id at all (the reader resolves the 10 collision in
+    /// [`Self::from_ggml_type_id`]).
     pub const fn ggml_type_id(self) -> u32 {
         self as u32
     }

@@ -1469,7 +1469,13 @@ impl Gemma4Engine {
 
     /// FP32 single-thread attention over the same ring/window semantics as
     /// `tk_gemma4_attn_*` (bring-up parity; `TALUS_GEMMA4_HOST_ATTN=1`).
+    ///
+    /// Device syncs bracket the operand reads and the result publish: on
+    /// xnack parts host dereferences of device buffers can hit stale caches,
+    /// and the h2d publish must be globally visible before the o-projection
+    /// launches (observed: aux wild while `o` read back as all zeros).
     fn host_attn(&mut self, il: usize, t: usize, o: *mut c_void) -> Result<()> {
+        unsafe { hip_sys::hipDeviceSynchronize() };
         let meta = self.model.meta.clone();
         let full = meta.is_full(il);
         let hd = meta.head_dim(il);
@@ -1537,6 +1543,8 @@ impl Gemma4Engine {
                 }
             }
         }
-        hip_h2d(o, by_f32(&out))
+        hip_h2d(o, by_f32(&out))?;
+        unsafe { hip_sys::hipDeviceSynchronize() };
+        Ok(())
     }
 }

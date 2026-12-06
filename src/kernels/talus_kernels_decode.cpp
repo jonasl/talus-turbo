@@ -164,6 +164,35 @@ inline int32_t tk_qtype_block_size(tk_qtype qtype) noexcept {
     }
 }
 
+/* TK enum values are *not* GGML wire types from 10 up (TK Q8_K=15, GGML
+ * Q8_K=10; TK Q2_K=10, GGML Q2_K=10 belongs to GGML's Q8_1).  The native
+ * mmvq dispatch speaks GGML integers (its i-quant/Q8_K arms live in the
+ * TALUS_IQ_CASES / w32 tables), so every boundary into strata::kernels
+ * must translate.  Identity for the values < 10 and for the iq types the
+ * engines actually ship, which is why the split stayed invisible until a
+ * Q8_K checkpoint routed its dense projections through tk_mmvq. */
+inline int tk_ggml_type(tk_qtype qtype) noexcept {
+    switch (qtype) {
+        case TK_QTYPE_Q2_K:    return 10;
+        case TK_QTYPE_Q3_K:    return 11;
+        case TK_QTYPE_Q4_K:    return 12;
+        case TK_QTYPE_Q5_K:    return 13;
+        case TK_QTYPE_Q6_K:    return 14;
+        case TK_QTYPE_Q8_K:    return 10;  // GGML reuses 10; the kernel arm is IqTraits<10>
+        case TK_QTYPE_IQ2_XXS: return 15;
+        case TK_QTYPE_IQ2_XS:  return 16;
+        case TK_QTYPE_IQ3_XXS: return 17;
+        case TK_QTYPE_IQ1_S:   return 18;
+        case TK_QTYPE_IQ4_NL:  return 19;
+        case TK_QTYPE_IQ3_S:   return 20;
+        case TK_QTYPE_IQ2_S:   return 21;
+        case TK_QTYPE_IQ4_XS:  return 22;
+        case TK_QTYPE_IQ1_M:   return 29;
+        case TK_QTYPE_Q2_0:    return 42;
+        default:               return static_cast<int>(qtype);
+    }
+}
+
 inline bool tk_is_supported_ids_qtype(tk_qtype qtype) noexcept {
     switch (qtype) {
         case TK_QTYPE_Q2_K:
@@ -171,6 +200,7 @@ inline bool tk_is_supported_ids_qtype(tk_qtype qtype) noexcept {
         case TK_QTYPE_Q5_K:
         case TK_QTYPE_Q5_1:  // gemma4 routed down slabs; native_mmvq_ids case 7
         case TK_QTYPE_Q6_K:
+        case TK_QTYPE_Q8_K:  // gemma4 Q8_K_XL experts; TALUS_IQ_CASES IqTraits<10>
         case TK_QTYPE_Q8_0:
         case TK_QTYPE_IQ2_XXS:
         case TK_QTYPE_IQ2_XS:
@@ -743,7 +773,7 @@ tk_status tk_mmvq_v(
     if (ctx == nullptr || w == nullptr || x_q8_1 == nullptr || y == nullptr) {
         return tk_null_err(ctx, "tk_mmvq: null pointer argument");
     }
-    if (!strata::kernels::native_mmvq_supported(static_cast<int>(qtype))) {
+    if (!strata::kernels::native_mmvq_supported(tk_ggml_type(qtype))) {
         return tk_unsupported_err(ctx, "tk_mmvq: unsupported quantization type");
     }
     const int32_t blk = tk_qtype_block_size(qtype);
@@ -762,7 +792,7 @@ tk_status tk_mmvq_v(
     TK_TRY_BEGIN
     const int32_t run = route < 0 ? -1
         : strata::kernels::vtrace::plan_choose("tk_mmvq", route, strata::kernels::native_mmvq_route_plan(static_cast<int>(qtype), n_out, ncols));
-    tk_dispatch_mmvq_cols(static_cast<int>(qtype), w, x_q8_1, y, n_in, n_out, ncols, tk_effective_stream(stream), run);
+    tk_dispatch_mmvq_cols(tk_ggml_type(qtype), w, x_q8_1, y, n_in, n_out, ncols, tk_effective_stream(stream), run);
     return TK_OK;
     TK_TRY_END(ctx)
 }
@@ -851,12 +881,12 @@ tk_status tk_mmvq_ids(
         return tk_hip_err(ctx, "tk_mmvq_ids: no HIP device available");
     }
     TK_TRY_BEGIN
-    if (strata::kernels::mimo_is_iq_qtype(static_cast<int>(qtype))) {
+    if (strata::kernels::mimo_is_iq_qtype(tk_ggml_type(qtype))) {
         const int x_group =
             (w2 != nullptr && expert_bytes > 0 && x_per_id && n_ids > 8 && (n_ids % 8) == 0) ? 8 : 1;
         TALUS_VTRACE("tk_mmvq_ids", "mimo_iq", static_cast<int>(qtype), n_ids, x_group, n_out);
         strata::kernels::mimo_mmvq_ids(
-            static_cast<int>(qtype),
+            tk_ggml_type(qtype),
             w,
             expert_bytes,
             ids_dev,
@@ -879,7 +909,7 @@ tk_status tk_mmvq_ids(
             return e != nullptr && e[0] == '1';
         }();
         void* const s = tk_effective_stream(stream);
-        const int gtype = static_cast<int>(qtype);
+        const int gtype = tk_ggml_type(qtype);
         if (ids_w32) {
             if (w2 != nullptr) {
                 const void* ws[2] = {w, w2};
@@ -895,7 +925,7 @@ tk_status tk_mmvq_ids(
         strata::kernels::native_mmvq_ids_cols(gtype, w, n_ids, x_q8_1, y, n_in, n_out, s, w2, y2);
     } else {
         strata::kernels::native_mmvq_ids(
-            static_cast<int>(qtype),
+            tk_ggml_type(qtype),
             w,
             expert_bytes,
             ids_dev,
@@ -1908,7 +1938,7 @@ tk_status tk_mmvq_w32_multi(
         n_out_per_mat == nullptr || x_q8_1 == nullptr) {
         return tk_null_err(ctx, "tk_mmvq_w32_multi: null pointer argument");
     }
-    if (!strata::kernels::native_mmvq_supported(static_cast<int>(qtype))) {
+    if (!strata::kernels::native_mmvq_supported(tk_ggml_type(qtype))) {
         return tk_unsupported_err(ctx, "tk_mmvq_w32_multi: unsupported quantization type");
     }
     const int32_t blk = tk_qtype_block_size(qtype);
@@ -1929,14 +1959,14 @@ tk_status tk_mmvq_w32_multi(
     TK_TRY_BEGIN
     void* const s = tk_effective_stream(stream);
     // one launch on the exact wide tiles when the table picks them for every matrix
-    if (strata::kernels::native_mmvq_tw_multi(static_cast<int>(qtype), n_mats, w_ptrs, y_ptrs, n_out_per_mat, x_q8_1,
+    if (strata::kernels::native_mmvq_tw_multi(tk_ggml_type(qtype), n_mats, w_ptrs, y_ptrs, n_out_per_mat, x_q8_1,
                                               n_in, ncols, s))
         return TK_OK;
     if (!strata::kernels::native_mmvq_w32_multi(
-            static_cast<int>(qtype), n_mats, w_ptrs, y_ptrs, n_out_per_mat, x_q8_1, n_in, ncols, s)) {
+            tk_ggml_type(qtype), n_mats, w_ptrs, y_ptrs, n_out_per_mat, x_q8_1, n_in, ncols, s)) {
         for (int32_t m = 0; m < n_mats; ++m) {
             tk_dispatch_mmvq_cols(
-                static_cast<int>(qtype), w_ptrs[m], x_q8_1, y_ptrs[m], n_in, n_out_per_mat[m], ncols, s);
+                tk_ggml_type(qtype), w_ptrs[m], x_q8_1, y_ptrs[m], n_in, n_out_per_mat[m], ncols, s);
         }
     }
     return TK_OK;
@@ -2000,7 +2030,7 @@ tk_status tk_mmvq_batch(
             blk <= 0 || (src.n_in % blk) != 0) {
             return tk_arg_err(ctx, "tk_mmvq_batch: invalid item dimensions");
         }
-        native_items[i].type = static_cast<int>(src.qtype);
+        native_items[i].type = tk_ggml_type(src.qtype);
         native_items[i].w = src.w;
         native_items[i].expert_bytes = src.expert_bytes;
         native_items[i].ids = src.ids_dev;
