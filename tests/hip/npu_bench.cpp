@@ -407,6 +407,7 @@ bool TestNpuHardware(const std::string& xclbin, const std::string& insts, const 
     const uint32_t T = talus_npu_tokens(ctx);
     const uint32_t K = talus_npu_k(ctx);
     const uint32_t N = talus_npu_n(ctx);
+    const uint32_t tile_n = (N % 128u == 0u && K != 640u) ? 128u : 80u;
     const int32_t a_id = talus_npu_alloc_buffer(ctx, talus_npu_a_bytes(ctx), err, sizeof(err));
     const int32_t b_id = talus_npu_alloc_buffer(ctx, talus_npu_b_bytes(ctx), err, sizeof(err));
     const int32_t c_id = talus_npu_alloc_buffer(ctx, talus_npu_c_bytes(ctx), err, sizeof(err));
@@ -460,8 +461,8 @@ bool TestNpuHardware(const std::string& xclbin, const std::string& insts, const 
         talus_npu_destroy(ctx);
         return false;
     }
-    talus_npu_decode_output(
-        talus_npu_device_ptr(ctx, c_id), d_out, T, T, N, N, 0, 0, N, stream);
+    talus_npu_decode_output_tn(
+        talus_npu_device_ptr(ctx, c_id), d_out, T, T, N, N, 0, 0, N, tile_n, stream);
     (void)hipStreamSynchronize(stream);
 
     std::vector<float> h_got(size_t{T} * N);

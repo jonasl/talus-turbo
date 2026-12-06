@@ -224,11 +224,12 @@ struct PrefillNpu::Impl {
     int q_slices_cfg{-1};    // -1 = auto
     int out_slices_cfg{-1};  // -1 = auto
     bool shexp_on{true};
-    bool shexp_down_on{true};
-    bool hot_moe_on{true};
+    bool shexp_n1280_on{true};
+    bool shexp_down_on{false};
+    bool hot_moe_on{false};
     int32_t hot_min_rows{192};
     int32_t hot_max_experts{12};
-    bool vit_npu_on{true};
+    bool vit_npu_on{false};
     bool auto_tune{true};
 
     struct TuneBucket {
@@ -1136,8 +1137,9 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     m.q_slices_cfg = EnvInt("TALUS_NPU_Q_SLICES", -1);
     m.out_slices_cfg = EnvInt("TALUS_NPU_OUT_SLICES", 0);
     m.shexp_on = EnvInt("TALUS_NPU_SHEXP", 1) != 0;
-    m.shexp_down_on = m.has_k640 && EnvInt("TALUS_NPU_SHEXP_DOWN", 1) != 0;
-    m.hot_moe_on = m.has_n1280 && m.has_k640 && EnvInt("TALUS_NPU_HOT_MOE", 1) != 0;
+    m.shexp_n1280_on = m.has_n1280 && EnvInt("TALUS_NPU_SHEXP_N1280", 1) != 0;
+    m.shexp_down_on = m.has_k640 && EnvInt("TALUS_NPU_SHEXP_DOWN", 0) != 0;
+    m.hot_moe_on = m.has_n1280 && m.has_k640 && EnvInt("TALUS_NPU_HOT_MOE", 0) != 0;
     m.hot_min_rows = std::max(64, EnvInt("TALUS_NPU_HOT_MOE_MIN_ROWS", 192));
     m.hot_max_experts = std::clamp(EnvInt("TALUS_NPU_HOT_MOE_MAX", 12), 1, 64);
     m.vit_npu_on = m.has_vit && EnvInt("TALUS_NPU_VISION", 0) != 0;
@@ -1175,7 +1177,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
         m.buckets[2].z_slices, m.z_slices_cfg < 0 && m.auto_tune ? " auto" : "",
         m.buckets[2].q_slices, m.q_slices_cfg < 0 && m.auto_tune ? " auto" : "",
         m.buckets[2].out_slices, m.has_k6144 && m.out_slices_cfg < 0 && m.auto_tune ? " auto" : "",
-        m.shexp_on ? (m.has_n1280 ? "dense1280" : "on") : "off",
+        m.shexp_on ? (m.shexp_n1280_on ? "dense1280" : "on") : "off",
         m.shexp_down_on ? "+down" : "",
         m.hot_moe_on ? "on" : "off",
         m.vit_npu_on ? "on" : "off",
@@ -1697,8 +1699,8 @@ bool PrefillNpu::StartMoeShexp(
     const void* su_src = wsu.native_data ? wsu.native_data : wsu.bf16_data;
     const int su_type = wsu.native_data ? wsu.native_type : (wsu.is_bf16 ? 30 : -1);
 
-    // Prefer zero-waste dense N=1280 (tile_n=80) packed gate+up kernel when present and both weights share type.
-    if (m.has_n1280 && sg_src && su_src && sg_type >= 0 && sg_type == su_type) {
+    // Optional dense N=1280 (tile_n=80) packed gate+up kernel (TALUS_NPU_SHEXP_N1280=1).
+    if (m.shexp_n1280_on && sg_src && su_src && sg_type >= 0 && sg_type == su_type) {
         m.plan_scratch.clear();
         int64_t npu_rows = 0;
         if (m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &m.plan_scratch, &npu_rows, -1, kNpuN1280) &&
