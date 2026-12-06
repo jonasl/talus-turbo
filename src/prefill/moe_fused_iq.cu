@@ -474,6 +474,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
         if ((row0 - tb.off[e]) % TR != 0) continue;              // a 64-row tile inside an earlier item's TR rows
         const int nrows = min(TR, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
+        if (!blob) continue;
         const int rbase = fb * WR;
         // local row ur: gate/up - feature (WR / 2) fb + 8 (ur >> 4) + (ur & 7), its up row when bit 3 is set
         const uint8_t* wrow = GU ? blob + ((ur & 8) ? geo.up_off : 0) +

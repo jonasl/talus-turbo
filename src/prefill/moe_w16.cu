@@ -629,7 +629,7 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
             if (BM == 128 && ((ti - tb.ts[e]) & 1)) continue;   // the odd tiles of an expert ride with the even ones
             nrows = min(BM, tb.off[e + 1] - row0);
         }
-        if constexpr (!MQ && !CMP) {
+        if constexpr (!MQ) {
             if (b.blob[e - b.e0] == nullptr) continue;
         }
         const int ntt = (nrows + 15) >> 4;                   // token tiles with rows (the others are skipped)
