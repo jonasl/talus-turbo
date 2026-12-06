@@ -544,7 +544,12 @@ unsafe fn ver_init(f: &R2vFfi, ver: *mut c_void) -> Result<bool, String> {
             "verify: {why} (the verify window reproduces the default native decode path)"
         ));
     }
-    if fa.fused_gr_ok == 0 || fa.k != 10 || fa.ssm_state_size != 128 || fa.ssm_d_conv != 4 {
+    let cg = crate::qwen4exp::ffi::compiled_geometry();
+    if fa.fused_gr_ok == 0
+        || fa.k != cg.n_expert_used as i32
+        || fa.ssm_state_size != 128
+        || fa.ssm_d_conv != 4
+    {
         return Err("verify: geometry differs from the artifact's".into());
     }
     if fa.n_vocab < 0 {

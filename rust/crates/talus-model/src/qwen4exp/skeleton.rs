@@ -93,6 +93,137 @@ impl Default for Qwen4ExpModelConfig {
 }
 
 impl Qwen4ExpModelConfig {
+    /// Compiled & runtime geometry for Qwen4-35B-A3B (`q4_lite`, 40 layers: 30 GDN + 10 QSA).
+    pub const fn q4_lite() -> Self {
+        Self {
+            n_embd: 2048,
+            n_layers: 40,
+            qsa_interval: 4,
+            n_vocab: 248320,
+            rms_eps: 1e-6,
+            ssm_state_size: 128,
+            ssm_k_heads: 16,
+            ssm_v_heads: 32,
+            ssm_d_conv: 4,
+            ssm_conv_channels: 8192,
+            ssm_value_dim: 4096,
+            n_head: 16,
+            n_head_kv: 2,
+            head_dim: 256,
+            n_rot: 64,
+            idx_q_heads: 4,
+            idx_key_dim: 128,
+            idx_block: 4,
+            idx_top_k: 2048,
+            hc: 4,
+            hc_lr: 256,
+            n_expert: 256,
+            n_expert_used: 8,
+            n_ff: 512,
+            n_ff_shexp: 512,
+            max_context: 131072,
+        }
+    }
+
+    /// True when this geometry matches the Qwen4-35B-A3B (`q4_lite`) compiled kernel library.
+    #[inline]
+    pub const fn is_q4_lite(&self) -> bool {
+        self.n_embd == 2048 && self.n_ff == 512 && self.n_expert == 256 && self.n_expert_used == 8
+    }
+
+    /// Reads geometry metadata from an open `qwen4exp` GGUF file (falling back to Flash-Next defaults
+    /// for keys omitted by older exports).
+    pub fn from_gguf_file(file: &talus_gguf::GgufFile) -> Self {
+        let mut cfg = Self::default();
+        let u = |k: &str| file.get_u64(k).map(|v| v as i64);
+        if let Some(v) = u("qwen4exp.embedding_length") {
+            cfg.n_embd = v;
+        }
+        if let Some(v) = u("qwen4exp.block_count") {
+            cfg.n_layers = v;
+        }
+        // Adjust trunk layer count when an unsplit Qwen4 GGUF includes in-file MTP layers.
+        if let Some(nextn) = u("qwen4exp.nextn_predict_layers") {
+            if nextn > 0 && cfg.n_layers > nextn && (cfg.n_layers - nextn) % cfg.qsa_interval == 0 {
+                let has_trunk_last = file
+                    .find_tensor(&format!("blk.{}.attn_norm.weight", cfg.n_layers - 1))
+                    .is_some();
+                if !has_trunk_last {
+                    cfg.n_layers -= nextn;
+                }
+            }
+        }
+        if let Some(v) = u("qwen4exp.full_attention_interval") {
+            cfg.qsa_interval = v;
+        }
+        if let Some(v) = file.get_f64("qwen4exp.attention.layer_norm_rms_epsilon") {
+            cfg.rms_eps = v as f32;
+        }
+        if let Some(v) = u("qwen4exp.ssm.state_size") {
+            cfg.ssm_state_size = v;
+        }
+        if let Some(v) = u("qwen4exp.ssm.group_count") {
+            cfg.ssm_k_heads = v;
+        }
+        if let Some(v) = u("qwen4exp.ssm.time_step_rank") {
+            cfg.ssm_v_heads = v;
+        }
+        if let Some(v) = u("qwen4exp.ssm.conv_kernel") {
+            cfg.ssm_d_conv = v;
+        }
+        if let Some(v) = u("qwen4exp.ssm.inner_size") {
+            cfg.ssm_value_dim = v;
+        } else {
+            cfg.ssm_value_dim = cfg.ssm_v_heads * cfg.ssm_state_size;
+        }
+        cfg.ssm_conv_channels = 2 * cfg.ssm_k_heads * cfg.ssm_state_size + cfg.ssm_value_dim;
+        if let Some(v) = u("qwen4exp.attention.head_count") {
+            cfg.n_head = v;
+        }
+        if let Some(v) = u("qwen4exp.attention.head_count_kv") {
+            cfg.n_head_kv = v;
+        }
+        if let Some(v) = u("qwen4exp.attention.key_length") {
+            cfg.head_dim = v;
+        }
+        if let Some(v) = u("qwen4exp.rope.dimension_count") {
+            cfg.n_rot = v;
+        }
+        if let Some(v) = u("qwen4exp.attention.indexer.head_count") {
+            cfg.idx_q_heads = v;
+        }
+        if let Some(v) = u("qwen4exp.attention.indexer.key_length") {
+            cfg.idx_key_dim = v;
+        }
+        if let Some(v) = u("qwen4exp.attention.indexer.block_size") {
+            cfg.idx_block = v;
+        }
+        if let Some(v) = u("qwen4exp.attention.indexer.top_k") {
+            cfg.idx_top_k = v;
+        }
+        if let Some(v) = u("qwen4exp.hc.rate") {
+            cfg.hc = v;
+        }
+        if let Some(v) = u("qwen4exp.hc.dynamic_low_rank") {
+            cfg.hc_lr = v;
+        } else if cfg.n_embd == 2048 {
+            cfg.hc_lr = 256;
+        }
+        if let Some(v) = u("qwen4exp.expert_count") {
+            cfg.n_expert = v;
+        }
+        if let Some(v) = u("qwen4exp.expert_used_count") {
+            cfg.n_expert_used = v;
+        }
+        if let Some(v) = u("qwen4exp.expert_feed_forward_length") {
+            cfg.n_ff = v;
+        }
+        if let Some(v) = u("qwen4exp.expert_shared_feed_forward_length") {
+            cfg.n_ff_shexp = v;
+        }
+        cfg
+    }
+
     /// Returns true if layer `l` (`0..48`) is a QSA sparse-attention layer (`(l + 1) % 4 == 0`).
     #[inline]
     pub const fn is_qsa_layer(&self, l: i64) -> bool {
@@ -816,6 +947,36 @@ mod tests {
         assert_eq!(cfg.gdn_ord(4), Some(3));
         assert!(cfg.is_qsa_layer(47));
         assert_eq!(cfg.qsa_ord(47), Some(11));
+
+        let q4 = Qwen4ExpModelConfig::q4_lite();
+        assert!(q4.is_q4_lite());
+        assert!(!cfg.is_q4_lite());
+        assert_eq!(q4.n_layers, 40);
+        assert_eq!(q4.n_qsa_layers(), 10);
+        assert_eq!(q4.n_gdn_layers(), 30);
+        assert_eq!(q4.residual_dim(), 8192);
+        assert_eq!(q4.qsa_ord(39), Some(9));
+
+        // If the prepared Qwen4-35B-A3B trunk40 GGUF exists locally, verify metadata parsing.
+        let real_gguf = Path::new(
+            "/home/jlo/hf/unsloth/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/qwen4-35b-a3b-ud-iq4_xs-trunk40.gguf",
+        );
+        if real_gguf.is_file() {
+            let file = talus_gguf::GgufFile::open(real_gguf).unwrap();
+            let parsed = Qwen4ExpModelConfig::from_gguf_file(&file);
+            assert!(parsed.is_q4_lite());
+            assert_eq!(parsed.n_embd, 2048);
+            assert_eq!(parsed.n_layers, 40);
+            assert_eq!(parsed.n_head, 16);
+            assert_eq!(parsed.ssm_v_heads, 32);
+            assert_eq!(parsed.ssm_value_dim, 4096);
+            assert_eq!(parsed.ssm_conv_channels, 8192);
+            assert_eq!(parsed.hc_lr, 256);
+            assert_eq!(parsed.n_expert, 256);
+            assert_eq!(parsed.n_expert_used, 8);
+            assert_eq!(parsed.n_ff, 512);
+            assert_eq!(parsed.n_ff_shexp, 512);
+        }
     }
 
     #[test]

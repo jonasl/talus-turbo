@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use super::sys::*;
 
 pub const PLE_HEAD_DIM: usize = 160;
+pub const PLE_HEAD_DIM_MAX: usize = 160;
 pub const PLE_N_HEADS: usize = 16;
 pub const NG_N_EMBD: usize = PLE_HEAD_DIM * PLE_N_HEADS;
 pub const PLE_ROW_BYTES: u32 = 90;
@@ -65,7 +66,7 @@ pub fn f32_from_f16(h: u16) -> f32 {
     } else if ex == 31 {
         sign | 0x7f80_0000 | (man << 13)
     } else {
-        sign | ((ex - 15 + 127) << 23) | (man << 13)
+        sign | ((ex + 112) << 23) | (man << 13)
     };
     f32::from_bits(out)
 }
@@ -80,7 +81,7 @@ const IQ4NL: [i8; 16] = [
 ];
 
 fn iq4nl_row(row: &[u8], _s: f32, out: &mut [f32]) {
-    for b in 0..PLE_HEAD_DIM / 32 {
+    for b in 0..out.len() / 32 {
         let blk = &row[b * 18..];
         let d = f32_from_f16(rd16(blk));
         let qs = &blk[2..];
@@ -92,7 +93,7 @@ fn iq4nl_row(row: &[u8], _s: f32, out: &mut [f32]) {
 }
 
 fn q5_0_row(row: &[u8], _s: f32, out: &mut [f32]) {
-    for b in 0..PLE_HEAD_DIM / 32 {
+    for b in 0..out.len() / 32 {
         let blk = &row[b * 22..];
         let d = f32_from_f16(rd16(blk));
         let h = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
@@ -108,7 +109,7 @@ fn q5_0_row(row: &[u8], _s: f32, out: &mut [f32]) {
 }
 
 fn q5_1_row(row: &[u8], _s: f32, out: &mut [f32]) {
-    for b in 0..PLE_HEAD_DIM / 32 {
+    for b in 0..out.len() / 32 {
         let blk = &row[b * 24..];
         let d = f32_from_f16(rd16(blk));
         let m = f32_from_f16(rd16(&blk[2..]));
@@ -125,7 +126,7 @@ fn q5_1_row(row: &[u8], _s: f32, out: &mut [f32]) {
 }
 
 fn q8_0_row(row: &[u8], _s: f32, out: &mut [f32]) {
-    for b in 0..PLE_HEAD_DIM / 32 {
+    for b in 0..out.len() / 32 {
         let blk = &row[b * 34..];
         let d = f32_from_f16(rd16(blk));
         for j in 0..32 {
@@ -135,7 +136,7 @@ fn q8_0_row(row: &[u8], _s: f32, out: &mut [f32]) {
 }
 
 fn q4_0_row(row: &[u8], _s: f32, out: &mut [f32]) {
-    for b in 0..PLE_HEAD_DIM / 32 {
+    for b in 0..out.len() / 32 {
         let blk = &row[b * 18..];
         let d = f32_from_f16(rd16(blk));
         let qs = &blk[2..];
@@ -171,15 +172,15 @@ fn fp8_table() -> &'static [f32; 256] {
 
 fn fp8_row(row: &[u8], scale: f32, out: &mut [f32]) {
     let t = fp8_table();
-    for j in 0..PLE_HEAD_DIM {
-        out[j] = t[row[j] as usize] * scale;
+    for (j, o) in out.iter_mut().enumerate() {
+        *o = t[row[j] as usize] * scale;
     }
 }
 
 fn bf16_row(row: &[u8], _s: f32, out: &mut [f32]) {
-    for j in 0..PLE_HEAD_DIM {
+    for (j, o) in out.iter_mut().enumerate() {
         let bits = row[2 * j] as u32 | ((row[2 * j + 1] as u32) << 8);
-        out[j] = f32::from_bits(bits << 16);
+        *o = f32::from_bits(bits << 16);
     }
 }
 
@@ -189,8 +190,18 @@ pub struct PleFormat {
     pub name: &'static str,
     pub gguf_type: &'static str,
     pub row_bytes: u32,
+    pub block_elems: u32,
+    pub block_bytes: u32,
     pub needs_scale: bool,
     pub dequant: fn(&[u8], f32, &mut [f32]),
+}
+
+impl PleFormat {
+    /// Bytes per row for an arbitrary PLE head dimension (128 for `q4_lite`, 160 for `flash_next`).
+    #[inline]
+    pub const fn row_bytes_for(&self, head_dim: usize) -> u32 {
+        (head_dim as u32 / self.block_elems) * self.block_bytes
+    }
 }
 
 pub static PLE_FORMATS: [PleFormat; 7] = [
@@ -199,6 +210,8 @@ pub static PLE_FORMATS: [PleFormat; 7] = [
         name: "IQ4_NL",
         gguf_type: "IQ4_NL",
         row_bytes: 90,
+        block_elems: 32,
+        block_bytes: 18,
         needs_scale: false,
         dequant: iq4nl_row,
     },
@@ -207,6 +220,8 @@ pub static PLE_FORMATS: [PleFormat; 7] = [
         name: "Q5_0",
         gguf_type: "Q5_0",
         row_bytes: 110,
+        block_elems: 32,
+        block_bytes: 22,
         needs_scale: false,
         dequant: q5_0_row,
     },
@@ -215,6 +230,8 @@ pub static PLE_FORMATS: [PleFormat; 7] = [
         name: "F8_E4M3",
         gguf_type: "I8",
         row_bytes: 160,
+        block_elems: 1,
+        block_bytes: 1,
         needs_scale: true,
         dequant: fp8_row,
     },
@@ -223,6 +240,8 @@ pub static PLE_FORMATS: [PleFormat; 7] = [
         name: "Q5_1",
         gguf_type: "Q5_1",
         row_bytes: 120,
+        block_elems: 32,
+        block_bytes: 24,
         needs_scale: false,
         dequant: q5_1_row,
     },
@@ -231,6 +250,8 @@ pub static PLE_FORMATS: [PleFormat; 7] = [
         name: "Q8_0",
         gguf_type: "Q8_0",
         row_bytes: 170,
+        block_elems: 32,
+        block_bytes: 34,
         needs_scale: false,
         dequant: q8_0_row,
     },
@@ -239,6 +260,8 @@ pub static PLE_FORMATS: [PleFormat; 7] = [
         name: "Q4_0",
         gguf_type: "Q4_0",
         row_bytes: 90,
+        block_elems: 32,
+        block_bytes: 18,
         needs_scale: false,
         dequant: q4_0_row,
     },
@@ -247,6 +270,8 @@ pub static PLE_FORMATS: [PleFormat; 7] = [
         name: "BF16",
         gguf_type: "BF16",
         row_bytes: 320,
+        block_elems: 1,
+        block_bytes: 2,
         needs_scale: false,
         dequant: bf16_row,
     },
@@ -1269,6 +1294,7 @@ struct IoBacking {
     lock_range: (usize, usize),
     scale: f32,
     rb: u32,
+    head_dim: usize,
 }
 
 impl IoBacking {
@@ -1321,6 +1347,7 @@ impl PleTable {
                 lock_range: (0, 0),
                 scale: 1.0,
                 rb: PLE_ROW_BYTES,
+                head_dim: PLE_HEAD_DIM,
             }),
             prefetch: Mutex::new(PrefetchState {
                 n_prefetch: 0,
@@ -1373,6 +1400,7 @@ impl PleTable {
         b.data = std::ptr::null();
         b.n_rows = 0;
         b.rb = PLE_ROW_BYTES;
+        b.head_dim = PLE_HEAD_DIM;
         b.fmt = &PLE_FORMATS[0];
         b.scale = 1.0;
         self.bytes_read.store(0, Ordering::Relaxed);
@@ -1385,8 +1413,15 @@ impl PleTable {
         let Some(t) = file.find_tensor("per_layer_token_embd.weight").cloned() else {
             return Err(format!("per_layer_token_embd.weight is not in {path}"));
         };
-        if t.shape().len() != 2 || t.shape()[0] != PLE_HEAD_DIM as u64 {
-            return Err("per_layer_token_embd.weight has an unexpected shape".into());
+        let hd = if t.shape().len() == 2 {
+            t.shape()[0] as usize
+        } else {
+            0
+        };
+        if hd < 32 || hd > PLE_HEAD_DIM_MAX || !hd.is_multiple_of(32) {
+            return Err(format!(
+                "per_layer_token_embd.weight has an unexpected shape (head_dim={hd})"
+            ));
         }
         let tn = gguf_type_name(t.qtype);
         let Some(fmt) = PLE_FORMATS.iter().find(|f| f.gguf_type == tn) else {
@@ -1408,7 +1443,7 @@ impl PleTable {
                 }
             }
         }
-        let rb = fmt.row_bytes;
+        let rb = fmt.row_bytes_for(hd);
         let n_rows = t.shape()[1];
         if n_rows > u64::MAX / rb as u64 || file.data_start() > file.file_size() {
             return Err(format!(
@@ -1432,6 +1467,7 @@ impl PleTable {
         }
         b.fmt = fmt;
         b.rb = rb;
+        b.head_dim = hd;
         b.scale = scale;
         b.n_rows = n_rows;
         if !io.mmap {
@@ -1584,35 +1620,39 @@ impl PleTable {
     pub fn rows(&self) -> u64 {
         self.rd().n_rows
     }
+    pub fn head_dim(&self) -> usize {
+        self.rd().head_dim
+    }
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read.load(Ordering::Relaxed)
     }
 
-    fn read_row_with(&self, b: &IoBacking, row: u32, out160: &mut [f32]) {
+    fn read_row_with(&self, b: &IoBacking, row: u32, out_row: &mut [f32]) {
         let rb = b.rb as usize;
+        let hd = b.head_dim;
         if !b.mmap_mode && b.reader.is_open() {
             let mut raw = [0u8; PLE_ROW_BYTES_MAX];
             let t = unsafe { b.reader.issue(&[row], raw.as_mut_ptr()) };
             if b.reader.collect(t).is_err() {
-                out160[..PLE_HEAD_DIM].fill(0.0);
+                out_row[..hd].fill(0.0);
                 return;
             }
-            b.decode(&raw[..rb], out160);
+            b.decode(&raw[..rb], &mut out_row[..hd]);
             self.bytes_read.fetch_add(rb as u64, Ordering::Relaxed);
             return;
         }
         if b.data.is_null() || row as u64 >= b.n_rows {
-            out160[..PLE_HEAD_DIM].fill(0.0);
+            out_row[..hd].fill(0.0);
             return;
         }
         let s = unsafe { std::slice::from_raw_parts(b.data.add(row as usize * rb), rb) };
-        b.decode(s, out160);
+        b.decode(s, &mut out_row[..hd]);
         self.bytes_read.fetch_add(rb as u64, Ordering::Relaxed);
     }
 
-    pub fn read_row(&self, row: u32, out160: &mut [f32]) {
+    pub fn read_row(&self, row: u32, out_row: &mut [f32]) {
         let b = self.rd();
-        self.read_row_with(&b, row, out160);
+        self.read_row_with(&b, row, out_row);
     }
 
     pub fn issue(&self, rows16: &[u32; PLE_N_HEADS]) -> bool {
@@ -1633,7 +1673,7 @@ impl PleTable {
         true
     }
 
-    pub fn collect(&self, out2560: &mut [f32]) -> Result<(), String> {
+    pub fn collect(&self, out_embd: &mut [f32]) -> Result<(), String> {
         let b = self.rd();
         let mut s = lk(&self.single);
         if !s.pending {
@@ -1641,11 +1681,12 @@ impl PleTable {
         }
         s.pending = false;
         let rb = b.rb as usize;
+        let hd = b.head_dim;
         if !b.mmap_mode {
             b.reader.collect(s.ticket)?;
             for h in 0..PLE_N_HEADS {
                 let row = &s.raw[h * rb..(h + 1) * rb];
-                b.decode(row, &mut out2560[h * PLE_HEAD_DIM..(h + 1) * PLE_HEAD_DIM]);
+                b.decode(row, &mut out_embd[h * hd..(h + 1) * hd]);
             }
             self.bytes_read
                 .fetch_add((PLE_N_HEADS * rb) as u64, Ordering::Relaxed);
@@ -1654,11 +1695,7 @@ impl PleTable {
         let rows = s.rows;
         drop(s);
         for h in 0..PLE_N_HEADS {
-            self.read_row_with(
-                &b,
-                rows[h],
-                &mut out2560[h * PLE_HEAD_DIM..(h + 1) * PLE_HEAD_DIM],
-            );
+            self.read_row_with(&b, rows[h], &mut out_embd[h * hd..(h + 1) * hd]);
         }
         Ok(())
     }
@@ -1675,6 +1712,7 @@ impl PleTable {
         }
         let n = n_tokens * PLE_N_HEADS;
         let rb = b.rb as usize;
+        let hd = b.head_dim;
         if !b.mmap_mode {
             let mut match_slot = Vec::new();
             let mut n_matched = 0usize;
@@ -1715,8 +1753,8 @@ impl PleTable {
                             for h in 0..PLE_N_HEADS {
                                 let at = slot * PLE_N_HEADS * PLE_ROW_BYTES_MAX + h * rb;
                                 let row = &p.prefetch_raw[at..at + rb];
-                                let o = (t * PLE_N_HEADS + h) * PLE_HEAD_DIM;
-                                b.decode(row, &mut out[o..o + PLE_HEAD_DIM]);
+                                let o = (t * PLE_N_HEADS + h) * hd;
+                                b.decode(row, &mut out[o..o + hd]);
                             }
                         }
                     }
@@ -1745,8 +1783,8 @@ impl PleTable {
                 for (k, &t) in miss_toks.iter().enumerate() {
                     for h in 0..PLE_N_HEADS {
                         let at = (k * PLE_N_HEADS + h) * rb;
-                        let o = (t * PLE_N_HEADS + h) * PLE_HEAD_DIM;
-                        b.decode(&raw[at..at + rb], &mut out[o..o + PLE_HEAD_DIM]);
+                        let o = (t * PLE_N_HEADS + h) * hd;
+                        b.decode(&raw[at..at + rb], &mut out[o..o + hd]);
                     }
                 }
                 self.bytes_read
@@ -1770,7 +1808,7 @@ impl PleTable {
                     std::thread::scope(|sc| {
                         for (raw_chunk, out_chunk) in raw
                             .chunks(rows_per_thr * rb)
-                            .zip(out[..n * PLE_HEAD_DIM].chunks_mut(rows_per_thr * PLE_HEAD_DIM))
+                            .zip(out[..n * hd].chunks_mut(rows_per_thr * hd))
                         {
                             sc.spawn(move || {
                                 if let Some(f) = pin {
@@ -1780,7 +1818,7 @@ impl PleTable {
                                 }
                                 for (r, o) in raw_chunk
                                     .chunks_exact(rb)
-                                    .zip(out_chunk.chunks_exact_mut(PLE_HEAD_DIM))
+                                    .zip(out_chunk.chunks_exact_mut(hd))
                                 {
                                     dequant(r, scale, o);
                                 }
@@ -1796,7 +1834,7 @@ impl PleTable {
                 dequant(
                     &raw[i * rb..(i + 1) * rb],
                     scale,
-                    &mut out[i * PLE_HEAD_DIM..(i + 1) * PLE_HEAD_DIM],
+                    &mut out[i * hd..(i + 1) * hd],
                 );
             }
             self.bytes_read
@@ -1831,11 +1869,7 @@ impl PleTable {
             }
             let e = n.min(w + WIN);
             for i in w..e {
-                self.read_row_with(
-                    &b,
-                    rows[i],
-                    &mut out[i * PLE_HEAD_DIM..(i + 1) * PLE_HEAD_DIM],
-                );
+                self.read_row_with(&b, rows[i], &mut out[i * hd..(i + 1) * hd]);
             }
             w += WIN;
         }
@@ -1876,12 +1910,12 @@ impl PleTable {
         out
     }
 
-    pub fn gather(&self, rows16: &[u32; PLE_N_HEADS], out2560: &mut [f32]) {
+    pub fn gather(&self, rows16: &[u32; PLE_N_HEADS], out_embd: &mut [f32]) {
         let mmap_mode = self.mmap_mode();
         if !mmap_mode {
             let ok = self.issue(rows16);
             let r = if ok {
-                self.collect(out2560)
+                self.collect(out_embd)
             } else {
                 Err(String::new())
             };
@@ -1894,17 +1928,15 @@ impl PleTable {
                         &e
                     }
                 );
-                out2560[..NG_N_EMBD].fill(0.0);
+                let hd = self.head_dim();
+                out_embd[..PLE_N_HEADS * hd].fill(0.0);
             }
             return;
         }
         let b = self.rd();
+        let hd = b.head_dim;
         for h in 0..PLE_N_HEADS {
-            self.read_row_with(
-                &b,
-                rows16[h],
-                &mut out2560[h * PLE_HEAD_DIM..(h + 1) * PLE_HEAD_DIM],
-            );
+            self.read_row_with(&b, rows16[h], &mut out_embd[h * hd..(h + 1) * hd]);
         }
     }
 }
@@ -2130,5 +2162,38 @@ mod tests {
         let err = pt.gather_batch(&rows, 1, &mut out).unwrap_err();
         assert_eq!(err, "prefetch io failed");
         assert_eq!(lk(&pt.prefetch).n_prefetch, 0);
+    }
+
+    #[test]
+    fn ple_formats_and_q4_lite_128_table() {
+        let expected_128 = [72u32, 88, 128, 96, 136, 72, 256];
+        for (fmt, &want) in PLE_FORMATS.iter().zip(&expected_128) {
+            assert_eq!(fmt.row_bytes_for(128), want, "format {}", fmt.name);
+            assert_eq!(fmt.row_bytes_for(160), fmt.row_bytes, "format {}", fmt.name);
+        }
+        let ple_path =
+            "/home/jlo/hf/unsloth/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf";
+        if !std::path::Path::new(ple_path).is_file() {
+            return;
+        }
+        let pt = PleTable::new(None, None);
+        let io = PleIoOptions {
+            mmap: true,
+            lock: false,
+            max_inflight: 64,
+            cache_rows: 0,
+            io_thread: false,
+            keepalive_ms: 0.0,
+            keepalive_window_s: 0.0,
+        };
+        pt.open(ple_path, &io).unwrap();
+        assert_eq!(pt.head_dim(), 128);
+        assert_eq!(pt.rows(), 160_003_584);
+        assert_eq!(pt.format_index(), 0); // IQ4_NL
+        assert_eq!(pt.rd().rb, 72);
+        let mut row = [0f32; 128];
+        pt.read_row(42, &mut row);
+        assert!(row.iter().all(|v| v.is_finite()));
+        assert!(row.iter().any(|&v| v != 0.0));
     }
 }

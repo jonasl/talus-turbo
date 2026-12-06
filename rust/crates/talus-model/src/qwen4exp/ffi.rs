@@ -641,7 +641,133 @@ extern "C" {
     fn dlerror() -> *const c_char;
 }
 
-fn candidate_so_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
+/// Compiled geometry exported by the loaded kernel shared library (`tk_qwen4exp_compiled_geometry`).
+/// Falls back to Flash-Next defaults when loading an older library without this symbol.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TkCompiledGeom {
+    pub n_embd: i64,
+    pub n_layers: i64,
+    pub qsa_interval: i64,
+    pub hc: i64,
+    pub hc_lr: i64,
+    pub n_expert: i64,
+    pub n_expert_used: i64,
+    pub n_ff: i64,
+    pub n_ff_shexp: i64,
+    pub ssm_state_size: i64,
+    pub ssm_k_heads: i64,
+    pub ssm_v_heads: i64,
+    pub ssm_d_conv: i64,
+    pub ssm_conv_channels: i64,
+    pub ssm_value_dim: i64,
+    pub n_head: i64,
+    pub n_head_kv: i64,
+    pub head_dim: i64,
+    pub n_rot: i64,
+    pub idx_q_heads: i64,
+    pub idx_key_dim: i64,
+    pub idx_block: i64,
+    pub idx_top_k: i64,
+    pub q2_0_blob: u64,
+    pub ple_head_dim: i64,
+}
+
+impl Default for TkCompiledGeom {
+    fn default() -> Self {
+        Self::flash_next()
+    }
+}
+
+impl TkCompiledGeom {
+    pub const fn flash_next() -> Self {
+        Self {
+            n_embd: 2560,
+            n_layers: 48,
+            qsa_interval: 4,
+            hc: 4,
+            hc_lr: 320,
+            n_expert: 512,
+            n_expert_used: 10,
+            n_ff: 640,
+            n_ff_shexp: 640,
+            ssm_state_size: 128,
+            ssm_k_heads: 16,
+            ssm_v_heads: 48,
+            ssm_d_conv: 4,
+            ssm_conv_channels: 10240,
+            ssm_value_dim: 6144,
+            n_head: 24,
+            n_head_kv: 2,
+            head_dim: 256,
+            n_rot: 64,
+            idx_q_heads: 4,
+            idx_key_dim: 128,
+            idx_block: 4,
+            idx_top_k: 2048,
+            q2_0_blob: 1_382_400,
+            ple_head_dim: 160,
+        }
+    }
+
+    pub const fn q4_lite() -> Self {
+        Self {
+            n_embd: 2048,
+            n_layers: 40,
+            qsa_interval: 4,
+            hc: 4,
+            hc_lr: 256,
+            n_expert: 256,
+            n_expert_used: 8,
+            n_ff: 512,
+            n_ff_shexp: 512,
+            ssm_state_size: 128,
+            ssm_k_heads: 16,
+            ssm_v_heads: 32,
+            ssm_d_conv: 4,
+            ssm_conv_channels: 8192,
+            ssm_value_dim: 4096,
+            n_head: 16,
+            n_head_kv: 2,
+            head_dim: 256,
+            n_rot: 64,
+            idx_q_heads: 4,
+            idx_key_dim: 128,
+            idx_block: 4,
+            idx_top_k: 2048,
+            q2_0_blob: 884_736,
+            ple_head_dim: 128,
+        }
+    }
+}
+
+/// Queries the compiled geometry of the loaded kernel library (resolved via `RTLD_DEFAULT` after
+/// [`Qwen4ExpKernels::load`]). Falls back to Flash-Next defaults if the symbol is absent.
+pub fn compiled_geometry() -> TkCompiledGeom {
+    type FnCompiledGeom = unsafe extern "C" fn(*mut TkCompiledGeom);
+    unsafe {
+        let cname = CString::new("tk_qwen4exp_compiled_geometry").unwrap();
+        let ptr = dlsym(std::ptr::null_mut(), cname.as_ptr());
+        if ptr.is_null() {
+            return TkCompiledGeom::default();
+        }
+        let f: FnCompiledGeom = std::mem::transmute(ptr);
+        let mut out = TkCompiledGeom::default();
+        f(&mut out);
+        if out.n_embd <= 0 {
+            TkCompiledGeom::default()
+        } else {
+            out
+        }
+    }
+}
+
+/// Default kernel library filename for the standard Flash-Next geometry.
+pub const KERNELS_LIB_FLASH_NEXT: &str = "libtalus_kernels.so";
+/// Sibling kernel library filename for the Qwen4-35B-A3B (`q4_lite`) geometry.
+pub const KERNELS_LIB_Q4_LITE: &str = "libtalus_kernels_q4lite.so";
+
+fn candidate_so_paths(explicit: Option<&Path>, lib_name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(p) = explicit {
         out.push(p.to_path_buf());
@@ -653,24 +779,41 @@ fn candidate_so_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
             }
         }
     }
+    let build_sub = if lib_name == KERNELS_LIB_Q4_LITE {
+        "build-q4lite"
+    } else {
+        "build"
+    };
     if let Ok(dir) = std::env::var("TALUS_KERNELS_PREBUILT") {
         if !dir.is_empty() {
-            out.push(Path::new(&dir).join("libtalus_kernels.so"));
+            out.push(Path::new(&dir).join(lib_name));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            out.push(dir.join("libtalus_kernels.so"));
+            out.push(dir.join(lib_name));
             if let Some(parent) = dir.parent() {
-                out.push(parent.join("libtalus_kernels.so"));
+                out.push(parent.join(lib_name));
                 if let Some(grand) = parent.parent() {
-                    out.push(grand.join("build/libtalus_kernels.so"));
+                    out.push(grand.join(build_sub).join(lib_name));
+                    if build_sub != "build" {
+                        out.push(grand.join("build").join(lib_name));
+                    }
+                    if let Some(repo) = grand.parent() {
+                        out.push(repo.join(build_sub).join(lib_name));
+                        if build_sub != "build" {
+                            out.push(repo.join("build").join(lib_name));
+                        }
+                    }
                 }
             }
         }
     }
-    out.push(PathBuf::from("build/libtalus_kernels.so"));
-    out.push(PathBuf::from("libtalus_kernels.so"));
+    out.push(PathBuf::from(build_sub).join(lib_name));
+    if build_sub != "build" {
+        out.push(PathBuf::from("build").join(lib_name));
+    }
+    out.push(PathBuf::from(lib_name));
     out
 }
 
@@ -772,7 +915,11 @@ pub unsafe fn load_sym_from<T>(handle: *mut c_void, name: &str) -> Result<T, Str
 
 impl Qwen4ExpKernels {
     pub fn load(explicit: Option<&Path>) -> Result<Self, String> {
-        let candidates = candidate_so_paths(explicit);
+        Self::load_for_library(explicit, KERNELS_LIB_FLASH_NEXT)
+    }
+
+    pub fn load_for_library(explicit: Option<&Path>, lib_name: &str) -> Result<Self, String> {
+        let candidates = candidate_so_paths(explicit, lib_name);
         let mut last_err = String::new();
         for cand in candidates {
             let Ok(c_path) = CString::new(cand.to_string_lossy().as_bytes()) else {
@@ -887,7 +1034,7 @@ impl Qwen4ExpKernels {
             }
         }
         Err(format!(
-            "failed to load libtalus_kernels.so for qwen4exp: {last_err}"
+            "failed to load {lib_name} for qwen4exp: {last_err}"
         ))
     }
 }
@@ -1928,3 +2075,43 @@ p2_ffi_table! {
     mmq_run: fn(Vp, Cvp, i32, i64, i64, u64, i32, Cvp, Ei, Ei, i64, i64, Mf, i64, Vp);
 }
 // ---- qwen4exp-p2 end ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_paths_select_q4_lite_sibling_and_fallback() {
+        let cands = candidate_so_paths(None, KERNELS_LIB_Q4_LITE);
+        assert!(cands
+            .iter()
+            .any(|p| p.ends_with("build-q4lite/libtalus_kernels_q4lite.so")));
+        assert!(cands
+            .iter()
+            .any(|p| p.ends_with("libtalus_kernels_q4lite.so")));
+        let flash = candidate_so_paths(None, KERNELS_LIB_FLASH_NEXT);
+        assert!(flash
+            .iter()
+            .any(|p| p.ends_with("build/libtalus_kernels.so")));
+        assert!(!flash.iter().any(|p| p.to_string_lossy().contains("q4lite")));
+    }
+
+    #[test]
+    fn compiled_geom_presets_match_flash_next_and_q4_lite() {
+        let fn_g = TkCompiledGeom::flash_next();
+        assert_eq!(fn_g.n_embd, 2560);
+        assert_eq!(fn_g.n_ff, 640);
+        assert_eq!(fn_g.n_expert, 512);
+        assert_eq!(fn_g.n_expert_used, 10);
+        assert_eq!(fn_g.ple_head_dim, 160);
+        assert_eq!(fn_g.q2_0_blob, 1_382_400);
+
+        let q4_g = TkCompiledGeom::q4_lite();
+        assert_eq!(q4_g.n_embd, 2048);
+        assert_eq!(q4_g.n_ff, 512);
+        assert_eq!(q4_g.n_expert, 256);
+        assert_eq!(q4_g.n_expert_used, 8);
+        assert_eq!(q4_g.ple_head_dim, 128);
+        assert_eq!(q4_g.q2_0_blob, 884_736);
+    }
+}

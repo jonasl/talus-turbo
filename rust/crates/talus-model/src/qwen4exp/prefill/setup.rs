@@ -18,24 +18,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::{c_atoi, c_atoll, env_first_is, env_str, write_err};
-use crate::qwen4exp::ffi::{load_sym_from, TkP2ExpertFmt, TkP2KvPools, TkP2Layout};
+use crate::qwen4exp::ffi::{
+    compiled_geometry, load_sym_from, TkCompiledGeom, TkP2ExpertFmt, TkP2KvPools, TkP2Layout,
+};
 
-// prefill.cpp's constants (strata::arch::qwen4exp caps); init checks the model against them
-const N: u64 = 2560;
-const HC: u64 = 4;
-const D: u64 = N * HC;
-const LR: u64 = 320;
-const K: u64 = 10;
-const NE: i64 = 512;
-const C: u64 = 10240;
-const ZV: u64 = 6144;
-const HV: u64 = 48;
-const FF: u64 = 640;
-const QH: u64 = 24;
-const QKV: u64 = 2;
-const HD: u64 = 256;
-const IDXH: u64 = 4;
-const IDXD: u64 = 128;
+// Fixed prompt-path constants shared across all qwen4exp geometries; per-geometry dims (n_embd,
+// n_ff, n_expert, k, conv_ch, value_dim, v_heads, n_head, hc_lr, q2_0_blob, ...) come from
+// `compiled_geom()` (queried from `tk_qwen4exp_compiled_geometry` in the loaded kernel library).
 const EPS: f32 = 1e-6;
 const STAGE: i64 = 8;
 const RING_MAX: i64 = 1024;
@@ -44,10 +33,14 @@ const MMQ_GROUP: u64 = 16;
 const MMQ_TAIL: u64 = 4096;
 const XN_PAD: u64 = 64;
 const ZV_PAD: u64 = 64;
-const Q2_0_BLOB: u64 = 1_382_400;
 const SEL_BATCH: i64 = 256;
 const ATTN_BATCH: i64 = 32;
 const GGML_Q2_0: i32 = 42;
+
+fn compiled_geom() -> &'static TkCompiledGeom {
+    static CG: OnceLock<TkCompiledGeom> = OnceLock::new();
+    CG.get_or_init(compiled_geometry)
+}
 
 // ============================================================================================ C ABI mirrors
 
@@ -561,7 +554,7 @@ fn ring_bytes(f: &TkR2PfFacts, pinned_share: f64) -> u64 {
         slots
     } else {
         slots / 4
-    }) * Q2_0_BLOB
+    }) * compiled_geom().q2_0_blob
 }
 
 fn ring_budget_slots(f: &TkR2PfFacts, pinned_share: f64) -> i64 {
@@ -692,9 +685,9 @@ fn mmq_plan() -> &'static MmqPlan {
             } else {
                 (GGML_Q2_0, GGML_Q2_0)
             };
-            let fits = unsafe {
-                (x.mmq_fits)(gt, (2 * FF) as i64) != 0 && (x.mmq_fits)(dt, N as i64) != 0
-            };
+            let cg = compiled_geom();
+            let fits =
+                unsafe { (x.mmq_fits)(gt, 2 * cg.n_ff) != 0 && (x.mmq_fits)(dt, cg.n_embd) != 0 };
             if !fits {
                 p.fallback = true;
                 if f.layout_native != 0 && unsafe { (x.fused_native_supported)(gt, dt) } != 0 {
@@ -706,10 +699,10 @@ fn mmq_plan() -> &'static MmqPlan {
             p.any = true;
             p.gu_max = p
                 .gu_max
-                .max(unsafe { (x.mmq_matrix_bytes)(gt, (2 * FF) as i64, N as i64) });
+                .max(unsafe { (x.mmq_matrix_bytes)(gt, 2 * cg.n_ff, cg.n_embd) });
             p.d_max = p
                 .d_max
-                .max(unsafe { (x.mmq_matrix_bytes)(dt, N as i64, FF as i64) });
+                .max(unsafe { (x.mmq_matrix_bytes)(dt, cg.n_embd, cg.n_ff) });
             l += 1;
         }
         p
@@ -728,25 +721,27 @@ struct MoeBufs {
     hq: u64,
 }
 fn moe_bufs(t: u64, n_expert: i64, fused: bool) -> MoeBufs {
+    let cg = compiled_geom();
+    let (nn, ff, k) = (cg.n_embd as u64, cg.n_ff as u64, cg.n_expert_used as u64);
     let x = ffi();
     let q8 = |rows: u64, cols: u64| unsafe { (x.mmq_q8_bytes)(rows as i64, cols as i64) };
     if !fused {
         return MoeBufs {
-            gu: t * K * 2 * FF,
-            h: t * K * FF,
-            xq: q8(t * K, N),
-            hq: q8(t * K, FF),
+            gu: t * k * 2 * ff,
+            h: t * k * ff,
+            xq: q8(t * k, nn),
+            hq: q8(t * k, ff),
         };
     }
     let ts = (t as i64).min(stream_all_min() - 1) as u64;
-    let gb = unsafe { (x.group_bytes)((t * K) as i64, n_expert as i32) };
-    let ab_h = unsafe { (x.act_bytes)((t * K) as i64, FF as i64) };
-    let ab_x = unsafe { (x.act_bytes)(t as i64, N as i64) };
+    let gb = unsafe { (x.group_bytes)((t * k) as i64, n_expert as i32) };
+    let ab_h = unsafe { (x.act_bytes)((t * k) as i64, ff as i64) };
+    let ab_x = unsafe { (x.act_bytes)(t as i64, nn as i64) };
     MoeBufs {
-        gu: (ts * K * 2 * FF).max((gb + 3) / 4),
-        h: (ts * K * FF).max((ab_h + 3) / 4),
-        xq: q8(ts * K, N).max(ab_x),
-        hq: q8(ts * K, FF),
+        gu: (ts * k * 2 * ff).max((gb + 3) / 4),
+        h: (ts * k * ff).max((ab_h + 3) / 4),
+        xq: q8(ts * k, nn).max(ab_x),
+        hq: q8(ts * k, ff),
     }
 }
 
@@ -850,62 +845,78 @@ impl CarveCtx {
 }
 
 fn gdn_set_bytes(t: u64) -> u64 {
+    let cg = compiled_geom();
+    let (c, zv, hv) = (
+        cg.ssm_conv_channels as u64,
+        cg.ssm_value_dim as u64,
+        cg.ssm_v_heads as u64,
+    );
     let mut a = Alloc::count(0);
-    a.f32(t * C);
-    a.f32(t * ZV);
-    a.f32(t * 2 * HV);
-    a.f32(t * HV);
-    a.f32(t * HV);
-    a.f32(t * C);
-    a.f32(t * ZV);
-    a.u16(t * (ZV + if env().pf_pad { ZV_PAD } else { 0 }));
+    a.f32(t * c);
+    a.f32(t * zv);
+    a.f32(t * 2 * hv);
+    a.f32(t * hv);
+    a.f32(t * hv);
+    a.f32(t * c);
+    a.f32(t * zv);
+    a.u16(t * (zv + if env().pf_pad { ZV_PAD } else { 0 }));
     a.used
 }
 fn qsa_set_bytes(t: u64, cap: i64, max_blocks: i64, attn_scratch_floats: i64) -> u64 {
+    let cg = compiled_geom();
+    let (qh, qkv, hd, idxh, idxd) = (
+        cg.n_head as u64,
+        cg.n_head_kv as u64,
+        cg.head_dim as u64,
+        cg.idx_q_heads as u64,
+        cg.idx_key_dim as u64,
+    );
     let mut a = Alloc::count(0);
-    a.f32(t * QKV * HD);
-    a.f32(t * QKV * HD);
-    a.f32(t * 2 * QH * HD);
-    a.f32(t * QH * HD);
-    a.f32(t * IDXD);
-    a.f32(t * IDXH * IDXD);
-    a.f32(t * QH * HD);
-    a.u16(t * (QH * HD + if env().pf_pad { ZV_PAD } else { 0 }));
+    a.f32(t * qkv * hd);
+    a.f32(t * qkv * hd);
+    a.f32(t * 2 * qh * hd);
+    a.f32(t * qh * hd);
+    a.f32(t * idxd);
+    a.f32(t * idxh * idxd);
+    a.f32(t * qh * hd);
+    a.u16(t * (qh * hd + if env().pf_pad { ZV_PAD } else { 0 }));
     a.i32(t * cap as u64);
     a.f32(SEL_BATCH as u64 * max_blocks as u64);
     a.f32(ATTN_BATCH as u64 * attn_scratch_floats as u64);
     a.used
 }
 fn moe_set_bytes(t: u64, n_expert: i64, fused: bool) -> u64 {
+    let cg = compiled_geom();
+    let (nn, ff, k) = (cg.n_embd as u64, cg.n_ff as u64, cg.n_expert_used as u64);
     let mp = mmq_plan();
     let mb = moe_bufs(t, n_expert, fused);
     let mut a = Alloc::count(0);
     a.f32(t * n_expert as u64);
-    a.f32(t * K);
-    a.i32(t * K);
-    a.i32(t * K);
-    a.i32(t * K);
+    a.f32(t * k);
+    a.i32(t * k);
+    a.i32(t * k);
+    a.i32(t * k);
     if mp.fallback {
-        a.u16(t * K * N);
+        a.u16(t * k * nn);
     }
     a.f32(mb.gu);
     if mp.fallback {
-        a.u16(t * K * FF);
+        a.u16(t * k * ff);
     }
-    a.f32(t * K * N);
-    a.f32(t * FF);
-    a.f32(t * FF);
-    a.u16(t * FF);
-    a.f32(t * N);
+    a.f32(t * k * nn);
+    a.f32(t * ff);
+    a.f32(t * ff);
+    a.u16(t * ff);
+    a.f32(t * nn);
     a.f32(t);
     if mp.any {
         a.u8(mb.xq);
         a.f32(mb.h);
         a.u8(mb.hq);
-        a.f32(t * K);
-        a.f32(t * K);
+        a.f32(t * k);
+        a.f32(t * k);
         a.f32(MMQ_GROUP * 4);
-        a.f32(t * K);
+        a.f32(t * k);
     }
     a.used
 }
@@ -951,43 +962,52 @@ fn take_stage(o: &mut Alloc, c: &CarveCtx, st: &mut TkP2KvPools) {
 
 /// `Prefill::bytes_needed_impl`: the same allocation sequence as `carve`, counted.
 fn bytes_needed_impl(c: &CarveCtx, chunk: i64, owned_pages: bool) -> u64 {
+    let cg = compiled_geom();
+    let (nn, hc, lr, ff, k) = (
+        cg.n_embd as u64,
+        cg.hc as u64,
+        cg.hc_lr as u64,
+        cg.n_ff as u64,
+        cg.n_expert_used as u64,
+    );
+    let d = nn * hc;
     let e = env();
     let t = chunk as u64;
     let mut o = Alloc::count(if owned_pages { 2 << 20 } else { 0 });
     o.u16(c.f.gemm_scratch_elems as u64);
     o.u8(c.f.gemm_ws_bytes as u64);
     if e.ring_bytes_on {
-        o.f32(t * N);
-        o.f32(t * D);
+        o.f32(t * nn);
+        o.f32(t * d);
         if e.gr_unfused {
-            o.f32(t * D);
+            o.f32(t * d);
         } else if hc16_fmt() != 0 {
-            o.u16(t * D); // the 16-bit R
+            o.u16(t * d); // the 16-bit R
         }
-        o.f32(t * HC);
+        o.f32(t * hc);
     } else {
-        o.f32(t * N);
-        o.f32(t * D);
-        o.f32(t * D);
+        o.f32(t * nn);
+        o.f32(t * d);
+        o.f32(t * d);
     }
-    o.u16(t * (D + if hc_pad_alloc() { XN_PAD } else { 0 }));
-    o.f32(t * LR);
-    o.u16(t * LR);
-    o.f32(t * D);
-    o.f32(t * HC);
-    o.f32(t * N);
-    o.u16(t * N);
-    o.u16(t * N);
+    o.u16(t * (d + if hc_pad_alloc() { XN_PAD } else { 0 }));
+    o.f32(t * lr);
+    o.u16(t * lr);
+    o.f32(t * d);
+    o.f32(t * hc);
+    o.f32(t * nn);
+    o.u16(t * nn);
+    o.u16(t * nn);
     if !e.emb_reuse_account {
-        o.f32(t * N);
+        o.f32(t * nn);
     }
     let mode = c.bf16x2_mode();
     if mode == 1 {
-        o.u16(t * D);
-        o.u16(t * LR);
+        o.u16(t * d);
+        o.u16(t * lr);
     }
     if mode != 0 {
-        o.u16(t * N);
+        o.u16(t * nn);
     }
     o.i32(t * c.f.step_count as u64);
     let max_blocks = c.max_blocks();
@@ -1005,13 +1025,13 @@ fn bytes_needed_impl(c: &CarveCtx, chunk: i64, owned_pages: bool) -> u64 {
         ));
     o.u8(region);
     for _ in 0..DQ {
-        o.u16(2 * FF * N);
-        o.u16(N * FF);
+        o.u16(2 * ff * nn);
+        o.u16(nn * ff);
     }
     let mp = mmq_plan();
     if mp.any {
         let ne = c.s.n_expert as u64;
-        o.i32(t * K);
+        o.i32(t * k);
         o.i32(2 * (ne + ne / MMQ_GROUP + 2));
         o.u8(MMQ_GROUP * mp.gu_max + MMQ_TAIL);
         o.u8(MMQ_GROUP * mp.d_max + MMQ_TAIL);
@@ -1026,7 +1046,7 @@ fn bytes_needed_impl(c: &CarveCtx, chunk: i64, owned_pages: bool) -> u64 {
             o.u8(c.f.max_blob as u64);
         }
     }
-    o.f32(t * N);
+    o.f32(t * nn);
     o.f32(c.f.ng_hc_dim as u64);
     let mut stage = TkP2KvPools::default();
     take_stage(&mut o, c, &mut stage);
@@ -1041,35 +1061,56 @@ struct Carved {
 
 /// `Prefill::carve`: every device buffer of a chunk of `t` tokens from `o` (after the GEMM scratch and workspace).
 fn carve(c: &CarveCtx, t_i: i64, o: &mut Alloc) -> Carved {
+    let cg = compiled_geom();
+    let (nn, hc, lr, ff, k) = (
+        cg.n_embd as u64,
+        cg.hc as u64,
+        cg.hc_lr as u64,
+        cg.n_ff as u64,
+        cg.n_expert_used as u64,
+    );
+    let d = nn * hc;
+    let (conv_ch, zv, hv) = (
+        cg.ssm_conv_channels as u64,
+        cg.ssm_value_dim as u64,
+        cg.ssm_v_heads as u64,
+    );
+    let (qh, qkv, hd, idxh, idxd) = (
+        cg.n_head as u64,
+        cg.n_head_kv as u64,
+        cg.head_dim as u64,
+        cg.idx_q_heads as u64,
+        cg.idx_key_dim as u64,
+    );
     let e = env();
     let t = t_i as u64;
     let mut b: TkR2PfBufs = unsafe { std::mem::zeroed() };
-    b.emb = o.f32(t * N);
-    b.r = o.f32(t * D);
+    b.emb = o.f32(t * nn);
+    b.r = o.f32(t * d);
     b.xn = if e.gr_unfused {
-        o.f32(t * D)
+        o.f32(t * d)
     } else if hc16_fmt() != 0 {
-        o.u16(t * D) // the 16-bit R (TALUS_FN_HC_BF16)
+        o.u16(t * d) // the 16-bit R (TALUS_FN_HC_BF16)
     } else {
         std::ptr::null_mut()
     };
-    b.grs = o.f32(t * HC);
-    b.xn16 = o.u16(t * (D + if hc_pad_alloc() { XN_PAD } else { 0 }));
-    b.lo = o.f32(t * LR);
-    b.lo16 = o.u16(t * LR);
-    b.gated = o.f32(t * D);
-    b.inj = o.f32(t * HC);
-    b.mixed = o.f32(t * N);
-    b.mixed_bf = o.u16(t * N);
-    b.mixed_h = o.u16(t * N);
+    b.grs = o.f32(t * hc);
+    b.xn16 = o.u16(t * (d + if hc_pad_alloc() { XN_PAD } else { 0 }));
+    b.lo = o.f32(t * lr);
+    b.lo16 = o.u16(t * lr);
+    b.gated = o.f32(t * d);
+    b.inj = o.f32(t * hc);
+    b.mixed = o.f32(t * nn);
+    b.mixed_bf = o.u16(t * nn);
+    b.mixed_h = o.u16(t * nn);
     b.bo = b.emb; // the embedding rows are dead after gr_broadcast
     let mode = c.bf16x2_mode();
     if mode == 1 {
-        b.xn16_lo = o.u16(t * D);
-        b.lo16_lo = o.u16(t * LR);
+        b.xn16_lo = o.u16(t * d);
+        b.lo16_lo = o.u16(t * lr);
     }
     if mode != 0 {
-        b.mixed_bf_lo = o.u16(t * N);
+        b.mixed_bf_lo = o.u16(t * nn);
     }
     b.steps_dev = o.i32(t * c.f.step_count as u64);
     b.cap = c.s.cap;
@@ -1093,70 +1134,70 @@ fn carve(c: &CarveCtx, t_i: i64, o: &mut Alloc) -> Carved {
             o.ok = false;
         } else {
             let mut a = Alloc::region(base, region, false, false, 0);
-            b.qkv = a.f32(t * C);
-            b.z = a.f32(t * ZV);
-            b.ab = a.f32(t * 2 * HV);
-            b.gate = a.f32(t * HV);
-            b.beta = a.f32(t * HV);
-            b.hbuf = a.f32(t * C);
-            b.y = a.f32(t * ZV);
-            b.y_h = a.u16(t * (ZV + if e.pf_pad { ZV_PAD } else { 0 }));
+            b.qkv = a.f32(t * conv_ch);
+            b.z = a.f32(t * zv);
+            b.ab = a.f32(t * 2 * hv);
+            b.gate = a.f32(t * hv);
+            b.beta = a.f32(t * hv);
+            b.hbuf = a.f32(t * conv_ch);
+            b.y = a.f32(t * zv);
+            b.y_h = a.u16(t * (zv + if e.pf_pad { ZV_PAD } else { 0 }));
             let mut q = Alloc::region(base, region, false, false, 0);
-            b.kc = q.f32(t * QKV * HD);
-            b.vc = q.f32(t * QKV * HD);
-            b.qf = q.f32(t * 2 * QH * HD);
-            b.q = q.f32(t * QH * HD);
-            b.idx_raw = q.f32(t * IDXD);
-            b.q_idx = q.f32(t * IDXH * IDXD);
-            b.attn = q.f32(t * QH * HD);
-            b.attn_h = q.u16(t * (QH * HD + if e.pf_pad { ZV_PAD } else { 0 }));
+            b.kc = q.f32(t * qkv * hd);
+            b.vc = q.f32(t * qkv * hd);
+            b.qf = q.f32(t * 2 * qh * hd);
+            b.q = q.f32(t * qh * hd);
+            b.idx_raw = q.f32(t * idxd);
+            b.q_idx = q.f32(t * idxh * idxd);
+            b.attn = q.f32(t * qh * hd);
+            b.attn_h = q.u16(t * (qh * hd + if e.pf_pad { ZV_PAD } else { 0 }));
             b.sel_ids = q.i32(t * b.cap as u64);
             b.sel_scores = q.f32(SEL_BATCH as u64 * b.max_blocks as u64);
             b.attn_scratch = q.f32(ATTN_BATCH as u64 * c.s.attn_scratch_floats as u64);
             let mut m = Alloc::region(base, region, false, false, 0);
             let mp = mmq_plan();
             b.logits = m.f32(t * c.s.n_expert as u64);
-            b.w = m.f32(t * K);
-            b.ids = m.i32(t * K);
-            b.slot_dev = m.i32(t * K);
-            b.src_dev = m.i32(t * K);
+            b.w = m.f32(t * k);
+            b.ids = m.i32(t * k);
+            b.slot_dev = m.i32(t * k);
+            b.src_dev = m.i32(t * k);
             b.xs = if mp.fallback {
-                m.u16(t * K * N)
+                m.u16(t * k * nn)
             } else {
                 std::ptr::null_mut()
             };
             b.gu = m.f32(mb.gu);
             b.hh = if mp.fallback {
-                m.u16(t * K * FF)
+                m.u16(t * k * ff)
             } else {
                 std::ptr::null_mut()
             };
-            b.dm = m.f32(t * K * N);
-            b.sgate = m.f32(t * FF);
-            b.sup = m.f32(t * FF);
-            b.sh_h = m.u16(t * FF);
-            b.shared = m.f32(t * N);
+            b.dm = m.f32(t * k * nn);
+            b.sgate = m.f32(t * ff);
+            b.sup = m.f32(t * ff);
+            b.sh_h = m.u16(t * ff);
+            b.shared = m.f32(t * nn);
             b.sg = m.f32(t);
             if mp.any {
                 b.xq = m.u8(mb.xq);
                 b.h = m.f32(mb.h);
                 b.hq = m.u8(mb.hq);
-                b.xscale = m.f32(t * K);
-                b.hscale = m.f32(t * K);
+                b.xscale = m.f32(t * k);
+                b.hscale = m.f32(t * k);
                 b.grp_tail = m.f32(MMQ_GROUP * 4);
-                b.row_sd = m.f32(t * K);
+                b.row_sd = m.f32(t * k);
             }
             o.ok &= a.ok && q.ok && m.ok;
         }
     }
     for i in 0..DQ {
-        b.dq_gu[i] = o.u16(2 * FF * N);
-        b.dq_d[i] = o.u16(N * FF);
+        b.dq_gu[i] = o.u16(2 * ff * nn);
+        b.dq_d[i] = o.u16(nn * ff);
     }
     let mp = mmq_plan();
     if mp.any {
         let ne = c.s.n_expert as u64;
-        b.ids_identity = o.i32(t * K);
+        b.ids_identity = o.i32(t * k);
         b.bounds_dev = o.i32(2 * (ne + ne / MMQ_GROUP + 2));
         b.grp_gu = o.u8(MMQ_GROUP * mp.gu_max + MMQ_TAIL);
         b.grp_d = o.u8(MMQ_GROUP * mp.d_max + MMQ_TAIL);
@@ -1178,7 +1219,7 @@ fn carve(c: &CarveCtx, t_i: i64, o: &mut Alloc) -> Carved {
             ring_ptrs.push(o.u8(blob));
         }
     }
-    b.ple_emb = o.f32(t * N);
+    b.ple_emb = o.f32(t * nn);
     b.ple_norm = o.f32(c.f.ng_hc_dim as u64);
     let mut stage = TkP2KvPools::default();
     take_stage(o, c, &mut stage);
@@ -1574,76 +1615,82 @@ unsafe extern "C" fn h_relayout(
 
 /// The geometry the prompt path is compiled for, against the model (init's first check)
 fn check_geometry(s: &TkR2PfSession) -> Result<(), String> {
+    let cg = compiled_geom();
     let req: [(&str, i64, i64, bool); 15] = [
-        ("n_embd", s.n_embd, N as i64, s.n_embd == N as i64),
-        ("hyper-connection count", s.hc, HC as i64, s.hc == HC as i64),
+        ("n_embd", s.n_embd, cg.n_embd, s.n_embd == cg.n_embd),
+        ("hyper-connection count", s.hc, cg.hc, s.hc == cg.hc),
         (
             "hyper-connection rank",
             s.hc_lr,
-            LR as i64,
-            s.hc_lr == LR as i64,
+            cg.hc_lr,
+            s.hc_lr == cg.hc_lr,
         ),
-        ("experts used (top-k)", s.k, K as i64, s.k == K as i64),
+        (
+            "experts used (top-k)",
+            s.k,
+            cg.n_expert_used,
+            s.k == cg.n_expert_used,
+        ),
         (
             "experts (at most)",
             s.n_expert,
-            NE,
-            s.n_expert >= 1 && s.n_expert <= NE,
+            cg.n_expert,
+            s.n_expert >= 1 && s.n_expert <= cg.n_expert,
         ),
-        ("expert width", s.n_ff, FF as i64, s.n_ff == FF as i64),
+        ("expert width", s.n_ff, cg.n_ff, s.n_ff == cg.n_ff),
         (
             "shared expert width",
             s.n_ff_shexp,
-            FF as i64,
-            s.n_ff_shexp == FF as i64,
+            cg.n_ff_shexp,
+            s.n_ff_shexp == cg.n_ff_shexp,
         ),
         (
             "GDN conv channels",
             s.conv_ch,
-            C as i64,
-            s.conv_ch == C as i64,
+            cg.ssm_conv_channels,
+            s.conv_ch == cg.ssm_conv_channels,
         ),
         (
             "GDN value width",
             s.value_dim,
-            ZV as i64,
-            s.value_dim == ZV as i64,
+            cg.ssm_value_dim,
+            s.value_dim == cg.ssm_value_dim,
         ),
         (
             "GDN value heads",
             s.v_heads,
-            HV as i64,
-            s.v_heads == HV as i64,
+            cg.ssm_v_heads,
+            s.v_heads == cg.ssm_v_heads,
         ),
         (
             "attention heads",
             s.n_head,
-            QH as i64,
-            s.n_head == QH as i64,
+            cg.n_head,
+            s.n_head == cg.n_head,
         ),
         (
             "KV heads",
             s.n_head_kv,
-            QKV as i64,
-            s.n_head_kv == QKV as i64,
+            cg.n_head_kv,
+            s.n_head_kv == cg.n_head_kv,
         ),
         (
             "head dim",
             s.head_dim,
-            HD as i64,
-            s.head_dim == HD as i64 && s.head_dim_v == HD as i64,
+            cg.head_dim,
+            s.head_dim == cg.head_dim && s.head_dim_v == cg.head_dim,
         ),
         (
             "indexer heads",
             s.idx_heads,
-            IDXH as i64,
-            s.idx_heads == IDXH as i64,
+            cg.idx_q_heads,
+            s.idx_heads == cg.idx_q_heads,
         ),
         (
             "indexer key width",
             s.idx_dim,
-            IDXD as i64,
-            s.idx_dim == IDXD as i64,
+            cg.idx_key_dim,
+            s.idx_dim == cg.idx_key_dim,
         ),
     ];
     for (what, have, need, ok) in req {
@@ -1713,7 +1760,8 @@ unsafe fn init(
         }
     }
     // the grouping tables in mapped pinned memory (kernels read and write them in place; STRATA_GROUP_COPY=1: copies)
-    let need = 3 * t * K + 2 * (s.n_expert as u64 + s.n_expert as u64 / MMQ_GROUP + 2);
+    let k = compiled_geom().n_expert_used as u64;
+    let need = 3 * t * k + 2 * (s.n_expert as u64 + s.n_expert as u64 / MMQ_GROUP + 2);
     let (mut grp_host, mut grp_dev, mut grp_n, mut grp_tk) = (
         std::ptr::null_mut::<c_void>(),
         std::ptr::null_mut::<c_void>(),
@@ -1726,7 +1774,7 @@ unsafe fn init(
             grp_host = h;
             grp_dev = d;
             grp_n = need;
-            grp_tk = t * K;
+            grp_tk = t * k;
         }
     }
     // KV streaming: the staging pool's identity page table

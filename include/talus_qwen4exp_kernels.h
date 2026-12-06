@@ -2200,6 +2200,17 @@ typedef struct tk_qwen4exp_r2_pf_hooks {
 /// src/prefill/prefill.cpp (its qwen4exp-r2 block): registers the hooks (null: back to the C++ code)
 void tk_qwen4exp_r2_pf_install(const tk_qwen4exp_r2_pf_hooks_t* hooks);
 
+/// Compiled geometry of this kernel library (`strata::core::kCompiledGeometry`), queried by the Rust host plane so
+/// `prefill/setup.rs` and `verify_mtp/setup.rs` match whichever geometry (`flash_next` or `q4_lite`) was compiled in.
+typedef struct tk_qwen4exp_compiled_geom {
+    int64_t n_embd, n_layers, qsa_interval, hc, hc_lr, n_expert, n_expert_used, n_ff, n_ff_shexp;
+    int64_t ssm_state_size, ssm_k_heads, ssm_v_heads, ssm_d_conv, ssm_conv_channels, ssm_value_dim;
+    int64_t n_head, n_head_kv, head_dim, n_rot, idx_q_heads, idx_key_dim, idx_block, idx_top_k;
+    uint64_t q2_0_blob;
+    int64_t ple_head_dim;
+} tk_qwen4exp_compiled_geom_t;
+void tk_qwen4exp_compiled_geometry(tk_qwen4exp_compiled_geom_t* out);
+
 /// Process facts the prompt path's sizing reads (the expert layout, the build, the current device).
 typedef struct tk_qwen4exp_r2_pf_facts {
     int32_t is_hip, layout_native, fused_enabled, peer_portable, mmq_built, prompt_f16, pad0, pad1;

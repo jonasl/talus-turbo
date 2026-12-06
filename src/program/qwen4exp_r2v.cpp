@@ -367,7 +367,16 @@ struct Qwen4expR2vAccess {
         const SessionState& ss = *m.ss_;
         int cur = -1;
         (void) cudaGetDevice(&cur);
-        o->eligible = cur == m.device_ ? 1 : 0;
+        // Native GGUF MTP experts (rt_dir/experts.txt, e.g. Qwen4-35B-A3B Q8_0) load through C++ MtpDrafter::load,
+        // which parses experts.txt and configures native_experts_ / expert_layout_.
+        bool has_experts_txt = false;
+        if (!m.rt_dir_.empty()) {
+            if (FILE* ef = std::fopen((m.rt_dir_ + "/experts.txt").c_str(), "rb")) {
+                has_experts_txt = true;
+                std::fclose(ef);
+            }
+        }
+        o->eligible = (cur == m.device_ && !has_experts_txt) ? 1 : 0;
         o->max_t = m.max_t_;
         o->device = m.device_;
         o->q4 = m.q4_; o->q4_head = m.q4_head_; o->force_on = m.force_on_;

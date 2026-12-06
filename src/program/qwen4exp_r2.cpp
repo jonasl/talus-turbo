@@ -6,13 +6,16 @@
 // layer.cpp on a native pack.  The layer.cpp originals stay for the C++ path until Group B is deleted.
 #include "qwen4exp_r2.hpp"
 
+#include "strata/core/geometry.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/ngram.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/shared_expert.hpp"
 
@@ -134,6 +137,37 @@ bool embed_row(const WeightTable& tables, const ModelGeometry& g, int64_t token,
 #include <cuda_runtime.h>
 
 extern "C" {
+
+void tk_qwen4exp_compiled_geometry(tk_qwen4exp_compiled_geom_t* o) {
+    if (o == nullptr) return;
+    const auto& g = strata::core::kCompiledGeometry;
+    *o = tk_qwen4exp_compiled_geom_t{};
+    o->n_embd = g.n_embd;
+    o->n_layers = g.n_layers;
+    o->qsa_interval = g.qsa_interval;
+    o->hc = g.hc;
+    o->hc_lr = g.hc_lr;
+    o->n_expert = g.n_expert;
+    o->n_expert_used = g.n_expert_used;
+    o->n_ff = g.n_ff;
+    o->n_ff_shexp = g.n_ff_shexp;
+    o->ssm_state_size = g.ssm_state_size;
+    o->ssm_k_heads = g.ssm_k_heads;
+    o->ssm_v_heads = g.ssm_v_heads;
+    o->ssm_d_conv = g.ssm_d_conv;
+    o->ssm_conv_channels = g.ssm_conv_channels;
+    o->ssm_value_dim = g.ssm_value_dim;
+    o->n_head = g.n_head;
+    o->n_head_kv = g.n_head_kv;
+    o->head_dim = g.head_dim;
+    o->n_rot = g.n_rot;
+    o->idx_q_heads = g.idx_q_heads;
+    o->idx_key_dim = g.idx_key_dim;
+    o->idx_block = g.idx_block;
+    o->idx_top_k = g.idx_top_k;
+    o->q2_0_blob = (uint64_t) strata::kernels::cpu::BLOB;
+    o->ple_head_dim = strata::kernels::PLE_HEAD_DIM;
+}
 
 void tk_qwen4exp_r2_pf_facts(tk_qwen4exp_r2_pf_facts_t* o) {
     *o = tk_qwen4exp_r2_pf_facts_t{};

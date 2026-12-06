@@ -1694,7 +1694,8 @@ unsafe fn run_chunks(
     // setup.rs / prefill.cpp carve for it; m.r (FP32) only backs the consumers that read R as floats (the PLE block,
     // control vectors, dumps, on_chunk): widened before them, narrowed after the ones that write it.
     let h16 = setup::hc16_fmt();
-    let hc16 = h16 != 0 && !e.gr_unfused && !m.xn.is_null() && nn == 2560 && hc == 4;
+    let cg = super::ffi::compiled_geometry();
+    let hc16 = h16 != 0 && !e.gr_unfused && !m.xn.is_null() && nn == cg.n_embd && hc == cg.hc;
     hc16_say(h16, hc16);
     let r16 = m.xn.cast::<u16>();
     let r16_widen = |t_n: i64| {
@@ -3172,8 +3173,8 @@ unsafe fn run_chunks(
                         // in, 256 out), and qf keeps the gate half that gate_attn reads later
                         (f.rms_rope_rows)(
                             m.qf.cast(),
-                            qh * 512,
-                            512,
+                            qh * (2 * hd),
+                            2 * hd,
                             m.q,
                             qh * hd,
                             wqn.data.cast(),

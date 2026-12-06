@@ -8,7 +8,7 @@
 use core::ffi::{c_char, c_int, c_void};
 use std::ffi::CStr;
 
-use super::ple_reader::{PleIoOptions, PleTable, PLE_HEAD_DIM, PLE_N_HEADS};
+use super::ple_reader::{PleIoOptions, PleTable, PLE_N_HEADS};
 use super::source::{decline_reason, CacheView, ExpertLayout, FileSource, FsHoldFn};
 use super::{dlsym, TkQwen4ExpP1PleIo, RTLD_DEFAULT};
 
@@ -735,7 +735,8 @@ unsafe extern "C" fn p_collect(
     err: *mut c_char,
     cap: usize,
 ) -> c_int {
-    let o = std::slice::from_raw_parts_mut(out, PLE_N_HEADS * PLE_HEAD_DIM);
+    let hd = ple(h).head_dim();
+    let o = std::slice::from_raw_parts_mut(out, PLE_N_HEADS * hd);
     match ple(h).collect(o) {
         Ok(()) => 0,
         Err(e) => {
@@ -762,6 +763,7 @@ unsafe extern "C" fn p_gather_batch(
     cap: usize,
 ) -> c_int {
     let n = n_tokens * PLE_N_HEADS;
+    let hd = ple(h).head_dim();
     let r = if n == 0 {
         &[][..]
     } else {
@@ -770,7 +772,7 @@ unsafe extern "C" fn p_gather_batch(
     let o = if n == 0 {
         &mut [][..]
     } else {
-        std::slice::from_raw_parts_mut(out, n * PLE_HEAD_DIM)
+        std::slice::from_raw_parts_mut(out, n * hd)
     };
     match ple(h).gather_batch(r, n_tokens, o) {
         Ok(()) => 0,
@@ -782,14 +784,16 @@ unsafe extern "C" fn p_gather_batch(
 }
 
 unsafe extern "C" fn p_gather(h: *mut c_void, rows: *const u32, out: *mut f32) {
+    let hd = ple(h).head_dim();
     ple(h).gather(
         rows16(rows),
-        std::slice::from_raw_parts_mut(out, PLE_N_HEADS * PLE_HEAD_DIM),
+        std::slice::from_raw_parts_mut(out, PLE_N_HEADS * hd),
     );
 }
 
 unsafe extern "C" fn p_read_row(h: *mut c_void, row: u32, out: *mut f32) {
-    ple(h).read_row(row, std::slice::from_raw_parts_mut(out, PLE_HEAD_DIM));
+    let hd = ple(h).head_dim();
+    ple(h).read_row(row, std::slice::from_raw_parts_mut(out, hd));
 }
 
 unsafe extern "C" fn p_set_injected_delay_us(h: *mut c_void, us: f64) {

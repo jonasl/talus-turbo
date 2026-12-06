@@ -526,16 +526,24 @@ struct Qwen4expP4Access {
         }
         return 0;
     }
-    // the 512 resident routed experts (ids_ -> parts_)
+    // the routed experts (ids_ -> parts_): native GGUF when experts.txt declared format native, else legacy S2 Q2_0
     static int m_experts(MtpDrafter& m, int T, cudaStream_t cs) {
         using namespace strata::kernels;
         const ModelGeometry& g = *m.g_;
         const int64_t N = g.n_embd, K = m.ss_->k;
-        moe_group_resident(m.ids_, (int) (T * K), (int) K, m.experts_, (int64_t) strata::kernels::cpu::BLOB, m.grp_ptr_,
-                           m.grp_start_, m.grp_counts_, m.hit_dst_, m.hit_slot_, cs);
-        quantize_q8_0_scaled(m.mixed_, m.hit_xq_, m.hit_xs_, (int64_t) T * N, cs);
-        moe_grouped_s2(m.grp_ptr_, m.grp_start_, m.grp_counts_, m.hit_dst_, m.hit_slot_, (int64_t) T * K, (int64_t) T * K,
-                       m.hit_xq_, m.hit_xs_, m.hit_scratch_, m.parts_, cs);
+        if (m.native_experts_) {
+            moe_group_resident(m.ids_, (int) (T * K), (int) K, m.experts_, (int64_t) m.expert_layout_.bytes, m.grp_ptr_,
+                               m.grp_start_, m.grp_counts_, m.hit_dst_, m.hit_slot_, cs);
+            native_quantize_q8_1(m.mixed_, m.hit_xq_, (int) N, T, cs);
+            native_expert_grouped(m.expert_layout_, m.grp_ptr_, m.grp_start_, m.grp_counts_, m.hit_dst_, m.hit_slot_,
+                                  (int64_t) T * K, (int64_t) T * K, m.hit_xq_, m.hit_scratch_, m.parts_, cs);
+        } else {
+            moe_group_resident(m.ids_, (int) (T * K), (int) K, m.experts_, (int64_t) strata::kernels::cpu::BLOB, m.grp_ptr_,
+                               m.grp_start_, m.grp_counts_, m.hit_dst_, m.hit_slot_, cs);
+            quantize_q8_0_scaled(m.mixed_, m.hit_xq_, m.hit_xs_, (int64_t) T * N, cs);
+            moe_grouped_s2(m.grp_ptr_, m.grp_start_, m.grp_counts_, m.hit_dst_, m.hit_slot_, (int64_t) T * K, (int64_t) T * K,
+                           m.hit_xq_, m.hit_xs_, m.hit_scratch_, m.parts_, cs);
+        }
         return 0;
     }
     // the combine of row t (multi = -1: every row in one launch) and the residual writes (row t, or multi)

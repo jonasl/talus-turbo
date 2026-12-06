@@ -3943,6 +3943,33 @@ unsafe extern "C" fn cb_run_generate_loop(
     0
 }
 
+/// Extracts the `--native` / `--model` / `--gguf` GGUF path from CLI arguments (if provided).
+fn native_gguf_arg<S: AsRef<str>>(argv: &[S]) -> Option<String> {
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = argv[i].as_ref();
+        if matches!(a, "--native" | "--model" | "--gguf" | "-m") {
+            if let Some(val) = argv.get(i + 1) {
+                let s = val.as_ref();
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+            i += 2;
+            continue;
+        }
+        for prefix in ["--native=", "--model=", "--gguf="] {
+            if let Some(rest) = a.strip_prefix(prefix) {
+                if !rest.is_empty() {
+                    return Some(rest.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Entry point invoked by `talus-cli` when a Flash-Next (`qwen4exp`) model or `--pack` is specified.
 pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
     if let Some((lhs, rhs)) = parse_fn_dump_compare_args(argv) {
@@ -3976,7 +4003,27 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
         }
     }
 
-    let kernels = match Qwen4ExpKernels::load(None) {
+    // Inspect `--native` / `--model` / `--gguf` GGUF header (mmap only, <1 ms) before dlopen so we:
+    //  1. Load GGUF-sourced PLE hash constants into `weights::ple` (q4_lite uses 10M/head vs Flash-Next's 20M/head).
+    //  2. Auto-select `libtalus_kernels_q4lite.so` when the GGUF matches `q4_lite` (2048/512/256/8).
+    let mut kernels_lib_name = crate::qwen4exp::ffi::KERNELS_LIB_FLASH_NEXT;
+    if let Some(gguf_path) = native_gguf_arg(argv) {
+        if let Ok(file) = talus_gguf::GgufFile::open(&gguf_path) {
+            if let Some(consts) = crate::qwen4exp::weights::PleHashConsts::from_gguf_file(&file) {
+                crate::qwen4exp::weights::set_ple_hash_consts(consts);
+            }
+            let cfg = crate::qwen4exp::skeleton::Qwen4ExpModelConfig::from_gguf_file(&file);
+            if cfg.is_q4_lite() {
+                kernels_lib_name = crate::qwen4exp::ffi::KERNELS_LIB_Q4_LITE;
+                eprintln!(
+                    "talus-qwen4exp: detected q4_lite GGUF (n_embd={}, n_ff={}, n_expert={}, k={}); loading {}",
+                    cfg.n_embd, cfg.n_ff, cfg.n_expert, cfg.n_expert_used, kernels_lib_name
+                );
+            }
+        }
+    }
+
+    let kernels = match Qwen4ExpKernels::load_for_library(None, kernels_lib_name) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("talus-qwen4exp: {e}");

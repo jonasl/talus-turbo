@@ -206,35 +206,131 @@ pub const PLE_OFFSET: [u64; 16] = [
 ];
 const PLE_EOS_TOKEN_ID: i32 = 248044;
 
-/// Sixteen row indices of one token from its two predecessors `prev`, OLDEST FIRST (negative: none). The window is built
-/// once and only its prefixes are used: heads 0..8 bigrams, 8..16 trigrams. The cut is evaluated BEFORE the value is stored,
-/// so the position whose predecessor was EOS is itself EOS; products wrap mod 2^64.
-pub fn ngram_rows_one(token: i32, prev: [i32; 2], out: &mut [u32]) {
+/// Runtime PLE n-gram hash constants (Flash-Next defaults, or loaded from GGUF metadata
+/// `qwen4exp.ple.{layer_multipliers,head_vocab_sizes,head_offsets,eos_token_id}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PleHashConsts {
+    pub mult: [u64; 3],
+    pub vocab: [u64; 16],
+    pub offset: [u64; 16],
+    pub eos_token_id: i32,
+}
+
+impl PleHashConsts {
+    pub const fn flash_next() -> Self {
+        Self {
+            mult: PLE_MULT,
+            vocab: PLE_VOCAB,
+            offset: PLE_OFFSET,
+            eos_token_id: PLE_EOS_TOKEN_ID,
+        }
+    }
+
+    /// Loads PLE hash constants from an open GGUF file if all three required metadata arrays are present.
+    pub fn from_gguf_file(file: &talus_gguf::GgufFile) -> Option<Self> {
+        use talus_gguf::GgufValue;
+        fn read_u64_array<const N: usize>(
+            file: &talus_gguf::GgufFile,
+            key: &str,
+        ) -> Option<[u64; N]> {
+            let GgufValue::Array(items) = file.get_metadata(key)? else {
+                return None;
+            };
+            if items.len() != N {
+                return None;
+            }
+            let mut out = [0u64; N];
+            for (dst, v) in out.iter_mut().zip(items) {
+                *dst = match *v {
+                    GgufValue::U64(x) => x,
+                    GgufValue::I64(x) if x >= 0 => x as u64,
+                    GgufValue::U32(x) => x as u64,
+                    GgufValue::I32(x) if x >= 0 => x as u64,
+                    _ => return None,
+                };
+            }
+            Some(out)
+        }
+        let mult = read_u64_array::<3>(file, "qwen4exp.ple.layer_multipliers")?;
+        let vocab = read_u64_array::<16>(file, "qwen4exp.ple.head_vocab_sizes")?;
+        let offset = read_u64_array::<16>(file, "qwen4exp.ple.head_offsets")?;
+        if vocab.contains(&0) {
+            return None;
+        }
+        let eos_token_id = file
+            .get_u64("qwen4exp.ple.eos_token_id")
+            .or_else(|| {
+                file.get_i64("qwen4exp.ple.eos_token_id")
+                    .and_then(|v| u64::try_from(v).ok())
+            })
+            .map(|v| v as i32)
+            .unwrap_or(PLE_EOS_TOKEN_ID);
+        Some(Self {
+            mult,
+            vocab,
+            offset,
+            eos_token_id,
+        })
+    }
+}
+
+fn active_ple_lock() -> &'static std::sync::RwLock<PleHashConsts> {
+    static ACTIVE: std::sync::OnceLock<std::sync::RwLock<PleHashConsts>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::RwLock::new(PleHashConsts::flash_next()))
+}
+
+/// Configures the active PLE hash constants used by [`ngram_rows_one`] and [`ngram_rows_advance`].
+pub fn set_ple_hash_consts(consts: PleHashConsts) {
+    if let Ok(mut g) = active_ple_lock().write() {
+        *g = consts;
+    }
+}
+
+/// Returns the active PLE hash constants (defaults to Flash-Next until overridden from GGUF metadata).
+pub fn active_ple_hash_consts() -> PleHashConsts {
+    active_ple_lock()
+        .read()
+        .map(|g| *g)
+        .unwrap_or_else(|_| PleHashConsts::flash_next())
+}
+
+/// Pure version of [`ngram_rows_one`] parameterized by explicit [`PleHashConsts`].
+pub fn ngram_rows_one_with(c: &PleHashConsts, token: i32, prev: [i32; 2], out: &mut [u32]) {
     let mut ctx = [i64::from(token), 0, 0];
     let mut cut = false;
     for s in 1..3 {
         let t = if cut { -1 } else { prev[2 - s] };
-        cut = cut || t < 0 || t == PLE_EOS_TOKEN_ID;
-        ctx[s] = i64::from(if cut { PLE_EOS_TOKEN_ID } else { t });
+        cut = cut || t < 0 || t == c.eos_token_id;
+        ctx[s] = i64::from(if cut { c.eos_token_id } else { t });
     }
     let mut mixed = 0u64;
     for n in 0..3 {
-        let term = (ctx[n] as u64).wrapping_mul(PLE_MULT[n]);
+        let term = (ctx[n] as u64).wrapping_mul(c.mult[n]);
         mixed = if n == 0 { term } else { mixed ^ term };
         if n == 0 {
             continue;
         }
         for g in 0..8 {
             let h = (n - 1) * 8 + g;
-            out[h] = (mixed % PLE_VOCAB[h] + PLE_OFFSET[h]) as u32;
+            out[h] = (mixed % c.vocab[h] + c.offset[h]) as u32;
         }
     }
 }
 
+/// Sixteen row indices of one token from its two predecessors `prev`, OLDEST FIRST (negative: none). The window is built
+/// once and only its prefixes are used: heads 0..8 bigrams, 8..16 trigrams. The cut is evaluated BEFORE the value is stored,
+/// so the position whose predecessor was EOS is itself EOS; products wrap mod 2^64.
+pub fn ngram_rows_one(token: i32, prev: [i32; 2], out: &mut [u32]) {
+    let c = active_ple_hash_consts();
+    ngram_rows_one_with(&c, token, prev, out);
+}
+
 /// [`ngram_rows_one`] over `tokens`, sliding `prev` (`out`: 16 rows per token).
 pub fn ngram_rows_advance(tokens: &[i32], prev: &mut [i32; 2], out: &mut [u32]) {
+    let c = active_ple_hash_consts();
     for (tok, rows) in tokens.iter().zip(out.chunks_exact_mut(16)) {
-        ngram_rows_one(*tok, *prev, rows);
+        ngram_rows_one_with(&c, *tok, *prev, rows);
         *prev = [prev[1], *tok];
     }
 }
@@ -300,5 +396,30 @@ mod ngram_tests {
         assert_eq!(prev, [8, 9]);
         ngram_rows_one(9, [7, 8], &mut b);
         assert_eq!(&a[16..], &b[..]);
+    }
+
+    #[test]
+    fn q4_lite_gguf_ple_consts_if_present() {
+        let p = std::path::Path::new(
+            "/home/jlo/hf/unsloth/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/qwen4-35b-a3b-ud-iq4_xs-trunk40.gguf",
+        );
+        if !p.is_file() {
+            return;
+        }
+        let file = talus_gguf::GgufFile::open(p).unwrap();
+        let c = PleHashConsts::from_gguf_file(&file).expect("qwen4exp.ple.* metadata");
+        assert_eq!(c.eos_token_id, 248044);
+        assert_eq!(c.vocab[0], 10_000_019);
+        let mut run = 0u64;
+        for h in 0..16 {
+            assert_eq!(c.offset[h], run);
+            run += c.vocab[h];
+        }
+        assert_eq!(run, 160_003_086);
+        let mut rows = [0u32; 16];
+        ngram_rows_one_with(&c, 12345, [42, 99], &mut rows);
+        for (h, &r) in rows.iter().enumerate() {
+            assert!((r as u64) >= c.offset[h] && (r as u64) < c.offset[h] + c.vocab[h]);
+        }
     }
 }
