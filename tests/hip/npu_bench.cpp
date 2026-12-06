@@ -122,6 +122,36 @@ bool TestStagingAndPacking(hipStream_t stream) {
         (void)hipStreamSynchronize(stream);
         (void)hipMemcpy(obf.data(), d_obf, bytes, hipMemcpyDeviceToHost);
         (void)hipMemcpy(of.data(), d_of, bytes, hipMemcpyDeviceToHost);
+
+        // Verify indexed activation gather matches sequential encoding of gathered rows
+        std::vector<int32_t> h_idx(M);
+        std::vector<uint16_t> h_f16_gathered(M * K_act);
+        for (uint32_t r = 0; r < M; ++r) {
+            h_idx[r] = static_cast<int32_t>((r * 17u + 3u) % M);
+            std::memcpy(&h_f16_gathered[size_t{r} * K_act],
+                        &h_f16[static_cast<size_t>(h_idx[r]) * K_act], K_act * 2);
+        }
+        void *d_idx = nullptr, *d_fg = nullptr, *d_oi = nullptr, *d_og = nullptr;
+        (void)hipMalloc(&d_idx, M * sizeof(int32_t));
+        (void)hipMalloc(&d_fg, h_f16_gathered.size() * 2);
+        (void)hipMalloc(&d_oi, bytes);
+        (void)hipMalloc(&d_og, bytes);
+        (void)hipMemcpy(d_idx, h_idx.data(), M * sizeof(int32_t), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_fg, h_f16_gathered.data(), h_f16_gathered.size() * 2, hipMemcpyHostToDevice);
+        talus_npu_encode_activations_f16_indexed(
+            static_cast<const uint16_t*>(d_f), K_act, static_cast<const int32_t*>(d_idx),
+            M, M, K_act, 0, K_act, d_oi, stream);
+        talus_npu_encode_activations_f16(
+            static_cast<const uint16_t*>(d_fg), K_act, M, M, K_act, 0, K_act, d_og, stream);
+        std::vector<uint8_t> oi(bytes), og(bytes);
+        (void)hipStreamSynchronize(stream);
+        (void)hipMemcpy(oi.data(), d_oi, bytes, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(og.data(), d_og, bytes, hipMemcpyDeviceToHost);
+        (void)hipFree(d_idx);
+        (void)hipFree(d_fg);
+        (void)hipFree(d_oi);
+        (void)hipFree(d_og);
+
         (void)hipFree(d_bf);
         (void)hipFree(d_f);
         (void)hipFree(d_obf);
@@ -130,8 +160,67 @@ bool TestStagingAndPacking(hipStream_t stream) {
             std::fprintf(stderr, "npu_bench: encode_activations_bf16 mismatch at M=%u\n", M);
             return false;
         }
+        if (oi != og) {
+            std::fprintf(stderr, "npu_bench: encode_activations_f16_indexed mismatch at M=%u\n", M);
+            return false;
+        }
     }
-    std::printf("[PASS] staging & saturation-bump & q8-pair & bf16-act unit checks\n");
+
+    // 4. Verify tile_n=80 C-tile decode & SwiGLU packed roundtrip (N=1280 / valid=640, and N=2560)
+    {
+        const uint32_t M = 128, cols = 1280, vcols = 640, tile_n = 80;
+        const size_t c_bytes = (size_t{M} * cols / 8) * 9;
+        std::vector<uint8_t> h_c(c_bytes);
+        for (size_t g = 0; g < size_t{M} * cols / 8; ++g) {
+            h_c[g * 9] = 127;  // scale 1/64
+            for (int j = 0; j < 8; ++j) h_c[g * 9 + 1 + j] = 32;  // 0.5
+        }
+        void* d_c = nullptr;
+        uint16_t* d_sh = nullptr;
+        (void)hipMalloc(&d_c, c_bytes);
+        (void)hipMalloc(&d_sh, size_t{M} * vcols * sizeof(uint16_t));
+        (void)hipMemcpy(d_c, h_c.data(), c_bytes, hipMemcpyHostToDevice);
+        talus_npu_swiglu_packed_tn(d_c, d_sh, M, M, cols, vcols, tile_n, stream);
+        std::vector<__half> h_sh(size_t{M} * vcols);
+        (void)hipStreamSynchronize(stream);
+        (void)hipMemcpy(h_sh.data(), d_sh, h_sh.size() * sizeof(__half), hipMemcpyDeviceToHost);
+        const float want = SiluF(0.5f) * 0.5f;
+        for (size_t i = 0; i < h_sh.size(); ++i) {
+            if (std::fabs(__half2float(h_sh[i]) - want) > 1e-3f) {
+                std::fprintf(stderr, "npu_bench: swiglu_packed_tn(tile_n=80) mismatch at %zu: %f vs %f\n",
+                             i, __half2float(h_sh[i]), want);
+                (void)hipFree(d_c);
+                (void)hipFree(d_sh);
+                return false;
+            }
+        }
+        (void)hipFree(d_c);
+        (void)hipFree(d_sh);
+    }
+
+    // 5. Verify packed weights encoder with tile_n=80 (K=64, N=1280, valid_cols=640)
+    {
+        const uint32_t K = 64, cols = 1280, vcols = 640, tile_n = 80;
+        std::vector<Q8_0Block> wa(vcols * (K / 32)), wb(vcols * (K / 32));
+        for (auto& b : wa) { b.d = __float2half(0.25f); std::memset(b.qs, 4, 32); }
+        for (auto& b : wb) { b.d = __float2half(0.5f); std::memset(b.qs, 2, 32); }
+        void *d_wa = nullptr, *d_wb = nullptr, *d_dst = nullptr;
+        (void)hipMalloc(&d_wa, wa.size() * sizeof(Q8_0Block));
+        (void)hipMalloc(&d_wb, wb.size() * sizeof(Q8_0Block));
+        (void)hipMalloc(&d_dst, (size_t{K} * cols / 8) * 9);
+        (void)hipMemcpy(d_wa, wa.data(), wa.size() * sizeof(Q8_0Block), hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_wb, wb.data(), wb.size() * sizeof(Q8_0Block), hipMemcpyHostToDevice);
+        if (talus_npu_encode_weights_ggml_pair_tn(8, d_wa, d_wb, K, cols, vcols, K, 0, K, d_dst, nullptr, tile_n, stream) != 0) {
+            std::fprintf(stderr, "npu_bench: encode_weights_ggml_pair_tn failed\n");
+            return false;
+        }
+        (void)hipStreamSynchronize(stream);
+        (void)hipFree(d_wa);
+        (void)hipFree(d_wb);
+        (void)hipFree(d_dst);
+    }
+
+    std::printf("[PASS] staging & saturation-bump & q8-pair & bf16-act & tile_n=80 unit checks\n");
     return true;
 }
 

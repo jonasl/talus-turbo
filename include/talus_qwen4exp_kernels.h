@@ -2023,6 +2023,15 @@ int tk_qwen4exp_p2_npu_moe_shexp_start(void* cs, void* gemm, int64_t layer, cons
                                        const tk_qwen4exp_p2_weight_t* wsu, const uint16_t* mixed_h, int64_t t_n,
                                        int64_t* npu_rows_out);
 int tk_qwen4exp_p2_npu_moe_shexp_finish(void* cs, uint16_t* sh_h_dev, int64_t t_n);
+int tk_qwen4exp_p2_npu_moe_shexp_advance(void* cs, int64_t layer, const tk_qwen4exp_p2_weight_t* wsd,
+                                         uint16_t* sh_h_dev, int64_t t_n);
+int tk_qwen4exp_p2_npu_moe_shexp_down_finish(void* cs, float* shared_dev, int64_t t_n);
+int tk_qwen4exp_p2_npu_hot_moe_info(int32_t* min_rows_out, int32_t* max_experts_out);
+int tk_qwen4exp_p2_npu_hot_moe_run(void* cs, int64_t layer, int32_t gu_type, int32_t d_type, uint64_t up_off,
+                                   uint64_t down_off, int64_t n_ff, int64_t n_embd, const uint16_t* mixed_h,
+                                   const int32_t* src_dev, float* dm_dev, int32_t n_hot,
+                                   const int32_t* hot_experts, const uint8_t* const* hot_blobs,
+                                   const int32_t* hot_offs, const int32_t* hot_cnts);
 void tk_qwen4exp_p2_npu_end_chunk(void);
 // The hook fires when `layer` has run and `layer + 1`'s mixer Q-projection has been handed to the NPU (its GPU tail is
 // not yet queued), so a decode window that runs now overlaps the NPU; `tokens` is the chunk's token count, which lets
@@ -2030,6 +2039,11 @@ void tk_qwen4exp_p2_npu_end_chunk(void);
 typedef void (*tk_qwen4exp_p2_layer_yield_fn)(void* user, void* cs, int32_t layer, int32_t n_layers, int64_t tokens);
 void tk_qwen4exp_p2_set_layer_yield(tk_qwen4exp_p2_layer_yield_fn cb, void* user);
 void tk_qwen4exp_p2_layer_yield(void* cs, int32_t layer, int32_t n_layers, int64_t tokens);
+// Chunk-boundary yield hook: phase=0 offers a decode window at end-of-chunk after cs drain; phase=1 unparks
+// OverlapWorker during CPU-side PLE gather/chunk setup until the next chunk's layer-0 yield re-engages.
+typedef void (*tk_qwen4exp_p2_chunk_yield_fn)(void* user, int32_t phase, int64_t tokens);
+void tk_qwen4exp_p2_set_chunk_yield(tk_qwen4exp_p2_chunk_yield_fn cb, void* user);
+void tk_qwen4exp_p2_chunk_yield(int32_t phase, int64_t tokens);
 // ---- qwen4exp-p2 end ----
 
 // ---- qwen4exp-r1 begin ----

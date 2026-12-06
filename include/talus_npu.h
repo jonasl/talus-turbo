@@ -168,6 +168,20 @@ void talus_npu_encode_activations_f16(
     void* hip_stream
 );
 
+/** Indexed gather + encode FP16 activations (`x_f16[row_indices[r] * ldx + ...]`) directly to A tile stream `dst`. */
+void talus_npu_encode_activations_f16_indexed(
+    const uint16_t* x_f16,
+    size_t ldx,
+    const int32_t* row_indices,
+    uint32_t tokens,
+    uint32_t valid_tokens,
+    uint32_t k_slice,
+    uint32_t k_offset,
+    uint32_t k_valid,
+    void* dst_dev,
+    void* hip_stream
+);
+
 /** Encode BF16 activations `[valid_tokens, k_valid]` (stride `ldx`, zero-padded to `tokens`) directly to A tile stream `dst`. */
 void talus_npu_encode_activations_bf16(
     const uint16_t* x_bf16,
@@ -293,8 +307,7 @@ void talus_npu_f32_to_f16(
     void* hip_stream
 );
 
-/**
- * Encode GGML weight rows `[row0, row0 + valid_cols)` (`k_total` wide) into `cols`-wide B tile stream `dst_dev`.
+/** Encode GGML weight rows `[row0, row0 + valid_cols)` (`k_total` wide) into `cols`-wide B tile stream `dst_dev`.
  * `w_scratch_f16` (at least `valid_cols * k_total` `uint16_t`s) is required when `ggml_type` is not `Q8_0`/`F16`/`BF16`.
  * Returns 0 on success, -1 if `ggml_type` is unsupported or scratch is missing.
  */
@@ -310,6 +323,71 @@ int32_t talus_npu_encode_weights_ggml(
     uint32_t k_valid,
     void* dst_dev,
     uint16_t* w_scratch_f16,
+    void* hip_stream
+);
+
+/** Encode GGML weight rows with explicit N-tile width (`tile_n = 128` or `80`). */
+int32_t talus_npu_encode_weights_ggml_tn(
+    int32_t ggml_type,
+    const void* w_src,
+    uint32_t k_total,
+    uint32_t row0,
+    uint32_t cols,
+    uint32_t valid_cols,
+    uint32_t k_slice,
+    uint32_t k_offset,
+    uint32_t k_valid,
+    void* dst_dev,
+    uint16_t* w_scratch_f16,
+    uint32_t tile_n,
+    void* hip_stream
+);
+
+/**
+ * Pack two GGML weight matrices (`a` in cols `0..valid_cols`, `b` in cols `valid_cols..2*valid_cols`)
+ * into one `cols`-wide B tile stream with explicit N-tile width (`tile_n = 128` or `80`).
+ * `w_scratch_f16` requires `2 * valid_cols * k_total` `uint16_t`s when `ggml_type` is not `Q8_0`/`F16`/`BF16`.
+ */
+int32_t talus_npu_encode_weights_ggml_pair_tn(
+    int32_t ggml_type,
+    const void* w_a_src,
+    const void* w_b_src,
+    uint32_t k_total,
+    uint32_t cols,
+    uint32_t valid_cols,
+    uint32_t k_slice,
+    uint32_t k_offset,
+    uint32_t k_valid,
+    void* dst_dev,
+    uint16_t* w_scratch_f16,
+    uint32_t tile_n,
+    void* hip_stream
+);
+
+/** Decode NPU C tile stream with explicit N-tile width (`tile_n = 128` or `80`). */
+void talus_npu_decode_output_tn(
+    const void* src_dev,
+    float* out_dev,
+    uint32_t tokens,
+    uint32_t valid_tokens,
+    uint32_t cols,
+    size_t out_pitch,
+    uint32_t col0,
+    int32_t accumulate,
+    uint32_t valid_cols,
+    uint32_t tile_n,
+    void* hip_stream
+);
+
+/** Fused SiLU(gate) * up from a packed NPU C buffer with explicit N-tile width (`tile_n = 128` or `80`). */
+void talus_npu_swiglu_packed_tn(
+    const void* packed_c_dev,
+    uint16_t* out_f16_dev,
+    uint32_t tokens,
+    uint32_t valid_tokens,
+    uint32_t cols,
+    uint32_t valid_cols,
+    uint32_t tile_n,
     void* hip_stream
 );
 

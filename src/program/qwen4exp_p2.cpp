@@ -957,6 +957,65 @@ int tk_qwen4exp_p2_npu_moe_shexp_finish(void* cs, uint16_t* sh_h_dev, int64_t t_
 #endif
 }
 
+int tk_qwen4exp_p2_npu_moe_shexp_advance(void* cs, int64_t layer, const tk_qwen4exp_p2_weight_t* wsd,
+                                         uint16_t* sh_h_dev, int64_t t_n) {
+#ifdef STRATA_USE_HIP
+    std::string e;
+    talus::npu::PrefillNpu* npu = talus::npu::PrefillNpu::GetOrCreate(&e);
+    if (!npu) return 0;
+    return npu->AdvanceMoeShexpDown(cs, layer, npu_wdesc(wsd), sh_h_dev, t_n) ? 1 : 0;
+#else
+    (void) cs; (void) layer; (void) wsd; (void) sh_h_dev; (void) t_n;
+    return 0;
+#endif
+}
+
+int tk_qwen4exp_p2_npu_moe_shexp_down_finish(void* cs, float* shared_dev, int64_t t_n) {
+#ifdef STRATA_USE_HIP
+    std::string e;
+    talus::npu::PrefillNpu* npu = talus::npu::PrefillNpu::GetOrCreate(&e);
+    if (!npu) return 0;
+    return npu->FinishMoeShexpDown(cs, shared_dev, t_n) ? 1 : 0;
+#else
+    (void) cs; (void) shared_dev; (void) t_n;
+    return 0;
+#endif
+}
+
+int tk_qwen4exp_p2_npu_hot_moe_info(int32_t* min_rows_out, int32_t* max_experts_out) {
+#ifdef STRATA_USE_HIP
+    if (!talus::npu::PrefillNpu::EnabledInEnv()) return 0;
+    std::string e;
+    talus::npu::PrefillNpu* npu = talus::npu::PrefillNpu::GetOrCreate(&e);
+    if (!npu || !npu->HotMoeAvailable()) return 0;
+    if (min_rows_out) *min_rows_out = npu->HotMoeMinRows();
+    if (max_experts_out) *max_experts_out = npu->HotMoeMaxExperts();
+    return 1;
+#else
+    (void) min_rows_out; (void) max_experts_out;
+    return 0;
+#endif
+}
+
+int tk_qwen4exp_p2_npu_hot_moe_run(void* cs, int64_t layer, int32_t gu_type, int32_t d_type, uint64_t up_off,
+                                   uint64_t down_off, int64_t n_ff, int64_t n_embd, const uint16_t* mixed_h,
+                                   const int32_t* src_dev, float* dm_dev, int32_t n_hot,
+                                   const int32_t* hot_experts, const uint8_t* const* hot_blobs,
+                                   const int32_t* hot_offs, const int32_t* hot_cnts) {
+#ifdef STRATA_USE_HIP
+    std::string e;
+    talus::npu::PrefillNpu* npu = talus::npu::PrefillNpu::GetOrCreate(&e);
+    if (!npu) return 0;
+    return npu->RunHotMoe(cs, layer, gu_type, d_type, up_off, down_off, n_ff, n_embd, mixed_h, src_dev, dm_dev,
+                          n_hot, hot_experts, hot_blobs, hot_offs, hot_cnts) ? 1 : 0;
+#else
+    (void) cs; (void) layer; (void) gu_type; (void) d_type; (void) up_off; (void) down_off; (void) n_ff;
+    (void) n_embd; (void) mixed_h; (void) src_dev; (void) dm_dev; (void) n_hot; (void) hot_experts;
+    (void) hot_blobs; (void) hot_offs; (void) hot_cnts;
+    return 0;
+#endif
+}
+
 void tk_qwen4exp_p2_npu_end_chunk(void) {
 #ifdef STRATA_USE_HIP
     std::string e;
@@ -969,6 +1028,8 @@ void tk_qwen4exp_p2_npu_end_chunk(void) {
 namespace {
 std::atomic<tk_qwen4exp_p2_layer_yield_fn> g_layer_yield_cb{nullptr};
 std::atomic<void*> g_layer_yield_user{nullptr};
+std::atomic<tk_qwen4exp_p2_chunk_yield_fn> g_chunk_yield_cb{nullptr};
+std::atomic<void*> g_chunk_yield_user{nullptr};
 }  // namespace
 
 void tk_qwen4exp_p2_set_layer_yield(tk_qwen4exp_p2_layer_yield_fn cb, void* user) {
@@ -980,6 +1041,18 @@ void tk_qwen4exp_p2_layer_yield(void* cs, int32_t layer, int32_t n_layers, int64
     auto cb = g_layer_yield_cb.load(std::memory_order_acquire);
     if (cb != nullptr) {
         cb(g_layer_yield_user.load(std::memory_order_relaxed), cs, layer, n_layers, tokens);
+    }
+}
+
+void tk_qwen4exp_p2_set_chunk_yield(tk_qwen4exp_p2_chunk_yield_fn cb, void* user) {
+    g_chunk_yield_user.store(user, std::memory_order_relaxed);
+    g_chunk_yield_cb.store(cb, std::memory_order_release);
+}
+
+void tk_qwen4exp_p2_chunk_yield(int32_t phase, int64_t tokens) {
+    auto cb = g_chunk_yield_cb.load(std::memory_order_acquire);
+    if (cb != nullptr) {
+        cb(g_chunk_yield_user.load(std::memory_order_relaxed), phase, tokens);
     }
 }
 

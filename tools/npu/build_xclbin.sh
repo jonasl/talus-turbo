@@ -12,6 +12,10 @@ if [[ ! -x "${VENV}/bin/aiecc" ]]; then
 fi
 
 PEANO_DIR="$("${VENV}/bin/python" -c 'import llvm_aie, pathlib; print(pathlib.Path(llvm_aie.__file__).resolve().parent)' 2>/dev/null || echo "${VENV}/lib/python3.12/site-packages/llvm-aie")"
+if [[ ! -d "${PEANO_DIR}/bin" ]]; then
+  echo "error: llvm-aie bin not found at ${PEANO_DIR}/bin" >&2
+  exit 1
+fi
 MLIR_AIE_INC="$("${VENV}/bin/python" -c 'import aie, pathlib; print(pathlib.Path(aie.__file__).resolve().parents[2] / "include")')"
 export PATH="${VENV}/bin:${PEANO_DIR}/bin:${PATH}"
 
@@ -43,6 +47,33 @@ SHAPES=(
   "1024 2048 1024 128 128 4 0x933"
   "512  2048 1024 128 128 4 0x934"
   "64   2048 1024 16  128 1 0x935"
+  # Rank 9: Dense N=1280 (n_tile=80, num_col_tile=2) for packed Shexp (640+640) & Hot-MoE gate+up
+  "4096 2560 1280 128 80  4 0x941"
+  "2048 2560 1280 128 80  4 0x942"
+  "1024 2560 1280 128 80  4 0x943"
+  "512  2560 1280 128 80  4 0x944"
+  "256  2560 1280 64  80  4 0x945"
+  "128  2560 1280 32  80  2 0x946"
+  "64   2560 1280 16  80  1 0x947"
+  # Rank 9: K=640, N=2560 (n_tile=80, num_col_tile=4) for Shexp down & Hot-MoE down
+  "4096 640  2560 128 80  4 0x951"
+  "2048 640  2560 128 80  4 0x952"
+  "1024 640  2560 128 80  4 0x953"
+  "512  640  2560 128 80  4 0x954"
+  "256  640  2560 64  80  4 0x955"
+  "128  640  2560 32  80  2 0x956"
+  "64   640  2560 16  80  1 0x957"
+  # Rank 9: ViT K=1152 (QKV, O, MLP up) & K=4352 (MLP down, 4304 padded to 68*64)
+  "4096 1152 1024 128 128 4 0x961"
+  "2048 1152 1024 128 128 4 0x962"
+  "1024 1152 1024 128 128 4 0x963"
+  "512  1152 1024 128 128 4 0x964"
+  "256  1152 1024 64  128 4 0x965"
+  "4096 4352 1024 128 128 4 0x971"
+  "2048 4352 1024 128 128 4 0x972"
+  "1024 4352 1024 128 128 4 0x973"
+  "512  4352 1024 128 128 4 0x974"
+  "256  4352 1024 64  128 4 0x975"
 )
 
 CUR_XCLBIN=""

@@ -102,6 +102,7 @@ Supported image sources and formats:
 
 | Variable | Default | Description |
 |---|---|---|
+| `TALUS_NPU_VISION` | `1` when NPU enabled | Offload `K=1152`/`4304` ViT projections (`attn_qkv`, `attn_out`, `ffn_up`, `ffn_down`, `mm.2`) onto the XDNA2 NPU via `g_vit_npu_ops` (sharing `PrefillNpu`'s single XRT `hw_context` without preempting active LLM prefill); `0` keeps ViT projections on GPU |
 | `STRATA_VIT_FA` | `1` on `gfx1151` | `1` = fused WMMA flash attention (`k_attn_fa_gfx11`), `0` = batched score-matrix attention |
 | `STRATA_VIT_BF16_AS_F16` | auto (`1` on `gfx1151`) | Hold BF16 projector weights as F16 for `hipBLAS` GEMMs (`0` keeps BF16) |
 | `STRATA_VIT_HPA16` | `1` on `gfx1151` | Use F16/BF16 GEMM outputs with F32 accumulation (`gemm_opt16`), consumed directly by fused 16-bit epilogues (`k_qkv_rope<Y_*>`, `k_add_bias_res<Y_*>`, `k_bias_gelu_cast<Y_*>`, `k_add_bias_to<Y_*>`) without `k_widen16` FP32 roundtrips |

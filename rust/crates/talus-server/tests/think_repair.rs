@@ -531,7 +531,7 @@ fn tail_tool_call_stranded_by_forgotten_fence_is_rescued() {
     let mut fenced_doc = String::from("```xml\n");
     fenced_doc =
         fenced_doc + "<tool_cal" + "l>\n<function=shell></function></tool_cal" + "l>\n```\n";
-    fenced_doc = fenced_doc + "Not a call.</think>\n\nPlain answer.";
+    fenced_doc += "Not a call.</think>\n\nPlain answer.";
     let srv_doc = start(true, vec![fenced_doc]);
     let (_, body_doc) = http(
         srv_doc.port(),

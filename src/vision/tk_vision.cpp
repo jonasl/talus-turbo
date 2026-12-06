@@ -6,6 +6,7 @@
 #include "image_prep.h"
 #include "vit_geometry.h"
 #include "vit_gpu.h"
+#include "vit_npu_ops.h"
 
 #include <algorithm>
 #include <chrono>
@@ -18,6 +19,10 @@ double ms_since(const std::chrono::steady_clock::time_point& t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 }  // namespace
+
+namespace strata_vit {
+VitNpuOps g_vit_npu_ops{};
+}  // namespace strata_vit
 
 struct tk_vision {
     strata_vit::Gguf gg;

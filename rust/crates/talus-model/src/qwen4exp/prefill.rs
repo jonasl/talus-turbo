@@ -1417,6 +1417,30 @@ struct NpuFfi {
         *mut i64,
     ) -> c_int,
     moe_shexp_finish: unsafe extern "C" fn(*mut c_void, *mut u16, i64) -> c_int,
+    moe_shexp_advance:
+        Option<unsafe extern "C" fn(*mut c_void, i64, *const TkP2Weight, *mut u16, i64) -> c_int>,
+    moe_shexp_down_finish: Option<unsafe extern "C" fn(*mut c_void, *mut f32, i64) -> c_int>,
+    hot_moe_info: Option<unsafe extern "C" fn(*mut i32, *mut i32) -> c_int>,
+    hot_moe_run: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            i64,
+            i32,
+            i32,
+            u64,
+            u64,
+            i64,
+            i64,
+            *const u16,
+            *const i32,
+            *mut f32,
+            i32,
+            *const i32,
+            *const *const u8,
+            *const i32,
+            *const i32,
+        ) -> c_int,
+    >,
     end_chunk: unsafe extern "C" fn(),
 }
 
@@ -1426,6 +1450,14 @@ fn layer_yield_fn() -> Option<unsafe extern "C" fn(*mut c_void, c_int, c_int, i6
     *F.get_or_init(|| unsafe {
         let lib = talus_kernels_sys::LibTalusKernels::load_default().ok()?;
         lib.resolve_symbol("tk_qwen4exp_p2_layer_yield").ok()
+    })
+}
+
+fn chunk_yield_fn() -> Option<unsafe extern "C" fn(c_int, i64)> {
+    static F: OnceLock<Option<unsafe extern "C" fn(c_int, i64)>> = OnceLock::new();
+    *F.get_or_init(|| unsafe {
+        let lib = talus_kernels_sys::LibTalusKernels::load_default().ok()?;
+        lib.resolve_symbol("tk_qwen4exp_p2_chunk_yield").ok()
     })
 }
 
@@ -1446,6 +1478,10 @@ fn npu_ffi() -> Option<&'static NpuFfi> {
             out_finish: l(n, "tk_qwen4exp_p2_npu_out_finish").ok()?,
             moe_shexp_start: l(n, "tk_qwen4exp_p2_npu_moe_shexp_start").ok()?,
             moe_shexp_finish: l(n, "tk_qwen4exp_p2_npu_moe_shexp_finish").ok()?,
+            moe_shexp_advance: l(n, "tk_qwen4exp_p2_npu_moe_shexp_advance").ok(),
+            moe_shexp_down_finish: l(n, "tk_qwen4exp_p2_npu_moe_shexp_down_finish").ok(),
+            hot_moe_info: l(n, "tk_qwen4exp_p2_npu_hot_moe_info").ok(),
+            hot_moe_run: l(n, "tk_qwen4exp_p2_npu_hot_moe_run").ok(),
             end_chunk: l(n, "tk_qwen4exp_p2_npu_end_chunk").ok()?,
         })
     })
@@ -3564,6 +3600,7 @@ unsafe fn run_chunks(
                             "prefill: the fused layout's MoE buffers are too small for layer {l}'s expert path at a chunk of {t_n} tokens"
                         ));
                     }
+                    let mut shexp_down_launched = false;
                     if fused_l {
                         static SAID: AtomicBool = AtomicBool::new(false);
                         if !SAID.swap(true, Ordering::Relaxed) {
@@ -3581,6 +3618,66 @@ unsafe fn run_chunks(
                             m.src_dev,
                             cs,
                         );
+                        let mut hot_min_rows = 192i32;
+                        let mut hot_max = 12i32;
+                        let hot_moe_ready = fused_nat
+                            && !dm16_want
+                            && fm.n_ff == 640
+                            && fm.n_embd == nn
+                            && !m.host_res.is_null()
+                            && !m.mixed_h.is_null()
+                            && npu.is_some_and(|n| {
+                                n.hot_moe_info
+                                    .is_some_and(|hi| (hi)(&mut hot_min_rows, &mut hot_max) != 0)
+                                    && n.hot_moe_run.is_some()
+                            });
+                        let mut npu_hot_mask: Vec<bool> = Vec::new();
+                        let mut hot_experts: Vec<i32> = Vec::new();
+                        let mut hot_blobs: Vec<*const u8> = Vec::new();
+                        let mut hot_offs: Vec<i32> = Vec::new();
+                        let mut hot_cnts: Vec<i32> = Vec::new();
+                        if hot_moe_ready {
+                            let cnt_off_n = (2 * ne + 1) as usize;
+                            let mut cnt_off = vec![0i32; cnt_off_n];
+                            if (f.upring_d2h_sync)(
+                                pf,
+                                cnt_off.as_mut_ptr().cast(),
+                                m.gu.cast(),
+                                (cnt_off_n * 4) as u64,
+                                cs,
+                            ) != 0
+                            {
+                                let (cnts, offs) = cnt_off.split_at(ne as usize);
+                                let mut cands: Vec<(i32, i32)> = Vec::new();
+                                for ex_i in 0..ne as usize {
+                                    let cnt = cnts[ex_i];
+                                    if cnt >= hot_min_rows
+                                        && cnt <= 4096
+                                        && *m.host_res.add((l as usize) * (ne as usize) + ex_i) >= 0
+                                    {
+                                        cands.push((cnt, ex_i as i32));
+                                    }
+                                }
+                                if !cands.is_empty() {
+                                    cands.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                                    cands.truncate(hot_max.max(1) as usize);
+                                    npu_hot_mask.resize(ne as usize, false);
+                                    for &(cnt, ex_id) in &cands {
+                                        let slot = *m
+                                            .host_res
+                                            .add((l as usize) * (ne as usize) + ex_id as usize);
+                                        let blob = (f.cache_device_slot)(m.cache, slot);
+                                        if !blob.is_null() {
+                                            npu_hot_mask[ex_id as usize] = true;
+                                            hot_experts.push(ex_id);
+                                            hot_blobs.push(blob);
+                                            hot_offs.push(offs[ex_id as usize]);
+                                            hot_cnts.push(cnt);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // launches over the experts in id order, each at most kMaxBatch experts of which at most a
                         // third of the ring streamed: the next batch's blobs arrive while one computes
                         let per = (ring / 3).max(1);
@@ -3600,6 +3697,9 @@ unsafe fn run_chunks(
                                     }
                                     blobs.push(*m.stage_dev.add(k % ring) as *const u8);
                                     k += 1;
+                                } else if !npu_hot_mask.is_empty() && npu_hot_mask[ex as usize] {
+                                    // Offloaded to NPU HotMoe below; skip on GPU w16/fused kernel.
+                                    blobs.push(std::ptr::null());
                                 } else {
                                     // not streamed: resident (the walk streams all others)
                                     blobs.push((f.cache_device_slot)(
@@ -3646,6 +3746,36 @@ unsafe fn run_chunks(
                                 give_back!(consumed);
                             }
                         }
+                        if let Some(n) = npu_sh {
+                            if let Some(adv) = n.moe_shexp_advance {
+                                shexp_down_launched = (adv)(cs, l, &wsd, m.sh_h, t_n) != 0;
+                            }
+                        }
+                        if !hot_experts.is_empty() {
+                            if let Some(run_hot) = npu.and_then(|n| n.hot_moe_run) {
+                                if (run_hot)(
+                                    cs,
+                                    l,
+                                    fm.gu_type,
+                                    fm.d_type,
+                                    fm.up_off as u64,
+                                    fm.down_off as u64,
+                                    fm.n_ff,
+                                    fm.n_embd,
+                                    m.mixed_h,
+                                    m.src_dev,
+                                    m.dm,
+                                    hot_experts.len() as i32,
+                                    hot_experts.as_ptr(),
+                                    hot_blobs.as_ptr(),
+                                    hot_offs.as_ptr(),
+                                    hot_cnts.as_ptr(),
+                                ) == 0
+                                {
+                                    return Err("prefill: NPU hot MoE execution failed".into());
+                                }
+                            }
+                        }
                     } else {
                         moe_grouped(
                             c,
@@ -3681,15 +3811,30 @@ unsafe fn run_chunks(
                         if (n.moe_shexp_finish)(cs, m.sh_h, t_n) == 0 {
                             return Err("prefill: NPU MoE shared expert finish failed".into());
                         }
-                        c.native_proj(
-                            &wsd,
-                            m.sh_h,
-                            m.shared,
-                            t_n,
-                            || wname(l, "ffn_down_shexp.weight"),
-                            0,
-                            0,
-                        )?;
+                        let down_npu_ok = shexp_down_launched
+                            && n.moe_shexp_down_finish
+                                .is_some_and(|df| (df)(cs, m.shared, t_n) != 0);
+                        if !down_npu_ok {
+                            c.native_proj(
+                                &wsd,
+                                m.sh_h,
+                                m.shared,
+                                t_n,
+                                || wname(l, "ffn_down_shexp.weight"),
+                                0,
+                                0,
+                            )?;
+                        } else if npu_sh_rows < t_n {
+                            c.native_proj(
+                                &wsd,
+                                m.sh_h.add((npu_sh_rows * wsg.ne1) as usize),
+                                m.shared.add((npu_sh_rows * nn) as usize),
+                                t_n - npu_sh_rows,
+                                || wname(l, "ffn_down_shexp.weight"),
+                                0,
+                                0,
+                            )?;
+                        }
                         if wgi.bf16 == 0 {
                             return Err("prefill: shared gate is not BF16".into());
                         }
@@ -3924,15 +4069,32 @@ unsafe fn run_chunks(
             if let Some(n) = npu {
                 (n.end_chunk)();
             }
+            if t_n >= 1024 {
+                if let Some(cy) = chunk_yield_fn() {
+                    (cy)(0, t_n);
+                }
+            }
             let toc2 = Instant::now();
             let mut eb = [0 as c_char; 1024];
             if (f.on_chunk)(pf, m.r, t_n, p0, eb.as_mut_ptr(), eb.len()) == 0 {
                 return Err(CStr::from_ptr(eb.as_ptr()).to_string_lossy().into_owned());
             }
+            if t_n >= 1024 {
+                if let Some(cy) = chunk_yield_fn() {
+                    (cy)(1, t_n);
+                }
+            }
             host_sync_ms += (toc2 - toc).as_secs_f64() * 1000.0;
             host_chunk_ms += ms_since(toc2);
-        } else if let Some(n) = npu {
-            (n.end_chunk)();
+        } else {
+            if let Some(n) = npu {
+                (n.end_chunk)();
+            }
+            if t_n >= 1024 {
+                if let Some(cy) = chunk_yield_fn() {
+                    (cy)(1, t_n);
+                }
+            }
         }
         // the chunk's stager jobs are done (prefill.cpp's StagerDone at the end of the iteration)
         if pending.stager_chunk {

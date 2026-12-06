@@ -104,6 +104,53 @@ public:
     );
     bool FinishMoeShexp(void* cs, uint16_t* sh_h_dev, int64_t t_n);
 
+    // Optional K=640 -> N=2560 shared-expert down projection overlapped on NPU during routed MoE.
+    bool AdvanceMoeShexpDown(
+        void* cs,
+        int64_t layer,
+        const WeightDesc& wsd,
+        uint16_t* sh_h_dev,
+        int64_t t_n
+    );
+    bool FinishMoeShexpDown(void* cs, float* shared_dev, int64_t t_n);
+
+    // Hot routed MoE experts on NPU (overlapped on NPU + stage_stream while GPU runs remaining experts).
+    // Precondition: `mixed_h` and `src_dev` must already be visible (e.g. via `fused_group` + `cnt/off` sync
+    // before `fused_experts` is queued on `cs`) so `stage_stream` overlaps `fused_experts` without waiting on `cs`.
+    bool HotMoeAvailable() const noexcept;
+    int32_t HotMoeMinRows() const noexcept;
+    int32_t HotMoeMaxExperts() const noexcept;
+    bool RunHotMoe(
+        void* cs,
+        int64_t layer,
+        int32_t gu_type,
+        int32_t d_type,
+        uint64_t up_off,
+        uint64_t down_off,
+        int64_t n_ff,
+        int64_t n_embd,
+        const uint16_t* mixed_h,
+        const int32_t* src_dev,
+        float* dm_dev,
+        int32_t n_hot,
+        const int32_t* hot_experts,
+        const uint8_t* const* hot_blobs,
+        const int32_t* hot_offs,
+        const int32_t* hot_cnts
+    );
+
+    // Vision Tower (VitGpu) NPU projection offload (K=1152 or K=4304 padded to 4352).
+    bool VitGemm(
+        void* stream,
+        const void* w_dev,
+        bool is_bf16,
+        int out_rows,
+        int in_cols,
+        const void* a_dev,
+        int m_rows,
+        float* y_f32
+    );
+
     // Explicit small-batch projection offload (M <= 512, e.g. M=64 speculative verify/draft),
     // independent of TALUS_NPU_MIN_T. Encodes `x_f32` to BF16 on `stage_stream` when `x_f16` is null.
     bool StartSmallProj(

@@ -135,9 +135,12 @@ the speculative-decoding service, the prompt cache and the protocol. What each e
   `talus_qwen4exp_kernels.h`; the Rust prompt path (`rust/crates/talus-model/src/qwen4exp/prefill.rs`) runs with
   persistent `PleWorker`/`IssuerWorker` threads and cached expert-stream templates, and `src/program/generate.cpp`
   uses a persistent `OverlapWorker` (`std::condition_variable`-driven) to overlap GPU `batch_step()` decode with
-  `slot_prefill_step`, `BPREFILL`, and eligible single-GPU `read_part` runs. Experts are streamed from a Strata pack
-  with an expert cache, and prompts use fp16 expert kernels for large batches (plus optional XDNA2 NPU offload; see
-  [NPU.md](NPU.md)) and native vision (`tk_vision`; see [VISION-TOWER.md](VISION-TOWER.md)). Drafting: MTP with a
+  `slot_prefill_step`, `BPREFILL`, and eligible single-GPU `read_part` runs (with layer- and chunk-boundary yields via
+  `LayerYieldGuard`). Experts are streamed from a Strata pack
+  with an expert cache, and prompts use fp16 expert kernels for large batches (plus optional XDNA2 NPU offload for
+  GDN/QSA projections, zero-waste `N=1280` shared experts + `K=640` `ffn_down_shexp`, and LRU-bounded hot routed
+  experts; see [NPU.md](NPU.md)) and native vision (`tk_vision`, with optional `K=1152`/`4352` NPU offload via
+  `g_vit_npu_ops`; see [VISION-TOWER.md](VISION-TOWER.md)). Drafting: MTP with a
   window (adaptive depth in `--batch-mtp` when one slot is active, and `MtpDrafter::draft_slots_batch` / Rust
   `qwen4exp-p4` `RustMtp::draft_slots_batch` across active multi-slot batches), plus a suffix drafter. Batch
   verification (recorded on Rust via `qwen4exp-p3` `WindowRecorder` `batch_rec` as well as C++ `verify.cpp`) fuses

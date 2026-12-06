@@ -11587,6 +11587,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             bool force_step = false;
             std::atomic<bool> yield_engaged{false};
             std::atomic<int64_t> last_yield_ms{0};
+            std::atomic<int64_t> last_step_ms{0};
             std::atomic<bool> err{false};
             std::atomic<uint64_t> seq{0};
             std::atomic<double>* decode_share = nullptr;   // set by start() (the session's STRATA_BATCH_DECODE_SHARE)
@@ -11651,6 +11652,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                     break;
                                 }
                                 seq.fetch_add(1, std::memory_order_release);
+                                last_step_ms.store(now_ms(), std::memory_order_release);
                                 cv.notify_all();
                                 const double dt_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
                                 if (!was_forced && share < 1.0 && share > 0.0 && dt_ms > 0.0 && !quit &&
@@ -11670,8 +11672,21 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 force_step = false;
                 yield_engaged.store(false, std::memory_order_release);
                 last_yield_ms.store(now_ms(), std::memory_order_release);
+                last_step_ms.store(now_ms(), std::memory_order_release);
                 active.store(true, std::memory_order_release);
                 cv.notify_all();
+            }
+
+            void unpark_between_chunks() {
+                if (!active.load(std::memory_order_acquire)) return;
+                std::lock_guard<std::mutex> lk(mu);
+                yield_engaged.store(false, std::memory_order_release);
+                cv.notify_all();
+            }
+
+            void reengage_yield() {
+                yield_engaged.store(true, std::memory_order_release);
+                last_yield_ms.store(now_ms(), std::memory_order_release);
             }
 
             // Hand the GPU to the decode worker for the yield: drain the prefill stream, then let windows run.
@@ -11683,7 +11698,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (share <= 0.0) return;
                 yield_engaged.store(true, std::memory_order_release);
                 last_yield_ms.store(now_ms(), std::memory_order_release);
-                (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cs));
+                if (cs != nullptr) (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cs));
                 std::unique_lock<std::mutex> lk(mu);
                 if (!active.load(std::memory_order_acquire)) return;
                 const double cur_share = decode_share != nullptr ? decode_share->load(std::memory_order_acquire) : 0.0;
@@ -11746,6 +11761,20 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (!self) return;
                 const int every = self->every > 0 ? self->every
                                                   : (int) std::max<int64_t>(1, self->yield_tokens / std::max<int64_t>(tokens, 1));
+                // Layer 0 (layer == -1): re-arm yield_engaged after chunk-boundary CPU setup and grant 1 window
+                // overlapped with layer 0's NPU Q-proj if OverlapWorker has not just stepped during PLE gather.
+                if (layer == -1) {
+                    const int64_t since_step = OverlapWorker::now_ms() - self->ov->last_step_ms.load(std::memory_order_acquire);
+                    if (self->quantum_open && since_step >= 0 && since_step < 60) {
+                        self->ov->reengage_yield();
+                        self->quantum_t = Clock::now();
+                        return;
+                    }
+                    self->quantum_open = true;
+                    self->ov->yield_point(cs, 0.0);
+                    self->quantum_t = Clock::now();
+                    return;
+                }
                 // The hook fires with `layer` run and `layer + 1`'s mixer on the NPU; hold the yield off the chunk's
                 // last layer, where the drain and the windows would only delay the chunk's end
                 if (every <= 0 || ((layer + 1) % every) != 0 || (layer + 2) >= n_layers) return;
@@ -11759,14 +11788,33 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                                   // interleave reset pf_chunk_t0 once its windows ran; without this, share=0.5
                                                   // compounds w = share*L/(1-share) and the cadence drifts back to ~2*L)
             }
+            static void chunk_cb(void* u, int32_t phase, int64_t tokens) {
+                auto* self = static_cast<LayerYieldGuard*>(u);
+                if (!self || tokens < 1024) return;
+                if (phase == 0) {
+                    const auto now = Clock::now();
+                    const double quantum_ms = self->quantum_open
+                                                  ? std::chrono::duration<double, std::milli>(now - self->quantum_t).count()
+                                                  : 0.0;
+                    self->quantum_open = true;
+                    self->ov->yield_point(nullptr, quantum_ms);
+                    self->quantum_t = Clock::now();
+                } else if (phase == 1) {
+                    self->ov->unpark_between_chunks();
+                }
+            }
             LayerYieldGuard(OverlapWorker* w, int k, int64_t tk, bool on) : ov(w), every(k), yield_tokens(tk) {
                 if (on && (every > 0 || (every == 0 && yield_tokens > 0))) {
                     tk_qwen4exp_p2_set_layer_yield(&LayerYieldGuard::cb, this);
+                    tk_qwen4exp_p2_set_chunk_yield(&LayerYieldGuard::chunk_cb, this);
                     installed = true;
                 }
             }
             ~LayerYieldGuard() {
-                if (installed) tk_qwen4exp_p2_set_layer_yield(nullptr, nullptr);
+                if (installed) {
+                    tk_qwen4exp_p2_set_layer_yield(nullptr, nullptr);
+                    tk_qwen4exp_p2_set_chunk_yield(nullptr, nullptr);
+                }
             }
         };
         // ---- --batch-groups: the slot groups pipelined through the stages (--batch-groups G > 1 with a layer split)

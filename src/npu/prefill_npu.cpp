@@ -18,6 +18,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "talus_npu.h"
+#include "vision/vit_npu_ops.h"
 
 namespace talus::npu {
 namespace {
@@ -25,10 +26,18 @@ namespace {
 constexpr uint32_t kNpuMaxTokens = 4096;
 constexpr uint32_t kSmallMaxTokens = 512;
 constexpr uint32_t kNpuK = 2560;
+constexpr uint32_t kNpuK640 = 640;
+constexpr uint32_t kNpuK1152 = 1152;
+constexpr uint32_t kNpuK4352 = 4352;
+constexpr uint32_t kVitFfnCols = 4304;
 constexpr uint32_t kNpuK5120 = 5120;
 constexpr uint32_t kNpuK2048 = 2048;
 constexpr uint32_t kNpuOutK = 6144;
 constexpr uint32_t kNpuN = 1024;
+constexpr uint32_t kNpuN1280 = 1280;
+constexpr uint32_t kNpuN2560 = 2560;
+constexpr uint32_t kHotBatch = 4;
+constexpr uint32_t kHotDefaultMaxTokens = 1024;
 constexpr int64_t kMaxGroups = 4;
 constexpr int64_t kGpuTailThreshold = 384;
 constexpr uint32_t kZCols = 6144;
@@ -108,6 +117,39 @@ struct SmallWeightKeyHash {
     }
 };
 
+struct LruWeightKey {
+    const void* ptr_a{nullptr};
+    const void* ptr_b{nullptr};
+    int src_type{-1};
+    uint32_t row0{0};
+    uint32_t valid_cols{0};
+    uint32_t k_pad{0};
+    uint32_t k_valid{0};
+    uint32_t cols{0};
+    uint32_t tile_n{128};
+    bool operator==(const LruWeightKey& o) const noexcept {
+        return ptr_a == o.ptr_a && ptr_b == o.ptr_b && src_type == o.src_type && row0 == o.row0 &&
+               valid_cols == o.valid_cols && k_pad == o.k_pad && k_valid == o.k_valid &&
+               cols == o.cols && tile_n == o.tile_n;
+    }
+};
+
+struct LruWeightKeyHash {
+    size_t operator()(const LruWeightKey& k) const noexcept {
+        size_t h = reinterpret_cast<size_t>(k.ptr_a) ^ (reinterpret_cast<size_t>(k.ptr_b) * 1315423911u);
+        h ^= (static_cast<size_t>(k.src_type) << 4) ^ (static_cast<size_t>(k.row0) << 12);
+        h ^= (static_cast<size_t>(k.k_pad) << 20) ^ (static_cast<size_t>(k.cols) << 28);
+        h ^= (static_cast<size_t>(k.valid_cols) << 8) ^ (static_cast<size_t>(k.k_valid) << 16) ^ k.tile_n;
+        return h;
+    }
+};
+
+struct LruWeightEntry {
+    int32_t buf_id{-1};
+    size_t bytes{0};
+    uint64_t last_use{0};
+};
+
 struct GroupPlan {
     int64_t row_offset{0};
     uint32_t valid_rows{0};
@@ -158,17 +200,29 @@ struct PrefillNpu::Impl {
     bool has_k6144{false};
     bool has_k5120{false};
     bool has_k2048{false};
+    bool has_n1280{false};
+    bool has_k640{false};
+    bool has_vit{false};
     uint32_t max_k{kNpuK};
-    std::vector<KernelEntry> k2560_kernels;  // sorted descending by m
-    std::vector<KernelEntry> k6144_kernels;  // sorted descending by m
-    std::vector<KernelEntry> k5120_kernels;  // sorted descending by m
-    std::vector<KernelEntry> k2048_kernels;  // sorted descending by m
+    std::vector<KernelEntry> k2560_kernels;       // sorted descending by m (N=1024)
+    std::vector<KernelEntry> k2560_n1280_kernels; // sorted descending by m (N=1280, tile_n=80)
+    std::vector<KernelEntry> k640_n2560_kernels;  // sorted descending by m (K=640, N=2560, tile_n=80)
+    std::vector<KernelEntry> k1152_kernels;       // sorted descending by m (K=1152, N=1024)
+    std::vector<KernelEntry> k4352_kernels;       // sorted descending by m (K=4352, N=1024)
+    std::vector<KernelEntry> k6144_kernels;       // sorted descending by m
+    std::vector<KernelEntry> k5120_kernels;       // sorted descending by m
+    std::vector<KernelEntry> k2048_kernels;       // sorted descending by m
 
     int qkv_slices_cfg{-1};  // -1 = auto
     int z_slices_cfg{-1};    // -1 = auto
     int q_slices_cfg{-1};    // -1 = auto
     int out_slices_cfg{-1};  // -1 = auto
     bool shexp_on{true};
+    bool shexp_down_on{true};
+    bool hot_moe_on{true};
+    int32_t hot_min_rows{192};
+    int32_t hot_max_experts{12};
+    bool vit_npu_on{true};
     bool auto_tune{true};
 
     struct TuneBucket {
@@ -189,8 +243,17 @@ struct PrefillNpu::Impl {
 
     // Pooled A and C NPU buffers sized for up to `alloc_groups` groups of 4096 tokens
     int64_t alloc_groups{0};
-    std::vector<int32_t> a_bufs;   // [alloc_groups]
-    std::vector<int32_t> c_pool;   // [alloc_groups * kPoolSlices]
+    std::vector<int32_t> a_bufs;       // [alloc_groups]
+    std::vector<int32_t> c_pool;       // [alloc_groups * kPoolSlices] (N=1024)
+    std::vector<int32_t> c_shexp_bufs; // [alloc_groups] (N=1280)
+    std::vector<int32_t> c_down_bufs;  // [alloc_groups] (N=2560)
+    std::vector<int32_t> a_down_bufs;  // [alloc_groups] (K=640)
+    std::vector<int32_t> hot_a_gu;     // [kHotBatch]
+    std::vector<int32_t> hot_c_gu;     // [kHotBatch]
+    std::vector<int32_t> hot_a_d;      // [kHotBatch]
+    std::vector<int32_t> hot_c_d;      // [kHotBatch]
+    std::array<uint16_t*, kHotBatch> hot_h_f16{};
+    uint32_t hot_alloc_tokens{0};
     int32_t small_a_buf{-1};
     std::vector<int32_t> small_c_pool;  // [kPoolSlices]
     const uint8_t** z_ptrs_host{nullptr};
@@ -202,9 +265,18 @@ struct PrefillNpu::Impl {
     const void* current_wt{nullptr};
     std::unordered_map<SliceKey, CachedWeight, SliceKeyHash> weight_cache;
     std::unordered_map<SmallWeightKey, int32_t, SmallWeightKeyHash> small_weight_cache;
+    std::unordered_map<LruWeightKey, LruWeightEntry, LruWeightKeyHash> lru_weight_cache;
+    std::unordered_map<size_t, std::vector<int32_t>> free_bo_by_size;
+    size_t lru_bytes{0};
+    size_t lru_cap_bytes{size_t{2048} << 20};
+    uint64_t lru_seq{0};
 
     // Active in-flight tracking for current half-layer
     std::atomic<bool> op_inflight{false};
+    bool shexp_packed{false};
+    bool shexp_swiglu_done{false};
+    bool shexp_down_inflight{false};
+    std::vector<GroupPlan> shexp_down_plan;
     std::vector<GroupPlan> active_plan;
     std::vector<GroupPlan> plan_scratch;
     std::atomic<bool> small_inflight{false};
@@ -238,6 +310,9 @@ struct PrefillNpu::Impl {
     std::mutex mutex;
 
     ~Impl() {
+        for (uint16_t* p : hot_h_f16) {
+            if (p) (void)hipFree(p);
+        }
         if (w_scratch_f16) (void)hipFree(w_scratch_f16);
         if (small_x_u16) (void)hipFree(small_x_u16);
         if (z_ptrs_host) (void)hipHostFree(const_cast<uint8_t**>(z_ptrs_host));
@@ -273,15 +348,23 @@ struct PrefillNpu::Impl {
         return ev;
     }
 
-    const std::vector<KernelEntry>& KernelsForK(uint32_t k_dim) const noexcept {
+    const std::vector<KernelEntry>& KernelsForKN(uint32_t k_dim, uint32_t n_dim) const noexcept {
+        if (k_dim == kNpuK && n_dim == kNpuN1280) return k2560_n1280_kernels;
+        if (k_dim == kNpuK640 && n_dim == kNpuN2560) return k640_n2560_kernels;
+        if (k_dim == kNpuK1152) return k1152_kernels;
+        if (k_dim == kNpuK4352) return k4352_kernels;
         if (k_dim == kNpuOutK) return k6144_kernels;
         if (k_dim == kNpuK5120) return k5120_kernels;
         if (k_dim == kNpuK2048) return k2048_kernels;
         return k2560_kernels;
     }
 
-    int32_t FindSmallestGe(uint32_t k_dim, int64_t rows, uint32_t* out_m) const noexcept {
-        const auto& ks = KernelsForK(k_dim);
+    const std::vector<KernelEntry>& KernelsForK(uint32_t k_dim) const noexcept {
+        return KernelsForKN(k_dim, kNpuN);
+    }
+
+    int32_t FindSmallestGe(uint32_t k_dim, int64_t rows, uint32_t* out_m, uint32_t n_dim = kNpuN) const noexcept {
+        const auto& ks = KernelsForKN(k_dim, n_dim);
         int32_t best_id = -1;
         uint32_t best_m = 0;
         for (const auto& e : ks) {
@@ -294,8 +377,8 @@ struct PrefillNpu::Impl {
         return best_id;
     }
 
-    int32_t FindLargestLe(uint32_t k_dim, int64_t rows, uint32_t* out_m) const noexcept {
-        const auto& ks = KernelsForK(k_dim);
+    int32_t FindLargestLe(uint32_t k_dim, int64_t rows, uint32_t* out_m, uint32_t n_dim = kNpuN) const noexcept {
+        const auto& ks = KernelsForKN(k_dim, n_dim);
         for (const auto& e : ks) {
             if (static_cast<int64_t>(e.m) <= rows) {
                 if (out_m) *out_m = e.m;
@@ -305,9 +388,10 @@ struct PrefillNpu::Impl {
         return -1;
     }
 
-    bool PlanGroups(int64_t t_n, uint32_t k_dim, bool allow_gpu_tail, std::vector<GroupPlan>* out, int64_t* total_rows_out, int64_t min_t_override = -1) const {
+    bool PlanGroups(int64_t t_n, uint32_t k_dim, bool allow_gpu_tail, std::vector<GroupPlan>* out,
+                    int64_t* total_rows_out, int64_t min_t_override = -1, uint32_t n_dim = kNpuN) const {
         out->clear();
-        const auto& ks = KernelsForK(k_dim);
+        const auto& ks = KernelsForKN(k_dim, n_dim);
         const int64_t eff_min_t = min_t_override > 0 ? min_t_override : min_t;
         if (ks.empty() || t_n < eff_min_t) return false;
 
@@ -332,25 +416,25 @@ struct PrefillNpu::Impl {
             } else {
                 // Multi-M kernel selection: pick exact/near-fit tile to minimize wasted padding
                 if (rem >= 3584) {
-                    kid = FindLargestLe(k_dim, 4096, &km);
+                    kid = FindLargestLe(k_dim, 4096, &km, n_dim);
                 } else if (rem >= 1536) {
-                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 2048), &km);
+                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 2048), &km, n_dim);
                 } else if (rem >= 768) {
-                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 1024), &km);
+                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 1024), &km, n_dim);
                 } else if (rem >= 384) {
-                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 512), &km);
+                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 512), &km, n_dim);
                 } else if (rem >= 192 && eff_min_t <= 256) {
-                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 256), &km);
+                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 256), &km, n_dim);
                 } else if (rem >= 96 && eff_min_t <= 128) {
-                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 128), &km);
+                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 128), &km, n_dim);
                 } else if (rem >= 48 && eff_min_t <= 64) {
-                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 64), &km);
+                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 64), &km, n_dim);
                 } else if (rem >= tail_thresh || !allow_gpu_tail) {
-                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 128), &km);
+                    kid = FindSmallestGe(k_dim, std::min<int64_t>(rem, 128), &km, n_dim);
                 }
                 if (kid < 0) {
-                    kid = FindLargestLe(k_dim, rem, &km);
-                    if (kid < 0) kid = FindSmallestGe(k_dim, rem, &km);
+                    kid = FindLargestLe(k_dim, rem, &km, n_dim);
+                    if (kid < 0) kid = FindSmallestGe(k_dim, rem, &km, n_dim);
                 }
             }
             if (kid < 0 || km == 0) break;
@@ -412,6 +496,214 @@ struct PrefillNpu::Impl {
             }
         }
         return true;
+    }
+
+    bool EnsureShexpCapacity(int64_t groups) {
+        if (static_cast<int64_t>(c_shexp_bufs.size()) >= groups) return true;
+        char err[256] = {};
+        const size_t bytes = static_cast<size_t>(kNpuMaxTokens) * kNpuN1280 / 8 * kBytesPer8;
+        while (static_cast<int64_t>(c_shexp_bufs.size()) < groups) {
+            int32_t cid = talus_npu_alloc_buffer(ctx, bytes, err, sizeof(err));
+            if (cid < 0) {
+                std::fprintf(stderr, "talus npu: alloc shexp C failed: %s\n", err);
+                return false;
+            }
+            c_shexp_bufs.push_back(cid);
+        }
+        return true;
+    }
+
+    bool EnsureDownCapacity(int64_t groups) {
+        char err[256] = {};
+        const size_t a_bytes = static_cast<size_t>(kNpuMaxTokens) * kNpuK640 / 8 * kBytesPer8;
+        const size_t c_bytes = static_cast<size_t>(kNpuMaxTokens) * kNpuN2560 / 8 * kBytesPer8;
+        while (static_cast<int64_t>(a_down_bufs.size()) < groups) {
+            int32_t aid = talus_npu_alloc_buffer(ctx, a_bytes, err, sizeof(err));
+            if (aid < 0) {
+                std::fprintf(stderr, "talus npu: alloc down A failed: %s\n", err);
+                return false;
+            }
+            a_down_bufs.push_back(aid);
+        }
+        while (static_cast<int64_t>(c_down_bufs.size()) < groups) {
+            int32_t cid = talus_npu_alloc_buffer(ctx, c_bytes, err, sizeof(err));
+            if (cid < 0) {
+                std::fprintf(stderr, "talus npu: alloc down C failed: %s\n", err);
+                return false;
+            }
+            c_down_bufs.push_back(cid);
+        }
+        return true;
+    }
+
+    bool EnsureHotCapacity(uint32_t max_tokens_needed) {
+        const uint32_t cap_t = std::max(kHotDefaultMaxTokens, std::min<uint32_t>(kNpuMaxTokens, max_tokens_needed));
+        if (hot_a_gu.size() == kHotBatch && hot_alloc_tokens >= cap_t) return true;
+        if (!hot_a_gu.empty() && hot_alloc_tokens < cap_t) {
+            // Drain NPU before growing hot-MoE buffers (rare: only if an expert exceeds 1024 rows)
+            (void)talus_npu_wait(ctx, nullptr);
+            for (uint16_t*& p : hot_h_f16) {
+                if (p) {
+                    (void)hipFree(p);
+                    p = nullptr;
+                }
+            }
+            hot_a_gu.clear();
+            hot_c_gu.clear();
+            hot_a_d.clear();
+            hot_c_d.clear();
+        }
+        char err[256] = {};
+        const size_t a_gu_bytes = static_cast<size_t>(cap_t) * kNpuK / 8 * kBytesPer8;
+        const size_t c_gu_bytes = static_cast<size_t>(cap_t) * kNpuN1280 / 8 * kBytesPer8;
+        const size_t a_d_bytes = static_cast<size_t>(cap_t) * kNpuK640 / 8 * kBytesPer8;
+        const size_t c_d_bytes = static_cast<size_t>(cap_t) * kNpuN2560 / 8 * kBytesPer8;
+        for (uint32_t i = 0; i < kHotBatch; ++i) {
+            int32_t ag = talus_npu_alloc_buffer(ctx, a_gu_bytes, err, sizeof(err));
+            int32_t cg = talus_npu_alloc_buffer(ctx, c_gu_bytes, err, sizeof(err));
+            int32_t ad = talus_npu_alloc_buffer(ctx, a_d_bytes, err, sizeof(err));
+            int32_t cd = talus_npu_alloc_buffer(ctx, c_d_bytes, err, sizeof(err));
+            if (ag < 0 || cg < 0 || ad < 0 || cd < 0) {
+                std::fprintf(stderr, "talus npu: alloc hot MoE buffers failed: %s\n", err);
+                return false;
+            }
+            hot_a_gu.push_back(ag);
+            hot_c_gu.push_back(cg);
+            hot_a_d.push_back(ad);
+            hot_c_d.push_back(cd);
+            if (hipMalloc(&hot_h_f16[i], static_cast<size_t>(cap_t) * kShexpCols * sizeof(uint16_t)) != hipSuccess) {
+                std::fprintf(stderr, "talus npu: hipMalloc hot_h_f16 failed\n");
+                return false;
+            }
+        }
+        hot_alloc_tokens = cap_t;
+        return true;
+    }
+
+    int32_t AllocOrReuseLruBo(size_t b_bytes, uint64_t protect_after_seq) {
+        auto fit = free_bo_by_size.find(b_bytes);
+        if (fit != free_bo_by_size.end() && !fit->second.empty()) {
+            const int32_t bid = fit->second.back();
+            fit->second.pop_back();
+            return bid;
+        }
+        if (lru_bytes + b_bytes > lru_cap_bytes && !lru_weight_cache.empty()) {
+            // Ensure any in-flight NPU run using older weights completes before evicting BOs.
+            (void)talus_npu_wait(ctx, nullptr);
+            while (lru_bytes + b_bytes > lru_cap_bytes && !lru_weight_cache.empty()) {
+                auto victim = lru_weight_cache.end();
+                for (auto it = lru_weight_cache.begin(); it != lru_weight_cache.end(); ++it) {
+                    if (it->second.last_use > protect_after_seq) continue;
+                    if (victim == lru_weight_cache.end() || it->second.last_use < victim->second.last_use) {
+                        victim = it;
+                    }
+                }
+                if (victim == lru_weight_cache.end()) break;
+                const int32_t vbid = victim->second.buf_id;
+                const size_t vbytes = victim->second.bytes;
+                lru_bytes -= vbytes;
+                lru_weight_cache.erase(victim);
+                free_bo_by_size[vbytes].push_back(vbid);
+            }
+            auto fit2 = free_bo_by_size.find(b_bytes);
+            if (fit2 != free_bo_by_size.end() && !fit2->second.empty()) {
+                const int32_t bid = fit2->second.back();
+                fit2->second.pop_back();
+                return bid;
+            }
+        }
+        char err[256] = {};
+        const int32_t bid = talus_npu_alloc_buffer(ctx, b_bytes, err, sizeof(err));
+        if (bid < 0) {
+            std::fprintf(stderr, "talus npu: alloc LRU weight buffer failed: %s\n", err);
+            return -1;
+        }
+        return bid;
+    }
+
+    int32_t EnsureLruWeightSlice(
+        const void* src_ptr,
+        int src_type,
+        uint32_t row0,
+        uint32_t valid_cols,
+        uint32_t k_pad,
+        uint32_t k_valid,
+        uint32_t cols,
+        uint32_t tile_n,
+        uint64_t protect_after_seq
+    ) {
+        const LruWeightKey key{src_ptr, nullptr, src_type, row0, valid_cols, k_pad, k_valid, cols, tile_n};
+        auto it = lru_weight_cache.find(key);
+        if (it != lru_weight_cache.end()) {
+            it->second.last_use = ++lru_seq;
+            return it->second.buf_id;
+        }
+        const size_t b_bytes = static_cast<size_t>(k_pad) * cols / 8 * kBytesPer8;
+        const int32_t bid = AllocOrReuseLruBo(b_bytes, protect_after_seq);
+        if (bid < 0) return -1;
+
+        void* dst_dev = talus_npu_staged_ptr(ctx, bid);
+        void* stream_use = weight_stream;
+        const bool need_scratch = (src_type != 8 && src_type != 1 && src_type != 30);
+        if (need_scratch && w_scratch_f16 == nullptr) {
+            if (hipMalloc(&w_scratch_f16, static_cast<size_t>(kNpuN) * max_k * sizeof(uint16_t)) != hipSuccess) {
+                free_bo_by_size[b_bytes].push_back(bid);
+                return -1;
+            }
+        }
+        if (talus_npu_encode_weights_ggml_tn(
+                src_type, src_ptr, k_valid, row0, cols, valid_cols, k_pad, 0, k_valid,
+                dst_dev, w_scratch_f16, tile_n, stream_use) != 0) {
+            free_bo_by_size[b_bytes].push_back(bid);
+            return -1;
+        }
+        (void)hipStreamSynchronize(static_cast<hipStream_t>(stream_use));
+        talus_npu_finalize_weights(ctx, bid);
+        lru_weight_cache[key] = LruWeightEntry{bid, b_bytes, ++lru_seq};
+        lru_bytes += b_bytes;
+        return bid;
+    }
+
+    int32_t EnsureLruWeightPair(
+        const void* ptr_a,
+        const void* ptr_b,
+        int src_type,
+        uint32_t valid_cols,
+        uint32_t k_dim,
+        uint32_t cols,
+        uint32_t tile_n,
+        uint64_t protect_after_seq
+    ) {
+        const LruWeightKey key{ptr_a, ptr_b, src_type, 0, valid_cols, k_dim, k_dim, cols, tile_n};
+        auto it = lru_weight_cache.find(key);
+        if (it != lru_weight_cache.end()) {
+            it->second.last_use = ++lru_seq;
+            return it->second.buf_id;
+        }
+        const size_t b_bytes = static_cast<size_t>(k_dim) * cols / 8 * kBytesPer8;
+        const int32_t bid = AllocOrReuseLruBo(b_bytes, protect_after_seq);
+        if (bid < 0) return -1;
+
+        void* dst_dev = talus_npu_staged_ptr(ctx, bid);
+        void* stream_use = weight_stream;
+        const bool need_scratch = (src_type != 8 && src_type != 1 && src_type != 30);
+        if (need_scratch && w_scratch_f16 == nullptr) {
+            if (hipMalloc(&w_scratch_f16, static_cast<size_t>(kNpuN) * max_k * sizeof(uint16_t)) != hipSuccess) {
+                free_bo_by_size[b_bytes].push_back(bid);
+                return -1;
+            }
+        }
+        if (talus_npu_encode_weights_ggml_pair_tn(
+                src_type, ptr_a, ptr_b, k_dim, cols, valid_cols, k_dim, 0, k_dim,
+                dst_dev, w_scratch_f16, tile_n, stream_use) != 0) {
+            free_bo_by_size[b_bytes].push_back(bid);
+            return -1;
+        }
+        (void)hipStreamSynchronize(static_cast<hipStream_t>(stream_use));
+        talus_npu_finalize_weights(ctx, bid);
+        lru_weight_cache[key] = LruWeightEntry{bid, b_bytes, ++lru_seq};
+        lru_bytes += b_bytes;
+        return bid;
     }
 
     bool EnsureSmallCapacity() {
@@ -667,6 +959,65 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
                 }
             }
         }
+        constexpr std::array<uint32_t, 7> kM7 = {4096, 2048, 1024, 512, 256, 128, 64};
+        for (uint32_t mm : kM7) {
+            char kbuf[64], ibuf[512], ebuf[256] = {};
+            std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_2560_1280", mm);
+            std::snprintf(ibuf, sizeof(ibuf), "%s/insts_%ux2560x1280.bin", dir.c_str(), mm);
+            if (FileExists(ibuf)) {
+                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuK, kNpuN1280, ebuf, sizeof(ebuf));
+                if (kid >= 0) {
+                    m.k2560_n1280_kernels.push_back(KernelEntry{mm, kNpuK, kid});
+                    m.has_n1280 = true;
+                } else {
+                    std::fprintf(stderr, "talus npu: skipping %s (%s)\n", kbuf, ebuf);
+                }
+            }
+        }
+        for (uint32_t mm : kM7) {
+            char kbuf[64], ibuf[512], ebuf[256] = {};
+            std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_640_2560", mm);
+            std::snprintf(ibuf, sizeof(ibuf), "%s/insts_%ux640x2560.bin", dir.c_str(), mm);
+            if (FileExists(ibuf)) {
+                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuK640, kNpuN2560, ebuf, sizeof(ebuf));
+                if (kid >= 0) {
+                    m.k640_n2560_kernels.push_back(KernelEntry{mm, kNpuK640, kid});
+                    m.has_k640 = true;
+                } else {
+                    std::fprintf(stderr, "talus npu: skipping %s (%s)\n", kbuf, ebuf);
+                }
+            }
+        }
+        constexpr std::array<uint32_t, 5> kMVit = {4096, 2048, 1024, 512, 256};
+        for (uint32_t mm : kMVit) {
+            char kbuf[64], ibuf[512], ebuf[256] = {};
+            std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_1152_1024", mm);
+            std::snprintf(ibuf, sizeof(ibuf), "%s/insts_%ux1152x1024.bin", dir.c_str(), mm);
+            if (FileExists(ibuf)) {
+                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuK1152, kNpuN, ebuf, sizeof(ebuf));
+                if (kid >= 0) {
+                    m.k1152_kernels.push_back(KernelEntry{mm, kNpuK1152, kid});
+                    m.has_vit = true;
+                } else {
+                    std::fprintf(stderr, "talus npu: skipping %s (%s)\n", kbuf, ebuf);
+                }
+            }
+        }
+        for (uint32_t mm : kMVit) {
+            char kbuf[64], ibuf[512], ebuf[256] = {};
+            std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_4352_1024", mm);
+            std::snprintf(ibuf, sizeof(ibuf), "%s/insts_%ux4352x1024.bin", dir.c_str(), mm);
+            if (FileExists(ibuf)) {
+                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuK4352, kNpuN, ebuf, sizeof(ebuf));
+                if (kid >= 0) {
+                    m.k4352_kernels.push_back(KernelEntry{mm, kNpuK4352, kid});
+                    m.max_k = std::max(m.max_k, kNpuK4352);
+                    m.has_vit = true;
+                } else {
+                    std::fprintf(stderr, "talus npu: skipping %s (%s)\n", kbuf, ebuf);
+                }
+            }
+        }
     }
 
     if (hipStreamCreateWithFlags(&m.weight_stream, hipStreamNonBlocking) != hipSuccess) {
@@ -693,6 +1044,13 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     m.q_slices_cfg = EnvInt("TALUS_NPU_Q_SLICES", -1);
     m.out_slices_cfg = EnvInt("TALUS_NPU_OUT_SLICES", 0);
     m.shexp_on = EnvInt("TALUS_NPU_SHEXP", 1) != 0;
+    m.shexp_down_on = m.has_k640 && EnvInt("TALUS_NPU_SHEXP_DOWN", 1) != 0;
+    m.hot_moe_on = m.has_n1280 && m.has_k640 && EnvInt("TALUS_NPU_HOT_MOE", 1) != 0;
+    m.hot_min_rows = std::max(64, EnvInt("TALUS_NPU_HOT_MOE_MIN_ROWS", 192));
+    m.hot_max_experts = std::clamp(EnvInt("TALUS_NPU_HOT_MOE_MAX", 12), 1, 64);
+    m.vit_npu_on = m.has_vit && EnvInt("TALUS_NPU_VISION", 1) != 0;
+    const int cache_mib = std::max(128, EnvInt("TALUS_NPU_WEIGHT_CACHE_MIB", 2048));
+    m.lru_cap_bytes = static_cast<size_t>(cache_mib) << 20;
     m.auto_tune = EnvInt("TALUS_NPU_AUTO_TUNE", 0) != 0;
 
     for (auto& b : m.buckets) {
@@ -716,15 +1074,20 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     (void)talus_npu_check_env_safety(safety, sizeof(safety));
     std::fprintf(
         stderr,
-        "talus npu: enabled (%s, kernels=%zu+%zu+%zu+%zu, min_T=%lld, qkv_slices=%u%s, z_slices=%u%s, q_slices=%u%s, out_slices=%u%s, shexp=%s, %s)\n",
-        use_multi ? "multi-M 64..4096x{2048,2560,5120,6144}x1024" : "4096x2560x1024",
+        "talus npu: enabled (%s, kernels=%zu+%zu+%zu+%zu+%zu+%zu+%zu+%zu, min_T=%lld, qkv_slices=%u%s, z_slices=%u%s, q_slices=%u%s, out_slices=%u%s, shexp=%s%s, hot_moe=%s, vit=%s, lru=%dMiB, %s)\n",
+        use_multi ? "multi-M aie2p" : "4096x2560x1024",
         m.k2560_kernels.size(), m.k6144_kernels.size(), m.k5120_kernels.size(), m.k2048_kernels.size(),
+        m.k2560_n1280_kernels.size(), m.k640_n2560_kernels.size(), m.k1152_kernels.size(), m.k4352_kernels.size(),
         static_cast<long long>(m.min_t),
         m.buckets[2].qkv_slices, m.qkv_slices_cfg < 0 && m.auto_tune ? " auto" : "",
         m.buckets[2].z_slices, m.z_slices_cfg < 0 && m.auto_tune ? " auto" : "",
         m.buckets[2].q_slices, m.q_slices_cfg < 0 && m.auto_tune ? " auto" : "",
         m.buckets[2].out_slices, m.has_k6144 && m.out_slices_cfg < 0 && m.auto_tune ? " auto" : "",
-        m.shexp_on ? "on" : "off",
+        m.shexp_on ? (m.has_n1280 ? "dense1280" : "on") : "off",
+        m.shexp_down_on ? "+down" : "",
+        m.hot_moe_on ? "on" : "off",
+        m.vit_npu_on ? "on" : "off",
+        cache_mib,
         safety
     );
 
@@ -1225,9 +1588,87 @@ bool PrefillNpu::StartMoeShexp(
     if (m.op_inflight.exchange(false)) {
         (void)talus_npu_wait(m.ctx, cs);
     }
+    m.shexp_packed = false;
+    m.shexp_swiglu_done = false;
+    m.shexp_down_inflight = false;
+    m.shexp_down_plan.clear();
     m.cached_a_layer = -1;
     m.cached_a_tn = 0;
     m.cached_a_npu_rows = 0;
+
+    const void* sg_src = wsg.native_data ? wsg.native_data : wsg.bf16_data;
+    const int sg_type = wsg.native_data ? wsg.native_type : (wsg.is_bf16 ? 30 : -1);
+    const void* su_src = wsu.native_data ? wsu.native_data : wsu.bf16_data;
+    const int su_type = wsu.native_data ? wsu.native_type : (wsu.is_bf16 ? 30 : -1);
+
+    // Prefer zero-waste dense N=1280 (tile_n=80) packed gate+up kernel when present and both weights share type.
+    if (m.has_n1280 && sg_src && su_src && sg_type >= 0 && sg_type == su_type) {
+        m.plan_scratch.clear();
+        int64_t npu_rows = 0;
+        if (m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &m.plan_scratch, &npu_rows, -1, kNpuN1280) &&
+            m.EnsureCapacity(static_cast<int64_t>(m.plan_scratch.size())) &&
+            m.EnsureShexpCapacity(static_cast<int64_t>(m.plan_scratch.size()))) {
+            const SliceKey pkey{layer, static_cast<uint8_t>(OpKind::ShexpGate), 0};
+            auto it = m.weight_cache.find(pkey);
+            int32_t bp = -1;
+            if (it != m.weight_cache.end() && it->second.src_ptr == sg_src && it->second.src_type == sg_type) {
+                bp = it->second.buf_id;
+            } else {
+                bp = (it != m.weight_cache.end()) ? it->second.buf_id : -1;
+                if (bp < 0) {
+                    char err[256] = {};
+                    const size_t b_bytes = static_cast<size_t>(kNpuK) * kNpuN1280 / 8 * kBytesPer8;
+                    bp = talus_npu_alloc_buffer(m.ctx, b_bytes, err, sizeof(err));
+                }
+                if (bp >= 0) {
+                    if (sg_type != 8 && sg_type != 1 && sg_type != 30 && m.w_scratch_f16 == nullptr) {
+                        if (hipMalloc(&m.w_scratch_f16, static_cast<size_t>(kNpuN) * m.max_k * sizeof(uint16_t)) != hipSuccess) {
+                            bp = -1;
+                        }
+                    }
+                    if (bp >= 0) {
+                        void* dst_dev = talus_npu_staged_ptr(m.ctx, bp);
+                        if (talus_npu_encode_weights_ggml_pair_tn(
+                                sg_type, sg_src, su_src, kNpuK, kNpuN1280, kShexpCols, kNpuK, 0, kNpuK,
+                                dst_dev, m.w_scratch_f16, 80u, m.weight_stream) == 0) {
+                            (void)hipStreamSynchronize(m.weight_stream);
+                            talus_npu_finalize_weights(m.ctx, bp);
+                            m.weight_cache[pkey] = CachedWeight{bp, sg_src, sg_type};
+                        } else {
+                            bp = -1;
+                        }
+                    }
+                }
+            }
+            if (bp >= 0) {
+                void* stage = talus_npu_stage_stream(m.ctx);
+                hipEvent_t ready_ev = m.NextReadyEvent();
+                if (hipEventRecord(ready_ev, static_cast<hipStream_t>(cs)) != hipSuccess) return false;
+                if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
+
+                for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
+                    const GroupPlan& gp = m.plan_scratch[g];
+                    const int32_t a_id = m.a_bufs[g];
+                    const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * kNpuK;
+                    talus_npu_encode_activations_f16(
+                        x_g, kNpuK, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK,
+                        talus_npu_device_ptr(m.ctx, a_id), stage);
+                    const int32_t cid = m.c_shexp_bufs[g];
+                    if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, stage, a_id, &bp, &cid, 1) == 0) {
+                        if (g > 0) (void)talus_npu_wait(m.ctx, cs);
+                        return false;
+                    }
+                }
+                m.op_inflight.store(true);
+                m.shexp_packed = true;
+                m.active_plan.swap(m.plan_scratch);
+                m.active_npu_rows = npu_rows;
+                m.active_bucket = BucketForTokens(t_n);
+                if (npu_rows_out) *npu_rows_out = npu_rows;
+                return true;
+            }
+        }
+    }
 
     m.plan_scratch.clear();
     int64_t npu_rows = 0;
@@ -1273,25 +1714,376 @@ bool PrefillNpu::FinishMoeShexp(void* cs, uint16_t* sh_h_dev, [[maybe_unused]] i
     if (!impl_ || !impl_->ctx || sh_h_dev == nullptr) return false;
     const std::lock_guard lock(impl_->mutex);
     Impl& m = *impl_;
+    if (m.shexp_swiglu_done) {
+        m.shexp_swiglu_done = false;
+        return true;
+    }
     m.op_inflight.store(false);
     if (talus_npu_wait(m.ctx, cs) == 0 || talus_npu_healthy(m.ctx) == 0) return false;
     m.UpdateStatsDelta(StatOp::Shexp);
 
     for (size_t g = 0; g < m.active_plan.size(); ++g) {
         const GroupPlan& gp = m.active_plan[g];
-        const int32_t cg = m.c_pool[g * kPoolSlices + 0];
-        const int32_t cu = m.c_pool[g * kPoolSlices + 1];
         uint16_t* out_g = sh_h_dev + static_cast<size_t>(gp.row_offset) * kShexpCols;
-        talus_npu_swiglu(
-            talus_npu_device_ptr(m.ctx, cg),
-            talus_npu_device_ptr(m.ctx, cu),
-            out_g,
-            gp.kernel_rows,
-            gp.valid_rows,
-            kNpuN,
-            kShexpCols,
-            cs
-        );
+        if (m.shexp_packed) {
+            talus_npu_swiglu_packed_tn(
+                talus_npu_device_ptr(m.ctx, m.c_shexp_bufs[g]),
+                out_g,
+                gp.kernel_rows,
+                gp.valid_rows,
+                kNpuN1280,
+                kShexpCols,
+                80u,
+                cs
+            );
+        } else {
+            const int32_t cg = m.c_pool[g * kPoolSlices + 0];
+            const int32_t cu = m.c_pool[g * kPoolSlices + 1];
+            talus_npu_swiglu(
+                talus_npu_device_ptr(m.ctx, cg),
+                talus_npu_device_ptr(m.ctx, cu),
+                out_g,
+                gp.kernel_rows,
+                gp.valid_rows,
+                kNpuN,
+                kShexpCols,
+                cs
+            );
+        }
+    }
+    return true;
+}
+
+bool PrefillNpu::AdvanceMoeShexpDown(
+    [[maybe_unused]] void* cs,
+    int64_t layer,
+    const WeightDesc& wsd,
+    uint16_t* sh_h_dev,
+    [[maybe_unused]] int64_t t_n
+) {
+    if (!impl_ || !impl_->ctx || !impl_->shexp_down_on || sh_h_dev == nullptr) return false;
+    if (wsd.ne0 != kNpuK640 || wsd.ne1 != kNpuN2560) return false;
+    const std::lock_guard lock(impl_->mutex);
+    Impl& m = *impl_;
+    if (m.active_plan.empty() || !m.op_inflight.load(std::memory_order_acquire)) return false;
+
+    const void* sd_src = wsd.native_data ? wsd.native_data : wsd.bf16_data;
+    const int sd_type = wsd.native_data ? wsd.native_type : (wsd.is_bf16 ? 30 : -1);
+    if (!sd_src || sd_type < 0) return false;
+
+    const int64_t ng = static_cast<int64_t>(m.active_plan.size());
+    if (!m.EnsureDownCapacity(ng)) return false;
+
+    m.shexp_down_plan.clear();
+    for (size_t g = 0; g < m.active_plan.size(); ++g) {
+        const GroupPlan& gp = m.active_plan[g];
+        uint32_t km_d = 0;
+        const int32_t kid_d = m.FindSmallestGe(kNpuK640, gp.kernel_rows, &km_d, kNpuN2560);
+        if (kid_d < 0 || km_d != gp.kernel_rows) {
+            m.shexp_down_plan.clear();
+            return false;
+        }
+        m.shexp_down_plan.push_back(GroupPlan{gp.row_offset, gp.valid_rows, km_d, kid_d});
+    }
+
+    const SliceKey dkey{layer, static_cast<uint8_t>(OpKind::ShexpUp), 1};
+    auto it = m.weight_cache.find(dkey);
+    int32_t bd = -1;
+    if (it != m.weight_cache.end() && it->second.src_ptr == sd_src && it->second.src_type == sd_type) {
+        bd = it->second.buf_id;
+    } else {
+        bd = (it != m.weight_cache.end()) ? it->second.buf_id : -1;
+        if (bd < 0) {
+            char err[256] = {};
+            const size_t b_bytes = static_cast<size_t>(kNpuK640) * kNpuN2560 / 8 * kBytesPer8;
+            bd = talus_npu_alloc_buffer(m.ctx, b_bytes, err, sizeof(err));
+        }
+        if (bd < 0) return false;
+        if (sd_type != 8 && sd_type != 1 && sd_type != 30 && m.w_scratch_f16 == nullptr) {
+            if (hipMalloc(&m.w_scratch_f16, static_cast<size_t>(kNpuN) * m.max_k * sizeof(uint16_t)) != hipSuccess) {
+                return false;
+            }
+        }
+        if (talus_npu_encode_weights_ggml_tn(
+                sd_type, sd_src, kNpuK640, 0, kNpuN2560, kNpuN2560, kNpuK640, 0, kNpuK640,
+                talus_npu_staged_ptr(m.ctx, bd), m.w_scratch_f16, 80u, m.weight_stream) != 0) {
+            return false;
+        }
+        (void)hipStreamSynchronize(m.weight_stream);
+        talus_npu_finalize_weights(m.ctx, bd);
+        m.weight_cache[dkey] = CachedWeight{bd, sd_src, sd_type};
+    }
+
+    void* stage = talus_npu_stage_stream(m.ctx);
+    m.op_inflight.store(false);
+    if (talus_npu_wait(m.ctx, stage) == 0 || talus_npu_healthy(m.ctx) == 0) return false;
+    m.UpdateStatsDelta(StatOp::Shexp);
+
+    for (size_t g = 0; g < m.active_plan.size(); ++g) {
+        const GroupPlan& gp = m.active_plan[g];
+        uint16_t* out_g = sh_h_dev + static_cast<size_t>(gp.row_offset) * kShexpCols;
+        if (m.shexp_packed) {
+            talus_npu_swiglu_packed_tn(
+                talus_npu_device_ptr(m.ctx, m.c_shexp_bufs[g]),
+                out_g, gp.kernel_rows, gp.valid_rows, kNpuN1280, kShexpCols, 80u, stage);
+        } else {
+            talus_npu_swiglu(
+                talus_npu_device_ptr(m.ctx, m.c_pool[g * kPoolSlices + 0]),
+                talus_npu_device_ptr(m.ctx, m.c_pool[g * kPoolSlices + 1]),
+                out_g, gp.kernel_rows, gp.valid_rows, kNpuN, kShexpCols, stage);
+        }
+        const GroupPlan& dgp = m.shexp_down_plan[g];
+        const int32_t aid = m.a_down_bufs[g];
+        const int32_t cid = m.c_down_bufs[g];
+        talus_npu_encode_activations_f16(
+            out_g, kShexpCols, dgp.kernel_rows, dgp.valid_rows, kNpuK640, 0, kNpuK640,
+            talus_npu_device_ptr(m.ctx, aid), stage);
+        if (talus_npu_submit_kernel(m.ctx, dgp.kernel_id, stage, aid, &bd, &cid, 1) == 0) {
+            m.shexp_swiglu_done = true;
+            return false;
+        }
+    }
+    m.shexp_swiglu_done = true;
+    m.shexp_down_inflight = true;
+    m.op_inflight.store(true);
+    return true;
+}
+
+bool PrefillNpu::FinishMoeShexpDown(void* cs, float* shared_dev, [[maybe_unused]] int64_t t_n) {
+    if (!impl_ || !impl_->ctx || shared_dev == nullptr) return false;
+    const std::lock_guard lock(impl_->mutex);
+    Impl& m = *impl_;
+    if (!m.shexp_down_inflight) return false;
+    m.shexp_down_inflight = false;
+    m.op_inflight.store(false);
+    if (talus_npu_wait(m.ctx, cs) == 0 || talus_npu_healthy(m.ctx) == 0) return false;
+    for (size_t g = 0; g < m.shexp_down_plan.size(); ++g) {
+        const GroupPlan& gp = m.shexp_down_plan[g];
+        float* dst_g = shared_dev + static_cast<size_t>(gp.row_offset) * kNpuN2560;
+        talus_npu_decode_output_tn(
+            talus_npu_device_ptr(m.ctx, m.c_down_bufs[g]),
+            dst_g, gp.kernel_rows, gp.valid_rows, kNpuN2560, kNpuN2560, 0, 0, kNpuN2560, 80u, cs);
+    }
+    m.shexp_down_plan.clear();
+    return true;
+}
+
+bool PrefillNpu::HotMoeAvailable() const noexcept {
+    return Available() && impl_->hot_moe_on;
+}
+
+int32_t PrefillNpu::HotMoeMinRows() const noexcept {
+    return impl_ ? impl_->hot_min_rows : 192;
+}
+
+int32_t PrefillNpu::HotMoeMaxExperts() const noexcept {
+    return impl_ ? impl_->hot_max_experts : 12;
+}
+
+bool PrefillNpu::RunHotMoe(
+    void* cs,
+    [[maybe_unused]] int64_t layer,
+    int32_t gu_type,
+    int32_t d_type,
+    uint64_t up_off,
+    uint64_t down_off,
+    int64_t n_ff,
+    int64_t n_embd,
+    const uint16_t* mixed_h,
+    const int32_t* src_dev,
+    float* dm_dev,
+    int32_t n_hot,
+    [[maybe_unused]] const int32_t* hot_experts,
+    const uint8_t* const* hot_blobs,
+    const int32_t* hot_offs,
+    const int32_t* hot_cnts
+) {
+    if (!HotMoeAvailable() || n_hot <= 0 || n_ff != kShexpCols || n_embd != kNpuK) return false;
+    if (!mixed_h || !src_dev || !dm_dev || !hot_blobs || !hot_offs || !hot_cnts) return false;
+
+    const std::lock_guard lock(impl_->mutex);
+    Impl& m = *impl_;
+    uint32_t max_cnt = 0;
+    for (int32_t i = 0; i < n_hot; ++i) {
+        if (hot_cnts[i] <= 0 || static_cast<uint32_t>(hot_cnts[i]) > kNpuMaxTokens) return false;
+        max_cnt = std::max(max_cnt, static_cast<uint32_t>(hot_cnts[i]));
+    }
+    if (!m.EnsureHotCapacity(max_cnt)) return false;
+
+    void* stage = talus_npu_stage_stream(m.ctx);
+
+    for (int32_t base = 0; base < n_hot; base += static_cast<int32_t>(kHotBatch)) {
+        const int32_t batch_n = std::min<int32_t>(static_cast<int32_t>(kHotBatch), n_hot - base);
+        const uint64_t protect_seq = m.lru_seq;
+        uint32_t km_gu[kHotBatch]{};
+        int32_t kid_d[kHotBatch]{};
+        uint32_t km_d[kHotBatch]{};
+        int32_t bd_list[kHotBatch]{};
+
+        // 1. Submit micro-batch of hot experts gate+up (GEMM_M_2560_1280) on stage_stream -> NPU
+        for (int32_t j = 0; j < batch_n; ++j) {
+            const int32_t idx = base + j;
+            const uint32_t cnt = static_cast<uint32_t>(hot_cnts[idx]);
+            const int32_t kid_gu = m.FindSmallestGe(kNpuK, cnt, &km_gu[j], kNpuN1280);
+            kid_d[j] = m.FindSmallestGe(kNpuK640, cnt, &km_d[j], kNpuN2560);
+            if (kid_gu < 0 || kid_d[j] < 0) return false;
+
+            const uint8_t* blob = hot_blobs[idx];
+            const int32_t bg = m.EnsureLruWeightPair(
+                blob, blob + up_off, gu_type, kShexpCols, kNpuK, kNpuN1280, 80u, protect_seq);
+            const int32_t bd = m.EnsureLruWeightSlice(
+                blob + down_off, d_type, 0, kNpuN2560, kNpuK640, kNpuK640, kNpuN2560, 80u, protect_seq);
+            if (bg < 0 || bd < 0) return false;
+            bd_list[j] = bd;
+
+            const int32_t aid = m.hot_a_gu[static_cast<size_t>(j)];
+            const int32_t cid = m.hot_c_gu[static_cast<size_t>(j)];
+            talus_npu_encode_activations_f16_indexed(
+                mixed_h, kNpuK, src_dev + hot_offs[idx], km_gu[j], cnt, kNpuK, 0, kNpuK,
+                talus_npu_device_ptr(m.ctx, aid), stage);
+            if (talus_npu_submit_kernel(m.ctx, kid_gu, stage, aid, &bg, &cid, 1) == 0) {
+                return false;
+            }
+        }
+
+        // 2. Wait for micro-batch gate+up on stage_stream (without disturbing cs!), SwiGLU, submit down.
+        if (talus_npu_wait(m.ctx, stage) == 0 || talus_npu_healthy(m.ctx) == 0) return false;
+        for (int32_t j = 0; j < batch_n; ++j) {
+            const int32_t idx = base + j;
+            const uint32_t cnt = static_cast<uint32_t>(hot_cnts[idx]);
+            uint16_t* hf16 = m.hot_h_f16[static_cast<size_t>(j)];
+            talus_npu_swiglu_packed_tn(
+                talus_npu_device_ptr(m.ctx, m.hot_c_gu[static_cast<size_t>(j)]),
+                hf16, km_gu[j], cnt, kNpuN1280, kShexpCols, 80u, stage);
+            const int32_t aid_d = m.hot_a_d[static_cast<size_t>(j)];
+            const int32_t cid_d = m.hot_c_d[static_cast<size_t>(j)];
+            talus_npu_encode_activations_f16(
+                hf16, kShexpCols, km_d[j], cnt, kNpuK640, 0, kNpuK640,
+                talus_npu_device_ptr(m.ctx, aid_d), stage);
+            if (talus_npu_submit_kernel(m.ctx, kid_d[j], stage, aid_d, &bd_list[j], &cid_d, 1) == 0) {
+                return false;
+            }
+        }
+
+        // 3. Wait for micro-batch down on stage_stream and decode directly to disjoint dm_dev rows.
+        if (talus_npu_wait(m.ctx, stage) == 0 || talus_npu_healthy(m.ctx) == 0) return false;
+        for (int32_t j = 0; j < batch_n; ++j) {
+            const int32_t idx = base + j;
+            const uint32_t cnt = static_cast<uint32_t>(hot_cnts[idx]);
+            float* dst = dm_dev + static_cast<size_t>(hot_offs[idx]) * kNpuN2560;
+            talus_npu_decode_output_tn(
+                talus_npu_device_ptr(m.ctx, m.hot_c_d[static_cast<size_t>(j)]),
+                dst, km_d[j], cnt, kNpuN2560, kNpuN2560, 0, 0, kNpuN2560, 80u, stage);
+        }
+    }
+
+    hipEvent_t done_ev = m.NextReadyEvent();
+    if (hipEventRecord(done_ev, static_cast<hipStream_t>(stage)) != hipSuccess) return false;
+    if (hipStreamWaitEvent(static_cast<hipStream_t>(cs), done_ev, 0) != hipSuccess) return false;
+    return true;
+}
+
+bool PrefillNpu::VitGemm(
+    void* stream,
+    const void* w_dev,
+    bool is_bf16,
+    int out_rows,
+    int in_cols,
+    const void* a_dev,
+    int m_rows,
+    float* y_f32
+) {
+    if (!Available() || !impl_->vit_npu_on || !w_dev || !a_dev || !y_f32) return false;
+    if (m_rows < 192 || out_rows <= 0) return false;
+    uint32_t k_pad = 0;
+    if (in_cols == static_cast<int>(kNpuK1152)) {
+        k_pad = kNpuK1152;
+    } else if (in_cols == static_cast<int>(kVitFfnCols) || in_cols == static_cast<int>(kNpuK4352)) {
+        k_pad = kNpuK4352;
+    } else {
+        return false;
+    }
+
+    std::unique_lock<std::mutex> lock(impl_->mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    Impl& m = *impl_;
+    if (m.KernelsForKN(k_pad, kNpuN).empty()) return false;
+    // Never preempt active LLM prefill or small-batch NPU ops.
+    if (m.op_inflight.load(std::memory_order_acquire) ||
+        m.small_inflight.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    const uint32_t n_slices = (static_cast<uint32_t>(out_rows) + kNpuN - 1u) / kNpuN;
+    if (n_slices == 0 || n_slices > kPoolSlices) return false;
+
+    const int src_type = is_bf16 ? 30 : 1;
+    const uint64_t protect_seq = m.lru_seq;
+    int32_t b_ids[kPoolSlices] = {};
+    uint32_t vcols[kPoolSlices] = {};
+    for (uint32_t s = 0; s < n_slices; ++s) {
+        const uint32_t row0 = s * kNpuN;
+        const uint32_t vc = std::min<uint32_t>(kNpuN, static_cast<uint32_t>(out_rows) - row0);
+        const int32_t bid = m.EnsureLruWeightSlice(
+            w_dev, src_type, row0, vc, k_pad, static_cast<uint32_t>(in_cols), kNpuN, 128u, protect_seq);
+        if (bid < 0) return false;
+        b_ids[s] = bid;
+        vcols[s] = vc;
+    }
+
+    // Process m_rows in <= 4096-row chunks (ViT kRows is 2048, so usually 1 chunk).
+    int row_off = 0;
+    while (row_off < m_rows) {
+        const int rem = m_rows - row_off;
+        m.plan_scratch.clear();
+        int64_t chunk_rows = 0;
+        if (!m.PlanGroups(rem, k_pad, false, &m.plan_scratch, &chunk_rows, 192, kNpuN) ||
+            chunk_rows <= 0 ||
+            !m.EnsureCapacity(static_cast<int64_t>(m.plan_scratch.size()))) {
+            return false;
+        }
+        void* stage = talus_npu_stage_stream(m.ctx);
+        hipEvent_t ready_ev = m.NextReadyEvent();
+        if (hipEventRecord(ready_ev, static_cast<hipStream_t>(stream)) != hipSuccess) return false;
+        if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
+
+        for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
+            const GroupPlan& gp = m.plan_scratch[g];
+            const int32_t a_id = m.a_bufs[g];
+            const uint16_t* x_g = static_cast<const uint16_t*>(a_dev) +
+                                  static_cast<size_t>(row_off + gp.row_offset) * static_cast<size_t>(in_cols);
+            if (is_bf16) {
+                talus_npu_encode_activations_bf16(
+                    x_g, static_cast<size_t>(in_cols), gp.kernel_rows, gp.valid_rows,
+                    k_pad, 0, static_cast<uint32_t>(in_cols), talus_npu_device_ptr(m.ctx, a_id), stage);
+            } else {
+                talus_npu_encode_activations_f16(
+                    x_g, static_cast<size_t>(in_cols), gp.kernel_rows, gp.valid_rows,
+                    k_pad, 0, static_cast<uint32_t>(in_cols), talus_npu_device_ptr(m.ctx, a_id), stage);
+            }
+            int32_t c_ids[kPoolSlices] = {};
+            for (uint32_t s = 0; s < n_slices; ++s) {
+                c_ids[s] = m.c_pool[g * kPoolSlices + s];
+            }
+            if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, stage, a_id, b_ids, c_ids,
+                                        static_cast<int32_t>(n_slices)) == 0) {
+                if (g > 0) (void)talus_npu_wait(m.ctx, stream);
+                return false;
+            }
+        }
+        if (talus_npu_wait(m.ctx, stream) == 0 || talus_npu_healthy(m.ctx) == 0) return false;
+        for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
+            const GroupPlan& gp = m.plan_scratch[g];
+            float* dst_g = y_f32 + static_cast<size_t>(row_off + gp.row_offset) * static_cast<size_t>(out_rows);
+            for (uint32_t s = 0; s < n_slices; ++s) {
+                const int32_t c_id = m.c_pool[g * kPoolSlices + s];
+                const uint32_t col0 = s * kNpuN;
+                talus_npu_decode_output(
+                    talus_npu_device_ptr(m.ctx, c_id), dst_g, gp.kernel_rows, gp.valid_rows,
+                    kNpuN, static_cast<size_t>(out_rows), col0, 0, vcols[s], stream);
+            }
+        }
+        row_off += static_cast<int>(chunk_rows);
     }
     return true;
 }
@@ -1469,6 +2261,10 @@ void PrefillNpu::EndChunk() {
     m.cached_small_x = nullptr;
     m.cached_small_tn = 0;
     m.cached_small_k = 0;
+    m.shexp_packed = false;
+    m.shexp_swiglu_done = false;
+    m.shexp_down_inflight = false;
+    m.shexp_down_plan.clear();
     if (m.op_inflight.exchange(false) && m.ctx != nullptr) {
         (void)talus_npu_wait(m.ctx, nullptr);
     }
@@ -1571,6 +2367,20 @@ struct SmallNpuRegistrar {
         strata::core::g_small_npu_ops.has_small_kernel = &small_npu_has_kernel;
         strata::core::g_small_npu_ops.start_small_proj = &small_npu_start_proj;
         strata::core::g_small_npu_ops.finish_small_proj = &small_npu_finish_proj;
+
+        strata_vit::g_vit_npu_ops.available = []() -> bool {
+            if (!PrefillNpu::EnabledInEnv()) return false;
+            const char* nv = std::getenv("TALUS_NPU_VISION");
+            if (nv && nv[0] == '0') return false;
+            PrefillNpu* npu = PrefillNpu::GetOrCreate(nullptr);
+            return npu != nullptr && npu->HasSmallKernel(512, kNpuK1152);
+        };
+        strata_vit::g_vit_npu_ops.gemm = [](void* stream, const void* w_dev, bool is_bf16,
+                                            int out_rows, int in_cols, const void* a_dev,
+                                            int m_rows, float* y_f32) -> bool {
+            PrefillNpu* npu = PrefillNpu::GetOrCreate(nullptr);
+            return npu != nullptr && npu->VitGemm(stream, w_dev, is_bf16, out_rows, in_cols, a_dev, m_rows, y_f32);
+        };
     }
 };
 

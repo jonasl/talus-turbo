@@ -1,6 +1,7 @@
 // tools/vision/own/vit_gpu.cu - see vit_gpu.h.  One source for CUDA and HIP (STRATA_VIT_HIP maps the few runtime / BLAS names).
 #include "vit_gpu.h"
 #include "vit_f16.h"
+#include "vit_npu_ops.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -768,12 +769,21 @@ struct VitGpuImpl {
         return true;
     }
     bool trace = false;               // STRATA_TRACE: the per-matrix F16 counts
+    bool npu_on = false;              // TALUS_NPU_VISION: offload K=1152/4304 projections to XDNA2 NPU
     static cudaDataType_t dtype(Kind k) { return k == K_F32 ? CUDA_R_32F : (k == K_F16 || k == K_BH || k == K_HF) ? CUDA_R_16F : CUDA_R_16BF; }
 
     // y_out[M][N] = A[M][K] * w^T: leaves result in d_y16 (Y_F16 / Y_BF16) when hpa16 applies without widening,
     // avoiding k_widen16 and an FP32 write+read roundtrip before the consuming epilogue kernel.
     bool gemm_opt16(const DevW& w, const void* A, int M, void* y_f32, const void*& y_out, int& yk,
                     cudaDataType_t kind_a, std::string& err) {
+#if defined(STRATA_VIT_HIP)
+        if (npu_on && !round_out && kind_a != CUDA_R_32F && g_vit_npu_ops.gemm != nullptr &&
+            g_vit_npu_ops.gemm(stream, w.p, kind_a == CUDA_R_16BF, w.rows, w.cols, A, M, (float*) y_f32)) {
+            y_out = y_f32;
+            yk = Y_F32;
+            return true;
+        }
+#endif
         const float alpha = 1.0f, beta = 0.0f;
         bool done = false;
 #if defined(STRATA_VIT_HIPBLASLT)
@@ -1282,6 +1292,18 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     if (pascal && !m.layers.empty() && (m.layers[0].qkv.kind == K_BH || m.layers[0].qkv.kind == K_HF || m.layers[0].qkv.kind == K_F16)) m.kScoreElems = (size_t) 32 << 20;
 #endif
     if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
+#if defined(STRATA_VIT_HIP)
+    {
+        const char* nv = std::getenv("TALUS_NPU_VISION");
+        const bool want_npu = (nv == nullptr || nv[0] != '0');
+        if (want_npu && g_vit_npu_ops.available != nullptr && g_vit_npu_ops.available() &&
+            (g.width == 1152 || g.ffn == 4304)) {
+            m.npu_on = true;
+            m.kRows = 2048;
+            std::fprintf(stderr, "talus npu vision: enabled (K=1152/4352, kRows=%d)\n", m.kRows);
+        }
+    }
+#endif
     if (const char* e = std::getenv("STRATA_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }
     if (const char* e = std::getenv("STRATA_VIT_SCORES")) { const int v = std::atoi(e); if (v >= 1) { m.kScoreElems = (size_t) v << 20; m.scores_env = true; } }
     if (const char* e = std::getenv("STRATA_VIT_SCORES_LARGE")) { const long v = std::atol(e); if (v >= 1) m.kScoreElemsLarge = (size_t) v << 20; }
