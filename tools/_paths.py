@@ -22,6 +22,15 @@ def gguf_py() -> str:
              "(`talus setup` does this when it prepares Qwen3.8-Flash-Next)")
 
 
+def gguf_lib():
+    """Pure-Python GGUF reader/writer and quantizers (tools/strata_gguf.py)."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import strata_gguf
+    return strata_gguf
+
+
 def add_gguf_py() -> None:
     p = gguf_py()
     if p not in sys.path:
