@@ -888,4 +888,37 @@ ids clustering inside the reference's neighborhood — the difference between
   (activations exact), compare vs `hf_allpos.f32` + `cc_*.f32`. If ~17/22 flips + negative
   collapse rows ⇒ the weight axis is THE mechanism (and the fix is weight-format-level, not
   the 7-site activation knob). If partial ⇒ add the 7-site act quant on top (full engine
-  simulation) and re-adjudicate the split.
+  simulation) and re-adjudicate the split.### 2026-12-06 — gemma4 salad hunt: weight-axis probe stage 1 (Q8_0 matrices) is ALSO partial; experts (the 4–5-bit bulk) gated on memory
+
+- **Weight-quant injection probe (`hf_wquant.py`) — built and ran.** Dequantises the engine
+  export's weights with `gguf.quants.dequantize` (Q8_0/Q4_K/Q5_1/Q5_K all implemented),
+  injects them into the oracle forward in place of the exact weights (activations exact),
+  with per-tensor cosine verification (worst 0.9999 — every mapping/orientation verified),
+  norm-ratio logging (attn/ffn ≈1.0 → no hidden scale folding; embd ratio 1.0002 → the
+  file's deltas are unscaled and the oracle table is unscaled too, so the renormalisation
+  neutralises the sqrt(2816) load-time fold correctly), and family liveness guards.
+- **Mapping ground truth (discovered via `hf_wdisc.py`, two failed launches first):** the
+  oracle carries TWO model bodies — 27 small (1152-dim, vision-side) layers walk FIRST,
+  then the 30 full text layers (2816 geometry, `experts`-bearing). The probe must filter
+  the walk to `experts`-bearing layers; text-layer geometry matches the engine's export
+  per-layer exactly, including the SWA doubling at layers 5/11/17/23/29 (q 8192, k 1024,
+  no v_proj). Replaced: 115 attn + 90 ffn + 1 embd (115 = 120 − 5 SWA layers without v).
+- **Stage `q8` verdict (Q8_0 matrices: attn qkv/o + dense FFN + embd, ~2.3B params):**
+  **PARTIAL — 5/22 flips, mean cos 0.9555** (dump `hf_wquant_f32.f32`, comparator
+  `cmp_wquant.py`). Row 13 degrades to +0.61 and flips, but the engine's collapse rows 11
+  and 14 stay healthy (+0.87 / —) and non-negative. The Q8_0 weight matrices alone are
+  NOT the mechanism either.
+- **Running tally (each axis alone ≈ 5–6/22; engine 17/22 with negative collapses):**
+  - expert-only act quant: 5/22, 0.9561
+  - all-sites act quant: 6/22, 0.9659
+  - Q8_0 weights: 5/22, 0.9555
+  - K-quant experts (Q4_K/Q5_1, 22.8B params, 4–5-bit — the coarsest quantisation and
+    90% of the model): **untested** — stage `full`.
+- **Stage `full` is memory-gated, not forgotten:** it allocates ~50 GB (the experts'
+  bf16 replacements) ≥ the 40 GiB threshold ⇒ must wait-gate on MemAvailable ≥ 66 GiB.
+  MemAvailable is steady ~57.6–59.6 GiB; the sleeper (`hf_wquant.py full`, pid in
+  `hf_wquant.pid`) sleeps 60s-looping until the gate passes, 6h deadline, exits clean
+  before allocating otherwise. When it fires it produces the full-engine-simulation dump
+  and the comparator run settles whether weight+act quantisation TOGETHER reproduce the
+  engine (⇒ the fix is quantisation-format-level) or not (⇒ something outside
+  quantisation remains).
