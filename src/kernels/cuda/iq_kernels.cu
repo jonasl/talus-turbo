@@ -3480,6 +3480,224 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
     }
 }
 
+// ---- Split weight-load / activation-apply helpers for Q4_K (12) and Q4_0 (2) in LDS multi-token kernels ----
+// Weights are loaded and unpacked ONCE per row across all NTC (1..4) LDS-staged q8_1 tokens, bitwise identical
+// to vec_dot_q4_K_q8_1 and vec_dot_q4_0_q8_1.
+template<int T> struct SplitLds;
+template<> struct SplitLds<12> {
+    struct W { int v0[2], v1[2]; uint8_t sc[2], m[2]; float2 dm4f; };
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q4_K* bq4_K = (const block_q4_K*) vbq + kbx;
+        const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
+        const int* q4 = (const int*) (bq4_K->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+        const int raw0 = q4[0], raw1 = q4[4];
+        uint16_t aux[2];
+        k_scale_min(bq4_K->scales, bq8_offset, aux);
+        const uint8_t* sc = (const uint8_t*) aux;
+        W r;
+        r.v0[0] = raw0 & 0x0F0F0F0F;
+        r.v1[0] = raw1 & 0x0F0F0F0F;
+        r.v0[1] = (raw0 >> 4) & 0x0F0F0F0F;
+        r.v1[1] = (raw1 >> 4) & 0x0F0F0F0F;
+        r.sc[0] = sc[0]; r.sc[1] = sc[1];
+        r.m[0] = sc[2]; r.m[1] = sc[3];
+        r.dm4f = __half22float2(bq4_K->dm);
+        return r;
+    }
+    __device__ static __forceinline__ float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
+        const int q8_sub = (iqs / 2) % 4;
+        float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR4_K; ++i) {
+            const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
+            const float d8 = __low2float(bq8i->ds);
+            const int* q8 = (const int*) bq8i->qs + q8_sub;
+            const int u0 = q8[0], u1 = q8[4];
+            const int dot1 = ggml_cuda_dp4a(r.v1[i], u1, ggml_cuda_dp4a(r.v0[i], u0, 0));
+            const int dot2 = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, 0));
+            sumf_d += d8 * (dot1 * r.sc[i]);
+            sumf_m += d8 * (dot2 * r.m[i]);
+        }
+        return r.dm4f.x * sumf_d - r.dm4f.y * sumf_m;
+    }
+};
+template<> struct SplitLds<2> {
+    struct W { int c0[VDR_Q4_0], c1[VDR_Q4_0]; float d4; };
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q4_0* bq4 = (const block_q4_0*) vbq + kbx;
+        W r;
+        r.d4 = __half2float(bq4->d);
+#pragma unroll
+        for (int i = 0; i < VDR_Q4_0; ++i) {
+            const int v = get_int_b2(bq4->qs, iqs + i);
+            r.c0[i] = q4_0_centred((v >> 0) & 0x0F0F0F0F);
+            r.c1[i] = q4_0_centred((v >> 4) & 0x0F0F0F0F);
+        }
+        return r;
+    }
+    __device__ static __forceinline__ float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < VDR_Q4_0; ++i) {
+            sumi = ggml_cuda_dp4a(r.c0[i], get_int_b4(bq8_1->qs, iqs + i), sumi);
+            sumi = ggml_cuda_dp4a(r.c1[i], get_int_b4(bq8_1->qs, iqs + i + QI4_0), sumi);
+        }
+        return r.d4 * __low2float(bq8_1->ds) * sumi;
+    }
+};
+
+// Multi-token LDS-staged R2 down kernel with single weight load per row across NTC tokens (Q4_K / Q4_0).
+template<int TD>
+__global__ void __launch_bounds__(256) native_down_lds_split_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                    const int32_t* __restrict__ grp_start,
+                                                                    const int32_t* __restrict__ n_groups,
+                                                                    const int32_t* __restrict__ ent_dst,
+                                                                    const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                                    float* __restrict__ out) {
+    using F = Fmt<TD>;
+    using S = SplitLds<TD>;
+    extern __shared__ int sh_raw[];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int nb = (int) (L.n_ff / F::qk), hb = (int) (L.n_ff / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int nrow = (int) L.n_embd;
+    const block_q8_1* sh = (const block_q8_1*) sh_raw;
+    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
+        const int cn = min(LDS_NT, e1 - c0);
+        __syncthreads();
+        {
+            const int* src = (const int*) (hq + (size_t) c0 * hb);
+            for (int i = tid; i < cn * hb * 9; i += 256) sh_raw[i] = src[i];
+        }
+        __syncthreads();
+        for (int p = 0; p < LDS_RB / 16; ++p) {
+            const int r0 = blockIdx.x * LDS_RB + p * 16 + warp, r1 = r0 + 8;
+            if (r0 >= nrow) break;
+            const bool two = r1 < nrow;
+            const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
+            const uint8_t* w1 = blob + L.down_off + (size_t) (two ? r1 : r0) * L.d_row;
+            auto pass = [&](auto ntc) {
+                constexpr int NTC = decltype(ntc)::value;
+                float s0[NTC], s1[NTC];
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                for (int k = lane; k < nb * F::ipb; k += 32) {
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const typename S::W lw0 = S::load(w0, kbx, iqs);
+                    const typename S::W lw1 = S::load(w1, kbx, iqs);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                        s0[j] += S::apply(lw0, xk, iqs);
+                        s1[j] += S::apply(lw1, xk, iqs);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                    if (lane == 0) {
+                        out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
+                        if (two) out[(size_t) ent_dst[c0 + j] * L.n_embd + r1] = b;
+                    }
+                }
+            };
+            switch (cn) {
+                case 1: pass(std::integral_constant<int, 1>{}); break;
+                case 2: pass(std::integral_constant<int, 2>{}); break;
+                case 3: pass(std::integral_constant<int, 3>{}); break;
+                default: pass(std::integral_constant<int, 4>{}); break;
+            }
+        }
+    }
+}
+
+// Multi-token LDS-staged fused gate/up + SwiGLU + q8_1 kernel with single weight load per row (Q4_0 / Q4_K).
+template<int TG>
+__global__ void __launch_bounds__(256) native_gu_fused_split_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                    const int32_t* __restrict__ grp_start,
+                                                                    const int32_t* __restrict__ n_groups,
+                                                                    const int32_t* __restrict__ ent_tok,
+                                                                    const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                                    block_q8_1* __restrict__ hq) {
+    using F = Fmt<TG>;
+    using S = SplitLds<TG>;
+    __shared__ float res[LDS_NT][64];
+    extern __shared__ int sx_raw[];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int r0 = blockIdx.x * 32;
+    const block_q8_1* sx = (const block_q8_1*) sx_raw;
+    auto wrow = [&](int i) -> const uint8_t* {
+        return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
+    };
+    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
+        const int cn = min(LDS_NT, e1 - c0);
+        __syncthreads();
+        for (int j = 0; j < cn; ++j) {
+            const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
+            for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
+        }
+        __syncthreads();
+        for (int p = 0; p < 4; ++p) {
+            const int i0 = p * 16 + warp, i1 = i0 + 8;
+            const uint8_t* w0 = wrow(i0);
+            const uint8_t* w1 = wrow(i1);
+            auto pass = [&](auto ntc) {
+                constexpr int NTC = decltype(ntc)::value;
+                float s0[NTC], s1[NTC];
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                for (int k = lane; k < nb * F::ipb; k += 32) {
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const typename S::W lw0 = S::load(w0, kbx, iqs);
+                    const typename S::W lw1 = S::load(w1, kbx, iqs);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                        s0[j] += S::apply(lw0, xk, iqs);
+                        s1[j] += S::apply(lw1, xk, iqs);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                    if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
+                }
+            };
+            switch (cn) {
+                case 1: pass(std::integral_constant<int, 1>{}); break;
+                case 2: pass(std::integral_constant<int, 2>{}); break;
+                case 3: pass(std::integral_constant<int, 3>{}); break;
+                default: pass(std::integral_constant<int, 4>{}); break;
+            }
+        }
+        __syncthreads();
+        if (warp < cn) {
+            const float gv = res[warp][lane], uv = res[warp][32 + lane];
+            const float v = (gv / (1.0f + expf(-gv))) * uv;
+            float amax = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float d = amax / 127.0f;
+            const int8_t q = d > 0.0f ? (int8_t) roundf(v / d) : (int8_t) 0;
+            float sum = (float) q * d;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            block_q8_1* dst = hq + (size_t) (c0 + warp) * hb + blockIdx.x;
+            dst->qs[lane] = q;
+            if (lane == 0) dst->ds = __halves2half2(__float2half(d), __float2half(sum));
+        }
+    }
+}
+
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
 template<int TD>
@@ -3780,12 +3998,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = em0 == 8 && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
-                          L.n_ff % 32 == 0;
+    static const bool lds_split_on = [] {
+        const char* v = std::getenv("STRATA_LDS_DOWN_K");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    const bool fused_gu_iq = em0 == 8 && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
+                             L.n_ff % 32 == 0;
+    const bool fused_gu_split = lds_split_on && em0 == 8 && L.n_ff % 32 == 0 &&
+                                (L.gu_type == 2 || (L.gu_type == 12 && L.n_embd != 2560));
+    const bool fused_gu = fused_gu_iq || fused_gu_split;
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
-        switch (L.gu_type) {
+        if (fused_gu_split) {
+            if (L.gu_type == 12) native_gu_fused_split_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            else native_gu_fused_split_kernel<2><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        } else switch (L.gu_type) {
             case 16: native_gu_fused_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 17: native_gu_fused_kernel<17><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 18: native_gu_fused_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -3862,7 +4090,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
-    // On gfx1151 default mode 8, IQ4_NL down stays on the faster CUDA layout while Q2_0 takes LDS down.
+    // On gfx1151 default mode 8, IQ4_NL down stays on the faster CUDA layout while Q2_0 takes LDS down,
+    // and Q4_K (12) / Q4_0 (2) take the split-load LDS R2 down kernel (weights loaded once across 1..4 tokens).
+    const bool down_lds_split = lds_split_on && (em0 == 7 || em0 == 8) && (L.d_type == 12 || L.d_type == 2);
+    if (down_lds_split) {
+        const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
+        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        if (L.d_type == 12) native_down_lds_split_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else native_down_lds_split_kernel<2><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        check("native_expert_grouped/down");
+        return;
+    }
     const bool down_lds = (em0 == 7 || em0 == 8) &&
                           (L.d_type == 42 || (L.d_type == 20 && !exp_gfx1151()));
     if (down_lds) {
