@@ -294,6 +294,51 @@ ids clustering inside the reference's neighborhood — the difference between
 
 ## Journal entries
 
+### 2026-12-06 (night, latest) — gemma4: the hunt for the remaining sources; the engine quantises activations at *seven* sites and the probe touched two — the fix is a seven-lane knob, not a two-lane one
+
+- **The inventory** (read off `engine.rs`, every `self.quantize(...)` site,
+  each feeding a `project(...)` → `tk_mmvq`/`tk_prefill_mmq` lane, so all
+  seven are live, not dead code):
+  1. attention QKV input — `rms_norm(attn_norm)` → q8_1 → `attn_q`/`attn_k`/`attn_v` (line ~842)
+  2. O-projection input — attention output → q8_1 → `attn_output` (~987)
+  3. shared dense FFN gate/up input — `rms_norm(ffn_norm)` → q8_1 → `sh_gate`/`sh_up` (~1113)
+  4. shared dense FFN down input — silu-mul intermediate → q8_1 → `sh_down` (~1124)
+  5. routed expert gate_up input (~1232) — *the probe covered this*
+  6. routed expert down input (~1279) — *the probe covered this*
+  7. LM-head input — final row → `output_norm` → q8_1 → tied `token_embd` (~777)
+- **The probe covered 2 of 7.**  The five it missed (1–4, 7) are the *broad*
+  surface: the dense FFN and attention run on **every** token at **every**
+  layer (the routed experts are sparse — top-8 of 128), so their per-block
+  quant error compounds through the residual stream across all layers for
+  every token.  That is exactly the signature the adjudication left open —
+  expert-only flips 5/22 argmaxes and stays positive on the collapse rows,
+  while the engine flips 17/22 and crashes those rows to *negative* cosine.
+  Broad compounding, not the sparse expert path, is the missing mass.
+- **The router is NOT a source**: it runs the FP32 matvec family (`tk_mmvq`
+  has no F32 path), exact given the same hidden state — so routing flips are
+  downstream of the hidden-state error, not an independent arithmetic term.
+  (Confirmed in both the engine comment and the HF `Gemma4TextRouter`, whose
+  `proj` is an `nn.Linear` the engine does *not* quantise.)
+- **Fix implication**: the bf16-activation MMvQ knob is a **seven-lane**
+  change, not a two-lane one.  Landing it only on the expert lanes (sites
+  5/6) would leave the broad per-layer lanes (1–4) and the head (7) quantised
+  — the adjudication says that is the minority of the salad.
+- **The remaining-source test** (next): an all-sites oracle probe — the same
+  q8_1 quantisation at all seven sites.  Seam: the moe.py `_batched_linear`/
+  `_grouped_linear` patch already covers the expert lanes (5/6); the
+  attention/dense/head lanes (1/2/3/4/7) are `nn.Linear` projections in
+  `modeling_gemma4.py` (`Gemma4TextAttention.q/k/v/o_proj`,
+  `Gemma4TextMLP.gate/up/down_proj`, tied head) — wrap those instances, and
+  **exclude the router's `proj`** (the one `nn.Linear` the engine leaves
+  exact).  If all-sites flips ~17/22 and drives the collapse rows negative
+  like the engine, activation quantisation at the full site set is *the*
+  mechanism and the seven-lane bf16 knob is the complete fix.
+- **A second, weight-level candidate stays on the list**: the engine
+  requantises the F16 embedding table to q8_0 at load (12-05 entry) while the
+  oracle's embeddings are exact — a systematic per-token input difference the
+  all-sites *activation* probe would not reproduce.  If all-sites comes back
+  still-partial, the embedding lane is the next hunt.
+
 ### 2026-12-06 (night, late) — gemma4: expert-activation quantisation is *a* mechanism but not *the* mechanism; the oracle flips 5/22 argmaxes where the engine flips 17/22
 
 - **The probe**: single-variable oracle run — the clean bf16 oracle
