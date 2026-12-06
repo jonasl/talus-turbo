@@ -55,10 +55,12 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         {"STRATA_QFUSE", "1"},           // activation q8_1 images written by their producers (S26)
         {"STRATA_PLE_BATCH", "1"},       // the verify window's PLE key / value projections at once (S25)
         {"STRATA_SH_STREAM", "1"},       // the shared expert on its own stream: decode +1.8% / +6.7% (UD-Q4_K_XL) (140-m)
-        // upstream 6e31946cb (STRIX-FIT round 0215): the w16 expert kernels' down rows go to the combine as FP16
-        // (half the bytes written there and read in moe_combine16). 8K prompt pairs, same engine: IQ3_S x1.022,
-        // UD-IQ4_XS x1.026; the first-token KL is 1e-4 at 8K. STRATA_PF_DM16=0 turns it off.
-        {"STRATA_PF_DM16", "1"},
+        // Upstream 6e31946cb (STRIX-FIT round 0215) entered this table as {"STRATA_PF_DM16", "1"}: the w16 expert
+        // kernels' down rows go to the combine as FP16 (half the bytes written there and read in moe_combine16),
+        // with 8K prompt pairs claiming IQ3_S x1.022 and UD-IQ4_XS x1.026. Dropped after the 2x2 battery on the
+        // production Strix Halo engine (four arms x 7 probes: dm16 x TOPK_STREAM): the combine phase measured no
+        // faster with it on at 42K/65K/131K cold prefills, and the phase is not bitwise, so the revert is bitwise.
+        // STRATA_PF_DM16=1 opts back in; the kernel, the Rust path and the dm_f16_used() report all stay.
     };
     return t;
 }

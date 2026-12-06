@@ -73,13 +73,13 @@ can be added by adding a table row, not by changing the kernels or the host.
 | Table | Where | gfx1151 | gfx1201 (Radeon AI PRO R9700, RDNA 4) and others |
 |---|---|---|---|
 | Architecture enum | `tk_arch` in `talus_kernels.h`; `GpuArch` in `rust/crates/talus-core-api` | `TK_ARCH_GFX1151` | `TK_ARCH_GFX1201`; anything else is `TK_ARCH_OTHER` (portable path) |
-| Exact speed switches | `src/core/arch_defaults.cpp` (applied by the Flash-Next path; the other engines set their own defaults) | prompt and decode switches on (all bitwise except `STRATA_PF_DM16`, which rounds the MoE down-rows through FP16) | gfx1200/gfx1201 get the prompt half only (the decode half was slower there) |
+| Exact speed switches | `src/core/arch_defaults.cpp` (applied by the Flash-Next path; the other engines set their own defaults) | prompt and decode switches on (all bitwise; the non-bitwise `STRATA_PF_DM16` sits outside the table and needs `=1`) | gfx1200/gfx1201 get the prompt half only (the decode half was slower there) |
 | Prompt kernels (`TpTune`) | `include/strata/prefill/tp_tune.hpp` | tuned row: GEMM variant per weight layout, MoE kernel version, fused gate/up, fp16 expert path | conservative default row |
 | Wave32 decode matvec (`W32Rule`) | `src/kernels/cuda/native_mmvq.cu` (`kW32Gfx1151`) | rows per wave, waves-per-EU cap and column groups per (type, columns) | generic table |
 | hipBLASLt solutions | `tools/hip/<arch>-hipblaslt-<version>.txt`, loaded by `rust/crates/talus-kernels/src/tuning.rs` | per ROCm version; when the runtime's version differs, the loader picks the file for the runtime | no gfx1201 tables yet (the loader would let RDNA 4 siblings share one); gfx1151 needs an exact match |
 | Rust `KernelSet` | `rust/crates/talus-kernels/src/kernel_set.rs` | populated | returns `UnsupportedArch` for now |
 
-The kill switches for the architecture defaults are `STRATA_GFX1151_DEFAULTS=0` and `STRATA_GFX12_DEFAULTS=0`. One table entry, `STRATA_PF_DM16`, is not bitwise: it changes the MoE down-rows' rounding and is opt-in the way its name says (`1` turns it on), so the table's claim of exact defaults holds for everything else.
+The kill switches for the architecture defaults are `STRATA_GFX1151_DEFAULTS=0` and `STRATA_GFX12_DEFAULTS=0`. The one non-bitwise switch, `STRATA_PF_DM16`, is out of the table: the FP16 MoE down-rows change the rounding and must be asked for with `STRATA_PF_DM16=1`. It entered the table as an exact default upstream, and the 2x2 battery on the production engine left the combine phase no faster at any prompt size, so the table's claim of exact defaults now holds for everything in it.
 To build the kernels for more than one target, pass the list to CMake (for example
 `-DCMAKE_HIP_ARCHITECTURES="gfx1151;gfx1201"`). The prompt WMMA kernels are compiled for gfx11 only.
 

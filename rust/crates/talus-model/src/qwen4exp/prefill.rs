@@ -361,8 +361,9 @@ struct Env {
     hcd_exact: bool,
     gr_unfused: bool,
     moe_fold: bool,
-    /// STRATA_PF_DM16 (gfx1151 default on): the w16 expert kernels write their down rows as FP16 and moe_combine16
-    /// reads them (half the bytes written and read). Needs the fused native path; the rounding changes the output.
+    /// STRATA_PF_DM16 (opt-in: absent or unset means off; `1` turns it on): the w16 expert kernels write their down
+    /// rows as FP16 and moe_combine16 reads them (half the bytes written and read). Needs the fused native path;
+    /// the rounding changes the output. It left the gfx1151 defaults table after the 2x2 battery saw no gain.
     pf_dm16: bool,
     hc_upmix: bool,
     pf_switch_min_t: i64,
