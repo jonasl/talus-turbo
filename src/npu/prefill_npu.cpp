@@ -58,6 +58,8 @@ constexpr uint32_t kOutCols = static_cast<uint32_t>(strata::core::kCompiledGeome
 constexpr uint32_t kOutSlicesMax = kOutCols / kNpuN;
 constexpr uint32_t kPoolSlices = 16;  // >= max(kQSlicesMax, kZSlicesMax + kQkvSlicesMax)
 constexpr uint32_t kShexpCols = static_cast<uint32_t>(strata::core::kCompiledGeometry.n_ff_shexp);
+constexpr uint32_t kShexpPackedN = 2 * kShexpCols;  // 1280 on flash_next (2x640), 1024 on q4_lite (2x512)
+constexpr uint32_t kShexpPackedTileN = (kShexpPackedN == kNpuN1280) ? 80u : 128u;
 constexpr size_t kReadyEventPoolSize = 256;
 constexpr size_t kBytesPer8 = 9;
 
@@ -519,7 +521,7 @@ struct PrefillNpu::Impl {
     bool EnsureShexpCapacity(int64_t groups) {
         if (static_cast<int64_t>(c_shexp_bufs.size()) >= groups) return true;
         char err[256] = {};
-        const size_t bytes = static_cast<size_t>(kNpuMaxTokens) * kNpuN1280 / 8 * kBytesPer8;
+        const size_t bytes = static_cast<size_t>(kNpuMaxTokens) * kShexpPackedN / 8 * kBytesPer8;
         while (static_cast<int64_t>(c_shexp_bufs.size()) < groups) {
             int32_t cid = talus_npu_alloc_buffer(ctx, bytes, err, sizeof(err));
             if (cid < 0) {
@@ -1143,7 +1145,8 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     m.q_slices_cfg = EnvInt("TALUS_NPU_Q_SLICES", -1);
     m.out_slices_cfg = EnvInt("TALUS_NPU_OUT_SLICES", 0);
     m.shexp_on = EnvInt("TALUS_NPU_SHEXP", 1) != 0;
-    m.shexp_n1280_on = m.has_n1280 && EnvInt("TALUS_NPU_SHEXP_N1280", 1) != 0;
+    const bool has_shexp_packed = !m.KernelsForKN(kNpuK, kShexpPackedN).empty();
+    m.shexp_n1280_on = has_shexp_packed && EnvInt("TALUS_NPU_SHEXP_N1280", 1) != 0;
     m.shexp_down_on = m.has_k640 && EnvInt("TALUS_NPU_SHEXP_DOWN", 0) != 0;
     m.hot_moe_on = m.has_n1280 && m.has_k640 && EnvInt("TALUS_NPU_HOT_MOE", 0) != 0;
     m.hot_min_rows = std::max(64, EnvInt("TALUS_NPU_HOT_MOE_MIN_ROWS", 192));
@@ -1183,7 +1186,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
         m.buckets[2].z_slices, m.z_slices_cfg < 0 && m.auto_tune ? " auto" : "",
         m.buckets[2].q_slices, m.q_slices_cfg < 0 && m.auto_tune ? " auto" : "",
         m.buckets[2].out_slices, m.has_k6144 && m.out_slices_cfg < 0 && m.auto_tune ? " auto" : "",
-        m.shexp_on ? (m.shexp_n1280_on ? "dense1280" : "on") : "off",
+        m.shexp_on ? (m.shexp_n1280_on ? (kShexpPackedN == kNpuN1280 ? "dense1280" : "packed1024") : "on") : "off",
         m.shexp_down_on ? "+down" : "",
         m.hot_moe_on ? "on" : "off",
         m.vit_npu_on ? "on" : "off",
@@ -1705,11 +1708,11 @@ bool PrefillNpu::StartMoeShexp(
     const void* su_src = wsu.native_data ? wsu.native_data : wsu.bf16_data;
     const int su_type = wsu.native_data ? wsu.native_type : (wsu.is_bf16 ? 30 : -1);
 
-    // Optional dense N=1280 (tile_n=80) packed gate+up kernel (TALUS_NPU_SHEXP_N1280=1).
+    // Packed gate+up single-call kernel: N=1280 (tile_n=80) on flash_next (2x640), N=1024 (tile_n=128) on q4_lite (2x512).
     if (m.shexp_n1280_on && sg_src && su_src && sg_type >= 0 && sg_type == su_type) {
         m.plan_scratch.clear();
         int64_t npu_rows = 0;
-        if (m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &m.plan_scratch, &npu_rows, -1, kNpuN1280) &&
+        if (m.PlanGroups(t_n, kNpuK, npu_rows_out != nullptr, &m.plan_scratch, &npu_rows, -1, kShexpPackedN) &&
             m.EnsureCapacity(static_cast<int64_t>(m.plan_scratch.size())) &&
             m.EnsureShexpCapacity(static_cast<int64_t>(m.plan_scratch.size()))) {
             const SliceKey pkey{layer, static_cast<uint8_t>(OpKind::ShexpGate), 0};
@@ -1721,7 +1724,7 @@ bool PrefillNpu::StartMoeShexp(
                 bp = (it != m.weight_cache.end()) ? it->second.buf_id : -1;
                 if (bp < 0) {
                     char err[256] = {};
-                    const size_t b_bytes = static_cast<size_t>(kNpuK) * kNpuN1280 / 8 * kBytesPer8;
+                    const size_t b_bytes = static_cast<size_t>(kNpuK) * kShexpPackedN / 8 * kBytesPer8;
                     bp = talus_npu_alloc_buffer(m.ctx, b_bytes, err, sizeof(err));
                 }
                 if (bp >= 0) {
@@ -1733,8 +1736,8 @@ bool PrefillNpu::StartMoeShexp(
                     if (bp >= 0) {
                         void* dst_dev = talus_npu_staged_ptr(m.ctx, bp);
                         if (talus_npu_encode_weights_ggml_pair_tn(
-                                sg_type, sg_src, su_src, kNpuK, kNpuN1280, kShexpCols, kNpuK, 0, kNpuK,
-                                dst_dev, m.w_scratch_f16, 80u, m.weight_stream) == 0) {
+                                sg_type, sg_src, su_src, kNpuK, kShexpPackedN, kShexpCols, kNpuK, 0, kNpuK,
+                                dst_dev, m.w_scratch_f16, kShexpPackedTileN, m.weight_stream) == 0) {
                             (void)hipStreamSynchronize(m.weight_stream);
                             talus_npu_finalize_weights(m.ctx, bp);
                             m.weight_cache[pkey] = CachedWeight{bp, sg_src, sg_type};
@@ -1835,9 +1838,9 @@ bool PrefillNpu::FinishMoeShexp(void* cs, uint16_t* sh_h_dev, [[maybe_unused]] i
                 out_g,
                 gp.kernel_rows,
                 gp.valid_rows,
-                kNpuN1280,
+                kShexpPackedN,
                 kShexpCols,
-                80u,
+                kShexpPackedTileN,
                 cs
             );
         } else {
@@ -1929,7 +1932,7 @@ bool PrefillNpu::AdvanceMoeShexpDown(
         if (m.shexp_packed) {
             talus_npu_swiglu_packed_tn(
                 talus_npu_device_ptr(m.ctx, m.c_shexp_bufs[g]),
-                out_g, gp.kernel_rows, gp.valid_rows, kNpuN1280, kShexpCols, 80u, stage);
+                out_g, gp.kernel_rows, gp.valid_rows, kShexpPackedN, kShexpCols, kShexpPackedTileN, stage);
         } else {
             talus_npu_swiglu(
                 talus_npu_device_ptr(m.ctx, m.c_pool[g * kPoolSlices + 0]),
