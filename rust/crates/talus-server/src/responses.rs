@@ -387,10 +387,11 @@ pub fn input_messages(req: &JsonValue) -> Result<Vec<JsonValue>, ResponsesError>
                         ));
                     }
                 };
-                pending_calls.push(JsonValue::obj(vec![
-                    ("name", JsonValue::from(name)),
-                    ("arguments", args),
-                ]));
+                let mut call_entries = vec![("name", JsonValue::from(name)), ("arguments", args)];
+                if let Some(cid) = item.get_str("call_id").filter(|s| !s.is_empty()) {
+                    call_entries.push(("id", JsonValue::from(cid)));
+                }
+                pending_calls.push(JsonValue::obj(call_entries));
             }
             "custom_tool_call" => {
                 let name = item
@@ -404,13 +405,17 @@ pub fn input_messages(req: &JsonValue) -> Result<Vec<JsonValue>, ResponsesError>
                         )
                     })?;
                 let inp = item.get_str("input").unwrap_or("");
-                pending_calls.push(JsonValue::obj(vec![
+                let mut call_entries = vec![
                     ("name", JsonValue::from(name)),
                     (
                         "arguments",
                         JsonValue::obj(vec![("input", JsonValue::from(inp))]),
                     ),
-                ]));
+                ];
+                if let Some(cid) = item.get_str("call_id").filter(|s| !s.is_empty()) {
+                    call_entries.push(("id", JsonValue::from(cid)));
+                }
+                pending_calls.push(JsonValue::obj(call_entries));
             }
             "function_call_output" | "custom_tool_call_output" => {
                 flush_pending(&mut rest, &mut pending_reasoning, &mut pending_calls);
@@ -424,10 +429,14 @@ pub fn input_messages(req: &JsonValue) -> Result<Vec<JsonValue>, ResponsesError>
                     })?,
                     Some(other) => other.to_json_string(),
                 };
-                rest.push(JsonValue::obj(vec![
+                let mut tool_msg = JsonValue::obj(vec![
                     ("role", JsonValue::from("tool")),
                     ("content", JsonValue::from(text)),
-                ]));
+                ]);
+                if let Some(cid) = item.get_str("call_id").filter(|s| !s.is_empty()) {
+                    tool_msg.insert("tool_call_id", JsonValue::from(cid));
+                }
+                rest.push(tool_msg);
             }
             "item_reference" => {
                 return Err(ResponsesError::invalid(

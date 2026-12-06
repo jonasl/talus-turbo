@@ -557,6 +557,18 @@ pub fn openai_to_messages_with_dialect(
             ("role", JsonValue::from(role)),
             ("content", content_txt.clone()),
         ]);
+        if role == "tool" {
+            if let Some(tcid) = m.get_str("tool_call_id") {
+                if !tcid.is_empty() {
+                    msg.insert("tool_call_id", JsonValue::from(tcid));
+                }
+            }
+            if let Some(name) = m.get_str("name") {
+                if !name.is_empty() {
+                    msg.insert("name", JsonValue::from(name));
+                }
+            }
+        }
         if role == "assistant" {
             if let Some(rc) = m
                 .get_str("reasoning_content")
@@ -596,11 +608,17 @@ pub fn openai_to_messages_with_dialect(
                         ("name", JsonValue::from(name)),
                         ("arguments", args_val.clone()),
                     ]);
-                    norm_calls.push(JsonValue::obj(vec![
+                    let mut call_entries = vec![
                         ("name", JsonValue::from(name)),
                         ("arguments", args_val),
                         ("function", fn_entry),
-                    ]));
+                    ];
+                    if let Some(id) = tc.get_str("id") {
+                        if !id.is_empty() {
+                            call_entries.push(("id", JsonValue::from(id)));
+                        }
+                    }
+                    norm_calls.push(JsonValue::obj(call_entries));
                 }
                 if !norm_calls.is_empty() {
                     msg.insert("tool_calls", JsonValue::Array(norm_calls));
@@ -848,7 +866,7 @@ pub fn anthropic_to_messages_with_dialect(
         let mut text_parts: Vec<String> = Vec::new();
         let mut thinking_parts: Vec<String> = Vec::new();
         let mut calls: Vec<JsonValue> = Vec::new();
-        let mut tool_results: Vec<String> = Vec::new();
+        let mut tool_results: Vec<(Option<String>, String)> = Vec::new();
         // blocks in order, as template items (text + pictures); used as content only if a picture
         // is present — text-only messages keep their flat string, as before
         let mut content_seq: Vec<JsonValue> = Vec::new();
@@ -892,11 +910,17 @@ pub fn anthropic_to_messages_with_dialect(
                         ("name", JsonValue::from(name)),
                         ("arguments", input.clone()),
                     ]);
-                    calls.push(JsonValue::obj(vec![
+                    let mut call_entries = vec![
                         ("name", JsonValue::from(name)),
                         ("arguments", input),
                         ("function", fn_entry),
-                    ]));
+                    ];
+                    if let Some(id) = b.get_str("id") {
+                        if !id.is_empty() {
+                            call_entries.push(("id", JsonValue::from(id)));
+                        }
+                    }
+                    calls.push(JsonValue::obj(call_entries));
                 }
                 "tool_result" => {
                     let c = b.get("content");
@@ -906,7 +930,11 @@ pub fn anthropic_to_messages_with_dialect(
                         Some(JsonValue::Array(_)) => text_of_content(c)?,
                         Some(other) => other.to_json_string(),
                     };
-                    tool_results.push(txt);
+                    let tool_use_id = b
+                        .get_str("tool_use_id")
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    tool_results.push((tool_use_id, txt));
                 }
                 "image" if vision_on => {
                     let src = image_source(b);
@@ -926,11 +954,15 @@ pub fn anthropic_to_messages_with_dialect(
             }
         }
 
-        for tr in tool_results {
-            out.push(JsonValue::obj(vec![
+        for (tcid, tr) in tool_results {
+            let mut msg = JsonValue::obj(vec![
                 ("role", JsonValue::from("tool")),
                 ("content", JsonValue::from(tr)),
-            ]));
+            ]);
+            if let Some(id) = tcid {
+                msg.insert("tool_call_id", JsonValue::from(id));
+            }
+            out.push(msg);
         }
 
         if !text_parts.is_empty()
@@ -1466,6 +1498,76 @@ pub fn parse_truncated_tool_call(body: &str, schemas: Option<&[JsonValue]>) -> O
     parse_tool_call_inner(body, schemas, true)
 }
 
+/// Recover a hybrid `<function=NAME>` body where the model drifted from `<parameter=K>V</parameter>`
+/// into a JSON-object argument payload such as `{...}`, `({...})`, `NAME({...})`, or `< NAME({...})`.
+///
+/// Strictly bounded: `name` must be a valid tool identifier (and match a declared tool when `schemas`
+/// are supplied), and `body` must match one of those exact wrapper shapes around a single complete
+/// JSON object with no surrounding prose.
+fn parse_hybrid_json_args(
+    name: &str,
+    body: &str,
+    schemas: Option<&[JsonValue]>,
+    props: Option<&JsonValue>,
+) -> Option<JsonValue> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+    {
+        return None;
+    }
+    if let Some(ts) = schemas {
+        if !ts.iter().any(|t| t.get_str("name") == Some(name)) {
+            return None;
+        }
+    }
+    let s = body.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let json_str = if s.starts_with('{') && s.ends_with('}') {
+        s
+    } else if let Some(inner) = s
+        .strip_prefix('(')
+        .and_then(|t| t.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|t| t.starts_with('{') && t.ends_with('}'))
+    {
+        inner
+    } else {
+        let t = s.strip_prefix('<').map(str::trim_start).unwrap_or(s);
+        let after_name = t.strip_prefix(name)?.trim_start();
+        let after_name = after_name
+            .strip_suffix(';')
+            .or_else(|| after_name.strip_suffix('>'))
+            .unwrap_or(after_name)
+            .trim_end();
+        let inner = after_name.strip_prefix('(')?.strip_suffix(')')?.trim();
+        if !inner.starts_with('{') || !inner.ends_with('}') {
+            return None;
+        }
+        inner
+    };
+    let obj = JsonValue::parse(json_str).ok()?;
+    if !obj.is_object() {
+        return None;
+    }
+    if let JsonValue::Object(ref entries) = obj {
+        if entries.len() == 2 && obj.get_str("name") == Some(name) {
+            for key in ["arguments", "parameters"] {
+                let schema_has_key = props.and_then(|p| p.get(key)).is_some();
+                if !schema_has_key {
+                    if let Some(inner_args) = obj.get(key).filter(|v| v.is_object()) {
+                        return Some(inner_args.clone());
+                    }
+                }
+            }
+        }
+    }
+    Some(obj)
+}
+
 fn parse_tool_call_inner(
     body: &str,
     schemas: Option<&[JsonValue]>,
@@ -1486,24 +1588,45 @@ fn parse_tool_call_inner(
         if let Some(gt_pos) = after_fn.find('>') {
             let name = after_fn[..gt_pos].trim().to_string();
             let rest = &after_fn[gt_pos + 1..];
+            let props = get_schema_props(&name);
             // On a truncated call with no function closer, the open body runs to the end of
             // the text. A call may legitimately carry no parameters at all:
             // `<function=get_cwd>` awaiting its closer is a whole call, not a parse failure.
             let end_pos = if let Some(p) = rest.rfind(FUNC_CLOSE) {
                 p
-            } else if truncated {
-                // On a truncated call the open body runs to the end of the text. A
-                // parameter may have opened and lost its closer, but prose after a
-                // bare name means the call was an example, not a call being decoded.
-                if !rest.contains(PARA_OPEN) && !rest.chars().all(|c| matches!(c, '\n' | '\r')) {
+            } else {
+                if !rest.contains(PARA_OPEN) {
+                    if let Some(args) = parse_hybrid_json_args(&name, rest, schemas, props) {
+                        return Some(ToolCall {
+                            id: format!("call_{}", next_hex_id(24)),
+                            name,
+                            arguments: args,
+                        });
+                    }
+                }
+                if truncated {
+                    // On a truncated call the open body runs to the end of the text. A
+                    // parameter may have opened and lost its closer, but prose after a
+                    // bare name means the call was an example, not a call being decoded.
+                    if !rest.contains(PARA_OPEN) && !rest.chars().all(|c| matches!(c, '\n' | '\r'))
+                    {
+                        return None;
+                    }
+                    rest.len()
+                } else {
                     return None;
                 }
-                rest.len()
-            } else {
-                return None;
             };
             let inner = &rest[..end_pos];
-            let props = get_schema_props(&name);
+            if !inner.contains(PARA_OPEN) && !inner.trim().is_empty() {
+                if let Some(args) = parse_hybrid_json_args(&name, inner, schemas, props) {
+                    return Some(ToolCall {
+                        id: format!("call_{}", next_hex_id(24)),
+                        name,
+                        arguments: args,
+                    });
+                }
+            }
             let mut args = ArgsBuilder::default();
             let mut cursor = inner;
             while let Some(p_start) = cursor.find(PARA_OPEN) {
@@ -3577,5 +3700,125 @@ mod thinking_call_tests {
             anthropic_to_messages_with_dialect(&anth, true, None, false, TemplateDialect::Qwen4)
                 .unwrap();
         assert_eq!(kw_anth.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn hybrid_function_json_calls_recover_safely() {
+        let tools = JsonValue::parse(
+            r#"[{"name":"shell","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"},"workdir":{"type":"string"}}}}]"#,
+        )
+        .unwrap();
+        let schemas = tools.as_array().unwrap().to_vec();
+
+        // Exact leaked shape from OpenCode on Qwen4, both wrapped in <tool_call> and bare at EOS.
+        let hybrid = r#"<function=shell> < shell({"command": "awk '/MemTotal/ {print $2}' /proc/meminfo\nps -eo pid", "timeout": 30000, "workdir": "/tmp/opencode"})"#;
+        for input in [
+            format!("<tool_call>\n{hybrid}\n</tool_call>"),
+            hybrid.to_string(),
+            r#"<tool_call><function=shell>({"command": "ls", "timeout": 5000})</tool_call>"#
+                .to_string(),
+            "<tool_call>\n<function=shell>\n{\"command\": \"pwd\"}\n</function>\n</tool_call>"
+                .to_string(),
+            r#"<tool_call><function=shell>{"name": "shell", "arguments": {"command": "id"}}</tool_call>"#
+                .to_string(),
+        ] {
+            let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+                .with_tight_recovery(true);
+            let mut evs = p.feed(&input);
+            evs.extend(p.finish());
+            let calls: Vec<&ToolCall> = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::ToolCall)
+                .map(|e| e.call.as_ref().unwrap())
+                .collect();
+            let content: String = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::Content)
+                .map(|e| e.text.as_str())
+                .collect();
+            assert_eq!(calls.len(), 1, "expected 1 call for {input:?}");
+            assert!(content.is_empty(), "unexpected leaked content {content:?}");
+            assert_eq!(calls[0].name, "shell");
+            assert!(
+                calls[0].arguments.get_str("command").is_some(),
+                "missing command arg in {:?}",
+                calls[0].arguments
+            );
+        }
+
+        // Strict rejections: undeclared tool, truncated JSON, trailing prose, mismatched call name.
+        for bad in [
+            r#"<function=undeclared> < undeclared({"command": "ls"})"#,
+            r#"<function=shell> < other({"command": "ls"})"#,
+            r#"<function=shell> < shell({"command": "ls""#,
+            r#"<function=shell> < shell({"command": "ls"}) extra prose"#,
+            "<function=shell>\nnot json at all",
+        ] {
+            assert!(
+                parse_tool_call(bad, Some(&schemas)).is_none(),
+                "must reject {bad:?}"
+            );
+            assert!(
+                parse_truncated_tool_call(bad, Some(&schemas)).is_none(),
+                "must reject truncated {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_and_anthropic_preserve_tool_call_ids() {
+        let oai = JsonValue::parse(
+            r#"{
+                "messages": [
+                    {"role": "user", "content": "check both"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "call_a", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                            {"id": "call_b", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                        ]
+                    },
+                    {"role": "tool", "tool_call_id": "call_b", "content": "res_b"},
+                    {"role": "tool", "tool_call_id": "call_a", "content": "res_a"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (msgs, _, _) = openai_to_messages(&oai).unwrap();
+        let tcs = msgs[1].get("tool_calls").unwrap().as_array().unwrap();
+        assert_eq!(tcs[0].get_str("id"), Some("call_a"));
+        assert_eq!(tcs[1].get_str("id"), Some("call_b"));
+        assert_eq!(msgs[2].get_str("tool_call_id"), Some("call_b"));
+        assert_eq!(msgs[3].get_str("tool_call_id"), Some("call_a"));
+
+        let anth = JsonValue::parse(
+            r#"{
+                "messages": [
+                    {"role": "user", "content": "check both"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "toolu_1", "name": "a", "input": {}},
+                            {"type": "tool_use", "id": "toolu_2", "name": "b", "input": {}}
+                        ]
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_2", "content": "res_2"},
+                            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "res_1"}
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (amsgs, _, _) = anthropic_to_messages(&anth, true, false).unwrap();
+        let atcs = amsgs[1].get("tool_calls").unwrap().as_array().unwrap();
+        assert_eq!(atcs[0].get_str("id"), Some("toolu_1"));
+        assert_eq!(atcs[1].get_str("id"), Some("toolu_2"));
+        assert_eq!(amsgs[2].get_str("tool_call_id"), Some("toolu_2"));
+        assert_eq!(amsgs[3].get_str("tool_call_id"), Some("toolu_1"));
     }
 }

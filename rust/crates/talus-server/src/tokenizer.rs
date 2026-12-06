@@ -5,9 +5,24 @@ pub const IM_END: &str = "<|im_end|>";
 pub const ENDOFTEXT: &str = "<|endoftext|>";
 pub const THINK_OPEN: &str = "<think>";
 pub const THINK_CLOSE: &str = "</think>";
+pub const TOOL_CALL_OPEN: &str = "<tool_call>";
+pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
+pub const TOOL_RESPONSE_OPEN: &str = "<tool_response>";
+pub const TOOL_RESPONSE_CLOSE: &str = "</tool_response>";
 pub const IMAGE_PAD: &str = "<|image_pad|>";
 pub const VISION_START: &str = "<|vision_start|>";
 pub const VISION_END: &str = "<|vision_end|>";
+
+/// Chat-structural tags that `OutputParser` consumes as text even when a tokenizer marks them
+/// `token_type == 3` (`CONTROL`), as Qwen4 GGUFs do (vs `token_type == 4` on Qwen3.5/Flash-Next).
+const STRUCTURAL_TAGS: &[&str] = &[
+    THINK_OPEN,
+    THINK_CLOSE,
+    TOOL_CALL_OPEN,
+    TOOL_CALL_CLOSE,
+    TOOL_RESPONSE_OPEN,
+    TOOL_RESPONSE_CLOSE,
+];
 
 pub const ID_ENDOFTEXT: u32 = 248044;
 pub const ID_IM_START: u32 = 248045;
@@ -37,6 +52,7 @@ use std::sync::Arc;
 pub struct ByteTokenizer {
     real: Option<Arc<talus_text::Tokenizer>>,
     specials: Vec<(String, u32)>,
+    structural_tags: Vec<u32>,
     pub stop_tokens: Vec<u32>,
 }
 
@@ -55,6 +71,7 @@ impl ByteTokenizer {
         Self {
             real: None,
             specials,
+            structural_tags: vec![ID_THINK_OPEN, ID_THINK_CLOSE],
             stop_tokens: vec![ID_IM_END, ID_ENDOFTEXT],
         }
     }
@@ -64,6 +81,14 @@ impl ByteTokenizer {
         for (i, s) in tok.tokens.iter().enumerate() {
             if matches!(tok.token_type.get(i).copied(), Some(3 | 4)) {
                 specials.push((s.clone(), i as u32));
+            }
+        }
+        let mut structural_tags = Vec::new();
+        for &tag in STRUCTURAL_TAGS {
+            if let Some(id) = tok.token_to_id(tag) {
+                if !structural_tags.contains(&id) {
+                    structural_tags.push(id);
+                }
             }
         }
         let mut stop_tokens = Vec::new();
@@ -97,6 +122,7 @@ impl ByteTokenizer {
         Self {
             real: Some(Arc::new(tok)),
             specials,
+            structural_tags,
             stop_tokens,
         }
     }
@@ -192,6 +218,10 @@ impl ByteTokenizer {
 
     pub fn is_stop_token(&self, id: u32) -> bool {
         self.stop_tokens.contains(&id)
+    }
+
+    pub fn is_structural_tag(&self, id: u32) -> bool {
+        self.structural_tags.contains(&id)
     }
 
     /// Single non-stop token ID for `</think>`, when the tokenizer defines one.
@@ -347,7 +377,9 @@ impl Detokenizer {
             return String::new();
         }
         if let Some(real) = self.tok.real_tokenizer() {
-            if real.token_type.get(token_id as usize).copied() == Some(3) {
+            if real.token_type.get(token_id as usize).copied() == Some(3)
+                && !self.tok.is_structural_tag(token_id)
+            {
                 return String::new();
             }
             self.buf.extend_from_slice(real.token_bytes(token_id));
@@ -479,5 +511,64 @@ impl StopMatcher {
 
     pub fn flush(&mut self) -> String {
         std::mem::take(&mut self.held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn qwen4_style_tokenizer() -> talus_text::Tokenizer {
+        // Reproduces Qwen4's token_type layout: structural chat tags are type 3 (CONTROL)
+        // alongside <|im_start|>, <|im_end|>, <|endoftext|>, <|vision_start|>.
+        let tokens = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "<|endoftext|>".to_string(),
+            "<|im_start|>".to_string(),
+            "<|im_end|>".to_string(),
+            "<|vision_start|>".to_string(),
+            "<tool_call>".to_string(),
+            "</tool_call>".to_string(),
+            "<tool_response>".to_string(),
+            "</tool_response>".to_string(),
+            "<think>".to_string(),
+            "</think>".to_string(),
+        ];
+        let token_type = vec![1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3];
+        let mut special_ids = HashMap::new();
+        special_ids.insert("eos".to_string(), Some(4));
+        talus_text::Tokenizer::new(tokens, Vec::new(), Some(token_type), "qwen4", special_ids)
+            .expect("build qwen4-style tokenizer")
+    }
+
+    #[test]
+    fn detokenizer_preserves_qwen4_type3_structural_tags() {
+        let bt = ByteTokenizer::from_real(qwen4_style_tokenizer(), &[]);
+        let mut detok = Detokenizer::new(&bt);
+        // Non-structural control/stop tokens remain suppressed.
+        assert_eq!(detok.push(2), ""); // <|endoftext|>
+        assert_eq!(detok.push(3), ""); // <|im_start|>
+        assert_eq!(detok.push(4), ""); // <|im_end|>
+        assert_eq!(detok.push(5), ""); // <|vision_start|>
+
+        // Structural parser tags pass through even when token_type == 3.
+        assert_eq!(detok.push(6), "<tool_call>");
+        assert_eq!(detok.push(0), "a");
+        assert_eq!(detok.push(7), "</tool_call>");
+        assert_eq!(detok.push(8), "<tool_response>");
+        assert_eq!(detok.push(9), "</tool_response>");
+        assert_eq!(detok.push(10), "<think>");
+        assert_eq!(detok.push(11), "</think>");
+        assert_eq!(detok.flush(), "");
+    }
+
+    #[test]
+    fn detokenizer_still_suppresses_structural_tag_configured_as_stop_token() {
+        let bt = ByteTokenizer::from_real(qwen4_style_tokenizer(), &["</tool_call>".to_string()]);
+        let mut detok = Detokenizer::new(&bt);
+        assert_eq!(detok.push(6), "<tool_call>");
+        assert_eq!(detok.push(7), "");
     }
 }
