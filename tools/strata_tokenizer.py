@@ -93,12 +93,13 @@ GLM4_PATTERN = (
 # GGUF `tokenizer.ggml.pre` -> the regex stages (each stage splits the previous stage's pieces)
 PRE_PATTERNS = {
     "qwen35": (QWEN35_PATTERN,),
+    "qwen4": (QWEN35_PATTERN,),
     "qwen2": (LAGUNA_PATTERNS[1],),
     "laguna": LAGUNA_PATTERNS,
     "glm4": (GLM4_PATTERN,),
     "glm5": (GLM4_PATTERN,),
 }
-IGNORE_MERGES = {"glm4", "glm5"}
+IGNORE_MERGES = {"glm4", "glm5", "qwen4"}
 
 
 class Tokenizer:

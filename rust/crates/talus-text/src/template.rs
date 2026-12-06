@@ -380,12 +380,18 @@ pub struct TemplateCapabilities {
     pub supports_preserve_reasoning: bool,
 }
 
+/// True when `source` is Qwen4-35B-A3B's chat template (effort header + Qwen3-coder tool format).
+pub fn is_qwen4_template(source: &str) -> bool {
+    source.contains("Reasoning effort is set to") && source.contains("<function={function-name}>")
+}
+
 /// Model chat template engine matching `serve/frontend.py`'s `ChatTemplate`.
 #[derive(Debug, Clone)]
 pub struct ChatTemplate {
     pub source: String,
     pub stripped_source: String,
     pub glm_tools: bool,
+    pub qwen4_dialect: bool,
     pub caps: HashMap<String, bool>,
 }
 
@@ -400,6 +406,7 @@ impl ChatTemplate {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(source: &str) -> Result<Self, TemplateError> {
         let glm_tools = source.contains("<arg_key>");
+        let qwen4_dialect = is_qwen4_template(source);
         let stripped_source = strip_generation_tags(source);
 
         // Validate compilation eagerly.
@@ -411,6 +418,7 @@ impl ChatTemplate {
             source: source.to_string(),
             stripped_source,
             glm_tools,
+            qwen4_dialect,
             caps: HashMap::new(),
         };
         tpl.caps = tpl.detect_caps();
@@ -1793,5 +1801,73 @@ mod fuel_tests {
         assert!(out.write_all(b"9").is_err());
         assert!(out.over);
         assert_eq!(out.text, b"12345678");
+    }
+
+    #[test]
+    fn qwen4_dialect_detection_and_effort_rendering() {
+        let qwen4_tpl = r#"{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+{%- if reasoning_effort == 'off' -%}{{- raise_exception('Conflicting') -}}{%- endif -%}
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('Conflicting') -}}{%- endif -%}
+{%- set effort = 'off' -%}
+{%- endif -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.' -}}
+{%- if tools -%}{{- '\n<tool_call>\n<function={function-name}>\n</function>\n</tool_call>' -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n<think>' -}}{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}{%- endif -%}"#;
+
+        let tpl = ChatTemplate::from_str(qwen4_tpl).unwrap();
+        assert!(tpl.qwen4_dialect);
+        assert!(!is_qwen4_template("plain template"));
+
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        let default_out = tpl.render(&msgs, None, true, None).unwrap();
+        assert!(default_out.contains("Reasoning effort is set to high."));
+        assert!(default_out.ends_with("<|im_start|>assistant\n<think>"));
+
+        let mut kw_off = Map::new();
+        kw_off.insert("enable_thinking".to_string(), Value::Bool(false));
+        let off_out = tpl.render(&msgs, None, true, Some(&kw_off)).unwrap();
+        assert!(off_out.contains("Reasoning effort is set to off."));
+        assert!(off_out.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        let mut kw_bad = Map::new();
+        kw_bad.insert(
+            "reasoning_effort".to_string(),
+            Value::String("medium".to_string()),
+        );
+        assert!(tpl.render(&msgs, None, true, Some(&kw_bad)).is_err());
+
+        // If the real Qwen4-35B-A3B extracted tokenizer exists locally, verify full Jinja
+        // compilation, detect_caps, effort rendering, and tokenizer round-trip on it.
+        let real_dir =
+            Path::new("/home/jlo/hf/unsloth/Qwen4-35B-A3B-GGUF/packs/ud-iq4_xs/tokenizer");
+        let real_tpl = real_dir.join("chat_template.jinja");
+        if real_tpl.is_file() {
+            let tpl = ChatTemplate::from_file(&real_tpl).unwrap();
+            assert!(tpl.qwen4_dialect);
+            assert!(tpl.capabilities().supports_tools);
+            assert!(tpl.capabilities().supports_tool_calls);
+            assert!(tpl.capabilities().supports_system_role);
+            let mut kw_high = Map::new();
+            kw_high.insert("reasoning_effort".to_string(), Value::String("high".into()));
+            let out = tpl.render(&msgs, None, true, Some(&kw_high)).unwrap();
+            assert!(out.contains("Reasoning effort is set to high."));
+            assert!(out.ends_with("<|im_start|>assistant\n<think>"));
+            let tok = crate::Tokenizer::from_dir(real_dir).unwrap();
+            assert_eq!(tok.pre, "qwen4");
+            assert!(tok.ignore_merges);
+            let ids = tok.encode(&out, true);
+            assert_eq!(tok.decode(&ids, false), out);
+        }
     }
 }

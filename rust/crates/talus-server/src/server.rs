@@ -7,8 +7,9 @@ use crate::engine::{
     StdioSubprocessEngine, CTX_SLACK,
 };
 use crate::frontend::{
-    anthropic_to_messages, forced_call, openai_to_messages_with_effort, render_chat_prompt,
-    tool_choice_of, unmark_think_literals, Event, EventKind, OutputParser, ParserState,
+    anthropic_to_messages_with_dialect, forced_call, openai_to_messages_with_dialect,
+    render_chat_prompt, tool_choice_of, unmark_think_literals, Event, EventKind, OutputParser,
+    ParserState, TemplateDialect,
 };
 use crate::json::{next_hex_id, unix_timestamp_secs, JsonValue};
 use crate::prometheus::{
@@ -18,7 +19,8 @@ use crate::prometheus::{
 use crate::responses::{
     check_request as check_responses_request, collect_responses,
     input_messages as responses_input_messages, request_tools as responses_request_tools,
-    responses_error_body, template_kwargs as responses_template_kwargs, Assembler,
+    responses_error_body, template_kwargs_with_dialect as responses_template_kwargs_with_dialect,
+    Assembler,
 };
 use crate::tokenizer::{ByteTokenizer, Detokenizer, StopMatcher};
 
@@ -3801,20 +3803,25 @@ fn render_and_encode_ids(
     force: Option<&str>,
 ) -> Result<(Vec<u32>, bool), String> {
     if let Some(ref tpl) = state.chat_template {
+        let effective_kw = if tpl.qwen4_dialect {
+            kw.normalized_for_qwen4()
+        } else {
+            kw.clone()
+        };
         let s_msgs = convert_messages_parallel(messages);
         let s_tools: Option<Vec<serde_json::Value>> =
             tools.map(|ts| ts.iter().map(crate::frontend::to_serde_value).collect());
         let mut kw_map = serde_json::Map::new();
-        if let Some(et) = kw.enable_thinking {
+        if let Some(et) = effective_kw.enable_thinking {
             kw_map.insert("enable_thinking".to_string(), serde_json::Value::Bool(et));
         }
-        if let Some(ref eff) = kw.reasoning_effort {
+        if let Some(ref eff) = effective_kw.reasoning_effort {
             kw_map.insert(
                 "reasoning_effort".to_string(),
                 serde_json::Value::String(eff.clone()),
             );
         }
-        if let Some(pt) = kw.preserve_thinking {
+        if let Some(pt) = effective_kw.preserve_thinking {
             kw_map.insert("preserve_thinking".to_string(), serde_json::Value::Bool(pt));
         }
         let has_literals =
@@ -3829,7 +3836,7 @@ fn render_and_encode_ids(
                 .render(
                     &marked_msgs,
                     marked_tools.as_deref(),
-                    kw.add_generation_prompt,
+                    effective_kw.add_generation_prompt,
                     Some(&kw_map),
                 )
                 .map_err(|e| e.to_string())?;
@@ -3839,13 +3846,13 @@ fn render_and_encode_ids(
                 .render(
                     &s_msgs,
                     s_tools.as_deref(),
-                    kw.add_generation_prompt,
+                    effective_kw.add_generation_prompt,
                     Some(&kw_map),
                 )
                 .map_err(|e| e.to_string())?;
             (r, false)
         };
-        let thinking = kw.thinking_enabled();
+        let thinking = effective_kw.thinking_enabled();
         if let Some(f) = force {
             if !thinking {
                 rendered.push_str(f);
@@ -4782,8 +4789,17 @@ fn handle_openai_chat(
     req: &JsonValue,
     state: &Arc<ServiceState>,
 ) -> std::io::Result<()> {
+    let dialect = if state
+        .chat_template
+        .as_ref()
+        .is_some_and(|t| t.qwen4_dialect)
+    {
+        TemplateDialect::Qwen4
+    } else {
+        TemplateDialect::Default
+    };
     let (messages, mut tools, mut kw) =
-        match openai_to_messages_with_effort(req, None, state.vision.is_some()) {
+        match openai_to_messages_with_dialect(req, None, state.vision.is_some(), dialect) {
             Ok(v) => v,
             Err(e) => {
                 let code = crate::frontend::content_err_code(&e);
@@ -5308,7 +5324,20 @@ fn handle_responses(
         Ok(t) => t,
         Err(e) => return write_json(stream, e.status, &e.to_body(), &[]),
     };
-    let kw = match responses_template_kwargs(req, Some(&state.config.reasoning_effort)) {
+    let dialect = if state
+        .chat_template
+        .as_ref()
+        .is_some_and(|t| t.qwen4_dialect)
+    {
+        TemplateDialect::Qwen4
+    } else {
+        TemplateDialect::Default
+    };
+    let kw = match responses_template_kwargs_with_dialect(
+        req,
+        Some(&state.config.reasoning_effort),
+        dialect,
+    ) {
         Ok(k) => k,
         Err(e) => return write_json(stream, e.status, &e.to_body(), &[]),
     };
@@ -5462,10 +5491,21 @@ fn handle_anthropic_count_tokens(
     req: &JsonValue,
     state: &Arc<ServiceState>,
 ) -> std::io::Result<()> {
-    let (messages, tools, kw) = match anthropic_to_messages(
+    let dialect = if state
+        .chat_template
+        .as_ref()
+        .is_some_and(|t| t.qwen4_dialect)
+    {
+        TemplateDialect::Qwen4
+    } else {
+        TemplateDialect::Default
+    };
+    let (messages, tools, kw) = match anthropic_to_messages_with_dialect(
         req,
         state.config.anthropic_think_unasked,
+        None,
         state.vision.is_some(),
+        dialect,
     ) {
         Ok(v) => v,
         Err(e) => return send_post_error(stream, "/v1/messages/count_tokens", 400, &e, None, None),
@@ -5486,10 +5526,21 @@ fn handle_anthropic_messages(
     req: &JsonValue,
     state: &Arc<ServiceState>,
 ) -> std::io::Result<()> {
-    let (messages, mut tools, kw) = match anthropic_to_messages(
+    let dialect = if state
+        .chat_template
+        .as_ref()
+        .is_some_and(|t| t.qwen4_dialect)
+    {
+        TemplateDialect::Qwen4
+    } else {
+        TemplateDialect::Default
+    };
+    let (messages, mut tools, kw) = match anthropic_to_messages_with_dialect(
         req,
         state.config.anthropic_think_unasked,
+        None,
         state.vision.is_some(),
+        dialect,
     ) {
         Ok(v) => v,
         Err(e) => return send_post_error(stream, "/v1/messages", 400, &e, None, None),

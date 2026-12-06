@@ -63,13 +63,19 @@ pub const GPT2_PATTERN: &str =
 /// Return the pre-tokenizer regex stages for a `tokenizer.ggml.pre` identifier.
 pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError> {
     match pre {
-        "qwen35" | "default" | "" => Ok(&[QWEN35_PATTERN]),
+        "qwen35" | "qwen4" | "default" | "" => Ok(&[QWEN35_PATTERN]),
         "laguna" => Ok(&LAGUNA_PATTERNS),
         "qwen2" => Ok(&[QWEN2_PATTERN]),
-        "glm4" | "chatglm4" | "llama3" | "llama-bpe" => Ok(&[GLM4_PATTERN]),
+        "glm4" | "glm5" | "chatglm4" | "llama3" | "llama-bpe" => Ok(&[GLM4_PATTERN]),
         "gpt2" => Ok(&[GPT2_PATTERN]),
         other => Err(TokenizerError::UnknownPreTokenizer(other.to_string())),
     }
+}
+
+/// Whether `tokenizer.ggml.pre` uses `ignore_merges` (emit a pre-token piece directly when
+/// its byte-mapped string is already in the vocabulary, matching `llama-vocab.cpp`).
+pub fn pre_ignores_merges(pre: &str) -> bool {
+    matches!(pre, "qwen4" | "glm4" | "glm5" | "chatglm4")
 }
 
 /// Errors produced when loading or using a [`Tokenizer`].
@@ -194,6 +200,7 @@ pub struct Tokenizer {
     pub pre: String,
     pub special_ids: HashMap<String, Option<u32>>,
     pub add_bos_token: bool,
+    pub ignore_merges: bool,
     pub merges_list: Vec<String>,
     pub merges: HashMap<(String, String), usize>,
     merges_packed: HashMap<Box<str>, usize>,
@@ -413,6 +420,7 @@ impl Tokenizer {
             },
             special_ids,
             add_bos_token,
+            ignore_merges: pre_ignores_merges(pre),
             merges_list: merges,
             merges: merges_map,
             merges_packed,
@@ -753,6 +761,11 @@ impl Tokenizer {
         }
         if piece.len() == 1 {
             return self.vocab.get(&mapped).copied().into_iter().collect();
+        }
+        if self.ignore_merges {
+            if let Some(&id) = self.vocab.get(&mapped) {
+                return vec![id];
+            }
         }
         if let Ok(cache) = self.bpe_shard(&mapped).read() {
             if let Some(hit) = cache.map.get(&mapped) {
@@ -1622,6 +1635,33 @@ mod bpe_cache_tests {
         c.insert("x".repeat(BPE_CACHE_MAX_BYTES + 1), &[1]);
         assert!(c.map.is_empty());
         assert_eq!(c.bytes, 0);
+    }
+
+    #[test]
+    fn qwen4_pre_tokenizer_uses_ignore_merges_and_qwen35_split() {
+        let (b2u, _) = bytes_to_unicode();
+        let mut tokens: Vec<String> = b2u.iter().map(|c| c.to_string()).collect();
+        tokens.push("he".to_string());
+        tokens.push("ll".to_string());
+        tokens.push("hello".to_string());
+        let merges = vec!["h e".to_string(), "l l".to_string()];
+        let t35 = Tokenizer::new(
+            tokens.clone(),
+            merges.clone(),
+            None,
+            "qwen35",
+            HashMap::new(),
+        )
+        .unwrap();
+        let t4 = Tokenizer::new(tokens, merges, None, "qwen4", HashMap::new()).unwrap();
+        assert!(!t35.ignore_merges);
+        assert!(t4.ignore_merges);
+        let he_id = t35.token_to_id("he").unwrap();
+        let ll_id = t35.token_to_id("ll").unwrap();
+        let o_id = t35.token_to_id("o").unwrap();
+        let hello_id = t4.token_to_id("hello").unwrap();
+        assert_eq!(t35.encode("hello", false), vec![he_id, ll_id, o_id]);
+        assert_eq!(t4.encode("hello", false), vec![hello_id]);
     }
 }
 

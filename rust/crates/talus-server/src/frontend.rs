@@ -80,6 +80,17 @@ impl Event {
     }
 }
 
+/// Chat-template reasoning-effort dialect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TemplateDialect {
+    /// Default Qwen3.8-Flash-Next / generic ChatML dialect (`high` -> `xhigh`, `medium` passed through).
+    #[default]
+    Default,
+    /// Qwen4-35B-A3B dialect (`xhigh`, `high`, `low`, `off`; `medium` -> `high`, `max` -> `xhigh`,
+    /// `off`/`none` -> `enable_thinking=false` without conflicting `reasoning_effort`).
+    Qwen4,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TemplateKwargs {
     pub enable_thinking: Option<bool>,
@@ -91,6 +102,31 @@ pub struct TemplateKwargs {
 impl TemplateKwargs {
     pub fn thinking_enabled(&self) -> bool {
         self.enable_thinking != Some(false)
+            && !matches!(self.reasoning_effort.as_deref(), Some("off"))
+    }
+
+    /// Normalize `(enable_thinking, reasoning_effort)` so Qwen4's chat template never raises on
+    /// unsupported effort words (`medium`, `max`, `none`) or conflicting pairs.
+    pub fn normalized_for_qwen4(&self) -> Self {
+        let mut out = self.clone();
+        if let Some(ref eff) = out.reasoning_effort {
+            match eff.trim().to_ascii_lowercase().as_str() {
+                "none" | "off" | "minimal" | "disabled" | "false" => {
+                    out.reasoning_effort = None;
+                    out.enable_thinking = Some(false);
+                }
+                "low" => out.reasoning_effort = Some("low".to_string()),
+                "medium" | "high" => out.reasoning_effort = Some("high".to_string()),
+                "xhigh" | "max" | "maximum" => out.reasoning_effort = Some("xhigh".to_string()),
+                _ => out.reasoning_effort = Some("high".to_string()),
+            }
+        }
+        if out.enable_thinking == Some(false)
+            || (out.enable_thinking == Some(true) && out.reasoning_effort.as_deref() == Some("off"))
+        {
+            out.reasoning_effort = None;
+        }
+        out
     }
 }
 
@@ -456,6 +492,15 @@ pub fn openai_to_messages_with_effort(
     default_effort: Option<&str>,
     vision_on: bool,
 ) -> Result<NormalizedMessages, String> {
+    openai_to_messages_with_dialect(req, default_effort, vision_on, TemplateDialect::Default)
+}
+
+pub fn openai_to_messages_with_dialect(
+    req: &JsonValue,
+    default_effort: Option<&str>,
+    vision_on: bool,
+    dialect: TemplateDialect,
+) -> Result<NormalizedMessages, String> {
     if !req.is_object() {
         return Err("request body must be a JSON object".to_string());
     }
@@ -652,25 +697,50 @@ pub fn openai_to_messages_with_effort(
                 .and_then(|c| c.get_str("reasoning_effort"))
         });
     if let Some(eff) = effort {
-        match eff {
-            "none" | "minimal" | "off" | "disabled" => {
-                kw.enable_thinking = Some(false);
-                kw.reasoning_effort = None;
-            }
-            "high" => {
-                kw.reasoning_effort = Some("xhigh".to_string());
-            }
-            "xhigh" | "medium" | "low" => {
-                kw.reasoning_effort = Some(eff.to_string());
-            }
-            other => {
-                return Err(format!(
-                    "Unexpected reasoning effort {other}. Supported types are xhigh (default), high, medium, low, and none."
-                ));
-            }
+        let key = eff.trim().to_ascii_lowercase();
+        match dialect {
+            TemplateDialect::Qwen4 => match key.as_str() {
+                "none" | "minimal" | "off" | "disabled" | "false" => {
+                    kw.enable_thinking = Some(false);
+                    kw.reasoning_effort = None;
+                }
+                "low" => {
+                    kw.reasoning_effort = Some("low".to_string());
+                }
+                "medium" | "high" => {
+                    kw.reasoning_effort = Some("high".to_string());
+                }
+                "xhigh" | "max" | "maximum" => {
+                    kw.reasoning_effort = Some("xhigh".to_string());
+                }
+                _ => {
+                    return Err(format!(
+                        "Unexpected reasoning effort {eff}. Supported types are xhigh, high (default), low, and off."
+                    ));
+                }
+            },
+            TemplateDialect::Default => match eff {
+                "none" | "minimal" | "off" | "disabled" => {
+                    kw.enable_thinking = Some(false);
+                    kw.reasoning_effort = None;
+                }
+                "high" => {
+                    kw.reasoning_effort = Some("xhigh".to_string());
+                }
+                "xhigh" | "medium" | "low" => {
+                    kw.reasoning_effort = Some(eff.to_string());
+                }
+                other => {
+                    return Err(format!(
+                        "Unexpected reasoning effort {other}. Supported types are xhigh (default), high, medium, low, and none."
+                    ));
+                }
+            },
         }
     }
-    if kw.enable_thinking == Some(false) {
+    if dialect == TemplateDialect::Qwen4 {
+        kw = kw.normalized_for_qwen4();
+    } else if kw.enable_thinking == Some(false) {
         kw.reasoning_effort = None;
     }
 
@@ -691,6 +761,22 @@ pub fn anthropic_to_messages_with_effort(
     think_unasked: bool,
     default_effort: Option<&str>,
     vision_on: bool,
+) -> Result<NormalizedMessages, String> {
+    anthropic_to_messages_with_dialect(
+        req,
+        think_unasked,
+        default_effort,
+        vision_on,
+        TemplateDialect::Default,
+    )
+}
+
+pub fn anthropic_to_messages_with_dialect(
+    req: &JsonValue,
+    think_unasked: bool,
+    default_effort: Option<&str>,
+    vision_on: bool,
+    dialect: TemplateDialect,
 ) -> Result<NormalizedMessages, String> {
     if !req.is_object() {
         return Err("request body must be a JSON object".to_string());
@@ -897,21 +983,45 @@ pub fn anthropic_to_messages_with_effort(
         .and_then(|o| o.get_str("effort"))
         .or_else(|| req.get_str("reasoning_effort"))
     {
-        match eff {
-            "none" | "minimal" | "off" | "disabled" => {
-                kw.enable_thinking = Some(false);
-                kw.reasoning_effort = None;
-            }
-            "max" | "xhigh" | "high" => {
-                kw.reasoning_effort = Some("xhigh".to_string());
-            }
-            "medium" | "low" => {
-                kw.reasoning_effort = Some(eff.to_string());
-            }
-            other => {
-                return Err(format!("Unexpected reasoning effort {other}"));
-            }
+        let key = eff.trim().to_ascii_lowercase();
+        match dialect {
+            TemplateDialect::Qwen4 => match key.as_str() {
+                "none" | "minimal" | "off" | "disabled" | "false" => {
+                    kw.enable_thinking = Some(false);
+                    kw.reasoning_effort = None;
+                }
+                "max" | "maximum" | "xhigh" => {
+                    kw.reasoning_effort = Some("xhigh".to_string());
+                }
+                "high" | "medium" => {
+                    kw.reasoning_effort = Some("high".to_string());
+                }
+                "low" => {
+                    kw.reasoning_effort = Some("low".to_string());
+                }
+                _ => {
+                    return Err(format!("Unexpected reasoning effort {eff}"));
+                }
+            },
+            TemplateDialect::Default => match eff {
+                "none" | "minimal" | "off" | "disabled" => {
+                    kw.enable_thinking = Some(false);
+                    kw.reasoning_effort = None;
+                }
+                "max" | "xhigh" | "high" => {
+                    kw.reasoning_effort = Some("xhigh".to_string());
+                }
+                "medium" | "low" => {
+                    kw.reasoning_effort = Some(eff.to_string());
+                }
+                other => {
+                    return Err(format!("Unexpected reasoning effort {other}"));
+                }
+            },
         }
+    }
+    if dialect == TemplateDialect::Qwen4 {
+        kw = kw.normalized_for_qwen4();
     }
 
     Ok((out, tools, kw))
@@ -3412,5 +3522,60 @@ mod thinking_call_tests {
         assert!(non_plain.contains("<tool_response>\nSaw "));
         assert!(non_plain.contains("<tool_response>inner "));
         assert!(non_plain.contains(" result</tool_response>"));
+    }
+
+    #[test]
+    fn qwen4_dialect_maps_efforts_and_resolves_conflicts() {
+        let make_req = |eff: &str| {
+            JsonValue::parse(&format!(
+                r#"{{"messages":[{{"role":"user","content":"hi"}}],"reasoning_effort":"{eff}"}}"#
+            ))
+            .unwrap()
+        };
+        let (_, _, kw_high) =
+            openai_to_messages_with_dialect(&make_req("high"), None, false, TemplateDialect::Qwen4)
+                .unwrap();
+        assert_eq!(kw_high.reasoning_effort.as_deref(), Some("high"));
+        assert!(kw_high.thinking_enabled());
+
+        let (_, _, kw_med) = openai_to_messages_with_dialect(
+            &make_req("medium"),
+            None,
+            false,
+            TemplateDialect::Qwen4,
+        )
+        .unwrap();
+        assert_eq!(kw_med.reasoning_effort.as_deref(), Some("high"));
+
+        let (_, _, kw_max) =
+            openai_to_messages_with_dialect(&make_req("max"), None, false, TemplateDialect::Qwen4)
+                .unwrap();
+        assert_eq!(kw_max.reasoning_effort.as_deref(), Some("xhigh"));
+
+        let (_, _, kw_off) =
+            openai_to_messages_with_dialect(&make_req("off"), None, false, TemplateDialect::Qwen4)
+                .unwrap();
+        assert_eq!(kw_off.enable_thinking, Some(false));
+        assert_eq!(kw_off.reasoning_effort, None);
+        assert!(!kw_off.thinking_enabled());
+
+        let conflict = TemplateKwargs {
+            enable_thinking: Some(false),
+            reasoning_effort: Some("high".to_string()),
+            preserve_thinking: None,
+            add_generation_prompt: true,
+        }
+        .normalized_for_qwen4();
+        assert_eq!(conflict.enable_thinking, Some(false));
+        assert_eq!(conflict.reasoning_effort, None);
+
+        let anth = JsonValue::parse(
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled"},"output_config":{"effort":"high"}}"#,
+        )
+        .unwrap();
+        let (_, _, kw_anth) =
+            anthropic_to_messages_with_dialect(&anth, true, None, false, TemplateDialect::Qwen4)
+                .unwrap();
+        assert_eq!(kw_anth.reasoning_effort.as_deref(), Some("high"));
     }
 }

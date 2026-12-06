@@ -1,7 +1,7 @@
 //! Stateless OpenAI Responses API (`/v1/responses`) matching `serve/responses.py`.
 
 use crate::frontend::{
-    clean_tools, text_of_content, tool_choice_of, Event, EventKind, TemplateKwargs,
+    clean_tools, text_of_content, tool_choice_of, Event, EventKind, TemplateDialect, TemplateKwargs,
 };
 use crate::json::{
     base64_std_encode, base64_url_decode, next_hex_id, unix_timestamp_secs, JsonValue,
@@ -627,6 +627,14 @@ pub fn template_kwargs(
     req: &JsonValue,
     default_effort: Option<&str>,
 ) -> Result<TemplateKwargs, ResponsesError> {
+    template_kwargs_with_dialect(req, default_effort, TemplateDialect::Default)
+}
+
+pub fn template_kwargs_with_dialect(
+    req: &JsonValue,
+    default_effort: Option<&str>,
+    dialect: TemplateDialect,
+) -> Result<TemplateKwargs, ResponsesError> {
     let mut kw = TemplateKwargs {
         enable_thinking: None,
         reasoning_effort: default_effort.map(|s| s.to_string()),
@@ -643,23 +651,47 @@ pub fn template_kwargs(
                 ));
             }
             if let Some(eff) = r.get_str("effort") {
-                match eff {
-                    "none" | "minimal" | "off" | "disabled" => {
-                        kw.enable_thinking = Some(false);
-                        kw.reasoning_effort = None;
-                    }
-                    "high" | "xhigh" => kw.reasoning_effort = Some("xhigh".to_string()),
-                    "medium" | "low" => kw.reasoning_effort = Some(eff.to_string()),
-                    other => {
-                        return Err(ResponsesError::invalid(
-                            format!("reasoning.effort: unsupported value {other:?} (expected low, medium, high, xhigh, or none)"),
-                            Some("reasoning.effort"),
-                            None,
-                        ));
-                    }
+                let key = eff.trim().to_ascii_lowercase();
+                match dialect {
+                    TemplateDialect::Qwen4 => match key.as_str() {
+                        "none" | "minimal" | "off" | "disabled" | "false" => {
+                            kw.enable_thinking = Some(false);
+                            kw.reasoning_effort = None;
+                        }
+                        "low" => kw.reasoning_effort = Some("low".to_string()),
+                        "medium" | "high" => kw.reasoning_effort = Some("high".to_string()),
+                        "xhigh" | "max" | "maximum" => {
+                            kw.reasoning_effort = Some("xhigh".to_string());
+                        }
+                        _ => {
+                            return Err(ResponsesError::invalid(
+                                format!("reasoning.effort: unsupported value {eff:?} (expected off, low, high, or xhigh)"),
+                                Some("reasoning.effort"),
+                                None,
+                            ));
+                        }
+                    },
+                    TemplateDialect::Default => match eff {
+                        "none" | "minimal" | "off" | "disabled" => {
+                            kw.enable_thinking = Some(false);
+                            kw.reasoning_effort = None;
+                        }
+                        "high" | "xhigh" => kw.reasoning_effort = Some("xhigh".to_string()),
+                        "medium" | "low" => kw.reasoning_effort = Some(eff.to_string()),
+                        other => {
+                            return Err(ResponsesError::invalid(
+                                format!("reasoning.effort: unsupported value {other:?} (expected low, medium, high, xhigh, or none)"),
+                                Some("reasoning.effort"),
+                                None,
+                            ));
+                        }
+                    },
                 }
             }
         }
+    }
+    if dialect == TemplateDialect::Qwen4 {
+        kw = kw.normalized_for_qwen4();
     }
     Ok(kw)
 }
