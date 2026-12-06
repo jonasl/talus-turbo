@@ -854,3 +854,38 @@ ids clustering inside the reference's neighborhood — the difference between
 - Standing TODOs live in the engine crate's module docs; the bring-up's own
   bookkeeping lives in `/tmp/opencode/gemma4-park-notes.md` (ephemeral) — this
   file is the part worth keeping.
+### 2026-12-06 — gemma4 salad hunt: all-sites activation probe is STILL partial; the weight axis is the open candidate
+
+- **All-sites activation adjudication (ran, decisive):** probe patched the moe expert seam
+  (`_batched_linear`) AND every `nn.Linear` projection (router excluded by 128-dim shape —
+  30/30 skips confirmed) with engine-style q8_1 activation quant; smoke showed all three
+  seams live (moe 60 | lin 206 | rskip 30), dump `hf_q81allsites_f32.f32` 22×262144, memory
+  held ~60 GiB. Comparator `cmp_q81allsites.py`:
+  - expert-only (earlier): 5/22 flips, mean cos 0.9561
+  - **all-sites: 6/22 flips, mean cos 0.9659** — adding attention + dense-FFN act quant
+    bought ~nothing over expert-only.
+  - engine: 17/22 flips, collapse rows 11/13/14 at cos -0.27/-0.26/-0.67 vs base; under
+    all-sites those same rows sit at +0.88/+0.93/+0.92.
+  - Verdict: activation quantisation — even at the full live site set — does NOT reproduce
+    the engine collapse. The 7-site bf16 knob is therefore NOT the complete fix; the mass
+    lives elsewhere.
+- **The weight axis (NEW, untested by any oracle probe):** the engine's export
+  `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf` (658 tensors) quantises EVERY weight matrix:
+  - Q8_0: `attn_q/k/v/o.weight` (×30/30/25/30), `ffn_gate/up/down.weight` (×30 each — the
+    shared dense FFN), `token_embd.weight` (×1, deltas pre-scaled by sqrt(2816) at load via
+    `upload_prescaled_q8`).
+  - Q4_K `ffn_gate_up_exps.weight` ×29 + Q5_K ×1; Q5_1 `ffn_down_exps.weight` ×29 + Q8_0 ×1
+    (the mixed-per-projection expert thing from the 12-01 entry, now with its full counts).
+  - F32-exact: all norms/scales, `ffn_gate_inp.weight` (router input — consistent with the
+    router-not-a-source finding), rope_freqs, output_norm.
+  - Every oracle probe to date ran CLEAN weights; this axis was never adjudicated. Q8_0 on
+    every matrix compounds across every token at every layer — the same broad-surface shape
+    the activation hunt was missing. `gguf.quants._type_traits` already implements
+    Q8_0/Q4_K/Q5_1/Q5_K dequant, so a full-weight injection probe is buildable without new
+    kernel code.
+- **Next move:** weight-quant injection probe — dequantise the engine's file weights
+  (all 658, per-type), inject into the oracle forward in place of the exact weights
+  (activations exact), compare vs `hf_allpos.f32` + `cc_*.f32`. If ~17/22 flips + negative
+  collapse rows ⇒ the weight axis is THE mechanism (and the fix is weight-format-level, not
+  the 7-site activation knob). If partial ⇒ add the 7-site act quant on top (full engine
+  simulation) and re-adjudicate the split.
