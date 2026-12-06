@@ -17,6 +17,7 @@
 //       2. gemm_wmma_16x16_1w: 1 wave (32 threads), 16T x 16N x 16K tile, zero LDS/barriers, for small T/N.
 
 #include "wmma_gemm.h"
+#include "strata/core/geometry.hpp"
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -684,7 +685,15 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
 // order, 16 per WMMA, starting at k tile 4 * (token tile of 96 % 32) and wrapping (hcd_bit / hcd_perm probes: 0 of
 // 5.2 M outputs differ at T 16384).  96 x 160 blocks (two per token tile), 6 waves of 32 x 80.
 typedef uint32_t hx_u4 __attribute__((ext_vector_type(4)));
-constexpr int HX_N = 320, HX_BN = 160, HX_BM = 96, HX_BK = 64, HX_LDK = HX_BK + 8, HX_NT = 192, HX_K = 10240;
+constexpr int HX_N = (int) strata::core::kCompiledGeometry.hc_lr;
+constexpr int HX_BN = HX_N / 2;
+constexpr int HX_WN = HX_BN / 2;
+constexpr int HX_J = HX_WN / 16;
+constexpr int HX_BM = 96, HX_BK = 64, HX_LDK = HX_BK + 8, HX_NT = 192;
+constexpr int HX_K = (int) (strata::core::kCompiledGeometry.n_embd * strata::core::kCompiledGeometry.hc);
+constexpr int HX_RB = (HX_BN * 8 + HX_NT - 1) / HX_NT;
+static_assert(HX_N % 64 == 0 && HX_K % HX_BK == 0 && HX_RB >= 1 && HX_RB <= 8,
+              "kernel_hcd_exact geometry contract");
 __device__ __forceinline__ hb16 hx_frag(const uint16_t* p) {
     const hx_u4 a = *reinterpret_cast<const hx_u4*>(p), b = *reinterpret_cast<const hx_u4*>(p + 8);
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
@@ -701,51 +710,64 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
     const int tt = blockIdx.x >> 1, m0 = tt * BMT;
     constexpr int nslab = K / BK;
     const int rot = (2 * (tt & 31)) % nslab;   // 4 k tiles of 32 = 2 slabs of 64
-    hx_u4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6;
-#define HX_LDA(v, i) { const int idx = tid + NT * (i), r = idx >> 3, q = idx & 7; v = *reinterpret_cast<const hx_u4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * q); }
-#define HX_LDB(v, i) { const int idx = min(tid + NT * (i), BN * 8 - 1), r = idx >> 3, q = idx & 7; v = *reinterpret_cast<const hx_u4*>(W + (size_t) (nbase + r) * K + k0 + 8 * q); }
-#define HX_STA(v, i) { const int idx = tid + NT * (i); *reinterpret_cast<hx_u4*>(&sA[idx >> 3][8 * (idx & 7)]) = v; }
-#define HX_STB(v, i) { const int idx = tid + NT * (i); if (idx < BN * 8) *reinterpret_cast<hx_u4*>(&sB[idx >> 3][8 * (idx & 7)]) = v; }
-#define HX_LOAD(k0v) { const int k0 = (k0v); HX_LDA(ra0, 0) HX_LDA(ra1, 1) HX_LDA(ra2, 2) HX_LDA(ra3, 3) HX_LDB(rb0, 0) HX_LDB(rb1, 1) HX_LDB(rb2, 2) HX_LDB(rb3, 3) HX_LDB(rb4, 4) HX_LDB(rb5, 5) HX_LDB(rb6, 6) }
-#define HX_STORE() { HX_STA(ra0, 0) HX_STA(ra1, 1) HX_STA(ra2, 2) HX_STA(ra3, 3) HX_STB(rb0, 0) HX_STB(rb1, 1) HX_STB(rb2, 2) HX_STB(rb3, 3) HX_STB(rb4, 4) HX_STB(rb5, 5) HX_STB(rb6, 6) }
-    f8 acc[2][5];
+    hx_u4 ra[4], rb[HX_RB];
+    auto hx_load = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + NT * i, r = idx >> 3, q = idx & 7;
+            ra[i] = *reinterpret_cast<const hx_u4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * q);
+        }
+#pragma unroll
+        for (int i = 0; i < HX_RB; ++i) {
+            const int idx = min(tid + NT * i, BN * 8 - 1), r = idx >> 3, q = idx & 7;
+            rb[i] = *reinterpret_cast<const hx_u4*>(W + (size_t) (nbase + r) * K + k0 + 8 * q);
+        }
+    };
+    auto hx_store = [&]() {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + NT * i;
+            *reinterpret_cast<hx_u4*>(&sA[idx >> 3][8 * (idx & 7)]) = ra[i];
+        }
+#pragma unroll
+        for (int i = 0; i < HX_RB; ++i) {
+            const int idx = tid + NT * i;
+            if (idx < BN * 8) *reinterpret_cast<hx_u4*>(&sB[idx >> 3][8 * (idx & 7)]) = rb[i];
+        }
+    };
+    f8 acc[2][HX_J];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
-        for (int j = 0; j < 5; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
-    HX_LOAD(rot * BK);
-    HX_STORE();
+        for (int j = 0; j < HX_J; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    hx_load(rot * BK);
+    hx_store();
     __syncthreads();
-    const int ar = 32 * wm + l16, br = 80 * wn + l16;
+    const int ar = 32 * wm + l16, br = HX_WN * wn + l16;
     for (int s = 0; s < nslab; ++s) {
         const bool more = s + 1 < nslab;
-        if (more) HX_LOAD(((s + 1 + rot) % nslab) * BK);
+        if (more) hx_load(((s + 1 + rot) % nslab) * BK);
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
             const hb16 a0 = hx_frag(&sA[ar][ks]), a1 = hx_frag(&sA[ar + 16][ks]);
-            const hb16 b0 = hx_frag(&sB[br][ks]), b1 = hx_frag(&sB[br + 16][ks]), b2 = hx_frag(&sB[br + 32][ks]),
-                       b3 = hx_frag(&sB[br + 48][ks]), b4 = hx_frag(&sB[br + 64][ks]);
-#define HX_W2(j, bj) acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, bj, acc[0][j]); acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, bj, acc[1][j]);
-            HX_W2(0, b0) HX_W2(1, b1) HX_W2(2, b2) HX_W2(3, b3) HX_W2(4, b4)
-#undef HX_W2
+#pragma unroll
+            for (int j = 0; j < HX_J; ++j) {
+                const hb16 bj = hx_frag(&sB[br + 16 * j][ks]);
+                acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, bj, acc[0][j]);
+                acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, bj, acc[1][j]);
+            }
         }
         if (more) {
             __syncthreads();
-            HX_STORE();
+            hx_store();
             __syncthreads();
         }
     }
-#undef HX_LDA
-#undef HX_LDB
-#undef HX_STA
-#undef HX_STB
-#undef HX_LOAD
-#undef HX_STORE
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
-        for (int j = 0; j < 5; ++j) {
-            const int n = nbase + 80 * wn + 16 * j + l16;
+        for (int j = 0; j < HX_J; ++j) {
+            const int n = nbase + HX_WN * wn + 16 * j + l16;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int m = m0 + 32 * wm + 16 * i + 2 * e + hi;

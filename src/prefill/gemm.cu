@@ -1,5 +1,6 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/moe_mmq.hpp"
@@ -612,6 +613,9 @@ int64_t dense_f32_min_t(int64_t N, int64_t K) {
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;
     if (K == 2560 && N == 6144) return 512;
     if (N == 2560 && (K == 6144 || K == 4096)) return 4096;
+    if (K == 2048 && N == 8192) return 256;
+    if (K == 2048 && N == 4096) return 512;
+    if (N == 2048 && K == 4096) return 4096;
     return 0;
 }
 #endif
@@ -624,9 +628,11 @@ void gemm_set_dense_f32(int) {}
 #endif
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+    constexpr int64_t kHcdN = strata::core::kCompiledGeometry.hc_lr;
+    constexpr int64_t kHcdK = strata::core::kCompiledGeometry.n_embd * strata::core::kCompiledGeometry.hc;
     static std::atomic<bool> told{false};
-    if (!hipblaslt_state_ || N != 320 || K != 10240 || T < 1) {
-        if (N == 320 && K == 10240 && !told.exchange(true))
+    if (!hipblaslt_state_ || N != kHcdN || K != kHcdK || T < 1) {
+        if (N == kHcdN && K == kHcdK && !told.exchange(true))
             std::fprintf(stderr, "talus: STRATA_HCD_EXACT: no hipBLASLt tuning table is loaded, so the exact kernel has nothing to match: "
                                  "the hyper-connection down projection stays on hipBLAS\n");
         return false;
@@ -637,10 +643,10 @@ bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, flo
     const int id = hipblaslt_solution_for(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, T, N, K, N, 0.0f);
     if (!strata_pf_hcdown_exact_solution(id, static_cast<HipLtState*>(hipblaslt_state_)->table.version())) {
         if (T >= 4096 && !told.exchange(true))   // (a short chunk may legitimately get another solution: not worth a line)
-            std::fprintf(stderr, "talus: STRATA_HCD_EXACT: the tuning table gives the hyper-connection down projection (N 320, K 10240) "
+            std::fprintf(stderr, "talus: STRATA_HCD_EXACT: the tuning table gives the hyper-connection down projection (N %lld, K %lld) "
                                  "solution %d at T %lld, not 1176 / 1177 / 1253: hipBLASLt runs it (a changed table or library; "
                                  "the measured tables are gfx1151-hipblaslt-100401.txt and -100500.txt)\n",
-                         id, (long long) T);
+                         (long long) kHcdN, (long long) kHcdK, id, (long long) T);
         return false;
     }
     return strata_pf_hcdown_exact_bf16(X, ldx, W, Y, T, N, K, stream_);

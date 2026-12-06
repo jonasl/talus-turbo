@@ -687,7 +687,9 @@ tk_status run_bf16_gemm(
         const char* v = std::getenv("STRATA_HCD_EXACT");
         return v && v[0] == '1';
     }();
-    if (hcd_exact && N == 320 && K == 10240 && beta == 0.0f && state.tuning_loaded) {
+    constexpr int64_t kHcdN = strata::core::kCompiledGeometry.hc_lr;
+    constexpr int64_t kHcdK = strata::core::kCompiledGeometry.n_embd * strata::core::kCompiledGeometry.hc;
+    if (hcd_exact && N == kHcdN && K == kHcdK && beta == 0.0f && state.tuning_loaded) {
         const int id = hipblaslt_solution_for(
             state, strata::prefill::hipblaslt::InputType::bf16, T, N, K, ldy, 0.0f);
         if (strata_pf_hcdown_exact_solution(id, state.hipblaslt_version) &&
