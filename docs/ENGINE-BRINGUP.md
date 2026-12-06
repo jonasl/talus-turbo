@@ -294,6 +294,52 @@ ids clustering inside the reference's neighborhood — the difference between
 
 ## Journal entries
 
+### 2026-12-06 (night, late) — gemma4: expert-activation quantisation is *a* mechanism but not *the* mechanism; the oracle flips 5/22 argmaxes where the engine flips 17/22
+
+- **The probe**: single-variable oracle run — the clean bf16 oracle
+  (exact weights, exact activations) plus engine-style q8_1 activation
+  quantisation injected at exactly the engine's two expert quant points
+  (`gate_up` input; silu-mul intermediate → `down` input), via a
+  monkey-patch on the transformers moe integration's `_batched_linear` /
+  `_grouped_linear` — the module-global seam both expert-dispatch paths
+  share (verified the patch propagates into `grouped_mm`'s globals, and
+  that the module is real, not a lazy proxy).  A smoke-forward seam
+  counter guards the false-clean: 60 seam calls on the smoke forward,
+  120 total across the run — quantisation demonstrably touched every
+  expert layer.  Allpos logits dumped (`hf_q81acts_f32.f32`,
+  22 × 262144, f32), gate passed at 61.5 GiB, MemAvailable held ~60 GiB
+  throughout (mmap weights: the load barely moved memory).
+- **The signature is specific, not noise**: on the clean rows
+  cos(q81, base) stays ≈0.999 — quantisation is inert there; on the
+  engine's collapse rows (11, 13, 14 — where cos(engine, base) goes to
+  −0.27 / −0.26 / −0.67) q81 drops to 0.81 / 0.65 / 0.89 and flips
+  argmax on 11 and 13 — row 13 flips `' The' → '\n'`, exactly the token
+  the engine collapses to.  4 of its 5 argmax flips coincide with the
+  engine's.  Activation quantisation lands *specifically* on the rows
+  the engine breaks.
+- **But it is partial**: the engine flips argmax on **17/22** positions
+  (q81: 5/22), and its collapse rows crash to *negative* cosine while
+  q81 stays positive throughout.  Expert-MMvQ activation quantisation
+  alone does not reproduce the full salad.
+- **Verdict**: activation quantisation is a real, specific mechanism on
+  the causal path — the bf16-activation MMvQ fix direction is validated
+  — but the engine carries arithmetic error beyond expert-MMvQ
+  activation quantisation.  Next: implement the knob, measure the
+  residual, and hunt the remaining sources in parallel (the engine's
+  quant-site inventory may simply be wider than the two expert points —
+  attention/LM-head MMvQ lanes, the load-time embedding q8_0
+  requantize, the router).
+- **Method notes that paid**: (a) right-size memory gates by measuring,
+  not by the old worst case — the oracle is memory-light (22-token
+  prompt + mmap weights), so the gate went 56 → 30 GiB, ~3× clear of the
+  qwen4 floor and below the observed MemAvailable dip low; the old gate
+  would have blocked on dip volatility alone.  (b) MemAvailable swings
+  (40.6 → 60.4 GiB between consecutive reads) are reclaimable page-cache
+  volatility, not allocations — sample ×5 over 10 s before sizing a gate.
+  (c) The seam counter is the false-clean guard: a quant-probe that
+  silently runs on a path never touching the patched globals reports
+  "mechanism exonerated" from zero coverage.
+
 ### 2026-12-06 (night) — gemma4: the Q8_K_XL file is no cure; "Q8_K_XL" is BF16; and three instruments were caught lying
 
 - **The acceptance A/B landed flat**: serving the "Q8_K_XL" companion file
