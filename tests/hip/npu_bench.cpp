@@ -166,6 +166,45 @@ bool TestStagingAndPacking(hipStream_t stream) {
         }
     }
 
+    // Verify NpuEncodeActivationsKernel<128, false> indexed gather with padded tail (tokens=2048, valid=1500, K=2560)
+    {
+        constexpr uint32_t M_pad = 2048, M_val = 1500, K_act = 2560;
+        const size_t bytes = (size_t{M_pad} * K_act / 8) * 9;
+        std::vector<uint16_t> h_f16(size_t{M_pad} * K_act);
+        std::vector<int32_t> h_idx(M_val);
+        std::vector<uint16_t> h_f16_g(size_t{M_val} * K_act);
+        for (size_t i = 0; i < h_f16.size(); ++i) {
+            h_f16[i] = __half_as_ushort(__float2half(0.05f * static_cast<float>(static_cast<int>((i * 2654435761u) % 13u) - 6)));
+        }
+        for (uint32_t r = 0; r < M_val; ++r) {
+            h_idx[r] = static_cast<int32_t>((r * 37u + 5u) % M_pad);
+            std::memcpy(&h_f16_g[size_t{r} * K_act], &h_f16[static_cast<size_t>(h_idx[r]) * K_act], K_act * 2);
+        }
+        void *d_f = nullptr, *d_fg = nullptr, *d_idx = nullptr, *d_oi = nullptr, *d_og = nullptr;
+        (void)hipMalloc(&d_f, h_f16.size() * 2);
+        (void)hipMalloc(&d_fg, h_f16_g.size() * 2);
+        (void)hipMalloc(&d_idx, h_idx.size() * sizeof(int32_t));
+        (void)hipMalloc(&d_oi, bytes);
+        (void)hipMalloc(&d_og, bytes);
+        (void)hipMemcpy(d_f, h_f16.data(), h_f16.size() * 2, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_fg, h_f16_g.data(), h_f16_g.size() * 2, hipMemcpyHostToDevice);
+        (void)hipMemcpy(d_idx, h_idx.data(), h_idx.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+        talus_npu_encode_activations_f16_indexed(
+            static_cast<const uint16_t*>(d_f), K_act, static_cast<const int32_t*>(d_idx),
+            M_pad, M_val, K_act, 0, K_act, d_oi, stream);
+        talus_npu_encode_activations_f16(
+            static_cast<const uint16_t*>(d_fg), K_act, M_pad, M_val, K_act, 0, K_act, d_og, stream);
+        std::vector<uint8_t> oi(bytes), og(bytes);
+        (void)hipStreamSynchronize(stream);
+        (void)hipMemcpy(oi.data(), d_oi, bytes, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(og.data(), d_og, bytes, hipMemcpyDeviceToHost);
+        (void)hipFree(d_f); (void)hipFree(d_fg); (void)hipFree(d_idx); (void)hipFree(d_oi); (void)hipFree(d_og);
+        if (oi != og) {
+            std::fprintf(stderr, "npu_bench: encode_activations_f16_indexed 2048x2560 (valid=1500) mismatch\n");
+            return false;
+        }
+    }
+
     // 4. Verify tile_n=80 C-tile decode & SwiGLU packed roundtrip (N=1280 / valid=640, and N=2560)
     {
         const uint32_t M = 128, cols = 1280, vcols = 640, tile_n = 80;

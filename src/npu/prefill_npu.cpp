@@ -37,7 +37,7 @@ constexpr uint32_t kNpuN = 1024;
 constexpr uint32_t kNpuN1280 = 1280;
 constexpr uint32_t kNpuN2560 = 2560;
 constexpr uint32_t kHotBatch = 4;
-constexpr uint32_t kHotDefaultMaxTokens = 1024;
+constexpr uint32_t kHotDefaultMaxTokens = kNpuMaxTokens;
 constexpr int64_t kMaxGroups = 4;
 constexpr int64_t kGpuTailThreshold = 384;
 constexpr uint32_t kZCols = 6144;
@@ -703,6 +703,29 @@ struct PrefillNpu::Impl {
         char err[256] = {};
         const int32_t bid = talus_npu_alloc_buffer(target_ctx, b_bytes, err, sizeof(err));
         if (bid < 0) {
+            // Self-heal under memlock/host-RAM pressure by evicting an LRU BO of matching size.
+            if (!lru_weight_cache.empty()) {
+                (void)talus_npu_wait(ctx, nullptr);
+                if (vit_ctx) (void)talus_npu_wait(vit_ctx, nullptr);
+                for (;;) {
+                    auto victim = lru_weight_cache.end();
+                    for (auto it = lru_weight_cache.begin(); it != lru_weight_cache.end(); ++it) {
+                        if (it->second.is_vit != is_vit || it->second.bytes != b_bytes ||
+                            it->second.last_use > protect_after_seq) {
+                            continue;
+                        }
+                        if (victim == lru_weight_cache.end() || it->second.last_use < victim->second.last_use) {
+                            victim = it;
+                        }
+                    }
+                    if (victim == lru_weight_cache.end()) break;
+                    const int32_t vbid = victim->second.buf_id;
+                    lru_bytes -= victim->second.bytes;
+                    lru_weight_cache.erase(victim);
+                    lru_cap_bytes = std::min(lru_cap_bytes, std::max<size_t>(b_bytes, lru_bytes + b_bytes));
+                    return vbid;
+                }
+            }
             std::fprintf(stderr, "talus npu: alloc LRU weight buffer failed: %s\n", err);
             return -1;
         }
@@ -1976,45 +1999,58 @@ bool PrefillNpu::RunHotMoe(
 
     const std::lock_guard lock(impl_->mutex);
     Impl& m = *impl_;
-    uint32_t max_cnt = 0;
+    uint32_t max_km = 0;
     for (int32_t i = 0; i < n_hot; ++i) {
         if (hot_cnts[i] <= 0 || static_cast<uint32_t>(hot_cnts[i]) > kNpuMaxTokens) return false;
-        max_cnt = std::max(max_cnt, static_cast<uint32_t>(hot_cnts[i]));
+        const uint32_t cnt = static_cast<uint32_t>(hot_cnts[i]);
+        uint32_t km_g = 0, km_d = 0;
+        if (m.FindSmallestGe(kNpuK, cnt, &km_g, kNpuN1280) < 0 ||
+            m.FindSmallestGe(kNpuK640, cnt, &km_d, kNpuN2560) < 0) {
+            return false;
+        }
+        max_km = std::max(max_km, std::max(km_g, km_d));
     }
-    if (!m.EnsureHotCapacity(max_cnt)) return false;
+    if (!m.EnsureHotCapacity(max_km)) return false;
 
     void* stage = talus_npu_stage_stream(m.ctx);
 
     for (int32_t base = 0; base < n_hot; base += static_cast<int32_t>(kHotBatch)) {
         const int32_t batch_n = std::min<int32_t>(static_cast<int32_t>(kHotBatch), n_hot - base);
         const uint64_t protect_seq = m.lru_seq;
+        int32_t kid_gu[kHotBatch]{};
         uint32_t km_gu[kHotBatch]{};
         int32_t kid_d[kHotBatch]{};
         uint32_t km_d[kHotBatch]{};
+        int32_t bg_list[kHotBatch]{};
         int32_t bd_list[kHotBatch]{};
+
+        // Resolve kernels & LRU weight BOs for the whole micro-batch before submitting any work.
+        for (int32_t j = 0; j < batch_n; ++j) {
+            const int32_t idx = base + j;
+            const uint32_t cnt = static_cast<uint32_t>(hot_cnts[idx]);
+            kid_gu[j] = m.FindSmallestGe(kNpuK, cnt, &km_gu[j], kNpuN1280);
+            kid_d[j] = m.FindSmallestGe(kNpuK640, cnt, &km_d[j], kNpuN2560);
+            if (kid_gu[j] < 0 || kid_d[j] < 0) return false;
+
+            const uint8_t* blob = hot_blobs[idx];
+            bg_list[j] = m.EnsureLruWeightPair(
+                blob, blob + up_off, gu_type, kShexpCols, kNpuK, kNpuN1280, 80u, protect_seq);
+            bd_list[j] = m.EnsureLruWeightSlice(
+                blob + down_off, d_type, 0, kNpuN2560, kNpuK640, kNpuK640, kNpuN2560, 80u, protect_seq);
+            if (bg_list[j] < 0 || bd_list[j] < 0) return false;
+        }
 
         // 1. Submit micro-batch of hot experts gate+up (GEMM_M_2560_1280) on stage_stream -> NPU
         for (int32_t j = 0; j < batch_n; ++j) {
             const int32_t idx = base + j;
             const uint32_t cnt = static_cast<uint32_t>(hot_cnts[idx]);
-            const int32_t kid_gu = m.FindSmallestGe(kNpuK, cnt, &km_gu[j], kNpuN1280);
-            kid_d[j] = m.FindSmallestGe(kNpuK640, cnt, &km_d[j], kNpuN2560);
-            if (kid_gu < 0 || kid_d[j] < 0) return false;
-
-            const uint8_t* blob = hot_blobs[idx];
-            const int32_t bg = m.EnsureLruWeightPair(
-                blob, blob + up_off, gu_type, kShexpCols, kNpuK, kNpuN1280, 80u, protect_seq);
-            const int32_t bd = m.EnsureLruWeightSlice(
-                blob + down_off, d_type, 0, kNpuN2560, kNpuK640, kNpuK640, kNpuN2560, 80u, protect_seq);
-            if (bg < 0 || bd < 0) return false;
-            bd_list[j] = bd;
-
             const int32_t aid = m.hot_a_gu[static_cast<size_t>(j)];
             const int32_t cid = m.hot_c_gu[static_cast<size_t>(j)];
             talus_npu_encode_activations_f16_indexed(
                 mixed_h, kNpuK, src_dev + hot_offs[idx], km_gu[j], cnt, kNpuK, 0, kNpuK,
                 talus_npu_device_ptr(m.ctx, aid), stage);
-            if (talus_npu_submit_kernel(m.ctx, kid_gu, stage, aid, &bg, &cid, 1) == 0) {
+            if (talus_npu_submit_kernel(m.ctx, kid_gu[j], stage, aid, &bg_list[j], &cid, 1) == 0) {
+                if (j > 0) (void)talus_npu_wait(m.ctx, stage);
                 return false;
             }
         }
@@ -2034,6 +2070,7 @@ bool PrefillNpu::RunHotMoe(
                 hf16, kShexpCols, km_d[j], cnt, kNpuK640, 0, kNpuK640,
                 talus_npu_device_ptr(m.ctx, aid_d), stage);
             if (talus_npu_submit_kernel(m.ctx, kid_d[j], stage, aid_d, &bd_list[j], &cid_d, 1) == 0) {
+                if (j > 0) (void)talus_npu_wait(m.ctx, stage);
                 return false;
             }
         }
