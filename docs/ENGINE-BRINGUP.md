@@ -178,14 +178,15 @@ outlives its incident, promote it into one of those.
     re-shaping "by the meta shape" and transposing fabricates a cos≈0.02
     embedding-garbage verdict for every token.  Cross-check orientation
     against a known HF row before believing any dequantized-table claim.
-16. **A parity debug path needs its own parity proof before it may
-    instrument anything.**  `TALUS_GEMMA4_HOST_ATTN` claims FP32-oracle
-    attention yet diverges from the GPU kernel on single-token prefills,
-    where softmax over one key is the constant one — at t=1 the only
-    degrees of freedom are operand selection (V-pool choice, head
-    layout), so the disagreement indicts the oracle's own wiring and
-    every number measured through it is fiction until it is validated
-    against the kernel it exists to check.
+16. **Host-dereferenced device memory needs sync brackets on xnack parts.**
+    `TALUS_GEMMA4_HOST_ATTN` computed correct FP32 attention yet its every
+    measurement was fiction: at t=1 the GPU and oracle streams diverged at
+    cos 0.12–0.61 across every layer until two `hipDeviceSynchronize` calls
+    bracketed the oracle's pool reads and its h2d publish — then bit-exact.
+    `hipMemcpy` to the null stream is in-order for *kernels*, but the host's
+    own reads of device-written buffers (and the debug echo of `o` as zeros
+    minutes before the o-projection consumed real values) can hit stale
+    caches.  Any read-side oracle over device buffers must sync in *and* out.
 
 ## gemma4 quick facts (this tree)
 
@@ -293,6 +294,48 @@ ids clustering inside the reference's neighborhood — the difference between
 
 ## Journal entries
 
+### 2026-12-06 (night) — gemma4: the Q8_K_XL file is no cure; "Q8_K_XL" is BF16; and three instruments were caught lying
+
+- **The acceptance A/B landed flat**: serving the "Q8_K_XL" companion file
+  through the engine reproduces the salad (`The difference between the
+  systemd-tims-!{}}`) where the HF q4-patch oracle generates verbatim
+  clean.  Raising checkpoint precision buys nothing until the engine's
+  own arithmetic closes its gap — the phase-1 blocker is confirmed to
+  be activation-precision in the MMvQ projections, exactly as the
+  host-attn parity sweep (bit-exact after pitfall 16's sync brackets,
+  attribution deltas within ±0.01 on every row) had exonerated
+  attention.
+- **The "Q8_K_XL" file carries block 29 as BF16**, not Q8_K: all eight
+  type-tagged tensors are exactly 2 B/elem, statistically clean under
+  BF16 read-out (std ≈ 0.03).  GGML wire 30 is *contested* between
+  BF16 (classical) and Q8_K (llama.cpp-current); a file-level "resolve
+  by geometry" retag mis-fires on such mixed exports (a genuine
+  Q8_K-shaped carrier flipped the whole file's honest BF16s), so the
+  resolution went per-tensor into the gemma4 loader instead: BF16 rows
+  requantize host-side to Q8_0 — the format every MMvQ lane already
+  runs and the file's own projections ride in.
+- **Pitfall 17 — build.sh hides ninja failures behind exit 0**: two
+  "successful" rebuilds of `libtalus_kernels.so` carried a dead
+  subcommand and relinked stale objects; the tell was a
+  `strings libtalus_kernels.so | grep -c <new-literal>` of zero.
+  Grep the log for `error:` (English locale), never trust the tail.
+- **Pitfall 18 — cargo can report `Finished` while skipping your
+  crate**; the counter-test is `Compiling` line counts after an
+  explicit `touch`.  The stale-binary demon has now claimed a full
+  evening three separate times (pitfall 4's progeny).
+- **Pitfall 19 — zero-copy upload is a *pointer***: on the unified
+  APU the registered mapping makes file bytes device-readable at their
+  host virtual address, so any host-side *conversion* at the upload
+  boundary that leaves a heap cow in the slice gets its cow pointer
+  handed to the kernels as device memory — an "illegal memory access"
+  whose faulting VA decodes to your own allocation.  Converted tensors
+  must force the copy arm.
+- Kernel-side for the eventual real Q8_K file: `tk_ggml_type()` now
+  translates TK-enum→GGML at every strata::kernels boundary (they
+  diverge from 10 up — TK's Q8_K/Q2_K share 10/15 the other way), and
+  the ids-lane gate admits Q8_K onto the `IqTraits<10>` arm.  Untested
+  in anger: no actual Q8_K-coded checkpoint exists on this box yet.
+
 ### 2026-12-05 (evening) — gemma4: the q4patch run killed production qwen4; quant-map audit says the residual is engine arithmetic, and the host-attn debug path is itself broken
 
 - **The incident**: `/tmp/opencode/hf_q4patch.py` (49 GiB bf16 model +
@@ -317,15 +360,16 @@ ids clustering inside the reference's neighborhood — the difference between
   and its fix is a
   precision knob (bf16 activations into MMvQ), a bandwidth dial on the
   APU's hottest path.
-- **The `TALUS_GEMMA4_HOST_ATTN` debug path is broken, undiagnosed**: on
-  single-token prefills — where softmax over one key is the constant 1
-  and any attention must return the V row — it diverges from its own GPU
-  kernel (0.77 vs 0.98 against the oracle at row 0).  At t=1 the only
-  degrees of freedom are operand selection (V-pool choice, head layout),
-  so every attribution measured through it (this session's host-attn
-  table) is fiction.  Generalizes the session's lesson: a bring-up
-  *parity* path is a second implementation and needs its own parity
-  proof before it may serve as an instrument.
+- **The `TALUS_GEMMA4_HOST_ATTN` debug path was fiction — and repaired.**
+  It diverged from its own GPU kernel on single-token prefills (cos
+  0.12–0.61, every layer), where softmax over one key is the constant one
+  and only operand selection could differ.  The indictment was not the
+  oracle's arithmetic but xnack host reads: bracketing its pool reads and
+  h2d publish with device syncs made GPU and oracle bit-exact (pitfall
+  16).  Generalizes the session's lesson: a bring-up *parity* path is a
+  second implementation and needs its own parity proof before it may
+  serve as an instrument — and the instrument's numbers (this session's
+  host-attn attribution table) inherit every invisible race.
 - Acceptance enqueued (gated, unattended): q4-patched HF **greedy
   generation** on both served prompts — coherent q4 greedy ⇒ the salad
   is the engine's numerics to win; q4 greedy salad ⇒ the checkpoint
