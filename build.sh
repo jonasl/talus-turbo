@@ -41,12 +41,16 @@ if [ -f "$BUILD/CMakeCache.txt" ]; then
     rm -rf "$BUILD/CMakeCache.txt" "$BUILD/CMakeFiles"
   fi
 fi
+GEO_FLAG=""
+if [ -n "${STRATA_GEOMETRY:-}" ] && [ "$STRATA_GEOMETRY" != "flash_next" ]; then
+  GEO_FLAG="-DSTRATA_GEOMETRY=$STRATA_GEOMETRY"
+fi
 cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_PREFILL_MMQ=ON -DSTRATA_MMQ_KQUANTS=ON \
   -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DGPU_TARGETS=gfx1151 -DAMDGPU_TARGETS=gfx1151 \
   -DCMAKE_HIP_COMPILER=$CXX_HIP -DCMAKE_HIP_COMPILER_ROCM_ROOT=$SDK \
   "-DCMAKE_PREFIX_PATH=$SDK;$SDK/lib/rocm_sysdeps;$SDK/lib/llvm" \
-  "-DCMAKE_HIP_FLAGS=$HIPFLAGS" ${CMAKE_EXTRA:-}
+  "-DCMAKE_HIP_FLAGS=$HIPFLAGS" ${GEO_FLAG} ${CMAKE_EXTRA:-}
 # Content check (tools/src-manifest.sh): a source edited since the last build is rebuilt even when an object looks newer
 # than it by mtime (an object compiled on a build VM from content edited meanwhile on the dev host came back with the later mtime).
 if [ "${STALE_CHECK:-1}" != 0 ]; then

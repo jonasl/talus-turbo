@@ -22,6 +22,7 @@
 // Copyright (c) 2026 nsbradley88
 // SPDX-License-Identifier: MIT
 #include <hip/hip_runtime.h>
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/variant_trace.hpp"   // S1
 #include <hip/hip_fp16.h>
 
@@ -46,6 +47,8 @@ namespace {
 constexpr int AB = 80;     // the native activation unit: 64 int8 codes, then {d0, d1, s0, s1}
 constexpr int TR = 64;     // fused::group's tile rows (kTileRows)
 constexpr int WROWS = 256; // weight rows per work item
+constexpr int W16_EMBD = strata::core::kCompiledGeometry.n_embd;
+constexpr int W16_FF = strata::core::kCompiledGeometry.n_ff;
 constexpr int ASTR = 72;   // bf16 per staged activation row (64 + 8: 144-byte rows, conflict-free 16-lane reads)
 constexpr int T_IQ3_S = GGML_TYPE_IQ3_S, T_IQ4_NL = GGML_TYPE_IQ4_NL, T_IQ2_S = GGML_TYPE_IQ2_S, T_IQ2_XXS = GGML_TYPE_IQ2_XXS,
               T_IQ3_XXS = GGML_TYPE_IQ3_XXS;
@@ -540,10 +543,10 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
                                                   uint8_t* __restrict__ out, float* __restrict__ dm, const MqArgs mq) {
 #if W16_DEV
     using F = Fmt<WT>;
-    const int K = MQ ? mq.k : (GU ? 2560 : 640);
+    const int K = MQ ? mq.k : (GU ? W16_EMBD : W16_FF);
     const int NST = K / 64;                     // stages
     const int NG = NST / F::GS;                 // groups
-    constexpr int NFB = GU ? 640 / (WROWS / 2) : 2560 / WROWS;   // (native) weight blocks per row tile
+    constexpr int NFB = GU ? W16_FF / (WROWS / 2) : W16_EMBD / WROWS;   // (native) weight blocks per row tile
     constexpr int BT = BM / 16;                 // token tiles
     const int ACT_LD = (K / 64) * AB;           // (native) bytes per activation row
     constexpr int UPT = BM * 4 / 256;           // 16-value staging units per thread (1 or 2)
@@ -660,7 +663,7 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
             const uint8_t* blob = b.blob[e - b.e0];
             const uint32_t mis = (uint32_t) ((uintptr_t) blob & 3);
             wr = rsrc((const void*) ((uintptr_t) blob & ~(uintptr_t) 3),
-                      (mis + (uint32_t) (GU ? geo.up_off + 640 * geo.gu_row : geo.down_off + 2560 * geo.d_row) + 3u) & ~3u);
+                      (mis + (uint32_t) (GU ? geo.up_off + W16_FF * geo.gu_row : geo.down_off + W16_EMBD * geo.d_row) + 3u) & ~3u);
             wr2 = wr;
             if constexpr (GU) roff = mis + (uint32_t) (hi ? geo.up_off : 0) + (uint32_t) (fb * (WROWS / 2) + wv * 16 + l16) * (uint32_t) geo.gu_row;
             else roff = mis + (uint32_t) geo.down_off + (uint32_t) (fb * WROWS + lrow) * (uint32_t) geo.d_row;
@@ -1012,7 +1015,7 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
             for (int u = tid; u < BM * 2; u += 256) {
                 const int r = u >> 1, hu = u & 1;
                 if (r >= nrows) continue;
-                uint8_t* o = out + (size_t) (row0 + r) * (10 * AB) + (size_t) (2 * fb + hu) * AB;
+                uint8_t* o = out + (size_t) (row0 + r) * ((W16_FF / 64) * AB) + (size_t) (2 * fb + hu) * AB;
                 const uint4* sq = (const uint4*) &hq[r][64 * hu];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) ((uint4*) o)[j] = sq[j];
@@ -1036,7 +1039,7 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
                         // STRATA_PF_DM16 (upstream 6e31946cb): the down rows go out as FP16 (saturated at +-65504,
                         // 2,560 halves a row, the same offsets in half units) for moe_combine16 - half the bytes
                         // written here and read there
-                        _Float16* d16 = (_Float16*) dm + (size_t) (row0 + r) * 2560 + fb * WROWS + wv * 32 + 16 * a + hi;
+                        _Float16* d16 = (_Float16*) dm + (size_t) (row0 + r) * W16_EMBD + fb * WROWS + wv * 32 + 16 * a + hi;
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             const float v = acc[a][t][i];
@@ -1045,7 +1048,7 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
                         continue;
                     }
                     float* d = MQ ? mq.dst + (int64_t) (mq.ids ? mq.ids[row0 + r] : row0 + r) * mq.ldd + fb * WROWS + wv * 32 + 16 * a + hi
-                                  : dm + (size_t) (row0 + r) * 2560 + fb * WROWS + wv * 32 + 16 * a + hi;
+                                  : dm + (size_t) (row0 + r) * W16_EMBD + fb * WROWS + wv * 32 + 16 * a + hi;
 #pragma unroll
                     for (int i = 0; i < 8; ++i) d[2 * i] = acc[a][t][i];
                 }
@@ -1117,7 +1120,8 @@ bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64
     // 64-row items keep 2 blocks per CU on the persistent grid)
     auto grid = [&](int bm) {
         const int per = env_per > 0 ? env_per : bm == 128 ? tu.pf_w16_blocks128 : tu.pf_w16_blocks;
-        return (unsigned) std::min<int64_t>(tiles * 10, per > 0 ? (int64_t) sms() * per : tiles * 10);
+        constexpr int64_t kMaxNfb = W16_EMBD / WROWS;
+        return (unsigned) std::min<int64_t>(tiles * kMaxNfb, per > 0 ? (int64_t) sms() * per : tiles * kMaxNfb);
     };
     const unsigned g_gu = grid(bm_gu), g_d = grid(bm_d);
     // STRATA_PF_W16_BF16=1: bf16 operands (8-bit mantissa) instead of fp16 (11-bit, the default for higher mantissa

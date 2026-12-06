@@ -70,7 +70,9 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
+        // In-file MTP block is file layout, not a kernel shape, for shapes that declare one (q4_lite):
+        // both the raw 41-block GGUF and the split 40-block trunk view run on the same trunk kernels.
+        {"the in-file MTP layers", c.n_mtp_layers > 0 ? c.n_mtp_layers : g.n_mtp_layers, c.n_mtp_layers},
     };
     for (const F& f : fields)
         if (f.got != f.want) {

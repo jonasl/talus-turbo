@@ -3761,6 +3761,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         }   // qwen4exp-p1: !p1_ple
         ss.ple.consts = strata::kernels::ple_artifact_consts();
+        if (!g.ple_mult.empty() || !g.ple_vocab.empty() || !g.ple_offset.empty()) {
+            std::string perr;
+            if (!strata::kernels::ple_consts_from_arrays(g.ple_mult, g.ple_vocab, g.ple_offset, 0, ss.ple.consts, perr)) {
+                std::fprintf(stderr, "talus generate: %s: PLE hash constants not usable: %s\n",
+                             o.native_preset.c_str(), perr.c_str());
+                return 1;
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;

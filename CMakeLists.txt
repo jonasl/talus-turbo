@@ -13,6 +13,7 @@ cmake_minimum_required(VERSION 3.24)
 # stay Strata's so upstream merges stay cheap; the binaries are renamed at the end of this file.
 project(strata VERSION 0.1.44.1 LANGUAGES CXX)
 set(TALUS_VERSION 0.1.9)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(STRATA_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -1819,6 +1820,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 
   add_library(talus_kernels SHARED ${_talus_kernels_sources})
+  if(STRATA_GEOMETRY STREQUAL "q4_lite")
+    set_target_properties(talus_kernels PROPERTIES OUTPUT_NAME "talus_kernels_q4lite")
+  elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
+    set_target_properties(talus_kernels PROPERTIES OUTPUT_NAME "talus_kernels_${STRATA_GEOMETRY}")
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prefill/qsa_query_rows_test.cpp")
+    add_executable(qsa_query_rows_test tests/prefill/qsa_query_rows_test.cpp)
+    target_include_directories(qsa_query_rows_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
+  endif()
   target_include_directories(talus_kernels
     PUBLIC
       ${CMAKE_CURRENT_SOURCE_DIR}/include

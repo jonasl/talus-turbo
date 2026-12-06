@@ -5,6 +5,7 @@
 // Copyright (c) 2026 nsbradley88
 // SPDX-License-Identifier: MIT
 
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/variant_trace.hpp"   // S1
 #include "talus_kernels.h"
 #if __has_include("strata/kernels/tk_internal.hpp")
@@ -1993,7 +1994,8 @@ extern "C" tk_status tk_prefill_moe_mmq_iq(
     try {
         const int gu_type = static_cast<int>(gu_qtype);
         const int d_type = static_cast<int>(down_qtype);
-        if (n_embd != 2560 || n_ff != 640 || !strata::prefill::fused::native_supported(gu_type, d_type)) {
+        if (n_embd != strata::core::kCompiledGeometry.n_embd || n_ff != strata::core::kCompiledGeometry.n_ff ||
+            !strata::prefill::fused::native_supported(gu_type, d_type)) {
             record_error(ctx, "tk_prefill_moe_mmq_iq: unsupported IQ fused expert format or geometry");
             return TK_ERR_UNSUPPORTED;
         }

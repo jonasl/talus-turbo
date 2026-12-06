@@ -71,7 +71,11 @@ struct CompiledGeometry {
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
-/// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
-inline constexpr CompiledGeometry kCompiledGeometry{};
-
 }  // namespace strata::core
+
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/geometry_selected.hpp"
+#else
+#include "strata/core/geometries/flash_next.hpp"
+#endif
+#include "strata/core/geometry_checks.hpp"

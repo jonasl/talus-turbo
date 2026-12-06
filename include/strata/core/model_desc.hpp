@@ -107,6 +107,9 @@ struct ModelGeometry {
     std::vector<int64_t> ple_layers; ///< `ple.layers`
     int64_t ple_conv_kernel = 0;     ///< `ple.conv_kernel`
     int64_t image_token_id = -1;     ///< `ple.image_token_id`
+    std::vector<uint64_t> ple_mult;   ///< `ple.layer_multipliers` (empty = artifact defaults)
+    std::vector<uint64_t> ple_vocab;  ///< `ple.head_vocab_sizes`
+    std::vector<uint64_t> ple_offset; ///< `ple.head_offsets`
 
     // per-layer attention shapes and other-arch fields: 0 / empty when the arch has none (qwen4exp leaves all unset)
     std::vector<int64_t> n_head_per_layer;   ///< `attention.head_count` as an array; empty = `n_head` on every layer
@@ -234,39 +237,39 @@ inline bool meta_i64s(const GgufFile& m, const std::string& key, std::vector<int
 inline ModelGeometry reference() {
     ModelGeometry g;
     g.arch = caps::kArch;
-    g.n_embd = 2560;
-    g.n_layers = 48;
+    g.n_embd = caps::kEmbd;
+    g.n_layers = caps::kLayers;
     g.qsa_interval = 4;
     for (int64_t l = 0; l < g.n_layers; ++l) g.layer_kind.push_back(l % 4 == 3 ? LayerKind::Qsa : LayerKind::Gdn);
-    g.ssm_state_size = 128;
-    g.ssm_k_heads = 16;
-    g.ssm_v_heads = 48;
-    g.ssm_d_conv = 4;
-    g.ssm_value_dim = 6144;
-    g.ssm_conv_channels = 10240;
-    g.n_head = 24;
-    g.n_head_kv = 2;
-    g.head_dim = 256;
-    g.head_dim_v = 256;
-    g.n_rot = 64;
-    g.idx_q_heads = 4;
-    g.idx_key_dim = 128;
-    g.idx_top_k = 2048;
-    g.idx_block = 4;
+    g.ssm_state_size = caps::kSsmState;
+    g.ssm_k_heads = caps::kSsmKHeads;
+    g.ssm_v_heads = caps::kSsmVHeads;
+    g.ssm_d_conv = caps::kSsmConv;
+    g.ssm_value_dim = caps::kSsmValueDim;
+    g.ssm_conv_channels = caps::kSsmConvChannels;
+    g.n_head = caps::kHead;
+    g.n_head_kv = caps::kHeadKv;
+    g.head_dim = caps::kHeadDim;
+    g.head_dim_v = caps::kHeadDim;
+    g.n_rot = caps::kRot;
+    g.idx_q_heads = caps::kIdxHeads;
+    g.idx_key_dim = caps::kIdxDim;
+    g.idx_top_k = caps::kIdxTopK;
+    g.idx_block = caps::kIdxBlock;
     g.family = strata::ModelFamily::Qwen4Exp;
-    g.rms_eps = (double) 1e-6f;   // the file stores an f32
+    g.rms_eps = (double) caps::kRmsEps;   // the file stores an f32
     g.rope_freq_base = 1e7;
     g.rope_sections[0] = 11; g.rope_sections[1] = 11; g.rope_sections[2] = 10; g.rope_sections[3] = 0;
-    g.hc = 4;
-    g.hc_lr = 320;
-    g.n_expert = 512;
-    g.n_expert_used = 10;
-    g.n_ff = 640;
-    g.n_ff_shexp = 640;
+    g.hc = caps::kHc;
+    g.hc_lr = caps::kHcLr;
+    g.n_expert = caps::kExpertMax;
+    g.n_expert_used = caps::kExpertUsed;
+    g.n_ff = caps::kFf;
+    g.n_ff_shexp = caps::kFf;
     g.n_vocab = 248320;
     g.n_ctx_train = 262144;
-    g.ple_layers = {1};
-    g.ple_conv_kernel = 4;
+    g.ple_layers = {caps::kPleLayer};
+    g.ple_conv_kernel = caps::kPleConv;
     g.image_token_id = 248056;
     return g;
 }
@@ -282,6 +285,10 @@ inline bool describe(const GgufFile& m, ModelGeometry& g, std::string& err) {
     // variants' GGUFs predate a key; their tensors are checked against the result all the same).
     g = reference();
     meta_i64(m, p + "block_count", g.n_layers);
+    if (meta_i64(m, p + "nextn_predict_layers", g.n_mtp_layers) && g.n_mtp_layers > 0 &&
+        g.n_layers > g.n_mtp_layers) {
+        g.n_layers -= g.n_mtp_layers;
+    }
     meta_i64(m, p + "embedding_length", g.n_embd);
     meta_i64(m, p + "expert_count", g.n_expert);
     meta_i64(m, p + "expert_used_count", g.n_expert_used);
@@ -316,6 +323,19 @@ inline bool describe(const GgufFile& m, ModelGeometry& g, std::string& err) {
     if (meta_i64s(m, p + "ple.layers", v)) g.ple_layers = v;
     meta_i64(m, p + "ple.conv_kernel", g.ple_conv_kernel);
     meta_i64(m, p + "ple.image_token_id", g.image_token_id);
+    auto meta_u64s = [&](const std::string& key, std::vector<uint64_t>& dst) {
+        const MetaValue* t = m.get(key);
+        if (t == nullptr || t->type != MetaType::ARRAY || t->items.size() != t->count) return;
+        dst.clear();
+        dst.reserve(t->items.size());
+        for (const MetaValue& e : t->items) {
+            if (!e.is_num()) { dst.clear(); return; }
+            dst.push_back(e.u);
+        }
+    };
+    meta_u64s(p + "ple.layer_multipliers", g.ple_mult);
+    meta_u64s(p + "ple.head_vocab_sizes", g.ple_vocab);
+    meta_u64s(p + "ple.head_offsets", g.ple_offset);
     if (const MetaValue* t = m.get("tokenizer.ggml.tokens"); t != nullptr && t->type == MetaType::ARRAY)
         g.n_vocab = (int64_t) t->count;
 
@@ -329,7 +349,8 @@ inline bool describe(const GgufFile& m, ModelGeometry& g, std::string& err) {
     const bool have_interval = meta_i64(m, p + "full_attention_interval", interval);
     std::vector<int64_t> ratios;
     const bool have_ratios = meta_i64s(m, p + "attention.compress_ratios", ratios) &&
-                             (int64_t) ratios.size() == g.n_layers;
+                             ((int64_t) ratios.size() == g.n_layers ||
+                              (g.n_mtp_layers > 0 && (int64_t) ratios.size() == g.n_layers + g.n_mtp_layers));
     if (have_interval && interval < 1) {
         err = p + "full_attention_interval = " + std::to_string(interval) + " is not an interval";
         return false;

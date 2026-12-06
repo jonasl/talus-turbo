@@ -25,6 +25,7 @@
 #include "strata/arch/qwen4exp_caps.hpp"
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct tk_qwen4exp_r1_ple_vt;   // qwen4exp-r1 (include/talus_qwen4exp_kernels.h)
 
@@ -32,10 +33,10 @@ namespace strata::kernels {
 
 // ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
 inline constexpr int NG_N_EMBD = (int) strata::arch::qwen4exp::kEmbd;   // n_embd
-inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
+inline constexpr int PLE_HEAD_DIM = NG_N_EMBD / PLE_N_HEADS;   // 160 (flash_next) / 128 (q4_lite)
 inline constexpr int PLE_CONV_KERNEL = (int) strata::arch::qwen4exp::kPleConv;   // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
 inline constexpr int NG_HC = (int) strata::arch::qwen4exp::kHc;   // hyper_connection.count
@@ -96,6 +97,12 @@ struct PleConsts {
     uint64_t offset[PLE_N_HEADS];
 };
 PleConsts ple_artifact_consts();
+
+/// Validate and build `PleConsts` from the model GGUF metadata arrays (`<arch>.ple.layer_multipliers`,
+/// `.head_vocab_sizes`, `.head_offsets`). Returns false with `err` on invalid sizes or out-of-range offsets.
+bool ple_consts_from_arrays(const std::vector<uint64_t>& mult, const std::vector<uint64_t>& vocab,
+                            const std::vector<uint64_t>& offset, uint64_t table_rows, PleConsts& out,
+                            std::string& err);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///

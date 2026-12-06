@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "strata/core/geometry.hpp"
 #include "strata/core/small_npu_ops.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/prefill/kernels.hpp"
@@ -25,35 +26,38 @@ namespace {
 
 constexpr uint32_t kNpuMaxTokens = 4096;
 constexpr uint32_t kSmallMaxTokens = 512;
-constexpr uint32_t kNpuK = 2560;
+constexpr uint32_t kNpuK2560 = 2560;
+constexpr uint32_t kNpuK6144 = 6144;
+constexpr uint32_t kNpuK5120 = 5120;
+constexpr uint32_t kNpuK2048 = 2048;
 constexpr uint32_t kNpuK640 = 640;
 constexpr uint32_t kNpuK1152 = 1152;
 constexpr uint32_t kNpuK4352 = 4352;
 constexpr uint32_t kVitFfnCols = 4304;
-constexpr uint32_t kNpuK5120 = 5120;
-constexpr uint32_t kNpuK2048 = 2048;
-constexpr uint32_t kNpuOutK = 6144;
 constexpr uint32_t kNpuN = 1024;
 constexpr uint32_t kNpuN1280 = 1280;
 constexpr uint32_t kNpuN2560 = 2560;
 constexpr uint32_t kHotBatch = 4;
 constexpr uint32_t kHotDefaultMaxTokens = kNpuMaxTokens;
+constexpr uint32_t kNpuK = static_cast<uint32_t>(strata::core::kCompiledGeometry.n_embd);
+constexpr uint32_t kNpuOutK = static_cast<uint32_t>(strata::core::kCompiledGeometry.ssm_value_dim);
 constexpr int64_t kMaxGroups = 4;
 constexpr int64_t kGpuTailThreshold = 384;
-constexpr uint32_t kZCols = 6144;
-constexpr uint32_t kZSlicesMax = 6;
-constexpr uint32_t kQkvCols = 10240;
-constexpr uint32_t kQkvSlicesMax = 10;
+constexpr uint32_t kZCols = static_cast<uint32_t>(strata::core::kCompiledGeometry.ssm_value_dim);
+constexpr uint32_t kZSlicesMax = kZCols / kNpuN;
+constexpr uint32_t kQkvCols = static_cast<uint32_t>(strata::core::kCompiledGeometry.ssm_conv_channels);
+constexpr uint32_t kQkvSlicesMax = kQkvCols / kNpuN;
 constexpr uint32_t kQkvAutoMax = 3;
 constexpr uint32_t kZAutoMax = 3;
 constexpr uint32_t kQAutoMax = 6;
-constexpr uint32_t kQkvPoolOffset = kZSlicesMax;  // C slots [6..15] kept disjoint from GDN Z [0..5]
-constexpr uint32_t kQCols = 12288;
-constexpr uint32_t kQSlicesMax = 12;
-constexpr uint32_t kOutCols = 2560;
-constexpr uint32_t kOutSlicesMax = 2;
+constexpr uint32_t kQkvPoolOffset = kZSlicesMax;  // C slots disjoint from GDN Z
+constexpr uint32_t kQCols =
+    static_cast<uint32_t>(2 * strata::core::kCompiledGeometry.n_head * strata::core::kCompiledGeometry.head_dim);
+constexpr uint32_t kQSlicesMax = kQCols / kNpuN;
+constexpr uint32_t kOutCols = static_cast<uint32_t>(strata::core::kCompiledGeometry.n_embd);
+constexpr uint32_t kOutSlicesMax = kOutCols / kNpuN;
 constexpr uint32_t kPoolSlices = 16;  // >= max(kQSlicesMax, kZSlicesMax + kQkvSlicesMax)
-constexpr uint32_t kShexpCols = 640;
+constexpr uint32_t kShexpCols = static_cast<uint32_t>(strata::core::kCompiledGeometry.n_ff_shexp);
 constexpr size_t kReadyEventPoolSize = 256;
 constexpr size_t kBytesPer8 = 9;
 
@@ -361,14 +365,16 @@ struct PrefillNpu::Impl {
     }
 
     const std::vector<KernelEntry>& KernelsForKN(uint32_t k_dim, uint32_t n_dim) const noexcept {
-        if (k_dim == kNpuK && n_dim == kNpuN1280) return k2560_n1280_kernels;
+        if (k_dim == kNpuK2560 && n_dim == kNpuN1280) return k2560_n1280_kernels;
         if (k_dim == kNpuK640 && n_dim == kNpuN2560) return k640_n2560_kernels;
         if (k_dim == kNpuK1152) return k1152_kernels;
         if (k_dim == kNpuK4352) return k4352_kernels;
-        if (k_dim == kNpuOutK) return k6144_kernels;
+        if (k_dim == kNpuK6144) return k6144_kernels;
         if (k_dim == kNpuK5120) return k5120_kernels;
         if (k_dim == kNpuK2048) return k2048_kernels;
-        return k2560_kernels;
+        if (k_dim == kNpuK2560) return k2560_kernels;
+        static const std::vector<KernelEntry> kEmpty;
+        return kEmpty;
     }
 
     const std::vector<KernelEntry>& KernelsForK(uint32_t k_dim) const noexcept {
@@ -995,7 +1001,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     cfg.insts_path = insts.c_str();
     cfg.kernel_name = kname.c_str();
     cfg.tokens = kNpuMaxTokens;
-    cfg.k = kNpuK;
+    cfg.k = kNpuK2560;
     cfg.n = kNpuN;
 
     char buf[512] = {};
@@ -1013,7 +1019,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     m.ctx = ctx;
     m.npu_dir = dir;
     m.multi_kernel = use_multi;
-    m.k2560_kernels.push_back(KernelEntry{kNpuMaxTokens, kNpuK, 0});
+    m.k2560_kernels.push_back(KernelEntry{kNpuMaxTokens, kNpuK2560, 0});
 
     if (use_multi) {
         constexpr std::array<uint32_t, 6> kExtraM2560 = {2048, 1024, 512, 256, 128, 64};
@@ -1022,9 +1028,9 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
             std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_2560_1024", mm);
             std::snprintf(ibuf, sizeof(ibuf), "%s/insts_%ux2560x1024.bin", dir.c_str(), mm);
             if (FileExists(ibuf)) {
-                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuK, kNpuN, ebuf, sizeof(ebuf));
+                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuK2560, kNpuN, ebuf, sizeof(ebuf));
                 if (kid >= 0) {
-                    m.k2560_kernels.push_back(KernelEntry{mm, kNpuK, kid});
+                    m.k2560_kernels.push_back(KernelEntry{mm, kNpuK2560, kid});
                 } else {
                     std::fprintf(stderr, "talus npu: skipping %s (%s)\n", kbuf, ebuf);
                 }
@@ -1036,11 +1042,11 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
             std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_6144_1024", mm);
             std::snprintf(ibuf, sizeof(ibuf), "%s/insts_%ux6144x1024.bin", dir.c_str(), mm);
             if (FileExists(ibuf)) {
-                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuOutK, kNpuN, ebuf, sizeof(ebuf));
+                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuK6144, kNpuN, ebuf, sizeof(ebuf));
                 if (kid >= 0) {
-                    m.k6144_kernels.push_back(KernelEntry{mm, kNpuOutK, kid});
+                    m.k6144_kernels.push_back(KernelEntry{mm, kNpuK6144, kid});
                     m.has_k6144 = true;
-                    m.max_k = std::max(m.max_k, kNpuOutK);
+                    m.max_k = std::max(m.max_k, kNpuK6144);
                 } else {
                     std::fprintf(stderr, "talus npu: skipping %s (%s)\n", kbuf, ebuf);
                 }
@@ -1082,9 +1088,9 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
             std::snprintf(kbuf, sizeof(kbuf), "GEMM_%u_2560_1280", mm);
             std::snprintf(ibuf, sizeof(ibuf), "%s/insts_%ux2560x1280.bin", dir.c_str(), mm);
             if (FileExists(ibuf)) {
-                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuK, kNpuN1280, ebuf, sizeof(ebuf));
+                int32_t kid = talus_npu_register_kernel(ctx, kbuf, ibuf, mm, kNpuK2560, kNpuN1280, ebuf, sizeof(ebuf));
                 if (kid >= 0) {
-                    m.k2560_n1280_kernels.push_back(KernelEntry{mm, kNpuK, kid});
+                    m.k2560_n1280_kernels.push_back(KernelEntry{mm, kNpuK2560, kid});
                     m.has_n1280 = true;
                 } else {
                     std::fprintf(stderr, "talus npu: skipping %s (%s)\n", kbuf, ebuf);
