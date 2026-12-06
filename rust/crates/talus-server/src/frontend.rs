@@ -1498,6 +1498,67 @@ pub fn parse_truncated_tool_call(body: &str, schemas: Option<&[JsonValue]>) -> O
     parse_tool_call_inner(body, schemas, true)
 }
 
+fn is_valid_tool_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+/// Extract `(tool_name, body_after_open_tag)` for a Qwen XML tool call.
+///
+/// Accepts the standard `<function=NAME>...` opener, and as a bounded fallback inside
+/// `<tool_call>...</tool_call>` accepts `< NAME>` / `<NAME>` (when the model dropped `function=`)
+/// provided `NAME` is a declared tool (whenever `schemas` are given) and the body carries
+/// `<parameter=`, `</function>`, `</NAME>`, or a valid hybrid JSON argument payload.
+fn extract_qwen_xml_header<'a>(
+    trimmed: &'a str,
+    schemas: Option<&[JsonValue]>,
+) -> Option<(&'a str, &'a str, bool)> {
+    if let Some(fn_start) = trimmed.find(FUNC_OPEN) {
+        let after_fn = &trimmed[fn_start + FUNC_OPEN.len()..];
+        if let Some(gt_pos) = after_fn.find('>') {
+            return Some((after_fn[..gt_pos].trim(), &after_fn[gt_pos + 1..], false));
+        }
+    }
+    let after_lt = trimmed.strip_prefix('<')?;
+    let gt_pos = after_lt.find('>')?;
+    let name = after_lt[..gt_pos].trim();
+    if !is_valid_tool_ident(name)
+        || matches!(
+            name,
+            "function"
+                | "parameter"
+                | "tool_call"
+                | "tool_response"
+                | "think"
+                | "arg_key"
+                | "arg_value"
+        )
+    {
+        return None;
+    }
+    if let Some(ts) = schemas {
+        if !ts.iter().any(|t| t.get_str("name") == Some(name)) {
+            return None;
+        }
+    }
+    let rest = &after_lt[gt_pos + 1..];
+    let has_xml_marker = rest.contains(FUNC_CLOSE)
+        || rest.contains(PARA_OPEN)
+        || rest.contains(&format!("</{name}>"));
+    if !has_xml_marker {
+        let props = schemas.and_then(|ts| {
+            ts.iter()
+                .find(|t| t.get_str("name") == Some(name))
+                .and_then(|t| t.get("parameters"))
+                .and_then(|p| p.get("properties"))
+        });
+        parse_hybrid_json_args(name, rest, schemas, props)?;
+    }
+    Some((name, rest, true))
+}
+
 /// Recover a hybrid `<function=NAME>` body where the model drifted from `<parameter=K>V</parameter>`
 /// into a JSON-object argument payload such as `{...}`, `({...})`, `NAME({...})`, or `< NAME({...})`.
 ///
@@ -1510,11 +1571,7 @@ fn parse_hybrid_json_args(
     schemas: Option<&[JsonValue]>,
     props: Option<&JsonValue>,
 ) -> Option<JsonValue> {
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
-    {
+    if !is_valid_tool_ident(name) {
         return None;
     }
     if let Some(ts) = schemas {
@@ -1582,44 +1639,26 @@ fn parse_tool_call_inner(
             .and_then(|p| p.get("properties"))
     };
 
-    // 1. Qwen XML: <function=NAME>...</function>
-    if let Some(fn_start) = trimmed.find(FUNC_OPEN) {
-        let after_fn = &trimmed[fn_start + FUNC_OPEN.len()..];
-        if let Some(gt_pos) = after_fn.find('>') {
-            let name = after_fn[..gt_pos].trim().to_string();
-            let rest = &after_fn[gt_pos + 1..];
-            let props = get_schema_props(&name);
-            // On a truncated call with no function closer, the open body runs to the end of
-            // the text. A call may legitimately carry no parameters at all:
-            // `<function=get_cwd>` awaiting its closer is a whole call, not a parse failure.
-            let end_pos = if let Some(p) = rest.rfind(FUNC_CLOSE) {
-                p
-            } else {
-                if !rest.contains(PARA_OPEN) {
-                    if let Some(args) = parse_hybrid_json_args(&name, rest, schemas, props) {
-                        return Some(ToolCall {
-                            id: format!("call_{}", next_hex_id(24)),
-                            name,
-                            arguments: args,
-                        });
-                    }
-                }
-                if truncated {
-                    // On a truncated call the open body runs to the end of the text. A
-                    // parameter may have opened and lost its closer, but prose after a
-                    // bare name means the call was an example, not a call being decoded.
-                    if !rest.contains(PARA_OPEN) && !rest.chars().all(|c| matches!(c, '\n' | '\r'))
-                    {
-                        return None;
-                    }
-                    rest.len()
-                } else {
-                    return None;
-                }
-            };
-            let inner = &rest[..end_pos];
-            if !inner.contains(PARA_OPEN) && !inner.trim().is_empty() {
-                if let Some(args) = parse_hybrid_json_args(&name, inner, schemas, props) {
+    // 1. Qwen XML: <function=NAME>...</function> (plus bounded < NAME> recovery inside <tool_call>)
+    if let Some((raw_name, rest, recovered_header)) = extract_qwen_xml_header(trimmed, schemas) {
+        let name = raw_name.to_string();
+        let props = get_schema_props(&name);
+        let alt_close = if recovered_header {
+            Some(format!("</{name}>"))
+        } else {
+            None
+        };
+        // On a truncated call with no function closer, the open body runs to the end of
+        // the text. A call may legitimately carry no parameters at all:
+        // `<function=get_cwd>` awaiting its closer is a whole call, not a parse failure.
+        let end_pos = if let Some(p) = rest
+            .rfind(FUNC_CLOSE)
+            .or_else(|| alt_close.as_deref().and_then(|c| rest.rfind(c)))
+        {
+            p
+        } else {
+            if !rest.contains(PARA_OPEN) {
+                if let Some(args) = parse_hybrid_json_args(&name, rest, schemas, props) {
                     return Some(ToolCall {
                         id: format!("call_{}", next_hex_id(24)),
                         name,
@@ -1627,45 +1666,66 @@ fn parse_tool_call_inner(
                     });
                 }
             }
-            let mut args = ArgsBuilder::default();
-            let mut cursor = inner;
-            while let Some(p_start) = cursor.find(PARA_OPEN) {
-                let after_p = &cursor[p_start + "<parameter=".len()..];
-                let Some(p_gt) = after_p.find('>') else {
-                    break;
-                };
-                let key = after_p[..p_gt].trim().to_string();
-                let val_rest = &after_p[p_gt + 1..];
-                // On a truncated call the open value runs to the end of the text.
-                let p_end = match val_rest.find(PARA_CLOSE) {
-                    Some(q) => q,
-                    None if truncated => val_rest.len(),
-                    None => break,
-                };
-                let mut raw_val = &val_rest[..p_end];
-                if let Some(s) = raw_val.strip_prefix("\r\n") {
-                    raw_val = s;
-                } else if let Some(s) = raw_val.strip_prefix('\n') {
-                    raw_val = s;
+            if truncated {
+                // On a truncated call the open body runs to the end of the text. A
+                // parameter may have opened and lost its closer, but prose after a
+                // bare name means the call was an example, not a call being decoded.
+                if !rest.contains(PARA_OPEN) && !rest.chars().all(|c| matches!(c, '\n' | '\r')) {
+                    return None;
                 }
-                if let Some(s) = raw_val.strip_suffix("\r\n") {
-                    raw_val = s;
-                } else if let Some(s) = raw_val.strip_suffix('\n') {
-                    raw_val = s;
-                }
-                let prop_schema = props.and_then(|p| p.get(&key));
-                args.insert(key, coerce_param_value(raw_val, prop_schema));
-                let Some(rem) = val_rest.get(p_end + PARA_CLOSE.len()..) else {
-                    break;
-                };
-                cursor = rem;
+                rest.len()
+            } else {
+                return None;
             }
-            return Some(ToolCall {
-                id: format!("call_{}", next_hex_id(24)),
-                name,
-                arguments: args.finish(),
-            });
+        };
+        let inner = &rest[..end_pos];
+        if !inner.contains(PARA_OPEN) && !inner.trim().is_empty() {
+            if let Some(args) = parse_hybrid_json_args(&name, inner, schemas, props) {
+                return Some(ToolCall {
+                    id: format!("call_{}", next_hex_id(24)),
+                    name,
+                    arguments: args,
+                });
+            }
         }
+        let mut args = ArgsBuilder::default();
+        let mut cursor = inner;
+        while let Some(p_start) = cursor.find(PARA_OPEN) {
+            let after_p = &cursor[p_start + "<parameter=".len()..];
+            let Some(p_gt) = after_p.find('>') else {
+                break;
+            };
+            let key = after_p[..p_gt].trim().to_string();
+            let val_rest = &after_p[p_gt + 1..];
+            // On a truncated call the open value runs to the end of the text.
+            let p_end = match val_rest.find(PARA_CLOSE) {
+                Some(q) => q,
+                None if truncated => val_rest.len(),
+                None => break,
+            };
+            let mut raw_val = &val_rest[..p_end];
+            if let Some(s) = raw_val.strip_prefix("\r\n") {
+                raw_val = s;
+            } else if let Some(s) = raw_val.strip_prefix('\n') {
+                raw_val = s;
+            }
+            if let Some(s) = raw_val.strip_suffix("\r\n") {
+                raw_val = s;
+            } else if let Some(s) = raw_val.strip_suffix('\n') {
+                raw_val = s;
+            }
+            let prop_schema = props.and_then(|p| p.get(&key));
+            args.insert(key, coerce_param_value(raw_val, prop_schema));
+            let Some(rem) = val_rest.get(p_end + PARA_CLOSE.len()..) else {
+                break;
+            };
+            cursor = rem;
+        }
+        return Some(ToolCall {
+            id: format!("call_{}", next_hex_id(24)),
+            name,
+            arguments: args.finish(),
+        });
     }
 
     // 2. GLM <arg_key>: NAME<arg_key>K</arg_key><arg_value>V</arg_value>
@@ -3820,5 +3880,76 @@ mod thinking_call_tests {
         assert_eq!(atcs[1].get_str("id"), Some("toolu_2"));
         assert_eq!(amsgs[2].get_str("tool_call_id"), Some("toolu_2"));
         assert_eq!(amsgs[3].get_str("tool_call_id"), Some("toolu_1"));
+    }
+
+    #[test]
+    fn dropped_function_prefix_tag_recovers_inside_tool_call() {
+        let tools = JsonValue::parse(
+            r#"[{"name":"read","parameters":{"type":"object","properties":{"limit":{"type":"integer"},"offset":{"type":"integer"},"path":{"type":"string"}}}}]"#,
+        )
+        .unwrap();
+        let schemas = tools.as_array().unwrap().to_vec();
+
+        // Exact leaked payload from OpenCode on Qwen4: `< read>` instead of `<function=read>`.
+        let leaked = "<tool_call>\n< read>\n<parameter=limit>\n60\n</parameter>\n<parameter=offset>\n634\n</parameter>\n<parameter=path>\n/home/jlo/src/talus-turbo-gemma4/rust/crates/talus-model/src/gemma4/weights.rs\n</parameter>\n</function>\n</tool_call>";
+        let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+            .with_tight_recovery(true);
+        let mut evs = p.feed(leaked);
+        evs.extend(p.finish());
+        let calls: Vec<&ToolCall> = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::ToolCall)
+            .map(|e| e.call.as_ref().unwrap())
+            .collect();
+        let content: String = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::Content)
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert!(content.is_empty(), "unexpected leaked content {content:?}");
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments.get_i64("limit"), Some(60));
+        assert_eq!(calls[0].arguments.get_i64("offset"), Some(634));
+        assert_eq!(
+            calls[0].arguments.get_str("path"),
+            Some("/home/jlo/src/talus-turbo-gemma4/rust/crates/talus-model/src/gemma4/weights.rs")
+        );
+
+        // Also supports matching </NAME> closer and hybrid JSON args under < NAME>.
+        for ok in [
+            "<tool_call>\n<read>\n<parameter=path>\nfoo.rs\n</parameter>\n</read>\n</tool_call>",
+            "<tool_call>\n< read>{\"path\": \"foo.rs\", \"limit\": 20}\n</tool_call>",
+        ] {
+            let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+                .with_tight_recovery(true);
+            let mut evs = p.feed(ok);
+            evs.extend(p.finish());
+            let calls: Vec<&ToolCall> = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::ToolCall)
+                .map(|e| e.call.as_ref().unwrap())
+                .collect();
+            assert_eq!(calls.len(), 1, "expected 1 call for {ok:?}");
+            assert_eq!(calls[0].name, "read");
+            assert_eq!(calls[0].arguments.get_str("path"), Some("foo.rs"));
+        }
+
+        // Strict rejections: undeclared tool, prose without markers, and bare `< read>` outside <tool_call>.
+        assert!(parse_tool_call(
+            "< unknown>\n<parameter=x>\n1\n</parameter>\n</function>",
+            Some(&schemas)
+        )
+        .is_none());
+        assert!(parse_tool_call("< read>just prose", Some(&schemas)).is_none());
+        let bare = "< read>\n<parameter=path>\nfoo.rs\n</parameter>\n</function>";
+        let mut p =
+            OutputParser::new(false, Some(schemas), true, true, true).with_tight_recovery(true);
+        let mut evs = p.feed(bare);
+        evs.extend(p.finish());
+        assert!(
+            evs.iter().all(|e| e.kind != EventKind::ToolCall),
+            "bare `< read>` without <tool_call> must remain plain text"
+        );
     }
 }
