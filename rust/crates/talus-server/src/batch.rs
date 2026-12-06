@@ -2027,7 +2027,7 @@ mod tests {
             feeder.push("BPP 1 9 10 20.0 450.0");
             feeder.push("BPT 1 77");
             feeder.push("BPDONE 1 10 25.0 3.0 length 0 10");
-            feeder.push("BPADMIT 0 0");
+            feeder.push("BPADMIT 1 1");
             feeder.push("BT 1 78");
             feeder.push("BDONE 1 2 stop 5.0");
 
