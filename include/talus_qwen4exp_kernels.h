@@ -1186,6 +1186,7 @@ int tk_qwen4exp_p3_qsa_attn(const void* g, void* ss, int64_t qi, const float* q,
 int tk_qwen4exp_p3_qsa_attn_shared(const void* g, void* ss, int64_t qi, const float* q, const int32_t* sel, const int32_t* steps, int64_t cap, float* scratch, float* attn, int64_t n, void* s);
 int tk_qwen4exp_p3_qsa_gate(const float* attn, const float* qfull, float* out, int rows, int head_dim, int native, const void* g, void* s);
 int tk_qwen4exp_p3_router_top10_multi(const float* logits, int32_t* ids, float* w, int n, void* s);
+int tk_qwen4exp_p3_router_topk_multi(const float* logits, int32_t* ids, float* w, int n_expert, int k, int n, void* s);
 int tk_qwen4exp_p3_moe_route_row(const void* wt, const void* g, void* ss, int64_t layer, int64_t k, const float* x, float* logits, int32_t* ids, float* w, void* s);
 int tk_qwen4exp_p3_resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res, int n_expert, const uint8_t* base, const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, uint32_t* skip, uint32_t ring, uint32_t* plan_err, void* s);
 /* variant: 0 publish, 1 publish_res, 2 publish_value */

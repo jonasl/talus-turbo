@@ -1304,13 +1304,14 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
         // one top-10 over all rows - each row bitwise the single-token call) and combines in one
-        if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
+        const bool fast_router = native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K);
+        if (T > 1 && fast_router) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
-            native_router_top10_multi(logits_, ids_, w_, T, cs);
+            native_router_topk(logits_, ids_, w_, (int) g.n_expert, (int) K, T, cs);
         } else {
         for (int t = 0; t < T; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            if (native_router_enabled() && g.n_expert == 512 && K == 10) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+            if (fast_router) native_router_topk(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, 1, cs);
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         }
@@ -1555,13 +1556,14 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
         if (!shared_expert_native_bf16_enabled()) f32_to_bf16_bulk(mixed_, b_x_bf16_, (int64_t) T * N, cs);
         shared_expert_multi(T, mixed_, b_x_bf16_, nsw, bf16("mlp.shared_expert_gate.weight"), sh_gate_, sh_up_, sh_g_,
                             shared_, N, g.n_ff, cs, nullptr, 2);
-        if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
+        const bool fast_router_b = native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K);
+        if (T > 1 && fast_router_b) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
-            native_router_top10_multi(logits_, ids_, w_, T, cs);
+            native_router_topk(logits_, ids_, w_, (int) g.n_expert, (int) K, T, cs);
         } else {
             for (int t = 0; t < T; ++t) {
                 bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-                if (native_router_enabled() && g.n_expert == 512 && K == 10) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+                if (fast_router_b) native_router_topk(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, 1, cs);
                 else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
         }

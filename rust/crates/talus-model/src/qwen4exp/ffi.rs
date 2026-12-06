@@ -1415,6 +1415,7 @@ p3_fns! {
     qsa_attn_shared: fn(*const c_void, *mut c_void, i64, *const f32, *const i32, *const i32, i64, *mut f32, *mut f32, i64, S) -> c_int;
     qsa_gate: fn(*const f32, *const f32, *mut f32, c_int, c_int, c_int, *const c_void, S) -> c_int;
     router_top10_multi: fn(*const f32, *mut i32, *mut f32, c_int, S) -> c_int;
+    router_topk_multi: fn(*const f32, *mut i32, *mut f32, c_int, c_int, c_int, S) -> c_int;
     moe_route_row: fn(*const c_void, *const c_void, *mut c_void, i64, i64, *const f32, *mut f32, *mut i32, *mut f32, S) -> c_int;
     resident_plan: fn(*const i32, c_int, c_int, *const i32, c_int, *const u8, *const u64, i64, *mut i32, i64, *mut u32, u32, *mut u32, S) -> c_int;
     doorbell_publish: fn(c_int, *const f32, *const i32, *const f32, *const i32, c_int, i64, i64, *mut f32, *mut i32, *mut f32, *mut u32, u32, S) -> c_int;

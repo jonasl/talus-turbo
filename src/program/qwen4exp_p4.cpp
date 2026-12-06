@@ -505,16 +505,17 @@ struct Qwen4expP4Access {
         using namespace strata::kernels;
         const ModelGeometry& g = *m.g_;
         const int64_t N = g.n_embd, K = m.ss_->k;
-        if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
+        const bool fast_router = native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K);
+        if (T > 1 && fast_router) {
             bf16_gemv_fp32_mmvf_multi(m.mixed_, N, m.bf16("mlp.gate.weight"), m.logits_, g.n_expert, (int) N, (int) g.n_expert,
                                       T, cs);
-            native_router_top10_multi(m.logits_, m.ids_, m.w_, T, cs);
+            native_router_topk(m.logits_, m.ids_, m.w_, (int) g.n_expert, (int) K, T, cs);
         } else {
             for (int t = 0; t < T; ++t) {
                 bf16_gemv_fp32_mmvf(m.mixed_ + t * N, m.bf16("mlp.gate.weight"), m.logits_ + t * g.n_expert, (int) N,
                                     (int) g.n_expert, cs);
-                if (native_router_enabled() && g.n_expert == 512 && K == 10)
-                    native_router_top10(m.logits_ + t * g.n_expert, m.ids_ + t * K, m.w_ + t * K, cs);
+                if (fast_router)
+                    native_router_topk(m.logits_ + t * g.n_expert, m.ids_ + t * K, m.w_ + t * K, (int) g.n_expert, (int) K, 1, cs);
                 else
                     router_top10(m.logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, m.ids_ + t * K, m.w_ + t * K, cs);
             }

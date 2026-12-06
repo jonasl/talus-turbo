@@ -2392,7 +2392,8 @@ impl<'a> WindowRecorder<'a> {
             std::ptr::null()
         };
         let mut sg_ready = false;
-        if e.dec_batch && n > 1 && !w.router.is_null() && rt.native_router && ne == 512 && k == 10 {
+        let fast_router = (ne == 512 && k == 10) || (ne == 256 && k == 8);
+        if e.dec_batch && n > 1 && !w.router.is_null() && rt.native_router && fast_router {
             if !w_sgi.is_null() {
                 sg_ready = self.bf16_gemv_aux_wide(
                     xm,
@@ -2413,10 +2414,12 @@ impl<'a> WindowRecorder<'a> {
             }
             ck!(
                 self,
-                (f.router_top10_multi)(
+                (f.router_topk_multi)(
                     pf(v.logits, tb * ne),
                     pf(v.ids, tb * k),
                     pf(v.w, tb * k),
+                    ne as c_int,
+                    k as c_int,
                     n,
                     cs
                 )

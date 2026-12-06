@@ -712,6 +712,9 @@ int tk_qwen4exp_p3_qsa_gate(const float* attn, const float* qfull, float* out, i
 int tk_qwen4exp_p3_router_top10_multi(const float* logits, int32_t* ids, float* w, int n, void* s) {
     P3_TRY(native_router_top10_multi(logits, ids, w, n, s))
 }
+int tk_qwen4exp_p3_router_topk_multi(const float* logits, int32_t* ids, float* w, int n_expert, int k, int n, void* s) {
+    P3_TRY(native_router_topk(logits, ids, w, n_expert, k, n, s))
+}
 int tk_qwen4exp_p3_moe_route_row(const void* wt, const void* g, void* ss, int64_t layer, int64_t k, const float* x,
                                  float* logits, int32_t* ids, float* w, void* s) {
     MoEBuffers mb = SS(ss).moe;

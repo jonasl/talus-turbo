@@ -43,8 +43,8 @@ bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
     if (k < 1 || k > 64) { err = "moe_route: k must be 1..64"; return false; }
     // project_bf16 with native_bf16_projections: the FP32-activation BF16 GEMV
     bf16_gemv_fp32_mmvf(x, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, stream);
-    if (native_router_enabled() && g.n_expert == 512 && k == 10) {
-        try { native_router_top10(b.logits, b.ids, b.weights, stream); }
+    if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) k)) {
+        try { native_router_topk(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, 1, stream); }
         catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
     } else {
         router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
