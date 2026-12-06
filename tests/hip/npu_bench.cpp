@@ -224,11 +224,136 @@ bool TestStagingAndPacking(hipStream_t stream) {
     return true;
 }
 
-bool TestNpuHardware(const std::string& xclbin, const std::string& insts, uint32_t tokens, uint32_t k_dim, uint32_t n_dim, int iters, hipStream_t stream) {
+bool TestNpuShapeParity(
+    const std::string& xclbin,
+    const std::string& insts,
+    const std::string& kernel_name,
+    uint32_t tokens,
+    uint32_t k_dim,
+    uint32_t n_dim,
+    uint32_t tile_n,
+    hipStream_t stream
+) {
     talus_npu_config_t cfg{};
     talus_npu_config_default(&cfg);
     cfg.xclbin_path = xclbin.c_str();
     cfg.insts_path = insts.c_str();
+    cfg.kernel_name = kernel_name.c_str();
+    cfg.tokens = tokens;
+    cfg.k = k_dim;
+    cfg.n = n_dim;
+
+    char err[512] = {};
+    talus_npu_ctx* ctx = nullptr;
+    if (talus_npu_create(&cfg, &ctx, err, sizeof(err)) != 0 || ctx == nullptr) {
+        std::fprintf(stderr, "npu_bench: shape %s create failed: %s\n", kernel_name.c_str(), err);
+        return false;
+    }
+    const int32_t a_id = talus_npu_alloc_buffer(ctx, talus_npu_a_bytes(ctx), err, sizeof(err));
+    const int32_t b_id = talus_npu_alloc_buffer(ctx, talus_npu_b_bytes(ctx), err, sizeof(err));
+    const int32_t c_id = talus_npu_alloc_buffer(ctx, talus_npu_c_bytes(ctx), err, sizeof(err));
+    if (a_id < 0 || b_id < 0 || c_id < 0) {
+        std::fprintf(stderr, "npu_bench: shape %s alloc failed: %s\n", kernel_name.c_str(), err);
+        talus_npu_destroy(ctx);
+        return false;
+    }
+
+    std::vector<__half> h_x(size_t{tokens} * k_dim);
+    std::vector<Q8_0Block> h_w(size_t{n_dim} * (k_dim / 32));
+    for (uint32_t r = 0; r < tokens; ++r) {
+        for (uint32_t c = 0; c < k_dim; ++c) {
+            uint32_t h = (r * 2654435761u) ^ (c * 2246822519u);
+            float v = 0.05f * static_cast<float>(static_cast<int>(h % 13u) - 6) + 0.02f;
+            h_x[size_t{r} * k_dim + c] = __float2half(v);
+        }
+    }
+    for (uint32_t r = 0; r < n_dim; ++r) {
+        for (uint32_t b = 0; b < k_dim / 32; ++b) {
+            h_w[size_t{r} * (k_dim / 32) + b].d = __float2half(0.03125f);
+            for (int i = 0; i < 32; ++i) {
+                uint32_t h = (r * 3266489917u) ^ ((b * 32 + i) * 668265263u);
+                h_w[size_t{r} * (k_dim / 32) + b].qs[i] = static_cast<int8_t>(static_cast<int>(h % 15u) - 7);
+            }
+        }
+    }
+
+    void *d_x = nullptr, *d_w = nullptr;
+    float* d_out = nullptr;
+    (void)hipMalloc(&d_x, h_x.size() * sizeof(__half));
+    (void)hipMalloc(&d_w, h_w.size() * sizeof(Q8_0Block));
+    (void)hipMalloc(&d_out, size_t{tokens} * n_dim * sizeof(float));
+    (void)hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__half), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(Q8_0Block), hipMemcpyHostToDevice);
+
+    if (talus_npu_encode_weights_ggml_tn(
+            8, d_w, k_dim, 0, n_dim, n_dim, k_dim, 0, k_dim,
+            talus_npu_staged_ptr(ctx, b_id), nullptr, tile_n, stream) != 0) {
+        std::fprintf(stderr, "npu_bench: shape %s weight encode failed\n", kernel_name.c_str());
+        (void)hipFree(d_x);
+        (void)hipFree(d_w);
+        (void)hipFree(d_out);
+        talus_npu_destroy(ctx);
+        return false;
+    }
+    (void)hipStreamSynchronize(stream);
+    talus_npu_finalize_weights(ctx, b_id);
+
+    talus_npu_encode_activations_f16(
+        reinterpret_cast<const uint16_t*>(d_x), k_dim, tokens, tokens, k_dim, 0, k_dim,
+        talus_npu_device_ptr(ctx, a_id), stream);
+    if (!talus_npu_submit(ctx, stream, a_id, &b_id, &c_id, 1) ||
+        !talus_npu_wait(ctx, stream)) {
+        std::fprintf(stderr, "npu_bench: shape %s submit/wait failed\n", kernel_name.c_str());
+        (void)hipFree(d_x);
+        (void)hipFree(d_w);
+        (void)hipFree(d_out);
+        talus_npu_destroy(ctx);
+        return false;
+    }
+    talus_npu_decode_output_tn(
+        talus_npu_device_ptr(ctx, c_id), d_out, tokens, tokens, n_dim, n_dim, 0, 0, n_dim, tile_n, stream);
+    (void)hipStreamSynchronize(stream);
+
+    std::vector<float> h_got(size_t{tokens} * n_dim);
+    (void)hipMemcpy(h_got.data(), d_out, h_got.size() * sizeof(float), hipMemcpyDeviceToHost);
+
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    const uint32_t check_rows = std::min<uint32_t>(32, tokens);
+    for (uint32_t r = 0; r < check_rows; ++r) {
+        for (uint32_t c = 0; c < n_dim; ++c) {
+            float ref = 0.0f;
+            for (uint32_t k = 0; k < k_dim; ++k) {
+                const auto& blk = h_w[size_t{c} * (k_dim / 32) + k / 32];
+                ref += __half2float(h_x[size_t{r} * k_dim + k]) *
+                       (__half2float(blk.d) * static_cast<float>(blk.qs[k % 32]));
+            }
+            const float g = h_got[size_t{r} * n_dim + c];
+            dot += double(ref) * double(g);
+            na += double(ref) * double(ref);
+            nb += double(g) * double(g);
+        }
+    }
+    const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+    std::printf("[PASS] NPU %s (tile_n=%u): cos_sim=%.6f\n", kernel_name.c_str(), tile_n, cos_sim);
+    (void)hipFree(d_x);
+    (void)hipFree(d_w);
+    (void)hipFree(d_out);
+    talus_npu_destroy(ctx);
+    return std::isfinite(cos_sim) && cos_sim >= 0.995 && nb >= 1.0;
+}
+
+bool TestNpuHardware(const std::string& xclbin, const std::string& insts, const std::string& kernel_name, uint32_t tokens, uint32_t k_dim, uint32_t n_dim, int iters, hipStream_t stream) {
+    talus_npu_config_t cfg{};
+    talus_npu_config_default(&cfg);
+    cfg.xclbin_path = xclbin.c_str();
+    cfg.insts_path = insts.c_str();
+    if (!kernel_name.empty()) {
+        cfg.kernel_name = kernel_name.c_str();
+    } else if (xclbin.size() >= 12 && xclbin.compare(xclbin.size() - 12, 12, "_aie2p.xclbin") == 0) {
+        static std::string auto_kname;
+        auto_kname = "GEMM_" + std::to_string(tokens) + "_" + std::to_string(k_dim) + "_" + std::to_string(n_dim);
+        cfg.kernel_name = auto_kname.c_str();
+    }
     cfg.tokens = tokens;
     cfg.k = k_dim;
     cfg.n = n_dim;
@@ -564,7 +689,7 @@ bool TestNpuHardware(const std::string& xclbin, const std::string& insts, uint32
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string xclbin, insts;
+    std::string xclbin, insts, kernel_name, npu_dir;
     uint32_t tokens = 4096, k_dim = 2560, n_dim = 1024;
     int iters = 8;
     bool require_npu = false;
@@ -572,6 +697,7 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--xclbin" && i + 1 < argc) xclbin = argv[++i];
         else if (a == "--insts" && i + 1 < argc) insts = argv[++i];
+        else if (a == "--kernel" && i + 1 < argc) kernel_name = argv[++i];
         else if (a == "--tokens" && i + 1 < argc) tokens = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
         else if (a == "--k" && i + 1 < argc) k_dim = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
         else if (a == "--n" && i + 1 < argc) n_dim = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
@@ -581,16 +707,18 @@ int main(int argc, char** argv) {
     if (xclbin.empty() || insts.empty()) {
         const char* dir = std::getenv("TALUS_NPU_DIR");
         if (dir && dir[0]) {
-            std::string multi = std::string(dir) + "/talus_npu_aie2p.xclbin";
-            std::string inst4 = std::string(dir) + "/insts_4096x2560x1024.bin";
+            npu_dir = dir;
+            std::string multi = npu_dir + "/talus_npu_aie2p.xclbin";
+            std::string inst4 = npu_dir + "/insts_4096x2560x1024.bin";
             std::FILE* f = std::fopen(multi.c_str(), "rb");
             if (f) {
                 std::fclose(f);
                 if (xclbin.empty()) xclbin = multi;
                 if (insts.empty()) insts = inst4;
+                if (kernel_name.empty()) kernel_name = "GEMM_4096_2560_1024";
             } else {
-                if (xclbin.empty()) xclbin = std::string(dir) + "/final_4096x2560x1024_128x64x128.xclbin";
-                if (insts.empty()) insts = std::string(dir) + "/insts_4096x2560x1024_128x64x128.txt";
+                if (xclbin.empty()) xclbin = npu_dir + "/final_4096x2560x1024_128x64x128.xclbin";
+                if (insts.empty()) insts = npu_dir + "/insts_4096x2560x1024_128x64x128.txt";
             }
         }
     }
@@ -611,9 +739,42 @@ int main(int argc, char** argv) {
     }
 
     if (!xclbin.empty() && !insts.empty()) {
-        if (!TestNpuHardware(xclbin, insts, tokens, k_dim, n_dim, iters, stream)) {
+        if (!TestNpuHardware(xclbin, insts, kernel_name, tokens, k_dim, n_dim, iters, stream)) {
             (void)hipStreamDestroy(stream);
             return require_npu ? 1 : 0;
+        }
+        if (!npu_dir.empty()) {
+            const std::string llm_xcl = npu_dir + "/talus_npu_aie2p.xclbin";
+            const std::string vit_xcl = npu_dir + "/talus_npu_vit_aie2p.xclbin";
+            auto has_file = [](const std::string& p) {
+                std::FILE* f = std::fopen(p.c_str(), "rb");
+                if (f) { std::fclose(f); return true; }
+                return false;
+            };
+            if (has_file(llm_xcl) && has_file(npu_dir + "/insts_512x2560x1280.bin")) {
+                if (!TestNpuShapeParity(llm_xcl, npu_dir + "/insts_512x2560x1280.bin", "GEMM_512_2560_1280", 512, 2560, 1280, 80, stream)) {
+                    (void)hipStreamDestroy(stream);
+                    return require_npu ? 1 : 0;
+                }
+            }
+            if (has_file(llm_xcl) && has_file(npu_dir + "/insts_512x640x2560.bin")) {
+                if (!TestNpuShapeParity(llm_xcl, npu_dir + "/insts_512x640x2560.bin", "GEMM_512_640_2560", 512, 640, 2560, 80, stream)) {
+                    (void)hipStreamDestroy(stream);
+                    return require_npu ? 1 : 0;
+                }
+            }
+            if (has_file(vit_xcl) && has_file(npu_dir + "/insts_512x1152x1024.bin")) {
+                if (!TestNpuShapeParity(vit_xcl, npu_dir + "/insts_512x1152x1024.bin", "GEMM_512_1152_1024", 512, 1152, 1024, 128, stream)) {
+                    (void)hipStreamDestroy(stream);
+                    return require_npu ? 1 : 0;
+                }
+            }
+            if (has_file(vit_xcl) && has_file(npu_dir + "/insts_512x4352x1024.bin")) {
+                if (!TestNpuShapeParity(vit_xcl, npu_dir + "/insts_512x4352x1024.bin", "GEMM_512_4352_1024", 512, 4352, 1024, 128, stream)) {
+                    (void)hipStreamDestroy(stream);
+                    return require_npu ? 1 : 0;
+                }
+            }
         }
     } else {
         std::printf("[SKIP] NPU hardware test skipped (set TALUS_NPU_DIR or --xclbin/--insts)\n");

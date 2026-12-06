@@ -24,8 +24,8 @@ rm -rf "${WORKDIR}"
 mkdir -p "${WORKDIR}"
 cd "${WORKDIR}"
 
-# Format: "M K N m_tile n_tile rho kernel_id"
-SHAPES=(
+# Primary LLM xclbin (max 32 CUs per XDNA2 hw_context firmware limit).
+LLM_SHAPES=(
   "4096 2560 1024 128 128 4 0x901"
   "2048 2560 1024 128 128 4 0x902"
   "1024 2560 1024 128 128 4 0x903"
@@ -54,16 +54,16 @@ SHAPES=(
   "512  2560 1280 128 80  4 0x944"
   "256  2560 1280 64  80  4 0x945"
   "128  2560 1280 32  80  2 0x946"
-  "64   2560 1280 16  80  1 0x947"
   # Rank 9: K=640, N=2560 (n_tile=80, num_col_tile=4) for Shexp down & Hot-MoE down
   "4096 640  2560 128 80  4 0x951"
   "2048 640  2560 128 80  4 0x952"
   "1024 640  2560 128 80  4 0x953"
   "512  640  2560 128 80  4 0x954"
   "256  640  2560 64  80  4 0x955"
-  "128  640  2560 32  80  2 0x956"
-  "64   640  2560 16  80  1 0x957"
-  # Rank 9: ViT K=1152 (QKV, O, MLP up) & K=4352 (MLP down, 4304 padded to 68*64)
+)
+
+# Secondary ViT xclbin (10 CUs): K=1152 (QKV, O, MLP up) & K=4352 (MLP down, 4304 padded to 68*64)
+VIT_SHAPES=(
   "4096 1152 1024 128 128 4 0x961"
   "2048 1152 1024 128 128 4 0x962"
   "1024 1152 1024 128 128 4 0x963"
@@ -76,49 +76,57 @@ SHAPES=(
   "256  4352 1024 64  128 4 0x975"
 )
 
-CUR_XCLBIN=""
-for idx in "${!SHAPES[@]}"; do
-  read -r M K N MT NT RHO KID <<< "${SHAPES[$idx]}"
-  KNAME="GEMM_${M}_${K}_${N}"
-  OBJ_FILE="${WORKDIR}/mm_bfp_${M}x${K}x${N}_${MT}x64x${NT}_r${RHO}.o"
-  INST_OUT="${SCRIPT_DIR}/insts_${M}x${K}x${N}.bin"
-  TMP_XCL="${WORKDIR}/step_${idx}.xclbin"
-  MLIR_FILE="${WORKDIR}/${KNAME}.mlir"
-  PRJ_DIR="${WORKDIR}/${KNAME}.prj"
+build_xclbin() {
+  local tag="$1"
+  local out_xclbin="$2"
+  shift 2
+  local -a shapes=("$@")
+  local cur_xclbin=""
+  for idx in "${!shapes[@]}"; do
+    read -r M K N MT NT RHO KID <<< "${shapes[$idx]}"
+    local kname="GEMM_${M}_${K}_${N}"
+    local obj_file="${WORKDIR}/mm_bfp_${M}x${K}x${N}_${MT}x64x${NT}_r${RHO}.o"
+    local inst_out="${SCRIPT_DIR}/insts_${M}x${K}x${N}.bin"
+    local tmp_xcl="${WORKDIR}/${tag}_step_${idx}.xclbin"
+    local mlir_file="${WORKDIR}/${kname}.mlir"
+    local prj_dir="${WORKDIR}/${kname}.prj"
 
-  echo "=== [${idx}] Building ${KNAME} (${MT}x64x${NT} rho=${RHO}, kernel_id=${KID}) ==="
-  "${PEANO_DIR}/bin/clang++" -O2 -std=c++20 --target=aie2p-none-unknown-elf \
-    -D__AIE_API_AIE_ADF_HPP__ -DNDEBUG \
-    -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body \
-    -ffunction-sections -fdata-sections -fstack-size-section \
-    -I"${MLIR_AIE_INC}" -I"${MLIR_AIE_INC}/aie_kernels" \
-    -DK_PROBLEMSIZE="${K}" -DM_TILE="${MT}" -DN_TILE="${NT}" -DRHO="${RHO}" \
-    -c "${SCRIPT_DIR}/mm_bfp_atb.cc" -o "${OBJ_FILE}"
+    echo "=== [${tag}:${idx}] Building ${kname} (${MT}x64x${NT} rho=${RHO}, kernel_id=${KID}) ==="
+    "${PEANO_DIR}/bin/clang++" -O2 -std=c++20 --target=aie2p-none-unknown-elf \
+      -D__AIE_API_AIE_ADF_HPP__ -DNDEBUG \
+      -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body \
+      -ffunction-sections -fdata-sections -fstack-size-section \
+      -I"${MLIR_AIE_INC}" -I"${MLIR_AIE_INC}/aie_kernels" \
+      -DK_PROBLEMSIZE="${K}" -DM_TILE="${MT}" -DN_TILE="${NT}" -DRHO="${RHO}" \
+      -c "${SCRIPT_DIR}/mm_bfp_atb.cc" -o "${obj_file}"
 
-  "${VENV}/bin/python" "${SCRIPT_DIR}/n32_core_atb.py" \
-    --dev npu2 -M "${M}" -K "${K}" -N "${N}" -m "${MT}" -k 64 -n "${NT}" --rho "${RHO}" \
-    --emit-mlir > "${MLIR_FILE}"
+    "${VENV}/bin/python" "${SCRIPT_DIR}/n32_core_atb.py" \
+      --dev npu2 -M "${M}" -K "${K}" -N "${N}" -m "${MT}" -k 64 -n "${NT}" --rho "${RHO}" \
+      --emit-mlir > "${mlir_file}"
 
-  XCL_IN_ARGS=()
-  if [[ -n "${CUR_XCLBIN}" ]]; then
-    XCL_IN_ARGS=(--xclbin-input="${CUR_XCLBIN}")
-  fi
+    local -a xcl_in_args=()
+    if [[ -n "${cur_xclbin}" ]]; then
+      xcl_in_args=(--xclbin-input="${cur_xclbin}")
+    fi
 
-  "${VENV}/bin/aiecc" \
-    --peano="${PEANO_DIR}" \
-    --dynamic-objFifos \
-    --tmpdir="${PRJ_DIR}" \
-    --get-xclbin --get-npu-insts \
-    "${XCL_IN_ARGS[@]}" \
-    --xclbin-name="${TMP_XCL}" \
-    --xclbin-kernel-name="${KNAME}" \
-    --xclbin-instance-name="${KNAME}" \
-    --xclbin-kernel-id="${KID}" \
-    --npu-insts-name="${INST_OUT}" \
-    "${MLIR_FILE}"
+    "${VENV}/bin/aiecc" \
+      --peano="${PEANO_DIR}" \
+      --dynamic-objFifos \
+      --tmpdir="${prj_dir}" \
+      --get-xclbin --get-npu-insts \
+      "${xcl_in_args[@]}" \
+      --xclbin-name="${tmp_xcl}" \
+      --xclbin-kernel-name="${kname}" \
+      --xclbin-instance-name="${kname}" \
+      --xclbin-kernel-id="${KID}" \
+      --npu-insts-name="${inst_out}" \
+      "${mlir_file}"
 
-  CUR_XCLBIN="${TMP_XCL}"
-done
+    cur_xclbin="${tmp_xcl}"
+  done
+  cp "${cur_xclbin}" "${out_xclbin}"
+}
 
-cp "${CUR_XCLBIN}" "${SCRIPT_DIR}/talus_npu_aie2p.xclbin"
-ls -lh "${SCRIPT_DIR}/talus_npu_aie2p.xclbin" "${SCRIPT_DIR}"/insts_*x*x*.bin
+build_xclbin "llm" "${SCRIPT_DIR}/talus_npu_aie2p.xclbin" "${LLM_SHAPES[@]}"
+build_xclbin "vit" "${SCRIPT_DIR}/talus_npu_vit_aie2p.xclbin" "${VIT_SHAPES[@]}"
+ls -lh "${SCRIPT_DIR}/talus_npu_aie2p.xclbin" "${SCRIPT_DIR}/talus_npu_vit_aie2p.xclbin" "${SCRIPT_DIR}"/insts_*x*x*.bin
