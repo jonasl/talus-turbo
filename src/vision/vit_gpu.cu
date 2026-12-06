@@ -1295,7 +1295,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
 #if defined(STRATA_VIT_HIP)
     {
         const char* nv = std::getenv("TALUS_NPU_VISION");
-        const bool want_npu = (nv == nullptr || nv[0] != '0');
+        const bool want_npu = (nv != nullptr && nv[0] != '\0' && nv[0] != '0');
         if (want_npu && g_vit_npu_ops.available != nullptr && g_vit_npu_ops.available() &&
             (g.width == 1152 || g.ffn == 4304)) {
             m.npu_on = true;

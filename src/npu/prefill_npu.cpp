@@ -1117,7 +1117,7 @@ PrefillNpu* PrefillNpu::GetOrCreate(std::string* err) {
     m.hot_moe_on = m.has_n1280 && m.has_k640 && EnvInt("TALUS_NPU_HOT_MOE", 1) != 0;
     m.hot_min_rows = std::max(64, EnvInt("TALUS_NPU_HOT_MOE_MIN_ROWS", 192));
     m.hot_max_experts = std::clamp(EnvInt("TALUS_NPU_HOT_MOE_MAX", 12), 1, 64);
-    m.vit_npu_on = m.has_vit && EnvInt("TALUS_NPU_VISION", 1) != 0;
+    m.vit_npu_on = m.has_vit && EnvInt("TALUS_NPU_VISION", 0) != 0;
     const int cache_mib = std::max(128, EnvInt("TALUS_NPU_WEIGHT_CACHE_MIB", 2048));
     m.lru_cap_bytes = static_cast<size_t>(cache_mib) << 20;
     m.auto_tune = EnvInt("TALUS_NPU_AUTO_TUNE", 0) != 0;
@@ -1187,6 +1187,10 @@ bool PrefillNpu::HasSmallKernel(uint32_t m, uint32_t k_dim) const noexcept {
         if (e.m == m) return true;
     }
     return false;
+}
+
+bool PrefillNpu::HasVit() const noexcept {
+    return Available() && impl_->has_vit && impl_->vit_npu_on;
 }
 
 void PrefillNpu::SetContext(const void* wt_ptr) {
@@ -2440,9 +2444,9 @@ struct SmallNpuRegistrar {
         strata_vit::g_vit_npu_ops.available = []() -> bool {
             if (!PrefillNpu::EnabledInEnv()) return false;
             const char* nv = std::getenv("TALUS_NPU_VISION");
-            if (nv && nv[0] == '0') return false;
+            if (!nv || !nv[0] || nv[0] == '0') return false;
             PrefillNpu* npu = PrefillNpu::GetOrCreate(nullptr);
-            return npu != nullptr && npu->HasSmallKernel(512, kNpuK1152);
+            return npu != nullptr && npu->HasVit();
         };
         strata_vit::g_vit_npu_ops.gemm = [](void* stream, const void* w_dev, bool is_bf16,
                                             int out_rows, int in_cols, const void* a_dev,

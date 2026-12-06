@@ -11,13 +11,16 @@
 // largest per-element difference - the upstream accuracy floors (vit_gpu.cu header) in one number.
 #include "vit_geometry.h"
 #include "vit_gpu.h"
+#include "vit_npu_ops.h"
 #include "vit_ref.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <algorithm>
 #include <memory>
 #include <string>
@@ -104,6 +107,20 @@ int main(int argc, char** argv) {
     if (!strata_vit::VitGpu::available(why)) {
         std::fprintf(stderr, "selftest: no GPU backend (%s)\n", why.c_str());
         return 3;
+    }
+    if (strata_vit::g_vit_npu_ops.gemm == nullptr) {
+        const char* nd = std::getenv("TALUS_NPU_DIR");
+        if (!nd || !nd[0]) nd = std::getenv("GUFO_NPU_DIR");
+        const char* nv = std::getenv("TALUS_NPU_VISION");
+        if (nd && nd[0] && nv && nv[0] && nv[0] != '0') {
+            if (void* h = dlopen("libtalus_kernels.so", RTLD_LAZY | RTLD_LOCAL)) {
+                auto* ops = static_cast<strata_vit::VitNpuOps*>(
+                    dlsym(h, "_ZN10strata_vit13g_vit_npu_opsE"));
+                if (ops && ops->available && ops->gemm) {
+                    strata_vit::g_vit_npu_ops = *ops;
+                }
+            }
+        }
     }
     const auto load_t0 = clock::now();
     strata_vit::VitGpu gpu;

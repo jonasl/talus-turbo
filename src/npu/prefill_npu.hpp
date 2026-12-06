@@ -29,6 +29,7 @@ public:
     bool Available() const noexcept;
     bool Eligible(int64_t t_n) const noexcept;
     bool HasSmallKernel(uint32_t m, uint32_t k_dim) const noexcept;
+    bool HasVit() const noexcept;
     void SetContext(const void* wt_ptr);
 
     // GDN: offloads trailing columns of `attn_qkv.weight` (`qkv`: [t_n, 10240]).
