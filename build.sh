@@ -1,10 +1,50 @@
 #!/bin/bash
-# Build Talus for gfx1151 with a ROCm SDK into build/ (MMQ K-quants on: the Laguna and qwen35 prefill need them).
+# Build Talus for gfx1151 with a ROCm SDK into build/ and build-q4lite/ in parallel (MMQ K-quants on: Laguna/qwen35 prefill).
 #   ROCM_SDK=<sdk root>   default ~/rocm/install (pinned release SDK: ROCm 10.2.0a20261014 / TheRock gfx1151 _rocm_sdk_devel)
-#   BUILD=<dir>           default build
-#   TARGETS="..."  JOBS=N
+#   BUILD=<dir>           explicit single-geometry build dir (default: parallel flash_next -> build/ + q4_lite -> build-q4lite/)
+#   STRATA_GEOMETRY=<g>   explicit geometry (flash_next | q4_lite)
+#   BUILD_Q4LITE=0        build only flash_next into build/
+#   TARGETS="..."  Q4LITE_TARGETS="talus_kernels"  JOBS=N
 set -eo pipefail
 cd "$(dirname "$0")"
+
+# Default invocation (neither BUILD nor STRATA_GEOMETRY explicitly set, BUILD_Q4LITE != 0):
+# run flash_next (build/) and q4_lite (build-q4lite/) in parallel, splitting JOBS across both.
+if [ -z "${BUILD:-}" ] && [ -z "${STRATA_GEOMETRY:-}" ] && [ "${BUILD_Q4LITE:-1}" != 0 ]; then
+  TOTAL_JOBS=${JOBS:-12}
+  J_FN=$(( (TOTAL_JOBS + 1) / 2 ))
+  J_Q4=$(( TOTAL_JOBS / 2 ))
+  [ "$J_FN" -lt 1 ] && J_FN=1
+  [ "$J_Q4" -lt 1 ] && J_Q4=1
+  echo "build.sh: parallel build: flash_next (build/, -j$J_FN) + q4_lite (build-q4lite/, -j$J_Q4)"
+  PID_FN=""
+  PID_Q4=""
+  trap 'kill ${PID_FN:-} ${PID_Q4:-} 2>/dev/null || true' INT TERM
+  ( set -eo pipefail
+    BUILD=build STRATA_GEOMETRY=flash_next BUILD_Q4LITE=0 JOBS="$J_FN" ./build.sh "$@" 2>&1 \
+      | sed -u 's/^/[flash_next] /'
+  ) &
+  PID_FN=$!
+  ( set -eo pipefail
+    BUILD=build-q4lite STRATA_GEOMETRY=q4_lite BUILD_Q4LITE=0 TARGETS="${Q4LITE_TARGETS:-talus_kernels}" JOBS="$J_Q4" ./build.sh "$@" 2>&1 \
+      | sed -u 's/^/[q4_lite]    /'
+  ) &
+  PID_Q4=$!
+  RC_FN=0; wait "$PID_FN" || RC_FN=$?
+  RC_Q4=0; wait "$PID_Q4" || RC_Q4=$?
+  trap - INT TERM
+  mkdir -p build
+  if [ "$RC_FN" != 0 ] || [ "$RC_Q4" != 0 ]; then
+    RC=$RC_FN; [ "$RC" = 0 ] && RC=$RC_Q4
+    echo "build.sh: FAILED rc=$RC" > build/build-repo.result
+    echo "build.sh: parallel build FAILED (flash_next=$RC_FN, q4_lite=$RC_Q4)" >&2
+    exit "$RC"
+  fi
+  echo "build.sh: OK" > build/build-repo.result
+  echo "build.sh: parallel build OK (build/libtalus_kernels.so + build-q4lite/libtalus_kernels_q4lite.so)"
+  exit 0
+fi
+
 SDK=${ROCM_SDK:-$HOME/rocm/install}
 BUILD=${BUILD:-build}
 # Result file (rust-port, 2026-11-09): "build.sh: OK" or "build.sh: FAILED rc=N" in $BUILD/build-repo.result, written on
