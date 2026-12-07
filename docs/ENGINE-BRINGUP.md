@@ -921,4 +921,37 @@ ids clustering inside the reference's neighborhood — the difference between
   before allocating otherwise. When it fires it produces the full-engine-simulation dump
   and the comparator run settles whether weight+act quantisation TOGETHER reproduce the
   engine (⇒ the fix is quantisation-format-level) or not (⇒ something outside
-  quantisation remains).
+  quantisation remains).### 2026-12-06 — gemma4 salad hunt: FULL weight injection is ALSO partial; the 5 flips are a strict subset of the engine's 17; compound-quant hypothesis launched
+
+- **Stage `full` ran** (memory window: MemAvailable cleared 66 GiB; the gated
+  sleeper fired and completed): all 658 export tensors dequantised and
+  injected — 115 attn + 90 ffn + **60 expts** + 1 embd, worst cosine 0.9975,
+  norm ratios ≈1.0. Activations stayed exact.
+- **Verdict: PARTIAL — 5/22 flips, mean cos 0.9510** (dump
+  `hf_wquant_f32.f32` overwritten by this stage; comparator `cmp_wquant.py`).
+  The engine's collapse rows stay healthy under it: row 11 +0.80, row 13
+  +0.54, row 14 +0.91 (engine: −0.27 / −0.26 / −0.67).
+- **The decisive pattern:** the 5 rows the full weight injection flips are a
+  **STRICT SUBSET** of the engine's 17 flipped rows (both = 5/22 = all).
+  Weight quantisation pushes the same direction as the engine, just weaker —
+  it is a real contributor, not a wrong-direction artifact.
+- **Updated tally (each axis alone ≈ 5–6/22; engine 17/22 with negative
+  collapses):**
+  - expert-only act quant: 5/22, 0.9561
+  - all-sites act quant: 6/22, 0.9659
+  - Q8_0 weights: 5/22, 0.9555
+  - FULL weights (incl. K-quant experts): 5/22, 0.9510, flips ⊂ engine's
+  - engine: 17/22, negative collapses
+- **Compound-quant hypothesis (new leading candidate):** neither axis alone
+  reproduces the collapse ⇒ the mechanism is likely COMPOUNDING error —
+  weight quant perturbs the hidden states, then the 7-site act quant on the
+  PERTURBED states diverges far more than on clean ones (the act-quant-only
+  probe measured quantisation on clean states, which is the easy case).
+- **`hf_wact.py` launched** (pid 2519580, gated at 66 GiB — passed at 68034
+  MiB): full engine simulation = weight injection + q8_1 act seams (moe
+  expert seams + every nn.Linear input except the FP32 router), smoke-forward
+  seam liveness guard, family liveness + orientation guards. Dump
+  `hf_wact_f32.f32`. Verdict logic: ~17/22 + negative collapses ⇒ compound
+  quantisation is THE mechanism (fix is quantisation-format-level); still
+  partial ⇒ something outside quantisation remains (kernel arithmetic,
+  KV-cache, sampling).
