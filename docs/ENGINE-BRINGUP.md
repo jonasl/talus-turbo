@@ -955,3 +955,50 @@ ids clustering inside the reference's neighborhood — the difference between
   quantisation is THE mechanism (fix is quantisation-format-level); still
   partial ⇒ something outside quantisation remains (kernel arithmetic,
   KV-cache, sampling).
+
+### 2026-12-06 — gemma4 salad hunt: FULL engine-sim (weights + ALL act sites) is ALSO partial; compound-quant hypothesis FALSIFIED; pivot to engine-internal-state
+
+- **`hf_wact.py` ran to completion** (memory window cleared; dump
+  `hf_wact_f32.f32`, comparator `cmp_wact.py` re-run to confirm): clean weights
+  dequantised + injected, then q8_1 act seams at ALL engine sites (attn qkv/o +
+  dense ffn gate/up/down + moe experts; FP32 router excluded — the engine runs
+  it exact). Worst per-tensor cosine 0.9975, norm ratios ≈1.0.
+- **Verdict: PARTIAL — 5/22 flips, mean cos 0.9500** (expert-only was 5/22,
+  0.9561). The engine's three negative-collapse rows stay HEALTHY under the
+  full sim: row 11 +0.90, row 13 +0.68, row 14 +0.88 (engine: −0.27 / −0.26 /
+  −0.67). The 5 rows the full sim flips are again a STRICT SUBSET of the
+  engine's 17.
+- **Compound-quant hypothesis FALSIFIED.** Weight quant + act quant TOGETHER
+  push the same direction as the engine but far weaker, and never drive the
+  collapse rows negative. Quantisation (any axis, any combination) is NOT the
+  mechanism. Every quantisation probe to date sits at ≈5–6/22 while the engine
+  is 17/22 with negative collapses — the gap is structural, not a
+  quantisation-noise accumulation.
+- **Running tally (final for this axis):**
+  - expert-only act quant: 5/22, 0.9561
+  - all-sites act quant (act only): 6/22, 0.9659
+  - Q8_0 weights: 5/22, 0.9555
+  - FULL weights (incl. K-quant experts): 5/22, 0.9510, flips ⊂ engine's 17
+  - FULL weights + ALL act sites: 5/22, 0.9500, flips ⊂ engine's 17
+  - engine: 17/22, negative collapses  ← the target
+- **Strategy pivot:** further oracle-side simulation is exhausted — the oracle
+  can't reproduce the engine because the defect is in the ENGINE's own
+  kernel/pipeline, not in any numerics the oracle can imitate. Next: direct
+  engine-vs-oracle INTERNAL-STATE comparison via the engine's built-in dump
+  hooks (`TALUS_GEMMA4_DEBUG=1` + `STREAM_DUMP` / `ATTN_EXIT_DUMP` /
+  `LOGITS_DUMP` / `ACT_DUMP` / `ROUTE_DUMP`), re-run on a COLLAPSING prefix
+  (the 17/22 rows, not the mild 18-id prompt the stale `eng_stream.f32` came
+  from). `cmp_layers.py` on the stale dump already shows the signature: layer
+  0 clean (cos 0.997/0.9997), layer 1 FIRST break, divergence growing
+  monotonically to layer 28 — a pool/store desync, not a per-layer arithmetic
+  drift.
+- **Prime suspects (engine.rs `attn_layer`, 823–1012):** global-layer V-staging
+  where V = raw K output (weightless-normed raw-K-as-V every 6th layer); the
+  prefill causal mask passed as `null_mut`; fused RoPE position handling. The
+  layer-0-clean/layer-1-break shape points at the KV store/read path between
+  layer 0 and layer 1.
+- **Next move:** regenerate engine internal dumps on a collapsing prefix with
+  the dump hooks on; layer-by-layer cos vs the oracle to find the first
+  divergence; discriminate KV-store-vs-read. Verdict logic: ~17/22 flips +
+  negative collapse rows reproduced in the internal-state diff ⇒ mechanism
+  found.
