@@ -5728,221 +5728,8 @@ impl StdioSubprocessEngine {
         self.wait_for_exit(slot, limit);
         self.reap_if_crashed(slot);
     }
-}
 
-impl Engine for StdioSubprocessEngine {
-    fn max_context(&self) -> usize {
-        self.max_context
-    }
-
-    fn total_slots(&self) -> usize {
-        self.batch_slots().max(1)
-    }
-
-    fn kv_pool(&self) -> Option<KvPoolMetrics> {
-        self.pool.lock().unwrap().clone()
-    }
-
-    fn vision_rowcache(&self) -> Option<VisionRowReport> {
-        self.vision.lock().unwrap().clone()
-    }
-
-    fn slots_telemetry(&self) -> Vec<SlotTelemetry> {
-        if let Ok(mut slot) = self.proc.lock() {
-            if let Ok(handle) = self.running(&mut slot) {
-                return handle.bus.slot_live_telemetry();
-            }
-        }
-        Vec::new()
-    }
-
-    fn shutdown(&self) {
-        // engines that ignore QUIT while idle (GLM was seen to) are killed after a short grace; the GPU driver frees
-        // their memory either way
-        self.quit_and_wait(Duration::from_secs(15));
-    }
-
-    fn build_version(&self) -> Option<&str> {
-        self.info.get("version").map(|s| s.as_str())
-    }
-
-    fn pid(&self) -> Option<u32> {
-        Some(self.pid.load(Ordering::SeqCst)).filter(|&p| p != 0)
-    }
-
-    fn is_loaded(&self) -> bool {
-        self.pid.load(Ordering::SeqCst) != 0
-    }
-
-    /// Start the engine if it is not running. Also the manual override after the crash-loop cap: it clears the
-    /// "down" state and the restart window.
-    fn load(&self) -> Result<(), EngineError> {
-        let mut slot = self.proc.lock().unwrap();
-        {
-            let mut c = self.crash.lock().unwrap();
-            c.min_avail_mib = None;
-            c.pressure_wait_logged = false;
-            if c.down.take().is_some() {
-                eprintln!(
-                    "[talus-server] engine was down after a crash loop; POST /load starts it again"
-                );
-                c.restarts.clear();
-                c.pending_restart = false;
-            }
-        }
-        self.running(&mut slot).map(|_| ())
-    }
-
-    fn supervise(&self) {
-        // a request or an unload holds the lock: it deals with a crash itself
-        let Ok(mut slot) = self.proc.try_lock() else {
-            return;
-        };
-        self.reap_if_crashed(&mut slot);
-        let due = {
-            let mut c = self.crash.lock().unwrap();
-            if c.stopped {
-                false
-            } else {
-                if c.down.is_some() {
-                    if let Some(need) = c.min_avail_mib {
-                        let cooled = c
-                            .crashed_at
-                            .is_none_or(|t| t.elapsed() >= RESTART_BACKOFF[2]);
-                        if cooled {
-                            if let Some(avail) = host_mem_available_mib().filter(|&a| a >= need) {
-                                eprintln!(
-                                    "[talus-server] host MemAvailable recovered to {avail} MiB (>= {need} MiB); clearing memory-pressure down state to restart"
-                                );
-                                c.down = None;
-                                c.restarts.clear();
-                                c.pending_restart = true;
-                            }
-                        }
-                    }
-                }
-                if !c.pending_restart || c.down.is_some() {
-                    false
-                } else if let Some(need) = c.min_avail_mib {
-                    if let Some(avail) = host_mem_available_mib().filter(|&a| a < need) {
-                        if !c.pressure_wait_logged {
-                            eprintln!(
-                                "[talus-server] waiting for MemAvailable >= {need} MiB before restarting after memory-pressure exit (now {avail} MiB)"
-                            );
-                            c.pressure_wait_logged = true;
-                        }
-                        false
-                    } else {
-                        c.crashed_at
-                            .is_none_or(|t| t.elapsed() >= c.restart_delay())
-                    }
-                } else {
-                    c.crashed_at
-                        .is_none_or(|t| t.elapsed() >= c.restart_delay())
-                }
-            }
-        };
-        if due {
-            if let Err(e) = self.running(&mut slot) {
-                eprintln!("[talus-server] engine not restarted: {e}");
-            }
-        }
-    }
-
-    fn health(&self) -> EngineHealth {
-        // notice a crash while idle (the lock is free then); a busy engine is alive
-        if let Ok(mut slot) = self.proc.try_lock() {
-            self.reap_if_crashed(&mut slot);
-        }
-        let dying = self.dying();
-        let c = self.crash.lock().unwrap();
-        EngineHealth {
-            crashes: c.crashes,
-            restarts: c.restarts_total,
-            down: c.down.clone(),
-            last_crash: c.last_crash.clone(),
-            restart_pending: (c.pending_restart || dying) && c.down.is_none(),
-            restarting: c.restarting,
-        }
-    }
-
-    fn in_flight(&self) -> Option<usize> {
-        Some(self.busy.load(Ordering::SeqCst))
-    }
-
-    /// Stop the engine process (QUIT, then a kill after a grace period) and wait for it, so its GPU memory is free.
-    /// Waits for a running request (it holds the process lock). The next request or `load` starts it again.
-    fn unload(&self) -> Result<(), EngineError> {
-        let mut slot = self.proc.lock().unwrap();
-        self.reap_if_crashed(&mut slot);
-        // a deliberate unload: no automatic restart is owed
-        {
-            let mut c = self.crash.lock().unwrap();
-            c.pending_restart = false;
-            c.free_restart = false;
-        }
-        if let Some(mut handle) = slot.take() {
-            *self.stdin_cancel.lock().unwrap() = None;
-            self.pid.store(0, Ordering::SeqCst);
-            *self.pool.lock().unwrap() = None;
-            stop_process(&mut handle, Duration::from_secs(15));
-        }
-        Ok(())
-    }
-
-    fn supports_lifecycle(&self) -> bool {
-        true
-    }
-
-    fn info_value(&self, key: &str) -> Option<String> {
-        self.info.get(key).cloned()
-    }
-
-    fn supports_json_schema(&self) -> bool {
-        self.info
-            .get("grammar")
-            .is_some_and(|v| v.split(',').any(|g| g == "json_schema"))
-    }
-
-    fn generate(
-        &self,
-        req: &GenerateRequest,
-        cancel: Arc<AtomicBool>,
-        on_token: &mut dyn FnMut(u32) -> bool,
-        on_progress: &mut dyn FnMut(usize, usize),
-    ) -> Result<EngineTimings, EngineError> {
-        self.generate_with_logprobs(req, cancel, &mut |t, _| on_token(t), on_progress)
-    }
-
-    fn supports_logprobs(&self) -> bool {
-        self.info.get("logprobs").map(|v| v == "1").unwrap_or(false)
-    }
-
-    fn supports_score(&self) -> bool {
-        self.info.get("score").map(|v| v == "1").unwrap_or(false)
-    }
-
-    fn score(&self, req: &ScoreRequest) -> Result<ScoreResult, EngineError> {
-        if !self.supports_score() {
-            return Err(EngineError::Unsupported(
-                "scoring not supported by this engine".to_string(),
-            ));
-        }
-        let mut slot = self.proc.lock().unwrap();
-        self.busy.fetch_add(1, Ordering::SeqCst);
-        let _busy = BusyGuard(&self.busy);
-        let handle = self.running(&mut slot)?;
-        let mut res = Self::score_on(handle, req);
-        self.settle_after_error(&mut slot, res.as_ref().err());
-        if never_reached_engine(res.as_ref().err()) {
-            let handle = self.running(&mut slot)?;
-            res = Self::score_on(handle, req);
-            self.after_resend(&mut slot, res.as_ref().err());
-        }
-        res
-    }
-
-    fn generate_with_logprobs(
+    fn generate_with_logprobs_once(
         &self,
         req: &GenerateRequest,
         cancel: Arc<AtomicBool>,
@@ -6399,6 +6186,256 @@ impl Engine for StdioSubprocessEngine {
                 self.settle_after_error(&mut slot, res.as_ref().err());
             }
             return res;
+        }
+    }
+}
+
+impl Engine for StdioSubprocessEngine {
+    fn max_context(&self) -> usize {
+        self.max_context
+    }
+
+    fn total_slots(&self) -> usize {
+        self.batch_slots().max(1)
+    }
+
+    fn kv_pool(&self) -> Option<KvPoolMetrics> {
+        self.pool.lock().unwrap().clone()
+    }
+
+    fn vision_rowcache(&self) -> Option<VisionRowReport> {
+        self.vision.lock().unwrap().clone()
+    }
+
+    fn slots_telemetry(&self) -> Vec<SlotTelemetry> {
+        if let Ok(mut slot) = self.proc.lock() {
+            if let Ok(handle) = self.running(&mut slot) {
+                return handle.bus.slot_live_telemetry();
+            }
+        }
+        Vec::new()
+    }
+
+    fn shutdown(&self) {
+        // engines that ignore QUIT while idle (GLM was seen to) are killed after a short grace; the GPU driver frees
+        // their memory either way
+        self.quit_and_wait(Duration::from_secs(15));
+    }
+
+    fn build_version(&self) -> Option<&str> {
+        self.info.get("version").map(|s| s.as_str())
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.pid.load(Ordering::SeqCst)).filter(|&p| p != 0)
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.pid.load(Ordering::SeqCst) != 0
+    }
+
+    /// Start the engine if it is not running. Also the manual override after the crash-loop cap: it clears the
+    /// "down" state and the restart window.
+    fn load(&self) -> Result<(), EngineError> {
+        let mut slot = self.proc.lock().unwrap();
+        {
+            let mut c = self.crash.lock().unwrap();
+            c.min_avail_mib = None;
+            c.pressure_wait_logged = false;
+            if c.down.take().is_some() {
+                eprintln!(
+                    "[talus-server] engine was down after a crash loop; POST /load starts it again"
+                );
+                c.restarts.clear();
+                c.pending_restart = false;
+            }
+        }
+        self.running(&mut slot).map(|_| ())
+    }
+
+    fn supervise(&self) {
+        // a request or an unload holds the lock: it deals with a crash itself
+        let Ok(mut slot) = self.proc.try_lock() else {
+            return;
+        };
+        self.reap_if_crashed(&mut slot);
+        let due = {
+            let mut c = self.crash.lock().unwrap();
+            if c.stopped {
+                false
+            } else {
+                if c.down.is_some() {
+                    if let Some(need) = c.min_avail_mib {
+                        let cooled = c
+                            .crashed_at
+                            .is_none_or(|t| t.elapsed() >= RESTART_BACKOFF[2]);
+                        if cooled {
+                            if let Some(avail) = host_mem_available_mib().filter(|&a| a >= need) {
+                                eprintln!(
+                                    "[talus-server] host MemAvailable recovered to {avail} MiB (>= {need} MiB); clearing memory-pressure down state to restart"
+                                );
+                                c.down = None;
+                                c.restarts.clear();
+                                c.pending_restart = true;
+                            }
+                        }
+                    }
+                }
+                if !c.pending_restart || c.down.is_some() {
+                    false
+                } else if let Some(need) = c.min_avail_mib {
+                    if let Some(avail) = host_mem_available_mib().filter(|&a| a < need) {
+                        if !c.pressure_wait_logged {
+                            eprintln!(
+                                "[talus-server] waiting for MemAvailable >= {need} MiB before restarting after memory-pressure exit (now {avail} MiB)"
+                            );
+                            c.pressure_wait_logged = true;
+                        }
+                        false
+                    } else {
+                        c.crashed_at
+                            .is_none_or(|t| t.elapsed() >= c.restart_delay())
+                    }
+                } else {
+                    c.crashed_at
+                        .is_none_or(|t| t.elapsed() >= c.restart_delay())
+                }
+            }
+        };
+        if due {
+            if let Err(e) = self.running(&mut slot) {
+                eprintln!("[talus-server] engine not restarted: {e}");
+            }
+        }
+    }
+
+    fn health(&self) -> EngineHealth {
+        // notice a crash while idle (the lock is free then); a busy engine is alive
+        if let Ok(mut slot) = self.proc.try_lock() {
+            self.reap_if_crashed(&mut slot);
+        }
+        let dying = self.dying();
+        let c = self.crash.lock().unwrap();
+        EngineHealth {
+            crashes: c.crashes,
+            restarts: c.restarts_total,
+            down: c.down.clone(),
+            last_crash: c.last_crash.clone(),
+            restart_pending: (c.pending_restart || dying) && c.down.is_none(),
+            restarting: c.restarting,
+        }
+    }
+
+    fn in_flight(&self) -> Option<usize> {
+        Some(self.busy.load(Ordering::SeqCst))
+    }
+
+    /// Stop the engine process (QUIT, then a kill after a grace period) and wait for it, so its GPU memory is free.
+    /// Waits for a running request (it holds the process lock). The next request or `load` starts it again.
+    fn unload(&self) -> Result<(), EngineError> {
+        let mut slot = self.proc.lock().unwrap();
+        self.reap_if_crashed(&mut slot);
+        // a deliberate unload: no automatic restart is owed
+        {
+            let mut c = self.crash.lock().unwrap();
+            c.pending_restart = false;
+            c.free_restart = false;
+        }
+        if let Some(mut handle) = slot.take() {
+            *self.stdin_cancel.lock().unwrap() = None;
+            self.pid.store(0, Ordering::SeqCst);
+            *self.pool.lock().unwrap() = None;
+            stop_process(&mut handle, Duration::from_secs(15));
+        }
+        Ok(())
+    }
+
+    fn supports_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn info_value(&self, key: &str) -> Option<String> {
+        self.info.get(key).cloned()
+    }
+
+    fn supports_json_schema(&self) -> bool {
+        self.info
+            .get("grammar")
+            .is_some_and(|v| v.split(',').any(|g| g == "json_schema"))
+    }
+
+    fn generate(
+        &self,
+        req: &GenerateRequest,
+        cancel: Arc<AtomicBool>,
+        on_token: &mut dyn FnMut(u32) -> bool,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<EngineTimings, EngineError> {
+        self.generate_with_logprobs(req, cancel, &mut |t, _| on_token(t), on_progress)
+    }
+
+    fn supports_logprobs(&self) -> bool {
+        self.info.get("logprobs").map(|v| v == "1").unwrap_or(false)
+    }
+
+    fn supports_score(&self) -> bool {
+        self.info.get("score").map(|v| v == "1").unwrap_or(false)
+    }
+
+    fn score(&self, req: &ScoreRequest) -> Result<ScoreResult, EngineError> {
+        if !self.supports_score() {
+            return Err(EngineError::Unsupported(
+                "scoring not supported by this engine".to_string(),
+            ));
+        }
+        let mut slot = self.proc.lock().unwrap();
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let _busy = BusyGuard(&self.busy);
+        let handle = self.running(&mut slot)?;
+        let mut res = Self::score_on(handle, req);
+        self.settle_after_error(&mut slot, res.as_ref().err());
+        if never_reached_engine(res.as_ref().err()) {
+            let handle = self.running(&mut slot)?;
+            res = Self::score_on(handle, req);
+            self.after_resend(&mut slot, res.as_ref().err());
+        }
+        res
+    }
+
+    fn generate_with_logprobs(
+        &self,
+        req: &GenerateRequest,
+        cancel: Arc<AtomicBool>,
+        on_token: &mut dyn FnMut(u32, Option<TokenLogprob>) -> bool,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<EngineTimings, EngineError> {
+        // #879: when the engine hits non-finite logits before emitting any token, it has
+        // already armed `nan_flush` to drop its cached KV/recurrent state and read the next
+        // prompt from token 0. Retry once transparently (matching serve/server.py).
+        let mut emitted_any = false;
+        let res = self.generate_with_logprobs_once(
+            req,
+            cancel.clone(),
+            &mut |tok, lp| {
+                emitted_any = true;
+                on_token(tok, lp)
+            },
+            on_progress,
+        );
+        match res {
+            Err(EngineError::NonFinite(_)) if !emitted_any && !cancel.load(Ordering::Relaxed) => {
+                eprintln!(
+                    "[talus-server] the engine's logits became non-finite before the first token (#879); it dropped its cached state: sending the request again once"
+                );
+                let retry = self.generate_with_logprobs_once(req, cancel, on_token, on_progress);
+                if matches!(retry, Err(EngineError::NonFinite(_))) {
+                    eprintln!(
+                        "[talus-server] the engine's logits became non-finite again on the retry (#879): the request ends with an error"
+                    );
+                }
+                retry
+            }
+            other => other,
         }
     }
 
