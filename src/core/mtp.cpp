@@ -83,10 +83,12 @@ bool mtp_npu_spec_env() {
 int mtp_npu_spec_min_t() {
     static const int v = [] {
         const char* e = std::getenv("TALUS_NPU_SPEC_MIN_T");
-        // Default 8 (was 2): a batch window is at most kVerifyMaxTBase rows, and its captured-GPU graphs beat the
-        // eager NPU small-proj dispatch for every row count but a single full eight-row window.  The gate stays
-        // `>=`, so this keeps solo rounds and full windows on the NPU; TALUS_NPU_SPEC_MIN_T=2 restores the old one.
-        return e != nullptr ? std::clamp(std::atoi(e), 1, 512) : 8;
+        // Default 2 (an A/B on the qwen4-35b batch windows — which average 4-7 rows, under a
+        // full eight-row window — measured the >= 2 NPU split ~16% faster end to end than the
+        // eager dispatch a gate of 8 would force; the "captured graphs beat eager NPU under the
+        // eight-row base" premise did not reproduce there).  Raise it only for workloads whose
+        // windows actually reach >= 8 rows, and re-run the A/B there first.
+        return e != nullptr ? std::clamp(std::atoi(e), 1, 512) : 2;
     }();
     return v;
 }

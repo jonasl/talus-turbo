@@ -5071,10 +5071,10 @@ fn parse_npu_spec_gate(spec_val: Option<&str>, min_t_val: Option<&str>, n_slots:
     let min_t = min_t_val
         .and_then(|s| s.trim().parse::<i32>().ok())
         .map(|v| v.clamp(1, 512))
-        // Default 8 (was 2), mirroring mtp.cpp's mtp_npu_spec_min_t: the captured-GPU graphs of a batch window
-        // beat eager NPU dispatch for all row counts under a full kVerifyMaxTBase window.  TALUS_NPU_SPEC_MIN_T
-        // (and this twin of it) must stay in step with the C++ gate.
-        .unwrap_or(8);
+        // Default 2, mirroring mtp.cpp's mtp_npu_spec_min_t: an A/B on the qwen4-35b batch
+        // windows (4-7 rows on average) measured the >= 2 NPU split ~16% faster than the eager
+        // dispatch a gate of 8 forces.  (and this twin of it) must stay in step with the C++ gate.
+        .unwrap_or(2);
     n_slots >= min_t
 }
 
@@ -5290,9 +5290,10 @@ mod tests {
     #[test]
     fn npu_spec_gate_respects_opt_in_and_min_t() {
         assert!(!parse_npu_spec_gate(None, None, 1));
-        // Default gate is 8: the C++ mtp_npu_spec_min_t twin, so a full window or more reaches the NPU.
-        assert!(!parse_npu_spec_gate(None, None, 7));
-        assert!(parse_npu_spec_gate(None, None, 8));
+        // Default gate is 2 (the C++ mtp_npu_spec_min_t twin): the A/B on the qwen4-35b batch
+        // windows measured the >= 2 NPU split faster than the eager dispatch a gate of 8 forces.
+        assert!(!parse_npu_spec_gate(None, None, 1));
+        assert!(parse_npu_spec_gate(None, None, 2));
         assert!(!parse_npu_spec_gate(Some("0"), None, 4));
         assert!(parse_npu_spec_gate(Some("1"), Some("1"), 1));
         assert!(!parse_npu_spec_gate(Some("1"), Some("4"), 3));
