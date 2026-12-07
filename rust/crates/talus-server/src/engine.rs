@@ -229,6 +229,15 @@ pub struct GenerateRequest {
     /// which the engine checks against what its tower prepared (drift = ERR, never a wrong
     /// picture).  Optional in the protocol; sent whenever the predictor knows.
     pub img_px: Option<String>,
+    /// video (docs/VIDEO.md, V3): the video's conversation-cache key (`vid_keys=`),
+    /// its frame count (`vid_frames=`), and the `<|video_pad|>` token id the
+    /// spliced prompt carries (`vid_pad=`).  `None` = no video.  The video's
+    /// frames ride the same `@raw` frame as pictures (each frame is one
+    /// `img_bytes`/`img_px` entry), so the engine's temporal grouping is the only
+    /// video-specific wire state.
+    pub vid_keys: Option<String>,
+    pub vid_frames: Option<i64>,
+    pub vid_pad: Option<u32>,
 }
 
 /// E1: one generated token's logprob under the target model at temperature 1 (before sampling filters), and the
@@ -470,6 +479,12 @@ pub struct EngineTimings {
     /// tower. `vision_ms - vision_prep_ms` is what an encoder fed already-resized pixels pays;
     /// the matched-comparison figure against engines that start from device-resized frames.
     pub vision_prep_ms: Option<f64>,
+    /// The video's server-side frame-extraction share in ms (docs/VIDEO.md, V4):
+    /// measured around `extract_frames_bytes` at intake, `Some(0.0)` when the
+    /// whole-video frame cache hit spares the ffmpeg pass. `None` for requests
+    /// without a video. Rides `usage.timings` the way `vision_prep_ms` carries
+    /// the tower's own decode+resize share.
+    pub video_extract_ms: Option<f64>,
 }
 
 /// Scan a whitespace-split protocol tail for a `key=<f64>` token (the `DONE` line's
@@ -496,6 +511,7 @@ impl Default for EngineTimings {
             truncated: false,
             vision_ms: None,
             vision_prep_ms: None,
+            video_extract_ms: None,
         }
     }
 }
@@ -569,6 +585,12 @@ impl EngineTimings {
             obj.insert(
                 "vision_prep_ms",
                 JsonValue::from(Self::round1(vision_prep_ms)),
+            );
+        }
+        if let Some(video_extract_ms) = self.video_extract_ms {
+            obj.insert(
+                "video_extract_ms",
+                JsonValue::from(Self::round1(video_extract_ms)),
             );
         }
         obj
@@ -1186,6 +1208,9 @@ impl ScriptedMockEngine {
                     raw_frame: None,
                     lens: Vec::new(),
                     img_px: None,
+                    vid_keys: None,
+                    vid_frames: None,
+                    vid_pad: None,
                 };
                 let cancel = Arc::new(AtomicBool::new(false));
                 let mut emitted_tokens = Vec::new();
@@ -1620,6 +1645,7 @@ impl ScriptedMockEngine {
                             draft_accepted: None,
                             vision_ms: leg.vision_ms,
                             vision_prep_ms: leg.vision_prep_ms,
+                            video_extract_ms: None,
                             truncated: false,
                             finish_reason: "cancel".to_string(),
                             stop_token_id: leg.stop_token_id,
@@ -1649,6 +1675,7 @@ impl ScriptedMockEngine {
                             draft_accepted: None,
                             vision_ms: leg.vision_ms,
                             vision_prep_ms: leg.vision_prep_ms,
+                            video_extract_ms: None,
                             truncated: false,
                             finish_reason: if leg.finish == "stop" {
                                 "stop".to_string()
@@ -1685,6 +1712,7 @@ impl ScriptedMockEngine {
                             draft_accepted: None,
                             vision_ms: leg.vision_ms,
                             vision_prep_ms: leg.vision_prep_ms,
+                            video_extract_ms: None,
                             truncated: leg.finish == "pool",
                             finish_reason: if leg.finish.is_empty() {
                                 "length".to_string()
@@ -1750,6 +1778,7 @@ impl ScriptedMockEngine {
                     draft_accepted: None,
                     vision_ms: leg.vision_ms,
                     vision_prep_ms: leg.vision_prep_ms,
+                    video_extract_ms: None,
                     truncated: res.finish == "pool",
                     finish_reason: if res.finish == "abort" {
                         "stop".to_string()
@@ -1943,6 +1972,7 @@ impl ScriptedMockEngine {
                     draft_accepted: None,
                     vision_ms: parse_tail_ms(&f, "vision_ms=").or(vms),
                     vision_prep_ms: parse_tail_ms(&f, "vision_prep_ms=").or(vprep),
+                    video_extract_ms: None,
                     truncated: finish == "pool",
                     finish_reason: if stop_sent && finish == "cancel" {
                         if cancel.load(Ordering::Relaxed) {
@@ -2452,6 +2482,7 @@ impl Engine for ScriptedMockEngine {
             draft_accepted,
             vision_ms: None,
             vision_prep_ms: None,
+            video_extract_ms: None,
             finish_reason,
             truncated,
             stop_token_id: stop_tok,
@@ -5014,6 +5045,17 @@ impl StdioSubprocessEngine {
             if let Some(px) = &req.img_px {
                 keys += &format!(" img_px={px}");
             }
+            // video (docs/VIDEO.md, V3): the temporal grouping the engine's M-RoPE
+            // t-advance needs.  The frames themselves ride the `@raw` frame above.
+            if let Some(vk) = &req.vid_keys {
+                keys += &format!(" vid_keys={vk}");
+                if let Some(vf) = &req.vid_frames {
+                    keys += &format!(" vid_frames={vf}");
+                }
+                if let Some(vp) = &req.vid_pad {
+                    keys += &format!(" vid_pad={vp}");
+                }
+            }
             frame = Some(f.clone());
         }
         (keys, frame, csv_ids)
@@ -5303,6 +5345,7 @@ impl StdioSubprocessEngine {
                     draft_accepted,
                     vision_ms: parse_tail_ms(&f, "vision_ms=").or(vms),
                     vision_prep_ms: parse_tail_ms(&f, "vision_prep_ms=").or(vprep),
+                    video_extract_ms: None,
                     truncated: finish == "pool",
                     finish_reason: if stop_sent && finish == "cancel" {
                         if cancel.load(Ordering::Relaxed) {
@@ -5573,6 +5616,7 @@ impl StdioSubprocessEngine {
             draft_accepted: None,
             vision_ms: leg.vision_ms,
             vision_prep_ms: leg.vision_prep_ms,
+            video_extract_ms: None,
             truncated: finish == "pool",
             finish_reason: if finish == "cancel" || finish == "abort" {
                 // The solo distinction: a request the client left reports `cancel`; one that
@@ -6912,6 +6956,7 @@ mod solo_policy_tests {
             draft_accepted: None,
             vision_ms: None,
             vision_prep_ms: None,
+            video_extract_ms: None,
             truncated: finish == "pool",
             finish_reason: finish.to_string(),
             stop_token_id: None,
@@ -6955,6 +7000,27 @@ mod solo_policy_tests {
         assert_eq!(parse_tail_ms(&f, "vision_ms="), Some(55.5));
         assert_eq!(parse_tail_ms(&f, "vision_prep_ms="), Some(7.2));
         assert_eq!(parse_tail_ms(&f, "other="), None);
+    }
+
+    #[test]
+    fn video_extract_ms_rides_the_timings_and_the_legs() {
+        // V4 (docs/VIDEO.md): the video's server-side extraction share rides the
+        // timings JSON the way `vision_prep_ms` carries the tower's share, and a
+        // leg merge keeps the last leg's (extraction is per-request, not per-leg).
+        let t = EngineTimings::default();
+        assert!(t.to_json(10, 5).get_f64("video_extract_ms").is_none());
+        let t = EngineTimings {
+            video_extract_ms: Some(12.34),
+            ..Default::default()
+        };
+        assert_eq!(
+            t.to_json(10, 5).get_f64("video_extract_ms").unwrap_or(0.0),
+            12.3
+        );
+        let first = leg(4, 66, 41.0, 3, 90.0, "cancel");
+        let mut last = leg(69, 2, 1.5, 4, 20.0, "length");
+        last.video_extract_ms = Some(7.0);
+        assert_eq!(compose_legs(&first, last).video_extract_ms, Some(7.0));
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod config_native_tests;
 pub mod control;
 pub mod energy;
 pub mod engine;
+pub mod ffmpeg;
 pub mod fingerprint;
 pub mod frontend;
 pub mod heap;

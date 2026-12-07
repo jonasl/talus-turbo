@@ -1008,6 +1008,9 @@ mod tests {
             raw_frame: None,
             lens: Vec::new(),
             img_px: None,
+            vid_keys: None,
+            vid_frames: None,
+            vid_pad: None,
         }
     }
 

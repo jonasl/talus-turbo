@@ -2155,6 +2155,7 @@ impl talus_server::Engine for Q36HttpServerEngine {
             truncated: ds.finish == "pool",
             vision_ms: writer.vms,
             vision_prep_ms: writer.vprep,
+            video_extract_ms: None,
             stop_token_id: None,
         })
     }

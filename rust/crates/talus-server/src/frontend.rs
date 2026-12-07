@@ -166,12 +166,28 @@ pub fn content_err_code(msg: &str) -> Option<&'static str> {
 /// Responses-style, and Anthropic spellings.
 pub const IMAGE_PART_TYPES: &[&str] = &["image_url", "input_image", "image"];
 
+/// The content part types that carry a video (the IMAGE_PARTS spelling family's own
+/// video siblings, as `encoding_qwen4.py`'s `("video", "video_url")` branch does):
+/// OpenAI chat `video_url`, Responses-style `input_video`, and the Anthropic
+/// `{"type":"video","source":…}` spelling.
+pub const VIDEO_PART_TYPES: &[&str] = &["video_url", "input_video", "video"];
+
 /// Is this content field a part list carrying a picture?
 pub fn has_image_parts(content: Option<&JsonValue>) -> bool {
     content.and_then(|v| v.as_array()).is_some_and(|parts| {
         parts.iter().any(|p| {
             p.get_str("type")
                 .is_some_and(|t| IMAGE_PART_TYPES.contains(&t))
+        })
+    })
+}
+
+/// Is this content field a part list carrying a video?
+pub fn has_video_parts(content: Option<&JsonValue>) -> bool {
+    content.and_then(|v| v.as_array()).is_some_and(|parts| {
+        parts.iter().any(|p| {
+            p.get_str("type")
+                .is_some_and(|t| VIDEO_PART_TYPES.contains(&t))
         })
     })
 }
@@ -203,6 +219,34 @@ pub fn image_source(part: &JsonValue) -> String {
     }
 }
 
+/// A video part's source as one string (the `image_source` spelling family's own
+/// video sibling): OpenAI `{"type":"video_url","video_url":…}` (object or bare
+/// string); Responses `{"type":"input_video","video_url": …}`; Anthropic
+/// `{"type":"video","source":{"type":"base64",…}}` (folded into a data URL) or a
+/// url/path source.
+pub fn video_source(part: &JsonValue) -> String {
+    if part.get_str("type") == Some("video") {
+        return match part.get("source") {
+            Some(src) if src.get_str("type") == Some("base64") => format!(
+                "data:{};base64,{}",
+                src.get_str("media_type").unwrap_or("video/mp4"),
+                src.get_str("data").unwrap_or("")
+            ),
+            Some(src) => src
+                .get_str("url")
+                .or_else(|| src.get_str("path"))
+                .unwrap_or("")
+                .to_string(),
+            None => String::new(),
+        };
+    }
+    match part.get("video_url") {
+        Some(v) if v.is_object() => v.get_str("url").unwrap_or("").to_string(),
+        Some(v) => v.as_str().unwrap_or("").to_string(),
+        None => String::new(),
+    }
+}
+
 /// Content for the template (`_parts_of`): a plain string when there is no picture — unchanged
 /// flattening, including the 400 refusal of a picture part on a server without a vision encoder —
 /// otherwise the template's list form: `{"type":"text","text":…}` and `{"type":"image","source":…}`
@@ -211,7 +255,7 @@ pub fn content_for_template(
     content: Option<&JsonValue>,
     vision_on: bool,
 ) -> Result<JsonValue, String> {
-    if !vision_on || !has_image_parts(content) {
+    if !vision_on || !(has_image_parts(content) || has_video_parts(content)) {
         return text_of_content(content).map(JsonValue::from);
     }
     let parts = content
@@ -227,6 +271,15 @@ pub fn content_for_template(
             }
             items.push(JsonValue::obj(vec![
                 ("type", JsonValue::from("image")),
+                ("source", JsonValue::from(src.as_str())),
+            ]));
+        } else if VIDEO_PART_TYPES.contains(&t) {
+            let src = video_source(p);
+            if src.is_empty() {
+                return Err(format!("vision: the {t} content part carries no source"));
+            }
+            items.push(JsonValue::obj(vec![
+                ("type", JsonValue::from("video")),
                 ("source", JsonValue::from(src.as_str())),
             ]));
         } else if t == "refusal" {
@@ -262,6 +315,26 @@ pub fn extract_image_sources(messages: &[JsonValue]) -> Vec<String> {
     out
 }
 
+/// The media sources of a *normalized* conversation, in prompt order: `(is_video,
+/// source)`.  The splice assigns embeddings in this order (a video's frames stand
+/// in for the video, in sampling order), and the renderer lays the markers in the
+/// same order.
+pub fn extract_media_sources(messages: &[JsonValue]) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    for m in messages {
+        if let Some(items) = m.get("content").and_then(|c| c.as_array()) {
+            for item in items {
+                if item.get_str("type") == Some("image") {
+                    out.push((false, item.get_str("source").unwrap_or("").to_string()));
+                } else if item.get_str("type") == Some("video") {
+                    out.push((true, item.get_str("source").unwrap_or("").to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The id-level splice of server.py's GENI block: the template writes exactly one `<|image_pad|>`
 /// per picture, right after its `<|vision_start|>`; each such pair expands to that picture's rows
 /// (`pad` repeated `n` times, prompt order). A lone pad is a quoted marker in message text and
@@ -275,6 +348,38 @@ pub fn splice_image_ids(
     literal: &[u32],
 ) -> Result<Vec<u32>, String> {
     let mismatch = || "the prompt and its images do not match".to_string();
+    let mut out = Vec::with_capacity(ids.len());
+    let mut k = 0usize;
+    for (j, &t) in ids.iter().enumerate() {
+        if t == pad && j > 0 && ids[j - 1] == start {
+            let n = *n_rows.get(k).ok_or_else(mismatch)? as usize;
+            out.resize(out.len() + n, pad);
+            k += 1;
+        } else if t == pad {
+            out.extend_from_slice(literal);
+        } else {
+            out.push(t);
+        }
+    }
+    if k != n_rows.len() {
+        return Err(mismatch());
+    }
+    Ok(out)
+}
+
+/// The video sibling of `splice_image_ids`: the template writes exactly one
+/// `<|video_pad|>` per video, right after its `<|vision_start|>`; the pair expands
+/// to that video's frame rows (its frames' pads, one after another, in sampling
+/// order).  A lone pad is a quoted marker in message text and re-becomes its
+/// plain-BPE bytes (`literal`).  Err: the marker count and the video count disagree.
+pub fn splice_video_ids(
+    ids: &[u32],
+    n_rows: &[i64],
+    pad: u32,
+    start: u32,
+    literal: &[u32],
+) -> Result<Vec<u32>, String> {
+    let mismatch = || "the prompt and its videos do not match".to_string();
     let mut out = Vec::with_capacity(ids.len());
     let mut k = 0usize;
     for (j, &t) in ids.iter().enumerate() {
@@ -1076,6 +1181,7 @@ const TEMPLATE_SPECIALS: &[&str] = &[
     "<think>",
     "</think>",
     "<|image_pad|>",
+    "<|video_pad|>",
     "<|vision_start|>",
     "<|vision_end|>",
     "</tool_call>",
@@ -1149,6 +1255,10 @@ fn content_for_render_with(m: &JsonValue, mark_fn: fn(&str) -> String) -> String
                 if item.get_str("type") == Some("image") {
                     out.push_str(crate::tokenizer::VISION_START);
                     out.push_str(crate::tokenizer::IMAGE_PAD);
+                    out.push_str(crate::tokenizer::VISION_END);
+                } else if item.get_str("type") == Some("video") {
+                    out.push_str(crate::tokenizer::VISION_START);
+                    out.push_str(crate::tokenizer::VIDEO_PAD);
                     out.push_str(crate::tokenizer::VISION_END);
                 } else if let Some(t) = item.get_str("text") {
                     out.push_str(&mark_fn(t));

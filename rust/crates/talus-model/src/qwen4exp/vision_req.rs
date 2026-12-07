@@ -124,6 +124,8 @@ pub fn place(
     n_embd: i64,
     cells: i64,
     req_img_keys: &[u64],
+    vid_pad: Option<i64>,
+    vid_frames: Option<i64>,
     what: &str,
 ) -> Result<(Vec<i64>, Vec<i32>, Vec<PicKey>), String> {
     let n = ids.len() as i64;
@@ -140,10 +142,73 @@ pub fn place(
     };
     let (mut p, mut i, mut k) = (0i64, 0i64, 0usize);
     while i < n {
-        if ids[i as usize] != pad {
+        let is_vid = vid_pad.is_some() && ids[i as usize] == vid_pad.unwrap_or(0);
+        if !is_vid && ids[i as usize] != pad {
             put(&mut mrope, i, p, p, p);
             p += 1;
             i += 1;
+            continue;
+        }
+        if is_vid {
+            // video (docs/VIDEO.md, V3): an ordered group of frames through the same
+            // tower.  The tower encodes each frame individually (`patch_taps` sums the
+            // two temporal tap weights at load time), and the temporal ordering comes
+            // from the M-RoPE t-advance: the cells of frame f get (p+f, p+y, p+x), and
+            // after the video, p += max(F, nx, ny) (the 3D extent).
+            let f_count = vid_frames.unwrap_or(0);
+            if f_count < 1 {
+                return Err(format!(
+                    "the prompt has a video but no frame count ({what})"
+                ));
+            }
+            let mut total_rows = 0i64;
+            let mut max_nx = 0i64;
+            let mut max_ny = 0i64;
+            for f in 0..f_count {
+                if k >= recs.len() {
+                    return Err(format!("the prompt has more videos than the {what}"));
+                }
+                let im = &recs[k];
+                k += 1;
+                max_nx = max_nx.max(im.nx);
+                max_ny = max_ny.max(im.ny);
+                // the per-frame key: derived from the frame's bytes (so VisionRowCache
+                // hits on repeated frames), or the server's per-frame key when available
+                let grid: Vec<u8> = [im.n, im.nx, im.ny]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let mut h = fnv1a(&grid, FNV_SEED);
+                if req_img_keys.len() == recs.len() {
+                    h = fnv1a(&req_img_keys[k - 1].to_le_bytes(), h);
+                } else {
+                    h = fnv1a(im.content, h);
+                }
+                keys.push(PicKey {
+                    start: i + total_rows,
+                    hash: h,
+                });
+                // verify that this frame has im.n video-pad tokens
+                for j in 0..im.n {
+                    if i + total_rows + j >= n
+                        || ids[(i + total_rows + j) as usize] != vid_pad.unwrap_or(0)
+                    {
+                        return Err(format!(
+                            "video frame {f} has {} rows but fewer <|video_pad|> tokens",
+                            im.n
+                        ));
+                    }
+                }
+                // place the cells of frame f: (p+f, p+y, p+x)
+                for j in 0..im.n {
+                    let (y, x) = (j / im.nx, j % im.nx);
+                    put(&mut mrope, i + total_rows + j, p + f, p + y, p + x);
+                    row_of[(i + total_rows + j) as usize] = im.off + j * n_embd;
+                }
+                total_rows += im.n;
+            }
+            i += total_rows;
+            p += f_count.max(max_nx).max(max_ny);
             continue;
         }
         if k >= recs.len() {
@@ -185,6 +250,9 @@ pub fn place(
     if n > 0 && ids[(n - 1) as usize] == pad {
         return Err("the prompt cannot end in an image".to_string());
     }
+    if n > 0 && vid_pad.is_some() && ids[(n - 1) as usize] == vid_pad.unwrap_or(0) {
+        return Err("the prompt cannot end in a video".to_string());
+    }
     for c in n..cells {
         put(&mut mrope, c, p + (c - n), p + (c - n), p + (c - n));
     }
@@ -222,6 +290,8 @@ pub fn build(
         n_embd,
         cells,
         req_img_keys,
+        None,
+        None,
         "embeddings file",
     )?;
     Ok(Pictures {
@@ -356,5 +426,132 @@ mod tests {
             "bad embeddings file (expected strata-vision records of width 2)"
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn video_pad_run_advances_t_per_frame_and_keys_per_frame_content() {
+        let pad = 9i64;
+        // the <|video_pad|> token id (the fallback ID_VIDEO_PAD; the real tokenizer
+        // carries the GGUF vocab's own id, and the GENI line's vid_pad= carries
+        // whichever id the server's tokenizer resolved)
+        let vpad = 248055i64;
+        // two frames through the same tower: each a 3x1 grid of 3 rows
+        let recs: Vec<PicRec> = vec![
+            PicRec {
+                n: 3,
+                nx: 3,
+                ny: 1,
+                off: 0,
+                content: &[0u8, 1u8, 2u8, 3u8],
+            },
+            PicRec {
+                n: 3,
+                nx: 3,
+                ny: 1,
+                off: 6,
+                content: &[4u8, 5u8, 6u8, 7u8],
+            },
+        ];
+        // text 2, video (2 frames x 3 rows = 6 <|video_pad|>), text 2
+        let ids = [1, 2, vpad, vpad, vpad, vpad, vpad, vpad, 3, 4];
+        let (row_of, mrope, keys) = place(
+            &recs,
+            &ids,
+            pad,
+            2,
+            10,
+            &[],
+            Some(vpad),
+            Some(2),
+            "image encoder",
+        )
+        .unwrap();
+        // text 0,1 at t=0,1; frame 0's cells at t=p+0=2 (p=2); frame 1's cells at
+        // t=p+1=3; after the video p += max(F=2, nx=3, ny=1) = 3, so the text after
+        // continues at t=5.
+        let want: Vec<[i32; 3]> = vec![
+            [0, 0, 0],
+            [1, 1, 1],
+            [2, 2, 2],
+            [2, 2, 3],
+            [2, 2, 4],
+            [3, 2, 2],
+            [3, 2, 3],
+            [3, 2, 4],
+            [5, 5, 5],
+            [6, 6, 6],
+        ];
+        assert_eq!(
+            mrope
+                .chunks(3)
+                .map(|c| [c[0], c[1], c[2]])
+                .collect::<Vec<_>>(),
+            want
+        );
+        // the video's rows: frame 0 at rows 0,2,4; frame 1 at rows 6,8,10
+        assert_eq!(row_of, vec![-1, -1, 0, 2, 4, 6, 8, 10, -1, -1]);
+        // one key per frame, at the frame's first cell; per-frame keys derive from
+        // the frame's bytes, so two different frames key differently
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].start, 2);
+        assert_eq!(keys[1].start, 5);
+        assert_ne!(keys[0].hash, keys[1].hash);
+    }
+
+    #[test]
+    fn video_pad_run_rejects_video_layout_errors() {
+        let pad = 9i64;
+        let vpad = 248055i64;
+        let recs: Vec<PicRec> = vec![
+            PicRec {
+                n: 3,
+                nx: 3,
+                ny: 1,
+                off: 0,
+                content: &[],
+            },
+            PicRec {
+                n: 3,
+                nx: 3,
+                ny: 1,
+                off: 6,
+                content: &[],
+            },
+        ];
+        // a video the prompt ends in: no text after the last <|video_pad|>
+        let ids_end = [1, 2, vpad, vpad, vpad, vpad, vpad, vpad];
+        let e_end = place(
+            &recs,
+            &ids_end,
+            pad,
+            2,
+            8,
+            &[],
+            Some(vpad),
+            Some(2),
+            "image encoder",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(e_end, "the prompt cannot end in a video");
+        // a video with no frame count on the wire
+        let ids_nofc = [1, 2, vpad, vpad, vpad, 3];
+        let e_nofc = place(
+            &recs,
+            &ids_nofc,
+            pad,
+            2,
+            6,
+            &[],
+            Some(vpad),
+            None,
+            "image encoder",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            e_nofc,
+            "the prompt has a video but no frame count (image encoder)"
+        );
     }
 }

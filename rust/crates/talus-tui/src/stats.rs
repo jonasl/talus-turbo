@@ -90,6 +90,11 @@ pub struct VisionInfo {
     pub picture_store: Option<String>,
     /// The cache directory's bytes; only a `files` store has them.
     pub picture_bytes: Option<u64>,
+    /// The V4 whole-video frame cache's entries and cap, and its byte
+    /// footprint (docs/VIDEO.md V5 observability).
+    pub video_entries: Option<u64>,
+    pub video_cap: Option<u64>,
+    pub video_bytes: Option<u64>,
     /// Which encoder the server runs: `native` (the engine's own tower) or
     /// `subprocess` (a helper writing `.sve` files).
     pub encoder: Option<String>,
@@ -260,6 +265,9 @@ pub fn parse_status(v: &Value) -> Snapshot {
             .and_then(Value::as_str)
             .map(|x| x.to_string()),
         picture_bytes: ou(vi, "picture_bytes"),
+        video_entries: ou(vi, "video_cache"),
+        video_cap: ou(vi, "video_cache_cap"),
+        video_bytes: ou(vi, "video_bytes"),
         encoder: vi
             .get("encoder_mode")
             .and_then(Value::as_str)
@@ -740,7 +748,8 @@ mod tests {
                 "picture_cache": 12, "picture_cache_cap": 64, "encoder_mode": "native",
                 "row_bytes": 1048576, "row_cap": 268435456, "row_entries": 3, "row_hits": 41,
                 "tower_bytes": 956301312, "floor_bytes": 1610612736,
-                "picture_store": "ram"
+                "picture_store": "ram",
+                "video_cache": 3, "video_cache_cap": 64, "video_bytes": 3145728
             }
         });
         let vis = parse_status(&v).vision.expect("vision object parsed");
@@ -753,6 +762,10 @@ mod tests {
         assert_eq!(vis.encoder.as_deref(), Some("native"));
         assert_eq!(vis.picture_store.as_deref(), Some("ram"));
         assert_eq!(vis.picture_bytes, None);
+        // the V4 whole-video frame cache's size and occupation parse too
+        assert_eq!(vis.video_entries, Some(3));
+        assert_eq!(vis.video_cap, Some(64));
+        assert_eq!(vis.video_bytes, Some(3145728));
 
         // A server with an encoder but no tower loaded yet: the picture
         // counts are real, the row-cache figures simply have not happened.

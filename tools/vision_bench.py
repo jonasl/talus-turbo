@@ -17,6 +17,7 @@ than any client-side estimate.  The model is a reasoning variant: its deltas arr
   python3 tools/vision_bench.py smoke
   python3 tools/vision_bench.py suite --reps 40 --json-out artifacts/vb_pre.json
   python3 tools/vision_bench.py soak --minutes 20 --engine-pid 12345
+  python3 tools/vision_bench.py video --video clip.mp4   # docs/VIDEO.md V5: cold/warm/understand
 """
 
 import argparse
@@ -62,6 +63,18 @@ def image_msg(text, image_path, case=None):
     ]
 
 
+def video_msg(text, video_path, case=None):
+    # the video rides the same data: URL form the image does; the server's
+    # decode_data_url is MIME-agnostic, and the video part type is what the
+    # server's video intake (docs/VIDEO.md) recognises.
+    with open(video_path, "rb") as f:
+        url = "data:video/mp4;base64," + base64.b64encode(f.read()).decode()
+    return [
+        {"type": "text", "text": (f"[case {case}] " if case is not None else "") + text},
+        {"type": "video_url", "video_url": {"url": url}},
+    ]
+
+
 def new_conn(base, timeout):
     u = urllib.parse.urlparse(base)
     host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
@@ -81,6 +94,8 @@ def chat(base, body, timeout=1800):
         "err": None,
         "usage": None,
         "timings": None,
+        "text": None,
+        "content_text": None,
     }
     u = urllib.parse.urlparse(base)
     path = u.path.rstrip("/") + "/v1/chat/completions"
@@ -99,6 +114,8 @@ def chat(base, body, timeout=1800):
             return out
         buf = ""
         n = 0
+        text_parts = []
+        content_parts = []
         while True:
             try:
                 chunk = r.read(4096)
@@ -125,13 +142,19 @@ def chat(base, body, timeout=1800):
                         continue
                     for ch in j.get("choices") or []:
                         d = ch.get("delta") or {}
-                        piece = d.get("content") or d.get("reasoning_content") or ""
+                        c_piece = d.get("content") or ""
+                        piece = c_piece or d.get("reasoning_content") or ""
                         if piece:
                             if out["ttft_s"] is None:
                                 out["ttft_s"] = time.monotonic() - out["t0"]
                             n += 1
+                            text_parts.append(piece)
+                            if c_piece:
+                                content_parts.append(c_piece)
         out["total_s"] = time.monotonic() - out["t0"]
         out["completion_chunks"] = n
+        out["text"] = "".join(text_parts)
+        out["content_text"] = "".join(content_parts)
     except Exception as e:  # a failed request is a measurement too, not a harness crash
         out["err"] = f"{type(e).__name__}: {e}"
         out["total_s"] = time.monotonic() - out["t0"]
@@ -218,6 +241,52 @@ def run_suite(a):
     return results
 
 
+def run_video_suite(a):
+    """The video measurements (docs/VIDEO.md, V5): cold extraction, the warm
+    re-reference (the whole-video frame cache hit — `video_extract_ms` 0 — plus
+    the engine's row cache), and the functional understanding check.  Case-tag
+    discipline as the suite's: cold and warm share one tag on purpose — the
+    cache hit is the point — and the understand round carries its own."""
+    results = {}
+
+    def one(name, content, max_tokens):
+        m = chat(a.base, base_body(a.model, content, max_tokens))
+        results[name] = m
+        print(fmt(m, name))
+        t = m.get("timings") or {}
+        print(f"{'':<26} video_extract_ms {t.get('video_extract_ms')}  "
+              f"vision_ms {t.get('vision_ms')}  vision_prep_ms {t.get('vision_prep_ms')}")
+        time.sleep(a.gap)
+        return m
+
+    if not a.video:
+        print("note: no --video given, video scenarios skipped", file=sys.stderr)
+        return results
+
+    v_cold = one("video-cold", video_msg(a.vid_text, a.video, case="vcold"), a.max_tokens)
+    v_warm = one("video-warm", video_msg(a.vid_text, a.video, case="vcold"), a.max_tokens)
+    v_under = one(
+        "video-understand",
+        video_msg("Describe what happens in this video in one sentence.", a.video, case="vund"),
+        256,
+    )
+
+    cold_ext = (v_cold.get("timings") or {}).get("video_extract_ms")
+    warm_ext = (v_warm.get("timings") or {}).get("video_extract_ms")
+    results["video-frame-cache-hit"] = warm_ext == 0.0
+    # the model is the reasoning variant: at small budgets the whole
+    # completion can be `reasoning_content` with no `content` yet (the
+    # reasoning is the grounded-in-the-frames text either way), so the
+    # functional check counts the combined text and records whether
+    # answer `content` was reached at all.
+    results["video-understood"] = bool(v_under.get("text"))
+    results["video-understood-content-reached"] = bool(v_under.get("content_text"))
+    results["video-understood-text"] = (v_under.get("text") or "")[:400]
+    if v_cold.get("ttft_s") and v_warm.get("ttft_s"):
+        results["video-warm-ttft-delta-ms"] = (v_warm["ttft_s"] - v_cold["ttft_s"]) * 1000
+    return results
+
+
 def mem_sample(engine_pid):
     """Engine RSS (VmRSS) and the box's MemAvailable - the soak's memory watch."""
     s = {}
@@ -288,6 +357,8 @@ def main():
     f.add_argument("--model", default="qwen3.8-flash-next-uncensored")
     f.add_argument("--image", default="/tmp/opencode/vision-test-3.png")
     f.add_argument("--img-text", default="Describe this image in one short sentence.")
+    f.add_argument("--video", default=None, help="video file for the video scenarios (docs/VIDEO.md)")
+    f.add_argument("--vid-text", default="One sentence.", help="text paired with the video")
     f.add_argument("--reps", type=int, default=40, help="paragraph repeats for the long prompt")
     f.add_argument("--max-tokens", type=int, default=48, help="generation budget for measured requests")
     f.add_argument("--delay", type=float, default=0.5, help="pair: B's start delay after A (s)")
@@ -298,13 +369,17 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0], parents=[f])
     # command as a plain positional: argparse would fight over flag values between a
     # top-level parser and a subparser that share a parent, and only one order works
-    p.add_argument("cmd", choices=["smoke", "suite", "soak"],
+    p.add_argument("cmd", choices=["smoke", "suite", "soak", "video"],
                    help="smoke: stream parsing and image intake still work; suite: the five "
-                        "acceptance measurements; soak: long mixed stream + memory samples")
+                        "acceptance measurements; soak: long mixed stream + memory samples; "
+                        "video: the video scenarios (cold/warm/understand)")
     a = p.parse_args()
     if a.image and not __import__("os").path.exists(a.image):
         a.image = None
         print(f"note: image {a.image!r} not found, picture scenarios skipped", file=sys.stderr)
+    if a.video and not __import__("os").path.exists(a.video):
+        a.video = None
+        print(f"note: video {a.video!r} not found, video scenarios skipped", file=sys.stderr)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     if a.json_out is None:
@@ -315,6 +390,8 @@ def main():
              "image": chat(a.base, base_body(a.model, image_msg(a.img_text, a.image), 16)) if a.image else None}
     elif a.cmd == "suite":
         r = run_suite(a)
+    elif a.cmd == "video":
+        r = run_video_suite(a)
     else:
         r = run_soak(a)
 

@@ -149,6 +149,13 @@ pub struct ParsedServeGenRequest {
     /// per-picture framing, `img_px` (optional here) the server's size prediction
     pub raw: bool,
     pub img_bytes: Option<String>,
+    /// video (docs/VIDEO.md, V3): the video's content hash key (`vid_keys=`), its
+    /// frame count (`vid_frames=`), and the `<|video_pad|>` token id the spliced
+    /// prompt carries (`vid_pad=`).  `None` = no video.  The video's frames ride
+    /// the same `@raw`/`img_bytes` path as pictures.
+    pub vid_keys: Option<String>,
+    pub vid_frames: Option<i64>,
+    pub vid_pad: Option<i64>,
 }
 
 /// Parses a `GEN <max_new> [key=val ...] <id,id,...>` protocol line.
@@ -219,6 +226,9 @@ pub fn parse_serve_gen_line_v(
         img_px: None,
         raw: false,
         img_bytes: None,
+        vid_keys: None,
+        vid_frames: None,
+        vid_pad: None,
     };
 
     let mut cursor = &rest[sp_idx..];
@@ -258,6 +268,9 @@ pub fn parse_serve_gen_line_v(
             "img_keys" => req.img_keys = parse_img_keys(val),
             "img_px" => req.img_px = Some(val.to_string()),
             "img_bytes" => req.img_bytes = Some(val.to_string()),
+            "vid_keys" => req.vid_keys = Some(val.to_string()),
+            "vid_frames" => req.vid_frames = Some(val.parse::<i64>().unwrap_or(0)),
+            "vid_pad" => req.vid_pad = Some(val.parse::<i64>().unwrap_or(0)),
             _ => {}
         }
         cursor = &cursor[tok_end..];
@@ -362,6 +375,9 @@ pub fn parse_serve_bprefill_line(
         img_px: None,
         raw: false,
         img_bytes: None,
+        vid_keys: None,
+        vid_frames: None,
+        vid_pad: None,
     };
     let mut short_read = default_short_read;
     let mut decode_share: Option<f64> = None;
@@ -410,6 +426,9 @@ pub fn parse_serve_bprefill_line(
             "img_keys" => req.img_keys = parse_img_keys(val),
             "img_px" => req.img_px = Some(val.to_string()),
             "img_bytes" => req.img_bytes = Some(val.to_string()),
+            "vid_keys" => req.vid_keys = Some(val.to_string()),
+            "vid_frames" => req.vid_frames = Some(val.parse::<i64>().unwrap_or(0)),
+            "vid_pad" => req.vid_pad = Some(val.parse::<i64>().unwrap_or(0)),
             _ => {}
         }
         cursor = &cursor[tok_end..];

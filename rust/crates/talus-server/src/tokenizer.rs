@@ -12,6 +12,10 @@ pub const TOOL_RESPONSE_CLOSE: &str = "</tool_response>";
 pub const IMAGE_PAD: &str = "<|image_pad|>";
 pub const VISION_START: &str = "<|vision_start|>";
 pub const VISION_END: &str = "<|vision_end|>";
+/// The video's pad token: the template wraps one `<|vision_start|><|video_pad|><|vision_end|>`
+/// triple around every video item, and the server splices it out to that video's frame rows
+/// (the same way an `<|image_pad|>` pair expands to a picture's rows).
+pub const VIDEO_PAD: &str = "<|video_pad|>";
 
 /// Chat-structural tags that `OutputParser` consumes as text even when a tokenizer marks them
 /// `token_type == 3` (`CONTROL`), as Qwen4 GGUFs do (vs `token_type == 4` on Qwen3.5/Flash-Next).
@@ -30,6 +34,10 @@ pub const ID_IM_END: u32 = 248046;
 pub const ID_VISION_START: u32 = 248053;
 pub const ID_VISION_END: u32 = 248054;
 pub const ID_IMAGE_PAD: u32 = 248056;
+/// The fallback table's local id for `<|video_pad|>` (248055 is the one slot the vision
+/// family leaves free; the real tokenizer carries the GGUF vocab's own id, and the GENI
+/// line's `vid_pad=` carries whichever id the server's tokenizer resolved).
+pub const ID_VIDEO_PAD: u32 = 248055;
 pub const ID_THINK_OPEN: u32 = 248068;
 pub const ID_THINK_CLOSE: u32 = 248069;
 
@@ -42,6 +50,7 @@ const DEFAULT_SPECIALS: &[(&str, u32)] = &[
     (IMAGE_PAD, ID_IMAGE_PAD),
     (VISION_START, ID_VISION_START),
     (VISION_END, ID_VISION_END),
+    (VIDEO_PAD, ID_VIDEO_PAD),
 ];
 
 use std::path::Path;

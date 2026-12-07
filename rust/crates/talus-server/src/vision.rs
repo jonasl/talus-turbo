@@ -285,6 +285,11 @@ pub struct VisionConfig {
     pub cache_dir: Option<PathBuf>,
     /// cached pictures before the least-recently-used one is dropped (and its `.sve` deleted)
     pub cache_entries: usize,
+    /// the `"video"` sub-object: video input support (docs/VIDEO.md).  `None` =
+    /// video parts are refused.  Video works in native mode only: the server
+    /// extracts the video's frames with ffmpeg and each frame rides the `@raw`
+    /// path exactly like a picture does.
+    pub video: Option<crate::ffmpeg::VideoConfig>,
 }
 
 impl Default for VisionConfig {
@@ -303,6 +308,7 @@ impl Default for VisionConfig {
             lib_dirs: Vec::new(),
             cache_dir: None,
             cache_entries: 64,
+            video: None,
         }
     }
 }
@@ -366,6 +372,11 @@ impl VisionConfig {
                 .iter()
                 .filter_map(|x| x.as_str().map(str::to_string))
                 .collect();
+        }
+        if let Some(vo) = v.get("video") {
+            if vo.is_object() {
+                c.video = Some(crate::ffmpeg::VideoConfig::from_json(vo)?);
+            }
         }
         Ok(c)
     }
@@ -595,6 +606,16 @@ struct State {
     cache: HashMap<String, Cached>,
     /// LRU: front = most recently used; eviction deletes the `.sve`
     order: VecDeque<String>,
+    /// V4 (docs/VIDEO.md): the videos' frames, keyed by the whole-video key —
+    /// a multi-turn re-reference of the same video reuses them instead of
+    /// re-extracting (the ffmpeg pass is the expensive part; the per-frame
+    /// grid/row caches hit anyway). LRU-bounded like the picture cache.
+    videos: HashMap<String, Vec<Vec<u8>>>,
+    vorder: VecDeque<String>,
+    /// the byte footprint of `videos` (every frame of every cached video),
+    /// tracked at the mutation points so the cache's occupation is observable
+    /// without walking the map.
+    vbytes: i64,
     /// the encoder's SVE width (`READY <out_dim>`), known after the first spawn
     out_dim: Option<i64>,
     /// native mode: the engine tower's geometry constants (align, min_tokens, max_tokens), from
@@ -652,6 +673,9 @@ impl VisionEncoder {
                 live: None,
                 cache: HashMap::new(),
                 order: VecDeque::new(),
+                videos: HashMap::new(),
+                vorder: VecDeque::new(),
+                vbytes: 0,
                 out_dim: None,
                 geom: None,
             }),
@@ -672,10 +696,72 @@ impl VisionEncoder {
         (st.cache.len(), self.cfg.cache_entries)
     }
 
+    /// Entries held in the V4 whole-video frame cache, and the configured cap
+    /// (the same cap as the picture cache) — what the `/v1/talus/status`
+    /// `vision` object reports beside the picture cache.
+    pub fn video_cache_stats(&self) -> (usize, usize) {
+        let st = self.state.lock().unwrap();
+        (st.videos.len(), self.cfg.cache_entries)
+    }
+
+    /// The byte footprint of the V4 whole-video frame cache: every frame of
+    /// every cached video.  Tracked at the mutation points, so this reads the
+    /// cache's occupation without walking the map.
+    pub fn video_cache_bytes(&self) -> Option<i64> {
+        let st = self.state.lock().unwrap();
+        if st.videos.is_empty() {
+            return None;
+        }
+        Some(st.vbytes)
+    }
+
     /// Whether the engine's own tower encodes (native), rather than a
     /// subprocess writing `.sve` files.
     pub fn is_native(&self) -> bool {
         self.cfg.native
+    }
+
+    /// The run config's `"video"` block: `Some` when video input is configured
+    /// (docs/VIDEO.md).  Video works in native mode only.
+    pub fn video_config(&self) -> Option<&crate::ffmpeg::VideoConfig> {
+        self.cfg.video.as_ref()
+    }
+
+    /// The video's frames, when this process has already extracted this exact
+    /// video (docs/VIDEO.md, V4): keyed by the whole-video key the GENI line
+    /// carries as `vid_keys=`.  A hit spares the ffmpeg pass on a multi-turn
+    /// re-reference; the per-frame grid/row caches hit anyway, but extraction
+    /// is the expensive part.
+    pub fn video_frames(&self, key: &str) -> Option<Vec<Vec<u8>>> {
+        let st = self.state.lock().unwrap();
+        let k = key.to_string();
+        if st.videos.contains_key(&k) {
+            let held: Vec<Vec<u8>> = st.videos[&k].clone();
+            Some(held)
+        } else {
+            None
+        }
+    }
+
+    /// Register the frames of a video this request extracted, LRU-bounded to
+    /// the same cap as the picture cache (a video entry holds its whole frame
+    /// list, so its byte footprint is larger than a geometry entry's).
+    pub fn store_video_frames(&self, key: &str, frames: Vec<Vec<u8>>) {
+        let mut st = self.state.lock().unwrap();
+        let nbytes: i64 = frames.iter().map(|f| f.len() as i64).sum();
+        st.videos.insert(key.to_string(), frames);
+        st.vbytes += nbytes;
+        st.vorder.retain(|k| k != key);
+        st.vorder.push_front(key.to_string());
+        while st.vorder.len() > self.cfg.cache_entries {
+            let Some(old) = st.vorder.pop_back() else {
+                break;
+            };
+            if let Some(old_frames) = st.videos.remove(&old) {
+                let evicted: i64 = old_frames.iter().map(|f| f.len() as i64).sum();
+                st.vbytes -= evicted;
+            }
+        }
     }
 
     /// What the picture cache's entries physically are: `files` when a
@@ -1197,6 +1283,42 @@ for line in sys.stdin:
         assert!(!die_once.exists());
         drop(enc);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_frame_cache_is_keyed_by_the_whole_video_key() {
+        // V4 (docs/VIDEO.md): the video cache is content-addressed by the whole
+        // video's key (`vid_keys=`): a stored video's frames come back verbatim,
+        // an unknown key misses, and the LRU cap evicts the oldest video.
+        let cfg = VisionConfig {
+            cache_entries: 1,
+            ..Default::default()
+        };
+        let enc = VisionEncoder::new(cfg).unwrap();
+        assert!(enc.video_frames("vid-one").is_none());
+        let frames = vec![vec![1u8; 4], vec![2u8; 6]];
+        enc.store_video_frames("vid-one", frames.clone());
+        let held = enc.video_frames("vid-one").unwrap();
+        assert_eq!(held.len(), 2);
+        let mut total = 0usize;
+        for f in &held {
+            total += f.len();
+        }
+        assert_eq!(total, 10);
+        // the byte footprint tracks the stored video (4 + 6 bytes), and the
+        // entry count / cap are observable (docs/VIDEO.md V5 observability)
+        let (vc_n, vc_cap) = enc.video_cache_stats();
+        assert_eq!(vc_n, 1);
+        assert_eq!(vc_cap, 1);
+        let vbytes1 = enc.video_cache_bytes().unwrap_or(0i64);
+        assert_eq!(vbytes1, 10);
+        // cap 1: the second video evicts the first
+        enc.store_video_frames("vid-two", vec![vec![3u8; 8]]);
+        assert!(enc.video_frames("vid-one").is_none());
+        assert!(enc.video_frames("vid-two").is_some());
+        // the evicted video's bytes left the footprint (8 bytes remain)
+        let vbytes2 = enc.video_cache_bytes().unwrap_or(0i64);
+        assert_eq!(vbytes2, 8);
     }
 
     #[test]

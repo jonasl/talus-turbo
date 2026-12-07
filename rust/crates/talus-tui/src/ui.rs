@@ -490,6 +490,13 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
                 },
             );
         }
+        if let (Some(e), Some(cap)) = (vi.video_entries, vi.video_cap) {
+            let vb = vi.video_bytes.map(|b| format!(" {:.1}M", mib(b)));
+            bracket.push(match vb {
+                Some(g) => format!("vid {e}/{cap}{g}"),
+                None => format!("vid {e}/{cap}"),
+            });
+        }
         (!face.is_empty() || !bracket.is_empty()).then(|| VisionRow {
             ratio: ratio.unwrap_or(0.0),
             label: if bracket.is_empty() {

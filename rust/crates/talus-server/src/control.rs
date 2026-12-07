@@ -100,6 +100,12 @@ fn vision_json(state: &ServiceState) -> JsonValue {
         if let Some(b) = v.cache_disk_bytes() {
             fields.push(("picture_bytes", JsonValue::from(b as i64)));
         }
+        let (v_entries, v_cap) = v.video_cache_stats();
+        fields.push(("video_cache", JsonValue::from(v_entries as i64)));
+        fields.push(("video_cache_cap", JsonValue::from(v_cap as i64)));
+        if let Some(b) = v.video_cache_bytes() {
+            fields.push(("video_bytes", JsonValue::from(b)));
+        }
         fields.push((
             "encoder_mode",
             JsonValue::from(if v.is_native() {

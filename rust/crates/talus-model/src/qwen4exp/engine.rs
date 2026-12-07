@@ -1516,6 +1516,8 @@ fn finish_pixel_vision(
         vinfo[2],
         vinfo[3],
         &parsed.img_keys,
+        parsed.vid_pad,
+        parsed.vid_frames,
         "image encoder",
     )?;
     let pics = keys

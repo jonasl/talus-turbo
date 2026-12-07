@@ -314,6 +314,17 @@ impl ServiceState {
                     ("model", JsonValue::from(self.config.model_name.as_str())),
                     ("max_context", JsonValue::from(self.reported_ctx())),
                     ("images", JsonValue::from(self.vision.is_some())),
+                    (
+                        "videos",
+                        JsonValue::from(
+                            self.vision.is_some()
+                                && self
+                                    .vision
+                                    .as_ref()
+                                    .and_then(|v| v.video_config())
+                                    .is_some(),
+                        ),
+                    ),
                     ("health", self.engine_health_json(&health)),
                 ]),
             ),
@@ -547,6 +558,9 @@ fn warm_up(config: &ServerConfig, engine: &dyn Engine, tokenizer: &ByteTokenizer
         raw_frame: None,
         lens: Vec::new(),
         img_px: None,
+        vid_keys: None,
+        vid_frames: None,
+        vid_pad: None,
     };
     let t0 = Instant::now();
     let r = engine.generate(
@@ -3014,6 +3028,12 @@ impl<'a> RequestTracker<'a> {
         if let Some(v) = timings.vision_prep_ms {
             h.insert("vision_prep_ms", JsonValue::from(EngineTimings::round1(v)));
         }
+        if let Some(v) = timings.video_extract_ms {
+            h.insert(
+                "video_extract_ms",
+                JsonValue::from(EngineTimings::round1(v)),
+            );
+        }
         if thinking.ended_inside_thinking > 0 {
             h.insert("ended_inside_thinking", JsonValue::from(true));
         }
@@ -3121,6 +3141,9 @@ fn handle_llama_completion(
         raw_frame: None,
         lens: Vec::new(),
         img_px: None,
+        vid_keys: None,
+        vid_frames: None,
+        vid_pad: None,
     };
 
     if !want_stream {
@@ -3400,6 +3423,9 @@ fn handle_openai_completions(
         raw_frame: None,
         lens: Vec::new(),
         img_px: None,
+        vid_keys: None,
+        vid_frames: None,
+        vid_pad: None,
     };
 
     if !want_stream {
@@ -3693,6 +3719,16 @@ struct VisionHandoff {
     raw_frame: Option<Arc<Vec<u8>>>,
     lens: Vec<u64>,
     px: Option<String>,
+    /// the video's conversation-cache identity (#2228's video sibling): SHA-256's
+    /// first 8 bytes in hex of the whole video's bytes
+    vid_keys: Option<String>,
+    /// the video's frame count (the engine's M-RoPE t-advance needs it)
+    vid_frames: Option<i64>,
+    /// the `<|video_pad|>` token id the spliced prompt carries
+    vid_pad: Option<u32>,
+    /// the video's server-side extraction share in ms (docs/VIDEO.md, V4):
+    /// `Some(0.0)` when the whole-video frame cache hit spared the ffmpeg pass
+    video_extract_ms: Option<f64>,
 }
 
 /// Render, encode, and lay this request's pictures: the plain prompt ids, whether thinking is on,
@@ -3719,18 +3755,72 @@ fn attach_pictures(
     messages: &[JsonValue],
     state: &ServiceState,
 ) -> Result<Option<VisionHandoff>, String> {
-    let sources = crate::frontend::extract_image_sources(messages);
+    let sources = crate::frontend::extract_media_sources(messages);
     if sources.is_empty() {
         return Ok(None);
     }
     let enc = state.vision.as_ref().ok_or_else(|| {
         "vision: an encoder is configured but did not start (cache dir?)".to_string()
     })?;
-    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(sources.len());
-    for src in &sources {
-        let bytes = enc.fetch(src)?;
-        crate::vision::sniff(&bytes)?;
-        bufs.push(bytes);
+    // Video intake (docs/VIDEO.md): native mode only (the frames ride the `@raw`
+    // path), the `"video"` config must be present, and at most one video per
+    // request (the engine's M-RoPE t-advance is per-video).  A video's frames are
+    // extracted here and stand in for the video, in sampling order, in the `@raw`
+    // frame; the wire carries `vid_keys=`/`vid_frames=`/`vid_pad=` so the engine
+    // knows the temporal grouping.
+    let mut vid_keys: Option<String> = None;
+    let mut vid_frames: Option<i64> = None;
+    let mut video_extract_ms: Option<f64> = None;
+    let mut item_entries: Vec<usize> = Vec::with_capacity(sources.len());
+    let mut item_is_video: Vec<bool> = Vec::with_capacity(sources.len());
+    let mut bufs: Vec<Vec<u8>> = Vec::new();
+    for (is_video, src) in &sources {
+        if *is_video {
+            if !enc.is_native() {
+                return Err(
+                    "vision: video input needs the vision tower in the engine (\"native\": true)"
+                        .to_string(),
+                );
+            }
+            let vcfg = enc.video_config().ok_or_else(|| {
+                "vision: video input is not configured (the \"vision\" config's \"video\" block)"
+                    .to_string()
+            })?;
+            if vid_keys.is_some() {
+                return Err("video: this model accepts one video per request".to_string());
+            }
+            let bytes = enc.fetch(src)?;
+            let vid_key = crate::vision::picture_key(&bytes);
+            vid_keys = Some(vid_key.clone());
+            // V4 (docs/VIDEO.md): the whole-video key is the video's cache
+            // identity — when this process has already extracted this exact
+            // video, its frames are reused and the ffmpeg pass is skipped (the
+            // per-frame grid/row caches hit anyway, but extraction is the
+            // expensive part of a multi-turn re-reference).
+            let frames = if let Some(held) = enc.video_frames(&vid_key) {
+                video_extract_ms = Some(0.0);
+                held
+            } else {
+                let t0 = Instant::now();
+                let fr = crate::ffmpeg::extract_frames_bytes(&bytes, vcfg)?;
+                video_extract_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                enc.store_video_frames(&vid_key, fr.clone());
+                fr
+            };
+            for f in &frames {
+                crate::vision::sniff(f)?;
+                bufs.push(f.clone());
+            }
+            vid_frames = Some(frames.len() as i64);
+            item_entries.push(frames.len());
+            item_is_video.push(true);
+        } else {
+            let bytes = enc.fetch(src)?;
+            crate::vision::sniff(&bytes)?;
+            bufs.push(bytes);
+            item_entries.push(1);
+            item_is_video.push(false);
+        }
     }
     let payload = enc.encode_request(&bufs, || {
         state.engine.vgeom().map_err(|e| format!("vision: {e}"))
@@ -3749,14 +3839,50 @@ fn attach_pictures(
             "the tokenizer has no <|vision_start|> token: this model was not built for images",
         )?;
     let literal = tok.encode(crate::tokenizer::IMAGE_PAD, false);
-    let n_rows: Vec<i64> = payload.pictures.iter().map(|p| p.n).collect();
-    *ids = crate::frontend::splice_image_ids(ids, &n_rows, pad, start, &literal)?;
+    // per prompt item: its rows (a video's rows are its frames' rows, summed);
+    // the picture entries stand in prompt order, so the walk consumes them in the
+    // same order the sources were fetched
+    let mut image_n_rows: Vec<i64> = Vec::new();
+    let mut video_n_rows: Vec<i64> = Vec::new();
+    let mut k = 0usize;
+    for (n_entries, is_video) in item_entries.iter().zip(item_is_video.iter()) {
+        let mut rows = 0i64;
+        for _ in 0..*n_entries {
+            rows += payload.pictures[k].n;
+            k += 1;
+        }
+        if *is_video {
+            video_n_rows.push(rows);
+        } else {
+            image_n_rows.push(rows);
+        }
+    }
+    if !image_n_rows.is_empty() {
+        *ids = crate::frontend::splice_image_ids(ids, &image_n_rows, pad, start, &literal)?;
+    }
+    let mut vid_pad: Option<u32> = None;
+    if !video_n_rows.is_empty() {
+        let vpad = tok
+            .encode(crate::tokenizer::VIDEO_PAD, true)
+            .into_iter()
+            .next()
+            .ok_or(
+                "the tokenizer has no <|video_pad|> token: this model was not built for videos",
+            )?;
+        let vliteral = tok.encode(crate::tokenizer::VIDEO_PAD, false);
+        *ids = crate::frontend::splice_video_ids(ids, &video_n_rows, vpad, start, &vliteral)?;
+        vid_pad = Some(vpad);
+    }
     Ok(Some(VisionHandoff {
         embeddings: payload.combine.to_string_lossy().into_owned(),
         img_keys: payload.img_keys,
         raw_frame: payload.raw_frame.map(Arc::new),
         lens: payload.lens,
         px: payload.px,
+        vid_keys,
+        vid_frames,
+        vid_pad,
+        video_extract_ms,
     }))
 }
 
@@ -4134,6 +4260,9 @@ where
             .map(|v| v.lens.clone())
             .unwrap_or_default(),
         img_px: prep.vision.as_ref().and_then(|v| v.px.clone()),
+        vid_keys: prep.vision.as_ref().and_then(|v| v.vid_keys.clone()),
+        vid_frames: prep.vision.as_ref().and_then(|v| v.vid_frames),
+        vid_pad: prep.vision.as_ref().and_then(|v| v.vid_pad),
     };
 
     let emit_filtered = |evs: Vec<Event>,
@@ -4388,6 +4517,10 @@ where
             )?
         };
         timings = pass_timings;
+        // V4 (docs/VIDEO.md): the video's server-side extraction share rides the
+        // timings the way `vision_prep_ms` carries the tower's own share; 0 when
+        // the whole-video frame cache hit spared the ffmpeg pass.
+        timings.video_extract_ms = prep.vision.as_ref().and_then(|v| v.video_extract_ms);
 
         if let Some(plain) = swap_tail.take() {
             let evs = parser.feed(crate::tokenizer::THINK_CLOSE);

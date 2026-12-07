@@ -14,6 +14,10 @@ Images (optional, when the config has a "vision" entry): OpenAI image_url parts 
 data, http(s) URLs or local file paths) go through `strata-vision` (the model's mmproj file) and reach the engine as
 embeddings (`GENI`).  JPEG/PNG/BMP/GIF go straight in; WebP, TIFF, AVIF, ... (agents like omp send WebP) are
 converted to PNG first with Pillow.
+Video (optional, the "vision" section's "video" block, docs/VIDEO.md): OpenAI video_url parts and Anthropic video
+blocks go through the same image stack — the server extracts the video's frames with ffmpeg/ffprobe (serve/video.py)
+and each frame rides the image path exactly like a picture does, so the engine's temporal grouping (M-RoPE
+t-advance) reads the video.  At most one video per request; video plus images in the same request is fine.
 Requests whose prompt plus max tokens exceed the engine's context are REJECTED with 400, never truncated.
 An unset (or 0, or -1) max tokens means "unlimited": whatever the prompt leaves of the context.
 
@@ -58,10 +62,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            tool_choice_of, unmark_think_literals)
+                            forced_call, images_of, media_of, videos_of, literal_tags, mark_think_literals,
+                            openai_to_messages, tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import runconfig  # noqa: E402
+from serve import video as video_api  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve.winjob import contain  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
@@ -71,6 +76,7 @@ from serve import images as images_api  # noqa: E402
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
+VIDEO_PAD = "<|video_pad|>"
 
 
 def popen(what: str, args: list, **kw):
@@ -1335,6 +1341,19 @@ class StrataEngine:
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
                                                for k in ik):
             keys += " img_keys=" + ",".join(ik)
+        # the video's temporal grouping (docs/VIDEO.md, V3): the whole video's content hash
+        # (vid_keys=), its frame count (vid_frames=), and the <|video_pad|> token id the
+        # spliced prompt carries (vid_pad=).  The frames ride the img_bytes above, in prompt
+        # order, so the engine's M-RoPE t-advance groups them.
+        vk = sampling.get("strata_vid_keys")
+        if isinstance(vk, str) and vk:
+            keys += f" vid_keys={vk}"
+        vf = sampling.get("strata_vid_frames")
+        if isinstance(vf, int) and not isinstance(vf, bool) and vf > 0:
+            keys += f" vid_frames={vf}"
+        vp = sampling.get("strata_vid_pad")
+        if isinstance(vp, int) and not isinstance(vp, bool) and vp > 0:
+            keys += f" vid_pad={vp}"
         # "strata_prefix" (resolved by Service.resolve_prefix to {"tokens": N}): the first N prompt tokens are a shared
         # prefix - the engine pins the checkpoint there.  Absent or unresolved = as before.
         prefix = sampling.get("strata_prefix")
@@ -2418,6 +2437,10 @@ class Vision:
         self.spawn = None
         self.proc = None
         self.stopped = True
+        # the "video" block (under "vision"): how a video is probed and sampled
+        # (docs/VIDEO.md, V1) — every field has a default; its presence is what
+        # enables video intake at all.
+        self.video = video_api.video_config(cfg.get("video"))
         if self.native:
             self.elastic = False
             self.elastic_mib = 0
@@ -2550,6 +2573,15 @@ class Vision:
         if len(data) > IMAGE_URL_MAX:
             raise ValueError(too_big)
         return data
+
+    def extract_video_frames(self, data: bytes, cancel=None) -> list[bytes]:
+        """The video's frames, in sampling order: each one an encoded-image byte string (JPEG)
+        that rides the image path exactly like a picture does (docs/VIDEO.md, V1).  The server
+        extracts them with ffmpeg/ffprobe (serve/video.py, mirroring the Rust server's
+        ffmpeg.rs); `ValueError` is the client's 400 text."""
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
+        return video_api.extract_frames_bytes(data, self.video)
 
     @staticmethod
     def _exif_rotated(data: bytes) -> bool:
@@ -3105,7 +3137,8 @@ def vision_env(cfg: dict, env: dict) -> dict:
 
 class ByteTokenizer:
     """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
-    SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
+    SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>",
+                "<|video_pad|>"]
 
     ALWAYS = ()                                     # specials matched without parse_special (type 4, as <think>)
 
@@ -4100,12 +4133,23 @@ class Service:
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
-        images = images_of(messages)
-        if images:
+        self.embeddings.vid_keys = None
+        self.embeddings.vid_frames = None
+        self.embeddings.vid_pad = None
+        videos = videos_of(messages)
+        media = media_of(messages)
+        if media:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
+            # at most one video per request (docs/VIDEO.md, V3 scope): video plus images
+            # in the same request is fine (the video's frames and the pictures' tokens
+            # disambiguate the prompt's runs)
+            if sum(1 for kind, _ in media if kind == "video") > 1:
+                raise ValueError("this server reads at most one video per request; video plus images in the "
+                                 "same request is fine")
             pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+            vpad = self.tok.encode(VIDEO_PAD, parse_special=True)[0]
             start = self.tok.encode(VISION_START, parse_special=True)[0]
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.
@@ -4114,7 +4158,34 @@ class Service:
                     raise ClientGone()
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
-            images = [fetch(src) for src in images]
+            # video frames ride the image path: the server extracts them with ffmpeg
+            # (docs/VIDEO.md, V1, mirroring rust/crates/talus-server/src/ffmpeg.rs —
+            # ffprobe for the frame rate, uniform sampling capped at max_frames, the
+            # `fps=` filter plus a `-frames:v` cap), and each frame is encoded like a
+            # picture.  The whole video's content hash keys the request's conversation
+            # cache (vid_keys=); the per-frame keys derive from the frame bytes, so a
+            # repeated frame still hits the row cache.
+            vid_key, vid_frames = None, []
+            for src in videos:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                data = Vision.load(src)
+                vid_key = hashlib.sha256(data).hexdigest()
+                vid_frames = self.vision.extract_video_frames(data, cancel)
+                if not vid_frames:
+                    raise ValueError("the video could not be read: it yielded no frames")
+            # the pictures and the video's frames, in prompt order: one source per prompt
+            # vision marker.  `enc_plan` mirrors it: ("image", i) or ("video", first,
+            # count), one entry per marker.
+            srcs, enc_plan = [], []
+            for kind, src in media:
+                if kind == "image":
+                    srcs.append(fetch(src))
+                    enc_plan.append(("image", len(srcs) - 1))
+                else:
+                    first = len(srcs)
+                    srcs += vid_frames
+                    enc_plan.append(("video", first, len(vid_frames)))
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
@@ -4126,38 +4197,49 @@ class Service:
                         # the in-engine tower: (bytes, token count, predicted size); no encoder
                         # child, no FIFO dance for GPU sharing - the tower shares the engine's
                         encoded, preds = [], []
-                        for src in images:
+                        for s in srcs:
                             if cancel.is_set():
                                 raise ClientGone()
-                            b, n, px = self.vision.native_encode(src, self.engine)
+                            b, n, px = self.vision.native_encode(s, self.engine)
                             encoded.append((b, n))
                             preds.append(px)
                         self.embeddings.px = ",".join(preds)
                         self.embeddings.lens = [len(b) for b, _ in encoded]
                         self.embeddings.frame = b"".join(b for b, _ in encoded)
                     elif hasattr(self.vision, "encode_all"):
-                        encoded = self.vision.encode_all(images, cancel)
+                        encoded = self.vision.encode_all(srcs, cancel)
                     else:
-                        encoded = [self.vision.encode(src) for src in images]
+                        encoded = [self.vision.encode(s) for s in srcs]
                 finally:
                     self.last_image_at = time.time()
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
+            # a video marker expands to every frame of the video, in order (docs/VIDEO.md,
+            # V2): the engine's temporal grouping reads the run.
             literal = self.tok.encode(IMAGE_PAD, parse_special=False)
+            vliteral = self.tok.encode(VIDEO_PAD, parse_special=False)
             out, k = [], 0
             for j, t in enumerate(ids):
                 if t == pad and j > 0 and ids[j - 1] == start:
-                    # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                    if k == len(encoded):
+                    # an image marker: the next picture in prompt order
+                    if k >= len(enc_plan) or enc_plan[k][0] != "image":
                         raise ValueError("the prompt and its images do not match")
-                    out += [pad] * encoded[k][1]
+                    out += [pad] * encoded[enc_plan[k][1]][1]
                     k += 1
-                elif t == pad:
-                    out += literal
+                elif t == vpad and j > 0 and ids[j - 1] == start:
+                    # a video marker: every frame of the video, in order
+                    if k >= len(enc_plan) or enc_plan[k][0] != "video":
+                        raise ValueError("the prompt and its video do not match")
+                    _, first, count = enc_plan[k]
+                    out += [vpad] * sum(encoded[first + f][1] for f in range(count))
+                    k += 1
+                elif t == pad or t == vpad:
+                    # the markers outside a vision start are the text they spell
+                    out += literal if t == pad else vliteral
                 else:
                     out.append(t)
-            if k != len(encoded):
+            if k != len(enc_plan):
                 raise ValueError("the prompt and its images do not match")
             ids = out
         ctx = self.engine.max_context
@@ -4184,7 +4266,7 @@ class Service:
                                  f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
                                  "model's strata-<model>.json to shorten it to the room left (#545)")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
-        if images:
+        if media:
             if getattr(self.vision, "native", False):
                 # @raw: the engine decodes the pictures itself.  Their bytes travel right behind
                 # the request line (the tower re-encodes every picture each request), and the
@@ -4202,8 +4284,16 @@ class Service:
                 # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
                 self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
                 write_temporary(combined, [p for p, _ in encoded])
+            # the video's temporal grouping (docs/VIDEO.md, V3): the whole video's content
+            # hash keys the request's conversation cache, its frame count, and the
+            # <|video_pad|> token id the spliced prompt carries.  The frames ride the
+            # pictures above, in prompt order.
+            if vid_key is not None:
+                self.embeddings.vid_keys = vid_key
+                self.embeddings.vid_frames = len(vid_frames)
+                self.embeddings.vid_pad = vpad
         if req is not None and req.get("strata_prefix") is not None:
-            req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
+            req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(media))
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
@@ -4226,7 +4316,7 @@ class Service:
             if not isinstance(v, int) or isinstance(v, bool) or v < (0 if k == "message" else 1):
                 raise ValueError(f"strata_prefix.{k}: a whole number ({'0' if k == 'message' else '1'} or more)")
         if has_images:
-            print("[talus] strata_prefix ignored: the request has images", flush=True)
+            print("[talus] strata_prefix ignored: the request has images or video", flush=True)
             return {}
         what = ",".join(f"{k}={v}" for k, v in spec.items())
 
@@ -4399,8 +4489,17 @@ class Service:
         frame, self.embeddings.frame = getattr(self.embeddings, "frame", None), None
         lens, self.embeddings.lens = getattr(self.embeddings, "lens", None), None
         px, self.embeddings.px = getattr(self.embeddings, "px", None), None
+        # the video's temporal grouping (docs/VIDEO.md, V3): the whole video's content hash,
+        # its frame count, and the <|video_pad|> token id the spliced prompt carries (all
+        # None when the request has no video).
+        vid_keys, self.embeddings.vid_keys = getattr(self.embeddings, "vid_keys", None), None
+        vid_frames, self.embeddings.vid_frames = getattr(self.embeddings, "vid_frames", None), None
+        vid_pad, self.embeddings.vid_pad = getattr(self.embeddings, "vid_pad", None), None
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
+        if vid_keys:
+            sampling = {**(sampling or {}), "strata_vid_keys": vid_keys,
+                        "strata_vid_frames": vid_frames, "strata_vid_pad": vid_pad}
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,
@@ -6027,9 +6126,9 @@ def make_handler(svc: Service):
             and http(s) images are the page's own to send; files come from Strata's own page, a trusted origin or a
             client that is no browser.  ValueError (a 400)."""
             if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
-                                              for src in images_of(messages)):
+                                              for src in images_of(messages) + videos_of(messages)):
                 raise ValueError("a web page of another origin cannot have a file on this computer read as an "
-                                 "image: send it as a data: URL (or add the page's origin to the config's "
+                                 "image or video: send it as a data: URL (or add the page's origin to the config's "
                                  "trusted_origins)")
 
         def _settings(self):

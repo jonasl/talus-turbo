@@ -521,6 +521,9 @@ for line in sys.stdin:
         raw_frame: None,
         lens: Vec::new(),
         img_px: None,
+        vid_keys: None,
+        vid_frames: None,
+        vid_pad: None,
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let mut streamed = Vec::new();
