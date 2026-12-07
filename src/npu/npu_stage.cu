@@ -24,6 +24,13 @@ __device__ __forceinline__ float SiluF(float x) {
     return x / (1.0f + __expf(-x));
 }
 
+// Saturate SwiGLU outputs before FP16 conversion (matching hf_sat in prefill/kernels.cu):
+// massive activations past +-65504 would otherwise become +-inf in FP16 and NaN in the
+// down projection, while existing NaNs stay NaN rather than being masked.
+__device__ __forceinline__ float ClampF16Sat(float f) {
+    return isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f);
+}
+
 // Encodes 8 floats into 9-byte v8bfp16ebs8: [exp_byte, int8 q0..q7].
 // Decoded value is q * 2^(exp - 127) / 64 = q * 2^(exp - 133).
 // Checks whether bumping exp by +1 avoids positive saturation clipping in [1.984375, 2.0)*2^(e-127)
@@ -600,7 +607,7 @@ __global__ void NpuSwigluKernel(const std::uint8_t* __restrict__ gate_in,
         const float g1 = static_cast<float>(static_cast<std::int8_t>(pg[2 + i])) * mg;
         const float u0 = static_cast<float>(static_cast<std::int8_t>(pu[1 + i])) * mu;
         const float u1 = static_cast<float>(static_cast<std::int8_t>(pu[2 + i])) * mu;
-        packed[i / 2] = __floats2half2_rn(SiluF(g0) * u0, SiluF(g1) * u1);
+        packed[i / 2] = __floats2half2_rn(ClampF16Sat(SiluF(g0) * u0), ClampF16Sat(SiluF(g1) * u1));
     }
     *reinterpret_cast<uint4*>(out + row * valid_cols + col) = *reinterpret_cast<const uint4*>(packed);
 }
@@ -627,7 +634,7 @@ __global__ void NpuSwigluPackedKernel(const std::uint8_t* __restrict__ packed_in
         const float g1 = static_cast<float>(static_cast<std::int8_t>(pg[2 + i])) * mg;
         const float u0 = static_cast<float>(static_cast<std::int8_t>(pu[1 + i])) * mu;
         const float u1 = static_cast<float>(static_cast<std::int8_t>(pu[2 + i])) * mu;
-        packed[i / 2] = __floats2half2_rn(SiluF(g0) * u0, SiluF(g1) * u1);
+        packed[i / 2] = __floats2half2_rn(ClampF16Sat(SiluF(g0) * u0), ClampF16Sat(SiluF(g1) * u1));
     }
     *reinterpret_cast<uint4*>(out + static_cast<std::size_t>(row) * valid_cols + col) =
         *reinterpret_cast<const uint4*>(packed);
