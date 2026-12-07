@@ -19,6 +19,9 @@ fn make_req(prompt_len: usize, max_new: usize) -> GenerateRequest {
         raw_frame: None,
         lens: Vec::new(),
         img_px: None,
+        vid_keys: None,
+        vid_frames: None,
+        vid_pad: None,
     }
 }
 
