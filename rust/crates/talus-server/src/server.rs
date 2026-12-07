@@ -1656,6 +1656,10 @@ fn early_reply(
                 JsonValue::from(state.config.idle_unload_seconds),
             ),
             ("service", JsonValue::from("strata")),
+            (
+                "open_connections",
+                JsonValue::from(state.open_connections.load(Ordering::Relaxed)),
+            ),
         ]);
         return Some(write_json(
             stream,

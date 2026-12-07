@@ -4116,6 +4116,18 @@ pub(crate) const ENDED_BEFORE_ANSWERING: &str = "the engine process ended before
 
 pub(crate) const RESEND_WINDOW: Duration = Duration::from_secs(2);
 
+/// serve/server.py's #481: how long the engine may stay silent from a request's
+/// read before it is treated as hung.  The first line gets this plus the first
+/// prompt chunk's own time; a PP line resets it to its chunk's time.  (The
+/// reference reads this from the config's `engine_silence_s`; hardcoded here.)
+pub(crate) const ENGINE_SILENCE_S: f64 = 300.0;
+/// The largest prompt-read chunk the engine will take in one go (tokens).
+pub(crate) const PP_CHUNK_MAX: f64 = 32768.0;
+/// The slowest prompt-reading rate the first chunk is allowed to assume (tok/s).
+pub(crate) const PP_FLOOR_TOK_S: f64 = 50.0;
+/// A PP line's chunk is allowed this many times its own observed duration.
+pub(crate) const PP_SLACK: f64 = 3.0;
+
 fn never_reached_engine(err: Option<&EngineError>) -> bool {
     matches!(err, Some(EngineError::EngineDied(m))
         if m.starts_with(STDIN_WRITE_FAILED) || m == ENDED_BEFORE_ANSWERING)
@@ -5069,6 +5081,14 @@ impl StdioSubprocessEngine {
         // nothing from the engine for this request yet
         let mut answered = false;
         let written_at = Instant::now();
+        // serve/server.py's #481: the engine may stay silent from here.  Until
+        // the first line: the request's first prompt chunk at the slowest prompt
+        // reading on top of silence_s; a PP line resets it to its own chunk's
+        // time, a token line resets it to silence_s.
+        let mut last_output = Instant::now();
+        let mut read_to = 0usize;
+        let mut allow_s: f64 =
+            ENGINE_SILENCE_S + (prompt.len() as f64).min(PP_CHUNK_MAX) / PP_FLOOR_TOK_S;
         let mut vms: Option<f64> = None; // `VMS <slot> <ms>`: tower cost spoken at intake
         let mut vprep: Option<f64> = None; // the third VMS field: the tower's decode+resize share of it
         loop {
@@ -5082,6 +5102,17 @@ impl StdioSubprocessEngine {
             let line = match handle.bus.recv_ctl(Some(yield_poll))? {
                 BusLine::Line(line) => line,
                 BusLine::TimedOut => {
+                    // serve/server.py's #481: if the engine has said nothing for
+                    // `allow_s` seconds, treat it as hung and fail the request,
+                    // rather than holding this connection thread (and its ConnSlot)
+                    // forever.  `allow_s` is generous until the first line, and
+                    // resets to each chunk's own time after that.
+                    let silent_for = last_output.elapsed().as_secs_f64();
+                    if silent_for > allow_s {
+                        return Err(EngineError::EngineDied(format!(
+                            "the engine said nothing for {silent_for:.0} s during the request"
+                        )));
+                    }
                     // The engine has been quiet. A real engine's chunked read reports
                     // nothing until it ends, so this quiet tick - server.py's `_control`
                     // heartbeat, the twin of its `on_quiet` - is where a waiting shorter
@@ -5125,6 +5156,7 @@ impl StdioSubprocessEngine {
                 continue;
             }
             answered = true;
+            last_output = Instant::now();
             if let Some(rest) = trimmed.strip_prefix("L ") {
                 pending_lp = TokenLogprob::parse_l(rest);
             } else if let Some(rest) = trimmed.strip_prefix("RESUME ") {
@@ -5134,6 +5166,17 @@ impl StdioSubprocessEngine {
                 if f.len() >= 2 {
                     let read = f[0].parse::<usize>().unwrap_or(0);
                     let total = f[1].parse::<usize>().unwrap_or(0);
+                    // serve/server.py's #481: a PP line resets the silence
+                    // deadline to its own chunk's time (PP_SLACK x the last
+                    // chunk's observed duration), so a slow prompt read is
+                    // never cut off.
+                    let chunk = read.saturating_sub(read_to);
+                    read_to = read;
+                    if let Some(rate) = f.get(3).and_then(|x| x.parse::<f64>().ok()) {
+                        if rate > 0.0 && chunk > 0 {
+                            allow_s = ENGINE_SILENCE_S.max(PP_SLACK * (chunk as f64) / rate);
+                        }
+                    }
                     on_progress(reused + read, total);
                 }
                 if emitted.is_empty() && !stop_sent {
