@@ -142,13 +142,19 @@ def main() -> int:
     hc_pair("mlp_hyper_connection", "blk.40.hc_ffn_down_inject.weight", "blk.40.hc_ffn_up.weight",
             "blk.40.hc_ffn_norm.weight")
 
-    # ---- attention projections (Q8_0 in, Q8_0 out) and their norms
+    def q8_or_raw(name: str) -> bytes:
+        t = T[name]
+        if int(t.tensor_type) == int(Q.Q8_0):
+            return raw_bytes(name)
+        return q8_0(mat(name))
+
+    # ---- attention projections (Q8_0 in, Q8_0 out; non-Q8_0 e.g. in-file Q5_K re-encoded to Q8_0) and their norms
     for src, dst in (("blk.40.attn_q.weight", "self_attn.q_proj.weight"),
                      ("blk.40.attn_k.weight", "self_attn.k_proj.weight"),
                      ("blk.40.attn_v.weight", "self_attn.v_proj.weight"),
                      ("blk.40.attn_output.weight", "self_attn.o_proj.weight")):
         t = T[src]
-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
+        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), q8_or_raw(src))
     for src, dst in (("blk.40.attn_q_norm.weight", "self_attn.q_norm.weight"),
                      ("blk.40.attn_k_norm.weight", "self_attn.k_norm.weight")):
         g = norm_values(src)
@@ -158,9 +164,9 @@ def main() -> int:
     for src, dst in (("blk.40.ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight"),
                      ("blk.40.ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight")):
         t = T[src]
-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
+        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), q8_or_raw(src))
     t = T["blk.40.ffn_down_shexp.weight"]
-    o.add("mlp.shared_expert.down_proj.weight", "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes("blk.40.ffn_down_shexp.weight"))
+    o.add("mlp.shared_expert.down_proj.weight", "q8_0", int(t.shape[1]), int(t.shape[0]), q8_or_raw("blk.40.ffn_down_shexp.weight"))
     # the runtime reads both of these through bf16(): the router scores and the shared-expert gate are BF16
     rg = mat("blk.40.ffn_gate_inp.weight")
     o.add("mlp.gate.weight", "bf16", rg.shape[0], rg.shape[1], bf16(rg))
@@ -170,22 +176,17 @@ def main() -> int:
     # ---- embedding / head
     for src in ("token_embd.weight", "output.weight"):
         t = T[src]
-        o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
+        o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), q8_or_raw(src))
 
     dense_bytes = o.close()
 
     # ---- routed experts: gate/up/down per expert -> native [gate | up | down] blob
     gt, ut, dt = T["blk.40.ffn_gate_exps.weight"], T["blk.40.ffn_up_exps.weight"], T["blk.40.ffn_down_exps.weight"]
-    for t, name in ((gt, "gate"), (ut, "up"), (dt, "down")):
-        if int(t.tensor_type) != int(Q.Q8_0):
-            raise SystemExit(f"{name} experts are {t.tensor_type}, not Q8_0")
     ne = int(gt.shape[2])
     h, ff = int(gt.shape[0]), int(gt.shape[1])
-    src_gu_row = (h // 32) * 34
-    src_d_row = (ff // 32) * 34
-    gbytes = np.ascontiguousarray(gt.data).reshape(ne, ff, src_gu_row)
-    ubytes = np.ascontiguousarray(ut.data).reshape(ne, ff, src_gu_row)
-    dbytes = np.ascontiguousarray(dt.data).reshape(ne, h, src_d_row)
+    gbytes = np.ascontiguousarray(gt.data).view(np.uint8).reshape(ne, -1)
+    ubytes = np.ascontiguousarray(ut.data).view(np.uint8).reshape(ne, -1)
+    dbytes = np.ascontiguousarray(dt.data).view(np.uint8).reshape(ne, -1)
 
     fmt_map = {
         "q8_0": (Q.Q8_0, 34, "Q8_0"),
@@ -199,15 +200,12 @@ def main() -> int:
     d_row = (ff // 32) * bb
     blob = 2 * ff * gu_row + h * d_row
     with open(out / "experts.bin", "wb") as f:
-        if dst_q == Q.Q8_0:
-            for e in range(ne):
-                f.write(gbytes[e].tobytes())
-                f.write(ubytes[e].tobytes())
-                f.write(dbytes[e].tobytes())
-        else:
-            for e in range(ne):
-                for raw in (gbytes[e], ubytes[e], dbytes[e]):
-                    vals_f32 = gguf.quants.dequantize(raw.reshape(-1), Q.Q8_0).astype(np.float32)
+        for e in range(ne):
+            for raw, src_q in ((gbytes[e], gt.tensor_type), (ubytes[e], ut.tensor_type), (dbytes[e], dt.tensor_type)):
+                if int(src_q) == int(dst_q):
+                    f.write(raw.tobytes())
+                else:
+                    vals_f32 = gguf.quants.dequantize(raw, src_q).astype(np.float32)
                     f.write(gguf.quants.quantize(vals_f32, dst_q).tobytes())
     (out / "experts.txt").write_text(
         "format native\n"
