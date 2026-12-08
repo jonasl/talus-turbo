@@ -253,7 +253,12 @@ private:
     /// a projection's weights for the draft layer's own pass: the Q4_0 copy under --mtp-q4, else the Q8_0 original
     const void* wq(const char* name, int& type) const;
     bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);
+    bool make_hc_q8(std::string& err);
     bool make_q4_head(std::string& err);
+    struct HcQ8 { const uint8_t* down = nullptr; const uint8_t* up = nullptr; const uint8_t* inject = nullptr; };
+    HcQ8 hc_q8_[3]{};
+    uint8_t* hc_q8_buf_ = nullptr;
+    unsigned* q8_cnt_ = nullptr;
     std::vector<int32_t> top2_, dvocab_host_;
     std::vector<float> lg_host_;
     // --pipeline-windows 2 (chain_launch)

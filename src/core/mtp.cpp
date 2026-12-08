@@ -218,7 +218,8 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
-    if (dense4_) cudaFree(dense4_);
+    if (owns_weights_ && dense4_) cudaFree(dense4_);
+    if (owns_weights_ && hc_q8_buf_) cudaFree(hc_q8_buf_);
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);
@@ -343,6 +344,61 @@ bool qwen4exp_r2v_bind_reference(MtpDrafter& m, const WeightTable& wt, const Nat
                                const MtpDrafter* shared);
 int qwen4exp_r2v_mtp_bind(MtpDrafter& m, bool check, std::string& err);
 // ---- qwen4exp-r2v end
+bool MtpDrafter::make_hc_q8(std::string& err) {
+    using namespace strata::kernels;
+    if (g_ == nullptr || !fused_gr_supported(g_->n_embd, g_->hc, g_->hc_lr)) return true;
+    const char* ev = std::getenv("STRATA_HC_Q8");
+    const bool want = (ev != nullptr && ev[0] != '\0') ? (ev[0] != '0')
+                                                       : (g_->n_embd == 2048 && g_->hc == 4 && g_->hc_lr == 256);
+    if (!want) return true;
+    const int64_t N = g_->n_embd, HC = g_->hc, LR = g_->hc_lr, D = HC * N;
+    if ((D % 32) != 0 || (LR % 32) != 0) return true;
+    const struct {
+        const char* down;
+        const char* up;
+        const char* inject;
+    } names[3] = {
+        {"attn_hyper_connection.input_mix_weight_down.weight", "attn_hyper_connection.input_mix_weight_up.weight",
+         "attn_hyper_connection.block_inject_weight.weight"},
+        {"mlp_hyper_connection.input_mix_weight_down.weight", "mlp_hyper_connection.input_mix_weight_up.weight",
+         "mlp_hyper_connection.block_inject_weight.weight"},
+        {"hyper_connection_mixer.input_mix_weight_down.weight", "hyper_connection_mixer.input_mix_weight_up.weight",
+         nullptr},
+    };
+    const uint64_t b_down = ((uint64_t) (LR * D / 32) * 34ull + 255ull) & ~255ull;
+    const uint64_t b_up = ((uint64_t) (D * LR / 32) * 34ull + 255ull) & ~255ull;
+    const uint64_t b_inj = ((uint64_t) (HC * D / 32) * 34ull + 255ull) & ~255ull;
+    uint64_t total = 0;
+    for (int k = 0; k < 3; ++k) {
+        if (!bf16(names[k].down) || !bf16(names[k].up)) return true;
+        if (names[k].inject != nullptr && !bf16(names[k].inject)) return true;
+        total += b_down + b_up + (names[k].inject ? b_inj : 0ull);
+    }
+    if (cudaMalloc((void**) &hc_q8_buf_, (size_t) total) != cudaSuccess) {
+        cudaGetLastError();
+        return true;   // optional: keep BF16 HC weights if VRAM is tight
+    }
+    uint64_t off = 0;
+    for (int k = 0; k < 3; ++k) {
+        uint8_t* p_down = hc_q8_buf_ + off; off += b_down;
+        uint8_t* p_up = hc_q8_buf_ + off; off += b_up;
+        uint8_t* p_inj = nullptr;
+        if (names[k].inject != nullptr) { p_inj = hc_q8_buf_ + off; off += b_inj; }
+        fused_gr_quantize_q8_0(bf16(names[k].down), p_down, LR * D / 32, nullptr);
+        fused_gr_quantize_q8_0(bf16(names[k].up), p_up, D * LR / 32, nullptr);
+        if (p_inj != nullptr) fused_gr_quantize_q8_0(bf16(names[k].inject), p_inj, HC * D / 32, nullptr);
+        hc_q8_[k] = {p_down, p_up, p_inj};
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = "mtp: Q8_0 HC quantization failed";
+        return false;
+    }
+    vram_ += total;
+    std::fprintf(stderr, "talus mtp: STRATA_HC_Q8=1: %.1f MiB of Q8_0 hyper-connection projections\n",
+                 (double) total / (1024.0 * 1024.0));
+    return true;
+}
+
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared) {
     const bool r2v_check = qwen4exp_r2v_mtp_reference(*this, rt_dir, g, ss, max_t, window, shared);   // ---- qwen4exp-r2v
@@ -369,6 +425,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             return false;
         }
         dense_ = shared->dense_;
+        dense4_ = shared->dense4_;
+        q4_off_ = shared->q4_off_;
+        hc_q8_buf_ = shared->hc_q8_buf_;
+        for (int k = 0; k < 3; ++k) hc_q8_[k] = shared->hc_q8_[k];
         experts_ = shared->experts_;
         native_experts_ = shared->native_experts_;
         expert_layout_ = shared->expert_layout_;
@@ -407,6 +467,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
+        if (!make_hc_q8(err)) return false;
     }
     // ---- routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF)
     if (shared == nullptr) {
@@ -583,6 +644,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         top_scratch_ = b.take<uint8_t>(strata::kernels::row_top_prob_scratch_bytes((int) T));
         dummy_inj_ = b.take<float>(HC);
+        q8_cnt_ = b.take<unsigned>(N / 32);
     };
     Bump count;
     carve(count);
@@ -1107,7 +1169,9 @@ bool MtpDrafter::record_front_batch(int T, int row0, const MtpDrafter* const* sl
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         g_mp.stamp(2, cs);
         // ---- the attention hyper-connection
+        bool wrote_attn_q8 = false;
         {
+            const size_t n_q8 = (size_t) native_q8_1_bytes((int) N, 1);
             FusedGrArgs fa[kVerifyMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
@@ -1115,14 +1179,19 @@ bool MtpDrafter::record_front_batch(int T, int row0, const MtpDrafter* const* sl
                 fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
+                fa[t].q8_down = hc_q8_[0].down; fa[t].q8_up = hc_q8_[0].up; fa[t].q8_inject = hc_q8_[0].inject;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                if (hc_q8_[0].down != nullptr && q8_cnt_ != nullptr) {
+                    fa[t].q8_mixed = xq_ + (size_t) t * n_q8;
+                    fa[t].q8_cnt = q8_cnt_;
+                }
             }
-            fused_gr_read_multi_wide(fa, T, xn_, HC * N, cs);   // a copy window's catch-up of up to 16 rows
+            wrote_attn_q8 = fused_gr_read_multi_wide(fa, T, xn_, HC * N, cs);   // a copy window's catch-up of up to 16 rows
         }
         g_mp.stamp(3, cs);
         // ---- attention: K/V into the layer's own cache
-        native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
+        if (!wrote_attn_q8) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
         native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
         native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
@@ -1240,6 +1309,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         g_mp.stamp(7, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
+        bool wrote_mlp_q8 = false;
+        const size_t n_q8_n = (size_t) native_q8_1_bytes((int) N, 1);
         {
             FusedGrArgs fa[kVerifyMaxT];
             for (int t = 0; t < T; ++t) {
@@ -1249,10 +1320,15 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
+                fa[t].q8_down = hc_q8_[1].down; fa[t].q8_up = hc_q8_[1].up; fa[t].q8_inject = hc_q8_[1].inject;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                if (native_experts_ && hc_q8_[1].down != nullptr && q8_cnt_ != nullptr) {
+                    fa[t].q8_mixed = hit_xq_ + (size_t) t * n_q8_n;
+                    fa[t].q8_cnt = q8_cnt_;
+                }
             }
-            fused_gr_read_multi(fa, T, xn_, cs);
+            wrote_mlp_q8 = fused_gr_read_multi(fa, T, xn_, cs);
         }
         g_mp.stamp(8, cs);
         // ---- MoE: router, the 512 resident experts, the shared expert (on a branch beside them on CUDA), the
@@ -1264,10 +1340,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         nsw.q8_1 = xq_;   // the routed experts read hit_xq_
         const SForm none{};
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
-        static const bool fuse_head_gr = [] {
+        static const bool fuse_head_gr_env = [] {
             const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
             return v != nullptr && std::atoi(v) != 0;
         }();
+        const bool fuse_head_gr = fuse_head_gr_env || hc_q8_[2].down != nullptr;
         static const bool head_mix_multi_on = [] {
 #if defined(STRATA_USE_HIP)
             const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");   // HIP: opt-in (=1)
@@ -1329,7 +1406,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (native_experts_) {
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+            if (!wrote_mlp_q8) native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
             native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
                                   (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
         } else {
@@ -1368,6 +1445,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);
         g_mp.stamp(12, cs);
         // ---- the final mixer and the main model's head
+        bool wrote_head_q8 = false;
         if (fuse_head_gr) {
             FusedGrArgs fa[kVerifyMaxT];
             for (int t = 0; t < T; ++t) {
@@ -1377,10 +1455,15 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
                 fa[t].w_inject = nullptr;
+                fa[t].q8_down = hc_q8_[2].down; fa[t].q8_up = hc_q8_[2].up; fa[t].q8_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N;
+                if (hc_q8_[2].down != nullptr && q8_cnt_ != nullptr) {
+                    fa[t].q8_mixed = xq_ + (size_t) t * n_q8_n;
+                    fa[t].q8_cnt = q8_cnt_;
+                }
             }
-            fused_gr_read_multi(fa, T, xn_, cs);
+            wrote_head_q8 = fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
             // the window's rows in one read (CUDA; HIP keeps gr_read per row): bitwise the same sums
             FusedGrArgs fa[kVerifyMaxT];
@@ -1400,7 +1483,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                         sample_ + t * N, dummy_inj_, cs);
         }
         g_mp.stamp(13, cs);
-        native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+        if (!wrote_head_q8) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
@@ -1536,6 +1619,8 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        bool wrote_mlp_q8 = false;
+        const size_t n_q8_n = (size_t) native_q8_1_bytes((int) N, 1);
         {
             FusedGrArgs fa[kVerifyMaxT];
             for (int t = 0; t < T; ++t) {
@@ -1545,10 +1630,15 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
                 fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
+                fa[t].q8_down = hc_q8_[1].down; fa[t].q8_up = hc_q8_[1].up; fa[t].q8_inject = hc_q8_[1].inject;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                if (native_experts_ && hc_q8_[1].down != nullptr && q8_cnt_ != nullptr) {
+                    fa[t].q8_mixed = hit_xq_ + (size_t) t * n_q8_n;
+                    fa[t].q8_cnt = q8_cnt_;
+                }
             }
-            fused_gr_read_multi(fa, T, xn_, cs);
+            wrote_mlp_q8 = fused_gr_read_multi(fa, T, xn_, cs);
         }
         NativeSharedWeights nsw;
         nsw.gate_data = wq("mlp.shared_expert.gate_proj.weight", nsw.gate_type);
@@ -1561,7 +1651,7 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
         }
         if (!shared_expert_native_bf16_enabled()) f32_to_bf16_bulk(mixed_, b_x_bf16_, (int64_t) T * N, cs);
         shared_expert_multi(T, mixed_, b_x_bf16_, nsw, bf16("mlp.shared_expert_gate.weight"), sh_gate_, sh_up_, sh_g_,
-                            shared_, N, g.n_ff, cs, nullptr, 2);
+                            shared_, N, g.n_ff, cs, wrote_mlp_q8 ? (const void*) hit_xq_ : nullptr, 2);
         const bool fast_router_b = native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K);
         if (T > 1 && fast_router_b) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
@@ -1578,7 +1668,7 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
         if (native_experts_) {
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+            if (!wrote_mlp_q8) native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
             native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
                                   (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
         } else {
@@ -1592,10 +1682,11 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
             const char* v = std::getenv("STRATA_NO_MULTI_GR");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
-        static const bool fuse_head_gr = [] {
+        static const bool fuse_head_gr_env = [] {
             const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
             return v != nullptr && std::atoi(v) != 0;
         }();
+        const bool fuse_head_gr = fuse_head_gr_env || hc_q8_[2].down != nullptr;
         static const bool head_mix_multi_on = [] {
 #if defined(STRATA_USE_HIP)
             const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");
@@ -1620,6 +1711,7 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
             for (int t = 0; t < T; ++t)
                 gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);
         }
+        bool wrote_head_q8 = false;
         if (fuse_head_gr) {
             FusedGrArgs fa[kVerifyMaxT];
             for (int t = 0; t < T; ++t) {
@@ -1629,10 +1721,15 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
                 fa[t].w_inject = nullptr;
+                fa[t].q8_down = hc_q8_[2].down; fa[t].q8_up = hc_q8_[2].up; fa[t].q8_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N;
+                if (hc_q8_[2].down != nullptr && q8_cnt_ != nullptr) {
+                    fa[t].q8_mixed = xq_ + (size_t) t * n_q8_n;
+                    fa[t].q8_cnt = q8_cnt_;
+                }
             }
-            fused_gr_read_multi(fa, T, xn_, cs);
+            wrote_head_q8 = fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
             FusedGrArgs fa[kVerifyMaxT];
             for (int t = 0; t < T; ++t) {
@@ -1650,7 +1747,7 @@ bool MtpDrafter::record_rest_batch(int n_slots, int step_row0, const MtpDrafter*
                         bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, own_gr_,
                         sample_ + t * N, dummy_inj_, cs);
         }
-        native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+        if (!wrote_head_q8) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         const int h_type = sub ? dhead_type_ : head_->type();
@@ -2380,7 +2477,7 @@ cudaGraphExec_t MtpDrafter::capture_batch_round(int S_front, int n_slots, const 
         batch_round_used_[key] = ++batch_graph_tick_;
         return it->second;
     }
-    if (batch_round_exec_.size() >= 64) {
+    if (batch_round_exec_.size() >= 512) {
         auto old = batch_round_exec_.end();
         uint64_t oldest = UINT64_MAX;
         for (auto bi = batch_round_exec_.begin(); bi != batch_round_exec_.end(); ++bi) {
