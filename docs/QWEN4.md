@@ -125,6 +125,17 @@ Unsloth lineup (`UD-IQ3_XXS`, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`,
   - On decode, dense `Q8_0` trunk weights, the `Q6_K` LM head, and MTP
     weights are identical across quants, so bandwidth savings from 3-bit
     routed experts are diluted relative to raw expert size.
+- **In-file `blk.40` MTP vs standalone `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`:**
+  - Unsloth's standalone `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` can lag behind
+    updated quant shard uploads (for example, the Dec-5 standalone MTP
+    sidecar has materially different `F32` norm and attention weights from
+    the Dec-7 `UD-Q4_K_XL` shard 1). Running a trunk against an MTP pack
+    extracted from an earlier checkpoint degrades speculative acceptance.
+  - Because Unsloth bundles all 30 `blk.40.*` MTP tensors directly inside
+    shard 1 (`*-00001-of-00002.gguf`, stored in `Q5_K`/`BF16`/`F32`),
+    always prefer extracting `mtp/rt` directly from shard 1 via
+    `tools/mtp_qwen4_rt.py` (which re-encodes non-`Q8_0` tensors) so the
+    drafter is guaranteed to match the trunk checkpoint being served.
 - **`n_ff = 512` K-quant down projections (`KQD256`)**:
   - Unlike Flash-Next (`n_ff = 640`), Qwen4-35B-A3B has `n_ff = 512` (a
     multiple of 256), so Unsloth uses K-quants for expert `down`
@@ -175,20 +186,26 @@ target and full support for the other Unsloth GGUF quants.
      `Q4_K`/`Q5_K`/`Q6_K` down-projection support in
      `src/prefill/moe_fused_iq.cu`.
    - Add `gfx1151` `q4_lite` fast kernels: single-launch persistent
-     `dp4a` Q8_0 HC mixer `gr_q8_fused_kernel<T>` (`STRATA_HC_Q8_FUSED`,
-     default ON for `N=2048, HC=4, LR=256`, with integrated `STRATA_QFUSE`
-     `q8_mixed` write), `SplitLds<13>` (`Q5_K`) and `SplitLds<14>` (`Q6_K`)
+     `dp4a` Q8_0 HC mixer `gr_q8_fused_kernel<T>` for `T = 1..16`
+     (`STRATA_HC_Q8_FUSED`, default ON for `N=2048, HC=4, LR=256`, with
+     integrated `STRATA_QFUSE` `q8_mixed` write across batch windows up
+     to 16 rows), `SplitLds<13>` (`Q5_K`) and `SplitLds<14>` (`Q6_K`)
      multi-token LDS split expert decode/verify kernels (`iq_kernels.cu`),
-     K-quant (`Q4_K`/`Q5_K`/`Q6_K`) FP16-WMMA `BM=128` MoE prefill
-     decoders (`moe_w16.cu`), and 2-block `kernel_hcdown_260`
-     (`wmma_gemm.cu`).
+     zero-spill single-`R` K-quant (`Q4_K`/`Q5_K`/`Q6_K`) FP16-WMMA
+     `BM=128` MoE prefill decoders (`moe_w16.cu`) with `kMaxBatch = 256`,
+     2-block `kernel_hcdown_260` (`wmma_gemm.cu`), coalesced
+     `gr16_upmix_64x64_kernel` with FP32 `mixed` write elision on
+     `half == 0` (`src/prefill/kernels.cu`), and `+64`-padded `mixed_h`
+     activation stride (`SetMixedHStride` in `prefill_npu.cpp`) to avoid
+     2K-row power-of-two L2 set conflicts during GDN/QSA prefill GEMMs.
    - Parameterize hardcoded `2560`/`640`/`320`/`10240`/`G=12` constants
      in `src/prefill/` (`moe_fused.cu`, `moe_fused_iq.cu`, `moe_w16.cu`,
      `moe_mmq.cu`, `talus_kernels_prefill.cu`) and
      `src/kernels/cuda/fnp_qsa_tile_attn.cu` via `kCompiledGeometry`.
    - Wire `q4_lite` `K = 2048` projections into `src/npu/prefill_npu.cpp`
-     (reusing the 32-CU LLM xclbin with default slices `qkv=1, z=1, q=2`
-     and single-call packed `2x512=1024` shared-expert prefill).
+     (reusing the 32-CU LLM xclbin with default slices `qkv=1, z=1, q=2`,
+     strided `mixed_h` staging, and single-call packed `2x512=1024`
+     shared-expert prefill).
    - Build sibling `libtalus_kernels_q4lite.so` in `build.sh` alongside
      unchanged `libtalus_kernels.so`.
 4. **Phase 4 — Rust Host Dynamic Geometry, Batching, & Speculative Decoding**:
@@ -201,10 +218,14 @@ target and full support for the other Unsloth GGUF quants.
    - Widen multi-slot batch verification (`TALUS_BATCH_MAX_T`, up to
      `kVerifyMaxT = 32`), enable batch shape bucketing
      (`TALUS_BATCH_PAD_BUCKET=1`), route short `BPREFILL` segments
-     through the verify window path, preserve `cache_prompt = true` on
-     `talus-server` continuation legs, and wire opt-in DFlash2 drafting
-     via `TALUS_Q4_DFLASH` (`qwen4exp/dflash.rs`, default off in favor
-     of runtime MTP).
+     through the verify window path, batch multi-slot GDN/QSA commits
+     (`gdn_commit_layers` + `native_qsa_indexer_append_steps_layers` in
+     `Verifier::capture_commit_batch`), preserve `cache_prompt = true` on
+     `talus-server` continuation legs, reuse slots holding longer
+     shared-prefix sequences (`pick_slot_index_with_imgs`) to keep
+     in-slot checkpoints and captured batch HIP graphs hot, and wire
+     opt-in DFlash2 drafting via `TALUS_Q4_DFLASH` (`qwen4exp/dflash.rs`,
+     default off in favor of runtime MTP).
 5. **Phase 5 — Pack Construction, Config, and Evaluation**:
    - Pack downloaded Unsloth GGUFs (`UD-IQ4_XS` primary, plus comparison
      quants), create a production-ready config derived from
