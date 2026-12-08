@@ -189,8 +189,13 @@ target and full support for the other Unsloth GGUF quants.
      `dp4a` Q8_0 HC mixer `gr_q8_fused_kernel<T>` for `T = 1..16`
      (`STRATA_HC_Q8_FUSED`, default ON for `N=2048, HC=4, LR=256`, with
      integrated `STRATA_QFUSE` `q8_mixed` write across batch windows up
-     to 16 rows), `SplitLds<13>` (`Q5_K`) and `SplitLds<14>` (`Q6_K`)
+     to 16 rows and across all three MTP HC mixers via `MtpDrafter::make_hc_q8`),
+     `SplitLds<13>` (`Q5_K`) and `SplitLds<14>` (`Q6_K`)
      multi-token LDS split expert decode/verify kernels (`iq_kernels.cu`),
+     `Q8_0` `native_mmvq_w32_multi` and `STRATA_LFUSE` (`n <= 16`) for
+     wide batch shared-expert fusion alongside `rdna_q80_wmma` gating
+     (`ncols >= 9`, `n_out >= 1024`), single-launch batched
+     `qsa_block_topk` across batch rows,
      zero-spill single-`R` K-quant (`Q4_K`/`Q5_K`/`Q6_K`) FP16-WMMA
      `BM=128` MoE prefill decoders (`moe_w16.cu`) with `kMaxBatch = 256`,
      2-block `kernel_hcdown_260` (`wmma_gemm.cu`), coalesced
@@ -218,14 +223,19 @@ target and full support for the other Unsloth GGUF quants.
    - Widen multi-slot batch verification (`TALUS_BATCH_MAX_T`, up to
      `kVerifyMaxT = 32`), enable batch shape bucketing
      (`TALUS_BATCH_PAD_BUCKET=1`), route short `BPREFILL` segments
-     through the verify window path, batch multi-slot GDN/QSA commits
-     (`gdn_commit_layers` + `native_qsa_indexer_append_steps_layers` in
-     `Verifier::capture_commit_batch`), preserve `cache_prompt = true` on
-     `talus-server` continuation legs, reuse slots holding longer
-     shared-prefix sequences (`pick_slot_index_with_imgs`) to keep
-     in-slot checkpoints and captured batch HIP graphs hot, and wire
-     opt-in DFlash2 drafting via `TALUS_Q4_DFLASH` (`qwen4exp/dflash.rs`,
-     default off in favor of runtime MTP).
+     through the verify window path and fuse multi-slot short-tail
+     admissions (`tk_qwen4exp_serve_slot_prefill_finish_batch`), raise
+     `MtpDrafter` `batch_round_exec_` cache capacity to `512`, batch
+     multi-slot GDN/QSA commits (`gdn_commit_layers` +
+     `native_qsa_indexer_append_steps_layers` in
+     `Verifier::capture_commit_batch`), track HTTP-layer `gen_in_flight`
+     in `talus-server` so concurrent bursts bypass `go_solo_first`
+     false-starts, preserve `cache_prompt = true` on `talus-server`
+     continuation legs, reuse slots holding longer shared-prefix
+     sequences (`pick_slot_index_with_imgs`) to keep in-slot checkpoints
+     and captured batch HIP graphs hot, and wire opt-in DFlash2 drafting
+     via `TALUS_Q4_DFLASH` (`qwen4exp/dflash.rs`, default off in favor
+     of runtime MTP).
 5. **Phase 5 — Pack Construction, Config, and Evaluation**:
    - Pack downloaded Unsloth GGUFs (`UD-IQ4_XS` primary, plus comparison
      quants), create a production-ready config derived from
