@@ -51,7 +51,8 @@ constexpr int W16_EMBD = strata::core::kCompiledGeometry.n_embd;
 constexpr int W16_FF = strata::core::kCompiledGeometry.n_ff;
 constexpr int ASTR = 72;   // bf16 per staged activation row (64 + 8: 144-byte rows, conflict-free 16-lane reads)
 constexpr int T_IQ3_S = GGML_TYPE_IQ3_S, T_IQ4_NL = GGML_TYPE_IQ4_NL, T_IQ2_S = GGML_TYPE_IQ2_S, T_IQ2_XXS = GGML_TYPE_IQ2_XXS,
-              T_IQ3_XXS = GGML_TYPE_IQ3_XXS;
+              T_IQ3_XXS = GGML_TYPE_IQ3_XXS, T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q6_K = GGML_TYPE_Q6_K;
+constexpr bool kW16KqDownGeo = (W16_FF % 256) == 0;
 
 struct Tables {
     int32_t *cnt, *off, *fill, *ts;
@@ -217,7 +218,7 @@ template <> struct Fmt<T_IQ4_NL> {
         }
     }
     // 16 values (KK & 1: the high nibbles = values 16..31 of the block) as 8 bf16-pair dwords
-    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
+    template <int ST, int KK, bool CS = false, bool H = true> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
         constexpr int B0 = 18 * (KK / 2) + 2;
         const uint32_t qw[4] = {dw<B0>(x.w), dw<B0 + 4>(x.w), dw<B0 + 8>(x.w), dw<B0 + 12>(x.w)};
 #pragma unroll
@@ -285,7 +286,7 @@ template <> struct Fmt<T_IQ3_S> {
             planes4<H>(e[4], e[5], e[6], e[7], t.lo[1], t.hi[1]);
         }
     }
-    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void* lds, const Tab& t, uint32_t (&o)[8]) {
+    template <int ST, int KK, bool CS = false, bool H = true> static __device__ __forceinline__ void values(const R& x, const void* lds, const Tab& t, uint32_t (&o)[8]) {
         constexpr int j = KK / 2, E0 = 4 * (KK & 1);   // sub-block j of the stage, grid entries E0 .. E0 + 3
         const Lds& L = *(const Lds*) lds;
         const uint32_t qh = (x.h >> (8 * j)) & 0xffu, qd = x.q[2 * j + (E0 >> 2)], sw = x.sg[j];
@@ -369,7 +370,7 @@ template <> struct Fmt<T_IQ2_S> {
         const float db = d * (float) (2 * ls + 1) * 0.125f;   // (exact: the products below are rounded once)
         planes4p<H>(pk16<H>(db * 8.0f, db * 25.0f), pk16<H>(db * 43.0f, 0.0f), t.lo, t.hi);
     }
-    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void* lds, const Tab& t, uint32_t (&o)[8]) {
+    template <int ST, int KK, bool CS = false, bool H = true> static __device__ __forceinline__ void values(const R& x, const void* lds, const Tab& t, uint32_t (&o)[8]) {
         constexpr int j = KK / 2;
         const Lds& L = *(const Lds*) lds;
         const uint32_t qh = (x.h >> (8 * j)) & 0xffu;
@@ -430,7 +431,7 @@ template <> struct Fmt<T_IQ2_XXS> {
         const float db = d * (float) (2 * (int) (x.q[2 * j + 1] >> 28) + 1) * 0.125f;
         planes4p<H>(pk16<H>(db * 8.0f, db * 25.0f), pk16<H>(db * 43.0f, 0.0f), t.lo, t.hi);
     }
-    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void* lds, const Tab& t, uint32_t (&o)[8]) {
+    template <int ST, int KK, bool CS = false, bool H = true> static __device__ __forceinline__ void values(const R& x, const void* lds, const Tab& t, uint32_t (&o)[8]) {
         constexpr int j = KK / 2;
         const Lds& L = *(const Lds*) lds;
 #pragma unroll
@@ -480,7 +481,7 @@ template <> struct Fmt<T_IQ3_XXS> {
         planes4p<H>(p[0], p[1], t.lo[0], t.hi[0]);
         planes4p<H>(p[2], p[3], t.lo[1], t.hi[1]);
     }
-    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void* lds, const Tab& t, uint32_t (&o)[8]) {
+    template <int ST, int KK, bool CS = false, bool H = true> static __device__ __forceinline__ void values(const R& x, const void* lds, const Tab& t, uint32_t (&o)[8]) {
         constexpr int j = KK / 2, E0 = 4 * (KK & 1);
         const Lds& L = *(const Lds*) lds;
         const uint32_t qd = x.q[2 * j + (E0 >> 2)], sw = x.ss[j];
@@ -494,6 +495,137 @@ template <> struct Fmt<T_IQ3_XXS> {
             const uint4 sm = L.sgn[(sw >> (7 * (e >> 1))) & 0x7fu];
             o[2 * m] = o0 ^ ((e & 1) ? sm.z : sm.x);
             o[2 * m + 1] = o1 ^ ((e & 1) ? sm.w : sm.y);
+        }
+    }
+};
+
+// Q4_K (144 B / 256 values): dm (0..3), scales (4..15), qs (16..143: 32 B / 64 values per stage ST = 0..3)
+template <> struct Fmt<T_Q4_K> {
+    static constexpr int GS = 4, GB = 144, TK = 2, NGRID = 0;
+    static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
+    static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
+    struct R { uint32_t hdr[5], qs[9]; };
+    struct Tab { uint32_t lo[4], hi[4]; };
+    template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
+        fetch<5>(r, go, x.hdr);
+        fetch<9>(r, go + 16 + 32 * ST, x.qs);
+    }
+    template <int ST> static __device__ __forceinline__ void prep(R& x, uint32_t go) {
+        align<5>(x.hdr, go);
+        align<9>(x.qs, go + 16 + 32 * ST);
+    }
+    template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
+        constexpr int IB = 2 * ST + KK / 2;
+        uint32_t sc, mn;
+        if constexpr (IB < 4) {
+            sc = u8<4 + IB>(x.hdr) & 63u;
+            mn = u8<8 + IB>(x.hdr) & 63u;
+        } else {
+            sc = (u8<8 + IB>(x.hdr) & 0xfu) | ((u8<IB>(x.hdr) >> 6) << 4);
+            mn = (u8<8 + IB>(x.hdr) >> 4) | ((u8<4 + IB>(x.hdr) >> 6) << 4);
+        }
+        const float ds = half_at<0>(x.hdr) * (float) sc;
+        const float ms = -half_at<2>(x.hdr) * (float) mn;
+        if constexpr (H) {
+            uint32_t p[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                p[i] = pk16<true>(fmaf(ds, (float) (2 * i), ms), fmaf(ds, (float) (2 * i + 1), ms));
+#pragma unroll
+            for (int k = 0; k < 4; ++k) planes4p<true>(p[2 * k], p[2 * k + 1], t.lo[k], t.hi[k]);
+        } else {
+            uint32_t e[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) e[i] = cvt16<false>(fmaf(ds, (float) i, ms));
+#pragma unroll
+            for (int k = 0; k < 4; ++k) planes4<false>(e[4 * k], e[4 * k + 1], e[4 * k + 2], e[4 * k + 3], t.lo[k], t.hi[k]);
+        }
+    }
+    template <int ST, int KK, bool CS = false, bool H = true> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
+        constexpr int sh = 4 * (KK >> 1), q0 = 4 * (KK & 1);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint32_t n = (x.qs[q0 + m] >> sh) & 0x0f0f0f0fu;
+            const uint32_t sel = n & 0x07070707u;
+            const uint32_t msk = perm(0u, 0u, ((n >> 3) & 0x01010101u) | 0x0c0c0c0cu);
+            const uint32_t lo = (msk & perm(t.lo[3], t.lo[2], sel)) | (~msk & perm(t.lo[1], t.lo[0], sel));
+            const uint32_t hi = (msk & perm(t.hi[3], t.hi[2], sel)) | (~msk & perm(t.hi[1], t.hi[0], sel));
+            interleave(lo, hi, o[2 * m], o[2 * m + 1]);
+        }
+    }
+};
+
+// Q5_K (176 B / 256 values): dm (0..3), scales (4..15), qh (16..47), qs (48..175: 32 B / 64 values per stage ST = 0..3)
+template <> struct Fmt<T_Q5_K> {
+    static constexpr int GS = 4, GB = 176, TK = 2, NGRID = 0;
+    static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
+    static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
+    struct R { uint32_t hdr[5], qh[9], qs[9]; };
+    struct Tab { float ds, ms; };
+    template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
+        fetch<5>(r, go, x.hdr);
+        fetch<9>(r, go + 16, x.qh);
+        fetch<9>(r, go + 48 + 32 * ST, x.qs);
+    }
+    template <int ST> static __device__ __forceinline__ void prep(R& x, uint32_t go) {
+        align<5>(x.hdr, go);
+        align<9>(x.qh, go + 16);
+        align<9>(x.qs, go + 48 + 32 * ST);
+    }
+    template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
+        constexpr int IB = 2 * ST + KK / 2;
+        uint32_t sc, mn;
+        if constexpr (IB < 4) {
+            sc = u8<4 + IB>(x.hdr) & 63u;
+            mn = u8<8 + IB>(x.hdr) & 63u;
+        } else {
+            sc = (u8<8 + IB>(x.hdr) & 0xfu) | ((u8<IB>(x.hdr) >> 6) << 4);
+            mn = (u8<8 + IB>(x.hdr) >> 4) | ((u8<4 + IB>(x.hdr) >> 6) << 4);
+        }
+        t.ds = half_at<0>(x.hdr) * (float) sc;
+        t.ms = -half_at<2>(x.hdr) * (float) mn;
+    }
+    template <int ST, int KK, bool CS = false, bool H = true> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
+        constexpr int IB = 2 * ST + KK / 2, sh = 4 * (KK >> 1), q0 = 4 * (KK & 1);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint32_t q = ((x.qs[q0 + m] >> sh) & 0x0f0f0f0fu) | (((x.qh[q0 + m] >> IB) & 0x01010101u) << 4);
+            o[2 * m] = pk16<H>(fmaf((float) (q & 0xffu), t.ds, t.ms), fmaf((float) ((q >> 8) & 0xffu), t.ds, t.ms));
+            o[2 * m + 1] = pk16<H>(fmaf((float) ((q >> 16) & 0xffu), t.ds, t.ms), fmaf((float) (q >> 24), t.ds, t.ms));
+        }
+    }
+};
+
+// Q6_K (210 B / 256 values): ql (0..127), qh (128..191), scales (192..207, 16 x int8), d (208..209, fp16)
+template <> struct Fmt<T_Q6_K> {
+    static constexpr int GS = 4, GB = 210, TK = 1, NGRID = 0;
+    static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
+    static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
+    struct R { uint32_t ql[17], qh[9], sc[2], d[2]; };
+    struct Tab { float ds; };
+    template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
+        fetch<17>(r, go + 64 * (ST >> 1), x.ql);
+        fetch<9>(r, go + 128 + 32 * (ST >> 1), x.qh);
+        fetch<2>(r, go + 192 + 4 * ST, x.sc);
+        fetch<2>(r, go + 208, x.d);
+    }
+    template <int ST> static __device__ __forceinline__ void prep(R& x, uint32_t go) {
+        align<17>(x.ql, go + 64 * (ST >> 1));
+        align<9>(x.qh, go + 128 + 32 * (ST >> 1));
+        align<2>(x.sc, go + 192 + 4 * ST);
+        align<2>(x.d, go + 208);
+    }
+    template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
+        t.ds = half_at<0>(x.d) * (float) (int8_t) u8<KK>(x.sc);
+    }
+    template <int ST, int KK, bool CS = false, bool H = true> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
+        constexpr int sl = 4 * (ST & 1), rr = 2 * (ST & 1) + (KK >> 1), sh = 2 * rr;
+        constexpr int ql0 = 4 * KK, qh0 = 4 * (KK & 1);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint32_t q = ((x.ql[ql0 + m] >> sl) & 0x0f0f0f0fu) | (((x.qh[qh0 + m] >> sh) & 0x03030303u) << 4);
+            o[2 * m] = pk16<H>((float) ((int) (q & 0xffu) - 32) * t.ds, (float) ((int) ((q >> 8) & 0xffu) - 32) * t.ds);
+            o[2 * m + 1] = pk16<H>((float) ((int) ((q >> 16) & 0xffu) - 32) * t.ds, (float) ((int) (q >> 24) - 32) * t.ds);
         }
     }
 };
@@ -835,7 +967,7 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
 #pragma unroll
                         for (int d = 0; d < 8; ++d) own[d] = 0x3c003c00u + (uint32_t) (d + lane);
                     } else {
-                        F::template values<ST, KK, (CMP && W16_CS) || CSV>(cur, lds, tab, own);
+                        F::template values<ST, KK, (CMP && W16_CS) || CSV, H>(cur, lds, tab, own);
                     }
                     u32x8 a0, a1;
 #pragma unroll
@@ -1079,6 +1211,13 @@ void w16_host_iq3s_grid(uint32_t* out) {
     if (hipMemcpyFromSymbol(out, HIP_SYMBOL(iq3s_grid), 512 * sizeof(uint32_t)) != hipSuccess) std::memset(out, 0, 2048);
 }
 
+static bool w16_gu_supported(int t) {
+    return t == T_IQ3_S || (kW16KqDownGeo && (t == T_Q4_K || t == T_Q5_K));
+}
+static bool w16_d_supported(int t) {
+    return t == T_IQ4_NL || (kW16KqDownGeo && (t == T_Q4_K || t == T_Q5_K || t == T_Q6_K));
+}
+
 bool w16_enabled(int gu_type, int d_type) {
     // the tune row's pf_w16: 0 not allowed, 1 opt-in (STRATA_PF_W16=1), 2 on by default (STRATA_PF_W16=0 = kill switch)
     static const int mode = talus::prefill::tp_tune_current().pf_w16;
@@ -1086,12 +1225,12 @@ bool w16_enabled(int gu_type, int d_type) {
         const char* v = std::getenv("STRATA_PF_W16");
         return v != nullptr ? v[0] == '1' : talus::prefill::tp_tune_current().pf_w16 >= 2;
     }();
-    return on && mode != 0 && gu_type == T_IQ3_S && d_type == T_IQ4_NL;
+    return on && mode != 0 && w16_gu_supported(gu_type) && w16_d_supported(d_type);
 }
 
 bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                         const int32_t* src, void* ha, float* dm, void* stream, int phase, bool force, bool d16) {
-    if (!(force || w16_enabled(g.gu_type, g.d_type)) || g.gu_type != T_IQ3_S || g.d_type != T_IQ4_NL) return false;
+    if (!(force || w16_enabled(g.gu_type, g.d_type)) || !w16_gu_supported(g.gu_type) || !w16_d_supported(g.d_type)) return false;
     if (b.e1 <= b.e0 || n <= 0) return true;
     const talus::prefill::TpTune& tu = talus::prefill::tp_tune_current();
     if (tu.pf_w16 == 0 && !force) return false;
@@ -1134,15 +1273,30 @@ bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64
     uint8_t* ha8 = (uint8_t*) ha;
     MqArgs mq_d;   // STRATA_PF_DM16: dst16 routes the down rows out as FP16 (the store's native branch)
     mq_d.dst16 = d16 ? 1 : 0;
-#define W16_GU(BM, H, DG) w16_kernel<T_IQ3_S, true, BM, H, DG><<<g_gu, 256, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr, MqArgs{})
-#define W16_D(BM, H, DG) w16_kernel<T_IQ4_NL, false, BM, H, DG><<<g_d, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, mq_d)
+#define W16_GU_T(T, BM, H, DG) w16_kernel<T, true, BM, H, DG, false, false, false, (T == T_Q4_K || T == T_Q5_K) ? 5 : 0><<<g_gu, 256, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr, MqArgs{})
+#define W16_D_T(T, BM, H, DG) w16_kernel<T, false, BM, H, DG, false, false, false, (T == T_Q4_K || T == T_Q5_K || T == T_Q6_K) ? 5 : 0><<<g_d, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, mq_d)
+#define W16_GU(BM, H, DG) do { \
+    if (g.gu_type == T_IQ3_S) W16_GU_T(T_IQ3_S, BM, H, DG); \
+    else if constexpr (kW16KqDownGeo) { \
+        if (g.gu_type == T_Q4_K) W16_GU_T(T_Q4_K, BM, H, DG); \
+        else W16_GU_T(T_Q5_K, BM, H, DG); \
+    } \
+} while (0)
+#define W16_D(BM, H, DG) do { \
+    if (g.d_type == T_IQ4_NL) W16_D_T(T_IQ4_NL, BM, H, DG); \
+    else if constexpr (kW16KqDownGeo) { \
+        if (g.d_type == T_Q4_K) W16_D_T(T_Q4_K, BM, H, DG); \
+        else if (g.d_type == T_Q5_K) W16_D_T(T_Q5_K, BM, H, DG); \
+        else W16_D_T(T_Q6_K, BM, H, DG); \
+    } \
+} while (0)
     if (diag == 1 || diag == 2) {
         if (phase != 2) { if (diag == 1) W16_GU(128, true, 1); else W16_GU(128, true, 2); }
         if (phase != 1) { if (diag == 1) W16_D(128, true, 1); else W16_D(128, true, 2); }
     } else if (bf) {
         if (phase != 2) { if (bm_gu == 128) W16_GU(128, false, 0); else W16_GU(64, false, 0); }
         if (phase != 1) { if (bm_d == 128) W16_D(128, false, 0); else W16_D(64, false, 0); }
-    } else if (w16v != 0) {
+    } else if (w16v != 0 && g.gu_type == T_IQ3_S && g.d_type == T_IQ4_NL) {
 #define W16_GUV(BM, VV) w16_kernel<T_IQ3_S, true, BM, true, 0, false, false, false, VV><<<g_gu, 256, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr, MqArgs{})
 #define W16_DV(BM, VV) w16_kernel<T_IQ4_NL, false, BM, true, 0, false, false, false, VV><<<g_d, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, mq_d)
 #define W16_GUB(VV) { if (bm_gu == 128) W16_GUV(128, VV); else W16_GUV(64, VV); }
@@ -1163,6 +1317,8 @@ bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64
         if (phase != 2) { if (bm_gu == 128) W16_GU(128, true, 0); else W16_GU(64, true, 0); }
         if (phase != 1) { if (bm_d == 128) W16_D(128, true, 0); else W16_D(64, true, 0); }
     }
+#undef W16_GU_T
+#undef W16_D_T
 #undef W16_GU
 #undef W16_D
     const hipError_t e = hipGetLastError();

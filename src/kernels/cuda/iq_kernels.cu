@@ -3546,6 +3546,78 @@ template<> struct SplitLds<2> {
         return r.d4 * __low2float(bq8_1->ds) * sumi;
     }
 };
+template<> struct SplitLds<13> {   // Q5_K
+    struct W { int v0[2], v1[2]; uint8_t sc[2], m[2]; float2 dm5f; };
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q5_K* bq5_K = (const block_q5_K*) vbq + kbx;
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const int q8_sub = (iqs / 2) % 4;
+        const int* ql = (const int*) (bq5_K->qs + 16 * bq8_offset + 4 * q8_sub);
+        const int* qh = (const int*) (bq5_K->qh + 4 * q8_sub);
+        const int vl0 = ql[0], vl1 = ql[4];
+        const int vh0 = qh[0] >> bq8_offset, vh1 = qh[4] >> bq8_offset;
+        uint16_t aux[2];
+        k_scale_min(bq5_K->scales, bq8_offset, aux);
+        const uint8_t* sc = (const uint8_t*) aux;
+        W r;
+        r.v0[0] = (vl0 & 0x0F0F0F0F) | ((vh0 << 4) & 0x10101010);
+        r.v1[0] = (vl1 & 0x0F0F0F0F) | ((vh1 << 4) & 0x10101010);
+        r.v0[1] = ((vl0 >> 4) & 0x0F0F0F0F) | (((vh0 >> 1) << 4) & 0x10101010);
+        r.v1[1] = ((vl1 >> 4) & 0x0F0F0F0F) | (((vh1 >> 1) << 4) & 0x10101010);
+        r.sc[0] = sc[0]; r.sc[1] = sc[1];
+        r.m[0] = sc[2]; r.m[1] = sc[3];
+        r.dm5f = __half22float2(bq5_K->dm);
+        return r;
+    }
+    __device__ static __forceinline__ float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const int q8_sub = (iqs / 2) % 4;
+        float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR5_K; ++i) {
+            const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
+            const float d8 = __low2float(bq8i->ds);
+            const int* q8 = (const int*) bq8i->qs + q8_sub;
+            const int u0 = q8[0], u1 = q8[4];
+            const int dot1 = ggml_cuda_dp4a(r.v0[i], u0, ggml_cuda_dp4a(r.v1[i], u1, 0));
+            const int dot2 = ggml_cuda_dp4a(0x01010101, u0, ggml_cuda_dp4a(0x01010101, u1, 0));
+            sumf_d += d8 * (dot1 * r.sc[i]);
+            sumf_m += d8 * (dot2 * r.m[i]);
+        }
+        return r.dm5f.x * sumf_d - r.dm5f.y * sumf_m;
+    }
+};
+template<> struct SplitLds<14> {   // Q6_K
+    struct W { int vi[QR6_K]; int8_t sc[QR6_K]; float d; };
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q6_K* bq6_K = (const block_q6_K*) vbq + kbx;
+        const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+        const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+        const int vl = get_int_b2(bq6_K->ql, iqs);
+        const int vh = get_int_b2(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+        W r;
+        r.d = __half2float(bq6_K->d);
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+            const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+            r.vi[i] = __vsubss4(vil | vih, 0x20202020);
+            r.sc[i] = bq6_K->scales[scale_offset + 4 * i];
+        }
+        return r;
+    }
+    __device__ static __forceinline__ float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
+            const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
+            sumf += d8 * (STRATA_DP4A(r.vi[i], u, 0) * (int) r.sc[i]);
+        }
+        return r.d * sumf;
+    }
+};
 
 // Multi-token LDS-staged R2 down kernel with single weight load per row across NTC tokens (Q4_K / Q4_0).
 template<int TD>
@@ -4005,13 +4077,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool fused_gu_iq = em0 == 8 && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
                              L.n_ff % 32 == 0;
     const bool fused_gu_split = lds_split_on && em0 == 8 && L.n_ff % 32 == 0 &&
-                                (L.gu_type == 2 || (L.gu_type == 12 && L.n_embd != 2560));
+                                (L.gu_type == 2 || ((L.gu_type == 12 || L.gu_type == 13) && L.n_embd != 2560));
     const bool fused_gu = fused_gu_iq || fused_gu_split;
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         if (fused_gu_split) {
             if (L.gu_type == 12) native_gu_fused_split_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            else if (L.gu_type == 13) native_gu_fused_split_kernel<13><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
             else native_gu_fused_split_kernel<2><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
         } else switch (L.gu_type) {
             case 16: native_gu_fused_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -4091,12 +4164,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
     // On gfx1151 default mode 8, IQ4_NL down stays on the faster CUDA layout while Q2_0 takes LDS down,
-    // and Q4_K (12) / Q4_0 (2) take the split-load LDS R2 down kernel (weights loaded once across 1..4 tokens).
-    const bool down_lds_split = lds_split_on && (em0 == 7 || em0 == 8) && (L.d_type == 12 || L.d_type == 2);
+    // and Q4_K (12) / Q5_K (13) / Q6_K (14) / Q4_0 (2) take the split-load LDS R2 down kernel (weights loaded once across 1..4 tokens).
+    const bool down_lds_split = lds_split_on && (em0 == 7 || em0 == 8) &&
+                                (L.d_type == 12 || L.d_type == 13 || L.d_type == 14 || L.d_type == 2);
     if (down_lds_split) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         if (L.d_type == 12) native_down_lds_split_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (L.d_type == 13) native_down_lds_split_kernel<13><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (L.d_type == 14) native_down_lds_split_kernel<14><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_lds_split_kernel<2><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         check("native_expert_grouped/down");
         return;

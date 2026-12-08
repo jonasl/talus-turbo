@@ -1,5 +1,6 @@
 // src/kernels/cuda/fnp_qsa_tile_attn.cu - see include/strata/kernels/fnp_qsa_tile_attn.hpp (fnp_qsa_tile_attn).
 #include "strata/kernels/fnp_qsa_tile_attn.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -15,7 +16,9 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int HD = 256, G = 12, TQ = kFnpTileQ, ROWS = TQ * G, MT = ROWS / 16, NGRP = HD / 64;
+constexpr int HD = 256;
+constexpr int G = (int) (strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv);
+constexpr int TQ = kFnpTileQ, ROWS = TQ * G, MT = ROWS / 16, NGRP = HD / 64;
 static_assert(ROWS % 16 == 0, "the tile's rows are whole WMMA tiles");
 constexpr int CH = 32;                  // union cells per chunk
 constexpr int THREADS = 32 * MT * NGRP; // a wave per (row tile, 64-dim group): 12 waves
