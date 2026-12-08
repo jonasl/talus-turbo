@@ -20,6 +20,11 @@
 #if defined(STRATA_VIT_HIPBLASLT)
 // hipBLASLt for the matrix products (STRATA_VIT_LT / STRATA_VIT_LT_ATT, off by default): on gfx1151 the package's rocBLAS carries only its generic
 // fallback kernels, and the products took 1.7 to 3.0 times mtmd-HIP's whole picture (RESULTS-OWN-3V.md 12.14, section 14)
+#undef __shfl_xor_sync
+#undef __shfl_down_sync
+#undef __shfl_up_sync
+#undef __shfl_sync
+#undef __ballot_sync
 #include <hipblaslt/hipblaslt.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
 #include <map>
@@ -985,6 +990,7 @@ bool VitGpuImpl::encode_impl(const PreparedImage& img, float* dst_dev, std::vect
     const float kq_scale = 1.0f / sqrtf((float) HD);
     const int R = m.kRows;
     uint16_t* const a16 = m.d_a;
+    int layer_idx = 0;
     for (const DevLayer& L : m.layers) {
         for (int r0 = 0; r0 < N; r0 += R) {      // the fused projection in chunks of rows (norm, product); q and k get their rotary, all three go to F16
             const int rows = std::min(R, N - r0);
@@ -1068,8 +1074,14 @@ bool VitGpuImpl::encode_impl(const PreparedImage& img, float* dst_dev, std::vect
             else k_add_bias_res<Y_F32><<<rows, 256, 0, m.stream>>>(m.d_x + (size_t) r0 * D, y_ptr, L.down_b, D);
         }
         stage(5);
-        // Yield per layer (~125 ms) so concurrent high-priority decode streams do not stall behind 27 queued layers.
-        if (!prof && cudaStreamSynchronize(m.stream) != cudaSuccess) {
+        // Yield periodically so concurrent high-priority decode streams do not stall behind all 27 queued layers,
+        // without paying 27 full stream-sync stalls per image when multiple images encode back-to-back.
+        static const int yield_every = [] {
+            const char* e = std::getenv("STRATA_VIT_YIELD_LAYERS");
+            return e ? std::atoi(e) : 4;
+        }();
+        ++layer_idx;
+        if (!prof && yield_every > 0 && (layer_idx % yield_every == 0) && cudaStreamSynchronize(m.stream) != cudaSuccess) {
             err = std::string("the layers: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -1215,8 +1227,12 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     {
         bool prio_ok = false;
 #if defined(STRATA_VIT_HIP)
+        static const bool low_prio = [] {
+            const char* e = std::getenv("STRATA_VIT_LOW_PRIO");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
         int lo = 0, hi = 0;
-        if (hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess && lo != hi) {
+        if (low_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess && lo != hi) {
             prio_ok = hipStreamCreateWithPriority(&m.stream, hipStreamNonBlocking, lo) == hipSuccess;
         }
         (void) hipGetLastError();
