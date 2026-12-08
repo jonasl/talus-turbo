@@ -2667,7 +2667,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     // 2..8-row verify window (the only user, STRATA_LFUSE) drifted from verify(1) after a few tokens.  There the pair
     // is native_mmvq_w32_multi (each matrix exactly its own native_mmvq_w32 launch), or nothing.
     if (native_mmvq_w32_active() && native_mmvq_w32_supported(ggml_type)) {
-        if (ggml_type != 8 || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || !w1 || !w2 || !x_q8_1 || !y1 || !y2 ||
+        if (ggml_type != 8 || ncols < 2 || ncols > 16 || n_out <= 0 || n_in <= 0 || !w1 || !w2 || !x_q8_1 || !y1 || !y2 ||
             !stream)
             return false;
         const void* const w[2] = {w1, w2};
@@ -4281,12 +4281,12 @@ __global__ void native_mmvq_w32_multi_kernel(W32Multi m, const Q81Block* __restr
     const int i = b >= m.start[2] ? 2 : (b >= m.start[1] ? 1 : 0);
     w32_body<F, NCOLS, R, 1>(static_cast<const typename F::Block*>(m.w[i]), x, m.y[i], n_in, m.n_out[i], b - m.start[i]);
 }
-template<typename F, int NCOLS, int R, int W>
+template<typename F, int NCOLS, int R, int W, int CG = NCOLS>
 __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(1, W)))
 __global__ void native_mmvq_w32_multi_wide_kernel(W32Multi m, const Q81Block* __restrict__ x, int n_in) {
     const int b = int(blockIdx.x);
     const int i = b >= m.start[2] ? 2 : (b >= m.start[1] ? 1 : 0);
-    w32_body<F, NCOLS, R, 1>(static_cast<const typename F::Block*>(m.w[i]), x, m.y[i], n_in, m.n_out[i], b - m.start[i]);
+    w32_body<F, NCOLS, R, 1, CG>(static_cast<const typename F::Block*>(m.w[i]), x, m.y[i], n_in, m.n_out[i], b - m.start[i]);
 }
 // the EP 1 (tsum epilogue) twins of the four kernels above, as the w32_launch / w32_multi_launch paths
 // instantiate them for 1..8 columns (W 0: no occupancy attribute; W > 0: amdgpu_waves_per_eu(1, W); CG = NCOLS, SG 0)
@@ -4658,8 +4658,33 @@ void native_mmvq_w32_config(int type, int ncols, int* r, int* w) { const W32Cfg 
 bool native_mmvq_w32_multi(int t, int n, const void* const* w, float* const* y, const int* n_out, const void* x,
                            int n_in, int ncols, void* stream) {
     static const bool off = [] { const char* e = std::getenv("STRATA_MMVQ_MULTI"); return e && e[0] == '0'; }();
-    if (off || n < 1 || n > 3 || !w32_on() || !native_mmvq_w32_supported(t) || ncols < 1 || ncols > 8) return false;
+    if (off || n < 1 || n > 3 || !w32_on() || !native_mmvq_w32_supported(t) || ncols < 1 || ncols > 16) return false;
     auto s = static_cast<cudaStream_t>(stream);
+    if (ncols > 8) {
+        if (t != 8) return false;
+        using F8 = SmallTraits<Q80Block, 8>;
+        W32Multi m{};
+        int blocks = 0;
+        for (int i = 0; i < 3; ++i) {
+            m.start[i] = blocks;
+            if (i < n) {
+                m.w[i] = w[i]; m.y[i] = y[i]; m.n_out[i] = n_out[i];
+                blocks += (n_out[i] + 7) / 8;   // R = 2 -> 4*R = 8 rows/block
+            } else {
+                m.start[i] = 1 << 30;
+            }
+        }
+        const auto* xq = static_cast<const Q81Block*>(x);
+        switch (ncols) {
+#define STRATA_W32M_Q8W(N) case N: native_mmvq_w32_multi_wide_kernel<F8, N, 2, 8, 8><<<unsigned(blocks), 128, 0, s>>>(m, xq, n_in); break;
+            STRATA_W32M_Q8W(9) STRATA_W32M_Q8W(10) STRATA_W32M_Q8W(11) STRATA_W32M_Q8W(12)
+            STRATA_W32M_Q8W(13) STRATA_W32M_Q8W(14) STRATA_W32M_Q8W(15) STRATA_W32M_Q8W(16)
+#undef STRATA_W32M_Q8W
+            default: return false;
+        }
+        launch_check();
+        return true;
+    }
     const W32Cfg r = w32_cfg(t, ncols);
     if (w32_ts_multi_try(t, r, n, w, y, n_out, x, n_in, ncols, s)) {   // opt-in: same bits, tsum epilogue
         TALUS_VTRACE("mmvq_w32_multi", "ts", t, ncols, r.r * 100 + r.w, n);

@@ -927,7 +927,7 @@ impl<'a> WindowRecorder<'a> {
             && self.rt.native_moe_combine
             && e.dec_batch
             && n > 1
-            && n <= 8
+            && n <= 16
             && self.rt.shared_native_bf16
     }
 
@@ -2193,19 +2193,31 @@ impl<'a> WindowRecorder<'a> {
                         cs
                     )
                 );
-                ck!(
-                    self,
-                    (f.qsa_block_topk)(
-                        v.g,
-                        pf(v.scores, first * mb),
-                        steps_f,
-                        gn,
-                        mb,
-                        cap,
-                        pf(v.sel, first * cap),
-                        cs
-                    )
-                );
+            }
+            // qsa_block_topk is per-row independent of slot pools: run all batch rows in one launch.
+            ck!(
+                self,
+                (f.qsa_block_topk)(
+                    v.g,
+                    pf(v.scores, tb * mb),
+                    pf(v.step, tb * sc),
+                    n as i64,
+                    mb,
+                    cap,
+                    pf(v.sel, tb * cap),
+                    cs
+                )
+            );
+            let mut t = tb;
+            while t < te {
+                let first = t;
+                let s0 = self.slot_idx(first);
+                while t < te && self.slot_idx(t) == s0 {
+                    t += 1;
+                }
+                let gn = t - first;
+                let sx = self.slot_ss(first);
+                let steps_f = pf(v.step, first * sc);
                 ck!(
                     self,
                     (f.qsa_kv_resolve)(v.g, sx, qi, pf(v.sel, first * cap), steps_f, gn, cap, cs)

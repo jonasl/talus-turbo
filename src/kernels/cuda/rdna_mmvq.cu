@@ -481,11 +481,23 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
 // STRATA_RDNA_Q80_WMMA=0: the kill switch for the direct WMMA verify-window kernel (RDNA2 / RDNA4 fall back to
 // the unsloth header's dispatch there instead).  Hoisted so rdna_mmvq_prefers() mirrors it.
 bool q80_wmma_not_off() {
-    static const bool on = [] {
+    static const int mode = [] {
         const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
-        return !(v != nullptr && v[0] == '0');
+        if (v != nullptr && v[0] != '\0') return v[0] == '0' ? 0 : 2;
+        return 1;
     }();
-    return on;
+    return mode > 0;
+}
+
+static int q80_wmma_min_cols() {
+    // At ncols == 8, half of the 16-column INT8 WMMA tile is wasted on gfx1151 and dp4a MMVQ is faster.
+    // STRATA_RDNA_Q80_WMMA=1 explicitly restores ncols == 8; default skips ncols == 8 on gfx1151.
+    static const int min_c = [] {
+        const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
+        if (v != nullptr && v[0] != '\0') return v[0] == '0' ? 99 : 8;
+        return arch_is_gfx11_wmma() ? 9 : 8;
+    }();
+    return min_c;
 }
 
 bool rdna_mmvq_prefers(int type, int n_in, int n_out, int ncols) {
@@ -493,7 +505,7 @@ bool rdna_mmvq_prefers(int type, int n_in, int n_out, int ncols) {
     // kernels inside them) only support ncols 1..8; verify windows with 9..16
     // columns must fall through to the w32 engine instead.
     if (!rdna_q6k_enabled() || ncols < 1 || ncols > 8) return false;
-    if (type == 8) return ncols >= 8 && (n_in % 32) == 0 && n_out >= 64 && q80_wmma_not_off();
+    if (type == 8) return ncols >= q80_wmma_min_cols() && (n_in % 32) == 0 && n_out >= 64 && q80_wmma_not_off();
     if (type == 12 || type == 13)
         return (n_in % QK) == 0 && (ncols >= 4 || std::getenv("STRATA_RDNA_KQ_ALL") != nullptr);
     return (type == 14 || type == 21 || type == 23) && (n_in % QK) == 0;
@@ -502,7 +514,8 @@ bool rdna_mmvq_prefers(int type, int n_in, int n_out, int ncols) {
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (!rdna_q6k_enabled()) return false;
     if (!q80_wmma_not_off()) return false;
-    if (ncols < 8 || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
+    // 64 rows/block needs n_out >= 1024 to populate a 40-CU gfx1151 GPU (n_out == 512 launches only 8 blocks).
+    if (ncols < q80_wmma_min_cols() || ncols > 16 || (n_in % 32) != 0 || n_out < 1024) return false;
     if (!arch_is_gfx11_wmma()) {
 #if defined(STRATA_RDNA_UNSLOTH)
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream);
