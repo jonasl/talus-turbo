@@ -4198,6 +4198,74 @@ fn host_mem_available_mib() -> Option<u64> {
     Some(avail_kib / 1024)
 }
 
+/// Strix Halo (`gfx1151`) has 8 MEC hardware compute queues shared across all
+/// processes. ROCr opens 1 internal queue plus up to `GPU_MAX_HW_QUEUES` HIP
+/// compute queues per priority level; defaulting to 2 (3 resident compute
+/// queues) matches Talus's stream concurrency and prevents firmware queue
+/// oversubscription / idle-spin stalls even with two co-resident servers.
+const GFX1151_HW_COMPUTE_QUEUES: usize = 8;
+
+/// Inspect a KFD sysfs root (normally `/sys/class/kfd/kfd`) and return
+/// `Some(used_compute_queues)` when a `gfx1151` (`gfx_target_version 110501`)
+/// topology node is present.
+fn gfx1151_kfd_compute_queues_in_use(kfd_root: &Path) -> Option<usize> {
+    let nodes_dir = kfd_root.join("topology").join("nodes");
+    let mut is_gfx1151 = false;
+    if let Ok(entries) = std::fs::read_dir(&nodes_dir) {
+        for entry in entries.flatten() {
+            let props = entry.path().join("properties");
+            if let Ok(text) = std::fs::read_to_string(&props) {
+                if text.lines().any(|l| {
+                    let mut parts = l.split_whitespace();
+                    matches!(
+                        (parts.next(), parts.next()),
+                        (Some("gfx_target_version"), Some("110501"))
+                    )
+                }) {
+                    is_gfx1151 = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !is_gfx1151 {
+        return None;
+    }
+
+    let mut compute_queues = 0usize;
+    let proc_dir = kfd_root.join("proc");
+    if let Ok(procs) = std::fs::read_dir(&proc_dir) {
+        for p in procs.flatten() {
+            let qdir = p.path().join("queues");
+            if let Ok(queues) = std::fs::read_dir(&qdir) {
+                for q in queues.flatten() {
+                    if let Ok(ty) = std::fs::read_to_string(q.path().join("type")) {
+                        // KFD_QUEUE_TYPE_COMPUTE = 0 (type 1 is SDMA).
+                        if ty.trim() == "0" {
+                            compute_queues += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(compute_queues)
+}
+
+/// Choose a default `GPU_MAX_HW_QUEUES` for `gfx1151` given active KFD compute
+/// queues. Returns `(gpu_max_hw_queues, oversubscribed)`.
+fn choose_gfx1151_hw_queues(used_compute_queues: usize) -> (usize, bool) {
+    let avail = GFX1151_HW_COMPUTE_QUEUES.saturating_sub(used_compute_queues);
+    // ROCr opens 1 internal compute queue + `GPU_MAX_HW_QUEUES` HIP queues.
+    if avail >= 3 {
+        (2, false)
+    } else if avail >= 2 {
+        (1, false)
+    } else {
+        (1, true)
+    }
+}
+
 /// Extract `(avail_mib, last_resort_limit_mib)` from a `talus-mem` last-resort exit line in `stderr_tail`.
 fn parse_memory_pressure_crash(tail: &[String]) -> Option<(u64, u64)> {
     const MARKER: &str = "MEMORY PRESSURE: MemAvailable ";
@@ -4596,6 +4664,24 @@ impl StdioSubprocessEngine {
         }
         for (k, v) in env {
             cmd.env(k, v);
+        }
+        let is_mock = args.iter().any(|a| a == "--mock-stdio-worker");
+        let explicit_hw_queues = env.iter().any(|(k, _)| k == "GPU_MAX_HW_QUEUES")
+            || std::env::var_os("GPU_MAX_HW_QUEUES").is_some();
+        if !is_mock && !explicit_hw_queues {
+            if let Some(used) = gfx1151_kfd_compute_queues_in_use(Path::new("/sys/class/kfd/kfd")) {
+                let (chosen, oversub) = choose_gfx1151_hw_queues(used);
+                cmd.env("GPU_MAX_HW_QUEUES", chosen.to_string());
+                if oversub {
+                    eprintln!(
+                        "[talus-server] warning: gfx1151 KFD compute queues {used}/{GFX1151_HW_COMPUTE_QUEUES} already in use; capping GPU_MAX_HW_QUEUES={chosen} (hardware queues may still oversubscribe)"
+                    );
+                } else {
+                    eprintln!(
+                        "[talus-server] gfx1151 KFD compute queues in use: {used}/{GFX1151_HW_COMPUTE_QUEUES} -> GPU_MAX_HW_QUEUES={chosen}"
+                    );
+                }
+            }
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -7277,5 +7363,44 @@ mod crash_recovery_tests {
             c.min_avail_mib,
             Some(71_000 + (7936 - 4456) + MEMORY_PRESSURE_MARGIN_MIB)
         );
+    }
+
+    #[test]
+    fn gfx1151_kfd_queue_budget_counts_compute_only_and_respects_headroom() {
+        assert_eq!(super::choose_gfx1151_hw_queues(0), (2, false));
+        assert_eq!(super::choose_gfx1151_hw_queues(5), (2, false));
+        assert_eq!(super::choose_gfx1151_hw_queues(6), (1, false));
+        assert_eq!(super::choose_gfx1151_hw_queues(7), (1, true));
+        assert_eq!(super::choose_gfx1151_hw_queues(8), (1, true));
+
+        let tmp = std::env::temp_dir().join(format!("talus_kfd_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("topology/nodes/1")).unwrap();
+        std::fs::write(
+            tmp.join("topology/nodes/1/properties"),
+            "simd_count 80\ngfx_target_version 110501\n",
+        )
+        .unwrap();
+        // 3 compute queues (type 0) + 1 SDMA queue (type 1) across two processes.
+        for (pid, qid, ty) in [
+            (100, 0, "0\n"),
+            (100, 1, "0\n"),
+            (100, 2, "1\n"),
+            (200, 0, "0\n"),
+        ] {
+            let dir = tmp.join(format!("proc/{pid}/queues/{qid}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("type"), ty).unwrap();
+        }
+        assert_eq!(super::gfx1151_kfd_compute_queues_in_use(&tmp), Some(3));
+
+        // Non-gfx1151 topology returns None.
+        std::fs::write(
+            tmp.join("topology/nodes/1/properties"),
+            "simd_count 64\ngfx_target_version 120001\n",
+        )
+        .unwrap();
+        assert_eq!(super::gfx1151_kfd_compute_queues_in_use(&tmp), None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
