@@ -317,6 +317,7 @@ struct PrefillNpu::Impl {
     int64_t cached_small_tn{0};
     uint32_t cached_small_k{0};
     int64_t cached_a_layer{-1};
+    size_t mixed_h_stride{0};
     int64_t cached_a_tn{0};
     int64_t cached_a_npu_rows{0};
 
@@ -1238,6 +1239,12 @@ void PrefillNpu::SetContext(const void* wt_ptr) {
     impl_->cached_a_npu_rows = 0;
 }
 
+void PrefillNpu::SetMixedHStride(int64_t ldh) {
+    if (!impl_) return;
+    const std::lock_guard lock(impl_->mutex);
+    impl_->mixed_h_stride = ldh > 0 ? static_cast<size_t>(ldh) : 0;
+}
+
 void* PrefillNpu::RawCtx() const noexcept {
     return impl_ ? impl_->ctx : nullptr;
 }
@@ -1294,12 +1301,13 @@ bool PrefillNpu::StartGdnQkv(
     if (hipEventRecord(ready_ev, static_cast<hipStream_t>(cs)) != hipSuccess) return false;
     if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
 
+    const size_t x_ld = m.mixed_h_stride > 0 ? m.mixed_h_stride : kNpuK;
     for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
         const GroupPlan& gp = m.plan_scratch[g];
         const int32_t a_id = m.a_bufs[g];
-        const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * kNpuK;
+        const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * x_ld;
         talus_npu_encode_activations_f16(
-            x_g, kNpuK, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK, talus_npu_device_ptr(m.ctx, a_id), stage);
+            x_g, x_ld, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK, talus_npu_device_ptr(m.ctx, a_id), stage);
 
         int32_t c_ids[kPoolSlices] = {};
         for (uint32_t s = 0; s < slices; ++s) {
@@ -1408,9 +1416,10 @@ bool PrefillNpu::StartGdnZ(
         const GroupPlan& gp = m.plan_scratch[g];
         const int32_t a_id = m.a_bufs[g];
         if (!reuse_a) {
-            const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * kNpuK;
+            const size_t x_ld = m.mixed_h_stride > 0 ? m.mixed_h_stride : kNpuK;
+            const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * x_ld;
             talus_npu_encode_activations_f16(
-                x_g, kNpuK, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK, talus_npu_device_ptr(m.ctx, a_id), stage);
+                x_g, x_ld, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK, talus_npu_device_ptr(m.ctx, a_id), stage);
         }
 
         int32_t c_ids[kPoolSlices] = {};
@@ -1518,12 +1527,13 @@ bool PrefillNpu::StartQsaQ(
     if (hipEventRecord(ready_ev, static_cast<hipStream_t>(cs)) != hipSuccess) return false;
     if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
 
+    const size_t x_ld = m.mixed_h_stride > 0 ? m.mixed_h_stride : kNpuK;
     for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
         const GroupPlan& gp = m.plan_scratch[g];
         const int32_t a_id = m.a_bufs[g];
-        const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * kNpuK;
+        const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * x_ld;
         talus_npu_encode_activations_f16(
-            x_g, kNpuK, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK, talus_npu_device_ptr(m.ctx, a_id), stage);
+            x_g, x_ld, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK, talus_npu_device_ptr(m.ctx, a_id), stage);
 
         int32_t c_ids[kPoolSlices] = {};
         for (uint32_t s = 0; s < slices; ++s) {
@@ -1753,12 +1763,13 @@ bool PrefillNpu::StartMoeShexp(
                 if (hipEventRecord(ready_ev, static_cast<hipStream_t>(cs)) != hipSuccess) return false;
                 if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
 
+                const size_t x_ld = m.mixed_h_stride > 0 ? m.mixed_h_stride : kNpuK;
                 for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
                     const GroupPlan& gp = m.plan_scratch[g];
                     const int32_t a_id = m.a_bufs[g];
-                    const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * kNpuK;
+                    const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * x_ld;
                     talus_npu_encode_activations_f16(
-                        x_g, kNpuK, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK,
+                        x_g, x_ld, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK,
                         talus_npu_device_ptr(m.ctx, a_id), stage);
                     const int32_t cid = m.c_shexp_bufs[g];
                     if (talus_npu_submit_kernel(m.ctx, gp.kernel_id, stage, a_id, &bp, &cid, 1) == 0) {
@@ -1792,12 +1803,13 @@ bool PrefillNpu::StartMoeShexp(
     if (hipStreamWaitEvent(static_cast<hipStream_t>(stage), ready_ev, 0) != hipSuccess) return false;
 
     const int32_t b_ids[2] = {bg, bu};
+    const size_t x_ld = m.mixed_h_stride > 0 ? m.mixed_h_stride : kNpuK;
     for (size_t g = 0; g < m.plan_scratch.size(); ++g) {
         const GroupPlan& gp = m.plan_scratch[g];
         const int32_t a_id = m.a_bufs[g];
-        const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * kNpuK;
+        const uint16_t* x_g = mixed_h + static_cast<size_t>(gp.row_offset) * x_ld;
         talus_npu_encode_activations_f16(
-            x_g, kNpuK, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK, talus_npu_device_ptr(m.ctx, a_id), stage);
+            x_g, x_ld, gp.kernel_rows, gp.valid_rows, kNpuK, 0, kNpuK, talus_npu_device_ptr(m.ctx, a_id), stage);
 
         const int32_t c_ids[2] = {
             m.c_pool[g * kPoolSlices + 0],

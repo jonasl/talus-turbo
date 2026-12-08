@@ -997,7 +997,14 @@ fn bytes_needed_impl(c: &CarveCtx, chunk: i64, owned_pages: bool) -> u64 {
     o.f32(t * hc);
     o.f32(t * nn);
     o.u16(t * nn);
-    o.u16(t * nn);
+    o.u16(
+        t * (nn
+            + if e.pf_pad && nn.is_multiple_of(2048) {
+                ZV_PAD
+            } else {
+                0
+            }),
+    );
     if !e.emb_reuse_account {
         o.f32(t * nn);
     }
@@ -1102,7 +1109,14 @@ fn carve(c: &CarveCtx, t_i: i64, o: &mut Alloc) -> Carved {
     b.inj = o.f32(t * hc);
     b.mixed = o.f32(t * nn);
     b.mixed_bf = o.u16(t * nn);
-    b.mixed_h = o.u16(t * nn);
+    b.mixed_h = o.u16(
+        t * (nn
+            + if env().pf_pad && nn.is_multiple_of(2048) {
+                ZV_PAD
+            } else {
+                0
+            }),
+    );
     b.bo = b.emb; // the embedding rows are dead after gr_broadcast
     let mode = c.bf16x2_mode();
     if mode == 1 {

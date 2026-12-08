@@ -281,7 +281,12 @@ void tk_qwen4exp_p2_gr16_mix_r(const uint16_t* r, const float* rs, const float* 
 int tk_qwen4exp_p2_gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* r, const float* rs,
                               const float* w, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t t,
                               int32_t fmt, void* stream) {
-    return pf::gr16_upmix(lo16, w_up, r, rs, w, mixed, mixed16, mixed_h, t, fmt, stream) ? 1 : 0;
+    return pf::gr16_upmix(lo16, w_up, r, rs, w, mixed, mixed16, mixed_h, t, fmt, stream, 0) ? 1 : 0;
+}
+int tk_qwen4exp_p2_gr16_upmix_ld(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* r, const float* rs,
+                                 const float* w, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t t,
+                                 int32_t fmt, int64_t ldh, void* stream) {
+    return pf::gr16_upmix(lo16, w_up, r, rs, w, mixed, mixed16, mixed_h, t, fmt, stream, ldh) ? 1 : 0;
 }
 void tk_qwen4exp_p2_gr16_write_norm_rs(uint16_t* r, const float* bo, const float* inj, int64_t inj_ld,
                                        const float* w_next, float eps, float* rs, uint16_t* xn16, int64_t t,
@@ -813,6 +818,15 @@ int tk_qwen4exp_p2_npu_init(void* wt, char* err, size_t err_cap) {
 #else
     (void) wt; (void) err; (void) err_cap;
     return 0;
+#endif
+}
+
+void tk_qwen4exp_p2_npu_set_mixed_h_stride(int64_t ldh) {
+#ifdef STRATA_USE_HIP
+    std::string e;
+    if (talus::npu::PrefillNpu* npu = talus::npu::PrefillNpu::GetOrCreate(&e)) npu->SetMixedHStride(ldh);
+#else
+    (void) ldh;
 #endif
 }
 

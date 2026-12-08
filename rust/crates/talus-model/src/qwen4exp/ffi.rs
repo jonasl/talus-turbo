@@ -1994,6 +1994,7 @@ p2_ffi_table! {
     gr16_norm_rs: fn(Eh, Ef, f32, Mf, Mh, i64, i32, Vp, Mh, i64);
     gr16_mix_r: fn(Eh, Ef, Ef, Ef, Mf, Mh, i64, i32, Vp, Mh, Mh);
     gr16_upmix: fn(Eh, Eh, Eh, Ef, Ef, Mf, Mh, Mh, i64, i32, Vp) -> c_int;
+    gr16_upmix_ld: fn(Eh, Eh, Eh, Ef, Ef, Mf, Mh, Mh, i64, i32, i64, Vp) -> c_int;
     gr16_write_norm_rs: fn(Mh, Ef, Ef, i64, Ef, f32, Mf, Mh, i64, i32, Vp, Mh, i64);
     gr16_write: fn(Mh, Ef, Ef, i64, i64, i32, Vp);
     gr16_widen: fn(Eh, Mf, i64, i32, Vp);

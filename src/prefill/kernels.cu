@@ -2276,7 +2276,7 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
             s = fmaf(x, sigm(acc[c][i]), s);
         }
         s /= (float) HC;
-        mixed[t * N + d] = s;
+        if (mixed) mixed[t * N + d] = s;
         if (mixed16) mixed16[t * N + d] = act16(s);
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
@@ -2437,7 +2437,7 @@ __global__ void __launch_bounds__(512) gr16_upmix_kernel(const uint16_t* __restr
                                                          const uint16_t* __restrict__ R, const float* __restrict__ rs,
                                                          const float* __restrict__ w, float* __restrict__ mixed,
                                                          uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
-                                                         int64_t T) {
+                                                         int64_t T, int64_t ldh) {
     __shared__ __align__(16) uint16_t sB[HC * UM_D][UM_LD];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int64_t tb0 = (int64_t) blockIdx.y * UM_T * NTT + 16 * wave;
@@ -2475,11 +2475,168 @@ __global__ void __launch_bounds__(512) gr16_upmix_kernel(const uint16_t* __restr
             s = fmaf(x, sigm(acc[c][i]), s);
         }
         s /= (float) HC;
-        mixed[t * N + d] = s;
+        if (mixed) mixed[t * N + d] = s;
         if (mixed16) mixed16[t * N + d] = act16(s);
-        if (mixed_h) mixed_h[t * N + d] = hf(s);
+        if (mixed_h) mixed_h[t * ldh + d] = hf(s);
     }
     }
+}
+// Coalesced 64x64 (BM=64 tokens x BN=64 cols x 4 HC streams, BK=32) gr16_upmix kernel for gfx11:
+// - Stages lo16 (sA) and wu (sB) in 25.6 KB LDS (shared across 4 col-waves, 2 CTAs/CU).
+// - Loads R in 100% coalesced 128-byte uint4 cache lines into sR, eliminating the 4x overfetch of UM_D=16.
+// - Transposes outputs through sOut for 100% coalesced 128-byte uint4/float4 stores to mixed/mixed16/mixed_h.
+template <int RF>
+__global__ void __launch_bounds__(256, 2) gr16_upmix_64x64_kernel(const uint16_t* __restrict__ lo16,
+                                                                  const uint16_t* __restrict__ wu,
+                                                                  const uint16_t* __restrict__ R,
+                                                                  const float* __restrict__ rs,
+                                                                  const float* __restrict__ w,
+                                                                  float* __restrict__ mixed,
+                                                                  uint16_t* __restrict__ mixed16,
+                                                                  uint16_t* __restrict__ mixed_h,
+                                                                  int64_t T, int64_t ldh) {
+    constexpr int BMT = 64, BND = 64, BK32 = 32, LDK32 = BK32 + 8;
+    union SharedBuf {
+        struct {
+            uint16_t sA[BMT][LDK32];          // 64 * 40 * 2 =  5,120 B
+            uint16_t sB[HC * BND][LDK32];     // 256 * 40 * 2 = 20,480 B (total 25,600 B)
+        } gemm;
+        struct {
+            uint16_t sR[BMT][BND + 8];        // 64 * 72 * 2 =  9,216 B
+            float sRs[BMT][HC];               // 64 * 4 * 4  =  1,024 B
+        } ep;
+        float sOut[BMT][BND + 4];             // 64 * 68 * 4 = 17,408 B
+    };
+    __shared__ __align__(16) SharedBuf smem;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;   // wm in 0..1 (32 tok/wave), wn in 0..3 (16 col/wave)
+    const int64_t t0 = (int64_t) blockIdx.y * BMT;
+    const int d0 = (int) blockIdx.x * BND;
+
+    const int sr = tid >> 2, sq = tid & 3;     // 64 rows x 4 uint4 (32 halves)
+    const int64_t t_a = min(t0 + sr, T - 1);
+    uint4 ra, rb0, rb1, rb2, rb3;
+    auto load = [&](int k0) {
+        ra = *reinterpret_cast<const uint4*>(lo16 + t_a * LR + k0 + 8 * sq);
+        rb0 = *reinterpret_cast<const uint4*>(wu + (size_t) (0 * N + d0 + sr) * LR + k0 + 8 * sq);
+        rb1 = *reinterpret_cast<const uint4*>(wu + (size_t) (1 * N + d0 + sr) * LR + k0 + 8 * sq);
+        rb2 = *reinterpret_cast<const uint4*>(wu + (size_t) (2 * N + d0 + sr) * LR + k0 + 8 * sq);
+        rb3 = *reinterpret_cast<const uint4*>(wu + (size_t) (3 * N + d0 + sr) * LR + k0 + 8 * sq);
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4*>(&smem.gemm.sA[sr][8 * sq]) = ra;
+        *reinterpret_cast<uint4*>(&smem.gemm.sB[0 * BND + sr][8 * sq]) = rb0;
+        *reinterpret_cast<uint4*>(&smem.gemm.sB[1 * BND + sr][8 * sq]) = rb1;
+        *reinterpret_cast<uint4*>(&smem.gemm.sB[2 * BND + sr][8 * sq]) = rb2;
+        *reinterpret_cast<uint4*>(&smem.gemm.sB[3 * BND + sr][8 * sq]) = rb3;
+    };
+
+    um_f8 acc00 = {0}, acc01 = {0}, acc02 = {0}, acc03 = {0};
+    um_f8 acc10 = {0}, acc11 = {0}, acc12 = {0}, acc13 = {0};
+
+    load(0);
+    store();
+    __syncthreads();
+    const int ar = wm * 32 + l16, br = wn * 16 + l16;
+    for (int k0 = 0; k0 < LR; k0 += BK32) {
+        const bool more = k0 + BK32 < LR;
+        if (more) load(k0 + BK32);
+#pragma unroll
+        for (int ks = 0; ks < BK32; ks += 16) {
+            const um_b16 a0 = um_frag(&smem.gemm.sA[ar][ks]);
+            const um_b16 a1 = um_frag(&smem.gemm.sA[ar + 16][ks]);
+            const um_b16 b0 = um_frag(&smem.gemm.sB[0 * BND + br][ks]);
+            acc00 = um_wmma(a0, b0, acc00); acc10 = um_wmma(a1, b0, acc10);
+            const um_b16 b1 = um_frag(&smem.gemm.sB[1 * BND + br][ks]);
+            acc01 = um_wmma(a0, b1, acc01); acc11 = um_wmma(a1, b1, acc11);
+            const um_b16 b2 = um_frag(&smem.gemm.sB[2 * BND + br][ks]);
+            acc02 = um_wmma(a0, b2, acc02); acc12 = um_wmma(a1, b2, acc12);
+            const um_b16 b3 = um_frag(&smem.gemm.sB[3 * BND + br][ks]);
+            acc03 = um_wmma(a0, b3, acc03); acc13 = um_wmma(a1, b3, acc13);
+        }
+        if (more) {
+            __syncthreads();
+            store();
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    // Epilogue Phase A: preload rs[64][4] once into sRs, load R per stream c coalesced (128 B/row), accumulate in acc00/acc10.
+    if (t0 + sr < T) smem.ep.sRs[sr][sq] = rs[(t0 + sr) * HC + sq];
+    const int d_col = d0 + wn * 16 + l16;
+    const int r_ld = tid >> 3, q_ld = tid & 7;   // 32 rows/pass x 8 uint4 (64 halves = 128 B/row)
+    const int64_t t_ld0 = t0 + r_ld, t_ld1 = t0 + r_ld + 32;
+    um_f8 sum0 = {0}, sum1 = {0};
+
+    auto accum_stream = [&](int c, const um_f8& g0, const um_f8& g1) {
+        if (t_ld0 < T)
+            *reinterpret_cast<uint4*>(&smem.ep.sR[r_ld][8 * q_ld]) =
+                *reinterpret_cast<const uint4*>(R + t_ld0 * D + c * N + d0 + 8 * q_ld);
+        if (t_ld1 < T)
+            *reinterpret_cast<uint4*>(&smem.ep.sR[r_ld + 32][8 * q_ld]) =
+                *reinterpret_cast<const uint4*>(R + t_ld1 * D + c * N + d0 + 8 * q_ld);
+        __syncthreads();
+        const float wc = w[c * N + d_col];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tr0 = wm * 32 + 2 * i + hi;
+            const int tr1 = tr0 + 16;
+            if (t0 + tr0 < T) {
+                const float x0 = r16_ld<RF>(smem.ep.sR[tr0][wn * 16 + l16]) * smem.ep.sRs[tr0][c] * wc;
+                sum0[i] = fmaf(x0, sigm(g0[i]), sum0[i]);
+            }
+            if (t0 + tr1 < T) {
+                const float x1 = r16_ld<RF>(smem.ep.sR[tr1][wn * 16 + l16]) * smem.ep.sRs[tr1][c] * wc;
+                sum1[i] = fmaf(x1, sigm(g1[i]), sum1[i]);
+            }
+        }
+        __syncthreads();
+    };
+    accum_stream(0, acc00, acc10);
+    accum_stream(1, acc01, acc11);
+    accum_stream(2, acc02, acc12);
+    accum_stream(3, acc03, acc13);
+
+    // Epilogue Phase B: transpose into sOut and write coalesced 128-byte vector stores.
+    const float inv_hc = 1.0f / (float) HC;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int tr0 = wm * 32 + 2 * i + hi;
+        smem.sOut[tr0][wn * 16 + l16] = sum0[i] * inv_hc;
+        smem.sOut[tr0 + 16][wn * 16 + l16] = sum1[i] * inv_hc;
+    }
+    __syncthreads();
+
+    auto pack8_act16 = [](float4 a, float4 b) -> uint4 {
+        return make_uint4(
+            (uint32_t) act16(a.x) | ((uint32_t) act16(a.y) << 16),
+            (uint32_t) act16(a.z) | ((uint32_t) act16(a.w) << 16),
+            (uint32_t) act16(b.x) | ((uint32_t) act16(b.y) << 16),
+            (uint32_t) act16(b.z) | ((uint32_t) act16(b.w) << 16));
+    };
+    auto pack8_hf = [](float4 a, float4 b) -> uint4 {
+        return make_uint4(
+            (uint32_t) hf(a.x) | ((uint32_t) hf(a.y) << 16),
+            (uint32_t) hf(a.z) | ((uint32_t) hf(a.w) << 16),
+            (uint32_t) hf(b.x) | ((uint32_t) hf(b.y) << 16),
+            (uint32_t) hf(b.z) | ((uint32_t) hf(b.w) << 16));
+    };
+    auto emit_row = [&](int r_loc, int64_t t) {
+        if (t >= T) return;
+        const float* p = &smem.sOut[r_loc][8 * q_ld];
+        const float4 f0 = *reinterpret_cast<const float4*>(p);
+        const float4 f1 = *reinterpret_cast<const float4*>(p + 4);
+        const int64_t off = t * N + d0 + 8 * q_ld;
+        if (mixed) {
+            *reinterpret_cast<float4*>(mixed + off) = f0;
+            *reinterpret_cast<float4*>(mixed + off + 4) = f1;
+        }
+        if (mixed16) *reinterpret_cast<uint4*>(mixed16 + off) = pack8_act16(f0, f1);
+        if (mixed_h) *reinterpret_cast<uint4*>(mixed_h + t * ldh + d0 + 8 * q_ld) = pack8_hf(f0, f1);
+    };
+    emit_row(r_ld, t_ld0);
+    emit_row(r_ld + 32, t_ld1);
 }
 #endif
 }  // namespace
@@ -2627,7 +2784,8 @@ void gr16_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const f
     check("gr16_mix_r");
 }
 bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
-                float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, int fmt, void* stream) {
+                float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, int fmt, void* stream,
+                int64_t ldh) {
 #if defined(__HIPCC__)
     static const bool gfx11 = [] {
         int dev = 0;
@@ -2636,24 +2794,36 @@ bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, c
         return strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
     }();
     if (!gfx11 || T <= 0) return false;
+    const int64_t ld_mh = ldh > 0 ? ldh : N;
+    cudaStream_t s = (cudaStream_t) stream;
+    static const bool upmix64 = [] {
+        const char* v = std::getenv("STRATA_HC_UPMIX_64");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (upmix64 && (N % 64 == 0) && (LR % 32 == 0)) {
+        const dim3 g64((unsigned) (N / 64), (unsigned) ((T + 63) / 64));
+        if (fmt == 1) gr16_upmix_64x64_kernel<1><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
+        else gr16_upmix_64x64_kernel<2><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
+        check("gr16_upmix");
+        return true;
+    }
     static const int ntt = [] { const char* v = std::getenv("STRATA_HC_UPMIX_TT"); return v ? std::atoi(v) : 4; }();
     const int nt = ntt == 4 ? 4 : ntt == 2 ? 2 : 1;
     const dim3 g(N / UM_D, (unsigned) ((T + nt * UM_T - 1) / (nt * UM_T)));
-    cudaStream_t s = (cudaStream_t) stream;
     if (fmt == 1) {
-        if (nt == 4) gr16_upmix_kernel<4, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-        else if (nt == 2) gr16_upmix_kernel<2, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-        else gr16_upmix_kernel<1, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        if (nt == 4) gr16_upmix_kernel<4, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
+        else if (nt == 2) gr16_upmix_kernel<2, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
+        else gr16_upmix_kernel<1, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
     } else {
-        if (nt == 4) gr16_upmix_kernel<4, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-        else if (nt == 2) gr16_upmix_kernel<2, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-        else gr16_upmix_kernel<1, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        if (nt == 4) gr16_upmix_kernel<4, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
+        else if (nt == 2) gr16_upmix_kernel<2, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
+        else gr16_upmix_kernel<1, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
     }
     check("gr16_upmix");
     return true;
 #else
     (void) lo16; (void) w_up; (void) R; (void) rs; (void) w_norm; (void) mixed; (void) mixed16; (void) mixed_h;
-    (void) T; (void) fmt; (void) stream;
+    (void) T; (void) fmt; (void) stream; (void) ldh;
     return false;
 #endif
 }

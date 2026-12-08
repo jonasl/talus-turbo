@@ -31,6 +31,7 @@ public:
     bool HasSmallKernel(uint32_t m, uint32_t k_dim) const noexcept;
     bool HasVit() const noexcept;
     void SetContext(const void* wt_ptr);
+    void SetMixedHStride(int64_t ldh);
 
     // GDN: offloads trailing columns of `attn_qkv.weight` (`qkv`: [t_n, 10240]).
     // On success returns true, sets `qkv_gpu_cols_out` and optionally `npu_rows_out` (<= t_n).

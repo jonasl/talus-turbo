@@ -1348,6 +1348,7 @@ fn pic_ffi() -> Option<&'static PicFfi> {
 #[derive(Clone, Copy)]
 struct NpuFfi {
     init: unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> c_int,
+    set_mixed_h_stride: Option<unsafe extern "C" fn(i64)>,
     gdn_qkv_start: unsafe extern "C" fn(
         *mut c_void,
         *mut c_void,
@@ -1468,6 +1469,7 @@ fn npu_ffi() -> Option<&'static NpuFfi> {
         let n = std::ptr::null_mut();
         Some(NpuFfi {
             init: l(n, "tk_qwen4exp_p2_npu_init").ok()?,
+            set_mixed_h_stride: l(n, "tk_qwen4exp_p2_npu_set_mixed_h_stride").ok(),
             gdn_qkv_start: l(n, "tk_qwen4exp_p2_npu_gdn_qkv_start").ok()?,
             gdn_qkv_finish: l(n, "tk_qwen4exp_p2_npu_gdn_qkv_finish").ok()?,
             gdn_start: l(n, "tk_qwen4exp_p2_npu_gdn_start").ok()?,
@@ -2457,6 +2459,7 @@ unsafe fn run_chunks(
                 }
                 (f.gr_silu)(m.lo, m.lo16, t_n, cs, m.lo16_lo);
                 let mut upmixed = false;
+                let mut ld_mh = nn;
                 if e.hc_upmix
                     && t_n >= e.pf_switch_min_t
                     && !e.gr_unfused
@@ -2467,20 +2470,50 @@ unsafe fn run_chunks(
                     && wu.ne0 == lr
                     && wu.ne1 == d
                 {
+                    let upmix_mixed = if half == 0 && !crate::qwen4exp::dflash::is_active() {
+                        std::ptr::null_mut()
+                    } else {
+                        m.mixed
+                    };
+                    if half == 0
+                        && hc16
+                        && e.pf_pad
+                        && nn % 2048 == 0
+                        && t_n >= e.pf_switch_min_t.max(64)
+                    {
+                        ld_mh = nn + ZV_PAD;
+                    }
                     upmixed = if hc16 {
-                        (f.gr16_upmix)(
-                            m.lo16,
-                            wu.data.cast(),
-                            r16,
-                            m.grs,
-                            wn.data.cast(),
-                            m.mixed,
-                            m.mixed_bf,
-                            m.mixed_h,
-                            t_n,
-                            h16,
-                            cs,
-                        ) != 0
+                        if ld_mh != nn {
+                            (f.gr16_upmix_ld)(
+                                m.lo16,
+                                wu.data.cast(),
+                                r16,
+                                m.grs,
+                                wn.data.cast(),
+                                upmix_mixed,
+                                m.mixed_bf,
+                                m.mixed_h,
+                                t_n,
+                                h16,
+                                ld_mh,
+                                cs,
+                            ) != 0
+                        } else {
+                            (f.gr16_upmix)(
+                                m.lo16,
+                                wu.data.cast(),
+                                r16,
+                                m.grs,
+                                wn.data.cast(),
+                                upmix_mixed,
+                                m.mixed_bf,
+                                m.mixed_h,
+                                t_n,
+                                h16,
+                                cs,
+                            ) != 0
+                        }
                     } else {
                         (f.gr_upmix)(
                             m.lo16,
@@ -2488,14 +2521,23 @@ unsafe fn run_chunks(
                             m.r,
                             m.grs,
                             wn.data.cast(),
-                            m.mixed,
+                            upmix_mixed,
                             m.mixed_bf,
                             m.mixed_h,
                             t_n,
                             cs,
                         ) != 0
                     };
+                    if !upmixed {
+                        ld_mh = nn;
+                    }
                 }
+                if let Some(n) = npu {
+                    if let Some(set_ld) = n.set_mixed_h_stride {
+                        (set_ld)(ld_mh);
+                    }
+                }
+                let ld_mh_arg = if ld_mh != nn { ld_mh } else { 0 };
                 if !upmixed {
                     c.bf16_proj(&wu, m.lo16, m.gated, t_n, || wname(l, su), 0, m.lo16_lo, 0)?;
                 }
@@ -2616,13 +2658,13 @@ unsafe fn run_chunks(
                                 wqkv.ne0,
                                 wqkv.ne1,
                                 0.0,
-                                0,
+                                ld_mh_arg,
                             );
                         }
                         if npu_qkv_rows < t_n {
                             (f.gemm_native)(
                                 m.gemm,
-                                m.mixed_h.add((npu_qkv_rows * nn) as usize),
+                                m.mixed_h.add((npu_qkv_rows * ld_mh) as usize),
                                 wqkv.native_type,
                                 wqkv.native_data,
                                 m.qkv.add((npu_qkv_rows * wqkv.ne1) as usize),
@@ -2631,7 +2673,7 @@ unsafe fn run_chunks(
                                 wqkv.ne0,
                                 wqkv.ne1,
                                 0.0,
-                                0,
+                                ld_mh_arg,
                             );
                         }
                         c.bf16_proj(
@@ -2696,7 +2738,7 @@ unsafe fn run_chunks(
                             t_n,
                             || wname(l, "attn_qkv.weight"),
                             0,
-                            0,
+                            ld_mh_arg,
                         )?;
                         res
                     };
@@ -2719,13 +2761,13 @@ unsafe fn run_chunks(
                                 wg.ne0,
                                 zv,
                                 0.0,
-                                0,
+                                ld_mh_arg,
                             );
                         }
                         if npu_z_rows < t_n {
                             (f.gemm_native)(
                                 m.gemm,
-                                m.mixed_h.add((npu_z_rows * nn) as usize),
+                                m.mixed_h.add((npu_z_rows * ld_mh) as usize),
                                 wg.native_type,
                                 wg.native_data,
                                 m.z.add((npu_z_rows * zv) as usize),
@@ -2734,7 +2776,7 @@ unsafe fn run_chunks(
                                 wg.ne0,
                                 zv,
                                 0.0,
-                                0,
+                                ld_mh_arg,
                             );
                         }
                     } else {
@@ -2745,7 +2787,7 @@ unsafe fn run_chunks(
                             t_n,
                             || wname(l, "attn_gate.weight"),
                             0,
-                            0,
+                            ld_mh_arg,
                         )?;
                     }
                     if npu_qkv.is_none() {
@@ -2920,7 +2962,7 @@ unsafe fn run_chunks(
                         t_n,
                         || wname(l, "attn_k.weight"),
                         0,
-                        0,
+                        ld_mh_arg,
                     )?;
                     c.native_proj(
                         &wv,
@@ -2929,7 +2971,7 @@ unsafe fn run_chunks(
                         t_n,
                         || wname(l, "attn_v.weight"),
                         0,
-                        0,
+                        ld_mh_arg,
                     )?;
                     if npu_q.is_some() {
                         if wq.native_data.is_null() && (q_gpu_cols > 0 || npu_q_rows < t_n) {
@@ -2950,13 +2992,13 @@ unsafe fn run_chunks(
                                 wq.ne0,
                                 wq.ne1,
                                 0.0,
-                                0,
+                                ld_mh_arg,
                             );
                         }
                         if npu_q_rows < t_n {
                             (f.gemm_native)(
                                 m.gemm,
-                                m.mixed_h.add((npu_q_rows * nn) as usize),
+                                m.mixed_h.add((npu_q_rows * ld_mh) as usize),
                                 wq.native_type,
                                 wq.native_data,
                                 m.qf.add((npu_q_rows * wq.ne1) as usize),
@@ -2965,7 +3007,7 @@ unsafe fn run_chunks(
                                 wq.ne0,
                                 wq.ne1,
                                 0.0,
-                                0,
+                                ld_mh_arg,
                             );
                         }
                     } else {
@@ -2976,7 +3018,7 @@ unsafe fn run_chunks(
                             t_n,
                             || wname(l, "attn_q.weight"),
                             0,
-                            0,
+                            ld_mh_arg,
                         )?;
                     }
                     c.bf16_proj(

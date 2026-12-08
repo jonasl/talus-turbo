@@ -57,7 +57,8 @@ void gr16_norm_rs(const uint16_t* R, const float* w_norm, float eps, float* rs, 
 void gr16_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const float* gated, float* mixed,
                 uint16_t* mixed16, int64_t T, int fmt, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo);
 bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
-                float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, int fmt, void* stream);
+                float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, int fmt, void* stream,
+                int64_t ldh = 0);
 void gr16_write_norm_rs(uint16_t* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                         float eps, float* rs, uint16_t* xn16, int64_t T, int fmt, void* stream, uint16_t* xn16_lo,
                         int64_t ldx);
