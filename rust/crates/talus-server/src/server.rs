@@ -95,10 +95,14 @@ pub struct ServiceState {
     pub http_limits: HttpLimits,
     /// Connections being served now (capped at `http_limits.max_connections`).
     pub open_connections: AtomicUsize,
+    /// Generation requests currently in flight at the HTTP layer (incremented before tokenization).
+    pub gen_in_flight: Arc<AtomicUsize>,
 }
 
 impl ServiceState {
     pub fn new(config: ServerConfig, engine: Arc<dyn Engine>, tokenizer: ByteTokenizer) -> Self {
+        let gen_in_flight = Arc::new(AtomicUsize::new(0));
+        engine.set_gen_in_flight(gen_in_flight.clone());
         let literal_tags = talus_text::literal_tags(tokenizer.control_tokens());
         let control = crate::control::ControlState::new(config.control_dir.clone());
         let fingerprint = Arc::new(crate::fingerprint::Fingerprint::new(&config));
@@ -136,6 +140,7 @@ impl ServiceState {
             energy: Arc::new(crate::energy::EnergyMeter::new()),
             http_limits,
             open_connections: AtomicUsize::new(0),
+            gen_in_flight,
         }
     }
 
@@ -2329,12 +2334,32 @@ fn handle_post(
             let out = JsonValue::obj(vec![("content", JsonValue::from(text))]);
             write_json(stream, 200, &out, &[])
         }
-        "/completion" | "/completions" => handle_llama_completion(stream, &json_body, state),
-        "/v1/completions" => handle_openai_completions(stream, &json_body, state),
-        "/v1/chat/completions" => handle_openai_chat(stream, &json_body, state),
-        "/v1/responses" => handle_responses(stream, &json_body, state),
+        "/completion"
+        | "/completions"
+        | "/v1/completions"
+        | "/v1/chat/completions"
+        | "/v1/responses"
+        | "/v1/messages" => {
+            struct GenInFlightGuard<'a>(&'a AtomicUsize);
+            impl Drop for GenInFlightGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            state.gen_in_flight.fetch_add(1, Ordering::AcqRel);
+            let _gen_guard = GenInFlightGuard(&state.gen_in_flight);
+            match req.path.as_str() {
+                "/completion" | "/completions" => {
+                    handle_llama_completion(stream, &json_body, state)
+                }
+                "/v1/completions" => handle_openai_completions(stream, &json_body, state),
+                "/v1/chat/completions" => handle_openai_chat(stream, &json_body, state),
+                "/v1/responses" => handle_responses(stream, &json_body, state),
+                "/v1/messages" => handle_anthropic_messages(stream, &json_body, state),
+                _ => unreachable!(),
+            }
+        }
         "/v1/messages/count_tokens" => handle_anthropic_count_tokens(stream, &json_body, state),
-        "/v1/messages" => handle_anthropic_messages(stream, &json_body, state),
         _ => {
             let err = JsonValue::obj(vec![(
                 "error",

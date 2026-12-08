@@ -675,6 +675,11 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// Optional shared counter of HTTP generation requests currently being parsed/served.
+    /// When `> 1`, the engine knows a concurrent burst has already arrived before tokenization
+    /// finishes and skips speculative `go_solo_first` / `pull_back` hand-overs.
+    fn set_gen_in_flight(&self, _counter: Arc<std::sync::atomic::AtomicUsize>) {}
+
     /// The engine's last `POOL` line (`--kv-pool-tokens`), for `/metrics` `live.kv_pool`.
     fn kv_pool(&self) -> Option<KvPoolMetrics> {
         None
@@ -4130,6 +4135,8 @@ pub struct StdioSubprocessEngine {
     admit_epoch: AtomicU64,
     /// Whether a request that finds the engine alone runs on the solo path (`parallel_solo`).
     parallel_solo: AtomicBool,
+    /// Optional HTTP-layer counter of active generation requests (incremented before tokenization).
+    gen_in_flight: std::sync::OnceLock<Arc<AtomicUsize>>,
     /// Whether `STRATA_BATCH_DECODE_SHARE` adapts dynamically when other requests queue (`--adaptive-decode-share`).
     adaptive_decode_share: AtomicBool,
     base_decode_share: f64,
@@ -4346,6 +4353,15 @@ impl StdioSubprocessEngine {
         self.parallel_solo.store(on, Ordering::Relaxed);
     }
 
+    /// True when no other request is queued on the control lines or already in flight at the HTTP layer.
+    fn solo_arrival_idle(&self) -> bool {
+        self.waiters.count() == 0
+            && self
+                .gen_in_flight
+                .get()
+                .is_none_or(|c| c.load(Ordering::Acquire) <= 1)
+    }
+
     /// Adaptive `STRATA_BATCH_DECODE_SHARE` switch (`--adaptive-decode-share`, off by default).
     pub fn set_adaptive_decode_share(&self, on: bool) {
         self.adaptive_decode_share.store(on, Ordering::Relaxed);
@@ -4535,6 +4551,7 @@ impl StdioSubprocessEngine {
             waiters: Waiters::default(),
             admit_epoch: AtomicU64::new(0),
             parallel_solo: AtomicBool::new(true),
+            gen_in_flight: std::sync::OnceLock::new(),
             adaptive_decode_share: AtomicBool::new(false),
             base_decode_share,
             queued_decode_share,
@@ -5546,7 +5563,7 @@ impl StdioSubprocessEngine {
             Some(Box::new(move |em: &[u32]| {
                 req.max_new_tokens.saturating_sub(emitted_before + em.len()) >= SOLO_AGAIN_MIN_LEFT
                     && bus.only_busy_is(slot)
-                    && self.waiters.count() == 0
+                    && self.solo_arrival_idle()
             }))
         } else {
             None
@@ -5830,7 +5847,7 @@ impl StdioSubprocessEngine {
             && req.prompt_ids.len() < solo_first_max
             && req.embeddings.is_none()
             && bus.slots_idle()
-            && self.waiters.count() == 0;
+            && self.solo_arrival_idle();
         let use_slot_prefill = self.slot_prefill()
             && !go_solo_first
             && (req.embeddings.is_none() || self.slot_prefill_vision())
@@ -5883,9 +5900,9 @@ impl StdioSubprocessEngine {
                 && left > 1
                 && slot_hint.is_none()
                 && bus.slots_idle()
-                && self.waiters.count() == 0
+                && self.solo_arrival_idle()
             {
-                let evict = || self.waiters.count() > 0;
+                let evict = || !self.solo_arrival_idle();
                 let outcome = {
                     let handle = self.running(slot.as_mut().unwrap())?;
                     self.generate_on(
@@ -6394,6 +6411,10 @@ impl Engine for StdioSubprocessEngine {
 
     fn in_flight(&self) -> Option<usize> {
         Some(self.busy.load(Ordering::SeqCst))
+    }
+
+    fn set_gen_in_flight(&self, counter: Arc<AtomicUsize>) {
+        let _ = self.gen_in_flight.set(counter);
     }
 
     /// Stop the engine process (QUIT, then a kill after a grace period) and wait for it, so its GPU memory is free.

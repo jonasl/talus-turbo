@@ -422,6 +422,14 @@ int tk_qwen4exp_serve_slot_prefill_finish(
     double vision_ms,
     double vision_prep_ms
 );
+int tk_qwen4exp_serve_slot_prefill_finish_batch(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    const int* slots,
+    int n_slots,
+    const double* pf_ms,
+    const double* vision_ms,
+    const double* vision_prep_ms
+);
 void tk_qwen4exp_serve_slot_prefill_cancel(
     tk_qwen4exp_serve_ctx_t* ctx,
     int slot,

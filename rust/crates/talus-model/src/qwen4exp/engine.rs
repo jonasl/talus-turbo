@@ -2204,6 +2204,81 @@ impl<'a> BatchRuntime<'a> {
     unsafe fn step_slot_prefill(&mut self) -> bool {
         let _ = talus_mem::pressure::check_mid_request(&mut talus_mem::pressure::NoShed);
         self.poll_vision_done();
+        // Fast path: fuse short-tail text prefill (1..8 remaining tokens, including the final token)
+        // across one or more ready slots into a single batched verify window + batched MTP admission.
+        if let Some(finish_batch) = self.k.serve_slot_prefill_finish_batch {
+            let mut batch_slots = [0 as c_int; 8];
+            let mut batch_pf_ms = [0.0 as c_double; 8];
+            let mut batch_vms = [-1.0 as c_double; 8];
+            let mut batch_vprep = [-1.0 as c_double; 8];
+            let mut n_batch = 0usize;
+            let mut total_rows = 0i64;
+            let mut single_rem = 0i64;
+            for (b, s_opt) in self.slot_pf.iter_mut().enumerate() {
+                let Some(sl) = s_opt.as_mut() else {
+                    continue;
+                };
+                if sl.uploaded.is_some() {
+                    continue;
+                }
+                let pf_n = sl.ids.len() as i64;
+                while sl.cut_idx < sl.cuts.len() && sl.cuts[sl.cut_idx] <= sl.read_at {
+                    sl.cut_idx += 1;
+                }
+                let rem = pf_n - sl.read_at;
+                if !(1..=8).contains(&rem) {
+                    continue;
+                }
+                // Ensure no intermediate cut or checkpoint falls in (read_at, pf_n - 1].
+                if sl.cut_idx < sl.cuts.len() && sl.cuts[sl.cut_idx] < pf_n - 1 {
+                    continue;
+                }
+                let needs_cut_ckpt = [sl.turn_at, sl.root_at, sl.message_at, sl.pin_at]
+                    .iter()
+                    .any(|&c| c > sl.read_at && c < pf_n);
+                if needs_cut_ckpt {
+                    continue;
+                }
+                let end_at = prompt_end_checkpoint(
+                    pf_n,
+                    sl.turn_at,
+                    sl.root_at,
+                    sl.message_at,
+                    sl.pin_at,
+                    self.info.prompt_cache,
+                    sl.req_ckpt,
+                    sl.req_short_read,
+                    sl.resume,
+                );
+                if end_at > 0 {
+                    continue;
+                }
+                if total_rows + rem > 16 || n_batch >= 8 {
+                    continue;
+                }
+                batch_slots[n_batch] = b as c_int;
+                batch_pf_ms[n_batch] = sl.pf_ms;
+                batch_vms[n_batch] = sl.vision_ms.unwrap_or(-1.0);
+                batch_vprep[n_batch] = sl.vision_prep_ms.unwrap_or(-1.0);
+                single_rem = rem;
+                total_rows += rem;
+                n_batch += 1;
+            }
+            if n_batch >= 2 || (n_batch == 1 && single_rem >= 2) {
+                for &s in &batch_slots[..n_batch] {
+                    let _ = self.slot_pf[s as usize].take();
+                }
+                let rc = finish_batch(
+                    self.ctx,
+                    batch_slots.as_ptr(),
+                    n_batch as c_int,
+                    batch_pf_ms.as_ptr(),
+                    batch_vms.as_ptr(),
+                    batch_vprep.as_ptr(),
+                );
+                return rc >= 0;
+            }
+        }
         let mut p_slot: Option<usize> = None;
         let mut best_rem = i64::MAX;
         for (b, s_opt) in self.slot_pf.iter().enumerate() {

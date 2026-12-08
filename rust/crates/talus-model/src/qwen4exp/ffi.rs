@@ -463,6 +463,14 @@ pub type FnServeSlotPrefillFinish = unsafe extern "C" fn(
     vision_ms: c_double,
     vision_prep_ms: c_double,
 ) -> c_int;
+pub type FnServeSlotPrefillFinishBatch = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    slots: *const c_int,
+    n_slots: c_int,
+    pf_ms: *const c_double,
+    vision_ms: *const c_double,
+    vision_prep_ms: *const c_double,
+) -> c_int;
 pub type FnServeSlotPrefillCancel = unsafe extern "C" fn(
     ctx: *mut TkQwen4ExpServeCtx,
     slot: c_int,
@@ -846,6 +854,7 @@ pub struct Qwen4ExpKernels {
     pub serve_slot_prefill_step: FnServeSlotPrefillStep,
     pub serve_slot_checkpoint_at: FnServeSlotCheckpointAt,
     pub serve_slot_prefill_finish: FnServeSlotPrefillFinish,
+    pub serve_slot_prefill_finish_batch: Option<FnServeSlotPrefillFinishBatch>,
     pub serve_slot_prefill_cancel: FnServeSlotPrefillCancel,
     pub gen_get_info: FnGenGetInfo,
     pub gen_prefill_batched: FnGenPrefillBatched,
@@ -984,6 +993,11 @@ impl Qwen4ExpKernels {
                             handle,
                             "tk_qwen4exp_serve_slot_prefill_finish",
                         )?,
+                        serve_slot_prefill_finish_batch: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_slot_prefill_finish_batch",
+                        )
+                        .ok(),
                         serve_slot_prefill_cancel: load_sym(
                             handle,
                             "tk_qwen4exp_serve_slot_prefill_cancel",

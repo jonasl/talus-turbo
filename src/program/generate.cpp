@@ -1936,6 +1936,7 @@ struct tk_qwen4exp_serve_ctx {
     std::function<int(int, int64_t, int64_t, double, int, tk_qwen4exp_slot_chunk_cb_t, void*, int64_t*, int*)> slot_prefill_step;
     std::function<int(int, int64_t, int, int)> slot_checkpoint_at;
     std::function<int(int, double, double, double)> slot_prefill_finish;
+    std::function<int(const int*, int, const double*, const double*, const double*)> slot_prefill_finish_batch;
     std::function<void(int, const char*, double, int64_t, double, double)> slot_prefill_cancel;
     tk_qwen4exp_p4_hooks* p4 = nullptr;   // qwen4exp-p4
 };
@@ -14719,6 +14720,267 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::fflush(stdout);
                 return 1;
             };
+            serve_ctx.slot_prefill_finish_batch = [&](const int* slots, int n_slots, const double* pf_ms_arr,
+                                                      const double* vms_arr, const double* vprep_arr) -> int {
+                if (slots == nullptr || n_slots < 1 || n_slots > strata::kernels::kVerifyMaxTBase) return -1;
+                auto clear_pf = [&](int slot) {
+                    BSlot& sl = bs[(size_t) slot];
+                    sl.prefilling = false;
+                    sl.cached = false;
+                    sl.imgs.clear();
+                    sl.checks.clear();
+                    sl.pf_ids.clear();
+                    sl.pf_live.clear();
+                    sl.pf_cuts.clear();
+                    sl.pf_imgs.clear();
+                    sl.pf_img_rows.clear();
+                    sl.pf_row_ptr.clear();
+                    sl.pf_vms = -1.0;
+                    sl.pf_vprep = -1.0;
+                    kv_pool.release(*bslot_ss[0][(size_t) slot]);
+                    pool_report();
+                };
+                int S = 0;
+                int s_arr[strata::kernels::kVerifyMaxT] = {};
+                int32_t tok[strata::kernels::kVerifyMaxT] = {};
+                int32_t outw[strata::kernels::kVerifyMaxT] = {};
+                int64_t pos[strata::kernels::kVerifyMaxT] = {};
+                int first[strata::kernels::kVerifyMaxTBase] = {};
+                int rem[strata::kernels::kVerifyMaxTBase] = {};
+                int64_t at[strata::kernels::kVerifyMaxTBase] = {};
+                const int bmax = batch_max_t();
+                for (int i = 0; i < n_slots; ++i) {
+                    const int slot = slots[i];
+                    if (slot < 0 || slot >= (int) bs.size() || !bs[(size_t) slot].prefilling) return -1;
+                    BSlot& sl = bs[(size_t) slot];
+                    sl.pf_ms = pf_ms_arr[i];
+                    sl.pf_vms = vms_arr[i];
+                    sl.pf_vprep = vprep_arr[i];
+                    at[i] = sl.pf_read_at;
+                    rem[i] = (int) (sl.pf_n - at[i]);
+                    if (rem[i] < 1 || rem[i] > strata::kernels::kVerifyMaxTBase || S + rem[i] > bmax) return -1;
+                    first[i] = S;
+                    ver.set_slot_sampling(slot, sl.pf_sp);
+                    for (int j = 0; j < rem[i]; ++j) {
+                        s_arr[S] = slot;
+                        tok[S] = (int32_t) sl.pf_ids[(size_t) (at[i] + j)];
+                        pos[S] = at[i] + j;
+                        ++S;
+                    }
+                }
+                const Clock::time_point td0 = Clock::now();
+                ver.set_history(nullptr, 0);
+                drive.d.layers = 0;
+                drive.d.experts = 0;
+                drive.d.failed = false;
+                apply_pending(false);
+                std::string verr;
+                if (!ver.run_slot_rows(s_arr, S, tok, pos, win_pool_fn, win_pool_user, outw, verr) || drive.d.failed) {
+                    if (drive.d.failed && drive.d.fail) verr = drive.d.fail;
+                    for (int i = 0; i < n_slots; ++i) {
+                        std::printf("BPERR %d %s\n", slots[i], verr.c_str());
+                        clear_pf(slots[i]);
+                    }
+                    std::fflush(stdout);
+                    return 0;
+                }
+                if (!ver.commit_slots(verr)) {
+                    for (int i = 0; i < n_slots; ++i) {
+                        std::printf("BPERR %d %s\n", slots[i], verr.c_str());
+                        clear_pf(slots[i]);
+                    }
+                    std::fflush(stdout);
+                    return 0;
+                }
+                const double run_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
+                bool is_nf[strata::kernels::kVerifyMaxTBase] = {};
+                bool is_cont[strata::kernels::kVerifyMaxTBase] = {};
+                int32_t out_toks[strata::kernels::kVerifyMaxTBase] = {};
+                int cont_idx[strata::kernels::kVerifyMaxTBase] = {};
+                int n_cont = 0;
+                for (int i = 0; i < n_slots; ++i) {
+                    const int slot = slots[i];
+                    BSlot& sl = bs[(size_t) slot];
+                    bool nf = false;
+                    for (int r = first[i]; r < first[i] + rem[i]; ++r) nf = nf || ver.nonfinite_in(r);
+                    is_nf[i] = nf;
+                    if (nf) {
+                        std::fprintf(stderr, "talus batch: non-finite logits (#879) in slot %d at position %lld: it ends "
+                                             "(BPDONE nonfinite) and the next request reads its prompt from token 0\n",
+                                     slot, (long long) (sl.pf_n - 1));
+                        std::fflush(stderr);
+                        nan_flush = true;
+                        const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
+                        char vms_buf[64];
+                        vms_tails(vms_buf, sizeof(vms_buf), sl.pf_vms, sl.pf_vprep);
+                        std::printf("BPDONE %d %lld %.1f 0.0 nonfinite %lld %lld%s\n", slot, (long long) sl.pf_n, sl.pf_ms,
+                                    (long long) sl.pf_resume, (long long) fresh, vms_buf);
+                        std::printf("BPADMIT %d 0\n", slot);
+                        clear_pf(slot);
+                        continue;
+                    }
+                    for (int j = 0; j < rem[i]; ++j) sl.pf_live.push_back((int32_t) sl.pf_ids[(size_t) (at[i] + j)]);
+                    sl.pf_read_at = sl.pf_n;
+                    sl.pf_reached = sl.pf_n;
+                    const double dec_ms = rem[i] > 1 ? run_ms / (double) rem[i] : run_ms;
+                    if (rem[i] > 1) {
+                        sl.pf_ms += run_ms - dec_ms;
+                        const double tps = sl.pf_ms > 0.0 ? 1000.0 * (double) std::max<int64_t>(1, sl.pf_n - 1 - sl.pf_resume) / sl.pf_ms : 0.0;
+                        std::printf("BPP %d %lld %lld %.0f %.1f\n", slot, (long long) (sl.pf_n - 1), (long long) sl.pf_n, sl.pf_ms, tps);
+                    }
+                    const int32_t out_tok = outw[first[i] + rem[i] - 1];
+                    out_toks[i] = out_tok;
+                    const bool eos = !sl.pf_ignore_eos &&
+                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) out_tok) != o.eos_ids.end();
+                    const bool cont = !eos && sl.pf_max_new > 1 && sl.pf_n + 1 <= o.max_context;
+                    is_cont[i] = cont;
+                    if (cont) cont_idx[n_cont++] = i;
+                    const char* fin = eos ? "stop" : "length";
+                    const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
+                    char vms_buf[64];
+                    vms_tails(vms_buf, sizeof(vms_buf), sl.pf_vms, sl.pf_vprep);
+                    std::printf("BPT %d %d\n", slot, (int) out_tok);
+                    std::printf("BPDONE %d %lld %.1f %.1f %s %lld %lld%s\n", slot, (long long) sl.pf_n, sl.pf_ms, dec_ms,
+                                fin, (long long) sl.pf_resume, (long long) fresh, vms_buf);
+                }
+                if (n_cont > 0 && batch_mtp) {
+                    int existing_act = 0;
+                    for (int bi = 0; bi < (int) bs.size(); ++bi)
+                        if (bs[(size_t) bi].active) ++existing_act;
+                    const int act = existing_act + n_cont;
+                    const int slot_mtp_t = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase);
+                    const int cap = act <= 1 ? slot_mtp_t
+                                  : act == 2 ? std::min(4, slot_mtp_t)
+                                  : act <= 4 ? std::min(3, slot_mtp_t)
+                                  : std::clamp(bmax / act, 2, slot_mtp_t);
+                    const int want_d = std::max(1, cap - 1);
+                    bool any_coupled = false;
+                    for (int ci = 0; ci < n_cont; ++ci)
+                        if (slot_mtp[(size_t) slots[cont_idx[ci]]]->coupled()) { any_coupled = true; break; }
+                    static const bool dflash_on = [] {
+                        const char* v = std::getenv("TALUS_Q4_DFLASH");
+                        return v != nullptr && v[0] != '\0';
+                    }();
+                    const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                    std::string merr;
+                    bool mtp_ok = true;
+                    if (n_cont >= 2 && !any_coupled && !dflash_on) {
+                        int32_t nxt_buf[strata::kernels::kVerifyMaxTBase][strata::kernels::kVerifyMaxTBase] = {};
+                        std::vector<strata::core::SlotDraftReq> reqs((size_t) n_cont);
+                        for (int ci = 0; ci < n_cont; ++ci) {
+                            const int idx = cont_idx[ci];
+                            const int b = slots[idx];
+                            BSlot& sl = bs[(size_t) b];
+                            for (int j = 0; j < rem[idx] - 1; ++j)
+                                nxt_buf[ci][j] = (int32_t) sl.pf_ids[(size_t) (at[idx] + j + 1)];
+                            nxt_buf[ci][rem[idx] - 1] = out_toks[idx];
+                            reqs[(size_t) ci] = {
+                                b,
+                                slot_mtp[(size_t) b].get(),
+                                ver.final_R_all() + (size_t) first[idx] * stride,
+                                nxt_buf[ci],
+                                at[idx],
+                                rem[idx],
+                                want_d,
+                                (float) o.spec_min_p,
+                                sl.draft.data(),
+                                &sl.n_drafts,
+                            };
+                        }
+                        mtp_ok = mtp.draft_slots_batch(n_cont, reqs.data(), merr);
+                    } else {
+                        for (int ci = 0; ci < n_cont && mtp_ok; ++ci) {
+                            const int idx = cont_idx[ci];
+                            const int b = slots[idx];
+                            BSlot& sl = bs[(size_t) b];
+                            if (rem[idx] > 1) {
+                                int32_t nxt[strata::kernels::kVerifyMaxTBase] = {};
+                                for (int j = 0; j < rem[idx] - 1; ++j)
+                                    nxt[j] = (int32_t) sl.pf_ids[(size_t) (at[idx] + j + 1)];
+                                mtp_ok = slot_mtp[(size_t) b]->prefill(ver.final_R_all() + (size_t) first[idx] * stride,
+                                                                       nxt, rem[idx] - 1, at[idx], merr);
+                            }
+                            if (mtp_ok) {
+                                slot_mtp[(size_t) b]->set_max_drafts(want_d);
+                                mtp_ok = slot_mtp[(size_t) b]->draft_first(
+                                    1, ver.final_R_all() + (size_t) (first[idx] + rem[idx] - 1) * stride,
+                                    out_toks[idx], sl.pf_n - 1, sl.draft.data(), merr,
+                                    nullptr, (float) o.spec_min_p, &sl.n_drafts);
+                            }
+                        }
+                    }
+                    if (!mtp_ok) {
+                        std::string wc_err;
+                        (void) ver.wait_commit(wc_err);
+                        for (int ci = 0; ci < n_cont; ++ci) {
+                            const int b = slots[cont_idx[ci]];
+                            std::printf("BPERR %d MTP admission failed: %s\n", b, merr.c_str());
+                            clear_pf(b);
+                        }
+                        std::fflush(stdout);
+                        return 0;
+                    }
+                }
+                if (!ver.wait_commit(verr)) {
+                    for (int i = 0; i < n_slots; ++i) {
+                        if (!is_nf[i]) {
+                            std::printf("BPERR %d %s\n", slots[i], verr.c_str());
+                            clear_pf(slots[i]);
+                        }
+                    }
+                    std::fflush(stdout);
+                    return 0;
+                }
+                for (int i = 0; i < n_slots; ++i) {
+                    if (is_nf[i]) continue;
+                    const int slot = slots[i];
+                    BSlot& sl = bs[(size_t) slot];
+                    if (is_cont[i]) {
+                        sl.draft_ready = batch_mtp;
+                        sl.prefilling = false;
+                        sl.active = true;
+                        sl.stop = false;
+                        sl.x = out_toks[i];
+                        sl.p = sl.pf_n;
+                        sl.produced = 1;
+                        sl.max_new = sl.pf_max_new;
+                        sl.t0 = Clock::now();
+                        sl.ids = std::move(sl.pf_live);
+                        sl.cached = false;
+                        sl.imgs = imgs_below(sl.pf_imgs, (int64_t) sl.ids.size());
+                        sl.pf_ids.clear();
+                        sl.pf_cuts.clear();
+                        sl.pf_imgs.clear();
+                        sl.pf_img_rows.clear();
+                        sl.pf_row_ptr.clear();
+                        sl.pf_vms = -1.0;
+                        sl.pf_vprep = -1.0;
+                        std::printf("BPADMIT %d 1\n", slot);
+                    } else {
+                        sl.prefilling = false;
+                        sl.active = false;
+                        sl.ids = std::move(sl.pf_live);
+                        sl.cached = o.prompt_cache > 0 && !sl.tainted;
+                        sl.used = ++slot_clock;
+                        sl.imgs = sl.cached ? imgs_below(sl.pf_imgs, (int64_t) sl.ids.size()) : std::vector<ImgKey>{};
+                        sl.pf_ids.clear();
+                        sl.pf_cuts.clear();
+                        sl.pf_imgs.clear();
+                        sl.pf_img_rows.clear();
+                        sl.pf_row_ptr.clear();
+                        sl.pf_vms = -1.0;
+                        sl.pf_vprep = -1.0;
+                        if (!sl.cached) {
+                            sl.checks.clear();
+                            kv_pool.release(*bslot_ss[0][(size_t) slot]);
+                        }
+                        std::printf("BPADMIT %d 0\n", slot);
+                    }
+                }
+                pool_report();
+                std::fflush(stdout);
+                return 1;
+            };
             serve_ctx.slot_prefill_cancel = [&](int slot, const char* reason, double pf_ms, int64_t reached, double vision_ms, double vision_prep_ms) {
                 std::lock_guard<std::mutex> lk(batch_mu);
                 BSlot& sl = bs[(size_t) slot];
@@ -21350,6 +21612,19 @@ extern "C" int tk_qwen4exp_serve_slot_prefill_finish(
 ) {
     return (ctx && ctx->slot_prefill_finish)
         ? ctx->slot_prefill_finish(slot, pf_ms, vision_ms, vision_prep_ms)
+        : -1;
+}
+
+extern "C" int tk_qwen4exp_serve_slot_prefill_finish_batch(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    const int* slots,
+    int n_slots,
+    const double* pf_ms,
+    const double* vision_ms,
+    const double* vision_prep_ms
+) {
+    return (ctx && ctx->slot_prefill_finish_batch)
+        ? ctx->slot_prefill_finish_batch(slots, n_slots, pf_ms, vision_ms, vision_prep_ms)
         : -1;
 }
 
