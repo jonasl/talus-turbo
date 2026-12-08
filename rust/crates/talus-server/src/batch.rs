@@ -103,6 +103,8 @@ pub(crate) struct Pumped {
     pub(crate) produced: usize,
     pub(crate) finish: String,
     pub(crate) decode_ms: f64,
+    pub(crate) draft_accepted: Option<usize>,
+    pub(crate) draft_n: Option<usize>,
     /// The pump sent a `BSTOP` on the caller's pull-back request, not the consumer's:
     /// the caller decides whether the `cancel` it then reads is that hand-over.
     pub(crate) pulled_back: bool,
@@ -718,11 +720,16 @@ impl<'a> BatchClient<'a> {
                             pulled_back = true;
                         }
                     } else if let Some(rest) = trimmed.strip_prefix("BDONE ") {
-                        // `BDONE <slot> <produced> <finish> <decode_ms>`
+                        // `BDONE <slot> <produced> <finish> <decode_ms> [<draft_accepted> <draft_offered>]`
                         let f: Vec<&str> = rest.split_whitespace().collect();
                         let produced = f.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
                         let finish = f.get(2).unwrap_or(&"").to_string();
                         let decode_ms = f.get(3).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                        let draft_accepted = f.get(4).and_then(|x| x.parse::<usize>().ok());
+                        let draft_n = f
+                            .get(5)
+                            .and_then(|x| x.parse::<usize>().ok())
+                            .filter(|&n| n > 0);
                         self.bus.release_done_imgs(
                             slot,
                             slot_holds(prompt, &emitted, &finish),
@@ -732,6 +739,8 @@ impl<'a> BatchClient<'a> {
                             produced,
                             finish,
                             decode_ms,
+                            draft_accepted: draft_n.and(draft_accepted),
+                            draft_n,
                             pulled_back,
                             emitted,
                         });
@@ -779,6 +788,11 @@ impl<'a> BatchClient<'a> {
                         let produced = f.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
                         let finish = f.get(2).copied().unwrap_or("").to_string();
                         let decode_ms = f.get(3).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                        let draft_accepted = f.get(4).and_then(|x| x.parse::<usize>().ok());
+                        let draft_n = f
+                            .get(5)
+                            .and_then(|x| x.parse::<usize>().ok())
+                            .filter(|&n| n > 0);
                         self.bus.release_done_imgs(
                             slot,
                             slot_holds(prompt, &tail, &finish),
@@ -788,6 +802,8 @@ impl<'a> BatchClient<'a> {
                             produced,
                             finish,
                             decode_ms,
+                            draft_accepted: draft_n.and(draft_accepted),
+                            draft_n,
                             pulled_back: false,
                             emitted: tail,
                         });
@@ -803,6 +819,8 @@ impl<'a> BatchClient<'a> {
             produced: emitted.len(),
             finish: why.to_string(),
             decode_ms: 0.0,
+            draft_accepted: None,
+            draft_n: None,
             pulled_back: false,
             emitted: emitted.to_vec(),
         })

@@ -4393,7 +4393,7 @@ impl StdioSubprocessEngine {
             if cancel.load(Ordering::Relaxed) {
                 return Err(EngineError::Cancelled);
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -5571,6 +5571,8 @@ impl StdioSubprocessEngine {
         )?;
         let mut timings =
             self.slot_timings(&leg, res.produced, res.decode_ms, &res.finish, cancel)?;
+        timings.draft_n = res.draft_n;
+        timings.draft_accepted = res.draft_accepted;
         timings.stop_token_id = stop_tok;
         // The hand-over reads as one only if the engine ended the window the pull-back
         // asked for: a `cancel` the consumer did not cause, with the request unspent.
@@ -5814,6 +5816,13 @@ impl StdioSubprocessEngine {
         }
         let solo_first_max = std::env::var("TALUS_SOLO_FIRST_MAX_TOKENS")
             .ok()
+            .or_else(|| {
+                self.env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "TALUS_SOLO_FIRST_MAX_TOKENS")
+                    .map(|(_, v)| v.clone())
+            })
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(1024);
         let go_solo_first = self.parallel_solo.load(Ordering::Relaxed)
@@ -5856,6 +5865,19 @@ impl StdioSubprocessEngine {
         };
         loop {
             let left = req.max_new_tokens.saturating_sub(emitted_total);
+            // A continuation leg (pulled back from a slot or resumed after BYIELD) must always
+            // reuse its own slot/main KV prefix even when the outer request asked for cache_prompt=false;
+            // otherwise the solo pull-back discards the slot's entire prefill and re-prefills from scratch.
+            let cont_req: Option<GenerateRequest>;
+            let leg_req: &GenerateRequest =
+                if (pulls > 0 || yields > 0) && !req.sampling.cache_prompt {
+                    let mut r = req.clone();
+                    r.sampling.cache_prompt = true;
+                    cont_req = Some(r);
+                    cont_req.as_ref().unwrap()
+                } else {
+                    req
+                };
             if slot.is_some()
                 && self.parallel_solo.load(Ordering::Relaxed)
                 && left > 1
@@ -5868,14 +5890,14 @@ impl StdioSubprocessEngine {
                     let handle = self.running(slot.as_mut().unwrap())?;
                     self.generate_on(
                         handle,
-                        req,
+                        leg_req,
                         &prompt,
                         left,
                         cancel.clone(),
                         on_token,
                         on_progress,
                         Some(&evict),
-                        Some(&|| self.solo_yields_to(&bus, &sink, req, &prompt, yields)),
+                        Some(&|| self.solo_yields_to(&bus, &sink, leg_req, &prompt, yields)),
                         crate::batch::YIELD_POLL,
                     )
                 };
@@ -5885,14 +5907,14 @@ impl StdioSubprocessEngine {
                         let handle = self.running(slot.as_mut().unwrap())?;
                         self.generate_on(
                             handle,
-                            req,
+                            leg_req,
                             &prompt,
                             left,
                             cancel.clone(),
                             on_token,
                             on_progress,
                             Some(&evict),
-                            Some(&|| self.solo_yields_to(&bus, &sink, req, &prompt, yields)),
+                            Some(&|| self.solo_yields_to(&bus, &sink, leg_req, &prompt, yields)),
                             crate::batch::YIELD_POLL,
                         )
                     }
