@@ -133,6 +133,19 @@ template <int NW> __device__ __forceinline__ void fetch(__amdgpu_buffer_rsrc_t r
     if constexpr (R == 1 || R == 3) o[NV - 1] = __builtin_amdgcn_raw_buffer_load_b32(r, a + 4 * (NV - 1), 0, 0);
     o[NW - 1] = __builtin_amdgcn_raw_buffer_load_b32(r, (off & 3u) ? a + 4 * (NW - 1) : 0x80000000u, 0, 0);
 }
+template <int NW> __device__ __forceinline__ void fetch_aligned(__amdgpu_buffer_rsrc_t r, uint32_t off, uint32_t (&o)[NW]) {
+#pragma unroll
+    for (int m = 0; m + 4 <= NW; m += 4) {
+        const i32x4 v = __builtin_amdgcn_raw_buffer_load_b128(r, off + 4 * m, 0, 0);
+        o[m] = v[0]; o[m + 1] = v[1]; o[m + 2] = v[2]; o[m + 3] = v[3];
+    }
+    constexpr int R = NW % 4, M = NW - R;
+    if constexpr (R >= 2) {
+        const i32x2 v = __builtin_amdgcn_raw_buffer_load_b64(r, off + 4 * M, 0, 0);
+        o[M] = v[0]; o[M + 1] = v[1];
+    }
+    if constexpr (R == 1 || R == 3) o[NW - 1] = __builtin_amdgcn_raw_buffer_load_b32(r, off + 4 * (NW - 1), 0, 0);
+}
 template <int NW> __device__ __forceinline__ void align(uint32_t (&w)[NW], uint32_t off) {
     const uint32_t sh = (off & 3u) * 8u;
 #pragma unroll
@@ -499,21 +512,21 @@ template <> struct Fmt<T_IQ3_XXS> {
     }
 };
 
-// Q4_K (144 B / 256 values): dm (0..3), scales (4..15), qs (16..143: 32 B / 64 values per stage ST = 0..3)
+template <int WT> constexpr bool w16_single_r() { return WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K; }
+
+// Q4_K (144 B / 256 values, 16-byte aligned): dm (0..3), scales (4..15), qs (16..143: 32 B / 64 values per stage ST = 0..3)
+// Single-R: hdr[4] is fetched once at ST=0 and reused across ST=0..3; qs[8] is fetched aligned per stage (zero shifts).
 template <> struct Fmt<T_Q4_K> {
     static constexpr int GS = 4, GB = 144, TK = 2, NGRID = 0;
     static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
     static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
-    struct R { uint32_t hdr[5], qs[9]; };
+    struct R { uint32_t hdr[4], qs[8]; };
     struct Tab { uint32_t lo[4], hi[4]; };
     template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
-        fetch<5>(r, go, x.hdr);
-        fetch<9>(r, go + 16 + 32 * ST, x.qs);
+        if constexpr (ST == 0) fetch_aligned<4>(r, go, x.hdr);
+        fetch_aligned<8>(r, go + 16 + 32 * ST, x.qs);
     }
-    template <int ST> static __device__ __forceinline__ void prep(R& x, uint32_t go) {
-        align<5>(x.hdr, go);
-        align<9>(x.qs, go + 16 + 32 * ST);
-    }
+    template <int ST> static __device__ __forceinline__ void prep(R&, uint32_t) {}
     template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
         constexpr int IB = 2 * ST + KK / 2;
         uint32_t sc, mn;
@@ -555,23 +568,22 @@ template <> struct Fmt<T_Q4_K> {
     }
 };
 
-// Q5_K (176 B / 256 values): dm (0..3), scales (4..15), qh (16..47), qs (48..175: 32 B / 64 values per stage ST = 0..3)
+// Q5_K (176 B / 256 values, 16-byte aligned): dm (0..3), scales (4..15), qh (16..47), qs (48..175: 32 B / 64 values per stage ST = 0..3)
+// Single-R: hdr[4] and qh[8] are fetched once at ST=0 and reused across ST=0..3; qs[8] is fetched aligned per stage (zero shifts).
 template <> struct Fmt<T_Q5_K> {
     static constexpr int GS = 4, GB = 176, TK = 2, NGRID = 0;
     static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
     static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
-    struct R { uint32_t hdr[5], qh[9], qs[9]; };
+    struct R { uint32_t hdr[4], qh[8], qs[8]; };
     struct Tab { float ds, ms; };
     template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
-        fetch<5>(r, go, x.hdr);
-        fetch<9>(r, go + 16, x.qh);
-        fetch<9>(r, go + 48 + 32 * ST, x.qs);
+        if constexpr (ST == 0) {
+            fetch_aligned<4>(r, go, x.hdr);
+            fetch_aligned<8>(r, go + 16, x.qh);
+        }
+        fetch_aligned<8>(r, go + 48 + 32 * ST, x.qs);
     }
-    template <int ST> static __device__ __forceinline__ void prep(R& x, uint32_t go) {
-        align<5>(x.hdr, go);
-        align<9>(x.qh, go + 16);
-        align<9>(x.qs, go + 48 + 32 * ST);
-    }
+    template <int ST> static __device__ __forceinline__ void prep(R&, uint32_t) {}
     template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
         constexpr int IB = 2 * ST + KK / 2;
         uint32_t sc, mn;
@@ -596,27 +608,39 @@ template <> struct Fmt<T_Q5_K> {
     }
 };
 
-// Q6_K (210 B / 256 values): ql (0..127), qh (128..191), scales (192..207, 16 x int8), d (208..209, fp16)
+// Q6_K (210 B / 256 values, 2-byte aligned): ql (0..127), qh (128..191), scales (192..207, 16 x int8), d (208..209, fp16)
+// Single-R: ST=0 loads ql[0..63], qh[0..31], sc[0..7], d; ST=1 reuses all of them (zero loads);
+// ST=2 loads ql[64..127], qh[32..63], sc[8..15]; ST=3 reuses all of them. Eliminates 146 VGPR spills at BM=128.
 template <> struct Fmt<T_Q6_K> {
     static constexpr int GS = 4, GB = 210, TK = 1, NGRID = 0;
     static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
     static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
-    struct R { uint32_t ql[17], qh[9], sc[2], d[2]; };
-    struct Tab { float ds; };
+    struct R { uint32_t ql[17], qh[9], sc[3], d; };
+    struct Tab { float ds, ms; };
     template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
-        fetch<17>(r, go + 64 * (ST >> 1), x.ql);
-        fetch<9>(r, go + 128 + 32 * (ST >> 1), x.qh);
-        fetch<2>(r, go + 192 + 4 * ST, x.sc);
-        fetch<2>(r, go + 208, x.d);
+        if constexpr ((ST & 1) == 0) {
+            fetch<17>(r, go + 64 * (ST >> 1), x.ql);
+            fetch<9>(r, go + 128 + 32 * (ST >> 1), x.qh);
+            fetch<3>(r, go + 192 + 8 * (ST >> 1), x.sc);
+        }
+        if constexpr (ST == 0) {
+            x.d = __builtin_amdgcn_raw_buffer_load_b32(r, (go + 208) & ~3u, 0, 0);
+        }
     }
     template <int ST> static __device__ __forceinline__ void prep(R& x, uint32_t go) {
-        align<17>(x.ql, go + 64 * (ST >> 1));
-        align<9>(x.qh, go + 128 + 32 * (ST >> 1));
-        align<2>(x.sc, go + 192 + 4 * ST);
-        align<2>(x.d, go + 208);
+        if constexpr ((ST & 1) == 0) {
+            align<17>(x.ql, go + 64 * (ST >> 1));
+            align<9>(x.qh, go + 128 + 32 * (ST >> 1));
+            align<3>(x.sc, go + 192 + 8 * (ST >> 1));
+        }
+        if constexpr (ST == 0) {
+            x.d = (x.d >> (((go + 208) & 3u) * 8u)) & 0xffffu;
+        }
     }
     template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
-        t.ds = half_at<0>(x.d) * (float) (int8_t) u8<KK>(x.sc);
+        const float d = __half2float(__ushort_as_half((unsigned short) x.d));
+        t.ds = d * (float) (int8_t) u8<4 * (ST & 1) + KK>(x.sc);
+        t.ms = -32.0f * t.ds;
     }
     template <int ST, int KK, bool CS = false, bool H = true> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
         constexpr int sl = 4 * (ST & 1), rr = 2 * (ST & 1) + (KK >> 1), sh = 2 * rr;
@@ -624,8 +648,8 @@ template <> struct Fmt<T_Q6_K> {
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
             const uint32_t q = ((x.ql[ql0 + m] >> sl) & 0x0f0f0f0fu) | (((x.qh[qh0 + m] >> sh) & 0x03030303u) << 4);
-            o[2 * m] = pk16<H>((float) ((int) (q & 0xffu) - 32) * t.ds, (float) ((int) ((q >> 8) & 0xffu) - 32) * t.ds);
-            o[2 * m + 1] = pk16<H>((float) ((int) ((q >> 16) & 0xffu) - 32) * t.ds, (float) ((int) (q >> 24) - 32) * t.ds);
+            o[2 * m] = pk16<H>(fmaf((float) (q & 0xffu), t.ds, t.ms), fmaf((float) ((q >> 8) & 0xffu), t.ds, t.ms));
+            o[2 * m + 1] = pk16<H>(fmaf((float) ((q >> 16) & 0xffu), t.ds, t.ms), fmaf((float) (q >> 24), t.ds, t.ms));
         }
     }
 };
@@ -932,7 +956,8 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
         for (int a = 0; a < 2; ++a)
 #pragma unroll
             for (int t = 0; t < BT; ++t) acc[a][t] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
-        typename F::R rw[2];
+        constexpr bool SR = w16_single_r<WT>();
+        typename F::R rw[SR ? 1 : 2];
         wfetch.template operator()<0>(roff, rw[0]);
         aload(0);
         astore(0);
@@ -942,22 +967,28 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
             auto stage = [&]<int ST>() {
                 const int s = gi * F::GS + ST;
                 const int cb = s & 1;
-                typename F::R& cur = rw[ST & 1];
-                // the next stage's raw bytes (this group's or the next group's first). CMP: the activation loads
-                // first, so the stage-end wait for them (vmcnt is in order) leaves the weight prefetch in flight
-                if constexpr (CMP || LB) {
-                    // this stage's weights (the previous stage's prefetch: the only loads in flight here) waited for
-                    // explicitly before the next loads are issued (vmcnt counts in order; after the divergent aload
-                    // branches the compiler would otherwise wait for everything): gfx11 s_waitcnt vmcnt(0)
-                    __builtin_amdgcn_s_waitcnt(0x03F7);
+                typename F::R& cur = rw[SR ? 0 : (ST & 1)];
+                if constexpr (SR) {
+                    if constexpr (CMP || LB) __builtin_amdgcn_s_waitcnt(0x03F7);
                     F::template prep<ST>(cur, go);
                     if (s + 1 < NST) aload(s + 1);
-                }
-                if constexpr (ST + 1 < F::GS) wfetch.template operator()<ST + 1>(go, rw[(ST + 1) & 1]);
-                else if (gi + 1 < NG) wfetch.template operator()<0>(go + F::GB, rw[0]);
-                if constexpr (!(CMP || LB)) {
-                    F::template prep<ST>(cur, go);
-                    if (s + 1 < NST) aload(s + 1);
+                } else {
+                    // the next stage's raw bytes (this group's or the next group's first). CMP: the activation loads
+                    // first, so the stage-end wait for them (vmcnt is in order) leaves the weight prefetch in flight
+                    if constexpr (CMP || LB) {
+                        // this stage's weights (the previous stage's prefetch: the only loads in flight here) waited for
+                        // explicitly before the next loads are issued (vmcnt counts in order; after the divergent aload
+                        // branches the compiler would otherwise wait for everything): gfx11 s_waitcnt vmcnt(0)
+                        __builtin_amdgcn_s_waitcnt(0x03F7);
+                        F::template prep<ST>(cur, go);
+                        if (s + 1 < NST) aload(s + 1);
+                    }
+                    if constexpr (ST + 1 < F::GS) wfetch.template operator()<ST + 1>(go, rw[(ST + 1) & 1]);
+                    else if (gi + 1 < NG) wfetch.template operator()<0>(go + F::GB, rw[0]);
+                    if constexpr (!(CMP || LB)) {
+                        F::template prep<ST>(cur, go);
+                        if (s + 1 < NST) aload(s + 1);
+                    }
                 }
                 typename F::Tab tab;
                 auto sub = [&]<int KK>() {
@@ -1005,6 +1036,10 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
                 sub.template operator()<1>();
                 sub.template operator()<2>();
                 sub.template operator()<3>();
+                if constexpr (SR) {
+                    if constexpr (ST + 1 < F::GS) wfetch.template operator()<ST + 1>(go, rw[0]);
+                    else if (gi + 1 < NG) wfetch.template operator()<0>(go + F::GB, rw[0]);
+                }
                 if (s + 1 < NST) astore(cb ^ 1);
                 if constexpr (CMP || LB) {
                     // LDS-only barrier: the staged activations are the only memory shared across waves here, so the
