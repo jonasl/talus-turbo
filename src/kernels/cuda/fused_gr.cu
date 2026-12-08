@@ -1953,12 +1953,20 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
 // ============================ Single-launch persistent Q8_0 HC mixer (gfx1151, N=2048 HC=4 LR=256) ============================
 // Fuses Phase 0 (apply pending block_out + RMS norm + Q8_1 quant), Phase 1 (Q8_1 x Q8_0 dp4a down + inject),
 // and Phase 2 (silu + Q8_1 x Q8_0 dp4a up + mix + optional STRATA_QFUSE q8_mixed) into ONE kernel launch.
+constexpr int kFusedGrQ8MaxT = 16;
+
+struct GrMultiQ8 {
+    FusedGrArgs a[kFusedGrQ8MaxT];
+    float* xn;
+    int T;
+};
+
 struct GrFusedQ8State {
     unsigned taken[3];
     unsigned done[2];
     unsigned exited;
-    float down[kFusedGrMaxT * LR];
-    GrQ81 xn_q8[kFusedGrMaxT * (D / 32)];
+    float down[kFusedGrQ8MaxT * LR];
+    GrQ81 xn_q8[kFusedGrQ8MaxT * (D / 32)];
 };
 
 __device__ __forceinline__ int gr_xor_i(int v, int off) {
@@ -2025,7 +2033,7 @@ __device__ __forceinline__ int gr_dp4a(int a, int b, int c) {
 }
 
 template <int T>
-__global__ void __launch_bounds__(THREADS) gr_q8_fused_kernel(GrMulti m, GrFusedQ8State* __restrict__ st) {
+__global__ void __launch_bounds__(THREADS) gr_q8_fused_kernel(GrMultiQ8 m, GrFusedQ8State* __restrict__ st) {
     constexpr int kDimBlk = D / 32;
     constexpr int kRankBlk = LR / 32;
     constexpr int kDownTiles = LR / WARPS;
@@ -2090,7 +2098,7 @@ __global__ void __launch_bounds__(THREADS) gr_q8_fused_kernel(GrMulti m, GrFused
     // ---- Phase 1: Q8_1 x Q8_0 dp4a down projection (+ optional inject) ----
     for (unsigned tile; (tile = gr_fused_take(&st->taken[1], &sh_item)) < total_down_tiles;) {
         if (tile < (unsigned) kDownTiles) {
-            constexpr int kPref = (T == 1) ? 4 : 2;
+            constexpr int kPref = (T == 1) ? 4 : (T <= 8 ? 2 : 1);
             const int row = (int) tile * WARPS + warp;
             const uint8_t* wrow = m.a[0].q8_down + (size_t) row * kDimBlk * Q8B;
             const int part = (lane & 3) * 2;
@@ -2192,7 +2200,7 @@ __global__ void __launch_bounds__(THREADS) gr_q8_fused_kernel(GrMulti m, GrFused
     }
 
     // ---- Phase 2: silu(down / HC) -> Q8_1 in LDS, Q8_1 x Q8_0 dp4a up, mix -> mixed (+ optional q8_mixed) ----
-    constexpr int kAhead = (T <= 4) ? 16 : 8;
+    constexpr int kAhead = (T <= 4) ? 16 : (T <= 8 ? 8 : 4);
     constexpr int P = pow2_ceil(T);
     const int tk = tsum_token<P>(lane);
     const bool owner = (lane == tsum_lane<P>(tk)) && (tk < T);
@@ -2254,16 +2262,16 @@ __global__ void __launch_bounds__(THREADS) gr_q8_fused_kernel(GrMulti m, GrFused
             }
         }
         __syncthreads();
-        if (warp < T) {
+        for (int w = warp; w < T; w += WARPS) {
             const int col = (int) unit * 32 + lane;
-            const float* xk = m.xn + (size_t) warp * D + col;
-            const float mv = (xk[0 * N] * g_out[warp][0][lane] +
-                              xk[1 * N] * g_out[warp][1][lane] +
-                              xk[2 * N] * g_out[warp][2][lane] +
-                              xk[3 * N] * g_out[warp][3][lane]) * 0.25f;
-            m.a[warp].mixed[col] = mv;
-            if (m.a[warp].q8_mixed != nullptr) {
-                gr_q81_put_lane(mv, reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed), col);
+            const float* xk = m.xn + (size_t) w * D + col;
+            const float mv = (xk[0 * N] * g_out[w][0][lane] +
+                              xk[1 * N] * g_out[w][1][lane] +
+                              xk[2 * N] * g_out[w][2][lane] +
+                              xk[3 * N] * g_out[w][3][lane]) * 0.25f;
+            m.a[w].mixed[col] = mv;
+            if (m.a[w].q8_mixed != nullptr) {
+                gr_q81_put_lane(mv, reinterpret_cast<GrQ81*>(m.a[w].q8_mixed), col);
             }
         }
     }
@@ -2312,12 +2320,12 @@ static bool gr_q8_fused_enabled() {
     return on;
 }
 
-static bool launch_q8_fused(const GrMulti& m, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
+static bool launch_q8_fused(const GrMultiQ8& m, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
     if constexpr (N != 2048 || HC != 4 || LR != 256) {
         (void) m; (void) st; (void) stamp_buf; (void) stamp_i0;
         return false;
     } else {
-        if (!gr_q8_fused_enabled()) return false;
+        if (!gr_q8_fused_enabled() || m.T < 1 || m.T > kFusedGrQ8MaxT) return false;
         GrFusedQ8State* fst = gr_fused_q8_state();
         if (fst == nullptr) return false;
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
@@ -2330,7 +2338,15 @@ static bool launch_q8_fused(const GrMulti& m, cudaStream_t st, unsigned long lon
             case 5: gr_q8_fused_kernel<5><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
             case 6: gr_q8_fused_kernel<6><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
             case 7: gr_q8_fused_kernel<7><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
-            default: gr_q8_fused_kernel<8><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
+            case 8: gr_q8_fused_kernel<8><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
+            case 9: gr_q8_fused_kernel<9><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
+            case 10: gr_q8_fused_kernel<10><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
+            case 11: gr_q8_fused_kernel<11><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
+            case 12: gr_q8_fused_kernel<12><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
+            case 13: gr_q8_fused_kernel<13><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
+            case 14: gr_q8_fused_kernel<14><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
+            case 15: gr_q8_fused_kernel<15><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
+            default: gr_q8_fused_kernel<16><<<kBlocks, THREADS, 0, st>>>(m, fst); break;
         }
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
         return true;
@@ -2340,7 +2356,13 @@ static bool launch_q8_fused(const GrMulti& m, cudaStream_t st, unsigned long lon
 
 void launch_q8(const GrMulti& m, float* scratch, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (launch_q8_fused(m, st, stamp_buf, stamp_i0)) return;
+    {
+        GrMultiQ8 mq;
+        for (int i = 0; i < m.T; ++i) mq.a[i] = m.a[i];
+        mq.xn = m.xn;
+        mq.T = m.T;
+        if (launch_q8_fused(mq, st, stamp_buf, stamp_i0)) return;
+    }
 #endif
     float* part = scratch;
     float* ssg = scratch + (size_t) m.T * Q8_NKC * PR;
@@ -2377,9 +2399,52 @@ void fused_gr_set_fast(int on) { g_gr_fast = on; }
 
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
-    if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
+    if (n_tok < 1 || n_tok > 16 || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
+    }
+    if (n_tok > kFusedGrMaxT) {
+        bool q8 = a[0].q8_cnt != nullptr;
+        for (int t = 0; t < n_tok; ++t) {
+            const FusedGrArgs& x = a[t];
+            if (!x.R || !x.w_norm || !((x.w_down && x.w_up) || (x.q8_down && x.q8_up)) || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
+                (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+                x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
+                x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject) {
+                std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
+                std::exit(1);
+            }
+            q8 = q8 && x.q8_mixed != nullptr;
+        }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {
+            GrMultiQ8 mq;
+            for (int t = 0; t < n_tok; ++t) {
+                mq.a[t] = a[t];
+                if (!q8) mq.a[t].q8_mixed = nullptr;
+            }
+            mq.xn = xn_scratch;
+            mq.T = n_tok;
+            if (launch_q8_fused(mq, (cudaStream_t) stream, stamp_buf, stamp_i0)) {
+                const cudaError_t eq = cudaGetLastError();
+                if (eq != cudaSuccess) {
+                    std::fprintf(stderr, "fused_gr_read_multi q8 wide: %s\n", cudaGetErrorString(eq));
+                    std::exit(1);
+                }
+                return q8;
+            }
+        }
+#endif
+        FusedGrArgs tmp[16];
+        for (int t = 0; t < n_tok; ++t) {
+            tmp[t] = a[t];
+            tmp[t].q8_mixed = nullptr;
+            tmp[t].q8_cnt = nullptr;
+        }
+        const int half = (n_tok + 1) / 2;
+        fused_gr_read_multi(tmp, half, xn_scratch, stream, stamp_buf, stamp_i0);
+        fused_gr_read_multi(tmp + half, n_tok - half, xn_scratch + (size_t) half * D, stream, nullptr, stamp_i0);
+        return false;
     }
     GrMulti m;
     for (int t = 0; t < n_tok; ++t) {

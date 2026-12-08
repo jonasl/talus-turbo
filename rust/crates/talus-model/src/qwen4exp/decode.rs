@@ -938,7 +938,7 @@ impl<'a> WindowRecorder<'a> {
         xn_row: i64,
     ) -> Result<bool, String> {
         let n = fa.len() as i32;
-        if n <= 8 {
+        if n <= 16 {
             let rc = ck!(
                 self,
                 (self.f.fused_gr_read_multi)(fa.as_ptr(), n as c_int, xn, self.cs)
@@ -949,18 +949,20 @@ impl<'a> WindowRecorder<'a> {
             a.q8_mixed = std::ptr::null_mut();
             a.q8_cnt = std::ptr::null_mut();
         }
-        verify_row_chunks(n, |c0, c| {
-            ck!(
-                self,
-                (self.f.fused_gr_read_multi)(
-                    fa.as_ptr().add(c0 as usize),
-                    c as c_int,
-                    pf(xn, c0 as i64 * xn_row),
-                    self.cs
-                )
-            );
-            Ok(())
-        })?;
+        let half = (n + 1) / 2;
+        ck!(
+            self,
+            (self.f.fused_gr_read_multi)(fa.as_ptr(), half as c_int, xn, self.cs)
+        );
+        ck!(
+            self,
+            (self.f.fused_gr_read_multi)(
+                fa.as_ptr().add(half as usize),
+                (n - half) as c_int,
+                pf(xn, half as i64 * xn_row),
+                self.cs
+            )
+        );
         Ok(false)
     }
 

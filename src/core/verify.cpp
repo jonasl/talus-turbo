@@ -3299,9 +3299,90 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+#if defined(STRATA_GPU_METAL)
+        static const bool commit_batch = false;
+#else
+        static const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
+#endif
+        bool gdn_batched = false;
+        if (commit_batch) {
+            int64_t n_gdn = 0;
+            bool norms_ok = true;
+            for (int64_t l = lb_; l < le_ && norms_ok; ++l)
+                if (!is_qsa_layer(g, l)) {
+                    ++n_gdn;
+                    norms_ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
+                }
+            if (!norms_ok) ok = false;
+            else if (n_gdn > 0) {
+                gdn_batched = true;
+                for (int t = 0; t < S && gdn_batched;) {
+                    const int first = t;
+                    while (t < S && rows[t] == rows[first]) ++t;
+                    SessionState& sx = *slots_[(size_t) rows[first]];
+                    const int32_t* keep = commitb_ + (size_t) rows[first] * CB;
+                    gdn_batched = gdn_commit_layers(
+                        sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
+                        (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
+                        qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C, MT * C,
+                        h_L_ + (size_t) gdn_index * MT * C + (size_t) first * C, MT * C,
+                        gate_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
+                        beta_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV, MT * HV,
+                        (int) C, (int) g.ssm_k_heads, (int) HV, t - first, (int) n_gdn, keep, cs_);
+                }
+            }
+        }
+        bool qsa_batched = false;
+        if (commit_batch && ok && !g_no_batch_kv) {
+            int nq = 0;
+            const float* gammas[QsaIndexerLayers::kMax] = {};
+            bool fits = true;
+            for (int64_t l = lb_; l < le_ && fits; ++l) {
+                if (!is_qsa_layer(g, l)) continue;
+                const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                if (!wikn) { ok = false; fits = false; break; }
+                if (nq >= QsaIndexerLayers::kMax) { fits = false; break; }
+                gammas[nq++] = (const float*) wikn->data;
+            }
+            if (ok && fits && nq > 0) {
+                bool all_mc_ok = true;
+                for (int t = 0; t < S && all_mc_ok;) {
+                    const int first = t;
+                    while (t < S && rows[t] == rows[first]) ++t;
+                    SessionState& sx = *slots_[(size_t) rows[first]];
+                    const int64_t mc0 = sx.qsa_states[qsa_index].max_cells;
+                    for (int i = 1; i < nq; ++i)
+                        if (sx.qsa_states[qsa_index + i].max_cells != mc0) { all_mc_ok = false; break; }
+                }
+                if (all_mc_ok) {
+                    for (int t = 0; t < S;) {
+                        const int first = t;
+                        while (t < S && rows[t] == rows[first]) ++t;
+                        SessionState& sx = *slots_[(size_t) rows[first]];
+                        const int64_t mc = sx.qsa_states[qsa_index].max_cells;
+                        QsaIndexerLayers il;
+                        for (int i = 0; i < nq; ++i) {
+                            const int64_t qi = qsa_index + i;
+                            const QsaState& st = sx.qsa_states[qi];
+                            il.gamma[i] = gammas[i];
+                            il.tail_src[i] = tail_snap_b_ + ((size_t) rows[first] * nQ + qi) * TS;
+                            il.tail[i] = st.idx_tail; il.dead[i] = st.idx_dead; il.pooled[i] = st.idx_pooled;
+                            il.block_pos[i] = st.idx_block_pos;
+                        }
+                        const int32_t mrope_base = mrope_stride_ > 0 ? (int32_t) ((rows[first] + 1) * mrope_stride_) : 0;
+                        native_qsa_indexer_append_steps_layers(
+                            idx_raw_L_ + (size_t) (qsa_index * MT + first) * ID, MT * ID,
+                            commitb_ + (size_t) rows[first] * CB + 2, 1, t - first, 0, EPS, il, nq, s, mc,
+                            rope_scaling(), cs_, mrope_base);
+                    }
+                    qsa_batched = true;
+                }
+            }
+        }
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
+                if (gdn_batched) { ++gdn_index; continue; }
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 for (int t = 0; t < S;) {
@@ -3323,6 +3404,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 }
                 ++gdn_index;
             } else {
+                if (qsa_batched) { ++qsa_index; continue; }
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
                 for (int t = 0; t < S;) {

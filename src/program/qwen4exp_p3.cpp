@@ -448,8 +448,8 @@ int tk_qwen4exp_p3_gr_post_multi(const float* R, const float* bo, const float* i
     P3_TRY(native_gr_post_multi(R, bo, inj, out, n_embd, hc, n, r_stride, b_stride, i_stride, s))
 }
 int tk_qwen4exp_p3_fused_gr_read_multi(const tk_qwen4exp_p3_gr_args_t* a, int n, float* xn, void* s) {
-    if (n < 1 || n > kFusedGrMaxT) { g_err = "fused_gr_read_multi: bad row count"; return -1; }
-    FusedGrArgs fa[kFusedGrMaxT];
+    if (n < 1 || n > 16) { g_err = "fused_gr_read_multi: bad row count"; return -1; }
+    FusedGrArgs fa[16];
     for (int i = 0; i < n; ++i) {
         const tk_qwen4exp_p3_gr_args_t& r = a[i];
         FusedGrArgs& f = fa[i];

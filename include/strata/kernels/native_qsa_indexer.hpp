@@ -66,6 +66,7 @@ struct QsaIndexerLayers {
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
-                                            int64_t max_cells, const RopeScaling& scaling, void* stream);
+                                            int64_t max_cells, const RopeScaling& scaling, void* stream,
+                                            int32_t mrope_base = 0);
 
 } // namespace strata::kernels

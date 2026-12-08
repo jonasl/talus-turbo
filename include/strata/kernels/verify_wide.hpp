@@ -46,12 +46,11 @@ inline void bf16_gemv_fp32_mmvf_multi_wide(const float* x, int64_t ldx, const ui
 inline bool fused_gr_read_multi_wide(FusedGrArgs* fa, int n, float* xn, int64_t xn_row, void* stream,
                                      unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0) {
     static_assert(kVerifyMaxTBase <= kFusedGrMaxT, "a chunk must fit the multi read");
-    if (n <= kVerifyMaxTBase) return fused_gr_read_multi(fa, n, xn, stream, stamp_buf, stamp_i0);
+    if (n <= 16) return fused_gr_read_multi(fa, n, xn, stream, stamp_buf, stamp_i0);
     for (int t = 0; t < n; ++t) { fa[t].q8_mixed = nullptr; fa[t].q8_cnt = nullptr; }
-    verify_row_chunks(n, [&](int c0, int c) {
-        fused_gr_read_multi(fa + c0, c, xn + (size_t) c0 * (size_t) xn_row, stream, c0 == 0 ? stamp_buf : nullptr,
-                            stamp_i0);
-    });
+    const int half = (n + 1) / 2;
+    fused_gr_read_multi(fa, half, xn, stream, stamp_buf, stamp_i0);
+    fused_gr_read_multi(fa + half, n - half, xn + (size_t) half * (size_t) xn_row, stream, nullptr, stamp_i0);
     return false;
 }
 
