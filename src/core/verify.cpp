@@ -1030,8 +1030,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     // a window wider than kVerifyMaxTBase needs the native expert layout (the S-form grouped kernels hold at
-    // most kVerifyMaxTBase entries per group) and is not a batch window
-    if (T > kVerifyMaxTBase && (batch_rec_ || !strata::kernels::cpu::expert_layout().native)) {
+    // most kVerifyMaxTBase entries per group)
+    if (T > kVerifyMaxTBase && !strata::kernels::cpu::expert_layout().native) {
         err = "verify: a window of more than " + std::to_string(kVerifyMaxTBase) + " tokens needs the native expert layout";
         return false;
     }

@@ -40,7 +40,7 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
 /// Multi-slot verify batching: run all `n_tok` rows across distinct slot histories in one launch.
 struct GdnConvBatchSlots {
-    static constexpr int kMax = kVerifyMaxTBase;
+    static constexpr int kMax = kVerifyMaxT;
     const float* hist[kMax] = {};
     uint8_t local_t[kMax] = {};
 };

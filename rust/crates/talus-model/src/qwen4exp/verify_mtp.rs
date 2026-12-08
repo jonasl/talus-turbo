@@ -3057,6 +3057,7 @@ impl RustMtp {
 
     pub unsafe fn draft_slots_batch(&mut self, reqs: &[TkP4SlotDraftReq]) -> Result<(), String> {
         const K_BATCH_MAX: usize = 8;
+        const K_BATCH_STEP_BASE: usize = 32;
         let n_slots = reqs.len();
         if n_slots < 1 || n_slots > K_BATCH_MAX {
             return Err("mtp batch: slot count out of range".into());
@@ -3110,7 +3111,7 @@ impl RustMtp {
                 max_steps = cap_steps;
             }
         }
-        if s_front < 1 || s_front as usize > K_BATCH_MAX {
+        if s_front < 1 || s_front as usize > K_BATCH_STEP_BASE {
             return Err("mtp batch: catch-up rows exceed max_t".into());
         }
         if max_steps <= 0 {
@@ -3168,10 +3169,10 @@ impl RustMtp {
                 put(off + t, req.p + t as i64, moff);
             }
             *bv.b_h_row.add(i) = (off + k_u - 1) as i32;
-            put(K_BATCH_MAX + i, req.p + k_u as i64 - 1, moff);
+            put(K_BATCH_STEP_BASE + i, req.p + k_u as i64 - 1, moff);
             for j in 1..max_steps as usize {
                 put(
-                    K_BATCH_MAX + j * n_slots + i,
+                    K_BATCH_STEP_BASE + j * n_slots + i,
                     req.p + k_u as i64 - 1 + j as i64,
                     moff,
                 );

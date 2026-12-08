@@ -35,7 +35,7 @@ struct QsaAttnPools {
 /// The K/V pools of the batch window's slots, one per row: the MTP drafter runs a window of up to
 /// `kVerifyMaxTBase` rows, and with per-slot drafting each row attends over its own slot's pools.
 struct QsaAttnBatchSlots {
-    static constexpr int64_t kMax = 8;   // kVerifyMaxTBase: the rows a batch window spans
+    static constexpr int64_t kMax = 32;   // kVerifyMaxT: the rows a batch window spans
     QsaAttnPools p[(size_t) kMax];
 };
 

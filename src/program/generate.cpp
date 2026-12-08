@@ -10713,6 +10713,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             bool draft_ready = false;
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
+            int64_t drafts_offered = 0, drafts_accepted = 0;
             Clock::time_point t0;
             // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
             // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
@@ -11211,11 +11212,22 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 thr.join();
             }
         } post_emit;
+        auto batch_max_t = [&]() -> int {
+            const int hard = std::min(ver.max_t(), strata::kernels::kVerifyMaxT);
+            if (!batch_mtp || !strata::kernels::cpu::expert_layout().native || !ver.all_resident_active())
+                return std::min(hard, strata::kernels::kVerifyMaxTBase);
+            static const int env_cap = [] {
+                const char* v = std::getenv("TALUS_BATCH_MAX_T");
+                return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 20;
+            }();
+            return std::clamp(env_cap, strata::kernels::kVerifyMaxTBase, hard);
+        };
         auto batch_step = [&]() -> bool {
+            const int bmax = batch_max_t();
             int S = 0;
-            int rows[strata::kernels::kVerifyMaxTBase] = {};
-            int32_t tok[strata::kernels::kVerifyMaxTBase] = {}, outb[strata::kernels::kVerifyMaxTBase] = {};
-            int64_t pos[strata::kernels::kVerifyMaxTBase] = {};
+            int rows[strata::kernels::kVerifyMaxT] = {};
+            int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
+            int64_t pos[strata::kernels::kVerifyMaxT] = {};
             // --kv-pool-tokens: every cell a lane's rows may write in this window must be backed (a write past the
             // reservation lands in the pool's trash chunk and is lost). A lane the full pool cannot back ends, and its
             // K/V goes back to the pool for the others.
@@ -11237,6 +11249,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
             int first[strata::kernels::kVerifyMaxTBase] = {}, active[strata::kernels::kVerifyMaxTBase] = {};
             int packed_rows[strata::kernels::kVerifyMaxTBase] = {};
+            std::vector<int> real_rows_by_slot(bs.size(), 1);
+            static const bool pad_bucket = [] {
+                const char* v = std::getenv("TALUS_BATCH_PAD_BUCKET");
+                return v == nullptr || v[0] == '\0' || v[0] != '0';
+            }();
             static size_t next_slot = 0;
             int active_total = 0;
             for (const BSlot& sl : bs) if (sl.active) ++active_total;
@@ -11246,15 +11263,18 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             auto slot_row_cap = [&](int n_act, int idx) -> int {
                 if (!batch_mtp || n_act <= 0) return 1;
                 if (n_act == 1) return slot_mtp_t;
-                const int base = strata::kernels::kVerifyMaxTBase / n_act;
-                const int rem = strata::kernels::kVerifyMaxTBase % n_act;
+                if (n_act == 2) return std::min(4, slot_mtp_t);
+                if (n_act <= 4) return std::min(3, slot_mtp_t);
+                const int base = bmax / n_act;
+                const int rem = bmax % n_act;
                 const int cap = base + (idx < rem ? 1 : 0);
                 return std::clamp(cap, 2, slot_mtp_t);
             };
-            // Adaptive --batch-mtp: scale per-slot draft depth up to min(o.spec, kVerifyMaxTBase) when fewer slots
-            // are active (e.g., 6 rows at A=1, 4 rows each at A=2, 3/3/2 at A=3), and rotate slots fairly.
+            // Adaptive --batch-mtp: scale per-slot draft depth up to min(o.spec, kVerifyMaxTBase) across up to bmax rows
+            // (e.g., 5 rows each at A=4 with bmax=20), and rotate slots fairly when more slots are active than fit.
             int A = 0;
-            for (size_t offset = 0; offset < bs.size() && S + (batch_mtp ? 2 : 1) <= strata::kernels::kVerifyMaxTBase; ++offset) {
+            for (size_t offset = 0; offset < bs.size() && A < strata::kernels::kVerifyMaxTBase &&
+                                    S + (batch_mtp ? 2 : 1) <= bmax; ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
                 if (bs[(size_t) b].active) {
                     const BSlot& sl = bs[(size_t) b];
@@ -11276,7 +11296,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         int rank = 0;
                         for (int r = 0; r < b; ++r) if (bs[(size_t) r].active) ++rank;
                         const int cap = slot_row_cap(active_total, rank);
-                        const int avail = std::max(0, strata::kernels::kVerifyMaxTBase - S);
+                        const int avail = std::max(0, bmax - S);
                         const int max_d = std::min({sl.n_drafts, cap - 1, avail});
                         for (int j = 0; j < max_d; ++j) {
                             if (sl.p + 1 + j >= o.max_context || sl.produced + 1 + j >= sl.max_new) break;
@@ -11286,8 +11306,33 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             ++S;
                             ++nr;
                         }
+                        real_rows_by_slot[(size_t) b] = nr;
+                        // Quantize per-slot packed row counts when >= 2 slots are active to prevent combinatorial
+                        // HIP graph capture explosions (e.g. 4^4 = 256 shapes at C=4 -> 1 shape (4,4,4,4)).
+                        // Padded tail rows use dummy tok=0 and are never accepted, counted, or committed.
+                        if (pad_bucket && active_total >= 2) {
+                            const int max_room = std::min(cap, 1 + avail);
+                            int target_nr = nr;
+                            if (cap <= 4) {
+                                target_nr = max_room;
+                            } else {
+                                target_nr = (nr <= 3) ? std::min(3, max_room) : max_room;
+                            }
+                            const int64_t max_cell = std::min<int64_t>(o.max_context, bslot_ss[0][(size_t) b]->max_cells);
+                            while (nr < target_nr && S < bmax && sl.p + nr < max_cell) {
+                                rows[S] = b;
+                                tok[S] = 0;
+                                pos[S] = sl.p + nr;
+                                ++S;
+                                ++nr;
+                            }
+                        }
+                    } else {
+                        real_rows_by_slot[(size_t) b] = nr;
                     }
-                    bt_tokens += nr - 1;   // a slot-window proposes every drafted token (the base row is not a proposal)
+                    const int nr_real = real_rows_by_slot[(size_t) b];
+                    bt_tokens += nr_real - 1;   // a slot-window proposes every drafted token (the base row is not a proposal)
+                    bs[(size_t) b].drafts_offered += nr_real - 1;
                     packed_rows[A++] = nr;
                 }
             }
@@ -11368,7 +11413,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             // Accept up to packed_rows[a] tokens per slot while drafts match the target picks and fit bounds.
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
-                const int b = active[a], i = first[a], nr = packed_rows[a];
+                const int b = active[a], i = first[a], nr = real_rows_by_slot[(size_t) b];
                 const BSlot& sl = bs[(size_t) b];
                 int k_acc = 1;
                 if (batch_mtp) {
@@ -11394,11 +11439,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             for (int a = 0; a < A; ++a) {
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
+                bs[(size_t) active[a]].drafts_accepted += keep[active[a]] - 1;
             }
             int release_slots[strata::kernels::kVerifyMaxTBase] = {};
             int n_release = 0;
             struct EmitBt { int slot; int32_t tok; int32_t out; };
-            struct EmitDone { int slot; int64_t produced; const char* reason; double ms; bool clear_cache; };
+            struct EmitDone { int slot; int64_t produced; const char* reason; double ms; bool clear_cache; int64_t da; int64_t doff; };
             std::vector<EmitBt> emit_bts;
             std::vector<EmitDone> emit_dones;
             emit_bts.reserve((size_t) S);
@@ -11406,13 +11452,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
-                for (int r = first[t]; r < first[t] + packed_rows[t]; ++r) nf = nf || ver.nonfinite_in(r);
+                const int nr_real = real_rows_by_slot[(size_t) b];
+                for (int r = first[t]; r < first[t] + nr_real; ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
                     std::fprintf(stderr, "talus batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
                                  (long long) pos[first[t]]);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    emit_dones.push_back({b, sl.produced, "nonfinite", ms, true});
+                    emit_dones.push_back({b, sl.produced, "nonfinite", ms, true, sl.drafts_accepted, sl.drafts_offered});
                     sl.active = false;
                     sl.cached = false;
                     release_slots[n_release++] = b;
@@ -11432,7 +11479,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.tainted;
                         sl.used = ++slot_clock;
-                        emit_dones.push_back({b, sl.produced, fin, ms, !sl.cached});
+                        emit_dones.push_back({b, sl.produced, fin, ms, !sl.cached, sl.drafts_accepted, sl.drafts_offered});
                         if (!sl.cached) {   // holds nothing worth keeping: its checkpoints (up to --prompt-cache of them) go too
                             release_slots[n_release++] = b;
                         }
@@ -11452,7 +11499,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::printf("BT %d %d\n", eb.slot, (int) eb.out);
                 }
                 for (const EmitDone& ed : emit_dones) {
-                    std::printf("BDONE %d %lld %s %.1f\n", ed.slot, (long long) ed.produced, ed.reason, ed.ms);
+                    if (ed.doff > 0)
+                        std::printf("BDONE %d %lld %s %.1f %lld %lld\n", ed.slot, (long long) ed.produced, ed.reason, ed.ms,
+                                    (long long) ed.da, (long long) ed.doff);
+                    else
+                        std::printf("BDONE %d %lld %s %.1f\n", ed.slot, (long long) ed.produced, ed.reason, ed.ms);
                     if (ed.clear_cache) {
                         BSlot& sl = bs[(size_t) ed.slot];
                         sl.imgs.clear();
@@ -11479,10 +11530,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 int active_after = 0;
                 for (const BSlot& sl : bs) if (sl.active) ++active_after;
-                // Draft ceil(kVerifyMaxTBase / active_after) per slot so rotated slots have equal drafts ready at zero extra step launches.
+                // Match slot_row_cap so MTP drafts only what the next batch window will verify.
                 const int draft_cap = active_after <= 1
                     ? slot_mtp_t
-                    : std::clamp((strata::kernels::kVerifyMaxTBase + active_after - 1) / active_after, 2, slot_mtp_t);
+                    : active_after == 2 ? std::min(4, slot_mtp_t)
+                    : active_after <= 4 ? std::min(3, slot_mtp_t)
+                    : std::clamp((bmax + active_after - 1) / active_after, 2, slot_mtp_t);
                 const int want_d = std::max(1, draft_cap - 1);
                 bool any_coupled = false;
                 for (int i = 0; i < n_still; ++i)
@@ -13377,7 +13430,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                 if (bi != admit_slot && bs[(size_t) bi].active) ++act;
                             const int slot_mtp_t = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase);
                             const int cap = act == 1 ? slot_mtp_t
-                                                     : std::clamp(strata::kernels::kVerifyMaxTBase / act, 2, slot_mtp_t);
+                                                     : act == 2 ? std::min(4, slot_mtp_t)
+                                                     : act <= 4 ? std::min(3, slot_mtp_t)
+                                                     : std::clamp(batch_max_t() / act, 2, slot_mtp_t);
                             const int want_d = std::max(1, cap - 1);
                             slot_mtp[(size_t) admit_slot]->set_max_drafts(want_d);
                             if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
@@ -14391,15 +14446,86 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     chunk_t0 = Clock::now();
                     return true;
                 };
-                if (overlap_active) {
-                    ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read);
-                }
                 std::string rerr;
-                const bool ok = [&] {
-                    LayerYieldGuard ly(&ov_worker, prefill_yield_layers, prefill_yield_tokens, overlap_active);
-                    return sp.run(sl.pf_ids.data() + at, to - at, at, rerr);
-                }();
-                if (overlap_active) ov_worker.stop();
+                bool has_pic_in_seg = false;
+                if (!sl.pf_imgs.empty()) {
+                    for (int64_t q = at; q < to; ++q) {
+                        const int64_t tid = sl.pf_ids[(size_t) q];
+                        if (tid == kImagePad || tid == kImagePad + 1) {
+                            has_pic_in_seg = true;
+                            break;
+                        }
+                    }
+                }
+                const int64_t slot_win_cap = std::min<int64_t>(sl.pf_req_short_read, 16);
+                const bool use_slot_win = !has_pic_in_seg && to > at && (to - at) <= slot_win_cap &&
+                                          std::getenv("STRATA_CKPT_REREAD") == nullptr;
+                bool ok = false;
+                if (use_slot_win) {
+                    struct NoHeadSampling {
+                        strata::core::Verifier& v;
+                        explicit NoHeadSampling(strata::core::Verifier& x) : v(x) { v.set_head_sampling(false); }
+                        ~NoHeadSampling() { v.set_head_sampling(true); }
+                    } no_head_sampling(ver);
+                    ver.set_history(nullptr, 0);
+                    apply_pending(false);
+                    ok = true;
+                    for (int64_t q = at; q < to;) {
+                        const int T = (int) std::min<int64_t>(strata::kernels::kVerifyMaxTBase, to - q);
+                        int s_arr[strata::kernels::kVerifyMaxTBase];
+                        int32_t tok[strata::kernels::kVerifyMaxTBase];
+                        int32_t outw[strata::kernels::kVerifyMaxTBase];
+                        int32_t nxt[strata::kernels::kVerifyMaxTBase];
+                        int64_t pos[strata::kernels::kVerifyMaxTBase];
+                        for (int t = 0; t < T; ++t) {
+                            s_arr[t] = slot;
+                            tok[t] = (int32_t) sl.pf_ids[(size_t) (q + t)];
+                            pos[t] = q + t;
+                            nxt[t] = (int32_t) sl.pf_ids[(size_t) (q + t + 1)];
+                        }
+                        drive.d.layers = 0;
+                        drive.d.experts = 0;
+                        drive.d.failed = false;
+                        if (!ver.run_slot_rows(s_arr, T, tok, pos, win_pool_fn, win_pool_user, outw, rerr) || drive.d.failed) {
+                            if (drive.d.failed && drive.d.fail) rerr = drive.d.fail;
+                            ok = false;
+                            break;
+                        }
+                        if (!ver.commit_slots(rerr)) {
+                            ok = false;
+                            break;
+                        }
+                        if (batch_mtp && !slot_mtp[(size_t) slot]->prefill(ver.final_R_all(), nxt, T, q, rerr)) {
+                            ok = false;
+                            break;
+                        }
+                        q += T;
+                        sl.pf_reached = q;
+                        sl.pf_read_at = q;
+                    }
+                    if (ok && !ver.wait_commit(rerr)) ok = false;
+                    if (ok) {
+                        bslot_ss[0][(size_t) slot]->ple_prev[0] = to >= 2 ? (int32_t) sl.pf_ids[(size_t) (to - 2)] : -1;
+                        bslot_ss[0][(size_t) slot]->ple_prev[1] = to >= 1 ? (int32_t) sl.pf_ids[(size_t) (to - 1)] : -1;
+                        const double chunk_ms = std::chrono::duration<double, std::milli>(Clock::now() - chunk_t0).count();
+                        if (on_chunk != nullptr) {
+                            char err_buf[512] = {};
+                            const int rc = on_chunk(on_chunk_user, slot, to, chunk_ms, err_buf, sizeof(err_buf));
+                            if (rc == 0) { stopped = true; rerr = "stop"; ok = false; }
+                            else if (rc == 2) { preempted = true; rerr = "preempt"; ok = false; }
+                            else if (rc < 0) { rerr = err_buf[0] ? std::string(err_buf) : std::string("slot chunk callback failed"); ok = false; }
+                        }
+                    }
+                } else {
+                    if (overlap_active) {
+                        ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read);
+                    }
+                    ok = [&] {
+                        LayerYieldGuard ly(&ov_worker, prefill_yield_layers, prefill_yield_tokens, overlap_active);
+                        return sp.run(sl.pf_ids.data() + at, to - at, at, rerr);
+                    }();
+                    if (overlap_active) ov_worker.stop();
+                }
                 if (overlap_active && ov_worker.err.load(std::memory_order_acquire)) {
                     if (out_read_at) *out_read_at = sl.pf_read_at;
                     if (out_status) *out_status = -2;
@@ -14524,7 +14650,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             if (bi != slot && bs[(size_t) bi].active) ++act;
                         const int slot_mtp_t = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase);
                         const int cap = act == 1 ? slot_mtp_t
-                                                 : std::clamp(strata::kernels::kVerifyMaxTBase / act, 2, slot_mtp_t);
+                                                 : std::clamp(batch_max_t() / act, 2, slot_mtp_t);
                         const int want_d = std::max(1, cap - 1);
                         slot_mtp[(size_t) slot]->set_max_drafts(want_d);
                         if (!slot_mtp[(size_t) slot]->draft_first(1, ver.final_R_all(), out_tok, sl.pf_n - 1,
@@ -15439,7 +15565,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         if (bi != p_slot && bs[(size_t) bi].active) ++act;
                     const int slot_mtp_t = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase);
                     const int cap = act == 1 ? slot_mtp_t
-                                             : std::clamp(strata::kernels::kVerifyMaxTBase / act, 2, slot_mtp_t);
+                                             : std::clamp(batch_max_t() / act, 2, slot_mtp_t);
                     const int want_d = std::max(1, cap - 1);
                     slot_mtp[(size_t) p_slot]->set_max_drafts(want_d);
                     if (!slot_mtp[(size_t) p_slot]->draft_first(1, ver.final_R_all(), out_tok, sl.pf_n - 1,

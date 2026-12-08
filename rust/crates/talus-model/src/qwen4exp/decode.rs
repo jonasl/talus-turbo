@@ -1517,8 +1517,8 @@ impl<'a> WindowRecorder<'a> {
         }
         if v.batch_rec != 0 {
             let conv_off = v.state_size * v.v_heads * v.state_size;
-            let mut hists = [std::ptr::null::<f32>(); 8];
-            let mut local_t = [0u8; 8];
+            let mut hists = [std::ptr::null::<f32>(); 32];
+            let mut local_t = [0u8; 32];
             let mut t = tb;
             while t < te {
                 let first = t;
@@ -1942,11 +1942,11 @@ impl<'a> WindowRecorder<'a> {
         }
         let batch_steps = e.dec_batch && !e.no_batch_kv && v.batch_rec == 0;
         if v.batch_rec != 0 {
-            let mut slot_arr = [std::ptr::null_mut::<c_void>(); 8];
+            let mut slot_arr = [std::ptr::null_mut::<c_void>(); 32];
             for t in tb..te {
                 slot_arr[(t - tb) as usize] = self.slot_ss(t);
             }
-            let batched_kv = if !e.no_batch_kv && n <= 8 {
+            let batched_kv = if !e.no_batch_kv && n <= 32 {
                 ck!(
                     self,
                     (f.kv_append_batch_slots)(

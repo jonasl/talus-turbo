@@ -1047,18 +1047,23 @@ impl Drop for BusyGuard {
 
 /// TALUS_FN_COSTDEPTH (default ON; =0 = the per-draft --spec-min-p rule; see talus_spec::costdepth).
 /// Tables: FN verify ms by rows 1..=5 at 2K and 32K from the development laptop's traces of 2026-11-02.
+static Q4_LITE_MODE: AtomicBool = AtomicBool::new(false);
+
 fn fn_costdepth() -> Option<&'static talus_spec::CostDepth> {
     static CD: std::sync::OnceLock<Option<talus_spec::CostDepth>> = std::sync::OnceLock::new();
     CD.get_or_init(|| {
-        let cd = talus_spec::CostDepth::from_env_with(
-            "FN",
-            &[32.4, 36.8, 40.8, 44.8, 49.8],
-            &[34.3, 38.5, 43.8, 46.7, 53.1],
-            true,
-            1.5,
-            1,
-            0.0,
-        );
+        let (near, far): (&[f64], &[f64]) = if Q4_LITE_MODE.load(Ordering::Relaxed) {
+            (
+                &[16.0, 18.2, 20.4, 22.6, 24.8, 27.0, 29.2],
+                &[17.5, 19.8, 22.1, 24.4, 26.7, 29.0, 31.3],
+            )
+        } else {
+            (
+                &[32.4, 36.8, 40.8, 44.8, 49.8],
+                &[34.3, 38.5, 43.8, 46.7, 53.1],
+            )
+        };
+        let cd = talus_spec::CostDepth::from_env_with("FN", near, far, true, 1.5, 1, 0.0);
         if let Some(c) = cd.as_ref() {
             eprintln!("qwen4exp: MTP windows: {}", c.describe());
         }
@@ -4016,6 +4021,7 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
             }
             let cfg = crate::qwen4exp::skeleton::Qwen4ExpModelConfig::from_gguf_file(&file);
             if cfg.is_q4_lite() {
+                Q4_LITE_MODE.store(true, Ordering::Relaxed);
                 kernels_lib_name = crate::qwen4exp::ffi::KERNELS_LIB_Q4_LITE;
                 eprintln!(
                     "talus-qwen4exp: detected q4_lite GGUF (n_embd={}, n_ff={}, n_expert={}, k={}); loading {}",

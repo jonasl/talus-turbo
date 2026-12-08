@@ -2326,9 +2326,9 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
 
 bool MtpDrafter::ensure_batch_buffers(std::string& err) {
     if (b_arena_ != nullptr) return true;
-    const uint64_t R_b = 32;
+    const uint64_t R_b = 96;
     const uint64_t NH = (uint64_t) g_->n_head, N = (uint64_t) g_->n_embd, FF = (uint64_t) g_->n_ff;
-    const uint64_t T_b = (uint64_t) strata::kernels::kVerifyMaxTBase;
+    const uint64_t T_b = (uint64_t) strata::kernels::kVerifyMaxT;
     if (!mapped(R_b * 4 * 4 + 64, (void**) &b_h_step_, (void**) &b_m_step_) ||
         !mapped(R_b * NH * 4 + 64, (void**) &b_h_pos_, (void**) &b_m_pos_) ||
         !mapped(R_b * 4 + 64, (void**) &b_h_row_, (void**) &b_m_row_) ||
@@ -2395,7 +2395,7 @@ cudaGraphExec_t MtpDrafter::capture_batch_round(int S_front, int n_slots, const 
         }
     }
     using namespace strata::kernels;
-    constexpr int kBatchStepBase = kVerifyMaxTBase;
+    constexpr int kBatchStepBase = kVerifyMaxT;
     const int64_t N = g_->n_embd, HC = g_->hc, HCN = HC * N, NH = g_->n_head;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp batch round: begin capture";
@@ -2417,6 +2417,7 @@ cudaGraphExec_t MtpDrafter::capture_batch_round(int S_front, int n_slots, const 
                 err = "mtp batch round: compact copy failed";
                 ok = false;
             }
+            if (ok) native_quantize_q8_1(mixed_, xq_, (int) N, n_slots, cs_);
         }
         if (ok) ok = record_rest_batch(n_slots, kBatchStepBase, slot_mtps, cs_, err);
     }
@@ -2456,7 +2457,7 @@ cudaGraphExec_t MtpDrafter::capture_batch_step(int j, int n_slots, const int* sl
     }
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd, NH = g_->n_head;
-    const int row0 = kVerifyMaxTBase + j * n_slots;
+    const int row0 = kVerifyMaxT + j * n_slots;
     int ones[strata::kernels::kVerifyMaxT] = {};
     for (int i = 0; i < n_slots; ++i) ones[i] = 1;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -2511,7 +2512,7 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
             std::max<int64_t>(0, reqs[i].slot_mtp->st_.max_cells - (reqs[i].p + reqs[i].keep - 1)));
         if (cap_steps > max_steps) max_steps = cap_steps;
     }
-    if (S_front < 1 || S_front > strata::kernels::kVerifyMaxTBase) { err = "mtp batch: catch-up rows exceed max_t"; return false; }
+    if (S_front < 1 || S_front > std::min(max_t_, strata::kernels::kVerifyMaxT)) { err = "mtp batch: catch-up rows exceed max_t"; return false; }
     if (max_steps <= 0) {
         for (int i = 0; i < n_slots; ++i) {
             if (reqs[i].n_drafts) *reqs[i].n_drafts = 0;
@@ -2533,7 +2534,7 @@ bool MtpDrafter::draft_slots_batch(int n_slots, const SlotDraftReq* reqs, std::s
     }
 
     const Clock::time_point t0 = Clock::now();
-    constexpr int kBatchStepBase = strata::kernels::kVerifyMaxTBase;
+    constexpr int kBatchStepBase = strata::kernels::kVerifyMaxT;
     const int64_t NH = g_->n_head, HCN = g_->hc * g_->n_embd;
     auto put = [&](int row, int64_t cell, int32_t mrope_off) {
         b_h_step_[row * 4 + 0] = (int32_t) cell;

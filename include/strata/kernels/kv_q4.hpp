@@ -52,7 +52,7 @@ void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
                         void* stream, const KvHostPools* host = nullptr);
 
 struct KvQ4BatchSlots {
-    static constexpr int kMax = 8;
+    static constexpr int kMax = 32;
     uint8_t* v_q4[kMax] = {};
     const int32_t* page_table[kMax] = {};
 };

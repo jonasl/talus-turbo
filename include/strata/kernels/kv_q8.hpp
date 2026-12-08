@@ -34,7 +34,7 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
                         const int32_t* step, int step_stride, const float* kcur, const float* vcur, int cur_stride,
                         int n_tok, const QsaShapes& s, void* stream, const KvHostPools* host);
 struct KvQ8BatchSlots {
-    static constexpr int kMax = 8;
+    static constexpr int kMax = 32;
     int8_t* k_q[kMax] = {};
     int8_t* v_q[kMax] = {};
     uint16_t* k_scale[kMax] = {};
