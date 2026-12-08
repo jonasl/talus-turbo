@@ -960,6 +960,16 @@ typedef struct tk_qwen4exp_p4_mtp_rec_view {
     int32_t head_type, sub_head, dhead_type;
 } tk_qwen4exp_p4_mtp_rec_view_t;
 int tk_qwen4exp_p4_mtp_rec_view(void* mtp, tk_qwen4exp_p4_mtp_rec_view_t* out);
+// Exposes the draft head (subset dhead_ if present, else target head_) and vocab map for DFlash2 sharing.
+int tk_qwen4exp_p4_mtp_head_info(void* mtp, const void** out_head, int* out_head_type, int64_t* out_n_vocab,
+                                 const int32_t** out_dvocab);
+int tk_qwen4exp_p4_mtp_embed_buf(void* mtp, const int32_t* tok, int T, float* dst, void* stream);
+typedef void (*tk_qwen4exp_dflash_tap_fn)(int64_t layer, const float* mixed_tb, int tb, int n, void* stream);
+typedef void (*tk_qwen4exp_dflash_ver_run_fn)(const float* r_base);
+typedef void (*tk_qwen4exp_dflash_copy_session_fn)(void* src_mtp, void* dst_mtp);
+void tk_qwen4exp_dflash_install(tk_qwen4exp_dflash_tap_fn tap_verify,
+                                tk_qwen4exp_dflash_ver_run_fn note_ver_run,
+                                tk_qwen4exp_dflash_copy_session_fn copy_session);
 // a tensor of the draft layer: kind 0 f32, 1 bf16, 2 the projection weights (Q8_0, or Q4_0 under --mtp-q4: out_type)
 const void* tk_qwen4exp_p4_mtp_tensor(void* mtp, const char* name, int kind, int* out_type);
 enum {

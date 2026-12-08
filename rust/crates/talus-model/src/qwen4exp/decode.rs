@@ -2379,6 +2379,9 @@ impl<'a> WindowRecorder<'a> {
         let n = (te - tb) as i32;
         let (nn, k, ne, gsz) = (v.n_embd, v.k, v.n_expert, self.groups as i64);
         let q8_attn = self.gr_read_group(l, grp, 0, pending, v.inj2, v.inj)?;
+        unsafe {
+            crate::qwen4exp::dflash::tap_verify(l, pf(v.mixed, tb * nn), tb as i32, n, cs);
+        }
         for _ in 0..e.dummy_nodes.max(0) {
             ck!(self, (f.gpu_noop)(cs));
         }

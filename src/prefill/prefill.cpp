@@ -1579,6 +1579,14 @@ int64_t Prefill::chunk() const { return impl_->T; }
 
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err, const char** why) {
+    static const bool dflash_on = [] {
+        const char* v = std::getenv("TALUS_Q4_DFLASH");
+        return v != nullptr && v[0] != '\0';
+    }();
+    if (dflash_on) {
+        if (why) *why = "DFlash2 injects tapped features via cb_mtp_prefill";
+        return false;
+    }
     Impl& m = *impl_;
 #if defined(STRATA_GPU_METAL)
     (void) m; (void) mtp; (void) R_rows; (void) next_tokens; (void) n; (void) cell0; (void) err;

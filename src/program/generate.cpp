@@ -3,6 +3,9 @@
 #include "talus_qwen4exp_kernels.h"
 #include "../vision/tk_vision.h"   // the in-process vision tower: @raw pictures encode here, not in strata-vision
 #include "qwen4exp_p4.hpp"   // qwen4exp-p4
+namespace strata::core {
+void dflash_copy_session(void* src_mtp, void* dst_mtp);
+}  // namespace strata::core
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -11026,6 +11029,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                                         draft_geometry, upto, false, e) ||
                     !strata::core::conversation_copy_sync(e))
                     return false;
+                strata::core::dflash_copy_session(&mtp, slot_mtp[(size_t) b].get());
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
             return true;
@@ -11067,6 +11071,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                                         draft_geometry, upto, false, e) ||
                     !strata::core::conversation_copy_sync(e))
                     return false;
+                strata::core::dflash_copy_session(slot_mtp[(size_t) b].get(), &mtp);
                 mtp.set_prompt_len(upto);
             }
             return true;
@@ -11094,6 +11099,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                                         draft_geometry, upto, false, e) ||
                     !strata::core::conversation_copy_sync(e))
                     return false;
+                strata::core::dflash_copy_session(slot_mtp[(size_t) src_b].get(), slot_mtp[(size_t) dst_b].get());
                 slot_mtp[(size_t) dst_b]->set_prompt_len(upto);
             }
             return true;
@@ -11541,7 +11547,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 for (int i = 0; i < n_still; ++i)
                     if (slot_mtp[(size_t) active[still_t[i]]]->coupled()) { any_coupled = true; break; }
                 const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                if (n_still >= 2 && !any_coupled) {
+                static const bool dflash_batch_one = [] {
+                    const char* v = std::getenv("TALUS_Q4_DFLASH");
+                    return v != nullptr && v[0] != '\0';
+                }();
+                if ((n_still >= 2 || (n_still >= 1 && dflash_batch_one)) && !any_coupled) {
                     std::vector<strata::core::SlotDraftReq> reqs((size_t) n_still);
                     for (int i = 0; i < n_still; ++i) {
                         const int t = still_t[i];
@@ -14225,6 +14235,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                     !strata::core::conversation_copy_sync(ce)) {
                                     resume = 0; source_kind = 0;
                                 } else {
+                                    strata::core::dflash_copy_session(slot_mtp[(size_t) source_slot].get(),
+                                                                      slot_mtp[(size_t) slot].get());
                                     slot_mtp[(size_t) slot]->kv_restore(resume);
                                     slot_mtp[(size_t) slot]->set_prompt_len(n);
                                 }
@@ -14272,6 +14284,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                 !strata::core::conversation_copy_sync(ce)) {
                                 resume = 0; source_kind = 0;
                             } else {
+                                strata::core::dflash_copy_session(&mtp, slot_mtp[(size_t) slot].get());
                                 slot_mtp[(size_t) slot]->kv_restore(resume);
                                 slot_mtp[(size_t) slot]->set_prompt_len(n);
                             }
@@ -15287,6 +15300,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                 !strata::core::conversation_copy_sync(ce)) {
                                 resume = 0; source_kind = 0;
                             } else {
+                                strata::core::dflash_copy_session(slot_mtp[(size_t) source_slot].get(),
+                                                                  slot_mtp[(size_t) slot].get());
                                 slot_mtp[(size_t) slot]->kv_restore(resume);
                                 slot_mtp[(size_t) slot]->set_prompt_len(n);
                             }
@@ -15334,6 +15349,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             !strata::core::conversation_copy_sync(ce)) {
                             resume = 0; source_kind = 0;
                         } else {
+                            strata::core::dflash_copy_session(&mtp, slot_mtp[(size_t) slot].get());
                             slot_mtp[(size_t) slot]->kv_restore(resume);
                             slot_mtp[(size_t) slot]->set_prompt_len(n);
                         }

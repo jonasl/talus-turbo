@@ -686,7 +686,7 @@ unsafe fn ple_rows_host(
 }
 
 #[derive(Clone, Copy)]
-struct P4Ffi {
+pub(crate) struct P4Ffi {
     serve_hooks: FnHooks,
     gen_hooks: FnHooks,
     hooks_info: FnHooksInfo,
@@ -734,8 +734,8 @@ struct P4Ffi {
     mtp_instantiate: FnMtpInstantiate,
     g_rms_norm: FnGRmsNorm,
     g_rms_norm_grouped: FnGRmsNormGrouped,
-    g_quantize_q8_1: FnGQuant,
-    g_mmvq: FnGMmvq,
+    pub(crate) g_quantize_q8_1: FnGQuant,
+    pub(crate) g_mmvq: FnGMmvq,
     g_add_streams_broadcast: FnGAddStreams,
     g_rms_norm_rope: FnGRmsNormRope,
     g_rope: FnGRope,
@@ -1966,6 +1966,7 @@ impl RustVerifier {
         spec_q: Option<(*const i32, i32)>,
     ) -> Result<(), String> {
         let v = self.v;
+        crate::qwen4exp::dflash::note_ver_run(v.r);
         *v.last_batch = 0;
         if t < 1 || t > v.max_t {
             return Err("verify: window size out of range".into());
@@ -2659,6 +2660,22 @@ impl RustMtp {
         cell0: i64,
         sync: bool,
     ) -> Result<(), String> {
+        if crate::qwen4exp::dflash::is_active() {
+            let prompt_len = if let Some(pf) = self.pf {
+                *pf.prompt_len
+            } else {
+                let mut pv: TkP4MtpPfView = std::mem::zeroed();
+                if (self.f.mtp_pf_view)(self.v.mtp, &mut pv) == 0 {
+                    self.pf = Some(pv);
+                    *pv.prompt_len
+                } else {
+                    0
+                }
+            };
+            if crate::qwen4exp::dflash::prefill(self.v.mtp, n, cell0, prompt_len, self.v.stream)? {
+                return Ok(());
+            }
+        }
         let t0 = Instant::now();
         if self.pf.is_none() {
             let mut pv: TkP4MtpPfView = std::mem::zeroed();
@@ -2822,6 +2839,20 @@ impl RustMtp {
 
     /// `MtpDrafter::set_draft_sampling`: a sampled request drafts with the target's chain (coupled mode).
     pub unsafe fn set_draft_sampling(&mut self, sp: &SamplerParams) {
+        if crate::qwen4exp::dflash::is_active() {
+            let on = self.v.coupled_ok != 0
+                && !self.v.h_q.is_null()
+                && !sp.greedy
+                && sp.temperature > 0.0
+                && sp.temperature >= verify_env().spec_min_temp;
+            *self.v.coupled_active = on as u8;
+            crate::qwen4exp::dflash::set_sampling(
+                self.v.mtp,
+                if on { sp.temperature } else { 0.0 },
+                sp.seed as u32,
+            );
+            return;
+        }
         let on = self.v.coupled_ok != 0
             && !sp.greedy
             && sp.temperature > 0.0
@@ -2896,7 +2927,7 @@ impl RustMtp {
         p: i64,
         a: i32,
         drafts: &mut [i32],
-        probs: Option<&mut [f32]>,
+        mut probs: Option<&mut [f32]>,
         min_p: f32,
     ) -> Result<i32, String> {
         let v = self.v;
@@ -2905,6 +2936,31 @@ impl RustMtp {
         }
         if *v.chain_live != 0 {
             return Err("mtp: a pipelined chain is still in flight".into());
+        }
+        if crate::qwen4exp::dflash::is_active() {
+            let mut max_want =
+                ((v.max_t - 1).min(*v.max_drafts) as i64).min(*v.max_cells - (p + a as i64)) as i32;
+            if self.step_cap > 0 {
+                max_want = max_want.min(self.step_cap);
+            }
+            if let Some(n) = crate::qwen4exp::dflash::draft_solo(
+                v.mtp,
+                tokens,
+                p,
+                a,
+                max_want,
+                min_p,
+                drafts,
+                probs.as_deref_mut(),
+                if *v.coupled_active != 0 {
+                    v.h_q as *mut i32
+                } else {
+                    std::ptr::null_mut()
+                },
+                v.stream,
+            )? {
+                return Ok(n);
+            }
         }
         // #783 PR-i: the round runs for the cells up to the accepted row a
         let t = if verify_env().catchup_all {
@@ -3056,6 +3112,9 @@ impl RustMtp {
     }
 
     pub unsafe fn draft_slots_batch(&mut self, reqs: &[TkP4SlotDraftReq]) -> Result<(), String> {
+        if crate::qwen4exp::dflash::draft_slots_batch(reqs, self.v.hcn, self.v.stream)? {
+            return Ok(());
+        }
         const K_BATCH_MAX: usize = 8;
         const K_BATCH_STEP_BASE: usize = 32;
         let n_slots = reqs.len();
@@ -5108,7 +5167,9 @@ unsafe extern "C" fn cb_mtp_draft_slots_batch(
                 .or_insert_with(|| RustMtp::of_ptr(f, mtp));
             let Some(rm) = slot.as_mut() else { return 0 };
             rm.refresh();
-            if npu_spec_batch_delegate(f, n_slots, (rm.v.hcn / 4).max(0) as u32) {
+            if !crate::qwen4exp::dflash::is_active()
+                && npu_spec_batch_delegate(f, n_slots, (rm.v.hcn / 4).max(0) as u32)
+            {
                 return 0;
             }
             if n_slots < 1 || reqs.is_null() {
@@ -5167,7 +5228,10 @@ impl Piece4VerifyMtp {
             mtp_set_draft_history: Some(cb_mtp_set_draft_history),
             mtp_draft_slots_batch: Some(cb_mtp_draft_slots_batch),
         };
-        unsafe { (f.install)(&ops) };
+        unsafe {
+            crate::qwen4exp::dflash::maybe_init(kernels.raw_handle(), *f);
+            (f.install)(&ops);
+        }
         Ok(())
     }
 }

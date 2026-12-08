@@ -2933,6 +2933,22 @@ tk_status tk_q36_dflash_select_chain_q(tk_ctx* ctx, const int32_t* cand, const f
     TK_TRY_END(ctx);
 }
 
+tk_status tk_q36_dflash_dequant_q4k_f16(tk_ctx* ctx, const void* q4k, uint16_t* out_f16, int32_t n_in, int32_t n_out,
+                                        tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::dequant_q4k_f16(q4k, out_f16, n_in, n_out, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_dequant_q4k_f16");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_gemm_f16(tk_ctx* ctx, const float* x_f32, uint16_t* x_f16, const uint16_t* w_f16, float* y_f32,
+                                 int32_t T, int32_t N, int32_t K, float beta, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::gemm_f16(x_f32, x_f16, w_f16, y_f32, T, N, K, beta, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_gemm_f16");
+    TK_TRY_END(ctx);
+}
+
 bool tk_q36_mmvq_supported(int32_t ggml_type) TK_NOEXCEPT {
     return strata::kernels::native_mmvq_supported(ggml_type);
 }

@@ -2,6 +2,7 @@
 #include "q36_dflash.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/qwen35/q36_kernels.hpp"
+#include "../prefill/wmma_gemm.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -83,7 +84,7 @@ __global__ void k_dyn_conv(const float* in, const float* dyn, const float* base,
     const float* d = dyn + (size_t) i * (4 * ng) + side * 2 * ng;
     const float* b = base + (size_t) side * 2 * n;
     float v = (b[c] + d[g]) * in[(size_t) i * n + c];
-    if (i > 0) v += (b[n + c] + d[ng + g]) * in[(size_t) (i - 1) * n + c];
+    if ((i & 7) != 0) v += (b[n + c] + d[ng + g]) * in[(size_t) (i - 1) * n + c];
     const size_t idx = (size_t) i * n + c;
     out[idx] = v;
     if (q8) dfa_q8_put(v, q8, idx);
@@ -221,13 +222,14 @@ __global__ void k_dfa_merge(const float* part, int heads, int heads_kv, int nch,
 /// (row group, chunk, KV head) sit at slot (rg * chunks + c) * heads_kv + g.
 __global__ void __launch_bounds__(256) k_dfa_part_r(const float* q, const float* kring, const float* vring,
                                                     const int32_t* pos, int heads, int heads_kv, int ring, int window,
-                                                    float scale, int rows, float* part) {
+                                                    float scale, int rows, int causal, float* part) {
     constexpr int HD = 128, QV = 32;
     __shared__ float sq[QV][HD];
     __shared__ float sk[kTile][HD + 1];
     __shared__ float ss[QV][kChunk];
     const int g = blockIdx.x, c = blockIdx.y, rg = blockIdx.z, tid = threadIdx.x, gq = heads / heads_kv;
-    const int nch = gridDim.y, r0 = rg * kRows;
+    const int rgrp = QV / gq;
+    const int nch = gridDim.y, r0 = rg * rgrp;
     const int P = *pos, lo = max(0, P - window + 1), hi = P + rows - 1, k0 = lo + c * kChunk;
     const size_t slot = ((size_t) rg * nch + c) * heads_kv + g, nslot = (size_t) gridDim.z * nch * heads_kv;
     float* acc = part + slot * QV * HD;
@@ -249,12 +251,13 @@ __global__ void __launch_bounds__(256) k_dfa_part_r(const float* q, const float*
         }
         __syncthreads();
         const int qi = tid >> 3, i = r0 + qi / gq;
+        const int k_hi = causal ? (P + i) : hi;
         for (int m = 0; m < kTile / 8; ++m) {
             const int kk = (tid & 7) + 8 * m, kp = k0 + t * kTile + kk;
             float dot = 0.f;
 #pragma unroll 8
             for (int d = 0; d < HD; ++d) dot += sq[qi][d] * sk[kk][d];
-            const bool ok = i < rows && kp <= hi && kp >= P + i - window + 1;
+            const bool ok = i < rows && kp <= k_hi && kp >= P + i - window + 1;
             ss[qi][t * kTile + kk] = ok ? dot : -INFINITY;
         }
     }
@@ -298,7 +301,8 @@ __global__ void __launch_bounds__(256) k_dfa_part_r(const float* q, const float*
 __global__ void k_dfa_merge_r(const float* part, int heads, int heads_kv, int nch, int ngr, float* out) {
     constexpr int HD = 128, QV = 32;
     const int h = blockIdx.x, i = blockIdx.y, d = threadIdx.x, gq = heads / heads_kv, g = h / gq;
-    const int rg = i / kRows, qi = (i % kRows) * gq + h % gq;
+    const int rgrp = QV / gq;
+    const int rg = i / rgrp, qi = (i % rgrp) * gq + h % gq;
     const size_t nslot = (size_t) ngr * nch * heads_kv;
     const float* pm = part + nslot * QV * HD;
     const float* pl = pm + nslot * QV;
@@ -336,13 +340,15 @@ __global__ void k_set(int32_t* p, int32_t v) { *p = v; }
 
 /// grid rows - 1 (row = blockIdx.x + 1), 1024 threads: 16 rounds of a block argmax under the order (value desc,
 /// index asc), each strictly after the last pick
-__global__ void __launch_bounds__(1024) k_top16(const float* logits, int nv, const int32_t* map, int32_t* cand, float* unary) {
+__global__ void __launch_bounds__(1024) k_top16(const float* logits, int nv, int compact, const int32_t* map,
+                                                int32_t* cand, float* unary) {
     __shared__ float bv[32];
     __shared__ int bi[32];
     __shared__ float pv;
     __shared__ int pi;
-    const int r = blockIdx.x + 1;
-    const float* l = logits + (size_t) r * nv;
+    const int r_dst = blockIdx.x + 1;
+    const int r_src = compact ? blockIdx.x : r_dst;
+    const float* l = logits + (size_t) r_src * nv;
     if (threadIdx.x == 0) { pv = INFINITY; pi = -1; }
     for (int k = 0; k < 16; ++k) {
         __syncthreads();
@@ -369,8 +375,8 @@ __global__ void __launch_bounds__(1024) k_top16(const float* logits, int nv, con
                 if (bv[w] > bvv || (bv[w] == bvv && bi[w] < bii)) { bvv = bv[w]; bii = bi[w]; }
             pv = bvv;
             pi = bii;
-            cand[r * 16 + k] = bii < nv ? (map ? map[bii] : bii) : 0;
-            unary[r * 16 + k] = bvv;
+            cand[r_dst * 16 + k] = bii < nv ? (map ? map[bii] : bii) : 0;
+            unary[r_dst * 16 + k] = bvv;
         }
     }
 }
@@ -448,6 +454,33 @@ __global__ void __launch_bounds__(256) k_select_chain(const int32_t* cand, const
     }
 }
 
+__global__ void __launch_bounds__(256) k_dequant_q4k_f16(const uint8_t* __restrict__ q4k, uint16_t* __restrict__ out,
+                                                         int n_in, int n_out) {
+    constexpr size_t kBlkB = 144;
+    const int row = blockIdx.y;
+    const int blk = blockIdx.x;
+    const int r = threadIdx.x;
+    if (row >= n_out) return;
+    const int nblk = n_in >> 8;
+    const uint8_t* b = q4k + ((size_t) row * nblk + blk) * kBlkB;
+    const float v = q4k_at(b, r);
+    const __half h = __float2half(v);
+    uint16_t bits;
+    memcpy(&bits, &h, 2);
+    out[(size_t) row * n_in + (size_t) blk * 256 + r] = bits;
+}
+
+__global__ void __launch_bounds__(256) k_f32_to_f16(const float* __restrict__ src, uint16_t* __restrict__ dst,
+                                                    int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const __half h = __float2half(src[i]);
+        uint16_t bits;
+        memcpy(&bits, &h, 2);
+        dst[i] = bits;
+    }
+}
+
 }  // namespace
 
 void rms_rows(const float* x, const float* w, float* out, int n, int rows, float eps, void* stream, void* q8) {
@@ -488,19 +521,25 @@ void block_attn(const float* q, const float* kring, const float* vring, const in
     k_dfa_merge<<<dim3(heads, kRows), hd, 0, (cudaStream_t) stream>>>(part, heads, heads_kv, nch, out);
 }
 int attn_rows_ok(int heads, int heads_kv, int hd, int rows) {
-    return heads_kv > 0 && heads == 4 * heads_kv && hd == 128 && rows >= 1 && rows <= kRowsMax;
+    const int r = rows < 0 ? -rows : rows;
+    return heads_kv > 0 && (heads == 4 * heads_kv || heads == 8 * heads_kv) && hd == 128 && r >= 1 && r <= kRowsMax;
 }
 size_t attn_scratch_floats_rows(int heads, int hd, int window, int rows) {
-    const int ngr = (rows + kRows - 1) / kRows, nch = (window + rows - 1 + kChunk - 1) / kChunk;
+    const int r = rows < 0 ? -rows : rows;
+    const int ngr = (r + 3) / 4, nch = (window + r - 1 + kChunk - 1) / kChunk;
     return (size_t) ngr * nch * heads * kRows / 4 * 4 * (hd + 2) + 64;
 }
 void block_attn_rows(const float* q, const float* kring, const float* vring, const int32_t* pos, int heads,
                      int heads_kv, int hd, int ring, int window, float scale, int rows, float* part, float* out,
                      void* stream) {
-    const int ngr = (rows + kRows - 1) / kRows, nch = (window + rows - 1 + kChunk - 1) / kChunk;
+    const int causal = rows < 0 ? 1 : 0;
+    const int r = causal ? -rows : rows;
+    const int gq = heads / heads_kv;
+    const int rgrp = 32 / gq;
+    const int ngr = (r + rgrp - 1) / rgrp, nch = (window + r - 1 + kChunk - 1) / kChunk;
     k_dfa_part_r<<<dim3(heads_kv, nch, ngr), 256, 0, (cudaStream_t) stream>>>(q, kring, vring, pos, heads, heads_kv,
-                                                                             ring, window, scale, rows, part);
-    k_dfa_merge_r<<<dim3(heads, rows), hd, 0, (cudaStream_t) stream>>>(part, heads, heads_kv, nch, ngr, out);
+                                                                             ring, window, scale, r, causal, part);
+    k_dfa_merge_r<<<dim3(heads, r), hd, 0, (cudaStream_t) stream>>>(part, heads, heads_kv, nch, ngr, out);
 }
 void swiglu(const float* g, const float* u, float* out, int64_t n, void* stream, void* q8) {
     k_swiglu<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(g, u, out, n, q8);
@@ -513,7 +552,9 @@ void block_tokens(const int32_t* anchor, int32_t* out, int n, int32_t mask, void
 }
 void set_i32(int32_t* p, int32_t v, void* stream) { k_set<<<1, 1, 0, (cudaStream_t) stream>>>(p, v); }
 void top16(const float* logits, int nv, int rows, const int32_t* map, int32_t* cand, float* unary, void* stream) {
-    k_top16<<<rows - 1, 1024, 0, (cudaStream_t) stream>>>(logits, nv, map, cand, unary);
+    const int compact = rows < 0 ? 1 : 0;
+    const int n_out = compact ? -rows : (rows - 1);
+    k_top16<<<n_out, 1024, 0, (cudaStream_t) stream>>>(logits, nv, compact, map, cand, unary);
 }
 void select_chain(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
                   const int32_t* anchor, int32_t* out, float* score, int n, void* stream) {
@@ -525,6 +566,21 @@ void select_chain_q(const int32_t* cand, const float* unary, const float* gate, 
                     const uint32_t* ctr, int n, void* stream) {
     k_select_chain<<<1, 256, 0, (cudaStream_t) stream>>>(cand, unary, gate, (const uint8_t*) pred, (const uint8_t*) succ,
                                                         anchor, out, score, n, q, tau, seed, ctr);
+}
+void dequant_q4k_f16(const void* q4k, uint16_t* out_f16, int n_in, int n_out, void* stream) {
+    if (n_in <= 0 || n_out <= 0 || (n_in & 255) != 0) return;
+    k_dequant_q4k_f16<<<dim3((unsigned) (n_in >> 8), (unsigned) n_out), 256, 0, (cudaStream_t) stream>>>(
+        (const uint8_t*) q4k, out_f16, n_in, n_out);
+}
+void gemm_f16(const float* x_f32, uint16_t* x_f16, const uint16_t* w_f16, float* y_f32, int T, int N, int K,
+              float beta, void* stream) {
+    if (T <= 0 || N <= 0 || K <= 0) return;
+    if (x_f32 != nullptr) {
+        const int64_t n = (int64_t) T * K;
+        k_f32_to_f16<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x_f32, x_f16, n);
+    }
+    if (T >= 64 && N >= 512 && strata_pf_gemm_f16(x_f16, w_f16, y_f32, T, N, K, N, beta, stream)) return;
+    strata_wmma_gemm_f16(x_f16, w_f16, y_f32, T, N, K, N, beta, stream);
 }
 
 }  // namespace talus::q36::dflash

@@ -2616,6 +2616,26 @@ tk_status tk_q36_dflash_select_chain_q(
     int32_t n,
     tk_stream stream) TK_NOEXCEPT;
 
+tk_status tk_q36_dflash_dequant_q4k_f16(
+    tk_ctx* ctx,
+    const void* q4k,
+    uint16_t* out_f16,
+    int32_t n_in,
+    int32_t n_out,
+    tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_q36_dflash_gemm_f16(
+    tk_ctx* ctx,
+    const float* x_f32,
+    uint16_t* x_f16,
+    const uint16_t* w_f16,
+    float* y_f32,
+    int32_t T,
+    int32_t N,
+    int32_t K,
+    float beta,
+    tk_stream stream) TK_NOEXCEPT;
+
 /* Additional q36 Engine / Prefill / MoE / Embedding Helpers */
 bool tk_q36_mmvq_supported(int32_t ggml_type) TK_NOEXCEPT;
 bool tk_q36_q8_0_pack_should(int32_t ggml_type, int32_t n_in, int32_t n_out) TK_NOEXCEPT;

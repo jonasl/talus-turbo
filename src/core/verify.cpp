@@ -112,6 +112,28 @@ cudaError_t sync_stream_blocking(cudaStream_t cs, cudaEvent_t ev) {
 }  // namespace
 
 namespace strata::core {
+static void (*g_dflash_tap_verify)(int64_t, const float*, int, int, void*) = nullptr;
+static void (*g_dflash_note_ver_run)(const float*) = nullptr;
+static void (*g_dflash_copy_session)(void*, void*) = nullptr;
+void dflash_set_hooks(void (*tap)(int64_t, const float*, int, int, void*),
+                      void (*ver_run)(const float*),
+                      void (*copy_sess)(void*, void*)) {
+    g_dflash_tap_verify = tap;
+    g_dflash_note_ver_run = ver_run;
+    g_dflash_copy_session = copy_sess;
+}
+void dflash_tap_verify(int64_t layer, const float* mixed_tb, int tb, int n, void* stream) {
+    if (g_dflash_tap_verify) g_dflash_tap_verify(layer, mixed_tb, tb, n, stream);
+}
+void dflash_note_ver_run(const float* r_base) {
+    if (g_dflash_note_ver_run) g_dflash_note_ver_run(r_base);
+}
+void dflash_copy_session(void* src_mtp, void* dst_mtp) {
+    if (g_dflash_copy_session) g_dflash_copy_session(src_mtp, dst_mtp);
+}
+}  // namespace strata::core
+
+namespace strata::core {
 // ---- qwen4exp-p3 begin ---- set by tk_qwen4exp_p3_set_window_recorder (src/program/qwen4exp_p3.cpp)
 using Qwen4expP3Recorder = int (*)(void* user, void* ver, int t, void* stream, char* err, size_t cap);
 Qwen4expP3Recorder g_qwen4exp_p3_recorder = nullptr;
@@ -1292,6 +1314,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
                                    (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
+        dflash_tap_verify(l, mixed_ + tb * N, (int) tb, n, (void*) cs);
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
             static const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
             for (int d = 0; d < dummy; ++d) gpu_noop(cs);
@@ -3493,6 +3516,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
     using namespace strata::kernels;
+    dflash_note_ver_run(R_);
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     refresh_ar();

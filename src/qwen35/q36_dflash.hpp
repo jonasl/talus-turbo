@@ -66,5 +66,10 @@ void select_chain(const int32_t* cand, const float* unary, const float* gate, co
 void select_chain_q(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
                     const int32_t* anchor, int32_t* out, float* score, float* q, const float* tau, const uint32_t* seed,
                     const uint32_t* ctr, int n, void* stream);
+/// Dequantize a row-major Q4_K matrix [n_out, n_in] (n_in % 256 == 0) into FP16 [n_out, n_in].
+void dequant_q4k_f16(const void* q4k, uint16_t* out_f16, int n_in, int n_out, void* stream);
+/// FP16 WMMA GEMM Y[T, N] = beta * Y + X[T, K] @ W[N, K]^T; converts x_f32 -> x_f16 when x_f32 != nullptr.
+void gemm_f16(const float* x_f32, uint16_t* x_f16, const uint16_t* w_f16, float* y_f32, int T, int N, int K,
+              float beta, void* stream);
 
 }  // namespace talus::q36::dflash

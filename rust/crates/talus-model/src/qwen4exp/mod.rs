@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod conv_state;
 pub mod decode;
+pub mod dflash;
 pub mod engine;
 pub mod ffi;
 pub mod kld_flags;

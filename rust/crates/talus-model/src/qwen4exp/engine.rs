@@ -1063,7 +1063,11 @@ fn fn_costdepth() -> Option<&'static talus_spec::CostDepth> {
                 &[34.3, 38.5, 43.8, 46.7, 53.1],
             )
         };
-        let cd = talus_spec::CostDepth::from_env_with("FN", near, far, true, 1.5, 1, 0.0);
+        let dflash_on = std::env::var("TALUS_Q4_DFLASH")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let gamma = if dflash_on { 1.0 } else { 1.5 };
+        let cd = talus_spec::CostDepth::from_env_with("FN", near, far, true, gamma, 1, 0.0);
         if let Some(c) = cd.as_ref() {
             eprintln!("qwen4exp: MTP windows: {}", c.describe());
         }

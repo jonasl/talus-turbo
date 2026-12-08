@@ -1921,6 +1921,7 @@ unsafe fn run_chunks(
         } else {
             (f.gr_broadcast)(m.emb, m.r, t_n, cs);
         }
+        crate::qwen4exp::dflash::note_prefill_start();
         // ---- the PLE rows of the whole chunk on a thread (a later chunk's were read ahead during the previous one)
         if ple_on && pending.ple_next.is_none() {
             pending.ple_next = Some(spawn_gather(c0, ple_buf));
@@ -2553,6 +2554,9 @@ unsafe fn run_chunks(
                 if hc_q8 {
                     (f.hc_bf16_release)(cs, 0, 0);
                     (f.hc_bf16_release)(cs, 1, 0);
+                }
+                if half == 0 {
+                    crate::qwen4exp::dflash::tap_prefill(l, m.mixed, t_n, cs);
                 }
                 let mut fold_pending = false;
                 if half == 0 && !is_qsa(l) {

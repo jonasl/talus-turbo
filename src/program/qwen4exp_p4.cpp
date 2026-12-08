@@ -381,6 +381,39 @@ struct Qwen4expP4Access {
         o->dhead_type = m.dhead_type_;
         return 0;
     }
+    static int mtp_head_info(MtpDrafter& m, const void** out_head, int* out_head_type, int64_t* out_n_vocab,
+                             const int32_t** out_dvocab) {
+        if (m.dhead_ != nullptr) {
+            *out_head = m.dhead_;
+            *out_head_type = m.dhead_type_;
+            *out_n_vocab = m.n_dvocab_;
+            *out_dvocab = m.dvocab_;
+            return 0;
+        }
+        if (m.head_ != nullptr) {
+            *out_head = m.head_->weights();
+            *out_head_type = m.head_->type();
+            *out_n_vocab = m.n_vocab_;
+            *out_dvocab = nullptr;
+            return 0;
+        }
+        return -1;
+    }
+    static int mtp_embed_buf(MtpDrafter& m, const int32_t* tok, int T, float* dst, cudaStream_t cs) {
+        if (const NativeEmbed* ne = native_embed()) {
+            ne->gather_dev(tok, T, dst, cs);
+            return 0;
+        }
+        const WeightRef* we = m.wt_ ? m.wt_->find("token_embd.weight") : nullptr;
+        if (!we) return -1;
+        const auto* codes = (const uint8_t*) we->data;
+        const auto* scales = (const float*) (codes + we->codes_bytes);
+        const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
+        strata::kernels::embedding_gather_dev(codes, scales, offsets, tok, T, we->ne0, we->code_bits, we->code_bias,
+                                              we->group_elems, (uint64_t) (we->ne0 / (8 / we->code_bits)),
+                                              (uint64_t) (we->ne0 / we->group_elems), dst, cs);
+        return 0;
+    }
     static const void* mtp_tensor(MtpDrafter& m, const char* name, int kind, int* type) {
         if (kind == 0) return m.f32(name);
         if (kind == 1) return m.bf16(name);
@@ -1025,6 +1058,27 @@ extern "C" int tk_qwen4exp_p4_mtp_pf_upload(void* mtp, const int32_t* rec, int64
 
 extern "C" int tk_qwen4exp_p4_mtp_rec_view(void* mtp, tk_qwen4exp_p4_mtp_rec_view_t* out) {
     return (mtp && out) ? Qwen4expP4Access::mtp_rec_view(*(strata::core::MtpDrafter*) mtp, out) : -1;
+}
+extern "C" int tk_qwen4exp_p4_mtp_head_info(void* mtp, const void** out_head, int* out_head_type, int64_t* out_n_vocab,
+                                            const int32_t** out_dvocab) {
+    if (!mtp || !out_head || !out_head_type || !out_n_vocab || !out_dvocab) return -1;
+    auto& m = *(strata::core::MtpDrafter*) mtp;
+    return Qwen4expP4Access::mtp_head_info(m, out_head, out_head_type, out_n_vocab, out_dvocab);
+}
+extern "C" int tk_qwen4exp_p4_mtp_embed_buf(void* mtp, const int32_t* tok, int T, float* dst, void* stream) {
+    if (!mtp || !tok || !dst || T <= 0) return -1;
+    auto& m = *(strata::core::MtpDrafter*) mtp;
+    return Qwen4expP4Access::mtp_embed_buf(m, tok, T, dst, (cudaStream_t) stream);
+}
+namespace strata::core {
+void dflash_set_hooks(void (*tap)(int64_t, const float*, int, int, void*),
+                      void (*ver_run)(const float*),
+                      void (*copy_sess)(void*, void*));
+}  // namespace strata::core
+extern "C" void tk_qwen4exp_dflash_install(tk_qwen4exp_dflash_tap_fn tap_verify,
+                                           tk_qwen4exp_dflash_ver_run_fn note_ver_run,
+                                           tk_qwen4exp_dflash_copy_session_fn copy_session) {
+    strata::core::dflash_set_hooks(tap_verify, note_ver_run, copy_session);
 }
 extern "C" const void* tk_qwen4exp_p4_mtp_tensor(void* mtp, const char* name, int kind, int* out_type) {
     return (mtp && name) ? Qwen4expP4Access::mtp_tensor(*(strata::core::MtpDrafter*) mtp, name, kind, out_type) : nullptr;
