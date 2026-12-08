@@ -960,20 +960,39 @@ pub(crate) fn pick_slot_index_with_imgs(
         let Some(slot_imgs) = h_imgs else {
             return 0;
         };
-        if !h.is_empty()
-            && h.len() < prompt.len()
+        if h.is_empty() || prompt.len() < 2 {
+            return 0;
+        }
+        if h.len() < prompt.len()
             && prompt[..h.len()] == *h
             && req_imgs.len() >= slot_imgs.len()
             && req_imgs[..slot_imgs.len()] == *slot_imgs
         {
-            h.len()
-        } else {
-            0
+            return h.len();
         }
+        // Longer held sequence (e.g. a completed turn + reply in this slot) can roll back to an
+        // in-slot checkpoint when it shares a substantial prompt prefix, preserving both KV reuse
+        // and captured batch HIP graph affinity.
+        if h.len() > prompt.len() && req_imgs == slot_imgs {
+            let lcp = h
+                .iter()
+                .zip(prompt.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if lcp >= 16 {
+                return lcp.min(prompt.len() - 1);
+            }
+        }
+        0
     };
     let best = free
         .iter()
-        .max_by_key(|(_, held, held_imgs, _)| held_prefix(held, *held_imgs))
+        .max_by_key(|(b, held, held_imgs, _)| {
+            (
+                held_prefix(held, *held_imgs),
+                std::cmp::Reverse(in_order(*b)),
+            )
+        })
         .copied()
         .expect("free is not empty");
     if held_prefix(best.1, best.2) >= if groups > 1 { 512 } else { 1 } {
@@ -1573,6 +1592,13 @@ mod tests {
         let free = vec![(0usize, h5.as_slice(), 9u64), (1, h9.as_slice(), 3)];
         assert_eq!(pick_slot_index(&free, &[], 2, 1, 0, &[7, 7]), Some(1));
         assert_eq!(pick_slot_index(&[], &[], 2, 1, 0, &[7, 7]), None);
+        // A longer held sequence (previous turn + reply) sharing a >=16-token prefix reuses the
+        // same slot so in-slot checkpoints and captured batch HIP graphs stay hot.
+        let p20: Vec<u32> = (100..120).collect();
+        let mut h_long = p20.clone();
+        h_long.extend(200..260);
+        let free = vec![(0usize, h_long.as_slice(), 5u64), (1, empty.as_slice(), 1)];
+        assert_eq!(pick_slot_index(&free, &[], 2, 1, 0, &p20), Some(0));
     }
 
     #[test]
