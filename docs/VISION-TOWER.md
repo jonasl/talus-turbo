@@ -107,8 +107,10 @@ Supported image sources and formats:
 | `STRATA_VIT_BF16_AS_F16` | auto (`1` on `gfx1151`) | Hold BF16 projector weights as F16 for `hipBLAS` GEMMs (`0` keeps BF16) |
 | `STRATA_VIT_HPA16` | `1` on `gfx1151` | Use F16/BF16 GEMM outputs with F32 accumulation (`gemm_opt16`), consumed directly by fused 16-bit epilogues (`k_qkv_rope<Y_*>`, `k_add_bias_res<Y_*>`, `k_bias_gelu_cast<Y_*>`, `k_add_bias_to<Y_*>`) without `k_widen16` FP32 roundtrips |
 | `STRATA_VIT_HPA16_ATT` | `0` | Enable HPA16 on non-FA batched attention GEMMs |
-| `STRATA_VIT_LT_SOL` | unset | Override hipBLASLt solution selection index when non-default |
-| `STRATA_VIT_PROF` | unset | Print per-encode tower timing and retry diagnostics (also disables per-layer stream yielding during profiling) |
+| `STRATA_VIT_LT_SOL` | unset | Override hipBLASLt solution selection index when non-default (requires `STRATA_VIT_HIPBLASLT`, wired automatically by CMake when hipBLASLt is present, and `STRATA_VIT_LT=1`) |
+| `STRATA_VIT_YIELD_LAYERS` | `4` | Synchronize the ViT HIP stream every `N` layers (`0` disables yielding) so concurrent decode streams are not blocked behind all 27 queued ViT layers without paying per-layer sync stalls during back-to-back vision batches |
+| `STRATA_VIT_LOW_PRIO` | `0` | `1` = create the ViT HIP stream at low priority (off by default to prevent vision batch starvation behind active decode traffic) |
+| `STRATA_VIT_PROF` | unset | Print per-encode tower timing and retry diagnostics (also disables periodic stream yielding during profiling) |
 
 ### 1.4 Building, Updating, and Testing
 

@@ -159,10 +159,13 @@ target and full support for the other Unsloth GGUF quants.
      `hc_*_down_inject`).
    - Update `tools/iq_pack.py` for `q4_lite` merged tensors and excluding
      `blk.40` from `native_experts.txt`.
-   - Port `tools/mtp_qwen4_rt.py` (Unsloth MTP sidecar to `mtp/rt`),
+   - Port `tools/mtp_qwen4_rt.py` (converts either the standalone
+     Unsloth MTP sidecar or in-file `blk.40` tensors directly from
+     quantized GGUF shards — re-encoding non-`Q8_0` weights like `Q5_K`
+     so the runtime MTP pack stays matched to updated model checkpoints),
      `tools/qwen4_neutral_profile.py` (uniform `40x256` STRP expert
      profile), and `tools/qwen4_vision_strata_to_gguf.py`.
-3. **Phase 3 — C++/HIP `q4_lite` Geometry, `KQD256`, and NPU**:
+3. **Phase 3 — C++/HIP `q4_lite` Geometry, `KQD256`, Decode/Prefill Kernels, and NPU**:
    - Port `cmake/strata_geometry.cmake`,
      `include/strata/core/geometries/{flash_next,q4_lite}.hpp`,
      `include/strata/core/geometry_checks.hpp`, and `family_layout.hpp`
@@ -171,18 +174,37 @@ target and full support for the other Unsloth GGUF quants.
      `qsa_query_rows.hpp` + `src/prefill/kernels.cu`) and `KQD256`
      `Q4_K`/`Q5_K`/`Q6_K` down-projection support in
      `src/prefill/moe_fused_iq.cu`.
-   - Parameterize hardcoded `2560`/`640`/`320`/`10240` constants in
-     `src/prefill/` (`moe_fused.cu`, `moe_fused_iq.cu`, `moe_w16.cu`,
-     `moe_mmq.cu`, `talus_kernels_prefill.cu`) via `kCompiledGeometry`.
-   - Wire `q4_lite` `K = 2048` projections into `src/npu/prefill_npu.cpp`.
+   - Add `gfx1151` `q4_lite` fast kernels: single-launch persistent
+     `dp4a` Q8_0 HC mixer `gr_q8_fused_kernel<T>` (`STRATA_HC_Q8_FUSED`,
+     default ON for `N=2048, HC=4, LR=256`, with integrated `STRATA_QFUSE`
+     `q8_mixed` write), `SplitLds<13>` (`Q5_K`) and `SplitLds<14>` (`Q6_K`)
+     multi-token LDS split expert decode/verify kernels (`iq_kernels.cu`),
+     K-quant (`Q4_K`/`Q5_K`/`Q6_K`) FP16-WMMA `BM=128` MoE prefill
+     decoders (`moe_w16.cu`), and 2-block `kernel_hcdown_260`
+     (`wmma_gemm.cu`).
+   - Parameterize hardcoded `2560`/`640`/`320`/`10240`/`G=12` constants
+     in `src/prefill/` (`moe_fused.cu`, `moe_fused_iq.cu`, `moe_w16.cu`,
+     `moe_mmq.cu`, `talus_kernels_prefill.cu`) and
+     `src/kernels/cuda/fnp_qsa_tile_attn.cu` via `kCompiledGeometry`.
+   - Wire `q4_lite` `K = 2048` projections into `src/npu/prefill_npu.cpp`
+     (reusing the 32-CU LLM xclbin with default slices `qkv=1, z=1, q=2`
+     and single-call packed `2x512=1024` shared-expert prefill).
    - Build sibling `libtalus_kernels_q4lite.so` in `build.sh` alongside
      unchanged `libtalus_kernels.so`.
-4. **Phase 4 — Rust Host Dynamic Geometry & Auto-Dispatch**:
+4. **Phase 4 — Rust Host Dynamic Geometry, Batching, & Speculative Decoding**:
    - Replace hardcoded Flash-Next dimension constants in
      `rust/crates/talus-model/src/qwen4exp/` (including `picture.rs` for
-     `n_embd = 2048`) with `ModelGeometry` values.
+     `n_embd = 2048`) with `ModelGeometry` values and calibrate
+     `q4_lite` `fn_costdepth` tables in `engine.rs`.
    - Auto-select `libtalus_kernels_q4lite.so` in `qwen4exp/ffi.rs` when
      `q4_lite` metadata is detected.
+   - Widen multi-slot batch verification (`TALUS_BATCH_MAX_T`, up to
+     `kVerifyMaxT = 32`), enable batch shape bucketing
+     (`TALUS_BATCH_PAD_BUCKET=1`), route short `BPREFILL` segments
+     through the verify window path, preserve `cache_prompt = true` on
+     `talus-server` continuation legs, and wire opt-in DFlash2 drafting
+     via `TALUS_Q4_DFLASH` (`qwen4exp/dflash.rs`, default off in favor
+     of runtime MTP).
 5. **Phase 5 — Pack Construction, Config, and Evaluation**:
    - Pack downloaded Unsloth GGUFs (`UD-IQ4_XS` primary, plus comparison
      quants), create a production-ready config derived from
