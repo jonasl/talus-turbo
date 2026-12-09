@@ -9,10 +9,65 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <vector>
 
 namespace strata::core::conversation_detail {
+
+#if defined(STRATA_USE_HIP)
+struct ConvPinnedStage {
+    static constexpr size_t kChunk = 4ull << 20;
+    void* buf[2] = {nullptr, nullptr};
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    bool init_done = false;
+    bool ok = false;
+
+    bool ensure() {
+        if (init_done) return ok;
+        init_done = true;
+        if (cudaHostAlloc(&buf[0], kChunk, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&buf[1], kChunk, cudaHostAllocDefault) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) != cudaSuccess) {
+            for (int i = 0; i < 2; ++i) {
+                if (ev[i]) { (void) cudaEventDestroy(ev[i]); ev[i] = nullptr; }
+                if (buf[i]) { (void) cudaFreeHost(buf[i]); buf[i] = nullptr; }
+            }
+            (void) cudaGetLastError();
+            ok = false;
+            return false;
+        }
+        ok = true;
+        return true;
+    }
+
+    ~ConvPinnedStage() {
+        for (int i = 0; i < 2; ++i) {
+            if (ev[i]) (void) cudaEventDestroy(ev[i]);
+            if (buf[i]) (void) cudaFreeHost(buf[i]);
+        }
+    }
+};
+
+inline bool conv_is_device_ptr(const void* p) {
+    hipPointerAttribute_t attr{};
+    if (hipPointerGetAttributes(&attr, p) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return attr.type == hipMemoryTypeDevice;
+}
+
+inline bool conv_is_unreg_host(const void* p) {
+    hipPointerAttribute_t attr{};
+    if (hipPointerGetAttributes(&attr, p) != hipSuccess) {
+        (void) hipGetLastError();
+        return true;
+    }
+    return attr.type == hipMemoryTypeUnregistered;
+}
+#endif
 
 /// Conversation snapshot / checkpoint copies go through a private non-blocking stream of the current device
 /// instead of the legacy (null) stream.  A plain cudaMemcpy is ordered against every blocking stream of the
@@ -41,13 +96,72 @@ inline cudaStream_t copy_stream(cudaError_t* out_err = nullptr) {
     return streams[(size_t) dev];
 }
 
-inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes) {
+inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bool do_sync = true) {
+    if (bytes == 0) return cudaSuccess;
     cudaError_t e = cudaSuccess;
     cudaStream_t s = copy_stream(&e);
     if (!s) return e;
+#if defined(STRATA_USE_HIP)
+    constexpr size_t kMinStage = 256ull << 10;
+    if (bytes >= kMinStage) {
+        const bool src_dev = conv_is_device_ptr(src);
+        const bool dst_dev = conv_is_device_ptr(dst);
+        if (src_dev && !dst_dev && conv_is_unreg_host(dst)) {
+            thread_local ConvPinnedStage st;
+            if (st.ensure()) {
+                auto* out = static_cast<char*>(dst);
+                const auto* in = static_cast<const char*>(src);
+                size_t off = 0, prev_off = 0, prev_len = 0;
+                int cur = 0;
+                bool has_prev = false;
+                while (off < bytes && e == cudaSuccess) {
+                    const size_t len = std::min(ConvPinnedStage::kChunk, bytes - off);
+                    e = cudaMemcpyAsync(st.buf[cur], in + off, len, cudaMemcpyDeviceToHost, s);
+                    if (e == cudaSuccess) e = cudaEventRecord(st.ev[cur], s);
+                    if (has_prev && e == cudaSuccess) {
+                        e = cudaEventSynchronize(st.ev[cur ^ 1]);
+                        if (e == cudaSuccess) std::memcpy(out + prev_off, st.buf[cur ^ 1], prev_len);
+                    }
+                    prev_off = off; prev_len = len; has_prev = true;
+                    off += len; cur ^= 1;
+                }
+                if (has_prev && e == cudaSuccess) {
+                    e = cudaEventSynchronize(st.ev[cur ^ 1]);
+                    if (e == cudaSuccess) std::memcpy(out + prev_off, st.buf[cur ^ 1], prev_len);
+                }
+                if (e == cudaSuccess) { core::progress_beat(); return cudaSuccess; }
+            }
+        } else if (dst_dev && !src_dev && conv_is_unreg_host(src)) {
+            thread_local ConvPinnedStage st;
+            if (st.ensure()) {
+                auto* out = static_cast<char*>(dst);
+                const auto* in = static_cast<const char*>(src);
+                size_t off = 0;
+                int cur = 0;
+                bool used[2] = {false, false};
+                while (off < bytes && e == cudaSuccess) {
+                    const size_t len = std::min(ConvPinnedStage::kChunk, bytes - off);
+                    if (used[cur]) {
+                        e = cudaEventSynchronize(st.ev[cur]);
+                        if (e != cudaSuccess) break;
+                    }
+                    std::memcpy(st.buf[cur], in + off, len);
+                    e = cudaMemcpyAsync(out + off, st.buf[cur], len, cudaMemcpyHostToDevice, s);
+                    if (e == cudaSuccess) { e = cudaEventRecord(st.ev[cur], s); used[cur] = true; }
+                    off += len; cur ^= 1;
+                }
+                if (e == cudaSuccess) {
+                    if (do_sync) e = cudaStreamSynchronize(s);
+                    core::progress_beat();
+                    return e;
+                }
+            }
+        }
+    }
+#endif
     e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, s);
     if (e != cudaSuccess) return e;
-    e = cudaStreamSynchronize(s);
+    if (do_sync) e = cudaStreamSynchronize(s);
     core::progress_beat();   // #2049: a parked conversation is many of these; each one that lands is progress
     return e;
 }
