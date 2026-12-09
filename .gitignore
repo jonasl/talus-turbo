@@ -3,6 +3,8 @@
 #   python tools/make_tiny_model.py
 bench/tiny-*.gguf
 bench/wide-*.gguf
+bench/results/
+bench/.cache/
 bench/micro/*.exe
 bench/micro/*.obj
 bench/micro/*.bin

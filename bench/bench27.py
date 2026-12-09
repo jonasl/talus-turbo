@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
-"""Qwen3.8-27B speed bench against the Talus server (:8000). Two mixes, aggregated decode tok/s + draft acceptance:
-  chat: 6 mixed prompts, temperature 1.0 / top_p 0.95, ~600 tokens each (realistic chat)
-  code: 6 coding prompts, greedy (temperature 0), thinking off, ~700 tokens (comparable to community MTP numbers)
-usage: bench27.py LABEL [chat,code]
-env DUMP=FILE appends each response (label, mix, index, text) as JSON lines, to compare greedy outputs.
-Requests are streamed (bench.post_ttft): each mix record also carries ttft_med_ms / ttft_p95_ms / ttft_srv_med_ms
-(request -> first token, thinking counts; TTFT_STREAM=0 turns streaming off)."""
+"""OpenAI-compatible chat decode benchmark: chat, code, and edit mixes via /v1/chat/completions.
+
+  chat: 6 mixed prompts, temperature 1.0 / top_p 0.95, max 700 tokens (realistic sampled chat)
+  code: 6 coding prompts, greedy (temperature 0), thinking off, max 700 tokens
+  edit: 3 C++ source editing prompts (~2.4K tokens each), greedy, thinking off, max 1500 tokens
+
+Primary metrics (`tg_tps`, `ttft_med_ms`, `ttft_p95_ms`, `itl_med_ms`) are measured client-side
+from SSE token arrival timestamps identically across all OpenAI-compatible endpoints:
+  tg_tps = sum(completion_tokens - 1) / sum(t_last_tok - t_first_tok)
+
+Server-reported metrics (`srv_tg_tps`, `ttft_srv_med_ms`, `accept`) are recorded alongside when
+the endpoint exposes `timings`.
+
+usage: bench27.py LABEL [chat,code,edit]
+env DUMP=FILE appends each response (label, mix, index, text) as JSON lines to compare greedy outputs.
+"""
 import json, os, sys, time
-mixes = (sys.argv[2] if len(sys.argv) > 2 else "chat,code").split(",")
-sys.argv = sys.argv[:2]
-from bench import post_ttft, memavail, ttft_stats
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bench import chat_post_ttft, memavail, ttft_stats
+
 CHAT = [
     "Write a Python function that parses an ISO-8601 duration string like 'P3DT4H12M' into a timedelta, with tests.",
     "Explain the difference between optimistic and pessimistic locking in databases, with a concrete example of each.",
@@ -27,36 +37,96 @@ CODE = [
     "Write a SQL schema for orders, order_items and products, then a query returning the top 5 products by revenue in the last 30 days, with indexes.",
 ]
 
+
 def _edit_tasks():
-    import glob
     ed = os.environ.get("TALUS_EDITSRC_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "editsrc"))
-    files = [os.path.join(ed, "sampling.cpp"), os.path.join(ed, "speculative.cpp"), os.path.join(ed, "llama-batch.cpp")]
-    asks = ["Add a short doc comment above every function that lacks one. Output the complete updated file, nothing else.",
-            "Rename every local variable named `i` to `idx` and every `n` to `count`. Output the complete updated file, nothing else.",
-            "Replace every use of `fprintf(stderr, ...)` or LOG_* macro message text so it starts with the function name. Output the complete updated file, nothing else."]
+    files = [
+        os.path.join(ed, "sampling.cpp"),
+        os.path.join(ed, "speculative.cpp"),
+        os.path.join(ed, "llama-batch.cpp"),
+    ]
+    asks = [
+        "Add a short doc comment above every function that lacks one. Output the complete updated file, nothing else.",
+        "Rename every local variable named `i` to `idx` and every `n` to `count`. Output the complete updated file, nothing else.",
+        "Replace every use of `fprintf(stderr, ...)` or LOG_* macro message text so it starts with the function name. Output the complete updated file, nothing else.",
+    ]
     out = []
     for f, a in zip(files, asks):
         src = open(f).read()[:9000]
         out.append(f"Here is a C++ source file:\n```cpp\n{src}\n```\n{a}")
     return out
-EDIT = _edit_tasks()
-label = sys.argv[1]
-for mix in mixes:
-    tasks = CHAT if mix == "chat" else (EDIT if mix == "edit" else CODE)
-    tn = tt = dn = da = 0; tf = []; tfs = []
-    for i, t in enumerate(tasks):
-        body = {"messages": [{"role": "user", "content": t}], "max_tokens": 700 if mix != "edit" else 1500, "seed": i}
-        if mix == "chat": body.update({"temperature": 1.0, "top_p": 0.95, "chat_template_kwargs": {"enable_thinking": False}})
-        else: body.update({"temperature": 0.0, "chat_template_kwargs": {"enable_thinking": False}})
-        r = post_ttft("/v1/chat/completions", body); tm = r["timings"]; tf.append(r["_ttft"]["ttft_ms"]); tfs.append(r["_ttft"]["ttft_srv_ms"])
-        if os.environ.get("DUMP"):
-            open(os.environ["DUMP"], "a").write(json.dumps({"label": label, "mix": mix, "i": i,
-                "text": r["choices"][0]["message"].get("content"),
-                "reasoning": r["choices"][0]["message"].get("reasoning_content")}) + "\n")
-        tn += tm["predicted_n"]; tt += tm["predicted_ms"]; dn += tm.get("draft_n") or 0; da += tm.get("draft_n_accepted") or 0
-    rec = {"label": label, "test": mix, "tg_tps": round(tn / tt * 1000, 2), "tokens": tn,
-           "accept": round(da / dn, 3) if dn else None, "mem": memavail(), "time": time.strftime("%F %T")}
-    rec["ttft_med_ms"], rec["ttft_p95_ms"] = ttft_stats(tf); rec["ttft_srv_med_ms"] = ttft_stats(tfs)[0]
-    rec["ttft_n"] = sum(x is not None for x in tf)
-    print(json.dumps(rec), flush=True)
-    open(os.environ.get("TALUS_RESULTS_JSONL", "results.jsonl"), "a").write(json.dumps(rec) + "\n")
+
+
+if __name__ == "__main__":
+    label = sys.argv[1] if len(sys.argv) > 1 else "run"
+    mixes = (sys.argv[2] if len(sys.argv) > 2 else "chat,code").split(",")
+    EDIT = _edit_tasks() if "edit" in mixes else []
+
+    for mix in mixes:
+        tasks = CHAT if mix == "chat" else (EDIT if mix == "edit" else CODE)
+        total_comp = 0
+        decode_tok = 0
+        decode_ms = 0.0
+        srv_tok = 0
+        srv_ms = 0.0
+        dn = da = 0
+        tf = []
+        tfs = []
+        itls = []
+        for i, t in enumerate(tasks):
+            max_tok = 700 if mix != "edit" else 1500
+            temp = 1.0 if mix == "chat" else 0.0
+            top_p = 0.95 if mix == "chat" else None
+            r = chat_post_ttft(
+                [{"role": "user", "content": t}],
+                max_tokens=max_tok,
+                temperature=temp,
+                top_p=top_p,
+                seed=i,
+                enable_thinking=False,
+            )
+            c = r["_client"]
+            s = r["_server"]
+            tf.append(c["ttft_ms"])
+            tfs.append(s["prompt_ms"])
+            if c["itl_ms"] is not None:
+                itls.append(c["itl_ms"])
+            if os.environ.get("DUMP"):
+                with open(os.environ["DUMP"], "a") as df:
+                    df.write(json.dumps({
+                        "label": label, "mix": mix, "i": i,
+                        "text": r["choices"][0]["message"].get("content"),
+                        "reasoning": r["choices"][0]["message"].get("reasoning_content"),
+                    }) + "\n")
+            total_comp += c["completion_tokens"] or 0
+            if c["decode_tokens"] and c["decode_ms"] and c["decode_ms"] > 0:
+                decode_tok += c["decode_tokens"]
+                decode_ms += c["decode_ms"]
+            if s["predicted_n"] and s["predicted_ms"] and s["predicted_ms"] > 0:
+                srv_tok += s["predicted_n"]
+                srv_ms += s["predicted_ms"]
+            dn += s["draft_n"] or 0
+            da += s["draft_accepted"] or 0
+
+        tg_tps = round(decode_tok / (decode_ms / 1000.0), 2) if decode_ms > 0 else None
+        srv_tg_tps = round(srv_tok / (srv_ms / 1000.0), 2) if srv_ms > 0 else None
+        ttft_med, ttft_p95 = ttft_stats(tf)
+        rec = {
+            "label": label,
+            "test": mix,
+            "timing_mode": "client_sse",
+            "tg_tps": tg_tps,
+            "srv_tg_tps": srv_tg_tps,
+            "itl_med_ms": ttft_stats(itls)[0],
+            "tokens": total_comp,
+            "accept": round(da / dn, 3) if dn else None,
+            "mem": memavail(),
+            "time": time.strftime("%F %T"),
+            "ttft_med_ms": ttft_med,
+            "ttft_p95_ms": ttft_p95,
+            "ttft_srv_med_ms": ttft_stats(tfs)[0],
+            "ttft_n": sum(x is not None for x in tf),
+        }
+        print(json.dumps(rec), flush=True)
+        with open(os.environ.get("TALUS_RESULTS_JSONL", "results.jsonl"), "a") as f:
+            f.write(json.dumps(rec) + "\n")
