@@ -4033,6 +4033,19 @@ const SOLO_AGAIN_MAX: usize = 2;
 /// `SOLO_AGAIN_MIN_LEFT`): a short tail is not worth the hand-over's re-prompt.
 const SOLO_AGAIN_MIN_LEFT: usize = 32;
 
+fn solo_again_min_left(env: &[(String, String)]) -> usize {
+    std::env::var("TALUS_SOLO_AGAIN_MIN_LEFT")
+        .ok()
+        .or_else(|| {
+            env.iter()
+                .rev()
+                .find(|(k, _)| k == "TALUS_SOLO_AGAIN_MIN_LEFT")
+                .map(|(_, v)| v.clone())
+        })
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(SOLO_AGAIN_MIN_LEFT)
+}
+
 /// #656: how often one request's prompt read gives way to a waiting request with a
 /// much shorter prompt (`BYIELD` -> `YIELDED`; serve/server.py's `YIELDS_MAX`).
 const YIELDS_MAX: usize = 2;
@@ -5747,9 +5760,10 @@ impl StdioSubprocessEngine {
             && req.embeddings.is_none()
             && self.slot_cache()
             && pulls < SOLO_AGAIN_MAX;
+        let min_left = solo_again_min_left(&self.env);
         let pull_back: PullBack<'_> = if pullable {
             Some(Box::new(move |em: &[u32]| {
-                req.max_new_tokens.saturating_sub(emitted_before + em.len()) >= SOLO_AGAIN_MIN_LEFT
+                req.max_new_tokens.saturating_sub(emitted_before + em.len()) >= min_left
                     && bus.only_busy_is(slot)
                     && self.solo_arrival_idle()
             }))

@@ -2328,6 +2328,20 @@ impl<'a> BatchRuntime<'a> {
         crate::qwen4exp::picture::set_device_pictures(dev_pics);
         let _dp_guard = DevPicGuard;
 
+        let short_burst_waiting = self.slot_pf.iter().enumerate().any(|(b, s_opt)| {
+            b != p_slot
+                && s_opt
+                    .as_ref()
+                    .is_some_and(|sl| (sl.ids.len() as i64 - 1 - sl.read_at).max(0) <= 2048)
+        });
+        let cur_is_short = (pf_n - 1 - at).max(0) <= 2048;
+        let suppress_overlap = short_burst_waiting && cur_is_short;
+        let eff_overlap = if suppress_overlap {
+            0
+        } else {
+            self.info.overlap_active
+        };
+
         let mut read_at_out = at;
         let mut status = 0i32;
         let rt_ptr: *mut BatchRuntime<'a> = self;
@@ -2337,7 +2351,7 @@ impl<'a> BatchRuntime<'a> {
             at,
             to,
             pcie_frac,
-            self.info.overlap_active,
+            eff_overlap,
             cb_slot_on_chunk,
             rt_ptr.cast(),
             &mut read_at_out,
@@ -2352,7 +2366,8 @@ impl<'a> BatchRuntime<'a> {
             return true;
         }
         if status == 2 {
-            if self.info.overlap_active == 0
+            if !suppress_overlap
+                && self.info.overlap_active == 0
                 && (self.k.serve_get_decode_share)(self.ctx) > 0.0
                 && (self.k.serve_batch_active)(self.ctx) != 0
                 && (self.k.serve_batch_step)(self.ctx) < 0
@@ -2391,7 +2406,8 @@ impl<'a> BatchRuntime<'a> {
         if finished_now {
             return self.finish_slot_prefill(p_slot);
         }
-        if self.info.overlap_active == 0
+        if !suppress_overlap
+            && self.info.overlap_active == 0
             && (self.k.serve_get_decode_share)(self.ctx) > 0.0
             && (self.k.serve_batch_active)(self.ctx) != 0
             && (self.k.serve_batch_step)(self.ctx) < 0
@@ -2706,7 +2722,12 @@ unsafe extern "C" fn cb_run_serve_loop(
                         fatal: false,
                     };
                     rt.poll_vision_done();
-                    if rt.any_prefilling() {
+                    if rt.any_vision_pending() && !batch_active {
+                        // Let queued vision encodes finish on an uncontended GPU before
+                        // starting GPU-heavy LLM prefill (prevents ViT/prefill thrashing
+                        // during concurrent multi-image arrivals).
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    } else if rt.any_prefilling() {
                         if !rt.step_slot_prefill() {
                             return 1;
                         }
@@ -2714,8 +2735,6 @@ unsafe extern "C" fn cb_run_serve_loop(
                         if (k.serve_batch_step)(ctx) < 0 {
                             return 1;
                         }
-                    } else if rt.any_vision_pending() {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     last_active = Instant::now();
                     continue;
@@ -3189,8 +3208,23 @@ unsafe extern "C" fn cb_run_serve_loop(
         let mut at = read_from;
         let mut cancelled = false;
         let mut nf_hit = false;
+        let mut tail_fused = 0usize;
+        let solo_tail_fuse = std::env::var("TALUS_SOLO_TAIL_FUSE").map_or(true, |v| v != "0");
+        let row_hash = std::env::var_os("TALUS_FN_ROWHASH").is_some();
+        let max_fuse = (info.spec.max(info.mtp_max_t).min(8) - 1).max(0) as i64;
+        let end_ckpt_planned = prompt_end_checkpoint(
+            parsed.ids.len() as i64,
+            cut_plan.turn_at,
+            cut_plan.root_at,
+            cut_plan.message_at,
+            pin_at,
+            info.prompt_cache,
+            parsed.req_ckpt != 0,
+            info.short_read,
+            resumed_checkpoint,
+        );
 
-        for &to in &cut_plan.cuts {
+        for (ci, &to) in cut_plan.cuts.iter().enumerate() {
             if to <= at {
                 continue;
             }
@@ -3199,6 +3233,28 @@ unsafe extern "C" fn cb_run_serve_loop(
             let has_pic = req_pictures.as_ref().is_some_and(|pc| {
                 (at..to).any(|i| pc.row_of.get(i as usize).is_some_and(|&r| r >= 0))
             });
+            // Fuse a short final non-checkpoint tail (1..=7 tokens) with the last prompt token into
+            // the first decode verify window (`T = rem + 1`) — saves one full verify pass on TTFT.
+            let is_last_cut = ci + 1 == cut_plan.cuts.len() && to == n_prompt - 1;
+            let is_ckpt_cut = to == cut_plan.turn_at
+                || to == cut_plan.root_at
+                || to == cut_plan.message_at
+                || to == pin_at;
+            let rem = to - at;
+            if solo_tail_fuse
+                && is_last_cut
+                && !is_ckpt_cut
+                && end_ckpt_planned <= 0
+                && !has_pic
+                && (1..=max_fuse).contains(&rem)
+                && parsed.max_new >= 1
+                && !row_hash
+                && std::env::var_os("STRATA_LOGPOS").is_none()
+                && std::env::var_os("STRATA_CKPT_REREAD").is_none()
+            {
+                tail_fused = rem as usize;
+                break;
+            }
             let use_win = if to - at <= info.short_read && !has_pic {
                 1
             } else {
@@ -3206,8 +3262,10 @@ unsafe extern "C" fn cb_run_serve_loop(
             };
             let mut seg_nf = 0i32;
             let mut seg_cancel = 0i32;
+            crate::qwen4exp::dflash::set_solo_prefill(true);
             let seg_rc =
                 (k.serve_prefill_segment)(ctx, at, to, use_win, &mut seg_nf, &mut seg_cancel);
+            crate::qwen4exp::dflash::set_solo_prefill(false);
             if seg_rc < 0 {
                 return 1;
             }
@@ -3289,8 +3347,8 @@ unsafe extern "C" fn cb_run_serve_loop(
             fc.begin(&ids);
         }
 
-        let mut p = n_prompt - 1;
-        let mut x = parsed.ids[(n_prompt - 1) as usize] as i32;
+        let mut p = n_prompt - 1 - (tail_fused as i64);
+        let mut x = parsed.ids[p as usize] as i32;
         let mut first_window = true;
         let mut produced_n = 0i64;
         let mut rounds = 0i64;
@@ -3306,7 +3364,7 @@ unsafe extern "C" fn cb_run_serve_loop(
 
         let mut consumed: Vec<i32> =
             Vec::with_capacity((n_prompt + parsed.max_new + info.spec as i64).max(16) as usize);
-        for &id in &parsed.ids[..(n_prompt - 1) as usize] {
+        for &id in &parsed.ids[..(p as usize)] {
             consumed.push(id as i32);
         }
 
@@ -3325,40 +3383,45 @@ unsafe extern "C" fn cb_run_serve_loop(
         let fn_trace = std::env::var_os("TALUS_FN_SPEC_TRACE").is_some();
         let mut fn_tr_line: Option<String> = None;
         let clamp_last = std::env::var("TALUS_FN_CLAMP_LAST").map_or(true, |v| v != "0");
-        let row_hash = std::env::var_os("TALUS_FN_ROWHASH").is_some();
 
         while !cancelled && produced_n < parsed.max_new {
+            let fused_first = first_window && tail_fused > 0;
             let initial_t = if use_mtp { info.mtp_max_t } else { 1 };
             // a copy decided at the end of the last window fills this one
-            let copy_next = copy.as_mut().and_then(|fc| fc.next.take().map(|m| (m, fc)));
-            let (mut t, mut t_mtp, from_sfx, sfx_match, mut chain_n, mut cm) =
-                if let Some((m, fc)) = copy_next {
-                    let n = fc.next_toks.len().min(sbuf.len());
-                    sbuf[..n].copy_from_slice(&fc.next_toks[..n]);
-                    fc.cur = Some((m, n, false));
-                    let t = 1 + n as i32;
-                    (t, t, true, m.len as i32, 0, 0)
-                } else if let Some(ref mut spec) = state.spec {
-                    plan_window_rust(
-                        spec,
-                        first_window,
-                        use_mtp,
-                        initial_t,
-                        info.mtp_max_t,
-                        sfx_spec,
-                        sfx_spec,
-                        info.lookup_chain > 0,
-                        parsed.spec_min_p,
-                        chain_fixed,
-                        &drafts,
-                        &dprob,
-                        &mut sbuf,
-                        &mut cbuf,
-                        p,
-                    )
-                } else {
-                    (1, 1, false, 0, 0, 0)
-                };
+            let copy_next = if fused_first {
+                None
+            } else {
+                copy.as_mut().and_then(|fc| fc.next.take().map(|m| (m, fc)))
+            };
+            let (mut t, mut t_mtp, from_sfx, sfx_match, mut chain_n, mut cm) = if fused_first {
+                ((tail_fused + 1) as i32, 1, false, 0, 0, 0)
+            } else if let Some((m, fc)) = copy_next {
+                let n = fc.next_toks.len().min(sbuf.len());
+                sbuf[..n].copy_from_slice(&fc.next_toks[..n]);
+                fc.cur = Some((m, n, false));
+                let t = 1 + n as i32;
+                (t, t, true, m.len as i32, 0, 0)
+            } else if let Some(ref mut spec) = state.spec {
+                plan_window_rust(
+                    spec,
+                    first_window,
+                    use_mtp,
+                    initial_t,
+                    info.mtp_max_t,
+                    sfx_spec,
+                    sfx_spec,
+                    info.lookup_chain > 0,
+                    parsed.spec_min_p,
+                    chain_fixed,
+                    &drafts,
+                    &dprob,
+                    &mut sbuf,
+                    &mut cbuf,
+                    p,
+                )
+            } else {
+                (1, 1, false, 0, 0, 0)
+            };
             // or a copy extends the MTP's drafts in this window
             if let Some(fc) = copy.as_mut() {
                 if use_mtp && !first_window && !from_sfx && chain_n == 0 && t >= 2 {
@@ -3381,7 +3444,7 @@ unsafe extern "C" fn cb_run_serve_loop(
             // the last window stops at max_new. Rows past it would enter `consumed` and the recurrent
             // state without being emitted, so the live session stops being a prefix of the follow-up prompt.
             let remaining = (parsed.max_new - produced_n).min(i32::MAX as i64) as i32;
-            if clamp_last && t > remaining {
+            if !fused_first && clamp_last && t > remaining {
                 t = remaining;
                 t_mtp = t_mtp.min(t);
                 chain_n = t - t_mtp;
@@ -3405,12 +3468,18 @@ unsafe extern "C" fn cb_run_serve_loop(
             if p + (t as i64) > info.max_context {
                 break;
             }
-            window[0] = x;
-            for i in 1..(t_mtp as usize) {
-                window[i] = if from_sfx { sbuf[i - 1] } else { drafts[i - 1] };
-            }
-            for i in 0..(chain_n as usize) {
-                window[(t_mtp as usize) + i] = cbuf[i];
+            if fused_first {
+                for i in 0..=(tail_fused) {
+                    window[i] = parsed.ids[(p as usize) + i] as i32;
+                }
+            } else {
+                window[0] = x;
+                for i in 1..(t_mtp as usize) {
+                    window[i] = if from_sfx { sbuf[i - 1] } else { drafts[i - 1] };
+                }
+                for i in 0..(chain_n as usize) {
+                    window[(t_mtp as usize) + i] = cbuf[i];
+                }
             }
 
             let tr_v0 = Instant::now();
@@ -3425,19 +3494,29 @@ unsafe extern "C" fn cb_run_serve_loop(
             if first_window {
                 // ---- qwen4exp-p5: STRATA_DUMP_FIRST_LOGITS (kld_flags.rs) ----
                 let n_vocab = info.n_vocab.max(0) as usize;
+                let logit_row = if fused_first { tail_fused as i32 } else { 0 };
                 state
                     .rust_engine
                     .piece6_kld_flags
                     .first_logits
                     .write(true, n_vocab, |row| {
-                        (k.serve_copy_logits)(ctx, 0, row.as_mut_ptr()) != 0
+                        (k.serve_copy_logits)(ctx, logit_row, row.as_mut_ptr()) != 0
                     });
             }
 
             let tr_vms = tr_v0.elapsed().as_secs_f64() * 1000.0;
             let mut a = 0i32;
-            while a < t - 1 && window[(a + 1) as usize] == outv[a as usize] {
-                a += 1;
+            if fused_first {
+                a = tail_fused as i32;
+                let first_tok = outv[tail_fused];
+                for i in 0..tail_fused {
+                    outv[i] = parsed.ids[(p as usize) + 1 + i] as i32;
+                }
+                outv[tail_fused] = first_tok;
+            } else {
+                while a < t - 1 && window[(a + 1) as usize] == outv[a as usize] {
+                    a += 1;
+                }
             }
             // TALUS_FN_ROWHASH=1 prints an FNV-1a hash of each accepted row's logits by decode position,
             // so two arms can compare logits bitwise. Test only.
@@ -3522,12 +3601,15 @@ unsafe extern "C" fn cb_run_serve_loop(
             for i in 0..=(a as usize) {
                 consumed.push(window[i]);
             }
-            draft_offered += (t - 1) as i64;
-            draft_accepted += a as i64;
+            if !fused_first {
+                draft_offered += (t - 1) as i64;
+                draft_accepted += a as i64;
+            }
             first_window = false;
 
+            let emit_from = if fused_first { tail_fused } else { 0 };
             let mut eos = false;
-            for i in 0..=(a as usize) {
+            for i in emit_from..=(a as usize) {
                 if produced_n >= parsed.max_new || eos {
                     break;
                 }

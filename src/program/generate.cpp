@@ -11690,9 +11690,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 for (int i = 0; i < n_still; ++i)
                     if (slot_mtp[(size_t) active[still_t[i]]]->coupled()) { any_coupled = true; break; }
                 const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                static const bool dflash_batch_one = [] {
+                static const bool dflash_batch_one = [&] {
+                    if (!o.dflash.empty() && (o.mtp.empty() || o.drafter == "dflash")) return true;
+                    const char* bdf = std::getenv("TALUS_HYBRID_BATCH_DFLASH");
+                    if (!o.dflash.empty() && bdf != nullptr && bdf[0] == '1') return true;
                     const char* v = std::getenv("TALUS_Q4_DFLASH");
-                    return v != nullptr && v[0] != '\0';
+                    return v != nullptr && v[0] != '\0' && (o.mtp.empty() || (bdf != nullptr && bdf[0] == '1'));
                 }();
                 if ((n_still >= 2 || (n_still >= 1 && dflash_batch_one)) && !any_coupled) {
                     std::vector<strata::core::SlotDraftReq> reqs((size_t) n_still);
@@ -12456,7 +12459,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 for (int64_t q = a; q < b;) {
                     if (is_req_stopped()) { e = "cancelled"; return false; }
                     pp_exact = false;
-                    const int T = (int) std::min<int64_t>(S, b - q);
+                    const int64_t rem = b - q;
+                    const int T = rem >= S ? S
+                                : (S >= 16 && rem >= 16) ? 16
+                                : (S >= 8 && rem >= 8) ? 8
+                                : (int) rem;
                     for (int t = 0; t < T; ++t) {
                         win[(size_t) t] = (int32_t) cur[(size_t) (q + t)];
                         nxt[(size_t) t] = (int32_t) cur[(size_t) (q + t + 1)];
@@ -14986,6 +14993,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::printf("BPDONE %d %lld %.1f %.1f %s %lld %lld%s\n", slot, (long long) sl.pf_n, sl.pf_ms, dec_ms,
                                 fin, (long long) sl.pf_resume, (long long) fresh, vms_buf);
                 }
+                std::fflush(stdout);
                 if (n_cont > 0 && batch_mtp) {
                     int existing_act = 0;
                     for (int bi = 0; bi < (int) bs.size(); ++bi)
@@ -15000,9 +15008,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     bool any_coupled = false;
                     for (int ci = 0; ci < n_cont; ++ci)
                         if (slot_mtp[(size_t) slots[cont_idx[ci]]]->coupled()) { any_coupled = true; break; }
-                    static const bool dflash_on = [] {
+                    static const bool dflash_on = [&] {
+                        if (!o.dflash.empty() && (o.mtp.empty() || o.drafter == "dflash")) return true;
+                        const char* bdf = std::getenv("TALUS_HYBRID_BATCH_DFLASH");
+                        if (!o.dflash.empty() && bdf != nullptr && bdf[0] == '1') return true;
                         const char* v = std::getenv("TALUS_Q4_DFLASH");
-                        return v != nullptr && v[0] != '\0';
+                        return v != nullptr && v[0] != '\0' && (o.mtp.empty() || (bdf != nullptr && bdf[0] == '1'));
                     }();
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                     std::string merr;
