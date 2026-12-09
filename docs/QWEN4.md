@@ -341,3 +341,22 @@ hf download gufo-org/Qwen4-35B-A3B-DFlash2-GGUF \
   width `0..=7` directly from DFlash2's selector scores (using a strict
   stopping rule without lookahead on sampled requests so the target output
   distribution stays exact).
+
+### Choosing a Drafting Mode (Operator Guidance)
+
+Which drafter mode to run is an operator trade-off based on concurrency,
+sampling temperature, context length, and VRAM budget:
+
+| Workload profile | Recommended mode | Key flags | Trade-offs |
+| --- | --- | --- | --- |
+| **Variable multi-agent coding (1–8 agents, mixed greedy & sampled turns, solo bursts + parallel subagents)** | **Hybrid** (`--drafter auto`) | `--mtp <rt-dir> --dflash <dflash.gguf> --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-draft-vocab data/draft_vocab_en.bin --batch 8 --batch-mtp` | Accelerates solo greedy coding turns (`< 16K` context) via DFlash2's full-248K block diffusion while keeping sampled turns, deep context (`>= 16K`), and multi-slot batches (`C = 2..8`) on low-latency batched MTP. Adds a modest dual-prefill cost (keeping both drafters' K/V rings warm) and ~400 MiB VRAM for the DFlash2 GGUF + Q2 shortlist head. |
+| **Heavy sampled multi-user serving (`temperature > 0`), long-context sessions (`>= 16K`), copy-heavy file edits, or vision-heavy solo traffic** | **MTP only** | `--mtp <rt-dir> --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-draft-vocab data/draft_vocab_en.bin --batch 8 --batch-mtp` | Avoids dual-prefill overhead (highest prompt throughput), delivers the lowest per-window batch draft latency (`C = 2..8`), highest sampled chat and long-copy edit throughput, and strong deep-context retention via `--mtp-window 16384`. Lower acceptance on solo greedy code than DFlash2. |
+| **VRAM-constrained / co-resident models / single-user greedy coding** | **DFlash2 only** | `--dflash <dflash.gguf> --batch 8 --batch-mtp` (omit `--mtp`) | Uses `MtpDrafter::load_dflash_stub` (no MTP weights or per-slot MTP K/V rings), freeing ~5 GiB of VRAM in `--batch 8` setups, requires only a single 240 MB GGUF (no `mtp_qwen4_rt.py` extraction), and maximizes solo greedy code throughput. Higher batch draft latency than MTP at `C = 4..8` and limited to a 2,048-token sliding attention window. |
+
+#### Recommended Serving Knobs for Variable Multi-Agent Coding (`q4_lite`)
+
+- **Drafting & batching**: `--batch 8 --batch-mtp --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-window 16384` (with `TALUS_BATCH_MAX_T=16`, `TALUS_SOLO_FIRST_MAX_TOKENS=65536`, and `TALUS_NPU_SPEC=0` so widened captured batch MTP graphs stay GPU-resident without NPU spec overhead).
+- **Kernel & prefill flags**: `STRATA_QFUSE=1`, `STRATA_HC_Q8=1`, `STRATA_HC_Q8_FUSED=1`, `STRATA_PF_W16=1`, `STRATA_PF_DM16=1`, `STRATA_PF_HCDOWN=1`, `STRATA_PF_HCDOWN_4K=1`, `STRATA_PREFILL_STREAM_MIN=32`, `STRATA_Q8_PACKED=1`, `STRATA_MMVQ_IL_HIP=1`.
+- **Hybrid vs. MTP-only selection for coding agents**:
+  - Choose **Hybrid** when agents issue greedy (`temperature: 0`) short/medium coding or tool-calling turns alongside sampled chat, long-context sessions, or 2–8 parallel subagents. Use `--drafter mtp` (or `STRATA_DRAFTER=mtp`) to switch back to MTP-only at any time without editing model paths.
+  - Choose **MTP-only** when agents predominantly run with sampling enabled (`temperature > 0`, e.g. inheriting server defaults `temperature: 1.0, top_p: 0.95, top_k: 20`) and operate mostly at deep context (`>= 16K`) or high concurrency, where Hybrid's DFlash2 branch rarely triggers and avoiding dual-prefill maximizes prompt speed.
