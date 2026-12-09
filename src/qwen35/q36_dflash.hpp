@@ -72,4 +72,18 @@ void dequant_q4k_f16(const void* q4k, uint16_t* out_f16, int n_in, int n_out, vo
 void gemm_f16(const float* x_f32, uint16_t* x_f16, const uint16_t* w_f16, float* y_f32, int T, int N, int K,
               float beta, void* stream);
 
+/// Quantize target output head (Q6_K=14, Q8_0=8, Q4_K=12, Q4_0=2) [n_out, n_in] into draft-only 84-byte/256
+/// DFlashQ2 blocks for fast 1-pass shortlist head projection (167 MiB for 248320 x 2048).
+void quant_head_q2(const void* src, int src_type, void* dst_q2, int n_in, int n_out, void* stream);
+/// Single-pass multi-column DFlashQ2 x Q8_1 GEMV for 1 <= ncols <= 32.
+void gemv_q2_head(const void* w_q2, const void* x_q8, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Single-pass multi-column Q4_K (12) / Q6_K (14) x Q8_1 GEMV for 1 <= ncols <= 32.
+int gemv_kq_multi(int ggml_type, const void* w, const void* x_q8, float* y, int n_in, int n_out, int ncols,
+                  void* stream);
+/// 2-stage parallel top-16 across all ng * b1 rows in one launch pair, with optional exact Q6_K/Q8_0 rescore
+/// of top-32 shortlist candidates when exact_head != nullptr. scratch_v / scratch_i need >= ng*b1*64*32 elements.
+void top16_batched(const float* logits, int nv, int ng, int b1, const int32_t* map, const void* exact_head,
+                   int exact_head_type, const void* x_q8, int n_in, int32_t* cand, float* unary, float* scratch_v,
+                   int32_t* scratch_i, void* stream);
+
 }  // namespace talus::q36::dflash

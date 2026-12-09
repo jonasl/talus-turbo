@@ -971,6 +971,8 @@ int tk_qwen4exp_p4_mtp_rec_view(void* mtp, tk_qwen4exp_p4_mtp_rec_view_t* out);
 // Exposes the draft head (subset dhead_ if present, else target head_) and vocab map for DFlash2 sharing.
 int tk_qwen4exp_p4_mtp_head_info(void* mtp, const void** out_head, int* out_head_type, int64_t* out_n_vocab,
                                  const int32_t** out_dvocab);
+// Exposes the full target output head (ignoring any MTP subset draft_vocab) for full-vocab DFlash2.
+int tk_qwen4exp_p4_mtp_full_head_info(void* mtp, const void** out_head, int* out_head_type, int64_t* out_n_vocab);
 int tk_qwen4exp_p4_mtp_embed_buf(void* mtp, const int32_t* tok, int T, float* dst, void* stream);
 typedef void (*tk_qwen4exp_dflash_tap_fn)(int64_t layer, const float* mixed_tb, int tb, int n, void* stream);
 typedef void (*tk_qwen4exp_dflash_ver_run_fn)(const float* r_base);

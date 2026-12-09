@@ -2949,6 +2949,39 @@ tk_status tk_q36_dflash_gemm_f16(tk_ctx* ctx, const float* x_f32, uint16_t* x_f1
     TK_TRY_END(ctx);
 }
 
+tk_status tk_q36_dflash_quant_head_q2(tk_ctx* ctx, const void* src, int32_t src_type, void* dst_q2, int32_t n_in,
+                                      int32_t n_out, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::quant_head_q2(src, src_type, dst_q2, n_in, n_out, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_quant_head_q2");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_gemv_q2_head(tk_ctx* ctx, const void* w_q2, const void* x_q8, float* y, int32_t n_in,
+                                     int32_t n_out, int32_t ncols, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::gemv_q2_head(w_q2, x_q8, y, n_in, n_out, ncols, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_gemv_q2_head");
+    TK_TRY_END(ctx);
+}
+
+int32_t tk_q36_dflash_gemv_kq_multi(tk_ctx* ctx, int32_t ggml_type, const void* w, const void* x_q8, float* y,
+                                    int32_t n_in, int32_t n_out, int32_t ncols, tk_stream stream) TK_NOEXCEPT {
+    (void) ctx;
+    return talus::q36::dflash::gemv_kq_multi(ggml_type, w, x_q8, y, n_in, n_out, ncols, stream);
+}
+
+tk_status tk_q36_dflash_top16_batched(tk_ctx* ctx, const float* logits, int32_t nv, int32_t ng, int32_t b1,
+                                      const int32_t* map, const void* exact_head, int32_t exact_head_type,
+                                      const void* x_q8, int32_t n_in, int32_t* cand, float* unary, float* scratch_v,
+                                      int32_t* scratch_i, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::top16_batched(logits, nv, ng, b1, map, exact_head, exact_head_type, x_q8, n_in, cand, unary,
+                                      scratch_v, scratch_i, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_top16_batched");
+    TK_TRY_END(ctx);
+}
+
 bool tk_q36_mmvq_supported(int32_t ggml_type) TK_NOEXCEPT {
     return strata::kernels::native_mmvq_supported(ggml_type);
 }

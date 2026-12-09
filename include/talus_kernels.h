@@ -2636,6 +2636,53 @@ tk_status tk_q36_dflash_gemm_f16(
     float beta,
     tk_stream stream) TK_NOEXCEPT;
 
+tk_status tk_q36_dflash_quant_head_q2(
+    tk_ctx* ctx,
+    const void* src,
+    int32_t src_type,
+    void* dst_q2,
+    int32_t n_in,
+    int32_t n_out,
+    tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_q36_dflash_gemv_q2_head(
+    tk_ctx* ctx,
+    const void* w_q2,
+    const void* x_q8,
+    float* y,
+    int32_t n_in,
+    int32_t n_out,
+    int32_t ncols,
+    tk_stream stream) TK_NOEXCEPT;
+
+int32_t tk_q36_dflash_gemv_kq_multi(
+    tk_ctx* ctx,
+    int32_t ggml_type,
+    const void* w,
+    const void* x_q8,
+    float* y,
+    int32_t n_in,
+    int32_t n_out,
+    int32_t ncols,
+    tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_q36_dflash_top16_batched(
+    tk_ctx* ctx,
+    const float* logits,
+    int32_t nv,
+    int32_t ng,
+    int32_t b1,
+    const int32_t* map,
+    const void* exact_head,
+    int32_t exact_head_type,
+    const void* x_q8,
+    int32_t n_in,
+    int32_t* cand,
+    float* unary,
+    float* scratch_v,
+    int32_t* scratch_i,
+    tk_stream stream) TK_NOEXCEPT;
+
 /* Additional q36 Engine / Prefill / MoE / Embedding Helpers */
 bool tk_q36_mmvq_supported(int32_t ggml_type) TK_NOEXCEPT;
 bool tk_q36_q8_0_pack_should(int32_t ggml_type, int32_t n_in, int32_t n_out) TK_NOEXCEPT;

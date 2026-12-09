@@ -399,6 +399,15 @@ struct Qwen4expP4Access {
         }
         return -1;
     }
+    static int mtp_full_head_info(MtpDrafter& m, const void** out_head, int* out_head_type, int64_t* out_n_vocab) {
+        if (m.head_ != nullptr) {
+            *out_head = m.head_->weights();
+            *out_head_type = m.head_->type();
+            *out_n_vocab = m.n_vocab_;
+            return 0;
+        }
+        return -1;
+    }
     static int mtp_embed_buf(MtpDrafter& m, const int32_t* tok, int T, float* dst, cudaStream_t cs) {
         if (const NativeEmbed* ne = native_embed()) {
             ne->gather_dev(tok, T, dst, cs);
@@ -1064,6 +1073,12 @@ extern "C" int tk_qwen4exp_p4_mtp_head_info(void* mtp, const void** out_head, in
     if (!mtp || !out_head || !out_head_type || !out_n_vocab || !out_dvocab) return -1;
     auto& m = *(strata::core::MtpDrafter*) mtp;
     return Qwen4expP4Access::mtp_head_info(m, out_head, out_head_type, out_n_vocab, out_dvocab);
+}
+extern "C" int tk_qwen4exp_p4_mtp_full_head_info(void* mtp, const void** out_head, int* out_head_type,
+                                                 int64_t* out_n_vocab) {
+    if (!mtp || !out_head || !out_head_type || !out_n_vocab) return -1;
+    auto& m = *(strata::core::MtpDrafter*) mtp;
+    return Qwen4expP4Access::mtp_full_head_info(m, out_head, out_head_type, out_n_vocab);
 }
 extern "C" int tk_qwen4exp_p4_mtp_embed_buf(void* mtp, const int32_t* tok, int T, float* dst, void* stream) {
     if (!mtp || !tok || !dst || T <= 0) return -1;
