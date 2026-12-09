@@ -2003,6 +2003,7 @@ p2_ffi_table! {
     gr_write: fn(Mf, Ef, Ef, i64, i64, Vp);
     gr_write_norm_rs: fn(Mf, Ef, Ef, i64, Ef, f32, Mf, Mh, i64, Vp, Mh, i64);
     moe_write_norm_rs: fn(Ef, Ei, Ef, Ef, Ef, Mf, Ef, i64, Ef, f32, Mf, Mh, i64, Vp, Mh, i64);
+    moe16_write_norm_rs: fn(*const u16, Ei, Ef, Ef, Ef, Mh, Ef, i64, Ef, f32, Mf, Mh, i64, i32, Vp, Mh, i64);
     gr_write_cvec_norm_rs: fn(Mf, Ef, Ef, i64, Ef, Ef, *const c_int, i32, Ef, f32, Mf, Mh, i64, Vp, Mh, i64);
     gr16_broadcast: fn(Ef, Mh, i64, i32, Vp);
     gr16_norm_rs: fn(Eh, Ef, f32, Mf, Mh, i64, i32, Vp, Mh, i64);

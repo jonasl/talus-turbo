@@ -917,9 +917,58 @@ bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t 
     return strata_pf_gemm_f16_ld(X, K, W, K, Y, T, N, K, ldy, beta, stream);
 }
 
+__global__ void __launch_bounds__(128)
+    kernel_bf16_dot1(const uint16_t* __restrict__ X, int ldx, const uint16_t* __restrict__ W,
+                     float* __restrict__ Y, int T, int K, int accumulate) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int t = (int) blockIdx.x * 4 + wave;
+    if (t >= T) return;
+    const uint16_t* xr = X + (size_t) t * ldx;
+    float acc = 0.0f;
+    if ((K & 7) == 0 && ((reinterpret_cast<uintptr_t>(xr) | reinterpret_cast<uintptr_t>(W)) & 15) == 0) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(xr);
+        const uint4* w4 = reinterpret_cast<const uint4*>(W);
+        const int n4 = K >> 3;
+        for (int i = lane; i < n4; i += 32) {
+            const uint4 xv = x4[i], wv = w4[i];
+            const uint32_t xa[4] = {xv.x, xv.y, xv.z, xv.w};
+            const uint32_t wa[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float x0 = __uint_as_float((xa[j] & 0xFFFFu) << 16);
+                const float x1 = __uint_as_float(xa[j] & 0xFFFF0000u);
+                const float w0 = __uint_as_float((wa[j] & 0xFFFFu) << 16);
+                const float w1 = __uint_as_float(wa[j] & 0xFFFF0000u);
+                acc = fmaf(x0, w0, acc);
+                acc = fmaf(x1, w1, acc);
+            }
+        }
+    } else {
+        for (int i = lane; i < K; i += 32) {
+            const float xv = __uint_as_float((uint32_t) xr[i] << 16);
+            const float wv = __uint_as_float((uint32_t) W[i] << 16);
+            acc = fmaf(xv, wv, acc);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o, 32);
+    if (lane == 0) Y[t] = accumulate ? (Y[t] + acc) : acc;
+}
+
+bool strata_pf_bf16_dot1(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t K,
+                         float beta, void* stream) {
+    if (!X || !W || !Y || T <= 0 || K <= 0 || (beta != 0.0f && beta != 1.0f)) return false;
+    if (ldx <= 0) ldx = K;
+    const unsigned grid = (unsigned) ((T + 3) >> 2);
+    kernel_bf16_dot1<<<grid, 128, 0, static_cast<hipStream_t>(stream)>>>(
+        X, (int) ldx, W, Y, (int) T, (int) K, beta == 1.0f ? 1 : 0);
+    return hipGetLastError() == hipSuccess;
+}
+
 bool strata_pf_gemm_q8_ld(const uint16_t* X, int64_t ldx, const void* Wq8, float* Y, int64_t T, int64_t N, int64_t K,
                           int64_t ldy, float beta, void* stream) {
-    if (!X || !Wq8 || !Y || T < 64 || N < 1024 || K % 64 != 0 || (reinterpret_cast<uintptr_t>(Wq8) & 3) != 0) return false;
+    if (!X || !Wq8 || !Y || T < 16 || N < 512 || K % 64 != 0 || (reinterpret_cast<uintptr_t>(Wq8) & 3) != 0) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
     if (ldy <= 0) ldy = N;
     if (ldx < K || ldx % 8 != 0 || ldx > (1LL << 30) || ldy < N || T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
@@ -934,7 +983,7 @@ bool strata_pf_gemm_q8_ld(const uint16_t* X, int64_t ldx, const void* Wq8, float
 
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream) {
-    if (!X || !W || !Y || T < 64 || N < 512 || K % pfg::BK != 0 || K < pfg::BK) return false;
+    if (!X || !W || !Y || T < 16 || N < 512 || K % pfg::BK != 0 || K < pfg::BK) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
     if (ldy <= 0) ldy = N;
     if (ldx < K || ldw < K || ldx % 8 != 0 || ldw % 8 != 0 || ldx > (1LL << 30) || ldw > (1LL << 30)) return false;
@@ -945,7 +994,7 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
     // STRATA_PF_BK64=0: the BK 32 kernel for the wide shapes too (the A/B; the same bits)
     static const bool bk64 = [] { const char* v = std::getenv("STRATA_PF_BK64"); return !v || v[0] != '0'; }();
-    if (N >= 1024 && bk64 && K % 64 == 0) {
+    if (N >= 512 && bk64 && K % 64 == 0) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
         pfg::kernel_bk64<<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
                                               (int) ldy, acc, (int) ldx, (int) ldw);
@@ -967,6 +1016,9 @@ bool strata_pf_gemm_f16(const uint16_t*, const uint16_t*, float*, int64_t, int64
     return false;
 }
 bool strata_pf_gemm_q8_ld(const uint16_t*, int64_t, const void*, float*, int64_t, int64_t, int64_t, int64_t, float, void*) {
+    return false;
+}
+bool strata_pf_bf16_dot1(const uint16_t*, int64_t, const uint16_t*, float*, int64_t, int64_t, float, void*) {
     return false;
 }
 bool strata_pf_gemm_f16_ld(const uint16_t*, int64_t, const uint16_t*, int64_t, float*, int64_t, int64_t, int64_t,

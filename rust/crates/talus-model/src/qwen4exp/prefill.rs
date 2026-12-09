@@ -2329,7 +2329,25 @@ unsafe fn run_chunks(
             if l == 1 && ple_on {
                 r16_narrow(t_n);
             }
+            let prune_final_ffn = if l == n_layers - 1
+                && le == n_layers
+                && dump_dir.is_none()
+                && !crate::qwen4exp::dflash::is_tap_layer(l)
+                && crate::qwen4exp::dflash::in_solo_prefill()
+                && (crate::qwen4exp::dflash::is_dflash_only()
+                    || (pos0 + n >= 1024 && crate::qwen4exp::dflash::solo_handles_prompt(pos0 + n)))
+                && std::env::var("TALUS_PRUNE_FINAL_FFN").map_or(true, |v| v != "0")
+            {
+                let mut fcv = TkP2Cvec::default();
+                (f.cvec_info)(l, &mut fcv);
+                fcv.covers == 0
+            } else {
+                false
+            };
             for half in 0..2 {
+                if half == 1 && prune_final_ffn {
+                    break;
+                }
                 // ---- the hyper-connection read of this half
                 let (sn, sd, su, si): (&'static str, &'static str, &'static str, &'static str) =
                     if half == 0 {
@@ -2470,7 +2488,7 @@ unsafe fn run_chunks(
                     && wu.ne0 == lr
                     && wu.ne1 == d
                 {
-                    let upmix_mixed = if half == 0 && !crate::qwen4exp::dflash::is_active() {
+                    let upmix_mixed = if half == 0 && !crate::qwen4exp::dflash::is_tap_layer(l) {
                         std::ptr::null_mut()
                     } else {
                         m.mixed
@@ -2601,6 +2619,7 @@ unsafe fn run_chunks(
                     crate::qwen4exp::dflash::tap_prefill(l, m.mixed, t_n, cs);
                 }
                 let mut fold_pending = false;
+                let mut fold16_pending = false;
                 if half == 0 && !is_qsa(l) {
                     // ======================= GDN =======================
                     let wqkv = host.weight(&f, m.wt, l, "attn_qkv.weight")?;
@@ -3924,7 +3943,13 @@ unsafe fn run_chunks(
                         && row_sd.is_null()
                         && dump_dir.is_none()
                         && (m.dm as usize | m.shared as usize) & 15 == 0;
-                    if !fold_pending {
+                    fold16_pending = e.moe_fold
+                        && dm16_used
+                        && hc16
+                        && row_sd.is_null()
+                        && dump_dir.is_none()
+                        && (m.dm as usize | m.shared as usize) & 15 == 0;
+                    if !fold_pending && !fold16_pending {
                         if dm16_used {
                             (f.moe_combine16)(
                                 m.dm.cast(),
@@ -3991,7 +4016,37 @@ unsafe fn run_chunks(
                         std::ptr::null(),
                     );
                 }
+                if fold16_pending && (wnn.is_none() || cv_fused || !hc16) {
+                    fold16_pending = false;
+                    (f.moe_combine16)(m.dm.cast(), m.slot_dev, m.w, m.shared, m.sg, m.bo, t_n, cs);
+                }
                 match wnn {
+                    Some(wnn) if fold16_pending => {
+                        static SAID_FOLD16: AtomicBool = AtomicBool::new(false);
+                        if !SAID_FOLD16.swap(true, Ordering::Relaxed) {
+                            eprintln!("talus: prompt MoE16 combine + HC16 write in one launch");
+                        }
+                        (f.moe16_write_norm_rs)(
+                            m.dm.cast(),
+                            m.slot_dev,
+                            m.w,
+                            m.shared,
+                            m.sg,
+                            r16,
+                            m.inj,
+                            hc,
+                            wnn.data.cast(),
+                            eps,
+                            m.grs,
+                            m.xn16,
+                            t_n,
+                            h16,
+                            cs,
+                            m.xn16_lo,
+                            ldx,
+                        );
+                        normed = true;
+                    }
                     Some(wnn) if fold_pending => {
                         static SAID_FOLD: AtomicBool = AtomicBool::new(false);
                         if !SAID_FOLD.swap(true, Ordering::Relaxed) {
@@ -4107,7 +4162,23 @@ unsafe fn run_chunks(
         );
         c.pt.mark(PF_START, cs);
         // TALUS_FN_HC_BF16: the chunk's final R as FP32 for whatever reads it after the layers (on_chunk, the C++ side)
-        r16_widen(t_n);
+        let skip_final_widen = if le == n_layers
+            && dump_dir.is_none()
+            && !crate::qwen4exp::dflash::is_tap_layer(n_layers - 1)
+            && crate::qwen4exp::dflash::in_solo_prefill()
+            && (crate::qwen4exp::dflash::is_dflash_only()
+                || (pos0 + n >= 1024 && crate::qwen4exp::dflash::solo_handles_prompt(pos0 + n)))
+            && std::env::var("TALUS_PRUNE_FINAL_FFN").map_or(true, |v| v != "0")
+        {
+            let mut fcv = TkP2Cvec::default();
+            (f.cvec_info)(n_layers - 1, &mut fcv);
+            fcv.covers == 0
+        } else {
+            false
+        };
+        if !skip_final_widen {
+            r16_widen(t_n);
+        }
         if m.has_on_chunk != 0 {
             let toc = Instant::now();
             if (f.stream_sync)(cs) == 0 {

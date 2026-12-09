@@ -544,6 +544,13 @@ void tk_qwen4exp_p2_moe_combine16(const uint16_t* d16, const int32_t* slot, cons
                                   const float* sg, float* bo, int64_t t, void* stream) {
     pf::moe_combine16(d16, slot, w, shared, sg, bo, t, stream);
 }
+void tk_qwen4exp_p2_moe16_write_norm_rs(const uint16_t* d16, const int32_t* slot, const float* w, const float* shared,
+                                        const float* sg, uint16_t* r, const float* inj, int64_t inj_ld,
+                                        const float* w_next, float eps, float* rs, uint16_t* xn16, int64_t t, int fmt,
+                                        void* stream, uint16_t* xn16_lo, int64_t ldx) {
+    pf::moe16_write_norm_rs(d16, slot, w, shared, sg, r, inj, inj_ld, w_next, eps, rs, xn16, t, fmt, stream, xn16_lo,
+                            ldx);
+}
 int tk_qwen4exp_p2_expert_fmt(int64_t layer, tk_qwen4exp_p2_expert_fmt_t* out) {
     *out = tk_qwen4exp_p2_expert_fmt_t{};
     const sk::cpu::ExpertLayout& lay = sk::cpu::expert_layout();

@@ -699,6 +699,10 @@ tk_status run_bf16_gemm(
     }
 #endif
 #ifdef STRATA_USE_HIP
+    if (N == 1 && ldy == 1 && !state.f16_io && (beta == 0.0f || beta == 1.0f) &&
+        strata_pf_bf16_dot1(X, ldx, W, Y, T, K, beta, stream)) {
+        return TK_OK;
+    }
     static const bool wmma_on = [] {
         const char* v = std::getenv("STRATA_WMMA_GEMM");
         return v && v[0] != 0 && v[0] != '0';
@@ -910,7 +914,24 @@ tk_status run_native_gemm(
         const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T");
         return v ? static_cast<int64_t>(std::atoll(v)) : int64_t(0);
     }();
-    if (pad_on && pf_on && T >= pf_min_t && T >= 64 && N >= 512 && (K % 32) == 0 &&
+    static const bool q8g_on = [] {
+        const char* v = std::getenv("TALUS_PF_Q8G");
+        return !v || v[0] != '0';
+    }();
+    static const int64_t q8g_max_t = [] {
+        const char* v = std::getenv("TALUS_PF_Q8G_MAX_T");
+        return v ? static_cast<int64_t>(std::atoll(v)) : int64_t(384);
+    }();
+    static const bool bk64_on = [] {
+        const char* v = std::getenv("STRATA_PF_BK64");
+        return !v || v[0] != '0';
+    }();
+    if (q8g_on && bk64_on && pad_on && pf_on && ggml_type == 8 && T >= pf_min_t && T >= 16 && T <= q8g_max_t &&
+        N >= 512 && (K % 64) == 0 && N * (K + 64) <= state.dequant_scratch_elems &&
+        strata_pf_gemm_q8_ld(X, ldx > 0 ? ldx : K, W_blocks, Y, T, N, K, ldy, beta, stream)) {
+        return TK_OK;
+    }
+    if (pad_on && pf_on && T >= pf_min_t && T >= 16 && N >= 512 && (K % 32) == 0 &&
         N * (K + 64) <= state.dequant_scratch_elems) {
         const int64_t ldw = K + 64;
         if (strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, state.dequant_scratch, stream) &&

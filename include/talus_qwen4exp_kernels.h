@@ -1945,6 +1945,10 @@ void tk_qwen4exp_p2_moe_combine(const float* d, const int32_t* slot, const float
    16-byte aligned */
 void tk_qwen4exp_p2_moe_combine16(const uint16_t* d16, const int32_t* slot, const float* w, const float* shared,
                                   const float* sg, float* bo, int64_t t, void* stream);
+void tk_qwen4exp_p2_moe16_write_norm_rs(const uint16_t* d16, const int32_t* slot, const float* w, const float* shared,
+                                        const float* sg, uint16_t* r, const float* inj, int64_t inj_ld,
+                                        const float* w_next, float eps, float* rs, uint16_t* xn16, int64_t t, int fmt,
+                                        void* stream, uint16_t* xn16_lo, int64_t ldx);
 int tk_qwen4exp_p2_fused_dm_f16_used(void);
 int tk_qwen4exp_p2_expert_fmt(int64_t layer, tk_qwen4exp_p2_expert_fmt_t* out);
 int tk_qwen4exp_p2_fused_native_supported(int32_t gu_type, int32_t d_type);

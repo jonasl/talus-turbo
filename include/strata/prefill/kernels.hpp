@@ -116,6 +116,9 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 void moe_write_norm_rs(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* R,
                        const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
                        void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0);
+void moe16_write_norm_rs(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg,
+                         uint16_t* R, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs,
+                         uint16_t* xn16, int64_t T, int fmt, void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0);
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd = nullptr);
 /// moe_combine with the expert rows as FP16, 2,560 halves a row (fused::dm_f16_used(), STRATA_PF_DM16); shared and
