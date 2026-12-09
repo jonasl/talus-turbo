@@ -3232,6 +3232,9 @@ pub fn run_cli(cfg: &CliConfig) -> i32 {
         );
         // E6: talus-server sends json_schema= GEN keys only to engines that advertise this
         println!("INFO grammar=json_schema");
+        if let Some(mib) = talus_mem::probe::process_footprint_mib() {
+            println!("INFO footprint_mib={mib}");
+        }
         let _ = io::stdout().flush();
         return serve_stdio(&mut backend);
     }

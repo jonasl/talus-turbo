@@ -523,6 +523,10 @@ pub fn run(argv: &[String]) -> i32 {
     }
     let _ = eng.reset();
     let mut be = GlmBackend::new(eng, c);
+    if let Some(mib) = talus_mem::probe::process_footprint_mib() {
+        println!("INFO footprint_mib={mib}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
     talus_sched::serve_stdio(&mut be)
 }
 

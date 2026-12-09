@@ -4187,6 +4187,15 @@ const RESTART_BACKOFF: [Duration; 3] = [
 ];
 /// Extra host `MemAvailable` headroom (MiB) required before restarting after a memory-pressure exit.
 const MEMORY_PRESSURE_MARGIN_MIB: u64 = 2048;
+/// Require at least this much `MemAvailable` (MiB) at `READY` before trusting a `MemAvailable` delta as a clean
+/// engine footprint (below this, host memory pressure was active during startup).
+const MIN_CLEAN_AFTER_AVAIL_MIB: u64 = 10_240;
+/// Periodic re-log interval while `supervise()` is waiting on `MemAvailable` recovery.
+const PRESSURE_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(300);
+/// Minimum interval between change-triggered pressure-wait log lines.
+const PRESSURE_WAIT_LOG_MIN_GAP: Duration = Duration::from_secs(30);
+/// Minimum `MemAvailable` delta (MiB) to log an early progress update while waiting to restart.
+const PRESSURE_WAIT_LOG_DELTA_MIB: u64 = 1024;
 /// Longest wait for a dying engine to finish exiting (its GPU memory is torn down before it can be waited for).
 const EXIT_WAIT: Duration = Duration::from_secs(60);
 /// Stderr lines kept for a crash report.
@@ -4196,6 +4205,34 @@ fn host_mem_available_mib() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let (avail_kib, _) = crate::control::parse_meminfo(&text)?;
     Some(avail_kib / 1024)
+}
+
+fn host_mem_total_mib() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let (_, total_kib) = crate::control::parse_meminfo(&text)?;
+    Some(total_kib / 1024)
+}
+
+fn parse_info_footprint_mib(info: &HashMap<String, String>) -> Option<u64> {
+    info.get("footprint_mib")?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&m| m > 0)
+}
+
+/// Cap a restart `MemAvailable` threshold below what is physically achievable on the host:
+/// an idle Linux box keeps OS, kernel, and server overhead out of `MemAvailable`, so requiring
+/// >85% of `MemTotal` (or leaving less than `MEMORY_PRESSURE_MARGIN_MIB` of OS headroom) can deadlock.
+fn cap_required_avail_mib(req: u64, floor_min: u64, host_total_mib: Option<u64>) -> u64 {
+    let Some(total) = host_total_mib.filter(|&t| t > 0) else {
+        return req;
+    };
+    let ceiling = (total * 85 / 100)
+        .min(total.saturating_sub(MEMORY_PRESSURE_MARGIN_MIB))
+        .max(floor_min)
+        .min(total);
+    req.min(ceiling)
 }
 
 /// Strix Halo (`gfx1151`) has 8 MEC hardware compute queues shared across all
@@ -4309,12 +4346,14 @@ struct CrashState {
     last_crash: Option<String>,
     /// Host `MemAvailable` (MiB) sampled right before the most recent engine start.
     last_start_avail_mib: Option<u64>,
-    /// Host `MemAvailable` drop (MiB) observed across a successful load (footprint proxy on unified memory).
+    /// Engine self-reported host-backed footprint (MiB) from `INFO footprint_mib=...`.
+    reported_footprint_mib: Option<u64>,
+    /// Host `MemAvailable` drop (MiB) observed across a clean load (fallback when `INFO footprint_mib=` is absent).
     measured_footprint_mib: Option<u64>,
     /// When the last crash was a memory-pressure exit, gate automatic restarts until `MemAvailable` reaches this (MiB).
     min_avail_mib: Option<u64>,
-    /// Suppress repeated log lines while waiting for host memory to recover.
-    pressure_wait_logged: bool,
+    /// Timestamp and `MemAvailable` (MiB) of the last wait message while waiting for host memory to recover.
+    pressure_wait_last_log: Option<(Instant, u64)>,
 }
 
 impl CrashState {
@@ -4322,30 +4361,74 @@ impl CrashState {
         RESTART_BACKOFF[self.restarts.len().min(RESTART_BACKOFF.len() - 1)]
     }
 
-    fn required_avail_mib(&self, crash_avail_mib: u64, limit_mib: u64, pre_ready: bool) -> u64 {
+    fn effective_footprint_mib(&self) -> Option<u64> {
+        self.reported_footprint_mib.or(self.measured_footprint_mib)
+    }
+
+    fn required_avail_mib_with_total(
+        &self,
+        crash_avail_mib: u64,
+        limit_mib: u64,
+        pre_ready: bool,
+        host_total_mib: Option<u64>,
+    ) -> u64 {
+        let floor_min = limit_mib.saturating_add(MEMORY_PRESSURE_MARGIN_MIB);
         let from_last_start = self.last_start_avail_mib.map(|start| {
             start
                 .saturating_add(limit_mib.saturating_sub(crash_avail_mib))
                 .saturating_add(MEMORY_PRESSURE_MARGIN_MIB)
         });
-        let from_footprint = self.measured_footprint_mib.map(|fp| {
-            fp.saturating_add(limit_mib)
-                .saturating_add(MEMORY_PRESSURE_MARGIN_MIB)
-        });
-        let floor_min = limit_mib.saturating_add(MEMORY_PRESSURE_MARGIN_MIB);
-        match (pre_ready, from_footprint) {
-            (false, Some(fp_need)) => fp_need.max(floor_min),
-            _ => from_last_start
-                .into_iter()
-                .chain(from_footprint)
-                .fold(floor_min, u64::max),
-        }
+        let from_footprint = self
+            .effective_footprint_mib()
+            .map(|fp| fp.saturating_add(floor_min));
+        let raw = if self.reported_footprint_mib.is_some() {
+            from_footprint.unwrap_or(floor_min).max(floor_min)
+        } else {
+            match (pre_ready, from_footprint) {
+                (false, Some(fp_need)) => fp_need.max(floor_min),
+                _ => from_last_start
+                    .into_iter()
+                    .chain(from_footprint)
+                    .fold(floor_min, u64::max),
+            }
+        };
+        cap_required_avail_mib(raw, floor_min, host_total_mib)
     }
 
-    fn record_memory_pressure(&mut self, crash_avail_mib: u64, limit_mib: u64, pre_ready: bool) {
-        let req = self.required_avail_mib(crash_avail_mib, limit_mib, pre_ready);
-        self.min_avail_mib = Some(self.min_avail_mib.unwrap_or(0).max(req));
-        self.pressure_wait_logged = false;
+    fn record_memory_pressure_with_total(
+        &mut self,
+        crash_avail_mib: u64,
+        limit_mib: u64,
+        pre_ready: bool,
+        host_total_mib: Option<u64>,
+    ) {
+        let floor_min = limit_mib.saturating_add(MEMORY_PRESSURE_MARGIN_MIB);
+        let req = self.required_avail_mib_with_total(
+            crash_avail_mib,
+            limit_mib,
+            pre_ready,
+            host_total_mib,
+        );
+        let next = self.min_avail_mib.unwrap_or(0).max(req);
+        self.min_avail_mib = Some(cap_required_avail_mib(next, floor_min, host_total_mib));
+        self.pressure_wait_last_log = None;
+    }
+
+    fn should_log_pressure_wait(&mut self, avail_mib: u64) -> bool {
+        let now = Instant::now();
+        let emit = match self.pressure_wait_last_log {
+            None => true,
+            Some((last_at, last_avail)) => {
+                let elapsed = now.saturating_duration_since(last_at);
+                elapsed >= PRESSURE_WAIT_LOG_INTERVAL
+                    || (elapsed >= PRESSURE_WAIT_LOG_MIN_GAP
+                        && avail_mib.abs_diff(last_avail) >= PRESSURE_WAIT_LOG_DELTA_MIB)
+            }
+        };
+        if emit {
+            self.pressure_wait_last_log = Some((now, avail_mib));
+        }
+        emit
     }
 
     /// Crash-loop cap: with MAX_RESTARTS automatic restarts already used within RESTART_WINDOW, the engine stays down.
@@ -4572,12 +4655,19 @@ impl StdioSubprocessEngine {
             &vision,
         )?;
         let after_avail = host_mem_available_mib();
-        let measured_footprint_mib = start_avail
-            .zip(after_avail)
-            .map(|(before, after)| before.saturating_sub(after))
-            .filter(|&delta| delta >= 512);
+        let reported_footprint_mib = parse_info_footprint_mib(&ready.info);
+        let measured_footprint_mib = if reported_footprint_mib.is_none() {
+            start_avail
+                .zip(after_avail)
+                .filter(|&(_, after)| after >= MIN_CLEAN_AFTER_AVAIL_MIB)
+                .map(|(before, after)| before.saturating_sub(after))
+                .filter(|&delta| delta >= 512)
+        } else {
+            None
+        };
         let crash = CrashState {
             last_start_avail_mib: start_avail,
+            reported_footprint_mib,
             measured_footprint_mib,
             ..Default::default()
         };
@@ -4875,7 +4965,8 @@ impl StdioSubprocessEngine {
                         ready.max_context, ready.stop_token, self.max_context, self.stop_token
                     )));
                 }
-                Ok(handle)
+                let reported_fp = parse_info_footprint_mib(&ready.info);
+                Ok((handle, reported_fp))
             });
             {
                 let after_avail = if started.is_ok() {
@@ -4890,13 +4981,19 @@ impl StdioSubprocessEngine {
                 };
                 let mut c = self.crash.lock().unwrap();
                 c.restarting = false;
-                if started.is_ok() {
+                if let Ok((_, reported_fp)) = &started {
                     c.min_avail_mib = None;
-                    c.pressure_wait_logged = false;
-                    if let (Some(before), Some(after)) = (start_avail, after_avail) {
-                        let delta = before.saturating_sub(after);
-                        if delta >= 512 {
-                            c.measured_footprint_mib = Some(delta);
+                    c.pressure_wait_last_log = None;
+                    if let Some(fp) = *reported_fp {
+                        c.reported_footprint_mib = Some(fp);
+                    } else if c.measured_footprint_mib.is_none() {
+                        if let (Some(before), Some(after)) = (start_avail, after_avail) {
+                            if after >= MIN_CLEAN_AFTER_AVAIL_MIB {
+                                let delta = before.saturating_sub(after);
+                                if delta >= 512 {
+                                    c.measured_footprint_mib = Some(delta);
+                                }
+                            }
                         }
                     }
                 } else if let (true, Err(e)) = (was_restart, started.as_ref()) {
@@ -4906,12 +5003,17 @@ impl StdioSubprocessEngine {
                     c.pending_restart = true;
                     c.crashed_at = Some(Instant::now());
                     if let Some((avail, limit)) = parse_memory_pressure_crash(&tail) {
-                        c.record_memory_pressure(avail, limit, true);
+                        c.record_memory_pressure_with_total(
+                            avail,
+                            limit,
+                            true,
+                            host_mem_total_mib(),
+                        );
                     }
                     let _ = c.trip_if_over_cap();
                 }
             }
-            let handle = started?;
+            let (handle, _) = started?;
             self.install(slot, handle);
         }
         Ok(slot.as_mut().expect("installed above"))
@@ -4980,7 +5082,7 @@ impl StdioSubprocessEngine {
         c.crashed_at = Some(Instant::now());
         if status.code() == Some(3) {
             if let Some((avail, limit)) = parse_memory_pressure_crash(&tail) {
-                c.record_memory_pressure(avail, limit, false);
+                c.record_memory_pressure_with_total(avail, limit, false, host_mem_total_mib());
             }
         }
         let _ = c.trip_if_over_cap();
@@ -6410,7 +6512,7 @@ impl Engine for StdioSubprocessEngine {
         {
             let mut c = self.crash.lock().unwrap();
             c.min_avail_mib = None;
-            c.pressure_wait_logged = false;
+            c.pressure_wait_last_log = None;
             if c.down.take().is_some() {
                 eprintln!(
                     "[talus-server] engine was down after a crash loop; POST /load starts it again"
@@ -6439,13 +6541,20 @@ impl Engine for StdioSubprocessEngine {
                             .crashed_at
                             .is_none_or(|t| t.elapsed() >= RESTART_BACKOFF[2]);
                         if cooled {
-                            if let Some(avail) = host_mem_available_mib().filter(|&a| a >= need) {
-                                eprintln!(
-                                    "[talus-server] host MemAvailable recovered to {avail} MiB (>= {need} MiB); clearing memory-pressure down state to restart"
-                                );
-                                c.down = None;
-                                c.restarts.clear();
-                                c.pending_restart = true;
+                            if let Some(avail) = host_mem_available_mib() {
+                                if avail >= need {
+                                    eprintln!(
+                                        "[talus-server] host MemAvailable recovered to {avail} MiB (>= {need} MiB); clearing memory-pressure down state to restart"
+                                    );
+                                    c.down = None;
+                                    c.restarts.clear();
+                                    c.pending_restart = true;
+                                    c.pressure_wait_last_log = None;
+                                } else if c.should_log_pressure_wait(avail) {
+                                    eprintln!(
+                                        "[talus-server] engine down after crash loop; waiting for MemAvailable >= {need} MiB to auto-restart (now {avail} MiB)"
+                                    );
+                                }
                             }
                         }
                     }
@@ -6454,11 +6563,10 @@ impl Engine for StdioSubprocessEngine {
                     false
                 } else if let Some(need) = c.min_avail_mib {
                     if let Some(avail) = host_mem_available_mib().filter(|&a| a < need) {
-                        if !c.pressure_wait_logged {
+                        if c.should_log_pressure_wait(avail) {
                             eprintln!(
                                 "[talus-server] waiting for MemAvailable >= {need} MiB before restarting after memory-pressure exit (now {avail} MiB)"
                             );
-                            c.pressure_wait_logged = true;
                         }
                         false
                     } else {
@@ -7305,9 +7413,11 @@ mod vrow_tests {
 #[cfg(test)]
 mod crash_recovery_tests {
     use super::{
-        parse_memory_pressure_crash, CrashState, MEMORY_PRESSURE_MARGIN_MIB, RESTART_BACKOFF,
+        cap_required_avail_mib, parse_info_footprint_mib, parse_memory_pressure_crash, CrashState,
+        MEMORY_PRESSURE_MARGIN_MIB, PRESSURE_WAIT_LOG_INTERVAL, RESTART_BACKOFF,
     };
-    use std::time::Instant;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn parses_memory_pressure_exit_lines() {
@@ -7341,7 +7451,7 @@ mod crash_recovery_tests {
         c.last_start_avail_mib = Some(112_123);
         // Post-READY exit with a measured footprint uses the footprint estimate rather than
         // attributing an unrelated host memory spike to the engine.
-        c.record_memory_pressure(6514, 7936, false);
+        c.record_memory_pressure_with_total(6514, 7936, false, None);
         assert_eq!(
             c.min_avail_mib,
             Some(60_000 + 7936 + MEMORY_PRESSURE_MARGIN_MIB)
@@ -7351,18 +7461,74 @@ mod crash_recovery_tests {
         c.last_start_avail_mib = Some(71_000);
         // From footprint: 60000 + 7936 + 2048 = 69984.
         // From last start: 71000 + (7936 - 4456) + 2048 = 76528 (wins).
-        c.record_memory_pressure(4456, 7936, true);
+        c.record_memory_pressure_with_total(4456, 7936, true, None);
         assert_eq!(
             c.min_avail_mib,
             Some(71_000 + (7936 - 4456) + MEMORY_PRESSURE_MARGIN_MIB)
         );
         // Never shrinks below an earlier recorded requirement.
         c.last_start_avail_mib = Some(64_000);
-        c.record_memory_pressure(7500, 7936, true);
+        c.record_memory_pressure_with_total(7500, 7936, true, None);
         assert_eq!(
             c.min_avail_mib,
             Some(71_000 + (7936 - 4456) + MEMORY_PRESSURE_MARGIN_MIB)
         );
+    }
+
+    #[test]
+    fn reported_footprint_beats_external_spike_and_caps_at_host_total() {
+        let mut info = HashMap::new();
+        info.insert("footprint_mib".to_string(), "49392".to_string());
+        assert_eq!(parse_info_footprint_mib(&info), Some(49_392));
+        info.insert("footprint_mib".to_string(), "0".to_string());
+        assert_eq!(parse_info_footprint_mib(&info), None);
+
+        // Self-reported footprint prevents an external host spike during restart
+        // from poisoning the restart gate, even on pre-READY exits.
+        let mut c = CrashState {
+            reported_footprint_mib: Some(49_392),
+            measured_footprint_mib: Some(112_863),
+            last_start_avail_mib: Some(113_560),
+            ..Default::default()
+        };
+        c.record_memory_pressure_with_total(0, 7936, false, Some(128_084));
+        assert_eq!(
+            c.min_avail_mib,
+            Some(49_392 + 7936 + MEMORY_PRESSURE_MARGIN_MIB)
+        );
+        c.record_memory_pressure_with_total(0, 7936, true, Some(128_084));
+        assert_eq!(
+            c.min_avail_mib,
+            Some(49_392 + 7936 + MEMORY_PRESSURE_MARGIN_MIB)
+        );
+
+        // Without reported_footprint_mib, an unachievable MemAvailable gate
+        // (e.g. from pre-READY external spikes) is capped below host MemTotal.
+        let mut uncapped = CrashState {
+            last_start_avail_mib: Some(113_560),
+            ..Default::default()
+        };
+        uncapped.record_memory_pressure_with_total(0, 7936, true, Some(128_084));
+        let expected_cap =
+            cap_required_avail_mib(123_544, 7936 + MEMORY_PRESSURE_MARGIN_MIB, Some(128_084));
+        assert_eq!(expected_cap, 128_084 * 85 / 100);
+        assert_eq!(uncapped.min_avail_mib, Some(expected_cap));
+    }
+
+    #[test]
+    fn pressure_wait_logging_relogs_on_change_or_interval() {
+        let mut c = CrashState::default();
+        assert!(c.should_log_pressure_wait(36_229));
+        // Immediate repeat at similar MemAvailable is suppressed.
+        assert!(!c.should_log_pressure_wait(36_500));
+
+        // Large change after min gap triggers an update.
+        c.pressure_wait_last_log = Some((Instant::now() - Duration::from_secs(35), 36_229));
+        assert!(c.should_log_pressure_wait(112_000));
+
+        // Time-based refresh after interval triggers even if MemAvailable barely moved.
+        c.pressure_wait_last_log = Some((Instant::now() - PRESSURE_WAIT_LOG_INTERVAL, 112_000));
+        assert!(c.should_log_pressure_wait(112_050));
     }
 
     #[test]

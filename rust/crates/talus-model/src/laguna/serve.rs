@@ -892,12 +892,16 @@ pub fn serve_main(
     let v_len = K_VOCAB;
     let ctx = eng.max_ctx();
     let kv_str = if eng.is_kv_q8() { "q8" } else { "f16" };
+    let fp_str = talus_mem::probe::process_footprint_mib()
+        .map(|m| format!(" footprint_mib={m}"))
+        .unwrap_or_default();
     emit(&format!(
-        "INFO engine=talus model=laguna vocab={} ubatch={} kv={} load_s={:.1}",
+        "INFO engine=talus model=laguna vocab={} ubatch={} kv={} load_s={:.1}{}",
         v_len,
         eng.ubatch(),
         kv_str,
-        load_seconds
+        load_seconds,
+        fp_str
     ));
     emit(&format!("READY {ctx} stop"));
 

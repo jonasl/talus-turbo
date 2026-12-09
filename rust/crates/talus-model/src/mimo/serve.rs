@@ -237,8 +237,11 @@ pub fn serve_main(engine: &mut MimoEngine) -> Result<()> {
     let ctx = engine.config().max_seq_len;
     let ubatch = engine.config().ubatch.max(1);
     let kv_str = if engine.config().kv_q8 { "q8" } else { "f16" };
+    let fp_str = talus_mem::probe::process_footprint_mib()
+        .map(|m| format!(" footprint_mib={m}"))
+        .unwrap_or_default();
     emit(&format!(
-        "INFO engine=talus model=mimo vocab={v_len} ubatch={ubatch} kv={kv_str}"
+        "INFO engine=talus model=mimo vocab={v_len} ubatch={ubatch} kv={kv_str}{fp_str}"
     ));
     emit(&format!("READY {ctx} stop"));
 

@@ -22,6 +22,9 @@ void dflash_copy_session(void* src_mtp, void* dst_mtp);
 // AND IT IS PHASE 2, so hit rate is `h = 0` and the number it prints is slow on purpose
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
+#if defined(__linux__)
+#include <dirent.h>
+#endif
 #if defined(__linux__) && defined(STRATA_USE_HIP)
 #include <fcntl.h>
 #include <sys/syscall.h>
@@ -10508,12 +10511,112 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             const bool slot_prefill_on = o.batch > 0 && o.prefill_chunk > 0 && stages.empty() &&
                                          !o.prefill_head_alias && !kvg.on && !remote_opt && !peer.valid() &&
                                          !slot_borrows_cache;
+            int64_t footprint_mib = 0;
+#if defined(__linux__)
+            {
+                unsigned long long rss_kib = 0;
+                if (FILE* f = std::fopen("/proc/self/status", "r")) {
+                    char buf[256];
+                    while (std::fgets(buf, sizeof buf, f)) {
+                        if (std::strncmp(buf, "VmRSS:", 6) == 0) {
+                            rss_kib = std::strtoull(buf + 6, nullptr, 10);
+                            break;
+                        }
+                    }
+                    std::fclose(f);
+                }
+                auto parse_kib = [](const char* s) -> unsigned long long {
+                    char* end = nullptr;
+                    const unsigned long long v = std::strtoull(s, &end, 10);
+                    while (end && (*end == ' ' || *end == '\t')) ++end;
+                    if (!end || *end == '\0' || *end == '\n' || *end == 'B') return v / 1024;
+                    if (std::strncmp(end, "KiB", 3) == 0 || std::strncmp(end, "kB", 2) == 0) return v;
+                    if (std::strncmp(end, "MiB", 3) == 0) return v * 1024ULL;
+                    if (std::strncmp(end, "GiB", 3) == 0) return v * 1024ULL * 1024ULL;
+                    return 0;
+                };
+                std::map<unsigned long long, unsigned long long> gtt_by_client;
+                unsigned long long anon_gtt_kib = 0;
+                if (DIR* d = ::opendir("/proc/self/fdinfo")) {
+                    while (struct dirent* ent = ::readdir(d)) {
+                        if (ent->d_name[0] == '.') continue;
+                        std::string path = std::string("/proc/self/fdinfo/") + ent->d_name;
+                        FILE* f = std::fopen(path.c_str(), "r");
+                        if (!f) continue;
+                        bool is_amdgpu = false, has_cid = false, has_res = false;
+                        unsigned long long cid = 0, res_kib = 0, mem_kib = 0;
+                        char line[256];
+                        while (std::fgets(line, sizeof line, f)) {
+                            if (std::strncmp(line, "drm-driver:", 11) == 0) {
+                                const char* v = line + 11;
+                                while (*v == ' ' || *v == '\t') ++v;
+                                is_amdgpu = std::strncmp(v, "amdgpu", 6) == 0 && (v[6] == '\n' || v[6] == '\0' || v[6] == ' ');
+                                if (!is_amdgpu) break;
+                            } else if (std::strncmp(line, "drm-client-id:", 14) == 0) {
+                                cid = std::strtoull(line + 14, nullptr, 10);
+                                has_cid = true;
+                            } else if (std::strncmp(line, "drm-resident-gtt:", 17) == 0) {
+                                res_kib = parse_kib(line + 17);
+                                has_res = true;
+                            } else if (std::strncmp(line, "drm-memory-gtt:", 15) == 0) {
+                                mem_kib = parse_kib(line + 15);
+                            }
+                        }
+                        std::fclose(f);
+                        if (is_amdgpu) {
+                            const unsigned long long gtt = has_res ? res_kib : mem_kib;
+                            if (has_cid) gtt_by_client[cid] = std::max(gtt_by_client[cid], gtt);
+                            else anon_gtt_kib += gtt;
+                        }
+                    }
+                    ::closedir(d);
+                }
+                unsigned long long gtt_kib = anon_gtt_kib;
+                for (const auto& kv : gtt_by_client) gtt_kib += kv.second;
+                if (gtt_kib == 0) {
+                    const long pid = (long) ::getpid();
+                    if (DIR* nd = ::opendir("/sys/class/kfd/kfd/topology/nodes")) {
+                        while (struct dirent* ne = ::readdir(nd)) {
+                            if (ne->d_name[0] == '.') continue;
+                            std::string base = std::string("/sys/class/kfd/kfd/topology/nodes/") + ne->d_name;
+                            bool is_apu = false;
+                            if (FILE* pf = std::fopen((base + "/properties").c_str(), "r")) {
+                                char line[256];
+                                while (std::fgets(line, sizeof line, pf)) {
+                                    unsigned long long lm = 1;
+                                    if (std::sscanf(line, "local_mem_size %llu", &lm) == 1 && lm == 0) {
+                                        is_apu = true;
+                                        break;
+                                    }
+                                }
+                                std::fclose(pf);
+                            }
+                            if (!is_apu) continue;
+                            unsigned long long gpu_id = 0;
+                            if (FILE* gf = std::fopen((base + "/gpu_id").c_str(), "r")) {
+                                if (std::fscanf(gf, "%llu", &gpu_id) != 1) gpu_id = 0;
+                                std::fclose(gf);
+                            }
+                            if (gpu_id == 0) continue;
+                            std::string vp = "/sys/class/kfd/kfd/proc/" + std::to_string(pid) + "/vram_" + std::to_string(gpu_id);
+                            if (FILE* vf = std::fopen(vp.c_str(), "r")) {
+                                unsigned long long b = 0;
+                                if (std::fscanf(vf, "%llu", &b) == 1) gtt_kib += b >> 10;
+                                std::fclose(vf);
+                            }
+                        }
+                        ::closedir(nd);
+                    }
+                }
+                footprint_mib = (int64_t) ((rss_kib + gtt_kib) >> 10);
+            }
+#endif
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
-                        "tail_role_token=%lld vram_elastic=%d%s engine=" STRATA_VERSION "\n",
+                        "tail_role_token=%lld vram_elastic=%d%s%s engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
                                          ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
@@ -10526,6 +10629,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                         (long long) o.conversation_cache_min_free_mib, (long long) o.conversation_cache_min_tokens,
                         (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
+                        footprint_mib > 0 ? (" footprint_mib=" + std::to_string((long long) footprint_mib)).c_str() : "",
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                        " batch_groups=" + std::to_string(o.batch_groups) +

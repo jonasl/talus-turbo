@@ -769,3 +769,189 @@ impl HostMemProbe for MockMemProbe {
         })
     }
 }
+
+/// Parse `VmRSS:` from `/proc/<pid>/status` text in KiB.
+pub fn parse_proc_status_rss_kib(text: &str) -> Option<u64> {
+    text.lines()
+        .find(|l| l.starts_with("VmRSS:"))
+        .and_then(|l| l["VmRSS:".len()..].split_whitespace().next())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
+fn parse_drm_size_kib(raw: &str) -> Option<u64> {
+    let mut parts = raw.split_whitespace();
+    let val = parts.next()?.parse::<u64>().ok()?;
+    match parts.next() {
+        None => Some(val / 1024),
+        Some("B") => Some(val / 1024),
+        Some("KiB") | Some("kB") => Some(val),
+        Some("MiB") => Some(val.saturating_mul(1024)),
+        Some("GiB") => Some(val.saturating_mul(1024 * 1024)),
+        _ => None,
+    }
+}
+
+/// Parse `amdgpu` GTT usage (in KiB) from one `/proc/<pid>/fdinfo/<fd>` entry.
+/// Returns `Some((drm_client_id, gtt_kib))` when `drm-driver` is `amdgpu`.
+pub fn parse_amdgpu_fdinfo_gtt_kib(text: &str) -> Option<(Option<u64>, u64)> {
+    let mut is_amdgpu = false;
+    let mut client_id = None;
+    let mut resident_gtt = None;
+    let mut memory_gtt = None;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let val = rest.trim();
+        match key {
+            "drm-driver" => {
+                if val == "amdgpu" {
+                    is_amdgpu = true;
+                } else {
+                    return None;
+                }
+            }
+            "drm-client-id" => {
+                client_id = val.parse::<u64>().ok();
+            }
+            "drm-resident-gtt" => {
+                resident_gtt = parse_drm_size_kib(val);
+            }
+            "drm-memory-gtt" => {
+                memory_gtt = parse_drm_size_kib(val);
+            }
+            _ => {}
+        }
+    }
+    if !is_amdgpu {
+        return None;
+    }
+    Some((client_id, resident_gtt.or(memory_gtt).unwrap_or(0)))
+}
+
+fn kfd_apu_vram_kib(pid: u32, kfd_root: &Path) -> u64 {
+    let nodes_dir = kfd_root.join("topology").join("nodes");
+    let proc_dir = kfd_root.join("proc").join(pid.to_string());
+    let Ok(entries) = std::fs::read_dir(&nodes_dir) else {
+        return 0;
+    };
+    let mut total_bytes: u64 = 0;
+    for entry in entries.flatten() {
+        let node_path = entry.path();
+        let Ok(props) = std::fs::read_to_string(node_path.join("properties")) else {
+            continue;
+        };
+        let is_apu = props.lines().any(|l| {
+            let mut p = l.split_whitespace();
+            matches!((p.next(), p.next()), (Some("local_mem_size"), Some("0")))
+        });
+        if !is_apu {
+            continue;
+        }
+        let Ok(gpu_id) = std::fs::read_to_string(node_path.join("gpu_id")) else {
+            continue;
+        };
+        let gpu_id = gpu_id.trim();
+        if gpu_id.is_empty() || gpu_id == "0" {
+            continue;
+        }
+        if let Ok(vram) = std::fs::read_to_string(proc_dir.join(format!("vram_{gpu_id}"))) {
+            if let Ok(bytes) = vram.trim().parse::<u64>() {
+                total_bytes = total_bytes.saturating_add(bytes);
+            }
+        }
+    }
+    total_bytes / 1024
+}
+
+/// Measure this process's host-RAM-backed memory footprint in MiB (`VmRSS` + `amdgpu` GTT),
+/// deduplicated across DRM client handles on Linux. Returns `None` if unavailable or zero.
+pub fn process_footprint_mib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let rss_kib = parse_proc_status_rss_kib(&status)?;
+    let mut gtt_by_client = std::collections::HashMap::<u64, u64>::new();
+    let mut anon_gtt_kib: u64 = 0;
+    if let Ok(entries) = std::fs::read_dir("/proc/self/fdinfo") {
+        for entry in entries.flatten() {
+            if let Ok(txt) = std::fs::read_to_string(entry.path()) {
+                if let Some((cid, gtt_kib)) = parse_amdgpu_fdinfo_gtt_kib(&txt) {
+                    match cid {
+                        Some(id) => {
+                            let slot = gtt_by_client.entry(id).or_insert(0);
+                            *slot = (*slot).max(gtt_kib);
+                        }
+                        None => {
+                            anon_gtt_kib = anon_gtt_kib.saturating_add(gtt_kib);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut gtt_kib = gtt_by_client
+        .values()
+        .copied()
+        .fold(anon_gtt_kib, u64::saturating_add);
+    if gtt_kib == 0 {
+        gtt_kib = kfd_apu_vram_kib(std::process::id(), Path::new("/sys/class/kfd/kfd"));
+    }
+    let mib = rss_kib.saturating_add(gtt_kib) / 1024;
+    (mib > 0).then_some(mib)
+}
+
+#[cfg(test)]
+mod footprint_tests {
+    use super::{kfd_apu_vram_kib, parse_amdgpu_fdinfo_gtt_kib, parse_proc_status_rss_kib};
+    use std::fs;
+
+    #[test]
+    fn parses_proc_status_and_amdgpu_fdinfo() {
+        let status = "Name:\ttalus-cli\nVmPeak:\t 9 kB\nVmRSS:\t 123456 kB\nVmSwap:\t 0 kB\n";
+        assert_eq!(parse_proc_status_rss_kib(status), Some(123456));
+
+        let fd = "\
+pos:\t0
+drm-driver:\tamdgpu
+drm-client-id:\t42
+drm-resident-gtt:\t268328 KiB
+drm-memory-gtt:\t268328 KiB
+drm-resident-vram:\t304 KiB
+";
+        assert_eq!(parse_amdgpu_fdinfo_gtt_kib(fd), Some((Some(42), 268328)));
+
+        let xd = "drm-driver:\tamdxdna_accel_driver\ndrm-total-memory:\t64 MiB\n";
+        assert_eq!(parse_amdgpu_fdinfo_gtt_kib(xd), None);
+
+        let mib_fd = "drm-driver:\tamdgpu\ndrm-memory-gtt:\t512 MiB\n";
+        assert_eq!(
+            parse_amdgpu_fdinfo_gtt_kib(mib_fd),
+            Some((None, 512 * 1024))
+        );
+    }
+
+    #[test]
+    fn reads_kfd_apu_vram_only_for_zero_local_mem_nodes() {
+        let tmp = std::env::temp_dir().join(format!("talus_kfd_fp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("topology/nodes/1")).unwrap();
+        fs::create_dir_all(tmp.join("topology/nodes/2")).unwrap();
+        fs::create_dir_all(tmp.join("proc/999")).unwrap();
+        fs::write(
+            tmp.join("topology/nodes/1/properties"),
+            "local_mem_size 0\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("topology/nodes/1/gpu_id"), "64935\n").unwrap();
+        fs::write(
+            tmp.join("topology/nodes/2/properties"),
+            "local_mem_size 25769803776\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("topology/nodes/2/gpu_id"), "12345\n").unwrap();
+        fs::write(tmp.join("proc/999/vram_64935"), "268435456\n").unwrap();
+        fs::write(tmp.join("proc/999/vram_12345"), "1073741824\n").unwrap();
+
+        assert_eq!(kfd_apu_vram_kib(999, &tmp), 268435456 / 1024);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
