@@ -2646,7 +2646,7 @@ unsafe fn run_chunks(
                             lr,
                             d,
                         ) != 0;
-                } else if ldx != d {
+                } else if ldx != d || (c.hcd_now && t_n <= 128 && m.xn16_lo.is_null()) {
                     if !(wd.bf16 != 0
                         && !wd.data.is_null()
                         && wd.ne0 == d
@@ -2669,9 +2669,12 @@ unsafe fn run_chunks(
                             cs,
                         ) != 0)
                     {
-                        return Err("prefill: STRATA_PF_HCDOWN could not run the hyper-connection projections".into());
+                        if ldx != d {
+                            return Err("prefill: STRATA_PF_HCDOWN could not run the hyper-connection projections".into());
+                        }
+                    } else {
+                        hcd = true;
                     }
-                    hcd = true;
                 }
                 let ldx_arg = if ldx != d { ldx } else { 0 };
                 if !hcd && !hdown {

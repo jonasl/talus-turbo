@@ -880,13 +880,385 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
         }
 #endif
 }
+// High-occupancy small-T (1 <= T <= 128) Q8_0 loader-decode WMMA kernel (128 threads = 4 waves):
+// Uses BN_S = 16 (KW = 2/4) for N <= 1024 and BN_S = 32 (KW = 1/2) for N <= 2048 so narrow/short prompts
+// saturate all 40 CUs with 1-step register prefetch and multi-M tiling via blockIdx.y.
+template <int BM_S, int BN_S, int KW>
+__global__ void __launch_bounds__(128) kernel_q8_small(const _Float16* __restrict__ X, const uint8_t* __restrict__ W,
+                                                       float* __restrict__ Y, int M, int N, int K, int ldy,
+                                                       int accumulate, int ldx, int row_bytes) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int BK_S = 64 * KW;
+    constexpr int LDK_S = BK_S + 8;
+    constexpr int NW_N = BN_S / 16;
+    constexpr int Q_PER_ROW = BK_S / 8;
+    constexpr int A_ITERS = (BM_S * Q_PER_ROW) / 128;
+    constexpr int B_ITERS = (BN_S * Q_PER_ROW) / 128;
+    typedef uint32_t u3 __attribute__((ext_vector_type(3)));
+    struct RQ { u3 c; uint32_t d; };
+    union SharedMem {
+        struct {
+            _Float16 sA[BM_S][LDK_S];
+            _Float16 sB[BN_S][LDK_S];
+        } ab;
+        float sC[KW][BM_S][BN_S];
+    };
+    __shared__ __align__(16) SharedMem smem;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wk = wave % KW;
+    const int rem_w = wave / KW;
+    const int wn = rem_w % NW_N;
+    const int wm = rem_w / NW_N;
+    const int m_base = (int) blockIdx.y * BM_S;
+    const int n0 = (int) blockIdx.x * BN_S;
+
+    auto dec = [&](const RQ& r, uint32_t csh) -> uint4 {
+        const float d = __half2float(__ushort_as_half((unsigned short) r.d)), nd = -128.0f * d;
+        const uint32_t q0 = __builtin_amdgcn_alignbit(r.c[1], r.c[0], csh) ^ 0x80808080u;
+        const uint32_t q1 = __builtin_amdgcn_alignbit(r.c[2], r.c[1], csh) ^ 0x80808080u;
+        auto pk = [&](uint32_t q, int sh) -> uint32_t {
+            const float a = fmaf((float) ((q >> sh) & 0xffu), d, nd), e = fmaf((float) ((q >> (sh + 8)) & 0xffu), d, nd);
+            return __builtin_bit_cast(uint32_t, __halves2half2(__float2half_rn(a), __float2half_rn(e)));
+        };
+        return make_uint4(pk(q0, 0), pk(q0, 16), pk(q1, 0), pk(q1, 16));
+    };
+
+    uint4 ra[A_ITERS];
+    RQ rb[B_ITERS];
+    uint32_t rb_csh[B_ITERS];
+    auto load = [&](int k0) {
+#pragma unroll
+        for (int it = 0; it < A_ITERS; ++it) {
+            const int idx = tid + it * 128;
+            const int r = idx / Q_PER_ROW, q = idx % Q_PER_ROW;
+            const int mr = (m_base + r) < M ? (m_base + r) : (M - 1);
+            ra[it] = *reinterpret_cast<const uint4*>(X + (size_t) mr * ldx + k0 + 8 * q);
+        }
+#pragma unroll
+        for (int it = 0; it < B_ITERS; ++it) {
+            const int idx = tid + it * 128;
+            const int r = idx / Q_PER_ROW, q = idx % Q_PER_ROW;
+            const int nr = (n0 + r) < N ? (n0 + r) : (N - 1);
+            const int vi = k0 + 8 * q, g = vi >> 5, p = (vi >> 3) & 3;
+            const uint8_t* bl = W + (size_t) nr * row_bytes + (size_t) g * 34;
+            const uint8_t* c = reinterpret_cast<const uint8_t*>((reinterpret_cast<uintptr_t>(bl) + 2 + 8 * p) & ~(uintptr_t) 3);
+            rb[it].c = *reinterpret_cast<const u3*>(c);
+            rb[it].d = *reinterpret_cast<const uint16_t*>(bl);
+            rb_csh[it] = (g & 1) ? 0u : 16u;
+        }
+    };
+    auto store = [&]() {
+#pragma unroll
+        for (int it = 0; it < A_ITERS; ++it) {
+            const int idx = tid + it * 128;
+            const int r = idx / Q_PER_ROW, q = idx % Q_PER_ROW;
+            *reinterpret_cast<uint4*>(&smem.ab.sA[r][8 * q]) = ra[it];
+        }
+#pragma unroll
+        for (int it = 0; it < B_ITERS; ++it) {
+            const int idx = tid + it * 128;
+            const int r = idx / Q_PER_ROW, q = idx % Q_PER_ROW;
+            *reinterpret_cast<uint4*>(&smem.ab.sB[r][8 * q]) = dec(rb[it], rb_csh[it]);
+        }
+    };
+
+    f8 acc0 = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    f8 acc1 = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    const int ar = 32 * wm + l16, br = 16 * wn + l16;
+
+    load(0);
+    store();
+    __syncthreads();
+    for (int k0 = 0; k0 < K; k0 += BK_S) {
+        const bool more = k0 + BK_S < K;
+        if (more) load(k0 + BK_S);
+#pragma unroll
+        for (int ks = wk * 64; ks < wk * 64 + 64; ks += 16) {
+            const h16 a0 = frag(&smem.ab.sA[ar][ks]);
+            const h16 a1 = frag(&smem.ab.sA[ar + 16][ks]);
+            const h16 b0 = frag(&smem.ab.sB[br][ks]);
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc0);
+            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc1);
+        }
+        if (more) {
+            __syncthreads();
+            store();
+            __syncthreads();
+        }
+    }
+
+    const int n_local = 16 * wn + l16;
+    const int n_global = n0 + n_local;
+    if constexpr (KW == 1) {
+        if (n_global < N) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m0_r = m_base + 32 * wm + 2 * e + hi;
+                const int m1_r = m0_r + 16;
+                if (m0_r < M) {
+                    float* yp = Y + (size_t) m0_r * ldy + n_global;
+                    *yp = accumulate ? (*yp + acc0[e]) : acc0[e];
+                }
+                if (m1_r < M) {
+                    float* yp = Y + (size_t) m1_r * ldy + n_global;
+                    *yp = accumulate ? (*yp + acc1[e]) : acc1[e];
+                }
+            }
+        }
+    } else {
+        __syncthreads();
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int l0_r = 32 * wm + 2 * e + hi;
+            smem.sC[wk][l0_r][n_local] = acc0[e];
+            smem.sC[wk][l0_r + 16][n_local] = acc1[e];
+        }
+        __syncthreads();
+        if (wk == 0 && n_global < N) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int l0_r = 32 * wm + 2 * e + hi;
+                const int m0_r = m_base + l0_r;
+                const int m1_r = m0_r + 16;
+                if (m0_r < M) {
+                    float s0 = 0.0f;
+#pragma unroll
+                    for (int kw = 0; kw < KW; ++kw) s0 += smem.sC[kw][l0_r][n_local];
+                    float* yp = Y + (size_t) m0_r * ldy + n_global;
+                    *yp = accumulate ? (*yp + s0) : s0;
+                }
+                if (m1_r < M) {
+                    float s1 = 0.0f;
+#pragma unroll
+                    for (int kw = 0; kw < KW; ++kw) s1 += smem.sC[kw][l0_r + 16][n_local];
+                    float* yp = Y + (size_t) m1_r * ldy + n_global;
+                    *yp = accumulate ? (*yp + s1) : s1;
+                }
+            }
+        }
+    }
+#endif
+}
+
+// High-occupancy small-T (1 <= T <= 128) BF16 WMMA kernel (128 threads = 4 waves, 1-step register prefetch).
+// Supports multi-M tiling via blockIdx.y (so BM_S = 32 splits T=33..64 across 2 M-blocks for 34-block CU saturation
+// on narrow N=256+4 hc_down+inject) and fused HCDOWN (blockIdx.x == num_nd writes inj[M, ni] from Wi).
+template <int BM_S, int BN_S, int KW, bool HCDOWN = false>
+__global__ void __launch_bounds__(128) kernel_bf16_small(const uint16_t* __restrict__ X, int ldx,
+                                                         const uint16_t* __restrict__ W,
+                                                         const uint16_t* __restrict__ Wi,
+                                                         float* __restrict__ Y, float* __restrict__ Yinj,
+                                                         int M, int N, int ni, int K, int ldy, int accumulate) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int BK_S = 64 * KW;
+    constexpr int LDK_S = BK_S + 8;
+    constexpr int NW_N = BN_S / 16;
+    constexpr int Q_PER_ROW = BK_S / 8;
+    constexpr int A_ITERS = (BM_S * Q_PER_ROW) / 128;
+    constexpr int B_ITERS = (BN_S * Q_PER_ROW) / 128;
+    union SharedMem {
+        struct {
+            uint16_t sA[BM_S][LDK_S];
+            uint16_t sB[BN_S][LDK_S];
+        } ab;
+        float sC[KW][BM_S][BN_S];
+    };
+    __shared__ __align__(16) SharedMem smem;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wk = wave % KW;
+    const int rem_w = wave / KW;
+    const int wn = rem_w % NW_N;
+    const int wm = rem_w / NW_N;
+    const int m_base = (int) blockIdx.y * BM_S;
+    const int num_nd = (N + BN_S - 1) / BN_S;
+    const bool is_inj = HCDOWN && ((int) blockIdx.x >= num_nd);
+    const int n0 = is_inj ? 0 : ((int) blockIdx.x * BN_S);
+    const int n_lim = is_inj ? ni : N;
+    const uint16_t* Wsrc = is_inj ? Wi : W;
+
+    uint4 ra[A_ITERS];
+    uint4 rb[B_ITERS];
+    auto load = [&](int k0) {
+#pragma unroll
+        for (int it = 0; it < A_ITERS; ++it) {
+            const int idx = tid + it * 128;
+            const int r = idx / Q_PER_ROW, q = idx % Q_PER_ROW;
+            const int mr = (m_base + r) < M ? (m_base + r) : (M - 1);
+            ra[it] = *reinterpret_cast<const uint4*>(X + (size_t) mr * ldx + k0 + 8 * q);
+        }
+#pragma unroll
+        for (int it = 0; it < B_ITERS; ++it) {
+            const int idx = tid + it * 128;
+            const int r = idx / Q_PER_ROW, q = idx % Q_PER_ROW;
+            const int nr = (n0 + r) < n_lim ? (n0 + r) : (n_lim - 1);
+            rb[it] = *reinterpret_cast<const uint4*>(Wsrc + (size_t) nr * K + k0 + 8 * q);
+        }
+    };
+    auto store = [&]() {
+#pragma unroll
+        for (int it = 0; it < A_ITERS; ++it) {
+            const int idx = tid + it * 128;
+            const int r = idx / Q_PER_ROW, q = idx % Q_PER_ROW;
+            *reinterpret_cast<uint4*>(&smem.ab.sA[r][8 * q]) = ra[it];
+        }
+#pragma unroll
+        for (int it = 0; it < B_ITERS; ++it) {
+            const int idx = tid + it * 128;
+            const int r = idx / Q_PER_ROW, q = idx % Q_PER_ROW;
+            *reinterpret_cast<uint4*>(&smem.ab.sB[r][8 * q]) = rb[it];
+        }
+    };
+
+    f8 acc0 = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    f8 acc1 = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    const int ar = 32 * wm + l16, br = 16 * wn + l16;
+
+    load(0);
+    store();
+    __syncthreads();
+    for (int k0 = 0; k0 < K; k0 += BK_S) {
+        const bool more = k0 + BK_S < K;
+        if (more) load(k0 + BK_S);
+#pragma unroll
+        for (int ks = wk * 64; ks < wk * 64 + 64; ks += 16) {
+            const hb16 a0 = bfrag(&smem.ab.sA[ar][ks]);
+            const hb16 a1 = bfrag(&smem.ab.sA[ar + 16][ks]);
+            const hb16 b0 = bfrag(&smem.ab.sB[br][ks]);
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc0);
+            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b0, acc1);
+        }
+        if (more) {
+            __syncthreads();
+            store();
+            __syncthreads();
+        }
+    }
+
+    const int n_local = 16 * wn + l16;
+    const int n_global = n0 + n_local;
+    float* Ydst = is_inj ? Yinj : Y;
+    const int dst_ldy = is_inj ? ni : ldy;
+    if constexpr (KW == 1) {
+        if (n_global < n_lim) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m0_r = m_base + 32 * wm + 2 * e + hi;
+                const int m1_r = m0_r + 16;
+                if (m0_r < M) {
+                    float* yp = Ydst + (size_t) m0_r * dst_ldy + n_global;
+                    *yp = accumulate ? (*yp + acc0[e]) : acc0[e];
+                }
+                if (m1_r < M) {
+                    float* yp = Ydst + (size_t) m1_r * dst_ldy + n_global;
+                    *yp = accumulate ? (*yp + acc1[e]) : acc1[e];
+                }
+            }
+        }
+    } else {
+        __syncthreads();
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int l0_r = 32 * wm + 2 * e + hi;
+            smem.sC[wk][l0_r][n_local] = acc0[e];
+            smem.sC[wk][l0_r + 16][n_local] = acc1[e];
+        }
+        __syncthreads();
+        if (wk == 0 && n_global < n_lim) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int l0_r = 32 * wm + 2 * e + hi;
+                const int m0_r = m_base + l0_r;
+                const int m1_r = m0_r + 16;
+                if (m0_r < M) {
+                    float s0 = 0.0f;
+#pragma unroll
+                    for (int kw = 0; kw < KW; ++kw) s0 += smem.sC[kw][l0_r][n_local];
+                    float* yp = Ydst + (size_t) m0_r * dst_ldy + n_global;
+                    *yp = accumulate ? (*yp + s0) : s0;
+                }
+                if (m1_r < M) {
+                    float s1 = 0.0f;
+#pragma unroll
+                    for (int kw = 0; kw < KW; ++kw) s1 += smem.sC[kw][l0_r + 16][n_local];
+                    float* yp = Ydst + (size_t) m1_r * dst_ldy + n_global;
+                    *yp = accumulate ? (*yp + s1) : s1;
+                }
+            }
+        }
+    }
+#endif
+}
+
+// Fast BF16 narrow GEMM for small N (2..15) and small T (1..64): one wave per (n, token_group_8).
+__global__ void __launch_bounds__(128) kernel_bf16_narrow(const uint16_t* __restrict__ X, int ldx,
+                                                          const uint16_t* __restrict__ W, float* __restrict__ Y,
+                                                          int M, int N, int K, int ldy, int accumulate) {
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int n = (int) blockIdx.x * 4 + wave;
+    const int t0 = (int) blockIdx.y * 8;
+    if (n >= N || t0 >= M) return;
+    const int nt = min(8, M - t0);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const uint16_t* wr = W + (size_t) n * K;
+    for (int k = lane * 8; k < K; k += 256) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(wr + k);
+        float wf[8];
+        wf[0] = __uint_as_float((wv.x & 0xffffu) << 16);
+        wf[1] = __uint_as_float(wv.x & 0xffff0000u);
+        wf[2] = __uint_as_float((wv.y & 0xffffu) << 16);
+        wf[3] = __uint_as_float(wv.y & 0xffff0000u);
+        wf[4] = __uint_as_float((wv.z & 0xffffu) << 16);
+        wf[5] = __uint_as_float(wv.z & 0xffff0000u);
+        wf[6] = __uint_as_float((wv.w & 0xffffu) << 16);
+        wf[7] = __uint_as_float(wv.w & 0xffff0000u);
+        for (int ti = 0; ti < nt; ++ti) {
+            const uint4 xv = *reinterpret_cast<const uint4*>(X + (size_t) (t0 + ti) * ldx + k);
+            acc[ti] = fmaf(__uint_as_float((xv.x & 0xffffu) << 16), wf[0], acc[ti]);
+            acc[ti] = fmaf(__uint_as_float(xv.x & 0xffff0000u), wf[1], acc[ti]);
+            acc[ti] = fmaf(__uint_as_float((xv.y & 0xffffu) << 16), wf[2], acc[ti]);
+            acc[ti] = fmaf(__uint_as_float(xv.y & 0xffff0000u), wf[3], acc[ti]);
+            acc[ti] = fmaf(__uint_as_float((xv.z & 0xffffu) << 16), wf[4], acc[ti]);
+            acc[ti] = fmaf(__uint_as_float(xv.z & 0xffff0000u), wf[5], acc[ti]);
+            acc[ti] = fmaf(__uint_as_float((xv.w & 0xffffu) << 16), wf[6], acc[ti]);
+            acc[ti] = fmaf(__uint_as_float(xv.w & 0xffff0000u), wf[7], acc[ti]);
+        }
+    }
+    for (int ti = 0; ti < nt; ++ti) {
+        float v = acc[ti];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+        if (lane == 0) {
+            float* yp = Y + (size_t) (t0 + ti) * ldy + n;
+            *yp = accumulate ? (*yp + v) : v;
+        }
+    }
+}
 }  // namespace pfg
 
 bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
                            int64_t ni, float* lo, float* inj, int64_t T, int64_t K, void* stream) {
-    if (!X || !Wd || !Wi || !lo || !inj || T < 64 || nd < 1 || ni < 0 || K % 64 != 0 || ldx < K || ldx % 8 != 0) return false;
+    if (!X || !Wd || !Wi || !lo || !inj || T < 1 || nd < 1 || ni < 0 || K % 64 != 0 || ldx < K || ldx % 8 != 0) return false;
     if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30)) return false;
     if (!strata_wmma_gfx11_device()) return false;
+    static const bool small_on = [] { const char* v = std::getenv("TALUS_PF_SMALL_T"); return !v || v[0] != '0'; }();
+    if (small_on && T <= 128 && nd % 16 == 0 && ni <= 16) {
+        hipStream_t s = static_cast<hipStream_t>(stream);
+        const unsigned gx = (unsigned) ((nd / 16) + (ni > 0 ? 1 : 0));
+        if (T <= 64 && K % 256 == 0) {
+            dim3 grid(gx, (unsigned) ((T + 31) / 32));
+            pfg::kernel_bf16_small<32, 16, 4, true><<<grid, 128, 0, s>>>(
+                X, (int) ldx, Wd, Wi, lo, inj, (int) T, (int) nd, (int) ni, (int) K, (int) nd, 0);
+            return hipGetLastError() == hipSuccess;
+        }
+        if (K % 128 == 0) {
+            dim3 grid(gx, (unsigned) ((T + 63) / 64));
+            pfg::kernel_bf16_small<64, 16, 2, true><<<grid, 128, 0, s>>>(
+                X, (int) ldx, Wd, Wi, lo, inj, (int) T, (int) nd, (int) ni, (int) K, (int) nd, 0);
+            return hipGetLastError() == hipSuccess;
+        }
+    }
+    if (T < 64) return false;
     if (nd == 256 && ni <= 16) {
         const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
         const unsigned grid = (unsigned) (mt * 2);
@@ -966,18 +1338,93 @@ bool strata_pf_bf16_dot1(const uint16_t* X, int64_t ldx, const uint16_t* W, floa
     return hipGetLastError() == hipSuccess;
 }
 
+bool strata_pf_gemm_bf16_small(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N,
+                               int64_t K, int64_t ldy, float beta, void* stream) {
+    if (!X || !W || !Y || T < 1 || T > 128 || N < 1 || K < 64 || K % 64 != 0) return false;
+    if (beta != 0.0f && beta != 1.0f) return false;
+    if (ldx <= 0) ldx = K;
+    if (ldy <= 0) ldy = N;
+    if (ldx < K || ldx % 8 != 0 || ldy < N || ldx > (1LL << 30) || ldy > (1LL << 30)) return false;
+    if (!strata_wmma_gfx11_device()) return false;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const int acc = beta == 1.0f ? 1 : 0;
+    if (N < 16) {
+        if (K % 256 != 0) return false;
+        dim3 grid((unsigned) ((N + 3) / 4), (unsigned) ((T + 7) / 8));
+        pfg::kernel_bf16_narrow<<<grid, 128, 0, s>>>(X, (int) ldx, W, Y, (int) T, (int) N, (int) K, (int) ldy, acc);
+        return hipGetLastError() == hipSuccess;
+    }
+    if (N <= 1024) {
+        const unsigned gx = (unsigned) ((N + 15) / 16);
+        if ((T <= 32 || (T <= 64 && N <= 512)) && K % 256 == 0) {
+            dim3 grid(gx, (unsigned) ((T + 31) / 32));
+            pfg::kernel_bf16_small<32, 16, 4, false><<<grid, 128, 0, s>>>(
+                X, (int) ldx, W, nullptr, Y, nullptr, (int) T, (int) N, 0, (int) K, (int) ldy, acc);
+            return hipGetLastError() == hipSuccess;
+        }
+        if (K % 128 == 0) {
+            dim3 grid(gx, (unsigned) ((T + 63) / 64));
+            pfg::kernel_bf16_small<64, 16, 2, false><<<grid, 128, 0, s>>>(
+                X, (int) ldx, W, nullptr, Y, nullptr, (int) T, (int) N, 0, (int) K, (int) ldy, acc);
+            return hipGetLastError() == hipSuccess;
+        }
+        return false;
+    }
+    const unsigned gx = (unsigned) ((N + 31) / 32);
+    if (T <= 32 && K % 128 == 0) {
+        pfg::kernel_bf16_small<32, 32, 2, false><<<gx, 128, 0, s>>>(
+            X, (int) ldx, W, nullptr, Y, nullptr, (int) T, (int) N, 0, (int) K, (int) ldy, acc);
+    } else {
+        dim3 grid(gx, (unsigned) ((T + 63) / 64));
+        pfg::kernel_bf16_small<64, 32, 1, false><<<grid, 128, 0, s>>>(
+            X, (int) ldx, W, nullptr, Y, nullptr, (int) T, (int) N, 0, (int) K, (int) ldy, acc);
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
 bool strata_pf_gemm_q8_ld(const uint16_t* X, int64_t ldx, const void* Wq8, float* Y, int64_t T, int64_t N, int64_t K,
                           int64_t ldy, float beta, void* stream) {
-    if (!X || !Wq8 || !Y || T < 16 || N < 512 || K % 64 != 0 || (reinterpret_cast<uintptr_t>(Wq8) & 3) != 0) return false;
+    if (!X || !Wq8 || !Y || T < 1 || N < 16 || K % 64 != 0 || (reinterpret_cast<uintptr_t>(Wq8) & 3) != 0) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
     if (ldy <= 0) ldy = N;
     if (ldx < K || ldx % 8 != 0 || ldx > (1LL << 30) || ldy < N || T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
     if (!strata_wmma_gfx11_device()) return false;
     hipStream_t s = static_cast<hipStream_t>(stream);
+    const int acc = beta == 1.0f ? 1 : 0;
+    const int rb = (int) (K / 32 * 34);
+    static const bool small_on = [] { const char* v = std::getenv("TALUS_PF_SMALL_T"); return !v || v[0] != '0'; }();
+    if (small_on && T <= 128 && N <= 2048) {
+        if (N <= 1024) {
+            const unsigned gx = (unsigned) ((N + 15) / 16);
+            if (T <= 32 && K % 256 == 0) {
+                pfg::kernel_q8_small<32, 16, 4><<<gx, 128, 0, s>>>(
+                    (const _Float16*) X, (const uint8_t*) Wq8, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, rb);
+                return hipGetLastError() == hipSuccess;
+            }
+            if (K % 128 == 0) {
+                dim3 grid(gx, (unsigned) ((T + 63) / 64));
+                pfg::kernel_q8_small<64, 16, 2><<<grid, 128, 0, s>>>(
+                    (const _Float16*) X, (const uint8_t*) Wq8, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, rb);
+                return hipGetLastError() == hipSuccess;
+            }
+        } else {
+            const unsigned gx = (unsigned) ((N + 31) / 32);
+            if (T <= 32 && K % 128 == 0) {
+                pfg::kernel_q8_small<32, 32, 2><<<gx, 128, 0, s>>>(
+                    (const _Float16*) X, (const uint8_t*) Wq8, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, rb);
+            } else {
+                dim3 grid(gx, (unsigned) ((T + 63) / 64));
+                pfg::kernel_q8_small<64, 32, 1><<<grid, 128, 0, s>>>(
+                    (const _Float16*) X, (const uint8_t*) Wq8, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, rb);
+            }
+            return hipGetLastError() == hipSuccess;
+        }
+    }
+    if (T < 16 || N < 512) return false;
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
     const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
     pfg::kernel_bk64q8<<<grid, 256, 0, s>>>((const _Float16*) X, (const uint8_t*) Wq8, Y, (int) T, (int) N, (int) K, (int) ldy,
-                                            beta == 1.0f ? 1 : 0, (int) ldx, (int) (K / 32 * 34));
+                                            acc, (int) ldx, rb);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -1019,6 +1466,10 @@ bool strata_pf_gemm_q8_ld(const uint16_t*, int64_t, const void*, float*, int64_t
     return false;
 }
 bool strata_pf_bf16_dot1(const uint16_t*, int64_t, const uint16_t*, float*, int64_t, int64_t, float, void*) {
+    return false;
+}
+bool strata_pf_gemm_bf16_small(const uint16_t*, int64_t, const uint16_t*, float*, int64_t, int64_t, int64_t, int64_t,
+                               float, void*) {
     return false;
 }
 bool strata_pf_gemm_f16_ld(const uint16_t*, int64_t, const uint16_t*, int64_t, float*, int64_t, int64_t, int64_t,

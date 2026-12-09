@@ -57,6 +57,10 @@ bool strata_pf_gemm_q8_ld(const uint16_t* X, int64_t ldx, const void* Wq8, float
 bool strata_pf_bf16_dot1(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t K,
                          float beta, void* stream = nullptr);
 
+/// High-occupancy small-T (1 <= T <= 128) BF16 WMMA / narrow GEMM (avoids untuned small-M hipBLASLt fallbacks).
+bool strata_pf_gemm_bf16_small(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N,
+                               int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+
 bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                            void* stream = nullptr);
