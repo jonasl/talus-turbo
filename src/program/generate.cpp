@@ -11406,6 +11406,21 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 thr.join();
             }
         } post_emit;
+        // Concurrency-aware Hybrid batch DFlash2 ceiling: mirrors dflash.rs (`TALUS_HYBRID_BATCH_DFLASH_MAX_C`,
+        // default 2 in Hybrid mode so C<=2 uses batched DFlash2 with full per-slot block caps while C>=3 stays on MTP).
+        const int dflash_batch_max_c = [&]() -> int {
+            const char* env_df = std::getenv("TALUS_Q4_DFLASH");
+            const bool has_df = !o.dflash.empty() || (env_df != nullptr && env_df[0] != '\0');
+            if (!has_df || o.drafter == "mtp") return 0;
+            if (o.mtp.empty() || o.drafter == "dflash") return strata::kernels::kVerifyMaxTBase;
+            if (const char* mc = std::getenv("TALUS_HYBRID_BATCH_DFLASH_MAX_C")) {
+                return std::max(0, std::atoi(mc));
+            }
+            if (const char* bdf = std::getenv("TALUS_HYBRID_BATCH_DFLASH")) {
+                return bdf[0] == '1' ? strata::kernels::kVerifyMaxTBase : 0;
+            }
+            return 2;
+        }();
         auto batch_max_t = [&]() -> int {
             const int hard = std::min(ver.max_t(), strata::kernels::kVerifyMaxT);
             if (!batch_mtp || !strata::kernels::cpu::expert_layout().native || !ver.all_resident_active())
@@ -11457,6 +11472,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             auto slot_row_cap = [&](int n_act, int idx) -> int {
                 if (!batch_mtp || n_act <= 0) return 1;
                 if (n_act == 1) return slot_mtp_t;
+                if (n_act <= dflash_batch_max_c) {
+                    const int base = bmax / n_act;
+                    const int rem = bmax % n_act;
+                    return std::clamp(base + (idx < rem ? 1 : 0), 2, slot_mtp_t);
+                }
                 if (n_act == 2) return std::min(4, slot_mtp_t);
                 if (n_act <= 4) return std::min(3, slot_mtp_t);
                 const int base = bmax / n_act;
@@ -11509,6 +11529,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             int target_nr = nr;
                             if (cap <= 4) {
                                 target_nr = max_room;
+                            } else if (active_total == 2) {
+                                target_nr = (nr <= 3) ? std::min(3, max_room)
+                                          : (nr <= 4) ? std::min(4, max_room)
+                                          : (nr <= 5) ? std::min(5, max_room)
+                                          : max_room;
                             } else {
                                 target_nr = (nr <= 3) ? std::min(3, max_room) : max_room;
                             }
@@ -11725,9 +11750,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 int active_after = 0;
                 for (const BSlot& sl : bs) if (sl.active) ++active_after;
-                // Match slot_row_cap so MTP drafts only what the next batch window will verify.
+                // Match slot_row_cap so MTP/DFlash2 drafts only what the next batch window will verify.
                 const int draft_cap = active_after <= 1
                     ? slot_mtp_t
+                    : active_after <= dflash_batch_max_c
+                        ? std::clamp((bmax + active_after - 1) / active_after, 2, slot_mtp_t)
                     : active_after == 2 ? std::min(4, slot_mtp_t)
                     : active_after <= 4 ? std::min(3, slot_mtp_t)
                     : std::clamp((bmax + active_after - 1) / active_after, 2, slot_mtp_t);
@@ -11736,14 +11763,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 for (int i = 0; i < n_still; ++i)
                     if (slot_mtp[(size_t) active[still_t[i]]]->coupled()) { any_coupled = true; break; }
                 const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                static const bool dflash_batch_one = [&] {
-                    if (!o.dflash.empty() && (o.mtp.empty() || o.drafter == "dflash")) return true;
-                    const char* bdf = std::getenv("TALUS_HYBRID_BATCH_DFLASH");
-                    if (!o.dflash.empty() && bdf != nullptr && bdf[0] == '1') return true;
-                    const char* v = std::getenv("TALUS_Q4_DFLASH");
-                    return v != nullptr && v[0] != '\0' && (o.mtp.empty() || (bdf != nullptr && bdf[0] == '1'));
-                }();
-                if ((n_still >= 2 || (n_still >= 1 && dflash_batch_one)) && !any_coupled) {
+                const bool dflash_batch_now = n_still >= 1 && n_still <= dflash_batch_max_c;
+                if ((n_still >= 2 || dflash_batch_now) && !any_coupled) {
                     std::vector<strata::core::SlotDraftReq> reqs((size_t) n_still);
                     for (int i = 0; i < n_still; ++i) {
                         const int t = still_t[i];
@@ -14666,6 +14687,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                            !strata::core::conversation_copy_sync(ce)))) {
                                 resume = 0; source_kind = 0;
                             } else {
+                                strata::core::dflash_copy_session(slot_mtp[(size_t) source_slot].get(),
+                                                                  slot_mtp[(size_t) slot].get());
                                 if (n > 1) slot_mtp[(size_t) slot]->kv_restore(n - 1);
                                 slot_mtp[(size_t) slot]->set_prompt_len(n);
                             }
@@ -15187,23 +15210,48 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         for (int bi = 0; bi < (int) bs.size(); ++bi)
                             if (bi != slot && bs[(size_t) bi].active) ++act;
                         const int slot_mtp_t = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase);
-                        const int cap = act == 1 ? slot_mtp_t
-                                                 : std::clamp(batch_max_t() / act, 2, slot_mtp_t);
+                        const int bmax = batch_max_t();
+                        const int cap = act <= 1 ? slot_mtp_t
+                                      : act <= dflash_batch_max_c
+                                          ? std::clamp(bmax / act, 2, slot_mtp_t)
+                                      : std::clamp(bmax / act, 2, slot_mtp_t);
                         const int want_d = std::max(1, cap - 1);
-                        slot_mtp[(size_t) slot]->set_max_drafts(want_d);
-                        if (exact_hit && !ver.upload_final_R_row(0, sl.end_ckpt->final_R.data())) {
-                            std::printf("BPERR %d MTP exact-end R upload failed\n", slot);
-                            std::fflush(stdout);
-                            clear_pf();
-                            return 0;
-                        }
-                        if (!slot_mtp[(size_t) slot]->draft_first(1, ver.final_R_all(), out_tok, sl.pf_n - 1,
-                                                                   sl.draft.data(), merr,
-                                                                   nullptr, (float) o.spec_min_p, &sl.n_drafts)) {
-                            std::printf("BPERR %d MTP admission failed: %s\n", slot, merr.c_str());
-                            std::fflush(stdout);
-                            clear_pf();
-                            return 0;
+                        const bool use_df_admit = act <= dflash_batch_max_c && !slot_mtp[(size_t) slot]->coupled();
+                        if (use_df_admit) {
+                            strata::core::SlotDraftReq req{
+                                slot,
+                                slot_mtp[(size_t) slot].get(),
+                                exact_hit ? nullptr : ver.final_R_all(),
+                                &out_tok,
+                                sl.pf_n - 1,
+                                1,
+                                want_d,
+                                (float) o.spec_min_p,
+                                sl.draft.data(),
+                                &sl.n_drafts,
+                            };
+                            if (!mtp.draft_slots_batch(1, &req, merr)) {
+                                std::printf("BPERR %d DFlash2 admission failed: %s\n", slot, merr.c_str());
+                                std::fflush(stdout);
+                                clear_pf();
+                                return 0;
+                            }
+                        } else {
+                            slot_mtp[(size_t) slot]->set_max_drafts(want_d);
+                            if (exact_hit && !ver.upload_final_R_row(0, sl.end_ckpt->final_R.data())) {
+                                std::printf("BPERR %d MTP exact-end R upload failed\n", slot);
+                                std::fflush(stdout);
+                                clear_pf();
+                                return 0;
+                            }
+                            if (!slot_mtp[(size_t) slot]->draft_first(1, ver.final_R_all(), out_tok, sl.pf_n - 1,
+                                                                       sl.draft.data(), merr,
+                                                                       nullptr, (float) o.spec_min_p, &sl.n_drafts)) {
+                                std::printf("BPERR %d MTP admission failed: %s\n", slot, merr.c_str());
+                                std::fflush(stdout);
+                                clear_pf();
+                                return 0;
+                            }
                         }
                         sl.draft_ready = true;
                     }
@@ -15386,6 +15434,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     const int act = existing_act + n_cont;
                     const int slot_mtp_t = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase);
                     const int cap = act <= 1 ? slot_mtp_t
+                                  : act <= dflash_batch_max_c
+                                      ? std::clamp(bmax / act, 2, slot_mtp_t)
                                   : act == 2 ? std::min(4, slot_mtp_t)
                                   : act <= 4 ? std::min(3, slot_mtp_t)
                                   : std::clamp(bmax / act, 2, slot_mtp_t);
@@ -15393,17 +15443,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     bool any_coupled = false;
                     for (int ci = 0; ci < n_cont; ++ci)
                         if (slot_mtp[(size_t) slots[cont_idx[ci]]]->coupled()) { any_coupled = true; break; }
-                    static const bool dflash_on = [&] {
-                        if (!o.dflash.empty() && (o.mtp.empty() || o.drafter == "dflash")) return true;
-                        const char* bdf = std::getenv("TALUS_HYBRID_BATCH_DFLASH");
-                        if (!o.dflash.empty() && bdf != nullptr && bdf[0] == '1') return true;
-                        const char* v = std::getenv("TALUS_Q4_DFLASH");
-                        return v != nullptr && v[0] != '\0' && (o.mtp.empty() || (bdf != nullptr && bdf[0] == '1'));
-                    }();
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                     std::string merr;
                     bool mtp_ok = true;
-                    if (n_cont >= 2 && !any_coupled && !dflash_on) {
+                    const bool use_df_admit = n_cont >= 1 && act <= dflash_batch_max_c && !any_coupled;
+                    if ((n_cont >= 2 || use_df_admit) && !any_coupled) {
                         int32_t nxt_buf[strata::kernels::kVerifyMaxTBase][strata::kernels::kVerifyMaxTBase] = {};
                         std::vector<strata::core::SlotDraftReq> reqs((size_t) n_cont);
                         for (int ci = 0; ci < n_cont; ++ci) {

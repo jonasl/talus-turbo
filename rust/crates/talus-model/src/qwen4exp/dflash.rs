@@ -787,7 +787,7 @@ struct CliDrafterConfig {
     dflash_path: Option<String>,
     mode: DrafterMode,
     hybrid_max_depth: i64,
-    hybrid_batch_dflash: bool,
+    hybrid_batch_dflash_max_c: usize,
 }
 
 static CLI_CFG: OnceLock<CliDrafterConfig> = OnceLock::new();
@@ -805,7 +805,7 @@ fn parse_drafter_cli<S: AsRef<str>>(
     env_dflash: Option<String>,
     env_drafter: Option<String>,
     env_max_depth: Option<i64>,
-    env_batch_dflash: bool,
+    env_batch_dflash_max_c: usize,
 ) -> Result<CliDrafterConfig, String> {
     let mut has_mtp = false;
     let mut dflash_path: Option<String> = None;
@@ -873,7 +873,7 @@ fn parse_drafter_cli<S: AsRef<str>>(
         },
         mode,
         hybrid_max_depth: env_max_depth.unwrap_or(262_144).max(0),
-        hybrid_batch_dflash: env_batch_dflash,
+        hybrid_batch_dflash_max_c: env_batch_dflash_max_c,
     })
 }
 
@@ -887,15 +887,27 @@ pub fn configure_from_cli<S: AsRef<str>>(argv: &[S]) -> Result<DrafterMode, Stri
     let env_max_depth = std::env::var("TALUS_HYBRID_DFLASH_MAX_DEPTH")
         .ok()
         .and_then(|s| s.trim().parse::<i64>().ok());
-    let env_batch_dflash = std::env::var("TALUS_HYBRID_BATCH_DFLASH")
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false);
+    // Concurrency-aware Hybrid batch routing: default C <= 2 uses batched DFlash2
+    // (higher per-slot yield while verify is still bandwidth-bound), C >= 3 uses batched MTP.
+    // TALUS_HYBRID_BATCH_DFLASH_MAX_C overrides the threshold (0 disables batch DFlash2);
+    // legacy TALUS_HYBRID_BATCH_DFLASH=0/1 remains honored as fallback.
+    let env_batch_dflash_max_c = if let Ok(v) = std::env::var("TALUS_HYBRID_BATCH_DFLASH_MAX_C") {
+        v.trim().parse::<usize>().unwrap_or(2)
+    } else if let Ok(v) = std::env::var("TALUS_HYBRID_BATCH_DFLASH") {
+        if v.trim() == "1" {
+            usize::MAX
+        } else {
+            0
+        }
+    } else {
+        2
+    };
     let cfg = parse_drafter_cli(
         argv,
         env_dflash,
         env_drafter,
         env_max_depth,
-        env_batch_dflash,
+        env_batch_dflash_max_c,
     )?;
     let m = cfg.mode;
     let _ = CLI_CFG.set(cfg);
@@ -934,18 +946,25 @@ pub fn solo_handles_prompt(prompt_len: i64) -> bool {
     }
 }
 
-pub fn use_for_batch() -> bool {
-    if !is_active() {
+pub fn use_for_batch_n(n_slots: usize) -> bool {
+    if !is_active() || n_slots == 0 {
         return false;
     }
     match mode() {
         DrafterMode::MtpOnly => false,
         DrafterMode::DFlashOnly => true,
-        DrafterMode::Hybrid => CLI_CFG
-            .get()
-            .map(|c| c.hybrid_batch_dflash)
-            .unwrap_or(false),
+        DrafterMode::Hybrid => {
+            let max_c = CLI_CFG
+                .get()
+                .map(|c| c.hybrid_batch_dflash_max_c)
+                .unwrap_or(2);
+            n_slots <= max_c
+        }
     }
+}
+
+pub fn use_for_batch() -> bool {
+    use_for_batch_n(1)
 }
 
 pub fn is_active() -> bool {
@@ -1093,12 +1112,19 @@ pub(crate) unsafe fn maybe_init(lib_handle: *mut c_void, p4: P4Ffi) {
             ACTIVE.store(true, Ordering::Release);
             let mode_desc = match CLI_CFG.get().map(|c| c.mode).unwrap_or(DrafterMode::DFlashOnly) {
                 DrafterMode::Hybrid => {
-                    let max_d = CLI_CFG.get().map(|c| c.hybrid_max_depth).unwrap_or(16_384);
-                    let bd = CLI_CFG.get().map(|c| c.hybrid_batch_dflash).unwrap_or(false);
-                    format!(
-                        "hybrid (solo greedy <{max_d} -> DFlash2; sampled/deep -> MTP; batch -> {})",
-                        if bd { "DFlash2" } else { "MTP" }
-                    )
+                    let max_d = CLI_CFG.get().map(|c| c.hybrid_max_depth).unwrap_or(262_144);
+                    let max_c = CLI_CFG
+                        .get()
+                        .map(|c| c.hybrid_batch_dflash_max_c)
+                        .unwrap_or(2);
+                    let batch_desc = if max_c == 0 {
+                        "MTP".to_string()
+                    } else if max_c >= 8 {
+                        "DFlash2".to_string()
+                    } else {
+                        format!("C<={max_c} -> DFlash2, C>{max_c} -> MTP")
+                    };
+                    format!("hybrid (solo <{max_d} -> DFlash2; batch {batch_desc})")
                 }
                 DrafterMode::DFlashOnly => "dflash-only".to_string(),
                 DrafterMode::MtpOnly => "mtp-only".to_string(),
@@ -3117,11 +3143,16 @@ impl Q4DFlash {
                 self.batch_min_p
             };
             let dst = std::slice::from_raw_parts_mut(req.drafts, max_want as usize);
+            let accept_idx = if req.r_rows.is_null() {
+                None
+            } else {
+                Some((req.keep - 1).max(0) as usize)
+            };
             let n = self.run_draft_one(
                 req.slot_mtp,
                 anchor,
                 req.p + req.keep as i64,
-                Some((req.keep - 1).max(0) as usize),
+                accept_idx,
                 max_want,
                 eff_min_p,
                 dst,
@@ -3580,9 +3611,9 @@ pub unsafe fn draft_solo(
         let sampled_df = std::env::var("TALUS_HYBRID_SAMPLED_DFLASH")
             .map(|s| s.trim() != "0")
             .unwrap_or(true);
-        // Route deep context (`pos0 >= max_depth`) and optionally sampled requests to MTP;
-        // default routes all solo requests (greedy + sampled) below `max_depth` to DFlash2.
-        if (!sampled_df && !out_hq.is_null()) || pos0 >= max_depth {
+        // Route deep context (`pos0 >= max_depth`), optionally sampled requests, and non-solo
+        // batch slots (which route through `draft_slots_batch` gated by `use_for_batch_n`) to MTP.
+        if !is_solo_mtp(mtp_ptr) || (!sampled_df && !out_hq.is_null()) || pos0 >= max_depth {
             set_last_round_dflash(false);
             return Ok(None);
         }
@@ -3828,7 +3859,7 @@ pub unsafe fn draft_slots_batch(
     hcn: i64,
     stream: *mut c_void,
 ) -> Result<bool, String> {
-    if !use_for_batch() {
+    if !use_for_batch_n(reqs.len()) {
         return Ok(false);
     }
     let Some(Some(mu)) = GLOBAL_DF.get() else {
@@ -3840,10 +3871,15 @@ pub unsafe fn draft_slots_batch(
     let r_base = VER_R_BASE.load(Ordering::Relaxed);
     let row_bytes = (hcn as usize) * 4;
     // Step 1: batch-inject all slots' accepted verified rows into their KV rings in one weight pass.
+    // Requests with `r_rows == null` are exact-end admissions whose KV rings already hold [0..p+keep).
     let mut inj_items: Vec<(usize, usize, i32, i64)> = Vec::with_capacity(reqs.len());
     for req in reqs {
         if req.slot_mtp.is_null() || req.keep < 1 {
             return Err("dflash batch: invalid slot request".into());
+        }
+        if req.r_rows.is_null() {
+            df.ensure_session(req.slot_mtp as usize)?;
+            continue;
         }
         let r_addr = req.r_rows as usize;
         let row0 = if r_base > 0 && r_addr >= r_base && row_bytes > 0 {
@@ -3859,7 +3895,9 @@ pub unsafe fn draft_slots_batch(
         }
         inj_items.push((req.slot_mtp as usize, row0, req.keep, req.p));
     }
-    df.inject_from_batch(&inj_items, stream)?;
+    if !inj_items.is_empty() {
+        df.inject_from_batch(&inj_items, stream)?;
+    }
     // Step 2: run batched DFlash2 forward passes in chunks of up to K_MAX_BATCH (4) slots.
     let total_sessions = reqs.len();
     let mut idx = 0usize;
@@ -3877,14 +3915,8 @@ mod tests {
 
     #[test]
     fn parse_drafter_cli_modes_and_overrides() {
-        let mtp_only = parse_drafter_cli(
-            &["talus-cli", "--mtp", "/path/mtp"],
-            None,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
+        let mtp_only =
+            parse_drafter_cli(&["talus-cli", "--mtp", "/path/mtp"], None, None, None, 2).unwrap();
         assert_eq!(mtp_only.mode, DrafterMode::MtpOnly);
         assert!(mtp_only.dflash_path.is_none());
 
@@ -3893,7 +3925,7 @@ mod tests {
             None,
             None,
             None,
-            false,
+            2,
         )
         .unwrap();
         assert_eq!(df_only.mode, DrafterMode::DFlashOnly);
@@ -3910,12 +3942,13 @@ mod tests {
             None,
             None,
             Some(12_288),
-            false,
+            2,
         )
         .unwrap();
         assert_eq!(hybrid.mode, DrafterMode::Hybrid);
         assert_eq!(hybrid.dflash_path.as_deref(), Some("/path/df.gguf"));
         assert_eq!(hybrid.hybrid_max_depth, 12_288);
+        assert_eq!(hybrid.hybrid_batch_dflash_max_c, 2);
 
         let force_mtp = parse_drafter_cli(
             &[
@@ -3930,7 +3963,7 @@ mod tests {
             None,
             None,
             None,
-            false,
+            2,
         )
         .unwrap();
         assert_eq!(force_mtp.mode, DrafterMode::MtpOnly);
@@ -3949,7 +3982,7 @@ mod tests {
             None,
             None,
             None,
-            false,
+            2,
         )
         .unwrap();
         assert_eq!(force_df.mode, DrafterMode::DFlashOnly);
@@ -3959,18 +3992,13 @@ mod tests {
             None,
             None,
             None,
-            false,
+            2,
         )
         .is_err());
 
-        assert!(parse_drafter_cli(
-            &["talus-cli", "--drafter", "bogus"],
-            None,
-            None,
-            None,
-            false,
-        )
-        .is_err());
+        assert!(
+            parse_drafter_cli(&["talus-cli", "--drafter", "bogus"], None, None, None, 2,).is_err()
+        );
     }
 
     #[test]
