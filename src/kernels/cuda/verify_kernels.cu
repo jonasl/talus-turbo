@@ -555,13 +555,19 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(float* _
     const int qh = head % h_k;
     const int qk = S * h_k;
     const int n = n_keep ? *n_keep : T;
-    float gv[MAXT], bv[MAXT], vv[MAXT];
+    // For MAXT <= 8 (standard speculative windows), prefetching gv/bv/vv takes 24 VGPRs and hides
+    // DRAM latency. For MAXT > 8 (e.g. MAXT = 32), holding 3 * 32 = 96 VGPRs pushes total VGPRs to
+    // 256 (1 wave/SIMD, starving concurrent DFlash2 on the same CUs); read directly from L1 instead.
+    constexpr bool kPrefG = (MAXT <= 8);
+    float gv[kPrefG ? MAXT : 1], bv[kPrefG ? MAXT : 1], vv[kPrefG ? MAXT : 1];
+    if constexpr (kPrefG) {
 #pragma unroll
-    for (int t = 0; t < MAXT; ++t) {
-        if (t < n) {
-            gv[t] = gate[(size_t) t * h_v + head];
-            bv[t] = beta[(size_t) t * h_v + head];
-            vv[t] = hbuf[(size_t) t * C + 2 * qk + head * S + col];
+        for (int t = 0; t < MAXT; ++t) {
+            if (t < n) {
+                gv[t] = gate[(size_t) t * h_v + head];
+                bv[t] = beta[(size_t) t * h_v + head];
+                vv[t] = hbuf[(size_t) t * C + 2 * qk + head * S + col];
+            }
         }
     }
     float kn = 0.0f, qn = 0.0f;
@@ -571,7 +577,6 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(float* _
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
-#pragma unroll
     for (int t = 0; t < MAXT; ++t) {
         if (t >= n) break;
         __syncthreads();
@@ -581,14 +586,17 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(float* _
             const float* hn = hbuf + (size_t) (t + 1) * C;
             kn = hn[qk + qh * S + tid]; qn = hn[qh * S + tid];
         }
-        const float g = __expf(gv[t]);
+        const float g_in = kPrefG ? gv[kPrefG ? t : 0] : gate[(size_t) t * h_v + head];
+        const float b_in = kPrefG ? bv[kPrefG ? t : 0] : beta[(size_t) t * h_v + head];
+        const float v_in = kPrefG ? vv[kPrefG ? t : 0] : hbuf[(size_t) t * C + 2 * qk + head * S + col];
+        const float g = __expf(g_in);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
         red[rg][lc] = kv;
         __syncthreads();
         const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
-        const float delta = (vv[t] - g * kv_col) * bv[t];
+        const float delta = (v_in - g * kv_col) * b_in;
         float o = 0.0f;   // unused: kept because the measured code had it (without it: 51 us instead of 39 at 1 row)
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {

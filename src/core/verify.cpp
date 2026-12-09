@@ -821,7 +821,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
         xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, (int) T));
         sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, (int) T));
-        xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, 4));
+        xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, 8));
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
         z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
@@ -2715,6 +2715,26 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_beat();
         return true;
     }
+    const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
+    static bool s_ple_pre_launch = true;
+    bool ple_done_pre = false;
+    if (ar_on() && !test_stall) {
+        if (!do_ple) {
+            *(volatile uint32_t*) h_flag_ = 1;
+            ple_done_pre = true;
+        } else if (s_ple_pre_launch) {
+            const Clock::time_point tp = Clock::now();
+            progress_at("verify window: PLE", (int64_t) T);
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            _mm_sfence();
+            *(volatile uint32_t*) h_flag_ = 1;
+            const double dt = ms_since(tp);
+            ms_host += dt;
+            if (dt > 0.5) s_ple_pre_launch = false;
+            ple_done_pre = true;
+        }
+    }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
     static const bool threaded_launch = [] {
@@ -2740,18 +2760,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     const int64_t steps = (le_ - lb_) * G;
-    const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     if (ar_on() && !test_stall) {
-        if (do_ple) {
-            const Clock::time_point tp = Clock::now();
-            progress_at("verify window: PLE", (int64_t) T);
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            _mm_sfence();
-            *flag = 1;
-            ms_host += ms_since(tp);
-        } else {
-            *flag = 1;
+        if (!ple_done_pre) {
+            if (do_ple) {
+                const Clock::time_point tp = Clock::now();
+                progress_at("verify window: PLE", (int64_t) T);
+                if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                _mm_sfence();
+                *flag = 1;
+                ms_host += ms_since(tp);
+            } else {
+                *flag = 1;
+            }
         }
     } else
     for (int64_t k = 0; k < steps; ++k) {
@@ -3631,24 +3652,35 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         progress_beat();
         return true;
     }
+    static bool s_batch_ple_pre = true;
+    bool batch_ple_done_pre = false;
+    if (ar_on()) {
+        if (!(ss_->ple.ready() && ple_stage())) {
+            *(volatile uint32_t*) h_flag_ = 1;
+            batch_ple_done_pre = true;
+        } else if (s_batch_ple_pre) {
+            const Clock::time_point tp = Clock::now();
+            progress_at("verify batch: PLE", (int64_t) S);
+            if (!gather_batch_ple(rows, S, tokens, err)) return false;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            _mm_sfence();
+            *(volatile uint32_t*) h_flag_ = 1;
+            if (ms_since(tp) > 0.5) s_batch_ple_pre = false;
+            batch_ple_done_pre = true;
+        }
+    }
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int64_t steps = le_ - lb_;
-    // #646: a stage whose every expert is resident plans on the device and raises no host doorbells, so the
-    // per-layer spin below has nothing to wait for: without the PLE flag the graph finishes with the ring silent
-    // ("verify batch: layer K never rang (graph finished)" - K is that stage's first layer), and with it the graph
-    // sits on the PLE wait until the 20 s timeout.  As run() does: gather PLE while layer 0 executes on the GPU,
-    // raise the PLE flag the graph's first wait reads, and wait for completion.
-    // #646 + #871: the skip is per-window (ar_on), not per-process (all_resident_): a stage that was 100%
-    // resident at init takes the doorbell graph while a prompt loan/shrink/swap is in flight (ar_off_), and that
-    // graph waits on host doorbells the skipped service never raises (GPU at 100%, host in the sync below).
     if (ar_on()) {
-        if (ss_->ple.ready() && ple_stage()) {
+        if (!batch_ple_done_pre && ss_->ple.ready() && ple_stage()) {
             progress_at("verify batch: PLE", (int64_t) S);
             if (!gather_batch_ple(rows, S, tokens, err)) return false;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            _mm_sfence();
             *flag = 1;
         }
         progress_at("verify batch: waiting for the GPU", (int64_t) S);

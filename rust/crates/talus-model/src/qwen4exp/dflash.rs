@@ -986,6 +986,27 @@ pub fn set_last_round_dflash(on: bool) {
     LAST_ROUND_DFLASH.store(on, Ordering::Relaxed);
 }
 
+/// Maximum parallel draft tokens solo DFlash2 may emit (`block_size - 1`, default 7 for B=8),
+/// independent of MTP's `--spec` cap so Hybrid `--spec 7` does not discard DFlash2's 7th draft.
+/// Set `TALUS_DFLASH_MAX_DRAFTS=0` to fall back to the MTP `--spec` cap.
+pub fn solo_max_drafts() -> i32 {
+    if !is_active() {
+        return 0;
+    }
+    static CAP: OnceLock<i32> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Ok(v) = std::env::var("TALUS_DFLASH_MAX_DRAFTS") {
+            return v.trim().parse::<i32>().unwrap_or(0).max(0);
+        }
+        GLOBAL_DF
+            .get()
+            .and_then(|o| o.as_ref())
+            .and_then(|mu| mu.lock().ok())
+            .map(|df| (df.block_size as i32 - 1).max(0))
+            .unwrap_or(7)
+    })
+}
+
 pub fn note_solo_mtp(mtp_ptr: *mut c_void) {
     if !mtp_ptr.is_null() {
         SOLO_MTP_PTR.store(mtp_ptr as usize, Ordering::Relaxed);

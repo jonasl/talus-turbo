@@ -1655,7 +1655,17 @@ void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_
 #define STRATA_IL_CASE(N) case N: native_mmvq_il_kernel<I, N, R><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); break;
         STRATA_IL_CASE(2) STRATA_IL_CASE(3) STRATA_IL_CASE(4)
 #undef STRATA_IL_CASE
-        default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 4");
+        default:
+            if constexpr (R == 1) {
+                switch (ncols) {
+#define STRATA_IL_CASE_W(N) case N: native_mmvq_il_kernel<I, N, 1><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); break;
+                    STRATA_IL_CASE_W(5) STRATA_IL_CASE_W(6) STRATA_IL_CASE_W(7) STRATA_IL_CASE_W(8)
+#undef STRATA_IL_CASE_W
+                    default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 8");
+                }
+            } else {
+                throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 4 for R > 1");
+            }
     }
 }
 
@@ -2816,7 +2826,7 @@ std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
 
 void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
-    if (ncols < 2 || ncols > 4) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 4");
+    if (ncols < 2 || ncols > 8) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 8");
     validate_pointer(x_q8_1);
     validate_pointer(x_il);
     validate_stream(stream);
@@ -2961,6 +2971,16 @@ const std::vector<IlEnvRow>& il_env_rows() {
 // The rows a warp for a card of compute capability `cc` (major * 10 + minor); 0: native_mmvq's kernels.  Pure, so a test
 // can check every architecture's table without that card.
 int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
+    if (ncols >= 5 && ncols <= 8) {
+        static const bool wide_on = [] {
+            const char* v = std::getenv("TALUS_MMVQ_IL_WIDE");
+            return v == nullptr || v[0] != '0';
+        }();
+        // gfx1151 Q6_K LM head (248K rows): 1-row/warp interleaved Q6_K stays bandwidth-bound (~1.85 ms)
+        // across 5..8 columns instead of falling back to native_q6_k_packed_kernel (~2.5-3.1 ms).
+        if (wide_on && cc == 1151 && type == 14 && n_out >= 16384) return 1;
+        return 0;
+    }
     if (ncols < 1 || ncols > 4) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
     for (const IlEnvRow& e : il_env_rows())
@@ -3052,7 +3072,7 @@ bool il_arch_ok() {
 }  // namespace
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
-    if (ncols < 1 || ncols > 4 || !g_multi_exact || !il_arch_ok()) return false;
+    if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }

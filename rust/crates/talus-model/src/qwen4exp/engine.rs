@@ -3709,7 +3709,14 @@ unsafe extern "C" fn cb_run_serve_loop(
 
         while !cancelled && !exact_done && produced_n < parsed.max_new {
             let fused_first = first_window && tail_fused > 0;
-            let initial_t = if use_mtp { info.mtp_max_t } else { 1 };
+            let eff_mtp_max_t = if use_mtp && crate::qwen4exp::dflash::last_round_was_dflash() {
+                info.mtp_max_t
+                    .max(1 + crate::qwen4exp::dflash::solo_max_drafts())
+                    .min(info.spec)
+            } else {
+                info.mtp_max_t
+            };
+            let initial_t = if use_mtp { eff_mtp_max_t } else { 1 };
             // a copy decided at the end of the last window fills this one
             let copy_next = if fused_first {
                 None
@@ -3730,7 +3737,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                     first_window,
                     use_mtp,
                     initial_t,
-                    info.mtp_max_t,
+                    eff_mtp_max_t,
                     sfx_spec,
                     sfx_spec,
                     info.lookup_chain > 0,

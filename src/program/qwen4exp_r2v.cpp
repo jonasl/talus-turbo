@@ -202,7 +202,7 @@ struct Qwen4expR2vAccess {
         o->max_blob = (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
         const int max_in = (int) std::max<int64_t>(std::max<int64_t>(g.n_embd, g.ssm_value_dim), g.n_head * g.head_dim);
         o->q8_1_bytes = (uint64_t) strata::kernels::native_q8_1_bytes(max_in, T);
-        o->q8_1_il_bytes = (uint64_t) strata::kernels::native_q8_1_il_bytes(max_in, 4);
+        o->q8_1_il_bytes = (uint64_t) strata::kernels::native_q8_1_il_bytes(max_in, 8);
         o->hit_grouped_scratch = strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) T * ss.k, g.n_embd, g.n_ff);
         o->native_expert_scratch = (uint64_t) strata::kernels::native_expert_scratch_bytes((int64_t) T * ss.k, g.n_ff);
         o->argmax_scratch = strata::kernels::argmax_rows_scratch_bytes(T);

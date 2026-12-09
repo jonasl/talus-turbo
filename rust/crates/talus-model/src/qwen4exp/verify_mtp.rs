@@ -1216,6 +1216,7 @@ pub struct RustVerifier {
     commit_async: bool,
     one_token_self_commit: bool,
     ple_rows: Vec<u32>,
+    ple_pre_launch: bool,
     commit_timing: CommitTiming,
     cap: Option<TkP4CaptureView>,
     layer_is_qsa: Vec<u8>,
@@ -1281,6 +1282,7 @@ impl RustVerifier {
             commit_async: commit_async && (flags & 4) != 0,
             one_token_self_commit: (flags & 2) != 0,
             ple_rows: vec![0u32; K_VERIFY_MAX_T * PLE_N_HEADS],
+            ple_pre_launch: true,
             commit_timing: CommitTiming::default(),
             cap: None,
             layer_is_qsa: Vec::new(),
@@ -2042,6 +2044,27 @@ impl RustVerifier {
                 }
             }
         } else {
+            let mut ple_done_pre = false;
+            if ar_on && !test_stall {
+                if !do_ple {
+                    vstore_u32(v.h_flag, 1);
+                    ple_done_pre = true;
+                } else if self.ple_pre_launch {
+                    let tp = Instant::now();
+                    self.progress("ple", t as i64);
+                    self.gather_ple(tu)?;
+                    fence(Ordering::SeqCst);
+                    store_fence();
+                    vstore_u32(v.h_flag, 1);
+                    let dt = ms_since(tp);
+                    *v.ms_host += dt;
+                    if dt > 0.5 {
+                        // Direct SSD PLE is slow: overlap with layer 0 on subsequent windows.
+                        self.ple_pre_launch = false;
+                    }
+                    ple_done_pre = true;
+                }
+            }
             let le = hipGraphLaunch(exec as hipGraphExec_t, cs);
             if le != hipSuccess {
                 return Err(format!("verify: launch: {}", hip_err_str(le)));
@@ -2056,16 +2079,18 @@ impl RustVerifier {
             let n_embd = v.n_embd as usize;
             let k = v.k as usize;
             if ar_on && !test_stall {
-                if do_ple {
-                    let tp = Instant::now();
-                    self.progress("ple", t as i64);
-                    self.gather_ple(tu)?;
-                    fence(Ordering::SeqCst);
-                    store_fence();
-                    vstore_u32(v.h_flag, 1);
-                    *v.ms_host += ms_since(tp);
-                } else {
-                    vstore_u32(v.h_flag, 1);
+                if !ple_done_pre {
+                    if do_ple {
+                        let tp = Instant::now();
+                        self.progress("ple", t as i64);
+                        self.gather_ple(tu)?;
+                        fence(Ordering::SeqCst);
+                        store_fence();
+                        vstore_u32(v.h_flag, 1);
+                        *v.ms_host += ms_since(tp);
+                    } else {
+                        vstore_u32(v.h_flag, 1);
+                    }
                 }
             } else {
                 for kk in 0..steps {
@@ -2954,8 +2979,9 @@ impl RustMtp {
             return Err("mtp: a pipelined chain is still in flight".into());
         }
         if crate::qwen4exp::dflash::is_active() {
-            let mut max_want =
-                ((v.max_t - 1).min(*v.max_drafts) as i64).min(*v.max_cells - (p + a as i64)) as i32;
+            let df_cap = (*v.max_drafts).max(crate::qwen4exp::dflash::solo_max_drafts());
+            let mut max_want = ((v.max_t - 1).min(df_cap).min(drafts.len() as i32) as i64)
+                .min(*v.max_cells - (p + a as i64)) as i32;
             if self.step_cap > 0 {
                 max_want = max_want.min(self.step_cap);
             }
@@ -3939,9 +3965,10 @@ impl Piece4VerifyMtp {
             if b.info.use_mtp != 0 && crate::qwen4exp::dflash::is_active() {
                 if let Some(m) = Self::mtp_of(b) {
                     let v = &m.v;
-                    let mut max_want = ((v.max_t - 1).min(*v.max_drafts) as i64)
-                        .min(*v.max_cells - (n_prompt - 1))
-                        as i32;
+                    let df_cap = (*v.max_drafts).max(crate::qwen4exp::dflash::solo_max_drafts());
+                    let mut max_want =
+                        ((v.max_t - 1).min(df_cap).min(out_drafts.len() as i32) as i64)
+                            .min(*v.max_cells - (n_prompt - 1)) as i32;
                     if self.draft_step_cap > 0 {
                         max_want = max_want.min(self.draft_step_cap);
                     }
@@ -4009,9 +4036,10 @@ impl Piece4VerifyMtp {
             if b.info.use_mtp != 0 && crate::qwen4exp::dflash::is_active() {
                 if let Some(m) = Self::mtp_of(b) {
                     let v = &m.v;
-                    let mut max_want = ((v.max_t - 1).min(*v.max_drafts) as i64)
-                        .min(*v.max_cells - (n_prompt - 1))
-                        as i32;
+                    let df_cap = (*v.max_drafts).max(crate::qwen4exp::dflash::solo_max_drafts());
+                    let mut max_want =
+                        ((v.max_t - 1).min(df_cap).min(out_drafts.len() as i32) as i64)
+                            .min(*v.max_cells - (n_prompt - 1)) as i32;
                     if self.draft_step_cap > 0 {
                         max_want = max_want.min(self.draft_step_cap);
                     }
