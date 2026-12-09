@@ -3962,6 +3962,48 @@ bool Verifier::copy_logits(int t, float* host) const {
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
+bool Verifier::sample_host_logits(const float* host_logits, int64_t pos, const strata::kernels::SamplerParams& sp_in,
+                                  int32_t& out_tok, std::string& err) {
+    if (next_ != nullptr) return next_->sample_host_logits(host_logits, pos, sp_in, out_tok, err);
+    if (head_logits_ == nullptr || m_out_ == nullptr || h_out_ == nullptr || host_logits == nullptr || n_vocab_ <= 0) {
+        err = "verify: sample_host_logits not initialized";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    if (cudaMemcpyAsync(head_logits_, host_logits, (size_t) n_vocab_ * sizeof(float),
+                        cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        err = "verify: sample_host_logits H2D copy failed";
+        return false;
+    }
+    strata::kernels::SamplerParams sp = sp_in;
+    sp.counter = (uint64_t) pos;
+    strata::kernels::sample_tokens(head_logits_, 1, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+    if (sync_stream_blocking(cs_, ev_done_) != cudaSuccess) {
+        err = "verify: sample_host_logits sync failed";
+        return false;
+    }
+    out_tok = h_out_[0];
+    return true;
+}
+
+bool Verifier::copy_final_R_row(int row, float* host) const {
+    if (next_ != nullptr) return next_->copy_final_R_row(row, host);
+    if (R_ == nullptr || g_ == nullptr || host == nullptr || row < 0) return false;
+    const OnDevice on_device(device_);
+    const size_t stride = (size_t) g_->hc * (size_t) g_->n_embd;
+    return cudaMemcpy(host, R_ + (size_t) row * stride, stride * sizeof(float),
+                      cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+bool Verifier::upload_final_R_row(int row, const float* host) const {
+    if (next_ != nullptr) return next_->upload_final_R_row(row, host);
+    if (R_ == nullptr || g_ == nullptr || host == nullptr || row < 0) return false;
+    const OnDevice on_device(device_);
+    const size_t stride = (size_t) g_->hc * (size_t) g_->n_embd;
+    return cudaMemcpy(R_ + (size_t) row * stride, host, stride * sizeof(float),
+                      cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
 
 // ================================ PIPELINED WINDOWS (see verify.hpp) ================================
 //

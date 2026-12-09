@@ -365,6 +365,29 @@ pub type FnServeDraftWindow = unsafe extern "C" fn(
     out_drafts: *mut i32,
     out_dprob: *mut c_float,
 ) -> c_int;
+pub type FnServeExactEndSave = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    logit_row: c_int,
+    n_prompt: i64,
+    first_tok: i32,
+    first_tok_is_greedy: c_int,
+    mtp_ready: c_int,
+) -> c_int;
+pub type FnServeExactEndSample = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    n_prompt: i64,
+    out_tok: *mut i32,
+    out_mtp_ready: *mut c_int,
+) -> c_int;
+pub type FnServeExactEndDraftMtp = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    n_prompt: i64,
+    first_tok: i32,
+    req_spec_min_p: c_double,
+    out_drafts: *mut i32,
+    out_dprob: *mut f32,
+    out_n_drafts: *mut c_int,
+) -> c_int;
 pub type FnServeFinishRequest = unsafe extern "C" fn(
     ctx: *mut TkQwen4ExpServeCtx,
     cancelled: c_int,
@@ -840,6 +863,9 @@ pub struct Qwen4ExpKernels {
     pub serve_prefill_finish: FnServePrefillFinish,
     pub serve_verify_window: FnServeVerifyWindow,
     pub serve_copy_logits: FnServeCopyLogits,
+    pub serve_exact_end_save: Option<FnServeExactEndSave>,
+    pub serve_exact_end_sample: Option<FnServeExactEndSample>,
+    pub serve_exact_end_draft_mtp: Option<FnServeExactEndDraftMtp>,
     pub serve_commit_window: FnServeCommitWindow,
     pub serve_draft_window: FnServeDraftWindow,
     pub serve_finish_request: FnServeFinishRequest,
@@ -961,6 +987,18 @@ impl Qwen4ExpKernels {
                         serve_prefill_finish: load_sym(handle, "tk_qwen4exp_serve_prefill_finish")?,
                         serve_verify_window: load_sym(handle, "tk_qwen4exp_serve_verify_window")?,
                         serve_copy_logits: load_sym(handle, "tk_qwen4exp_serve_copy_logits")?,
+                        serve_exact_end_save: load_sym(handle, "tk_qwen4exp_serve_exact_end_save")
+                            .ok(),
+                        serve_exact_end_sample: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_exact_end_sample",
+                        )
+                        .ok(),
+                        serve_exact_end_draft_mtp: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_exact_end_draft_mtp",
+                        )
+                        .ok(),
                         serve_commit_window: load_sym(handle, "tk_qwen4exp_serve_commit_window")?,
                         serve_draft_window: load_sym(handle, "tk_qwen4exp_serve_draft_window")?,
                         serve_finish_request: load_sym(handle, "tk_qwen4exp_serve_finish_request")?,

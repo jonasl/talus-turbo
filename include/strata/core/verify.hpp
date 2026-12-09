@@ -107,6 +107,12 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    /// Exact-prompt resend: upload one saved FP32 logit row [n_vocab] into row 0 and sample with `sp` at `pos`.
+    bool sample_host_logits(const float* host_logits, int64_t pos, const strata::kernels::SamplerParams& sp,
+                            int32_t& out_tok, std::string& err);
+    /// Copy/upload one final_R residual row `(hc, n_embd)` between device `R_` and host (for exact-end MTP seeding).
+    bool copy_final_R_row(int row, float* host) const;
+    bool upload_final_R_row(int row, const float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph

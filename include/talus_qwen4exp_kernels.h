@@ -304,6 +304,29 @@ int tk_qwen4exp_serve_copy_logits(
     int row,
     float* out_logits
 );
+int tk_qwen4exp_serve_exact_end_save(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int logit_row,
+    int64_t n_prompt,
+    int32_t first_tok,
+    int first_tok_is_greedy,
+    int mtp_ready
+);
+int tk_qwen4exp_serve_exact_end_sample(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int64_t n_prompt,
+    int32_t* out_tok,
+    int* out_mtp_ready
+);
+int tk_qwen4exp_serve_exact_end_draft_mtp(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int64_t n_prompt,
+    int32_t first_tok,
+    double req_spec_min_p,
+    int32_t* out_drafts,
+    float* out_dprob,
+    int* out_n_drafts
+);
 int tk_qwen4exp_serve_commit_window(
     tk_qwen4exp_serve_ctx_t* ctx,
     int keep,

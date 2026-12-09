@@ -3912,6 +3912,77 @@ impl Piece4VerifyMtp {
         1
     }
 
+    /// Draft the first speculative block after a solo exact-prompt resend (`prompt_n = 0`).
+    /// Uses DFlash2's saved KV ring snapshot when active for solo, otherwise MTP `draft_first`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn serve_draft_exact_solo(
+        &mut self,
+        kernels: &Qwen4ExpKernels,
+        ctx: *mut TkQwen4ExpServeCtx,
+        n_prompt: i64,
+        first_tok: i32,
+        mtp_ready: bool,
+        req_spec_min_p: f64,
+        out_drafts: &mut [i32],
+        out_dprob: &mut [f32],
+    ) -> i32 {
+        if self.bind(kernels, ctx as *mut c_void, true) {
+            let b = self.bound.as_mut().unwrap();
+            if b.info.use_mtp != 0 && crate::qwen4exp::dflash::is_active() {
+                if let Some(m) = Self::mtp_of(b) {
+                    let v = &m.v;
+                    let mut max_want = ((v.max_t - 1).min(*v.max_drafts) as i64)
+                        .min(*v.max_cells - (n_prompt - 1))
+                        as i32;
+                    if self.draft_step_cap > 0 {
+                        max_want = max_want.min(self.draft_step_cap);
+                    }
+                    let out_hq = if *v.coupled_active != 0 {
+                        v.h_q as *mut i32
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    match crate::qwen4exp::dflash::draft_solo_exact(
+                        v.mtp,
+                        n_prompt,
+                        first_tok,
+                        max_want,
+                        req_spec_min_p as f32,
+                        out_drafts,
+                        Some(out_dprob),
+                        out_hq,
+                        v.stream,
+                    ) {
+                        Ok(Some(_)) => return 1,
+                        Ok(None) => {}
+                        Err(e) => {
+                            print_serve_err(&e);
+                            return -1;
+                        }
+                    }
+                }
+            }
+        }
+        if mtp_ready {
+            if let Some(f) = kernels.serve_exact_end_draft_mtp {
+                let mut nd = 0i32;
+                let rc = f(
+                    ctx,
+                    n_prompt,
+                    first_tok,
+                    req_spec_min_p,
+                    out_drafts.as_mut_ptr(),
+                    out_dprob.as_mut_ptr(),
+                    &mut nd,
+                );
+                if rc < 0 {
+                    return -1;
+                }
+            }
+        }
+        1
+    }
+
     // ------------------------------------------------------------------ generate
 
     /// `tk_qwen4exp_gen_spec_verify`: one verify window of the generate loop.  1 ok, -1 error (printed).

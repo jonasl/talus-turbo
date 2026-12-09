@@ -2171,17 +2171,21 @@ impl<'a> BatchRuntime<'a> {
         let Some(sl) = self.slot_pf.get_mut(slot).and_then(|s| s.take()) else {
             return true;
         };
-        let end_at = prompt_end_checkpoint(
-            sl.ids.len() as i64,
-            sl.turn_at,
-            sl.root_at,
-            sl.message_at,
-            sl.pin_at,
-            self.info.prompt_cache,
-            sl.req_ckpt,
-            sl.req_short_read,
-            sl.resume,
-        );
+        let end_at = if sl.read_at >= sl.ids.len() as i64 {
+            -1
+        } else {
+            prompt_end_checkpoint(
+                sl.ids.len() as i64,
+                sl.turn_at,
+                sl.root_at,
+                sl.message_at,
+                sl.pin_at,
+                self.info.prompt_cache,
+                sl.req_ckpt,
+                sl.req_short_read,
+                sl.resume,
+            )
+        };
         if end_at > 0
             && (self.k.serve_slot_checkpoint_at)(self.ctx, slot as c_int, end_at, 0, 0) < 0
         {
@@ -2211,6 +2215,16 @@ impl<'a> BatchRuntime<'a> {
     unsafe fn step_slot_prefill(&mut self) -> bool {
         let _ = talus_mem::pressure::check_mid_request(&mut talus_mem::pressure::NoShed);
         self.poll_vision_done();
+        // Exact-prompt resend fast path: any slot that already resumed at `pf_n` (`rem == 0`) finishes immediately
+        // without running any prefill chunk or verify pass.
+        for b in 0..self.slot_pf.len() {
+            let ready_exact = self.slot_pf[b]
+                .as_ref()
+                .is_some_and(|sl| sl.read_at >= sl.ids.len() as i64);
+            if ready_exact {
+                return self.finish_slot_prefill(b);
+            }
+        }
         // Fast path: fuse short-tail text prefill (1..8 remaining tokens, including the final token)
         // across one or more ready slots into a single batched verify window + batched MTP admission.
         if let Some(finish_batch) = self.k.serve_slot_prefill_finish_batch {
@@ -3298,8 +3312,13 @@ unsafe extern "C" fn cb_run_serve_loop(
             }
         }
 
+        let exact_solo_hit = !cancelled
+            && resume == n_prompt
+            && read_from == n_prompt
+            && k.serve_exact_end_sample.is_some();
+
         // talus#60: the prompt end, when no checkpoint of this request is near it (a raw prompt)
-        if !cancelled {
+        if !cancelled && !exact_solo_hit {
             let end_at = prompt_end_checkpoint(
                 parsed.ids.len() as i64,
                 cut_plan.turn_at,
@@ -3316,11 +3335,15 @@ unsafe extern "C" fn cb_run_serve_loop(
             }
         }
 
-        if (k.serve_prefill_finish)(ctx) < 0 {
+        if !exact_solo_hit && (k.serve_prefill_finish)(ctx) < 0 {
             return 1;
         }
 
-        let prompt_ms = r0.elapsed().as_secs_f64() * 1000.0;
+        let prompt_ms = if exact_solo_hit {
+            0.0
+        } else {
+            r0.elapsed().as_secs_f64() * 1000.0
+        };
         println!("REUSED {resume}");
         let _ = std::io::stdout().flush();
 
@@ -3383,8 +3406,65 @@ unsafe extern "C" fn cb_run_serve_loop(
         let fn_trace = std::env::var_os("TALUS_FN_SPEC_TRACE").is_some();
         let mut fn_tr_line: Option<String> = None;
         let clamp_last = std::env::var("TALUS_FN_CLAMP_LAST").map_or(true, |v| v != "0");
+        let mut exact_done = false;
 
-        while !cancelled && produced_n < parsed.max_new {
+        if exact_solo_hit && parsed.max_new >= 1 {
+            let sample_fn = k.serve_exact_end_sample.unwrap();
+            let mut first_tok = 0i32;
+            let mut mtp_ready = 0i32;
+            if sample_fn(ctx, n_prompt, &mut first_tok, &mut mtp_ready) < 0 {
+                return 1;
+            }
+            consumed.push(parsed.ids[(n_prompt - 1) as usize] as i32);
+            println!("T {first_tok}");
+            let _ = std::io::stdout().flush();
+            produced_n = 1;
+            rounds = 1;
+            if sfx_on {
+                if let Some(ref mut spec) = state.spec {
+                    spec.sfx.append(first_tok);
+                }
+            }
+            if let Some(fc) = copy.as_mut() {
+                fc.cp.push(first_tok);
+            }
+            let eos = !parsed.req_ignore_eos && eos_slice.contains(&(first_tok as i64));
+            if eos {
+                finish = "stop";
+                exact_done = true;
+            } else if produced_n >= parsed.max_new || n_prompt >= info.max_context {
+                finish = "length";
+                exact_done = true;
+            } else {
+                let mut step_cap = 0;
+                if let Some(fc) = copy.as_mut() {
+                    let cap = (info.spec - 1).min((info.max_context - n_prompt) as i32 - 1);
+                    if fc.plan_next(cap, sampled, eos_slice) {
+                        step_cap = 1;
+                    }
+                }
+                state.rust_engine.piece4_verify_mtp.draft_step_cap = step_cap;
+                if state.rust_engine.piece4_verify_mtp.serve_draft_exact_solo(
+                    &k,
+                    ctx,
+                    n_prompt,
+                    first_tok,
+                    mtp_ready != 0,
+                    parsed.spec_min_p,
+                    &mut drafts,
+                    &mut dprob,
+                ) < 0
+                {
+                    return 1;
+                }
+                dec_windows += 1;
+                p = n_prompt;
+                x = first_tok;
+                first_window = false;
+            }
+        }
+
+        while !cancelled && !exact_done && produced_n < parsed.max_new {
             let fused_first = first_window && tail_fused > 0;
             let initial_t = if use_mtp { info.mtp_max_t } else { 1 };
             // a copy decided at the end of the last window fills this one
@@ -3605,6 +3685,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                 draft_offered += (t - 1) as i64;
                 draft_accepted += a as i64;
             }
+            let was_first_window = first_window;
             first_window = false;
 
             let emit_from = if fused_first { tail_fused } else { 0 };
@@ -3662,6 +3743,34 @@ unsafe extern "C" fn cb_run_serve_loop(
             // qwen4exp-p4 hook
             {
                 return 1;
+            }
+            if was_first_window
+                && !exact_solo_hit
+                && !eos
+                && need_draft != 0
+                && parsed.req_ckpt != 0
+                && !nf_hit
+                && req_pictures.is_none()
+                && !row_hash
+                && std::env::var_os("STRATA_DUMP_FIRST_LOGITS").is_none()
+            {
+                if let Some(save_fn) = k.serve_exact_end_save {
+                    let logit_row = if fused_first { tail_fused as i32 } else { 0 };
+                    let first_tok_greedy =
+                        i32::from(!sampled && req_bias.is_empty() && parsed.penalty_last_n == 0);
+                    let used_df = crate::qwen4exp::dflash::last_round_was_dflash();
+                    let saved = save_fn(
+                        ctx,
+                        logit_row,
+                        n_prompt,
+                        outv[emit_from],
+                        first_tok_greedy,
+                        i32::from(!used_df),
+                    );
+                    if saved > 0 && used_df {
+                        crate::qwen4exp::dflash::exact_ring_save(n_prompt);
+                    }
+                }
             }
             dec_windows += 1;
 

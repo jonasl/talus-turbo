@@ -632,6 +632,14 @@ const K_PREFIX_ROWS: i32 = 98_304;
 const K_TAIL_START: i32 = 248_032;
 const K_QWEN4_VOCAB: i64 = 248_320;
 
+struct ExactRingSnap {
+    n_prompt: i64,
+    start_pos: i64,
+    rows: usize,
+    k: [Vec<u16>; K_LAYERS],
+    v: [Vec<u16>; K_LAYERS],
+}
+
 struct SessionState {
     k_ring: [*mut u16; K_LAYERS],
     v_ring: [*mut u16; K_LAYERS],
@@ -751,6 +759,8 @@ struct Q4DFlash {
     h_ctr: *mut u32,
     // Per-slot sessions keyed by MtpDrafter* address
     sessions: HashMap<usize, SessionState>,
+    // Solo exact-prompt resend KV ring snapshot (<= window rows per layer)
+    exact_ring: Option<ExactRingSnap>,
     // Captured batched draft graphs for ng = 2..=K_MAX_BATCH
     batch_graphs: HashMap<BatchGraphKey, hipGraphExec_t>,
     allocs: Vec<*mut c_void>,
@@ -1644,6 +1654,7 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
         h_seed,
         h_ctr,
         sessions: HashMap::new(),
+        exact_ring: None,
         batch_graphs: HashMap::new(),
         allocs,
         host_allocs,
@@ -3597,6 +3608,183 @@ pub unsafe fn draft_solo(
         out_probs,
         out_hq,
         stream,
+    )?;
+    set_last_round_dflash(true);
+    Ok(Some(n))
+}
+
+/// Snapshot the solo session's active DFlash2 KV ring window `[max(0, n_prompt - window)..n_prompt)`
+/// to host memory after the first decode round injects row `n_prompt - 1`. Used only by exact-prompt resends.
+pub unsafe fn exact_ring_save(n_prompt: i64) {
+    if !is_active() || n_prompt <= 0 {
+        return;
+    }
+    let mtp_key = SOLO_MTP_PTR.load(Ordering::Relaxed);
+    if mtp_key == 0 {
+        return;
+    }
+    let Some(Some(mu)) = GLOBAL_DF.get() else {
+        return;
+    };
+    let Ok(mut df) = mu.lock() else {
+        return;
+    };
+    let Some(ss) = df.sessions.get(&mtp_key) else {
+        return;
+    };
+    let kv_width = (df.n_kv * df.head_dim) as usize;
+    let ring_len = df.ring_len as i64;
+    let max_rows = (df.window as i64).min(ring_len);
+    let rows = n_prompt.min(max_rows) as usize;
+    if rows == 0 || kv_width == 0 {
+        return;
+    }
+    let start_pos = n_prompt - rows as i64;
+    let ring_mask = ring_len - 1;
+    let first_idx = (start_pos & ring_mask) as usize;
+    let tail_rows = (df.ring_len as usize - first_idx).min(rows);
+    let head_rows = rows - tail_rows;
+    let mut k_bufs: [Vec<u16>; K_LAYERS] = std::array::from_fn(|_| vec![0u16; rows * kv_width]);
+    let mut v_bufs: [Vec<u16>; K_LAYERS] = std::array::from_fn(|_| vec![0u16; rows * kv_width]);
+    for l in 0..K_LAYERS {
+        let rc1 = hipMemcpy(
+            k_bufs[l].as_mut_ptr().cast::<c_void>(),
+            ss.k_ring[l].add(first_idx * kv_width).cast::<c_void>(),
+            tail_rows * kv_width * 2,
+            hipMemcpyDeviceToHost,
+        );
+        let rc2 = hipMemcpy(
+            v_bufs[l].as_mut_ptr().cast::<c_void>(),
+            ss.v_ring[l].add(first_idx * kv_width).cast::<c_void>(),
+            tail_rows * kv_width * 2,
+            hipMemcpyDeviceToHost,
+        );
+        if rc1 != hipSuccess || rc2 != hipSuccess {
+            return;
+        }
+        if head_rows > 0 {
+            let rc3 = hipMemcpy(
+                k_bufs[l]
+                    .as_mut_ptr()
+                    .add(tail_rows * kv_width)
+                    .cast::<c_void>(),
+                ss.k_ring[l].cast::<c_void>(),
+                head_rows * kv_width * 2,
+                hipMemcpyDeviceToHost,
+            );
+            let rc4 = hipMemcpy(
+                v_bufs[l]
+                    .as_mut_ptr()
+                    .add(tail_rows * kv_width)
+                    .cast::<c_void>(),
+                ss.v_ring[l].cast::<c_void>(),
+                head_rows * kv_width * 2,
+                hipMemcpyDeviceToHost,
+            );
+            if rc3 != hipSuccess || rc4 != hipSuccess {
+                return;
+            }
+        }
+    }
+    df.exact_ring = Some(ExactRingSnap {
+        n_prompt,
+        start_pos,
+        rows,
+        k: k_bufs,
+        v: v_bufs,
+    });
+}
+
+/// Restore the saved solo exact-prompt KV ring and draft directly from `anchor` at `n_prompt`
+/// without re-injecting `ver_tap` (since rows `[0..n_prompt)` are already in the snapshot).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draft_solo_exact(
+    mtp_ptr: *mut c_void,
+    n_prompt: i64,
+    anchor: i32,
+    max_want: i32,
+    min_p: f32,
+    out_drafts: &mut [i32],
+    out_probs: Option<&mut [f32]>,
+    out_hq: *mut i32,
+    stream: *mut c_void,
+) -> Result<Option<i32>, String> {
+    if !is_active() || !solo_handles_prompt(n_prompt) {
+        set_last_round_dflash(false);
+        return Ok(None);
+    }
+    let Some(Some(mu)) = GLOBAL_DF.get() else {
+        set_last_round_dflash(false);
+        return Ok(None);
+    };
+    let mut df = mu
+        .lock()
+        .map_err(|_| "dflash: mutex poisoned".to_string())?;
+    let Some(snap) = df.exact_ring.as_ref() else {
+        set_last_round_dflash(false);
+        return Ok(None);
+    };
+    if snap.n_prompt != n_prompt || snap.rows == 0 {
+        set_last_round_dflash(false);
+        return Ok(None);
+    }
+    let key = mtp_ptr as usize;
+    df.ensure_session(key)?;
+    let kv_width = (df.n_kv * df.head_dim) as usize;
+    let ring_mask = (df.ring_len as i64) - 1;
+    let first_idx = (df.exact_ring.as_ref().unwrap().start_pos & ring_mask) as usize;
+    let rows = df.exact_ring.as_ref().unwrap().rows;
+    let tail_rows = (df.ring_len as usize - first_idx).min(rows);
+    let head_rows = rows - tail_rows;
+    let k_ring = df.sessions[&key].k_ring;
+    let v_ring = df.sessions[&key].v_ring;
+    let snap = df.exact_ring.as_ref().unwrap();
+    for l in 0..K_LAYERS {
+        let rc1 = hipMemcpyAsync(
+            k_ring[l].add(first_idx * kv_width).cast::<c_void>(),
+            snap.k[l].as_ptr().cast::<c_void>(),
+            tail_rows * kv_width * 2,
+            hipMemcpyHostToDevice,
+            stream as hipStream_t,
+        );
+        let rc2 = hipMemcpyAsync(
+            v_ring[l].add(first_idx * kv_width).cast::<c_void>(),
+            snap.v[l].as_ptr().cast::<c_void>(),
+            tail_rows * kv_width * 2,
+            hipMemcpyHostToDevice,
+            stream as hipStream_t,
+        );
+        if rc1 != hipSuccess || rc2 != hipSuccess {
+            return Err("dflash: exact_ring H2D restore failed".into());
+        }
+        if head_rows > 0 {
+            let rc3 = hipMemcpyAsync(
+                k_ring[l].cast::<c_void>(),
+                snap.k[l]
+                    .as_ptr()
+                    .add(tail_rows * kv_width)
+                    .cast::<c_void>(),
+                head_rows * kv_width * 2,
+                hipMemcpyHostToDevice,
+                stream as hipStream_t,
+            );
+            let rc4 = hipMemcpyAsync(
+                v_ring[l].cast::<c_void>(),
+                snap.v[l]
+                    .as_ptr()
+                    .add(tail_rows * kv_width)
+                    .cast::<c_void>(),
+                head_rows * kv_width * 2,
+                hipMemcpyHostToDevice,
+                stream as hipStream_t,
+            );
+            if rc3 != hipSuccess || rc4 != hipSuccess {
+                return Err("dflash: exact_ring H2D wrap restore failed".into());
+            }
+        }
+    }
+    let n = df.run_draft_one(
+        mtp_ptr, anchor, n_prompt, None, max_want, min_p, out_drafts, out_probs, out_hq, stream,
     )?;
     set_last_round_dflash(true);
     Ok(Some(n))
