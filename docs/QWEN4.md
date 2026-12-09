@@ -233,11 +233,111 @@ target and full support for the other Unsloth GGUF quants.
      false-starts, preserve `cache_prompt = true` on `talus-server`
      continuation legs, reuse slots holding longer shared-prefix
      sequences (`pick_slot_index_with_imgs`) to keep in-slot checkpoints
-     and captured batch HIP graphs hot, and wire opt-in DFlash2 drafting
-     via `TALUS_Q4_DFLASH` (`qwen4exp/dflash.rs`, default off in favor
-     of runtime MTP).
+     and captured batch HIP graphs hot, and wire `--dflash <gguf>`
+     (alias `--dflash-gguf`, env `TALUS_Q4_DFLASH`) and hybrid
+     `--mtp <rt-dir> --dflash <gguf>` routing (`--drafter auto|mtp|dflash`,
+     `qwen4exp/dflash.rs`).
+   - Add `gfx1151` KFD hardware compute queue budgeting in `talus-server`
+     (`rust/crates/talus-server/src/engine.rs`): inspect
+     `/sys/class/kfd/kfd/topology/nodes/*/properties` and
+     `/sys/class/kfd/kfd/proc/*/queues/*/type` before spawning the worker
+     and default `GPU_MAX_HW_QUEUES=2` (3 resident compute queues out of
+     8, or `1` when `<= 2` remain free) unless explicitly configured.
 5. **Phase 5 — Pack Construction, Config, and Evaluation**:
    - Pack downloaded Unsloth GGUFs (`UD-IQ4_XS` primary, plus comparison
      quants), create a production-ready config derived from
      `turbo-rustloop-npu-tuned-kv.json`, and run correctness and speed
      evaluations on Strix Halo (`gfx1151`).
+
+## Speculative Drafting: MTP, DFlash2, and Hybrid Mode
+
+`qwen4exp` supports three speculative drafting modes controlled directly by
+CLI flags on `talus-cli`:
+
+| Flags | Mode | Behavior |
+| --- | --- | --- |
+| `--mtp <rt-dir>` | **MTP only** | Autoregressive in-file `blk.40` MTP layer (quantized via `tools/mtp_qwen4_rt.py`), using `--mtp-draft-vocab` (e.g. `data/draft_vocab_en.bin`) and `--mtp-q4 proj`. |
+| `--dflash <file.gguf>` (or `--dflash-gguf`) | **DFlash2 only** | Standalone 5-layer block-diffusion DFlash2 drafter without loading MTP weights or MTP K/V rings (`MtpDrafter::load_dflash_stub`), saving roughly 5 GiB of VRAM in `--batch 8` configs and auto-defaulting `--spec 8` if omitted. |
+| `--mtp <rt-dir> --dflash <file.gguf>` | **Hybrid (`--drafter auto`)** | Loads both drafters and routes each regime automatically: solo greedy (`temperature == 0`, context `< 16384`) uses DFlash2; solo sampled (`temperature > 0`), deep context (`>= 16384`), and multi-slot batch (`C >= 2`) use MTP. Both drafters' K/V rings stay warm on prefill. |
+
+Overrides:
+- `--drafter auto|mtp|dflash` (or `STRATA_DRAFTER=auto|mtp|dflash`) forces a
+  single drafter without removing paths from a config.
+- `TALUS_HYBRID_DFLASH_MAX_DEPTH` (default `16384`) sets the solo greedy
+  context-depth threshold above which Hybrid switches to MTP's wider
+  `--mtp-window` K/V ring.
+- `TALUS_HYBRID_BATCH_DFLASH=1` (default `0`) routes multi-slot batch
+  windows to batched DFlash2 instead of batched MTP in Hybrid mode.
+- `TALUS_Q4_DFLASH=<file.gguf>` remains accepted as an environment fallback
+  when `--dflash` is omitted.
+
+### Where to Get a Trunk-Matched DFlash2 Checkpoint
+
+Use the Apache-2.0 Q4_K_M GGUF conversion of `RadixArk/Qwen4-35B-A3B-Dflash2`
+published in [`gufo-org/Qwen4-35B-A3B-DFlash2-GGUF`](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF),
+which is built for the Dec-7 `Qwen/Qwen4-35B-A3B` (`unsloth/Qwen4-35B-A3B-GGUF`)
+trunk:
+
+```bash
+hf download gufo-org/Qwen4-35B-A3B-DFlash2-GGUF \
+  Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
+  --local-dir /path/to/Qwen4-35B-A3B-GGUF/dflash2
+```
+
+- **File**: `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (240 MB, Apache-2.0)
+- **Expected SHA-256**: `a03cca1d7211e663fd032689fe8c128c7d7e8cb47f19632747875fa75cee0cac`
+- **Alternative upstream checkpoint**: [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
+  (Apache-2.0, BF16 safetensors) is a long-context fine-tune of the same
+  RadixArk architecture (`5L, d=2048, ff=6144, H=16:2, B=8, causal=true,
+  target_layer_ids=[19,23,27,31,35]`) and is drop-in compatible once
+  converted to GGUF (`Q4_K_M` or `BF16`) with the same metadata layout.
+
+### Ensuring Trunk & Drafter Compatibility
+
+1. **Trunk revision match**: Both the packed trunk (`qwen4-35b-a3b-*-trunk40.gguf`)
+   and any MTP runtime directory (`rt-dec7`, extracted via
+   `tools/mtp_qwen4_rt.py` from the same `00001-of-00002.gguf` shard) must come
+   from the same `unsloth/Qwen4-35B-A3B-GGUF` revision as the DFlash2 target
+   (`Qwen/Qwen4-35B-A3B`). Mixing an earlier MTP shard with the Dec-7 trunk
+   collapses MTP acceptance.
+2. **Required DFlash2 GGUF metadata** (validated on load by `qwen4exp/dflash.rs`):
+   - `general.architecture = "dflash"`
+   - `dflash.block_count = 5`, `dflash.embedding_length = 2048`,
+     `dflash.feed_forward_length = 6144`, `dflash.attention.head_count = 16`,
+     `dflash.attention.head_count_kv = 2`, `dflash.attention.key_length = 128`
+   - `dflash.block_size = 8`, `dflash.attention.causal = true`,
+     `dflash.attention.sliding_window = 2048`, `dflash.conv_group_size = 16`
+   - `dflash.target_feature = "hc_mixed"` and
+     `dflash.target_layers = [20, 24, 28, 32, 36]` (the 1-based layer inputs
+     corresponding to SGLang `target_layer_ids = [19, 23, 27, 31, 35]`)
+   - `tokenizer.ggml.mask_token_id = 248077` (`<|MASK|>`)
+3. **Full-vocab head isolation in Hybrid mode**: Even when `--mtp-draft-vocab`
+   restricts MTP to a 40K English subset (`data/draft_vocab_en.bin`), DFlash2
+   reads the full 248,320-token target `output.weight` via
+   `tk_qwen4exp_p4_mtp_full_head_info`, quantizes a draft-only 16-row tiled
+   2-bit shortlist copy (`~159 MiB`) for RDNA 3.5 INT8 WMMA projection
+   (`k_gemv_q2_head_wmma`), and rescores the top-32 shortlist candidates
+   against the exact `Q6_K`/`Q8_0` target output weights inside
+   `tk_q36_dflash_top16_batched`.
+
+### DFlash2 `gfx1151` Acceleration
+
+- **RDNA 3.5 INT8 WMMA (`src/qwen35/q36_dflash.cu`)**: 16-row tiled 2-bit
+  head projection (`k_gemv_q2_head_wmma`, 64 rows/block, LDS-staged `Q8_1`
+  activations with precomputed 16-element sums) and 1-pass multi-column
+  `Q4_K`/`Q6_K` WMMA GEMMs (`k_gemv_q4k_wmma`, `k_gemv_q6k_wmma`) for
+  `ncols = 4..32` with zero VGPR spills.
+- **2-stage parallel top-16 + exact rescore (`k_top32_part` +
+  `k_top32_merge_rescore`)**: Replaces serial 16-pass scans with a single
+  L1-resident threshold pass across `S = 64` splits per row for all
+  `ng * (B - 1)` rows at once, followed by parallel warp-level exact `Q6_K`
+  or `Q8_0` dot-product rescoring of the top-32 shortlist.
+- **Batched injection & HIP graph capture (`qwen4exp/dflash.rs`)**:
+  Captures solo `inject_from` (`keep = 1..=8`), solo draft (greedy and
+  coupled sampled), and multi-slot batched draft (`ng = 2..4`) HIP graphs,
+  and packs multi-slot verify taps into one weight pass (`inject_from_batch`).
+- **Calibrated adaptive width (`Dflash2Policy`)**: Online 14-bin acceptance
+  calibration + long-run rate maximization selects the optimal verification
+  width `0..=7` directly from DFlash2's selector scores (using a strict
+  stopping rule without lookahead on sampled requests so the target output
+  distribution stays exact).
