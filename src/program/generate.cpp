@@ -643,6 +643,11 @@ struct Options {
     std::string window_hashes;
     /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_rt.py); drafts come from it.
     std::string mtp;
+    /// Optional DFlash2 block-diffusion drafter GGUF (`--dflash <path>` / `--dflash-gguf <path>`).
+    /// When combined with `--mtp`, runs in hybrid mode (routing by request type and context depth).
+    std::string dflash;
+    /// Explicit drafter override when both `--mtp` and `--dflash` are set (`auto`, `mtp`, or `dflash`).
+    std::string drafter;
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
@@ -2344,6 +2349,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
         else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
         else if (a == "--mtp") o.mtp = next("--mtp");
+        else if (a == "--dflash" || a == "--dflash-gguf") o.dflash = next(a.c_str());
+        else if (a == "--drafter") {
+            o.drafter = next("--drafter");
+            if (o.drafter != "auto" && o.drafter != "mtp" && o.drafter != "dflash") {
+                std::fprintf(stderr, "talus generate: --drafter takes auto, mtp, or dflash\n");
+                return 2;
+            }
+        }
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
@@ -4916,11 +4929,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         { const char* ms = std::getenv("STRATA_BATCH_MTP_SERIAL"); bin.mtp_serial = ms != nullptr && ms[0] != '\0' && ms[0] != '0'; }
         return strata::program::batch_groups::resolve(bin);
     };
+    if (o.dflash.empty()) {
+        if (const char* df_env = std::getenv("TALUS_Q4_DFLASH"); df_env != nullptr && df_env[0] != '\0')
+            o.dflash = df_env;
+    }
+    if (!o.dflash.empty() && o.spec < 2) o.spec = 8;
+    const bool has_drafter = !o.mtp.empty() || !o.dflash.empty();
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
     bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
-        const char* why = o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() ? "it needs --mtp"
+        const char* why = o.batch < 2 ? "it needs --batch 2 or more" : !has_drafter ? "it needs --mtp or --dflash"
                         : o.spec < 2 ? "it needs --spec T (T >= 2)" : split_same
                         ? "it needs each stage of a layer split on its own GPU"
                         : !o.serve ? "it needs --serve" : nullptr;
@@ -5055,12 +5074,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
     // slots' draft-KV copies use this one too
     static const strata::core::ModelGeometry draft_geometry = strata::core::model_reference(g.arch);
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
-    if (!o.mtp.empty()) {
+    if (has_drafter) {
         if (o.spec < 2) {
-            std::fprintf(stderr, "talus generate: --mtp is ignored without --spec T (T >= 2)\n");
+            std::fprintf(stderr, "talus generate: --mtp/--dflash is ignored without --spec T (T >= 2)\n");
             o.mtp.clear();
+            o.dflash.clear();
         }
-        if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
+        const bool dflash_only = o.mtp.empty() && !o.dflash.empty();
+        if (!o.mtp.empty() || dflash_only) mtp.set_prompt_len((int64_t) o.tokens.size());
         mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm stream (opt-in), before any capture
         mtp.set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");   // before load
         if (!o.mtp_draft_vocab.empty()) mtp.set_draft_vocab(o.mtp_draft_vocab);
@@ -5073,7 +5094,15 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         // (kVerifyMaxTBase, the pipelined chain's width before kVerifyMaxT grew to 16 for copy windows)
         const int mtp_t = (o.pipeline_windows >= 2 || batch_mtp) ? std::max(o.spec, strata::kernels::kVerifyMaxTBase) : o.spec;
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
-        if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "talus generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
+        if (dflash_only) {
+            if (!mtp.load_dflash_stub(draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err)) {
+                std::fprintf(stderr, "talus generate: %s%s\n", err.c_str(), vram_free_note().c_str());
+                return 1;
+            }
+        } else if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) {
+            std::fprintf(stderr, "talus generate: %s%s\n", err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
         mtp.set_ple_session(&ss);
         if (batch_mtp) {
             // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
@@ -5083,7 +5112,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             for (int b = 0; b < o.batch; ++b) {
                 auto d = std::make_unique<strata::core::MtpDrafter>();
                 const int slot_mtp_t = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, strata::kernels::kVerifyMaxTBase);
-                if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b], slot_mtp_t, err, o.mtp_window, &mtp)) {
+                const bool slot_ok = dflash_only
+                    ? d->load_dflash_stub(draft_geometry, *bslot_ss.back()[(size_t) b], slot_mtp_t, err)
+                    : d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b], slot_mtp_t, err, o.mtp_window, &mtp);
+                if (!slot_ok) {
                     std::fprintf(stderr, "talus generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
@@ -5097,8 +5129,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
                 std::fprintf(stderr, "talus generate: --batch-mtp: %d slot drafters on CUDA%d (%.0f MiB of private K/V "
-                                     "state and buffers each, sharing the solo drafter's weights); %.2f GiB free there\n",
+                                     "state and buffers each, %s); %.2f GiB free there\n",
                              (int) slot_mtp.size(), mtp.device(), (double) slot_mtp.front()->vram_bytes() / 1048576.0,
+                             dflash_only ? "DFlash2 standalone stubs" : "sharing the solo drafter's weights",
                              (double) fb / 1073741824.0);
             }
         }
@@ -7915,7 +7948,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         // to the suffix/prompt-lookup drafter (DraftPolicy still picks Lookup vs plain per round) or, when
         // neither fires, plain one-token-per-round decoding - slower, never wrong: the verify window still
         // confirms every emitted token against the real model regardless of where the draft came from.
-        const bool use_mtp = !o.mtp.empty();
+        const bool has_mtp_kv = !o.mtp.empty();
+        const bool use_mtp = !o.mtp.empty() || !o.dflash.empty();
         // STRATA_PREFILL_HELPER_SOURCE (opt-in): the prompt path may take a blob a helper's VRAM cache already
         // holds from that cache instead of reading the files again.  The helpers are idle while a prompt is read
         // (the serve path is serial: no batch slots), so the copy needs no ordering against their kernel streams.
@@ -9038,8 +9072,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             const size_t n_st = stages.size();
             // the draft layer's K/V lives on the last stage's GPU (the drafter is loaded there): with a split it is
             // saved with that stage's image, under its device; stage 0's image holds none
-            const strata::core::QsaState* draft0 = (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state();   // no --mtp: no draft K/V (snapshots accept null)
-            auto draft_of = [&](size_t k) -> const strata::core::QsaState* { return use_mtp && !mtp_first && k + 1 == n_st ? &mtp.kv_state() : nullptr; };
+            const strata::core::QsaState* draft0 = (n_st > 0 && !mtp_first) || !has_mtp_kv ? nullptr : &mtp.kv_state();   // no --mtp: no draft K/V (snapshots accept null)
+            auto draft_of = [&](size_t k) -> const strata::core::QsaState* { return has_mtp_kv && !mtp_first && k + 1 == n_st ? &mtp.kv_state() : nullptr; };
             strata::core::ConversationCheckpointSplit cs;
             if (n_st > 0) cs = strata::core::conversation_checkpoints_split(std::move(checks), n_st);   // #752: two-phase; a bad_alloc leaves `checks` whole
             struct MergeBack {
@@ -9314,7 +9348,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
             bool batched = false;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
-                use_mtp, multi_gpu, split_mtp_batch && !mtp_first, strata::core::native_embed() != nullptr);
+                has_mtp_kv && o.dflash.empty(), multi_gpu, split_mtp_batch && !mtp_first,
+                strata::core::native_embed() != nullptr);
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
@@ -11025,10 +11060,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 // are on the drafter's device (the last stage's GPU with a layer split): the copy's ring refill is a
                 // kernel launch there.
                 const strata::core::OnDevice on_mtp(mtp.device());
-                if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
-                    !strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) b]->kv_state(),
-                                                        draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_copy_sync(e))
+                if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e)) return false;
+                if (!mtp.is_dflash_stub() &&
+                    (!strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) b]->kv_state(),
+                                                         draft_geometry, upto, false, e) ||
+                     !strata::core::conversation_copy_sync(e)))
                     return false;
                 strata::core::dflash_copy_session(&mtp, slot_mtp[(size_t) b].get());
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
@@ -11067,10 +11103,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (batch_mtp) {
                 // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
                 const strata::core::OnDevice on_mtp(mtp.device());
-                if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
-                    !strata::core::conversation_kv_copy(slot_mtp[(size_t) b]->kv_state(), mtp.kv_state(),
-                                                        draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_copy_sync(e))
+                if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e)) return false;
+                if (!mtp.is_dflash_stub() &&
+                    (!strata::core::conversation_kv_copy(slot_mtp[(size_t) b]->kv_state(), mtp.kv_state(),
+                                                         draft_geometry, upto, false, e) ||
+                     !strata::core::conversation_copy_sync(e)))
                     return false;
                 strata::core::dflash_copy_session(slot_mtp[(size_t) b].get(), &mtp);
                 mtp.set_prompt_len(upto);
@@ -11094,11 +11131,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
             if (batch_mtp) {
                 const strata::core::OnDevice on_mtp(mtp.device());
-                if (!slot_mtp[(size_t) src_b]->idle(e) || !slot_mtp[(size_t) dst_b]->idle(e) ||
-                    !strata::core::conversation_kv_copy(slot_mtp[(size_t) src_b]->kv_state(),
-                                                        slot_mtp[(size_t) dst_b]->kv_state(),
-                                                        draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_copy_sync(e))
+                if (!slot_mtp[(size_t) src_b]->idle(e) || !slot_mtp[(size_t) dst_b]->idle(e)) return false;
+                if (!mtp.is_dflash_stub() &&
+                    (!strata::core::conversation_kv_copy(slot_mtp[(size_t) src_b]->kv_state(),
+                                                         slot_mtp[(size_t) dst_b]->kv_state(),
+                                                         draft_geometry, upto, false, e) ||
+                     !strata::core::conversation_copy_sync(e)))
                     return false;
                 strata::core::dflash_copy_session(slot_mtp[(size_t) src_b].get(), slot_mtp[(size_t) dst_b].get());
                 slot_mtp[(size_t) dst_b]->set_prompt_len(upto);
@@ -11152,7 +11190,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 !conversations.wants((int64_t) sl.ids.size()))
                 return;
             try {
-                const strata::core::QsaState* draft0 = batch_mtp ? &slot_mtp[(size_t) b]->kv_state() : nullptr;
+                const strata::core::QsaState* draft0 = (batch_mtp && has_mtp_kv) ? &slot_mtp[(size_t) b]->kv_state() : nullptr;
                 const strata::core::ConversationView view{sl.ids, sl.imgs, sl.checks, sl.cvec};
                 size_t estimate = 0;
                 std::string pe;
@@ -12843,7 +12881,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         incoming.reset();
                     }
                     if (incoming && !strata::core::conversation_snapshot_validate(*incoming, ss, g,
-                            use_mtp ? &mtp.kv_state() : nullptr, err)) {
+                            has_mtp_kv ? &mtp.kv_state() : nullptr, err)) {
                         std::fprintf(stderr, "talus serve: conversation cache: discard invalid snapshot (%s)\n", err.c_str());
                         incoming.reset();
                         err.clear();
@@ -12934,12 +12972,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (incoming) {
                         const auto t0 = Clock::now();
                         if (strata::core::conversation_snapshot_restore(*incoming, ss, g,
-                                use_mtp ? &mtp.kv_state() : nullptr, err) !=
+                                has_mtp_kv ? &mtp.kv_state() : nullptr, err) !=
                             strata::core::ConversationRestore::restored) {
                             std::printf("ERR restoring parked conversation: %s\n", err.c_str());
                             return -1;
                         }
-                        if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
+                        if (has_mtp_kv && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
                             uint64_t draft_hash = 0;
                             const auto& draft_kv = incoming->kv.back();
                             const strata::core::OnDevice on_d(0);
@@ -14280,9 +14318,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         if (batch_mtp) {
                             const strata::core::OnDevice on_mtp(mtp.device());
                             if (!mtp.idle(ce) || !slot_mtp[(size_t) slot]->idle(ce) ||
-                                !strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) slot]->kv_state(),
-                                                                    draft_geometry, resume, false, ce) ||
-                                !strata::core::conversation_copy_sync(ce)) {
+                                (!mtp.is_dflash_stub() &&
+                                 (!strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) slot]->kv_state(),
+                                                                      draft_geometry, resume, false, ce) ||
+                                  !strata::core::conversation_copy_sync(ce)))) {
                                 resume = 0; source_kind = 0;
                             } else {
                                 strata::core::dflash_copy_session(&mtp, slot_mtp[(size_t) slot].get());
@@ -14295,7 +14334,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 } else if (source_kind == 6 && incoming) {
                     std::string re;
                     if (strata::core::conversation_snapshot_restore(*incoming, *bslot_ss[0][(size_t) slot], g,
-                            batch_mtp ? &slot_mtp[(size_t) slot]->kv_state() : nullptr, re) !=
+                            (batch_mtp && has_mtp_kv) ? &slot_mtp[(size_t) slot]->kv_state() : nullptr, re) !=
                         strata::core::ConversationRestore::restored) {
                         resume = 0; source_kind = 0;
                     } else {
@@ -15606,9 +15645,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (batch_mtp) {
                         const strata::core::OnDevice on_mtp(mtp.device());
                         if (!mtp.idle(ce) || !slot_mtp[(size_t) slot]->idle(ce) ||
-                            !strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) slot]->kv_state(),
-                                                                draft_geometry, resume, false, ce) ||
-                            !strata::core::conversation_copy_sync(ce)) {
+                            (!mtp.is_dflash_stub() &&
+                             (!strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) slot]->kv_state(),
+                                                                  draft_geometry, resume, false, ce) ||
+                              !strata::core::conversation_copy_sync(ce)))) {
                             resume = 0; source_kind = 0;
                         } else {
                             strata::core::dflash_copy_session(&mtp, slot_mtp[(size_t) slot].get());
@@ -15621,7 +15661,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             } else if (source_kind == 6 && incoming) {
                 std::string re;
                 if (strata::core::conversation_snapshot_restore(*incoming, *bslot_ss[0][(size_t) slot], g,
-                        batch_mtp ? &slot_mtp[(size_t) slot]->kv_state() : nullptr, re) !=
+                        (batch_mtp && has_mtp_kv) ? &slot_mtp[(size_t) slot]->kv_state() : nullptr, re) !=
                     strata::core::ConversationRestore::restored) {
                     resume = 0; source_kind = 0;
                 } else {
@@ -16899,7 +16939,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (incoming) for (size_t i = 0; i < stages.size(); ++i) {
                 const strata::core::OnDevice on(stages[i]->dev);
                 if (!strata::core::conversation_snapshot_validate(incoming->stage_images[i], stages[i]->ss, g,
-                        use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err)) {   // the draft: the last stage's
+                        has_mtp_kv && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err)) {   // the draft: the last stage's
                     std::fprintf(stderr, "talus serve: conversation cache: discard invalid stage snapshot (%s)\n",
                                  err.c_str());
                     incoming.reset();
@@ -16908,7 +16948,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
             }
             if (incoming && !strata::core::conversation_snapshot_validate(*incoming, ss, g,
-                    use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err)) {
+                    has_mtp_kv && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err)) {
                 std::fprintf(stderr, "talus serve: conversation cache: discard invalid snapshot (%s)\n", err.c_str());
                 incoming.reset();
                 err.clear();
@@ -17007,7 +17047,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (incoming) {
                 const auto t0 = Clock::now();
                 if (strata::core::conversation_snapshot_restore(*incoming, ss, g,
-                        use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
+                        has_mtp_kv && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
                     strata::core::ConversationRestore::restored) {
                     // Already prevalidated above: a failure here is fatal, never
                     // permission to decode from a partially restored session.
@@ -17017,7 +17057,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
                     const strata::core::OnDevice on(stages[i]->dev);
                     if (strata::core::conversation_snapshot_restore(incoming->stage_images[i], stages[i]->ss, g,
-                            use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err) !=
+                            has_mtp_kv && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
                         std::printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
                                     err.c_str());
@@ -17025,7 +17065,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     }
                     if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return 1; }
                 }
-                if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
+                if (has_mtp_kv && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
                     uint64_t draft_hash = 0;
                     const auto& draft_kv = stages.empty() || mtp_first ? incoming->kv.back() : incoming->stage_images.back().kv.back();
                     const strata::core::OnDevice on_d(stages.empty() || mtp_first ? 0 : stages.back()->dev);
@@ -19374,7 +19414,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             out->native_pack = native_pack ? 1 : 0;
             out->spec = o.spec;
             out->mtp_max_t = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
-            out->use_mtp = !o.mtp.empty() ? 1 : 0;
+            out->use_mtp = (!o.mtp.empty() || !o.dflash.empty()) ? 1 : 0;
             out->suffix_draft = o.suffix_draft;
             out->lookup_chain = o.lookup_chain;
             out->lookup_chain_min = o.lookup_chain_min;
@@ -19489,7 +19529,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::fprintf(stderr, "talus generate: %s\n", err.c_str());
                     return -1;
                 }
-                if (!o.mtp.empty()) {
+                if (!o.mtp.empty() || !o.dflash.empty()) {
                     if (!mtp.bind(wt, &native_head, nullptr, err)) {
                         std::fprintf(stderr, "talus generate: %s\n", err.c_str());
                         return -1;
@@ -19497,7 +19537,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     prefill.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
                         std::vector<int32_t> nxt((size_t) T);
                         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) o.tokens[(size_t) (p0 + t + 1)];
-                        if (prefill.draft_kv(mtp, R_rows, nxt.data(), T, p0, e)) return true;
+                        if (!mtp.is_dflash_stub() && prefill.draft_kv(mtp, R_rows, nxt.data(), T, p0, e)) return true;
                         return e.empty() && mtp.prefill(R_rows, nxt.data(), T, p0, e);
                     };
                 }
@@ -19764,7 +19804,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::fprintf(stderr, "talus generate: %s\n", err.c_str());
                 return -1;
             }
-            gspec.use_mtp = !o.mtp.empty();
+            gspec.use_mtp = !o.mtp.empty() || !o.dflash.empty();
             if (gspec.use_mtp && !mtp.bind(wt, &native_head, gspec.ver.final_R_all(), err)) {
                 std::fprintf(stderr, "talus generate: %s\n", err.c_str());
                 return -1;
@@ -20590,7 +20630,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::fprintf(stderr, "talus generate: %s\n", err.c_str());
             return 1;
         }
-        const bool use_mtp = !o.mtp.empty();
+        const bool use_mtp = !o.mtp.empty() || !o.dflash.empty();
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "talus generate: %s\n", err.c_str());
             return 1;

@@ -763,6 +763,27 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     return true;
 }
 
+bool MtpDrafter::load_dflash_stub(const ModelGeometry& g, SessionState& ss, int max_t, std::string& err) {
+    if (max_t < 2 || max_t > strata::kernels::kVerifyMaxT) {
+        err = "dflash: max_t out of range";
+        return false;
+    }
+    dflash_stub_ = true;
+    g_ = &g;
+    ss_ = &ss;
+    max_t_ = max_t;
+    max_drafts_ = std::min(max_t - 1, strata::kernels::kVerifyMaxTBase);
+    cudaGetDevice(&device_);
+    st_ = QsaState{};
+    st_.max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
+    vram_ = 0;
+    if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "dflash: stream creation failed";
+        return false;
+    }
+    return true;
+}
+
 namespace {
 // STRATA_MTP_FULL_HEAD=1 (a diagnostic): draft over the whole vocabulary (the main head itself) instead of
 // rt/draft_vocab.bin's subset - the reference head, to measure what the subset costs in acceptance
@@ -778,6 +799,7 @@ bool MtpDrafter::top2_env() {
 }
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
+    if (dflash_stub_) return 0;
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
     if (dhead_ == nullptr && owns_draft_head_ && !full_head_env()) {
         if (FILE* f = std::fopen(vocab_file().c_str(), "rb")) {
@@ -908,6 +930,28 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     (void) wt; (void) head; (void) window_R; (void) err; (void) shared;
     return true;
 #endif
+    if (dflash_stub_) {
+        const OnDevice on_device(device_);
+        wt_ = &wt;
+        head_ = head;
+        window_R_ = window_R;
+        const WeightRef* wo = wt.find("output.weight");
+        if (!wo) { err = "dflash: output.weight is missing"; return false; }
+        n_vocab_ = wo->ne1;
+        if (head == nullptr || !head->loaded()) {
+            err = "dflash: requires the native head (--native)";
+            return false;
+        }
+        if (h_q_ == nullptr && spec_prob_env()) {
+            const size_t q_bytes = (size_t) max_t_ * (size_t) kSpecQStride * sizeof(int32_t) + 64;
+            if (!mapped(q_bytes, (void**) &h_q_, (void**) &m_q_)) {
+                err = "dflash: mapped h_q staging failed";
+                return false;
+            }
+            coupled_ok_ = true;
+        }
+        return true;
+    }
     const bool r2v_check = qwen4exp_r2v_bind_reference(*this, wt, head, window_R, shared);   // ---- qwen4exp-r2v
     const OnDevice on_device(device_);
     wt_ = &wt;

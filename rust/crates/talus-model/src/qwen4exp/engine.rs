@@ -1063,10 +1063,11 @@ fn fn_costdepth() -> Option<&'static talus_spec::CostDepth> {
                 &[34.3, 38.5, 43.8, 46.7, 53.1],
             )
         };
-        let dflash_on = std::env::var("TALUS_Q4_DFLASH")
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false);
-        let gamma = if dflash_on { 1.0 } else { 1.5 };
+        let gamma = if crate::qwen4exp::dflash::is_dflash_only() {
+            1.0
+        } else {
+            1.5
+        };
         let cd = talus_spec::CostDepth::from_env_with("FN", near, far, true, gamma, 1, 0.0);
         if let Some(c) = cd.as_ref() {
             eprintln!("qwen4exp: MTP windows: {}", c.describe());
@@ -1094,7 +1095,13 @@ fn plan_window_rust(
     depth: i64,
 ) -> (i32, i32, bool, i32, i32, i32) {
     let mut t = initial_t;
-    if let (true, Some(cd)) = (use_mtp, fn_costdepth()) {
+    if use_mtp && crate::qwen4exp::dflash::last_round_was_dflash() {
+        // DFlash2 already selects its calibrated verification width via Dflash2Policy.
+        let cap = s_mtp.min(room).max(1);
+        let n = ((cap - 1).max(0) as usize).min(dprob.len());
+        let made = dprob[..n].iter().take_while(|q| **q > 0.0).count();
+        t = 1 + made as i32;
+    } else if let (true, Some(cd)) = (use_mtp, fn_costdepth()) {
         // the MTP window from the cost table (the drafts made so far and their probabilities)
         let cap = s_mtp.min(room).max(1);
         let n = ((cap - 1).max(0) as usize).min(dprob.len());
@@ -4162,6 +4169,11 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
     let mut c_ptrs: Vec<*const c_char> = c_strings.iter().map(|cs| cs.as_ptr()).collect();
     let argc = c_ptrs.len() as c_int;
     c_ptrs.push(std::ptr::null());
+
+    if let Err(e) = crate::qwen4exp::dflash::configure_from_cli(&argv) {
+        eprintln!("talus-qwen4exp: {e}");
+        return 2;
+    }
 
     let mut driver_state = Qwen4ExpDriverState::new(kernels, cpp_engine);
     driver_state.rust_engine.piece6_kld_flags.set_opts(kld_opts);

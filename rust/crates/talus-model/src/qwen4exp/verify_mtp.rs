@@ -2672,7 +2672,9 @@ impl RustMtp {
                     0
                 }
             };
-            if crate::qwen4exp::dflash::prefill(self.v.mtp, n, cell0, prompt_len, self.v.stream)? {
+            if crate::qwen4exp::dflash::prefill(self.v.mtp, n, cell0, prompt_len, self.v.stream)?
+                && crate::qwen4exp::dflash::is_dflash_only()
+            {
                 return Ok(());
             }
         }
@@ -2851,7 +2853,9 @@ impl RustMtp {
                 if on { sp.temperature } else { 0.0 },
                 sp.seed as u32,
             );
-            return;
+            if crate::qwen4exp::dflash::is_dflash_only() {
+                return;
+            }
         }
         let on = self.v.coupled_ok != 0
             && !sp.greedy
@@ -5167,7 +5171,7 @@ unsafe extern "C" fn cb_mtp_draft_slots_batch(
                 .or_insert_with(|| RustMtp::of_ptr(f, mtp));
             let Some(rm) = slot.as_mut() else { return 0 };
             rm.refresh();
-            if !crate::qwen4exp::dflash::is_active()
+            if !crate::qwen4exp::dflash::use_for_batch()
                 && npu_spec_batch_delegate(f, n_slots, (rm.v.hcn / 4).max(0) as u32)
             {
                 return 0;

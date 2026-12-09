@@ -62,6 +62,10 @@ public:
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB.
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
+    /// Lightweight stub for standalone `--dflash` (no `--mtp`): creates only the stream and host staging
+    /// needed by the Rust DFlash2 driver (~4 KiB) without loading MTP weights or allocating MTP K/V rings.
+    bool load_dflash_stub(const ModelGeometry& g, SessionState& ss, int max_t, std::string& err);
+    bool is_dflash_stub() const { return dflash_stub_; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, opt-in, changes the output): the draft layer's router is biased like
@@ -224,6 +228,7 @@ private:
     cudaGraphExec_t round_exec_c_[strata::kernels::kVerifyMaxT + 1] = {};
     cudaGraphExec_t step_exec_c_[9] = {};
     bool coupled_ok_ = false, coupled_active_ = false;
+    bool dflash_stub_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
     strata::kernels::SamplerParams *h_cparams_ = nullptr, *m_cparams_ = nullptr, *cparams_ = nullptr;

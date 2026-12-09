@@ -150,16 +150,6 @@ type FnAddInplace =
 type FnBlockTokens =
     unsafe extern "C" fn(*mut c_void, *const i32, *mut i32, i32, i32, *mut c_void) -> i32;
 type FnSetI32 = unsafe extern "C" fn(*mut c_void, *mut i32, i32, *mut c_void) -> i32;
-type FnTop16 = unsafe extern "C" fn(
-    *mut c_void,
-    *const f32,
-    i32,
-    i32,
-    *const i32,
-    *mut i32,
-    *mut f32,
-    *mut c_void,
-) -> i32;
 type FnSelectChain = unsafe extern "C" fn(
     *mut c_void,
     *const i32,
@@ -211,8 +201,57 @@ type FnMtpHeadInfo = unsafe extern "C" fn(
     *mut i64,
     *mut *const i32,
 ) -> c_int;
+type FnMtpFullHeadInfo =
+    unsafe extern "C" fn(*mut c_void, *mut *const c_void, *mut c_int, *mut i64) -> c_int;
 type FnMtpEmbedBuf =
     unsafe extern "C" fn(*mut c_void, *const i32, c_int, *mut f32, *mut c_void) -> c_int;
+type FnQuantHeadQ2 = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_void,
+    i32,
+    *mut c_void,
+    i32,
+    i32,
+    *mut c_void,
+) -> i32;
+type FnGemvQ2Head = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_void,
+    *const c_void,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    *mut c_void,
+) -> i32;
+type FnGemvKqMulti = unsafe extern "C" fn(
+    *mut c_void,
+    i32,
+    *const c_void,
+    *const c_void,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    *mut c_void,
+) -> i32;
+type FnTop16Batched = unsafe extern "C" fn(
+    *mut c_void,
+    *const f32,
+    i32,
+    i32,
+    i32,
+    *const i32,
+    *const c_void,
+    i32,
+    *const c_void,
+    i32,
+    *mut i32,
+    *mut f32,
+    *mut f32,
+    *mut i32,
+    *mut c_void,
+) -> i32;
 type FnDflashTap = unsafe extern "C" fn(i64, *const f32, c_int, c_int, *mut c_void);
 type FnDflashVerRun = unsafe extern "C" fn(*const f32);
 type FnDflashCopySession = unsafe extern "C" fn(*mut c_void, *mut c_void);
@@ -233,12 +272,16 @@ struct DfFfi {
     add_inplace: FnAddInplace,
     block_tokens: FnBlockTokens,
     set_i32: FnSetI32,
-    top16: FnTop16,
+    top16_batched: FnTop16Batched,
+    quant_head_q2: FnQuantHeadQ2,
+    gemv_q2_head: FnGemvQ2Head,
+    gemv_kq_multi: FnGemvKqMulti,
     select_chain: FnSelectChain,
     select_chain_q: FnSelectChainQ,
     dequant_q4k_f16: FnDequantQ4kF16,
     gemm_f16: FnGemmF16,
     mtp_head_info: FnMtpHeadInfo,
+    mtp_full_head_info: FnMtpFullHeadInfo,
     mtp_embed_buf: FnMtpEmbedBuf,
 }
 
@@ -258,16 +301,197 @@ impl DfFfi {
             add_inplace: load_sym_from(h, "tk_q36_dflash_add_inplace")?,
             block_tokens: load_sym_from(h, "tk_q36_dflash_block_tokens")?,
             set_i32: load_sym_from(h, "tk_q36_dflash_set_i32")?,
-            top16: load_sym_from(h, "tk_q36_dflash_top16")?,
+            top16_batched: load_sym_from(h, "tk_q36_dflash_top16_batched")?,
+            quant_head_q2: load_sym_from(h, "tk_q36_dflash_quant_head_q2")?,
+            gemv_q2_head: load_sym_from(h, "tk_q36_dflash_gemv_q2_head")?,
+            gemv_kq_multi: load_sym_from(h, "tk_q36_dflash_gemv_kq_multi")?,
             select_chain: load_sym_from(h, "tk_q36_dflash_select_chain")?,
             select_chain_q: load_sym_from(h, "tk_q36_dflash_select_chain_q")?,
             dequant_q4k_f16: load_sym_from(h, "tk_q36_dflash_dequant_q4k_f16")?,
             gemm_f16: load_sym_from(h, "tk_q36_dflash_gemm_f16")?,
             mtp_head_info: load_sym_from(h, "tk_qwen4exp_p4_mtp_head_info")?,
+            mtp_full_head_info: load_sym_from(h, "tk_qwen4exp_p4_mtp_full_head_info")?,
             mtp_embed_buf: load_sym_from(h, "tk_qwen4exp_p4_mtp_embed_buf")?,
         })
     }
 }
+
+/// 14-bin online acceptance calibration + long-run rate width selector for Qwen4-35B-A3B DFlash2.
+/// Sampled requests use a strict stopping rule (no lookahead past a rejected width) so the target
+/// output distribution remains exact.
+#[derive(Clone)]
+struct Dflash2Policy {
+    seen: [f64; 14],
+    hit: [f64; 14],
+    sampled: bool,
+    rate_tok_per_ms: f64,
+    last_scores: [f32; 8],
+    last_n: usize,
+}
+
+impl Dflash2Policy {
+    const GREEDY_PRIOR: [f64; 14] = [
+        0.05, 0.08, 0.08, 0.21, 0.26, 0.35, 0.46, 0.55, 0.66, 0.80, 0.84, 0.92, 0.97, 0.994,
+    ];
+    const SAMPLED_PRIOR: [f64; 14] = [
+        0.03, 0.03, 0.03, 0.08, 0.18, 0.27, 0.30, 0.34, 0.34, 0.34, 0.45, 0.55, 0.65, 0.79,
+    ];
+    // Solo verify window ms for 1..=8 rows on gfx1151 UD-Q4_K_XL.
+    const VERIFY_ONE_MS: [f64; 9] = [0.0, 21.5, 23.5, 25.5, 27.5, 29.5, 31.5, 33.5, 35.5];
+    const DRAFT_SOLO_MS: f64 = 2.9;
+
+    fn new(sampled: bool) -> Self {
+        let prior = if sampled {
+            Self::SAMPLED_PRIOR
+        } else {
+            Self::GREEDY_PRIOR
+        };
+        let mut seen = [16.0; 14];
+        let mut hit = [0.0; 14];
+        for i in 0..14 {
+            hit[i] = 16.0 * prior[i];
+            seen[i] = 16.0;
+        }
+        Self {
+            seen,
+            hit,
+            sampled,
+            rate_tok_per_ms: 0.10,
+            last_scores: [0.0; 8],
+            last_n: 0,
+        }
+    }
+
+    fn reset_mode(&mut self, sampled: bool) {
+        if self.sampled != sampled {
+            *self = Self::new(sampled);
+        } else {
+            self.last_n = 0;
+        }
+    }
+
+    fn bin(p: f32) -> usize {
+        if !p.is_finite() || p <= 0.0 {
+            return 0;
+        }
+        if p < 0.9 {
+            return ((p * 10.0).clamp(0.0, 8.0)) as usize;
+        }
+        let mut b = 9usize;
+        for edge in [0.95f32, 0.98, 0.99, 0.998] {
+            if p >= edge {
+                b += 1;
+            }
+        }
+        b
+    }
+
+    fn estimate(&self, p: f32) -> f64 {
+        let b = Self::bin(p);
+        self.hit[b] / self.seen[b]
+    }
+
+    fn observe_round(&mut self, accepted: usize, depth: i64) {
+        let n = self.last_n;
+        if n == 0 {
+            return;
+        }
+        let acc = accepted.min(n);
+        for i in 0..acc {
+            self.observe_one(self.last_scores[i], true);
+        }
+        if acc < n {
+            self.observe_one(self.last_scores[acc], false);
+        }
+        let step_ms = Self::verify_cost_solo(n + 1, depth) + Self::DRAFT_SOLO_MS;
+        let obs_rate = ((acc + 1) as f64) / step_ms;
+        self.rate_tok_per_ms = 0.85 * self.rate_tok_per_ms + 0.15 * obs_rate;
+        self.last_n = 0;
+    }
+
+    fn observe_one(&mut self, p: f32, accepted: bool) {
+        let b = Self::bin(p);
+        self.seen[b] += 1.0;
+        if accepted {
+            self.hit[b] += 1.0;
+        }
+        if self.seen[b] > 1024.0 {
+            self.seen[b] *= 0.5;
+            self.hit[b] *= 0.5;
+        }
+    }
+
+    fn verify_cost_solo(rows: usize, depth: i64) -> f64 {
+        let r = rows.clamp(1, 8);
+        let k = (depth.clamp(0, 262_144) as f64) / 4096.0;
+        Self::VERIFY_ONE_MS[r] + k * (0.1 + 0.02 * (r - 1) as f64)
+    }
+
+    /// Choose verification width `w in 0..=cap` using long-run rate maximization.
+    /// When `self.sampled`, uses a strict stopping rule (no lookahead) for distribution exactness.
+    fn choose_solo(&mut self, scores: &[f32], cap: usize, depth: i64) -> usize {
+        let cap = cap.min(scores.len()).min(7);
+        if cap == 0 {
+            self.last_n = 0;
+            return 0;
+        }
+        let rate = self.rate_tok_per_ms.max(0.04);
+        let base_c = Self::DRAFT_SOLO_MS + Self::verify_cost_solo(1, depth);
+        let mut best_w = 0usize;
+        let mut best_obj = 1.0 - rate * base_c;
+        let mut surv = 1.0f64;
+        let mut exp_tok = 1.0f64;
+        for w in 1..=cap {
+            surv *= self.estimate(scores[w - 1]);
+            exp_tok += surv;
+            let c = Self::DRAFT_SOLO_MS + Self::verify_cost_solo(w + 1, depth);
+            let obj = exp_tok - rate * c;
+            if obj >= best_obj {
+                best_obj = obj;
+                best_w = w;
+            } else if self.sampled {
+                break;
+            }
+        }
+        for i in 0..best_w {
+            self.last_scores[i] = scores[i];
+        }
+        self.last_n = best_w;
+        best_w
+    }
+
+    /// Batch per-slot width selector: compares marginal expected accepted token against the
+    /// multi-session per-row verify cost slope (~2.3 ms/row across C sessions).
+    fn choose_batch(&self, scores: &[f32], cap: usize, n_sessions: usize) -> usize {
+        let cap = cap.min(scores.len()).min(7);
+        if cap == 0 {
+            return 0;
+        }
+        // Per-slot marginal threshold: at C=2 verify slope is cheaper per user than at C=8.
+        let min_surv = match n_sessions {
+            0..=2 => 0.22,
+            3..=4 => 0.30,
+            _ => 0.38,
+        };
+        let mut surv = 1.0f64;
+        let mut best_w = 0usize;
+        for w in 1..=cap {
+            surv *= self.estimate(scores[w - 1]);
+            if surv >= min_surv {
+                best_w = w;
+            } else {
+                break;
+            }
+        }
+        // Always propose at least 1 draft if the top-1 confidence is reasonable.
+        if best_w == 0 && self.estimate(scores[0]) >= 0.15 {
+            best_w = 1;
+        }
+        best_w
+    }
+}
+
+type BatchGraphKey = (usize, [usize; K_MAX_BATCH], usize, usize);
 
 #[derive(Clone, Copy)]
 struct Mat {
@@ -303,11 +527,13 @@ struct SessionState {
     v_ring: [*mut f32; K_LAYERS],
     draft_graph_greedy: hipGraphExec_t,
     draft_graph_samp: hipGraphExec_t,
+    inj_graphs: [hipGraphExec_t; 9], // solo ver_tap inject graphs for keep = 1..=8
     graph_head: *const c_void,
     graph_stream: *mut c_void,
     tau: f32,
     seed: u32,
     ctr: u32,
+    policy: Dflash2Policy,
     allocs: Vec<*mut c_void>,
 }
 
@@ -330,6 +556,13 @@ struct Q4DFlash {
     mask_token_id: i32,
     target_layers: [i64; K_TAPS],
     batch_min_p: f32,
+    use_q2_head: bool,
+    use_policy: bool,
+    // Draft-only Q2 shortlist copy of the full 248K target output head + exact target head pointer for top-32 rescore.
+    q2_head: *mut u8,
+    q2_src_head: *const c_void,
+    q2_src_type: i32,
+    q2_n_vocab: i64,
     // Model weights
     tap_proj: [Mat; K_TAPS],
     tap_proj_f16: [*mut u16; K_TAPS],
@@ -342,6 +575,7 @@ struct Q4DFlash {
     // Feature tap buffers (fixed device pointers so verify HIP graphs capture them directly)
     ver_tap: [*mut f32; K_TAPS],
     pf_tap: [*mut f32; K_TAPS],
+    inj_tap: [*mut f32; K_TAPS], // packed batch inject scratch (K_VER_TAP_CAP * d_model)
     pf_tap_rows: usize,
     // Prefill FP16 WMMA injection scratch
     pf_x_f16: *mut u16,
@@ -372,43 +606,210 @@ struct Q4DFlash {
     trans_gate: *mut f32, // K_MAX_BATCH * B * 256 (row 0 unused per slot, rows 1..B-1 filled)
     logits: *mut f32,
     logits_cap: usize,
-    cand_id: *mut i32,  // K_MAX_BATCH * B * 16
-    cand_u: *mut f32,   // K_MAX_BATCH * B * 16
-    q_prop: *mut f32,   // B * 16 (probabilistic acceptance for solo sampled)
-    chain_sc: *mut f32, // K_MAX_BATCH * B
+    top16_part_v: *mut f32, // K_MAX_BATCH * (B-1) * 64 * 32
+    top16_part_i: *mut i32, // K_MAX_BATCH * (B-1) * 64 * 32
+    cand_id: *mut i32,      // K_MAX_BATCH * B * 16
+    cand_u: *mut f32,       // K_MAX_BATCH * B * 16
+    q_prop: *mut f32,       // B * 16 (probabilistic acceptance for solo sampled)
+    chain_sc: *mut f32,     // K_MAX_BATCH * B
     block_tok: *mut i32,
-    anchor_d: *mut i32, // K_MAX_BATCH
-    pos_d: *mut i32,    // K_MAX_BATCH
-    out_d: *mut i32,    // K_MAX_BATCH * B
+    anchor_d: *mut i32,  // K_MAX_BATCH
+    pos_d: *mut i32,     // K_MAX_BATCH
+    inj_pos_d: *mut i32, // 8 (per-slot inject base pos for batched inject + solo inject)
+    out_d: *mut i32,     // K_MAX_BATCH * B
     tau_d: *mut f32,
     seed_d: *mut u32,
     ctr_d: *mut u32,
     // Pinned host staging
-    h_out: *mut i32,    // K_MAX_BATCH * B
-    h_sc: *mut f32,     // K_MAX_BATCH * B
-    h_cand: *mut i32,   // B * 16
-    h_qprop: *mut f32,  // B * 16
-    h_anchor: *mut i32, // K_MAX_BATCH
-    h_pos: *mut i32,    // K_MAX_BATCH
+    h_out: *mut i32,     // K_MAX_BATCH * B
+    h_sc: *mut f32,      // K_MAX_BATCH * B
+    h_cand: *mut i32,    // B * 16
+    h_qprop: *mut f32,   // B * 16
+    h_anchor: *mut i32,  // K_MAX_BATCH
+    h_pos: *mut i32,     // K_MAX_BATCH
+    h_inj_pos: *mut i32, // 8
     h_tau: *mut f32,
     h_seed: *mut u32,
     h_ctr: *mut u32,
     // Per-slot sessions keyed by MtpDrafter* address
     sessions: HashMap<usize, SessionState>,
+    // Captured batched draft graphs for ng = 2..=K_MAX_BATCH
+    batch_graphs: HashMap<BatchGraphKey, hipGraphExec_t>,
     allocs: Vec<*mut c_void>,
     host_allocs: Vec<*mut c_void>,
 }
 
 unsafe impl Send for Q4DFlash {}
 
+/// Active drafter operating mode for `qwen4exp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrafterMode {
+    /// Only `--mtp <path>` (or `--drafter mtp` override).
+    MtpOnly,
+    /// Only `--dflash <path>` (or `--drafter dflash` override).
+    DFlashOnly,
+    /// Both `--mtp <path>` and `--dflash <path>` with `--drafter auto` (default when both are set).
+    /// Routes solo greedy (`temp == 0`, depth < `hybrid_max_depth`) to DFlash2 and routes solo
+    /// sampled (`temp > 0`), deep context (`depth >= hybrid_max_depth`), and multi-slot batch to MTP.
+    Hybrid,
+}
+
+#[derive(Debug, Clone)]
+struct CliDrafterConfig {
+    dflash_path: Option<String>,
+    mode: DrafterMode,
+    hybrid_max_depth: i64,
+    hybrid_batch_dflash: bool,
+}
+
+static CLI_CFG: OnceLock<CliDrafterConfig> = OnceLock::new();
 static GLOBAL_DF: OnceLock<Option<Mutex<Q4DFlash>>> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_TAP_IS_VERIFY: AtomicBool = AtomicBool::new(false);
+static LAST_ROUND_DFLASH: AtomicBool = AtomicBool::new(false);
 static VER_R_BASE: AtomicUsize = AtomicUsize::new(0);
 static TARGET_LAYERS_CACHE: OnceLock<[i64; K_TAPS]> = OnceLock::new();
 
+fn parse_drafter_cli<S: AsRef<str>>(
+    argv: &[S],
+    env_dflash: Option<String>,
+    env_drafter: Option<String>,
+    env_max_depth: Option<i64>,
+    env_batch_dflash: bool,
+) -> Result<CliDrafterConfig, String> {
+    let mut has_mtp = false;
+    let mut dflash_path: Option<String> = None;
+    let mut drafter_override: Option<String> = None;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = argv[i].as_ref();
+        match a {
+            "--mtp" if i + 1 < argv.len() => {
+                if !argv[i + 1].as_ref().trim().is_empty() {
+                    has_mtp = true;
+                }
+                i += 2;
+            }
+            "--dflash" | "--dflash-gguf" if i + 1 < argv.len() => {
+                let p = argv[i + 1].as_ref().trim();
+                if !p.is_empty() {
+                    dflash_path = Some(p.to_string());
+                }
+                i += 2;
+            }
+            "--drafter" if i + 1 < argv.len() => {
+                let v = argv[i + 1].as_ref().trim().to_ascii_lowercase();
+                if !matches!(v.as_str(), "auto" | "mtp" | "dflash") {
+                    return Err(format!(
+                        "--drafter must be one of auto, mtp, dflash (got {:?})",
+                        argv[i + 1].as_ref()
+                    ));
+                }
+                drafter_override = Some(v);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    if dflash_path.is_none() {
+        dflash_path = env_dflash.filter(|s| !s.trim().is_empty());
+    }
+    if drafter_override.is_none() {
+        if let Some(v) = env_drafter {
+            let low = v.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "auto" | "mtp" | "dflash") {
+                drafter_override = Some(low);
+            }
+        }
+    }
+    let has_dflash = dflash_path.is_some();
+    let mode = match drafter_override.as_deref() {
+        Some("mtp") => DrafterMode::MtpOnly,
+        Some("dflash") if has_dflash => DrafterMode::DFlashOnly,
+        Some("dflash") => {
+            return Err("--drafter dflash requires --dflash <path> (or TALUS_Q4_DFLASH)".into());
+        }
+        _ => match (has_mtp, has_dflash) {
+            (true, true) => DrafterMode::Hybrid,
+            (false, true) => DrafterMode::DFlashOnly,
+            _ => DrafterMode::MtpOnly,
+        },
+    };
+    Ok(CliDrafterConfig {
+        dflash_path: if mode == DrafterMode::MtpOnly {
+            None
+        } else {
+            dflash_path
+        },
+        mode,
+        hybrid_max_depth: env_max_depth.unwrap_or(16_384).max(0),
+        hybrid_batch_dflash: env_batch_dflash,
+    })
+}
+
+/// Configure Qwen4 DFlash2 / Hybrid routing from CLI arguments before engine init.
+pub fn configure_from_cli<S: AsRef<str>>(argv: &[S]) -> Result<DrafterMode, String> {
+    let env_dflash = std::env::var("TALUS_Q4_DFLASH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_drafter = std::env::var("STRATA_DRAFTER").ok();
+    let env_max_depth = std::env::var("TALUS_HYBRID_DFLASH_MAX_DEPTH")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    let env_batch_dflash = std::env::var("TALUS_HYBRID_BATCH_DFLASH")
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    let cfg = parse_drafter_cli(
+        argv,
+        env_dflash,
+        env_drafter,
+        env_max_depth,
+        env_batch_dflash,
+    )?;
+    let m = cfg.mode;
+    let _ = CLI_CFG.set(cfg);
+    Ok(m)
+}
+
+pub fn mode() -> DrafterMode {
+    if !is_active() {
+        return DrafterMode::MtpOnly;
+    }
+    CLI_CFG
+        .get()
+        .map(|c| c.mode)
+        .unwrap_or(DrafterMode::DFlashOnly)
+}
+
+pub fn is_dflash_only() -> bool {
+    is_active() && mode() == DrafterMode::DFlashOnly
+}
+
+pub fn use_for_batch() -> bool {
+    if !is_active() {
+        return false;
+    }
+    match mode() {
+        DrafterMode::MtpOnly => false,
+        DrafterMode::DFlashOnly => true,
+        DrafterMode::Hybrid => CLI_CFG
+            .get()
+            .map(|c| c.hybrid_batch_dflash)
+            .unwrap_or(false),
+    }
+}
+
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn last_round_was_dflash() -> bool {
+    LAST_ROUND_DFLASH.load(Ordering::Relaxed)
+}
+
+pub fn set_last_round_dflash(on: bool) {
+    LAST_ROUND_DFLASH.store(on, Ordering::Relaxed);
 }
 
 pub fn note_ver_run(r_base: *const f32) {
@@ -422,7 +823,10 @@ pub fn note_prefill_start() {
     LAST_TAP_IS_VERIFY.store(false, Ordering::Relaxed);
 }
 
-fn dflash_env_path() -> Option<String> {
+fn dflash_configured_path() -> Option<String> {
+    if let Some(cfg) = CLI_CFG.get() {
+        return cfg.dflash_path.clone();
+    }
     std::env::var("TALUS_Q4_DFLASH")
         .ok()
         .map(|s| s.trim().to_string())
@@ -501,9 +905,9 @@ unsafe fn upload_bytes(src: &[u8], allocs: &mut Vec<*mut c_void>) -> Result<*mut
     Ok(d)
 }
 
-/// Initialize the global Qwen4 DFlash2 drafter if `TALUS_Q4_DFLASH` is set.
+/// Initialize the global Qwen4 DFlash2 drafter if `--dflash` / `--dflash-gguf` or `TALUS_Q4_DFLASH` is set.
 pub(crate) unsafe fn maybe_init(lib_handle: *mut c_void, p4: P4Ffi) {
-    let Some(path) = dflash_env_path() else {
+    let Some(path) = dflash_configured_path() else {
         return;
     };
     let _ = GLOBAL_DF.get_or_init(|| match init_inner(&path, lib_handle, p4) {
@@ -513,8 +917,20 @@ pub(crate) unsafe fn maybe_init(lib_handle: *mut c_void, p4: P4Ffi) {
                 install(cb_dflash_tap_verify, cb_dflash_note_ver_run, cb_dflash_copy_session);
             }
             ACTIVE.store(true, Ordering::Release);
+            let mode_desc = match CLI_CFG.get().map(|c| c.mode).unwrap_or(DrafterMode::DFlashOnly) {
+                DrafterMode::Hybrid => {
+                    let max_d = CLI_CFG.get().map(|c| c.hybrid_max_depth).unwrap_or(16_384);
+                    let bd = CLI_CFG.get().map(|c| c.hybrid_batch_dflash).unwrap_or(false);
+                    format!(
+                        "hybrid (solo greedy <{max_d} -> DFlash2; sampled/deep -> MTP; batch -> {})",
+                        if bd { "DFlash2" } else { "MTP" }
+                    )
+                }
+                DrafterMode::DFlashOnly => "dflash-only".to_string(),
+                DrafterMode::MtpOnly => "mtp-only".to_string(),
+            };
             eprintln!(
-                "talus-qwen4exp: DFlash2 loaded ({path}): {}L d={} ff={} H={}:{} B={} causal={} mask={} taps={:?} batch_min_p={:.2}",
+                "talus-qwen4exp: DFlash2 loaded ({path}): mode={mode_desc} {}L d={} ff={} H={}:{} B={} causal={} mask={} taps={:?}",
                 K_LAYERS,
                 df.d_model,
                 df.d_ff,
@@ -524,7 +940,6 @@ pub(crate) unsafe fn maybe_init(lib_handle: *mut c_void, p4: P4Ffi) {
                 df.causal,
                 df.mask_token_id,
                 df.target_layers,
-                df.batch_min_p,
             );
             Some(Mutex::new(df))
         }
@@ -564,6 +979,12 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
         .ok()
         .and_then(|s| s.trim().parse::<f32>().ok())
         .unwrap_or(0.40);
+    let use_q2_head = std::env::var("TALUS_DFLASH_Q2_HEAD")
+        .map(|s| s.trim() != "0")
+        .unwrap_or(true);
+    let use_policy = std::env::var("TALUS_DFLASH_POLICY")
+        .map(|s| s.trim() != "0")
+        .unwrap_or(true);
 
     let mut target_layers = [0i64; K_TAPS];
     match f.metadata().get("dflash.target_layers") {
@@ -838,11 +1259,13 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
 
     let mut ver_tap = [ptr::null_mut(); K_TAPS];
     let mut pf_tap = [ptr::null_mut(); K_TAPS];
+    let mut inj_tap = [ptr::null_mut(); K_TAPS];
     let mut ctx_part = [ptr::null_mut(); K_TAPS];
-    let max_inj_rows: i32 = 16;
+    let max_inj_rows: i32 = K_VER_TAP_CAP as i32;
     for j in 0..K_TAPS {
         ver_tap[j] = hip_alloc::<f32>(K_VER_TAP_CAP * d_model as usize, &mut allocs)?;
         pf_tap[j] = hip_alloc::<f32>(K_PF_TAP_CAP * d_model as usize, &mut allocs)?;
+        inj_tap[j] = hip_alloc::<f32>(K_VER_TAP_CAP * d_model as usize, &mut allocs)?;
         ctx_part[j] = hip_alloc::<f32>((max_inj_rows * d_model) as usize, &mut allocs)?;
     }
     let ctx_vec = hip_alloc::<f32>((max_inj_rows * d_model) as usize, &mut allocs)?;
@@ -878,6 +1301,8 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
     let u_buf = hip_alloc::<f32>(mb * d_ff as usize, &mut allocs)?;
     let s_buf = hip_alloc::<f32>(mb * d_ff as usize, &mut allocs)?;
     let trans_gate = hip_alloc::<f32>(K_MAX_BATCH * b * 256, &mut allocs)?;
+    let top16_part_v = hip_alloc::<f32>(K_MAX_BATCH * (b - 1) * 64 * 32, &mut allocs)?;
+    let top16_part_i = hip_alloc::<i32>(K_MAX_BATCH * (b - 1) * 64 * 32, &mut allocs)?;
     let cand_id = hip_alloc::<i32>(K_MAX_BATCH * b * 16, &mut allocs)?;
     let cand_u = hip_alloc::<f32>(K_MAX_BATCH * b * 16, &mut allocs)?;
     let q_prop = hip_alloc::<f32>(b * 16, &mut allocs)?;
@@ -885,6 +1310,7 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
     let block_tok = hip_alloc::<i32>(mb, &mut allocs)?;
     let anchor_d = hip_alloc::<i32>(K_MAX_BATCH, &mut allocs)?;
     let pos_d = hip_alloc::<i32>(K_MAX_BATCH, &mut allocs)?;
+    let inj_pos_d = hip_alloc::<i32>(8, &mut allocs)?;
     let out_d = hip_alloc::<i32>(K_MAX_BATCH * b, &mut allocs)?;
     let tau_d = hip_alloc::<f32>(1, &mut allocs)?;
     let seed_d = hip_alloc::<u32>(1, &mut allocs)?;
@@ -896,6 +1322,7 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
     let h_qprop = hip_alloc_host::<f32>(b * 16, &mut host_allocs)?;
     let h_anchor = hip_alloc_host::<i32>(K_MAX_BATCH, &mut host_allocs)?;
     let h_pos = hip_alloc_host::<i32>(K_MAX_BATCH, &mut host_allocs)?;
+    let h_inj_pos = hip_alloc_host::<i32>(8, &mut host_allocs)?;
     let h_tau = hip_alloc_host::<f32>(1, &mut host_allocs)?;
     let h_seed = hip_alloc_host::<u32>(1, &mut host_allocs)?;
     let h_ctr = hip_alloc_host::<u32>(1, &mut host_allocs)?;
@@ -918,6 +1345,12 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
         mask_token_id,
         target_layers,
         batch_min_p,
+        use_q2_head,
+        use_policy,
+        q2_head: ptr::null_mut(),
+        q2_src_head: ptr::null(),
+        q2_src_type: 0,
+        q2_n_vocab: 0,
         tap_proj,
         tap_proj_f16,
         tap_norm,
@@ -928,6 +1361,7 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
         layers,
         ver_tap,
         pf_tap,
+        inj_tap,
         pf_tap_rows: 0,
         pf_x_f16,
         pf_ctx_f32,
@@ -956,6 +1390,8 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
         trans_gate,
         logits: ptr::null_mut(),
         logits_cap: 0,
+        top16_part_v,
+        top16_part_i,
         cand_id,
         cand_u,
         q_prop,
@@ -963,6 +1399,7 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
         block_tok,
         anchor_d,
         pos_d,
+        inj_pos_d,
         out_d,
         tau_d,
         seed_d,
@@ -973,10 +1410,12 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
         h_qprop,
         h_anchor,
         h_pos,
+        h_inj_pos,
         h_tau,
         h_seed,
         h_ctr,
         sessions: HashMap::new(),
+        batch_graphs: HashMap::new(),
         allocs,
         host_allocs,
     })
@@ -1015,28 +1454,101 @@ impl Q4DFlash {
                 v_ring,
                 draft_graph_greedy: ptr::null_mut(),
                 draft_graph_samp: ptr::null_mut(),
+                inj_graphs: [ptr::null_mut(); 9],
                 graph_head: ptr::null(),
                 graph_stream: ptr::null_mut(),
                 tau: 0.0,
                 seed: 0,
                 ctr: 0,
+                policy: Dflash2Policy::new(false),
                 allocs,
             },
         );
         Ok(())
     }
 
+    /// Resolve the full target output head and build the draft-only 2-bit shortlist copy once
+    /// (166.9 MiB for 248320 x 2048). Returns `(head_ptr, head_type, n_vocab, dvocab, exact_head, exact_type)`.
+    unsafe fn resolve_head(
+        &mut self,
+        mtp_ptr: *mut c_void,
+        stream: *mut c_void,
+    ) -> Result<(*const c_void, i32, i64, *const i32, *const c_void, i32), String> {
+        if self.use_q2_head {
+            let mut full_ptr: *const c_void = ptr::null();
+            let mut full_type: c_int = 0;
+            let mut full_nv: i64 = 0;
+            if (self.df.mtp_full_head_info)(mtp_ptr, &mut full_ptr, &mut full_type, &mut full_nv)
+                == 0
+                && !full_ptr.is_null()
+                && full_nv > 0
+                && matches!(full_type, 14 | 8 | 12 | 2)
+                && (self.d_model & 255) == 0
+            {
+                if self.q2_head.is_null()
+                    || self.q2_src_head != full_ptr
+                    || self.q2_n_vocab != full_nv
+                {
+                    let nblk = (self.d_model as usize) >> 8;
+                    let padded_nv = ((full_nv as usize) + 15) & !15;
+                    let bytes = padded_nv * nblk * 84;
+                    let dst = hip_alloc::<u8>(bytes, &mut self.allocs)?;
+                    let _ = hip_sys::hipMemsetAsync(
+                        dst.cast::<c_void>(),
+                        0,
+                        bytes,
+                        stream as hipStream_t,
+                    );
+                    let _ = (self.df.quant_head_q2)(
+                        ptr::null_mut(),
+                        full_ptr,
+                        full_type,
+                        dst.cast::<c_void>(),
+                        self.d_model,
+                        full_nv as i32,
+                        stream,
+                    );
+                    let _ = hipStreamSynchronize(stream as hipStream_t);
+                    self.q2_head = dst;
+                    self.q2_src_head = full_ptr;
+                    self.q2_src_type = full_type;
+                    self.q2_n_vocab = full_nv;
+                    eprintln!(
+                        "talus-qwen4exp: DFlash2 built {full_nv}-token Q2 shortlist head ({:.1} MiB) + exact type-{full_type} top-32 rescore",
+                        bytes as f64 / (1024.0 * 1024.0),
+                    );
+                }
+                return Ok((
+                    self.q2_head.cast::<c_void>(),
+                    -2, // sentinel: use gemv_q2_head
+                    self.q2_n_vocab,
+                    ptr::null(),
+                    self.q2_src_head,
+                    self.q2_src_type,
+                ));
+            }
+        }
+        let mut head_ptr: *const c_void = ptr::null();
+        let mut head_type: c_int = 0;
+        let mut n_vocab: i64 = 0;
+        let mut dvocab: *const i32 = ptr::null();
+        if (self.df.mtp_head_info)(
+            mtp_ptr,
+            &mut head_ptr,
+            &mut head_type,
+            &mut n_vocab,
+            &mut dvocab,
+        ) != 0
+            || head_ptr.is_null()
+            || n_vocab <= 0
+        {
+            return Err("dflash: mtp_head_info failed".into());
+        }
+        Ok((head_ptr, head_type, n_vocab, dvocab, ptr::null(), 0))
+    }
+
     unsafe fn mm_preq8(&self, w: &Mat, out: *mut f32, ncols: i32, stream: *mut c_void) {
-        let _ = (self.p4.g_mmvq)(
-            w.qtype,
-            w.d.cast::<c_void>(),
-            self.x_q8.cast::<c_void>(),
-            out,
-            w.n_in,
-            w.n_out,
-            ncols,
-            stream,
-        );
+        self.mm_preq8_buf(w, self.x_q8, out, ncols, stream);
     }
 
     unsafe fn mm_preq8_buf(
@@ -1047,6 +1559,23 @@ impl Q4DFlash {
         ncols: i32,
         stream: *mut c_void,
     ) {
+        if (4..=32).contains(&ncols)
+            && (w.qtype == 12 || w.qtype == 14)
+            && (w.n_in & 255) == 0
+            && (self.df.gemv_kq_multi)(
+                ptr::null_mut(),
+                w.qtype,
+                w.d.cast::<c_void>(),
+                xq.cast::<c_void>(),
+                out,
+                w.n_in,
+                w.n_out,
+                ncols,
+                stream,
+            ) != 0
+        {
+            return;
+        }
         let _ = (self.p4.g_mmvq)(
             w.qtype,
             w.d.cast::<c_void>(),
@@ -1084,8 +1613,8 @@ impl Q4DFlash {
         let e = self.d_model;
         let kv = self.n_kv * self.head_dim;
 
-        // Fast FP16 WMMA path for wide prefill injections (> 16 rows): ~3 ms for 2048 rows vs ~500 ms via MMVQ.
-        if count > 16
+        // Fast FP16 WMMA path for wide prefill injections (> 32 rows); 1..32 rows use 1-pass Q4_K/Q6_K WMMA.
+        if count > 32
             && (count as usize) <= K_PF_TAP_CAP
             && !self.tap_proj_f16[0].is_null()
             && !self.layers[0].wk_f16.is_null()
@@ -1177,7 +1706,122 @@ impl Q4DFlash {
             return Ok(());
         }
 
-        // Small-row Q8_1 MMVQ path (1..16 rows during decode steps).
+        // Small-row Q8_1 MMVQ path (1..32 rows during decode steps).
+        // For solo verify-tap injections (tap_row0 == 0, count in 1..=8), capture and replay a HIP graph.
+        if !use_pf_tap && tap_row0 == 0 && (1..=8).contains(&count) {
+            let cs = stream as hipStream_t;
+            *self.h_inj_pos = pos0 as i32;
+            let _ = hipMemcpyAsync(
+                self.inj_pos_d.cast::<c_void>(),
+                self.h_inj_pos.cast::<c_void>(),
+                4,
+                hipMemcpyHostToDevice,
+                cs,
+            );
+            let idx = count as usize;
+            let existing = {
+                let ss = &self.sessions[&key];
+                if ss.graph_stream == stream {
+                    ss.inj_graphs[idx]
+                } else {
+                    ptr::null_mut()
+                }
+            };
+            if !existing.is_null() {
+                let rc = hipGraphLaunch(existing, cs);
+                if rc != hipSuccess {
+                    return Err(format!("dflash inject: hipGraphLaunch failed ({rc:?})"));
+                }
+                return Ok(());
+            }
+            let record_inj = |this: &Q4DFlash| {
+                for j in 0..K_TAPS {
+                    this.mm(
+                        &this.tap_proj[j],
+                        this.ver_tap[j],
+                        this.ctx_part[j],
+                        count,
+                        stream,
+                    );
+                }
+                let ys: [*const f32; K_TAPS] = [
+                    this.ctx_part[0],
+                    this.ctx_part[1],
+                    this.ctx_part[2],
+                    this.ctx_part[3],
+                    this.ctx_part[4],
+                ];
+                let _ = (this.df.sum5_rms_q8)(
+                    ptr::null_mut(),
+                    ys.as_ptr(),
+                    this.tap_norm,
+                    this.ctx_vec,
+                    this.x_q8.cast::<c_void>(),
+                    e,
+                    count,
+                    this.rms_eps,
+                    stream,
+                );
+                for l in 0..K_LAYERS {
+                    let lay = &this.layers[l];
+                    this.mm_preq8(&lay.wk, this.k, count, stream);
+                    this.mm_preq8(&lay.wv, this.v, count, stream);
+                    let _ = (this.df.qk_norm_rope)(
+                        ptr::null_mut(),
+                        this.k,
+                        lay.k_norm,
+                        this.n_kv,
+                        this.head_dim,
+                        count,
+                        this.inj_pos_d,
+                        this.rope_theta,
+                        this.rms_eps,
+                        stream,
+                    );
+                    let _ = (this.df.kv_store)(
+                        ptr::null_mut(),
+                        this.k,
+                        this.v,
+                        k_ring[l],
+                        v_ring[l],
+                        kv,
+                        count,
+                        this.inj_pos_d,
+                        this.ring_len,
+                        stream,
+                    );
+                }
+            };
+            // Warm up eagerly once, then capture into inj_graphs[idx].
+            record_inj(self);
+            if hipStreamBeginCapture(cs, hipStreamCaptureMode::hipStreamCaptureModeThreadLocal)
+                == hipSuccess
+            {
+                record_inj(self);
+                let mut g: hipGraph_t = ptr::null_mut();
+                let ce = hipStreamEndCapture(cs, &mut g);
+                if ce == hipSuccess && !g.is_null() {
+                    let mut exec: hipGraphExec_t = ptr::null_mut();
+                    let ie = hipGraphInstantiate(&mut exec, g, ptr::null_mut(), ptr::null_mut(), 0);
+                    let _ = hipGraphDestroy(g);
+                    if ie == hipSuccess && !exec.is_null() {
+                        let ss = self.sessions.get_mut(&key).unwrap();
+                        if ss.graph_stream == stream {
+                            if !ss.inj_graphs[idx].is_null() {
+                                let _ = hipGraphExecDestroy(ss.inj_graphs[idx]);
+                            }
+                            ss.inj_graphs[idx] = exec;
+                        } else {
+                            let _ = hipGraphExecDestroy(exec);
+                        }
+                    }
+                } else if !g.is_null() {
+                    let _ = hipGraphDestroy(g);
+                }
+            }
+            return Ok(());
+        }
+
         let step = self
             .max_inj_rows
             .min(self.ring_len - 2 * self.block_size)
@@ -1254,8 +1898,130 @@ impl Q4DFlash {
         Ok(())
     }
 
+    /// Batched verify-tap injection across multiple slots: packs all slots' accepted rows into
+    /// contiguous `inj_tap[0..5]`, runs ONE pass over `tap_proj[0..5]` + `sum5_rms_q8` + `wk`/`wv`
+    /// per layer (1 weight read instead of `reqs.len()` weight reads), then scatters `qk_norm_rope`
+    /// + `kv_store` per slot.
+    unsafe fn inject_from_batch(
+        &mut self,
+        items: &[(usize, usize, i32, i64)], // (session_key, tap_row0, keep, pos0)
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items.len() == 1 {
+            let (key, row0, keep, pos0) = items[0];
+            return self.inject_from(key, false, row0, keep, pos0, stream);
+        }
+        let total_keep: i32 = items.iter().map(|x| x.2).sum();
+        if total_keep <= 0 || total_keep > self.max_inj_rows || items.len() > 8 {
+            for &(key, row0, keep, pos0) in items {
+                self.inject_from(key, false, row0, keep, pos0, stream)?;
+            }
+            return Ok(());
+        }
+        let cs = stream as hipStream_t;
+        let e = self.d_model as usize;
+        let kv = self.n_kv * self.head_dim;
+        let kvu = kv as usize;
+
+        let mut k_rings = [[ptr::null_mut(); K_LAYERS]; 8];
+        let mut v_rings = [[ptr::null_mut(); K_LAYERS]; 8];
+        let mut offsets = [0usize; 8];
+        let mut off = 0usize;
+        for (i, &(key, row0, keep, pos0)) in items.iter().enumerate() {
+            self.ensure_session(key)?;
+            k_rings[i] = self.sessions[&key].k_ring;
+            v_rings[i] = self.sessions[&key].v_ring;
+            offsets[i] = off;
+            *self.h_inj_pos.add(i) = pos0 as i32;
+            let bytes = (keep as usize) * e * 4;
+            for j in 0..K_TAPS {
+                let _ = hipMemcpyAsync(
+                    self.inj_tap[j].add(off * e).cast::<c_void>(),
+                    self.ver_tap[j].add(row0 * e).cast::<c_void>(),
+                    bytes,
+                    hipMemcpyDeviceToDevice,
+                    cs,
+                );
+            }
+            off += keep as usize;
+        }
+        let _ = hipMemcpyAsync(
+            self.inj_pos_d.cast::<c_void>(),
+            self.h_inj_pos.cast::<c_void>(),
+            items.len() * 4,
+            hipMemcpyHostToDevice,
+            cs,
+        );
+
+        for j in 0..K_TAPS {
+            self.mm(
+                &self.tap_proj[j],
+                self.inj_tap[j],
+                self.ctx_part[j],
+                total_keep,
+                stream,
+            );
+        }
+        let ys: [*const f32; K_TAPS] = [
+            self.ctx_part[0],
+            self.ctx_part[1],
+            self.ctx_part[2],
+            self.ctx_part[3],
+            self.ctx_part[4],
+        ];
+        let _ = (self.df.sum5_rms_q8)(
+            ptr::null_mut(),
+            ys.as_ptr(),
+            self.tap_norm,
+            self.ctx_vec,
+            self.x_q8.cast::<c_void>(),
+            self.d_model,
+            total_keep,
+            self.rms_eps,
+            stream,
+        );
+        for l in 0..K_LAYERS {
+            let lay = &self.layers[l];
+            self.mm_preq8(&lay.wk, self.k, total_keep, stream);
+            self.mm_preq8(&lay.wv, self.v, total_keep, stream);
+            for (i, &(_, _, keep, _)) in items.iter().enumerate() {
+                let ki = self.k.add(offsets[i] * kvu);
+                let vi = self.v.add(offsets[i] * kvu);
+                let pos_i = self.inj_pos_d.add(i);
+                let _ = (self.df.qk_norm_rope)(
+                    ptr::null_mut(),
+                    ki,
+                    lay.k_norm,
+                    self.n_kv,
+                    self.head_dim,
+                    keep,
+                    pos_i,
+                    self.rope_theta,
+                    self.rms_eps,
+                    stream,
+                );
+                let _ = (self.df.kv_store)(
+                    ptr::null_mut(),
+                    ki,
+                    vi,
+                    k_rings[i][l],
+                    v_rings[i][l],
+                    kv,
+                    keep,
+                    pos_i,
+                    self.ring_len,
+                    stream,
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Record the 5-layer DFlash2 body + head + selector for `ng` batched sessions (`1..=K_MAX_BATCH`).
-    /// For `ng == 1`, this is capturable inside a HIP graph (fixed pointers, no host sync).
+    /// Capturable inside a HIP graph for any `ng` (`1..=K_MAX_BATCH`) — fixed pointers, no host sync.
     #[allow(clippy::too_many_arguments)]
     unsafe fn record_draft_batch(
         &self,
@@ -1266,6 +2032,8 @@ impl Q4DFlash {
         head_type: i32,
         n_vocab: i64,
         dvocab: *const i32,
+        exact_head: *const c_void,
+        exact_type: i32,
         sampled: bool,
         stream: *mut c_void,
     ) -> Result<(), String> {
@@ -1516,51 +2284,62 @@ impl Q4DFlash {
             self.h_x_q8
         };
 
-        // sel_hidden: for ng == 1, write directly to trans_gate + 256 so k_select_chain reads gate[1..7].
-        // For ng > 1, write compactly to trans_gate then pass slot slice with row 1..7.
-        if ng == 1 {
-            self.mm_preq8_buf(
-                &self.sel_hidden,
-                head_xq,
-                self.trans_gate.add(256),
-                b1,
-                stream,
-            );
-        } else {
-            self.mm_preq8_buf(&self.sel_hidden, head_xq, self.trans_gate, hrows, stream);
-        }
-
-        let _ = (self.p4.g_mmvq)(
-            head_type,
-            head_ptr,
-            head_xq.cast::<c_void>(),
-            self.logits,
-            e,
-            n_vocab as i32,
+        // sel_hidden: write starting at trans_gate + 256 so slot g's gate base `trans_gate + g * b1u * 256`
+        // aligns row 1..b1 at offset +256..+b1*256 as k_select_chain expects (total <= 1 + 4*7 = 29 <= 32 rows).
+        self.mm_preq8_buf(
+            &self.sel_hidden,
+            head_xq,
+            self.trans_gate.add(256),
             hrows,
             stream,
         );
 
-        let nv = n_vocab as usize;
-        for g in 0..ng {
-            let lg = self.logits.add(g * b1u * nv);
-            let cg = self.cand_id.add(g * bu * 16);
-            let ug = self.cand_u.add(g * bu * 16);
-            let _ = (self.df.top16)(
+        if head_type == -2 {
+            let _ = (self.df.gemv_q2_head)(
                 ptr::null_mut(),
-                lg,
+                head_ptr,
+                head_xq.cast::<c_void>(),
+                self.logits,
+                e,
                 n_vocab as i32,
-                -b1,
-                dvocab,
-                cg,
-                ug,
+                hrows,
                 stream,
             );
+        } else {
+            let _ = (self.p4.g_mmvq)(
+                head_type,
+                head_ptr,
+                head_xq.cast::<c_void>(),
+                self.logits,
+                e,
+                n_vocab as i32,
+                hrows,
+                stream,
+            );
+        }
 
-            // k_select_chain reads gate[1..b1]. For ng==1 gate is at trans_gate (rows 1..7 filled at +256).
-            // For ng>1, copy slot g's 7 rows into trans_gate + (K_MAX_BATCH - 1) * ... or offset gate ptr by -256?
-            // Avoid underflow on g == 0 by staging via trans_gate + (ng * b1u) * 256? Even cleaner: for ng > 1,
-            // put sel_hidden output at trans_gate + 256 so (trans_gate + g * b1u * 256) ALWAYS has a valid -256 base!
+        // Single 2-stage parallel top-16 across all ng * b1 rows (+ optional exact Q6_K/Q8_0 rescore of top-32).
+        let _ = (self.df.top16_batched)(
+            ptr::null_mut(),
+            self.logits,
+            n_vocab as i32,
+            ng as i32,
+            b1,
+            dvocab,
+            exact_head,
+            exact_type,
+            head_xq.cast::<c_void>(),
+            e,
+            self.cand_id,
+            self.cand_u,
+            self.top16_part_v,
+            self.top16_part_i,
+            stream,
+        );
+
+        for g in 0..ng {
+            let cg = self.cand_id.add(g * bu * 16);
+            let ug = self.cand_u.add(g * bu * 16);
             if ng == 1 && sampled {
                 let _ = (self.df.select_chain_q)(
                     ptr::null_mut(),
@@ -1580,17 +2359,11 @@ impl Q4DFlash {
                     stream,
                 );
             } else {
-                // For ng > 1, write sel_hidden starting at +256 below so gate_g = trans_gate + g * b1u * 256 is valid!
-                let gate_g = if ng == 1 {
-                    self.trans_gate
-                } else {
-                    self.trans_gate.add(g * b1u * 256)
-                };
                 let _ = (self.df.select_chain)(
                     ptr::null_mut(),
                     cg,
                     ug,
-                    gate_g,
+                    self.trans_gate.add(g * b1u * 256),
                     self.trans_pred.cast::<c_void>(),
                     self.trans_succ.cast::<c_void>(),
                     self.anchor_d.add(g),
@@ -1610,6 +2383,7 @@ impl Q4DFlash {
         mtp_ptr: *mut c_void,
         anchor: i32,
         pos: i64,
+        prev_accepted: Option<usize>,
         max_want: i32,
         min_p: f32,
         out_drafts: &mut [i32],
@@ -1620,22 +2394,8 @@ impl Q4DFlash {
         let key = mtp_ptr as usize;
         self.ensure_session(key)?;
 
-        let mut head_ptr: *const c_void = ptr::null();
-        let mut head_type: c_int = 0;
-        let mut n_vocab: i64 = 0;
-        let mut dvocab: *const i32 = ptr::null();
-        if (self.df.mtp_head_info)(
-            mtp_ptr,
-            &mut head_ptr,
-            &mut head_type,
-            &mut n_vocab,
-            &mut dvocab,
-        ) != 0
-            || head_ptr.is_null()
-            || n_vocab <= 0
-        {
-            return Err("dflash: mtp_head_info failed".into());
-        }
+        let (head_ptr, head_type, n_vocab, dvocab, exact_head, exact_type) =
+            self.resolve_head(mtp_ptr, stream)?;
         let b1 = (self.block_size - 1) as usize;
         self.ensure_logits(b1, n_vocab as usize)?;
 
@@ -1645,6 +2405,14 @@ impl Q4DFlash {
             (ss.tau, ss.seed, ss.ctr)
         };
         let sampled = !out_hq.is_null() && tau > 0.0;
+        if self.use_policy {
+            let ss = self.sessions.get_mut(&key).unwrap();
+            if ss.policy.sampled != sampled {
+                ss.policy.reset_mode(sampled);
+            } else if let Some(acc) = prev_accepted {
+                ss.policy.observe_round(acc, pos);
+            }
+        }
 
         let cs = stream as hipStream_t;
         *self.h_anchor = anchor;
@@ -1710,6 +2478,8 @@ impl Q4DFlash {
                 head_type,
                 n_vocab,
                 dvocab,
+                exact_head,
+                exact_type,
                 sampled,
                 stream,
             )?;
@@ -1724,6 +2494,14 @@ impl Q4DFlash {
                     if !ss.draft_graph_samp.is_null() {
                         let _ = hipGraphExecDestroy(ss.draft_graph_samp);
                         ss.draft_graph_samp = ptr::null_mut();
+                    }
+                    if ss.graph_stream != stream {
+                        for g in &mut ss.inj_graphs {
+                            if !g.is_null() {
+                                let _ = hipGraphExecDestroy(*g);
+                                *g = ptr::null_mut();
+                            }
+                        }
                     }
                     ss.graph_head = head_ptr;
                     ss.graph_stream = stream;
@@ -1740,6 +2518,8 @@ impl Q4DFlash {
                     head_type,
                     n_vocab,
                     dvocab,
+                    exact_head,
+                    exact_type,
                     sampled,
                     stream,
                 );
@@ -1813,17 +2593,28 @@ impl Q4DFlash {
         }
 
         let cap = (max_want.max(0) as usize).min(b1).min(out_drafts.len());
-        let mut n = 0usize;
-        for i in 0..cap {
-            let tok = *self.h_out.add(i);
-            let sc = *self.h_sc.add(i);
-            if i > 0 && min_p > 0.0 && sc < min_p {
-                break;
+        let mut scores = [0.0f32; 8];
+        for (i, s) in scores.iter_mut().enumerate().take(cap) {
+            *s = *self.h_sc.add(i);
+        }
+        let n = if self.use_policy && prev_accepted.is_some() {
+            let ss = self.sessions.get_mut(&key).unwrap();
+            ss.policy.choose_solo(&scores[..cap], cap, pos)
+        } else {
+            let mut cnt = 0usize;
+            for i in 0..cap {
+                if i > 0 && min_p > 0.0 && scores[i] < min_p {
+                    break;
+                }
+                cnt += 1;
             }
-            out_drafts[i] = tok;
+            cnt
+        };
+        for i in 0..n {
+            out_drafts[i] = *self.h_out.add(i);
             if let Some(ref mut pr) = out_probs {
                 if i < pr.len() {
-                    pr[i] = sc;
+                    pr[i] = scores[i];
                 }
             }
             if sampled {
@@ -1834,7 +2625,6 @@ impl Q4DFlash {
                 }
                 *row.add(16) = -1;
             }
-            n += 1;
         }
         if let Some(ref mut pr) = out_probs {
             for item in pr.iter_mut().skip(n) {
@@ -1847,6 +2637,7 @@ impl Q4DFlash {
     unsafe fn run_draft_batch_chunk(
         &mut self,
         reqs: &[TkP4SlotDraftReq],
+        total_sessions: usize,
         stream: *mut c_void,
     ) -> Result<(), String> {
         let ng = reqs.len();
@@ -1873,6 +2664,7 @@ impl Q4DFlash {
                 req.slot_mtp,
                 anchor,
                 req.p + req.keep as i64,
+                Some((req.keep - 1).max(0) as usize),
                 max_want,
                 eff_min_p,
                 dst,
@@ -1886,32 +2678,20 @@ impl Q4DFlash {
             return Ok(());
         }
 
-        let mut head_ptr: *const c_void = ptr::null();
-        let mut head_type: c_int = 0;
-        let mut n_vocab: i64 = 0;
-        let mut dvocab: *const i32 = ptr::null();
-        if (self.df.mtp_head_info)(
-            reqs[0].slot_mtp,
-            &mut head_ptr,
-            &mut head_type,
-            &mut n_vocab,
-            &mut dvocab,
-        ) != 0
-            || head_ptr.is_null()
-            || n_vocab <= 0
-        {
-            return Err("dflash batch: mtp_head_info failed".into());
-        }
+        let (head_ptr, head_type, n_vocab, dvocab, exact_head, exact_type) =
+            self.resolve_head(reqs[0].slot_mtp, stream)?;
         let bu = self.block_size as usize;
         let b1u = bu - 1;
         self.ensure_logits(ng * b1u, n_vocab as usize)?;
 
         let mut mtp_ptrs = [ptr::null_mut(); K_MAX_BATCH];
+        let mut slot_keys = [0usize; K_MAX_BATCH];
         let mut k_rings = [[ptr::null_mut(); K_LAYERS]; K_MAX_BATCH];
         let mut v_rings = [[ptr::null_mut(); K_LAYERS]; K_MAX_BATCH];
         for (g, req) in reqs.iter().enumerate() {
             let key = req.slot_mtp as usize;
             self.ensure_session(key)?;
+            slot_keys[g] = key;
             mtp_ptrs[g] = req.slot_mtp;
             k_rings[g] = self.sessions[&key].k_ring;
             v_rings[g] = self.sessions[&key].v_ring;
@@ -1935,18 +2715,58 @@ impl Q4DFlash {
             cs,
         );
 
-        // Record batched body (note: for ng > 1, sel_hidden writes at trans_gate + 256 so each slot's
-        // gate pointer `trans_gate + g * b1u * 256` places row 1..b1 at indices 1..b1 for k_select_chain!).
-        self.record_draft_batch_multi(
-            &mtp_ptrs[..ng],
-            &k_rings[..ng],
-            &v_rings[..ng],
-            head_ptr,
-            head_type,
-            n_vocab,
-            dvocab,
-            stream,
-        )?;
+        let gkey: BatchGraphKey = (ng, slot_keys, head_ptr as usize, stream as usize);
+        if let Some(&exec) = self.batch_graphs.get(&gkey) {
+            let rc = hipGraphLaunch(exec, cs);
+            if rc != hipSuccess {
+                return Err(format!("dflash batch: hipGraphLaunch failed ({rc:?})"));
+            }
+        } else {
+            self.record_draft_batch(
+                &mtp_ptrs[..ng],
+                &k_rings[..ng],
+                &v_rings[..ng],
+                head_ptr,
+                head_type,
+                n_vocab,
+                dvocab,
+                exact_head,
+                exact_type,
+                false,
+                stream,
+            )?;
+            let _ = hipStreamSynchronize(cs);
+            if self.batch_graphs.len() < 64
+                && hipStreamBeginCapture(cs, hipStreamCaptureMode::hipStreamCaptureModeThreadLocal)
+                    == hipSuccess
+            {
+                let ok = self.record_draft_batch(
+                    &mtp_ptrs[..ng],
+                    &k_rings[..ng],
+                    &v_rings[..ng],
+                    head_ptr,
+                    head_type,
+                    n_vocab,
+                    dvocab,
+                    exact_head,
+                    exact_type,
+                    false,
+                    stream,
+                );
+                let mut g: hipGraph_t = ptr::null_mut();
+                let ce = hipStreamEndCapture(cs, &mut g);
+                if ok.is_ok() && ce == hipSuccess && !g.is_null() {
+                    let mut exec: hipGraphExec_t = ptr::null_mut();
+                    let ie = hipGraphInstantiate(&mut exec, g, ptr::null_mut(), ptr::null_mut(), 0);
+                    let _ = hipGraphDestroy(g);
+                    if ie == hipSuccess && !exec.is_null() {
+                        self.batch_graphs.insert(gkey, exec);
+                    }
+                } else if !g.is_null() {
+                    let _ = hipGraphDestroy(g);
+                }
+            }
+        }
 
         let _ = hipMemcpyAsync(
             self.h_out.cast::<c_void>(),
@@ -1972,317 +2792,43 @@ impl Q4DFlash {
 
         for (g, req) in reqs.iter().enumerate() {
             let max_want = req.max_drafts.max(0) as usize;
-            let eff_min_p = if req.min_p > 0.0 {
-                req.min_p
-            } else {
-                self.batch_min_p
-            };
             let cap = max_want.min(b1u);
-            let mut n = 0usize;
-            for i in 0..cap {
-                let tok = *self.h_out.add(g * bu + i);
-                let sc = *self.h_sc.add(g * bu + i);
-                if i > 0 && eff_min_p > 0.0 && sc < eff_min_p {
-                    break;
+            let mut scores = [0.0f32; 8];
+            for (i, s) in scores.iter_mut().enumerate().take(cap) {
+                *s = *self.h_sc.add(g * bu + i);
+            }
+            let n = if self.use_policy {
+                let key = req.slot_mtp as usize;
+                let ss = self.sessions.get_mut(&key).unwrap();
+                ss.policy
+                    .observe_round((req.keep - 1).max(0) as usize, req.p + req.keep as i64);
+                let w = ss.policy.choose_batch(&scores[..cap], cap, total_sessions);
+                for (i, &sc) in scores.iter().enumerate().take(w) {
+                    ss.policy.last_scores[i] = sc;
                 }
-                *req.drafts.add(i) = tok;
-                n += 1;
+                ss.policy.last_n = w;
+                w
+            } else {
+                let eff_min_p = if req.min_p > 0.0 {
+                    req.min_p
+                } else {
+                    self.batch_min_p
+                };
+                let mut cnt = 0usize;
+                for (i, &sc) in scores.iter().enumerate().take(cap) {
+                    if i > 0 && eff_min_p > 0.0 && sc < eff_min_p {
+                        break;
+                    }
+                    cnt += 1;
+                }
+                cnt
+            };
+            for i in 0..n {
+                *req.drafts.add(i) = *self.h_out.add(g * bu + i);
             }
             if !req.n_drafts.is_null() {
                 *req.n_drafts = n as i32;
             }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn record_draft_batch_multi(
-        &self,
-        mtp_ptrs: &[*mut c_void],
-        k_rings: &[[*mut f32; K_LAYERS]],
-        v_rings: &[[*mut f32; K_LAYERS]],
-        head_ptr: *const c_void,
-        head_type: i32,
-        n_vocab: i64,
-        dvocab: *const i32,
-        stream: *mut c_void,
-    ) -> Result<(), String> {
-        let ng = mtp_ptrs.len();
-        let b = self.block_size;
-        let bu = b as usize;
-        let b1 = b - 1;
-        let b1u = b1 as usize;
-        let rows = (ng as i32) * b;
-        let hrows = (ng as i32) * b1;
-        let e = self.d_model;
-        let h = self.n_heads;
-        let hkv = self.n_kv;
-        let hd = self.head_dim;
-        let q_w = (h * hd) as usize;
-        let kv_w = (hkv * hd) as usize;
-        let ff = self.d_ff;
-        let eps = self.rms_eps;
-        let sc = 1.0f32 / (hd as f32).sqrt();
-        let attn_rows = if self.causal { -b } else { b };
-
-        for g in 0..ng {
-            let _ = (self.df.block_tokens)(
-                ptr::null_mut(),
-                self.anchor_d.add(g),
-                self.block_tok.add(g * bu),
-                b,
-                self.mask_token_id,
-                stream,
-            );
-        }
-        if (self.df.mtp_embed_buf)(mtp_ptrs[0], self.block_tok, rows, self.x, stream) != 0 {
-            return Err("dflash batch: mtp_embed_buf failed".into());
-        }
-
-        for l in 0..K_LAYERS {
-            let lay = &self.layers[l];
-            let _ = (self.df.rms_rows_q8)(
-                ptr::null_mut(),
-                self.x,
-                lay.norm_q,
-                self.h_q,
-                self.x_q8.cast::<c_void>(),
-                e,
-                rows,
-                eps,
-                stream,
-            );
-            self.mm_preq8(&lay.w_dyn, self.dyn_w, rows, stream);
-            let _ = (self.df.dyn_conv_q8)(
-                ptr::null_mut(),
-                self.h_q,
-                self.dyn_w,
-                lay.conv_base,
-                self.conv_out,
-                self.x_q8.cast::<c_void>(),
-                e,
-                rows,
-                self.conv_group,
-                0,
-                stream,
-            );
-            self.mm_preq8(&lay.wq, self.q, rows, stream);
-            self.mm_preq8(&lay.wk, self.k, rows, stream);
-            self.mm_preq8(&lay.wv, self.v, rows, stream);
-
-            for g in 0..ng {
-                let qg = self.q.add(g * bu * q_w);
-                let kg = self.k.add(g * bu * kv_w);
-                let vg = self.v.add(g * bu * kv_w);
-                let attg = self.att.add(g * bu * q_w);
-                let posg = self.pos_d.add(g);
-                let _ = (self.df.qk_norm_rope)(
-                    ptr::null_mut(),
-                    qg,
-                    lay.q_norm,
-                    h,
-                    hd,
-                    b,
-                    posg,
-                    self.rope_theta,
-                    eps,
-                    stream,
-                );
-                let _ = (self.df.qk_norm_rope)(
-                    ptr::null_mut(),
-                    kg,
-                    lay.k_norm,
-                    hkv,
-                    hd,
-                    b,
-                    posg,
-                    self.rope_theta,
-                    eps,
-                    stream,
-                );
-                let _ = (self.df.kv_store)(
-                    ptr::null_mut(),
-                    kg,
-                    vg,
-                    k_rings[g][l],
-                    v_rings[g][l],
-                    kv_w as i32,
-                    b,
-                    posg,
-                    self.ring_len,
-                    stream,
-                );
-                let rc = (self.df.block_attn_rows)(
-                    ptr::null_mut(),
-                    qg,
-                    k_rings[g][l],
-                    v_rings[g][l],
-                    posg,
-                    h,
-                    hkv,
-                    hd,
-                    self.ring_len,
-                    self.window,
-                    sc,
-                    attn_rows,
-                    self.att_part,
-                    attg,
-                    stream,
-                );
-                if rc != 0 {
-                    return Err(format!("dflash batch: block_attn_rows failed ({rc})"));
-                }
-            }
-
-            self.mm(&lay.wo, self.att, self.ffn_out, rows, stream);
-            let _ = (self.df.dyn_conv)(
-                ptr::null_mut(),
-                self.ffn_out,
-                self.dyn_w,
-                lay.conv_base,
-                self.conv_out,
-                e,
-                rows,
-                self.conv_group,
-                1,
-                stream,
-            );
-            let _ = (self.df.add_inplace)(
-                ptr::null_mut(),
-                self.x,
-                self.conv_out,
-                (rows * e) as i64,
-                stream,
-            );
-
-            let _ = (self.df.rms_rows_q8)(
-                ptr::null_mut(),
-                self.x,
-                lay.norm_ffn,
-                self.h_q,
-                self.x_q8.cast::<c_void>(),
-                e,
-                rows,
-                eps,
-                stream,
-            );
-            self.mm_preq8(&lay.w_ffn_dyn, self.dyn_f, rows, stream);
-            let _ = (self.df.dyn_conv_q8)(
-                ptr::null_mut(),
-                self.h_q,
-                self.dyn_f,
-                lay.ffn_conv_base,
-                self.conv_out,
-                self.x_q8.cast::<c_void>(),
-                e,
-                rows,
-                self.conv_group,
-                0,
-                stream,
-            );
-            self.mm_preq8(&lay.w_gate, self.g_buf, rows, stream);
-            self.mm_preq8(&lay.w_up, self.u_buf, rows, stream);
-            let _ = (self.df.swiglu_q8)(
-                ptr::null_mut(),
-                self.g_buf,
-                self.u_buf,
-                self.s_buf,
-                self.x_q8.cast::<c_void>(),
-                (rows * ff) as i64,
-                stream,
-            );
-            self.mm_preq8(&lay.w_down, self.ffn_out, rows, stream);
-            let _ = (self.df.dyn_conv)(
-                ptr::null_mut(),
-                self.ffn_out,
-                self.dyn_f,
-                lay.ffn_conv_base,
-                self.conv_out,
-                e,
-                rows,
-                self.conv_group,
-                1,
-                stream,
-            );
-            let _ = (self.df.add_inplace)(
-                ptr::null_mut(),
-                self.x,
-                self.conv_out,
-                (rows * e) as i64,
-                stream,
-            );
-        }
-
-        let cs = stream as hipStream_t;
-        let q8_r = self.q8_row_bytes_e;
-        let _ = (self.df.rms_rows_q8)(
-            ptr::null_mut(),
-            self.x,
-            self.out_norm,
-            self.h_q,
-            self.x_q8.cast::<c_void>(),
-            e,
-            rows,
-            eps,
-            stream,
-        );
-        for g in 0..ng {
-            let _ = hipMemcpyAsync(
-                self.h_x_q8.add(g * b1u * q8_r).cast::<c_void>(),
-                self.x_q8.add((g * bu + 1) * q8_r).cast::<c_void>(),
-                b1u * q8_r,
-                hipMemcpyDeviceToDevice,
-                cs,
-            );
-        }
-        // Write sel_hidden starting at trans_gate + 256 so slot g's gate base `trans_gate + g * b1u * 256`
-        // aligns row 1..b1 at offset +256 .. +b1*256 as k_select_chain expects (total <= 1 + 4*7 = 29 <= 32 rows).
-        self.mm_preq8_buf(
-            &self.sel_hidden,
-            self.h_x_q8,
-            self.trans_gate.add(256),
-            hrows,
-            stream,
-        );
-        let _ = (self.p4.g_mmvq)(
-            head_type,
-            head_ptr,
-            self.h_x_q8.cast::<c_void>(),
-            self.logits,
-            e,
-            n_vocab as i32,
-            hrows,
-            stream,
-        );
-
-        let nv = n_vocab as usize;
-        for g in 0..ng {
-            let lg = self.logits.add(g * b1u * nv);
-            let cg = self.cand_id.add(g * bu * 16);
-            let ug = self.cand_u.add(g * bu * 16);
-            let _ = (self.df.top16)(
-                ptr::null_mut(),
-                lg,
-                n_vocab as i32,
-                -b1,
-                dvocab,
-                cg,
-                ug,
-                stream,
-            );
-            let _ = (self.df.select_chain)(
-                ptr::null_mut(),
-                cg,
-                ug,
-                self.trans_gate.add(g * b1u * 256),
-                self.trans_pred.cast::<c_void>(),
-                self.trans_succ.cast::<c_void>(),
-                self.anchor_d.add(g),
-                self.out_d.add(g * bu),
-                self.chain_sc.add(g * bu),
-                b1,
-                stream,
-            );
         }
         Ok(())
     }
@@ -2291,12 +2837,22 @@ impl Q4DFlash {
 impl Drop for Q4DFlash {
     fn drop(&mut self) {
         unsafe {
+            for (_, exec) in self.batch_graphs.drain() {
+                if !exec.is_null() {
+                    let _ = hipGraphExecDestroy(exec);
+                }
+            }
             for (_, ss) in self.sessions.drain() {
                 if !ss.draft_graph_greedy.is_null() {
                     let _ = hipGraphExecDestroy(ss.draft_graph_greedy);
                 }
                 if !ss.draft_graph_samp.is_null() {
                     let _ = hipGraphExecDestroy(ss.draft_graph_samp);
+                }
+                for g in ss.inj_graphs {
+                    if !g.is_null() {
+                        let _ = hipGraphExecDestroy(g);
+                    }
                 }
                 for p in ss.allocs {
                     let _ = hipFree(p);
@@ -2384,6 +2940,7 @@ pub unsafe fn set_sampling(mtp_ptr: *mut c_void, tau: f32, seed: u32) {
             let ss = df.sessions.get_mut(&key).unwrap();
             ss.tau = tau;
             ss.seed = seed;
+            ss.policy.reset_mode(tau > 0.0);
         }
     }
 }
@@ -2506,9 +3063,20 @@ pub unsafe fn draft_solo(
     stream: *mut c_void,
 ) -> Result<Option<i32>, String> {
     if !is_active() {
+        set_last_round_dflash(false);
         return Ok(None);
     }
+    if mode() == DrafterMode::Hybrid {
+        let max_depth = CLI_CFG.get().map(|c| c.hybrid_max_depth).unwrap_or(16_384);
+        // Route sampled requests (`!out_hq.is_null()`) and deep context (`pos0 >= max_depth`) to MTP;
+        // route solo greedy requests below `max_depth` to DFlash2.
+        if !out_hq.is_null() || pos0 >= max_depth {
+            set_last_round_dflash(false);
+            return Ok(None);
+        }
+    }
     let Some(Some(mu)) = GLOBAL_DF.get() else {
+        set_last_round_dflash(false);
         return Ok(None);
     };
     let mut df = mu
@@ -2521,6 +3089,7 @@ pub unsafe fn draft_solo(
         mtp_ptr,
         anchor,
         pos0 + keep as i64,
+        Some(a.max(0) as usize),
         max_want,
         min_p,
         out_drafts,
@@ -2528,6 +3097,7 @@ pub unsafe fn draft_solo(
         out_hq,
         stream,
     )?;
+    set_last_round_dflash(true);
     Ok(Some(n))
 }
 
@@ -2537,7 +3107,7 @@ pub unsafe fn draft_slots_batch(
     hcn: i64,
     stream: *mut c_void,
 ) -> Result<bool, String> {
-    if !is_active() {
+    if !use_for_batch() {
         return Ok(false);
     }
     let Some(Some(mu)) = GLOBAL_DF.get() else {
@@ -2548,7 +3118,8 @@ pub unsafe fn draft_slots_batch(
         .map_err(|_| "dflash: mutex poisoned".to_string())?;
     let r_base = VER_R_BASE.load(Ordering::Relaxed);
     let row_bytes = (hcn as usize) * 4;
-    // Step 1: inject each slot's accepted verified rows into its KV ring.
+    // Step 1: batch-inject all slots' accepted verified rows into their KV rings in one weight pass.
+    let mut inj_items: Vec<(usize, usize, i32, i64)> = Vec::with_capacity(reqs.len());
     for req in reqs {
         if req.slot_mtp.is_null() || req.keep < 1 {
             return Err("dflash batch: invalid slot request".into());
@@ -2565,14 +3136,131 @@ pub unsafe fn draft_slots_batch(
                 req.keep
             ));
         }
-        df.inject_from(req.slot_mtp as usize, false, row0, req.keep, req.p, stream)?;
+        inj_items.push((req.slot_mtp as usize, row0, req.keep, req.p));
     }
+    df.inject_from_batch(&inj_items, stream)?;
     // Step 2: run batched DFlash2 forward passes in chunks of up to K_MAX_BATCH (4) slots.
+    let total_sessions = reqs.len();
     let mut idx = 0usize;
     while idx < reqs.len() {
         let end = (idx + K_MAX_BATCH).min(reqs.len());
-        df.run_draft_batch_chunk(&reqs[idx..end], stream)?;
+        df.run_draft_batch_chunk(&reqs[idx..end], total_sessions, stream)?;
         idx = end;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_drafter_cli_modes_and_overrides() {
+        let mtp_only = parse_drafter_cli(
+            &["talus-cli", "--mtp", "/path/mtp"],
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(mtp_only.mode, DrafterMode::MtpOnly);
+        assert!(mtp_only.dflash_path.is_none());
+
+        let df_only = parse_drafter_cli(
+            &["talus-cli", "--dflash", "/path/df.gguf"],
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(df_only.mode, DrafterMode::DFlashOnly);
+        assert_eq!(df_only.dflash_path.as_deref(), Some("/path/df.gguf"));
+
+        let hybrid = parse_drafter_cli(
+            &[
+                "talus-cli",
+                "--mtp",
+                "/path/mtp",
+                "--dflash",
+                "/path/df.gguf",
+            ],
+            None,
+            None,
+            Some(12_288),
+            false,
+        )
+        .unwrap();
+        assert_eq!(hybrid.mode, DrafterMode::Hybrid);
+        assert_eq!(hybrid.dflash_path.as_deref(), Some("/path/df.gguf"));
+        assert_eq!(hybrid.hybrid_max_depth, 12_288);
+
+        let force_mtp = parse_drafter_cli(
+            &[
+                "talus-cli",
+                "--mtp",
+                "/path/mtp",
+                "--dflash",
+                "/path/df.gguf",
+                "--drafter",
+                "mtp",
+            ],
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(force_mtp.mode, DrafterMode::MtpOnly);
+        assert!(force_mtp.dflash_path.is_none());
+
+        let force_df = parse_drafter_cli(
+            &[
+                "talus-cli",
+                "--mtp",
+                "/path/mtp",
+                "--dflash-gguf",
+                "/path/df.gguf",
+                "--drafter",
+                "dflash",
+            ],
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(force_df.mode, DrafterMode::DFlashOnly);
+
+        assert!(parse_drafter_cli(
+            &["talus-cli", "--mtp", "/path/mtp", "--drafter", "dflash"],
+            None,
+            None,
+            None,
+            false,
+        )
+        .is_err());
+
+        assert!(parse_drafter_cli(
+            &["talus-cli", "--drafter", "bogus"],
+            None,
+            None,
+            None,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn dflash2_policy_greedy_vs_sampled_stopping_rule() {
+        let mut greedy = Dflash2Policy::new(false);
+        let high = [0.999f32; 7];
+        assert_eq!(greedy.choose_solo(&high, 7, 1024), 7);
+
+        let mut sampled = Dflash2Policy::new(true);
+        // Low score at position 0 must stop immediately under the strict stopping rule.
+        let low_first = [0.05f32, 0.999, 0.999, 0.999, 0.999, 0.999, 0.999];
+        assert_eq!(sampled.choose_solo(&low_first, 7, 1024), 0);
+    }
 }
