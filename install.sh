@@ -39,7 +39,7 @@ set -eu
 REPO=${TALUS_REPO:-https://github.com/nsbradley88/talus-public}
 BRANCH=${TALUS_BRANCH:-}   # empty: the release tag of the binaries (release_ref below), not main
 DATA=${TALUS_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/talus}
-ROCM_PIN=10.2.0a20261014   # used only when the source has no rocm.version (the pin; read once the source is here)
+ROCM_PIN=10.2.0   # used only when the source has no rocm.version (the pin; read once the source is here)
 ROCM_INDEX=${TALUS_ROCM_INDEX:-https://nightly.repo.amd.com/rocm/whl-next/}
 ROCM_LEGACY_INDEX=https://rocm.nightlies.amd.com/whl-multi-arch/
 ROCM_STABLE=${TALUS_ROCM_STABLE:-10.1.0}

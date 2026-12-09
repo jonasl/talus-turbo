@@ -1556,9 +1556,8 @@ mod tests {
         let d = crate::testutil::tempdir("rocmv");
         let root = d.join("site-packages/_rocm_sdk_devel");
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(d.join("site-packages/rocm_sdk_devel-10.2.0a20261014.dist-info"))
-            .unwrap();
-        assert_eq!(rocm_version(&root).as_deref(), Some("10.2.0a20261014"));
+        std::fs::create_dir_all(d.join("site-packages/rocm_sdk_devel-10.2.0.dist-info")).unwrap();
+        assert_eq!(rocm_version(&root).as_deref(), Some("10.2.0"));
         let t = d.join("tar/rocm");
         std::fs::create_dir_all(t.join(".info")).unwrap();
         std::fs::write(t.join(".info/version"), "7.14.1\n").unwrap();
@@ -1665,8 +1664,8 @@ mod tests {
             Verdict::Warn
         );
         // the shipped pin names its HIP version
-        assert_eq!(manifest::rocm_hip_version(), Some("7.17.26411"));
-        assert_eq!(manifest::rocm_version(), pin);
+        assert_eq!(manifest::rocm_hip_version(), Some("7.17.26434"));
+        assert_eq!(manifest::rocm_version(), "10.2.0");
         // hip_version reads share/hip/version
         let d = crate::testutil::tempdir("hipv");
         std::fs::create_dir_all(d.join("share/hip")).unwrap();

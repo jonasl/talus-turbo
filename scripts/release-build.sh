@@ -18,7 +18,7 @@
 # Wrap it in a build lock on shared machines; it runs one container with --network none for the compile.
 # See scripts/release/README.md for the artifact layout, reproducibility and the publish steps.
 set -euo pipefail
-ROCM_VERSION=10.2.0a20261014                 # the SDK every published number was measured with
+ROCM_VERSION=10.2.0                 # the SDK every published number was measured with
 ROCM_INDEX=https://nightly.repo.amd.com/rocm/whl-next/
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 REF=HEAD TAG="" OUT="" JOBS=16 SDK=${ROCM_SDK:-} GGML_GIT="" KEEP=0 ALLOW=0

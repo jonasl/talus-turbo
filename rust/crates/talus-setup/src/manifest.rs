@@ -688,7 +688,7 @@ mod tests {
             3,
             "drafters off: the weights only"
         );
-        assert_eq!(rocm_version(), "10.2.0a20261014");
+        assert_eq!(rocm_version(), "10.2.0");
         assert_eq!(
             parse_rocm_version("# c\n\n  10.1.0 \n# x\n"),
             Some("10.1.0")

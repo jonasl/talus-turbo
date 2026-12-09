@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build Talus for gfx1151 with a ROCm SDK into build/ and build-q4lite/ in parallel (MMQ K-quants on: Laguna/qwen35 prefill).
-#   ROCM_SDK=<sdk root>   default ~/rocm/install (pinned release SDK: ROCm 10.2.0a20261014 / TheRock gfx1151 _rocm_sdk_devel)
+#   ROCM_SDK=<sdk root>   default ~/rocm/install (pinned release SDK: ROCm 10.2.0 / TheRock gfx1151 _rocm_sdk_devel)
 #   BUILD=<dir>           explicit single-geometry build dir (default: parallel flash_next -> build/ + q4_lite -> build-q4lite/)
 #   STRATA_GEOMETRY=<g>   explicit geometry (flash_next | q4_lite)
 #   BUILD_Q4LITE=0        build only flash_next into build/
