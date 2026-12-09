@@ -113,6 +113,11 @@ public:
     /// Copy/upload one final_R residual row `(hc, n_embd)` between device `R_` and host (for exact-end MTP seeding).
     bool copy_final_R_row(int row, float* host) const;
     bool upload_final_R_row(int row, const float* host) const;
+    /// Single-pass prefill final head: copy `dev_R_row` `(hc, n_embd)` into `R_[0]`, compute LM head logits into
+    /// `head_logits_[0]`, run non-finite guard, and sample token 0 with `sp` at `pos` — eliminating the separate
+    /// 40-layer verify pass before token 0.
+    bool run_head_from_R(const float* dev_R_row, int64_t pos, const strata::kernels::SamplerParams& sp,
+                         int32_t& out_tok, bool& out_nf, std::string& err);
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph

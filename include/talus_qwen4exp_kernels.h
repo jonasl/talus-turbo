@@ -327,6 +327,35 @@ int tk_qwen4exp_serve_exact_end_draft_mtp(
     float* out_dprob,
     int* out_n_drafts
 );
+int tk_qwen4exp_serve_take_prefill_head(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int32_t* out_tok,
+    int* out_nf_hit
+);
+int tk_qwen4exp_serve_prefill_draft_mtp(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int64_t n_prompt,
+    int32_t first_tok,
+    double req_spec_min_p,
+    int32_t* out_drafts,
+    float* out_dprob,
+    int* out_n_drafts
+);
+int tk_qwen4exp_serve_store_prebuilt_checkpoint(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int64_t pos,
+    int as_tail,
+    const uint8_t* gdn,
+    size_t gdn_len,
+    const uint8_t* ple,
+    size_t ple_len,
+    const uint8_t* tails,
+    size_t tails_len,
+    const uint8_t* dead,
+    size_t dead_len,
+    const uint8_t* block_pos,
+    size_t block_pos_len
+);
 int tk_qwen4exp_serve_commit_window(
     tk_qwen4exp_serve_ctx_t* ctx,
     int keep,

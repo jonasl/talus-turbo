@@ -3223,7 +3223,12 @@ unsafe extern "C" fn cb_run_serve_loop(
         let mut cancelled = false;
         let mut nf_hit = false;
         let mut tail_fused = 0usize;
+        let mut prefill_head_done = false;
+        let mut prefill_head_tok = 0i32;
+        let mut in_pass_ckpt_pending = false;
         let solo_tail_fuse = std::env::var("TALUS_SOLO_TAIL_FUSE").map_or(true, |v| v != "0");
+        let prefill_final_head_env =
+            std::env::var("TALUS_PREFILL_FINAL_HEAD").map_or(true, |v| v != "0");
         let row_hash = std::env::var_os("TALUS_FN_ROWHASH").is_some();
         let max_fuse = (info.spec.max(info.mtp_max_t).min(8) - 1).max(0) as i64;
         let end_ckpt_planned = prompt_end_checkpoint(
@@ -3243,6 +3248,124 @@ unsafe extern "C" fn cb_run_serve_loop(
                 continue;
             }
             let _ = talus_mem::pressure::check_mid_request(&mut talus_mem::pressure::NoShed);
+            // Single-pass prefill + in-pass turn checkpoint + final-row LM head:
+            // eliminates the second 40-layer verify pass before token 0 on chat/code/edit/c_warm/pp2k.
+            let rem_total = n_prompt - at;
+            let remaining_cuts = &cut_plan.cuts[ci..];
+            let can_store_in_pass = state.rust_engine.piece5_conv_state.serve.is_some()
+                || k.serve_store_prebuilt_checkpoint.is_some();
+            let single_pass_cuts_ok = (remaining_cuts.len() == 1
+                && remaining_cuts[0] == n_prompt - 1
+                && cut_plan.turn_at <= at
+                && cut_plan.root_at <= at
+                && cut_plan.message_at <= at
+                && pin_at <= at)
+                || (remaining_cuts.len() == 2
+                    && remaining_cuts[0] == cut_plan.turn_at
+                    && remaining_cuts[1] == n_prompt - 1
+                    && cut_plan.turn_at > at
+                    && cut_plan.turn_at < n_prompt
+                    && (cut_plan.root_at <= at || cut_plan.root_at == cut_plan.turn_at)
+                    && (cut_plan.message_at <= at || cut_plan.message_at == cut_plan.turn_at)
+                    && pin_at <= at
+                    && can_store_in_pass);
+            let has_pic_to_end = req_pictures.as_ref().is_some_and(|pc| {
+                (at..n_prompt).any(|i| pc.row_of.get(i as usize).is_some_and(|&r| r >= 0))
+            });
+            if let Some(take_fn) = k.serve_take_prefill_head.filter(|_| {
+                prefill_final_head_env
+                    && single_pass_cuts_ok
+                    && end_ckpt_planned <= 0
+                    && !has_pic_to_end
+                    && parsed.max_new >= 1
+                    && !row_hash
+                    && rem_total > max_fuse + 1
+                    && rem_total > info.short_read
+                    && rem_total <= 3072
+                    && std::env::var_os("STRATA_LOGPOS").is_none()
+                    && std::env::var_os("STRATA_CKPT_REREAD").is_none()
+                    && std::env::var_os("STRATA_DUMP_FIRST_LOGITS").is_none()
+            }) {
+                let mut armed_in_pass = false;
+                if cut_plan.turn_at > at && cut_plan.turn_at < n_prompt {
+                    let sizes_opt =
+                        if let Some(cs) = state.rust_engine.piece5_conv_state.serve.as_deref() {
+                            cs.in_pass_ckpt_sizes().ok()
+                        } else {
+                            let sz = state.rust_engine.piece5_conv_state.state_sizes;
+                            if sz.gdn_bytes > 0 && sz.qsa_layers > 0 {
+                                Some((
+                                    sz.gdn_bytes as usize,
+                                    sz.ple_bytes as usize,
+                                    sz.qsa_layers as usize,
+                                    sz.qsa_tail_bytes as usize,
+                                    sz.qsa_dead_bytes as usize,
+                                    sz.qsa_block_pos_bytes as usize,
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                    if let Some((gdn_b, ple_b, qsa_l, tail_b, dead_b, bpos_b)) = sizes_opt {
+                        armed_in_pass = crate::qwen4exp::prefill::arm_in_pass_ckpt(
+                            cut_plan.turn_at,
+                            gdn_b,
+                            ple_b,
+                            qsa_l,
+                            tail_b,
+                            dead_b,
+                            bpos_b,
+                        );
+                    }
+                }
+                if !(cut_plan.turn_at > at && cut_plan.turn_at < n_prompt) || armed_in_pass {
+                    let mut seg_nf = 0i32;
+                    let mut seg_cancel = 0i32;
+                    crate::qwen4exp::prefill::set_prefill_final_row(true);
+                    crate::qwen4exp::dflash::set_solo_prefill(true);
+                    let seg_rc = (k.serve_prefill_segment)(
+                        ctx,
+                        at,
+                        n_prompt,
+                        0,
+                        &mut seg_nf,
+                        &mut seg_cancel,
+                    );
+                    crate::qwen4exp::dflash::set_solo_prefill(false);
+                    crate::qwen4exp::prefill::set_prefill_final_row(false);
+                    if seg_rc < 0 {
+                        if armed_in_pass {
+                            crate::qwen4exp::prefill::clear_in_pass_ckpt();
+                        }
+                        return 1;
+                    }
+                    if seg_nf != 0 {
+                        nf_hit = true;
+                    }
+                    if seg_rc == 0 || seg_cancel != 0 {
+                        if armed_in_pass {
+                            crate::qwen4exp::prefill::clear_in_pass_ckpt();
+                        }
+                        cancelled = true;
+                        break;
+                    }
+                    in_pass_ckpt_pending = armed_in_pass;
+                    let mut head_nf = 0i32;
+                    if take_fn(ctx, &mut prefill_head_tok, &mut head_nf) > 0 {
+                        if head_nf != 0 {
+                            if in_pass_ckpt_pending {
+                                crate::qwen4exp::prefill::clear_in_pass_ckpt();
+                                in_pass_ckpt_pending = false;
+                            }
+                            nf_hit = true;
+                            cancelled = true;
+                        } else {
+                            prefill_head_done = true;
+                        }
+                    }
+                    break;
+                }
+            }
             // generate.cpp windows_ok: picture rows need the batched path
             let has_pic = req_pictures.as_ref().is_some_and(|pc| {
                 (at..to).any(|i| pc.row_of.get(i as usize).is_some_and(|&r| r >= 0))
@@ -3318,7 +3441,7 @@ unsafe extern "C" fn cb_run_serve_loop(
             && k.serve_exact_end_sample.is_some();
 
         // talus#60: the prompt end, when no checkpoint of this request is near it (a raw prompt)
-        if !cancelled && !exact_solo_hit {
+        if !cancelled && !exact_solo_hit && !prefill_head_done {
             let end_at = prompt_end_checkpoint(
                 parsed.ids.len() as i64,
                 cut_plan.turn_at,
@@ -3462,6 +3585,126 @@ unsafe extern "C" fn cb_run_serve_loop(
                 x = first_tok;
                 first_window = false;
             }
+        } else if prefill_head_done && !cancelled && parsed.max_new >= 1 {
+            let first_tok = prefill_head_tok;
+            consumed.push(parsed.ids[(n_prompt - 1) as usize] as i32);
+            println!("T {first_tok}");
+            let _ = std::io::stdout().flush();
+            if in_pass_ckpt_pending {
+                in_pass_ckpt_pending = false;
+                let store_res = crate::qwen4exp::prefill::consume_in_pass_ckpt(
+                    |ck_pos, gdn, ple, tails, dead, bpos| -> i32 {
+                        if let Some(cs) = state.rust_engine.piece5_conv_state.serve.as_deref_mut() {
+                            let ck = crate::qwen4exp::conv_state::Checkpoint {
+                                gdn: gdn.to_vec(),
+                                ple: ple.to_vec(),
+                                tails: tails.to_vec(),
+                                dead: dead.to_vec(),
+                                block_pos: bpos.to_vec(),
+                                ..Default::default()
+                            };
+                            if cs
+                                .store_prebuilt_checkpoint(&parsed.ids, ck_pos, false, ck)
+                                .is_err()
+                            {
+                                -1
+                            } else {
+                                1
+                            }
+                        } else if let Some(store_fn) = k.serve_store_prebuilt_checkpoint {
+                            store_fn(
+                                ctx,
+                                ck_pos,
+                                0,
+                                gdn.as_ptr(),
+                                gdn.len(),
+                                ple.as_ptr(),
+                                ple.len(),
+                                tails.as_ptr(),
+                                tails.len(),
+                                dead.as_ptr(),
+                                dead.len(),
+                                bpos.as_ptr(),
+                                bpos.len(),
+                            )
+                        } else {
+                            1
+                        }
+                    },
+                );
+                if store_res.is_some_and(|rc| rc < 0) {
+                    return 1;
+                }
+            }
+            produced_n = 1;
+            rounds = 1;
+            if sfx_on {
+                if let Some(ref mut spec) = state.spec {
+                    spec.sfx.append(first_tok);
+                }
+            }
+            if let Some(fc) = copy.as_mut() {
+                fc.cp.push(first_tok);
+            }
+            let eos = !parsed.req_ignore_eos && eos_slice.contains(&(first_tok as i64));
+            if eos {
+                finish = "stop";
+                exact_done = true;
+            } else if produced_n >= parsed.max_new || n_prompt >= info.max_context {
+                finish = "length";
+                exact_done = true;
+            } else {
+                let mut step_cap = 0;
+                if let Some(fc) = copy.as_mut() {
+                    let cap = (info.spec - 1).min((info.max_context - n_prompt) as i32 - 1);
+                    if fc.plan_next(cap, sampled, eos_slice) {
+                        step_cap = 1;
+                    }
+                }
+                state.rust_engine.piece4_verify_mtp.draft_step_cap = step_cap;
+                if state
+                    .rust_engine
+                    .piece4_verify_mtp
+                    .serve_draft_after_prefill_head(
+                        &k,
+                        ctx,
+                        n_prompt,
+                        first_tok,
+                        parsed.spec_min_p,
+                        &mut drafts,
+                        &mut dprob,
+                    )
+                    < 0
+                {
+                    return 1;
+                }
+                if parsed.req_ckpt != 0 && req_pictures.is_none() {
+                    if let Some(save_fn) = k.serve_exact_end_save {
+                        let first_tok_greedy = i32::from(
+                            !sampled && req_bias.is_empty() && parsed.penalty_last_n == 0,
+                        );
+                        let used_df = crate::qwen4exp::dflash::last_round_was_dflash();
+                        let saved = save_fn(
+                            ctx,
+                            0,
+                            n_prompt,
+                            first_tok,
+                            first_tok_greedy,
+                            i32::from(!used_df),
+                        );
+                        if saved > 0 && used_df {
+                            crate::qwen4exp::dflash::exact_ring_save(n_prompt);
+                        }
+                    }
+                }
+                dec_windows += 1;
+                p = n_prompt;
+                x = first_tok;
+                first_window = false;
+            }
+        }
+        if in_pass_ckpt_pending {
+            crate::qwen4exp::prefill::clear_in_pass_ckpt();
         }
 
         while !cancelled && !exact_done && produced_n < parsed.max_new {

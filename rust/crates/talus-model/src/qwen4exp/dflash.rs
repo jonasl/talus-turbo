@@ -3790,6 +3790,38 @@ pub unsafe fn draft_solo_exact(
     Ok(Some(n))
 }
 
+/// Draft the first speculative block after single-pass prefill + final-row LM head,
+/// where prefill already tapped and injected all `[0..n_prompt)` rows into the DFlash2 KV ring.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draft_solo_after_prefill(
+    mtp_ptr: *mut c_void,
+    n_prompt: i64,
+    anchor: i32,
+    max_want: i32,
+    min_p: f32,
+    out_drafts: &mut [i32],
+    out_probs: Option<&mut [f32]>,
+    out_hq: *mut i32,
+    stream: *mut c_void,
+) -> Result<Option<i32>, String> {
+    if !is_active() || !solo_handles_prompt(n_prompt) {
+        set_last_round_dflash(false);
+        return Ok(None);
+    }
+    let Some(Some(mu)) = GLOBAL_DF.get() else {
+        set_last_round_dflash(false);
+        return Ok(None);
+    };
+    let mut df = mu
+        .lock()
+        .map_err(|_| "dflash: mutex poisoned".to_string())?;
+    let n = df.run_draft_one(
+        mtp_ptr, anchor, n_prompt, None, max_want, min_p, out_drafts, out_probs, out_hq, stream,
+    )?;
+    set_last_round_dflash(true);
+    Ok(Some(n))
+}
+
 /// Handle `RustMtp::draft_slots_batch` (batched multi-slot drafting, up to 4 slots per weight pass).
 pub unsafe fn draft_slots_batch(
     reqs: &[TkP4SlotDraftReq],

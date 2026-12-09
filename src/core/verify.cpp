@@ -4004,6 +4004,59 @@ bool Verifier::upload_final_R_row(int row, const float* host) const {
                       cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
+bool Verifier::run_head_from_R(const float* dev_R_row, int64_t pos, const strata::kernels::SamplerParams& sp_in,
+                               int32_t& out_tok, bool& out_nf, std::string& err) {
+    if (next_ != nullptr) return next_->run_head_from_R(dev_R_row, pos, sp_in, out_tok, out_nf, err);
+    if (wt_ == nullptr || g_ == nullptr || ss_ == nullptr || R_ == nullptr || head_logits_ == nullptr ||
+        m_out_ == nullptr || h_out_ == nullptr || dev_R_row == nullptr || n_vocab_ <= 0) {
+        err = "verify: run_head_from_R not initialized";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    const ModelGeometry& g = *g_;
+    const int64_t N = g.n_embd;
+    const size_t r_bytes = (size_t) g.hc * (size_t) N * sizeof(float);
+    if (cudaMemcpyAsync(R_, dev_R_row, r_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        err = "verify: run_head_from_R R copy failed";
+        return false;
+    }
+    BlockBuffers bb = ss_->block;
+    bb.R = R_;
+    bb.mixed = head_mixed_;
+    if (head_ != nullptr && head_->loaded()) {
+        if (!lm_head_mix(*wt_, g, bb, cs_, err)) return false;
+        try {
+            strata::kernels::native_quantize_q8_1(head_mixed_, xq_, (int) N, 1, cs_);
+            if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), 1, (int) n_vocab_)) {
+                strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, head_logits_, (int) N,
+                                                (int) n_vocab_, 1, cs_);
+            } else {
+                strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N,
+                                             (int) n_vocab_, 1, cs_);
+            }
+        } catch (const std::exception& e) {
+            err = std::string("verify run_head_from_R: ") + e.what();
+            return false;
+        }
+    } else if (!lm_head(*wt_, g, bb, head_logits_, cs_, err)) {
+        return false;
+    }
+    if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, 1, (int) n_vocab_, m_nf_, cs_);
+    strata::kernels::SamplerParams sp = sp_in;
+    sp.counter = (uint64_t) pos;
+    sp.logit_bias = logit_bias_device_;
+    strata::kernels::sample_tokens(head_logits_, 1, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+    if (sync_stream_blocking(cs_, ev_done_) != cudaSuccess) {
+        err = "verify: run_head_from_R sync failed";
+        return false;
+    }
+    last_pos0_ = pos;
+    note_nonfinite(1, &pos);
+    out_nf = nonfinite_in(0);
+    out_tok = h_out_[0];
+    return true;
+}
+
 
 // ================================ PIPELINED WINDOWS (see verify.hpp) ================================
 //

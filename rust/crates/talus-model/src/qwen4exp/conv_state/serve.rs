@@ -282,6 +282,76 @@ impl ConvServe {
 
     /// `checkpoint_at(L, nullptr, as_tail)`: a checkpoint of the state after `cur[0, L)`. Err = the reason suffix
     /// for "saving a conversation checkpoint failed".
+    /// Query the byte sizes needed to pre-allocate an in-pass checkpoint captured during prefill.
+    pub fn in_pass_ckpt_sizes(&self) -> Result<(usize, usize, usize, usize, usize, usize), String> {
+        let lay = self.layout()?;
+        let z = super::session_sizes(&lay)?;
+        let layers = (lay.qsa_alloc.max(0) as usize).min(lay.qsa.len());
+        let ple = if lay.ple_hist.is_null() { 0 } else { z.ple };
+        Ok((z.gdn, ple, layers, z.tail, z.dead, z.block_pos))
+    }
+
+    /// Store a checkpoint whose device running state was already captured in-pass during prefill
+    /// (same eviction/LRU rules as `checkpoint_at`, without a second device sync or copy).
+    pub fn store_prebuilt_checkpoint(
+        &mut self,
+        cur: &[i64],
+        len: i64,
+        as_tail: bool,
+        mut c: Checkpoint,
+    ) -> Result<(), String> {
+        if self.opts.prompt_cache <= 0 || len < 1 {
+            super::recycle_gdn(c.gdn);
+            return Ok(());
+        }
+        let l = len as usize;
+        for existing in &mut self.checks {
+            if existing.ids.len() == l {
+                self.check_clock += 1;
+                existing.used = self.check_clock;
+                if !as_tail && len == self.tail_ckpt_len {
+                    self.tail_ckpt_len = -1;
+                }
+                super::recycle_gdn(c.gdn);
+                return Ok(());
+            }
+        }
+        c.ids = cur[..l.min(cur.len())].iter().map(|&t| t as i32).collect();
+        c.imgs = self.req_imgs_below(len);
+        self.check_clock += 1;
+        c.used = self.check_clock;
+        if as_tail {
+            let old = self.tail_ckpt_len;
+            self.checks
+                .retain(|k| !(old >= 0 && k.ids.len() as i64 == old));
+            self.tail_ckpt_len = len;
+        } else if len == self.tail_ckpt_len {
+            self.tail_ckpt_len = -1;
+        }
+        self.checks.push(c);
+        while self.checks.len() as i64 > self.opts.prompt_cache as i64 {
+            let stamps: Vec<u64> = self.checks.iter().map(|k| k.used).collect();
+            let tail: Vec<bool> = self
+                .checks
+                .iter()
+                .map(|k| self.tail_ckpt_len >= 0 && k.ids.len() as i64 == self.tail_ckpt_len)
+                .collect();
+            let pins: Option<Vec<bool>> = self
+                .checks
+                .iter()
+                .any(|k| k.pinned)
+                .then(|| self.checks.iter().map(|k| k.pinned).collect());
+            let victim = eviction_victim(
+                &stamps,
+                self.opts.prompt_cache as i64,
+                Some(&tail),
+                pins.as_deref(),
+            );
+            super::recycle_gdn(self.checks.remove(victim).gdn);
+        }
+        Ok(())
+    }
+
     pub fn checkpoint_at(&mut self, cur: &[i64], len: i64, as_tail: bool) -> Result<(), String> {
         if self.opts.prompt_cache <= 0 || len < 1 {
             return Ok(());

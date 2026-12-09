@@ -491,7 +491,158 @@ fn env() -> &'static Env {
 // ============================================================================================ small helpers
 
 const H2D: i32 = 1;
+const D2H: i32 = 2;
 const D2D: i32 = 3;
+
+static PREFILL_FINAL_ROW: AtomicBool = AtomicBool::new(false);
+
+/// Inform `prefill_chunk` that the final row (`pos0 + n - 1`) will feed the LM head directly,
+/// so layer-39 MoE FFN pruning and final-R widen skipping are disabled on the final chunk.
+pub fn set_prefill_final_row(on: bool) {
+    PREFILL_FINAL_ROW.store(on, Ordering::Relaxed);
+}
+
+struct PinnedBuf {
+    ptr: *mut u8,
+    cap: usize,
+}
+unsafe impl Send for PinnedBuf {}
+impl PinnedBuf {
+    const fn empty() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            cap: 0,
+        }
+    }
+    unsafe fn ensure(&mut self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if self.cap >= bytes && !self.ptr.is_null() {
+            return true;
+        }
+        if !self.ptr.is_null() {
+            let _ = hip_sys::hipFreeHost(self.ptr.cast());
+            self.ptr = std::ptr::null_mut();
+            self.cap = 0;
+        }
+        let mut p: *mut c_void = std::ptr::null_mut();
+        if hip_sys::hipHostMalloc(&mut p, bytes, 0) != hip_sys::hipSuccess || p.is_null() {
+            return false;
+        }
+        self.ptr = p.cast::<u8>();
+        self.cap = bytes;
+        true
+    }
+}
+
+struct InPassCkpt {
+    target_pos: i64,
+    captured: bool,
+    gdn_bytes: usize,
+    ple_bytes: usize,
+    qsa_layers: usize,
+    tail_bytes: usize,
+    dead_bytes: usize,
+    bpos_bytes: usize,
+    gdn_pin: PinnedBuf,
+    ple_pin: PinnedBuf,
+    tails_pin: PinnedBuf,
+    dead_pin: PinnedBuf,
+    bpos_pin: PinnedBuf,
+}
+
+static IN_PASS_CKPT: std::sync::Mutex<InPassCkpt> = std::sync::Mutex::new(InPassCkpt {
+    target_pos: -1,
+    captured: false,
+    gdn_bytes: 0,
+    ple_bytes: 0,
+    qsa_layers: 0,
+    tail_bytes: 0,
+    dead_bytes: 0,
+    bpos_bytes: 0,
+    gdn_pin: PinnedBuf::empty(),
+    ple_pin: PinnedBuf::empty(),
+    tails_pin: PinnedBuf::empty(),
+    dead_pin: PinnedBuf::empty(),
+    bpos_pin: PinnedBuf::empty(),
+});
+
+/// Arm an in-pass checkpoint capture at absolute token position `target_pos` inside the next
+/// `prefill_chunk` call using persistent `hipHostMalloc` pinned buffers (zero per-request page
+/// faults and 100% async D2H DMA on the prefill stream).
+pub fn arm_in_pass_ckpt(
+    target_pos: i64,
+    gdn_bytes: usize,
+    ple_bytes: usize,
+    qsa_layers: usize,
+    tail_bytes: usize,
+    dead_bytes: usize,
+    bpos_bytes: usize,
+) -> bool {
+    let Ok(mut ip) = IN_PASS_CKPT.lock() else {
+        return false;
+    };
+    let ok = unsafe {
+        ip.gdn_pin.ensure(gdn_bytes)
+            && ip.ple_pin.ensure(ple_bytes)
+            && ip.tails_pin.ensure(qsa_layers * tail_bytes)
+            && ip.dead_pin.ensure(qsa_layers * dead_bytes)
+            && ip.bpos_pin.ensure(qsa_layers * bpos_bytes)
+    };
+    if !ok {
+        ip.target_pos = -1;
+        ip.captured = false;
+        return false;
+    }
+    ip.target_pos = target_pos;
+    ip.captured = false;
+    ip.gdn_bytes = gdn_bytes;
+    ip.ple_bytes = ple_bytes;
+    ip.qsa_layers = qsa_layers;
+    ip.tail_bytes = tail_bytes;
+    ip.dead_bytes = dead_bytes;
+    ip.bpos_bytes = bpos_bytes;
+    true
+}
+
+/// Disarm the in-pass checkpoint without copying its payload (e.g. on cancel/error).
+pub fn clear_in_pass_ckpt() {
+    if let Ok(mut ip) = IN_PASS_CKPT.lock() {
+        ip.target_pos = -1;
+        ip.captured = false;
+    }
+}
+
+/// Pass the captured pinned in-pass checkpoint slices directly to `f` (zero extra intermediate
+/// allocation when handing off to C++, or copy into a `Checkpoint` for Rust `ConvServe`).
+pub fn consume_in_pass_ckpt<R>(
+    f: impl FnOnce(i64, &[u8], &[u8], &[u8], &[u8], &[u8]) -> R,
+) -> Option<R> {
+    let mut ip = IN_PASS_CKPT.lock().ok()?;
+    let pos = ip.target_pos;
+    let cap = ip.captured;
+    ip.target_pos = -1;
+    ip.captured = false;
+    if !cap || pos < 1 {
+        return None;
+    }
+    unsafe {
+        let slice = |p: *const u8, n: usize| -> &[u8] {
+            if n == 0 || p.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(p, n)
+            }
+        };
+        let gdn = slice(ip.gdn_pin.ptr, ip.gdn_bytes);
+        let ple = slice(ip.ple_pin.ptr, ip.ple_bytes);
+        let tails = slice(ip.tails_pin.ptr, ip.qsa_layers * ip.tail_bytes);
+        let dead = slice(ip.dead_pin.ptr, ip.qsa_layers * ip.dead_bytes);
+        let bpos = slice(ip.bpos_pin.ptr, ip.qsa_layers * ip.bpos_bytes);
+        Some(f(pos, gdn, ple, tails, dead, bpos))
+    }
+}
 const MMQ_GROUP: usize = 16;
 const MMQ_TAIL: u64 = 4096;
 const XN_PAD: i64 = 64;
@@ -1956,6 +2107,35 @@ unsafe fn run_chunks(
         }
         let mut qsa_index = 0i64; // global ordinals (LB = 0)
         let mut gdn_index = 0i64;
+        // In-pass checkpoint cut `k` inside `(0, t_n)` when `arm_in_pass_ckpt(target_pos, ...)` falls in this chunk.
+        let mut in_pass_k: Option<i64> = None;
+        let mut in_pass_gdn_ptr: *mut u8 = std::ptr::null_mut();
+        let mut in_pass_gdn_len: usize = 0;
+        let mut in_pass_ple_ptr: *mut u8 = std::ptr::null_mut();
+        let mut in_pass_ple_len: usize = 0;
+        let mut in_pass_tails_ptr: *mut u8 = std::ptr::null_mut();
+        let mut in_pass_dead_ptr: *mut u8 = std::ptr::null_mut();
+        let mut in_pass_bpos_ptr: *mut u8 = std::ptr::null_mut();
+        let mut in_pass_qsa_layers: usize = 0;
+        let mut in_pass_tail_bytes: usize = 0;
+        let mut in_pass_dead_bytes: usize = 0;
+        let mut in_pass_bpos_bytes: usize = 0;
+        if let Ok(ip) = IN_PASS_CKPT.lock() {
+            if !ip.captured && ip.target_pos > p0 && ip.target_pos < p0 + t_n {
+                in_pass_k = Some(ip.target_pos - p0);
+                in_pass_gdn_ptr = ip.gdn_pin.ptr;
+                in_pass_gdn_len = ip.gdn_bytes;
+                in_pass_ple_ptr = ip.ple_pin.ptr;
+                in_pass_ple_len = ip.ple_bytes;
+                in_pass_tails_ptr = ip.tails_pin.ptr;
+                in_pass_dead_ptr = ip.dead_pin.ptr;
+                in_pass_bpos_ptr = ip.bpos_pin.ptr;
+                in_pass_qsa_layers = ip.qsa_layers;
+                in_pass_tail_bytes = ip.tail_bytes;
+                in_pass_dead_bytes = ip.dead_bytes;
+                in_pass_bpos_bytes = ip.bpos_bytes;
+            }
+        }
         // ---- step 3: this chunk's stream - every non-resident expert of every layer in id order through the ring
         let stream_all = ring > stage && t_n >= m.stream_all_min && !m.src.is_null();
         let mut seq: Arc<Vec<StreamEntry>> = Arc::new(Vec::new());
@@ -2223,7 +2403,12 @@ unsafe fn run_chunks(
                 let sb = t_n.min((m.region_bytes / per_token) as i64);
                 let mut s0 = 0i64;
                 while s0 < t_n {
-                    let nb = sb.min(t_n - s0);
+                    let mut nb = sb.min(t_n - s0);
+                    if let Some(k) = in_pass_k {
+                        if s0 < k && s0 + nb > k {
+                            nb = k - s0;
+                        }
+                    }
                     let mut q = m.region;
                     let mut carve_f = |cnt: i64| -> *mut f32 {
                         let p = q as *mut f32;
@@ -2298,7 +2483,19 @@ unsafe fn run_chunks(
                     {
                         return Err(CStr::from_ptr(eb.as_ptr()).to_string_lossy().into_owned());
                     }
-                    s0 += sb;
+                    if in_pass_k == Some(s0 + nb) && in_pass_ple_len > 0 {
+                        if (f.memcpy)(
+                            in_pass_ple_ptr.cast(),
+                            m.ple_hist.cast(),
+                            in_pass_ple_len as u64,
+                            D2H,
+                            cs,
+                        ) == 0
+                        {
+                            return Err("prefill: in-pass PLE checkpoint copy failed".into());
+                        }
+                    }
+                    s0 += nb;
                 }
                 c.st().ms_ple += ms_since(tp);
             } else if l == 1 && ple_on {
@@ -2323,13 +2520,27 @@ unsafe fn run_chunks(
                         return Err(CStr::from_ptr(eb.as_ptr()).to_string_lossy().into_owned());
                     }
                     (f.ple_history_advance)(m.ple_hist, m.ple_norm, cs);
+                    if in_pass_k == Some(t + 1) && in_pass_ple_len > 0 {
+                        if (f.memcpy)(
+                            in_pass_ple_ptr.cast(),
+                            m.ple_hist.cast(),
+                            in_pass_ple_len as u64,
+                            D2H,
+                            cs,
+                        ) == 0
+                        {
+                            return Err("prefill: in-pass PLE checkpoint copy failed".into());
+                        }
+                    }
                 }
                 c.st().ms_ple += ms_since(tp);
             }
             if l == 1 && ple_on {
                 r16_narrow(t_n);
             }
-            let prune_final_ffn = if l == n_layers - 1
+            let need_final_row = PREFILL_FINAL_ROW.load(Ordering::Relaxed) && c0 + t_n == n;
+            let prune_final_ffn = if !need_final_row
+                && l == n_layers - 1
                 && le == n_layers
                 && dump_dir.is_none()
                 && !crate::qwen4exp::dflash::is_tap_layer(l)
@@ -2843,43 +3054,119 @@ unsafe fn run_chunks(
                     } else {
                         c.pt.mark(PF_GDN_CONV, cs);
                     }
-                    (f.gdn_conv)(conv, m.qkv, wc.data.cast(), m.hbuf, t_n, eps, cs);
-                    c.pt.mark(PF_GDN_REC, cs);
                     let ld_y = if e.pf_pad && t_n >= e.pf_switch_min_t.max(64) {
                         zv + ZV_PAD
                     } else {
                         0
                     };
-                    if let Some(n) = npu_z {
-                        (n.gdn_recurrence)(
+                    if let Some(k) = in_pass_k {
+                        let qkv_stride = wqkv.ne1;
+                        let stride_y = if ld_y > 0 { ld_y } else { zv };
+                        (f.gdn_conv)(conv, m.qkv, wc.data.cast(), m.hbuf, k, eps, cs);
+                        c.pt.mark(PF_GDN_REC, cs);
+                        if let Some(n) = npu_z {
+                            (n.gdn_recurrence)(
+                                state,
+                                m.hbuf,
+                                m.gate,
+                                m.beta,
+                                m.z,
+                                wnm.data.cast(),
+                                eps,
+                                m.y,
+                                m.y_h,
+                                k,
+                                cs,
+                                ld_y,
+                            );
+                        } else {
+                            (f.gdn_recurrence)(
+                                state,
+                                m.hbuf,
+                                m.gate,
+                                m.beta,
+                                m.z,
+                                wnm.data.cast(),
+                                eps,
+                                m.y,
+                                m.y_h,
+                                k,
+                                cs,
+                                ld_y,
+                            );
+                        }
+                        let gdn_off = ((gdn_index - m.gdn_ord0) * m.gdn_floats * 4) as usize;
+                        let gdn_sz = (m.gdn_floats * 4) as usize;
+                        if !in_pass_gdn_ptr.is_null() && gdn_off + gdn_sz <= in_pass_gdn_len {
+                            if (f.memcpy)(
+                                in_pass_gdn_ptr.add(gdn_off).cast(),
+                                state.cast(),
+                                gdn_sz as u64,
+                                D2H,
+                                cs,
+                            ) == 0
+                            {
+                                return Err("prefill: in-pass GDN checkpoint copy failed".into());
+                            }
+                        }
+                        let rem = t_n - k;
+                        (f.gdn_conv)(
+                            conv,
+                            m.qkv.add((k * qkv_stride) as usize),
+                            wc.data.cast(),
+                            m.hbuf.add((k * qkv_stride) as usize),
+                            rem,
+                            eps,
+                            cs,
+                        );
+                        (f.gdn_recurrence)(
                             state,
-                            m.hbuf,
-                            m.gate,
-                            m.beta,
-                            m.z,
+                            m.hbuf.add((k * qkv_stride) as usize),
+                            m.gate.add((k * hv) as usize),
+                            m.beta.add((k * hv) as usize),
+                            m.z.add((k * zv) as usize),
                             wnm.data.cast(),
                             eps,
-                            m.y,
-                            m.y_h,
-                            t_n,
+                            m.y.add((k * zv) as usize),
+                            m.y_h.add((k * stride_y) as usize),
+                            rem,
                             cs,
                             ld_y,
                         );
                     } else {
-                        (f.gdn_recurrence)(
-                            state,
-                            m.hbuf,
-                            m.gate,
-                            m.beta,
-                            m.z,
-                            wnm.data.cast(),
-                            eps,
-                            m.y,
-                            m.y_h,
-                            t_n,
-                            cs,
-                            ld_y,
-                        );
+                        (f.gdn_conv)(conv, m.qkv, wc.data.cast(), m.hbuf, t_n, eps, cs);
+                        c.pt.mark(PF_GDN_REC, cs);
+                        if let Some(n) = npu_z {
+                            (n.gdn_recurrence)(
+                                state,
+                                m.hbuf,
+                                m.gate,
+                                m.beta,
+                                m.z,
+                                wnm.data.cast(),
+                                eps,
+                                m.y,
+                                m.y_h,
+                                t_n,
+                                cs,
+                                ld_y,
+                            );
+                        } else {
+                            (f.gdn_recurrence)(
+                                state,
+                                m.hbuf,
+                                m.gate,
+                                m.beta,
+                                m.z,
+                                wnm.data.cast(),
+                                eps,
+                                m.y,
+                                m.y_h,
+                                t_n,
+                                cs,
+                                ld_y,
+                            );
+                        }
                     }
                     c.pt.mark(PF_GDN_OUT, cs);
                     let mut out_gpu_cols = wo.ne1;
@@ -3279,8 +3566,75 @@ unsafe fn run_chunks(
                     }
                     c.pt.mark(PF_QSA_IDX, cs);
                     let mut eb = [0 as c_char; 512];
+                    let snap_qsa = |j: usize| -> Result<(), String> {
+                        if j < in_pass_qsa_layers && !in_pass_tails_ptr.is_null() {
+                            if (f.memcpy)(
+                                in_pass_tails_ptr.add(j * in_pass_tail_bytes).cast(),
+                                st.idx.tail.cast(),
+                                in_pass_tail_bytes as u64,
+                                D2H,
+                                cs,
+                            ) == 0
+                                || (f.memcpy)(
+                                    in_pass_dead_ptr.add(j * in_pass_dead_bytes).cast(),
+                                    st.idx.dead.cast(),
+                                    in_pass_dead_bytes as u64,
+                                    D2H,
+                                    cs,
+                                ) == 0
+                                || (f.memcpy)(
+                                    in_pass_bpos_ptr.add(j * in_pass_bpos_bytes).cast(),
+                                    st.idx.block_pos.cast(),
+                                    in_pass_bpos_bytes as u64,
+                                    D2H,
+                                    cs,
+                                ) == 0
+                            {
+                                return Err("prefill: in-pass QSA checkpoint copy failed".into());
+                            }
+                        }
+                        Ok(())
+                    };
                     if !e.indexer_per_token {
-                        if (f.indexer_append_batch)(
+                        if let Some(k) = in_pass_k {
+                            if (f.indexer_append_batch)(
+                                m.idx_raw,
+                                k,
+                                p0,
+                                wikn.data.cast(),
+                                eps,
+                                &st.idx,
+                                &s,
+                                st.max_cells,
+                                cs,
+                                eb.as_mut_ptr(),
+                                eb.len(),
+                            ) == 0
+                            {
+                                return Err(CStr::from_ptr(eb.as_ptr())
+                                    .to_string_lossy()
+                                    .into_owned());
+                            }
+                            snap_qsa((qsa_index - m.qsa_ord0) as usize)?;
+                            if (f.indexer_append_batch)(
+                                m.idx_raw.add((k * idxd) as usize),
+                                t_n - k,
+                                p0 + k,
+                                wikn.data.cast(),
+                                eps,
+                                &st.idx,
+                                &s,
+                                st.max_cells,
+                                cs,
+                                eb.as_mut_ptr(),
+                                eb.len(),
+                            ) == 0
+                            {
+                                return Err(CStr::from_ptr(eb.as_ptr())
+                                    .to_string_lossy()
+                                    .into_owned());
+                            }
+                        } else if (f.indexer_append_batch)(
                             m.idx_raw,
                             t_n,
                             p0,
@@ -3315,6 +3669,9 @@ unsafe fn run_chunks(
                                 return Err(CStr::from_ptr(eb.as_ptr())
                                     .to_string_lossy()
                                     .into_owned());
+                            }
+                            if in_pass_k == Some(t + 1) {
+                                snap_qsa((qsa_index - m.qsa_ord0) as usize)?;
                             }
                         }
                     }
@@ -4162,7 +4519,9 @@ unsafe fn run_chunks(
         );
         c.pt.mark(PF_START, cs);
         // TALUS_FN_HC_BF16: the chunk's final R as FP32 for whatever reads it after the layers (on_chunk, the C++ side)
-        let skip_final_widen = if le == n_layers
+        let need_final_row_chunk = PREFILL_FINAL_ROW.load(Ordering::Relaxed) && c0 + t_n == n;
+        let skip_final_widen = if !need_final_row_chunk
+            && le == n_layers
             && dump_dir.is_none()
             && !crate::qwen4exp::dflash::is_tap_layer(n_layers - 1)
             && crate::qwen4exp::dflash::in_solo_prefill()
@@ -4178,6 +4537,11 @@ unsafe fn run_chunks(
         };
         if !skip_final_widen {
             r16_widen(t_n);
+        }
+        if in_pass_k.is_some() {
+            if let Ok(mut ip) = IN_PASS_CKPT.lock() {
+                ip.captured = true;
+            }
         }
         if m.has_on_chunk != 0 {
             let toc = Instant::now();

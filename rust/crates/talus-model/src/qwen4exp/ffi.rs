@@ -388,6 +388,35 @@ pub type FnServeExactEndDraftMtp = unsafe extern "C" fn(
     out_dprob: *mut f32,
     out_n_drafts: *mut c_int,
 ) -> c_int;
+pub type FnServeTakePrefillHead = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    out_tok: *mut i32,
+    out_nf_hit: *mut c_int,
+) -> c_int;
+pub type FnServePrefillDraftMtp = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    n_prompt: i64,
+    first_tok: i32,
+    req_spec_min_p: c_double,
+    out_drafts: *mut i32,
+    out_dprob: *mut f32,
+    out_n_drafts: *mut c_int,
+) -> c_int;
+pub type FnServeStorePrebuiltCheckpoint = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    pos: i64,
+    as_tail: c_int,
+    gdn: *const u8,
+    gdn_len: usize,
+    ple: *const u8,
+    ple_len: usize,
+    tails: *const u8,
+    tails_len: usize,
+    dead: *const u8,
+    dead_len: usize,
+    block_pos: *const u8,
+    block_pos_len: usize,
+) -> c_int;
 pub type FnServeFinishRequest = unsafe extern "C" fn(
     ctx: *mut TkQwen4ExpServeCtx,
     cancelled: c_int,
@@ -866,6 +895,9 @@ pub struct Qwen4ExpKernels {
     pub serve_exact_end_save: Option<FnServeExactEndSave>,
     pub serve_exact_end_sample: Option<FnServeExactEndSample>,
     pub serve_exact_end_draft_mtp: Option<FnServeExactEndDraftMtp>,
+    pub serve_take_prefill_head: Option<FnServeTakePrefillHead>,
+    pub serve_prefill_draft_mtp: Option<FnServePrefillDraftMtp>,
+    pub serve_store_prebuilt_checkpoint: Option<FnServeStorePrebuiltCheckpoint>,
     pub serve_commit_window: FnServeCommitWindow,
     pub serve_draft_window: FnServeDraftWindow,
     pub serve_finish_request: FnServeFinishRequest,
@@ -997,6 +1029,21 @@ impl Qwen4ExpKernels {
                         serve_exact_end_draft_mtp: load_sym(
                             handle,
                             "tk_qwen4exp_serve_exact_end_draft_mtp",
+                        )
+                        .ok(),
+                        serve_take_prefill_head: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_take_prefill_head",
+                        )
+                        .ok(),
+                        serve_prefill_draft_mtp: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_prefill_draft_mtp",
+                        )
+                        .ok(),
+                        serve_store_prebuilt_checkpoint: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_store_prebuilt_checkpoint",
                         )
                         .ok(),
                         serve_commit_window: load_sym(handle, "tk_qwen4exp_serve_commit_window")?,

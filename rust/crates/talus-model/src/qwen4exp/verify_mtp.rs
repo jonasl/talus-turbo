@@ -2694,6 +2694,14 @@ impl RustMtp {
         let v = self.v;
         let hcn = v.hcn as usize;
         let prompt_len = *pf.prompt_len;
+        let n = if prompt_len > 0 {
+            n.min((prompt_len - 1 - cell0).max(0))
+        } else {
+            n
+        };
+        if n <= 0 {
+            return Ok(());
+        }
         let first_needed = if pf.window > 0 && prompt_len > 0 {
             prompt_len - pf.window - 64
         } else {
@@ -3978,6 +3986,74 @@ impl Piece4VerifyMtp {
                 if rc < 0 {
                     return -1;
                 }
+            }
+        }
+        1
+    }
+
+    /// Draft the first speculative block right after single-pass prefill + final-row LM head.
+    /// Uses DFlash2 directly (rows `[0..n_prompt)` were already injected by prefill), or MTP `draft_first`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn serve_draft_after_prefill_head(
+        &mut self,
+        kernels: &Qwen4ExpKernels,
+        ctx: *mut TkQwen4ExpServeCtx,
+        n_prompt: i64,
+        first_tok: i32,
+        req_spec_min_p: f64,
+        out_drafts: &mut [i32],
+        out_dprob: &mut [f32],
+    ) -> i32 {
+        if self.bind(kernels, ctx as *mut c_void, true) {
+            let b = self.bound.as_mut().unwrap();
+            if b.info.use_mtp != 0 && crate::qwen4exp::dflash::is_active() {
+                if let Some(m) = Self::mtp_of(b) {
+                    let v = &m.v;
+                    let mut max_want = ((v.max_t - 1).min(*v.max_drafts) as i64)
+                        .min(*v.max_cells - (n_prompt - 1))
+                        as i32;
+                    if self.draft_step_cap > 0 {
+                        max_want = max_want.min(self.draft_step_cap);
+                    }
+                    let out_hq = if *v.coupled_active != 0 {
+                        v.h_q as *mut i32
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    match crate::qwen4exp::dflash::draft_solo_after_prefill(
+                        v.mtp,
+                        n_prompt,
+                        first_tok,
+                        max_want,
+                        req_spec_min_p as f32,
+                        out_drafts,
+                        Some(out_dprob),
+                        out_hq,
+                        v.stream,
+                    ) {
+                        Ok(Some(_)) => return 1,
+                        Ok(None) => {}
+                        Err(e) => {
+                            print_serve_err(&e);
+                            return -1;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(f) = kernels.serve_prefill_draft_mtp {
+            let mut nd = 0i32;
+            let rc = f(
+                ctx,
+                n_prompt,
+                first_tok,
+                req_spec_min_p,
+                out_drafts.as_mut_ptr(),
+                out_dprob.as_mut_ptr(),
+                &mut nd,
+            );
+            if rc < 0 {
+                return -1;
             }
         }
         1
