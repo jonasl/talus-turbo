@@ -258,7 +258,7 @@ CLI flags on `talus-cli`:
 | --- | --- | --- |
 | `--mtp <rt-dir>` | **MTP only** | Autoregressive in-file `blk.40` MTP layer (quantized via `tools/mtp_qwen4_rt.py`), using `--mtp-draft-vocab` (e.g. `data/draft_vocab_en.bin`) and `--mtp-q4 proj`. |
 | `--dflash <file.gguf>` (or `--dflash-gguf`) | **DFlash2 only** | Standalone 5-layer block-diffusion DFlash2 drafter without loading MTP weights or MTP K/V rings (`MtpDrafter::load_dflash_stub`), saving roughly 5 GiB of VRAM in `--batch 8` configs and auto-defaulting `--spec 8` if omitted. |
-| `--mtp <rt-dir> --dflash <file.gguf>` | **Hybrid (`--drafter auto`)** | Loads both drafters and routes each regime automatically: all solo requests (both greedy and sampled, up to `TALUS_HYBRID_DFLASH_MAX_DEPTH`) use DFlash2, while multi-slot batch (`C >= 2`) uses low-latency batched MTP. On solo prompts `>= 1024` tokens, unused solo MTP prefill and layer-39 MoE FFN are skipped. |
+| `--mtp <rt-dir> --dflash <file.gguf>` | **Hybrid (`--drafter auto`)** | Loads both drafters and routes each regime automatically: all solo requests (both greedy and sampled, up to `TALUS_HYBRID_DFLASH_MAX_DEPTH`) and low-concurrency multi-slot batches (`C <= TALUS_HYBRID_BATCH_DFLASH_MAX_C`, default `2`) use DFlash2, while higher-concurrency batches (`C >= 3`) use low-latency batched MTP. On solo prompts `>= 1024` tokens, unused solo MTP prefill and layer-39 MoE FFN are skipped. |
 
 Overrides:
 - `--drafter auto|mtp|dflash` (or `STRATA_DRAFTER=auto|mtp|dflash`) forces a
@@ -268,8 +268,12 @@ Overrides:
 - `TALUS_HYBRID_SAMPLED_DFLASH=0` (default `1`) routes solo sampled requests
   (`temperature > 0`) to MTP instead of DFlash2's exact coupled sampler
   (`select_chain_q`).
-- `TALUS_HYBRID_BATCH_DFLASH=1` (default `0`) routes multi-slot batch
-  windows to batched DFlash2 instead of batched MTP in Hybrid mode.
+- `TALUS_HYBRID_BATCH_DFLASH_MAX_C` (default `2`) sets the maximum active batch
+  concurrency routed to batched DFlash2 in Hybrid mode (`0` routes all multi-slot
+  batches to MTP; `C = 2` widens per-slot DFlash2 caps up to
+  `min(TALUS_BATCH_MAX_T / C, slot_mtp_t)` with finer `{3, 4, 5, max_room}`
+  pad buckets to stay in the fast `T <= 8` verify regime). Legacy boolean
+  `TALUS_HYBRID_BATCH_DFLASH=0/1` remains accepted as a fallback.
 - `TALUS_Q4_DFLASH=<file.gguf>` remains accepted as an environment fallback
   when `--dflash` is omitted.
 
@@ -355,6 +359,44 @@ hf download gufo-org/Qwen4-35B-A3B-DFlash2-GGUF \
   stopping rule without lookahead on sampled requests so the target output
   distribution stays exact).
 
+### TTFT & Short-Prompt Serving Fast Paths (`q4_lite`)
+
+Four default-on serving and prefill optimizations minimize TTFT across cold
+short prompts, multi-turn continuations, and repeated/parallel prompt bursts:
+
+- **Exact-prompt resend checkpoints (`TALUS_EXACT_RESEND=1`, default on)**:
+  After flushing the first generated token, caches the post-prompt running
+  state, raw pre-sampling FP32 logits, final residual row (`final_R`), and solo
+  DFlash2 KV ring snapshot (keyed on exact prompt length `L == n`, never strict
+  prefixes). Exact resends skip both prefill and the initial 40-layer verify
+  pass (`prompt_n=0`, `prompt_ms=0.0`), emitting token 0 directly via
+  `Verifier::sample_host_logits` (greedy or exact Philox sampling). In batch
+  mode, `shared_ptr<ExactEndCache>` is shared across slots on bursts whose KV
+  prefix `0..n` is intact (`TALUS_EXACT_RESEND=0` disables).
+- **Single-pass solo prefill with in-pass checkpoint capture & final-row LM
+  head (`TALUS_PREFILL_FINAL_HEAD=1`, default on)**: On solo prompts that
+  finish in a single prefill segment (`--short-read < rem <= 3072`), runs the
+  LM head and sampler directly on the final prefill residual row
+  (`Verifier::run_head_from_R`), eliminating the second 40-layer verify pass
+  before token 0. When a turn-boundary checkpoint (`turn_at`) falls inside the
+  segment, PLE, GDN, and QSA indexer state is captured in-pass via async D2H
+  DMA into persistent `hipHostMalloc` pinned buffers on the prefill stream and
+  committed to the conversation cache after flushing token 0 (zero TTFT copy
+  penalty). Solo DFlash2 then drafts directly from the already-tapped prefill
+  KV ring (`dflash::draft_solo_after_prefill`).
+- **High-occupancy small-`T` (`1 <= T <= 128`) WMMA prefill fast path
+  (`TALUS_PF_SMALL_T=1`, default on)**: Replaces low-CU-occupancy `BN=256`
+  grids and untuned small-`M` hipBLASLt fallbacks on short prompts with
+  high-occupancy 4-wave split-K WMMA kernels (`kernel_q8_small` for Q8_0
+  `N <= 2048`, `kernel_bf16_small` with fused `hc_down + hc_inject` and
+  multi-`M` `blockIdx.y` tiling, and `kernel_bf16_narrow` for `N < 16`) using
+  `BN=16/32` tiles and 1-step register prefetch to saturate all 40 CUs on
+  `gfx1151`.
+- **Concurrency-aware `C <= 2` batched DFlash2
+  (`TALUS_HYBRID_BATCH_DFLASH_MAX_C=2`, default on in Hybrid mode)**: Routes
+  2-slot batches to batched DFlash2 with widened per-slot row caps and finer
+  `{3, 4, 5, max_room}` pad buckets while keeping `C >= 3` on batched MTP.
+
 ## GPU-Only vs. Hybrid GPU+NPU Prefill on `q4_lite`
 
 Unlike **Qwen3.8-Flash-Next (`flash_next`)**, where XDNA2 NPU prefill offload
@@ -417,12 +459,12 @@ sampling temperature, context length, and VRAM budget:
 
 | Workload profile | Recommended mode | Key flags | Trade-offs |
 | --- | --- | --- | --- |
-| **General & variable multi-agent coding (1–8 agents, solo bursts + parallel subagents)** | **Hybrid** (`--drafter auto`) | `--mtp <rt-dir> --dflash <dflash.gguf> --drafter auto --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-window 2048 --mtp-draft-vocab data/draft_vocab_en.bin --short-read 24 --batch 8 --batch-mtp` | Accelerates all solo turns (greedy, sampled, and deep context) with fast tiled DFlash2 while keeping multi-slot batches (`C = 2..8`) on low-latency batched MTP. Skips solo MTP prefill and layer-39 MoE FFN on solo prompts `>= 1024` tokens, eliminating the dual-prefill tax on long solo prompts. |
+| **General & variable multi-agent coding (1–8 agents, solo bursts + parallel subagents)** | **Hybrid** (`--drafter auto`) | `--mtp <rt-dir> --dflash <dflash.gguf> --drafter auto --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-window 2048 --mtp-draft-vocab data/draft_vocab_en.bin --short-read 24 --batch 8 --batch-mtp` | Accelerates all solo turns (greedy, sampled, and deep context) and `C <= 2` multi-slot batches (`TALUS_HYBRID_BATCH_DFLASH_MAX_C=2`) with fast tiled DFlash2 while keeping higher-concurrency batches (`C = 3..8`) on low-latency batched MTP. Skips solo MTP prefill and layer-39 MoE FFN on long solo prompts (`>= 1024` tokens), and combines exact-prompt resend checkpoints, single-pass final-row LM head prefill, and the `T <= 128` WMMA prefill fast path by default. |
 | **Pure high-concurrency batch serving (`C = 4..8` continuously, no solo turns)** | **MTP only** | `--mtp <rt-dir> --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-window 2048 --mtp-draft-vocab data/draft_vocab_en.bin --short-read 24 --batch 8 --batch-mtp` | Avoids loading the ~400 MiB DFlash2 GGUF + Q2 shortlist head when solo drafting is never exercised. Lower acceptance on solo code/chat than Hybrid/DFlash2. |
 | **VRAM-constrained / co-resident models / single-user coding** | **DFlash2 only** | `--dflash <dflash.gguf> --short-read 24 --batch 8 --batch-mtp` (omit `--mtp`) | Uses `MtpDrafter::load_dflash_stub` (no MTP weights or per-slot MTP K/V rings), freeing ~5 GiB of VRAM in `--batch 8` setups, requires only a single 240 MB GGUF (no `mtp_qwen4_rt.py` extraction), and delivers top solo throughput. Lower multi-slot batch throughput than MTP at `C = 4..8`. |
 
 #### Recommended Serving Knobs for `q4_lite`
 
-- **Drafting, prefill, & batching**: `--drafter auto --batch 8 --batch-mtp --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-window 2048 --short-read 24` (paired with solo short-tail fusion enabled by default, `TALUS_BATCH_MAX_T=16`, `TALUS_SOLO_AGAIN_MIN_LEFT=96`, and `TALUS_NPU_DIR` unset on dedicated GPU hosts).
+- **Drafting, prefill, & batching**: `--drafter auto --batch 8 --batch-mtp --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-window 2048 --short-read 24` (paired with default-on `TALUS_EXACT_RESEND=1`, `TALUS_PREFILL_FINAL_HEAD=1`, `TALUS_HYBRID_BATCH_DFLASH_MAX_C=2`, `TALUS_PF_SMALL_T=1`, solo short-tail fusion, `TALUS_BATCH_MAX_T=16`, `TALUS_SOLO_AGAIN_MIN_LEFT=96`, and `TALUS_NPU_DIR` unset on dedicated GPU hosts).
 - **Kernel & prefill flags**: `STRATA_QFUSE=1`, `STRATA_HC_Q8=1`, `STRATA_HC_Q8_FUSED=1`, `STRATA_PF_W16=1`, `STRATA_PF_W16_MIN=1`, `STRATA_PF_DM16=1`, `STRATA_PF_HCDOWN=1`, `STRATA_PREFILL_STREAM_MIN=32`, `STRATA_Q8_PACKED=1`, `STRATA_MMVQ_IL_HIP=1`, `STRATA_FNP_TILE_ATTN=0`, `STRATA_VIT_LT=0`.
-- **When to override `--drafter`**: Use `--drafter mtp` (or `STRATA_DRAFTER=mtp`) to force MTP-only without editing model paths, or `TALUS_HYBRID_SAMPLED_DFLASH=0` if a specific sampled workload prefers MTP over DFlash2's coupled sampler.
+- **When to override `--drafter` or fast paths**: Use `--drafter mtp` (or `STRATA_DRAFTER=mtp`) to force MTP-only without editing model paths, `TALUS_HYBRID_BATCH_DFLASH_MAX_C=0` to keep `C = 2` on batched MTP, `TALUS_HYBRID_SAMPLED_DFLASH=0` if a specific sampled workload prefers MTP over DFlash2's coupled sampler, or `=0` on `TALUS_EXACT_RESEND` / `TALUS_PREFILL_FINAL_HEAD` / `TALUS_PF_SMALL_T` to disable individual fast paths for A/B debugging.
