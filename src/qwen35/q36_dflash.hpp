@@ -68,6 +68,15 @@ void select_chain_q(const int32_t* cand, const float* unary, const float* gate, 
                     const uint32_t* ctr, int n, void* stream);
 /// Dequantize a row-major Q4_K matrix [n_out, n_in] (n_in % 256 == 0) into FP16 [n_out, n_in].
 void dequant_q4k_f16(const void* q4k, uint16_t* out_f16, int n_in, int n_out, void* stream);
+/// Dequantize a row-major Q6_K matrix [n_out, n_in] (n_in % 256 == 0) into FP16 [n_out, n_in].
+void dequant_q6k_f16(const void* q6k, uint16_t* out_f16, int n_in, int n_out, void* stream);
+/// Fused side-1 dyn_conv + residual add (x += conv(in)) + RMSNorm (h = rms(x) * w) + optional Q8_1 quantization.
+void conv_add_norm(const float* in, const float* dyn, const float* base, float* x, const float* w, float* h_out,
+                   int n, int rows, int group, float eps, void* stream, void* q8 = nullptr);
+/// F16 KV-ring WMMA block-causal attention (rows = 8 or -8 for causal, heads = 4*k*heads_kv, hd = 128) + optional Q8_1 output.
+void block_attn_f16_q8(const float* q, const void* kring_f16, const void* vring_f16, const int32_t* pos, int heads,
+                       int heads_kv, int hd, int ring, int window, float scale, int rows, float* part, float* out,
+                       void* q8, void* stream);
 /// FP16 WMMA GEMM Y[T, N] = beta * Y + X[T, K] @ W[N, K]^T; converts x_f32 -> x_f16 when x_f32 != nullptr.
 void gemm_f16(const float* x_f32, uint16_t* x_f16, const uint16_t* w_f16, float* y_f32, int T, int N, int K,
               float beta, void* stream);
@@ -76,14 +85,29 @@ void gemm_f16(const float* x_f32, uint16_t* x_f16, const uint16_t* w_f16, float*
 /// DFlashQ2 blocks for fast 1-pass shortlist head projection (167 MiB for 248320 x 2048).
 void quant_head_q2(const void* src, int src_type, void* dst_q2, int n_in, int n_out, void* stream);
 /// Single-pass multi-column DFlashQ2 x Q8_1 GEMV for 1 <= ncols <= 32.
-void gemv_q2_head(const void* w_q2, const void* x_q8, float* y, int n_in, int n_out, int ncols, void* stream);
+/// When prefix_rows > 0 and tail_delta > 0, rows [prefix_rows..n_out) read weight rows [prefix_rows+tail_delta..).
+void gemv_q2_head(const void* w_q2, const void* x_q8, float* y, int n_in, int n_out, int ncols, void* stream,
+                  int prefix_rows = 0, int tail_delta = 0);
 /// Single-pass multi-column Q4_K (12) / Q6_K (14) x Q8_1 GEMV for 1 <= ncols <= 32.
 int gemv_kq_multi(int ggml_type, const void* w, const void* x_q8, float* y, int n_in, int n_out, int ncols,
                   void* stream);
 /// 2-stage parallel top-16 across all ng * b1 rows in one launch pair, with optional exact Q6_K/Q8_0 rescore
-/// of top-32 shortlist candidates when exact_head != nullptr. scratch_v / scratch_i need >= ng*b1*64*32 elements.
+/// of top-32 shortlist candidates when exact_head != nullptr. scratch_i needs >= ng*b1*((nv+31)/32) uint32 elements.
 void top16_batched(const float* logits, int nv, int ng, int b1, const int32_t* map, const void* exact_head,
                    int exact_head_type, const void* x_q8, int n_in, int32_t* cand, float* unary, float* scratch_v,
-                   int32_t* scratch_i, void* stream);
+                   int32_t* scratch_i, void* stream, int prefix_rows = 0, int tail_delta = 0);
+/// Repack row-major Q4_K [n_out, n_in] into 16-row coalesced tiles (2304 B per 16x256 tile; pad n_out to 16).
+void pack_q4k_tile16(const void* src_q4k, void* dst_tiled, int n_in, int n_out, void* stream);
+/// Repack row-major Q6_K [n_out, n_in] into 16-row coalesced tiles (3584 B per 16x256 tile; pad n_out to 16).
+void pack_q6k_tile16(const void* src_q6k, void* dst_tiled, int n_in, int n_out, void* stream);
+/// Multi-output tiled Q4_K (ggml_type=12) or Q6_K (ggml_type=14) x Q8_1 GEMV for 1 <= ncols <= 32, 1 <= n_mats <= 8.
+int gemv_tiled_multi(int ggml_type, int n_mats, const void* const* w_ptrs, float* const* y_ptrs, const int32_t* m_outs,
+                     const void* x_q8, int n_in, int ncols, void* stream);
+/// Quantize 5 separate [rows, d_model] FP32 tap buffers directly into contiguous [rows, 5 * d_model] Q8_1.
+void quant_taps5_q8(const float* const* taps, void* out_q8, int d_model, int rows, void* stream);
+/// Fused K QK-norm + RoPE + F16 K/V ring store across all n_layers (<= 8) in one launch.
+void inject_kv_scatter_f16(int n_layers, float* const* k_ptrs, const float* const* v_ptrs, const float* const* k_norms,
+                           void* const* k_rings, void* const* v_rings, int n_kv, int hd, int rows, const int32_t* pos_d,
+                           int ring_len, float rope_theta, float rms_eps, void* stream);
 
 }  // namespace talus::q36::dflash

@@ -2614,6 +2614,7 @@ impl RustMtp {
         if (f.mtp_view)(hooks, &mut v) != 0 || v.eligible == 0 {
             return None;
         }
+        crate::qwen4exp::dflash::note_solo_mtp(v.mtp);
         Some(Self {
             f,
             v,
@@ -2673,7 +2674,10 @@ impl RustMtp {
                 }
             };
             if crate::qwen4exp::dflash::prefill(self.v.mtp, n, cell0, prompt_len, self.v.stream)?
-                && crate::qwen4exp::dflash::is_dflash_only()
+                && (crate::qwen4exp::dflash::is_dflash_only()
+                    || (crate::qwen4exp::dflash::is_solo_mtp(self.v.mtp)
+                        && prompt_len >= 1024
+                        && crate::qwen4exp::dflash::solo_handles_prompt(prompt_len)))
             {
                 return Ok(());
             }

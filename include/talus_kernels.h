@@ -2624,6 +2624,47 @@ tk_status tk_q36_dflash_dequant_q4k_f16(
     int32_t n_out,
     tk_stream stream) TK_NOEXCEPT;
 
+tk_status tk_q36_dflash_dequant_q6k_f16(
+    tk_ctx* ctx,
+    const void* q6k,
+    uint16_t* out_f16,
+    int32_t n_in,
+    int32_t n_out,
+    tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_q36_dflash_conv_add_norm_q8(
+    tk_ctx* ctx,
+    const float* in,
+    const float* dyn,
+    const float* base,
+    float* x,
+    const float* w,
+    float* h_out,
+    void* q8,
+    int32_t n,
+    int32_t rows,
+    int32_t group,
+    float eps,
+    tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_q36_dflash_block_attn_f16_q8(
+    tk_ctx* ctx,
+    const float* q,
+    const void* kring_f16,
+    const void* vring_f16,
+    const int32_t* pos,
+    int32_t heads,
+    int32_t heads_kv,
+    int32_t hd,
+    int32_t ring,
+    int32_t window,
+    float scale,
+    int32_t rows,
+    float* part,
+    float* out,
+    void* q8,
+    tk_stream stream) TK_NOEXCEPT;
+
 tk_status tk_q36_dflash_gemm_f16(
     tk_ctx* ctx,
     const float* x_f32,
@@ -2655,6 +2696,18 @@ tk_status tk_q36_dflash_gemv_q2_head(
     int32_t ncols,
     tk_stream stream) TK_NOEXCEPT;
 
+tk_status tk_q36_dflash_gemv_q2_head_sub(
+    tk_ctx* ctx,
+    const void* w_q2,
+    const void* x_q8,
+    float* y,
+    int32_t n_in,
+    int32_t n_out,
+    int32_t ncols,
+    int32_t prefix_rows,
+    int32_t tail_delta,
+    tk_stream stream) TK_NOEXCEPT;
+
 int32_t tk_q36_dflash_gemv_kq_multi(
     tk_ctx* ctx,
     int32_t ggml_type,
@@ -2681,6 +2734,78 @@ tk_status tk_q36_dflash_top16_batched(
     float* unary,
     float* scratch_v,
     int32_t* scratch_i,
+    tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_q36_dflash_top16_batched_sub(
+    tk_ctx* ctx,
+    const float* logits,
+    int32_t nv,
+    int32_t ng,
+    int32_t b1,
+    const int32_t* map,
+    const void* exact_head,
+    int32_t exact_head_type,
+    const void* x_q8,
+    int32_t n_in,
+    int32_t* cand,
+    float* unary,
+    float* scratch_v,
+    int32_t* scratch_i,
+    int32_t prefix_rows,
+    int32_t tail_delta,
+    tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_q36_dflash_pack_q4k_tile16(
+    tk_ctx* ctx,
+    const void* src_q4k,
+    void* dst_tiled,
+    int32_t n_in,
+    int32_t n_out,
+    tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_q36_dflash_pack_q6k_tile16(
+    tk_ctx* ctx,
+    const void* src_q6k,
+    void* dst_tiled,
+    int32_t n_in,
+    int32_t n_out,
+    tk_stream stream) TK_NOEXCEPT;
+
+int32_t tk_q36_dflash_gemv_tiled_multi(
+    tk_ctx* ctx,
+    int32_t ggml_type,
+    int32_t n_mats,
+    const void* const* w_ptrs,
+    float* const* y_ptrs,
+    const int32_t* m_outs,
+    const void* x_q8,
+    int32_t n_in,
+    int32_t ncols,
+    tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_q36_dflash_quant_taps5_q8(
+    tk_ctx* ctx,
+    const float* const* taps,
+    void* out_q8,
+    int32_t d_model,
+    int32_t rows,
+    tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_q36_dflash_inject_kv_scatter_f16(
+    tk_ctx* ctx,
+    int32_t n_layers,
+    float* const* k_ptrs,
+    const float* const* v_ptrs,
+    const float* const* k_norms,
+    void* const* k_rings,
+    void* const* v_rings,
+    int32_t n_kv,
+    int32_t hd,
+    int32_t rows,
+    const int32_t* pos_d,
+    int32_t ring_len,
+    float rope_theta,
+    float rms_eps,
     tk_stream stream) TK_NOEXCEPT;
 
 /* Additional q36 Engine / Prefill / MoE / Embedding Helpers */

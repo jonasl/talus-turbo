@@ -2941,6 +2941,38 @@ tk_status tk_q36_dflash_dequant_q4k_f16(tk_ctx* ctx, const void* q4k, uint16_t* 
     TK_TRY_END(ctx);
 }
 
+tk_status tk_q36_dflash_dequant_q6k_f16(tk_ctx* ctx, const void* q6k, uint16_t* out_f16, int32_t n_in, int32_t n_out,
+                                        tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::dequant_q6k_f16(q6k, out_f16, n_in, n_out, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_dequant_q6k_f16");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_conv_add_norm_q8(tk_ctx* ctx, const float* in, const float* dyn, const float* base, float* x,
+                                         const float* w, float* h_out, void* q8, int32_t n, int32_t rows, int32_t group,
+                                         float eps, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::conv_add_norm(in, dyn, base, x, w, h_out, n, rows, group, eps, stream, q8);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_conv_add_norm_q8");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_block_attn_f16_q8(tk_ctx* ctx, const float* q, const void* kring_f16, const void* vring_f16,
+                                          const int32_t* pos, int32_t heads, int32_t heads_kv, int32_t hd,
+                                          int32_t ring, int32_t window, float scale, int32_t rows, float* part,
+                                          float* out, void* q8, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    if (!talus::q36::dflash::attn_rows_ok(heads, heads_kv, hd, rows)) {
+        tk_set_error(ctx, "tk_q36_dflash_block_attn_f16_q8: unsupported shape");
+        return TK_ERR_UNSUPPORTED;
+    }
+    talus::q36::dflash::block_attn_f16_q8(q, kring_f16, vring_f16, pos, heads, heads_kv, hd, ring, window, scale, rows,
+                                          part, out, q8, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_block_attn_f16_q8");
+    TK_TRY_END(ctx);
+}
+
 tk_status tk_q36_dflash_gemm_f16(tk_ctx* ctx, const float* x_f32, uint16_t* x_f16, const uint16_t* w_f16, float* y_f32,
                                  int32_t T, int32_t N, int32_t K, float beta, tk_stream stream) TK_NOEXCEPT {
     TK_TRY_BEGIN
@@ -2965,6 +2997,15 @@ tk_status tk_q36_dflash_gemv_q2_head(tk_ctx* ctx, const void* w_q2, const void* 
     TK_TRY_END(ctx);
 }
 
+tk_status tk_q36_dflash_gemv_q2_head_sub(tk_ctx* ctx, const void* w_q2, const void* x_q8, float* y, int32_t n_in,
+                                         int32_t n_out, int32_t ncols, int32_t prefix_rows, int32_t tail_delta,
+                                         tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::gemv_q2_head(w_q2, x_q8, y, n_in, n_out, ncols, stream, prefix_rows, tail_delta);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_gemv_q2_head_sub");
+    TK_TRY_END(ctx);
+}
+
 int32_t tk_q36_dflash_gemv_kq_multi(tk_ctx* ctx, int32_t ggml_type, const void* w, const void* x_q8, float* y,
                                     int32_t n_in, int32_t n_out, int32_t ncols, tk_stream stream) TK_NOEXCEPT {
     (void) ctx;
@@ -2979,6 +3020,61 @@ tk_status tk_q36_dflash_top16_batched(tk_ctx* ctx, const float* logits, int32_t 
     talus::q36::dflash::top16_batched(logits, nv, ng, b1, map, exact_head, exact_head_type, x_q8, n_in, cand, unary,
                                       scratch_v, scratch_i, stream);
     return check_last_cuda_error(ctx, "tk_q36_dflash_top16_batched");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_top16_batched_sub(tk_ctx* ctx, const float* logits, int32_t nv, int32_t ng, int32_t b1,
+                                          const int32_t* map, const void* exact_head, int32_t exact_head_type,
+                                          const void* x_q8, int32_t n_in, int32_t* cand, float* unary, float* scratch_v,
+                                          int32_t* scratch_i, int32_t prefix_rows, int32_t tail_delta,
+                                          tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::top16_batched(logits, nv, ng, b1, map, exact_head, exact_head_type, x_q8, n_in, cand, unary,
+                                      scratch_v, scratch_i, stream, prefix_rows, tail_delta);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_top16_batched_sub");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_pack_q4k_tile16(tk_ctx* ctx, const void* src_q4k, void* dst_tiled, int32_t n_in, int32_t n_out,
+                                        tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::pack_q4k_tile16(src_q4k, dst_tiled, n_in, n_out, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_pack_q4k_tile16");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_pack_q6k_tile16(tk_ctx* ctx, const void* src_q6k, void* dst_tiled, int32_t n_in, int32_t n_out,
+                                        tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::pack_q6k_tile16(src_q6k, dst_tiled, n_in, n_out, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_pack_q6k_tile16");
+    TK_TRY_END(ctx);
+}
+
+int32_t tk_q36_dflash_gemv_tiled_multi(tk_ctx* ctx, int32_t ggml_type, int32_t n_mats, const void* const* w_ptrs,
+                                       float* const* y_ptrs, const int32_t* m_outs, const void* x_q8, int32_t n_in,
+                                       int32_t ncols, tk_stream stream) TK_NOEXCEPT {
+    (void) ctx;
+    return talus::q36::dflash::gemv_tiled_multi(ggml_type, n_mats, w_ptrs, y_ptrs, m_outs, x_q8, n_in, ncols, stream);
+}
+
+tk_status tk_q36_dflash_quant_taps5_q8(tk_ctx* ctx, const float* const* taps, void* out_q8, int32_t d_model,
+                                       int32_t rows, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::quant_taps5_q8(taps, out_q8, d_model, rows, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_quant_taps5_q8");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_inject_kv_scatter_f16(tk_ctx* ctx, int32_t n_layers, float* const* k_ptrs,
+                                              const float* const* v_ptrs, const float* const* k_norms,
+                                              void* const* k_rings, void* const* v_rings, int32_t n_kv, int32_t hd,
+                                              int32_t rows, const int32_t* pos_d, int32_t ring_len, float rope_theta,
+                                              float rms_eps, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::inject_kv_scatter_f16(n_layers, k_ptrs, v_ptrs, k_norms, k_rings, v_rings, n_kv, hd, rows,
+                                              pos_d, ring_len, rope_theta, rms_eps, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_inject_kv_scatter_f16");
     TK_TRY_END(ctx);
 }
 
