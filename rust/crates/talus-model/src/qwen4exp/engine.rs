@@ -4270,13 +4270,20 @@ unsafe extern "C" fn cb_run_generate_loop(
 
         while (produced.len() as i64) < max_new {
             let t0 = Instant::now();
+            let eff_s_mtp = if use_mtp && crate::qwen4exp::dflash::last_round_was_dflash() {
+                s_mtp
+                    .max(1 + crate::qwen4exp::dflash::solo_max_drafts())
+                    .min(info.spec)
+            } else {
+                s_mtp
+            };
             let room = (info.max_context - p).min(info.spec as i64) as i32;
             let (t, t_mtp, from_sfx, sfx_match, chain_n, cm) = plan_window_rust(
                 &mut spec_state,
                 first_window,
                 use_mtp,
-                s_mtp,
-                s_mtp,
+                eff_s_mtp,
+                eff_s_mtp,
                 info.spec,
                 room,
                 info.lookup_chain > 0 && use_mtp,
@@ -4436,6 +4443,7 @@ unsafe extern "C" fn cb_run_generate_loop(
             }
         }
 
+        crate::qwen4exp::dflash::log_burst_stats();
         if (k.gen_spec_finish)(
             ctx,
             rounds,

@@ -78,14 +78,14 @@ __global__ void k_sum5_rms(Ptr5 ys, const float* w, float* out, int n, float eps
 }
 
 __global__ void k_dyn_conv(const float* in, const float* dyn, const float* base, float* out, int n, int group, int side,
-                           void* q8 = nullptr) {
+                           int block_mask, void* q8 = nullptr) {
     const int i = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n) return;
     const int ng = n / group, g = c / group;
     const float* d = dyn + (size_t) i * (4 * ng) + side * 2 * ng;
     const float* b = base + (size_t) side * 2 * n;
     float v = (b[c] + d[g]) * in[(size_t) i * n + c];
-    if ((i & 7) != 0) v += (b[n + c] + d[ng + g]) * in[(size_t) (i - 1) * n + c];
+    if ((i & block_mask) != 0) v += (b[n + c] + d[ng + g]) * in[(size_t) (i - 1) * n + c];
     const size_t idx = (size_t) i * n + c;
     out[idx] = v;
     if (q8) dfa_q8_put(v, q8, idx);
@@ -498,7 +498,7 @@ __global__ void __launch_bounds__(256) k_dequant_q6k_f16(const uint8_t* __restri
 __global__ void __launch_bounds__(512) k_conv_add_norm(const float* __restrict__ in, const float* __restrict__ dyn,
                                                        const float* __restrict__ base, float* __restrict__ x,
                                                        const float* __restrict__ w, float* __restrict__ h_out,
-                                                       int n, int group, float eps, void* q8) {
+                                                       int n, int group, int block_mask, float eps, void* q8) {
     __shared__ float sh[16];
     const int i = blockIdx.x;
     const int tid = threadIdx.x;
@@ -506,7 +506,7 @@ __global__ void __launch_bounds__(512) k_conv_add_norm(const float* __restrict__
     const float* d = dyn + (size_t) i * (4 * ng) + 2 * ng;
     const float* b = base + (size_t) 2 * n;
     const size_t o0 = (size_t) i * n;
-    const bool has_prev = (i & 7) != 0;
+    const bool has_prev = (i & block_mask) != 0;
 
     float v_reg[8];
     int niter = 0;
@@ -560,8 +560,10 @@ __device__ __forceinline__ df_h16 df_cat16(uint4 lo, uint4 hi) {
 }
 #endif
 
-/// RDNA 3.5 F16 WMMA block-causal attention over FP16 KV rings (rows = 8, hd = 128, heads = 4 * k * heads_kv).
-/// Grid: (heads / 4, nch), 256 threads (8 waves). Each block handles 4 query heads x 8 rows = 32 queries.
+/// RDNA 3.5 F16 WMMA block-causal attention over FP16 KV rings (hd = 128, NH * NQ = 32 queries/block).
+/// Supports (NQ=8, NH=4) for B=8 and (NQ=16, NH=2) for B=16 burst drafting.
+/// Grid: (heads / NH, nch), 256 threads (8 waves). Each wave owns RPW = 4 of the 32 queries.
+template <int NQ, int NH>
 __global__ void __launch_bounds__(256) k_dfa_wmma_f16_part(const float* __restrict__ q,
                                                            const __half* __restrict__ kring,
                                                            const __half* __restrict__ vring,
@@ -569,14 +571,15 @@ __global__ void __launch_bounds__(256) k_dfa_wmma_f16_part(const float* __restri
                                                            int heads, int heads_kv, int ring, int window,
                                                            float scale, int causal, float* __restrict__ part) {
 #if DFLASH_RDNA_WMMA_F16
-    constexpr int HD = 128, NQ = 8, NR = 4, KP = HD + 8, SR = NR * NQ + 1;
+    constexpr int HD = 128, RPW = 4, KP = HD + 8, SR = NH * NQ + 1;
+    static_assert(NH * NQ == 32, "k_dfa_wmma_f16_part expects 32 queries per block");
     const int kvh = blockIdx.x;
     const int split = blockIdx.y;
     const int nsplits = gridDim.y;
     const int tid = threadIdx.x;
     const int w = tid >> 5;
     const int l = tid & 31;
-    const int kv_share = (heads / NR) / heads_kv;
+    const int kv_share = (heads / NH) / heads_kv;
     const int kv_head = kvh / kv_share;
 
     const int P = *pos;
@@ -588,9 +591,9 @@ __global__ void __launch_bounds__(256) k_dfa_wmma_f16_part(const float* __restri
     if (k0 >= k1) {
         if (l == 0) {
 #pragma unroll
-            for (int r = 0; r < NR; ++r) {
-                const int R = NR * w + r;
-                const int h = kvh * NR + R / NQ;
+            for (int r = 0; r < RPW; ++r) {
+                const int R = RPW * w + r;
+                const int h = kvh * NH + R / NQ;
                 const int row = R % NQ;
                 float* e = part + (((size_t) h * nsplits + split) * NQ + row) * (HD + 2);
                 e[0] = -INFINITY;
@@ -609,7 +612,7 @@ __global__ void __launch_bounds__(256) k_dfa_wmma_f16_part(const float* __restri
     const int Rq = qg * 16 + j16;
     df_h16 bq[8];
     if (w < 4) {
-        const float* qp = q + ((size_t) (Rq % NQ) * heads + (kvh * NR + Rq / NQ)) * HD;
+        const float* qp = q + ((size_t) (Rq % NQ) * heads + (kvh * NH + Rq / NQ)) * HD;
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
             const float4* q4 = reinterpret_cast<const float4*>(qp + 16 * c);
@@ -643,10 +646,10 @@ __global__ void __launch_bounds__(256) k_dfa_wmma_f16_part(const float* __restri
         }
     };
 
-    float m[NR], s[NR];
-    float4 o[NR];
+    float m[RPW], s[RPW];
+    float4 o[RPW];
 #pragma unroll
-    for (int r = 0; r < NR; ++r) {
+    for (int r = 0; r < RPW; ++r) {
         m[r] = -INFINITY;
         s[r] = 0.f;
         o[r] = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -682,13 +685,13 @@ __global__ void __launch_bounds__(256) k_dfa_wmma_f16_part(const float* __restri
 
         const int kp = t0 + l;
         const bool valid = kp < k1;
-        float pr[NR];
+        float pr[RPW];
 #pragma unroll
-        for (int r = 0; r < NR; ++r) {
-            const int row = (NR * w + r) % NQ;
+        for (int r = 0; r < RPW; ++r) {
+            const int row = (RPW * w + r) % NQ;
             const int k_hi = causal ? (P + row) : hi;
             const bool seen = valid && kp <= k_hi && kp >= P + row - window + 1;
-            const float x = seen ? ss[l][NR * w + r] : -INFINITY;
+            const float x = seen ? ss[l][RPW * w + r] : -INFINITY;
             float mt = x;
 #pragma unroll
             for (int y = 16; y > 0; y >>= 1) mt = fmaxf(mt, __shfl_xor(mt, y, 32));
@@ -711,9 +714,9 @@ __global__ void __launch_bounds__(256) k_dfa_wmma_f16_part(const float* __restri
             const float2 v01 = __half22float2(hp[0]);
             const float2 v23 = __half22float2(hp[1]);
             const float4 p = sp[w][k];
-            const float pp[NR] = {p.x, p.y, p.z, p.w};
+            const float pp[RPW] = {p.x, p.y, p.z, p.w};
 #pragma unroll
-            for (int r = 0; r < NR; ++r) {
+            for (int r = 0; r < RPW; ++r) {
                 o[r].x += pp[r] * v01.x;
                 o[r].y += pp[r] * v01.y;
                 o[r].z += pp[r] * v23.x;
@@ -723,12 +726,12 @@ __global__ void __launch_bounds__(256) k_dfa_wmma_f16_part(const float* __restri
     }
 
 #pragma unroll
-    for (int r = 0; r < NR; ++r) {
+    for (int r = 0; r < RPW; ++r) {
         float st = s[r];
 #pragma unroll
         for (int y = 16; y > 0; y >>= 1) st += __shfl_xor(st, y, 32);
-        const int R = NR * w + r;
-        const int h = kvh * NR + R / NQ;
+        const int R = RPW * w + r;
+        const int h = kvh * NH + R / NQ;
         const int row = R % NQ;
         float* e = part + (((size_t) h * nsplits + split) * NQ + row) * (HD + 2);
         e[2 + 4 * l] = o[r].x;
@@ -747,10 +750,11 @@ __global__ void __launch_bounds__(256) k_dfa_wmma_f16_part(const float* __restri
 }
 
 /// Merge partials of k_dfa_wmma_f16_part and optionally write Q8_1 activations directly.
-/// Grid: (heads, 8), 128 threads (4 warps of 32 = exact Q8_1 blocks).
+/// Grid: (heads, NQ), 128 threads (4 warps of 32 = exact Q8_1 blocks).
+template <int NQ>
 __global__ void __launch_bounds__(128) k_dfa_wmma_merge_q8(const float* __restrict__ part, int heads, int nsplits,
                                                            float* __restrict__ out, void* __restrict__ q8) {
-    constexpr int HD = 128, NQ = 8;
+    constexpr int HD = 128;
     const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
     const float* base = part + (size_t) h * nsplits * NQ * (HD + 2);
     float M = -INFINITY;
@@ -2685,7 +2689,10 @@ void sum5_rms(const float* const* ys, const float* w, float* out, int n, int row
 }
 void dyn_conv(const float* in, const float* dyn, const float* base, float* out, int n, int rows, int group, int side,
               void* stream, void* q8) {
-    k_dyn_conv<<<dim3((n + 255) / 256, rows), 256, 0, (cudaStream_t) stream>>>(in, dyn, base, out, n, group, side, q8);
+    const int bmask = rows < 0 ? 15 : 7;
+    const int r = rows < 0 ? -rows : rows;
+    if (n <= 0 || r <= 0) return;
+    k_dyn_conv<<<dim3((n + 255) / 256, r), 256, 0, (cudaStream_t) stream>>>(in, dyn, base, out, n, group, side, bmask, q8);
 }
 void qk_norm_rope(float* x, const float* w, int heads, int hd, int rows, const int32_t* pos, float theta, float eps,
                   void* stream) {
@@ -2771,8 +2778,10 @@ void dequant_q6k_f16(const void* q6k, uint16_t* out_f16, int n_in, int n_out, vo
 }
 void conv_add_norm(const float* in, const float* dyn, const float* base, float* x, const float* w, float* h_out,
                    int n, int rows, int group, float eps, void* stream, void* q8) {
-    if (n <= 0 || rows <= 0) return;
-    k_conv_add_norm<<<rows, 512, 0, (cudaStream_t) stream>>>(in, dyn, base, x, w, h_out, n, group, eps, q8);
+    const int bmask = rows < 0 ? 15 : 7;
+    const int r = rows < 0 ? -rows : rows;
+    if (n <= 0 || r <= 0) return;
+    k_conv_add_norm<<<r, 512, 0, (cudaStream_t) stream>>>(in, dyn, base, x, w, h_out, n, group, bmask, eps, q8);
 }
 void block_attn_f16_q8(const float* q, const void* kring_f16, const void* vring_f16, const int32_t* pos, int heads,
                        int heads_kv, int hd, int ring, int window, float scale, int rows, float* part, float* out,
@@ -2782,10 +2791,17 @@ void block_attn_f16_q8(const float* q, const void* kring_f16, const void* vring_
     const int nch = (window + r - 1 + kChunk - 1) / kChunk;
 #if defined(STRATA_USE_HIP)
     if (r == 8 && hd == 128 && heads_kv > 0 && (heads % (4 * heads_kv)) == 0) {
-        k_dfa_wmma_f16_part<<<dim3(heads / 4, nch), 256, 0, (cudaStream_t) stream>>>(
+        k_dfa_wmma_f16_part<8, 4><<<dim3(heads / 4, nch), 256, 0, (cudaStream_t) stream>>>(
             q, static_cast<const __half*>(kring_f16), static_cast<const __half*>(vring_f16), pos, heads, heads_kv,
             ring, window, scale, causal, part);
-        k_dfa_wmma_merge_q8<<<dim3(heads, 8), 128, 0, (cudaStream_t) stream>>>(part, heads, nch, out, q8);
+        k_dfa_wmma_merge_q8<8><<<dim3(heads, 8), 128, 0, (cudaStream_t) stream>>>(part, heads, nch, out, q8);
+        return;
+    }
+    if (r == 16 && hd == 128 && heads_kv > 0 && (heads % (2 * heads_kv)) == 0) {
+        k_dfa_wmma_f16_part<16, 2><<<dim3(heads / 2, nch), 256, 0, (cudaStream_t) stream>>>(
+            q, static_cast<const __half*>(kring_f16), static_cast<const __half*>(vring_f16), pos, heads, heads_kv,
+            ring, window, scale, causal, part);
+        k_dfa_wmma_merge_q8<16><<<dim3(heads, 16), 128, 0, (cudaStream_t) stream>>>(part, heads, nch, out, q8);
         return;
     }
 #endif

@@ -377,8 +377,9 @@ struct Dflash2Policy {
     hit: [f64; 14],
     sampled: bool,
     rate_tok_per_ms: f64,
-    last_scores: [f32; 8],
+    last_scores: [f32; 16],
     last_n: usize,
+    last_b16: bool,
 }
 
 impl Dflash2Policy {
@@ -388,9 +389,13 @@ impl Dflash2Policy {
     const SAMPLED_PRIOR: [f64; 14] = [
         0.03, 0.03, 0.03, 0.08, 0.18, 0.27, 0.30, 0.34, 0.34, 0.34, 0.45, 0.55, 0.65, 0.79,
     ];
-    // Solo verify window ms for 1..=8 rows on gfx1151 UD-Q4_K_XL (post PLE pre-launch, bf16_w32, IlQ6K wide, QKV fuse).
-    const VERIFY_ONE_MS: [f64; 9] = [0.0, 18.8, 21.5, 23.3, 25.1, 27.1, 28.7, 30.5, 32.5];
+    // Solo verify window ms for 1..=16 rows on gfx1151 UD-Q4_K_XL (post PLE pre-launch, bf16_w32, IlQ6K wide, QKV fuse).
+    const VERIFY_ONE_MS: [f64; 17] = [
+        0.0, 18.8, 21.5, 23.3, 25.1, 27.1, 28.7, 30.5, 32.5, 34.7, 36.8, 38.9, 41.0, 43.1, 45.2,
+        47.3, 49.5,
+    ];
     const DRAFT_SOLO_MS: f64 = 1.9;
+    const DRAFT_SOLO_B16_MS: f64 = 2.6;
     const DRAFT_PER_SESSION_MS: f64 = 0.55;
     // Multi-session base verify ms (sessions 1..=8, 1 row/session) and per-extra-row slope.
     const VERIFY_BASE_MS: [f64; 9] = [0.0, 18.0, 26.5, 30.2, 36.8, 43.4, 48.5, 53.5, 54.1];
@@ -413,8 +418,9 @@ impl Dflash2Policy {
             hit,
             sampled,
             rate_tok_per_ms: 2.0 / (Self::DRAFT_SOLO_MS + Self::VERIFY_ONE_MS[2]),
-            last_scores: [0.0; 8],
+            last_scores: [0.0; 16],
             last_n: 0,
+            last_b16: false,
         }
     }
 
@@ -423,6 +429,7 @@ impl Dflash2Policy {
             *self = Self::new(sampled);
         } else {
             self.last_n = 0;
+            self.last_b16 = false;
         }
     }
 
@@ -459,7 +466,12 @@ impl Dflash2Policy {
         if acc < n {
             self.observe_one(self.last_scores[acc], false);
         }
-        let step_ms = Self::verify_cost_solo(n + 1, depth) + Self::DRAFT_SOLO_MS;
+        let draft_ms = if self.last_b16 {
+            Self::DRAFT_SOLO_B16_MS
+        } else {
+            Self::DRAFT_SOLO_MS
+        };
+        let step_ms = Self::verify_cost_solo(n + 1, depth) + draft_ms;
         let obs_rate = ((acc + 1) as f64) / step_ms;
         self.rate_tok_per_ms = 0.85 * self.rate_tok_per_ms + 0.15 * obs_rate;
         self.last_n = 0;
@@ -478,21 +490,27 @@ impl Dflash2Policy {
     }
 
     fn verify_cost_solo(rows: usize, depth: i64) -> f64 {
-        let r = rows.clamp(1, 8);
+        let r = rows.clamp(1, 16);
         let k = (depth.clamp(0, 262_144) as f64) / 4096.0;
         Self::VERIFY_ONE_MS[r] + k * (0.1 + 0.02 * (r - 1) as f64)
     }
 
     /// Choose verification width `w in 0..=cap` using long-run rate maximization.
     /// When `self.sampled`, uses a strict stopping rule (no lookahead) for distribution exactness.
-    fn choose_solo(&mut self, scores: &[f32], cap: usize, depth: i64) -> usize {
-        let cap = cap.min(scores.len()).min(7);
+    fn choose_solo(&mut self, scores: &[f32], cap: usize, depth: i64, is_b16: bool) -> usize {
+        let cap = cap.min(scores.len()).min(15);
         if cap == 0 {
             self.last_n = 0;
+            self.last_b16 = is_b16;
             return 0;
         }
+        let draft_ms = if is_b16 {
+            Self::DRAFT_SOLO_B16_MS
+        } else {
+            Self::DRAFT_SOLO_MS
+        };
         let rate = self.rate_tok_per_ms.max(0.04);
-        let base_c = Self::DRAFT_SOLO_MS + Self::verify_cost_solo(1, depth);
+        let base_c = draft_ms + Self::verify_cost_solo(1, depth);
         let mut best_w = 0usize;
         let mut best_obj = 1.0 - rate * base_c;
         let mut surv = 1.0f64;
@@ -500,7 +518,7 @@ impl Dflash2Policy {
         for w in 1..=cap {
             surv *= self.estimate(scores[w - 1]);
             exp_tok += surv;
-            let c = Self::DRAFT_SOLO_MS + Self::verify_cost_solo(w + 1, depth);
+            let c = draft_ms + Self::verify_cost_solo(w + 1, depth);
             let obj = exp_tok - rate * c;
             if obj >= best_obj {
                 best_obj = obj;
@@ -513,6 +531,7 @@ impl Dflash2Policy {
             self.last_scores[i] = scores[i];
         }
         self.last_n = best_w;
+        self.last_b16 = is_b16;
         best_w
     }
 
@@ -647,7 +666,11 @@ struct SessionState {
     draft_graph_greedy_sub: hipGraphExec_t,
     draft_graph_samp: hipGraphExec_t,
     draft_graph_samp_sub: hipGraphExec_t,
-    inj_graphs: [hipGraphExec_t; 9], // solo ver_tap inject graphs for keep = 1..=8
+    draft_graph_greedy_b16: hipGraphExec_t,
+    draft_graph_greedy_sub_b16: hipGraphExec_t,
+    draft_graph_samp_b16: hipGraphExec_t,
+    draft_graph_samp_sub_b16: hipGraphExec_t,
+    inj_graphs: [hipGraphExec_t; 17], // solo ver_tap inject graphs for keep = 1..=16
     graph_head: *const c_void,
     graph_stream: *mut c_void,
     recent_misses: u32,
@@ -655,6 +678,11 @@ struct SessionState {
     seed: u32,
     ctr: u32,
     policy: Dflash2Policy,
+    burst_b8_rounds: u64,
+    burst_b16_rounds: u64,
+    burst_pos_offered: [u64; 15],
+    burst_pos_accepted: [u64; 15],
+    burst_last_n: usize,
     allocs: Vec<*mut c_void>,
 }
 
@@ -680,6 +708,10 @@ struct Q4DFlash {
     use_q2_head: bool,
     use_prefix: bool,
     use_policy: bool,
+    /// Burst-gated B=8 -> B=16 dynamic draft width: 0 = off, 1 = expand when prev_accepted >= thresh, 2 = force B=16.
+    burst_b16_mode: i32,
+    burst_b16_thresh: usize,
+    burst_stats: bool,
     // Draft-only Q2 shortlist copy of the full 248K target output head + exact target head pointer for top-32 rescore.
     q2_head: *mut u8,
     q2_src_head: *const c_void,
@@ -1002,9 +1034,48 @@ pub fn solo_max_drafts() -> i32 {
             .get()
             .and_then(|o| o.as_ref())
             .and_then(|mu| mu.lock().ok())
-            .map(|df| (df.block_size as i32 - 1).max(0))
+            .map(|df| {
+                let eff_b = if df.burst_b16_mode > 0 {
+                    df.block_size.max(16)
+                } else {
+                    df.block_size
+                };
+                (eff_b - 1).max(0)
+            })
             .unwrap_or(7)
     })
+}
+
+pub fn log_burst_stats() {
+    let Some(Some(mu)) = GLOBAL_DF.get() else {
+        return;
+    };
+    let Ok(df) = mu.lock() else {
+        return;
+    };
+    if !df.burst_stats {
+        return;
+    }
+    for ss in df.sessions.values() {
+        if ss.burst_b8_rounds + ss.burst_b16_rounds == 0 {
+            continue;
+        }
+        let mut pos_s = String::new();
+        for i in 0..15 {
+            if ss.burst_pos_offered[i] > 0 {
+                let pct =
+                    100.0 * (ss.burst_pos_accepted[i] as f64) / (ss.burst_pos_offered[i] as f64);
+                pos_s.push_str(&format!(
+                    " p{}:{}/{}({:.0}%)",
+                    i, ss.burst_pos_accepted[i], ss.burst_pos_offered[i], pct
+                ));
+            }
+        }
+        eprintln!(
+            "talus dflash burst: b8={} b16={}{pos_s}",
+            ss.burst_b8_rounds, ss.burst_b16_rounds
+        );
+    }
 }
 
 pub fn note_solo_mtp(mtp_ptr: *mut c_void) {
@@ -1150,8 +1221,13 @@ pub(crate) unsafe fn maybe_init(lib_handle: *mut c_void, p4: P4Ffi) {
                 DrafterMode::DFlashOnly => "dflash-only".to_string(),
                 DrafterMode::MtpOnly => "mtp-only".to_string(),
             };
+            let burst_desc = match df.burst_b16_mode {
+                0 => String::new(),
+                1 => format!(" burst_b16=gated(thresh={})", df.burst_b16_thresh),
+                _ => " burst_b16=always".to_string(),
+            };
             eprintln!(
-                "talus-qwen4exp: DFlash2 loaded ({path}): mode={mode_desc} {}L d={} ff={} H={}:{} B={} causal={} mask={} taps={:?}",
+                "talus-qwen4exp: DFlash2 loaded ({path}): mode={mode_desc} {}L d={} ff={} H={}:{} B={}{burst_desc} causal={} mask={} taps={:?}",
                 K_LAYERS,
                 df.d_model,
                 df.d_ff,
@@ -1209,6 +1285,17 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
     let use_policy = std::env::var("TALUS_DFLASH_POLICY")
         .map(|s| s.trim() != "0")
         .unwrap_or(true);
+    let burst_b16_mode = std::env::var("TALUS_DFLASH_BURST_B16")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    let burst_b16_thresh = std::env::var("TALUS_DFLASH_BURST_THRESH")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(4);
+    let burst_stats = std::env::var("TALUS_DFLASH_BURST_STATS")
+        .map(|s| s.trim() != "0")
+        .unwrap_or(false);
 
     let mut target_layers = [0i64; K_TAPS];
     match f.metadata().get("dflash.target_layers") {
@@ -1558,7 +1645,13 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
     let pf_v_f32 = hip_alloc::<f32>(K_PF_TAP_CAP * kv_out as usize, &mut allocs)?;
 
     let b = block_size as usize;
-    let mb = K_MAX_BATCH * b; // 32 rows max per batched pass
+    let max_solo_b = if burst_b16_mode > 0 {
+        block_size.max(16)
+    } else {
+        block_size
+    };
+    let max_solo_bu = max_solo_b as usize;
+    let mb = (K_MAX_BATCH * b).max(max_solo_bu); // 32 rows max per batched pass
     let max_r = (max_inj_rows as usize).max(mb);
     let max_k = (K_TAPS * d_model as usize).max(d_ff as usize);
     let q8_row = (max_k / 32) * 36;
@@ -1567,40 +1660,49 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
     let x = hip_alloc::<f32>(mb * d_model as usize, &mut allocs)?;
     let h_q = hip_alloc::<f32>(mb * d_model as usize, &mut allocs)?;
     let x_q8 = hip_alloc::<u8>(max_r * q8_row, &mut allocs)?;
-    let h_x_q8 = hip_alloc::<u8>(K_MAX_BATCH * (b - 1) * q8_row_bytes_e, &mut allocs)?;
+    let h_x_q8 = hip_alloc::<u8>(
+        (K_MAX_BATCH * (b - 1)).max(max_solo_bu - 1) * q8_row_bytes_e,
+        &mut allocs,
+    )?;
     let dyn_w = hip_alloc::<f32>(mb * dyn_out as usize, &mut allocs)?;
     let dyn_f = hip_alloc::<f32>(mb * dyn_out as usize, &mut allocs)?;
     let conv_out = hip_alloc::<f32>(mb * d_model as usize, &mut allocs)?;
     let q = hip_alloc::<f32>(mb * q_out as usize, &mut allocs)?;
     let k = hip_alloc::<f32>(max_r * kv_out as usize, &mut allocs)?;
     let v = hip_alloc::<f32>(max_r * kv_out as usize, &mut allocs)?;
-    let att_part_n = (df_ffi.attn_scratch_rows)(n_heads, head_dim, window, block_size);
+    let att_part_n = (df_ffi.attn_scratch_rows)(n_heads, head_dim, window, max_solo_b);
     let att_part = hip_alloc::<f32>(att_part_n, &mut allocs)?;
     let att = hip_alloc::<f32>(mb * q_out as usize, &mut allocs)?;
     let ffn_out = hip_alloc::<f32>(mb * d_model as usize, &mut allocs)?;
     let g_buf = hip_alloc::<f32>(mb * d_ff as usize, &mut allocs)?;
     let u_buf = hip_alloc::<f32>(mb * d_ff as usize, &mut allocs)?;
     let s_buf = hip_alloc::<f32>(mb * d_ff as usize, &mut allocs)?;
-    let trans_gate = hip_alloc::<f32>(K_MAX_BATCH * b * 256, &mut allocs)?;
-    let top16_part_v = hip_alloc::<f32>(K_MAX_BATCH * (b - 1) * 64 * 32, &mut allocs)?;
-    let top16_part_i = hip_alloc::<i32>(K_MAX_BATCH * (b - 1) * 64 * 32, &mut allocs)?;
-    let cand_id = hip_alloc::<i32>(K_MAX_BATCH * b * 16, &mut allocs)?;
-    let cand_u = hip_alloc::<f32>(K_MAX_BATCH * b * 16, &mut allocs)?;
-    let q_prop = hip_alloc::<f32>(b * 16, &mut allocs)?;
-    let chain_sc = hip_alloc::<f32>(K_MAX_BATCH * b, &mut allocs)?;
+    let trans_gate = hip_alloc::<f32>(mb * 256, &mut allocs)?;
+    let top16_part_v = hip_alloc::<f32>(
+        (K_MAX_BATCH * (b - 1)).max(max_solo_bu - 1) * 64 * 32,
+        &mut allocs,
+    )?;
+    let top16_part_i = hip_alloc::<i32>(
+        (K_MAX_BATCH * (b - 1)).max(max_solo_bu - 1) * 64 * 32,
+        &mut allocs,
+    )?;
+    let cand_id = hip_alloc::<i32>(mb * 16, &mut allocs)?;
+    let cand_u = hip_alloc::<f32>(mb * 16, &mut allocs)?;
+    let q_prop = hip_alloc::<f32>(max_solo_bu * 16, &mut allocs)?;
+    let chain_sc = hip_alloc::<f32>(mb, &mut allocs)?;
     let block_tok = hip_alloc::<i32>(mb, &mut allocs)?;
     let anchor_d = hip_alloc::<i32>(K_MAX_BATCH, &mut allocs)?;
     let pos_d = hip_alloc::<i32>(K_MAX_BATCH, &mut allocs)?;
     let inj_pos_d = hip_alloc::<i32>(8, &mut allocs)?;
-    let out_d = hip_alloc::<i32>(K_MAX_BATCH * b, &mut allocs)?;
+    let out_d = hip_alloc::<i32>(mb, &mut allocs)?;
     let tau_d = hip_alloc::<f32>(1, &mut allocs)?;
     let seed_d = hip_alloc::<u32>(1, &mut allocs)?;
     let ctr_d = hip_alloc::<u32>(1, &mut allocs)?;
 
-    let h_out = hip_alloc_host::<i32>(K_MAX_BATCH * b, &mut host_allocs)?;
-    let h_sc = hip_alloc_host::<f32>(K_MAX_BATCH * b, &mut host_allocs)?;
-    let h_cand = hip_alloc_host::<i32>(b * 16, &mut host_allocs)?;
-    let h_qprop = hip_alloc_host::<f32>(b * 16, &mut host_allocs)?;
+    let h_out = hip_alloc_host::<i32>(mb, &mut host_allocs)?;
+    let h_sc = hip_alloc_host::<f32>(mb, &mut host_allocs)?;
+    let h_cand = hip_alloc_host::<i32>(max_solo_bu * 16, &mut host_allocs)?;
+    let h_qprop = hip_alloc_host::<f32>(max_solo_bu * 16, &mut host_allocs)?;
     let h_anchor = hip_alloc_host::<i32>(K_MAX_BATCH, &mut host_allocs)?;
     let h_pos = hip_alloc_host::<i32>(K_MAX_BATCH, &mut host_allocs)?;
     let h_inj_pos = hip_alloc_host::<i32>(8, &mut host_allocs)?;
@@ -1629,6 +1731,9 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
         use_q2_head,
         use_prefix,
         use_policy,
+        burst_b16_mode,
+        burst_b16_thresh,
+        burst_stats,
         q2_head: ptr::null_mut(),
         q2_src_head: ptr::null(),
         q2_src_type: 0,
@@ -1749,7 +1854,11 @@ impl Q4DFlash {
                 draft_graph_greedy_sub: ptr::null_mut(),
                 draft_graph_samp: ptr::null_mut(),
                 draft_graph_samp_sub: ptr::null_mut(),
-                inj_graphs: [ptr::null_mut(); 9],
+                draft_graph_greedy_b16: ptr::null_mut(),
+                draft_graph_greedy_sub_b16: ptr::null_mut(),
+                draft_graph_samp_b16: ptr::null_mut(),
+                draft_graph_samp_sub_b16: ptr::null_mut(),
+                inj_graphs: [ptr::null_mut(); 17],
                 graph_head: ptr::null(),
                 graph_stream: ptr::null_mut(),
                 recent_misses: 0,
@@ -1757,6 +1866,11 @@ impl Q4DFlash {
                 seed: 0,
                 ctr: 0,
                 policy: Dflash2Policy::new(false),
+                burst_b8_rounds: 0,
+                burst_b16_rounds: 0,
+                burst_pos_offered: [0; 15],
+                burst_pos_accepted: [0; 15],
+                burst_last_n: 0,
                 allocs,
             },
         );
@@ -2080,8 +2194,8 @@ impl Q4DFlash {
         }
 
         // Small-row Q8_1 MMVQ path (1..32 rows during decode steps).
-        // For solo verify-tap injections (tap_row0 == 0, count in 1..=8), capture and replay a HIP graph.
-        if !use_pf_tap && tap_row0 == 0 && (1..=8).contains(&count) {
+        // For solo verify-tap injections (tap_row0 == 0, count in 1..=16), capture and replay a HIP graph.
+        if !use_pf_tap && tap_row0 == 0 && (1..=16).contains(&count) {
             let cs = stream as hipStream_t;
             *self.h_inj_pos = pos0 as i32;
             let _ = hipMemcpyAsync(
@@ -2506,10 +2620,11 @@ impl Q4DFlash {
         exact_type: i32,
         sampled: bool,
         use_sub: bool,
+        b_override: i32,
         stream: *mut c_void,
     ) -> Result<(), String> {
         let ng = mtp_ptrs.len();
-        let b = self.block_size;
+        let b = b_override;
         let bu = b as usize;
         let b1 = b - 1;
         let b1u = b1 as usize;
@@ -2526,6 +2641,7 @@ impl Q4DFlash {
         let eps = self.rms_eps;
         let sc = 1.0f32 / (hd as f32).sqrt();
         let attn_rows = if self.causal { -b } else { b };
+        let conv_rows = if b == 16 { -rows } else { rows };
         let q8_r = self.q8_row_bytes_e;
         let fuse_wo_q8 = q_w == eu;
 
@@ -2567,7 +2683,7 @@ impl Q4DFlash {
                 self.conv_out,
                 self.x_q8.cast::<c_void>(),
                 e,
-                rows,
+                conv_rows,
                 self.conv_group,
                 0,
                 stream,
@@ -2674,7 +2790,7 @@ impl Q4DFlash {
                 self.h_q,
                 self.x_q8.cast::<c_void>(),
                 e,
-                rows,
+                conv_rows,
                 self.conv_group,
                 eps,
                 stream,
@@ -2688,7 +2804,7 @@ impl Q4DFlash {
                 self.conv_out,
                 self.x_q8.cast::<c_void>(),
                 e,
-                rows,
+                conv_rows,
                 self.conv_group,
                 0,
                 stream,
@@ -2729,7 +2845,7 @@ impl Q4DFlash {
                 self.h_q,
                 self.x_q8.cast::<c_void>(),
                 e,
-                rows,
+                conv_rows,
                 self.conv_group,
                 eps,
                 stream,
@@ -2881,11 +2997,35 @@ impl Q4DFlash {
 
         let (head_ptr, head_type, n_vocab, dvocab, exact_head, exact_type) =
             self.resolve_head(mtp_ptr, stream)?;
-        let b1 = (self.block_size - 1) as usize;
+        // Burst-gated dynamic draft width: expand B=8 -> B=16 only when the previous block accepted
+        // at least `burst_b16_thresh` drafts (default 4), or forced via TALUS_DFLASH_BURST_B16=2.
+        let use_b16 = self.burst_b16_mode > 0
+            && max_want >= 8
+            && out_drafts.len() >= 8
+            && (self.burst_b16_mode >= 2
+                || prev_accepted.is_some_and(|acc| acc >= self.burst_b16_thresh));
+        let eff_b = if use_b16 { 16 } else { self.block_size };
+        let b1 = (eff_b - 1) as usize;
         self.ensure_logits(b1, n_vocab as usize)?;
 
         let (tau, seed, ctr) = {
             let ss = self.sessions.get_mut(&key).unwrap();
+            if self.burst_stats {
+                if let Some(acc) = prev_accepted {
+                    let prev_n = ss.burst_last_n;
+                    for i in 0..prev_n.min(15) {
+                        ss.burst_pos_offered[i] += 1;
+                        if i < acc {
+                            ss.burst_pos_accepted[i] += 1;
+                        }
+                    }
+                }
+                if use_b16 {
+                    ss.burst_b16_rounds += 1;
+                } else {
+                    ss.burst_b8_rounds += 1;
+                }
+            }
             ss.ctr = ss.ctr.wrapping_add(1);
             (ss.tau, ss.seed, ss.ctr)
         };
@@ -2956,11 +3096,15 @@ impl Q4DFlash {
 
         let need_capture = {
             let ss = &self.sessions[&key];
-            let g = match (sampled, use_sub) {
-                (true, true) => ss.draft_graph_samp_sub,
-                (true, false) => ss.draft_graph_samp,
-                (false, true) => ss.draft_graph_greedy_sub,
-                (false, false) => ss.draft_graph_greedy,
+            let g = match (use_b16, sampled, use_sub) {
+                (false, true, true) => ss.draft_graph_samp_sub,
+                (false, true, false) => ss.draft_graph_samp,
+                (false, false, true) => ss.draft_graph_greedy_sub,
+                (false, false, false) => ss.draft_graph_greedy,
+                (true, true, true) => ss.draft_graph_samp_sub_b16,
+                (true, true, false) => ss.draft_graph_samp_b16,
+                (true, false, true) => ss.draft_graph_greedy_sub_b16,
+                (true, false, false) => ss.draft_graph_greedy_b16,
             };
             g.is_null() || ss.graph_head != head_ptr || ss.graph_stream != stream
         };
@@ -2979,6 +3123,7 @@ impl Q4DFlash {
                 exact_type,
                 sampled,
                 use_sub,
+                eff_b,
                 stream,
             )?;
             let _ = hipStreamSynchronize(cs);
@@ -2990,6 +3135,10 @@ impl Q4DFlash {
                         &mut ss.draft_graph_greedy_sub,
                         &mut ss.draft_graph_samp,
                         &mut ss.draft_graph_samp_sub,
+                        &mut ss.draft_graph_greedy_b16,
+                        &mut ss.draft_graph_greedy_sub_b16,
+                        &mut ss.draft_graph_samp_b16,
+                        &mut ss.draft_graph_samp_sub_b16,
                     ] {
                         if !g.is_null() {
                             let _ = hipGraphExecDestroy(*g);
@@ -3023,6 +3172,7 @@ impl Q4DFlash {
                     exact_type,
                     sampled,
                     use_sub,
+                    eff_b,
                     stream,
                 );
                 let mut g: hipGraph_t = ptr::null_mut();
@@ -3033,11 +3183,15 @@ impl Q4DFlash {
                     let _ = hipGraphDestroy(g);
                     if ie == hipSuccess && !exec.is_null() {
                         let ss = self.sessions.get_mut(&key).unwrap();
-                        match (sampled, use_sub) {
-                            (true, true) => ss.draft_graph_samp_sub = exec,
-                            (true, false) => ss.draft_graph_samp = exec,
-                            (false, true) => ss.draft_graph_greedy_sub = exec,
-                            (false, false) => ss.draft_graph_greedy = exec,
+                        match (use_b16, sampled, use_sub) {
+                            (false, true, true) => ss.draft_graph_samp_sub = exec,
+                            (false, true, false) => ss.draft_graph_samp = exec,
+                            (false, false, true) => ss.draft_graph_greedy_sub = exec,
+                            (false, false, false) => ss.draft_graph_greedy = exec,
+                            (true, true, true) => ss.draft_graph_samp_sub_b16 = exec,
+                            (true, true, false) => ss.draft_graph_samp_b16 = exec,
+                            (true, false, true) => ss.draft_graph_greedy_sub_b16 = exec,
+                            (true, false, false) => ss.draft_graph_greedy_b16 = exec,
                         }
                     }
                 } else if !g.is_null() {
@@ -3046,11 +3200,15 @@ impl Q4DFlash {
             }
         } else {
             let ss = &self.sessions[&key];
-            let exec = match (sampled, use_sub) {
-                (true, true) => ss.draft_graph_samp_sub,
-                (true, false) => ss.draft_graph_samp,
-                (false, true) => ss.draft_graph_greedy_sub,
-                (false, false) => ss.draft_graph_greedy,
+            let exec = match (use_b16, sampled, use_sub) {
+                (false, true, true) => ss.draft_graph_samp_sub,
+                (false, true, false) => ss.draft_graph_samp,
+                (false, false, true) => ss.draft_graph_greedy_sub,
+                (false, false, false) => ss.draft_graph_greedy,
+                (true, true, true) => ss.draft_graph_samp_sub_b16,
+                (true, true, false) => ss.draft_graph_samp_b16,
+                (true, false, true) => ss.draft_graph_greedy_sub_b16,
+                (true, false, false) => ss.draft_graph_greedy_b16,
             };
             let rc = hipGraphLaunch(exec, cs);
             if rc != hipSuccess {
@@ -3076,7 +3234,7 @@ impl Q4DFlash {
             let _ = hipMemcpyAsync(
                 self.h_cand.cast::<c_void>(),
                 self.cand_id.cast::<c_void>(),
-                (self.block_size as usize) * 16 * 4,
+                (eff_b as usize) * 16 * 4,
                 hipMemcpyDeviceToHost,
                 cs,
             );
@@ -3096,14 +3254,17 @@ impl Q4DFlash {
             ));
         }
 
-        let cap = (max_want.max(0) as usize).min(b1).min(out_drafts.len());
-        let mut scores = [0.0f32; 8];
+        let cap = (max_want.max(0) as usize)
+            .min(b1)
+            .min(out_drafts.len())
+            .min(15);
+        let mut scores = [0.0f32; 16];
         for (i, s) in scores.iter_mut().enumerate().take(cap) {
             *s = *self.h_sc.add(i);
         }
         let n = if self.use_policy && prev_accepted.is_some() {
             let ss = self.sessions.get_mut(&key).unwrap();
-            ss.policy.choose_solo(&scores[..cap], cap, pos)
+            ss.policy.choose_solo(&scores[..cap], cap, pos, use_b16)
         } else {
             let mut cnt = 0usize;
             for i in 0..cap {
@@ -3114,6 +3275,11 @@ impl Q4DFlash {
             }
             cnt
         };
+        if self.burst_stats {
+            if let Some(ss) = self.sessions.get_mut(&key) {
+                ss.burst_last_n = n;
+            }
+        }
         for i in 0..n {
             out_drafts[i] = *self.h_out.add(i);
             if let Some(ref mut pr) = out_probs {
@@ -3254,6 +3420,7 @@ impl Q4DFlash {
                 exact_type,
                 false,
                 all_sub,
+                self.block_size,
                 stream,
             )?;
             let _ = hipStreamSynchronize(cs);
@@ -3273,6 +3440,7 @@ impl Q4DFlash {
                     exact_type,
                     false,
                     all_sub,
+                    self.block_size,
                     stream,
                 );
                 let mut g: hipGraph_t = ptr::null_mut();
@@ -3395,11 +3563,32 @@ impl Drop for Q4DFlash {
                 }
             }
             for (_, ss) in self.sessions.drain() {
+                if self.burst_stats && (ss.burst_b8_rounds + ss.burst_b16_rounds) > 0 {
+                    let mut pos_s = String::new();
+                    for i in 0..15 {
+                        if ss.burst_pos_offered[i] > 0 {
+                            let pct = 100.0 * (ss.burst_pos_accepted[i] as f64)
+                                / (ss.burst_pos_offered[i] as f64);
+                            pos_s.push_str(&format!(
+                                " p{}:{}/{}({:.0}%)",
+                                i, ss.burst_pos_accepted[i], ss.burst_pos_offered[i], pct
+                            ));
+                        }
+                    }
+                    eprintln!(
+                        "talus dflash burst: b8={} b16={}{pos_s}",
+                        ss.burst_b8_rounds, ss.burst_b16_rounds
+                    );
+                }
                 for g in [
                     ss.draft_graph_greedy,
                     ss.draft_graph_greedy_sub,
                     ss.draft_graph_samp,
                     ss.draft_graph_samp_sub,
+                    ss.draft_graph_greedy_b16,
+                    ss.draft_graph_greedy_sub_b16,
+                    ss.draft_graph_samp_b16,
+                    ss.draft_graph_samp_sub_b16,
                 ] {
                     if !g.is_null() {
                         let _ = hipGraphExecDestroy(g);
@@ -4046,11 +4235,15 @@ mod tests {
     fn dflash2_policy_greedy_vs_sampled_stopping_rule() {
         let mut greedy = Dflash2Policy::new(false);
         let high = [0.999f32; 7];
-        assert_eq!(greedy.choose_solo(&high, 7, 1024), 7);
+        assert_eq!(greedy.choose_solo(&high, 7, 1024, false), 7);
+
+        let high15 = [0.999f32; 15];
+        assert_eq!(greedy.choose_solo(&high15, 15, 1024, true), 15);
 
         let mut sampled = Dflash2Policy::new(true);
         // Low score at position 0 must stop immediately under the strict stopping rule.
         let low_first = [0.05f32, 0.999, 0.999, 0.999, 0.999, 0.999, 0.999];
-        assert_eq!(sampled.choose_solo(&low_first, 7, 1024), 0);
+        assert_eq!(sampled.choose_solo(&low_first, 7, 1024, false), 0);
+        assert_eq!(sampled.choose_solo(&low_first, 7, 1024, true), 0);
     }
 }
