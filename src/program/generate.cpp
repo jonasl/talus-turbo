@@ -11645,7 +11645,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (const char* bdf = std::getenv("TALUS_HYBRID_BATCH_DFLASH")) {
                 return bdf[0] == '1' ? strata::kernels::kVerifyMaxTBase : 0;
             }
-            return 2;
+            return 0;
         }();
         auto batch_max_t = [&]() -> int {
             const int hard = std::min(ver.max_t(), strata::kernels::kVerifyMaxT);

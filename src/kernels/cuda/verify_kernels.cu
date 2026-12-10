@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1185,10 +1186,13 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
     // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here
     static const bool per_layer = [] {
+        const char* batch = std::getenv("TALUS_GDN_COMMIT_BATCH");
         const char* sp = std::getenv("STRATA_GDN_SPLIT");
         const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
         const char* dbg = std::getenv("STRATA_DBG_GDN");
-        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+        if (dbg && dbg[0] == '1') return true;
+        if (batch && batch[0] != '\0') return batch[0] == '0';
+        return (cs && cs[0] == '0') || (sp && sp[0] == '0');
     }();
     if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyMaxT || n_keep == nullptr ||
         h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
@@ -1507,6 +1511,180 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
     __syncthreads();
     if (i == 0) *skip = ring;
 }
+// Fused route_topk<256, 8> + resident_plan_kernel<128> for 1 <= n_tok <= 16 (q4_lite NE=256, K=8).
+// Bitwise identical to native_router_topk(256, 8) followed by resident_plan(), eliminating 40 kernel
+// launches and 40 global write->read round-trips of `ids` per verify window.
+__global__ void __launch_bounds__(256) router_topk_plan_256k8_kernel(
+    const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+    int n_tok, const int32_t* __restrict__ res, const uint8_t* cache_base,
+    const unsigned long long* slot_off, long long blob, int32_t* __restrict__ pl, long long capx,
+    uint32_t* skip, uint32_t ring, volatile uint32_t* plan_err) {
+    constexpr int NE = 256, K = 8, V = NE / 32, NT_PLAN = 128, NW_PLAN = NT_PLAN / 32;
+    __shared__ int32_t s_ids[NT_PLAN];
+    __shared__ int32_t s_excl[NT_PLAN];
+    __shared__ int32_t s_wsum[NW_PLAN];
+    __shared__ int s_bad;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    if (tid == 0) s_bad = 0;
+
+    // Phase 1: exact route_topk<256, 8> across 8 waves (1 pass for n_tok <= 8, 2 passes for 9..16).
+    for (int tk = wave; tk < n_tok; tk += 8) {
+        const float* lg = logits + (size_t) tk * NE;
+        int32_t* id_out = ids + (size_t) tk * K;
+        float* w_out = weights + (size_t) tk * K;
+        float values[V];
+#pragma unroll
+        for (int i = 0; i < V; ++i) values[i] = lg[lane + i * 32];
+        float maximum = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < V; ++i) maximum = fmaxf(maximum, values[i]);
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, mask, 32));
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            values[i] = expf(values[i] - maximum);
+            sum += values[i];
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1)
+            sum += __shfl_xor_sync(0xffffffffu, sum, mask, 32);
+        const float reciprocal = 1.0f / sum;
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            values[i] *= reciprocal;
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float selected = 0.0f, selected_sum = 0.0f;
+        for (int rank = 0; rank < K; ++rank) {
+            float best = values[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < V; ++i) {
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if ((expert & 31) == lane) {
+                values[expert / 32] = -INFINITY;
+                id_out[rank] = expert;
+                s_ids[tk * K + rank] = expert;
+                selected_sum += best;
+            }
+            if (rank == lane) selected = best;
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1)
+            selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
+        selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
+        const float inverse_selected_sum = 1.0f / selected_sum;
+        if (lane < K) w_out[lane] = selected * inverse_selected_sum;
+    }
+    __syncthreads();
+
+    // Phase 2: exact resident_plan_kernel<128> directly from s_ids in LDS (no global read of ids).
+    const int n = n_tok * K;
+    int32_t eid = -1;
+    int32_t slot = -1;
+    if (tid < n) {
+        eid = s_ids[tid];
+        slot = (eid >= 0 && eid < NE) ? res[eid] : -1;
+        if (slot < 0) atomicOr(&s_bad, 1);
+    }
+    __syncthreads();
+    if (s_bad) {
+        if (tid == 0 && skip != nullptr) *skip = 0;
+        if (tid == 0 && skip == nullptr) {
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;
+            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+
+    int first_j = tid;
+    int rank_in_group = 0;
+    int count_same = 0;
+    bool is_first = false;
+    if (tid < NT_PLAN) {
+        if (tid < n) {
+            for (int j = 0; j < n; ++j) {
+                if (s_ids[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < tid) ++rank_in_group;
+                    ++count_same;
+                }
+            }
+        }
+        is_first = (tid < n && first_j == tid && slot >= 0);
+        const int my_cnt = is_first ? count_same : 0;
+        const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (lane == 31) s_wsum[wave] = pref;
+    }
+    __syncthreads();
+
+    if (tid >= NT_PLAN) return;
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+
+    if (is_first) {
+        int tot = s_excl[tid];
+#pragma unroll
+        for (int w = 0; w < NW_PLAN; ++w) {
+            if (w < wave) tot += s_wsum[w];
+        }
+        const int grp_idx = tot & 0xffff;
+        const int ent_start = tot >> 16;
+        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp_idx] = ent_start;
+    }
+    if (tid < n) {
+        const int fj_warp = first_j >> 5;
+        int fj_tot = s_excl[first_j];
+#pragma unroll
+        for (int w = 0; w < NW_PLAN; ++w) {
+            if (w < fj_warp) fj_tot += s_wsum[w];
+        }
+        const int out_idx = (fj_tot >> 16) + rank_in_group;
+        dst[out_idx] = tid;
+        tok[out_idx] = tid / K;
+    }
+    if (tid == 0) {
+        int wsum_all = 0;
+#pragma unroll
+        for (int w = 0; w < NW_PLAN; ++w) wsum_all += s_wsum[w];
+        const int groups = wsum_all & 0xffff;
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+        if (skip != nullptr) {
+            __threadfence();
+            *skip = ring;
+        }
+    }
+}
+
 __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
     if (*skip == value) return;
     while (*flag < value) strata_spin_pause();
@@ -1542,6 +1720,15 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
         std::exit(1);
     }
     check("resident_plan");
+}
+void router_topk_plan_256k8(const float* logits, int32_t* ids, float* weights, int n_tok, const int32_t* res_layer,
+                            const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                            int32_t* plan, long long capx, uint32_t* skip, uint32_t ring, void* stream,
+                            uint32_t* plan_err) {
+    if (n_tok < 1 || n_tok > 16) throw std::invalid_argument("router_topk_plan_256k8: n_tok must be in [1, 16]");
+    router_topk_plan_256k8_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
+    check("router_topk_plan_256k8");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
     wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);

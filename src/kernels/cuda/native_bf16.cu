@@ -328,9 +328,88 @@ __global__ void __launch_bounds__(128) bf16_f32_w32_kernel(
     }
 }
 
+// TALUS_BF16_W32_FAST=1: 4x-unrolled uint4 weight prefetch (keeps 4x 128-bit weight loads in flight per wave,
+// hiding LPDDR5X latency instead of stalling on 1 uint4/iter). Bitwise identical FMA order per row.
+template <int NT, bool AUX = false>
+__global__ void __launch_bounds__(128) bf16_f32_w32_fast_kernel(
+    const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+    float* __restrict__ y, int64_t ldy, int n_in, int n_out,
+    const uint16_t* __restrict__ w_aux = nullptr, float* __restrict__ y_aux = nullptr,
+    int64_t ldy_aux = 0) {
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    int row = (int) blockIdx.x * 4 + wave;
+    if constexpr (AUX) {
+        if (blockIdx.x == gridDim.x - 1) {
+            if (wave != 0) return;
+            w = w_aux;
+            y = y_aux;
+            ldy = ldy_aux;
+            n_out = 1;
+            row = 0;
+        }
+    }
+    if (row >= n_out) return;
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+    const uint4* wv = reinterpret_cast<const uint4*>(w + (size_t) row * n_in);
+    const int n_vec = n_in >> 3;
+
+    auto mac_one = [&](const uint4& ww, const float4& a, const float4& b, float s) -> float {
+        s = __fmaf_rn(f32_from_bf16((uint16_t) ww.x), a.x, s);
+        s = __fmaf_rn(f32_from_bf16((uint16_t) (ww.x >> 16)), a.y, s);
+        s = __fmaf_rn(f32_from_bf16((uint16_t) ww.y), a.z, s);
+        s = __fmaf_rn(f32_from_bf16((uint16_t) (ww.y >> 16)), a.w, s);
+        s = __fmaf_rn(f32_from_bf16((uint16_t) ww.z), b.x, s);
+        s = __fmaf_rn(f32_from_bf16((uint16_t) (ww.z >> 16)), b.y, s);
+        s = __fmaf_rn(f32_from_bf16((uint16_t) ww.w), b.z, s);
+        s = __fmaf_rn(f32_from_bf16((uint16_t) (ww.w >> 16)), b.w, s);
+        return s;
+    };
+
+    int v = lane;
+    for (; v + 96 < n_vec; v += 128) {
+        const uint4 ww[4] = {wv[v], wv[v + 32], wv[v + 64], wv[v + 96]};
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int vu = v + u * 32;
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                const float4* xv = reinterpret_cast<const float4*>(x + (size_t) k * ldx);
+                const float4 a = xv[2 * vu];
+                const float4 b = xv[2 * vu + 1];
+                acc[k] = mac_one(ww[u], a, b, acc[k]);
+            }
+        }
+    }
+    for (; v < n_vec; v += 32) {
+        const uint4 ww = wv[v];
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float4* xv = reinterpret_cast<const float4*>(x + (size_t) k * ldx);
+            const float4 a = xv[2 * v];
+            const float4 b = xv[2 * v + 1];
+            acc[k] = mac_one(ww, a, b, acc[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        const float sum = mmvf_warp_sum(acc[k]);
+        if (lane == 0) y[(size_t) k * ldy + row] = sum;
+    }
+}
+
 bool bf16_w32_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("TALUS_BF16_W32");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+bool bf16_w32_fast_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("TALUS_BF16_W32_FAST");
         return v == nullptr || v[0] != '0';
     }();
     return on;
@@ -349,6 +428,17 @@ bool launch_bf16_w32(const float* x, int64_t ldx, const uint16_t* w, float* y, i
     }
     const unsigned nb = (unsigned) ((n_out + 3) / 4) + (AUX ? 1u : 0u);
     const int ni = (int) n_in, no = (int) n_out;
+    if (bf16_w32_fast_enabled()) {
+        switch (n_tok) {
+#define TALUS_BF16_W32_F1(N) case N: \
+    bf16_f32_w32_fast_kernel<N, AUX><<<nb, 128, 0, st>>>(x, ldx, w, y, ldy, ni, no, w_aux, y_aux, ldy_aux); break
+            TALUS_BF16_W32_F1(1); TALUS_BF16_W32_F1(2); TALUS_BF16_W32_F1(3); TALUS_BF16_W32_F1(4);
+            TALUS_BF16_W32_F1(5); TALUS_BF16_W32_F1(6); TALUS_BF16_W32_F1(7); TALUS_BF16_W32_F1(8);
+#undef TALUS_BF16_W32_F1
+            default: return false;
+        }
+        return true;
+    }
     switch (n_tok) {
 #define TALUS_BF16_W32_CASE(N) case N: \
     bf16_f32_w32_kernel<N, AUX><<<nb, 128, 0, st>>>(x, ldx, w, y, ldy, ni, no, w_aux, y_aux, ldy_aux); break

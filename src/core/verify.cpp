@@ -1832,9 +1832,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        static const bool fuse_rp = [] {
+            const char* v = std::getenv("TALUS_FUSE_ROUTE_PLAN");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
         bool sg_ready = false;
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
-            native_router_topk_supported((int) NE, (int) K)) {
+        bool plan_done = false;
+        const bool can_fuse_rp = fuse_rp && dec_batch && NE == 256 && K == 8 && n >= 1 && n <= 16 && ar_on() &&
+                                 w_router != nullptr && native_router_enabled() && hits_.d_res != nullptr;
+        if (can_fuse_rp || (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
+            native_router_topk_supported((int) NE, (int) K))) {
             try {
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
@@ -1843,7 +1850,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi_wide(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                              NE, n, cs);
-                native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                if (can_fuse_rp) {
+                    router_topk_plan_256k8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                           hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                                           (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                           (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+                    plan_done = true;
+                } else {
+                    native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
 #if defined(STRATA_HIP_GFX906)
         } else if (dec_batch) {
@@ -1873,7 +1888,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
                                       rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
             } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
         }
-        if (ar_on()) {
+        if (plan_done) {
+            // Fused route_topk + resident_plan already populated ids_, w_, and plan_.
+        } else if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);

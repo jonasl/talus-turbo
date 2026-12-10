@@ -1517,6 +1517,7 @@ p3_fns! {
     router_topk_multi: fn(*const f32, *mut i32, *mut f32, c_int, c_int, c_int, S) -> c_int;
     moe_route_row: fn(*const c_void, *const c_void, *mut c_void, i64, i64, *const f32, *mut f32, *mut i32, *mut f32, S) -> c_int;
     resident_plan: fn(*const i32, c_int, c_int, *const i32, c_int, *const u8, *const u64, i64, *mut i32, i64, *mut u32, u32, *mut u32, S) -> c_int;
+    router_topk_plan_256k8: fn(*const f32, *mut i32, *mut f32, c_int, *const i32, *const u8, *const u64, i64, *mut i32, i64, *mut u32, u32, *mut u32, S) -> c_int;
     doorbell_publish: fn(c_int, *const f32, *const i32, *const f32, *const i32, c_int, i64, i64, *mut f32, *mut i32, *mut f32, *mut u32, u32, S) -> c_int;
     f32_to_bf16: fn(*const f32, *mut u16, i64, S) -> c_int;
     shared_expert_multi: fn(c_int, *const f32, *const u16, i32, *const c_void, i32, *const c_void, i32, *const c_void, *mut c_void, *const u16, *mut f32, *mut f32, *mut f32, *mut f32, i64, i64, *const c_void, c_int, S) -> c_int;

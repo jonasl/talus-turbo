@@ -921,12 +921,13 @@ pub fn configure_from_cli<S: AsRef<str>>(argv: &[S]) -> Result<DrafterMode, Stri
     let env_max_depth = std::env::var("TALUS_HYBRID_DFLASH_MAX_DEPTH")
         .ok()
         .and_then(|s| s.trim().parse::<i64>().ok());
-    // Concurrency-aware Hybrid batch routing: default C <= 2 uses batched DFlash2
-    // (higher per-slot yield while verify is still bandwidth-bound), C >= 3 uses batched MTP.
-    // TALUS_HYBRID_BATCH_DFLASH_MAX_C overrides the threshold (0 disables batch DFlash2);
-    // legacy TALUS_HYBRID_BATCH_DFLASH=0/1 remains honored as fallback.
+    // Concurrency-aware Hybrid batch routing: default 0 keeps multi-slot batch
+    // (C >= 2) cleanly on batched MTP (avoiding mid-wave drafter switches as slots
+    // admit/finish while solo C == 1 uses DFlash2 B=8/16).
+    // TALUS_HYBRID_BATCH_DFLASH_MAX_C overrides the threshold; legacy
+    // TALUS_HYBRID_BATCH_DFLASH=0/1 remains honored as fallback.
     let env_batch_dflash_max_c = if let Ok(v) = std::env::var("TALUS_HYBRID_BATCH_DFLASH_MAX_C") {
-        v.trim().parse::<usize>().unwrap_or(2)
+        v.trim().parse::<usize>().unwrap_or(0)
     } else if let Ok(v) = std::env::var("TALUS_HYBRID_BATCH_DFLASH") {
         if v.trim() == "1" {
             usize::MAX
@@ -934,7 +935,7 @@ pub fn configure_from_cli<S: AsRef<str>>(argv: &[S]) -> Result<DrafterMode, Stri
             0
         }
     } else {
-        2
+        0
     };
     let cfg = parse_drafter_cli(
         argv,

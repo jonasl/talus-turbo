@@ -341,6 +341,7 @@ impl RtFlags {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowEnv {
     pub dec_batch: bool,
+    pub fuse_route_plan: bool,
     pub lfuse: bool,
     pub lfuse_gate: bool,
     pub lfuse_pair: bool,
@@ -394,6 +395,7 @@ impl WindowEnv {
         };
         Self {
             dec_batch: env_atoi_default_on("STRATA_DEC_BATCH"),
+            fuse_route_plan: env_atoi_default_on("TALUS_FUSE_ROUTE_PLAN"),
             lfuse: env_eq1("STRATA_LFUSE"),
             lfuse_gate: env_not0_default_on("STRATA_LFUSE_GATE"),
             lfuse_pair: env_not0_default_on("STRATA_LFUSE_PAIR"),
@@ -2427,9 +2429,28 @@ impl<'a> WindowRecorder<'a> {
         } else {
             std::ptr::null()
         };
+        let plan_g = pf(v.plan, grp as i64 * (v.plan_i32 + 16));
+        let res_l = if v.d_res.is_null() {
+            std::ptr::null()
+        } else {
+            pc(v.d_res, l * ne)
+        };
+        let ring = ((l - v.lb) * gsz + grp as i64 + 1) as u32;
         let mut sg_ready = false;
+        let mut plan_done = false;
         let fast_router = (ne == 512 && k == 10) || (ne == 256 && k == 8);
-        if e.dec_batch && n > 1 && !w.router.is_null() && rt.native_router && fast_router {
+        let can_fuse_rp = e.fuse_route_plan
+            && e.dec_batch
+            && ne == 256
+            && k == 8
+            && (1..=16).contains(&n)
+            && v.ar_on != 0
+            && !w.router.is_null()
+            && !res_l.is_null()
+            && rt.native_router;
+        if can_fuse_rp
+            || (e.dec_batch && n > 1 && !w.router.is_null() && rt.native_router && fast_router)
+        {
             if !w_sgi.is_null() {
                 sg_ready = self.bf16_gemv_aux_wide(
                     xm,
@@ -2448,18 +2469,41 @@ impl<'a> WindowRecorder<'a> {
             if !sg_ready {
                 self.bf16_gemv_wide(xm, nn, w.router, pf(v.logits, tb * ne), ne, nn, ne, n)?;
             }
-            ck!(
-                self,
-                (f.router_topk_multi)(
-                    pf(v.logits, tb * ne),
-                    pf(v.ids, tb * k),
-                    pf(v.w, tb * k),
-                    ne as c_int,
-                    k as c_int,
-                    n,
-                    cs
-                )
-            );
+            if can_fuse_rp {
+                ck!(
+                    self,
+                    (f.router_topk_plan_256k8)(
+                        pf(v.logits, tb * ne),
+                        pf(v.ids, tb * k),
+                        pf(v.w, tb * k),
+                        n,
+                        res_l,
+                        v.cache_base,
+                        v.slot_off_d,
+                        v.blob,
+                        plan_g,
+                        v.max_t * k,
+                        std::ptr::null_mut(),
+                        0,
+                        v.m_plan_err,
+                        cs
+                    )
+                );
+                plan_done = true;
+            } else {
+                ck!(
+                    self,
+                    (f.router_topk_multi)(
+                        pf(v.logits, tb * ne),
+                        pf(v.ids, tb * k),
+                        pf(v.w, tb * k),
+                        ne as c_int,
+                        k as c_int,
+                        n,
+                        cs
+                    )
+                );
+            }
         } else {
             for t in tb..te {
                 ck!(
@@ -2479,14 +2523,9 @@ impl<'a> WindowRecorder<'a> {
                 );
             }
         }
-        let plan_g = pf(v.plan, grp as i64 * (v.plan_i32 + 16));
-        let res_l = if v.d_res.is_null() {
-            std::ptr::null()
-        } else {
-            pc(v.d_res, l * ne)
-        };
-        let ring = ((l - v.lb) * gsz + grp as i64 + 1) as u32;
-        if v.ar_on != 0 {
+        if plan_done {
+            // Fused route_topk + resident_plan already wrote ids, weights, and plan_g.
+        } else if v.ar_on != 0 {
             ck!(
                 self,
                 (f.resident_plan)(

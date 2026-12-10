@@ -1261,6 +1261,7 @@ int tk_qwen4exp_p3_router_top10_multi(const float* logits, int32_t* ids, float* 
 int tk_qwen4exp_p3_router_topk_multi(const float* logits, int32_t* ids, float* w, int n_expert, int k, int n, void* s);
 int tk_qwen4exp_p3_moe_route_row(const void* wt, const void* g, void* ss, int64_t layer, int64_t k, const float* x, float* logits, int32_t* ids, float* w, void* s);
 int tk_qwen4exp_p3_resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res, int n_expert, const uint8_t* base, const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, uint32_t* skip, uint32_t ring, uint32_t* plan_err, void* s);
+int tk_qwen4exp_p3_router_topk_plan_256k8(const float* logits, int32_t* ids, float* w, int n_tok, const int32_t* res, const uint8_t* base, const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, uint32_t* skip, uint32_t ring, uint32_t* plan_err, void* s);
 /* variant: 0 publish, 1 publish_res, 2 publish_value */
 int tk_qwen4exp_p3_doorbell_publish(int variant, const float* x, const int32_t* ids, const float* w, const int32_t* res, int n_expert, int64_t n, int64_t k, float* x_out, int32_t* ids_out, float* w_out, uint32_t* seq, uint32_t value, void* s);
 int tk_qwen4exp_p3_f32_to_bf16(const float* x, uint16_t* y, int64_t n, void* s);
