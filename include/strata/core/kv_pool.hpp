@@ -83,6 +83,8 @@ public:
     void release(const SessionState& ss) { shrink(ss, 0); }
     /// The lane's chunks past the one holding cell `cells - 1` back to the pool.
     void shrink(const SessionState& ss, int64_t cells);
+    /// Under `--kv-grow`, unmaps any free chunks retained for warm reuse back to the OS.
+    void flush_retained();
     /// Exchanges the chunks of two lanes (the same context length): a conversation's K/V changes session without a
     /// byte copied. In streaming mode (`kv_mode == 1`), callers reset both VRAM residency maps (`kv_stream_reset`).
     bool swap(const SessionState& a, const SessionState& b);
@@ -146,6 +148,7 @@ private:
     bool bind(Lane& lane, SessionState& ss, size_t stage, std::string& error);
     void uploaded_or_die(const Lane& lane);
     void shrink_locked(Lane& lane, int64_t cells);
+    void flush_retained_locked();
     bool map_chunk(int64_t c);
     void unmap_chunk(int64_t c);
 
@@ -155,9 +158,11 @@ private:
     bool grow_ = false;
     int64_t page_size_ = 0;
     int64_t n_chunks_ = 0;
+    int64_t retain_chunks_ = 0;
     uint64_t pinned_bytes_ = 0;
     uint64_t virtual_bytes_ = 0;
     std::vector<uint8_t> chunk_mapped_;
+    std::vector<int32_t> retained_free_;
     std::vector<StageLayers> stages_;
     std::vector<std::unique_ptr<Lane>> lanes_;
 };

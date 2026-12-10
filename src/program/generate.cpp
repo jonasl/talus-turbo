@@ -9043,7 +9043,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
-        auto park_current_body = [&](size_t held) -> bool {
+        auto park_current_body = [&](size_t held, bool move_checks) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) {
                 // the retained reuse image describes the conversation the session held when it was restored.
                 // With nothing live to park (it moved into a batch slot, the request was cancelled, the session
@@ -9182,8 +9182,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                  (long long) o.conversation_cache_min_free_mib);
                 strata::core::SavedConversation image;
                 size_t reused_bytes = 0;
-                if (!strata::core::conversation_snapshot_save(image, view, ss, g, draft0, err,
+                const bool do_move_checks = move_checks && n_st == 0 && !checks.empty();
+                const std::vector<ConvCheckpoint> no_checks;
+                const strata::core::ConversationView save_view{
+                    live, live_imgs, do_move_checks ? no_checks : (n_st > 0 ? cs.stage0 : checks), cvec_cached};
+                if (!strata::core::conversation_snapshot_save(image, save_view, ss, g, draft0, err,
                         std::move(reuse), &reused_bytes)) return false;
+                if (do_move_checks) image.checkpoints = std::move(checks);
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
                     const strata::core::OnDevice on(st->dev);
@@ -9198,6 +9203,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 const auto mem_after = strata::core::sample_host_memory();
                 if (!strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
+                    if (do_move_checks) checks = std::move(image.checkpoints);
                     std::fprintf(stderr, "talus serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
@@ -9217,8 +9223,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         };
         // #752: the whole park (the checkpoint split included) is under one try, so a host OOM skips parking instead of
         // ending the server
-        auto park_current = [&](size_t held) -> bool {
-            try { return park_current_body(held); }
+        auto park_current = [&](size_t held, bool move_checks = false) -> bool {
+            try { return park_current_body(held, move_checks); }
             catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "talus serve: conversation cache: allocation failed; skip parking\n");
                 return true;
@@ -9380,11 +9386,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
             }
             const int64_t T_pass = !o.dflash.empty() ? T : T_mtp;
-            if (!e.empty() || (use_mtp && !batched && T_pass > 0 && !mtp.prefill(R_rows, nxt.data(), T_pass, p0, e))) return false;
             if (p0 + T == cur_n && final_head_hook) {
                 const float* R_last = R_rows + (size_t) (T - 1) * (size_t) (g.hc * g.n_embd);
                 if (!final_head_hook(R_last, cur_n - 1, e)) return false;
             }
+            if (!e.empty() || (use_mtp && !batched && T_pass > 0 && !mtp.prefill(R_rows, nxt.data(), T_pass, p0, e))) return false;
             if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr)
                 std::fprintf(stderr, "talus serve: DRAFT_PREFILL path=%s mode=%d cells=%lld\n",
                              batched ? "batched" : "token", mtp.kv_state().kv_mode, (long long) T);
@@ -11087,7 +11093,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             checks.clear();
             solo_end_ckpt.reset();
             tail_ckpt_len = -1;
-            if (kv_pool.active()) kv_pool.release(ss);
+            if (kv_pool.active()) {
+                kv_pool.release(ss);
+                kv_pool.flush_retained();
+            }
             const size_t n_parked = conversations.clear();
             if (kvg.on) (void) kvg_trim(0, 0);
             pool_report();
@@ -13141,7 +13150,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                      slot_source, live.size(), (long long) slot_tokens);
                     }
                     if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && !slot_sup &&
-                        !park_current(incoming ? incoming->bytes() : 0)) {
+                        !park_current(incoming ? incoming->bytes() : 0, resume == 0 || (bool) incoming || slot_source >= 0)) {
                         std::printf("ERR %s\n", err.c_str());
                         return -1;
                     }
@@ -17536,7 +17545,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                              slot_source, live.size(), (long long) slot_tokens);
             }
             if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && !slot_sup &&
-                !park_current(incoming ? incoming->bytes() : 0)) {
+                !park_current(incoming ? incoming->bytes() : 0, resume == 0 || (bool) incoming || slot_source >= 0)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }

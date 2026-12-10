@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -62,34 +64,11 @@ public:
         return total;
     }
     void resize(size_t n, uint8_t value = 0) {
-        if (n > size_) {
-            const bool growing = size_ != 0;
-            const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
-            const size_t extend = std::min(n - size_, spare);
-            const size_t extra = n - size_ - extend;
-            segments_.reserve(segments_.size() + extra / segment_bytes + (extra % segment_bytes != 0));
-            if (extend) {
-                segments_.back().resize(segments_.back().size() + extend, value);
-                size_ += extend;
-            }
-            while (size_ < n) {
-                const size_t count = std::min(segment_bytes, n - size_);
-                const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
-                Segment segment;
-                segment.reserve(segment_capacity(count, previous, growing));
-                segment.resize(count, value);
-                segments_.push_back(std::move(segment));
-                size_ += count;
-                progress_beat();   // #2049: zero-filling 16 MiB of fresh pages is slow when the host is paging
-            }
-        } else {
-            while (!segments_.empty() && size_ - segments_.back().size() >= n) {
-                size_ -= segments_.back().size();
-                segments_.pop_back();
-            }
-            if (size_ > n) segments_.back().resize(segments_.back().size() - (size_ - n));
-            size_ = n;
-        }
+        resize_impl(n, true, value);
+    }
+    /// Resizes without zero-filling newly appended bytes; caller must overwrite `[old_size, n)`.
+    void resize_uninit(size_t n) {
+        resize_impl(n, false, 0);
     }
     void pop_back() { resize(size_ - 1); }
 
@@ -122,7 +101,94 @@ public:
     }
 
 private:
-    using Segment = std::vector<uint8_t>;
+    class Segment {
+    public:
+        Segment() = default;
+        ~Segment() { std::free(ptr_); }
+        Segment(const Segment& o) {
+            if (o.size_ == 0) return;
+            reserve(o.cap_ ? o.cap_ : o.size_);
+            std::memcpy(ptr_, o.ptr_, o.size_);
+            size_ = o.size_;
+        }
+        Segment& operator=(const Segment& o) {
+            if (this == &o) return *this;
+            Segment tmp(o);
+            *this = std::move(tmp);
+            return *this;
+        }
+        Segment(Segment&& o) noexcept
+            : ptr_(std::exchange(o.ptr_, nullptr)),
+              size_(std::exchange(o.size_, 0)),
+              cap_(std::exchange(o.cap_, 0)) {}
+        Segment& operator=(Segment&& o) noexcept {
+            if (this == &o) return *this;
+            std::free(ptr_);
+            ptr_ = std::exchange(o.ptr_, nullptr);
+            size_ = std::exchange(o.size_, 0);
+            cap_ = std::exchange(o.cap_, 0);
+            return *this;
+        }
+        uint8_t* data() { return ptr_; }
+        const uint8_t* data() const { return ptr_; }
+        size_t size() const { return size_; }
+        size_t capacity() const { return cap_; }
+        void reserve(size_t new_cap) {
+            if (new_cap <= cap_) return;
+            void* p = std::malloc(new_cap);
+            if (!p) throw std::bad_alloc();
+            if (size_ > 0) std::memcpy(p, ptr_, size_);
+            std::free(ptr_);
+            ptr_ = static_cast<uint8_t*>(p);
+            cap_ = new_cap;
+        }
+        void resize(size_t n, uint8_t value = 0) {
+            if (n > cap_) reserve(n);
+            if (n > size_) std::memset(ptr_ + size_, value, n - size_);
+            size_ = n;
+        }
+        void resize_uninit(size_t n) {
+            if (n > cap_) reserve(n);
+            size_ = n;
+        }
+    private:
+        uint8_t* ptr_ = nullptr;
+        size_t size_ = 0;
+        size_t cap_ = 0;
+    };
+    void resize_impl(size_t n, bool fill, uint8_t value) {
+        if (n > size_) {
+            const bool growing = size_ != 0;
+            const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
+            const size_t extend = std::min(n - size_, spare);
+            const size_t extra = n - size_ - extend;
+            segments_.reserve(segments_.size() + extra / segment_bytes + (extra % segment_bytes != 0));
+            if (extend) {
+                const size_t ns = segments_.back().size() + extend;
+                if (fill) segments_.back().resize(ns, value);
+                else segments_.back().resize_uninit(ns);
+                size_ += extend;
+            }
+            while (size_ < n) {
+                const size_t count = std::min(segment_bytes, n - size_);
+                const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
+                Segment segment;
+                segment.reserve(segment_capacity(count, previous, growing));
+                if (fill) segment.resize(count, value);
+                else segment.resize_uninit(count);
+                segments_.push_back(std::move(segment));
+                size_ += count;
+                progress_beat();   // #2049: zero-filling 16 MiB of fresh pages is slow when the host is paging
+            }
+        } else {
+            while (!segments_.empty() && size_ - segments_.back().size() >= n) {
+                size_ -= segments_.back().size();
+                segments_.pop_back();
+            }
+            if (size_ > n) segments_.back().resize_uninit(segments_.back().size() - (size_ - n));
+            size_ = n;
+        }
+    }
     // A fresh capture allocates exactly its payload. Later appends reserve
     // geometrically growing segments, bounded by 16 MiB. Small chat turns then
     // extend the final allocation instead of adding one transfer per turn.

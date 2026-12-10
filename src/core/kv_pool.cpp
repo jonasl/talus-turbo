@@ -76,11 +76,13 @@ void KvPool::reset() {
     }
     stages_.clear();
     chunk_mapped_.clear();
+    retained_free_.clear();
     map_.init(0);
     vram_ = false;
     grow_ = false;
     page_size_ = 0;
     n_chunks_ = 0;
+    retain_chunks_ = 0;
     pinned_bytes_ = 0;
     virtual_bytes_ = 0;
 }
@@ -209,6 +211,14 @@ bool KvPool::init(const ModelGeometry& g, const std::vector<StageRef>& stages, i
     }
 
     chunk_mapped_.assign((size_t) (n + 1), false);
+    retained_free_.clear();
+    retain_chunks_ = 0;
+    if (vram_ && grow_) {
+        const char* ev = std::getenv("TALUS_KV_GROW_RETAIN_CHUNKS");
+        const int64_t def_retain = 16;   // keep up to 64K cells (~640 MiB) mapped warm across 32K <-> 2K transitions
+        retain_chunks_ = std::max<int64_t>(0, ev && ev[0] != '\0' ? std::atoll(ev) : def_retain);
+        if (retain_chunks_ > n) retain_chunks_ = n;
+    }
     if (grow_ && !map_chunk(n)) {   // the trash chunk must always be backed so writes past reservation cannot fault
         return fail_reset("kv pool: cannot map initial trash chunk in VRAM");
     }
@@ -464,6 +474,17 @@ bool KvPool::attach_stage(const SessionState& head, SessionState& ss, size_t sta
     return bind(*lane, ss, stage, error);
 }
 
+void KvPool::flush_retained_locked() {
+    if (!vram_ || !grow_ || retained_free_.empty()) return;
+    for (const int32_t c : retained_free_) unmap_chunk(c);
+    retained_free_.clear();
+}
+
+void KvPool::flush_retained() {
+    std::lock_guard<std::mutex> lk(mu_);
+    flush_retained_locked();
+}
+
 void KvPool::shrink_locked(Lane& lane, int64_t cells) {
     const int64_t chunk = chunk_cells();
     const int64_t keep = (std::max<int64_t>(cells, 0) + chunk - 1) / chunk;
@@ -476,7 +497,18 @@ void KvPool::shrink_locked(Lane& lane, int64_t cells) {
         for (int64_t idx = keep; idx < old_held; ++idx) freed.push_back(table[idx]);
     }
     if (map_.shrink(lane.id, keep)) uploaded_or_die(lane);
-    for (const int32_t c : freed) unmap_chunk(c);
+    for (const int32_t c : freed) {
+        if (retain_chunks_ > 0 && chunk_mapped_[(size_t) c]) {
+            retained_free_.push_back(c);
+            while ((int64_t) retained_free_.size() > retain_chunks_) {
+                const int32_t evict_c = retained_free_.front();
+                retained_free_.erase(retained_free_.begin());
+                unmap_chunk(evict_c);
+            }
+        } else {
+            unmap_chunk(c);
+        }
+    }
 }
 
 void KvPool::detach(const SessionState& ss) {
@@ -508,12 +540,27 @@ bool KvPool::reserve(const SessionState& ss, int64_t cells) {
         const int64_t new_held = map_.held(lane->id);
         const int32_t* table = map_.table(lane->id);
         for (int64_t idx = old_held; idx < new_held; ++idx) {
-            if (!map_chunk(table[idx])) {
+            const int32_t c = table[idx];
+            if (!retained_free_.empty()) {
+                for (size_t ri = 0; ri < retained_free_.size(); ++ri) {
+                    if (retained_free_[ri] == c) {
+                        retained_free_[ri] = retained_free_.back();
+                        retained_free_.pop_back();
+                        break;
+                    }
+                }
+            }
+            bool mapped = map_chunk(c);
+            if (!mapped && !retained_free_.empty()) {
+                flush_retained_locked();
+                mapped = map_chunk(c);
+            }
+            if (!mapped) {
                 std::vector<int32_t> undo;
                 undo.reserve((size_t) (idx - old_held));
                 for (int64_t j = old_held; j < idx; ++j) undo.push_back(table[j]);
                 (void) map_.shrink(lane->id, old_held);
-                for (const int32_t c : undo) unmap_chunk(c);
+                for (const int32_t uc : undo) unmap_chunk(uc);
                 return false;
             }
         }

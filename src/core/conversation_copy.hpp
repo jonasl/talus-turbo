@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -17,11 +19,88 @@ namespace strata::core::conversation_detail {
 
 #if defined(STRATA_USE_HIP)
 struct ConvPinnedStage {
-    static constexpr size_t kChunk = 4ull << 20;
+    static constexpr size_t kChunk = 16ull << 20;
+    static constexpr int kCopyThreads = 4;
     void* buf[2] = {nullptr, nullptr};
     cudaEvent_t ev[2] = {nullptr, nullptr};
     bool init_done = false;
     bool ok = false;
+
+    // Persistent 3-worker pool (+ caller thread = 4 threads) for >= 512 KiB copies
+    // (KvPool 4096-cell chunks are 2 MiB each; spawning threads per chunk adds latency).
+    struct CopyPool {
+        std::mutex mu;
+        std::condition_variable cv_work, cv_done;
+        std::thread workers[kCopyThreads - 1];
+        char* dst = nullptr;
+        const char* src = nullptr;
+        size_t total = 0;
+        size_t step = 0;
+        uint64_t gen = 0;
+        int remaining = 0;
+        bool stop = false;
+
+        CopyPool() {
+            for (int t = 1; t < kCopyThreads; ++t) {
+                workers[t - 1] = std::thread([this, t]() {
+                    uint64_t seen = 0;
+                    for (;;) {
+                        char* d = nullptr;
+                        const char* s = nullptr;
+                        size_t off = 0, len = 0;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv_work.wait(lk, [&] { return stop || gen != seen; });
+                            if (stop) return;
+                            seen = gen;
+                            d = dst;
+                            s = src;
+                            off = (size_t) t * step;
+                            len = off < total ? std::min(step, total - off) : 0;
+                        }
+                        if (len > 0) std::memcpy(d + off, s + off, len);
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (--remaining == 0) cv_done.notify_one();
+                        }
+                    }
+                });
+            }
+        }
+        ~CopyPool() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_work.notify_all();
+            for (auto& w : workers) if (w.joinable()) w.join();
+        }
+        void copy(void* d, const void* s, size_t n) {
+            const size_t stp = ((n + kCopyThreads - 1) / kCopyThreads + 4095ull) & ~4095ull;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                dst = static_cast<char*>(d);
+                src = static_cast<const char*>(s);
+                total = n;
+                step = stp;
+                remaining = kCopyThreads - 1;
+                ++gen;
+            }
+            cv_work.notify_all();
+            std::memcpy(d, s, std::min(stp, n));
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&] { return remaining == 0; });
+        }
+    };
+
+    static void par_memcpy(void* dst, const void* src, size_t n) {
+        if (n < (512ull << 10)) {
+            std::memcpy(dst, src, n);
+            return;
+        }
+        static CopyPool pool;
+        pool.copy(dst, src, n);
+    }
 
     bool ensure() {
         if (init_done) return ok;
@@ -102,8 +181,12 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
     cudaStream_t s = copy_stream(&e);
     if (!s) return e;
 #if defined(STRATA_USE_HIP)
+    static const bool direct_copy = [] {
+        const char* v = std::getenv("TALUS_CONV_DIRECT_COPY");
+        return v && v[0] != '\0' && v[0] != '0';
+    }();
     constexpr size_t kMinStage = 256ull << 10;
-    if (bytes >= kMinStage) {
+    if (!direct_copy && bytes >= kMinStage) {
         const bool src_dev = conv_is_device_ptr(src);
         const bool dst_dev = conv_is_device_ptr(dst);
         if (src_dev && !dst_dev && conv_is_unreg_host(dst)) {
@@ -120,14 +203,14 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
                     if (e == cudaSuccess) e = cudaEventRecord(st.ev[cur], s);
                     if (has_prev && e == cudaSuccess) {
                         e = cudaEventSynchronize(st.ev[cur ^ 1]);
-                        if (e == cudaSuccess) std::memcpy(out + prev_off, st.buf[cur ^ 1], prev_len);
+                        if (e == cudaSuccess) ConvPinnedStage::par_memcpy(out + prev_off, st.buf[cur ^ 1], prev_len);
                     }
                     prev_off = off; prev_len = len; has_prev = true;
                     off += len; cur ^= 1;
                 }
                 if (has_prev && e == cudaSuccess) {
                     e = cudaEventSynchronize(st.ev[cur ^ 1]);
-                    if (e == cudaSuccess) std::memcpy(out + prev_off, st.buf[cur ^ 1], prev_len);
+                    if (e == cudaSuccess) ConvPinnedStage::par_memcpy(out + prev_off, st.buf[cur ^ 1], prev_len);
                 }
                 if (e == cudaSuccess) { core::progress_beat(); return cudaSuccess; }
             }
@@ -145,7 +228,7 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
                         e = cudaEventSynchronize(st.ev[cur]);
                         if (e != cudaSuccess) break;
                     }
-                    std::memcpy(st.buf[cur], in + off, len);
+                    ConvPinnedStage::par_memcpy(st.buf[cur], in + off, len);
                     e = cudaMemcpyAsync(out + off, st.buf[cur], len, cudaMemcpyHostToDevice, s);
                     if (e == cudaSuccess) { e = cudaEventRecord(st.ev[cur], s); used[cur] = true; }
                     off += len; cur ^= 1;
