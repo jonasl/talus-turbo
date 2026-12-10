@@ -9041,9 +9041,180 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             id.config = *config_fp;
             return true;
         };
+        // Background D2H parker: detaches outgoing `KvPool` VRAM chunks in O(1) so the incoming
+        // request starts prefilling immediately while the 320+ MiB QSA K/V and 94 MiB GDN D2H
+        // copies finish on a persistent worker thread (reusing its thread_local copy_stream and
+        // pinned staging buffers without per-park hipHostMalloc/hipFreeHost KFD lock stalls).
+        // Always flushed on the main thread before touching `conversations`.
+        struct BgParker {
+            strata::core::ConversationCache& cache;
+            strata::core::KvPool& pool;
+            int64_t min_free_mib = 0;
+            std::mutex mu;
+            std::condition_variable cv_work, cv_done;
+            std::thread th;
+            bool started = false;
+            bool stop = false;
+            bool busy = false;
+            bool active = false;
+            bool ok = false;
+            size_t tokens = 0;
+            size_t held = 0;
+            double sync_ms = 0.0;
+            double bg_ms = 0.0;
+            std::string bg_err;
+            strata::core::SavedConversation image;
+            std::vector<int32_t> chunks;
+            std::vector<strata::core::QsaState> qsa_snaps;
+            strata::core::ModelGeometry job_geom{};
+            int64_t job_upto = 0;
+            void* gdn_stage_dev = nullptr;
+            size_t gdn_stage_bytes = 0;
+            size_t gdn_stage_floats = 0;
+
+            BgParker(strata::core::ConversationCache& c, strata::core::KvPool& p, int64_t floor_mib)
+                : cache(c), pool(p), min_free_mib(floor_mib) {}
+            ~BgParker() {
+                flush(false);
+                if (started) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        stop = true;
+                    }
+                    cv_work.notify_one();
+                    if (th.joinable()) th.join();
+                }
+                if (gdn_stage_dev != nullptr) {
+                    (void) cudaFree(gdn_stage_dev);
+                    gdn_stage_dev = nullptr;
+                    gdn_stage_bytes = 0;
+                }
+            }
+
+            void ensure_worker() {
+                if (started) return;
+                started = true;
+                th = std::thread([this]() {
+                    (void) cudaSetDevice(0);
+                    strata::core::conversation_copy_prewarm();
+                    for (;;) {
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv_work.wait(lk, [&] { return stop || busy; });
+                            if (stop) return;
+                        }
+                        const auto bt0 = Clock::now();
+                        try {
+                            ok = strata::core::conversation_snapshot_finish_pool_kv(
+                                image, qsa_snaps, chunks, gdn_stage_floats > 0 ? gdn_stage_dev : nullptr,
+                                gdn_stage_floats, job_geom, job_upto, bg_err);
+                        } catch (const std::bad_alloc&) {
+                            ok = false;
+                            bg_err = "allocation failed";
+                        } catch (const std::exception& ex) {
+                            ok = false;
+                            bg_err = ex.what();
+                        }
+                        bg_ms = std::chrono::duration<double, std::milli>(Clock::now() - bt0).count();
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            busy = false;
+                        }
+                        cv_done.notify_one();
+                    }
+                });
+            }
+
+            void ensure_gdn_stage(size_t bytes) {
+                if (bytes == 0 || gdn_stage_bytes >= bytes) return;
+                if (gdn_stage_dev != nullptr) {
+                    (void) cudaFree(gdn_stage_dev);
+                    gdn_stage_dev = nullptr;
+                    gdn_stage_bytes = 0;
+                }
+                if (cudaMalloc(&gdn_stage_dev, bytes) == cudaSuccess) {
+                    gdn_stage_bytes = bytes;
+                } else {
+                    gdn_stage_dev = nullptr;
+                    (void) cudaGetLastError();
+                }
+            }
+
+            void flush(bool commit = true) {
+                if (!active) return;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv_done.wait(lk, [&] { return !busy; });
+                }
+                active = false;
+                pool.return_chunks(chunks);
+                chunks.clear();
+                qsa_snaps.clear();
+                if (commit && ok) {
+                    const uint64_t floor_bytes = (uint64_t) min_free_mib * 1024 * 1024;
+                    const auto mem_after = strata::core::sample_host_memory();
+                    if (strata::core::conversation_memory_admit(
+                            mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor_bytes)) {
+                        const size_t snapshot_bytes = image.bytes();
+                        const bool stored = cache.put(std::move(image), held);
+                        std::fprintf(stderr, "talus serve: conversation cache: %s %zu tokens async (sync %.1f ms, bg %.1f ms); "
+                                             "parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu\n",
+                                     stored ? "parked" : "skipped", tokens, sync_ms, bg_ms,
+                                     cache.size(), cache.bytes(), cache.evictions(), snapshot_bytes);
+                    } else {
+                        std::fprintf(stderr, "talus serve: conversation cache: skip async park (RAM floor after capture: %lld MiB)\n",
+                                     (long long) min_free_mib);
+                    }
+                } else if (commit && !ok && !bg_err.empty()) {
+                    std::fprintf(stderr, "talus serve: conversation cache: async park skipped (%s)\n", bg_err.c_str());
+                }
+                image = {};
+                bg_err.clear();
+                ok = false;
+                tokens = 0;
+                held = 0;
+            }
+
+            void start(strata::core::SavedConversation&& img, std::vector<strata::core::QsaState>&& snaps,
+                       std::vector<int32_t>&& stolen, size_t gdn_floats, const strata::core::ModelGeometry& geom,
+                       int64_t upto, size_t held_bytes, double s_ms) {
+                flush(true);
+                ensure_worker();
+                image = std::move(img);
+                qsa_snaps = std::move(snaps);
+                chunks = std::move(stolen);
+                gdn_stage_floats = gdn_floats;
+                job_geom = geom;
+                job_upto = upto;
+                tokens = (size_t) upto;
+                held = held_bytes;
+                sync_ms = s_ms;
+                bg_ms = 0.0;
+                ok = false;
+                bg_err.clear();
+                active = true;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    busy = true;
+                }
+                cv_work.notify_one();
+            }
+        } bg_park(conversations, kv_pool, o.conversation_cache_min_free_mib);
+        if (conversations.enabled() && kv_pool.active() && kv_pool.vram() && stages.empty()) {
+            const char* ap_env = std::getenv("TALUS_ASYNC_PARK");
+            if (ap_env == nullptr || ap_env[0] != '0') {
+                strata::core::ConversationStateSizes sz{};
+                std::string warm_err;
+                if (strata::core::conversation_session_sizes(g, ss, sz, warm_err))
+                    bg_park.ensure_gdn_stage(sz.gdn * sizeof(float));
+                bg_park.ensure_worker();
+            }
+        }
+
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
-        auto park_current_body = [&](size_t held, bool move_checks) -> bool {
+        auto park_current_body = [&](size_t held, bool move_checks, int64_t next_need_cells) -> bool {
+            bg_park.flush(true);
             if (!conversations.enabled() || !live_ok || live.empty()) {
                 // the retained reuse image describes the conversation the session held when it was restored.
                 // With nothing live to park (it moved into a batch slot, the request was cancelled, the session
@@ -9183,6 +9354,50 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 strata::core::SavedConversation image;
                 size_t reused_bytes = 0;
                 const bool do_move_checks = move_checks && n_st == 0 && !checks.empty();
+                static const bool async_park_on = [] {
+                    const char* v = std::getenv("TALUS_ASYNC_PARK");
+                    return v == nullptr || v[0] != '0';
+                }();
+                const int64_t next_chunks_cells = next_need_cells > 0 && kv_pool.active()
+                    ? ((next_need_cells + kv_pool.chunk_cells() - 1) / kv_pool.chunk_cells()) * kv_pool.chunk_cells()
+                    : 0;
+                const bool can_async_park = async_park_on && kv_pool.active() && kv_pool.vram() && n_st == 0 &&
+                    move_checks && reuse.kv.empty() && ss.qsa_alloc > 0 &&
+                    kv_pool.reserved_cells(ss) > 0 &&
+                    kv_pool.free_cells() >= next_chunks_cells;
+                if (can_async_park) {
+                    strata::core::ConversationStateSizes sz{};
+                    size_t gdn_floats = 0;
+                    if (strata::core::conversation_session_sizes(g, ss, sz, err)) {
+                        bg_park.ensure_gdn_stage(sz.gdn * sizeof(float));
+                        if (bg_park.gdn_stage_dev != nullptr && bg_park.gdn_stage_bytes >= sz.gdn * sizeof(float))
+                            gdn_floats = sz.gdn;
+                    } else {
+                        err.clear();
+                    }
+                    const std::vector<ConvCheckpoint> no_checks;
+                    const strata::core::ConversationView save_view{live, live_imgs, no_checks, cvec_cached};
+                    if (!strata::core::conversation_snapshot_save_sync_part(
+                            image, save_view, ss, g, draft0,
+                            gdn_floats > 0 ? bg_park.gdn_stage_dev : nullptr, bg_park.gdn_stage_bytes, err))
+                        return false;
+                    if (do_move_checks) image.checkpoints = std::move(checks);
+                    std::vector<strata::core::QsaState> qsa_snaps;
+                    qsa_snaps.reserve((size_t) ss.qsa_alloc);
+                    for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+                        qsa_snaps.push_back(ss.qsa_states[ss.qsa_ord0 + j]);
+                    std::vector<int32_t> stolen = kv_pool.steal_chunks(ss);
+                    if (next_need_cells > 0 && !kv_pool.reserve(ss, next_need_cells)) {
+                        kv_pool.return_chunks(stolen);
+                        if (do_move_checks) checks = std::move(image.checkpoints);
+                        err = "kv pool: async park re-reserve failed";
+                        return false;
+                    }
+                    const double s_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    bg_park.start(std::move(image), std::move(qsa_snaps), std::move(stolen), gdn_floats, g,
+                                  (int64_t) live.size(), held, s_ms);
+                    return true;
+                }
                 const std::vector<ConvCheckpoint> no_checks;
                 const strata::core::ConversationView save_view{
                     live, live_imgs, do_move_checks ? no_checks : (n_st > 0 ? cs.stage0 : checks), cvec_cached};
@@ -9223,8 +9438,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         };
         // #752: the whole park (the checkpoint split included) is under one try, so a host OOM skips parking instead of
         // ending the server
-        auto park_current = [&](size_t held, bool move_checks = false) -> bool {
-            try { return park_current_body(held, move_checks); }
+        auto park_current = [&](size_t held, bool move_checks = false, int64_t next_need_cells = 0) -> bool {
+            try { return park_current_body(held, move_checks, next_need_cells); }
             catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "talus serve: conversation cache: allocation failed; skip parking\n");
                 return true;
@@ -11093,6 +11308,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             checks.clear();
             solo_end_ckpt.reset();
             tail_ckpt_len = -1;
+            bg_park.flush(false);
             if (kv_pool.active()) {
                 kv_pool.release(ss);
                 kv_pool.flush_retained();
@@ -11343,6 +11559,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             return true;
         };
         auto park_slot_cached = [&](int b, size_t held) {
+            bg_park.flush(true);
             BSlot& sl = bs[(size_t) b];
             if (!conversations.enabled() || !sl.cached || sl.ids.empty() ||
                 !conversations.wants((int64_t) sl.ids.size()))
@@ -12928,6 +13145,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         cvec_cached = image.cvec;
                         live_ok = true;
                         if (nan_flush) {
+                            bg_park.flush(false);
                             nan_flush = false;
                             const size_t n_parked = conversations.clear();
                             std::fprintf(stderr, "talus serve: after non-finite logits (#879): the restored session "
@@ -13067,6 +13285,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         const size_t n_checks = checks.size();
                         live_ok = false;
                         checks.clear();
+                        bg_park.flush(false);
                         tail_ckpt_len = -1;
                         const size_t n_parked = conversations.clear();
                         size_t n_slots = 0, n_running = 0;
@@ -13117,6 +13336,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                 }
                         }
                     }
+                    bg_park.flush(true);
                     const auto parked = conversations.best(cur, req_imgs, want_cvec);
                     if (parked.tokens > std::max(resume, slot_tokens)) slot_source = -1;
                     if (slot_source < 0 && kv_pool.active() && !pool_reserve(ss, n + 8, -1)) {
@@ -13150,7 +13370,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                      slot_source, live.size(), (long long) slot_tokens);
                     }
                     if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && !slot_sup &&
-                        !park_current(incoming ? incoming->bytes() : 0, resume == 0 || (bool) incoming || slot_source >= 0)) {
+                        !park_current(incoming ? incoming->bytes() : 0, resume == 0 || (bool) incoming || slot_source >= 0,
+                                      slot_source < 0 ? std::max<int64_t>(n + 8, incoming ? (int64_t) incoming->live.ids.size() + 8 : 0) : 0)) {
                         std::printf("ERR %s\n", err.c_str());
                         return -1;
                     }
@@ -14530,6 +14751,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     live_ok = false;
                     checks.clear();
                     solo_end_ckpt.reset();
+                    bg_park.flush(false);
                     tail_ckpt_len = -1;
                     conversations.clear();
                     for (BSlot& sl : bs) {
@@ -14625,6 +14847,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             }
                     }
                 }
+                if (source_kind == 0 && req_cache != 0) bg_park.flush(true);
                 const auto parked = (source_kind == 0 && req_cache != 0) ? conversations.best(ids, pf_imgs, want_cvec)
                                                                          : decltype(conversations.best(ids, pf_imgs, want_cvec)){};
                 std::optional<strata::core::SavedConversation> incoming;
@@ -16028,6 +16251,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 nan_flush = false;
                 live_ok = false;
                 checks.clear();
+                bg_park.flush(false);
                 tail_ckpt_len = -1;
                 conversations.clear();
                 for (BSlot& sl : bs) {
@@ -16098,6 +16322,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         }
                 }
             }
+            if (req_cache) bg_park.flush(true);
             const auto parked = req_cache ? conversations.best(ids, pf_imgs, want_cvec)
                                           : decltype(conversations.best(ids, pf_imgs, want_cvec)){};
             std::optional<strata::core::SavedConversation> incoming;
@@ -17125,6 +17350,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     cvec_cached = image.cvec;
                     live_ok = true;
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
+                        bg_park.flush(false);
                         nan_flush = false;
                         const size_t n_parked = conversations.clear();
                         std::fprintf(stderr, "talus serve: after non-finite logits (#879): the restored session "
@@ -17400,6 +17626,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 const size_t n_checks = checks.size();
                 live_ok = false;
                 checks.clear();
+                bg_park.flush(false);
                 tail_ckpt_len = -1;
                 const size_t n_parked = conversations.clear();
                 size_t n_slots = 0, n_running = 0;
@@ -17453,6 +17680,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             slot_ck = &c;
                         }
                 }
+            bg_park.flush(true);
             const auto parked = conversations.best(ids, req_imgs, want_cvec);
             if (parked.tokens > std::max(resume, slot_tokens)) slot_source = -1;
             // --kv-pool-tokens: the main session reads the prompt and decodes past it (each window grows it further);
@@ -17545,7 +17773,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                              slot_source, live.size(), (long long) slot_tokens);
             }
             if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && !slot_sup &&
-                !park_current(incoming ? incoming->bytes() : 0, resume == 0 || (bool) incoming || slot_source >= 0)) {
+                !park_current(incoming ? incoming->bytes() : 0, resume == 0 || (bool) incoming || slot_source >= 0,
+                              slot_source < 0 ? std::max<int64_t>(n + 8, incoming ? (int64_t) incoming->live.ids.size() + 8 : 0) : 0)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }

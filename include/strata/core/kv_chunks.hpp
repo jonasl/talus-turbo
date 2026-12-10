@@ -36,6 +36,11 @@ public:
     /// Exchanges two lanes' tables in place (same logical size): their buffers stay where they are, since
     /// the kernels and the DMA movers hold pointers to them.
     bool swap(Lane a, Lane b);
+    /// Detaches all currently held chunks of `lane` without returning them to `free_` (the caller owns them until
+    /// `give_back`). Resets the lane's table to `trash()` and `held` to 0.
+    std::vector<int32_t> steal(Lane lane);
+    /// Returns chunks previously detached via `steal` back to `free_`.
+    void give_back(const std::vector<int32_t>& chunks);
 
     int64_t held(Lane lane) const { return lanes_[(size_t) lane]->held; }
     int64_t logical(Lane lane) const { return (int64_t) lanes_[(size_t) lane]->table.size(); }

@@ -355,6 +355,67 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     return true;
 }
 
+bool conversation_snapshot_save_sync_part(SavedConversation& image, const ConversationView& view,
+                                          const SessionState& ss, const ModelGeometry& g,
+                                          const QsaState* draft, void* gdn_stage_dev, size_t gdn_stage_bytes,
+                                          std::string& error) {
+    size_t estimate = 0;
+    if (!conversation_snapshot_capture_bytes({}, view, ss, g, draft, estimate, error) || !sync(error)) return false;
+    SavedConversation captured;
+    captured.geometry = geometry_key(g);
+    captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
+    captured.live.ids = view.ids; captured.live.imgs = view.images;
+    captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
+    const size_t layers = owned_qsa(ss);
+    captured.kv.resize(layers + (draft ? 1 : 0));
+    ConversationStateSizes z;
+    if (!checkpoint_targets(ss, g, captured.live.ids.size(), z, error)) return false;
+    const size_t gdn_bytes = z.gdn * sizeof(float);
+    if (gdn_stage_dev != nullptr && gdn_stage_bytes >= gdn_bytes && gdn_bytes > 0) {
+        // Fast GPU D2D copy of the 94 MiB GDN state (~0.5 ms); D2H runs in the background thread.
+        if (!copy(static_cast<float*>(gdn_stage_dev), ss.gdn_state, z.gdn, error, false)) return false;
+        captured.live.ple.resize(ss.ple_hist ? z.ple : 0);
+        captured.live.tails.resize(layers * z.tail);
+        captured.live.dead.resize(layers * z.dead);
+        captured.live.block_pos.resize(layers * z.block_pos);
+        if (!copy(captured.live.ple.data(), ss.ple_hist, captured.live.ple.size(), error, false)) return false;
+        for (size_t j = 0; j < layers; ++j) {
+            const auto& st = owned(ss, j);
+            if (!copy(captured.live.tails.data() + j * z.tail, st.idx_tail, z.tail, error, false) ||
+                !copy(captured.live.dead.data() + j * z.dead, st.idx_dead, z.dead, error, false) ||
+                !copy(captured.live.block_pos.data() + j * z.block_pos, st.idx_block_pos, z.block_pos, error, false))
+                return false;
+        }
+        if (!sync_copy_stream(error)) return false;
+    } else {
+        if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
+    }
+    const int64_t upto = (int64_t) view.ids.size();
+    for (size_t j = 0; j < layers; ++j)
+        if (!conversation_kv_save_pooled(captured.kv[j], owned(ss, j), g, upto, true, error)) return false;
+    if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error)) return false;
+    image = std::move(captured);
+    return true;
+}
+
+bool conversation_snapshot_finish_pool_kv(SavedConversation& image, const std::vector<QsaState>& qsa_snaps,
+                                          const std::vector<int32_t>& chunks, const void* gdn_stage_dev,
+                                          size_t gdn_floats, const ModelGeometry& g,
+                                          int64_t upto, std::string& error) {
+    if (gdn_stage_dev != nullptr && gdn_floats > 0) {
+        image.live.gdn.resize(gdn_floats);
+        if (!copy(image.live.gdn.data(), static_cast<const float*>(gdn_stage_dev), gdn_floats, error, true))
+            return false;
+    }
+    if (chunks.empty()) return true;
+    const size_t layers = qsa_snaps.size();
+    if (image.kv.size() < layers) return fail(error, "conversation snapshot: missing kv layers for async park");
+    for (size_t j = 0; j < layers; ++j)
+        if (!conversation_kv_save_pool_chunks(image.kv[j], qsa_snaps[j], chunks.data(), g, upto, true, error))
+            return false;
+    return true;
+}
+
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
                                    const QsaState& draft, std::string& error) {

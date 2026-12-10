@@ -195,6 +195,51 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     return conversation_copy_sync(error);
 }
 
+bool conversation_kv_save_pooled(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                                 int64_t upto, bool index, std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    if (!valid(st, l, upto, error)) return false;
+    image.format = l.format;
+    image.cells = l.cells;
+    image.heads = g.n_head_kv;
+    image.head_dim = g.head_dim;
+    image.page_size = l.page_size;
+    image.pooled_rows = l.pooled_rows;
+    image.idx_dim = g.idx_key_dim;
+    const auto src = pools(st);
+    image.pooled.resize_uninit(l.pooled);
+    if (l.pooled > 0) {
+        if (!image.pooled.visit(0, l.pooled, [&](uint8_t* p, size_t n, size_t at) {
+                return transfer(p, src[4] ? static_cast<const uint8_t*>(src[4]) + at : nullptr, n, error, false);
+            })) return false;
+    }
+    return conversation_copy_sync(error);
+}
+
+bool conversation_kv_save_pool_chunks(ConversationKv& image, const QsaState& st_in,
+                                      const int32_t* chunks, const ModelGeometry& g,
+                                      int64_t upto, bool index, std::string& error) {
+    QsaState st = st_in;
+    st.host.chunk_host = chunks;
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    if (!valid(st, l, upto, error)) return false;
+    const auto src = pools(st);
+    const std::array<size_t, 4> sizes = {l.data, l.value_data, l.scales, l.value_scales};
+    const std::array<ConversationBuffer*, 4> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale};
+    for (size_t i = 0; i < 4; ++i) {
+        dst[i]->resize_uninit(sizes[i]);
+        if (!dst[i]->visit(0, sizes[i], [&](uint8_t* p, size_t n, size_t at) {
+                return each_piece(st.kv_mode, st.host, i, sizes[i], l.cells, l.page_size, at, n,
+                                  [&](size_t off, size_t done, size_t len) {
+                    return transfer(p + done, src[i] ? static_cast<const uint8_t*>(src[i]) + off : nullptr, len, error, false);
+                });
+            })) return false;
+    }
+    return conversation_copy_sync(error);
+}
+
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                               int64_t upto, bool index, std::string& error) {
     Layout l{};
@@ -308,6 +353,15 @@ bool conversation_copy_sync(std::string& error) {
     if (ce == cudaSuccess) return true;
     error = std::string("conversation snapshot sync: ") + cudaGetErrorString(ce);
     return false;
+}
+
+void conversation_copy_prewarm() {
+    (void) conversation_detail::copy_stream();
+#if defined(STRATA_USE_HIP)
+    thread_local conversation_detail::ConvPinnedStage* warm_unused = nullptr;
+    (void) warm_unused;
+    conversation_detail::prewarm_pinned_stage();
+#endif
 }
 
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,

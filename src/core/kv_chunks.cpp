@@ -59,4 +59,21 @@ bool KvChunkMap::swap(Lane a, Lane b) {
     return true;
 }
 
+std::vector<int32_t> KvChunkMap::steal(Lane lane) {
+    LaneData& l = *lanes_[(size_t) lane];
+    std::vector<int32_t> out;
+    if (l.held <= 0) return out;
+    out.assign(l.table.begin(), l.table.begin() + (std::ptrdiff_t) l.held);
+    std::fill(l.table.begin(), l.table.begin() + (std::ptrdiff_t) l.held, trash());
+    l.held = 0;
+    ++version_;
+    return out;
+}
+
+void KvChunkMap::give_back(const std::vector<int32_t>& chunks) {
+    if (chunks.empty()) return;
+    for (int64_t i = (int64_t) chunks.size() - 1; i >= 0; --i) free_.push_back(chunks[(size_t) i]);
+    ++version_;
+}
+
 }  // namespace strata::core

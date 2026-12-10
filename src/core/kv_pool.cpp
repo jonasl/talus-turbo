@@ -588,6 +588,35 @@ bool KvPool::swap(const SessionState& a, const SessionState& b) {
     return true;
 }
 
+std::vector<int32_t> KvPool::steal_chunks(const SessionState& ss) {
+    std::lock_guard<std::mutex> lk(mu_);
+    Lane* lane = find(ss);
+    if (lane == nullptr) return {};
+    std::vector<int32_t> stolen = map_.steal(lane->id);
+    if (!stolen.empty()) uploaded_or_die(*lane);
+    return stolen;
+}
+
+void KvPool::return_chunks(const std::vector<int32_t>& chunks) {
+    if (chunks.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    map_.give_back(chunks);
+    if (vram_ && grow_) {
+        for (const int32_t c : chunks) {
+            if (retain_chunks_ > 0 && chunk_mapped_[(size_t) c]) {
+                retained_free_.push_back(c);
+                while ((int64_t) retained_free_.size() > retain_chunks_) {
+                    const int32_t evict_c = retained_free_.front();
+                    retained_free_.erase(retained_free_.begin());
+                    unmap_chunk(evict_c);
+                }
+            } else {
+                unmap_chunk(c);
+            }
+        }
+    }
+}
+
 int64_t KvPool::reserved_cells(const SessionState& ss) const {
     std::lock_guard<std::mutex> lk(mu_);
     const Lane* lane = find(ss);

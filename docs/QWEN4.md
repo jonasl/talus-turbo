@@ -286,7 +286,9 @@ Overrides:
   fusion of GDN `attn_qkv`/`attn_gate` and QSA `attn_q`/`attn_k`/`attn_v`.
 - `TALUS_KV_GROW_RETAIN_CHUNKS` (default `16`, `0` disables) bounds how many
   freed `--kv-grow` VRAM chunks stay mapped warm across shrink/grow cycles
-  before idle eviction flushes them; `TALUS_CONV_DIRECT_COPY=1` (default `0`)
+  before idle eviction flushes them; `TALUS_ASYNC_PARK=0` (default `1`)
+  disables background conversation parking via detached `KvPool` chunks and
+  GPU-staged GDN snapshots; `TALUS_CONV_DIRECT_COPY=1` (default `0`)
   bypasses the 16 MiB parallel-staged pinned copy path in conversation
   snapshot transfers.
 

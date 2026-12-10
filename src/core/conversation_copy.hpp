@@ -29,6 +29,7 @@ struct ConvPinnedStage {
     // Persistent 3-worker pool (+ caller thread = 4 threads) for >= 512 KiB copies
     // (KvPool 4096-cell chunks are 2 MiB each; spawning threads per chunk adds latency).
     struct CopyPool {
+        std::mutex call_mu;
         std::mutex mu;
         std::condition_variable cv_work, cv_done;
         std::thread workers[kCopyThreads - 1];
@@ -76,6 +77,7 @@ struct ConvPinnedStage {
             for (auto& w : workers) if (w.joinable()) w.join();
         }
         void copy(void* d, const void* s, size_t n) {
+            std::lock_guard<std::mutex> call_lk(call_mu);
             const size_t stp = ((n + kCopyThreads - 1) / kCopyThreads + 4095ull) & ~4095ull;
             {
                 std::lock_guard<std::mutex> lk(mu);
@@ -146,6 +148,15 @@ inline bool conv_is_unreg_host(const void* p) {
     }
     return attr.type == hipMemoryTypeUnregistered;
 }
+
+inline ConvPinnedStage& tls_pinned_stage() {
+    thread_local ConvPinnedStage st;
+    return st;
+}
+
+inline void prewarm_pinned_stage() {
+    (void) tls_pinned_stage().ensure();
+}
 #endif
 
 /// Conversation snapshot / checkpoint copies go through a private non-blocking stream of the current device
@@ -190,7 +201,7 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
         const bool src_dev = conv_is_device_ptr(src);
         const bool dst_dev = conv_is_device_ptr(dst);
         if (src_dev && !dst_dev && conv_is_unreg_host(dst)) {
-            thread_local ConvPinnedStage st;
+            ConvPinnedStage& st = tls_pinned_stage();
             if (st.ensure()) {
                 auto* out = static_cast<char*>(dst);
                 const auto* in = static_cast<const char*>(src);
@@ -215,7 +226,7 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
                 if (e == cudaSuccess) { core::progress_beat(); return cudaSuccess; }
             }
         } else if (dst_dev && !src_dev && conv_is_unreg_host(src)) {
-            thread_local ConvPinnedStage st;
+            ConvPinnedStage& st = tls_pinned_stage();
             if (st.ensure()) {
                 auto* out = static_cast<char*>(dst);
                 const auto* in = static_cast<const char*>(src);

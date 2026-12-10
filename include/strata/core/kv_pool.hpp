@@ -88,6 +88,11 @@ public:
     /// Exchanges the chunks of two lanes (the same context length): a conversation's K/V changes session without a
     /// byte copied. In streaming mode (`kv_mode == 1`), callers reset both VRAM residency maps (`kv_stream_reset`).
     bool swap(const SessionState& a, const SessionState& b);
+    /// Detaches all held chunks from `ss` without freeing or unmapping them (e.g. for async background parking).
+    /// Caller must later pass the returned chunks to `return_chunks`.
+    std::vector<int32_t> steal_chunks(const SessionState& ss);
+    /// Returns chunks previously detached via `steal_chunks` back to the pool (applying retain/unmap hysteresis).
+    void return_chunks(const std::vector<int32_t>& chunks);
 
     int64_t reserved_cells(const SessionState& ss) const;
     int64_t free_cells() const;
