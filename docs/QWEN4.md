@@ -369,10 +369,12 @@ hf download gufo-org/Qwen4-35B-A3B-DFlash2-GGUF \
   subset/full), and multi-slot batched draft (`ng = 2..4`) HIP graphs, and
   packs multi-slot verify taps into one weight pass (`inject_from_batch`).
 - **Calibrated adaptive width (`Dflash2Policy`)**: Online 14-bin acceptance
-  calibration + long-run rate maximization selects the optimal verification
-  width `0..=7` directly from DFlash2's selector scores (using a strict
-  stopping rule without lookahead on sampled requests so the target output
-  distribution stays exact).
+  calibration + long-run rate maximization (with post-optimization
+  `VERIFY_ONE_MS` costs and fast `0.15` running-rate EMA) selects the optimal
+  verification width `0..=7` directly from DFlash2's selector scores (using a
+  strict stopping rule without lookahead on sampled requests so the target
+  output distribution stays exact), with `TALUS_DFLASH_MAX_DRAFTS=7` unlocking
+  full `B=8` solo blocks even under `--spec 7`.
 
 ### TTFT & Short-Prompt Serving Fast Paths (`q4_lite`)
 
@@ -411,6 +413,65 @@ short prompts, multi-turn continuations, and repeated/parallel prompt bursts:
   (`TALUS_HYBRID_BATCH_DFLASH_MAX_C=2`, default on in Hybrid mode)**: Routes
   2-slot batches to batched DFlash2 with widened per-slot row caps and finer
   `{3, 4, 5, max_room}` pad buckets while keeping `C >= 3` on batched MTP.
+  `BPREFILL` populates each slot's DFlash2 KV ring via race-free
+  `dflash::prefill_from_pf` before syncing `draft_kv`, and solo Hybrid prompts
+  skip unused token-by-token MTP prefill at all prompt lengths.
+- **Verify-window decode kernel & PLE optimizations**: Pre-launches RAM/mmap
+  PLE gathers before `cudaGraphLaunch` to eliminate host-wait stalls on layer 0,
+  uses zero-LDS wave32 BF16 GEMV (`TALUS_BF16_W32=1`), extends `R=1`
+  interleaved `Q6_K` LM-head dispatch (`IlQ6K`) to `5..8` columns
+  (`TALUS_MMVQ_IL_WIDE=1`), reduces `gdn_state_replay_kernel<32>` register
+  pressure (`kPrefG`) for concurrent DFlash2 overlap, and fuses GDN
+  `attn_qkv + attn_gate` and QSA `attn_q + attn_k + attn_v` through
+  `native_mmvq_w32_multi` (`TALUS_MMVQ_QKV_FUSE=1`, cutting 50 MMVQ launches
+  per verify window bit-exactly).
+- **2K MoE `BM=128` threshold (`src/prefill/moe_w16.cu`)**: Lowers the
+  automatic `BM=128` switch from `mean >= 64` to `mean >= 32` routed rows per
+  expert so 2K-token prompts avoid splitting hot experts into multiple `BM=64`
+  weight-reading tiles under Zipf routing.
+
+### Bounded Memory Architecture: `KvPool` (`--kv-grow`) & Async `ConversationCache`
+
+On unified-memory Strix Halo systems that also run editors, containers, browsers,
+or secondary GPU workloads, leaving prompt/KV caches to grow per slot or per
+conversation silently consumes system RAM as sessions accumulate. Talus instead
+enforces hard, explicit upper bounds across both active VRAM and parked host
+state:
+
+1. **Fixed-ceiling elastic VRAM pool (`src/core/kv_pool.cpp`,
+   `src/core/kv_chunks.cpp`)**: All active lanes (solo `ss` plus `--batch`
+   slots) share one `KvPool` bounded by `--kv-pool-tokens` and managed in
+   4096-cell chunks (`kChunkShift = 10`) mapped through per-lane GPU
+   `page_table` entries (`KvChunkMap`). With `--kv-grow`, `KvPool` reserves
+   virtual address space via `VmmRange` and maps physical VRAM pages only for
+   chunks currently held by active lanes, retaining a small bounded warm
+   hysteresis cache (`TALUS_KV_GROW_RETAIN_CHUNKS`, default `16` chunks) across
+   long-to-short transitions and flushing it back to the OS on allocation
+   pressure or `--kv-idle-evict`.
+2. **Budget-capped host conversation cache with physical-RAM admission
+   (`include/strata/core/conversation_cache.hpp`,
+   `include/strata/core/conversation_memory.hpp`,
+   `include/strata/core/conversation_buffer.hpp`)**: Switching away from a long
+   conversation parks it into segmented 16 MiB host buffers (`ConversationBuffer`
+   with `resize_uninit` so GPU D2H transfers avoid redundant zero-filling) under
+   a strict byte ceiling (`--conversation-cache-mib`, LRU eviction via
+   `ConversationCache::make_room`) and an OS-level headroom floor
+   (`conversation_memory_admit` checking host `MemAvailable` against
+   `--conversation-cache-min-free-mib` and `--memory-limit-mib`).
+3. **Zero-copy chunk detachment & background parking (`TALUS_ASYNC_PARK=1`,
+   `src/core/conversation_snapshot.cpp`, `src/core/conversation_state.cpp`,
+   `src/core/conversation_copy.hpp`, `src/program/generate.cpp`)**: On a full
+   session switch, `park_current` moves the existing checkpoint vector in O(1),
+   copies only the small session-owned indexer/draft state synchronously,
+   stages `ss.gdn_state` via a fast GPU D2D copy into a pre-allocated device
+   buffer, detaches the outgoing `KvPool` VRAM chunks via
+   `KvPool::steal_chunks`, re-reserves `ss` for the incoming prompt, and hands
+   the detached K/V chunks and staged GDN state to a persistent pre-warmed
+   `BgParker` worker thread (reusing its `copy_stream` and 16 MiB double-buffered
+   pinned staging + 4-thread `ConvPinnedStage::CopyPool`). `BgParker::flush`
+   always joins and commits on the main thread before any cache lookup,
+   eviction, clear, or shutdown, preserving exact single-threaded cache
+   semantics while removing synchronous parking from the incoming prompt's TTFT.
 
 ## GPU-Only vs. Hybrid GPU+NPU Prefill on `q4_lite`
 
@@ -474,12 +535,12 @@ sampling temperature, context length, and VRAM budget:
 
 | Workload profile | Recommended mode | Key flags | Trade-offs |
 | --- | --- | --- | --- |
-| **General & variable multi-agent coding (1–8 agents, solo bursts + parallel subagents)** | **Hybrid** (`--drafter auto`) | `--mtp <rt-dir> --dflash <dflash.gguf> --drafter auto --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-window 2048 --mtp-draft-vocab data/draft_vocab_en.bin --short-read 24 --batch 8 --batch-mtp` | Accelerates all solo turns (greedy, sampled, and deep context) and `C <= 2` multi-slot batches (`TALUS_HYBRID_BATCH_DFLASH_MAX_C=2`) with fast tiled DFlash2 while keeping higher-concurrency batches (`C = 3..8`) on low-latency batched MTP. Skips solo MTP prefill and layer-39 MoE FFN on long solo prompts (`>= 1024` tokens), and combines exact-prompt resend checkpoints, single-pass final-row LM head prefill, and the `T <= 128` WMMA prefill fast path by default. |
+| **General & variable multi-agent coding (1–8 agents, solo bursts + parallel subagents)** | **Hybrid** (`--drafter auto`) | `--mtp <rt-dir> --dflash <dflash.gguf> --drafter auto --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-window 2048 --mtp-draft-vocab data/draft_vocab_en.bin --short-read 24 --batch 8 --batch-mtp` | Accelerates all solo turns (greedy, sampled, and deep context) and `C <= 2` multi-slot batches (`TALUS_HYBRID_BATCH_DFLASH_MAX_C=2`) with fast tiled DFlash2 while keeping higher-concurrency batches (`C = 3..8`) on low-latency batched MTP. Skips unused solo MTP prefill at all prompt lengths (and layer-39 MoE FFN once prompts reach `1024` tokens), injects DFlash2 KV on `BPREFILL`, and combines exact-prompt resend checkpoints, single-pass final-row LM head prefill, async background conversation parking (`TALUS_ASYNC_PARK=1`), and the `T <= 128` WMMA prefill fast path by default. |
 | **Pure high-concurrency batch serving (`C = 4..8` continuously, no solo turns)** | **MTP only** | `--mtp <rt-dir> --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-window 2048 --mtp-draft-vocab data/draft_vocab_en.bin --short-read 24 --batch 8 --batch-mtp` | Avoids loading the ~400 MiB DFlash2 GGUF + Q2 shortlist head when solo drafting is never exercised. Lower acceptance on solo code/chat than Hybrid/DFlash2. |
 | **VRAM-constrained / co-resident models / single-user coding** | **DFlash2 only** | `--dflash <dflash.gguf> --short-read 24 --batch 8 --batch-mtp` (omit `--mtp`) | Uses `MtpDrafter::load_dflash_stub` (no MTP weights or per-slot MTP K/V rings), freeing ~5 GiB of VRAM in `--batch 8` setups, requires only a single 240 MB GGUF (no `mtp_qwen4_rt.py` extraction), and delivers top solo throughput. Lower multi-slot batch throughput than MTP at `C = 4..8`. |
 
 #### Recommended Serving Knobs for `q4_lite`
 
-- **Drafting, prefill, & batching**: `--drafter auto --batch 8 --batch-mtp --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-window 2048 --short-read 24` (paired with default-on `TALUS_EXACT_RESEND=1`, `TALUS_PREFILL_FINAL_HEAD=1`, `TALUS_HYBRID_BATCH_DFLASH_MAX_C=2`, `TALUS_PF_SMALL_T=1`, solo short-tail fusion, `TALUS_BATCH_MAX_T=16`, `TALUS_SOLO_AGAIN_MIN_LEFT=96`, and `TALUS_NPU_DIR` unset on dedicated GPU hosts).
+- **Drafting, prefill, & batching**: `--drafter auto --batch 8 --batch-mtp --spec 7 --spec-min-p 0.75 --mtp-q4 proj --mtp-window 2048 --short-read 24` (paired with default-on `TALUS_EXACT_RESEND=1`, `TALUS_PREFILL_FINAL_HEAD=1`, `TALUS_HYBRID_BATCH_DFLASH_MAX_C=2`, `TALUS_PF_SMALL_T=1`, `TALUS_DFLASH_MAX_DRAFTS=7`, `TALUS_BF16_W32=1`, `TALUS_MMVQ_IL_WIDE=1`, `TALUS_MMVQ_QKV_FUSE=1`, `TALUS_ASYNC_PARK=1`, `TALUS_KV_GROW_RETAIN_CHUNKS=16`, solo short-tail fusion, `TALUS_BATCH_MAX_T=16`, `TALUS_SOLO_AGAIN_MIN_LEFT=96`, and `TALUS_NPU_DIR` unset on dedicated GPU hosts).
 - **Kernel & prefill flags**: `STRATA_QFUSE=1`, `STRATA_HC_Q8=1`, `STRATA_HC_Q8_FUSED=1`, `STRATA_PF_W16=1`, `STRATA_PF_W16_MIN=1`, `STRATA_PF_DM16=1`, `STRATA_PF_HCDOWN=1`, `STRATA_PREFILL_STREAM_MIN=32`, `STRATA_Q8_PACKED=1`, `STRATA_MMVQ_IL_HIP=1`, `STRATA_FNP_TILE_ATTN=0`, `STRATA_VIT_LT=0`.
 - **When to override `--drafter` or fast paths**: Use `--drafter mtp` (or `STRATA_DRAFTER=mtp`) to force MTP-only without editing model paths, `TALUS_HYBRID_BATCH_DFLASH_MAX_C=0` to keep `C = 2` on batched MTP, `TALUS_HYBRID_SAMPLED_DFLASH=0` if a specific sampled workload prefers MTP over DFlash2's coupled sampler, or `=0` on `TALUS_EXACT_RESEND` / `TALUS_PREFILL_FINAL_HEAD` / `TALUS_PF_SMALL_T` to disable individual fast paths for A/B debugging.
