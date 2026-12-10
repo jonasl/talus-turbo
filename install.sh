@@ -479,7 +479,7 @@ build_rust() {
   say "Compiling the Rust programs ($*) ..."
   note "log: $DATA/logs/build-rust.log"
   pk=""; for c in "$@"; do pk="$pk -p $c"; done
-  logged build-rust sh -c "cd '$SRC/rust' && cargo build --release --locked -j $JOBS$pk"
+  logged build-rust sh -c "cd '$SRC/rust' && RUSTFLAGS=\"\${RUSTFLAGS:--C target-cpu=native}\" cargo build --release --locked -j $JOBS$pk"
   run mkdir -p "$BIN"
   for f in "$@"; do run install -m 0755 "$SRC/rust/target/release/$f" "$BIN/$f"; done
 }

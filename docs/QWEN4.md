@@ -258,7 +258,7 @@ CLI flags on `talus-cli`:
 | --- | --- | --- |
 | `--mtp <rt-dir>` | **MTP only** | Autoregressive in-file `blk.40` MTP layer (quantized via `tools/mtp_qwen4_rt.py`), using `--mtp-draft-vocab` (e.g. `data/draft_vocab_en.bin`) and `--mtp-q4 proj`. |
 | `--dflash <file.gguf>` (or `--dflash-gguf`) | **DFlash2 only** | Standalone 5-layer block-diffusion DFlash2 drafter without loading MTP weights or MTP K/V rings (`MtpDrafter::load_dflash_stub`), saving roughly 5 GiB of VRAM in `--batch 8` configs and auto-defaulting `--spec 8` if omitted. |
-| `--mtp <rt-dir> --dflash <file.gguf>` | **Hybrid (`--drafter auto`)** | Loads both drafters and routes each regime automatically: all solo requests (both greedy and sampled, up to `TALUS_HYBRID_DFLASH_MAX_DEPTH`) and low-concurrency multi-slot batches (`C <= TALUS_HYBRID_BATCH_DFLASH_MAX_C`, default `2`) use DFlash2, while higher-concurrency batches (`C >= 3`) use low-latency batched MTP. Solo Hybrid prompts skip unused token-by-token MTP prefill and skip layer-39 MoE FFN once prompts reach `1024` tokens, while `BPREFILL` injects DFlash2 KV rings via `dflash::prefill_from_pf`. |
+| `--mtp <rt-dir> --dflash <file.gguf>` | **Hybrid (`--drafter auto`)** | Loads both drafters and routes each regime automatically: all solo requests (both greedy and sampled, up to `TALUS_HYBRID_DFLASH_MAX_DEPTH`) use tiled DFlash2 (`B=8` base with burst-gated `B=16`), while multi-slot batches (`C >= 2`, default `TALUS_HYBRID_BATCH_DFLASH_MAX_C=0`) stay cleanly on low-latency batched MTP without mid-wave drafter switching. Solo Hybrid prompts skip unused token-by-token MTP prefill and skip layer-39 MoE FFN once prompts reach `1024` tokens, while `BPREFILL` injects DFlash2 KV rings via `dflash::prefill_from_pf` if batch DFlash2 is opted in. |
 
 Overrides:
 - `--drafter auto|mtp|dflash` (or `STRATA_DRAFTER=auto|mtp|dflash`) forces a
@@ -268,22 +268,37 @@ Overrides:
 - `TALUS_HYBRID_SAMPLED_DFLASH=0` (default `1`) routes solo sampled requests
   (`temperature > 0`) to MTP instead of DFlash2's exact coupled sampler
   (`select_chain_q`).
-- `TALUS_HYBRID_BATCH_DFLASH_MAX_C` (default `2`) sets the maximum active batch
-  concurrency routed to batched DFlash2 in Hybrid mode (`0` routes all multi-slot
-  batches to MTP; `C = 2` widens per-slot DFlash2 caps up to
-  `min(TALUS_BATCH_MAX_T / C, slot_mtp_t)` with finer `{3, 4, 5, max_room}`
-  pad buckets to stay in the fast `T <= 8` verify regime). Legacy boolean
+- `TALUS_HYBRID_BATCH_DFLASH_MAX_C` (default `0`) sets the maximum active batch
+  concurrency routed to batched DFlash2 in Hybrid mode (`0` keeps all multi-slot
+  batches on batched MTP, avoiding mid-wave drafter switches as slots admit or
+  finish; setting `2` opts into 2-slot batched DFlash2 with widened per-slot
+  caps and `{3, 4, 5, max_room}` pad buckets). Legacy boolean
   `TALUS_HYBRID_BATCH_DFLASH=0/1` remains accepted as a fallback.
 - `TALUS_Q4_DFLASH=<file.gguf>` remains accepted as an environment fallback
   when `--dflash` is omitted.
 - `TALUS_DFLASH_MAX_DRAFTS` (default `7` for solo DFlash2, capped by the
-  drafter block size minus one) controls the solo draft ceiling so solo
-  DFlash2 can propose full `B=8` blocks even under `--spec 7`.
+  drafter block size minus one) controls the base `B=8` solo draft ceiling so
+  solo DFlash2 can propose full `B=8` blocks even under `--spec 7`.
+- `TALUS_DFLASH_BURST_B16=0` (default `1`) disables burst-gated dynamic `B=16`
+  solo drafting; `TALUS_DFLASH_BURST_THRESH` (default `6`, `2` for
+  unconditional `B=16`) sets the accepted-token threshold from the prior round
+  that triggers a 16-slot block-diffusion burst (`TALUS_DFLASH_BURST_STATS=1`
+  logs burst counts).
+- `TALUS_GDN_WMMA_CHUNK=0` (default `1` for `HV <= 40` / `q4_lite`) disables
+  the RDNA 3.5 FP16-WMMA chunked WY-transform GDN prefill path
+  (`gdn_chunk_prep_fast_kernel` + `gdn_chunk_scan128_norm_wmma_kernel`).
+- `TALUS_FUSE_ROUTE_PLAN=0` (default `1`) disables the fused `route_topk<256,8>`
+  + `resident_plan<128>` kernel (`router_topk_plan_256k8_kernel`).
 - `TALUS_BF16_W32=0` (default `1` on HIP) disables the zero-LDS wave32 BF16
-  GEMV kernel for `1..8` verify rows; `TALUS_MMVQ_IL_WIDE=0` (default `1`)
-  disables `R=1` interleaved `Q6_K` LM-head dispatch for `5..8` columns;
-  `TALUS_MMVQ_QKV_FUSE=0` (default `1`) disables `native_mmvq_w32_multi`
-  fusion of GDN `attn_qkv`/`attn_gate` and QSA `attn_q`/`attn_k`/`attn_v`.
+  GEMV kernel for `1..8` verify rows; `TALUS_BF16_W32_FAST=0` (default `1`)
+  disables its four-way unrolled `uint4` weight prefetch path
+  (`bf16_f32_w32_fast_kernel`); `TALUS_GDN_COMMIT_BATCH=0` (default `1`)
+  reverts batched 30-layer GDN commit (`gdn_commit_layers`) under
+  `STRATA_GDN_SPLIT=1` back to per-layer replay launches;
+  `TALUS_MMVQ_IL_WIDE=0` (default `1`) disables `R=1` interleaved `Q6_K`
+  LM-head dispatch for `5..8` columns; `TALUS_MMVQ_QKV_FUSE=0` (default `1`)
+  disables `native_mmvq_w32_multi` fusion of GDN `attn_qkv`/`attn_gate` and
+  QSA `attn_q`/`attn_k`/`attn_v`.
 - `TALUS_KV_GROW_RETAIN_CHUNKS` (default `16`, `0` disables) bounds how many
   freed `--kv-grow` VRAM chunks stay mapped warm across shrink/grow cycles
   before idle eviction flushes them; `TALUS_ASYNC_PARK=0` (default `1`)
@@ -364,17 +379,21 @@ hf download gufo-org/Qwen4-35B-A3B-DFlash2-GGUF \
   Selection uses a 2-stage radix histogram (`k_tk_gmax` + `k_tk_select_rescore`)
   followed by 32-warp parallel exact `Q6_K`/`Q8_0` rescoring of the top-32
   candidates.
-- **Batched injection & HIP graph capture (`qwen4exp/dflash.rs`)**:
-  Captures solo `inject_from` (`keep = 1..=8`), solo draft (greedy/sampled,
-  subset/full), and multi-slot batched draft (`ng = 2..4`) HIP graphs, and
-  packs multi-slot verify taps into one weight pass (`inject_from_batch`).
+- **Batched injection, burst `B=16` drafting & HIP graph capture
+  (`qwen4exp/dflash.rs`)**: Captures solo `inject_from` (`keep = 1..=16`),
+  solo `B=8` and `B=16` draft (greedy/sampled, subset/full) HIP graphs using
+  templated `k_dfa_wmma_f16_part<16, 2>` / `k_dfa_wmma_merge_q8<16>` and
+  `block_mask`-aware dynamic conv kernels (`k_dyn_conv`, `k_conv_add_norm`),
+  and multi-slot batched draft (`ng = 2..4`) HIP graphs, packing multi-slot
+  verify taps into one weight pass (`inject_from_batch`).
 - **Calibrated adaptive width (`Dflash2Policy`)**: Online 14-bin acceptance
-  calibration + long-run rate maximization (with post-optimization
-  `VERIFY_ONE_MS` costs and fast `0.15` running-rate EMA) selects the optimal
-  verification width `0..=7` directly from DFlash2's selector scores (using a
-  strict stopping rule without lookahead on sampled requests so the target
-  output distribution stays exact), with `TALUS_DFLASH_MAX_DRAFTS=7` unlocking
-  full `B=8` solo blocks even under `--spec 7`.
+  calibration + long-run rate maximization across 16 verify-width slots (with
+  calibrated `VERIFY_ONE_MS[1..=16]`, `DRAFT_SOLO_B16_MS`, and fast `0.15`
+  running-rate EMA) selects the optimal verification width directly from
+  DFlash2's selector scores (using a strict stopping rule without lookahead on
+  sampled requests so the target output distribution stays exact), unlocking
+  full `B=8` blocks (`TALUS_DFLASH_MAX_DRAFTS=7`) and burst-gated `B=16`
+  windows (`TALUS_DFLASH_BURST_B16=1`, `TALUS_DFLASH_BURST_THRESH=6`).
 
 ### TTFT & Short-Prompt Serving Fast Paths (`q4_lite`)
 
@@ -409,22 +428,35 @@ short prompts, multi-turn continuations, and repeated/parallel prompt bursts:
   multi-`M` `blockIdx.y` tiling, and `kernel_bf16_narrow` for `N < 16`) using
   `BN=16/32` tiles and 1-step register prefetch to saturate all 40 CUs on
   `gfx1151`.
-- **Concurrency-aware `C <= 2` batched DFlash2
-  (`TALUS_HYBRID_BATCH_DFLASH_MAX_C=2`, default on in Hybrid mode)**: Routes
-  2-slot batches to batched DFlash2 with widened per-slot row caps and finer
-  `{3, 4, 5, max_room}` pad buckets while keeping `C >= 3` on batched MTP.
-  `BPREFILL` populates each slot's DFlash2 KV ring via race-free
-  `dflash::prefill_from_pf` before syncing `draft_kv`, and solo Hybrid prompts
-  skip unused token-by-token MTP prefill at all prompt lengths.
+- **Clean Hybrid batch routing (`TALUS_HYBRID_BATCH_DFLASH_MAX_C=0`, default
+  in Hybrid mode)**: Keeps all multi-slot batches (`C >= 2`) cleanly on batched
+  MTP (`rt-dec7`) without mid-wave drafter switches or graph recaptures as
+  slots admit and finish, while solo (`C = 1`) uses tiled DFlash2 `B=8/16`.
+  Setting `TALUS_HYBRID_BATCH_DFLASH_MAX_C=2` opts into 2-slot batched DFlash2
+  with widened per-slot caps and `{3, 4, 5, max_room}` pad buckets (using
+  `dflash::prefill_from_pf` in `BPREFILL`). Solo Hybrid prompts skip unused
+  token-by-token MTP prefill at all prompt lengths.
+- **RDNA 3.5 FP16-WMMA chunked GDN prefill (`TALUS_GDN_WMMA_CHUNK=1`, default
+  for `HV <= 40`)**: Replaces the scalar sequential GDN prefill scan on
+  `q4_lite` with a 64-token chunked WY-transform pipeline in
+  `src/prefill/kernels.cu` (`gdn_chunk_prep_fast_kernel` + 16-wave 1-block/head
+  `gdn_chunk_scan128_norm_wmma_kernel` with fused RMSNorm + SiLU(`z`) into
+  `y16`, zero VGPR spill).
 - **Verify-window decode kernel & PLE optimizations**: Pre-launches RAM/mmap
   PLE gathers before `cudaGraphLaunch` to eliminate host-wait stalls on layer 0,
-  uses zero-LDS wave32 BF16 GEMV (`TALUS_BF16_W32=1`), extends `R=1`
-  interleaved `Q6_K` LM-head dispatch (`IlQ6K`) to `5..8` columns
-  (`TALUS_MMVQ_IL_WIDE=1`), reduces `gdn_state_replay_kernel<32>` register
-  pressure (`kPrefG`) for concurrent DFlash2 overlap, and fuses GDN
-  `attn_qkv + attn_gate` and QSA `attn_q + attn_k + attn_v` through
-  `native_mmvq_w32_multi` (`TALUS_MMVQ_QKV_FUSE=1`, cutting 50 MMVQ launches
-  per verify window bit-exactly).
+  fuses `(256, 8)` MoE `route_topk` + `resident_plan` in LDS
+  (`TALUS_FUSE_ROUTE_PLAN=1`, `router_topk_plan_256k8_kernel`, eliminating 40
+  launches and 40 global `ids` round-trips per window), uses four-way unrolled `uint4` prefetch wave32 BF16 GEMV (`TALUS_BF16_W32=1`,
+  `TALUS_BF16_W32_FAST=1`, `bf16_f32_w32_fast_kernel`), batches all 30 GDN
+  commit layers into two launches under `STRATA_GDN_SPLIT=1`
+  (`TALUS_GDN_COMMIT_BATCH=1`, `gdn_step_commit_layers_kernel` +
+  `gdn_conv_commit_layers_kernel`), extends `R=1` interleaved `Q6_K` LM-head
+  dispatch (`IlQ6K`) to `5..8` columns (`TALUS_MMVQ_IL_WIDE=1`), reduces
+  `gdn_state_replay_kernel<32>` register pressure (`kPrefG`) for concurrent
+  DFlash2 overlap, and fuses GDN `attn_qkv + attn_gate` and QSA
+  `attn_q + attn_k + attn_v` through `native_mmvq_w32_multi`
+  (`TALUS_MMVQ_QKV_FUSE=1`, cutting 50 MMVQ launches per verify window
+  bit-exactly).
 - **2K MoE `BM=128` threshold (`src/prefill/moe_w16.cu`)**: Lowers the
   automatic `BM=128` switch from `mean >= 64` to `mean >= 32` routed rows per
   expert so 2K-token prompts avoid splitting hot experts into multiple `BM=64`
