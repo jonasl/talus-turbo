@@ -3358,10 +3358,10 @@ impl Q4DFlash {
             }
         } else {
             for (g, req) in reqs.iter().enumerate() {
-                let eff_min_p = if req.min_p > 0.0 {
-                    req.min_p
-                } else {
+                let eff_min_p = if self.batch_min_p > 0.0 {
                     self.batch_min_p
+                } else {
+                    req.min_p
                 };
                 let mut cnt = 0usize;
                 for (i, &sc) in all_scores[g].iter().enumerate().take(caps[g]) {
@@ -3560,8 +3560,9 @@ unsafe extern "C" fn cb_dflash_copy_session(src_mtp: *mut c_void, dst_mtp: *mut 
     copy_session(src_mtp, dst_mtp);
 }
 
-/// Handle `RustMtp::prefill`: inject tapped features from the preceding prefill chunk or verify window.
-pub unsafe fn prefill(
+/// Inject tapped features directly from the prefill buffer `pf_tap` (immune to concurrent
+/// `OverlapWorker` verify runs flipping `LAST_TAP_IS_VERIFY` during `BPREFILL`).
+pub unsafe fn prefill_from_pf(
     mtp_ptr: *mut c_void,
     n: i64,
     cell0: i64,
@@ -3577,34 +3578,53 @@ pub unsafe fn prefill(
     let mut df = mu
         .lock()
         .map_err(|_| "dflash: mutex poisoned".to_string())?;
-    let from_ver = LAST_TAP_IS_VERIFY.load(Ordering::Relaxed);
-    if from_ver {
-        let cnt = (n as i32).min(K_VER_TAP_CAP as i32);
-        if cnt > 0 {
-            df.inject_from(mtp_ptr as usize, false, 0, cnt, cell0, stream)?;
-        }
+    let first_needed = if prompt_len > 0 {
+        prompt_len - (df.window as i64) - 64
     } else {
-        // Skip chunks completely before DFlash2's sliding window (e.g. early 8K chunks of a 32K prompt).
-        let first_needed = if prompt_len > 0 {
-            prompt_len - (df.window as i64) - 64
-        } else {
-            0
-        };
-        if cell0 + n <= first_needed {
-            return Ok(true);
-        }
-        let keep = (n as usize).min(df.pf_tap_rows).min(K_PF_TAP_CAP);
-        let skip = (n as usize).saturating_sub(keep);
-        if keep > 0 {
-            df.inject_from(
-                mtp_ptr as usize,
-                true,
-                0,
-                keep as i32,
-                cell0 + skip as i64,
-                stream,
-            )?;
-        }
+        0
+    };
+    if cell0 + n <= first_needed {
+        return Ok(true);
+    }
+    let keep = (n as usize).min(df.pf_tap_rows).min(K_PF_TAP_CAP);
+    let skip = (n as usize).saturating_sub(keep);
+    if keep > 0 {
+        df.inject_from(
+            mtp_ptr as usize,
+            true,
+            0,
+            keep as i32,
+            cell0 + skip as i64,
+            stream,
+        )?;
+    }
+    Ok(true)
+}
+
+/// Handle `RustMtp::prefill`: inject tapped features from the preceding prefill chunk or verify window.
+pub unsafe fn prefill(
+    mtp_ptr: *mut c_void,
+    n: i64,
+    cell0: i64,
+    prompt_len: i64,
+    stream: *mut c_void,
+) -> Result<bool, String> {
+    if !is_active() {
+        return Ok(false);
+    }
+    let from_ver = LAST_TAP_IS_VERIFY.load(Ordering::Relaxed) && n <= K_VER_TAP_CAP as i64;
+    if !from_ver {
+        return prefill_from_pf(mtp_ptr, n, cell0, prompt_len, stream);
+    }
+    let Some(Some(mu)) = GLOBAL_DF.get() else {
+        return Ok(false);
+    };
+    let mut df = mu
+        .lock()
+        .map_err(|_| "dflash: mutex poisoned".to_string())?;
+    let cnt = (n as i32).min(K_VER_TAP_CAP as i32);
+    if cnt > 0 {
+        df.inject_from(mtp_ptr as usize, false, 0, cnt, cell0, stream)?;
     }
     Ok(true)
 }

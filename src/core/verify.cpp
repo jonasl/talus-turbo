@@ -1382,7 +1382,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
                             return false;
                     }
                 }
-                if (!qkv_on_npu) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                static const bool qkv_fuse = [] {
+                    const char* v = std::getenv("TALUS_MMVQ_QKV_FUSE");
+                    return v == nullptr || v[0] != '0';
+                }();
+                bool z_fused = false;
+                if (!qkv_on_npu) {
+                    if (qkv_fuse && !br && !prof_on_ && wqkv->native_type == wg->native_type &&
+                        !(g_mmvq_il() && (strata::kernels::native_mmvq_il_supported(wqkv->native_type, n, (int) C) ||
+                                          strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV)))) {
+                        const void* ws[2] = {wqkv->native_data, wg->native_data};
+                        float* ys[2] = {qkv + (size_t) tb * C, z_ + (size_t) tb * ZV};
+                        const int nos[2] = {(int) C, (int) ZV};
+                        z_fused = native_mmvq_w32_multi(wqkv->native_type, 2, ws, ys, nos, xq_, (int) N, n, cs);
+                    }
+                    if (!z_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                }
                 if (qkv_on_npu && !g_small_npu_ops.finish_small_proj(cs, qkv + (size_t) tb * C, (uint32_t) C)) {
                     err = "verify: NPU FinishSmallProj failed on attn_qkv";
                     return false;
@@ -1423,7 +1438,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                              n, cs);
                 stamp(l, 4, grp);
-                mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 stamp(l, 5, grp);
                 }
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
@@ -1525,8 +1540,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
                 else for (int t = tb; t < te; ++t)
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                static const bool qsa_qkv_fuse = [] {
+                    const char* v = std::getenv("TALUS_MMVQ_QKV_FUSE");
+                    return v == nullptr || v[0] != '0';
+                }();
+                bool q_fused = false;
+                if (qsa_qkv_fuse && !qbr && !q_on_npu && !prof_on_ && wq->native_type == wk->native_type &&
+                    wk->native_type == wv->native_type &&
+                    !(g_mmvq_il() && (strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD)) ||
+                                      strata::kernels::native_mmvq_il_supported(wk->native_type, n, (int) (NKV * HD))))) {
+                    const void* ws[3] = {wq->native_data, wk->native_data, wv->native_data};
+                    float* ys[3] = {qfull_ + tb * NH * 2 * HD, kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD};
+                    const int nos[3] = {(int) (NH * 2 * HD), (int) (NKV * HD), (int) (NKV * HD)};
+                    q_fused = native_mmvq_w32_multi(wq->native_type, 3, ws, ys, nos, xq_, (int) N, n, cs);
+                }
+                if (!q_fused) {
+                    mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                    mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                }
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
@@ -1661,7 +1692,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
                         err = "verify: NPU FinishSmallProj failed on attn_q";
                         return false;
                     }
-                } else {
+                } else if (!q_fused) {
                     mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
                 }
                 if (qb) {

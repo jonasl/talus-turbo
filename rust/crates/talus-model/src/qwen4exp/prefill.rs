@@ -5778,6 +5778,9 @@ unsafe fn draft_kv(
         }
         b0 += b_rows;
     }
+    if crate::qwen4exp::dflash::is_active() {
+        let _ = crate::qwen4exp::dflash::prefill_from_pf(mtp, n, cell0, 0, cs)?;
+    }
     if (f.stream_sync)(cs) == 0 {
         let mut b = [0 as c_char; 256];
         (f.peek_error)(b.as_mut_ptr(), b.len());
