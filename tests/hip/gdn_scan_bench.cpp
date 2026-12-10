@@ -11,6 +11,7 @@
 // model's ranges (unit q/k rows, log-decay gates in [-2, 0), beta in [0, 1)).  Exit 1 on any bitwise failure of a
 // variant < 9.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -26,7 +27,10 @@
 #include <vector>
 
 namespace {
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+constexpr int S = strata::core::kCompiledGeometry.ssm_state_size,
+              HK = strata::core::kCompiledGeometry.ssm_k_heads,
+              HV = strata::core::kCompiledGeometry.ssm_v_heads,
+              C = strata::core::kCompiledGeometry.ssm_conv_channels;
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
