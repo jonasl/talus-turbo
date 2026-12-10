@@ -258,7 +258,7 @@ CLI flags on `talus-cli`:
 | --- | --- | --- |
 | `--mtp <rt-dir>` | **MTP only** | Autoregressive in-file `blk.40` MTP layer (quantized via `tools/mtp_qwen4_rt.py`), using `--mtp-draft-vocab` (e.g. `data/draft_vocab_en.bin`) and `--mtp-q4 proj`. |
 | `--dflash <file.gguf>` (or `--dflash-gguf`) | **DFlash2 only** | Standalone 5-layer block-diffusion DFlash2 drafter without loading MTP weights or MTP K/V rings (`MtpDrafter::load_dflash_stub`), saving roughly 5 GiB of VRAM in `--batch 8` configs and auto-defaulting `--spec 8` if omitted. |
-| `--mtp <rt-dir> --dflash <file.gguf>` | **Hybrid (`--drafter auto`)** | Loads both drafters and routes each regime automatically: all solo requests (both greedy and sampled, up to `TALUS_HYBRID_DFLASH_MAX_DEPTH`) and low-concurrency multi-slot batches (`C <= TALUS_HYBRID_BATCH_DFLASH_MAX_C`, default `2`) use DFlash2, while higher-concurrency batches (`C >= 3`) use low-latency batched MTP. On solo prompts `>= 1024` tokens, unused solo MTP prefill and layer-39 MoE FFN are skipped. |
+| `--mtp <rt-dir> --dflash <file.gguf>` | **Hybrid (`--drafter auto`)** | Loads both drafters and routes each regime automatically: all solo requests (both greedy and sampled, up to `TALUS_HYBRID_DFLASH_MAX_DEPTH`) and low-concurrency multi-slot batches (`C <= TALUS_HYBRID_BATCH_DFLASH_MAX_C`, default `2`) use DFlash2, while higher-concurrency batches (`C >= 3`) use low-latency batched MTP. Solo Hybrid prompts skip unused token-by-token MTP prefill and skip layer-39 MoE FFN once prompts reach `1024` tokens, while `BPREFILL` injects DFlash2 KV rings via `dflash::prefill_from_pf`. |
 
 Overrides:
 - `--drafter auto|mtp|dflash` (or `STRATA_DRAFTER=auto|mtp|dflash`) forces a
@@ -276,6 +276,19 @@ Overrides:
   `TALUS_HYBRID_BATCH_DFLASH=0/1` remains accepted as a fallback.
 - `TALUS_Q4_DFLASH=<file.gguf>` remains accepted as an environment fallback
   when `--dflash` is omitted.
+- `TALUS_DFLASH_MAX_DRAFTS` (default `7` for solo DFlash2, capped by the
+  drafter block size minus one) controls the solo draft ceiling so solo
+  DFlash2 can propose full `B=8` blocks even under `--spec 7`.
+- `TALUS_BF16_W32=0` (default `1` on HIP) disables the zero-LDS wave32 BF16
+  GEMV kernel for `1..8` verify rows; `TALUS_MMVQ_IL_WIDE=0` (default `1`)
+  disables `R=1` interleaved `Q6_K` LM-head dispatch for `5..8` columns;
+  `TALUS_MMVQ_QKV_FUSE=0` (default `1`) disables `native_mmvq_w32_multi`
+  fusion of GDN `attn_qkv`/`attn_gate` and QSA `attn_q`/`attn_k`/`attn_v`.
+- `TALUS_KV_GROW_RETAIN_CHUNKS` (default `16`, `0` disables) bounds how many
+  freed `--kv-grow` VRAM chunks stay mapped warm across shrink/grow cycles
+  before idle eviction flushes them; `TALUS_CONV_DIRECT_COPY=1` (default `0`)
+  bypasses the 16 MiB parallel-staged pinned copy path in conversation
+  snapshot transfers.
 
 ### Where to Get a Trunk-Matched DFlash2 Checkpoint
 
