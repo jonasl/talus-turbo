@@ -389,13 +389,15 @@ impl Dflash2Policy {
     const SAMPLED_PRIOR: [f64; 14] = [
         0.03, 0.03, 0.03, 0.08, 0.18, 0.27, 0.30, 0.34, 0.34, 0.34, 0.45, 0.55, 0.65, 0.79,
     ];
-    // Solo verify window ms for 1..=16 rows on gfx1151 UD-Q4_K_XL (post PLE pre-launch, bf16_w32, IlQ6K wide, QKV fuse).
+    // Solo verify window ms for 1..=16 rows on gfx1151 UD-Q4_K_XL (1..=8 calibrated without trace
+    // overhead; 9..=16 reflect the measured step at T=8->9 where verify_wide splits row-wise
+    // kernels across two <=8-row launches, plus ~2.1 ms/row slope).
     const VERIFY_ONE_MS: [f64; 17] = [
-        0.0, 18.8, 21.5, 23.3, 25.1, 27.1, 28.7, 30.5, 32.5, 34.7, 36.8, 38.9, 41.0, 43.1, 45.2,
-        47.3, 49.5,
+        0.0, 18.8, 21.5, 23.3, 25.1, 27.1, 28.7, 30.5, 32.5, 35.0, 36.9, 39.0, 41.2, 43.3, 45.6,
+        47.8, 49.8,
     ];
     const DRAFT_SOLO_MS: f64 = 1.9;
-    const DRAFT_SOLO_B16_MS: f64 = 2.6;
+    const DRAFT_SOLO_B16_MS: f64 = 2.1;
     const DRAFT_PER_SESSION_MS: f64 = 0.55;
     // Multi-session base verify ms (sessions 1..=8, 1 row/session) and per-extra-row slope.
     const VERIFY_BASE_MS: [f64; 9] = [0.0, 18.0, 26.5, 30.2, 36.8, 43.4, 48.5, 53.5, 54.1];
@@ -1288,11 +1290,11 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
     let burst_b16_mode = std::env::var("TALUS_DFLASH_BURST_B16")
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(0);
+        .unwrap_or(1);
     let burst_b16_thresh = std::env::var("TALUS_DFLASH_BURST_THRESH")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(4);
+        .unwrap_or(6);
     let burst_stats = std::env::var("TALUS_DFLASH_BURST_STATS")
         .map(|s| s.trim() != "0")
         .unwrap_or(false);

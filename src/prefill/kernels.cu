@@ -3917,11 +3917,13 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
     }
     if (variant == 1) {
         if (T > 0) {
-            static const bool wmma_chunk = [] {
+            static const int wmma_chunk = [] {
                 const char* v = std::getenv("TALUS_GDN_WMMA_CHUNK");
-                return v != nullptr && std::atoi(v) != 0;
+                if (v != nullptr) return std::atoi(v);
+                // Default on for HV <= 40 (q4_lite HV=32: 1 block/CU fused scan128+norm beats dpp2c+norm by ~26%).
+                return (HV <= 40) ? 1 : 0;
             }();
-            if (wmma_chunk && T >= kGdnWmmaMin) {
+            if (wmma_chunk != 0 && T >= kGdnWmmaMin) {
                 if constexpr (HV <= 40) {
                     if (gdn_rec_wmma128_norm_chunked(state, h, gate, beta, z, gamma, eps, y16, T,
                                                      (cudaStream_t) stream, ld16) == cudaSuccess) {

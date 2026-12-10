@@ -3732,6 +3732,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                 let t = 1 + n as i32;
                 (t, t, true, m.len as i32, 0, 0)
             } else if let Some(ref mut spec) = state.spec {
+                let room = (info.max_context - p).min(info.spec as i64) as i32;
                 plan_window_rust(
                     spec,
                     first_window,
@@ -3739,7 +3740,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                     initial_t,
                     eff_mtp_max_t,
                     sfx_spec,
-                    sfx_spec,
+                    room,
                     info.lookup_chain > 0,
                     parsed.spec_min_p,
                     chain_fixed,
