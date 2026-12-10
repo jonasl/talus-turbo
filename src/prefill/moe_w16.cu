@@ -1286,7 +1286,7 @@ bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64
     // routed rows per work item: the tune row's, or (0) by the mean rows per expert - 128 from 64 rows per expert
     static const int env_bm = [] { const char* v = std::getenv("STRATA_PF_W16_BM"); return v ? std::atoi(v) : -1; }();
     const int64_t mean = n / std::max(1, n_expert);
-    auto pick = [&](int t) { const int v = env_bm >= 0 ? env_bm : t; return v == 64 ? 64 : v == 128 ? 128 : (mean >= 64 ? 128 : 64); };
+    auto pick = [&](int t) { const int v = env_bm >= 0 ? env_bm : t; return v == 64 ? 64 : v == 128 ? 128 : (mean >= 32 ? 128 : 64); };
     static const int env_gu = [] { const char* v = std::getenv("STRATA_PF_W16_BM_GU"); return v ? std::atoi(v) : -1; }();
     const int bm_gu = env_gu > 0 ? (env_gu == 128 ? 128 : 64) : pick(tu.pf_w16_bm_gu), bm_d = pick(tu.pf_w16_bm_d);
     // blocks per CU of a persistent grid (by the item rows), or (0: gfx1151's for 128-row items) a block per work item:

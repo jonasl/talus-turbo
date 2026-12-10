@@ -388,8 +388,8 @@ impl Dflash2Policy {
     const SAMPLED_PRIOR: [f64; 14] = [
         0.03, 0.03, 0.03, 0.08, 0.18, 0.27, 0.30, 0.34, 0.34, 0.34, 0.45, 0.55, 0.65, 0.79,
     ];
-    // Solo verify window ms for 1..=8 rows on gfx1151 UD-Q4_K_XL (measured via TALUS_FN_SPEC_TRACE).
-    const VERIFY_ONE_MS: [f64; 9] = [0.0, 19.4, 22.3, 24.2, 26.2, 28.9, 30.6, 33.3, 35.5];
+    // Solo verify window ms for 1..=8 rows on gfx1151 UD-Q4_K_XL (post PLE pre-launch, bf16_w32, IlQ6K wide, QKV fuse).
+    const VERIFY_ONE_MS: [f64; 9] = [0.0, 18.8, 21.5, 23.3, 25.1, 27.1, 28.7, 30.5, 32.5];
     const DRAFT_SOLO_MS: f64 = 1.9;
     const DRAFT_PER_SESSION_MS: f64 = 0.55;
     // Multi-session base verify ms (sessions 1..=8, 1 row/session) and per-extra-row slope.
@@ -461,7 +461,7 @@ impl Dflash2Policy {
         }
         let step_ms = Self::verify_cost_solo(n + 1, depth) + Self::DRAFT_SOLO_MS;
         let obs_rate = ((acc + 1) as f64) / step_ms;
-        self.rate_tok_per_ms = 0.95 * self.rate_tok_per_ms + 0.05 * obs_rate;
+        self.rate_tok_per_ms = 0.85 * self.rate_tok_per_ms + 0.15 * obs_rate;
         self.last_n = 0;
     }
 
