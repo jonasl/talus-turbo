@@ -2083,6 +2083,485 @@ mod ended_report_tests {
 
 /// A longer `<function=...` with no `>` is not a tool's name.
 const MAX_TOOL_NAME: usize = 256;
+/// Maximum byte length of a DSML tag (`< | | | DSML | | | invoke name="...">`).
+const MAX_DSML_TAG_LEN: usize = 512;
+/// Maximum byte length of a DSML opener prefix held while waiting for its tag name/close.
+const MAX_DSML_PREFIX_LEN: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DsmlTagParse<'a> {
+    Complete {
+        is_close: bool,
+        name: &'a str,
+        attrs: &'a str,
+        end: usize,
+    },
+    Incomplete {
+        is_close: bool,
+        name_prefix: Option<&'a str>,
+    },
+    NotDsml,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DsmlOpen {
+    open_text: String,
+    close_tag: &'static str,
+    bare_invoke: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CallKind {
+    Xml,
+    Bare,
+    Dsml(DsmlOpen),
+}
+
+fn is_dsml_pipe(c: char) -> bool {
+    c == '|' || c == '\u{ff5c}'
+}
+
+fn is_dsml_space(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+fn parse_dsml_tag(s: &str) -> DsmlTagParse<'_> {
+    if !s.starts_with('<') {
+        return DsmlTagParse::NotDsml;
+    }
+    let mut pos = 1;
+    let is_close = if s[pos..].starts_with('/') {
+        pos += 1;
+        true
+    } else {
+        false
+    };
+    while let Some(c) = s[pos..].chars().next() {
+        if is_dsml_space(c) {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut pipes_before = 0usize;
+    while let Some(c) = s[pos..].chars().next() {
+        if is_dsml_pipe(c) {
+            pipes_before += 1;
+            pos += c.len_utf8();
+        } else if is_dsml_space(c) {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if pos == s.len() {
+        return if s.len() <= MAX_DSML_PREFIX_LEN {
+            DsmlTagParse::Incomplete {
+                is_close,
+                name_prefix: None,
+            }
+        } else {
+            DsmlTagParse::NotDsml
+        };
+    }
+    if pipes_before == 0 {
+        return DsmlTagParse::NotDsml;
+    }
+    let rem = &s[pos..];
+    if rem.len() < 4 {
+        return if "DSML".starts_with(rem) && s.len() <= MAX_DSML_PREFIX_LEN {
+            DsmlTagParse::Incomplete {
+                is_close,
+                name_prefix: None,
+            }
+        } else {
+            DsmlTagParse::NotDsml
+        };
+    }
+    if !rem.starts_with("DSML") {
+        return DsmlTagParse::NotDsml;
+    }
+    pos += 4;
+    let mut pipes_after = 0usize;
+    while let Some(c) = s[pos..].chars().next() {
+        if is_dsml_pipe(c) {
+            pipes_after += 1;
+            pos += c.len_utf8();
+        } else if is_dsml_space(c) {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if pos == s.len() {
+        return if s.len() <= MAX_DSML_PREFIX_LEN {
+            DsmlTagParse::Incomplete {
+                is_close,
+                name_prefix: None,
+            }
+        } else {
+            DsmlTagParse::NotDsml
+        };
+    }
+    if pipes_after == 0 {
+        return DsmlTagParse::NotDsml;
+    }
+    let name_start = pos;
+    while let Some(c) = s[pos..].chars().next() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    let name = &s[name_start..pos];
+    if name.is_empty() {
+        return DsmlTagParse::NotDsml;
+    }
+    if pos == s.len() {
+        return if s.len() <= MAX_DSML_PREFIX_LEN {
+            DsmlTagParse::Incomplete {
+                is_close,
+                name_prefix: Some(name),
+            }
+        } else {
+            DsmlTagParse::NotDsml
+        };
+    }
+    let next_c = s[pos..].chars().next().unwrap();
+    if next_c == '>' {
+        return DsmlTagParse::Complete {
+            is_close,
+            name,
+            attrs: "",
+            end: pos + 1,
+        };
+    }
+    if !next_c.is_ascii_whitespace() {
+        return DsmlTagParse::NotDsml;
+    }
+    let attrs_start = pos;
+    let limit = s.len().min(MAX_DSML_TAG_LEN);
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (rel, c) in s[pos..limit].char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == '>' {
+            let end = pos + rel + 1;
+            return DsmlTagParse::Complete {
+                is_close,
+                name,
+                attrs: &s[attrs_start..pos + rel],
+                end,
+            };
+        } else if c == '<' {
+            return DsmlTagParse::NotDsml;
+        }
+    }
+    if s.len() < MAX_DSML_TAG_LEN {
+        DsmlTagParse::Incomplete {
+            is_close,
+            name_prefix: Some(name),
+        }
+    } else {
+        DsmlTagParse::NotDsml
+    }
+}
+
+fn dsml_partial_suffix_len(buf: &str) -> usize {
+    let Some(pos) = buf.rfind('<') else {
+        return 0;
+    };
+    if buf.len() - pos > MAX_DSML_TAG_LEN {
+        return 0;
+    }
+    match parse_dsml_tag(&buf[pos..]) {
+        DsmlTagParse::Incomplete {
+            is_close: false,
+            name_prefix,
+        } => {
+            if let Some(np) = name_prefix {
+                if !("tool_calls".starts_with(np)
+                    || "function_calls".starts_with(np)
+                    || "invoke".starts_with(np))
+                {
+                    return 0;
+                }
+            }
+            buf.len() - pos
+        }
+        _ => 0,
+    }
+}
+
+fn parse_dsml_attr(attrs: &str, target: &str) -> Option<String> {
+    let mut s = attrs.trim_start();
+    while !s.is_empty() {
+        let eq = s.find('=')?;
+        let key_part = s[..eq].trim();
+        let key = key_part.split_whitespace().last().unwrap_or("");
+        let after_eq = s[eq + 1..].trim_start();
+        let (val, rest) =
+            if let Some(q) = after_eq.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                let inner = &after_eq[q.len_utf8()..];
+                let mut end = None;
+                let mut escaped = false;
+                for (idx, ch) in inner.char_indices() {
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if ch == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if ch == q {
+                        end = Some(idx);
+                        break;
+                    }
+                }
+                let end_idx = end?;
+                let raw = &inner[..end_idx];
+                let unescaped = if raw.contains('\\') {
+                    raw.replace("\\\"", "\"")
+                        .replace("\\'", "'")
+                        .replace("\\\\", "\\")
+                } else {
+                    raw.to_string()
+                };
+                (unescaped, &inner[end_idx + q.len_utf8()..])
+            } else {
+                let end_idx = after_eq.find(char::is_whitespace).unwrap_or(after_eq.len());
+                (after_eq[..end_idx].to_string(), &after_eq[end_idx..])
+            };
+        if key == target {
+            return Some(val);
+        }
+        s = rest.trim_start();
+    }
+    None
+}
+
+struct DsmlTagHit<'a> {
+    start: usize,
+    end: usize,
+    is_close: bool,
+    name: &'a str,
+    attrs: &'a str,
+}
+
+fn find_next_dsml_tag(s: &str, mut from: usize) -> Option<DsmlTagHit<'_>> {
+    while let Some(rel) = s[from..].find('<') {
+        let pos = from + rel;
+        match parse_dsml_tag(&s[pos..]) {
+            DsmlTagParse::Complete {
+                is_close,
+                name,
+                attrs,
+                end,
+            } => {
+                return Some(DsmlTagHit {
+                    start: pos,
+                    end: pos + end,
+                    is_close,
+                    name,
+                    attrs,
+                });
+            }
+            _ => {
+                from = pos + 1;
+            }
+        }
+    }
+    None
+}
+
+fn find_dsml_close_resuming(
+    buf: &str,
+    close_tag: &str,
+    from: &mut usize,
+) -> Option<(usize, usize)> {
+    while let Some(rel) = buf[*from..].find('<') {
+        let pos = *from + rel;
+        match parse_dsml_tag(&buf[pos..]) {
+            DsmlTagParse::Complete {
+                is_close: true,
+                name,
+                end,
+                ..
+            } if name == close_tag
+                || (matches!(close_tag, "tool_calls" | "function_calls")
+                    && matches!(name, "tool_calls" | "function_calls")) =>
+            {
+                *from = pos + end;
+                return Some((pos, pos + end));
+            }
+            DsmlTagParse::Incomplete { .. } => {
+                *from = pos;
+                return None;
+            }
+            _ => {
+                *from = pos + 1;
+            }
+        }
+    }
+    *from = buf.len();
+    None
+}
+
+fn strip_single_edge_newline(mut raw: &str) -> &str {
+    if let Some(s) = raw.strip_prefix("\r\n") {
+        raw = s;
+    } else if let Some(s) = raw.strip_prefix('\n') {
+        raw = s;
+    }
+    if let Some(s) = raw.strip_suffix("\r\n") {
+        raw = s;
+    } else if let Some(s) = raw.strip_suffix('\n') {
+        raw = s;
+    }
+    raw
+}
+
+fn parse_dsml_invoke_params(
+    invoke_body: &str,
+    fn_name: &str,
+    schemas: Option<&[JsonValue]>,
+) -> (JsonValue, bool) {
+    let props = schemas.and_then(|ts| {
+        ts.iter()
+            .find(|t| t.get_str("name") == Some(fn_name))
+            .and_then(|t| t.get("parameters"))
+            .and_then(|p| p.get("properties"))
+    });
+    let mut args = ArgsBuilder::default();
+    let mut had_param = false;
+    let mut cursor = 0usize;
+    while let Some(tag) = find_next_dsml_tag(invoke_body, cursor) {
+        if tag.is_close || tag.name != "parameter" {
+            cursor = tag.end;
+            continue;
+        }
+        had_param = true;
+        let Some(key) = parse_dsml_attr(tag.attrs, "name").filter(|k| !k.is_empty()) else {
+            cursor = tag.end;
+            continue;
+        };
+        let mut val_scan = tag.end;
+        let (val_end, next_cursor) = loop {
+            match find_next_dsml_tag(invoke_body, val_scan) {
+                Some(t) if t.is_close && t.name == "parameter" => break (t.start, t.end),
+                Some(t) if !t.is_close && t.name == "parameter" => break (t.start, t.start),
+                Some(t) => {
+                    val_scan = t.end;
+                }
+                None => break (invoke_body.len(), invoke_body.len()),
+            }
+        };
+        let raw_val = strip_single_edge_newline(&invoke_body[tag.end..val_end]);
+        let prop_schema = props.and_then(|p| p.get(&key));
+        args.insert(key, coerce_param_value(raw_val, prop_schema));
+        cursor = next_cursor;
+    }
+    (args.finish(), had_param)
+}
+
+fn parse_dsml_tool_calls(
+    body: &str,
+    schemas: Option<&[JsonValue]>,
+    truncated: bool,
+    bare_invoke: Option<&str>,
+) -> Vec<ToolCall> {
+    if let Some(fn_name) = bare_invoke {
+        if !truncated || !is_valid_tool_ident(fn_name) {
+            return Vec::new();
+        }
+        let (arguments, had_param) = parse_dsml_invoke_params(body, fn_name, schemas);
+        if !had_param && !body.trim().is_empty() {
+            return Vec::new();
+        }
+        return vec![ToolCall {
+            id: format!("call_{}", next_hex_id(24)),
+            name: fn_name.to_string(),
+            arguments,
+        }];
+    }
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(tag) = find_next_dsml_tag(body, cursor) {
+        if tag.is_close || tag.name != "invoke" {
+            cursor = tag.end;
+            continue;
+        }
+        let Some(fn_name) = parse_dsml_attr(tag.attrs, "name").filter(|n| is_valid_tool_ident(n))
+        else {
+            cursor = tag.end;
+            continue;
+        };
+        let mut scan = tag.end;
+        let mut found_end = None;
+        while let Some(t) = find_next_dsml_tag(body, scan) {
+            if t.is_close && t.name == "invoke" {
+                found_end = Some((t.start, t.end, true));
+                break;
+            }
+            if !t.is_close && t.name == "invoke" {
+                found_end = Some((t.start, t.start, false));
+                break;
+            }
+            scan = t.end;
+        }
+        let (invoke_end, next_cursor, invoke_closed) = match found_end {
+            Some(v) => v,
+            None => (body.len(), body.len(), false),
+        };
+        let invoke_body = &body[tag.end..invoke_end];
+        if !invoke_closed && !truncated {
+            cursor = next_cursor;
+            continue;
+        }
+        let (arguments, had_param) = parse_dsml_invoke_params(invoke_body, &fn_name, schemas);
+        if !invoke_closed && !had_param && !invoke_body.trim().is_empty() {
+            cursor = next_cursor;
+            continue;
+        }
+        out.push(ToolCall {
+            id: format!("call_{}", next_hex_id(24)),
+            name: fn_name,
+            arguments,
+        });
+        cursor = next_cursor;
+    }
+    out
+}
+
+/// Whether `text` ends with a DSML closing tag (`</ | | | DSML | | | tool_calls>`, `</｜DSML｜invoke>`, ...).
+pub fn ends_with_dsml_close(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    let Some(lt) = trimmed.rfind('<') else {
+        return false;
+    };
+    matches!(
+        parse_dsml_tag(&trimmed[lt..]),
+        DsmlTagParse::Complete {
+            is_close: true,
+            end,
+            ..
+        } if lt + end == trimmed.len()
+    )
+}
 
 /// Incremental streaming parser for `<think>...</think>` and `<tool_call>...</tool_call>`.
 pub struct OutputParser {
@@ -2095,8 +2574,8 @@ pub struct OutputParser {
     recover: bool,
     /// `reasoning_recovery`: a whole tool call left inside an unclosed `<think>` on a natural stop is the call.
     reasoning_rescue: bool,
-    /// The call being read opened without `<tool_call>`.
-    bare: bool,
+    /// How the open call in `buf` was opened (`<tool_call>`, bare `<function=`, or DSML).
+    call_kind: CallKind,
     /// Calls only for tools the request declared.
     strict: bool,
     /// `tool_call_recovery_tight`: a bare `<function=` opens a call only at the start of a line and outside code, a
@@ -2129,6 +2608,17 @@ struct CallScan {
     /// No newline follows that `</function>` before this offset.
     newline_from: usize,
     newline: bool,
+    /// No DSML block closer starts before this offset.
+    dsml_close_from: usize,
+    /// No `</...DSML...invoke>` starts before this offset (used when outer `</...DSML...tool_calls>` is missing).
+    dsml_invoke_close_from: usize,
+    /// Byte offset right after the latest `</...DSML...invoke>`, once seen.
+    dsml_invoke_close_end: Option<usize>,
+    /// What follows that `</...DSML...invoke>` is whitespace up to this offset.
+    dsml_rest_from: usize,
+    /// No newline follows that `</...DSML...invoke>` before this offset.
+    dsml_newline_from: usize,
+    dsml_newline: bool,
 }
 
 /// First `tag` at or after `*from`; moves `*from` to where the next search has to start. A tag split between pieces is
@@ -2165,7 +2655,7 @@ impl OutputParser {
             has_tools,
             recover,
             reasoning_rescue: recover,
-            bare: false,
+            call_kind: CallKind::Xml,
             strict: strict_tool_names,
             tight: false,
             token_aware: false,
@@ -2176,6 +2666,148 @@ impl OutputParser {
             recovered_from_reasoning: false,
             scan: CallScan::default(),
         }
+    }
+
+    fn recovered_dsml_end(&mut self) -> Option<usize> {
+        let s = &mut self.scan;
+        loop {
+            let close_end = match s.dsml_invoke_close_end {
+                Some(e) => e,
+                None => {
+                    let mut found = None;
+                    while let Some(rel) = self.buf[s.dsml_invoke_close_from..].find('<') {
+                        let pos = s.dsml_invoke_close_from + rel;
+                        match parse_dsml_tag(&self.buf[pos..]) {
+                            DsmlTagParse::Complete {
+                                is_close: true,
+                                name: "invoke",
+                                end,
+                                ..
+                            } => {
+                                let ce = pos + end;
+                                s.dsml_invoke_close_from = ce;
+                                s.dsml_invoke_close_end = Some(ce);
+                                s.dsml_rest_from = ce;
+                                s.dsml_newline_from = ce;
+                                s.dsml_newline = false;
+                                found = Some(ce);
+                                break;
+                            }
+                            DsmlTagParse::Incomplete { .. } => {
+                                s.dsml_invoke_close_from = pos;
+                                return None;
+                            }
+                            _ => {
+                                s.dsml_invoke_close_from = pos + 1;
+                            }
+                        }
+                    }
+                    match found {
+                        Some(ce) => ce,
+                        None => {
+                            s.dsml_invoke_close_from = self.buf.len();
+                            return None;
+                        }
+                    }
+                }
+            };
+            let rest = self.buf[s.dsml_rest_from..].trim_start();
+            s.dsml_rest_from = self.buf.len() - rest.len();
+            if !s.dsml_newline {
+                s.dsml_newline = self.buf.as_bytes()[s.dsml_newline_from..].contains(&b'\n');
+                s.dsml_newline_from = self.buf.len();
+            }
+            if rest.is_empty() {
+                return None;
+            }
+            if rest.starts_with('<') {
+                match parse_dsml_tag(rest) {
+                    DsmlTagParse::Incomplete { .. } => return None,
+                    DsmlTagParse::Complete {
+                        is_close: false,
+                        name: "invoke",
+                        end,
+                        ..
+                    } => {
+                        s.dsml_invoke_close_end = None;
+                        s.dsml_invoke_close_from = (self.buf.len() - rest.len()) + end;
+                        continue;
+                    }
+                    DsmlTagParse::Complete {
+                        is_close: true,
+                        name: "tool_calls" | "function_calls",
+                        ..
+                    } => return None,
+                    _ => {}
+                }
+            }
+            return s.dsml_newline.then_some(close_end);
+        }
+    }
+
+    fn dsml_opener_with_code(&self, allow_in_code: bool) -> Option<(usize, usize, DsmlOpen)> {
+        let mut code = self.code;
+        let mut from = 0;
+        let mut seen = 0;
+        while let Some(rel) = self.buf[from..].find('<') {
+            let pos = from + rel;
+            if let DsmlTagParse::Complete {
+                is_close: false,
+                name,
+                attrs,
+                end,
+            } = parse_dsml_tag(&self.buf[pos..])
+            {
+                let candidate = match name {
+                    "tool_calls" => Some(DsmlOpen {
+                        open_text: self.buf[pos..pos + end].to_string(),
+                        close_tag: "tool_calls",
+                        bare_invoke: None,
+                    }),
+                    "function_calls" => Some(DsmlOpen {
+                        open_text: self.buf[pos..pos + end].to_string(),
+                        close_tag: "function_calls",
+                        bare_invoke: None,
+                    }),
+                    "invoke" => {
+                        if let Some(fn_name) =
+                            parse_dsml_attr(attrs, "name").filter(|n| is_valid_tool_ident(n))
+                        {
+                            let declared = !self.strict
+                                || self.tools.as_deref().is_some_and(|t| {
+                                    t.iter()
+                                        .any(|d| d.get_str("name") == Some(fn_name.as_str()))
+                                });
+                            if declared {
+                                Some(DsmlOpen {
+                                    open_text: self.buf[pos..pos + end].to_string(),
+                                    close_tag: "invoke",
+                                    bare_invoke: Some(fn_name),
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(open) = candidate {
+                    if !allow_in_code {
+                        code.push(&self.buf[seen..pos]);
+                        seen = pos;
+                        if code.in_code() {
+                            from = pos + end;
+                            continue;
+                        }
+                    }
+                    return Some((pos, pos + end, open));
+                }
+            }
+            from = pos + 1;
+        }
+        None
     }
 
     /// Does the `</function>` of the open call end it, without its `</tool_call>`? Returns where it ends.
@@ -2348,19 +2980,51 @@ impl OutputParser {
                 self.state = ParserState::Content;
             }
             ParserState::ReasoningCall => {
-                if self.recover
-                    && self.buf.contains(FUNC_CLOSE)
-                    && parse_tool_call(&self.buf, self.tools.as_deref()).is_some()
-                {
-                    // Leave a valid call open for its </tool_call> or finish_with_reason.
-                    return out;
-                }
-                let raw_call = std::mem::take(&mut self.buf);
-                self.scan = CallScan::default();
-                let open = if self.bare { "" } else { TOOL_OPEN };
-                let text = format!("{open}{raw_call}");
-                if !text.is_empty() {
-                    out.push(Event::reasoning(text));
+                match &self.call_kind {
+                    CallKind::Dsml(dsml) => {
+                        let dsml = dsml.clone();
+                        let mut dummy = 0usize;
+                        let has_close =
+                            find_dsml_close_resuming(&self.buf, dsml.close_tag, &mut dummy)
+                                .is_some();
+                        if self.recover
+                            && has_close
+                            && !parse_dsml_tool_calls(
+                                &self.buf,
+                                self.tools.as_deref(),
+                                false,
+                                dsml.bare_invoke.as_deref(),
+                            )
+                            .is_empty()
+                        {
+                            return out;
+                        }
+                        let raw_call = std::mem::take(&mut self.buf);
+                        self.scan = CallScan::default();
+                        self.call_kind = CallKind::Xml;
+                        let text = format!("{}{}", dsml.open_text, raw_call);
+                        if !text.is_empty() {
+                            out.push(Event::reasoning(text));
+                        }
+                    }
+                    CallKind::Xml | CallKind::Bare => {
+                        if self.recover
+                            && self.buf.contains(FUNC_CLOSE)
+                            && parse_tool_call(&self.buf, self.tools.as_deref()).is_some()
+                        {
+                            // Leave a valid call open for its </tool_call> or finish_with_reason.
+                            return out;
+                        }
+                        let raw_call = std::mem::take(&mut self.buf);
+                        self.scan = CallScan::default();
+                        let is_bare = matches!(self.call_kind, CallKind::Bare);
+                        self.call_kind = CallKind::Xml;
+                        let open = if is_bare { "" } else { TOOL_OPEN };
+                        let text = format!("{open}{raw_call}");
+                        if !text.is_empty() {
+                            out.push(Event::reasoning(text));
+                        }
+                    }
                 }
                 self.code = CodeSpans::default();
                 self.lead = true;
@@ -2466,14 +3130,37 @@ impl OutputParser {
                     // rather than ending it, and a backticked example opens nothing; see
                     // thinking_opener. Never jump past an earlier `</think>`.
                     if self.has_tools && self.reasoning_rescue {
-                        if let Some(pos) = self
+                        let tc_hit = self
                             .thinking_opener()
-                            .filter(|&p| think_pos.is_none_or(|th| p < th))
-                        {
+                            .filter(|&p| think_pos.is_none_or(|th| p < th));
+                        let dsml_hit = if self.recover {
+                            self.dsml_opener_with_code(false)
+                                .filter(|(p, _, _)| think_pos.is_none_or(|th| *p < th))
+                        } else {
+                            None
+                        };
+                        let use_dsml = match (tc_hit, dsml_hit.as_ref()) {
+                            (Some(a), Some((b, _, _))) => *b < a,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if use_dsml {
+                            if let Some((pos, end, open)) = dsml_hit {
+                                let text = self.buf[..pos].to_string();
+                                self.buf.drain(..end);
+                                self.scan = CallScan::default();
+                                self.call_kind = CallKind::Dsml(open);
+                                self.state = ParserState::ReasoningCall;
+                                if !text.is_empty() {
+                                    out.push(self.sent_reasoning(text));
+                                }
+                                continue;
+                            }
+                        } else if let Some(pos) = tc_hit {
                             let text = self.buf[..pos].to_string();
                             self.buf.drain(..pos + TOOL_OPEN.len());
                             self.scan = CallScan::default();
-                            self.bare = false;
+                            self.call_kind = CallKind::Xml;
                             self.state = ParserState::ReasoningCall;
                             if !text.is_empty() {
                                 out.push(self.sent_reasoning(text));
@@ -2522,7 +3209,10 @@ impl OutputParser {
                     if self.has_tools && self.reasoning_rescue {
                         hold_tags.push(TOOL_OPEN);
                     }
-                    let hold = partial_suffix_len(&self.buf, &hold_tags);
+                    let mut hold = partial_suffix_len(&self.buf, &hold_tags);
+                    if self.has_tools && self.reasoning_rescue && self.recover {
+                        hold = hold.max(dsml_partial_suffix_len(&self.buf));
+                    }
                     let emit_len = self.buf.len().saturating_sub(hold);
                     if emit_len > 0 && self.buf.is_char_boundary(emit_len) {
                         let text = self.buf[..emit_len].to_string();
@@ -2540,7 +3230,7 @@ impl OutputParser {
                         }
                         self.lead = false;
                     }
-                    // Check for <tool_call> or (when recover is true) bare <function=
+                    // Check for <tool_call>, DSML (< | | | DSML | | | tool_calls>), or (when recover is true) bare <function=
                     let tc_pos = if self.has_tools {
                         self.wrapped_opener()
                     } else {
@@ -2551,13 +3241,36 @@ impl OutputParser {
                     } else {
                         (None, None)
                     };
-                    let open_match = match (tc_pos, bare_pos) {
+                    let dsml_hit = if self.has_tools && self.recover {
+                        self.dsml_opener_with_code(!self.tight)
+                    } else {
+                        None
+                    };
+                    let best_xml = match (tc_pos, bare_pos) {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (Some(a), None) => Some(a),
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     };
-                    if let Some(pos) = open_match {
+                    let use_dsml = match (best_xml, dsml_hit.as_ref()) {
+                        (Some(a), Some((b, _, _))) => *b < a,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    if use_dsml {
+                        if let Some((pos, end, open)) = dsml_hit {
+                            if pos > 0 {
+                                let before = self.buf[..pos].to_string();
+                                let ev = self.sent_content(before);
+                                out.push(ev);
+                            }
+                            self.buf.drain(..end);
+                            self.call_kind = CallKind::Dsml(open);
+                            self.scan = CallScan::default();
+                            self.state = ParserState::Call;
+                            continue;
+                        }
+                    } else if let Some(pos) = best_xml {
                         if pos > 0 {
                             let before = self.buf[..pos].to_string();
                             let ev = self.sent_content(before);
@@ -2566,7 +3279,7 @@ impl OutputParser {
                         let is_tc = self.buf[pos..].starts_with(TOOL_OPEN);
                         let skip = if is_tc { TOOL_OPEN.len() } else { 0 };
                         self.buf.drain(..pos + skip);
-                        self.bare = !is_tc;
+                        self.call_kind = if is_tc { CallKind::Xml } else { CallKind::Bare };
                         self.scan = CallScan::default();
                         self.state = ParserState::Call;
                         continue;
@@ -2584,11 +3297,14 @@ impl OutputParser {
                     if self.recover {
                         guards.push(FUNC_OPEN);
                     }
-                    let hold = if self.has_tools {
+                    let mut hold = if self.has_tools {
                         partial_suffix_len(&self.buf, &guards)
                     } else {
                         0
                     };
+                    if self.has_tools && self.recover {
+                        hold = hold.max(dsml_partial_suffix_len(&self.buf));
+                    }
                     let emit_len = self.buf.len().saturating_sub(hold);
                     if emit_len > 0 && self.buf.is_char_boundary(emit_len) {
                         let text = self.buf[..emit_len].to_string();
@@ -2608,6 +3324,103 @@ impl OutputParser {
                     } else {
                         ParserState::Content
                     };
+                    if let CallKind::Dsml(dsml) = self.call_kind.clone() {
+                        let dsml_close = find_dsml_close_resuming(
+                            &self.buf,
+                            dsml.close_tag,
+                            &mut self.scan.dsml_close_from,
+                        );
+                        if in_thinking && !self.token_aware {
+                            if let Some(th) = self.buf.find(THINK_CLOSE) {
+                                let has_invoke_after =
+                                    find_next_dsml_tag(&self.buf, th + THINK_CLOSE.len())
+                                        .is_some_and(|t| t.is_close && t.name == "invoke");
+                                if dsml_close.is_none_or(|(c, _)| th < c) && !has_invoke_after {
+                                    let raw_call = self.buf[..th].to_string();
+                                    self.buf.drain(..th + THINK_CLOSE.len());
+                                    let text = format!("{}{}", dsml.open_text, raw_call);
+                                    if !text.is_empty() {
+                                        out.push(Event::reasoning(text));
+                                    }
+                                    self.scan = CallScan::default();
+                                    self.call_kind = CallKind::Xml;
+                                    self.code = CodeSpans::default();
+                                    self.lead = true;
+                                    self.state = ParserState::Content;
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some((end_pos, after_close)) = dsml_close {
+                            let raw_call = self.buf[..end_pos].to_string();
+                            let close_text = self.buf[end_pos..after_close].to_string();
+                            self.buf.drain(..after_close);
+                            let parsed = parse_dsml_tool_calls(
+                                &raw_call,
+                                self.tools.as_deref(),
+                                dsml.bare_invoke.is_some(),
+                                dsml.bare_invoke.as_deref(),
+                            );
+                            if !parsed.is_empty() {
+                                for call in parsed {
+                                    out.extend(rescued_call_events(call));
+                                }
+                                if in_thinking {
+                                    self.code.push("\n");
+                                } else {
+                                    self.call_ended();
+                                }
+                            } else {
+                                let text = format!("{}{}{}", dsml.open_text, raw_call, close_text);
+                                if in_thinking {
+                                    out.push(self.sent_reasoning(text));
+                                } else {
+                                    let ev = self.sent_content(text);
+                                    out.push(ev);
+                                }
+                            }
+                            self.scan = CallScan::default();
+                            self.call_kind = CallKind::Xml;
+                            self.state = back;
+                            continue;
+                        }
+                        if self.recover && dsml.close_tag != "invoke" {
+                            if let Some(end) = self.recovered_dsml_end() {
+                                let raw_call = self.buf[..end].to_string();
+                                self.buf.drain(..end);
+                                let parsed = parse_dsml_tool_calls(
+                                    &raw_call,
+                                    self.tools.as_deref(),
+                                    false,
+                                    None,
+                                );
+                                if !parsed.is_empty() {
+                                    for call in parsed {
+                                        out.extend(rescued_call_events(call));
+                                    }
+                                    if in_thinking {
+                                        self.code.push("\n");
+                                    } else {
+                                        self.call_ended();
+                                    }
+                                } else {
+                                    let text = format!("{}{}", dsml.open_text, raw_call);
+                                    if in_thinking {
+                                        out.push(self.sent_reasoning(text));
+                                    } else {
+                                        let ev = self.sent_content(text);
+                                        out.push(ev);
+                                    }
+                                }
+                                self.scan = CallScan::default();
+                                self.call_kind = CallKind::Xml;
+                                self.state = back;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let is_bare = matches!(self.call_kind, CallKind::Bare);
                     let tool_close =
                         find_resuming(&self.buf, TOOL_CLOSE, &mut self.scan.tool_close_from);
                     // The think closer outranks the call tag: a call example the model
@@ -2622,11 +3435,13 @@ impl OutputParser {
                             if tool_close.is_none_or(|c| th < c) && fn_after.is_none() {
                                 let raw_call = self.buf[..th].to_string();
                                 self.buf.drain(..th + THINK_CLOSE.len());
-                                let open = if self.bare { "" } else { TOOL_OPEN };
+                                let open = if is_bare { "" } else { TOOL_OPEN };
                                 let text = format!("{open}{raw_call}");
                                 if !text.is_empty() {
                                     out.push(Event::reasoning(text));
                                 }
+                                self.scan = CallScan::default();
+                                self.call_kind = CallKind::Xml;
                                 self.code = CodeSpans::default();
                                 self.lead = true;
                                 self.state = ParserState::Content;
@@ -2653,11 +3468,7 @@ impl OutputParser {
                                 self.call_ended();
                             }
                         } else {
-                            let open = if self.tight && self.bare {
-                                ""
-                            } else {
-                                TOOL_OPEN
-                            };
+                            let open = if self.tight && is_bare { "" } else { TOOL_OPEN };
                             let text = format!("{open}{raw_call}{TOOL_CLOSE}");
                             if in_thinking {
                                 out.push(self.sent_reasoning(text));
@@ -2666,6 +3477,8 @@ impl OutputParser {
                                 out.push(ev);
                             }
                         }
+                        self.scan = CallScan::default();
+                        self.call_kind = CallKind::Xml;
                         self.state = back;
                         continue;
                     }
@@ -2690,7 +3503,7 @@ impl OutputParser {
                                 }
                             } else {
                                 // not a call after all: the text it is (it used to vanish)
-                                let open = if self.bare { "" } else { TOOL_OPEN };
+                                let open = if is_bare { "" } else { TOOL_OPEN };
                                 let text = format!("{open}{raw_call}");
                                 if in_thinking {
                                     out.push(self.sent_reasoning(text));
@@ -2699,6 +3512,8 @@ impl OutputParser {
                                     out.push(ev);
                                 }
                             }
+                            self.scan = CallScan::default();
+                            self.call_kind = CallKind::Xml;
                             self.state = back;
                             continue;
                         }
@@ -2720,6 +3535,7 @@ impl OutputParser {
             return out;
         }
         let leftover = std::mem::take(&mut self.buf);
+        let call_kind = std::mem::replace(&mut self.call_kind, CallKind::Xml);
         self.scan = CallScan::default();
         // A call rescued on a natural stop is dispatched as a call. A budget stop (length or pool)
         // means the call was cut mid-body, and a partial call must not ride out as a whole one.
@@ -2750,36 +3566,97 @@ impl OutputParser {
                             return out;
                         }
                     }
+                    if self.recover {
+                        if let Some(hit) = find_next_dsml_tag(&leftover, 0).filter(|t| {
+                            !t.is_close
+                                && matches!(t.name, "tool_calls" | "function_calls" | "invoke")
+                        }) {
+                            let before = &leftover[..hit.start];
+                            let after = &leftover[hit.end..];
+                            let bare_invoke = if hit.name == "invoke" {
+                                parse_dsml_attr(hit.attrs, "name")
+                            } else {
+                                None
+                            };
+                            let close_tag = match hit.name {
+                                "function_calls" => "function_calls",
+                                "invoke" => "invoke",
+                                _ => "tool_calls",
+                            };
+                            let mut dummy = 0usize;
+                            let (raw_body, closed) =
+                                match find_dsml_close_resuming(after, close_tag, &mut dummy) {
+                                    Some((e, _)) => (&after[..e], true),
+                                    None => (after, false),
+                                };
+                            let calls = parse_dsml_tool_calls(
+                                raw_body,
+                                self.tools.as_deref(),
+                                !closed,
+                                bare_invoke.as_deref(),
+                            );
+                            if !calls.is_empty() {
+                                if !before.is_empty() {
+                                    out.push(Event::reasoning(before));
+                                }
+                                for call in calls {
+                                    out.extend(rescued_call_events(call));
+                                }
+                                self.rescued += 1;
+                                self.recovered_from_reasoning = true;
+                                return out;
+                            }
+                        }
+                    }
                 }
                 out.push(Event::reasoning(leftover));
             }
             ParserState::Content => {
                 out.push(Event::content(leftover));
             }
-            ParserState::Call | ParserState::ReasoningCall => {
-                let call = if rescuable {
-                    parse_truncated_tool_call(&leftover, self.tools.as_deref())
-                } else {
-                    parse_tool_call(&leftover, self.tools.as_deref())
-                };
-                if let Some(call) = call {
-                    out.extend(rescued_call_events(call));
-                } else {
-                    let open = if self.tight && self.bare {
-                        ""
+            ParserState::Call | ParserState::ReasoningCall => match call_kind {
+                CallKind::Dsml(dsml) => {
+                    let calls = parse_dsml_tool_calls(
+                        &leftover,
+                        self.tools.as_deref(),
+                        rescuable,
+                        dsml.bare_invoke.as_deref(),
+                    );
+                    if !calls.is_empty() {
+                        for call in calls {
+                            out.extend(rescued_call_events(call));
+                        }
                     } else {
-                        TOOL_OPEN
-                    };
-                    let text = format!("{open}{leftover}");
-                    // An abandoned call inside the thinking is thinking text, not an answer;
-                    // only a call that started in the answer leaks out as one.
-                    if matches!(self.state, ParserState::ReasoningCall) {
-                        out.push(Event::reasoning(text));
-                    } else {
-                        out.push(Event::content(text));
+                        let text = format!("{}{}", dsml.open_text, leftover);
+                        if matches!(self.state, ParserState::ReasoningCall) {
+                            out.push(Event::reasoning(text));
+                        } else {
+                            out.push(Event::content(text));
+                        }
                     }
                 }
-            }
+                CallKind::Xml | CallKind::Bare => {
+                    let is_bare = matches!(call_kind, CallKind::Bare);
+                    let call = if rescuable {
+                        parse_truncated_tool_call(&leftover, self.tools.as_deref())
+                    } else {
+                        parse_tool_call(&leftover, self.tools.as_deref())
+                    };
+                    if let Some(call) = call {
+                        out.extend(rescued_call_events(call));
+                    } else {
+                        let open = if self.tight && is_bare { "" } else { TOOL_OPEN };
+                        let text = format!("{open}{leftover}");
+                        // An abandoned call inside the thinking is thinking text, not an answer;
+                        // only a call that started in the answer leaks out as one.
+                        if matches!(self.state, ParserState::ReasoningCall) {
+                            out.push(Event::reasoning(text));
+                        } else {
+                            out.push(Event::content(text));
+                        }
+                    }
+                }
+            },
         }
         out
     }
@@ -4061,5 +4938,191 @@ mod thinking_call_tests {
             evs.iter().all(|e| e.kind != EventKind::ToolCall),
             "bare `< read>` without <tool_call> must remain plain text"
         );
+    }
+
+    #[test]
+    fn dsml_spaced_and_unclosed_param_recovers_cleanly() {
+        let tools = JsonValue::parse(
+            r#"[
+                {"name":"shell","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}}}},
+                {"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}}}}
+            ]"#,
+        )
+        .unwrap();
+        let schemas = tools.as_array().unwrap().to_vec();
+
+        // Exact leaked shape from Qwen4-35B-A3B in OpenCode: spaced `< | | | DSML | | | ...>`
+        // and omitted `</ | | | DSML | | | parameter>` before `</ | | | DSML | | | invoke>`.
+        let leaked = concat!(
+            "Before I conclude, I need to (a) confirm whether that run was even greedy or sampled, and (",
+            "< | | | DSML | | | tool_calls> < | | | DSML | | | invoke name=\"shell\"> ",
+            "< | | | DSML | | | parameter name=\"command\">",
+            "echo \"=== does the server apply request sampling over config? ===\"; ",
+            "cd /home/jlo/src/talus-turbo-gemma4/rust && sed -n '1020,1060p' crates/talus-server/src/engine.rs 2>/dev/null; ",
+            "echo \"=== g4chat request body (temperature) ===\"; ",
+            "grep -n 'temperature|max_tokens|model' /tmp/opencode/g4chat.sh ",
+            "</ | | | DSML | | | parameter> ",
+            "< | | | DSML | | | parameter name=\"timeout\">30000 ",
+            "</ | | | DSML | | | invoke> </ | | | DSML | | | tool_calls>"
+        );
+
+        for step in [1, 2, 3, 7, 31, leaked.len()] {
+            let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+                .with_tight_recovery(true);
+            let mut evs = Vec::new();
+            let mut i = 0;
+            while i < leaked.len() {
+                let mut e = (i + step).min(leaked.len());
+                while !leaked.is_char_boundary(e) {
+                    e += 1;
+                }
+                evs.extend(p.feed(&leaked[i..e]));
+                i = e;
+            }
+            evs.extend(p.finish());
+            let calls: Vec<&ToolCall> = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::ToolCall)
+                .map(|e| e.call.as_ref().unwrap())
+                .collect();
+            let content: String = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::Content)
+                .map(|e| e.text.as_str())
+                .collect();
+            assert_eq!(calls.len(), 1, "step {step}: expected 1 call");
+            assert_eq!(calls[0].name, "shell");
+            assert_eq!(calls[0].arguments.get_i64("timeout"), Some(30000));
+            let cmd = calls[0].arguments.get_str("command").unwrap();
+            assert!(
+                cmd.contains("grep -n 'temperature|max_tokens|model'"),
+                "{cmd}"
+            );
+            assert!(
+                !content.contains("DSML") && !content.contains("invoke"),
+                "step {step}: leaked DSML into content: {content:?}"
+            );
+            assert!(content.ends_with("and ("), "step {step}: {content:?}");
+        }
+
+        // Standard DeepSeek fullwidth-pipe DSML with multiple invokes in one block.
+        let multi = concat!(
+            "<｜DSML｜function_calls>\n",
+            "<｜DSML｜invoke name=\"read\">\n",
+            "<｜DSML｜parameter name=\"path\" string=\"true\">src/lib.rs</｜DSML｜parameter>\n",
+            "<｜DSML｜parameter name=\"limit\">50</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n",
+            "<｜DSML｜invoke name=\"shell\">\n",
+            "<｜DSML｜parameter name=\"command\">cargo test</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n",
+            "</｜DSML｜function_calls>"
+        );
+        for step in [1, 3, 13, multi.len()] {
+            let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+                .with_tight_recovery(true);
+            let mut evs = Vec::new();
+            let mut i = 0;
+            while i < multi.len() {
+                let mut e = (i + step).min(multi.len());
+                while !multi.is_char_boundary(e) {
+                    e += 1;
+                }
+                evs.extend(p.feed(&multi[i..e]));
+                i = e;
+            }
+            evs.extend(p.finish());
+            let calls: Vec<&ToolCall> = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::ToolCall)
+                .map(|e| e.call.as_ref().unwrap())
+                .collect();
+            assert_eq!(calls.len(), 2, "step {step}: expected 2 calls");
+            assert_eq!(calls[0].name, "read");
+            assert_eq!(calls[0].arguments.get_str("path"), Some("src/lib.rs"));
+            assert_eq!(calls[0].arguments.get_i64("limit"), Some(50));
+            assert_eq!(calls[1].name, "shell");
+            assert_eq!(calls[1].arguments.get_str("command"), Some("cargo test"));
+        }
+
+        // Bare DSML invoke, missing outer closer, and truncation at natural EOS vs length stop.
+        let bare = "< | | | DSML | | | invoke name=\"shell\">< | | | DSML | | | parameter name=\"command\">pwd</ | | | DSML | | | parameter></ | | | DSML | | | invoke>";
+        let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+            .with_tight_recovery(true);
+        let mut evs = p.feed(bare);
+        evs.extend(p.finish());
+        assert_eq!(
+            evs.iter().filter(|e| e.kind == EventKind::ToolCall).count(),
+            1
+        );
+
+        let no_outer_close = "< | | | DSML | | | tool_calls>\n< | | | DSML | | | invoke name=\"shell\">\n< | | | DSML | | | parameter name=\"command\">ls</ | | | DSML | | | parameter>\n</ | | | DSML | | | invoke>\nDone.";
+        let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+            .with_tight_recovery(true);
+        let mut evs = p.feed(no_outer_close);
+        evs.extend(p.finish());
+        assert_eq!(
+            evs.iter().filter(|e| e.kind == EventKind::ToolCall).count(),
+            1
+        );
+        let content: String = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::Content)
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(content.trim(), "Done.");
+
+        let truncated_eos = "< | | | DSML | | | tool_calls>< | | | DSML | | | invoke name=\"shell\">< | | | DSML | | | parameter name=\"command\">ls";
+        let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+            .with_tight_recovery(true);
+        let mut evs = p.feed(truncated_eos);
+        evs.extend(p.finish_with_reason("stop"));
+        assert_eq!(
+            evs.iter().filter(|e| e.kind == EventKind::ToolCall).count(),
+            1
+        );
+        let mut p_len = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+            .with_tight_recovery(true);
+        let mut evs_len = p_len.feed(truncated_eos);
+        evs_len.extend(p_len.finish_with_reason("length"));
+        assert_eq!(
+            evs_len
+                .iter()
+                .filter(|e| e.kind == EventKind::ToolCall)
+                .count(),
+            0
+        );
+
+        // Quoted DSML inside code spans must stay plain text under tight recovery, and
+        // non-call `< a < b` text must never stall.
+        let quoted = "Example:\n```\n< | | | DSML | | | tool_calls>< | | | DSML | | | invoke name=\"shell\"></ | | | DSML | | | invoke></ | | | DSML | | | tool_calls>\n```\na < b";
+        let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+            .with_tight_recovery(true);
+        let mut evs = p.feed(quoted);
+        evs.extend(p.finish());
+        assert_eq!(
+            evs.iter().filter(|e| e.kind == EventKind::ToolCall).count(),
+            0
+        );
+        let content: String = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::Content)
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(content, quoted);
+
+        // DSML inside unclosed <think> on natural stop rescues into a real tool call.
+        let in_think = "<think>let me check\n< | | | DSML | | | tool_calls>< | | | DSML | | | invoke name=\"shell\">< | | | DSML | | | parameter name=\"command\">ls</ | | | DSML | | | parameter></ | | | DSML | | | invoke></ | | | DSML | | | tool_calls>";
+        let mut p =
+            OutputParser::new(true, Some(schemas), true, true, true).with_tight_recovery(true);
+        let mut evs = p.feed(in_think);
+        evs.extend(p.finish_with_reason("stop"));
+        let calls: Vec<&ToolCall> = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::ToolCall)
+            .map(|e| e.call.as_ref().unwrap())
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
+        assert_eq!(calls[0].arguments.get_str("command"), Some("ls"));
     }
 }

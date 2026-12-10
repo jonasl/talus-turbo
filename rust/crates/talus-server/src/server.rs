@@ -4137,7 +4137,7 @@ fn reasoning_ends_with_closing_tag(events: &[Event]) -> bool {
     for ev in events.iter().rev() {
         if ev.kind == EventKind::Reasoning {
             tail.insert_str(0, &ev.text);
-            if tail.len() >= 32 {
+            if tail.len() >= 64 {
                 break;
             }
         }
@@ -4152,6 +4152,7 @@ fn reasoning_ends_with_closing_tag(events: &[Event]) -> bool {
     ]
     .iter()
     .any(|tag| trimmed.ends_with(tag))
+        || crate::frontend::ends_with_dsml_close(trimmed)
 }
 
 struct ChatRunOutput {
