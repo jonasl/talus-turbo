@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/verify_wide.hpp"
 
 namespace {
 
@@ -170,12 +171,114 @@ void bench_one(int type, int n_in, int n_out) {
     std::printf("}},\n");
 }
 
+int run_t_invariance() {
+    using namespace strata::kernels;
+    setenv("STRATA_HIP_FAST_DEC", "1", 0);
+    setenv("STRATA_Q6_PACKED", "1", 0);
+    setenv("TALUS_MMVQ_W32_TS", "1", 0);
+    setenv("TALUS_MMVQ_IL_WIDE", "1", 0);
+    const int types[] = {8, 12, 13, 14, 21, 23, 10, 11};
+    const std::array<int, 2> shapes[] = {
+        {2560, 2560}, {2560, 6144}, {2560, 16384},
+        {2048, 512},  {2048, 768},  {2048, 2048}, {2048, 4096}, {2048, 10240},
+    };
+    constexpr int kMaxT = 20;
+    int fails = 0, ran = 0;
+
+    cudaStream_t cs = nullptr;
+    check(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "t-inv stream");
+
+    for (int type : types) {
+        for (const auto& sh : shapes) {
+            const int n_in = sh[0], n_out = sh[1];
+            const std::size_t blk_per_col = std::size_t(n_in / 32);
+            std::vector<Q81> hx(std::size_t(kMaxT) * blk_per_col);
+            fill_q81(hx);
+            const std::vector<uint8_t> hw = host_weights(type, n_in, n_out);
+
+            void *dx = nullptr, *dw = nullptr, *dxil = nullptr;
+            float *dy_ref = nullptr, *dy_test = nullptr;
+            check(cudaMalloc(&dx, hx.size() * sizeof(Q81)), "malloc dx");
+            check(cudaMalloc(&dw, hw.size()), "malloc dw");
+            check(cudaMalloc(&dxil, native_q8_1_il_bytes(n_in, 16)), "malloc dxil");
+            check(cudaMalloc(&dy_ref, std::size_t(kMaxT) * n_out * sizeof(float)), "malloc ref");
+            check(cudaMalloc(&dy_test, std::size_t(kMaxT) * n_out * sizeof(float)), "malloc test");
+            check(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(Q81), cudaMemcpyHostToDevice), "copy dx");
+            check(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "copy dw");
+
+            const bool packed_q6 = (type == 14 && n_out >= 16384 && native_q6_k_pack(dw, n_in, n_out, "tinv-q6"));
+
+            for (int c = 0; c < kMaxT; ++c) {
+                native_mmvq(type, dw, static_cast<const uint8_t*>(dx) + std::size_t(c) * blk_per_col * sizeof(Q81),
+                            dy_ref + std::size_t(c) * n_out, n_in, n_out, 1, cs);
+            }
+            check(cudaStreamSynchronize(cs), "sync ref");
+            std::vector<float> ref(std::size_t(kMaxT) * n_out), got(std::size_t(kMaxT) * n_out);
+            check(cudaMemcpy(ref.data(), dy_ref, ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "read ref");
+
+            for (int nc = 2; nc <= kMaxT; ++nc) {
+                native_mmvq(type, dw, dx, dy_test, n_in, n_out, nc, cs);
+                check(cudaStreamSynchronize(cs), "sync mmvq");
+                check(cudaMemcpy(got.data(), dy_test, std::size_t(nc) * n_out * sizeof(float), cudaMemcpyDeviceToHost),
+                      "read mmvq");
+                ++ran;
+                if (std::memcmp(ref.data(), got.data(), std::size_t(nc) * n_out * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "t-invariance MISMATCH native_mmvq type=%d %dx%d nc=%d\n",
+                                 type, n_in, n_out, nc);
+                    ++fails;
+                }
+                if (nc <= 16 && native_mmvq_il_supported(type, nc, n_out)) {
+                    native_q8_1_interleave(dx, dxil, n_in, nc, cs);
+                    native_mmvq_il(type, dw, dx, dxil, dy_test, n_in, n_out, nc, cs);
+                    check(cudaStreamSynchronize(cs), "sync il direct");
+                    check(cudaMemcpy(got.data(), dy_test, std::size_t(nc) * n_out * sizeof(float),
+                                     cudaMemcpyDeviceToHost), "read il direct");
+                    ++ran;
+                    if (std::memcmp(ref.data(), got.data(), std::size_t(nc) * n_out * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "t-invariance MISMATCH il_direct type=%d %dx%d nc=%d\n",
+                                     type, n_in, n_out, nc);
+                        ++fails;
+                    }
+                }
+                {
+                    const size_t xq_stride = native_q8_1_bytes(n_in, 1);
+                    verify_row_chunks(nc, [&](int c0, int c) {
+                        const void* xqc = static_cast<const uint8_t*>(dx) + std::size_t(c0) * xq_stride;
+                        float* yc = dy_test + std::size_t(c0) * n_out;
+                        if (native_mmvq_il_supported(type, c, n_out)) {
+                            if (c >= 2) native_q8_1_interleave(xqc, dxil, n_in, c, cs);
+                            native_mmvq_il(type, dw, xqc, dxil, yc, n_in, n_out, c, cs);
+                        } else {
+                            native_mmvq(type, dw, xqc, yc, n_in, n_out, c, cs);
+                        }
+                    });
+                    check(cudaStreamSynchronize(cs), "sync il");
+                    check(cudaMemcpy(got.data(), dy_test, std::size_t(nc) * n_out * sizeof(float),
+                                     cudaMemcpyDeviceToHost), "read il");
+                    ++ran;
+                    if (std::memcmp(ref.data(), got.data(), std::size_t(nc) * n_out * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "t-invariance MISMATCH il type=%d %dx%d nc=%d\n",
+                                     type, n_in, n_out, nc);
+                        ++fails;
+                    }
+                }
+            }
+            if (packed_q6) native_q6_k_unpack(dw);
+            cudaFree(dx); cudaFree(dw); cudaFree(dxil); cudaFree(dy_ref); cudaFree(dy_test);
+        }
+    }
+    cudaStreamDestroy(cs);
+    std::printf("mmvq_t_invariance: %d comparisons, %d mismatches\n", ran, fails);
+    return fails ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // abort() must not swallow the printed history
     using namespace strata::kernels;
     bool do_bench = false;
+    bool do_t_inv = false;
     std::vector<std::array<int, 3>> shapes = {
         {2048, 2048, 2}, {2048, 2048, 3}, {2048, 2048, 4},       // the drafter's square projections
         {2048, 768, 2},   {2048, 768, 4},                         // k/v projections at GQA width
@@ -190,6 +293,7 @@ int main(int argc, char** argv) {
     };
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench") || !std::strcmp(argv[i], "--emit-table")) do_bench = true;
+        else if (!std::strcmp(argv[i], "--t-invariance")) do_t_inv = true;
         else if (!std::strncmp(argv[i], "--shapes", 8)) {
             std::string s = std::strcmp(argv[i], "--shapes") ? argv[i] + 9 : (i + 1 < argc ? argv[i + 1] : "");
             shapes.clear();
@@ -205,10 +309,11 @@ int main(int argc, char** argv) {
             }
         }
     }
+    if (do_t_inv) return run_t_invariance();
     if (!std::getenv("MMVQ_IL_PARITY_W32")) setenv("STRATA_MMVQ_W32", "0", 1);   // reference = multi's sums
     const int types[] = {23, 12, 13, 14, 8, 10, 11};   // IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0, Q2_K, Q3_K
 
-    if (!native_mmvq_il_supported(14, 2, 2048) && !native_mmvq_il_supported(23, 4, 512)) {
+    if (!native_mmvq_il_supported(14, 2, 16384) && !native_mmvq_il_supported(23, 4, 512)) {
         std::fprintf(stderr,
                      "mmvq_il_parity: the interleaved path reports itself unsupported on this device (il_cc() "
                      "0, or every table empty) - skipping\n");

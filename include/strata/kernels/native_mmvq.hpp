@@ -134,6 +134,7 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 // and launch helpers; only the
 // capability query returns false.
 bool native_mmvq_supported(int ggml_type) noexcept;
+bool rdna_mmvq_prefers(int type, int n_in, int n_out, int ncols);
 // Talus, gfx11 (wave32): one kernel for 1..8 columns (each column bitwise the single-column result), R rows per wave.
 // native_mmvq uses it on gfx11 unless STRATA_MMVQ_W32=0; false: not taken (not gfx11, off, or type not covered).
 bool native_mmvq_w32_supported(int ggml_type) noexcept;
@@ -218,7 +219,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 // Fork F4 (Eddoursul): 2..4 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns) or 4 (3-4), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32 pm[8][nb][CP]
 // (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
-constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }
+constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : ncols <= 8 ? 8 : 16; }
 std::size_t native_q8_1_il_bytes(int n_in, int ncols);
 // Writes the interleaved copy of 2..4 columns of plain q8_1 blocks (native_quantize_q8_1's, or a fused producer's)
 // to x_il (native_q8_1_il_bytes): the same values in the same bytes.

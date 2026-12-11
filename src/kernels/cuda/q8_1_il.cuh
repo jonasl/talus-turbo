@@ -39,7 +39,25 @@ template <int NC, bool PM> struct Q81Il {
                 if constexpr (NC > 6) o[6] = e.z;
                 if constexpr (NC > 7) o[7] = e.w;
             }
+            if constexpr (NC > 8) {
+                const int4 f = *reinterpret_cast<const int4*>(s + 8);
+                o[8] = f.x;
+                if constexpr (NC > 9) o[9] = f.y;
+                if constexpr (NC > 10) o[10] = f.z;
+                if constexpr (NC > 11) o[11] = f.w;
+            }
+            if constexpr (NC > 12) {
+                const int4 g = *reinterpret_cast<const int4*>(s + 12);
+                o[12] = g.x;
+                if constexpr (NC > 13) o[13] = g.y;
+                if constexpr (NC > 14) o[14] = g.z;
+                if constexpr (NC > 15) o[15] = g.w;
+            }
         }
+    }
+    __device__ __forceinline__ int4 u4(int b, int p, int c0) const {
+        const int* s = q + std::size_t(PM ? p * nb + b : b * 8 + p) * CP + c0;
+        return *reinterpret_cast<const int4*>(s);
     }
     __device__ __forceinline__ void scales(int b, float (&o)[NC]) const {
         const float* s = d + std::size_t(b) * CP;
@@ -60,7 +78,25 @@ template <int NC, bool PM> struct Q81Il {
                 if constexpr (NC > 6) o[6] = e.z;
                 if constexpr (NC > 7) o[7] = e.w;
             }
+            if constexpr (NC > 8) {
+                const float4 f = *reinterpret_cast<const float4*>(s + 8);
+                o[8] = f.x;
+                if constexpr (NC > 9) o[9] = f.y;
+                if constexpr (NC > 10) o[10] = f.z;
+                if constexpr (NC > 11) o[11] = f.w;
+            }
+            if constexpr (NC > 12) {
+                const float4 g = *reinterpret_cast<const float4*>(s + 12);
+                o[12] = g.x;
+                if constexpr (NC > 13) o[13] = g.y;
+                if constexpr (NC > 14) o[14] = g.z;
+                if constexpr (NC > 15) o[15] = g.w;
+            }
         }
+    }
+    __device__ __forceinline__ float4 scales4(int b, int c0) const {
+        const float* s = d + std::size_t(b) * CP + c0;
+        return *reinterpret_cast<const float4*>(s);
     }
 };
 

@@ -1585,7 +1585,74 @@ struct IlQ6K {
             out[c] = q6_q8_dot_sc(r.vl, r.vh, uc, r.sc0, r.sc1, r.d, dc);
         }
     }
+    // 4-column branchless streaming accumulation for 9 <= ncols <= 16: native_q8_1_il_cp(16) == 16 pads x_il
+    // to 16 columns, so all 4 groups are valid in-bounds reads and only the final writeback checks c < ncols.
+    template <class X>
+    __device__ static void apply_acc16(const F::W& r, const X& x, int kby, int iqs, float (&acc)[16]) {
+        const int b0 = kby + r.bq8_offset;
+        const int b1 = b0 + 2;
+        const int p = iqs % 8;
+#pragma unroll
+        for (int c0 = 0; c0 < 16; c0 += 4) {
+            const int4 u0 = x.u4(b0, p, c0);
+            const int4 u1 = x.u4(b1, p, c0);
+            const float4 d0 = x.scales4(b0, c0);
+            const float4 d1 = x.scales4(b1, c0);
+            const int u0a[4] = {u0.x, u0.y, u0.z, u0.w};
+            const int u1a[4] = {u1.x, u1.y, u1.z, u1.w};
+            const float d0a[4] = {d0.x, d0.y, d0.z, d0.w};
+            const float d1a[4] = {d1.x, d1.y, d1.z, d1.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int uc[2] = {u0a[k], u1a[k]};
+                const float dc[2] = {d0a[k], d1a[k]};
+                acc[c0 + k] += q6_q8_dot_sc(r.vl, r.vh, uc, r.sc0, r.sc1, r.d, dc);
+            }
+        }
+    }
 };
+
+template <typename I>
+__launch_bounds__(4 * WARP)
+#if defined(__HIPCC__)
+__attribute__((amdgpu_waves_per_eu(1, 8)))
+#endif
+__global__ void native_mmvq_il_wide16_kernel(const typename I::F::Block* __restrict__ w, const int* __restrict__ xq,
+                                             const float* __restrict__ xd, float* __restrict__ y, int n_in, int n_out,
+                                             int ncols) {
+    using F = typename I::F;
+    constexpr int SUB = WARP / F::T;
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const auto x = q8_1_cols<16, I::PM>(xq, xd, n_in / Q8K);
+    const int bpr = n_in / F::DIV;
+    const int kqs = F::kqs(lane);
+    const int lane_sub = lane / F::T;
+    for (int row = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5); row < n_out; row += int(gridDim.x) * 4) {
+        float sum[16];
+#pragma unroll
+        for (int c = 0; c < 16; ++c) sum[c] = 0.0f;
+        // Accumulate one virtual warp v = 0..3 at a time: bitwise identical to acc[0] + acc[1] + acc[2] + acc[3]
+        // (same kbx = SUB*(m0+v) + lane/T order per v), while halving live accumulator VGPRs from 64 to 32.
+        for (int v = 0; v < 4; ++v) {
+            float acc[16];
+#pragma unroll
+            for (int c = 0; c < 16; ++c) acc[c] = 0.0f;
+            for (int kbx = SUB * v + lane_sub; kbx < bpr; kbx += SUB * 4) {
+                const typename F::W wv = F::load(w + std::size_t(row) * bpr + kbx, kqs);
+                I::apply_acc16(wv, x, kbx * F::KBY, kqs, acc);
+            }
+#pragma unroll
+            for (int c = 0; c < 16; ++c) sum[c] = (v == 0) ? acc[c] : (sum[c] + acc[c]);
+        }
+#pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            if (c < ncols) {
+                const float s = warp_sum(sum[c]);
+                if (lane == 0) y[std::size_t(c) * n_out + row] = s;
+            }
+        }
+    }
+}
 
 template <typename I, int NC, int R>
 __launch_bounds__(4 * WARP)
@@ -1657,11 +1724,17 @@ void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_
 #undef STRATA_IL_CASE
         default:
             if constexpr (R == 1) {
+                if constexpr (std::is_same_v<I, IlQ6K>) {
+                    if (ncols >= 9 && ncols <= 16) {
+                        native_mmvq_il_wide16_kernel<I><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out, ncols);
+                        return;
+                    }
+                }
                 switch (ncols) {
 #define STRATA_IL_CASE_W(N) case N: native_mmvq_il_kernel<I, N, 1><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); break;
                     STRATA_IL_CASE_W(5) STRATA_IL_CASE_W(6) STRATA_IL_CASE_W(7) STRATA_IL_CASE_W(8)
 #undef STRATA_IL_CASE_W
-                    default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 8");
+                    default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 8 (or <= 16 for Q6_K)");
                 }
             } else {
                 throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 4 for R > 1");
@@ -1940,16 +2013,21 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     validate_stream(stream);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    switch (ncols) {
-        case 1: q8_packed_launch<1>(found->second, x, y, s); break;
-        case 2: q8_packed_launch<2>(found->second, x, y, s); break;
-        case 3: q8_packed_launch<3>(found->second, x, y, s); break;
-        case 4: q8_packed_launch<4>(found->second, x, y, s); break;
-        case 5: q8_packed_launch<5>(found->second, x, y, s); break;
-        case 6: q8_packed_launch<6>(found->second, x, y, s); break;
-        case 7: q8_packed_launch<7>(found->second, x, y, s); break;
-        case 8: q8_packed_launch<8>(found->second, x, y, s); break;
-        default: throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
+    const int xs = n_in / Q8K;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
+        const Q81Block* xc = x + std::size_t(c0) * xs;
+        float* yc = y + std::size_t(c0) * n_out;
+        switch (nc) {
+            case 1: q8_packed_launch<1>(found->second, xc, yc, s); break;
+            case 2: q8_packed_launch<2>(found->second, xc, yc, s); break;
+            case 3: q8_packed_launch<3>(found->second, xc, yc, s); break;
+            case 4: q8_packed_launch<4>(found->second, xc, yc, s); break;
+            case 5: q8_packed_launch<5>(found->second, xc, yc, s); break;
+            case 6: q8_packed_launch<6>(found->second, xc, yc, s); break;
+            case 7: q8_packed_launch<7>(found->second, xc, yc, s); break;
+            default: q8_packed_launch<8>(found->second, xc, yc, s); break;
+        }
     }
     launch_check();
     return true;
@@ -2075,16 +2153,21 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     validate_stream(stream);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    switch (ncols) {
-        case 1: q6_packed_launch<1>(found->second, x, y, s); break;
-        case 2: q6_packed_launch<2>(found->second, x, y, s); break;
-        case 3: q6_packed_launch<3>(found->second, x, y, s); break;
-        case 4: q6_packed_launch<4>(found->second, x, y, s); break;
-        case 5: q6_packed_launch<5>(found->second, x, y, s); break;
-        case 6: q6_packed_launch<6>(found->second, x, y, s); break;
-        case 7: q6_packed_launch<7>(found->second, x, y, s); break;
-        case 8: q6_packed_launch<8>(found->second, x, y, s); break;
-        default: throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
+    const int xs = n_in / Q8K;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
+        const Q81Block* xc = x + std::size_t(c0) * xs;
+        float* yc = y + std::size_t(c0) * n_out;
+        switch (nc) {
+            case 1: q6_packed_launch<1>(found->second, xc, yc, s); break;
+            case 2: q6_packed_launch<2>(found->second, xc, yc, s); break;
+            case 3: q6_packed_launch<3>(found->second, xc, yc, s); break;
+            case 4: q6_packed_launch<4>(found->second, xc, yc, s); break;
+            case 5: q6_packed_launch<5>(found->second, xc, yc, s); break;
+            case 6: q6_packed_launch<6>(found->second, xc, yc, s); break;
+            case 7: q6_packed_launch<7>(found->second, xc, yc, s); break;
+            default: q6_packed_launch<8>(found->second, xc, yc, s); break;
+        }
     }
     launch_check();
     return true;
@@ -2826,7 +2909,7 @@ std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
 
 void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
-    if (ncols < 2 || ncols > 8) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 8");
+    if (ncols < 2 || ncols > 16) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 16");
     validate_pointer(x_q8_1);
     validate_pointer(x_il);
     validate_stream(stream);
@@ -2971,17 +3054,33 @@ const std::vector<IlEnvRow>& il_env_rows() {
 // The rows a warp for a card of compute capability `cc` (major * 10 + minor); 0: native_mmvq's kernels.  Pure, so a test
 // can check every architecture's table without that card.
 int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
-    if (ncols >= 5 && ncols <= 8) {
+    static const bool il_hip_all = [] {
+        const char* v = std::getenv("STRATA_MMVQ_IL_HIP");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (ncols >= 5 && ncols <= 16) {
         static const bool wide_on = [] {
             const char* v = std::getenv("TALUS_MMVQ_IL_WIDE");
             return v == nullptr || v[0] != '0';
         }();
-        // gfx1151 Q6_K LM head (248K rows): 1-row/warp interleaved Q6_K stays bandwidth-bound (~1.85 ms)
-        // across 5..8 columns instead of falling back to native_q6_k_packed_kernel (~2.5-3.1 ms).
-        if (wide_on && cc == 1151 && type == 14 && n_out >= 16384) return 1;
+        // gfx1151 Q6_K LM head (248K rows): 1-row/warp interleaved Q6_K stays bandwidth-bound (~1.85-2.1 ms)
+        // across 5..16 columns in a single pass over the 398 MiB weights and is bitwise identical to
+        // native_q6_k_packed_kernel.
+        if (wide_on && cc == 1151 && type == 14 && n_out >= 16384 &&
+            native_q6_k_packed_enabled()) {
+            return 1;
+        }
         return 0;
     }
     if (ncols < 1 || ncols > 4) return 0;
+    if (cc == 1151) {
+        // On gfx1151, only packed Q6_K LM/draft heads match IlQ6K bit-for-bit across T=1..32; other types only match
+        // Il* when w32 and rdna decode paths are off, so never switch to Il* at T=2..4 when w32/rdna is active.
+        const bool packed_q6_head = (type == 14 && n_out >= 16384 && native_q6_k_packed_enabled());
+        if (!packed_q6_head && (!il_hip_all || native_mmvq_w32_active() || rdna_q6k_enabled())) {
+            return 0;
+        }
+    }
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
     for (const IlEnvRow& e : il_env_rows())
         if (e.type == type && e.ncols == ncols) return e.r[cls];
@@ -3079,7 +3178,10 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream) {
-    if (!native_mmvq_il_supported(ggml_type, ncols, n_out)) {
+    if (!native_mmvq_il_supported(ggml_type, ncols, n_out) ||
+        (il_cc() == 1151 && rdna_mmvq_prefers(ggml_type, n_in, n_out, ncols) &&
+         (ggml_type != 14 || q6_packed_registry().count(weights) == 0)) ||
+        (il_cc() == 1151 && ggml_type == 14 && q6_packed_registry().count(weights) == 0)) {
         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;
     }
