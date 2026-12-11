@@ -1,0 +1,5 @@
+# Enable native host CPU codegen (e.g. Zen 5 / AVX-512 on Strix Halo) by
+# default for local builds. Portable release builds override this via
+# CARGO_ENCODED_RUSTFLAGS (scripts/release/build-in-container.sh) or RUSTFLAGS.
+[build]
+rustflags = ["-C", "target-cpu=native"]

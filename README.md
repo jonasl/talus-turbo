@@ -187,8 +187,8 @@ pinned in `rust/rust-toolchain.toml`; `rustup` picks it up).
 # 1. The kernel library (libtalus_kernels.so) into build/
 ROCM_SDK=/path/to/rocm ./build.sh
 
-# 2. The Rust host (talus-cli, talus-server, talus-tui); target-cpu=native enables Zen 5 / AVX-512 on Strix Halo
-cd rust && RUSTFLAGS="-C target-cpu=native" cargo build --release && cd ..
+# 2. The Rust host (talus-cli, talus-server, talus-tui); rust/.cargo/config.toml defaults to -C target-cpu=native
+cd rust && cargo build --release && cd ..
 
 # 3. Put the kernel library next to the binary (the host loads it from there)
 cp build/libtalus_kernels.so rust/target/release/
