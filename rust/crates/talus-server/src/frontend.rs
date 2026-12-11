@@ -1838,6 +1838,14 @@ fn parse_tool_call_inner(
         });
     }
 
+    // 1b. Hybrid XML <invoke name="NAME"><parameter name="K">V</parameter></invoke>
+    if let Some(call) = parse_invoke_xml_calls(trimmed, schemas, truncated)
+        .into_iter()
+        .next()
+    {
+        return Some(call);
+    }
+
     // 2. GLM <arg_key>: NAME<arg_key>K</arg_key><arg_value>V</arg_value>
     if !trimmed.starts_with('{') && !trimmed.starts_with('<') {
         let name_end = trimmed.find('<').unwrap_or(trimmed.len());
@@ -2547,6 +2555,203 @@ fn parse_dsml_tool_calls(
     out
 }
 
+const INVOKE_OPEN: &str = "<invoke";
+const INVOKE_CLOSE: &str = "</invoke>";
+/// Maximum byte length of a bare `<invoke ...>` opener held while waiting for `>`.
+const MAX_INVOKE_OPEN_LEN: usize = 128;
+
+fn find_xml_tag_gt(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, ch) in s.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '>' => return Some(i),
+            '<' if i > 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_next_invoke_open(s: &str, mut from: usize) -> Option<(usize, usize, &str)> {
+    while let Some(rel) = s[from..].find(INVOKE_OPEN) {
+        let pos = from + rel;
+        let after = &s[pos + INVOKE_OPEN.len()..];
+        if after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace())
+        {
+            if let Some(gt) = find_xml_tag_gt(&s[pos..]) {
+                return Some((pos, pos + gt + 1, &s[pos + INVOKE_OPEN.len()..pos + gt]));
+            }
+        }
+        from = pos + INVOKE_OPEN.len();
+    }
+    None
+}
+
+fn find_next_param_tag(s: &str, mut from: usize) -> Option<(usize, usize, bool, String)> {
+    while let Some(rel) = s[from..].find('<') {
+        let pos = from + rel;
+        let tail = &s[pos..];
+        if tail.starts_with(PARA_CLOSE) {
+            return Some((pos, pos + PARA_CLOSE.len(), true, String::new()));
+        }
+        if let Some(after) = tail.strip_prefix("<parameter") {
+            if let Some(after_eq) = after.strip_prefix('=') {
+                if let Some(gt) = after_eq.find('>') {
+                    let key = after_eq[..gt].trim().to_string();
+                    let end = pos + "<parameter=".len() + gt + 1;
+                    return Some((pos, end, false, key));
+                }
+            } else if after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_whitespace())
+            {
+                if let Some(gt) = find_xml_tag_gt(tail) {
+                    let attrs = &tail["<parameter".len()..gt];
+                    let key = parse_dsml_attr(attrs, "name").unwrap_or_default();
+                    return Some((pos, pos + gt + 1, false, key));
+                }
+            }
+        }
+        from = pos + 1;
+    }
+    None
+}
+
+fn parse_invoke_params(
+    invoke_body: &str,
+    fn_name: &str,
+    schemas: Option<&[JsonValue]>,
+) -> (JsonValue, bool) {
+    let props = schemas.and_then(|ts| {
+        ts.iter()
+            .find(|t| t.get_str("name") == Some(fn_name))
+            .and_then(|t| t.get("parameters"))
+            .and_then(|p| p.get("properties"))
+    });
+    let mut args = ArgsBuilder::default();
+    let mut had_param = false;
+    let mut cursor = 0usize;
+    while let Some((_tag_start, tag_end, is_close, key)) = find_next_param_tag(invoke_body, cursor)
+    {
+        if is_close || key.is_empty() {
+            cursor = tag_end;
+            continue;
+        }
+        had_param = true;
+        let (val_end, next_cursor) = match find_next_param_tag(invoke_body, tag_end) {
+            Some((t_start, t_end, true, _)) => (t_start, t_end),
+            Some((t_start, _, false, _)) => (t_start, t_start),
+            None => (invoke_body.len(), invoke_body.len()),
+        };
+        let raw_val = strip_single_edge_newline(&invoke_body[tag_end..val_end]);
+        let prop_schema = props.and_then(|p| p.get(&key));
+        args.insert(key, coerce_param_value(raw_val, prop_schema));
+        cursor = next_cursor;
+    }
+    (args.finish(), had_param)
+}
+
+fn parse_invoke_xml_calls(
+    body: &str,
+    schemas: Option<&[JsonValue]>,
+    truncated: bool,
+) -> Vec<ToolCall> {
+    let trimmed = body.trim();
+    if !trimmed
+        .strip_prefix(INVOKE_OPEN)
+        .is_some_and(|r| r.chars().next().is_some_and(|c| c.is_ascii_whitespace()))
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some((_open_start, open_end, attrs)) = find_next_invoke_open(trimmed, cursor) {
+        let Some(fn_name) = parse_dsml_attr(attrs, "name").filter(|n| is_valid_tool_ident(n))
+        else {
+            cursor = open_end;
+            continue;
+        };
+        if let Some(ts) = schemas {
+            if !ts
+                .iter()
+                .any(|t| t.get_str("name") == Some(fn_name.as_str()))
+            {
+                cursor = open_end;
+                continue;
+            }
+        }
+        let close_pos = trimmed[open_end..].find(INVOKE_CLOSE).map(|r| open_end + r);
+        let next_open = find_next_invoke_open(trimmed, open_end).map(|(s, _, _)| s);
+        let (invoke_end, next_cursor, invoke_closed) = match (close_pos, next_open) {
+            (Some(c), None) => (c, c + INVOKE_CLOSE.len(), true),
+            (Some(c), Some(no)) if c < no => (c, c + INVOKE_CLOSE.len(), true),
+            (_, Some(no)) if truncated => (no, no, false),
+            (_, Some(no)) => {
+                cursor = no;
+                continue;
+            }
+            (None, None) if truncated => (trimmed.len(), trimmed.len(), false),
+            (None, None) => break,
+        };
+        let invoke_body = &trimmed[open_end..invoke_end];
+        let (mut arguments, had_param) = parse_invoke_params(invoke_body, &fn_name, schemas);
+        if !had_param && !invoke_body.trim().is_empty() {
+            if !invoke_closed {
+                cursor = next_cursor;
+                continue;
+            }
+            let props = schemas.and_then(|ts| {
+                ts.iter()
+                    .find(|t| t.get_str("name") == Some(fn_name.as_str()))
+                    .and_then(|t| t.get("parameters"))
+                    .and_then(|p| p.get("properties"))
+            });
+            let Some(hybrid) = parse_hybrid_json_args(&fn_name, invoke_body, schemas, props) else {
+                cursor = next_cursor;
+                continue;
+            };
+            arguments = hybrid;
+        }
+        out.push(ToolCall {
+            id: format!("call_{}", next_hex_id(24)),
+            name: fn_name,
+            arguments,
+        });
+        cursor = next_cursor;
+    }
+    out
+}
+
+fn parse_xml_or_invoke_calls(
+    body: &str,
+    schemas: Option<&[JsonValue]>,
+    truncated: bool,
+) -> Vec<ToolCall> {
+    let invoke_calls = parse_invoke_xml_calls(body, schemas, truncated);
+    if !invoke_calls.is_empty() {
+        return invoke_calls;
+    }
+    parse_tool_call_inner(body, schemas, truncated)
+        .into_iter()
+        .collect()
+}
+
 /// Whether `text` ends with a DSML closing tag (`</ | | | DSML | | | tool_calls>`, `</｜DSML｜invoke>`, ...).
 pub fn ends_with_dsml_close(text: &str) -> bool {
     let trimmed = text.trim_end();
@@ -2599,13 +2804,13 @@ pub struct OutputParser {
 struct CallScan {
     /// No `</tool_call>` starts before this offset.
     tool_close_from: usize,
-    /// No `</function>` starts before this offset.
+    /// No `</function>` or `</invoke>` starts before this offset.
     func_close_from: usize,
-    /// Where the first `</function>` starts, once seen.
-    func_close: Option<usize>,
-    /// What follows that `</function>` is whitespace up to this offset.
+    /// Byte offset right after the latest `</function>` or `</invoke>`, once seen.
+    func_close_end: Option<usize>,
+    /// What follows that closer is whitespace up to this offset.
     rest_from: usize,
-    /// No newline follows that `</function>` before this offset.
+    /// No newline follows that closer before this offset.
     newline_from: usize,
     newline: bool,
     /// No DSML block closer starts before this offset.
@@ -2810,66 +3015,135 @@ impl OutputParser {
         None
     }
 
-    /// Does the `</function>` of the open call end it, without its `</tool_call>`? Returns where it ends.
+    /// Does the `</function>` (or `</invoke>`) of the open call end it, without its `</tool_call>`? Returns where it ends.
     ///
     /// Only once something other than that closer follows it. Streamed, the newline before `</tool_call>` often arrives
     /// in an earlier piece than the closer; deciding on the newline alone ended the call early and sent the closer on as
     /// content. A call that ends the stream without its closer is still recovered by `finish_with_reason`.
     fn recovered_call_end(&mut self) -> Option<usize> {
         let s = &mut self.scan;
-        let close = match s.func_close {
-            Some(p) => p,
-            None => {
-                let p = find_resuming(&self.buf, FUNC_CLOSE, &mut s.func_close_from)?;
-                s.func_close = Some(p);
-                s.rest_from = p + FUNC_CLOSE.len();
-                s.newline_from = s.rest_from;
-                p
+        let is_invoke = self.buf.trim_start().starts_with(INVOKE_OPEN);
+        let close_tag = if is_invoke { INVOKE_CLOSE } else { FUNC_CLOSE };
+        loop {
+            let close_end = match s.func_close_end {
+                Some(e) => e,
+                None => {
+                    let p = find_resuming(&self.buf, close_tag, &mut s.func_close_from)?;
+                    let ce = p + close_tag.len();
+                    s.func_close_end = Some(ce);
+                    s.rest_from = ce;
+                    s.newline_from = ce;
+                    s.newline = false;
+                    ce
+                }
+            };
+            let rest = self.buf[s.rest_from..].trim_start();
+            s.rest_from = self.buf.len() - rest.len();
+            if !s.newline {
+                s.newline = self.buf.as_bytes()[s.newline_from..].contains(&b'\n');
+                s.newline_from = self.buf.len();
             }
-        };
-        let rest = self.buf[s.rest_from..].trim_start();
-        s.rest_from = self.buf.len() - rest.len();
-        if !s.newline {
-            s.newline = self.buf.as_bytes()[s.newline_from..].contains(&b'\n');
-            s.newline_from = self.buf.len();
+            if rest.is_empty() {
+                return None;
+            }
+            if is_invoke {
+                if INVOKE_OPEN.starts_with(rest) {
+                    return None;
+                }
+                if rest
+                    .strip_prefix(INVOKE_OPEN)
+                    .is_some_and(|r| r.chars().next().is_some_and(|c| c.is_ascii_whitespace()))
+                {
+                    s.func_close_end = None;
+                    s.func_close_from = s.rest_from + INVOKE_OPEN.len();
+                    continue;
+                }
+            }
+            return (!TOOL_CLOSE.starts_with(rest) && s.newline).then_some(close_end);
         }
-        (!rest.is_empty() && !TOOL_CLOSE.starts_with(rest) && s.newline)
-            .then_some(close + FUNC_CLOSE.len())
     }
 
-    /// Where a bare `<function=` opens a call: (position of a call, position still waiting for its name). Strict: only a
-    /// declared tool's name opens one; any other is the text it is.
+    /// Where a bare `<function=` or `<invoke name="...">` opens a call: (position of a call, position still waiting for its name).
+    /// Strict: only a declared tool's name opens one; any other is the text it is.
     fn bare_opener(&self) -> (Option<usize>, Option<usize>) {
-        if !self.strict && !self.tight {
-            return (self.buf.find(FUNC_OPEN), None);
-        }
         let mut code = self.code;
         let mut from = 0;
         let mut seen = 0;
-        while let Some(i) = self.buf[from..].find(FUNC_OPEN) {
+        while let Some(i) = self.buf[from..].find('<') {
             let pos = from + i;
-            code.push(&self.buf[seen..pos]);
-            seen = pos;
-            if self.tight && !code.at_line_start_outside_code() {
+            let tail = &self.buf[pos..];
+            if tail.starts_with(FUNC_OPEN) {
+                if !self.strict && !self.tight {
+                    return (Some(pos), None);
+                }
+                code.push(&self.buf[seen..pos]);
+                seen = pos;
+                if self.tight && !code.at_line_start_outside_code() {
+                    from = pos + FUNC_OPEN.len();
+                    continue;
+                }
+                let after = &self.buf[pos + FUNC_OPEN.len()..];
+                match after.find('>') {
+                    Some(gt) => {
+                        let name = after[..gt].trim();
+                        let declared = self
+                            .tools
+                            .as_deref()
+                            .is_some_and(|t| t.iter().any(|d| d.get_str("name") == Some(name)));
+                        if declared || !self.strict {
+                            return (Some(pos), None);
+                        }
+                    }
+                    None if after.len() <= MAX_TOOL_NAME => return (None, Some(pos)),
+                    None => {}
+                }
                 from = pos + FUNC_OPEN.len();
                 continue;
             }
-            let after = &self.buf[pos + FUNC_OPEN.len()..];
-            match after.find('>') {
-                Some(gt) => {
-                    let name = after[..gt].trim();
-                    let declared = self
-                        .tools
-                        .as_deref()
-                        .is_some_and(|t| t.iter().any(|d| d.get_str("name") == Some(name)));
-                    if declared || !self.strict {
-                        return (Some(pos), None);
+            if let Some(after_inv) = tail.strip_prefix(INVOKE_OPEN) {
+                code.push(&self.buf[seen..pos]);
+                seen = pos;
+                let allowed_pos = if self.tight {
+                    code.at_line_start_outside_code()
+                } else {
+                    true
+                };
+                if !allowed_pos {
+                    from = pos + INVOKE_OPEN.len();
+                    continue;
+                }
+                if after_inv.is_empty() {
+                    return (None, Some(pos));
+                }
+                if after_inv
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_whitespace())
+                {
+                    match find_xml_tag_gt(tail) {
+                        Some(gt) => {
+                            let attrs = &tail[INVOKE_OPEN.len()..gt];
+                            if let Some(name) =
+                                parse_dsml_attr(attrs, "name").filter(|n| is_valid_tool_ident(n))
+                            {
+                                let declared = self.tools.as_deref().is_some_and(|t| {
+                                    t.iter().any(|d| d.get_str("name") == Some(name.as_str()))
+                                });
+                                if declared || !self.strict {
+                                    return (Some(pos), None);
+                                }
+                            }
+                        }
+                        None if tail.len() <= MAX_INVOKE_OPEN_LEN && !tail.contains('\n') => {
+                            return (None, Some(pos));
+                        }
+                        None => {}
                     }
                 }
-                None if after.len() <= MAX_TOOL_NAME => return (None, Some(pos)),
-                None => {}
+                from = pos + INVOKE_OPEN.len();
+                continue;
             }
-            from = pos + FUNC_OPEN.len();
+            from = pos + 1;
         }
         (None, None)
     }
@@ -3009,7 +3283,7 @@ impl OutputParser {
                     }
                     CallKind::Xml | CallKind::Bare => {
                         if self.recover
-                            && self.buf.contains(FUNC_CLOSE)
+                            && (self.buf.contains(FUNC_CLOSE) || self.buf.contains(INVOKE_CLOSE))
                             && parse_tool_call(&self.buf, self.tools.as_deref()).is_some()
                         {
                             // Leave a valid call open for its </tool_call> or finish_with_reason.
@@ -3296,6 +3570,7 @@ impl OutputParser {
                     let mut guards = vec![TOOL_OPEN];
                     if self.recover {
                         guards.push(FUNC_OPEN);
+                        guards.push(INVOKE_OPEN);
                     }
                     let mut hold = if self.has_tools {
                         partial_suffix_len(&self.buf, &guards)
@@ -3452,16 +3727,12 @@ impl OutputParser {
                     if let Some(end_pos) = tool_close {
                         let raw_call = self.buf[..end_pos].to_string();
                         self.buf.drain(..end_pos + TOOL_CLOSE.len());
-                        if let Some(call) = parse_tool_call(&raw_call, self.tools.as_deref()) {
-                            let start_call = ToolCall {
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                                arguments: JsonValue::empty_obj(),
-                            };
-                            let args_json = call.arguments.to_json_string();
-                            out.push(Event::tool_start(start_call.clone()));
-                            out.push(Event::tool_args(args_json, start_call));
-                            out.push(Event::tool_call(call));
+                        let parsed =
+                            parse_xml_or_invoke_calls(&raw_call, self.tools.as_deref(), false);
+                        if !parsed.is_empty() {
+                            for call in parsed {
+                                out.extend(rescued_call_events(call));
+                            }
                             if in_thinking {
                                 self.code.push("\n");
                             } else {
@@ -3486,16 +3757,12 @@ impl OutputParser {
                         if let Some(end) = self.recovered_call_end() {
                             let raw_call = self.buf[..end].to_string();
                             self.buf.drain(..end);
-                            if let Some(call) = parse_tool_call(&raw_call, self.tools.as_deref()) {
-                                let start_call = ToolCall {
-                                    id: call.id.clone(),
-                                    name: call.name.clone(),
-                                    arguments: JsonValue::empty_obj(),
-                                };
-                                let args_json = call.arguments.to_json_string();
-                                out.push(Event::tool_start(start_call.clone()));
-                                out.push(Event::tool_args(args_json, start_call));
-                                out.push(Event::tool_call(call));
+                            let parsed =
+                                parse_xml_or_invoke_calls(&raw_call, self.tools.as_deref(), false);
+                            if !parsed.is_empty() {
+                                for call in parsed {
+                                    out.extend(rescued_call_events(call));
+                                }
                                 if in_thinking {
                                     self.code.push("\n");
                                 } else {
@@ -3637,13 +3904,12 @@ impl OutputParser {
                 }
                 CallKind::Xml | CallKind::Bare => {
                     let is_bare = matches!(call_kind, CallKind::Bare);
-                    let call = if rescuable {
-                        parse_truncated_tool_call(&leftover, self.tools.as_deref())
-                    } else {
-                        parse_tool_call(&leftover, self.tools.as_deref())
-                    };
-                    if let Some(call) = call {
-                        out.extend(rescued_call_events(call));
+                    let calls =
+                        parse_xml_or_invoke_calls(&leftover, self.tools.as_deref(), rescuable);
+                    if !calls.is_empty() {
+                        for call in calls {
+                            out.extend(rescued_call_events(call));
+                        }
                     } else {
                         let open = if self.tight && is_bare { "" } else { TOOL_OPEN };
                         let text = format!("{open}{leftover}");
@@ -5124,5 +5390,186 @@ mod thinking_call_tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "shell");
         assert_eq!(calls[0].arguments.get_str("command"), Some("ls"));
+    }
+
+    #[test]
+    fn hybrid_tool_call_invoke_and_bare_invoke_recover_cleanly() {
+        let tools = JsonValue::parse(
+            r#"[
+                {"name":"shell","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}}}},
+                {"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}}}}
+            ]"#,
+        )
+        .unwrap();
+        let schemas = tools.as_array().unwrap().to_vec();
+
+        // Exact leaked shape from OpenCode session msg_263880cd3001O5GcOuX786q6q1:
+        // `<tool_call><invoke name="shell">\n<parameter name="command">...</parameter>\n</invoke>`
+        // with missing `</tool_call>`.
+        let leaked = "<tool_call><invoke name=\"shell\">\n<parameter name=\"command\">sed -n '640,720p' /home/jlo/src/talus-turbo-gemma4/rust/crates/talus-model/src/gemma4/engine.rs</parameter>\n</invoke>";
+        for step in [1, 2, 3, 7, 31, leaked.len()] {
+            let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+                .with_tight_recovery(true);
+            let mut evs = Vec::new();
+            let mut i = 0;
+            while i < leaked.len() {
+                let mut e = (i + step).min(leaked.len());
+                while !leaked.is_char_boundary(e) {
+                    e += 1;
+                }
+                evs.extend(p.feed(&leaked[i..e]));
+                i = e;
+            }
+            evs.extend(p.finish());
+            let calls: Vec<&ToolCall> = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::ToolCall)
+                .map(|e| e.call.as_ref().unwrap())
+                .collect();
+            let content: String = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::Content)
+                .map(|e| e.text.as_str())
+                .collect();
+            assert_eq!(calls.len(), 1, "step {step}: expected 1 call");
+            assert_eq!(calls[0].name, "shell");
+            assert_eq!(
+                calls[0].arguments.get_str("command"),
+                Some("sed -n '640,720p' /home/jlo/src/talus-turbo-gemma4/rust/crates/talus-model/src/gemma4/engine.rs")
+            );
+            assert!(
+                content.is_empty(),
+                "step {step}: leaked content {content:?}"
+            );
+        }
+
+        // Wrapped with `</tool_call>`, unclosed parameter before `</invoke>`, and multiple invokes.
+        let wrapped_multi = concat!(
+            "<tool_call>\n",
+            "<invoke name=\"read\">\n",
+            "<parameter name=\"path\">src/lib.rs</parameter>\n",
+            "<parameter name=\"limit\">50\n",
+            "</invoke>\n",
+            "<invoke name=\"shell\">\n",
+            "<parameter=command>cargo test</parameter>\n",
+            "</invoke>\n",
+            "</tool_call>"
+        );
+        for step in [1, 5, 17, wrapped_multi.len()] {
+            let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+                .with_tight_recovery(true);
+            let mut evs = Vec::new();
+            let mut i = 0;
+            while i < wrapped_multi.len() {
+                let mut e = (i + step).min(wrapped_multi.len());
+                while !wrapped_multi.is_char_boundary(e) {
+                    e += 1;
+                }
+                evs.extend(p.feed(&wrapped_multi[i..e]));
+                i = e;
+            }
+            evs.extend(p.finish());
+            let calls: Vec<&ToolCall> = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::ToolCall)
+                .map(|e| e.call.as_ref().unwrap())
+                .collect();
+            assert_eq!(calls.len(), 2, "step {step}: expected 2 calls");
+            assert_eq!(calls[0].name, "read");
+            assert_eq!(calls[0].arguments.get_str("path"), Some("src/lib.rs"));
+            assert_eq!(calls[0].arguments.get_i64("limit"), Some(50));
+            assert_eq!(calls[1].name, "shell");
+            assert_eq!(calls[1].arguments.get_str("command"), Some("cargo test"));
+        }
+
+        // Missing `</tool_call>` followed by newline and trailing prose still closes cleanly.
+        let midstream_no_tc_close = "<tool_call><invoke name=\"shell\"><parameter name=\"command\">ls</parameter></invoke>\nDone.";
+        let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+            .with_tight_recovery(true);
+        let mut evs = p.feed(midstream_no_tc_close);
+        evs.extend(p.finish());
+        assert_eq!(
+            evs.iter().filter(|e| e.kind == EventKind::ToolCall).count(),
+            1
+        );
+        let content: String = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::Content)
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(content.trim(), "Done.");
+
+        // Bare `<invoke name="...">` at line start outside code (without `<tool_call>`),
+        // split right across `"<invoke"` boundary.
+        let bare_pieces = [
+            "Checking now.\n<invoke",
+            " name=\"shell\">\n<parameter name=\"command\">pwd</parameter>\n</invoke>\nAfter.",
+        ];
+        let mut p = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+            .with_tight_recovery(true);
+        let mut evs = Vec::new();
+        for piece in bare_pieces {
+            evs.extend(p.feed(piece));
+        }
+        evs.extend(p.finish());
+        let calls: Vec<&ToolCall> = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::ToolCall)
+            .map(|e| e.call.as_ref().unwrap())
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
+        assert_eq!(calls[0].arguments.get_str("command"), Some("pwd"));
+        let content: String = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::Content)
+            .map(|e| e.text.as_str())
+            .collect();
+        assert!(
+            content.contains("Checking now.") && content.contains("After."),
+            "{content:?}"
+        );
+
+        // Truncated `<tool_call><invoke ...>` at natural EOS rescues; budget stop does not.
+        let truncated = "<tool_call><invoke name=\"shell\"><parameter name=\"command\">ls";
+        let mut p_stop = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+            .with_tight_recovery(true);
+        let mut evs_stop = p_stop.feed(truncated);
+        evs_stop.extend(p_stop.finish_with_reason("stop"));
+        assert_eq!(
+            evs_stop
+                .iter()
+                .filter(|e| e.kind == EventKind::ToolCall)
+                .count(),
+            1
+        );
+        let mut p_len = OutputParser::new(false, Some(schemas.clone()), true, true, true)
+            .with_tight_recovery(true);
+        let mut evs_len = p_len.feed(truncated);
+        evs_len.extend(p_len.finish_with_reason("length"));
+        assert_eq!(
+            evs_len
+                .iter()
+                .filter(|e| e.kind == EventKind::ToolCall)
+                .count(),
+            0
+        );
+
+        // Quoted code fences, undeclared tools, and `<invoked>` prose stay plain text.
+        let ignored = "I invoked <invoked> nothing.\n```\n<tool_call><invoke name=\"shell\"><parameter name=\"command\">ls</parameter></invoke></tool_call>\n```\n<invoke name=\"undeclared\"><parameter name=\"x\">1</parameter></invoke>";
+        let mut p =
+            OutputParser::new(false, Some(schemas), true, true, true).with_tight_recovery(true);
+        let mut evs = p.feed(ignored);
+        evs.extend(p.finish());
+        assert_eq!(
+            evs.iter().filter(|e| e.kind == EventKind::ToolCall).count(),
+            0
+        );
+        let content: String = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::Content)
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(content, ignored);
     }
 }
