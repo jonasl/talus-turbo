@@ -2263,7 +2263,13 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
         );
         return 2;
     }
-    let mut gen = cfg.generate.max(1) as usize;
+    let mut gen = if cfg.generate > 0 {
+        cfg.generate as usize
+    } else if cfg.n_explicit {
+        cfg.max_new.max(0) as usize
+    } else {
+        cfg.max_new.max(1) as usize
+    };
     let cap = engine.meta().logit_softcap;
     let mut toks = spec.clone();
     let mut logits = match engine.generate_prefill(&toks) {
