@@ -1048,6 +1048,13 @@ typedef void (*tk_qwen4exp_dflash_copy_session_fn)(void* src_mtp, void* dst_mtp)
 void tk_qwen4exp_dflash_install(tk_qwen4exp_dflash_tap_fn tap_verify,
                                 tk_qwen4exp_dflash_ver_run_fn note_ver_run,
                                 tk_qwen4exp_dflash_copy_session_fn copy_session);
+typedef void (*tk_qwen4exp_dflash_kv_write_fn)(void* ctx, const uint8_t* data, size_t len);
+typedef size_t (*tk_qwen4exp_dflash_kv_bytes_fn)(int64_t upto);
+typedef int (*tk_qwen4exp_dflash_kv_save_fn)(int64_t upto, void* write_ctx, tk_qwen4exp_dflash_kv_write_fn write_fn);
+typedef int (*tk_qwen4exp_dflash_kv_restore_fn)(const uint8_t* data, size_t len, int64_t upto, void* stream);
+void tk_qwen4exp_dflash_kv_install(tk_qwen4exp_dflash_kv_bytes_fn bytes_fn,
+                                   tk_qwen4exp_dflash_kv_save_fn save_fn,
+                                   tk_qwen4exp_dflash_kv_restore_fn restore_fn);
 // a tensor of the draft layer: kind 0 f32, 1 bf16, 2 the projection weights (Q8_0, or Q4_0 under --mtp-q4: out_type)
 const void* tk_qwen4exp_p4_mtp_tensor(void* mtp, const char* name, int kind, int* out_type);
 enum {

@@ -1089,11 +1089,19 @@ namespace strata::core {
 void dflash_set_hooks(void (*tap)(int64_t, const float*, int, int, void*),
                       void (*ver_run)(const float*),
                       void (*copy_sess)(void*, void*));
+void dflash_set_kv_hooks(size_t (*bytes_fn)(int64_t),
+                         int (*save_fn)(int64_t, void*, void (*)(void*, const uint8_t*, size_t)),
+                         int (*restore_fn)(const uint8_t*, size_t, int64_t, void*));
 }  // namespace strata::core
 extern "C" void tk_qwen4exp_dflash_install(tk_qwen4exp_dflash_tap_fn tap_verify,
                                            tk_qwen4exp_dflash_ver_run_fn note_ver_run,
                                            tk_qwen4exp_dflash_copy_session_fn copy_session) {
     strata::core::dflash_set_hooks(tap_verify, note_ver_run, copy_session);
+}
+extern "C" void tk_qwen4exp_dflash_kv_install(tk_qwen4exp_dflash_kv_bytes_fn bytes_fn,
+                                              tk_qwen4exp_dflash_kv_save_fn save_fn,
+                                              tk_qwen4exp_dflash_kv_restore_fn restore_fn) {
+    strata::core::dflash_set_kv_hooks(bytes_fn, save_fn, restore_fn);
 }
 extern "C" const void* tk_qwen4exp_p4_mtp_tensor(void* mtp, const char* name, int kind, int* out_type) {
     return (mtp && name) ? Qwen4expP4Access::mtp_tensor(*(strata::core::MtpDrafter*) mtp, name, kind, out_type) : nullptr;

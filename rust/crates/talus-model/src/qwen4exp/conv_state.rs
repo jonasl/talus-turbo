@@ -261,6 +261,7 @@ pub struct Checkpoint {
     pub tails: Vec<u8>,
     pub dead: Vec<u8>,
     pub block_pos: Vec<u8>,
+    pub dflash_kv: Vec<u8>,
     /// LRU stamp (root-pinned / LRU retention).
     pub used: u64,
     /// A shared-prefix pin (`pin=N`): never evicted; run-time only, not in the session file.
@@ -315,6 +316,7 @@ impl Checkpoint {
             + self.tails.capacity()
             + self.dead.capacity()
             + self.block_pos.capacity()
+            + self.dflash_kv.capacity()
     }
 }
 

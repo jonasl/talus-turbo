@@ -157,6 +157,39 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <set>
 #include <vector>
 
+namespace strata::core {
+namespace {
+using DflashKvBytesFn = size_t (*)(int64_t);
+using DflashKvWriteFn = void (*)(void*, const uint8_t*, size_t);
+using DflashKvSaveFn = int (*)(int64_t, void*, DflashKvWriteFn);
+using DflashKvRestoreFn = int (*)(const uint8_t*, size_t, int64_t, void*);
+DflashKvBytesFn g_dflash_kv_bytes = nullptr;
+DflashKvSaveFn g_dflash_kv_save = nullptr;
+DflashKvRestoreFn g_dflash_kv_restore = nullptr;
+void dflash_kv_vec_write(void* ctx, const uint8_t* data, size_t len) {
+    auto* dst = static_cast<std::vector<uint8_t>*>(ctx);
+    dst->assign(data, data + len);
+}
+}  // namespace
+void dflash_set_kv_hooks(DflashKvBytesFn bytes_fn, DflashKvSaveFn save_fn, DflashKvRestoreFn restore_fn) {
+    g_dflash_kv_bytes = bytes_fn;
+    g_dflash_kv_save = save_fn;
+    g_dflash_kv_restore = restore_fn;
+}
+size_t dflash_kv_estimate(int64_t upto) {
+    return (g_dflash_kv_bytes && upto > 0) ? g_dflash_kv_bytes(upto) : 0;
+}
+void dflash_kv_capture(int64_t upto, std::vector<uint8_t>& dst) {
+    if (!g_dflash_kv_save || upto <= 0) return;
+    dst.clear();
+    (void) g_dflash_kv_save(upto, &dst, &dflash_kv_vec_write);
+}
+void dflash_kv_restore(const std::vector<uint8_t>& src, int64_t upto, void* stream) {
+    if (!g_dflash_kv_restore || src.empty() || upto <= 0) return;
+    (void) g_dflash_kv_restore(src.data(), src.size(), upto, stream);
+}
+}  // namespace strata::core
+
 namespace {
 // Windows' WDDM driver model: native Windows, or WSL2 (its GPU goes through /dev/dxg to the Windows driver).  There,
 // pinning a large arena into two CUDA contexts leaves WDDM refusing every later allocation (the 5080 + 3090 rig);
@@ -9314,6 +9347,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 err.clear();
             }
             estimate += stage_estimate;
+            estimate += strata::core::dflash_kv_estimate((int64_t) live.size());
+            for (const ConvCheckpoint& ck : (n_st > 0 ? cs.stage0 : checks)) {
+                if (ck.dflash_kv.empty()) estimate += strata::core::dflash_kv_estimate((int64_t) ck.ids.size());
+            }
             // A park carrying its own retained K/V replaces memory the cache
             // already held, so capacity is make_room's call - it runs next either
             // way, and put()'s accounting still bounds the budget. The with-reuse
@@ -9391,6 +9428,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             gdn_floats > 0 ? bg_park.gdn_stage_dev : nullptr, bg_park.gdn_stage_bytes, err))
                         return false;
                     if (do_move_checks) image.checkpoints = std::move(checks);
+                    strata::core::dflash_kv_capture((int64_t) live.size(), image.live.dflash_kv);
+                    for (ConvCheckpoint& ck : image.checkpoints) {
+                        if (ck.dflash_kv.empty()) strata::core::dflash_kv_capture((int64_t) ck.ids.size(), ck.dflash_kv);
+                    }
                     std::vector<strata::core::QsaState> qsa_snaps;
                     qsa_snaps.reserve((size_t) ss.qsa_alloc);
                     for (int64_t j = 0; j < ss.qsa_alloc; ++j)
@@ -9413,6 +9454,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (!strata::core::conversation_snapshot_save(image, save_view, ss, g, draft0, err,
                         std::move(reuse), &reused_bytes)) return false;
                 if (do_move_checks) image.checkpoints = std::move(checks);
+                strata::core::dflash_kv_capture((int64_t) live.size(), image.live.dflash_kv);
+                for (ConvCheckpoint& ck : image.checkpoints) {
+                    if (ck.dflash_kv.empty()) strata::core::dflash_kv_capture((int64_t) ck.ids.size(), ck.dflash_kv);
+                }
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
                     const strata::core::OnDevice on(st->dev);
@@ -9538,6 +9583,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     c.stage_parts.push_back(std::move(part));
                 }
             }
+            if (stages.empty()) strata::core::dflash_kv_capture(L, c.dflash_kv);
             c.used = ++check_clock;
             if (as_tail) {   // only one tail checkpoint stays alive: the previous request's goes
                 const int64_t old_tail = tail_ckpt_len;
@@ -13515,6 +13561,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         cvec_cached = incoming->cvec;
                         resume = parked.tokens;
                         from_live = parked.live;
+                        if (from_live) strata::core::dflash_kv_restore(incoming->live.dflash_kv, resume, main_cs);
                         if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
                             std::vector<std::vector<strata::core::ConversationKv>> stage_kv;
                             conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv),
@@ -13565,6 +13612,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         } else if (c == nullptr || !checkpoint_restore(*c, ss, g)) {
                             std::printf("ERR restoring a conversation checkpoint failed\n");
                             return -1;
+                        } else {
+                            strata::core::dflash_kv_restore(c->dflash_kv, resume, main_cs);
                         }
                     }
                     if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
@@ -13948,6 +13997,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (tails_p && tails_n) c.tails.assign(tails_p, tails_p + tails_n);
                 if (dead_p && dead_n) c.dead.assign(dead_p, dead_p + dead_n);
                 if (bpos_p && bpos_n) c.block_pos.assign(bpos_p, bpos_p + bpos_n);
+                strata::core::dflash_kv_capture(pos, c.dflash_kv);
                 c.used = ++check_clock;
                 if (as_tail) {
                     const int64_t old = tail_ckpt_len;
@@ -18141,6 +18191,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 cvec_cached = incoming->cvec;
                 resume = parked.tokens;
                 from_live = parked.live;
+                if (from_live) strata::core::dflash_kv_restore(incoming->live.dflash_kv, resume, main_cs);
                 if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
@@ -18222,6 +18273,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                            }()) {
                     std::printf("ERR restoring a conversation checkpoint failed\n");
                     return 1;
+                } else {
+                    strata::core::dflash_kv_restore(c->dflash_kv, resume, main_cs);
                 }
             }
             // KV streaming: the drafter's ring may hold cells past `resume` from a longer turn; the main layers'

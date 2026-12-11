@@ -318,6 +318,11 @@ impl ConvServe {
         }
         c.ids = cur[..l.min(cur.len())].iter().map(|&t| t as i32).collect();
         c.imgs = self.req_imgs_below(len);
+        if c.dflash_kv.is_empty() {
+            if let Some(blob) = unsafe { crate::qwen4exp::dflash::snapshot_ring_save(len) } {
+                c.dflash_kv = blob;
+            }
+        }
         self.check_clock += 1;
         c.used = self.check_clock;
         if as_tail {
@@ -384,6 +389,9 @@ impl ConvServe {
         if let Err(e) = checkpoint_save(&mut c, &self.dev, &lay) {
             eprintln!("talus serve: checkpoint save: {e}");
             return Err(String::new());
+        }
+        if let Some(blob) = unsafe { crate::qwen4exp::dflash::snapshot_ring_save(len) } {
+            c.dflash_kv = blob;
         }
         self.check_clock += 1;
         c.used = self.check_clock;
@@ -493,6 +501,12 @@ impl ConvServe {
                 }
             }
         }
+        estimate += crate::qwen4exp::dflash::snapshot_ring_bytes(self.live.len() as i64);
+        for ck in &self.checks {
+            if ck.dflash_kv.is_empty() {
+                estimate += crate::qwen4exp::dflash::snapshot_ring_bytes(ck.ids.len() as i64);
+            }
+        }
         if !self.conversations.make_room(estimate, held) {
             eprintln!(
                 "talus serve: conversation cache: skip parking (snapshot {} MiB exceeds available budget)",
@@ -548,7 +562,21 @@ impl ConvServe {
             checkpoints: &self.checks,
             cvec: self.cvec_cached,
         };
-        let image = snapshot_save(&view, &lay, &self.dev, draft, reuse, &mut reused_bytes)?;
+        let mut image = snapshot_save(&view, &lay, &self.dev, draft, reuse, &mut reused_bytes)?;
+        if let Some(blob) =
+            unsafe { crate::qwen4exp::dflash::snapshot_ring_save(self.live.len() as i64) }
+        {
+            image.live.dflash_kv = blob;
+        }
+        for ck in &mut image.checkpoints {
+            if ck.dflash_kv.is_empty() {
+                if let Some(blob) =
+                    unsafe { crate::qwen4exp::dflash::snapshot_ring_save(ck.ids.len() as i64) }
+                {
+                    ck.dflash_kv = blob;
+                }
+            }
+        }
         let mem_after = sample_host_memory(limit);
         if !memory_admit(mem_after.map(|m| m.available), 0, floor) {
             eprintln!(
@@ -758,6 +786,15 @@ impl ConvServe {
             self.cvec_cached = cvec;
             resume = parked.tokens;
             from_live = parked.live;
+            if from_live && !live.dflash_kv.is_empty() {
+                let _ = unsafe {
+                    crate::qwen4exp::dflash::snapshot_ring_restore(
+                        &live.dflash_kv,
+                        resume,
+                        std::ptr::null_mut(),
+                    )
+                };
+            }
             if std::env::var_os("STRATA_SNAPSHOT_FULL_CAPTURE").is_none() {
                 self.conversations.retain(kv, self.live.len() as i64);
             }
@@ -839,6 +876,17 @@ impl ConvServe {
                 if !ok {
                     out_line("ERR restoring a conversation checkpoint failed");
                     return Err(());
+                }
+                if let Some(i) = ci {
+                    if !self.checks[i].dflash_kv.is_empty() {
+                        let _ = unsafe {
+                            crate::qwen4exp::dflash::snapshot_ring_restore(
+                                &self.checks[i].dflash_kv,
+                                resume,
+                                std::ptr::null_mut(),
+                            )
+                        };
+                    }
                 }
             }
         }

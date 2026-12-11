@@ -298,6 +298,11 @@ type FnDflashTap = unsafe extern "C" fn(i64, *const f32, c_int, c_int, *mut c_vo
 type FnDflashVerRun = unsafe extern "C" fn(*const f32);
 type FnDflashCopySession = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type FnDflashInstall = unsafe extern "C" fn(FnDflashTap, FnDflashVerRun, FnDflashCopySession);
+type FnDflashKvWrite = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+type FnDflashKvBytes = unsafe extern "C" fn(i64) -> usize;
+type FnDflashKvSave = unsafe extern "C" fn(i64, *mut c_void, FnDflashKvWrite) -> c_int;
+type FnDflashKvRestore = unsafe extern "C" fn(*const u8, usize, i64, *mut c_void) -> c_int;
+type FnDflashKvInstall = unsafe extern "C" fn(FnDflashKvBytes, FnDflashKvSave, FnDflashKvRestore);
 
 #[derive(Clone, Copy)]
 struct DfFfi {
@@ -688,7 +693,29 @@ struct SessionState {
     burst_pos_offered: [u64; 15],
     burst_pos_accepted: [u64; 15],
     burst_last_n: usize,
+    ring_valid_start: i64,
+    ring_valid_end: i64,
+    last_stream: *mut c_void,
     allocs: Vec<*mut c_void>,
+}
+
+impl SessionState {
+    fn note_written(&mut self, pos0: i64, n: i64, ring_len: i64, stream: *mut c_void) {
+        if n <= 0 {
+            return;
+        }
+        self.last_stream = stream;
+        if pos0 == 0 {
+            self.ring_valid_start = 0;
+            self.ring_valid_end = n;
+        } else if pos0 >= self.ring_valid_start && pos0 <= self.ring_valid_end {
+            self.ring_valid_end = pos0 + n;
+            self.ring_valid_start = self.ring_valid_start.max(self.ring_valid_end - ring_len);
+        } else {
+            self.ring_valid_start = pos0;
+            self.ring_valid_end = pos0 + n;
+        }
+    }
 }
 
 struct Q4DFlash {
@@ -1206,6 +1233,11 @@ pub(crate) unsafe fn maybe_init(lib_handle: *mut c_void, p4: P4Ffi) {
             let _ = TARGET_LAYERS_CACHE.set(df.target_layers);
             if let Ok(install) = load_sym_from::<FnDflashInstall>(lib_handle, "tk_qwen4exp_dflash_install") {
                 install(cb_dflash_tap_verify, cb_dflash_note_ver_run, cb_dflash_copy_session);
+            }
+            if let Ok(kv_install) =
+                load_sym_from::<FnDflashKvInstall>(lib_handle, "tk_qwen4exp_dflash_kv_install")
+            {
+                kv_install(cb_dflash_kv_bytes, cb_dflash_kv_save, cb_dflash_kv_restore);
             }
             ACTIVE.store(true, Ordering::Release);
             let mode_desc = match CLI_CFG.get().map(|c| c.mode).unwrap_or(DrafterMode::DFlashOnly) {
@@ -1877,6 +1909,9 @@ impl Q4DFlash {
                 burst_pos_offered: [0; 15],
                 burst_pos_accepted: [0; 15],
                 burst_last_n: 0,
+                ring_valid_start: 0,
+                ring_valid_end: 0,
+                last_stream: ptr::null_mut(),
                 allocs,
             },
         );
@@ -2098,6 +2133,23 @@ impl Q4DFlash {
         if count <= 0 {
             return Ok(());
         }
+        self.inject_from_inner(key, use_pf_tap, tap_row0, count, pos0, stream)?;
+        let ring_len = self.ring_len as i64;
+        if let Some(ss) = self.sessions.get_mut(&key) {
+            ss.note_written(pos0, count as i64, ring_len, stream);
+        }
+        Ok(())
+    }
+
+    unsafe fn inject_from_inner(
+        &mut self,
+        key: usize,
+        use_pf_tap: bool,
+        tap_row0: usize,
+        count: i32,
+        pos0: i64,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
         self.ensure_session(key)?;
         let k_ring = self.sessions[&key].k_ring;
         let v_ring = self.sessions[&key].v_ring;
@@ -2605,6 +2657,12 @@ impl Q4DFlash {
                     self.ring_len,
                     stream,
                 );
+            }
+        }
+        let ring_len = self.ring_len as i64;
+        for &(key, _, keep, pos0) in items {
+            if let Some(ss) = self.sessions.get_mut(&key) {
+                ss.note_written(pos0, keep as i64, ring_len, stream);
             }
         }
         Ok(())
@@ -3734,6 +3792,15 @@ pub unsafe fn copy_session(src_mtp: *mut c_void, dst_mtp: *mut c_void) {
                 hipMemcpyDeviceToDevice,
             );
         }
+        let (vs, ve, ls) = {
+            let s = &df.sessions[&sk];
+            (s.ring_valid_start, s.ring_valid_end, s.last_stream)
+        };
+        if let Some(d) = df.sessions.get_mut(&dk) {
+            d.ring_valid_start = vs;
+            d.ring_valid_end = ve;
+            d.last_stream = ls;
+        }
     }
 }
 
@@ -3753,6 +3820,291 @@ unsafe extern "C" fn cb_dflash_note_ver_run(r_base: *const f32) {
 
 unsafe extern "C" fn cb_dflash_copy_session(src_mtp: *mut c_void, dst_mtp: *mut c_void) {
     copy_session(src_mtp, dst_mtp);
+}
+
+const DFKV_MAGIC: [u8; 4] = *b"DFKV";
+const DFKV_VERSION: u32 = 1;
+const DFKV_HEADER_BYTES: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RingBlobHeader {
+    n_layers: usize,
+    kv_width: usize,
+    start_pos: i64,
+    rows: usize,
+}
+
+fn encode_ring_header(hdr: RingBlobHeader) -> [u8; DFKV_HEADER_BYTES] {
+    let mut b = [0u8; DFKV_HEADER_BYTES];
+    b[0..4].copy_from_slice(&DFKV_MAGIC);
+    b[4..8].copy_from_slice(&DFKV_VERSION.to_le_bytes());
+    b[8..12].copy_from_slice(&(hdr.n_layers as u32).to_le_bytes());
+    b[12..16].copy_from_slice(&(hdr.kv_width as u32).to_le_bytes());
+    b[16..24].copy_from_slice(&hdr.start_pos.to_le_bytes());
+    b[24..32].copy_from_slice(&(hdr.rows as u64).to_le_bytes());
+    b
+}
+
+fn parse_ring_header(data: &[u8]) -> Option<RingBlobHeader> {
+    if data.len() < DFKV_HEADER_BYTES || data[0..4] != DFKV_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(data[4..8].try_into().ok()?);
+    if ver != DFKV_VERSION {
+        return None;
+    }
+    let n_layers = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
+    let kv_width = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
+    let start_pos = i64::from_le_bytes(data[16..24].try_into().ok()?);
+    let rows = u64::from_le_bytes(data[24..32].try_into().ok()?) as usize;
+    if n_layers == 0 || kv_width == 0 || start_pos < 0 || rows == 0 {
+        return None;
+    }
+    let plane_bytes = rows.checked_mul(kv_width)?.checked_mul(2)?;
+    let total_bytes = DFKV_HEADER_BYTES.checked_add(plane_bytes.checked_mul(2 * n_layers)?)?;
+    if data.len() != total_bytes {
+        return None;
+    }
+    Some(RingBlobHeader {
+        n_layers,
+        kv_width,
+        start_pos,
+        rows,
+    })
+}
+
+/// Estimated byte size of the solo DFlash2 sliding-window KV snapshot for `upto` tokens.
+pub fn snapshot_ring_bytes(upto: i64) -> usize {
+    if !is_active() || upto <= 0 {
+        return 0;
+    }
+    let Some(Some(mu)) = GLOBAL_DF.get() else {
+        return 0;
+    };
+    let Ok(df) = mu.lock() else {
+        return 0;
+    };
+    let kv_width = (df.n_kv * df.head_dim) as usize;
+    let max_rows = (df.window as i64).min(df.ring_len as i64);
+    let rows = upto.min(max_rows).max(0) as usize;
+    if rows == 0 || kv_width == 0 {
+        return 0;
+    }
+    DFKV_HEADER_BYTES + 2 * K_LAYERS * rows * kv_width * 2
+}
+
+/// Capture the solo session's DFlash2 FP16 KV window `[max(0, upto - window) .. upto)` into an
+/// opaque byte blob for conversation-cache parking or checkpoint storage. Returns `None` if
+/// DFlash2 is inactive or the ring does not hold that contiguous range.
+pub unsafe fn snapshot_ring_save(upto: i64) -> Option<Vec<u8>> {
+    if !is_active() || upto <= 0 {
+        return None;
+    }
+    let mtp_key = SOLO_MTP_PTR.load(Ordering::Relaxed);
+    if mtp_key == 0 {
+        return None;
+    }
+    let Some(Some(mu)) = GLOBAL_DF.get() else {
+        return None;
+    };
+    let Ok(df) = mu.lock() else {
+        return None;
+    };
+    let ss = df.sessions.get(&mtp_key)?;
+    let kv_width = (df.n_kv * df.head_dim) as usize;
+    let ring_len = df.ring_len as i64;
+    let max_rows = (df.window as i64).min(ring_len);
+    let rows = upto.min(max_rows) as usize;
+    if rows == 0 || kv_width == 0 {
+        return None;
+    }
+    let start_pos = upto - rows as i64;
+    if start_pos < ss.ring_valid_start || upto > ss.ring_valid_end {
+        return None;
+    }
+    if !ss.last_stream.is_null() {
+        let _ = hipStreamSynchronize(ss.last_stream as hipStream_t);
+    }
+    let ring_mask = ring_len - 1;
+    let first_idx = (start_pos & ring_mask) as usize;
+    let tail_rows = (df.ring_len as usize - first_idx).min(rows);
+    let head_rows = rows - tail_rows;
+    let plane_bytes = rows * kv_width * 2;
+    let total_bytes = DFKV_HEADER_BYTES + 2 * K_LAYERS * plane_bytes;
+    let mut out = vec![0u8; total_bytes];
+    let hdr = encode_ring_header(RingBlobHeader {
+        n_layers: K_LAYERS,
+        kv_width,
+        start_pos,
+        rows,
+    });
+    out[..DFKV_HEADER_BYTES].copy_from_slice(&hdr);
+    let k_base = DFKV_HEADER_BYTES;
+    let v_base = DFKV_HEADER_BYTES + K_LAYERS * plane_bytes;
+    let tail_bytes = tail_rows * kv_width * 2;
+    let head_bytes = head_rows * kv_width * 2;
+    for l in 0..K_LAYERS {
+        let k_dst = out.as_mut_ptr().add(k_base + l * plane_bytes);
+        let v_dst = out.as_mut_ptr().add(v_base + l * plane_bytes);
+        let rc1 = hipMemcpy(
+            k_dst.cast::<c_void>(),
+            ss.k_ring[l].add(first_idx * kv_width).cast::<c_void>(),
+            tail_bytes,
+            hipMemcpyDeviceToHost,
+        );
+        let rc2 = hipMemcpy(
+            v_dst.cast::<c_void>(),
+            ss.v_ring[l].add(first_idx * kv_width).cast::<c_void>(),
+            tail_bytes,
+            hipMemcpyDeviceToHost,
+        );
+        if rc1 != hipSuccess || rc2 != hipSuccess {
+            return None;
+        }
+        if head_bytes > 0 {
+            let rc3 = hipMemcpy(
+                k_dst.add(tail_bytes).cast::<c_void>(),
+                ss.k_ring[l].cast::<c_void>(),
+                head_bytes,
+                hipMemcpyDeviceToHost,
+            );
+            let rc4 = hipMemcpy(
+                v_dst.add(tail_bytes).cast::<c_void>(),
+                ss.v_ring[l].cast::<c_void>(),
+                head_bytes,
+                hipMemcpyDeviceToHost,
+            );
+            if rc3 != hipSuccess || rc4 != hipSuccess {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Restore a previously captured DFlash2 KV window into the solo session's device ring.
+/// Uses synchronous H2D copies so callers may free `data` immediately upon return.
+pub unsafe fn snapshot_ring_restore(
+    data: &[u8],
+    upto: i64,
+    stream: *mut c_void,
+) -> Result<bool, String> {
+    if !is_active() || data.is_empty() || upto <= 0 {
+        return Ok(false);
+    }
+    let mtp_key = SOLO_MTP_PTR.load(Ordering::Relaxed);
+    if mtp_key == 0 {
+        return Ok(false);
+    }
+    let Some(hdr) = parse_ring_header(data) else {
+        return Ok(false);
+    };
+    if hdr.n_layers != K_LAYERS || hdr.start_pos + hdr.rows as i64 != upto {
+        return Ok(false);
+    }
+    let Some(Some(mu)) = GLOBAL_DF.get() else {
+        return Ok(false);
+    };
+    let mut df = mu
+        .lock()
+        .map_err(|_| "dflash: mutex poisoned".to_string())?;
+    let kv_width = (df.n_kv * df.head_dim) as usize;
+    if hdr.kv_width != kv_width || hdr.rows > df.ring_len as usize {
+        return Ok(false);
+    }
+    df.ensure_session(mtp_key)?;
+    let ring_mask = (df.ring_len as i64) - 1;
+    let first_idx = (hdr.start_pos & ring_mask) as usize;
+    let tail_rows = (df.ring_len as usize - first_idx).min(hdr.rows);
+    let head_rows = hdr.rows - tail_rows;
+    let plane_bytes = hdr.rows * kv_width * 2;
+    let k_base = DFKV_HEADER_BYTES;
+    let v_base = DFKV_HEADER_BYTES + K_LAYERS * plane_bytes;
+    let tail_bytes = tail_rows * kv_width * 2;
+    let head_bytes = head_rows * kv_width * 2;
+    let k_ring = df.sessions[&mtp_key].k_ring;
+    let v_ring = df.sessions[&mtp_key].v_ring;
+    if !stream.is_null() {
+        let _ = hipStreamSynchronize(stream as hipStream_t);
+    }
+    for l in 0..K_LAYERS {
+        let k_src = data.as_ptr().add(k_base + l * plane_bytes);
+        let v_src = data.as_ptr().add(v_base + l * plane_bytes);
+        let rc1 = hipMemcpy(
+            k_ring[l].add(first_idx * kv_width).cast::<c_void>(),
+            k_src.cast::<c_void>(),
+            tail_bytes,
+            hipMemcpyHostToDevice,
+        );
+        let rc2 = hipMemcpy(
+            v_ring[l].add(first_idx * kv_width).cast::<c_void>(),
+            v_src.cast::<c_void>(),
+            tail_bytes,
+            hipMemcpyHostToDevice,
+        );
+        if rc1 != hipSuccess || rc2 != hipSuccess {
+            return Err("dflash: snapshot_ring H2D restore failed".into());
+        }
+        if head_bytes > 0 {
+            let rc3 = hipMemcpy(
+                k_ring[l].cast::<c_void>(),
+                k_src.add(tail_bytes).cast::<c_void>(),
+                head_bytes,
+                hipMemcpyHostToDevice,
+            );
+            let rc4 = hipMemcpy(
+                v_ring[l].cast::<c_void>(),
+                v_src.add(tail_bytes).cast::<c_void>(),
+                head_bytes,
+                hipMemcpyHostToDevice,
+            );
+            if rc3 != hipSuccess || rc4 != hipSuccess {
+                return Err("dflash: snapshot_ring H2D wrap restore failed".into());
+            }
+        }
+    }
+    if let Some(ss) = df.sessions.get_mut(&mtp_key) {
+        ss.ring_valid_start = hdr.start_pos;
+        ss.ring_valid_end = upto;
+        ss.last_stream = stream;
+    }
+    Ok(true)
+}
+
+unsafe extern "C" fn cb_dflash_kv_bytes(upto: i64) -> usize {
+    snapshot_ring_bytes(upto)
+}
+
+unsafe extern "C" fn cb_dflash_kv_save(
+    upto: i64,
+    write_ctx: *mut c_void,
+    write_fn: FnDflashKvWrite,
+) -> c_int {
+    let Some(buf) = snapshot_ring_save(upto) else {
+        return 0;
+    };
+    write_fn(write_ctx, buf.as_ptr(), buf.len());
+    1
+}
+
+unsafe extern "C" fn cb_dflash_kv_restore(
+    data: *const u8,
+    len: usize,
+    upto: i64,
+    stream: *mut c_void,
+) -> c_int {
+    if data.is_null() || len == 0 {
+        return 0;
+    }
+    let slice = std::slice::from_raw_parts(data, len);
+    match snapshot_ring_restore(slice, upto, stream) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(e) => {
+            eprintln!("talus-qwen4exp: {e}");
+            -1
+        }
+    }
 }
 
 /// Inject tapped features directly from the prefill buffer `pf_tap` (immune to concurrent
@@ -4050,6 +4402,12 @@ pub unsafe fn draft_solo_exact(
             }
         }
     }
+    let start_pos = snap.start_pos;
+    if let Some(ss) = df.sessions.get_mut(&key) {
+        ss.ring_valid_start = start_pos;
+        ss.ring_valid_end = n_prompt;
+        ss.last_stream = stream;
+    }
     let n = df.run_draft_one(
         mtp_ptr, anchor, n_prompt, None, max_want, min_p, out_drafts, out_probs, out_hq, stream,
     )?;
@@ -4251,5 +4609,72 @@ mod tests {
         let low_first = [0.05f32, 0.999, 0.999, 0.999, 0.999, 0.999, 0.999];
         assert_eq!(sampled.choose_solo(&low_first, 7, 1024, false), 0);
         assert_eq!(sampled.choose_solo(&low_first, 7, 1024, true), 0);
+    }
+
+    #[test]
+    fn dflash_ring_blob_header_roundtrip_and_validation() {
+        let hdr = RingBlobHeader {
+            n_layers: K_LAYERS,
+            kv_width: 256,
+            start_pos: 805,
+            rows: 2048,
+        };
+        let raw_hdr = encode_ring_header(hdr);
+        let plane = hdr.rows * hdr.kv_width * 2;
+        let mut blob = vec![0u8; DFKV_HEADER_BYTES + 2 * hdr.n_layers * plane];
+        blob[..DFKV_HEADER_BYTES].copy_from_slice(&raw_hdr);
+        assert_eq!(parse_ring_header(&blob), Some(hdr));
+
+        // Truncated blob and bad magic/version must be rejected cleanly.
+        assert_eq!(parse_ring_header(&blob[..blob.len() - 1]), None);
+        let mut bad_magic = blob.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(parse_ring_header(&bad_magic), None);
+        let mut bad_ver = blob;
+        bad_ver[4] = 99;
+        assert_eq!(parse_ring_header(&bad_ver), None);
+    }
+
+    #[test]
+    fn dflash_ring_validity_tracks_wrap_rewind_and_jump() {
+        let mut ss = SessionState {
+            k_ring: [ptr::null_mut(); K_LAYERS],
+            v_ring: [ptr::null_mut(); K_LAYERS],
+            draft_graph_greedy: ptr::null_mut(),
+            draft_graph_greedy_sub: ptr::null_mut(),
+            draft_graph_samp: ptr::null_mut(),
+            draft_graph_samp_sub: ptr::null_mut(),
+            draft_graph_greedy_b16: ptr::null_mut(),
+            draft_graph_greedy_sub_b16: ptr::null_mut(),
+            draft_graph_samp_b16: ptr::null_mut(),
+            draft_graph_samp_sub_b16: ptr::null_mut(),
+            inj_graphs: [ptr::null_mut(); 17],
+            graph_head: ptr::null(),
+            graph_stream: ptr::null_mut(),
+            recent_misses: 0,
+            tau: 0.0,
+            seed: 0,
+            ctr: 0,
+            policy: Dflash2Policy::new(false),
+            burst_b8_rounds: 0,
+            burst_b16_rounds: 0,
+            burst_pos_offered: [0; 15],
+            burst_pos_accepted: [0; 15],
+            burst_last_n: 0,
+            ring_valid_start: 0,
+            ring_valid_end: 0,
+            last_stream: ptr::null_mut(),
+            allocs: Vec::new(),
+        };
+        // Cold prefill [0..2858) then 1500 generated tokens -> [262..4358) in a 4096 ring.
+        ss.note_written(0, 2858, 4096, ptr::null_mut());
+        assert_eq!((ss.ring_valid_start, ss.ring_valid_end), (0, 2858));
+        ss.note_written(2858, 1500, 4096, ptr::null_mut());
+        assert_eq!((ss.ring_valid_start, ss.ring_valid_end), (262, 4358));
+        // Checkpoint 2853 needs [805..2853), still inside [262..4358).
+        assert!(ss.ring_valid_start <= 805 && 2853 <= ss.ring_valid_end);
+        // Discontinuous jump resets the valid interval cleanly.
+        ss.note_written(9000, 5, 4096, ptr::null_mut());
+        assert_eq!((ss.ring_valid_start, ss.ring_valid_end), (9000, 9005));
     }
 }
