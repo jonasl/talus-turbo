@@ -286,10 +286,15 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
         let mut finish = "stop";
         let mut pp_ok = true;
         if reuse < prompt.len() {
-            cached.truncate(reuse);
+            // v1 has no partial-rollback cursor: `engine.reset()` wipes the
+            // whole KV state, so the re-prefill must cover the FULL prompt.
+            // Skipping the `reuse`-length shared prefix — every chat prompt
+            // shares the [BOS, <|turn>, user, \n] framing tokens — left the
+            // engine context unframed for every non-first request (the model
+            // saw a bare question fragment and answered meta/unframed).
             engine.reset();
-            // v1 re-prefills from zero (no partial-rollback cursor).
-            let tail: Vec<i32> = prompt[reuse..].to_vec();
+            cached.clear();
+            let tail: Vec<i32> = prompt.to_vec();
             let mut done = 0usize;
             while done < tail.len() {
                 let take = chunk.min(MAX_CHUNK).min(tail.len() - done);
