@@ -67,6 +67,9 @@ int f32_matmul_plan(int n_in, int n_tok);   // w3 rust-port S7
 /// g = silu(g) * u
 void silu_mul(float* g, const float* u, int64_t n, void* stream);
 
+/// g = gelu_tanh(g) * u  (HF `gelu_pytorch_tanh`; the Gemma4 FFN activation)
+void gelu_mul(float* g, const float* u, int64_t n, void* stream);
+
 /// pos[i] = p0 + i / per_tok for n_tok * per_tok entries (RoPE positions per (token, head) row)
 void fill_pos(int* pos, int n_tok, int per_tok, int p0, void* stream);
 

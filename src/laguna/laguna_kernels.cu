@@ -577,6 +577,22 @@ __global__ void silu_mul_kernel(float* __restrict__ g, const float* __restrict__
     if (i < n) { const float v = g[i]; g[i] = v / (1.0f + expf(-v)) * u[i]; }
 }
 
+// Gemma4 FFN activation: HF `gelu_pytorch_tanh` — the engine must match the
+// HF oracle (ACT2FN["gelu_pytorch_tanh"]), NOT the SiLU the laguna/glm paths
+// use.  Host-side replay (2026-12-10, /tmp/opencode/replay_l00.py) pinned the
+// routed-expert divergence on exactly this mismatch: engine-SiLU vs
+// oracle-GELU-tanh reproduces the observed H2 gap (0.157 relL2) to within the
+// quantization residual, while Q8 input quantization costs only ~0.5%.
+__global__ void gelu_mul_kernel(float* __restrict__ g, const float* __restrict__ u, int64_t n) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = g[i];
+        // gelu(v) = 0.5*v*(1 + tanh(sqrt(2/pi)*(v + 0.044715*v^3)))
+        const float t = tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v));
+        g[i] = 0.5f * v * (1.0f + t) * u[i];
+    }
+}
+
 __global__ void fill_pos_kernel(int* __restrict__ pos, int n_tok, int per_tok, int p0) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n_tok * per_tok) pos[i] = p0 + i / per_tok;
@@ -714,6 +730,11 @@ void f32_matmul(const float* w, const float* x, float* y, int n_in, int n_out, i
 void silu_mul(float* g, const float* u, int64_t n, void* stream) {
     silu_mul_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(g, u, n);
     check_launch("silu_mul");
+}
+
+void gelu_mul(float* g, const float* u, int64_t n, void* stream) {
+    gelu_mul_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(g, u, n);
+    check_launch("gelu_mul");
 }
 
 void fill_pos(int* pos, int n_tok, int per_tok, int p0, void* stream) {

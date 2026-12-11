@@ -661,6 +661,13 @@ extern "C" {
         n: i64,
         stream: tk_stream,
     ) -> tk_status;
+    pub fn tk_gelu_mul(
+        ctx: *mut tk_ctx,
+        gate: *mut f32,
+        up: *const f32,
+        n: i64,
+        stream: tk_stream,
+    ) -> tk_status;
     pub fn tk_axpy(
         ctx: *mut tk_ctx,
         y: *mut f32,
@@ -2921,6 +2928,8 @@ pub struct LibTalusKernels {
         tk_stream,
     ) -> tk_status,
     pub tk_silu_mul:
+        unsafe extern "C" fn(*mut tk_ctx, *mut f32, *const f32, i64, tk_stream) -> tk_status,
+    pub tk_gelu_mul:
         unsafe extern "C" fn(*mut tk_ctx, *mut f32, *const f32, i64, tk_stream) -> tk_status,
     pub tk_axpy:
         unsafe extern "C" fn(*mut tk_ctx, *mut f32, *const f32, f32, i32, tk_stream) -> tk_status,
@@ -5311,6 +5320,7 @@ impl LibTalusKernels {
                     tk_rope_neox: load_sym(handle, "tk_rope_neox")?,
                     tk_mrope: load_sym(handle, "tk_mrope")?,
                     tk_silu_mul: load_sym(handle, "tk_silu_mul")?,
+                    tk_gelu_mul: load_sym(handle, "tk_gelu_mul")?,
                     tk_axpy: load_sym(handle, "tk_axpy")?,
                     tk_add_norm_quant: load_sym(handle, "tk_add_norm_quant")?,
                     tk_embed_q8_0: load_sym(handle, "tk_embed_q8_0")?,
@@ -5598,6 +5608,7 @@ impl LibTalusKernels {
             tk_rope_neox,
             tk_mrope,
             tk_silu_mul,
+            tk_gelu_mul,
             tk_axpy,
             tk_add_norm_quant,
             tk_embed_q8_0,
@@ -6019,6 +6030,10 @@ tk_status tk_silu_mul(tk_ctx* ctx, float* gate, const float* up, int64_t n, tk_s
     (void)ctx; (void)gate; (void)up; (void)n; (void)stream;
     return TK_OK;
 }
+tk_status tk_gelu_mul(tk_ctx* ctx, float* gate, const float* up, int64_t n, tk_stream stream) {
+    (void)ctx; (void)gate; (void)up; (void)n; (void)stream;
+    return TK_OK;
+}
 tk_status tk_axpy(tk_ctx* ctx, float* y, const float* x, float alpha, int32_t n, tk_stream stream) {
     (void)ctx; (void)y; (void)x; (void)alpha; (void)n; (void)stream;
     return TK_OK;
@@ -6230,7 +6245,7 @@ tk_status tk_prefill_moe_mmq_gu_q8_l(tk_ctx* ctx, const tk_moe_mmq_product* gate
 }
 int32_t tk_mmq_q8_buf_registered(const void* xq) { (void)xq; return 0; }
 tk_status tk_gemma4_attn_decode(tk_ctx* ctx, const float* q, const void* k_pool, const void* v_pool, float* out, float* scratch, int32_t n_tok, int32_t n_head, int32_t n_kv, int32_t head_dim, int32_t kv_stride, int32_t window, int32_t filled, float scale, const int32_t* pos_dev, tk_stream stream) { (void)ctx; (void)q; (void)k_pool; (void)v_pool; (void)out; (void)scratch; (void)n_tok; (void)n_head; (void)n_kv; (void)head_dim; (void)kv_stride; (void)window; (void)filled; (void)scale; (void)pos_dev; (void)stream; return TK_OK; }
-tk_status tk_gemma4_attn_prefill(tk_ctx* ctx, const float* q, const void* k_pool, const void* v_pool, float* out, int32_t n_tok, int32_t n_head, int32_t n_kv, int32_t head_dim, int32_t p0, int32_t window, int32_t filled, float scale, const float* mask, tk_stream stream) { (void)ctx; (void)q; (void)k_pool; (void)v_pool; (void)out; (void)n_tok; (void)n_head; (void)n_kv; (void)head_dim; (void)p0; (void)window; (void)filled; (void)scale; (void)mask; (void)stream; return TK_OK; }
+tk_status tk_gemma4_attn_prefill(tk_ctx* ctx, const float* q, const void* k_pool, const void* v_pool, float* out, int32_t n_tok, int32_t n_head, int32_t n_kv, int32_t head_dim, int32_t p0, int32_t window, int32_t filled, int32_t pool_rows, float scale, const float* mask, tk_stream stream) { (void)ctx; (void)q; (void)k_pool; (void)v_pool; (void)out; (void)n_tok; (void)n_head; (void)n_kv; (void)head_dim; (void)p0; (void)window; (void)filled; (void)pool_rows; (void)scale; (void)mask; (void)stream; return TK_OK; }
 tk_status tk_gemma4_head_norm_rope(tk_ctx* ctx, float* x, const float* w, int32_t rows, float eps, int32_t head_dim, const float* omega, const int32_t* pos_dev, int32_t pos_div, tk_stream stream) { (void)ctx; (void)x; (void)w; (void)rows; (void)eps; (void)head_dim; (void)omega; (void)pos_dev; (void)pos_div; (void)stream; return TK_OK; }
 tk_status tk_prefill_moe_mmq_iq(tk_ctx* ctx, tk_qtype gu_qtype, tk_qtype down_qtype, const void* const* expert_blobs, int32_t e0, int32_t e1, int32_t n_expert, int64_t n_routed_rows, int64_t n_embd, int64_t n_ff, const void* group_scratch, const void* x_act, const int32_t* src_rows_dev, void* h_act, float* down_out, tk_stream stream) {
     (void)ctx; (void)gu_qtype; (void)down_qtype; (void)expert_blobs; (void)e0; (void)e1; (void)n_expert; (void)n_routed_rows; (void)n_embd; (void)n_ff; (void)group_scratch; (void)x_act; (void)src_rows_dev; (void)h_act; (void)down_out; (void)stream;

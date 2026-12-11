@@ -673,6 +673,20 @@ tk_status tk_silu_mul(
     tk_stream stream) TK_NOEXCEPT;
 
 /**
+ * In-place GELU-tanh elementwise product: `gate[i] = gelu(gate[i]) * up[i]`,
+ * `gelu(v) = 0.5*v*(1 + tanh(sqrt(2/pi)*(v + 0.044715*v^3)))` — the HF
+ * `gelu_pytorch_tanh` activation the Gemma4 FFN must match (distinct from
+ * `tk_silu_mul`, whose SiLU other model families use).
+ * [CAPTURABLE] `gate` and `up` are device pointers; `n` is baked at capture time.
+ */
+tk_status tk_gelu_mul(
+    tk_ctx* ctx,
+    float* gate,
+    const float* up,
+    int64_t n,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
  * Scaled vector addition: `y[i] += alpha * x[i]` for `n` FP32 elements.
  * [CAPTURABLE] `y` and `x` are device pointers; `alpha` and `n` are baked at capture time.
  */

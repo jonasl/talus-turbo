@@ -281,6 +281,27 @@ tk_status tk_silu_mul(
     });
 }
 
+tk_status tk_gelu_mul(
+    tk_ctx* ctx,
+    float* gate,
+    const float* up,
+    int64_t n,
+    tk_stream stream) TK_NOEXCEPT {
+    (void) ctx;
+    if (!gate || !up) {
+        return TK_ERR_NULL_PTR;
+    }
+    if (n < 0 || n > INT_MAX) {
+        return TK_ERR_INVALID_ARG;
+    }
+    if (n == 0) {
+        return TK_OK;
+    }
+    return invoke_noexcept([&] {
+        strata::laguna::gelu_mul(gate, up, static_cast<int>(n), stream);
+    });
+}
+
 tk_status tk_fill_pos(
     tk_ctx* ctx,
     int32_t* pos_dev,
