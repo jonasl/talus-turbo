@@ -55,6 +55,10 @@ const K_MMVQ_MAX: usize = 8;
 /// with "invalid dimensions"); larger token counts go to `tk_prefill_mmq`,
 /// which rounds rows up internally and accepts any count.
 pub const K_MMQ_MIN_TOK: usize = 65;
+/// Grouped MoE prefill (P2) kicks in from this chunk size up; below it the
+/// per-token `tk_mmvq_ids` chain is cheaper (and decode, t=1, always stays
+/// there so its bits never move).
+const GROUP_MIN_TOK: usize = 16;
 
 #[inline]
 fn invalid(reason: impl Into<std::string::String>) -> CoreError {
@@ -269,8 +273,24 @@ struct Scratch {
     gu: DevBuf,
     gu_up: DevBuf,
     gu_q: DevBuf,
+    /// Grouped MoE prefill (P2): MMQ-layout q8_1 activation buffers for the
+    /// gate/up and down products (`tk_q36_mmq_q8_bytes`-sized, expert-sorted
+    /// rows), the full-width grouped gate/up output `[t*K_TOP_K][2f]`, the
+    /// per-layer routing packet `[bounds ne+1 | tok_of n | slot_of n]` (i32)
+    /// and the per-t static arrays `[ident n | idx_lo n | idx_hi n]` (i32).
+    mq_in: DevBuf,
+    mq_dn: DevBuf,
+    gu_full: DevBuf,
+    route_dev: DevBuf,
+    static_dev: DevBuf,
+    /// The `t` the static arrays were built for (0: none yet).
+    static_for: usize,
     eo: DevBuf,
     eo_host: Vec<f32>,
+    /// Grouped MoE (P2): sorted-row position of each natural slot — when the
+    /// grouped path ran, `eo` rows are in expert-sorted order and the host
+    /// fold indexes slot `s` via `slot_pos_host[s]`; identity otherwise.
+    slot_pos_host: Vec<i32>,
     /// `[MAX_CHUNK, K_TOP_K]` routing ids (device) + host mirror.
     ids: DevBuf,
     ids_host: Vec<i32>,
@@ -307,6 +327,15 @@ pub struct Gemma4Engine {
     /// Logical tokens processed since `reset`.
     n_seen: usize,
     host_attn: bool,
+    /// Grouped MoE prefill available (probe at load; `TALUS_GEMMA4_MOE_GROUPED=0` disables).
+    moe_grouped: bool,
+    /// Grouped MoE (P2): per-layer down slabs with K zero-padded to a multiple
+    /// of 256 (`dn_kpad`; empty when `n_ffn_expert` is already aligned).  MMQ
+    /// iterates K in 256-wide tiles and gemma4's expert width (704) is not a
+    /// multiple; the padded weight blocks carry zero scales and the extra
+    /// activation columns quantize to zero, so the product is unchanged.
+    dn_pad: Vec<DevBuf>,
+    dn_kpad: usize,
 }
 
 // SAFETY: the serve loop drives one engine from one thread.
@@ -324,9 +353,84 @@ impl Gemma4Engine {
         let ctx = kb.raw_ctx();
         let stream = kb.stream().raw as tk_stream;
         let model = Gemma4Model::load(&opts.model_path, opts.device)?;
+        // Grouped MoE prefill (P2): both routed products must have an MMQ tile
+        // on this GPU (the library's own fit test); otherwise the per-token
+        // `tk_mmvq_ids` chain stays.  TALUS_GEMMA4_MOE_GROUPED=0 forces off.
+        let mut moe_grouped = {
+            let l0 = &model.layers[0];
+            std::env::var("TALUS_GEMMA4_MOE_GROUPED")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+                && unsafe { (tk.tk_q36_mmq_built)() }
+                && unsafe {
+                    (tk.tk_q36_mmq_supported_fits)(
+                        l0.exp_gate_up.qtype as i32,
+                        (2 * model.meta.n_ffn_expert) as i64,
+                    )
+                }
+                && unsafe {
+                    (tk.tk_q36_mmq_supported_fits)(
+                        l0.exp_down.qtype as i32,
+                        model.meta.n_embd as i64,
+                    )
+                }
+        };
+        if !moe_grouped {
+            eprintln!("gemma4: grouped MoE prefill unavailable (MMQ fit or env); keeping the per-token expert path");
+        }
+        // K-pad the grouped down slabs (see `dn_pad`): one host-side repack at
+        // load, 2816×128 rows/layer of `f/32` Q5_1 blocks + zero tail.
+        let mut dn_pad: Vec<DevBuf> = Vec::new();
+        let mut dn_kpad = 0usize;
+        if moe_grouped {
+            let (f, h, ne) = (
+                model.meta.n_ffn_expert,
+                model.meta.n_embd,
+                model.meta.n_experts,
+            );
+            dn_kpad = f.div_ceil(256) * 256;
+            if dn_kpad != f {
+                if f % 32 != 0 {
+                    eprintln!(
+                        "gemma4: expert width {f} not block-alignable; grouped MoE prefill off"
+                    );
+                    moe_grouped = false;
+                    dn_kpad = 0;
+                } else {
+                    let pad_blocks = (dn_kpad - f) / 32;
+                    for layer in model.layers.iter() {
+                        let expert_bytes =
+                            layer.exp_down.nbytes / layer.exp_down.n_experts as usize;
+                        let blk = expert_bytes / (h * (f / 32));
+                        let row_orig = (f / 32) * blk;
+                        let row_pad = row_orig + pad_blocks * blk;
+                        let mut host = vec![0u8; ne * h * row_pad];
+                        let src = layer.exp_down.dev as *const u8;
+                        for e in 0..ne {
+                            for r in 0..h {
+                                let s = (e * h + r) * row_orig;
+                                let d = (e * h + r) * row_pad;
+                                host[d..d + row_orig].copy_from_slice(unsafe {
+                                    std::slice::from_raw_parts(src.add(s), row_orig)
+                                });
+                            }
+                        }
+                        let buf = DevBuf::alloc(host.len())?;
+                        hip_h2d(buf.dev, &host)?;
+                        dn_pad.push(buf);
+                    }
+                    eprintln!(
+                        "gemma4: grouped MoE down slabs K-padded {f} -> {dn_kpad} (+{} MiB)",
+                        dn_pad.iter().map(|b| b.nbytes).sum::<usize>() >> 20
+                    );
+                }
+            } else {
+                dn_kpad = 0;
+            }
+        }
         let max_ctx = opts.max_ctx.max(SWA_RING * 8);
         let pools = Self::alloc_pools(&model.meta, max_ctx)?;
-        let sc = Self::alloc_scratch(&model.meta)?;
+        let sc = Self::alloc_scratch(&model.meta, &tk)?;
         eprintln!("gemma4-dbg: engine meta.n_vocab {}", model.meta.n_vocab);
         let host_attn = std::env::var_os("TALUS_GEMMA4_HOST_ATTN").is_some_and(|v| v != "0");
         let mut eng = Self {
@@ -341,6 +445,9 @@ impl Gemma4Engine {
             rope_dev: [None, None],
             n_seen: 0,
             host_attn,
+            moe_grouped,
+            dn_pad,
+            dn_kpad,
         };
         eng.build_rope_tables()?;
         Ok(eng)
@@ -420,7 +527,7 @@ impl Gemma4Engine {
             .collect()
     }
 
-    fn alloc_scratch(meta: &Gemma4Meta) -> Result<Scratch> {
+    fn alloc_scratch(meta: &Gemma4Meta, lib: &LibTalusKernels) -> Result<Scratch> {
         let t = MAX_CHUNK;
         let h = meta.n_embd;
         let ne = meta.n_experts;
@@ -445,8 +552,15 @@ impl Gemma4Engine {
             gu: DevBuf::alloc(row(t * e * f))?,
             gu_up: DevBuf::alloc(row(t * e * f))?,
             gu_q: DevBuf::alloc(q8_1_bytes(f, e) * t)?,
+            mq_in: DevBuf::alloc(unsafe { (lib.tk_q36_mmq_q8_bytes)((t * e) as i64, h as i64) })?,
+            mq_dn: DevBuf::alloc(unsafe { (lib.tk_q36_mmq_q8_bytes)((t * e) as i64, f as i64) })?,
+            gu_full: DevBuf::alloc(row(t * e * 2 * f))?,
+            route_dev: DevBuf::alloc(row(ne + 1 + 2 * t * e))?,
+            static_dev: DevBuf::alloc(row(3 * t * e))?,
+            static_for: 0,
             eo: DevBuf::alloc(row(t * e * h))?,
             eo_host: vec![0f32; t * e * h],
+            slot_pos_host: (0..(t * e) as i32).collect(),
             ids: DevBuf::alloc(row(t * e))?,
             ids_host: vec![0i32; t * e],
             pos: DevBuf::alloc(row(t))?,
@@ -1157,7 +1271,6 @@ impl Gemma4Engine {
     fn mlp_layer(&mut self, il: usize, t: usize, gamma: f32) -> Result<()> {
         let meta = self.model.meta.clone();
         let h = meta.n_embd;
-        let f = meta.n_ffn_expert;
         let layer: *const Gemma4Layer = &self.model.layers[il];
         let down_scale = unsafe { (*layer).exp_down.expert_scale.clone() };
         let xq = self.sc.xq.dev;
@@ -1274,12 +1387,346 @@ impl Gemma4Engine {
         // input column, `w2` = up rows of the same slab), flat silu-mul, then
         // the down `mmvq_ids` with per-id input columns. v1 correctness over
         // launch economy — a grouped prefill path is a follow-up.
+        unsafe { hip_sys::hipMemset(self.sc.eo.dev, 0, (t * K_TOP_K * h * 4) as _) };
+        if self.moe_grouped && t >= GROUP_MIN_TOK {
+            // P2: expert-sorted rows through two grouped MMQ products — one
+            // launch per projection instead of 2t `tk_mmvq_ids` calls.
+            self.experts_grouped(il, t)?;
+        } else {
+            self.experts_pertoken(il, t)?;
+        }
+
+        // Host fold Σ wₑ·gainₑ·eoₑ → routed rows → h₂ = rmsnorm₂(routed);
+        // then x += γ·rmsnorm(h1 + h₂, post_ffw_norm).
+        let n_eo = t * K_TOP_K * h;
+        let dbg_all = std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_some();
+        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (dbg_all || il <= 1) {
+            let rh = &self.sc.router_host[..t * ne];
+            let en = self.sc.eo_host[..n_eo]
+                .iter()
+                .filter(|v| v.is_nan())
+                .count();
+            let emx = self.sc.eo_host[..n_eo]
+                .iter()
+                .filter(|v| !v.is_nan())
+                .map(|v| v.abs())
+                .fold(0f32, |a, v| a.max(v));
+            let wh = &self.sc.weights_host[..t * K_TOP_K];
+            let ds_nan = down_scale
+                .as_ref()
+                .map_or(0, |v| v.iter().filter(|x| x.is_nan()).count());
+            let ds_mx = down_scale.as_ref().map_or(0f32, |v| {
+                v.iter()
+                    .filter(|x| !x.is_nan())
+                    .map(|x| x.abs())
+                    .fold(0f32, |a, b| a.max(b))
+            });
+            eprintln!(
+                "gemma4-ckpt il {il} down_scale nan {ds_nan} maxabs {ds_mx:.4?} selected {:?}",
+                down_scale
+                    .as_ref()
+                    .map(|v| self.sc.ids_host[..t * K_TOP_K]
+                        .iter()
+                        .map(|&i| v[i as usize])
+                        .collect::<Vec<_>>())
+                    .unwrap_or_default()
+            );
+            eprintln!("gemma4-ckpt il {il} router nan {}/{} maxabs {:.4?} | eo nan {n_eo} {en} maxabs {:.4?} | w nan {:?} wv {:?} ids {:?}",
+                rh.iter().filter(|v| v.is_nan()).count(), rh.len(),
+                rh.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).fold(0f32, |a, v| a.max(v)),
+                emx,
+                wh.iter().filter(|v| v.is_nan()).count(),
+                wh.iter().map(|v| (v * 1e4).round() / 1e4).collect::<Vec<_>>(),
+                &self.sc.ids_host[..t * K_TOP_K]);
+        }
+        let eo_dev = self.sc.eo.dev;
+        let eo_slice = unsafe {
+            std::slice::from_raw_parts_mut(self.sc.eo_host.as_mut_ptr() as *mut u8, n_eo * 4)
+        };
+        hip_d2h(eo_slice, eo_dev)?;
+        if let Ok(path) = std::env::var("TALUS_GEMMA4_EO_DUMP") {
+            // All slot rows for this step: [t][K_TOP_K][h].
+            use std::io::Write as _;
+            if let Ok(mut fd) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = fd.write_all(by_f32(&self.sc.eo_host[..n_eo]));
+            }
+        }
+        let mut routed = vec![0f32; t * h];
+        // Grouped path: `eo` rows are in expert-sorted order — map each natural
+        // slot to its sorted row via `slot_pos_host` (identity otherwise).
+        let grouped_ran = self.moe_grouped && t >= GROUP_MIN_TOK;
+        for tt in 0..t {
+            for j in 0..K_TOP_K {
+                let s = tt * K_TOP_K + j;
+                let id = self.sc.ids_host[s] as usize;
+                let w = self.sc.weights_host[s] * down_scale.as_ref().map_or(1.0, |s| s[id]);
+                let row = if grouped_ran {
+                    self.sc.slot_pos_host[s] as usize
+                } else {
+                    s
+                };
+                for d in 0..h {
+                    routed[tt * h + d] += w * self.sc.eo_host[row * h + d];
+                }
+            }
+        }
+        let rbuf = self.sc.ein.dev; // ein dead after expert gate/up quant
+        hip_h2d(rbuf, by_f32(&routed))?;
+        self.rms_norm(rbuf, Some(unsafe { &(*layer).post_ffw_norm_2 }), t, h)?; // h2
+        if let Ok(path) = std::env::var("TALUS_GEMMA4_H2_DUMP") {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            let row0 = f32s(rbuf as *const c_void, h);
+            let row = f32s(self.sc.ein.off((t - 1) * h) as *const c_void, h);
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = f.write_all(by_f32(row0));
+                let _ = f.write_all(by_f32(row));
+            }
+        }
+        self.axpy(u, rbuf, 1.0, t * h)?; // u = h1 + h2
+        self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm }), t, h)?;
+        self.axpy(self.sc.stream.dev, u, gamma, t * h)?;
+        Ok(())
+    }
+
+    /// Grouped routed experts for prefill chunks ≥ [`GROUP_MIN_TOK`] (P2):
+    /// the `t·K_TOP_K` slots are counting-sorted by expert on the host, the
+    /// activations quantized once into MMQ-layout q8_1 rows in that order
+    /// (`tk_q36_mmq_quantize`), and each projection runs as ONE grouped
+    /// llama.cpp MMQ product (`tk_prefill_moe_mmq` via [`crate::pf_plans`]) —
+    /// two launches instead of 2t `tk_mmvq_ids` calls, and each expert's slab
+    /// is read once per chunk instead of once per routed token.
+    ///
+    /// The gate/up product writes the full-width `[2f]` slab rows in sorted
+    /// order (identity dst map); a pair of [`tk_gather_rows`] de-interleaves
+    /// the gate/up halves and `tk_gelu_mul` finishes the activation.  The down
+    /// product also runs with an identity dst map (sorted-order output) and the
+    /// host-side Σ wₑ·scaleₑ fold re-indexes each slot's row through
+    /// [`Scratch::slot_pos_host`], so no non-identity `ids` ever reaches an
+    /// MMQ launch.  Its K (`n_ffn_expert` = 704) is not a multiple of MMQ's
+    /// 256-wide K tile, so the product runs on the zero-padded slab copy
+    /// ([`Gemma4Engine::dn_pad`], K → 768) built at load.
+    ///
+    /// Numerics: same q8_1 rounding and MMQ tile math as the other engines'
+    /// grouped prefill, but NOT bitwise identical to `tk_mmvq_ids` (tile
+    /// order differs); gated by [`GROUP_MIN_TOK`] so decode never moves.
+    fn experts_grouped(&mut self, il: usize, t: usize) -> Result<()> {
+        let meta = self.model.meta.clone();
+        let h = meta.n_embd;
+        let f = meta.n_ffn_expert;
+        let ne = meta.n_experts;
+        let n = t * K_TOP_K;
+        let layer: *const Gemma4Layer = &self.model.layers[il];
+        let gu_qt = unsafe { quant_type_to_tk((*layer).exp_gate_up.qtype) };
+        let dn_qt = unsafe { quant_type_to_tk((*layer).exp_down.qtype) };
+        let expert_bytes_gu =
+            unsafe { (*layer).exp_gate_up.nbytes / (*layer).exp_gate_up.n_experts };
+        let expert_bytes_dn = unsafe { (*layer).exp_down.nbytes / (*layer).exp_down.n_experts };
+
+        // Counting sort of the slots by expert id (stable: ties keep slot order,
+        // so the routing decision bits never move — only their processing order).
+        let ids = &self.sc.ids_host[..n];
+        let mut counts = vec![0i32; ne];
+        for &e in ids {
+            debug_assert!((e as usize) < ne);
+            counts[e as usize] += 1;
+        }
+        let mut bounds_h = vec![0i32; ne + 1];
+        for e in 0..ne {
+            bounds_h[e + 1] = bounds_h[e] + counts[e];
+        }
+        let max_rows = *counts.iter().max().unwrap_or(&0);
+        let mut fill = bounds_h[..ne].to_vec();
+        let mut tok_of = vec![0i32; n];
+        let mut slot_of = vec![0i32; n];
+        for (s, &e) in ids.iter().enumerate() {
+            let p = fill[e as usize];
+            fill[e as usize] += 1;
+            tok_of[p as usize] = (s / K_TOP_K) as i32;
+            slot_of[p as usize] = s as i32;
+        }
+        // Sorted-row position of each natural slot, for the host fold below.
+        for p in 0..n {
+            self.sc.slot_pos_host[slot_of[p] as usize] = p as i32;
+        }
+        // One upload: [bounds ne+1 | tok_of n | slot_of n].
+        let mut pkt: Vec<i32> = Vec::with_capacity(ne + 1 + 2 * n);
+        pkt.extend_from_slice(&bounds_h);
+        pkt.extend_from_slice(&tok_of);
+        pkt.extend_from_slice(&slot_of);
+        let st = unsafe {
+            hip_sys::hipMemcpy(
+                self.sc.route_dev.dev,
+                pkt.as_ptr() as *const c_void,
+                pkt.len() * 4,
+                hip_sys::hipMemcpyHostToDevice,
+            )
+        };
+        debug_assert_eq!(st, hip_sys::hipSuccess);
+        let bounds_dev = self.sc.route_dev.dev as *const i32;
+        let tok_dev = unsafe { (bounds_dev as *mut i32).add(ne + 1) };
+
+        // Static per-t arrays: identity dst map (sorted-order output) and the
+        // de-interleave row indices (a `[2f]`-wide row is two `f`-wide halves).
+        if self.sc.static_for != t {
+            let mut sta: Vec<i32> = Vec::with_capacity(3 * n);
+            for r in 0..n {
+                sta.push(r as i32);
+            }
+            for r in 0..n {
+                sta.push(2 * r as i32);
+            }
+            for r in 0..n {
+                sta.push(2 * r as i32 + 1);
+            }
+            let st2 = unsafe {
+                hip_sys::hipMemcpy(
+                    self.sc.static_dev.dev,
+                    sta.as_ptr() as *const c_void,
+                    sta.len() * 4,
+                    hip_sys::hipMemcpyHostToDevice,
+                )
+            };
+            debug_assert_eq!(st2, hip_sys::hipSuccess);
+            self.sc.static_for = t;
+        }
+        let ident = self.sc.static_dev.dev as *const i32;
+        let idx_lo = unsafe { (self.sc.static_dev.dev as *mut i32).add(n) } as *const i32;
+        let idx_hi = unsafe { (self.sc.static_dev.dev as *mut i32).add(2 * n) } as *const i32;
+
+        // 1. Expert-sorted MMQ-layout q8_1 inputs: row r quantizes ein[tok_of[r]].
+        let ein = self.sc.ein.dev as *const f32;
+        self.call(|c, s| unsafe {
+            (self.tk.tk_q36_mmq_quantize)(
+                c,
+                ein,
+                tok_dev,
+                self.sc.mq_in.dev,
+                gu_qt as i32,
+                h as i64,
+                h as i64,
+                n as i64,
+                s,
+            )
+        })?;
+        // 2. Grouped gate/up over the full slab (rows 0..f gate, f..2f up).
+        let p_gu = tk_moe_mmq_product {
+            w: unsafe { (*layer).exp_gate_up.dev },
+            qtype: gu_qt,
+            w_rows: (2 * f) as i64,
+            w_cols: h as i64,
+            expert_bytes: expert_bytes_gu,
+            n_experts: ne as i32,
+            x_q8_1: self.sc.mq_in.dev as *const c_void,
+            bounds_dev,
+            ids_dev: ident,
+            total_rows: n as i64,
+            max_rows: max_rows as i64,
+            dst: self.sc.gu_full.dev as *mut f32,
+            ld_dst: (2 * f) as i64,
+            y_scale_dev: std::ptr::null(),
+        };
+        ck(&self.tk, self.ctx, unsafe {
+            crate::pf_plans::moe_mmq(&self.tk, self.ctx, &p_gu, 1, self.stream)
+        })?;
+        // 3. De-interleave the halves (sorted order) and GELU-tanh them.
+        let gu = self.sc.gu.dev;
+        let gu_up = self.sc.gu_up.dev;
+        self.call(|c, s| unsafe {
+            (self.tk.tk_gather_rows)(
+                c,
+                self.sc.gu_full.dev,
+                gu,
+                idx_lo,
+                n as i32,
+                (f * 4) as usize,
+                s,
+            )
+        })?;
+        self.call(|c, s| unsafe {
+            (self.tk.tk_gather_rows)(
+                c,
+                self.sc.gu_full.dev,
+                gu_up,
+                idx_hi,
+                n as i32,
+                (f * 4) as usize,
+                s,
+            )
+        })?;
+        self.gelu_mul(gu, gu_up as *const c_void, n * f)?;
+        // 4. Down inputs: MMQ-layout q8_1 of the activation rows (already sorted).
+        self.call(|c, s| unsafe {
+            (self.tk.tk_q36_mmq_quantize)(
+                c,
+                gu as *const f32,
+                ident,
+                self.sc.mq_dn.dev,
+                dn_qt as i32,
+                f as i64,
+                f as i64,
+                n as i64,
+                s,
+            )
+        })?;
+        // 5. Grouped down → eo in SORTED order (identity dst map — the same
+        // mapping the gate/up product proved out; the host-side fold below
+        // re-indexes each slot's row through `slot_pos_host`, so no non-identity
+        // `ids` ever reaches an MMQ launch).
+        // K-padded slab when `n_ffn_expert` is not a multiple of 256 (see `dn_pad`).
+        let (dn_w, dn_ebytes, dn_k) = if self.dn_kpad > 0 {
+            (
+                self.dn_pad[il].dev,
+                self.dn_pad[il].nbytes / ne as usize,
+                self.dn_kpad as i64,
+            )
+        } else {
+            (unsafe { (*layer).exp_down.dev }, expert_bytes_dn, f as i64)
+        };
+        let p_dn = tk_moe_mmq_product {
+            w: dn_w,
+            qtype: dn_qt,
+            w_rows: h as i64,
+            w_cols: dn_k,
+            expert_bytes: dn_ebytes,
+            n_experts: ne as i32,
+            x_q8_1: self.sc.mq_dn.dev as *const c_void,
+            bounds_dev,
+            ids_dev: ident,
+            total_rows: n as i64,
+            max_rows: max_rows as i64,
+            dst: self.sc.eo.dev as *mut f32,
+            ld_dst: h as i64,
+            y_scale_dev: std::ptr::null(),
+        };
+        ck(&self.tk, self.ctx, unsafe {
+            crate::pf_plans::moe_mmq(&self.tk, self.ctx, &p_dn, 1, self.stream)
+        })?;
+        Ok(())
+    }
+
+    /// Per-token routed experts (v1 path, and every decode step): one fused
+    /// gate+up `tk_mmvq_ids` per token (shared input column, `w2` = up rows of
+    /// the same slab), flat GELU-mul, then the down `mmvq_ids` with per-id
+    /// input columns.
+    fn experts_pertoken(&self, il: usize, t: usize) -> Result<()> {
+        let meta = self.model.meta.clone();
+        let h = meta.n_embd;
+        let f = meta.n_ffn_expert;
+        let layer: *const Gemma4Layer = &self.model.layers[il];
         let expert_bytes_gu =
             unsafe { (*layer).exp_gate_up.nbytes / (*layer).exp_gate_up.n_experts };
         let expert_bytes_dn = unsafe { (*layer).exp_down.nbytes / (*layer).exp_down.n_experts };
         let gu_q_stride = q8_1_bytes(f, K_TOP_K);
         let gu_row_bytes = unsafe { (*layer).exp_gate_up.row_bytes };
-        unsafe { hip_sys::hipMemset(self.sc.eo.dev, 0, (t * K_TOP_K * h * 4) as _) };
         for tt in 0..t {
             let row = self.sc.ein.off(tt * h);
             let gu_q: *mut c_void =
@@ -1380,97 +1827,6 @@ impl Gemma4Engine {
                 )
             })?;
         }
-
-        // Host fold Σ wₑ·gainₑ·eoₑ → routed rows → h₂ = rmsnorm₂(routed);
-        // then x += γ·rmsnorm(h1 + h₂, post_ffw_norm).
-        let n_eo = t * K_TOP_K * h;
-        let dbg_all = std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_some();
-        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (dbg_all || il <= 1) {
-            let rh = &self.sc.router_host[..t * ne];
-            let en = self.sc.eo_host[..n_eo]
-                .iter()
-                .filter(|v| v.is_nan())
-                .count();
-            let emx = self.sc.eo_host[..n_eo]
-                .iter()
-                .filter(|v| !v.is_nan())
-                .map(|v| v.abs())
-                .fold(0f32, |a, v| a.max(v));
-            let wh = &self.sc.weights_host[..t * K_TOP_K];
-            let ds_nan = down_scale
-                .as_ref()
-                .map_or(0, |v| v.iter().filter(|x| x.is_nan()).count());
-            let ds_mx = down_scale.as_ref().map_or(0f32, |v| {
-                v.iter()
-                    .filter(|x| !x.is_nan())
-                    .map(|x| x.abs())
-                    .fold(0f32, |a, b| a.max(b))
-            });
-            eprintln!(
-                "gemma4-ckpt il {il} down_scale nan {ds_nan} maxabs {ds_mx:.4?} selected {:?}",
-                down_scale
-                    .as_ref()
-                    .map(|v| self.sc.ids_host[..t * K_TOP_K]
-                        .iter()
-                        .map(|&i| v[i as usize])
-                        .collect::<Vec<_>>())
-                    .unwrap_or_default()
-            );
-            eprintln!("gemma4-ckpt il {il} router nan {}/{} maxabs {:.4?} | eo nan {n_eo} {en} maxabs {:.4?} | w nan {:?} wv {:?} ids {:?}",
-                rh.iter().filter(|v| v.is_nan()).count(), rh.len(),
-                rh.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).fold(0f32, |a, v| a.max(v)),
-                emx,
-                wh.iter().filter(|v| v.is_nan()).count(),
-                wh.iter().map(|v| (v * 1e4).round() / 1e4).collect::<Vec<_>>(),
-                &self.sc.ids_host[..t * K_TOP_K]);
-        }
-        let eo_dev = self.sc.eo.dev;
-        let eo_slice = unsafe {
-            std::slice::from_raw_parts_mut(self.sc.eo_host.as_mut_ptr() as *mut u8, n_eo * 4)
-        };
-        hip_d2h(eo_slice, eo_dev)?;
-        if let Ok(path) = std::env::var("TALUS_GEMMA4_EO_DUMP") {
-            // All slot rows for this step: [t][K_TOP_K][h].
-            use std::io::Write as _;
-            if let Ok(mut fd) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = fd.write_all(by_f32(&self.sc.eo_host[..n_eo]));
-            }
-        }
-        let mut routed = vec![0f32; t * h];
-        for tt in 0..t {
-            for j in 0..K_TOP_K {
-                let id = self.sc.ids_host[tt * K_TOP_K + j] as usize;
-                let w = self.sc.weights_host[tt * K_TOP_K + j]
-                    * down_scale.as_ref().map_or(1.0, |s| s[id]);
-                for d in 0..h {
-                    routed[tt * h + d] += w * self.sc.eo_host[tt * K_TOP_K * h + j * h + d];
-                }
-            }
-        }
-        let rbuf = self.sc.ein.dev; // ein dead after expert gate/up quant
-        hip_h2d(rbuf, by_f32(&routed))?;
-        self.rms_norm(rbuf, Some(unsafe { &(*layer).post_ffw_norm_2 }), t, h)?; // h2
-        if let Ok(path) = std::env::var("TALUS_GEMMA4_H2_DUMP") {
-            unsafe { hip_sys::hipDeviceSynchronize() };
-            let row0 = f32s(rbuf as *const c_void, h);
-            let row = f32s(self.sc.ein.off((t - 1) * h) as *const c_void, h);
-            use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = f.write_all(by_f32(row0));
-                let _ = f.write_all(by_f32(row));
-            }
-        }
-        self.axpy(u, rbuf, 1.0, t * h)?; // u = h1 + h2
-        self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm }), t, h)?;
-        self.axpy(self.sc.stream.dev, u, gamma, t * h)?;
         Ok(())
     }
 

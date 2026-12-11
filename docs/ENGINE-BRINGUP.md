@@ -2211,3 +2211,57 @@ fused variants match gemma4's fused expert slabs). Gemma4 is simply not
 wired to them. Work: gather per-token router ids into product-descriptor
 form, call the grouped path in mlp_layer, verify bit-exact vs the per-token
 path on the probe suite (kernel-adjacent: full ./build.sh rebuild + .so copy).
+
+## 2026-12-11 — P2 grouped expert prefill LANDED: 2-3.1x prefill (engine-only)
+
+### What shipped
+`experts_grouped()` in gemma4/engine.rs (gated `t >= GROUP_MIN_TOK=16`, so
+decode never moves; `TALUS_GEMMA4_MOE_GROUPED=0` kill switch): host counting
+sort of the t*8 slots by expert -> one `tk_q36_mmq_quantize` per projection
+into MMQ-layout q8_1 rows in sorted order -> gate/up as ONE full-width
+grouped product (w_rows=2f, identity dst map) -> two `tk_gather_rows`
+de-interleave + `tk_gelu_mul` -> down as ONE grouped product. Init probe via
+`tk_q36_mmq_built`/`tk_q36_mmq_supported_fits`; needs `STRATA_MMQ_KQ=1`.
+
+### The bug that cost the session: MMQ K-tiles are 256 wide, f=704 is not
+First version produced `<pad>` garbage (all-NaN logits). Debug trail:
+- gate/up side verified EXACT vs the per-token path (all 512 activation rows
+  of a 64-token chunk within 0.05 via EO dumps) — sort/quantize/product/
+  de-interleave/gelu all correct.
+- non-identity `ids` on the down product was suspect #1 (stream-K fixup path
+  in the vendored mmq.cuh re-zeros `ids_dst_shared`) — switched down to
+  identity dst + host-side slot re-index (`Scratch::slot_pos_host`) in the
+  existing Σwₑ·scaleₑ fold. STILL garbage -> ids semantics exonerated.
+- Root cause: every working grouped product in the tree has K a multiple of
+  MMQ's `MMQ_ITER_K=256` (gate/up K=h=2816; mimo n_ff_exp ∈ {1280, 2048});
+  gemma4's expert down has K=f=704 = 2.75x256 — the rdna3-5 config tiles
+  Q5_1/Q4_K at K_vram=256 and nothing in the stack guards a ragged K tail
+  (`mmq::fits` only checks w_rows). The K-tail iterations read past each
+  weight row and corrupt scattered output rows (per-cell diff analysis showed
+  ~8% of slot-rows badly wrong, compounding to NaN logits by layer ~15).
+- Fix: zero-padded down-slab copies built at load (`Gemma4Engine::dn_pad`):
+  each expert's [h x f] Q5_1 slab repacked to [h x 768] (2 zero blocks per
+  row; padded weights have zero scales, extra activation columns quantize to
+  zero — product mathematically unchanged). +5.9 GiB device memory for the
+  copies (originals stay mapped for the decode path). Coherent immediately:
+  greedy chat + multi-turn verified, 17*23=391 correct.
+
+### A/B on the same binary (test instance :8085, TEMP=0, native timings)
+| prompt tok | grouped OFF | grouped ON | speedup |
+|---|---|---|---|
+| 44 | 124 | 382 | 3.1x |
+| 297 | 170 | 405 | 2.4x |
+| 941 | 163 | 376 | 2.3x |
+| 2551 | 161 | 349 | 2.2x |
+| 6461 | 153 | 301-309 | 2.0x |
+
+Decode unchanged within noise (path untouched: 8-27 tok/s as baseline).
+First-request-after-boot reads ~110 tok/s on short prompts (warmup artifact;
+second run 382). `maxish` (~8.6K tok) exceeds the 8192 max-context — harness
+limitation, pre-existing.
+
+### Follow-ups noted
+- The K-tail hazard is generic: any engine whose expert ffn width is not a
+  multiple of 256 needs this pad (or a `fits`-level guard). Worth an upstream
+  note in the kernel lib (`mmq::fits` takes no w_cols).
+- P3 (grouped >64-chunk for sh_down, width 2112) still open; then P1 MTP.
