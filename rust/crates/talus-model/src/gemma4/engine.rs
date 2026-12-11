@@ -512,9 +512,14 @@ impl Gemma4Engine {
         })
     }
 
-    fn silu_mul(&self, gate: *mut c_void, up: *const c_void, n: usize) -> Result<()> {
+    /// GELU-tanh variant (`gate[i] = gelu(gate[i]) * up[i]`) — the Gemma4 FFN
+    /// activation. The HF oracle uses `gelu_pytorch_tanh`
+    /// (`ACT2FN[config.hidden_activation]`), so both FFN paths must use this,
+    /// not `silu_mul`: the host-side expert replay (2026-12-10) pinned the
+    /// routed-expert divergence on exactly this SiLU-vs-GELU mismatch.
+    fn gelu_mul(&self, gate: *mut c_void, up: *const c_void, n: usize) -> Result<()> {
         self.call(|c, s| unsafe {
-            (self.tk.tk_silu_mul)(c, gate as *mut f32, up as *const f32, n as i64, s)
+            (self.tk.tk_gelu_mul)(c, gate as *mut f32, up as *const f32, n as i64, s)
         })
     }
 
@@ -729,6 +734,9 @@ impl Gemma4Engine {
             )?;
             gamma *= s;
             if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() {
+                // f32s reads device memory directly (UMA): sync first or the
+                // probe races in-flight kernels and reports stale bytes.
+                unsafe { hip_sys::hipDeviceSynchronize() };
                 let probe_n = (4096).min(t * h);
                 let probe = f32s(self.sc.stream.dev as *const c_void, probe_n);
                 let nn = probe.iter().filter(|v| v.is_nan()).count();
@@ -782,6 +790,14 @@ impl Gemma4Engine {
                 1,
             )?;
             hip_d2h(by_f32_mut(&mut self.sc.logits_host), self.sc.logits.dev)?;
+            // Table deltas are pre-scaled by EMBD_SCALE; undo here — BEFORE the
+            // debug dump below, so `TALUS_GEMMA4_LOGITS_DUMP` and the stats line
+            // show exactly the sampling-scale logits (softcap is applied
+            // downstream in host sampling, `serve_softcap`).  Reading the dump
+            // without this order in mind reads √H-inflated, pre-softcap values.
+            for v in self.sc.logits_host.iter_mut() {
+                *v /= EMBD_SCALE;
+            }
             if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() {
                 let l = &self.sc.logits_host;
                 let mx = l.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
@@ -808,11 +824,6 @@ impl Gemma4Engine {
                         let _ = f.write_all(by_f32(&self.sc.logits_host));
                     }
                 }
-            }
-            // Table deltas are pre-scaled by EMBD_SCALE; undo (softcap is
-            // applied downstream in host sampling).
-            for v in self.sc.logits_host.iter_mut() {
-                *v /= EMBD_SCALE;
             }
         }
         self.n_seen += t;
@@ -853,6 +864,7 @@ impl Gemma4Engine {
         }
 
         if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+            unsafe { hip_sys::hipDeviceSynchronize() };
             let q0 = f32s(q as *const c_void, t * 16 * hd);
             let k0 = f32s(k as *const c_void, t * n_kv * hd);
             let str0 = f32s(self.sc.stream.dev as *const c_void, 4).to_vec();
@@ -896,6 +908,7 @@ impl Gemma4Engine {
         let window = if full { 0 } else { meta.swa_window };
         let pos = self.sc.pos.dev as *const i32;
         if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+            unsafe { hip_sys::hipDeviceSynchronize() };
             let qn = f32s(q as *const c_void, t * 16 * hd);
             let kn = f32s(k as *const c_void, t * n_kv * hd);
             eprintln!(
@@ -968,6 +981,7 @@ impl Gemma4Engine {
         }
 
         if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+            unsafe { hip_sys::hipDeviceSynchronize() };
             let on = f32s(o as *const c_void, t * 16 * hd);
             eprintln!(
                 "gemma4-dbg: il {il} POST-ATTN o nan {} maxabs {:.4?} head16 {:?}",
@@ -993,6 +1007,7 @@ impl Gemma4Engine {
             t,
         )?;
         if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+            unsafe { hip_sys::hipDeviceSynchronize() };
             let an = f32s(self.sc.aux.dev as *const c_void, t * h);
             eprintln!(
                 "gemma4-dbg: il {il} POST-O-PROJ aux nan {} maxabs {:.4?}",
@@ -1023,7 +1038,20 @@ impl Gemma4Engine {
             t,
             h,
         )?;
+        if let Ok(path) = std::env::var("TALUS_GEMMA4_POSTATTN_DUMP") {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            let all = f32s(self.sc.aux.dev as *const c_void, t * h);
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = f.write_all(by_f32(all));
+            }
+        }
         if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && il == 1 {
+            unsafe { hip_sys::hipDeviceSynchronize() };
             let an = f32s(self.sc.aux.dev as *const c_void, t * h);
             let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
             eprintln!("gemma4-dbg: il 1 POST-RMS-POSTATTN aux nan {} tok0 [{}:{:?}] | stream-pre-axpy nan {} maxabs {:.4?}",
@@ -1047,6 +1075,7 @@ impl Gemma4Engine {
             }
         }
         if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+            unsafe { hip_sys::hipDeviceSynchronize() };
             let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
             let row1 = f32s(self.sc.stream.dev as *const c_void, t * h).to_vec();
             eprintln!(
@@ -1076,9 +1105,16 @@ impl Gemma4Engine {
         let kd = self.pools[il].k.dev as *mut u8;
         let vd = self.pools[il].v.as_ref().expect("v pool").dev as *mut u8;
         unsafe {
-            hip_d2d(kd.cast(), k.cast(), seg1 * row_bytes)?;
+            // Segment 1 lands at the write cursor `p0`; only the wrapped
+            // remainder (segment 2) wraps to physical row 0.  Both segments
+            // previously copied to offset 0, so every store past the first
+            // chunk clobbered row 0 and never reached its ring slot — the
+            // kernels map logical position L to physical row L % rows (see
+            // `host_attn`'s `l = total-1-((total+rows-1-r) % rows)`), so all
+            // decode-step KV was effectively lost.
+            hip_d2d(kd.add(p0 * row_bytes).cast(), k.cast(), seg1 * row_bytes)?;
             if !vd.is_null() {
-                hip_d2d(vd.cast(), v.cast(), seg1 * row_bytes)?;
+                hip_d2d(vd.add(p0 * row_bytes).cast(), v.cast(), seg1 * row_bytes)?;
             }
             if t > seg1 {
                 let seg2 = t - seg1;
@@ -1120,7 +1156,7 @@ impl Gemma4Engine {
             self.sc.eo.dev,
             t,
         )?;
-        self.silu_mul(g, self.sc.eo.dev as *const c_void, t * meta.n_ffn_shared)?;
+        self.gelu_mul(g, self.sc.eo.dev as *const c_void, t * meta.n_ffn_shared)?;
         self.quantize(g as *const f32, xq, meta.n_ffn_shared, t)?;
         self.project(unsafe { &(*layer).sh_down }, xq as *const c_void, u, t)?;
         self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm_1 }), t, h)?; // u = h1
@@ -1234,7 +1270,8 @@ impl Gemma4Engine {
             let y2 = self.sc.gu_up.off(tt * K_TOP_K * f);
             // `ids.dev` is a *mut c_void: its `.add` is BYTE arithmetic, so the
             // tt-th selection needs 4 bytes per int32 — the element-wise add
-            // shifted every token's slab by six ids (tt=1 read ids[2..10]).
+            // shifted every token's slab by K_TOP_K ids (tt=1 read ids[8..16]
+            // at K_TOP_K=8).
             let ids_tt = unsafe { self.sc.ids.dev.cast::<i32>().add(tt * K_TOP_K) } as *const i32;
             self.call(|c, s| unsafe {
                 (self.tk.tk_mmvq_ids)(
@@ -1256,7 +1293,7 @@ impl Gemma4Engine {
                     s,
                 )
             })?;
-            self.silu_mul(y1, y2 as *const c_void, K_TOP_K * f)?;
+            self.gelu_mul(y1, y2 as *const c_void, K_TOP_K * f)?;
             if let Ok(path) = std::env::var("TALUS_GEMMA4_ACT_DUMP") {
                 {
                     let span = K_TOP_K * f;
