@@ -469,6 +469,10 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi_aux launch: ") + cudaGetErrorString(result));
         return true;
     }
+    if (bf16_w32_enabled() && n_in >= 256 && (n_in & 7) == 0 && (ldx & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0) {
+        return false;
+    }
 #endif
     const int ni = (int) n_in, no = (int) n_out;
     switch (mmvf_block_size(n_in)) {

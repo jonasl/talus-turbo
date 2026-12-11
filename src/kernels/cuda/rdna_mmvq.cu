@@ -395,7 +395,7 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2) {
-    if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 8) return false;
+    if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 32) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
@@ -409,11 +409,11 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
         float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
         switch (type) {
             case 12:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
                 kq_launch_slice<12>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 13:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
                 kq_launch_slice<13>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 23:
@@ -451,7 +451,7 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2) {
-    if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 8) return false;
+    if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 32) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
@@ -478,13 +478,13 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
     return true;
 }
 
-// STRATA_RDNA_Q80_WMMA=0: the kill switch for the direct WMMA verify-window kernel (RDNA2 / RDNA4 fall back to
-// the unsloth header's dispatch there instead).  Hoisted so rdna_mmvq_prefers() mirrors it.
+// STRATA_RDNA_Q80_WMMA=1: opt-in for the direct WMMA verify-window kernel (off by default to preserve strict
+// bitwise T-invariance across T=1..32 with w32/packed Q8_0).  Hoisted so rdna_mmvq_prefers() mirrors it.
 bool q80_wmma_not_off() {
     static const int mode = [] {
         const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
-        if (v != nullptr && v[0] != '\0') return v[0] == '0' ? 0 : 2;
-        return 1;
+        if (v != nullptr && v[0] != '\0') return v[0] == '1' ? 2 : 0;
+        return 0;
     }();
     return mode > 0;
 }
@@ -494,20 +494,19 @@ static int q80_wmma_min_cols() {
     // STRATA_RDNA_Q80_WMMA=1 explicitly restores ncols == 8; default skips ncols == 8 on gfx1151.
     static const int min_c = [] {
         const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
-        if (v != nullptr && v[0] != '\0') return v[0] == '0' ? 99 : 8;
-        return arch_is_gfx11_wmma() ? 9 : 8;
+        if (v != nullptr && v[0] != '\0') return v[0] == '1' ? 8 : 99;
+        return 99;
     }();
     return min_c;
 }
 
 bool rdna_mmvq_prefers(int type, int n_in, int n_out, int ncols) {
-    // Talus: the per-type entries this claim routes to (and the packed Q8_0/Q6_K
-    // kernels inside them) only support ncols 1..8; verify windows with 9..16
-    // columns must fall through to the w32 engine instead.
-    if (!rdna_q6k_enabled() || ncols < 1 || ncols > 8) return false;
-    if (type == 8) return ncols >= q80_wmma_min_cols() && (n_in % 32) == 0 && n_out >= 64 && q80_wmma_not_off();
+    // Talus: slice-based rdna kernels support ncols 1..32 (chunked in <= 8-column slices) so T=1..32 stay bitwise
+    // invariant without switching between rdna and w32 across T=8 vs T=9.
+    if (!rdna_q6k_enabled() || ncols < 1 || ncols > 32) return false;
+    if (type == 8) return ncols <= 16 && ncols >= q80_wmma_min_cols() && (n_in % 32) == 0 && n_out >= 1024 && q80_wmma_not_off();
     if (type == 12 || type == 13)
-        return (n_in % QK) == 0 && (ncols >= 4 || std::getenv("STRATA_RDNA_KQ_ALL") != nullptr);
+        return (n_in % QK) == 0 && std::getenv("STRATA_RDNA_KQ_ALL") != nullptr;
     return (type == 14 || type == 21 || type == 23) && (n_in % QK) == 0;
 }
 

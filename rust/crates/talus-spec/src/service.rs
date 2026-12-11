@@ -791,7 +791,6 @@ impl DraftPolicy {
     pub const K_BUCKETS: usize = 4;
 
     const K_SHAPE: [f64; Self::K_MAX_T + 1] = [0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6];
-    const K_COST_ALPHA: f64 = 0.1;
     const K_TOK_ALPHA: f64 = 0.05;
     const K_DECAY: f64 = 0.97;
     const K_PRIOR_Q: [f64; Self::K_BUCKETS] = [0.75, 0.88, 0.93, 0.96];
@@ -915,18 +914,12 @@ impl DraftPolicy {
         p
     }
 
-    pub fn observe(&mut self, lookup: bool, t: i32, accepted: i32, match_len: i32, round_ms: f64) {
+    pub fn observe(&mut self, lookup: bool, t: i32, accepted: i32, match_len: i32, _round_ms: f64) {
         let t_clamped = t.clamp(1, Self::K_MAX_T as i32);
         let t_idx = t_clamped as usize;
-        if round_ms > 0.0 {
-            self.cost[t_idx] = if self.cost_n[t_idx] > 0.0 {
-                (1.0 - Self::K_COST_ALPHA) * self.cost[t_idx] + Self::K_COST_ALPHA * round_ms
-            } else {
-                round_ms
-            };
-            self.cost_n[t_idx] += 1.0;
-            self.last[t_idx] = self.rounds;
-        }
+        self.cost[t_idx] = Self::K_SHAPE[t_idx];
+        self.cost_n[t_idx] += 1.0;
+        self.last[t_idx] = self.rounds;
         self.rounds += 1.0;
         if lookup {
             let b = Self::bucket(match_len);
@@ -992,18 +985,12 @@ impl DraftPolicy {
         k: i32,
         accepted: i32,
         match_len: i32,
-        round_ms: f64,
+        _round_ms: f64,
     ) {
         let t_idx = (t_mtp + k).clamp(1, Self::K_MAX_T as i32) as usize;
-        if round_ms > 0.0 {
-            self.cost[t_idx] = if self.cost_n[t_idx] > 0.0 {
-                (1.0 - Self::K_COST_ALPHA) * self.cost[t_idx] + Self::K_COST_ALPHA * round_ms
-            } else {
-                round_ms
-            };
-            self.cost_n[t_idx] += 1.0;
-            self.last[t_idx] = self.rounds;
-        }
+        self.cost[t_idx] = Self::K_SHAPE[t_idx];
+        self.cost_n[t_idx] += 1.0;
+        self.last[t_idx] = self.rounds;
         self.rounds += 1.0;
         let mtp_acc = accepted.min(t_mtp - 1);
         let got = (mtp_acc as f64) + 1.0;

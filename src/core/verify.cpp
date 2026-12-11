@@ -1389,6 +1389,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
                 bool z_fused = false;
                 if (!qkv_on_npu) {
                     if (qkv_fuse && !br && !prof_on_ && wqkv->native_type == wg->native_type &&
+                        !strata::kernels::rdna_mmvq_prefers(wqkv->native_type, (int) N, (int) C, n) &&
+                        !strata::kernels::rdna_mmvq_prefers(wg->native_type, (int) N, (int) ZV, n) &&
                         !(g_mmvq_il() && (strata::kernels::native_mmvq_il_supported(wqkv->native_type, n, (int) C) ||
                                           strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV)))) {
                         const void* ws[2] = {wqkv->native_data, wg->native_data};
@@ -1547,6 +1549,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, bool use_
                 bool q_fused = false;
                 if (qsa_qkv_fuse && !qbr && !q_on_npu && !prof_on_ && wq->native_type == wk->native_type &&
                     wk->native_type == wv->native_type &&
+                    !strata::kernels::rdna_mmvq_prefers(wq->native_type, (int) N, (int) (NH * 2 * HD), n) &&
+                    !strata::kernels::rdna_mmvq_prefers(wk->native_type, (int) N, (int) (NKV * HD), n) &&
                     !(g_mmvq_il() && (strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD)) ||
                                       strata::kernels::native_mmvq_il_supported(wk->native_type, n, (int) (NKV * HD))))) {
                     const void* ws[3] = {wq->native_data, wk->native_data, wv->native_data};

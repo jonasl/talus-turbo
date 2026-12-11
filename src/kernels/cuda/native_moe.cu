@@ -96,7 +96,7 @@ __global__ void combine_k_vec4(const float4* __restrict__ parts4, const float* _
     sum.w += sh.w;
     output4[c4] = sum;
 }
-template<int K, bool GATED>
+template<int K, bool GATED, bool ZADD = true>
 __global__ void combine_k_vec4_zadd(const float4* __restrict__ hits4, const float* __restrict__ weights,
                                     const float4* __restrict__ shared4, float4* __restrict__ output4,
                                     int64_t n4, const float* __restrict__ sg = nullptr) {
@@ -109,24 +109,30 @@ __global__ void combine_k_vec4_zadd(const float4* __restrict__ hits4, const floa
     if (c4 >= n4) return;
     const float w0 = __ldg(weights + 0);
     const float4 p0 = hits4[c4];
-    float4 sum = make_float4((0.0f + p0.x) * w0, (0.0f + p0.y) * w0, (0.0f + p0.z) * w0, (0.0f + p0.w) * w0);
+    float4 sum = ZADD
+        ? make_float4((0.0f + p0.x) * w0, (0.0f + p0.y) * w0, (0.0f + p0.z) * w0, (0.0f + p0.w) * w0)
+        : make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
 #pragma unroll
     for (int expert = 1; expert < K; ++expert) {
         const float w = __ldg(weights + expert);
         const float4 p = hits4[int64_t(expert) * n4 + c4];
-        sum.x = fmaf(0.0f + p.x, w, sum.x);
-        sum.y = fmaf(0.0f + p.y, w, sum.y);
-        sum.z = fmaf(0.0f + p.z, w, sum.z);
-        sum.w = fmaf(0.0f + p.w, w, sum.w);
+        sum.x = fmaf(ZADD ? (0.0f + p.x) : p.x, w, sum.x);
+        sum.y = fmaf(ZADD ? (0.0f + p.y) : p.y, w, sum.y);
+        sum.z = fmaf(ZADD ? (0.0f + p.z) : p.z, w, sum.z);
+        sum.w = fmaf(ZADD ? (0.0f + p.w) : p.w, w, sum.w);
     }
     if constexpr (GATED) {
-#pragma clang fp contract(off)
         const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
         const float4 sh = shared4[c4];
-        sum.x += sh.x * g;
-        sum.y += sh.y * g;
-        sum.z += sh.z * g;
-        sum.w += sh.w * g;
+        float sx = __fmul_rn(sh.x, g), sy = __fmul_rn(sh.y, g), sz = __fmul_rn(sh.z, g), sw = __fmul_rn(sh.w, g);
+#if defined(__HIP_DEVICE_COMPILE__)
+        // Keep the scaled shared-expert values rounded before adding into sum (HIP __fmul_rn/__fadd_rn can contract into v_fmac).
+        asm volatile("" : "+v"(sx), "+v"(sy), "+v"(sz), "+v"(sw));
+#endif
+        sum.x = __fadd_rn(sum.x, sx);
+        sum.y = __fadd_rn(sum.y, sy);
+        sum.z = __fadd_rn(sum.z, sz);
+        sum.w = __fadd_rn(sum.w, sw);
     } else if (shared4) {
         const float4 sh = shared4[c4];
         sum.x += sh.x;
@@ -272,13 +278,19 @@ void native_moe_combine_multi_hits_gated(const float* hits, const float* weights
                                          void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
         throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..15 experts, tokens");
-    if (k == 8 && (n_embd & 3) == 0 && (((uintptr_t) hits | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
+    if ((k == 10 || k == 8) && (n_embd & 3) == 0 && (((uintptr_t) hits | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
-        combine_k_vec4_zadd<8, true><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
-            reinterpret_cast<const float4*>(hits), weights, reinterpret_cast<const float4*>(shared),
-            reinterpret_cast<float4*>(output), n4, shared_gate);
+        if (k == 10) {
+            combine_k_vec4_zadd<10, true, false><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(hits), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4, shared_gate);
+        } else {
+            combine_k_vec4_zadd<8, true, false><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(hits), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4, shared_gate);
+        }
     } else {
-        combine<true, true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        combine<false, true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             hits, weights, shared, output, n_embd, int(k), shared_gate);
     }
     const auto error = cudaGetLastError();

@@ -54,6 +54,27 @@ mod tests {
     }
 
     #[test]
+    fn draft_policy_is_invariant_to_round_ms_jitter() {
+        let mut fast = DraftPolicy::new(8, 0.05);
+        let mut slow = DraftPolicy::new(8, 0.05);
+        for step in 0..32 {
+            let lookup = step % 3 == 0;
+            let t = 2 + (step % 6);
+            let accepted = t - 1;
+            let match_len = 8 + (step % 20);
+            fast.observe(lookup, t, accepted, match_len, 1.25 + (step as f64) * 0.01);
+            slow.observe(lookup, t, accepted, match_len, 180.0 + (step as f64) * 7.5);
+            fast.observe_chain(2, 2, 3, 18, 2.5);
+            slow.observe_chain(2, 2, 3, 18, 95.0);
+            for w in 1..=8 {
+                assert_eq!(fast.cost_ms(w).to_bits(), slow.cost_ms(w).to_bits());
+            }
+            assert_eq!(fast.choose(3, 4, 16), slow.choose(3, 4, 16));
+            assert_eq!(fast.chain(2, 0.85, 4, 16), slow.chain(2, 0.85, 4, 16));
+        }
+    }
+
+    #[test]
     fn parse_logit_bias_matches_cpp_contract() {
         assert!(parse_logit_bias("", 100).unwrap().is_empty());
         assert!(parse_logit_bias("5:0,10:0.0", 100).unwrap().is_empty());

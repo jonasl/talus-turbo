@@ -1245,7 +1245,7 @@ bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, c
     if (small_on && T <= 128 && nd % 16 == 0 && ni <= 16) {
         hipStream_t s = static_cast<hipStream_t>(stream);
         const unsigned gx = (unsigned) ((nd / 16) + (ni > 0 ? 1 : 0));
-        if (T <= 64 && K % 256 == 0) {
+        if (K % 256 == 0) {
             dim3 grid(gx, (unsigned) ((T + 31) / 32));
             pfg::kernel_bf16_small<32, 16, 4, true><<<grid, 128, 0, s>>>(
                 X, (int) ldx, Wd, Wi, lo, inj, (int) T, (int) nd, (int) ni, (int) K, (int) nd, 0);
@@ -1356,7 +1356,7 @@ bool strata_pf_gemm_bf16_small(const uint16_t* X, int64_t ldx, const uint16_t* W
     }
     if (N <= 1024) {
         const unsigned gx = (unsigned) ((N + 15) / 16);
-        if ((T <= 32 || (T <= 64 && N <= 512)) && K % 256 == 0) {
+        if (N <= 512 && K % 256 == 0) {
             dim3 grid(gx, (unsigned) ((T + 31) / 32));
             pfg::kernel_bf16_small<32, 16, 4, false><<<grid, 128, 0, s>>>(
                 X, (int) ldx, W, nullptr, Y, nullptr, (int) T, (int) N, 0, (int) K, (int) ldy, acc);
@@ -1371,8 +1371,9 @@ bool strata_pf_gemm_bf16_small(const uint16_t* X, int64_t ldx, const uint16_t* W
         return false;
     }
     const unsigned gx = (unsigned) ((N + 31) / 32);
-    if (T <= 32 && K % 128 == 0) {
-        pfg::kernel_bf16_small<32, 32, 2, false><<<gx, 128, 0, s>>>(
+    if (N <= 2048 && K % 128 == 0) {
+        dim3 grid(gx, (unsigned) ((T + 31) / 32));
+        pfg::kernel_bf16_small<32, 32, 2, false><<<grid, 128, 0, s>>>(
             X, (int) ldx, W, nullptr, Y, nullptr, (int) T, (int) N, 0, (int) K, (int) ldy, acc);
     } else {
         dim3 grid(gx, (unsigned) ((T + 63) / 64));
@@ -1396,8 +1397,9 @@ bool strata_pf_gemm_q8_ld(const uint16_t* X, int64_t ldx, const void* Wq8, float
     if (small_on && T <= 128 && N <= 2048) {
         if (N <= 1024) {
             const unsigned gx = (unsigned) ((N + 15) / 16);
-            if (T <= 32 && K % 256 == 0) {
-                pfg::kernel_q8_small<32, 16, 4><<<gx, 128, 0, s>>>(
+            if (N <= 512 && K % 256 == 0) {
+                dim3 grid(gx, (unsigned) ((T + 31) / 32));
+                pfg::kernel_q8_small<32, 16, 4><<<grid, 128, 0, s>>>(
                     (const _Float16*) X, (const uint8_t*) Wq8, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, rb);
                 return hipGetLastError() == hipSuccess;
             }
@@ -1409,8 +1411,9 @@ bool strata_pf_gemm_q8_ld(const uint16_t* X, int64_t ldx, const void* Wq8, float
             }
         } else {
             const unsigned gx = (unsigned) ((N + 31) / 32);
-            if (T <= 32 && K % 128 == 0) {
-                pfg::kernel_q8_small<32, 32, 2><<<gx, 128, 0, s>>>(
+            if (K % 128 == 0) {
+                dim3 grid(gx, (unsigned) ((T + 31) / 32));
+                pfg::kernel_q8_small<32, 32, 2><<<grid, 128, 0, s>>>(
                     (const _Float16*) X, (const uint8_t*) Wq8, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, rb);
             } else {
                 dim3 grid(gx, (unsigned) ((T + 63) / 64));

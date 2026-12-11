@@ -1712,7 +1712,16 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
 // squares) as one transposed butterfly (s26_tsum.cuh): bitwise the same values (S26 ws4 harness, every output equal,
 // T 1-4: 1.00 / 1.03 / 1.03 / 1.15x per read). PF (all rows' weights in registers before the part / lo phase) was
 // slower (0.92-1.03x) and is off.
-using s26ts::tsum;
+template <int CNT>
+__device__ __forceinline__ float tsum(float* v, int lane) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Prevent hipcc from contracting an upstream multiply (e.g. r.w*r.w in ssp, dwf*dx*dot in up) into
+    // tsum<1>'s first xmov<16> add (v_fmac_f32), which diverges from T>=2 where tsum<P> selects through v_cndmask.
+#pragma unroll
+    for (int j = 0; j < CNT; ++j) asm volatile("" : "+v"(v[j]));
+#endif
+    return s26ts::tsum<CNT>(v, lane);
+}
 using s26ts::tsum_token;
 using s26ts::tsum_lane;
 using s26ts::pow2_ceil;
