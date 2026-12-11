@@ -23,6 +23,8 @@ struct ConvPinnedStage {
     static constexpr int kCopyThreads = 4;
     void* buf[2] = {nullptr, nullptr};
     cudaEvent_t ev[2] = {nullptr, nullptr};
+    bool pending[2] = {false, false};
+    int next_slot = 0;
     bool init_done = false;
     bool ok = false;
 
@@ -206,22 +208,32 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
                 auto* out = static_cast<char*>(dst);
                 const auto* in = static_cast<const char*>(src);
                 size_t off = 0, prev_off = 0, prev_len = 0;
-                int cur = 0;
-                bool has_prev = false;
+                int prev_slot = -1;
                 while (off < bytes && e == cudaSuccess) {
+                    const int cur = st.next_slot;
+                    if (st.pending[cur]) {
+                        e = cudaEventSynchronize(st.ev[cur]);
+                        st.pending[cur] = false;
+                        if (e != cudaSuccess) break;
+                    }
                     const size_t len = std::min(ConvPinnedStage::kChunk, bytes - off);
                     e = cudaMemcpyAsync(st.buf[cur], in + off, len, cudaMemcpyDeviceToHost, s);
-                    if (e == cudaSuccess) e = cudaEventRecord(st.ev[cur], s);
-                    if (has_prev && e == cudaSuccess) {
-                        e = cudaEventSynchronize(st.ev[cur ^ 1]);
-                        if (e == cudaSuccess) ConvPinnedStage::par_memcpy(out + prev_off, st.buf[cur ^ 1], prev_len);
+                    if (e == cudaSuccess) {
+                        e = cudaEventRecord(st.ev[cur], s);
+                        if (e == cudaSuccess) st.pending[cur] = true;
                     }
-                    prev_off = off; prev_len = len; has_prev = true;
-                    off += len; cur ^= 1;
+                    if (prev_slot >= 0 && e == cudaSuccess) {
+                        e = cudaEventSynchronize(st.ev[prev_slot]);
+                        st.pending[prev_slot] = false;
+                        if (e == cudaSuccess) ConvPinnedStage::par_memcpy(out + prev_off, st.buf[prev_slot], prev_len);
+                    }
+                    prev_slot = cur; prev_off = off; prev_len = len;
+                    off += len; st.next_slot = cur ^ 1;
                 }
-                if (has_prev && e == cudaSuccess) {
-                    e = cudaEventSynchronize(st.ev[cur ^ 1]);
-                    if (e == cudaSuccess) ConvPinnedStage::par_memcpy(out + prev_off, st.buf[cur ^ 1], prev_len);
+                if (prev_slot >= 0 && e == cudaSuccess) {
+                    e = cudaEventSynchronize(st.ev[prev_slot]);
+                    st.pending[prev_slot] = false;
+                    if (e == cudaSuccess) ConvPinnedStage::par_memcpy(out + prev_off, st.buf[prev_slot], prev_len);
                 }
                 if (e == cudaSuccess) { core::progress_beat(); return cudaSuccess; }
             }
@@ -231,21 +243,27 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
                 auto* out = static_cast<char*>(dst);
                 const auto* in = static_cast<const char*>(src);
                 size_t off = 0;
-                int cur = 0;
-                bool used[2] = {false, false};
                 while (off < bytes && e == cudaSuccess) {
-                    const size_t len = std::min(ConvPinnedStage::kChunk, bytes - off);
-                    if (used[cur]) {
+                    const int cur = st.next_slot;
+                    if (st.pending[cur]) {
                         e = cudaEventSynchronize(st.ev[cur]);
+                        st.pending[cur] = false;
                         if (e != cudaSuccess) break;
                     }
+                    const size_t len = std::min(ConvPinnedStage::kChunk, bytes - off);
                     ConvPinnedStage::par_memcpy(st.buf[cur], in + off, len);
                     e = cudaMemcpyAsync(out + off, st.buf[cur], len, cudaMemcpyHostToDevice, s);
-                    if (e == cudaSuccess) { e = cudaEventRecord(st.ev[cur], s); used[cur] = true; }
-                    off += len; cur ^= 1;
+                    if (e == cudaSuccess) {
+                        e = cudaEventRecord(st.ev[cur], s);
+                        if (e == cudaSuccess) st.pending[cur] = true;
+                    }
+                    off += len; st.next_slot = cur ^ 1;
                 }
                 if (e == cudaSuccess) {
-                    if (do_sync) e = cudaStreamSynchronize(s);
+                    if (do_sync) {
+                        e = cudaStreamSynchronize(s);
+                        if (e == cudaSuccess) { st.pending[0] = false; st.pending[1] = false; }
+                    }
                     core::progress_beat();
                     return e;
                 }

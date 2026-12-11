@@ -491,7 +491,6 @@ fn env() -> &'static Env {
 // ============================================================================================ small helpers
 
 const H2D: i32 = 1;
-const D2H: i32 = 2;
 const D2D: i32 = 3;
 
 static PREFILL_FINAL_ROW: AtomicBool = AtomicBool::new(false);
@@ -502,12 +501,12 @@ pub fn set_prefill_final_row(on: bool) {
     PREFILL_FINAL_ROW.store(on, Ordering::Relaxed);
 }
 
-struct PinnedBuf {
+struct DeviceBuf {
     ptr: *mut u8,
     cap: usize,
 }
-unsafe impl Send for PinnedBuf {}
-impl PinnedBuf {
+unsafe impl Send for DeviceBuf {}
+impl DeviceBuf {
     const fn empty() -> Self {
         Self {
             ptr: std::ptr::null_mut(),
@@ -522,12 +521,12 @@ impl PinnedBuf {
             return true;
         }
         if !self.ptr.is_null() {
-            let _ = hip_sys::hipFreeHost(self.ptr.cast());
+            let _ = hip_sys::hipFree(self.ptr.cast());
             self.ptr = std::ptr::null_mut();
             self.cap = 0;
         }
         let mut p: *mut c_void = std::ptr::null_mut();
-        if hip_sys::hipHostMalloc(&mut p, bytes, 0) != hip_sys::hipSuccess || p.is_null() {
+        if hip_sys::hipMalloc(&mut p, bytes) != hip_sys::hipSuccess || p.is_null() {
             return false;
         }
         self.ptr = p.cast::<u8>();
@@ -545,11 +544,20 @@ struct InPassCkpt {
     tail_bytes: usize,
     dead_bytes: usize,
     bpos_bytes: usize,
-    gdn_pin: PinnedBuf,
-    ple_pin: PinnedBuf,
-    tails_pin: PinnedBuf,
-    dead_pin: PinnedBuf,
-    bpos_pin: PinnedBuf,
+    // Device-staged buffers: D2D copies on the prefill stream are strictly GPU-ordered between
+    // the pre-cut [0..k) and post-cut [k..t_n) kernels (avoiding ROCm APU hipMemcpyAsync D2H
+    // races against subsequent writes to state/ple_hist/idx on the same stream). Host readback
+    // runs once in consume_in_pass_ckpt after stream_sync(cs) and token-0 emission.
+    gdn_dev: DeviceBuf,
+    ple_dev: DeviceBuf,
+    tails_dev: DeviceBuf,
+    dead_dev: DeviceBuf,
+    bpos_dev: DeviceBuf,
+    gdn_host: Vec<u8>,
+    ple_host: Vec<u8>,
+    tails_host: Vec<u8>,
+    dead_host: Vec<u8>,
+    bpos_host: Vec<u8>,
 }
 
 static IN_PASS_CKPT: std::sync::Mutex<InPassCkpt> = std::sync::Mutex::new(InPassCkpt {
@@ -561,16 +569,21 @@ static IN_PASS_CKPT: std::sync::Mutex<InPassCkpt> = std::sync::Mutex::new(InPass
     tail_bytes: 0,
     dead_bytes: 0,
     bpos_bytes: 0,
-    gdn_pin: PinnedBuf::empty(),
-    ple_pin: PinnedBuf::empty(),
-    tails_pin: PinnedBuf::empty(),
-    dead_pin: PinnedBuf::empty(),
-    bpos_pin: PinnedBuf::empty(),
+    gdn_dev: DeviceBuf::empty(),
+    ple_dev: DeviceBuf::empty(),
+    tails_dev: DeviceBuf::empty(),
+    dead_dev: DeviceBuf::empty(),
+    bpos_dev: DeviceBuf::empty(),
+    gdn_host: Vec::new(),
+    ple_host: Vec::new(),
+    tails_host: Vec::new(),
+    dead_host: Vec::new(),
+    bpos_host: Vec::new(),
 });
 
 /// Arm an in-pass checkpoint capture at absolute token position `target_pos` inside the next
-/// `prefill_chunk` call using persistent `hipHostMalloc` pinned buffers (zero per-request page
-/// faults and 100% async D2H DMA on the prefill stream).
+/// `prefill_chunk` call using persistent device staging buffers (strictly stream-ordered D2D
+/// copies on the prefill stream; D2H readback happens in `consume_in_pass_ckpt` after sync).
 pub fn arm_in_pass_ckpt(
     target_pos: i64,
     gdn_bytes: usize,
@@ -584,11 +597,11 @@ pub fn arm_in_pass_ckpt(
         return false;
     };
     let ok = unsafe {
-        ip.gdn_pin.ensure(gdn_bytes)
-            && ip.ple_pin.ensure(ple_bytes)
-            && ip.tails_pin.ensure(qsa_layers * tail_bytes)
-            && ip.dead_pin.ensure(qsa_layers * dead_bytes)
-            && ip.bpos_pin.ensure(qsa_layers * bpos_bytes)
+        ip.gdn_dev.ensure(gdn_bytes)
+            && ip.ple_dev.ensure(ple_bytes)
+            && ip.tails_dev.ensure(qsa_layers * tail_bytes)
+            && ip.dead_dev.ensure(qsa_layers * dead_bytes)
+            && ip.bpos_dev.ensure(qsa_layers * bpos_bytes)
     };
     if !ok {
         ip.target_pos = -1;
@@ -614,8 +627,8 @@ pub fn clear_in_pass_ckpt() {
     }
 }
 
-/// Pass the captured pinned in-pass checkpoint slices directly to `f` (zero extra intermediate
-/// allocation when handing off to C++, or copy into a `Checkpoint` for Rust `ConvServe`).
+/// Read back the device-staged in-pass checkpoint into host memory (called after prefill
+/// `stream_sync` and token-0 emission) and hand the slices to `f`.
 pub fn consume_in_pass_ckpt<R>(
     f: impl FnOnce(i64, &[u8], &[u8], &[u8], &[u8], &[u8]) -> R,
 ) -> Option<R> {
@@ -627,21 +640,47 @@ pub fn consume_in_pass_ckpt<R>(
     if !cap || pos < 1 {
         return None;
     }
-    unsafe {
-        let slice = |p: *const u8, n: usize| -> &[u8] {
-            if n == 0 || p.is_null() {
-                &[]
-            } else {
-                std::slice::from_raw_parts(p, n)
-            }
-        };
-        let gdn = slice(ip.gdn_pin.ptr, ip.gdn_bytes);
-        let ple = slice(ip.ple_pin.ptr, ip.ple_bytes);
-        let tails = slice(ip.tails_pin.ptr, ip.qsa_layers * ip.tail_bytes);
-        let dead = slice(ip.dead_pin.ptr, ip.qsa_layers * ip.dead_bytes);
-        let bpos = slice(ip.bpos_pin.ptr, ip.qsa_layers * ip.bpos_bytes);
-        Some(f(pos, gdn, ple, tails, dead, bpos))
+    let read_dev = |dst: &mut Vec<u8>, src: *const u8, n: usize| -> bool {
+        if n == 0 || src.is_null() {
+            dst.clear();
+            return true;
+        }
+        dst.resize(n, 0);
+        unsafe {
+            hip_sys::hipMemcpy(
+                dst.as_mut_ptr().cast(),
+                src.cast(),
+                n,
+                hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+            ) == hip_sys::hipSuccess
+        }
+    };
+    let gdn_n = ip.gdn_bytes;
+    let ple_n = ip.ple_bytes;
+    let tails_n = ip.qsa_layers * ip.tail_bytes;
+    let dead_n = ip.qsa_layers * ip.dead_bytes;
+    let bpos_n = ip.qsa_layers * ip.bpos_bytes;
+    let gdn_p = ip.gdn_dev.ptr;
+    let ple_p = ip.ple_dev.ptr;
+    let tails_p = ip.tails_dev.ptr;
+    let dead_p = ip.dead_dev.ptr;
+    let bpos_p = ip.bpos_dev.ptr;
+    if !read_dev(&mut ip.gdn_host, gdn_p, gdn_n)
+        || !read_dev(&mut ip.ple_host, ple_p, ple_n)
+        || !read_dev(&mut ip.tails_host, tails_p, tails_n)
+        || !read_dev(&mut ip.dead_host, dead_p, dead_n)
+        || !read_dev(&mut ip.bpos_host, bpos_p, bpos_n)
+    {
+        return None;
     }
+    Some(f(
+        pos,
+        &ip.gdn_host[..gdn_n],
+        &ip.ple_host[..ple_n],
+        &ip.tails_host[..tails_n],
+        &ip.dead_host[..dead_n],
+        &ip.bpos_host[..bpos_n],
+    ))
 }
 const MMQ_GROUP: usize = 16;
 const MMQ_TAIL: u64 = 4096;
@@ -2123,13 +2162,13 @@ unsafe fn run_chunks(
         if let Ok(ip) = IN_PASS_CKPT.lock() {
             if !ip.captured && ip.target_pos > p0 && ip.target_pos < p0 + t_n {
                 in_pass_k = Some(ip.target_pos - p0);
-                in_pass_gdn_ptr = ip.gdn_pin.ptr;
+                in_pass_gdn_ptr = ip.gdn_dev.ptr;
                 in_pass_gdn_len = ip.gdn_bytes;
-                in_pass_ple_ptr = ip.ple_pin.ptr;
+                in_pass_ple_ptr = ip.ple_dev.ptr;
                 in_pass_ple_len = ip.ple_bytes;
-                in_pass_tails_ptr = ip.tails_pin.ptr;
-                in_pass_dead_ptr = ip.dead_pin.ptr;
-                in_pass_bpos_ptr = ip.bpos_pin.ptr;
+                in_pass_tails_ptr = ip.tails_dev.ptr;
+                in_pass_dead_ptr = ip.dead_dev.ptr;
+                in_pass_bpos_ptr = ip.bpos_dev.ptr;
                 in_pass_qsa_layers = ip.qsa_layers;
                 in_pass_tail_bytes = ip.tail_bytes;
                 in_pass_dead_bytes = ip.dead_bytes;
@@ -2488,7 +2527,7 @@ unsafe fn run_chunks(
                             in_pass_ple_ptr.cast(),
                             m.ple_hist.cast(),
                             in_pass_ple_len as u64,
-                            D2H,
+                            D2D,
                             cs,
                         ) == 0
                         {
@@ -2525,7 +2564,7 @@ unsafe fn run_chunks(
                             in_pass_ple_ptr.cast(),
                             m.ple_hist.cast(),
                             in_pass_ple_len as u64,
-                            D2H,
+                            D2D,
                             cs,
                         ) == 0
                         {
@@ -3105,7 +3144,7 @@ unsafe fn run_chunks(
                                 in_pass_gdn_ptr.add(gdn_off).cast(),
                                 state.cast(),
                                 gdn_sz as u64,
-                                D2H,
+                                D2D,
                                 cs,
                             ) == 0
                             {
@@ -3575,21 +3614,21 @@ unsafe fn run_chunks(
                                 in_pass_tails_ptr.add(j * in_pass_tail_bytes).cast(),
                                 st.idx.tail.cast(),
                                 in_pass_tail_bytes as u64,
-                                D2H,
+                                D2D,
                                 cs,
                             ) == 0
                                 || (f.memcpy)(
                                     in_pass_dead_ptr.add(j * in_pass_dead_bytes).cast(),
                                     st.idx.dead.cast(),
                                     in_pass_dead_bytes as u64,
-                                    D2H,
+                                    D2D,
                                     cs,
                                 ) == 0
                                 || (f.memcpy)(
                                     in_pass_bpos_ptr.add(j * in_pass_bpos_bytes).cast(),
                                     st.idx.block_pos.cast(),
                                     in_pass_bpos_bytes as u64,
-                                    D2H,
+                                    D2D,
                                     cs,
                                 ) == 0
                             {
