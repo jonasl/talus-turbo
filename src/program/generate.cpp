@@ -11837,6 +11837,39 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 bt_a_rounds0 = a_rounds; bt_a_swapped0 = a_swapped;
             }
             const Clock::time_point w0 = Clock::now();
+            int batch_hist_n = 0;
+            for (int a = 0; a < A; ++a) {
+                const strata::kernels::SamplerParams& sp_b = ver.slot_sampling(active[a]);
+                if (sp_b.penalty_last_n > 0 &&
+                    (sp_b.penalty_repeat != 1.0f || sp_b.penalty_freq != 0.0f || sp_b.penalty_present != 0.0f)) {
+                    batch_hist_n = std::max(batch_hist_n, std::min(sp_b.penalty_last_n, kPenaltyWindowCap));
+                }
+            }
+            if (batch_hist_n > 0) {
+                for (int a = 0; a < A; ++a) {
+                    const int b = active[a];
+                    const strata::kernels::SamplerParams& sp_b = ver.slot_sampling(b);
+                    if (sp_b.penalty_last_n > 0 &&
+                        (sp_b.penalty_repeat != 1.0f || sp_b.penalty_freq != 0.0f || sp_b.penalty_present != 0.0f)) {
+                        strata::kernels::penalty_rows(
+                            bs[(size_t) b].ids.data(),
+                            (int64_t) bs[(size_t) b].ids.size(),
+                            tok + first[a],
+                            packed_rows[a],
+                            batch_hist_n,
+                            hist_stage.data() + (size_t) first[a] * (size_t) batch_hist_n);
+                    }
+                }
+                const strata::core::OnDevice on_h(hist_dev);
+                if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) S * (size_t) batch_hist_n * sizeof(int32_t),
+                               cudaMemcpyHostToDevice) != cudaSuccess) {
+                    std::printf("ERR batch penalty history H2D failed\n");
+                    return false;
+                }
+                ver.set_history(d_hist, batch_hist_n);
+            } else {
+                ver.set_history(nullptr, 0);
+            }
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
@@ -15353,14 +15386,42 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::string verr;
                 const bool exact_hit = sl.pf_exact_end && sl.end_ckpt != nullptr &&
                                        (int64_t) sl.end_ckpt->ckpt.ids.size() == sl.pf_n;
+                const bool pf_pen = sl.pf_sp.penalty_last_n > 0 &&
+                    (sl.pf_sp.penalty_repeat != 1.0f || sl.pf_sp.penalty_freq != 0.0f || sl.pf_sp.penalty_present != 0.0f);
+                const int pf_hist_n = pf_pen ? std::min(sl.pf_sp.penalty_last_n, kPenaltyWindowCap) : 0;
+                if (pf_pen) {
+                    strata::kernels::penalty_rows(sl.pf_live.data(), (int64_t) sl.pf_live.size(), &x, 1, pf_hist_n,
+                                                  hist_stage.data());
+                    const strata::core::OnDevice on_h(hist_dev);
+                    if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) pf_hist_n * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                        std::printf("BPERR %d prefill penalty history H2D failed\n", slot);
+                        std::fflush(stdout);
+                        clear_pf();
+                        return 0;
+                    }
+                    ver.set_history(d_hist, pf_hist_n);
+                } else {
+                    ver.set_history(nullptr, 0);
+                }
                 if (exact_hit) {
                     ver.set_slot_sampling(slot, sl.pf_sp);
-                    ver.set_history(nullptr, 0);
                     if (sl.pf_sp.greedy || sl.pf_sp.temperature <= 0.0f) {
-                        out_tok = sl.end_ckpt->greedy_tok;
+                        if (pf_pen) {
+                            strata::kernels::SamplerParams sp_use = sl.pf_sp;
+                            sp_use.penalty_last_n = pf_hist_n;
+                            if (!ver.sample_host_logits(sl.end_ckpt->logits.data(), p, sp_use, out_tok, verr)) {
+                                std::printf("BPERR %d %s\n", slot, verr.c_str());
+                                std::fflush(stdout);
+                                clear_pf();
+                                return 0;
+                            }
+                        } else {
+                            out_tok = sl.end_ckpt->greedy_tok;
+                        }
                     } else {
                         strata::kernels::SamplerParams sp_use = sl.pf_sp;
-                        sp_use.penalty_last_n = 0;
+                        sp_use.penalty_last_n = pf_hist_n;
                         if (!ver.sample_host_logits(sl.end_ckpt->logits.data(), p, sp_use, out_tok, verr)) {
                             std::printf("BPERR %d %s\n", slot, verr.c_str());
                             std::fflush(stdout);
@@ -15371,7 +15432,6 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.pf_live.push_back(x);
                 } else {
                     ver.set_slot_sampling(slot, sl.pf_sp);
-                    ver.set_history(nullptr, 0);
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
@@ -15584,7 +15644,44 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     }
                 }
                 const Clock::time_point td0 = Clock::now();
-                ver.set_history(nullptr, 0);
+                int batch_hist_n = 0;
+                for (int i = 0; i < n_slots; ++i) {
+                    const strata::kernels::SamplerParams& sp_b = bs[(size_t) slots[i]].pf_sp;
+                    if (sp_b.penalty_last_n > 0 &&
+                        (sp_b.penalty_repeat != 1.0f || sp_b.penalty_freq != 0.0f || sp_b.penalty_present != 0.0f)) {
+                        batch_hist_n = std::max(batch_hist_n, std::min(sp_b.penalty_last_n, kPenaltyWindowCap));
+                    }
+                }
+                if (batch_hist_n > 0) {
+                    for (int i = 0; i < n_slots; ++i) {
+                        const BSlot& sl = bs[(size_t) slots[i]];
+                        if (sl.pf_sp.penalty_last_n > 0 &&
+                            (sl.pf_sp.penalty_repeat != 1.0f || sl.pf_sp.penalty_freq != 0.0f ||
+                             sl.pf_sp.penalty_present != 0.0f)) {
+                            const int64_t tail_n = std::min<int64_t>(at[i], (int64_t) sl.pf_live.size());
+                            strata::kernels::penalty_rows(
+                                sl.pf_live.data(),
+                                tail_n,
+                                tok + first[i],
+                                rem[i],
+                                batch_hist_n,
+                                hist_stage.data() + (size_t) first[i] * (size_t) batch_hist_n);
+                        }
+                    }
+                    const strata::core::OnDevice on_h(hist_dev);
+                    if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) S * (size_t) batch_hist_n * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                        for (int i = 0; i < n_slots; ++i) {
+                            std::printf("BPERR %d prefill batch penalty history H2D failed\n", slots[i]);
+                            clear_pf(slots[i]);
+                        }
+                        std::fflush(stdout);
+                        return 0;
+                    }
+                    ver.set_history(d_hist, batch_hist_n);
+                } else {
+                    ver.set_history(nullptr, 0);
+                }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
@@ -16618,7 +16715,24 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             const int64_t p = sl.pf_n - 1;
             const int32_t x = (int32_t) sl.pf_ids[(size_t) p];
             ver.set_slot_sampling(p_slot, sl.pf_sp);
-            ver.set_history(nullptr, 0);
+            const bool pf_pen = sl.pf_sp.penalty_last_n > 0 &&
+                (sl.pf_sp.penalty_repeat != 1.0f || sl.pf_sp.penalty_freq != 0.0f || sl.pf_sp.penalty_present != 0.0f);
+            if (pf_pen) {
+                const int hn = std::min(sl.pf_sp.penalty_last_n, kPenaltyWindowCap);
+                strata::kernels::penalty_rows(sl.pf_live.data(), (int64_t) sl.pf_live.size(), &x, 1, hn,
+                                              hist_stage.data());
+                const strata::core::OnDevice on_h(hist_dev);
+                if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) hn * sizeof(int32_t), cudaMemcpyHostToDevice) !=
+                    cudaSuccess) {
+                    std::printf("BPERR %d prefill penalty history H2D failed\n", p_slot);
+                    std::fflush(stdout);
+                    clear_pf();
+                    return false;
+                }
+                ver.set_history(d_hist, hn);
+            } else {
+                ver.set_history(nullptr, 0);
+            }
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;

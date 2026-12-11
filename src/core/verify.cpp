@@ -3865,14 +3865,24 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
 }
 
 bool Verifier::sample_rows(int S, std::string& err) {
+    if (!head_sampling_) return true;
     bool any = false;
     for (int t = 0; t < S; ++t) {
         strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
-        if (sp.greedy || sp.temperature <= 0.0f) continue;
+        const bool sampled = !sp.greedy && sp.temperature > 0.0f;
+        const bool has_penalty = hist_d_ != nullptr && hist_len_ > 0 && sp.penalty_last_n > 0 &&
+            (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (!sampled && !has_penalty) continue;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
-        sp.penalty_last_n = 0;
-        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, nullptr, 0, sp,
-                                       m_out_ + t, cs_);
+        if (has_penalty) {
+            sp.penalty_last_n = std::min(sp.penalty_last_n, hist_len_);
+            strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+                                           hist_d_ + (size_t) t * (size_t) hist_len_, hist_len_, sp, m_out_ + t, cs_);
+        } else {
+            sp.penalty_last_n = 0;
+            strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, nullptr, 0,
+                                           sp, m_out_ + t, cs_);
+        }
         any = true;
     }
     if (any && sync_stream_blocking(cs_, ev_done_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
