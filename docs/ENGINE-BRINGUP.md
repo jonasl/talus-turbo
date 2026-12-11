@@ -2119,3 +2119,60 @@ are pre-existing and unrelated to this changeset:
    Working tree adds +76 from journal diagnostics (token ids / verification
    outputs), not performance claims. Full remediation = placeholder-izing
    ~700 committed figures; out of scope for this bring-up.
+
+## 2026-12-11 — multi-turn chat >64-token prefill bug FOUND + FIXED; thinking dialect mapped
+
+### The bug: tk_mmvq rejects >64 columns; every ragged chunk went there
+`project()` dispatched `n_tok <= 8 || n_tok % 256 != 0` to `tk_mmvq`, whose
+kernel validates `ncols > 64 -> "tk_mmvq: invalid dimensions"` (the kernel
+comment even says "up to 64 columns"). Every prompt verified until now was
+<=64 tokens; multi-turn chat histories were the first case to cross it. A
+>64-token ragged chunk died — and the server swallowed the SERR as an empty
+completion (`finish='stop'`, 0 tokens, `content: null`): turn-3+ of any
+conversation silently returned nothing.
+
+Debug-print ground truth (n_in/n_out per call): all dense projections are
+256-aligned (2816/4096/2048/1024) EXCEPT the shared FFN down-projection
+`sh_down` (n_in = 2112 = feed_forward_length; 2112 % 256 = 64), which also
+blocks routing ragged chunks to `tk_prefill_mmq` (its own validation wants
+n_in % 256 == 0 — it accepts any token count, rounding rows up internally).
+
+### Fix (v1 correctness over launch economy — the pattern the routed routed experts already use)
+Cap prefill chunking at 64 tokens in both chunk sites (`generate_prefill`
+and the serve.rs PP loop; new `K_MMQ_MIN_TOK = 65`), so forward() never sees
+more than tk_mmvq can serve. Larger prompts prefill as a sequence of <=64-
+token chunks (ring/position machinery already supports multi-chunk). The
+project() dispatch was also corrected (`n_tok < 65 -> mmvq`, else mmq).
+A grouped >64 path for sh_down (column-blocked mmvq or an mmq width variant)
+is a perf follow-up; per-layer launch count grows with prompt length.
+
+### Verification (greedy, TALUS_GEMMA4_TEMP=0)
+- Raw CLI on the 87-token multi-turn history: kernel error -> exit 0,
+  generated "You like the moon." — server turn-3 output matches it exactly.
+- 4-turn conversation: a1 "Nice to meet you, Jlo." / a2 "Your name is Jlo."
+  (fact recall) / a3 "You like the moon." (preference recall) / a4
+  "Hello, Jlo!" (name recall across 4 turns). Stateless replay matches.
+- Regression: all six probe prompts byte-identical to the verified pre-fix
+  outputs (<=64-token path untouched).
+
+### Thinking dialect — mechanism mapped, extraction missing (follow-up)
+- Template renders a PRE-CLOSED thought channel (`<|channel>thought\n` +
+  `<channel|>`) when no thinking knob is sent (enable_thinking=false branch)
+  — so default chat never thinks; reasoning_content=None is correct there.
+- `reasoning_budget_tokens` / `max_thinking_tokens` / `reasoning_effort`
+  reach the engine (GEN key max_thinking_tokens= -> ThinkTracker arms), and
+  the template stops pre-closing... BUT the server has NO channel-aware
+  extraction: responses never carry a reasoning_content field (msg keys are
+  content/role only; talus-text parser only knows `` tags, not the
+  <|channel> dialect). Whatever the model emits lands in content.
+- With a budget set on this checkpoint (greedy), generation degrades to
+  inline broken working ("91 + 9 + 10 = 400..." then Final Answer 410 —
+  correct value, wrong shape) instead of a clean thought section; needs an
+  oracle comparison to attribute (template rendering vs checkpoint).
+- Follow-up: gemma4 channel-marker extraction server-side (token-stream
+  split on TOK_CHANNEL_OPEN/CLOSE + reasoning_content response wiring).
+
+### Also committed this session
+- serve.rs unframed-context fix, GELU FFN activation fix, store_kv ring
+  offset fix, DEBUG dump syncs, c_stub ABI stub alignment, cli probe-loop
+  gen-count fix (see prior entries / commit log).
