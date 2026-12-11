@@ -1240,9 +1240,21 @@ impl ScriptedMockEngine {
                             prompt_ids.len(),
                             timings.prompt_ms
                         )?;
+                        // A real engine streams its T lines as tokens land; this
+                        // mock buffers and bursts.  The opt-in pace knob spreads
+                        // them over wall clock so a live-telemetry test can sample
+                        // a decoding window (default off: every existing run is
+                        // untouched).
+                        let pace_ms = std::env::var("TALUS_MOCK_TOKEN_PACE_MS")
+                            .ok()
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0);
                         for (tok_id, lp) in emitted_tokens {
                             if let Some(lp) = lp {
                                 writeln!(writer, "{}", lp.to_line())?;
+                            }
+                            if pace_ms > 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(pace_ms));
                             }
                             writeln!(writer, "T {tok_id}")?;
                         }
@@ -2691,6 +2703,47 @@ impl SlotState {
     }
 }
 
+/// The live figures of the solo leg in flight: the solo path streams its
+/// tokens straight to the consumer and feeds no slot's wires, so its own
+/// cell keeps the measurements the slot wires keep for a batch leg - and
+/// `/slots` reports it on the first row without an active owner.  Display
+/// only: nothing here is an ownership flag, so no gate reads it and every
+/// gate a claim passed on remains passed.
+struct SoloTelemetry {
+    /// Tokens the read has consumed so far (PP lines, restore included).
+    prompt_read: usize,
+    /// What a checkpoint restored into the leg rather than it read
+    /// (`RESUME`): the rate divides only what crossed the window, the
+    /// engine's own law - a restore-inflated numerator reads as thousands
+    /// of t/s.
+    prompt_resume: usize,
+    prefill_started_at: Option<Instant>,
+    /// The instant the first token reached its consumer.
+    decode_started_at: Option<Instant>,
+    gen_tokens: usize,
+}
+
+impl SoloTelemetry {
+    /// The slot prefill gauge's own law: wall clock since the read began
+    /// over the tokens that crossed the window.
+    fn prefill_rate(&self) -> Option<f64> {
+        self.prefill_started_at.and_then(|t| {
+            let elapsed = t.elapsed().as_secs_f64();
+            let fresh = self.prompt_read.saturating_sub(self.prompt_resume);
+            (elapsed > 0.05 && fresh > 0).then(|| (fresh as f64) / elapsed)
+        })
+    }
+
+    /// Tokens delivered over the wall clock since the first one - the slot
+    /// gauge's decode measurement, on the solo wire.
+    fn decode_rate(&self) -> Option<f64> {
+        self.decode_started_at.and_then(|t| {
+            let elapsed = t.elapsed().as_secs_f64();
+            (elapsed > 0.05 && self.gen_tokens > 0).then(|| (self.gen_tokens as f64) / elapsed)
+        })
+    }
+}
+
 struct BusInner {
     ctl: std::collections::VecDeque<String>,
     /// Per-slot queues and state, `nslots` long (empty when the engine runs no batch slots).
@@ -2703,6 +2756,9 @@ struct BusInner {
     /// FIFO queue of waiters blocked on a free slot (`wait_seq` assigns tickets).
     wait_queue: std::collections::VecDeque<u64>,
     wait_seq: u64,
+    /// The solo leg in flight's own telemetry cell (None when no solo leg
+    /// runs): see [`SoloTelemetry`].
+    solo: Option<SoloTelemetry>,
 }
 
 /// RAII ticket in `EngineBus`'s FIFO slot wait queue. Dropping without disarming
@@ -2853,6 +2909,7 @@ impl EngineBus {
                 use_seq: 0,
                 wait_queue: std::collections::VecDeque::new(),
                 wait_seq: 0,
+                solo: None,
             }),
             signal: std::sync::Condvar::new(),
             read_err: Mutex::new(None),
@@ -2878,13 +2935,95 @@ impl EngineBus {
         }
     }
 
+    /// The solo leg's cell arms when its read begins and dies with the leg
+    /// (`SoloTelemetryGuard`); every writer here is the leg's own thread.
+    pub(crate) fn solo_begin(&self) {
+        self.inner.lock().unwrap().solo = Some(SoloTelemetry {
+            prompt_read: 0,
+            prompt_resume: 0,
+            prefill_started_at: None,
+            decode_started_at: None,
+            gen_tokens: 0,
+        });
+    }
+
+    /// A checkpoint's census of what it brought into the leg (`RESUME`).
+    pub(crate) fn solo_resume(&self, restored: usize) {
+        if let Some(solo) = self.inner.lock().unwrap().solo.as_mut() {
+            solo.prompt_resume = restored;
+        }
+    }
+
+    /// A PP chunk of the read landed: `consumed` tokens consumed so far.
+    pub(crate) fn solo_prompt(&self, consumed: usize) {
+        if let Some(solo) = self.inner.lock().unwrap().solo.as_mut() {
+            if consumed > solo.prompt_read {
+                solo.prompt_read = consumed;
+            }
+            if solo.prefill_started_at.is_none() {
+                solo.prefill_started_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// The leg delivered a token to its consumer: the decode phase begins.
+    pub(crate) fn solo_token(&self) {
+        if let Some(solo) = self.inner.lock().unwrap().solo.as_mut() {
+            if solo.decode_started_at.is_none() {
+                solo.decode_started_at = Some(Instant::now());
+                solo.gen_tokens = 1;
+            } else {
+                solo.gen_tokens += 1;
+            }
+        }
+    }
+
+    /// The leg ended (done, yielded into a slot, evicted into one, or dead):
+    /// its cell goes with it.
+    pub(crate) fn solo_end(&self) {
+        self.inner.lock().unwrap().solo = None;
+    }
+
     pub(crate) fn slot_live_telemetry(&self) -> Vec<SlotTelemetry> {
         let inner = self.inner.lock().unwrap();
         let pool = self.pool.lock().unwrap();
+        // The solo leg's cell answers for it while no row owns it: the first
+        // row without an active owner wears its figures.  Display only - the
+        // ownership flags stay untouched, so every gate a claim or a
+        // pull-back passed on remains passed.
+        let mut solo_row: Option<usize> = None;
+        if inner.solo.is_some() {
+            for s in 0..inner.nslots {
+                if !inner.slot[s].is_active_owner() {
+                    solo_row = Some(s);
+                    break;
+                }
+            }
+        }
+        // An engine without batch slots - a solo-only run, whose INFO carries
+        // no `batch_slots` - still answers for its leg: one display-only row,
+        // the shape `/slots` renders however many rows its config likes.
+        if inner.nslots == 0 {
+            return match inner.solo.as_ref() {
+                Some(sl) => vec![Self::solo_row(sl, 0)],
+                None => Vec::new(),
+            };
+        }
         (0..inner.nslots)
             .map(|s| {
                 let st = &inner.slot[s];
                 let active = st.busy && (st.claimed || st.releasing) && !st.suppressed;
+                if !active && solo_row == Some(s) {
+                    // The row wears the solo leg's figures, with this slot's
+                    // own cache and pool cells where it has them.
+                    let mut row = Self::solo_row(inner.solo.as_ref().unwrap(), s);
+                    row.cache_n = st.held.len();
+                    row.kv_cells = pool
+                        .as_ref()
+                        .and_then(|p| p.slots.get(s))
+                        .map(|cells| (*cells).max(0) as usize);
+                    return row;
+                }
                 let (status, live_decode, live_prompt, prefill_eta_s) = if active {
                     if st.prefilling {
                         // Tokens ingested (BPP's running total, restore included) over
@@ -2930,6 +3069,29 @@ impl EngineBus {
                 }
             })
             .collect()
+    }
+
+    /// The solo leg's row: its phase flip - reading until the first token
+    /// reaches the consumer, decoding from there on, the same flip the slot
+    /// wires make at the first BT - over its own live rates.
+    fn solo_row(sl: &SoloTelemetry, slot_id: usize) -> SlotTelemetry {
+        let (status, decode_tps, prompt_tps) = if sl.decode_started_at.is_some() {
+            ("decoding", sl.decode_rate(), None)
+        } else {
+            ("prefill", None, sl.prefill_rate())
+        };
+        SlotTelemetry {
+            slot_id,
+            is_processing: true,
+            status: status.to_string(),
+            n_prompt_tokens: sl.prompt_read,
+            cache_n: 0,
+            gen_tokens: sl.gen_tokens,
+            decode_tps,
+            prompt_tps,
+            kv_cells: None,
+            prefill_eta_s: None,
+        }
     }
 
     /// Shorten the park and the reap (tests, so neither sleeps seconds; their Python original
@@ -4131,6 +4293,12 @@ pub struct StdioSubprocessEngine {
     vision: Arc<Mutex<Option<VisionRowReport>>>,
     /// The running engine process; None after `unload` until the next `load` or request.
     proc: Mutex<Option<SubprocessHandle>>,
+    /// The running process's bus, held outside `proc` on purpose: a solo leg
+    /// holds `proc` for its whole run, and `/slots` must answer while it does -
+    /// that is exactly when the leg's own cell has something to say.  Refreshed
+    /// by [`Self::install`] with every handle, so it never outlives the process
+    /// it points at by more than a stale read of idle figures.
+    live_bus: Mutex<Option<Arc<EngineBus>>>,
     /// Pid of the running process, 0 while unloaded.
     pid: std::sync::atomic::AtomicU32,
     /// The running process's stdin for `STOP` while a request holds `proc`.
@@ -4504,6 +4672,26 @@ impl Drop for PauseBusyGuard<'_> {
     }
 }
 
+/// Arms the solo leg's telemetry cell for as long as the leg runs: the cell
+/// lives exactly as long as the leg does, whatever the leg ends on - done,
+/// yielded into a slot, evicted into one, or dead.  The solo path feeds no
+/// slot's wires, so without this its decode stays invisible to `/slots`
+/// while tokens stream to its consumer.
+struct SoloTelemetryGuard<'a>(&'a EngineBus);
+
+impl<'a> SoloTelemetryGuard<'a> {
+    fn new(bus: &'a EngineBus) -> Self {
+        bus.solo_begin();
+        Self(bus)
+    }
+}
+
+impl Drop for SoloTelemetryGuard<'_> {
+    fn drop(&mut self) {
+        self.0.solo_end();
+    }
+}
+
 /// What an engine announces before `READY`.
 struct Ready {
     max_context: usize,
@@ -4714,6 +4902,7 @@ impl StdioSubprocessEngine {
             pool,
             vision,
             proc: Mutex::new(None),
+            live_bus: Mutex::new(None),
             pid: std::sync::atomic::AtomicU32::new(0),
             stdin_cancel: Mutex::new(None),
             stderr_tail,
@@ -4902,6 +5091,8 @@ impl StdioSubprocessEngine {
     fn install(&self, slot: &mut Option<SubprocessHandle>, handle: SubprocessHandle) {
         *self.stdin_cancel.lock().unwrap() = Some(handle.stdin.clone());
         self.pid.store(handle.child.id(), Ordering::SeqCst);
+        // The telemetry path reads the bus from here, never through `proc`.
+        *self.live_bus.lock().unwrap() = Some(handle.bus.clone());
         *slot = Some(handle);
     }
 
@@ -5328,6 +5519,10 @@ impl StdioSubprocessEngine {
                 .map_err(|e| EngineError::EngineDied(format!("{STDIN_WRITE_FAILED}: {e}")))?;
         }
 
+        // The leg's own telemetry cell arms here and dies with the leg, on
+        // every exit path this function has.
+        let _solo_telemetry = SoloTelemetryGuard::new(&handle.bus);
+
         let mut reused = 0usize;
         let mut stop_tok: Option<u32> = None;
         let mut stop_sent = false;
@@ -5421,6 +5616,7 @@ impl StdioSubprocessEngine {
                 pending_lp = TokenLogprob::parse_l(rest);
             } else if let Some(rest) = trimmed.strip_prefix("RESUME ") {
                 reused = rest.trim().parse::<usize>().unwrap_or(0);
+                handle.bus.solo_resume(reused);
             } else if let Some(rest) = trimmed.strip_prefix("PP ") {
                 let f: Vec<&str> = rest.split_whitespace().collect();
                 if f.len() >= 2 {
@@ -5438,6 +5634,7 @@ impl StdioSubprocessEngine {
                         }
                     }
                     on_progress(reused + read, total);
+                    handle.bus.solo_prompt(reused + read);
                 }
                 if emitted.is_empty() && !stop_sent {
                     if let Some(next) = self.current_decode_share() {
@@ -5487,6 +5684,7 @@ impl StdioSubprocessEngine {
                         // runs after it - an arrival evicts this leg from its next token on.
                         let keep = on_token(tok_id, lp);
                         emitted.push(tok_id);
+                        handle.bus.solo_token();
                         if let Ok(mut stdin) = handle.stdin.lock() {
                             if !keep {
                                 let _ = stdin.write_all(b"STOP\n");
@@ -6493,12 +6691,14 @@ impl Engine for StdioSubprocessEngine {
     }
 
     fn slots_telemetry(&self) -> Vec<SlotTelemetry> {
-        if let Ok(mut slot) = self.proc.lock() {
-            if let Ok(handle) = self.running(&mut slot) {
-                return handle.bus.slot_live_telemetry();
-            }
+        // The bus is read from `live_bus`, never through `proc`: a solo leg
+        // holds `proc` for its whole run, and `/slots` must answer while it
+        // does - that is exactly when the leg's own cell has something to say.
+        let bus = self.live_bus.lock().unwrap();
+        match bus.as_ref() {
+            Some(bus) => bus.slot_live_telemetry(),
+            None => Vec::new(),
         }
-        Vec::new()
     }
 
     fn shutdown(&self) {
@@ -7121,6 +7321,100 @@ mod engine_bus_tests {
         assert_eq!(bus.recv().unwrap().as_deref(), Some("T 1\n"));
         assert_eq!(bus.recv().unwrap().as_deref(), Some("T 2\n"));
         assert!(matches!(bus.recv(), Err(EngineError::EngineDied(_))));
+    }
+}
+
+#[cfg(test)]
+mod solo_telemetry_tests {
+    use super::EngineBus;
+    use std::time::Duration;
+
+    /// The solo leg's own cell answers for it while no slot owns a row: the
+    /// first idle row wears its figures - prefill while reading, decoding once
+    /// a token landed - and goes with the leg.  Display only: the ownership
+    /// flags stay untouched, so every gate passed on remains passed.
+    #[test]
+    fn a_solo_leg_answers_its_own_cell_on_the_first_idle_row() {
+        let (bus, _feeder) = EngineBus::manual(2);
+
+        // Nothing runs: every row idle.
+        assert!(bus.slot_live_telemetry().iter().all(|t| !t.is_processing));
+
+        bus.solo_begin();
+        bus.solo_prompt(64);
+        std::thread::sleep(Duration::from_millis(120));
+
+        // The first idle row wears the read: prefill with a live rate.
+        let tele = bus.slot_live_telemetry();
+        assert!(tele[0].is_processing);
+        assert_eq!(tele[0].status, "prefill");
+        assert!(tele[0].prompt_tps.is_some());
+        assert!(!tele[1].is_processing);
+
+        bus.solo_token();
+        std::thread::sleep(Duration::from_millis(120));
+
+        // A token landed: the row flips to decoding with a live rate.
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "decoding");
+        assert!(tele[0].decode_tps.is_some());
+
+        bus.solo_end();
+
+        // The leg ended: the cell goes with it.
+        assert!(bus.slot_live_telemetry().iter().all(|t| !t.is_processing));
+    }
+
+    /// An owned row keeps its own figures: the solo cell wears the next idle
+    /// row, and never double-books a claimed one.
+    #[test]
+    fn a_solo_cell_wears_the_next_idle_row_when_one_is_owned() {
+        let (bus, _feeder) = EngineBus::manual(2);
+        bus.claim_slot_with(|free, _, _| free.first().map(|(s, _, _)| *s));
+        bus.mark_slot_active(0, 100);
+
+        bus.solo_begin();
+        bus.solo_token();
+        std::thread::sleep(Duration::from_millis(120));
+
+        let tele = bus.slot_live_telemetry();
+        // The owned row keeps its own figures.
+        assert!(tele[0].is_processing);
+        assert_eq!(tele[0].status, "prefill");
+        // The solo cell wears the next idle row.
+        assert_eq!(tele[1].status, "decoding");
+        assert!(tele[1].decode_tps.is_some());
+    }
+
+    /// An engine with no batch slots - a solo-only run, whose INFO carries no
+    /// `batch_slots` - still answers for its leg: one display-only row wears
+    /// the cell's figures and goes with it.
+    #[test]
+    fn a_solo_only_engine_answers_with_one_row_of_its_own() {
+        let (bus, _feeder) = EngineBus::manual(0);
+        assert!(bus.slot_live_telemetry().is_empty());
+
+        bus.solo_begin();
+        bus.solo_prompt(64);
+        std::thread::sleep(Duration::from_millis(120));
+
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele.len(), 1);
+        assert!(tele[0].is_processing);
+        assert_eq!(tele[0].status, "prefill");
+        assert!(tele[0].prompt_tps.is_some());
+        assert_eq!(tele[0].n_prompt_tokens, 64);
+
+        bus.solo_token();
+        std::thread::sleep(Duration::from_millis(120));
+
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele.len(), 1);
+        assert_eq!(tele[0].status, "decoding");
+        assert!(tele[0].decode_tps.is_some());
+
+        bus.solo_end();
+        assert!(bus.slot_live_telemetry().is_empty());
     }
 }
 
