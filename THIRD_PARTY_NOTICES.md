@@ -242,9 +242,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## 6. gufo and f-gufo (NPU kernel artifacts & design inspiration)
+## 6. gufo and f-gufo (speculative decoding & NPU kernel artifacts)
 
 Two drafting choices in Talus (looking for a long prompt match before running a draft head, and letting a prompt match fill a wider verify window on edits; see "Long copies" in `docs/MODELS.md`) were prompted by reading [gufo](https://github.com/gufo-org/gufo)'s speculative-decoding notes (`Copyright (c) 2026 Mostafa`, MIT License).
+
+The Qwen4-35B-A3B DFlash2 adaptive draft-width selector (`Dflash2Policy` in `rust/crates/talus-model/src/qwen4exp/dflash.rs`) also follows [gufo](https://github.com/gufo-org/gufo)'s DFlash2 draft-width rule (the same 14-bin online acceptance calibration rule, bin boundaries, and greedy/sampled priors, paired with Talus-recalibrated Strix Halo verify/draft cost constants), under the MIT License (`Copyright (c) 2026 Mostafa` / gufo contributors).
 
 The XDNA2 NPU kernel artifacts and AIE build sources in `tools/npu/` (`final_4096x2560x1024_128x64x128.xclbin`, `insts_4096x2560x1024_128x64x128.txt`, `mm_bfp_mixed.cc`, `n32_core_placed.py`, and `fabric-clock.sh` reference) are from [ZakFong/f-gufo](https://github.com/ZakFong/f-gufo/tree/fork-enhancements/tools/npu):
 

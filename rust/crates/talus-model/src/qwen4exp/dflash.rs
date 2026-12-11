@@ -369,6 +369,9 @@ impl DfFfi {
 }
 
 /// 14-bin online acceptance calibration + long-run rate width selector for Qwen4-35B-A3B DFlash2.
+/// Follows gufo's DFlash2 draft-width rule, bin boundaries, and greedy/sampled priors
+/// (github.com/gufo-org/gufo, MIT; see `THIRD_PARTY_NOTICES.md` §6), with Talus-recalibrated
+/// verify/draft cost constants for Strix Halo.
 /// Sampled requests use a strict stopping rule (no lookahead past a rejected width) so the target
 /// output distribution remains exact.
 #[derive(Clone)]
