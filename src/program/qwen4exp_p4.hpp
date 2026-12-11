@@ -37,6 +37,6 @@ struct tk_qwen4exp_p4_hooks {
     std::function<int()> join_adapt;
     std::function<void()> commit_done;
     std::function<void()> mark_nonfinite;
-    std::function<void(int)> draft_done;
+    std::function<void(int, int32_t)> draft_done;
     std::function<const char*()> drive_failed;
 };

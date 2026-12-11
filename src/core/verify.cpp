@@ -4110,7 +4110,7 @@ bool Verifier::run_head_from_R(const float* dev_R_row, int64_t pos, const strata
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd;
     const size_t r_bytes = (size_t) g.hc * (size_t) N * sizeof(float);
-    if (cudaMemcpyAsync(R_, dev_R_row, r_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+    if (dev_R_row != R_ && cudaMemcpyAsync(R_, dev_R_row, r_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
         err = "verify: run_head_from_R R copy failed";
         return false;
     }

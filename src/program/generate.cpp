@@ -1949,6 +1949,7 @@ struct tk_qwen4exp_serve_ctx {
     std::function<int(int, int64_t, const int64_t*, size_t, int, int, int, int, int64_t, int64_t, float, float, int, float, int, float, float, float, uint64_t, const int32_t*, int64_t, const int64_t*, const uint64_t*, int64_t, int64_t*, int64_t*, int64_t*)> slot_prefill_begin;
     std::function<int(int, int64_t, int64_t, double, int, tk_qwen4exp_slot_chunk_cb_t, void*, int64_t*, int*)> slot_prefill_step;
     std::function<int(int, int64_t, int, int)> slot_checkpoint_at;
+    std::function<int(int, int64_t, int, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t)> slot_store_prebuilt_checkpoint;
     std::function<int(int, double, double, double)> slot_prefill_finish;
     std::function<int(const int*, int, const double*, const double*, const double*)> slot_prefill_finish_batch;
     std::function<void(int, const char*, double, int64_t, double, double)> slot_prefill_cancel;
@@ -5045,6 +5046,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::fprintf(stderr, "talus generate: --batch: slot %d: %s\n", b, err.c_str());
                     return 1;
                 }
+                if (k == 0 && ss.ple.ready()) {
+                    u->ple = ss.ple;
+                    u->ple.token = &u->ple_token;
+                    u->ple.prev = u->ple_prev;
+                    u->ple.hist = u->ple_hist;
+                }
                 strata::core::session_zero(*u, g, nullptr, nullptr);
                 bslot_ss[k].push_back(std::move(u));
             }
@@ -5101,7 +5108,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         // --pipeline-windows 2: 8 rows (the chain runs on past the window in flight: its drafts, its bonus token and
         // the next window's drafts), and the round/step graphs carry the forcing kernel
         // (kVerifyMaxTBase, the pipelined chain's width before kVerifyMaxT grew to 16 for copy windows)
-        const int mtp_t = (o.pipeline_windows >= 2 || batch_mtp) ? std::max(o.spec, strata::kernels::kVerifyMaxTBase) : o.spec;
+        const int mtp_t = batch_mtp
+            ? strata::kernels::kVerifyMaxT
+            : (o.pipeline_windows >= 2 ? std::max(o.spec, strata::kernels::kVerifyMaxTBase) : o.spec);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (dflash_only) {
             if (!mtp.load_dflash_stub(draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err)) {
@@ -11146,6 +11155,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             int64_t pf_turn_at = -1, pf_root_at = -1, pf_message_at = -1, pf_pin_at = -1, pf_next_check = INT64_MAX;
             int64_t pf_tail_ckpt_len = -1;
             bool pf_tail_saved = false;
+            bool pf_head_from_R = false;
+            std::vector<float> pf_final_R;
             std::vector<int64_t> pf_cuts;
             size_t pf_cut_idx = 0;
             std::vector<int64_t> pf_ids;
@@ -13849,8 +13860,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (!solo_end_ckpt || (int64_t) solo_end_ckpt->ckpt.ids.size() != n_prompt || out_tok == nullptr)
                     return -1;
                 if (out_mtp_ready) *out_mtp_ready = solo_end_ckpt->mtp_ready ? 1 : 0;
+                if (admit_slot >= 0 && batch_mtp && !solo_end_ckpt->final_R.empty() &&
+                    !ver.upload_final_R_row(0, solo_end_ckpt->final_R.data()))
+                    return -1;
                 if (rreq.req_sp.greedy && rreq.hist_n == 0 && rreq.req_sp.logit_bias == nullptr) {
                     *out_tok = solo_end_ckpt->greedy_tok;
+                    rreq.last_out_tok = *out_tok;
                     return 1;
                 }
                 if (rreq.hist_n > 0) {
@@ -13868,6 +13883,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     return -1;
                 }
                 *out_tok = tok;
+                rreq.last_out_tok = tok;
                 return 1;
             };
             serve_ctx.exact_end_draft_mtp = [&](int64_t n_prompt, int32_t first_tok, double req_spec_min_p,
@@ -13888,6 +13904,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (!rreq.prefill_head_ready) return 0;
                 rreq.prefill_head_ready = false;
                 if (out_tok) *out_tok = rreq.prefill_head_tok;
+                if (!rreq.prefill_head_nf) rreq.last_out_tok = rreq.prefill_head_tok;
                 if (out_nf_hit) *out_nf_hit = rreq.prefill_head_nf ? 1 : 0;
                 if (rreq.prefill_head_nf) {
                     nan_flush = true;
@@ -14675,7 +14692,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 nf_hit = true;
                 nan_flush = true;
             };
-            p4h.draft_done = [&](int t) {
+            p4h.draft_done = [&](int t, int32_t last_tok) {
+                if (last_tok >= 0) rreq.last_out_tok = last_tok;
                 const Clock::time_point tw3 = Clock::now();
                 auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                 rreq.dt_run += msd(rreq.tw0, rreq.tw1);
@@ -15109,6 +15127,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 new_sl.pf_reached = resume;
                 new_sl.pf_next_check = req_ckpt == 0 ? INT64_MAX : resume + o.prompt_cache_every;
                 new_sl.pf_tail_saved = req_ckpt == 0;
+                new_sl.pf_head_from_R = false;
+                new_sl.pf_final_R.clear();
                 new_sl.pf_ids = std::move(ids);
                 new_sl.pf_imgs = std::move(pf_imgs);
                 new_sl.pf_live.reserve((size_t) n);
@@ -15205,13 +15225,25 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 bool stopped = false;
                 bool preempted = false;
                 slot_on_chunk_hook = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
-                    std::vector<int32_t> nxt((size_t) T);
-                    for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) sl.pf_ids[(size_t) (p0 + t + 1)];
-                    if (batch_mtp) {
+                    const int64_t T_mtp = std::max<int64_t>(0, std::min<int64_t>(T, sl.pf_n - 1 - p0));
+                    const int64_t T_pass = (batch_mtp && !slot_mtp[(size_t) slot]->coupled()) ? T : T_mtp;
+                    std::vector<int32_t> nxt((size_t) std::max<int64_t>(T_pass, 0), 0);
+                    for (int64_t t = 0; t < T_mtp; ++t) nxt[(size_t) t] = (int32_t) sl.pf_ids[(size_t) (p0 + t + 1)];
+                    if (batch_mtp && T_pass > 0) {
                         const char* why = nullptr;
-                        const bool batched = sp.draft_kv(*slot_mtp[(size_t) slot], R_rows, nxt.data(), T, p0, e, &why);
-                        if (!e.empty() || (!batched && !slot_mtp[(size_t) slot]->prefill(R_rows, nxt.data(), T, p0, e)))
+                        const bool batched = sp.draft_kv(*slot_mtp[(size_t) slot], R_rows, nxt.data(), T_pass, p0, e, &why);
+                        if (!e.empty() || (!batched && !slot_mtp[(size_t) slot]->prefill(R_rows, nxt.data(), T_pass, p0, e)))
                             return false;
+                    }
+                    if (p0 + T == sl.pf_n) {
+                        const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                        sl.pf_final_R.resize(stride);
+                        if (cudaMemcpy(sl.pf_final_R.data(), R_rows + (size_t) (T - 1) * stride,
+                                       stride * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            e = "slot prefill: final R copy failed";
+                            return false;
+                        }
+                        sl.pf_head_from_R = true;
                     }
                     const int64_t done = p0 + T;
                     bslot_ss[0][(size_t) slot]->ple_prev[0] = done >= 2 ? (int32_t) sl.pf_ids[(size_t) (done - 2)] : -1;
@@ -15244,7 +15276,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         }
                     }
                 }
-                const int64_t slot_win_cap = std::min<int64_t>(sl.pf_req_short_read, 16);
+                const int64_t slot_win_cap = sl.pf_req_short_read;
                 const bool use_slot_win = !has_pic_in_seg && to > at && (to - at) <= slot_win_cap &&
                                           std::getenv("STRATA_CKPT_REREAD") == nullptr;
                 bool ok = false;
@@ -15354,6 +15386,64 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 return 1;
             };
+            serve_ctx.slot_store_prebuilt_checkpoint = [&](int slot, int64_t pos, int as_tail,
+                                                           const uint8_t* gdn_p, size_t gdn_n,
+                                                           const uint8_t* ple_p, size_t ple_n,
+                                                           const uint8_t* tails_p, size_t tails_n,
+                                                           const uint8_t* dead_p, size_t dead_n,
+                                                           const uint8_t* bpos_p, size_t bpos_n) -> int {
+                if (slot < 0 || slot >= (int) bs.size()) return -1;
+                BSlot& sl = bs[(size_t) slot];
+                if (o.prompt_cache <= 0 || pos < 1 || pos > sl.pf_n) return 1;
+                for (ConvCheckpoint& c : sl.checks) {
+                    if ((int64_t) c.ids.size() == pos) {
+                        c.used = ++check_clock;
+                        if (!as_tail && pos == sl.pf_tail_ckpt_len) sl.pf_tail_ckpt_len = -1;
+                        return 1;
+                    }
+                }
+                ConvCheckpoint c;
+                c.ids.assign(sl.pf_ids.begin(), sl.pf_ids.begin() + pos);
+                c.imgs = imgs_below(sl.pf_imgs, pos);
+                if (gdn_p && gdn_n) c.gdn.assign(gdn_p, gdn_p + gdn_n);
+                if (ple_p && ple_n) c.ple.assign(ple_p, ple_p + ple_n);
+                if (tails_p && tails_n) c.tails.assign(tails_p, tails_p + tails_n);
+                if (dead_p && dead_n) c.dead.assign(dead_p, dead_p + dead_n);
+                if (bpos_p && bpos_n) c.block_pos.assign(bpos_p, bpos_p + bpos_n);
+                c.used = ++check_clock;
+                if (as_tail) {
+                    const int64_t old_tail = sl.pf_tail_ckpt_len;
+                    sl.checks.erase(std::remove_if(sl.checks.begin(), sl.checks.end(), [&](const ConvCheckpoint& k) {
+                        return old_tail >= 0 && (int64_t) k.ids.size() == old_tail;
+                    }), sl.checks.end());
+                    sl.pf_tail_ckpt_len = pos;
+                } else if (pos == sl.pf_tail_ckpt_len) {
+                    sl.pf_tail_ckpt_len = -1;
+                }
+                sl.checks.push_back(std::move(c));
+                while ((int) sl.checks.size() > o.prompt_cache) {
+                    std::vector<uint64_t> stamps;
+                    std::vector<char> is_tail;
+                    stamps.reserve(sl.checks.size());
+                    for (const ConvCheckpoint& k : sl.checks) {
+                        stamps.push_back(k.used);
+                        is_tail.push_back(sl.pf_tail_ckpt_len >= 0 && (int64_t) k.ids.size() == sl.pf_tail_ckpt_len);
+                    }
+                    std::unique_ptr<bool[]> tail_flags(new bool[is_tail.size()]);
+                    for (size_t i = 0; i < is_tail.size(); ++i) tail_flags[i] = is_tail[i] != 0;
+                    std::unique_ptr<bool[]> pin_flags;
+                    for (const ConvCheckpoint& k : sl.checks)
+                        if (k.pinned) {
+                            pin_flags.reset(new bool[sl.checks.size()]);
+                            for (size_t i = 0; i < sl.checks.size(); ++i) pin_flags[i] = sl.checks[i].pinned;
+                            break;
+                        }
+                    const size_t victim = strata::program::conv_cache::eviction_victim(
+                        stamps.data(), stamps.size(), o.prompt_cache, tail_flags.get(), pin_flags.get());
+                    sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) victim);
+                }
+                return 1;
+            };
             serve_ctx.slot_prefill_finish = [&](int slot, double pf_ms, double vision_ms, double vision_prep_ms) -> int {
                 BSlot& sl = bs[(size_t) slot];
                 if (!sl.prefilling) return -1;
@@ -15368,6 +15458,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.checks.clear();
                     sl.end_ckpt.reset();
                     sl.pf_exact_end = false;
+                    sl.pf_head_from_R = false;
+                    sl.pf_final_R.clear();
                     sl.pf_ids.clear();
                     sl.pf_live.clear();
                     sl.pf_cuts.clear();
@@ -15428,6 +15520,41 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             clear_pf();
                             return 0;
                         }
+                    }
+                    sl.pf_live.push_back(x);
+                } else if (sl.pf_head_from_R && sl.pf_final_R.size() == (size_t) g.hc * (size_t) g.n_embd) {
+                    ver.set_slot_sampling(slot, sl.pf_sp);
+                    strata::kernels::SamplerParams sp_use = sl.pf_sp;
+                    sp_use.penalty_last_n = pf_hist_n;
+                    apply_pending(false);
+                    bool head_nf = false;
+                    if (!ver.upload_final_R_row(0, sl.pf_final_R.data())) {
+                        std::printf("BPERR %d prefill head R upload failed\n", slot);
+                        std::fflush(stdout);
+                        clear_pf();
+                        return 0;
+                    }
+                    if (!ver.run_head_from_R(ver.final_R_all(), p, sp_use, out_tok, head_nf, verr)) {
+                        std::printf("BPERR %d %s\n", slot, verr.c_str());
+                        std::fflush(stdout);
+                        clear_pf();
+                        return 0;
+                    }
+                    if (head_nf) {
+                        std::fprintf(stderr, "talus batch: non-finite logits (#879) in slot %d at position %lld: it ends "
+                                             "(BPDONE nonfinite) and the next request reads its prompt from token 0\n",
+                                     slot, (long long) p);
+                        std::fflush(stderr);
+                        nan_flush = true;
+                        const int64_t fresh = std::max<int64_t>(0, sl.pf_n - sl.pf_resume);
+                        char vms_buf[64];
+                        vms_tails(vms_buf, sizeof(vms_buf), sl.pf_vms, sl.pf_vprep);
+                        std::printf("BPDONE %d %lld %.1f 0.0 nonfinite %lld %lld%s\n", slot, (long long) sl.pf_n, sl.pf_ms,
+                                    (long long) sl.pf_resume, (long long) fresh, vms_buf);
+                        std::printf("BPADMIT %d 0\n", slot);
+                        std::fflush(stdout);
+                        clear_pf();
+                        return 1;
                     }
                     sl.pf_live.push_back(x);
                 } else {
@@ -15566,10 +15693,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.pf_row_ptr.clear();
                     sl.pf_vms = -1.0;
                     sl.pf_vprep = -1.0;
+                    sl.pf_head_from_R = false;
+                    sl.pf_final_R.clear();
                     std::printf("BPADMIT %d 1\n", slot);
                 } else {
                     sl.prefilling = false;
                     sl.pf_exact_end = false;
+                    sl.pf_head_from_R = false;
+                    sl.pf_final_R.clear();
                     sl.active = false;
                     sl.ids = std::move(sl.pf_live);
                     sl.cached = o.prompt_cache > 0 && !sl.tainted;
@@ -22637,6 +22768,28 @@ extern "C" int tk_qwen4exp_serve_slot_checkpoint_at(
 ) {
     return (ctx && ctx->slot_checkpoint_at)
         ? ctx->slot_checkpoint_at(slot, pos, as_tail, is_pin)
+        : -1;
+}
+
+extern "C" int tk_qwen4exp_serve_slot_store_prebuilt_checkpoint(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    int64_t pos,
+    int as_tail,
+    const uint8_t* gdn,
+    size_t gdn_len,
+    const uint8_t* ple,
+    size_t ple_len,
+    const uint8_t* tails,
+    size_t tails_len,
+    const uint8_t* dead,
+    size_t dead_len,
+    const uint8_t* block_pos,
+    size_t block_pos_len
+) {
+    return (ctx && ctx->slot_store_prebuilt_checkpoint)
+        ? ctx->slot_store_prebuilt_checkpoint(slot, pos, as_tail, gdn, gdn_len, ple, ple_len, tails, tails_len, dead,
+                                              dead_len, block_pos, block_pos_len)
         : -1;
 }
 

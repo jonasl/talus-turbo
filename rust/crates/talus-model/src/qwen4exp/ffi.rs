@@ -508,6 +508,22 @@ pub type FnServeSlotCheckpointAt = unsafe extern "C" fn(
     as_tail: c_int,
     is_pin: c_int,
 ) -> c_int;
+pub type FnServeSlotStorePrebuiltCheckpoint = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    slot: c_int,
+    pos: i64,
+    as_tail: c_int,
+    gdn: *const u8,
+    gdn_len: usize,
+    ple: *const u8,
+    ple_len: usize,
+    tails: *const u8,
+    tails_len: usize,
+    dead: *const u8,
+    dead_len: usize,
+    block_pos: *const u8,
+    block_pos_len: usize,
+) -> c_int;
 pub type FnServeSlotPrefillFinish = unsafe extern "C" fn(
     ctx: *mut TkQwen4ExpServeCtx,
     slot: c_int,
@@ -911,6 +927,7 @@ pub struct Qwen4ExpKernels {
     pub serve_slot_prefill_begin: FnServeSlotPrefillBegin,
     pub serve_slot_prefill_step: FnServeSlotPrefillStep,
     pub serve_slot_checkpoint_at: FnServeSlotCheckpointAt,
+    pub serve_slot_store_prebuilt_checkpoint: Option<FnServeSlotStorePrebuiltCheckpoint>,
     pub serve_slot_prefill_finish: FnServeSlotPrefillFinish,
     pub serve_slot_prefill_finish_batch: Option<FnServeSlotPrefillFinishBatch>,
     pub serve_slot_prefill_cancel: FnServeSlotPrefillCancel,
@@ -1074,6 +1091,11 @@ impl Qwen4ExpKernels {
                             handle,
                             "tk_qwen4exp_serve_slot_checkpoint_at",
                         )?,
+                        serve_slot_store_prebuilt_checkpoint: load_sym(
+                            handle,
+                            "tk_qwen4exp_serve_slot_store_prebuilt_checkpoint",
+                        )
+                        .ok(),
                         serve_slot_prefill_finish: load_sym(
                             handle,
                             "tk_qwen4exp_serve_slot_prefill_finish",

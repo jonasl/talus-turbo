@@ -3933,7 +3933,12 @@ impl Piece4VerifyMtp {
                 None => drafted = Err("mtp: the drafter is not available to the Rust plane".into()),
             }
         }
-        Self::hook(b, TK_P4_HOOK_DRAFT_DONE, t as i64, 0);
+        let last_tok = if accepted >= 0 && (accepted as usize) < out_tokens.len() {
+            i64::from(out_tokens[accepted as usize])
+        } else {
+            -1
+        };
+        Self::hook(b, TK_P4_HOOK_DRAFT_DONE, t as i64, last_tok);
         if Self::hook(b, TK_P4_HOOK_JOIN_ADAPT, 0, 0) < 0 {
             print_serve_err("an adaptive refill failed");
             return -1;

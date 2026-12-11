@@ -467,6 +467,22 @@ int tk_qwen4exp_serve_slot_checkpoint_at(
     int as_tail,
     int is_pin
 );
+int tk_qwen4exp_serve_slot_store_prebuilt_checkpoint(
+    tk_qwen4exp_serve_ctx_t* ctx,
+    int slot,
+    int64_t pos,
+    int as_tail,
+    const uint8_t* gdn,
+    size_t gdn_len,
+    const uint8_t* ple,
+    size_t ple_len,
+    const uint8_t* tails,
+    size_t tails_len,
+    const uint8_t* dead,
+    size_t dead_len,
+    const uint8_t* block_pos,
+    size_t block_pos_len
+);
 int tk_qwen4exp_serve_slot_prefill_finish(
     tk_qwen4exp_serve_ctx_t* ctx,
     int slot,
@@ -849,7 +865,7 @@ enum {
     TK_P4_HOOK_JOIN_ADAPT = 6,      // join the adaptive thread; 1: it succeeded, -1: it failed
     TK_P4_HOOK_COMMIT_DONE = 7,     // a good commit (progress beat, foresight counter, timing)
     TK_P4_HOOK_MARK_NONFINITE = 8,  // serve: the request met non-finite logits
-    TK_P4_HOOK_DRAFT_DONE = 9       // a = t: the draft's timing + the PCIe share step
+    TK_P4_HOOK_DRAFT_DONE = 9       // a = t, b = last_out_tok (>= 0): the draft's timing + the PCIe share step
 };
 int tk_qwen4exp_p4_hook(tk_qwen4exp_p4_hooks_t* h, int which, int64_t a, int64_t b);
 // The expert pool's failure message after a window (null: the pool did not fail).

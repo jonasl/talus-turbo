@@ -1706,8 +1706,10 @@ struct SlotPrefillState {
     pin_at: i64,
     req_ckpt: bool,
     req_short_read: i64,
+    max_new: i64,
     pcie_frac: f64,
     resume: i64,
+    resumed_checkpoint: i64,
     read_at: i64,
     reached: i64,
     next_check: i64,
@@ -1806,6 +1808,7 @@ struct BatchRuntime<'a> {
     vision: bool,
     slot_pf: &'a mut Vec<Option<SlotPrefillState>>,
     pending_vision: &'a mut Vec<Option<PendingVisionSlot>>,
+    state_sizes: crate::qwen4exp::ffi::TkQwen4ExpConvStateSizes,
     fatal: bool,
 }
 
@@ -1935,8 +1938,10 @@ impl<'a> BatchRuntime<'a> {
             pin_at,
             req_ckpt: parsed.gen.req_ckpt != 0,
             req_short_read: parsed.short_read,
+            max_new: parsed.gen.max_new,
             pcie_frac: parsed.gen.pcie_frac,
             resume,
+            resumed_checkpoint,
             read_at: resume,
             reached: resume,
             next_check,
@@ -2183,7 +2188,7 @@ impl<'a> BatchRuntime<'a> {
                 self.info.prompt_cache,
                 sl.req_ckpt,
                 sl.req_short_read,
-                sl.resume,
+                sl.resumed_checkpoint,
             )
         };
         if end_at > 0
@@ -2269,7 +2274,7 @@ impl<'a> BatchRuntime<'a> {
                     self.info.prompt_cache,
                     sl.req_ckpt,
                     sl.req_short_read,
-                    sl.resume,
+                    sl.resumed_checkpoint,
                 );
                 if end_at > 0 {
                     continue;
@@ -2315,7 +2320,11 @@ impl<'a> BatchRuntime<'a> {
         let Some(p_slot) = p_slot else {
             return true;
         };
-        let (at, to, pf_n, pcie_frac, dev_pics) = {
+        let prefill_final_head_env =
+            std::env::var("TALUS_PREFILL_FINAL_HEAD").map_or(true, |v| v != "0");
+        let row_hash = std::env::var_os("TALUS_FN_ROWHASH").is_some();
+        let max_fuse = (self.info.spec.max(self.info.mtp_max_t).min(8) - 1).max(0) as i64;
+        let (at, mut to, pf_n, pcie_frac, dev_pics, mut use_prefill_head, arm_turn_at, fallback_to) = {
             let sl = self.slot_pf[p_slot].as_mut().unwrap();
             let pf_n = sl.ids.len() as i64;
             while sl.cut_idx < sl.cuts.len() && sl.cuts[sl.cut_idx] <= sl.read_at {
@@ -2324,14 +2333,87 @@ impl<'a> BatchRuntime<'a> {
             if sl.read_at >= pf_n - 1 || sl.cut_idx >= sl.cuts.len() {
                 return self.finish_slot_prefill(p_slot);
             }
+            let at = sl.read_at;
+            let rem_total = pf_n - at;
+            let remaining_cuts = &sl.cuts[sl.cut_idx..];
+            let can_store_in_pass = self.k.serve_slot_store_prebuilt_checkpoint.is_some();
+            let single_pass_cuts_ok = (remaining_cuts.len() == 1
+                && remaining_cuts[0] == pf_n - 1
+                && sl.turn_at <= at
+                && sl.root_at <= at
+                && sl.message_at <= at
+                && sl.pin_at <= at)
+                || (remaining_cuts.len() == 2
+                    && remaining_cuts[0] == sl.turn_at
+                    && remaining_cuts[1] == pf_n - 1
+                    && sl.turn_at > at
+                    && sl.turn_at < pf_n
+                    && (sl.root_at <= at || sl.root_at == sl.turn_at)
+                    && (sl.message_at <= at || sl.message_at == sl.turn_at)
+                    && sl.pin_at <= at
+                    && can_store_in_pass);
+            let end_ckpt_planned = prompt_end_checkpoint(
+                pf_n,
+                sl.turn_at,
+                sl.root_at,
+                sl.message_at,
+                sl.pin_at,
+                self.info.prompt_cache,
+                sl.req_ckpt,
+                sl.req_short_read,
+                sl.resumed_checkpoint,
+            );
+            let has_pic_to_end = sl.uploaded.is_some();
+            let use_pf_head = prefill_final_head_env
+                && single_pass_cuts_ok
+                && end_ckpt_planned <= 0
+                && !has_pic_to_end
+                && sl.max_new >= 1
+                && !row_hash
+                && rem_total > max_fuse + 1
+                && rem_total > sl.req_short_read
+                && rem_total <= 3072
+                && std::env::var_os("STRATA_LOGPOS").is_none()
+                && std::env::var_os("STRATA_CKPT_REREAD").is_none()
+                && std::env::var_os("STRATA_DUMP_FIRST_LOGITS").is_none();
+            let cut_to = sl.cuts[sl.cut_idx];
+            let to = if use_pf_head { pf_n } else { cut_to };
+            let arm_turn = if use_pf_head && sl.turn_at > at && sl.turn_at < pf_n {
+                Some(sl.turn_at)
+            } else {
+                None
+            };
             (
-                sl.read_at,
-                sl.cuts[sl.cut_idx],
+                at,
+                to,
                 pf_n,
                 sl.pcie_frac,
                 sl.uploaded.as_ref().map(|u| u.device_pictures()),
+                use_pf_head,
+                arm_turn,
+                cut_to,
             )
         };
+
+        let mut armed_in_pass = false;
+        if let Some(turn_at) = arm_turn_at {
+            let sz = self.state_sizes;
+            if sz.gdn_bytes > 0 && sz.qsa_layers > 0 {
+                armed_in_pass = crate::qwen4exp::prefill::arm_in_pass_ckpt(
+                    turn_at,
+                    sz.gdn_bytes as usize,
+                    sz.ple_bytes as usize,
+                    sz.qsa_layers as usize,
+                    sz.qsa_tail_bytes as usize,
+                    sz.qsa_dead_bytes as usize,
+                    sz.qsa_block_pos_bytes as usize,
+                );
+            }
+            if !armed_in_pass {
+                use_prefill_head = false;
+                to = fallback_to;
+            }
+        }
 
         struct DevPicGuard;
         impl Drop for DevPicGuard {
@@ -2359,6 +2441,9 @@ impl<'a> BatchRuntime<'a> {
         let mut read_at_out = at;
         let mut status = 0i32;
         let rt_ptr: *mut BatchRuntime<'a> = self;
+        if use_prefill_head {
+            crate::qwen4exp::prefill::set_prefill_final_row(true);
+        }
         let rc = (self.k.serve_slot_prefill_step)(
             self.ctx,
             p_slot as c_int,
@@ -2371,7 +2456,45 @@ impl<'a> BatchRuntime<'a> {
             &mut read_at_out,
             &mut status,
         );
+        if use_prefill_head {
+            crate::qwen4exp::prefill::set_prefill_final_row(false);
+        }
         drop(_dp_guard);
+        if armed_in_pass {
+            let mut store_failed = false;
+            let consumed = crate::qwen4exp::prefill::consume_in_pass_ckpt(
+                |ck_pos, gdn, ple, tails, dead, bpos| -> i32 {
+                    if let Some(store_fn) = self.k.serve_slot_store_prebuilt_checkpoint {
+                        store_fn(
+                            self.ctx,
+                            p_slot as c_int,
+                            ck_pos,
+                            0,
+                            gdn.as_ptr(),
+                            gdn.len(),
+                            ple.as_ptr(),
+                            ple.len(),
+                            tails.as_ptr(),
+                            tails.len(),
+                            dead.as_ptr(),
+                            dead.len(),
+                            bpos.as_ptr(),
+                            bpos.len(),
+                        )
+                    } else {
+                        -1
+                    }
+                },
+            );
+            if consumed.is_none() {
+                crate::qwen4exp::prefill::clear_in_pass_ckpt();
+            } else if consumed.is_some_and(|v| v < 0) {
+                store_failed = true;
+            }
+            if store_failed {
+                return false;
+            }
+        }
         if self.fatal || rc < 0 || status == -2 {
             return false;
         }
@@ -2398,8 +2521,8 @@ impl<'a> BatchRuntime<'a> {
         let (hit_cut, as_tail, is_pin, finished_now) = {
             let sl = self.slot_pf[p_slot].as_mut().unwrap();
             sl.read_at = to;
-            let hit_cut =
-                to == sl.turn_at || to == sl.root_at || to == sl.message_at || to == sl.pin_at;
+            let hit_cut = !use_prefill_head
+                && (to == sl.turn_at || to == sl.root_at || to == sl.message_at || to == sl.pin_at);
             let as_tail =
                 to == sl.message_at && to != sl.turn_at && to != sl.root_at && to != sl.pin_at;
             let is_pin = to == sl.pin_at;
@@ -2733,6 +2856,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                         vision,
                         slot_pf: &mut slot_pf,
                         pending_vision: &mut pending_vision,
+                        state_sizes: state.rust_engine.piece5_conv_state.state_sizes,
                         fatal: false,
                     };
                     rt.poll_vision_done();
@@ -2802,6 +2926,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                             vision,
                             slot_pf: &mut slot_pf,
                             pending_vision: &mut pending_vision,
+                            state_sizes: state.rust_engine.piece5_conv_state.state_sizes,
                             fatal: false,
                         };
                         rt.cancel_slot_prefill(b, "cancel");
@@ -2833,6 +2958,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                     vision,
                     slot_pf: &mut slot_pf,
                     pending_vision: &mut pending_vision,
+                    state_sizes: state.rust_engine.piece5_conv_state.state_sizes,
                     fatal: false,
                 };
                 rt.start_slot_prefill(&line, frame);
@@ -2853,6 +2979,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                     vision,
                     slot_pf: &mut slot_pf,
                     pending_vision: &mut pending_vision,
+                    state_sizes: state.rust_engine.piece5_conv_state.state_sizes,
                     fatal: false,
                 };
                 rt.poll_vision_done();

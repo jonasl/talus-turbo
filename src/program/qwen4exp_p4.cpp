@@ -716,7 +716,7 @@ extern "C" int tk_qwen4exp_p4_hook(tk_qwen4exp_p4_hooks_t* h, int which, int64_t
     case TK_P4_HOOK_JOIN_ADAPT: return h->join_adapt ? h->join_adapt() : 1;
     case TK_P4_HOOK_COMMIT_DONE: if (h->commit_done) h->commit_done(); return 1;
     case TK_P4_HOOK_MARK_NONFINITE: if (h->mark_nonfinite) h->mark_nonfinite(); return 1;
-    case TK_P4_HOOK_DRAFT_DONE: if (h->draft_done) h->draft_done((int) a); return 1;
+    case TK_P4_HOOK_DRAFT_DONE: if (h->draft_done) h->draft_done((int) a, (int32_t) b); return 1;
     default: return -1;
     }
 }
