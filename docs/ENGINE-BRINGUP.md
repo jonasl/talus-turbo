@@ -2176,3 +2176,38 @@ is a perf follow-up; per-layer launch count grows with prompt length.
 - serve.rs unframed-context fix, GELU FFN activation fix, store_kv ring
   offset fix, DEBUG dump syncs, c_stub ABI stub alignment, cli probe-loop
   gen-count fix (see prior entries / commit log).
+
+## 2026-12-11 — performance phase opened: baselines measured, P1/P2 scoped
+
+### Baseline (test instance :8085, default sampling, native timings)
+| prompt tok | prefill tok/s | decode tok/s |
+|---|---|---|
+| 297 | 145 | 19.8 |
+| 941 | 144 | 11.9 |
+| 2551 | 137 | 15.7 |
+| 6461 | 125 | 8.2 |
+
+Prefill is FLAT ~125-145 tok/s at every length — decode-class speed,
+launch-overhead-bound: ~7ms/token = ~440ms per 64-token chunk ~= 30 layers
+x ~320 expert-loop launches (~42us/launch). The routed-expert PER-TOKEN
+loop (engine.rs mlp_layer, "v1 correctness over launch economy") is the
+dominant cost; both prefill and decode are launch-bound.
+
+### P1 MTP speculative decode — scaffold-only, NOT a config win
+The MTP draft GGUF exists (MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf, ~451 KB)
+and the option plumbing works end to end (config args -> talus-cli parse ->
+opts.mtp_path), but gemma4/mtp.rs is a 19-line doc + UNIT STRUCT: no loader,
+no draft/verify loop ("follows the laguna step_n pattern... land together
+with the attention kernels" — WIP). --mtp is a silent no-op (draft_n stays
+0, no error). Implementing it = loader for nextn.* tensors + shared-KV reads
+from target layer 28/29 caches + batched verify pass. Deferred as a feature
+project; decode would amortize to ~2-3x once landed.
+
+### P2 grouped expert prefill — the real fix, feasibility confirmed
+The grouped MoE prefill kernels exist and are FFI-wired (tk_prefill_moe_mmq*
+family, talus_kernels_prefill.cu:1547+; pf_plans.rs wrappers), and Laguna
+already uses them (laguna/engine.rs:1555 moe_mmq "dense"; the _gu gate+up
+fused variants match gemma4's fused expert slabs). Gemma4 is simply not
+wired to them. Work: gather per-token router ids into product-descriptor
+form, call the grouped path in mlp_layer, verify bit-exact vs the per-token
+path on the probe suite (kernel-adjacent: full ./build.sh rebuild + .so copy).
