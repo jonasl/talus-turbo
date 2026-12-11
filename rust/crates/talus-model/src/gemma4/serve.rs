@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use talus_core_api::Result;
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
 
-use crate::gemma4::engine::{Gemma4Engine, Gemma4Options, MAX_CHUNK};
+use crate::gemma4::engine::{Gemma4Engine, Gemma4Options, K_MMQ_MIN_TOK, MAX_CHUNK};
 use crate::gemma4::weights::{TOK_CHANNEL_CLOSE, TOK_CHANNEL_OPEN, TOK_THOUGHT};
 
 /// Writes one protocol line to stdout and flushes (serving is line-sync).
@@ -297,7 +297,13 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             let tail: Vec<i32> = prompt.to_vec();
             let mut done = 0usize;
             while done < tail.len() {
-                let take = chunk.min(MAX_CHUNK).min(tail.len() - done);
+                // ≤64 tokens per chunk: tk_mmvq serves at most 64 columns and
+                // the shared FFN down-projection width (2112) is not mmq-panel
+                // aligned — see the K_MMQ_MIN_TOK note in engine.rs.
+                let take = chunk
+                    .min(MAX_CHUNK)
+                    .min(K_MMQ_MIN_TOK - 1)
+                    .min(tail.len() - done);
                 if let Err(e) = engine.prefill_chunk(&tail[done..done + take]) {
                     emit!(out, "SERR pp {done} {e}");
                     pp_ok = false;

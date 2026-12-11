@@ -51,6 +51,10 @@ pub const DEFAULT_MAX_CTX: usize = 8192;
 /// Verify windows of `n_tok <= K_MMVQ_MAX` run through `tk_mmvq` (ncols>1);
 /// larger token counts go to `tk_prefill_mmq`.
 const K_MMVQ_MAX: usize = 8;
+/// `tk_mmvq` serves at most 64 columns per call (the kernel rejects more
+/// with "invalid dimensions"); larger token counts go to `tk_prefill_mmq`,
+/// which rounds rows up internally and accepts any count.
+pub const K_MMQ_MIN_TOK: usize = 65;
 
 #[inline]
 fn invalid(reason: impl Into<std::string::String>) -> CoreError {
@@ -538,10 +542,16 @@ impl Gemma4Engine {
         n_tok: usize,
     ) -> Result<()> {
         let q = quant_type_to_tk(w.qtype);
-        // `tk_prefill_mmq` tiles rows in 256-row panels and refuses a ragged
-        // row count; anything off its grid (short prompts, chunk tails)
-        // falls to the exact matvec path.
-        if n_tok <= K_MMVQ_MAX || n_tok % 256 != 0 {
+        // `tk_mmvq` serves at most 64 columns per call; the old dispatch sent
+        // every ragged count there, so any prefill chunk >64 tokens that was
+        // not a multiple of 256 died with "tk_mmvq: invalid dimensions"
+        // (multi-turn chat histories were the first case to cross it).
+        // `tk_prefill_mmq` takes any token count — it rounds rows up to
+        // 256-row panels internally and only constrains the weight input
+        // width (n_in % 256, true for every dense projection here) — and
+        // both kernels are bitwise MMQ, so outputs match. Keep the proven
+        // matvec path for the counts it can serve.
+        if n_tok < K_MMQ_MIN_TOK {
             self.call(|c, s| unsafe {
                 (self.tk.tk_mmvq)(
                     c,
@@ -643,7 +653,16 @@ impl Gemma4Engine {
         }
         let mut off = 0usize;
         while off < tokens.len() {
-            let take = (tokens.len() - off).min(self.opts.chunk.min(MAX_CHUNK));
+            // `tk_mmvq` serves at most 64 columns per call, and the shared
+            // FFN's down-projection width (2112) is not a multiple of mmq's
+            // 256-row panel — so chunking must never hand forward() more than
+            // 64 tokens; larger prompts prefill as a sequence of ≤64-token
+            // chunks.  (Multi-turn chat histories were the first case to cross
+            // this: a >64-token ragged chunk died with "tk_mmvq: invalid
+            // dimensions".)
+            let take = (tokens.len() - off)
+                .min(self.opts.chunk.min(MAX_CHUNK))
+                .min(K_MMQ_MIN_TOK - 1);
             let last = off + take == tokens.len();
             self.forward(&tokens[off..off + take], last)?;
             off += take;
