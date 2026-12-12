@@ -12,8 +12,11 @@
 
 #include "strata/kernels/tk_internal.hpp"
 
+#include "hip/attention_wmma.hpp"
 #include "hip/half_gemm.hpp"
 #include "hip/moe.hpp"
+
+#include <limits>
 
 namespace {
 
@@ -135,6 +138,44 @@ tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, flo
                                  static_cast<hipStream_t>(tk_effective_stream(stream)),
                                  DenseF16Plan::kAuto, false);
     return ok ? TK_OK : tk_arg_err(ctx, "tk_gufo_dense_gemm: launcher rejected the shape");
+    TK_TRY_END(ctx)
+}
+
+tk_status tk_gufo_wmma_attn(tk_ctx* ctx, const float* q, const void* k_cache, const void* v_cache,
+                            float* out, int32_t rows, int32_t heads, int32_t kv_heads,
+                            int32_t head_dim, int32_t first_position, int32_t window,
+                            int32_t ring, tk_stream stream) TK_NOEXCEPT {
+    if (q == nullptr || k_cache == nullptr || v_cache == nullptr || out == nullptr || rows <= 0 ||
+        heads <= 0 || kv_heads <= 0 || head_dim <= 0 || first_position < 0 || window < 0 ||
+        ring < 0) {
+        return tk_null_err(ctx, "tk_gufo_wmma_attn: null pointer or invalid dimensions");
+    }
+    TK_TRY_BEGIN
+    // Full-width binary16 caches (no derived keys): the WMMA path ignores the
+    // split-attention partials and the decode pack machinery entirely.
+    gufo::models::gemma4::rocm::AttentionArgs a{};
+    a.q = q;
+    a.k_cache = reinterpret_cast<const std::uint16_t*>(k_cache);
+    a.v_cache = reinterpret_cast<const std::uint16_t*>(v_cache);
+    a.out = out;
+    a.partials = nullptr;
+    a.rows = static_cast<std::uint32_t>(rows);
+    a.heads = static_cast<std::uint32_t>(heads);
+    a.kv_heads = static_cast<std::uint32_t>(kv_heads);
+    a.head_dim = static_cast<std::uint32_t>(head_dim);
+    a.first_position = static_cast<std::uint32_t>(first_position);
+    a.shared_position = false;
+    a.key_limit = std::numeric_limits<std::uint32_t>::max();
+    a.window = static_cast<std::uint32_t>(window);
+    a.ring = static_cast<std::uint32_t>(ring);
+    a.rope_pairs = 0;
+    a.key_ends = nullptr;
+    a.out_half = nullptr;
+    a.siblings = 1;
+    a.spare_key = static_cast<std::uint32_t>(first_position) + static_cast<std::uint32_t>(rows) - 1;
+    const bool ok = gufo::models::gemma4::rocm::LaunchWmmaPrefillAttention(
+        a, static_cast<hipStream_t>(tk_effective_stream(stream)));
+    return ok ? TK_OK : tk_arg_err(ctx, "tk_gufo_wmma_attn: launcher rejected the geometry");
     TK_TRY_END(ctx)
 }
 

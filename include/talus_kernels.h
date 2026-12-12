@@ -3249,6 +3249,27 @@ tk_status tk_gufo_routed_gemm(tk_ctx* ctx, int32_t ggml_type, const void* w, con
 tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, float* out,
                              int64_t batch, int64_t m, int64_t k, tk_stream stream) TK_NOEXCEPT;
 
+/* Vendored gufo WMMA prefill attention: FP32 q/out against binary16 KV caches
+ * laid out [physical row][kv_head][head_dim], ring-modular rows when `ring`
+ * != 0 and linear otherwise (logical key position -> slot).  Causal + sliding
+ * window (`window`=0: full) online-softmax attention; `first_position` is the
+ * logical position of row 0.  head_dim must be 256 or 512 with
+ * heads % kv_heads == 0; the launcher rejects other geometries with
+ * TK_ERR_INVALID_ARG so the host can fall back to the f32 kernel. */
+tk_status tk_gufo_wmma_attn(tk_ctx* ctx, const float* q, const void* k_cache, const void* v_cache,
+                            float* out, int32_t rows, int32_t heads, int32_t kv_heads,
+                            int32_t head_dim, int32_t first_position, int32_t window,
+                            int32_t ring, tk_stream stream) TK_NOEXCEPT;
+
+/* Narrow FP32 KV pool rows [log_start, log_start + count) into binary16
+ * mirrors that keep the pools' exact physical layout (`row_floats` = n_kv *
+ * head_dim halfs per row; `ring_rows` = 0 for a linear pool, otherwise the
+ * slot of logical row L is L % ring_rows).  Feeds tk_gufo_wmma_attn without
+ * disturbing the FP32 pools decode reads. */
+tk_status tk_gemma4_kv_mirror(tk_ctx* ctx, const float* k_src, const float* v_src, void* k_dst, void* v_dst,
+                              int64_t log_start, int64_t count, int32_t ring_rows, int32_t row_floats,
+                              tk_stream stream) TK_NOEXCEPT;
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

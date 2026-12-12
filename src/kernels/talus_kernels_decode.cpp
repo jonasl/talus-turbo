@@ -2161,6 +2161,33 @@ tk_status tk_gemma4_attn_prefill(
     TK_TRY_END(ctx)
 }
 
+tk_status tk_gemma4_kv_mirror(tk_ctx*         ctx,
+                              const float*    k_src,
+                              const float*    v_src,
+                              void*           k_dst,
+                              void*           v_dst,
+                              int64_t         log_start,
+                              int64_t         count,
+                              int32_t         ring_rows,
+                              int32_t         row_floats,
+                              tk_stream       stream) TK_NOEXCEPT {
+    if (count <= 0) {
+        return TK_OK;  // nothing to mirror
+    }
+    if (k_src == nullptr || v_src == nullptr || k_dst == nullptr || v_dst == nullptr || log_start < 0 ||
+        row_floats <= 0 || ring_rows < 0) {
+        return tk_null_err(ctx, "tk_gemma4_kv_mirror: null pointer or invalid dimensions");
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_kv_mirror: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_kv_mirror_sync(k_src, v_src, k_dst, v_dst, log_start, count, ring_rows, row_floats,
+                                           tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
 tk_status tk_gemma4_head_norm_rope(
     tk_ctx*        ctx,
     float*         x,

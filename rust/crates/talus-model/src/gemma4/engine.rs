@@ -224,6 +224,15 @@ struct KvPools {
     k: DevBuf,
     /// `None` on global layers: V ≡ K.
     v: Option<DevBuf>,
+    /// Binary16 mirrors of `k`/`v` keeping the same physical layout — the WMMA
+    /// prefill attention (P8) reads these; decode stays on the FP32 pools.
+    /// Synced lazily for rows `[mirror_upto, stored)` before each prefill
+    /// attention call (`TALUS_GEMMA4_PF_ATTN=0` leaves them stale-but-unused).
+    k16: DevBuf,
+    v16: DevBuf,
+    /// Logical rows already mirrored (≥ `stored` after an MTP rewind: the
+    /// mirror holds pre-speculation values for every committed row).
+    mirror_upto: usize,
     rows: usize,
     /// Next physical row (write cursor, mod `rows`).
     next: usize,
@@ -365,6 +374,9 @@ pub struct Gemma4Engine {
     /// Logical tokens processed since `reset`.
     n_seen: usize,
     host_attn: bool,
+    /// P8: vendored gufo WMMA prefill attention over binary16 KV mirrors
+    /// (`TALUS_GEMMA4_PF_ATTN=0` keeps the FP32 `tk_gemma4_attn_prefill`).
+    pf_wmma_attn: bool,
     /// Grouped MoE prefill available (probe at load; `TALUS_GEMMA4_MOE_GROUPED=0` disables).
     moe_grouped: bool,
     /// P4 device-side expert combine (`TALUS_GEMMA4_MOE_COMBINE=0` disables):
@@ -491,6 +503,13 @@ impl Gemma4Engine {
         let sc = Self::alloc_scratch(&model.meta, &tk)?;
         eprintln!("gemma4-dbg: engine meta.n_vocab {}", model.meta.n_vocab);
         let host_attn = std::env::var_os("TALUS_GEMMA4_HOST_ATTN").is_some_and(|v| v != "0");
+        // P8 WMMA prefill attention: needs the vendored symbol; hd 256/512 is
+        // checked per call (every gemma4 layer qualifies).
+        let pf_wmma_attn = tk.tk_gufo_wmma_attn.is_some()
+            && !std::env::var_os("TALUS_GEMMA4_PF_ATTN").is_some_and(|v| v == "0");
+        if std::env::var_os("TALUS_GEMMA4_PF_ATTN").is_some_and(|v| v == "0") {
+            eprintln!("gemma4: WMMA prefill attention disabled by TALUS_GEMMA4_PF_ATTN=0");
+        }
         let mut eng = Self {
             opts,
             _kb: kb,
@@ -503,6 +522,7 @@ impl Gemma4Engine {
             rope_dev: [None, None],
             n_seen: 0,
             host_attn,
+            pf_wmma_attn,
             moe_grouped,
             moe_combine,
             dn_pad,
@@ -556,6 +576,7 @@ impl Gemma4Engine {
         for p in &mut self.pools {
             p.next = 0;
             p.stored = 0;
+            p.mirror_upto = 0;
         }
     }
 
@@ -565,11 +586,14 @@ impl Gemma4Engine {
         &self.opts
     }
 
-    /// Total KV-pool bytes across all layers (reported in the INFO line).
+    /// Total KV-pool bytes across all layers (reported in the INFO line),
+    /// including the binary16 prefill mirrors.
     pub fn kv_bytes(&self) -> usize {
         self.pools
             .iter()
-            .map(|p| p.k.nbytes + p.v.as_ref().map_or(0, |b| b.nbytes))
+            .map(|p| {
+                p.k.nbytes + p.v.as_ref().map_or(0, |b| b.nbytes) + p.k16.nbytes + p.v16.nbytes
+            })
             .sum()
     }
 
@@ -939,9 +963,15 @@ impl Gemma4Engine {
                 // the *weightless-normed, un-roped* raw k_proj row, not the
                 // norm+rope'd key.
                 let v = Some(DevBuf::alloc(rows * rb)?);
+                // Binary16 mirrors at half the row width (P8 WMMA prefill attn).
+                let k16 = DevBuf::alloc(rows * rb / 2)?;
+                let v16 = DevBuf::alloc(rows * rb / 2)?;
                 Ok(KvPools {
                     k,
                     v,
+                    k16,
+                    v16,
+                    mirror_upto: 0,
                     rows,
                     next: 0,
                     stored: 0,
@@ -1648,6 +1678,65 @@ impl Gemma4Engine {
                     filled as i32,
                     1.0,
                     pos,
+                    s,
+                )
+            })?;
+        } else if self.pf_wmma_attn && (hd == 256 || hd == 512) {
+            // P8: vendored gufo WMMA attention over binary16 KV mirrors. Sync
+            // the rows [mirror_upto, stored) — normally just this chunk — then
+            // run the tensor-core kernel across the same physical slots decode
+            // reads in FP32. Row 0 of the chunk sits at logical position
+            // `filled - t`; SWA layers keep their window over a ring pool.
+            let (k16p, v16p, mir0, cnt) = {
+                let p = &self.pools[il];
+                (
+                    p.k16.dev,
+                    p.v16.dev,
+                    p.mirror_upto,
+                    p.stored.saturating_sub(p.mirror_upto),
+                )
+            };
+            if cnt > 0 {
+                let row_floats = (n_kv * hd) as i32;
+                let ring_rows = if full { 0 } else { self.pools[il].rows as i32 };
+                self.call(|c, s| unsafe {
+                    (self
+                        .tk
+                        .tk_gemma4_kv_mirror
+                        .expect("gemma4 kv mirror kernel missing: rebuild libtalus_kernels"))(
+                        c,
+                        kp as *const f32,
+                        vp as *const f32,
+                        k16p,
+                        v16p,
+                        mir0 as i64,
+                        cnt as i64,
+                        ring_rows,
+                        row_floats,
+                        s,
+                    )
+                })?;
+            }
+            self.pools[il].mirror_upto = self.pools[il].stored;
+            let first_position = (filled - t) as i32;
+            let ring = if full { 0 } else { self.pools[il].rows as i32 };
+            self.call(|c, s| unsafe {
+                (self
+                    .tk
+                    .tk_gufo_wmma_attn
+                    .expect("gemma4 wmma attn kernel missing: rebuild libtalus_kernels"))(
+                    c,
+                    q as *const f32,
+                    k16p,
+                    v16p,
+                    o as *mut f32,
+                    t as i32,
+                    Q_HEADS as i32,
+                    n_kv as i32,
+                    hd as i32,
+                    first_position,
+                    window,
+                    ring,
                     s,
                 )
             })?;

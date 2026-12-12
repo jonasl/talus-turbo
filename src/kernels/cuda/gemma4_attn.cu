@@ -7,6 +7,7 @@
 #include "strata/kernels/gemma4_attn.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -403,6 +404,34 @@ void gemma4_head_norm_rope(float* x, const float* w, int rows, float eps, int he
                            const int32_t* pos, int pos_div, void* stream) {
     gemma4_head_norm_rope_kernel<<<rows, static_cast<unsigned>(head_dim), 0, (cudaStream_t)stream>>>(
         x, w, eps, head_dim, omega, pos, pos_div);
+}
+
+// ---- binary16 mirror sync ----------------------------------------------------
+// One thread per element: logical row `log_start + i / row_floats` maps to its
+// physical slot (identity when the pool is linear) in BOTH pools — the mirror
+// keeps the FP32 pool's exact physical layout at half the width.
+__global__ void gemma4_kv_mirror_kernel(const float* __restrict__ k_src, const float* __restrict__ v_src,
+                                        __half* __restrict__ k_dst, __half* __restrict__ v_dst, long long log_start,
+                                        long long total, int ring_rows, int row_floats) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int d = static_cast<int>(i % row_floats);
+    const long long logical = log_start + i / row_floats;
+    const long long slot = ring_rows > 0 ? logical % ring_rows : logical;
+    const long long off = slot * row_floats + d;
+    k_dst[off] = __float2half(k_src[off]);
+    v_dst[off] = __float2half(v_src[off]);
+}
+
+void gemma4_kv_mirror_sync(const float* k_src, const float* v_src, void* k_dst, void* v_dst, long long log_start,
+                           long long count, int ring_rows, int row_floats, void* stream) {
+    if (count <= 0 || row_floats <= 0) return;
+    const long long total = count * static_cast<long long>(row_floats);
+    constexpr int kThreads = 256;
+    const unsigned blocks = static_cast<unsigned>((total + kThreads - 1) / kThreads);
+    gemma4_kv_mirror_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        k_src, v_src, static_cast<__half*>(k_dst), static_cast<__half*>(v_dst), log_start, total, ring_rows,
+        row_floats);
 }
 
 }  // namespace strata::kernels

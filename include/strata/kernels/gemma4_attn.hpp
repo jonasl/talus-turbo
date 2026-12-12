@@ -54,4 +54,12 @@ void gemma4_attn_prefill_step(const float* q, const void* k_pool, const void* v_
 void gemma4_head_norm_rope(float* x, const float* w, int rows, float eps, int head_dim, const float* omega,
                            const int32_t* pos, int pos_div, void* stream);
 
+/// Narrow FP32 KV pool rows [log_start, log_start + count) into a binary16
+/// mirror that keeps the pool's exact physical layout (same slot mapping,
+/// `row_floats` = n_kv * head_dim halfs per row; `ring_rows` = 0 for a linear
+/// pool).  Used to feed the WMMA prefill attention without touching the FP32
+/// pools decode reads.
+void gemma4_kv_mirror_sync(const float* k_src, const float* v_src, void* k_dst, void* v_dst, long long log_start,
+                           long long count, int ring_rows, int row_floats, void* stream);
+
 }  // namespace strata::kernels

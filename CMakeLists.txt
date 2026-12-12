@@ -1872,11 +1872,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/talus_kernels_gufo_pf.cpp
       third_party/gufo-gemma4/hip/moe.hip.cpp
       third_party/gufo-gemma4/hip/moe_prefill.hip.cpp
-      third_party/gufo-gemma4/hip/half_gemm.hip.cpp)
+      third_party/gufo-gemma4/hip/half_gemm.hip.cpp
+      third_party/gufo-gemma4/hip/attention_wmma.hip.cpp)
     set_source_files_properties(
       third_party/gufo-gemma4/hip/moe.hip.cpp
       third_party/gufo-gemma4/hip/moe_prefill.hip.cpp
       third_party/gufo-gemma4/hip/half_gemm.hip.cpp
+      third_party/gufo-gemma4/hip/attention_wmma.hip.cpp
       PROPERTIES LANGUAGE HIP)
   endif()
   if(STRATA_ENABLE_HIP)
@@ -1910,6 +1912,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       "${strata_llamacpp_SOURCE_DIR}/ggml/include")
     target_link_libraries(gufo_routed_parity_test PRIVATE talus_kernels ggml-base ${_strata_gpu_runtime_target})
     add_test(NAME gufo_routed_parity_test COMMAND gufo_routed_parity_test)
+  endif()
+  if(STRATA_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prefill/gufo_attn_parity.cpp")
+    add_executable(gufo_attn_parity_test tests/prefill/gufo_attn_parity.cpp)
+    target_include_directories(gufo_attn_parity_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(gufo_attn_parity_test PRIVATE talus_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME gufo_attn_parity_test COMMAND gufo_attn_parity_test)
   endif()
   target_include_directories(talus_kernels
     PUBLIC

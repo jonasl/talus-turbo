@@ -2667,3 +2667,65 @@ router D2H + host top-k (device router / graph capture removes the syncs),
 and launch overhead inside attnk/proj. End-to-end suite numbers (pp2k/pp32k
 vs the 3331/2482 targets) still wait on the clean-window re-run; canaries
 will certify it.
+
+## 2026-12-11 — P8: vendored gufo WMMA prefill attention LANDED (pp32k 244→1699 tok/s; the depth collapse was f32 attention)
+
+The pp probe (`/tmp/opencode/g4_pp_probe.py`) exposed a super-linear collapse
+the chunked A/B had hidden: pp2k 1507 tok/s (gufo 3331) but **pp32k 244**
+(gufo 2482 — they lose ~25% from depth, we lost ~84%). The `PF_PHASE` log of
+one 8K-token request localized it: attnk was 65% of prefill (4929 of 7.1 s
+probe-synced) and exploded with context depth — global layers (il 5/11/17/23/
+29, hd512 full-causal) hit 679 ms per 1024-row chunk at ctx≈8K vs ~24 ms
+shallow; even the windowed SWA layers paid ~36 ms/chunk. That is CUDA-core
+speed (~0.4 TFLOP/s effective): `gemma4_attn_prefill` is a scalar f32 kernel
+over FP32 pools, and its cost grows with every stored row.
+
+The fix was already sitting in gufo's tree un-vendored: `attention_wmma.hip.cpp`
+(645 lines) — tiled online-softmax attention on the WMMA cores for exactly our
+two geometries (hd256 GQA 16/8 windowed; hd512 GQA 16/2 full-causal), reading
+**binary16 KV caches** with `key % ring` slotting that matches our pools'
+physical layout, causal + window masks per element, no split-attention
+partials. Vendored byte-identical (plus a Talus-written `kernels.hpp` excerpt
+declaring only `AttentionArgs`; attribution updated), behind
+`tk_gufo_wmma_attn` which zeroes the decode-only fields and rejects other
+geometries with `TK_ERR_INVALID_ARG`.
+
+The pools stay FP32 (decode + MTP save/restore read them); the WMMA path gets
+a lazily-synced **binary16 mirror** per layer: `tk_gemma4_kv_mirror` narrows
+logical rows `[mirror_upto, stored)` — normally just the chunk that was stored
+moments earlier — into mirrors with the pool's exact physical layout
+(`gemma4_kv_mirror_sync`, one thread/element). MTP rewind needs no mirror
+work: `stored` only decreases and every committed row was mirrored pre-
+speculation. `reset()` clears `mirror_upto`. Mirror cost ≈ +1.05 GiB device
+(5 global × 2 pools × 84 MiB + 25 SWA × 2 × 4 MiB); reported in `kv_bytes`.
+Kill switch `TALUS_GEMMA4_PF_ATTN=0` keeps the f32 kernel (and skips mirror
+syncs entirely).
+
+Parity (`tests/prefill/gufo_attn_parity.cpp`, new): both engine geometries
+against a host softmax-attention reference through the same binary16
+roundings — SWA probed deep past the ring (rows 256, first_position 3000,
+window+wrap both biting) and global full-causal: cosine 1.00000000,
+max_abs ≤ 0.00022.
+
+Pure-prefill probe (test server :8085, ctx-40K config, TEMP=0; production
+co-resident — absolute numbers carry contention, relative A/B is the signal):
+
+| probe | P7 (f32 attn) | P8 (WMMA attn) | gufo target |
+|---|---|---|---|
+| pp2k median | 1507 tok/s | **2074** (+38%) | 3331 |
+| pp32k (31380 tok) | 244 (128.7 s) | **1699** (18.5 s, +596%) | 2482 |
+
+The depth collapse is gone: worst single attnk call fell 679 → 65 ms and the
+per-layer profile flattened (global layers ~966-973 ms per chunk-set vs
+SWA's ~34). Post-P8 split across both probes: attnk still largest, then
+experts, router, proj — the P7 remainder list is now the whole list.
+
+Quality gates: this change **moves prefill numerics** (KV read as binary16,
+probabilities rounded to binary16 — exactly gufo's production numerics), so
+the identity suite diverges from P7 at chars 51-335 across all five prompts
+(all coherent prose). Gates that bind: needles HIT 200/900/1500/2500/4000;
+multi-turn recall + replay exact; and the kill-switch arm (`PF_ATTN=0`) is
+**bitwise identical to P7** on all five prompts — the fallback path is
+provably untouched. CI: 994 Rust tests pass, 0 fail; this also fixed a
+pre-existing `c_stub_abi_signature_and_dlopen_compatibility` red (the C stub
+source had never defined any `tk_gufo_*` entry points — added all seven).
