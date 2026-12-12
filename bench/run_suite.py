@@ -74,6 +74,30 @@ def engine_supports_completion_depth(url, api_key):
     )
 
 
+def canary(bench_mod, norm_url, tag):
+    """Fixed short decode probe so a results dir self-reports machine contention.
+
+    This box co-hosts production serving; a canary around each phase records
+    whether the engine was contended when its rows were measured (a low canary
+    tg_tps means the phase numbers are not clean-machine baselines).
+    """
+    try:
+        t0 = time.time()
+        r = bench_mod.chat_post_ttft(
+            [{"role": "user", "content": "Reply with the single word: ok"}],
+            max_tokens=32,
+            temperature=0.0,
+            enable_thinking=False,
+            url=norm_url,
+        )
+        dt = time.time() - t0
+        c = r.get("_client") or {}
+        return {"tag": tag, "tg_tps": c.get("tg_tps"), "e2e_tps": c.get("e2e_tps"),
+                "wall_ms": int(dt * 1000)}
+    except Exception as e:
+        return {"tag": tag, "error": str(e)[:160]}
+
+
 def run_child(script, args, env_extra, logf):
     env = dict(os.environ)
     env.update(env_extra)
@@ -256,6 +280,13 @@ def md_table(meta):
         f"- parallel_mode: {meta.get('parallel_mode')}",
         f"- started: {meta['started']}",
         f"- git: {meta.get('git_head')}",
+    ]
+    for c in meta.get("canary") or []:
+        if "error" in c:
+            lines.append(f"- canary {c['tag']}: ERROR {c['error']}")
+        else:
+            lines.append(f"- canary {c['tag']}: tg {c.get('tg_tps')} tok/s (e2e {c.get('e2e_tps')}, wall {c.get('wall_ms')} ms)")
+    lines += [
         "",
         "| metric | value | unit |",
         "|---|---|---|",
@@ -346,21 +377,31 @@ def main():
 
     mixes = "chat,code" if (args.quick or args.probe) else "chat,code,edit"
     rc = 0
+    canaries = [canary(bench_mod, norm_url, "pre-all")]
     with open(os.path.join(out, "suite.log"), "w") as logf:
-        rc |= run_child("bench27.py", [args.label, mixes], env_extra, logf)
+        def phase(script, args_, e):
+            canaries.append(canary(bench_mod, norm_url, f"pre-{script}"))
+            r = run_child(script, args_, e, logf)
+            canaries.append(canary(bench_mod, norm_url, f"post-{script}"))
+            return r
+
+        rc |= phase("bench27.py", [args.label, mixes], env_extra)
         if args.probe:
             e = dict(env_extra)
             e["DEPTH_OFFSETS"] = os.environ.get("PROBE_DEPTH_OFFSETS", "0")
-            rc |= run_child(depth_script, [args.label, "2000,32000"], e, logf)
+            rc |= phase(depth_script, [args.label, "2000,32000"], e)
         elif not args.quick:
             e = dict(env_extra)
             e["DEPTH_OFFSETS"] = os.environ.get("DEPTH_OFFSETS", DEFAULT_DEPTH_OFFSETS)
-            rc |= run_child(depth_script, [args.label, "2000,32000"], e, logf)
-        rc |= run_child("bench_parallel.py", [args.label, args.parallel_levels], env_extra, logf)
+            rc |= phase(depth_script, [args.label, "2000,32000"], e)
+        rc |= phase("bench_parallel.py", [args.label, args.parallel_levels], env_extra)
         if has_vision:
-            rc |= run_child("bench_vision.py", [args.label, "solo,batch"], env_extra, logf)
+            rc |= phase("bench_vision.py", [args.label, "solo,batch"], env_extra)
         else:
             print("[suite] skipping vision (--no-vision or text-only model)", flush=True)
+
+    for c in canaries:
+        print(f"[suite] canary {c['tag']}: tg={c.get('tg_tps')} e2e={c.get('e2e_tps')} wall={c.get('wall_ms')}ms{'' if 'error' not in c else ' err=' + c['error']}", flush=True)
 
     meta = {
         "label": args.label,
@@ -374,6 +415,7 @@ def main():
         "vision_ran": has_vision,
         "started": time.strftime("%F %T UTC", time.gmtime()),
         "git_head": git_head(),
+        "canary": canaries,
         "exit_codes_note": "see errors[]",
     }
     meta = summarize(results_path, meta)

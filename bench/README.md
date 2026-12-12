@@ -88,3 +88,33 @@ python3 bench/compare_runs.py --table \
 | `PARALLEL_MODE` | `repeat` (default, exercises cache on rounds 1+), `cold` (unique nonce per slot/round), or `shared_prefix` (shared system prompt + unique user turns). |
 | `PARALLEL_ROUNDS`, `PARALLEL_MAX_TOKENS`, `PARALLEL_SIZES`, `PARALLEL_THINKING` | Parallel benchmark knobs (defaults `3` / `256` / `mixed` / `0`). |
 | `VISION_IMAGE`, `VISION_CACHE_DIR`, `VISION_SOLO_ROUNDS`, `VISION_BATCH_ROUNDS`, `VISION_BATCH_CONCURRENCY`, `VISION_VARY`, `VISION_THINKING` | Vision benchmark knobs (`VISION_CACHE_DIR` defaults to `bench/.cache`). |
+
+## Gemma-4 optimization targets (gufo baseline, 2026-12-12)
+
+The performance goal for the `gemma4` engine work: match or beat the
+competing engine ("gufo", MIT — see `~/src/gemma4-gufo-extension`, ports
+need attribution in `THIRD_PARTY_NOTICES.md`) on the same GGUF
+(`gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf`) and hardware (Strix Halo gfx1151),
+measured with this suite (`run_suite.py --label gemma4 --url ...`, run
+2026-12-12, results `gemma4-20261212-040731`):
+
+| metric | target (tok/s or ms) | notes |
+|---|---|---|
+| chat decode | ≥ 50.9 tok/s | MTP spec on; adaptive draft width is the lever |
+| code / edit decode | ≥ 41.0 / 40.3 tok/s | |
+| pp2k prompt | ≥ 3330 tok/s | **the dominant gap** (~4x over P4's ~870) — needs a fundamentally faster prefill GEMM path, not more chunk tuning |
+| pp32k prompt | ≥ 2480 tok/s | same path |
+| tg2k / tg32k decode | ≥ 43.4 / 33.5 tok/s | depth-robust decode |
+| c_warm TTFT | ≤ 269 ms | prefix-cache hit path |
+| parallel x1/x2/x4/x8 agg | ≥ 38.6 / 66.0 / 85.9 / 136.1 tok/s | requires multi-slot serving (engine is single-sequence v1) |
+| vision solo / batch x4 | 48.8 / 61.5 tok/s | requires a vision tower (engine currently text-only) |
+
+Rules of engagement: every optimization must keep the quality gates green
+(greedy identity suite where bitwise, needles to depth 4000, multi-turn),
+carry a kill switch when it moves numerics, and be re-measured with this
+suite before/after. Numbers in Markdown docs still go through
+`tools/check_claims.py` release placeholders; this table records the
+external competitor's published run as the target, not our results.
+
+The execution plan (gap analysis vs gufo's source + our qwen4exp/laguna
+machinery, ranked work items) lives in `docs/GEMMA4-PERF-PLAN.md`.
