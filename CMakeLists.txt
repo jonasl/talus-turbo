@@ -1864,6 +1864,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   list(APPEND _talus_kernels_sources src/program/qwen4exp_p2.cpp)   # qwen4exp-p2: the Rust prompt path's launch wrappers
   list(APPEND _talus_kernels_sources src/program/qwen4exp_p4.cpp)   # qwen4exp-p4
   list(APPEND _talus_kernels_sources src/program/qwen4exp_r2v.cpp)   # qwen4exp-r2v: the Rust Verifier / MTP setup
+  # Vendored gufo-gemma4 binary16 WMMA prefill GEMMs (MIT, see THIRD_PARTY_NOTICES.md):
+  # routed expert products over GGUF K-quants + dense F16 GEMMs for the gemma4 engine.
+  # HIP wave32 only — the amdgcn WMMA intrinsics have no other target.
+  if(STRATA_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/gufo-gemma4/hip/moe_prefill.hip.cpp")
+    list(APPEND _talus_kernels_sources
+      src/kernels/talus_kernels_gufo_pf.cpp
+      third_party/gufo-gemma4/hip/moe.hip.cpp
+      third_party/gufo-gemma4/hip/moe_prefill.hip.cpp
+      third_party/gufo-gemma4/hip/half_gemm.hip.cpp)
+    set_source_files_properties(
+      third_party/gufo-gemma4/hip/moe.hip.cpp
+      third_party/gufo-gemma4/hip/moe_prefill.hip.cpp
+      third_party/gufo-gemma4/hip/half_gemm.hip.cpp
+      PROPERTIES LANGUAGE HIP)
+  endif()
   if(STRATA_ENABLE_HIP)
     set_source_files_properties(
       src/laguna/laguna_kernels.cu
@@ -1887,6 +1902,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(qsa_query_rows_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
   endif()
+  if(STRATA_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prefill/gufo_routed_parity.cpp")
+    add_executable(gufo_routed_parity_test tests/prefill/gufo_routed_parity.cpp)
+    target_include_directories(gufo_routed_parity_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "${strata_llamacpp_SOURCE_DIR}/ggml/src"
+      "${strata_llamacpp_SOURCE_DIR}/ggml/include")
+    target_link_libraries(gufo_routed_parity_test PRIVATE talus_kernels ggml-base ${_strata_gpu_runtime_target})
+    add_test(NAME gufo_routed_parity_test COMMAND gufo_routed_parity_test)
+  endif()
   target_include_directories(talus_kernels
     PUBLIC
       ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1895,6 +1919,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill
       ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/gufo-gemma4
   )
   if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
     target_compile_definitions(talus_kernels PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)

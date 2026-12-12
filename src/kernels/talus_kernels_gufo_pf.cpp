@@ -1,0 +1,123 @@
+// src/kernels/talus_kernels_gufo_pf.cpp — C ABI over the vendored gufo-gemma4
+// binary16 WMMA prefill GEMMs (third_party/gufo-gemma4, MIT; see
+// THIRD_PARTY_NOTICES.md).  Thin pass-throughs for the Gemma-4 engine's
+// routed-expert prompt path: fp32->binary16 activation narrowing, the
+// device-side expert compaction + tile maps, and the routed F16 GEMMs that
+// read GGUF K-quant superblocks directly (Q4_K/Q5_K gate/up with the fused
+// GeGLU epilogue over a [gates|ups] slab, Q5_1/Q8_0 down blockwise).
+//
+// Conventions follow talus_kernels_decode.cpp: every entry returns TK_OK on
+// success inside the try block (TK_TRY_END is catch-only), a `false` from the
+// underlying launcher maps to TK_ERR_UNSUPPORTED so the host can fall back.
+
+#include "strata/kernels/tk_internal.hpp"
+
+#include "hip/half_gemm.hpp"
+#include "hip/moe.hpp"
+
+namespace {
+
+using namespace gufo::models::gemma4::rocm;  // NOLINT(build/namespaces)
+
+// Same helpers as talus_kernels_decode.cpp keeps file-local.
+inline void* tk_effective_stream(tk_stream stream) noexcept {
+    if (stream != nullptr) {
+        return stream;
+    }
+#if defined(hipStreamLegacy)
+    return reinterpret_cast<void*>(hipStreamLegacy);
+#else
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+#endif
+}
+
+inline tk_status tk_null_err(const char* msg) noexcept {
+    tk_set_error(nullptr, msg);
+    return TK_ERR_NULL_PTR;
+}
+
+inline tk_status tk_arg_err(const char* msg) noexcept {
+    tk_set_error(nullptr, msg);
+    return TK_ERR_INVALID_ARG;
+}
+
+// GGML type id -> ExpertFormat for the formats LaunchRoutedHalfGemm takes.
+bool expert_format(int ggml_type, ExpertFormat* out) noexcept {
+    switch (ggml_type) {
+        case 12: *out = ExpertFormat::kQ4_K; return true;   // GGML_TYPE_Q4_K
+        case 13: *out = ExpertFormat::kQ5_K; return true;   // GGML_TYPE_Q5_K
+        case 8:  *out = ExpertFormat::kQ8_0; return true;   // GGML_TYPE_Q8_0
+        case 7:  *out = ExpertFormat::kQ5_1; return true;   // GGML_TYPE_Q5_1
+        default: return false;
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+tk_status tk_gufo_narrow(const float* x, void* out_half, int64_t count, tk_stream stream) TK_NOEXCEPT {
+    if (x == nullptr || out_half == nullptr || count <= 0) {
+        return tk_null_err("tk_gufo_narrow: null pointer or empty count");
+    }
+    TK_TRY_BEGIN
+    NarrowActivations(x, out_half, static_cast<std::size_t>(count),
+                      static_cast<hipStream_t>(tk_effective_stream(stream)));
+    return TK_OK;
+    TK_TRY_END(nullptr)
+}
+
+tk_status tk_gufo_route_compact(const int32_t* ids_dev, const uint32_t* counts_dev, int32_t* pad_bounds,
+                                int32_t* cursors, int32_t* rows_token, int32_t* rows_slot, int32_t n_tokens,
+                                int32_t k_per_token, int32_t n_experts, tk_stream stream) TK_NOEXCEPT {
+    if (ids_dev == nullptr || counts_dev == nullptr || pad_bounds == nullptr || cursors == nullptr ||
+        rows_token == nullptr || rows_slot == nullptr || n_tokens <= 0 || k_per_token <= 0 ||
+        n_experts <= 0 || n_experts > 256) {
+        return tk_null_err("tk_gufo_route_compact: null pointer or invalid dimensions");
+    }
+    TK_TRY_BEGIN
+    RoutedCompact(ids_dev, counts_dev, pad_bounds, cursors, rows_token, rows_slot,
+                  static_cast<std::uint32_t>(n_tokens), static_cast<std::uint32_t>(k_per_token),
+                  static_cast<std::uint32_t>(n_experts), static_cast<hipStream_t>(tk_effective_stream(stream)));
+    return TK_OK;
+    TK_TRY_END(nullptr)
+}
+
+tk_status tk_gufo_build_tiles(const uint32_t* counts_dev, int32_t n_experts, int32_t tile_rows, int32_t capacity,
+                              int32_t* tiles_a, int32_t* tiles_b, tk_stream stream) TK_NOEXCEPT {
+    if (counts_dev == nullptr || tiles_a == nullptr || tiles_b == nullptr || n_experts <= 0 || n_experts > 256 ||
+        tile_rows <= 0 || capacity <= 0) {
+        return tk_null_err("tk_gufo_build_tiles: null pointer or invalid dimensions");
+    }
+    TK_TRY_BEGIN
+    BuildRoutedTiles(counts_dev, static_cast<std::uint32_t>(n_experts), static_cast<std::uint32_t>(tile_rows),
+                     static_cast<std::uint32_t>(capacity), tiles_a, static_cast<std::uint32_t>(tile_rows),
+                     static_cast<std::uint32_t>(capacity), tiles_b,
+                     static_cast<hipStream_t>(tk_effective_stream(stream)));
+    return TK_OK;
+    TK_TRY_END(nullptr)
+}
+
+tk_status tk_gufo_routed_gemm(int32_t ggml_type, const void* w, const void* x_half, const int32_t* tiles,
+                              int32_t n_tiles, const int32_t* pad_bounds, const int32_t* rows_in,
+                              const int32_t* rows_out, float* out, void* out_half, int64_t m, int64_t k,
+                              int32_t geglu, tk_stream stream) TK_NOEXCEPT {
+    if (w == nullptr || x_half == nullptr || tiles == nullptr || pad_bounds == nullptr || rows_in == nullptr ||
+        rows_out == nullptr || n_tiles <= 0 || m <= 0 || k <= 0 || (out == nullptr) == (out_half == nullptr)) {
+        return tk_null_err("tk_gufo_routed_gemm: null pointer or invalid dimensions");
+    }
+    ExpertFormat format;
+    if (!expert_format(ggml_type, &format)) {
+        return tk_arg_err("tk_gufo_routed_gemm: unsupported ggml type");
+    }
+    TK_TRY_BEGIN
+    const bool ok = LaunchRoutedHalfGemm(format, w, x_half, tiles, static_cast<std::uint32_t>(n_tiles),
+                                         kRoutedHalfTileRows, pad_bounds, rows_in, rows_out, out, out_half,
+                                         static_cast<std::uint32_t>(m), static_cast<std::uint32_t>(k),
+                                         static_cast<hipStream_t>(tk_effective_stream(stream)),
+                                         geglu != 0, PrefillLayout::kNone);
+    return ok ? TK_OK : tk_arg_err("tk_gufo_routed_gemm: launcher rejected the shape");
+    TK_TRY_END(nullptr)
+}
+
+}  // extern "C"

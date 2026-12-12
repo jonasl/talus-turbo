@@ -254,3 +254,7 @@ The XDNA2 NPU kernel artifacts and AIE build sources in `tools/npu/` (`final_409
 - `mm_bfp_mixed.cc` and `n32_core_placed.py` — `Apache-2.0 WITH LLVM-exception` (`Copyright (C) 2026, Advanced Micro Devices, Inc.`, MLIR-AIE).
 - `mm_bfp_atb.cc`, `n32_core_atb.py`, `talus_npu_aie2p.xclbin`, and `insts_{512,1024,2048,4096}x2560x1024.bin` — derived from [Xilinx/mlir-aie](https://github.com/Xilinx/mlir-aie) `v1.4.5` (`programming_examples/ml/block_datatypes/gemm_asymmetric_tile_buffering/config3`), `Apache-2.0 WITH LLVM-exception` (`Copyright (C) 2026 Advanced Micro Devices, Inc.`), compiled with `mlir_aie==1.4.5` + `llvm-aie`.
 
+### Vendored Gemma-4 prefill kernels (`third_party/gufo-gemma4/`)
+
+The binary16 WMMA prefill GEMMs the Gemma-4 26B-A4B engine uses for its routed-expert and dense prompt products (`third_party/gufo-gemma4/hip/{moe,moe_prefill,half_gemm}.hip.cpp` + headers) are excerpts of the Gufo fork's `feat/gemma` branch (commit `83b764b4`, `src/models/qwen38_flash_next/kernels/rocm/`) as published in the MIT-licensed [gemma4-gufo-extension](https://github.com/gufo-org/gufo) (`Copyright (c) 2026 Mostafa` / gufo contributors). Talus modifications: the MTP candidate-selection section of `half_gemm.hip.cpp`/`half_gemm.hpp` and the `<gufo/ext/gguf_reader.hpp>` include of `wmma_gemv.hpp` were removed (the decode GEMVs are not vendored; the one enum type their declarations need is inlined with identical values).
+
