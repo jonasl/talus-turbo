@@ -709,6 +709,17 @@ extern "C" {
         row_bytes: usize,
         stream: tk_stream,
     ) -> tk_status;
+    pub fn tk_moe_combine_multi(
+        ctx: *mut tk_ctx,
+        parts: *const f32,
+        weights: *const f32,
+        shared: *const f32,
+        output: *mut f32,
+        n_embd: i64,
+        k: i32,
+        n_tok: i32,
+        stream: tk_stream,
+    ) -> tk_status;
     pub fn tk_fill_pos(
         ctx: *mut tk_ctx,
         pos_dev: *mut i32,
@@ -2964,6 +2975,17 @@ pub struct LibTalusKernels {
         *const i32,
         i32,
         usize,
+        tk_stream,
+    ) -> tk_status,
+    pub tk_moe_combine_multi: unsafe extern "C" fn(
+        *mut tk_ctx,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i64,
+        i32,
+        i32,
         tk_stream,
     ) -> tk_status,
     pub tk_fill_pos:
@@ -5325,6 +5347,7 @@ impl LibTalusKernels {
                     tk_add_norm_quant: load_sym(handle, "tk_add_norm_quant")?,
                     tk_embed_q8_0: load_sym(handle, "tk_embed_q8_0")?,
                     tk_gather_rows: load_sym(handle, "tk_gather_rows")?,
+                    tk_moe_combine_multi: load_sym(handle, "tk_moe_combine_multi")?,
                     tk_fill_pos: load_sym(handle, "tk_fill_pos")?,
                     tk_fill_pos_dev: load_sym(handle, "tk_fill_pos_dev")?,
                     tk_argmax_advance: load_sym(handle, "tk_argmax_advance")?,
@@ -5613,6 +5636,7 @@ impl LibTalusKernels {
             tk_add_norm_quant,
             tk_embed_q8_0,
             tk_gather_rows,
+            tk_moe_combine_multi,
             tk_fill_pos,
             tk_fill_pos_dev,
             tk_argmax_advance,
@@ -6048,6 +6072,10 @@ tk_status tk_embed_q8_0(tk_ctx* ctx, const void* table, const int32_t* tok_dev, 
 }
 tk_status tk_gather_rows(tk_ctx* ctx, const void* src, void* dst, const int32_t* idx_dev, int32_t n_rows, size_t row_bytes, tk_stream stream) {
     (void)ctx; (void)src; (void)dst; (void)idx_dev; (void)n_rows; (void)row_bytes; (void)stream;
+    return TK_OK;
+}
+tk_status tk_moe_combine_multi(tk_ctx* ctx, const float* parts, const float* weights, const float* shared, float* output, int64_t n_embd, int32_t k, int32_t n_tok, tk_stream stream) {
+    (void)ctx; (void)parts; (void)weights; (void)shared; (void)output; (void)n_embd; (void)k; (void)n_tok; (void)stream;
     return TK_OK;
 }
 tk_status tk_fill_pos(tk_ctx* ctx, int32_t* pos_dev, int32_t n_tok, int32_t per_tok, int32_t p0, tk_stream stream) {

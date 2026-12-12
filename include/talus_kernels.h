@@ -765,6 +765,28 @@ tk_status tk_gather_rows(
     tk_stream stream) TK_NOEXCEPT;
 
 /**
+ * Weighted MoE expert combine over `n_tok` tokens in one launch:
+ * `output[tk] = shared[tk] + Σ_{e<k} weights[tk·k+e] · parts[(tk·k+e)·n_embd][:]`
+ * (`strata::kernels::native_moe_combine_multi`).  The first product rounds to
+ * F32 and subsequent products accumulate with FMA in expert order; `shared` is
+ * added once afterward and is not router-weighted (may be null).
+ * [STREAM-ORDERED] All operands are device buffers; `output` must be disjoint
+ * from `parts`/`shared`.  The vectorized k∈{8,10} path additionally requires
+ * 16-byte-aligned operands and a nonnull `shared` (otherwise the scalar kernel
+ * runs).  No allocation or sync.
+ */
+tk_status tk_moe_combine_multi(
+    tk_ctx* ctx,
+    const float* parts,
+    const float* weights,
+    const float* shared,
+    float* output,
+    int64_t n_embd,
+    int32_t k,
+    int32_t n_tok,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
  * Fill `pos_dev[i] = p0 + i / per_tok` for `n_tok * per_tok` entries from host scalar `p0`.
  * [NOT FOR DYNAMIC REPLAY] Bakes `p0` at launch time; use `tk_fill_pos_dev` inside captured decode graphs.
  */

@@ -16,6 +16,7 @@
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_gdn_preprocess.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
+#include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/variant_trace.hpp"   // S1
 #include "strata/kernels/qsa.hpp"
@@ -939,6 +940,32 @@ tk_status tk_mmvq_ids(
             w2,
             y2);
     }
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
+tk_status tk_moe_combine_multi(
+    tk_ctx*       ctx,
+    const float*  parts,
+    const float*  weights,
+    const float*  shared,
+    float*        output,
+    int64_t       n_embd,
+    int32_t       k,
+    int32_t       n_tok,
+    tk_stream     stream) TK_NOEXCEPT {
+    if (!parts || !weights || !output) {
+        return tk_null_err(ctx, "tk_moe_combine_multi: parts/weights/output must be non-null");
+    }
+    if (n_embd <= 0 || k < 1 || k > 15 || n_tok < 1) {
+        return tk_arg_err(ctx, "tk_moe_combine_multi: invalid dimensions");
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_moe_combine_multi: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::native_moe_combine_multi(
+        parts, weights, shared, output, n_embd, k, n_tok, tk_effective_stream(stream));
     return TK_OK;
     TK_TRY_END(ctx)
 }

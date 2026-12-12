@@ -2441,3 +2441,49 @@ transitively and main's T-invariance/wide-tile dispatch moved no bits at
 these widths); `ci.sh` green except the known missing `spec_prob_test.cpp`;
 `check_claims` red as at every HEAD since (RESULTS.md figures, 0 unknown
 placeholders).
+
+## 2026-12-11 — P4: device-side expert combine LANDED (+32-59% prefill)
+
+The routed-expert fold was the last per-layer host round trip: every MoE
+layer memset `eo`, ran the experts, then D2H'd the full `[t][8][2816]` fp32
+block (92 MB/layer at chunk 1024), folded Σ wₑ·scaleₑ·eoₑ in a scalar host
+loop, and H2D'd the routed rows back. P4 moves the fold on-device:
+
+- **New kernel export `tk_moe_combine_multi`** (wrapper over
+  `strata::kernels::native_moe_combine_multi`, the vec4 k=8 kernel qwen4exp
+  already used): one launch per MoE layer computes
+  `routed = Σₑ wₑ·eoₑ (+ shared)`. The host only pre-multiplies the router
+  weights by each slot's expert down scale into a `[t·8]` vector (32 B at
+  decode) and uploads it; a persistent zeroed block satisfies the vec4
+  path's nonnull-shared requirement (adding exact zeros is bit-neutral).
+- **Grouped prefill now lands `eo` in natural order**: the down product's
+  `ids_dev` points at the routing packet's `slot_of` array, scattering each
+  sorted row back to its slot (MMQ write-back stores input row `j` at output
+  row `ids[j]` — verified in the tile epilogues). First non-identity `ids`
+  ever sent to an MMQ launch in this engine; the host fold's
+  `slot_pos_host` re-indexing is bypassed entirely.
+- Debug/dump env paths (`TALUS_GEMMA4_DEBUG/_ROUTE_DUMP/_EO_DUMP`) force the
+  legacy host fold since they read `eo_host`; `TALUS_GEMMA4_MOE_COMBINE=0`
+  is the full kill switch (verified bitwise identical to pre-P4 on the
+  5-prompt greedy suite).
+
+Numerics: NOT bitwise vs the host fold — the kernel accumulates with FMA in
+expert order from the first rounded product, the host loop used mul+add from
+zero. Long greedy runs diverge at the ulp level (first diff 6-55% into
+generation on the identity suite; 1/5 prompts bit-identical). Quality gates
+all green: needles HIT at depths 200-4000, arithmetic/primes battery, multi-
+turn recall, xxl coherent.
+
+A/B (same binary, `TALUS_GEMMA4_MOE_COMBINE` 0 vs 1, medians of 3, warm):
+prefill tok/s med 418→553 (+32%), long 501→759 (+52%), xl 544→867 (+59%),
+xxl 521→808 (+55%). Decode: plain (no MTP) 26.9→27.6 tok/s (+2.6%); with
+MTP the 192-token sample showed -5% purely as acceptance variance (49.6% vs
+59.2% accept on already-diverged text — greedy identity means the two modes
+generate different continuations), and the 768-token run reversed it
+(32.6 vs 32.1 tok/s). The win is structural: 29 D2H+fold+H2D round trips
+per forward became 29 kernel launches.
+
+Landing bug worth remembering: the first wrapper omitted `return TK_OK;`
+before `TK_TRY_END(ctx)` (that macro is only the catch block), so the FFI
+function fell off its end — UB that presented as instant EOS on every
+prompt. Every tk_ wrapper must return explicitly inside the try block.
