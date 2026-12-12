@@ -2230,6 +2230,9 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
     if cfg.ctx_explicit {
         opts.max_ctx = cfg.max_context.max(256) as usize;
     }
+    if cfg.chunk > 0 {
+        opts.chunk = cfg.chunk as usize;
+    }
     if let Some(p) = cfg.mtp_gguf.as_deref() {
         opts.mtp_path = Some(std::path::PathBuf::from(p));
         // Drafts per round: an explicit `--mtp N` wins; a bare `--mtp-gguf`

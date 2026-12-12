@@ -171,10 +171,13 @@ fn f32s<'a>(dev: *const c_void, len: usize) -> &'a [f32] {
     unsafe { std::slice::from_raw_parts(dev as *const f32, len) }
 }
 
-/// Bytes for `ncols` column-major Q8_1 blocks of `n_in` elements.
+/// Bytes for `ncols` column-major Q8_1 blocks of `n_in` elements — exactly
+/// the kernel's `native_q8_1_bytes` (36-byte block, NO 16-byte rounding: a
+/// padded per-column stride desyncs from the quantize/mmvq kernels at widths
+/// where `n/32·36` is not already 16-aligned — K=2112 and K=704 both hit it).
 #[inline]
 pub(crate) fn q8_1_bytes(n_in: usize, ncols: usize) -> usize {
-    (n_in.div_ceil(32) * 36).next_multiple_of(16) * ncols.max(1)
+    n_in.div_ceil(32) * 36 * ncols.max(1)
 }
 
 /// Device buffer with RAII free.
@@ -925,7 +928,14 @@ impl Gemma4Engine {
             q: DevBuf::alloc(row(t * Q_HEADS * 512))?,
             k: DevBuf::alloc(row(t * 16 * 512))?,
             v: DevBuf::alloc(row(t * 8 * 256))?,
-            o: DevBuf::alloc(row(t * h))?,
+            // Attention output is [t, n_head·head_dim] — 8192 floats/token on
+            // the global layers (16×512), 4096 on SWA (16×256) — NOT n_embd.
+            // Sizing this by `h` overflowed every prefill past the allocation;
+            // small chunks landed the overflow in adjacent mapped scratch
+            // (silent), but chunk ≥512 crossed into unmapped VA and page-
+            // faulted the queue (HSA_STATUS_ERROR_MEMORY_FAULT in
+            // gemma4_prefill_kernel).  Same extent as `q`.
+            o: DevBuf::alloc(row(t * Q_HEADS * 512))?,
             aux: DevBuf::alloc(row(t * h))?,
             aux2: DevBuf::alloc(row(t * h))?,
             xq: DevBuf::alloc(
@@ -1032,7 +1042,9 @@ impl Gemma4Engine {
         })
     }
 
-    /// `tk_mmvq` (ncols ≤ 8) or `tk_prefill_mmq`, per `n_tok`.
+    /// Dense projection: `tk_mmvq` for decode-scale counts, column-chunked
+    /// `tk_mmvq` (≤64 columns/call) beyond — bitwise the same product either
+    /// way, so the prefill chunk cap can rise without moving bits (P3).
     fn project(
         &self,
         w: &DevTensor,
@@ -1041,16 +1053,14 @@ impl Gemma4Engine {
         n_tok: usize,
     ) -> Result<()> {
         let q = quant_type_to_tk(w.qtype);
-        // `tk_mmvq` serves at most 64 columns per call; the old dispatch sent
-        // every ragged count there, so any prefill chunk >64 tokens that was
-        // not a multiple of 256 died with "tk_mmvq: invalid dimensions"
-        // (multi-turn chat histories were the first case to cross it).
-        // `tk_prefill_mmq` takes any token count — it rounds rows up to
-        // 256-row panels internally and only constrains the weight input
-        // width (n_in % 256, true for every dense projection here) — and
-        // both kernels are bitwise MMQ, so outputs match. Keep the proven
-        // matvec path for the counts it can serve.
-        if n_tok < K_MMQ_MIN_TOK {
+        // NOTE: the old `tk_prefill_mmq` large-t branch was never reachable
+        // (chunks capped at 64) and would have been wrong even if it were:
+        // mmq consumes MMQ-layout activations (`tk_q36_mmq_quantize` rows, as
+        // P2's expert path uses) — not `tk_quantize_q8_1` packing — and
+        // rejects K that is not a multiple of 256 (the shared FFN's down,
+        // K=2112, hits both).  A real WMMA dense prefill path would re-
+        // quantize the fp32 source per projection; revisit with a benchmark.
+        if n_tok < K_MMQ_MIN_TOK && w.n_in % 256 == 0 {
             self.call(|c, s| unsafe {
                 (self.tk.tk_mmvq)(
                     c,
@@ -1065,20 +1075,28 @@ impl Gemma4Engine {
                 )
             })
         } else {
-            self.call(|c, s| unsafe {
-                (self.tk.tk_prefill_mmq)(
-                    c,
-                    q,
-                    w.dev,
-                    x_q8 as *mut c_void,
-                    y as *mut f32,
-                    n_tok as i64,
-                    w.n_out as i64,
-                    w.n_in as i64,
-                    w.n_out as i64,
-                    s,
-                )
-            })
+            // Column-chunked mmvq: identical tiles to the single call, just
+            // paginated (the kernel internally chunks >16 columns anyway).
+            let col_stride = q8_1_bytes(w.n_in, 1);
+            let mut col = 0usize;
+            while col < n_tok {
+                let nc = 64.min(n_tok - col);
+                self.call(|c, s| unsafe {
+                    (self.tk.tk_mmvq)(
+                        c,
+                        q,
+                        w.dev,
+                        (x_q8 as *mut u8).add(col * col_stride) as *mut c_void,
+                        (y as *mut f32).add(col * w.n_out) as *mut f32,
+                        w.n_in as i32,
+                        w.n_out as i32,
+                        nc as i32,
+                        s,
+                    )
+                })?;
+                col += nc;
+            }
+            Ok(())
         }
     }
 
@@ -1152,16 +1170,11 @@ impl Gemma4Engine {
         }
         let mut off = 0usize;
         while off < tokens.len() {
-            // `tk_mmvq` serves at most 64 columns per call, and the shared
-            // FFN's down-projection width (2112) is not a multiple of mmq's
-            // 256-row panel — so chunking must never hand forward() more than
-            // 64 tokens; larger prompts prefill as a sequence of ≤64-token
-            // chunks.  (Multi-turn chat histories were the first case to cross
-            // this: a >64-token ragged chunk died with "tk_mmvq: invalid
-            // dimensions".)
-            let take = (tokens.len() - off)
-                .min(self.opts.chunk.min(MAX_CHUNK))
-                .min(K_MMQ_MIN_TOK - 1);
+            // Chunks go up to `opts.chunk` (≤ MAX_CHUNK): ragged-K matrices
+            // (the shared FFN down, K=2112) now serve large counts through
+            // column-chunked mmvq inside `project`, so the old 64-token cap
+            // that protected them is gone (P3).
+            let take = (tokens.len() - off).min(self.opts.chunk.min(MAX_CHUNK));
             let last = off + take == tokens.len();
             self.forward(&tokens[off..off + take], last)?;
             off += take;

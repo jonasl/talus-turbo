@@ -2346,3 +2346,65 @@ to 4 drafts, `--mtp N` overrides.
   edge case; both deferred.
 - The ring-mask bug class is generic to any ring-capacity < max-context engine
   sharing these kernels — audit qwen4/laguna callers of the same age formula.
+
+## 2026-12-11 — P3: prefill chunks up to 1024 (+30-55% prefill), and a day-one scratch overflow it flushed out
+
+### The cap and why it existed
+Every prefill chunk was capped at 63 tokens (`K_MMQ_MIN_TOK - 1`) because
+`tk_mmvq` serves ≤64 columns and the shared FFN's down projection (K=2112)
+is not a multiple of mmq's 256-wide K panel. P3 removes the cap: `project()`
+now paginates any count >64 through column-chunked `tk_mmvq` (≤64 columns per
+call — the same internal tiles the kernel would run anyway, so bitwise the
+decode product; verified: greedy outputs identical to the pre-P3 baseline on
+the full identity suite). The old `tk_prefill_mmq` large-t branch was dead
+code (chunks never exceeded 63) and would have been wrong even if reached: it
+consumes MMQ-layout activations (`tk_q36_mmq_quantize` rows, as P2's expert
+path uses), not `tk_quantize_q8_1` packing, and rejects K%256≠0 (K=2112 hits
+both). Removed; a real WMMA dense path would re-quantize the fp32 source per
+projection — deferred until benchmarked. Also wired `--chunk` for gemma4
+(the CLI flag was silently ignored; the engine always used its 1024 default,
+masked by the 63-token serve-loop cap).
+
+### Bug 1: `q8_1_bytes` stride rounding (latent since P2)
+The Rust mirror of the kernel's Q8_1 size helper rounded each column's stride
+up to a multiple of 16; the kernel (`native_q8_1_bytes`) uses exactly
+`n_in/32 · sizeof(Q81Block)` = `n/32·36` bytes — `Q81Block` is `half2 + 32×
+int8`, no padding. Identical for 16-aligned widths (K=2816 etc.), divergent
+for K=704 and K=2112 (66·36=2376 → mirror said 2384): every column past the
+first desynced from the quantize/mmvq kernels. P2's grouped path only ever
+used it at widths where the rounding was a no-op. Fixed to the exact formula.
+
+### Bug 2: `sc.o` undersized — day-one overflow, page-faults at chunk ≥512
+The attention output buffer was allocated `[MAX_CHUNK, n_embd]` = t·2816
+floats, but the kernels write `[t, n_head·head_dim]`: 8192 floats/token on
+the global layers (16×512), 4096 on SWA (16×256) — and `quantize(o, …,
+n_q(il), t)` reads exactly that. Every prefill has been writing past the
+allocation since bring-up: at small chunks the overflow landed in adjacent
+mapped hipMalloc memory (silent; the data written there was correct and read
+back by o_proj's quantize, so no symptom). At chunk ≥512 the ~11 MiB overflow
+crossed into unmapped VA → `HSA_STATUS_ERROR_MEMORY_FAULT`, GPU hang, queue
+death (all later requests empty). Diagnosed by bisecting the fault threshold
+(chunk 256 clean / 512 fault; MTP and grouped experts both exonerated by
+toggle), then the GPU HANG ANALYSIS attribution to
+`gemma4_prefill_kernel<8,8,2>`, then the geometry audit. Fixed: `o` now gets
+the same extent as `q` (t·16·512). The MTP scratch was audited for the same
+class of bug and is correctly sized.
+
+### Verification + A/B (test instance :8085, TEMP=0, same binary, warm)
+Needle-in-haystack HITs at depths 200/900/1500/2500/4000 with chunk 1024,
+grouped experts and MTP on; zero queue errors. Greedy identity vs the pre-P3
+plain baseline: bitwise PASS (5 prose prompts incl. reasoning channel).
+xxl fox prompt consistent across repeats ("The fox jumped."); multi-turn
+coherent.
+
+| prompt tok | chunk 63 (old cap) | chunk 1024 (P3) | gain |
+|---|---|---|---|
+| 44   | 410 | 398 | ~1x (single chunk either way) |
+| 297  | 414 | 536 | +30% |
+| 941  | 385 | 568 | +48% |
+| 2551 | 344 | 535 | +55% |
+| 6461 | 309 | 467 | +51% |
+
+Prefill tok/s. Decode unchanged within noise (MTP on for both arms). The
+first-request-after-boot row reads ~2x low (warmup artifact, as noted in P2).
+`maxish` (~8.6K tok) still exceeds the 8192 max-context — harness limit.
