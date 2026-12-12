@@ -2729,3 +2729,59 @@ multi-turn recall + replay exact; and the kill-switch arm (`PF_ATTN=0`) is
 provably untouched. CI: 994 Rust tests pass, 0 fail; this also fixed a
 pre-existing `c_stub_abi_signature_and_dlopen_compatibility` red (the C stub
 source had never defined any `tk_gufo_*` entry points — added all seven).
+
+## 2026-12-12 — P9: split decode attention LANDED (edit 16.0→41.1 tok/s; gufo line beaten)
+
+The decode-side twin of P8's finding. After the sticky-sampler fix re-enabled
+MTP on greedy lines, `bench27 edit` still ran ~10-16 tok/s while code ran ~30:
+the per-step cost grew linearly with context depth. Round-decomposition timing
+(`TALUS_GEMMA4_MTP_STATS`) showed why — a deep verify spent 16 s of 21 s in
+`attnk`, global layers ~22.5 ms/call and SWA ~4.3 at ctx 2.4K+, versus ~50 ms
+for an entire shallow step.
+
+### Diagnosis
+
+One serial decode scan is a single-warp latency chain per (token, head): the
+kernel launches only `n_kv x G = 16` warps per layer and each warp walks its
+row range with a dependent K load per row (~4.5 us/row measured in-engine at
+depth). A standalone microbench (`/tmp/opencode/kbench_attn.cpp`, both engine
+geometries, depth 256-16384) confirmed linear scaling: ~2.2 us/row regardless
+of head dim or window — pure per-warp latency starvation, not bandwidth (under
+the production qwen4 co-residency the box is also bandwidth-throttled to
+~5-7 GB/s effective, which caps *any* f32-pool reader; noted for later).
+
+Depth-2/3/4 software-prefetch pipelines were tried first: bit-exact-friendly
+but marginal and VGPR-fragile (depth-4 regressed the NH=2 global geometry);
+reverted. The structural fix is parallelism, not prefetch.
+
+### Change (`src/kernels/cuda/gemma4_attn.cu`, internal to `gemma4_attn_decode_step` — no ABI/engine change)
+
+Flash-decoding-style split: when `filled >= TALUS_GEMMA4_ATTN_SPLIT` (default
+256 rows; **0 = serial fallback, bitwise-previous**), each (token, head) row
+range is cut into ~128-row chunks, one warp per chunk writes an unnormalized
+flash partial {m, l, acc} into the engine's existing `attn_scratch` (capped at
+3 MiB), and a combine kernel merges partials in ascending split order
+(deterministic for fixed geometry). Shallow contexts (< threshold rows) take
+the untouched serial path.
+
+### Results (test server :8085, ctx-40K config; production co-resident — contention-depressed absolutes)
+
+| bench27 line | pre-split (same session) | post-split | gufo target |
+|---|---|---|---|
+| chat (temp 1, spec off) | 12.3 | 16.6 | 50.9 |
+| code | 20.8 | **29.5** | 41.0 |
+| edit | 16.0 | **41.1** | **40.3 — beaten under contention** |
+
+Deep MTP rounds fell 278-343 → 91-116 ms (draft 14-21 + verify 77-94); plain
+steps ~57 ms at depth vs 280 pre-fix. Microbench A/B in one process: global
+depth 4096 9.0 → 6.4 ms (-29%) even while bandwidth-throttled; the quiet-window
+gain should be larger (latency-bound regime is exactly where split pays).
+
+Quality gates: identity suite **bitwise identical** to post-kfix on all five
+prompts (they are shallow — serial path); needles HIT 200/900/1500/2500/4000
+(split path live on globals ≥256 rows); multi-turn recall + replay exact.
+Kill switch: `TALUS_GEMMA4_ATTN_SPLIT=0`.
+
+Next levers, in order: binary16 KV reads for decode (halves bytes — the
+bandwidth wall under contention; mirrors already exist from P8), sampled
+speculation for chat's 50.9, quiet-window certification of the full suite.

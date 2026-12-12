@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 
 namespace strata::kernels {
 namespace {
@@ -212,6 +213,166 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
     }
 }
 
+// ---- split decode (deep contexts) ----------------------------------------------
+// One serial decode scan is a single-warp latency chain per (token, head): at
+// depth the row scan dominates decode (~2.3us/row measured under load, and a
+// layer only launches n_kv x G = 16 warps).  Splitting each (token, head)'s
+// causal row range into `n_split` chunks gives one warp per chunk — occupancy
+// scales with depth instead of collapsing behind one dependent-load chain.
+// Each chunk writes an unnormalized flash partial {m, l, acc}; a combine
+// kernel merges the partials in split order (deterministic for a fixed
+// geometry).  The row partition keeps the causal/window mask exact; only the
+// softmax re-association moves vs the serial scan — numerics change class at
+// depths above the split threshold, gated by needles/multi-turn like P8.
+// Partial layout per (b, head): n_split slots of (head_dim + 2) floats,
+// [0] = m, [1] = l, [2 .. 2+head_dim) = acc.
+template <int G, int NH>
+__global__ void gemma4_decode_split_kernel(const float* __restrict__ q, const float* __restrict__ k_pool,
+                                           const float* __restrict__ v_pool, float* __restrict__ partial,
+                                           const int32_t* __restrict__ pos_dev, const int n_head, const int n_kv,
+                                           const int head_dim, const int rows, const int window, const int filled,
+                                           const int lim, const int chunk, const int n_sub, const int n_split,
+                                           const float scale) {
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x, kvh = blockIdx.y;
+    const int d0 = lane * 8;
+    const int split = blockIdx.z / n_sub;
+    const int h = kvh * G + (blockIdx.z % n_sub) * (static_cast<int>(blockDim.x) >> 5) +
+                  static_cast<int>(threadIdx.x >> 5);
+
+    const int row_elems = n_kv * head_dim;
+    const bool full = (v_pool == nullptr);
+    const float* const vp = full ? k_pool : v_pool;
+    const int hi = (full || window <= 0) ? rows - 1 : window;
+
+    float qv[NH][8];
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+        const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+        if (dd < head_dim) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) qv[ih][i] = q[(static_cast<long long>(b) * n_head + h) * head_dim + dd + i];
+        }
+    }
+
+    const int pos = pos_dev[b];
+    const int D = filled - 1 - pos;
+    const int r0 = min(split * chunk, lim);
+    const int r1 = min(r0 + chunk, lim);
+
+    // Single-pass flash form: the online (m, l) update rescales acc with the
+    // same correction factor, so one sweep suffices per chunk.
+    float m = -FLT_MAX, l = 0.f;
+    float acc[NH][8];
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[ih][i] = 0.f;
+
+    for (int r = r0; r < r1; ++r) {
+        const int X = (filled - 1 - r + rows) % rows;
+        if (X < D || X - D > hi) continue;
+        float s = 0.f;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+            if (dd >= head_dim) continue;
+            float kv[8];
+            ld8(k_pool, kvh, r, head_dim, row_elems, dd, kv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s += qv[ih][i] * kv[i];
+        }
+        float vv[NH][8];
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+            if (dd < head_dim) ld8(vp, kvh, r, head_dim, row_elems, dd, vv[ih]);
+        }
+        s = warp_sum(s) * scale;
+        const float mx = fmaxf(m, warp_max(s));
+        const float corr = __expf(m - mx);
+        const float p = __expf(s - mx);
+        l = l * corr + p;
+        m = mx;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+            if (dd >= head_dim) continue;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[ih][i] = acc[ih][i] * corr + p * vv[ih][i];
+        }
+    }
+
+    const int stride = head_dim + 2;
+    float* const dst = partial + ((static_cast<long long>(b) * n_head + h) * n_split + split) * stride;
+    if (lane == 0) {
+        dst[0] = m;
+        dst[1] = l;
+    }
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+        const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+        if (dd >= head_dim) continue;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) dst[2 + dd + i] = acc[ih][i];
+    }
+}
+
+// Merge one (b, head)'s chunk partials in ascending split order: online max
+// rescale of (L, acc), then normalize.  Empty chunks (l == 0) contribute
+// nothing and are skipped; the causal set always holds at least the query's
+// own row, so L > 0 whenever any chunk ran.
+template <int NH>
+__global__ void gemma4_decode_combine_kernel(const float* __restrict__ partial, float* __restrict__ out,
+                                             const int n_head, const int head_dim, const int n_split) {
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x / n_head, h = blockIdx.x % n_head;
+    const int d0 = lane * 8;
+
+    float m = -FLT_MAX, l = 0.f;
+    float acc[NH][8];
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[ih][i] = 0.f;
+
+    const int stride = head_dim + 2;
+    const float* src = partial + (static_cast<long long>(b) * n_head + h) * n_split * stride;
+    for (int s = 0; s < n_split; ++s) {
+        const float ms = src[s * stride];
+        const float ls = src[s * stride + 1];
+        if (ls == 0.f) continue;
+        if (ms > m) {
+            const float corr = __expf(m - ms);
+            l *= corr;
+#pragma unroll
+            for (int ih = 0; ih < NH; ++ih)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[ih][i] *= corr;
+            m = ms;
+        }
+        const float w = __expf(ms - m);
+        l += ls * w;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+            if (dd >= head_dim) continue;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[ih][i] += src[s * stride + 2 + dd + i] * w;
+        }
+    }
+
+    const float inv = l > 0.f ? 1.f / l : 0.f;
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+        const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+        if (dd >= head_dim) continue;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            out[(static_cast<long long>(b) * n_head + h) * head_dim + dd + i] = acc[ih][i] * inv;
+    }
+}
+
 // ---- prefill ---------------------------------------------------------------
 // Query rows ARE part of the pool: their logical ages are the consecutive
 // span `age0 + b`, `age0 = filled - n_tok`.  Causality and the window bind
@@ -355,7 +516,6 @@ __global__ void __launch_bounds__(512) gemma4_head_norm_rope_kernel(float* __res
 void gemma4_attn_decode_step(const float* q, const void* k_pool, const void* v_pool, float* out, float* scratch,
                              int n_tok, int n_head, int n_kv, int head_dim, int kv_stride, int window, int filled,
                              float scale, const int32_t* pos_dev, void* stream) {
-    (void) scratch;
     const int rows = kv_stride;
     // `filled` is the ABSOLUTE stored count (ring wraps are the kernel's X/D
     // mask's job — see gemma4_decode_kernel); it used to arrive capped at
@@ -370,6 +530,68 @@ void gemma4_attn_decode_step(const float* q, const void* k_pool, const void* v_p
     // arithmetic would suggest aliasing; only a null V pool means V ≡ K.
     const auto vp = static_cast<const float*>(v_pool);
     const auto s = static_cast<cudaStream_t>(stream);
+
+    // Deep-context split path: one warp per (token, head, chunk) instead of
+    // one warp per (token, head), partials merged by the combine kernel.  The
+    // threshold is env-tunable (`TALUS_GEMMA4_ATTN_SPLIT`, rows; 0 disables —
+    // bitwise-serial fallback).  Chunk target 128 rows: below that the extra
+    // launches + partial traffic outweigh the latency hiding.
+    static const int split_min = [] {
+        const char* e = std::getenv("TALUS_GEMMA4_ATTN_SPLIT");
+        return e ? std::atoi(e) : 256;
+    }();
+    const int lim = filled < rows ? filled : rows;
+    if (split_min > 0 && scratch != nullptr && lim >= split_min) {
+        constexpr int kChunk = 128;
+        // Keep partials inside 3 MiB of the engine's attn scratch.
+        const size_t per_split = static_cast<size_t>(n_tok) * n_head * (head_dim + 2) * sizeof(float);
+        const int max_split = static_cast<int>((3u << 20) / (per_split == 0 ? 1 : per_split));
+        int n_split = (lim + kChunk - 1) / kChunk;
+        if (n_split > max_split) n_split = max_split < 2 ? 1 : max_split;
+        if (n_split > 1) {
+            const int chunk = (lim + n_split - 1) / n_split;
+            const dim3 sgrid(static_cast<unsigned>(n_tok), static_cast<unsigned>(n_kv),
+                             static_cast<unsigned>(n_sub * n_split));
+            switch (G) {
+                case 2:
+                    if (head_dim > 256)
+                        gemma4_decode_split_kernel<2, 2><<<sgrid, threads, 0, s>>>(
+                            q, kp, vp, scratch, pos_dev, n_head, n_kv, head_dim, rows, window, filled, lim, chunk,
+                            n_sub, n_split, scale);
+                    else
+                        gemma4_decode_split_kernel<2, 1><<<sgrid, threads, 0, s>>>(
+                            q, kp, vp, scratch, pos_dev, n_head, n_kv, head_dim, rows, window, filled, lim, chunk,
+                            n_sub, n_split, scale);
+                    break;
+                case 8:
+                    if (head_dim > 256)
+                        gemma4_decode_split_kernel<8, 2><<<sgrid, threads, 0, s>>>(
+                            q, kp, vp, scratch, pos_dev, n_head, n_kv, head_dim, rows, window, filled, lim, chunk,
+                            n_sub, n_split, scale);
+                    else
+                        gemma4_decode_split_kernel<8, 1><<<sgrid, threads, 0, s>>>(
+                            q, kp, vp, scratch, pos_dev, n_head, n_kv, head_dim, rows, window, filled, lim, chunk,
+                            n_sub, n_split, scale);
+                    break;
+                default:
+                    if (head_dim > 256)
+                        gemma4_decode_split_kernel<16, 2><<<sgrid, threads, 0, s>>>(
+                            q, kp, vp, scratch, pos_dev, n_head, n_kv, head_dim, rows, window, filled, lim, chunk,
+                            n_sub, n_split, scale);
+                    else
+                        gemma4_decode_split_kernel<16, 1><<<sgrid, threads, 0, s>>>(
+                            q, kp, vp, scratch, pos_dev, n_head, n_kv, head_dim, rows, window, filled, lim, chunk,
+                            n_sub, n_split, scale);
+            }
+            const dim3 cgrid(static_cast<unsigned>(n_tok * n_head));
+            if (head_dim > 256)
+                gemma4_decode_combine_kernel<2><<<cgrid, 32, 0, s>>>(scratch, out, n_head, head_dim, n_split);
+            else
+                gemma4_decode_combine_kernel<1><<<cgrid, 32, 0, s>>>(scratch, out, n_head, head_dim, n_split);
+            return;
+        }
+    }
+
     switch (G) {
         case 2:
             if (head_dim > 256)
