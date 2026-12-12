@@ -256,6 +256,11 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             continue;
         };
         // Optional key=value knobs, then the final comma list of prompt tokens.
+        // Per-request reset: `to_gen_keys` OMITS temperature when it is 0
+        // (greedy), so a sticky `samp` let one sampled chat request poison
+        // every following greedy one — they decoded sampled with MTP
+        // speculation disabled.  Missing keys now mean the release defaults.
+        samp = default_samp();
         let mut think_budget = -1i64;
         let mut prompt: Vec<i32> = Vec::new();
         let mut keys_ok = true;
@@ -368,6 +373,15 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             let mut pos_acc = [0u64; 16];
             let mut n_rounds = 0u64;
             let mut max_d = 0usize;
+            // MTP_STATS round decomposition: wall ms in the three engine calls
+            // of a spec round (draft chain / verify / commit) plus plain-step
+            // count, so round cost can be compared against a decode step.
+            let mtp_stats = std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some();
+            let mut ms_draft = 0f64;
+            let mut ms_verify = 0f64;
+            let mut ms_commit = 0f64;
+            let mut ms_plain = 0f64;
+            let mut n_plain = 0u64;
             // P5: adaptive draft scheduling (shared talus-spec controllers,
             // acceptance-only — greedy output is invariant to D).  `DraftLen`
             // steps the chain depth on an EMA of the round acceptance rate
@@ -442,17 +456,30 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                     if adapt && pause.is_paused() {
                         let _ = pause.observe_round(0, 0);
                     }
+                    let _t0 = std::time::Instant::now();
                     let mut l = engine.decode(next)?;
+                    if mtp_stats {
+                        ms_plain += _t0.elapsed().as_secs_f64() * 1e3;
+                        n_plain += 1;
+                    }
                     serve_softcap(&mut l, cap);
                     logits = l;
                     continue;
                 }
                 // ---- one spec round: seed + D chained drafts, one verify ----
+                let _t0 = std::time::Instant::now();
                 let drafts = engine.mtp_start_round(next, d)?;
+                if mtp_stats {
+                    ms_draft += _t0.elapsed().as_secs_f64() * 1e3;
+                }
+                let _t1 = std::time::Instant::now();
                 let mut batch = Vec::with_capacity(d + 1);
                 batch.push(next);
                 batch.extend_from_slice(&drafts);
                 let picks = engine.mtp_verify(&batch)?;
+                if mtp_stats {
+                    ms_verify += _t1.elapsed().as_secs_f64() * 1e3;
+                }
                 // Greedy exact match: row i's argmax validates drafts[i].
                 let mut a = 0usize;
                 while a < d && picks[a] == drafts[a] {
@@ -480,7 +507,11 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                     gen += 1;
                     emit!(out, "T {}", drafts[i]);
                 }
+                let _t2 = std::time::Instant::now();
                 engine.mtp_commit(acc)?;
+                if mtp_stats {
+                    ms_commit += _t2.elapsed().as_secs_f64() * 1e3;
+                }
                 n_drafted += d as u64;
                 n_rounds += 1;
                 max_d = max_d.max(d);
@@ -515,6 +546,16 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                     "gemma4 mtp: drafted {n_drafted} accepted {n_accepted} ({rate:.1}%) \
                      rounds {n_rounds} per-pos [{}]",
                     per_pos.join(" ")
+                );
+                let rounds_ms = ms_draft + ms_verify + ms_commit;
+                eprintln!(
+                    "gemma4 mtp: timing round_ms avg {:.1} (draft {:.1} verify {:.1} commit {:.1}) \
+                     plain {:.1} x{n_plain}",
+                    if n_rounds > 0 { rounds_ms / n_rounds as f64 } else { 0.0 },
+                    if n_rounds > 0 { ms_draft / n_rounds as f64 } else { 0.0 },
+                    if n_rounds > 0 { ms_verify / n_rounds as f64 } else { 0.0 },
+                    if n_rounds > 0 { ms_commit / n_rounds as f64 } else { 0.0 },
+                    if n_plain > 0 { ms_plain / n_plain as f64 } else { 0.0 },
                 );
                 if adapt {
                     eprintln!(

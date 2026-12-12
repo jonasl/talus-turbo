@@ -36,6 +36,31 @@ __device__ __forceinline__ void ld8(const float* pool, int kvh, int phys, int he
     for (int i = 0; i < 8; ++i) out[i] = p[i];
 }
 
+// This lane's whole-head slice of one row: the NH tiling's guarded ld8 batch.
+template <int NH>
+__device__ __forceinline__ void ld8_head(const float* pool, int kvh, int phys, int head_dim, int row_elems, int d0,
+                                          float (&out)[NH][8]) {
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+        const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+        if (dd < head_dim) ld8(pool, kvh, phys, head_dim, row_elems, dd, out[ih]);
+    }
+}
+
+// q·k over one row's slice — the serial loop's accumulation order exactly.
+template <int NH>
+__device__ __forceinline__ float dot_qk(const float (&kv)[NH][8], const float (&qv)[NH][8], int head_dim, int d0) {
+    float s = 0.f;
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+        const int dd = d0 + (NH > 1 ? ih << 8 : 0);
+        if (dd >= head_dim) continue;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s += qv[ih][i] * kv[ih][i];
+    }
+    return s;
+}
+
 // ---- decode ----------------------------------------------------------------
 // Warp = (token, head); lanes hold an 8-wide slice of the head dim.  Two
 // passes over the (windowed) row set — scores to a fixed (m, l), then p
@@ -93,23 +118,38 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
     const int lim = filled < rows ? filled : rows;
     float m = -FLT_MAX, l = 0.f;
 
-    for (int r = 0; r < lim; ++r) {
+    // Depth-2 software pipeline over the row scan: the serial loop paid a full
+    // DRAM latency per row (the deep-context decode collapse: ~4.5us/row of
+    // stall behind one dependent K load).  Rows are consumed in order and the
+    // dots + online-softmax updates run in the serial loop's exact operation
+    // order, so results stay bitwise identical; only the loads move ahead.
+    // Out-of-range prefetch indices clamp into the pool — duplicates past the
+    // scan bound are never consumed.
+    float kA[NH][8], kB[NH][8];
+    if (lim > 0) {
+        ld8_head<NH>(k_pool, kvh, 0, head_dim, row_elems, d0, kA);
+        ld8_head<NH>(k_pool, kvh, lim > 1 ? 1 : 0, head_dim, row_elems, d0, kB);
+    }
+    // One row's contribution to (m, l): the serial loop's body minus the load.
+    auto apply_scores = [&](int r, float s) {
         const int X = (filled - 1 - r + rows) % rows;
-        if (X < D || X - D > hi) continue;
-        float s = 0.f;
-#pragma unroll
-        for (int ih = 0; ih < NH; ++ih) {
-            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
-            if (dd >= head_dim) continue;
-            float kv[8];
-            ld8(k_pool, kvh, r, head_dim, row_elems, dd, kv);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) s += qv[ih][i] * kv[i];
-        }
+        if (X < D || X - D > hi) return;
         s = warp_sum(s) * scale;
         const float mx = fmaxf(m, warp_max(s));
         l = l * __expf(m - mx) + __expf(s - mx);
         m = mx;
+    };
+    int r = 0;
+    for (; r + 1 < lim; r += 2) {
+        const float s0 = dot_qk<NH>(kA, qv, head_dim, d0);
+        ld8_head<NH>(k_pool, kvh, r + 2 < lim ? r + 2 : lim - 1, head_dim, row_elems, d0, kA);
+        const float s1 = dot_qk<NH>(kB, qv, head_dim, d0);
+        ld8_head<NH>(k_pool, kvh, r + 3 < lim ? r + 3 : lim - 1, head_dim, row_elems, d0, kB);
+        apply_scores(r, s0);
+        apply_scores(r + 1, s1);
+    }
+    if (r < lim) {
+        apply_scores(r, dot_qk<NH>(kA, qv, head_dim, d0));
     }
     if (l == 0.f) {  // empty causal set (fresh-sequence edge)
 #pragma unroll
@@ -127,29 +167,40 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[ih][i] = 0.f;
 
-    for (int r = 0; r < lim; ++r) {
+    // Pass 2, same pipeline: K depth 2, V one row ahead (its load is
+    // independent of the probability).  Per row the dot, the warp reduction,
+    // the probability and the accumulation keep the serial loop's order.
+    float vA[NH][8], vB[NH][8];
+    if (lim > 0) {
+        ld8_head<NH>(vp, kvh, 0, head_dim, row_elems, d0, vA);
+        ld8_head<NH>(vp, kvh, lim > 1 ? 1 : 0, head_dim, row_elems, d0, vB);
+    }
+    auto fold_row = [&](int r, float s, const float (&v)[NH][8]) {
         const int X = (filled - 1 - r + rows) % rows;
-        if (X < D || X - D > hi) continue;
-        float s = 0.f;
-#pragma unroll
-        for (int ih = 0; ih < NH; ++ih) {
-            const int dd = d0 + (NH > 1 ? ih << 8 : 0);
-            if (dd >= head_dim) continue;
-            float kv[8];
-            ld8(k_pool, kvh, r, head_dim, row_elems, dd, kv);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) s += qv[ih][i] * kv[i];
-        }
+        if (X < D || X - D > hi) return;
         const float p = __expf(warp_sum(s) * scale - m);
 #pragma unroll
         for (int ih = 0; ih < NH; ++ih) {
             const int dd = d0 + (NH > 1 ? ih << 8 : 0);
             if (dd >= head_dim) continue;
-            float vv[8];
-            ld8(vp, kvh, r, head_dim, row_elems, dd, vv);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) acc[ih][i] += p * vv[i];
+            for (int i = 0; i < 8; ++i) acc[ih][i] += p * v[ih][i];
         }
+    };
+    r = 0;
+    for (; r + 1 < lim; r += 2) {
+        const float s0 = dot_qk<NH>(kA, qv, head_dim, d0);
+        ld8_head<NH>(k_pool, kvh, r + 2 < lim ? r + 2 : lim - 1, head_dim, row_elems, d0, kA);
+        fold_row(r, s0, vA);
+        const float s1 = dot_qk<NH>(kB, qv, head_dim, d0);
+        ld8_head<NH>(k_pool, kvh, r + 3 < lim ? r + 3 : lim - 1, head_dim, row_elems, d0, kB);
+        fold_row(r + 1, s1, vB);
+        // V refills land after their consumers: vA served row r, vB row r+1.
+        ld8_head<NH>(vp, kvh, r + 2 < lim ? r + 2 : lim - 1, head_dim, row_elems, d0, vA);
+        ld8_head<NH>(vp, kvh, r + 3 < lim ? r + 3 : lim - 1, head_dim, row_elems, d0, vB);
+    }
+    if (r < lim) {
+        fold_row(r, dot_qk<NH>(kA, qv, head_dim, d0), vA);
     }
     const float inv = 1.f / l;
 #pragma unroll
