@@ -858,13 +858,15 @@ tk_status tk_attn_decode(
 
 /**
  * Gemma 4 26B A4B decode attention over FP32 KV pools (`gemma4_attn.cu`).
- * Rows are addressed by logical age `l(r) = (r - max(0, filled - kv_stride) +
- * kv_stride) % kv_stride`; a query at position `pos` attends to rows with
- * `l <= pos` and, on sliding-window layers, `pos - l <= window`.  Global
- * layers pass `window = 0` and may alias `v_pool` to `k_pool` (V == K); SWA
- * layers pass `window = 1024` with a separate V pool.  `filled` counts rows
- * written BEFORE the current chunk was stored; `pos_dev` [n_tok] carries each
- * query's logical position.  [CAPTURABLE]
+ * `filled` is the ABSOLUTE count of rows stored INCLUDING the current chunk;
+ * physical row r holds logical time `filled-1-X`, `X = (filled-1-r) % kv_stride`
+ * (the ring's modular age), and a query at absolute position `pos` attends to
+ * rows with `X >= filled-1-pos` and, on sliding-window layers,
+ * `(filled-1-pos) - X <= window`.  This stays correct across ring wraps; the
+ * older flat-age formula silently dropped every SWA row once `pos` passed the
+ * first fill.  Global layers pass `window = 0`; SWA layers pass the window
+ * with a separate V pool.  `pos_dev` [n_tok] carries each query's absolute
+ * logical position.  [CAPTURABLE]
  */
 tk_status tk_gemma4_attn_decode(
     tk_ctx* ctx,
@@ -887,10 +889,10 @@ tk_status tk_gemma4_attn_decode(
 /**
  * Gemma 4 chunked causal prefill attention: as tk_gemma4_attn_decode but the
  * chunk has ALREADY been stored at physical cursor `p0`, so `filled` counts
- * rows including it and queries attend to pool rows by logical causality
- * `l(row) <= filled - n_tok + row_in_chunk` (plus the window).  Optional
- * `mask` adds [n_tok, n_tok] FP32 biases.  `pool_rows` is the ring capacity
- * (0 falls back to the legacy k/v pointer-gap inference).
+ * rows including it and query `row_in_chunk` sits at absolute position
+ * `filled - n_tok + row_in_chunk` (same modular ring mask, wrap-correct).
+ * Optional `mask` adds [n_tok, n_tok] FP32 biases.  `pool_rows` is the ring
+ * capacity (0 falls back to the legacy k/v pointer-gap inference).
  */
 tk_status tk_gemma4_attn_prefill(
     tk_ctx* ctx,

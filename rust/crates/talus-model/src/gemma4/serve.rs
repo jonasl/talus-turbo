@@ -116,6 +116,15 @@ fn default_samp() -> SampCfg {
     cfg
 }
 
+/// Whether `cfg` reduces every sample to a plain argmax over the raw logits:
+/// greedy mode with no penalties.  MTP speculative rounds (P1) verify with an
+/// exact-match greedy compare, so any context-dependent transform — penalties
+/// depend on the emitted prefix, temperature adds RNG — falls back to the
+/// sequential loop instead.
+fn spec_sampler_ok(cfg: &SampCfg) -> bool {
+    cfg.is_greedy() && !cfg.has_penalties(&[]) && cfg.min_p <= 0.0 // min_p is a filter, not greedy; keep the gate strict
+}
+
 /// Final softcap: `cap·tanh(x/cap)`; no-op when the checkpoint carries none
 /// (monotone, so greedy sampling is unaffected — temperature sampling is not).
 pub fn serve_softcap(logits: &mut [f32], cap: f32) {
@@ -285,7 +294,13 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             .count();
         let mut finish = "stop";
         let mut pp_ok = true;
-        if reuse < prompt.len() {
+        // The skip-the-prefill fast path is only sound when the engine state
+        // is EXACTLY "this prompt, nothing after it": `cached` also carries
+        // the previous request's GENERATED tokens, and reusing that state let
+        // a repeated prompt continue mid-previous-generation (empty or
+        // rambling output, varying with request history).  Any mismatch —
+        // partial reuse OR leftover generation — re-prefills from scratch.
+        if reuse < prompt.len() || cached.len() != prompt.len() {
             // v1 has no partial-rollback cursor: `engine.reset()` wipes the
             // whole KV state, so the re-prefill must cover the FULL prompt.
             // Skipping the `reuse`-length shared prefix — every chat prompt
@@ -333,6 +348,32 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
         if pp_ok && !cached.is_empty() {
             let mut logits = engine.last_logits();
             serve_softcap(&mut logits, cap);
+            // P1: MTP speculative rounds.  Only for samplers that reduce to a
+            // pure argmax — penalties are context-dependent and a batched
+            // verify row would not reproduce sequential sampling, so any
+            // penalty (or temperature) falls back to the plain loop below,
+            // whose output greedy spec decoding must match bit-for-bit.
+            let spec = engine.mtp_ready() && spec_sampler_ok(&samp);
+            if std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
+                eprintln!(
+                    "gemma4 mtp: spec={spec} ready={} sampler_ok={} temp={} top_p={} top_k={} budget={}",
+                    engine.mtp_ready(),
+                    spec_sampler_ok(&samp),
+                    samp.temp,
+                    samp.top_p,
+                    samp.top_k,
+                    engine.mtp_draft_budget()
+                );
+            }
+            let mut n_drafted = 0u64;
+            let mut n_accepted = 0u64;
+            let mut pos_acc = [0u64; 16];
+            let mut n_rounds = 0u64;
+            let mut max_d = 0usize;
+            // A round's corrected/bonus token: already "sampled" (verified
+            // against the target), so the next iteration consumes it instead
+            // of sampling stale logits.
+            let mut pending: Option<i32> = None;
             while gen < max_new {
                 if input.stop.swap(false, Ordering::SeqCst) {
                     finish = "cancel";
@@ -340,7 +381,10 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                 }
                 let next = match think.take_forced() {
                     Some(id) => id,
-                    None => sample_from_logits(&logits, &samp, &cached, &mut rng),
+                    None => match pending.take() {
+                        Some(id) => id,
+                        None => sample_from_logits(&logits, &samp, &cached, &mut rng),
+                    },
                 };
                 if eos_ids.contains(&next) {
                     finish = "eos";
@@ -350,11 +394,79 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                 cached.push(next);
                 gen += 1;
                 emit!(out, "T {next}");
-                if gen < max_new {
+                if gen >= max_new {
+                    break;
+                }
+                let d = if spec { engine.mtp_draft_budget() } else { 0 };
+                if d == 0 {
                     let mut l = engine.decode(next)?;
                     serve_softcap(&mut l, cap);
                     logits = l;
+                    continue;
                 }
+                // ---- one spec round: seed + D chained drafts, one verify ----
+                let drafts = engine.mtp_start_round(next, d)?;
+                let mut batch = Vec::with_capacity(d + 1);
+                batch.push(next);
+                batch.extend_from_slice(&drafts);
+                let picks = engine.mtp_verify(&batch)?;
+                // Greedy exact match: row i's argmax validates drafts[i].
+                let mut a = 0usize;
+                while a < d && picks[a] == drafts[a] {
+                    a += 1;
+                }
+                if std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
+                    for (j, (&pk, &dt)) in picks.iter().zip(drafts.iter()).enumerate() {
+                        if pk == dt {
+                            pos_acc[j] += 1;
+                        }
+                    }
+                }
+                let xn = picks[a]; // correction (a < d) or bonus (a == d)
+                                   // Truncations mirror the plain loop: an EOS draft is never
+                                   // emitted, and the max_new budget caps emissions.
+                let budget = (max_new - gen) as usize;
+                let mut acc = a.min(budget);
+                let eos_at = drafts[..acc].iter().position(|&t| eos_ids.contains(&t));
+                if let Some(j) = eos_at {
+                    acc = j;
+                }
+                for i in 0..acc {
+                    think.observe(drafts[i]);
+                    cached.push(drafts[i]);
+                    gen += 1;
+                    emit!(out, "T {}", drafts[i]);
+                }
+                engine.mtp_commit(acc)?;
+                n_drafted += d as u64;
+                n_rounds += 1;
+                max_d = max_d.max(d);
+                n_accepted += acc as u64;
+                if eos_at.is_some() {
+                    finish = "eos";
+                    break;
+                }
+                if gen >= max_new {
+                    break;
+                }
+                pending = Some(xn);
+            }
+            if spec && std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
+                let rate = if n_drafted > 0 {
+                    100.0 * n_accepted as f64 / n_drafted as f64
+                } else {
+                    0.0
+                };
+                let per_pos: Vec<String> = pos_acc
+                    .iter()
+                    .take(max_d.max(1))
+                    .map(|&c| format!("{:.0}%", 100.0 * c as f64 / n_rounds as f64))
+                    .collect();
+                eprintln!(
+                    "gemma4 mtp: drafted {n_drafted} accepted {n_accepted} ({rate:.1}%) \
+                     rounds {n_rounds} per-pos [{}]",
+                    per_pos.join(" ")
+                );
             }
             if finish == "stop" && gen >= max_new {
                 finish = "length";

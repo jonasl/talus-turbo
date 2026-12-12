@@ -2232,6 +2232,13 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
     }
     if let Some(p) = cfg.mtp_gguf.as_deref() {
         opts.mtp_path = Some(std::path::PathBuf::from(p));
+        // Drafts per round: an explicit `--mtp N` wins; a bare `--mtp-gguf`
+        // defaults to the reference's 4 chained drafts.
+        if cfg.no_mtp {
+            opts.mtp_drafts = 0;
+        } else {
+            opts.mtp_drafts = if cfg.mtp > 0 { cfg.mtp as usize } else { 4 };
+        }
     }
     let mut engine = match talus_model::gemma4::Gemma4Engine::new(opts) {
         Ok(e) => e,

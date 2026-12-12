@@ -2265,3 +2265,84 @@ limitation, pre-existing.
   multiple of 256 needs this pad (or a `fits`-level guard). Worth an upstream
   note in the kernel lib (`mmq::fits` takes no w_cols).
 - P3 (grouped >64-chunk for sh_down, width 2112) still open; then P1 MTP.
+
+## 2026-12-11 — P1 MTP speculative decoding LANDED (greedy), plus two latent engine bugs it flushed out
+
+### The drafter (`gemma4/mtp.rs`, engine-only)
+The `gemma4-assistant` GGUF (4 blocks, hidden 1024, GEGLU 8192, **no K/V
+projections**) shares the target's KV: SWA blocks (hd 256, 8 kv) read the
+target's last sliding pool (28), the single global block (hd 512, 2 kv) reads
+the last global pool (29) — the reference's `share(il)` mapping. One step:
+`x = target_embd[tok]·√h` → `pre_proj([x|h])` → per block {rms→q→per-head
+q-norm+rope (engine omega slots ≡ assistant freqs, verified at load via the
+file's own `rope_freqs` 64×1.0+192×1e30)→shared-KV attn (scale 1.0, mask
+bound = committed−1, drafter stores no KV)→o→residual+rms→GEGLU-tanh FFN
+→×layer_output_scale} → rms → own Q8_0 head (no prescale; argmax-invariant)
+→ `post_proj(r)` chains the next step. All steps run at rope position
+`n_seen` (HF: "same position for all draft tokens"); acceptance is greedy
+exact-match on device (`tk_argmax_rows`, tie→lowest id ≡ host sampler).
+
+Round (reference `handle_last_sampled_token` + mem_shared `draft()`): seed
+`(pending_tok, h_row)` + D chained drafts → verify `[seed, d_1..d_D]` at
+consecutive positions in one target forward with per-row hidden capture
+(`rms_norm_to` into `h_all`) and device picks → longest-prefix match →
+commit/rewind. **KV rollback is mandatory**: the decode kernel assumes rows
+contiguous below `filled`, so verify writes past the commit point are saved
+(wrapping rings only — `next+t > rows`) and restored, cursors and `n_seen`
+rewound, next round's seed hidden = `h_all[accepted]`. v1 is greedy-only
+(`temp<=0`, no penalties); anything else falls back to the plain loop.
+
+### Two pre-existing bugs found while verifying (both fixed here)
+- **Ring-wrap mask killed SWA attention past ~1×window.** The kernels' flat
+  age `(r-base+rows)%rows` with capped `filled` degenerates once the ring
+  wraps: `base=0`, physical rows stop correlating with logical time, and at
+  pos>~2048 EVERY SWA row fails the window test → zero attention. Needle-in-
+  haystack on plain decode: HIT ≤900, MISS ≥1500 ("BANANAANAANA…" spam).
+  Fix: absolute-time mask — `filled` becomes the uncapped post-store count;
+  row age `X=(filled-1-r)%rows`, query depth `D=filled-1-pos`, keep
+  `D≤X≤D+window` (bitwise identical below the first fill; scan bound
+  `min(filled,rows)` also skips unwritten rows). Needles now HIT at 200/900/
+  1500/2500/4000. Every bring-up verification so far had been <1K-context,
+  which is why this hid since day one; the host oracle (`host_attn`) was
+  already wrap-correct, so parity tooling never flagged it.
+- **Exact-prompt repeats continued the previous generation.** serve.rs skips
+  prefill when `reuse == prompt.len()`, but `cached`/KV still carry the prior
+  request's GENERATED tokens — repeated prompts then resumed mid-previous-
+  output (empty or rambling, varying with request history; this masqueraded
+  as "instance non-determinism" first). The skip is now conditioned on the
+  engine state being exactly the prompt (`cached.len() == prompt.len()`).
+
+### The drafter chain bug (found via per-position acceptance)
+First working version drafted position 0 at 84-97% but positions 1-3 at 1-9%:
+`mtp_step` re-embedded the round's SEED token every step instead of the
+just-drafted one (reference: `batch.add(id, pos0)` with the previous draft).
+One d2d (`picks[k]→tok`) lifted overall acceptance to **54-94%** (per-pos
+75-100/80-98/65-95/73-95 on prose prompts). Lesson: per-position acceptance
+is the diagnostic that separates seed-pairing errors from chain drift.
+
+### Results (test instance :8085, TEMP=0, native timings; A/B same binary)
+Greedy identity vs plain decode: PASS token-for-token on 5 prose prompts
+(~190 tok each, incl. reasoning channel) and the long fox prompt; multi-turn
+coherent; short-context outputs bitwise unchanged by the ring-mask fix.
+
+| prompt tok | plain tok/s | MTP tok/s | notes |
+|---|---|---|---|
+| 44   | 31.1 | 32.6 | tiny generations, round overhead dominates |
+| 297  | 22.6 | 30.8 | +36% |
+| 941  | 12.1 | 25.7 | +112% |
+| 2551 |  9.4 | 11.2 | +19% |
+| 6461 |  6.1 |  4.4 | EOS-adjacent ~12-tok answer, α≈8% — see below |
+
+The xxl row is the known v1 weak spot: a short EOS-bound answer gives 3 rounds
+at α≈8%, and each round costs ~verify + 4 draft steps (the 268M-param head is
+~60% of draft traffic). Long generations win everywhere (95%+ α on predictable
+text). Kill switch `TALUS_GEMMA4_MTP=0`; `TALUS_GEMMA4_MTP_STATS=1` prints
+per-request drafted/accepted/per-position. CLI: `--mtp-gguf <file>` defaults
+to 4 drafts, `--mtp N` overrides.
+
+### Follow-ups noted
+- Draft-vocab slicing (head over a reduced vocab) and adaptive draft budget
+  (shrink D after consecutive zero-accept rounds) would flip the short-answer
+  edge case; both deferred.
+- The ring-mask bug class is generic to any ring-capacity < max-context engine
+  sharing these kernels — audit qwen4/laguna callers of the same age formula.

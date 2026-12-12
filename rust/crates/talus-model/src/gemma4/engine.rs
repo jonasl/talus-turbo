@@ -38,6 +38,7 @@ use talus_core_api::{CoreError, Result};
 use talus_kernels::{quant_type_to_tk, FfiConfig, FfiKernelBackend};
 use talus_kernels_sys::*;
 
+use crate::gemma4::mtp::{Gemma4Mtp, MtpScratch, MTP_HIDDEN, MTP_N_HEAD};
 use crate::gemma4::weights::{
     DevTensor, Gemma4Layer, Gemma4Meta, Gemma4Model, EMBD_SCALE, K_TOP_K, Q_HEADS,
 };
@@ -99,6 +100,11 @@ fn by_f32_mut(v: &mut [f32]) -> &mut [u8] {
 #[inline]
 fn by_i32(v: &[i32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
+#[inline]
+fn by_i32_mut(v: &mut [i32]) -> &mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) }
 }
 
 fn hip_alloc(nbytes: usize) -> Result<*mut c_void> {
@@ -167,7 +173,7 @@ fn f32s<'a>(dev: *const c_void, len: usize) -> &'a [f32] {
 
 /// Bytes for `ncols` column-major Q8_1 blocks of `n_in` elements.
 #[inline]
-fn q8_1_bytes(n_in: usize, ncols: usize) -> usize {
+pub(crate) fn q8_1_bytes(n_in: usize, ncols: usize) -> usize {
     (n_in.div_ceil(32) * 36).next_multiple_of(16) * ncols.max(1)
 }
 
@@ -232,6 +238,9 @@ pub struct Gemma4Options {
     pub model_path: PathBuf,
     /// Optional MTP drafter GGUF (`gemma4-assistant`).
     pub mtp_path: Option<PathBuf>,
+    /// Draft tokens per speculative round (P1); 0 disables the spec loop even
+    /// when a drafter is loaded.  Clamped by remaining context at run time.
+    pub mtp_drafts: usize,
     /// Optional vision mmproj GGUF.
     pub mmproj_path: Option<PathBuf>,
     /// Global-layer KV pool rows.
@@ -247,6 +256,7 @@ impl Default for Gemma4Options {
         Self {
             model_path: PathBuf::new(),
             mtp_path: None,
+            mtp_drafts: 0,
             mmproj_path: None,
             max_ctx: DEFAULT_MAX_CTX,
             chunk: 1024,
@@ -336,6 +346,17 @@ pub struct Gemma4Engine {
     /// activation columns quantize to zero, so the product is unchanged.
     dn_pad: Vec<DevBuf>,
     dn_kpad: usize,
+    /// MTP drafter weights (P1); `None` unless a `gemma4-assistant` GGUF loaded.
+    mtp: Option<Gemma4Mtp>,
+    /// Drafter scratch + verify-window capture buffers.
+    msc: Option<MtpScratch>,
+    /// Set around the verify forward: capture per-row post-norm hidden rows,
+    /// per-row logits and device argmax picks instead of the single host row.
+    capture_all: bool,
+    /// `n_seen` at verify entry (the seed token's logical position).
+    mtp_verify_base: usize,
+    /// Rows the last verify wrote (`D+1`).
+    mtp_verify_rows: usize,
 }
 
 // SAFETY: the serve loop drives one engine from one thread.
@@ -448,8 +469,34 @@ impl Gemma4Engine {
             moe_grouped,
             dn_pad,
             dn_kpad,
+            mtp: None,
+            msc: None,
+            capture_all: false,
+            mtp_verify_base: 0,
+            mtp_verify_rows: 0,
         };
         eng.build_rope_tables()?;
+        // MTP drafter (P1): load when a `gemma4-assistant` GGUF is configured.
+        // TALUS_GEMMA4_MTP=0 forces the plain decode loop even with weights.
+        if let Some(path) = eng.opts.mtp_path.clone() {
+            let forced_off = std::env::var("TALUS_GEMMA4_MTP")
+                .map(|v| v == "0")
+                .unwrap_or(false);
+            if forced_off {
+                eprintln!("gemma4: MTP disabled by TALUS_GEMMA4_MTP=0");
+            } else {
+                let mtp = Gemma4Mtp::load(&path, &eng.model.meta)?;
+                let ffn_w = mtp.blocks.iter().map(|b| b.ffn).max().unwrap_or(0);
+                let max_rows = eng.opts.mtp_drafts.max(1) + 1;
+                let msc = MtpScratch::alloc(&eng.model.meta, max_rows, ffn_w)?;
+                eprintln!(
+                    "gemma4: MTP drafter ready ({} drafts/round)",
+                    eng.opts.mtp_drafts
+                );
+                eng.mtp = Some(mtp);
+                eng.msc = Some(msc);
+            }
+        }
         Ok(eng)
     }
 
@@ -491,6 +538,344 @@ impl Gemma4Engine {
     /// Host logits of the most recent emitted step (`[n_vocab]`).
     pub fn last_logits(&self) -> Vec<f32> {
         self.sc.logits_host.clone()
+    }
+
+    // ---- MTP speculative decoding (P1) ------------------------------------
+
+    /// Drafter loaded and a positive draft count configured.
+    pub fn mtp_ready(&self) -> bool {
+        self.mtp.is_some() && self.opts.mtp_drafts > 0 && self.msc.is_some()
+    }
+
+    /// Drafts for the next round, clamped by the remaining context and the
+    /// scratch's row capacity.
+    pub fn mtp_draft_budget(&self) -> usize {
+        let cap = self
+            .msc
+            .as_ref()
+            .map_or(0, |m| m.max_rows.saturating_sub(1));
+        let room = self.opts.max_ctx.saturating_sub(self.n_seen + 1);
+        self.opts.mtp_drafts.min(cap).min(room)
+    }
+
+    /// Seeds the drafter with `(tok, h_row)` at rope position `n_seen` and
+    /// runs `n` chained draft steps; returns the drafted token ids.  The
+    /// seed token sits at logical position `n_seen` (uncommitted), so the
+    /// attention mask bound is `n_seen - 1` — every committed key, no stale
+    /// verify tail (the drafter writes no KV of its own).
+    pub fn mtp_start_round(&mut self, tok: i32, n: usize) -> Result<Vec<i32>> {
+        let msc = self
+            .msc
+            .as_ref()
+            .ok_or_else(|| invalid("mtp scratch missing"))?;
+        let h = self.model.meta.n_embd;
+        // Chain hidden ← seed hidden (post-norm row of the last committed token).
+        hip_d2d(msc.h_in.dev, msc.h_row.dev as *const c_void, h * 4)?;
+        let tok_dev = msc.tok.dev;
+        hip_h2d(tok_dev, by_i32(&[tok]))?;
+        let pos0 = self.n_seen as i32;
+        // Rope position for the draft Q (fused norm+rope reads `sc.pos`).
+        self.sc.pos_host[0] = pos0;
+        hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..1]))?;
+        // Mask bound: committed keys only.
+        let mask: i32 = pos0.wrapping_sub(1);
+        hip_h2d(msc.mask_pos.dev, by_i32(&[mask]))?;
+        for k in 0..n {
+            self.mtp_step(k)?;
+        }
+        let mut out = vec![0i32; n];
+        hip_d2h(by_i32_mut(&mut out), msc.picks.dev)?;
+        Ok(out)
+    }
+
+    /// One assistant-block pass: embed `tok` → pre_proj → 4 blocks (shared-KV
+    /// attention against the target pools) → own head → argmax into
+    /// `picks[k]`; `h_in` is overwritten by post_projection for the chain.
+    fn mtp_step(&self, k: usize) -> Result<()> {
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| invalid("mtp weights missing"))?;
+        let msc = self
+            .msc
+            .as_ref()
+            .ok_or_else(|| invalid("mtp scratch missing"))?;
+        let meta = &self.model.meta;
+        let h = meta.n_embd;
+
+        // x = target embedding table (√h-prescaled Q8_0) → cat[0..h]; h_in → cat[h..2h].
+        self.call(|c, s| unsafe {
+            (self.tk.tk_embed_q8_0)(
+                c,
+                self.model.token_embd.dev,
+                msc.tok.dev as *const i32,
+                msc.cat.dev as *mut f32,
+                h as i32,
+                1,
+                s,
+            )
+        })?;
+        hip_d2d(msc.cat.off(h), msc.h_in.dev as *const c_void, h * 4)?;
+        self.quantize(msc.cat.dev as *const f32, msc.xq.dev, 2 * h, 1)?;
+        self.project(&mtp.pre_proj, msc.xq.dev as *const c_void, msc.cur.dev, 1)?;
+
+        for b in &mtp.blocks {
+            let src = mtp.pool_layer(b, meta);
+            let hd = b.head_dim;
+            // Q: norm → project → fused per-head q-norm + rope at pos0.
+            self.rms_norm_to(msc.normed.dev, msc.cur.dev, &b.attn_norm, 1, MTP_HIDDEN)?;
+            self.quantize(msc.normed.dev as *const f32, msc.xq.dev, MTP_HIDDEN, 1)?;
+            self.project(&b.q, msc.xq.dev as *const c_void, msc.q.dev, 1)?;
+            self.head_norm_rope(msc.q.dev, &b.q_norm, MTP_N_HEAD, hd, MTP_N_HEAD)?;
+
+            // Attention against the shared target pool.  Geometry matches the
+            // source layer exactly (16 Q heads, same n_kv/head_dim), so the
+            // stock decode kernel serves it; scale 1.0 like every gemma4 layer.
+            let p = &self.pools[src];
+            let n_kv = meta.n_head_kv(src);
+            let window = if b.full { 0 } else { meta.swa_window };
+            self.call(|c, s| unsafe {
+                (self
+                    .tk
+                    .tk_gemma4_attn_decode
+                    .expect("gemma4 attn kernels missing: rebuild libtalus_kernels"))(
+                    c,
+                    msc.q.dev as *const f32,
+                    p.k.dev,
+                    p.v.as_ref().expect("v pool").dev,
+                    msc.o.dev as *mut f32,
+                    self.sc.attn_scratch.dev as *mut f32,
+                    1,
+                    MTP_N_HEAD as i32,
+                    n_kv as i32,
+                    hd as i32,
+                    p.rows as i32,
+                    window,
+                    // Absolute stored count (ring-wrap-correct mask; the
+                    // kernel's X/D form needs the uncapped total).
+                    p.stored as i32,
+                    1.0,
+                    msc.mask_pos.dev as *const i32,
+                    s,
+                )
+            })?;
+
+            // O-proj → post-attn norm → residual (alpha 1: no γ folding here).
+            self.quantize(msc.o.dev as *const f32, msc.xq.dev, MTP_N_HEAD * hd, 1)?;
+            self.project(&b.o, msc.xq.dev as *const c_void, msc.aux.dev, 1)?;
+            self.rms_norm(msc.aux.dev, Some(&b.post_attention_norm), 1, MTP_HIDDEN)?;
+            self.axpy(msc.cur.dev, msc.aux.dev, 1.0, MTP_HIDDEN)?;
+
+            // GEGLU FFN: gelu-tanh on the gate product times the up product
+            // (ggml's LLM_FFN_GELU == the engine's `gelu_mul`), then down.
+            self.rms_norm_to(msc.normed.dev, msc.cur.dev, &b.ffn_norm, 1, MTP_HIDDEN)?;
+            self.quantize(msc.normed.dev as *const f32, msc.xq.dev, MTP_HIDDEN, 1)?;
+            self.project(&b.gate, msc.xq.dev as *const c_void, msc.g.dev, 1)?;
+            self.project(&b.up, msc.xq.dev as *const c_void, msc.u.dev, 1)?;
+            self.gelu_mul(msc.g.dev, msc.u.dev as *const c_void, b.ffn)?;
+            self.quantize(msc.g.dev as *const f32, msc.xq.dev, b.ffn, 1)?;
+            self.project(&b.down, msc.xq.dev as *const c_void, msc.aux2.dev, 1)?;
+            self.rms_norm(msc.aux2.dev, Some(&b.post_ffw_norm), 1, MTP_HIDDEN)?;
+            self.axpy(msc.cur.dev, msc.aux2.dev, 1.0, MTP_HIDDEN)?;
+
+            // layer_output_scale: cur += (s-1)·cur (the engine's alias trick).
+            if b.out_scale != 1.0 {
+                self.axpy(msc.cur.dev, msc.cur.dev, b.out_scale - 1.0, MTP_HIDDEN)?;
+            }
+        }
+
+        // Final norm → own head → argmax (ties to the lowest id, like the
+        // host sampler) → post_projection chains the next step's hidden.
+        self.rms_norm(msc.cur.dev, Some(&mtp.output_norm), 1, MTP_HIDDEN)?;
+        self.quantize(msc.cur.dev as *const f32, msc.xq.dev, MTP_HIDDEN, 1)?;
+        self.project(&mtp.head, msc.xq.dev as *const c_void, msc.logits.dev, 1)?;
+        let vocab = meta.n_vocab as i32;
+        self.call(|c, s| unsafe {
+            (self.tk.tk_argmax_rows)(
+                c,
+                msc.logits.dev as *const f32,
+                1,
+                vocab,
+                (msc.picks.dev as *mut i32).add(k),
+                s,
+            )
+        })?;
+        // The next step embeds THIS step's draft (reference: `batch.add(id,
+        // pos0)` with the just-drafted id) — not the round's seed token.
+        unsafe {
+            hip_d2d(
+                msc.tok.dev,
+                (msc.picks.dev as *const i32).add(k) as *const c_void,
+                4,
+            )?
+        };
+        self.project(&mtp.post_proj, msc.xq.dev as *const c_void, msc.h_in.dev, 1)?;
+        Ok(())
+    }
+
+    /// Runs the target over the verify window `[seed, drafts...]`, capturing
+    /// per-row hidden rows and device picks.  Returns the picks (one argmax
+    /// per row).  KV state is left as-written; [`Gemma4Engine::mtp_commit`]
+    /// rolls it back to the accepted prefix.
+    pub fn mtp_verify(&mut self, tokens: &[i32]) -> Result<Vec<i32>> {
+        let t = tokens.len();
+        {
+            let msc = self
+                .msc
+                .as_ref()
+                .ok_or_else(|| invalid("mtp scratch missing"))?;
+            if t < 2 || t > msc.max_rows {
+                return Err(invalid(format!(
+                    "gemma4 mtp: verify window {t} outside [2, {}]",
+                    msc.max_rows
+                )));
+            }
+        }
+        self.mtp_save_regions(t)?;
+        self.mtp_verify_base = self.n_seen;
+        self.mtp_verify_rows = t;
+        self.capture_all = true;
+        let r = self.forward(tokens, true);
+        self.capture_all = false;
+        r?;
+        let picks_dev = self
+            .msc
+            .as_ref()
+            .ok_or_else(|| invalid("mtp scratch gone"))?
+            .picks
+            .dev;
+        let mut picks = vec![0i32; t];
+        hip_d2h(by_i32_mut(&mut picks), picks_dev)?;
+        Ok(picks)
+    }
+
+    /// Per-pool physical rows a verify of `t` rows would write past the
+    /// commit point.  Only rings that actually wrap during the write can
+    /// clobber committed entries (`next + t > rows`); the rest keep their
+    /// stale tail masked by the kernels' causal/window filters.  Saved in
+    /// region-logical order (seg1 then wrapped seg2), matching `store_kv`.
+    fn mtp_save_regions(&mut self, t: usize) -> Result<()> {
+        let msc = self
+            .msc
+            .as_ref()
+            .ok_or_else(|| invalid("mtp scratch missing"))?;
+        let meta = &self.model.meta;
+        let mut off_k = 0usize;
+        let mut off_v = 0usize;
+        for (il, p) in self.pools.iter().enumerate() {
+            let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
+            if p.next + t <= p.rows {
+                continue; // no wrap: nothing committed can be clobbered
+            }
+            let seg1 = (p.rows - p.next).min(t);
+            let seg2 = t - seg1;
+            let kd = msc.save_k.dev as *mut u8;
+            let vd = msc.save_v.dev as *mut u8;
+            let kp = p.k.dev as *const u8;
+            let vp = p.v.as_ref().expect("v pool").dev as *const u8;
+            unsafe {
+                hip_d2d(
+                    kd.add(off_k) as *mut c_void,
+                    kp.add(p.next * rb) as *const c_void,
+                    seg1 * rb,
+                )?;
+                if seg2 > 0 {
+                    hip_d2d(
+                        kd.add(off_k + seg1 * rb) as *mut c_void,
+                        kp as *const c_void,
+                        seg2 * rb,
+                    )?;
+                }
+                hip_d2d(
+                    vd.add(off_v) as *mut c_void,
+                    vp.add(p.next * rb) as *const c_void,
+                    seg1 * rb,
+                )?;
+                if seg2 > 0 {
+                    hip_d2d(
+                        vd.add(off_v + seg1 * rb) as *mut c_void,
+                        vp as *const c_void,
+                        seg2 * rb,
+                    )?;
+                }
+            }
+            off_k += t * rb;
+            off_v += t * rb;
+        }
+        Ok(())
+    }
+
+    /// Commits a verify round: `accepted` drafts (plus the seed) stay; the
+    /// speculative tail is restored from the save area, every pool cursor and
+    /// `n_seen` rewind to the committed count, and the seed hidden for the
+    /// next round becomes row `accepted` of the captured hidden rows.
+    pub fn mtp_commit(&mut self, accepted: usize) -> Result<()> {
+        let meta = &self.model.meta;
+        let h = meta.n_embd;
+        let t_all = self.mtp_verify_rows;
+        let base = self.mtp_verify_base;
+        if accepted > t_all.saturating_sub(1) {
+            return Err(invalid(format!(
+                "gemma4 mtp: commit {accepted} > window {}",
+                t_all - 1
+            )));
+        }
+        // Raw pointers out of the scratch so the pool loops below can borrow
+        // freely; the save area holds, per wrapping pool, the full region
+        // [next0, next0+t_all) mod rows in logical order (seg1 then wrap).
+        let (save_k, save_v, h_all, h_row) = {
+            let m = self
+                .msc
+                .as_ref()
+                .ok_or_else(|| invalid("mtp scratch missing"))?;
+            (m.save_k.dev, m.save_v.dev, m.h_all.dev, m.h_row.dev)
+        };
+        // Restore committed rows clobbered by the speculative tail.  The
+        // wrap test mirrors `mtp_save_regions` exactly (`next0 = base % rows`).
+        let mut off_k = 0usize;
+        let mut off_v = 0usize;
+        for (il, p) in self.pools.iter().enumerate() {
+            let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
+            let next0 = base % p.rows;
+            if next0 + t_all <= p.rows {
+                continue; // never saved for this pool — offsets do not advance
+            }
+            let kp = p.k.dev as *mut u8;
+            let vp = p.v.as_ref().expect("v pool").dev as *mut u8;
+            for j in accepted + 1..t_all {
+                let phys = (next0 + j) % p.rows;
+                unsafe {
+                    hip_d2d(
+                        kp.add(phys * rb) as *mut c_void,
+                        (save_k as *mut u8).add(off_k + j * rb) as *const c_void,
+                        rb,
+                    )?;
+                    hip_d2d(
+                        vp.add(phys * rb) as *mut c_void,
+                        (save_v as *mut u8).add(off_v + j * rb) as *const c_void,
+                        rb,
+                    )?;
+                }
+            }
+            off_k += t_all * rb;
+            off_v += t_all * rb;
+        }
+        // Rewind cursors + logical count to the committed state.
+        let c = base + accepted + 1;
+        for p in self.pools.iter_mut() {
+            p.next = c % p.rows;
+            p.stored = c;
+        }
+        self.n_seen = c;
+        // Next round's seed hidden: the last committed row.
+        unsafe {
+            hip_d2d(
+                h_row,
+                (h_all as *const f32).add(accepted * h) as *const c_void,
+                h * 4,
+            )?;
+        }
+        Ok(())
     }
 
     /// Runs one already-sized chunk and returns its last-token logits;
@@ -913,48 +1298,91 @@ impl Gemma4Engine {
         // head is literally the reference: rmsnorm, gain, tied projection.
         let last_off = (t - 1) * h;
         let row = self.sc.stream.off(last_off);
-        self.rms_norm(row, Some(&self.model.output_norm), 1, h)?;
-        if emit {
-            self.quantize(row as *const f32, self.sc.xq.dev, h, 1)?;
-            self.project(
-                &self.model.token_embd,
-                self.sc.xq.dev as *const c_void,
-                self.sc.logits.dev,
-                1,
+        if self.capture_all {
+            // MTP verify window (P1): norm every row into `h_all`, project all
+            // rows through the tied head in one multi-column call, and reduce
+            // the picks on device — the host never sees the [t × vocab] block.
+            let msc = self
+                .msc
+                .as_ref()
+                .ok_or_else(|| invalid("capture_all without drafter"))?;
+            self.rms_norm_to(
+                msc.h_all.dev,
+                self.sc.stream.dev,
+                &self.model.output_norm,
+                t,
+                h,
             )?;
-            hip_d2h(by_f32_mut(&mut self.sc.logits_host), self.sc.logits.dev)?;
-            // Table deltas are pre-scaled by EMBD_SCALE; undo here — BEFORE the
-            // debug dump below, so `TALUS_GEMMA4_LOGITS_DUMP` and the stats line
-            // show exactly the sampling-scale logits (softcap is applied
-            // downstream in host sampling, `serve_softcap`).  Reading the dump
-            // without this order in mind reads √H-inflated, pre-softcap values.
-            for v in self.sc.logits_host.iter_mut() {
-                *v /= EMBD_SCALE;
+            if emit {
+                let v = self.model.meta.n_vocab;
+                self.quantize(msc.h_all.dev as *const f32, self.sc.xq.dev, h, t)?;
+                self.project(
+                    &self.model.token_embd,
+                    self.sc.xq.dev as *const c_void,
+                    msc.logits_rows.dev,
+                    t,
+                )?;
+                self.call(|c, s| unsafe {
+                    (self.tk.tk_argmax_rows)(
+                        c,
+                        msc.logits_rows.dev as *const f32,
+                        t as i32,
+                        v as i32,
+                        msc.picks.dev as *mut i32,
+                        s,
+                    )
+                })?;
             }
-            if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() {
-                let l = &self.sc.logits_host;
-                let mx = l.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
-                let mn = l.iter().fold(f32::INFINITY, |a, &v| a.min(v));
-                let am = l
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map(|(i, _)| i);
-                let mean: f64 = l.iter().map(|&v| v as f64).sum::<f64>() / l.len() as f64;
-                let nan = l.iter().any(|v| v.is_nan());
-                let mut t: Vec<(usize, f32)> = l.iter().cloned().enumerate().collect();
-                t.sort_by(|a, b| b.1.total_cmp(&a.1));
-                t.truncate(5);
-                eprintln!("gemma4-dbg: logits min {mn:+.4?} max {mx:+.4?} mean {mean:+.4?} argmax {am:?} nan {nan} top5 {t:?}");
-                if let Ok(path) = std::env::var("TALUS_GEMMA4_LOGITS_DUMP") {
-                    unsafe { hip_sys::hipDeviceSynchronize() };
-                    use std::io::Write as _;
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
-                    {
-                        let _ = f.write_all(by_f32(&self.sc.logits_host));
+        } else {
+            self.rms_norm(row, Some(&self.model.output_norm), 1, h)?;
+            // Seed source for the next MTP round: the post-norm row of the
+            // last committed token (d2d after the in-place norm — identical
+            // bits, zero perturbation of the plain path).
+            if let Some(msc) = self.msc.as_ref() {
+                hip_d2d(msc.h_row.dev, row as *const c_void, h * 4)?;
+            }
+            if emit {
+                self.quantize(row as *const f32, self.sc.xq.dev, h, 1)?;
+                self.project(
+                    &self.model.token_embd,
+                    self.sc.xq.dev as *const c_void,
+                    self.sc.logits.dev,
+                    1,
+                )?;
+                hip_d2h(by_f32_mut(&mut self.sc.logits_host), self.sc.logits.dev)?;
+                // Table deltas are pre-scaled by EMBD_SCALE; undo here — BEFORE the
+                // debug dump below, so `TALUS_GEMMA4_LOGITS_DUMP` and the stats line
+                // show exactly the sampling-scale logits (softcap is applied
+                // downstream in host sampling, `serve_softcap`).  Reading the dump
+                // without this order in mind reads √H-inflated, pre-softcap values.
+                for v in self.sc.logits_host.iter_mut() {
+                    *v /= EMBD_SCALE;
+                }
+                if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() {
+                    let l = &self.sc.logits_host;
+                    let mx = l.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
+                    let mn = l.iter().fold(f32::INFINITY, |a, &v| a.min(v));
+                    let am = l
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map(|(i, _)| i);
+                    let mean: f64 = l.iter().map(|&v| v as f64).sum::<f64>() / l.len() as f64;
+                    let nan = l.iter().any(|v| v.is_nan());
+                    let mut t: Vec<(usize, f32)> = l.iter().cloned().enumerate().collect();
+                    t.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    t.truncate(5);
+                    eprintln!("gemma4-dbg: logits min {mn:+.4?} max {mx:+.4?} mean {mean:+.4?} argmax {am:?} nan {nan} top5 {t:?}");
+                    if let Ok(path) = std::env::var("TALUS_GEMMA4_LOGITS_DUMP") {
+                        unsafe { hip_sys::hipDeviceSynchronize() };
+                        use std::io::Write as _;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                        {
+                            let _ = f.write_all(by_f32(&self.sc.logits_host));
+                        }
                     }
                 }
             }
@@ -1033,7 +1461,10 @@ impl Gemma4Engine {
         let o = self.sc.o.dev;
         let (cos_unused, _) = (0usize, 0usize);
         let _ = (cos_unused, p0);
-        let (kv_stride, filled) = (self.pools[il].rows, self.pools[il].filled());
+        // Absolute stored count: the attention kernels mask by modular row
+        // age against it and stay correct across ring wraps (the old capped
+        // `filled()` zeroed every SWA row past the first 1024-token fill).
+        let (kv_stride, filled) = (self.pools[il].rows, self.pools[il].stored);
         let (kp, vp) = (
             self.pools[il].k.dev,
             self.pools[il].v.as_ref().expect("v pool").dev,

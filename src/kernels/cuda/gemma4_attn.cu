@@ -39,15 +39,16 @@ __device__ __forceinline__ void ld8(const float* pool, int kvh, int phys, int he
 // Warp = (token, head); lanes hold an 8-wide slice of the head dim.  Two
 // passes over the (windowed) row set — scores to a fixed (m, l), then p
 // recomputed bit-identically and folded into V — matching the engine's host
-// oracle up to FP32 re-association.  Pools carry rows by logical age
-// ℓ(r) = (r - base + rows) % rows; a null `v_pool` means the pool is global
+// oracle up to FP32 re-association.  Pools mask by absolute write count and
+// modular row age X = (filled-1-r) % rows (see the decode kernel); a null
+// `v_pool` means the pool is global
 // (V ≡ K).  Block: (n_tok, n_kv, subgroup), 32·⌈G/n_sub⌉ threads; the warp
 // at slot `s = threadIdx.x/32` takes head kvh·G + s (n_sub = 1 unless G ≥ 16).
 template <int G, int NH>
 __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* __restrict__ k_pool,
                                      const float* __restrict__ v_pool, float* __restrict__ out,
                                      const int32_t* __restrict__ pos_dev, const int n_head, const int n_kv,
-                                     const int head_dim, const int rows, const int window, const int base,
+                                     const int head_dim, const int rows, const int window, const int filled,
                                      const float scale) {
     const int lane = threadIdx.x & 31;
     const int b = blockIdx.x, kvh = blockIdx.y;
@@ -75,11 +76,25 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
     }
 
     const int pos = pos_dev[b];
+    // Absolute-time ring mask.  `filled` is the ABSOLUTE stored count after
+    // this chunk's store, so physical row r holds logical time
+    // t(r) = filled-1-X with X = (filled-1-r) mod rows the row's age from the
+    // newest write; the query sits at absolute position `pos`, i.e. D =
+    // filled-1-pos writes back.  Causality is t <= pos (X >= D) and the
+    // window pos-t <= hi (X-D <= hi).  Below the first ring fill this is
+    // bitwise the old `(r-base)%rows` age mask (X = filled-1-r, D shifts with
+    // it); past the fill the modular X recovers the true times the flat age
+    // formula silently dropped — every SWA row was skipped once pos passed
+    // ~2xwindow and decode degenerated to garbage.  Unwritten rows (r >=
+    // filled) are excluded by the scan bound, which the old mask folded into
+    // `age > pos`.
+    const int D = filled - 1 - pos;
+    const int lim = filled < rows ? filled : rows;
     float m = -FLT_MAX, l = 0.f;
 
-    for (int r = 0; r < rows; ++r) {
-        const int age = (r - base + rows) % rows;
-        if (age > pos || pos - age > hi) continue;
+    for (int r = 0; r < lim; ++r) {
+        const int X = (filled - 1 - r + rows) % rows;
+        if (X < D || X - D > hi) continue;
         float s = 0.f;
 #pragma unroll
         for (int ih = 0; ih < NH; ++ih) {
@@ -111,9 +126,9 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[ih][i] = 0.f;
 
-    for (int r = 0; r < rows; ++r) {
-        const int age = (r - base + rows) % rows;
-        if (age > pos || pos - age > hi) continue;
+    for (int r = 0; r < lim; ++r) {
+        const int X = (filled - 1 - r + rows) % rows;
+        if (X < D || X - D > hi) continue;
         float s = 0.f;
 #pragma unroll
         for (int ih = 0; ih < NH; ++ih) {
@@ -159,7 +174,7 @@ __global__ void gemma4_prefill_kernel(const float* __restrict__ q, const float* 
                                       const float* __restrict__ v_pool, float* __restrict__ out,
                                       const float* __restrict__ mask, const int n_tok, const int n_head,
                                       const int n_kv, const int head_dim, const int rows, const int window,
-                                      const int base, const int age0, const float scale) {
+                                      const int filled, const int age0, const float scale) {
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
     const int tile = blockIdx.x, kvh = blockIdx.y;
@@ -172,7 +187,13 @@ __global__ void gemma4_prefill_kernel(const float* __restrict__ q, const float* 
     const int row_elems = n_kv * head_dim;
     const bool full = (v_pool == nullptr);
     const float* const vp = full ? k_pool : v_pool;
-    const int age_query = age0 + b;
+    // Absolute logical position of this query (`age0` counts absolute writes:
+    // filled - n_tok + b) and the decode kernel's ring mask in X/D form —
+    // see `gemma4_decode_kernel` for why the flat age formula fails past the
+    // first ring fill.
+    const int qpos = age0 + b;
+    const int D = filled - 1 - qpos;
+    const int lim = filled < rows ? filled : rows;
 
     float qq[NH][8];
 #pragma unroll
@@ -191,10 +212,10 @@ __global__ void gemma4_prefill_kernel(const float* __restrict__ q, const float* 
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[ih][i] = 0.f;
 
-    for (int r = 0; r < rows; ++r) {
-        const int age = (r - base + rows) % rows;
-        if (age > age_query) continue;
-        if (window > 0 && age_query - age > window) continue;
+    for (int r = 0; r < lim; ++r) {
+        const int X = (filled - 1 - r + rows) % rows;
+        if (X < D) continue;
+        if (window > 0 && X - D > window) continue;
         float s = 0.f;
 #pragma unroll
         for (int ih = 0; ih < NH; ++ih) {
@@ -284,7 +305,9 @@ void gemma4_attn_decode_step(const float* q, const void* k_pool, const void* v_p
                              float scale, const int32_t* pos_dev, void* stream) {
     (void) scratch;
     const int rows = kv_stride;
-    const int base = std::max(0, filled - rows);
+    // `filled` is the ABSOLUTE stored count (ring wraps are the kernel's X/D
+    // mask's job — see gemma4_decode_kernel); it used to arrive capped at
+    // `rows`, which zeroed the mask past the first ring fill.
     const int G = n_head / n_kv;
     const int n_sub = G >= 16 ? 1 : G;  // >16 heads in flight per warp spills
     const int threads = 32 * ((G + n_sub - 1) / n_sub);
@@ -299,26 +322,26 @@ void gemma4_attn_decode_step(const float* q, const void* k_pool, const void* v_p
         case 2:
             if (head_dim > 256)
                 gemma4_decode_kernel<2, 2><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
-                                                                     rows, window, base, scale);
+                                                                     rows, window, filled, scale);
             else
                 gemma4_decode_kernel<2, 1><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
-                                                                    rows, window, base, scale);
+                                                                    rows, window, filled, scale);
             break;
         case 8:
             if (head_dim > 256)
                 gemma4_decode_kernel<8, 2><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
-                                                                     rows, window, base, scale);
+                                                                     rows, window, filled, scale);
             else
                 gemma4_decode_kernel<8, 1><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
-                                                                    rows, window, base, scale);
+                                                                    rows, window, filled, scale);
             break;
         default:
             if (head_dim > 256)
                 gemma4_decode_kernel<16, 2><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
-                                                                      rows, window, base, scale);
+                                                                      rows, window, filled, scale);
             else
                 gemma4_decode_kernel<16, 1><<<grid, threads, 0, s>>>(q, kp, vp, out, pos_dev, n_head, n_kv, head_dim,
-                                                                     rows, window, base, scale);
+                                                                     rows, window, filled, scale);
     }
 }
 
@@ -335,7 +358,8 @@ void gemma4_attn_prefill_step(const float* q, const void* k_pool, const void* v_
     const int rows = pool_rows > 0
                          ? pool_rows
                          : ((vp && gap > 0) ? static_cast<int>(gap / (n_kv * head_dim)) : filled);
-    const int base = std::max(0, filled - rows);
+    // `filled` absolute stored count (post-store); `age0` is the first
+    // query's ABSOLUTE logical position.
     const int age0 = filled - n_tok;
     const int G = n_head / n_kv;
     const int n_sub = G >= 16 ? 1 : G;
@@ -349,28 +373,28 @@ void gemma4_attn_prefill_step(const float* q, const void* k_pool, const void* v_
         case 2:
             if (head_dim > 256)
                 gemma4_prefill_kernel<2, Q_TILE, 2><<<grid, threads, 0, s>>>(
-                    q, kp, vpv, out, mask, n_tok, n_head, n_kv, head_dim, rows, window, base, age0, scale);
+                    q, kp, vpv, out, mask, n_tok, n_head, n_kv, head_dim, rows, window, filled, age0, scale);
             else
                 gemma4_prefill_kernel<2, Q_TILE, 1><<<grid, threads, 0, s>>>(q, kp, vpv, out, mask, n_tok, n_head,
-                                                                              n_kv, head_dim, rows, window, base,
+                                                                              n_kv, head_dim, rows, window, filled,
                                                                               age0, scale);
             break;
         case 8:
             if (head_dim > 256)
                 gemma4_prefill_kernel<8, Q_TILE, 2><<<grid, threads, 0, s>>>(
-                    q, kp, vpv, out, mask, n_tok, n_head, n_kv, head_dim, rows, window, base, age0, scale);
+                    q, kp, vpv, out, mask, n_tok, n_head, n_kv, head_dim, rows, window, filled, age0, scale);
             else
                 gemma4_prefill_kernel<8, Q_TILE, 1><<<grid, threads, 0, s>>>(q, kp, vpv, out, mask, n_tok, n_head,
-                                                                              n_kv, head_dim, rows, window, base,
+                                                                              n_kv, head_dim, rows, window, filled,
                                                                               age0, scale);
             break;
         default:
             if (head_dim > 256)
                 gemma4_prefill_kernel<16, Q_TILE, 2><<<grid, threads, 0, s>>>(
-                    q, kp, vpv, out, mask, n_tok, n_head, n_kv, head_dim, rows, window, base, age0, scale);
+                    q, kp, vpv, out, mask, n_tok, n_head, n_kv, head_dim, rows, window, filled, age0, scale);
             else
                 gemma4_prefill_kernel<16, Q_TILE, 1><<<grid, threads, 0, s>>>(q, kp, vpv, out, mask, n_tok, n_head,
-                                                                               n_kv, head_dim, rows, window, base,
+                                                                               n_kv, head_dim, rows, window, filled,
                                                                                age0, scale);
     }
 }

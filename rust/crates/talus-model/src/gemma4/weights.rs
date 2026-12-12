@@ -380,7 +380,7 @@ impl Drop for Gemma4Model {
 
 // The `+1.0`-baked norm convention, checked at load: mean of `w` over a
 // healthy Gemma norm must be positive and its minimum not far negative.
-fn check_baked_norm(name: &str, w: &[f32]) -> Result<()> {
+pub(crate) fn check_baked_norm(name: &str, w: &[f32]) -> Result<()> {
     let mut mn = f32::INFINITY;
     let mut mx = f32::NEG_INFINITY;
     for &v in w {
@@ -753,7 +753,7 @@ pub fn f16_to_f32(bits: u16) -> f32 {
 
 /// Uploads one GGUF tensor to the device verbatim, resolving optional
 /// per-expert FP32 scale sidecars (e.g. `ffn_down_exps.scale`).
-fn upload_tensor(
+pub(crate) fn upload_tensor(
     file: &GgufFile,
     t: &TensorEntry,
     scale: Option<&TensorEntry>,
@@ -890,7 +890,7 @@ fn invalid(reason: impl Into<String>) -> CoreError {
 /// Uploads a host FP32 gain vector to an RAII device buffer.  The RMSNorm
 /// and fused norm+rope kernels dereference their weight arrays on the GPU,
 /// so every `*_norm` gain must be device-resident before the forward pass.
-fn upload_gains(v: &[f32]) -> Result<DevBuf> {
+pub(crate) fn upload_gains(v: &[f32]) -> Result<DevBuf> {
     let buf = DevBuf::alloc(v.len() * 4)?;
     let raw = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
     hip_write(buf.dev, raw)?;
