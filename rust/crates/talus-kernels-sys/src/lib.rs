@@ -775,6 +775,19 @@ extern "C" {
         geglu: i32,
         stream: tk_stream,
     ) -> tk_status;
+    /// Dense Q8_0 WMMA prefill projection: binary16 activation rows
+    /// [batch][k] against row-major GGUF Q8_0 weights [m][k], F32
+    /// accumulation.  k must be a multiple of 32.
+    pub fn tk_gufo_dense_gemm(
+        ctx: *mut tk_ctx,
+        w: *const c_void,
+        x_half: *const c_void,
+        out: *mut f32,
+        batch: i64,
+        m: i64,
+        k: i64,
+        stream: tk_stream,
+    ) -> tk_status;
     pub fn tk_fill_pos(
         ctx: *mut tk_ctx,
         pos_dev: *mut i32,
@@ -3083,6 +3096,16 @@ pub struct LibTalusKernels {
         i64,
         i64,
         i32,
+        tk_stream,
+    ) -> tk_status,
+    pub tk_gufo_dense_gemm: unsafe extern "C" fn(
+        *mut tk_ctx,
+        *const c_void,
+        *const c_void,
+        *mut f32,
+        i64,
+        i64,
+        i64,
         tk_stream,
     ) -> tk_status,
     pub tk_fill_pos:
@@ -5449,6 +5472,7 @@ impl LibTalusKernels {
                     tk_gufo_route_compact: load_sym(handle, "tk_gufo_route_compact")?,
                     tk_gufo_build_tiles: load_sym(handle, "tk_gufo_build_tiles")?,
                     tk_gufo_routed_gemm: load_sym(handle, "tk_gufo_routed_gemm")?,
+                    tk_gufo_dense_gemm: load_sym(handle, "tk_gufo_dense_gemm")?,
                     tk_fill_pos: load_sym(handle, "tk_fill_pos")?,
                     tk_fill_pos_dev: load_sym(handle, "tk_fill_pos_dev")?,
                     tk_argmax_advance: load_sym(handle, "tk_argmax_advance")?,
@@ -5742,6 +5766,7 @@ impl LibTalusKernels {
             tk_gufo_route_compact,
             tk_gufo_build_tiles,
             tk_gufo_routed_gemm,
+            tk_gufo_dense_gemm,
             tk_fill_pos,
             tk_fill_pos_dev,
             tk_argmax_advance,

@@ -3241,6 +3241,14 @@ tk_status tk_gufo_routed_gemm(tk_ctx* ctx, int32_t ggml_type, const void* w, con
                               const int32_t* rows_in, const int32_t* rows_out, float* out, void* out_half,
                               int64_t m, int64_t k, int32_t geglu, tk_stream stream) TK_NOEXCEPT;
 
+/* Dense Q8_0 WMMA prefill projection: binary16 activation rows [batch][k]
+ * against row-major GGUF Q8_0 weights [m][k] (34-byte blocks, per-block scale
+ * applied on the vector units), F32 accumulation.  k must be a multiple of 32;
+ * a shape the launcher rejects returns TK_ERR_INVALID_ARG so the host can keep
+ * the mmvq path. */
+tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, float* out,
+                             int64_t batch, int64_t m, int64_t k, tk_stream stream) TK_NOEXCEPT;
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

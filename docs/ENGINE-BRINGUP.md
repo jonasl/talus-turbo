@@ -2605,3 +2605,65 @@ C2: load-time packing (memory accounting first — kCompact may expand the
 reclaimable once PF_F16 is permanent, and the per-layer counts H2D should be
 async on the engine stream. These are end-to-end numbers; the apples-to-apples
 pp2k/pp32k comparison vs gufo still waits on the clean-window suite re-run.
+
+## 2026-12-11 — P7: dense WMMA prefill LANDED (+71-81% prefill; the "4x gap" was the dense path, not the experts)
+
+The P6 result (+8-17%) demanded a decomposition before any more expert work.
+Two probes (`TALUS_GEMMA4_PF_SKIP` — zeroed expert outputs, since removed —
+and `TALUS_GEMMA4_PF_PHASE`/`_RTT`, kept): at the xl probe size the routed
+GEMMs were only ~12-14% of prefill wall and the router host top-k ~4%. The
+per-phase breakdown (t=549, sync-per-boundary) put **proj 41%, shared FFN
+18%, oproj 12%** — dense projections at ~1.5 TFLOP/s — against experts 12%,
+attnk 7%, router 7%, fold 2%. `project()`'s large-t branch is column-chunked
+`tk_mmvq` (64 columns/launch, decode-kernel family); its own comment called
+out "a real WMMA dense prefill path" as the missing piece. The P6 journal's
+"remaining ~3x is packed weights" hypothesis is hereby corrected: packing
+only applies to K-quant routed gate/up (`PrefillLayoutSupports`), gufo runs
+Q8_0 dense on the unpacked `kNone` row-major path at full WMMA rate ("Q8_0
+takes none" — their tuning comment), and the dominant cost was never there.
+
+P7 wires the vendored `DenseF16Gemm` (f16 activations × row-major GGUF Q8_0,
+codes dequantized to f16 in LDS, F32 accumulation; kernel reads standard 34-
+byte blocks — verified against our zero-copy slabs) behind
+`tk_gufo_dense_gemm`, and branches the attention q/k/v/o projections and the
+shared FFN gate/up/down onto it at chunk sizes ≥ `PF_DENSE_MIN_TOK`=96 (the
+kernel's wide-tile/GeGLU batch cutoff). Binary16 activations narrow through
+P6's existing kernel into `xh`, resized `[t][Q_HEADS*512]` for the widest
+o-proj input (8192 on global layers); below the threshold — all decode, MTP
+verify, small chunks — the q8_1+mmvq path is untouched. Kill switch
+`TALUS_GEMMA4_PF_DENSE=0`. The fused `DenseF16GeGluGemm` epilogue needs an
+adjacent [gate|up] slab and waits for a profiler show-need; the separate
+products + existing gelu_mul cost one extra narrow pass.
+
+Parity: three dense shapes at model geometry (batch 64 narrow-tile q-family,
+batch 256 o-family k=4096, shared-down k=2112 — not a multiple of 256, the
+case `grouped` would reject and row-major accepts): cosine 0.99999998,
+max_abs ≤ 0.00046 vs the dequantize-matvec reference through binary16
+activation rounding.
+
+Prefill A/B (same harness/machine state; PF_DENSE=0 arm reproduces P6):
+
+| prompt chars (≈tokens) | P6 (dense off) | P7 dense on | gain |
+|---|---|---|---|
+| med (~297 ≈ 63 tok — below the 96 gate) | 571 | 567 | control: untouched ✓ |
+| long (~941 ≈ 200)  | 748  | 1289 | +72% |
+| xl   (~2551 = 549) | 975  | 1768 | +81% |
+| xxl  (~6461 ≈ 1390)| 858  | 1467 | +71% |
+
+(Note: the harness's size labels are characters; actual token counts are the
+≈ values — an earlier reading mistook them for tokens.)
+
+Quality gates (dense on): identity suite **bitwise identical to P6** on all
+five prompts — the f32-accumulated product over exact Q8_0 codes never flips
+a greedy argmax, even where P6's expert-path change diverged at char 24;
+needles HIT 200/900/1500/2500/4000 (chunked ≥1024-token prefills through the
+dense path); multi-turn recall + replay exact.
+
+Post-P7 phase split (t=549, probe-synced): experts 29%, router 15%, attnk
+15%, proj 15%, shared 10%, oproj 10%, fold 5%. The remaining distance to
+gufo's pp2k≈3330 now lives in: the routed GEMMs' `kNone` fallback (kCompact
+packing for K-quant gate/up is the known lever, ~+8.6 GiB), the per-layer
+router D2H + host top-k (device router / graph capture removes the syncs),
+and launch overhead inside attnk/proj. End-to-end suite numbers (pp2k/pp32k
+vs the 3331/2482 targets) still wait on the clean-window re-run; canaries
+will certify it.

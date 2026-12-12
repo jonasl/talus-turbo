@@ -304,6 +304,87 @@ int main() {
         return 1;
     }
 
+    // ---- dense Q8_0 WMMA parity (the P7 prefill dense path) ----
+    // The engine's attention and shared-FFN projections are Q8_0 at these
+    // shapes: q/k/v (k=h=2816, m=n_q up to 8192), o (k=n_q, m=h), shared
+    // gate/up (m=f_shared=2112) and down (k=2112, m=h).  Reference: exact
+    // dequantized weights against the binary16-rounded activations — the
+    // kernel's only roundings are the activation narrowing and F32
+    // accumulation order.
+    struct DenseCase {
+        const char* name;
+        int batch, m, k;
+    };
+    const DenseCase dense_cases[] = {
+        {"q-proj narrow-batch", 64, 4096, H},      // below the 96-token wide-tile cutoff
+        {"o-proj wide-batch", 256, H, 4096},       // SWA o shape: k=n_q=4096
+        {"shared-down k=2112", 128, H, 2112},      // k not a multiple of 256
+    };
+    for (const DenseCase& c : dense_cases) {
+        const size_t row_bytes = (size_t)(c.k / 32) * sizeof(block_q8_0);
+        std::vector<uint8_t> wq((size_t)c.m * row_bytes, 0);
+        std::vector<float> deqw((size_t)c.m * c.k), x((size_t)c.batch * c.k);
+        {
+            std::vector<float> src(c.k);
+            std::vector<block_q8_0> blocks(c.k / 32);
+            for (int r = 0; r < c.m; ++r) {
+                for (float& v : src) v = wdist(rng);
+                quantize_row_q8_0_ref(src.data(), blocks.data(), c.k);
+                std::memcpy(&wq[(size_t)r * row_bytes], blocks.data(), row_bytes);
+            }
+        }
+        {
+            std::vector<block_q8_0> blocks(c.k / 32);
+            for (int r = 0; r < c.m; ++r) {
+                std::memcpy(blocks.data(), &wq[(size_t)r * row_bytes], row_bytes);
+                dequantize_row_q8_0(blocks.data(), &deqw[(size_t)r * c.k], c.k);
+            }
+        }
+        for (float& v : x) v = xdist(rng);
+
+        void* w_dev = dalloc(wq.size());
+        void* x_dev2 = dalloc(x.size() * sizeof(float));
+        void* xh_dev2 = dalloc(x.size() * 2);
+        void* out_dev = dalloc((size_t)c.batch * c.m * sizeof(float));
+        HIP_CHECK(hipMemcpy(w_dev, wq.data(), wq.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(x_dev2, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
+
+        tk_status st2 = tk_gufo_narrow(nullptr, static_cast<const float*>(x_dev2), xh_dev2,
+                                       (int64_t)x.size(), nullptr);
+        if (st2 != TK_OK) { std::fprintf(stderr, "dense narrow: %d\n", st2); return 1; }
+        st2 = tk_gufo_dense_gemm(nullptr, w_dev, xh_dev2, static_cast<float*>(out_dev), c.batch, c.m, c.k,
+                                 nullptr);
+        if (st2 != TK_OK) { std::fprintf(stderr, "dense gemm (%s): %d\n", c.name, st2); return 1; }
+
+        std::vector<float> got((size_t)c.batch * c.m);
+        HIP_CHECK(hipMemcpy(got.data(), out_dev, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+        double gg = 0, kk2 = 0, xx = 0, dmax = 0;
+        for (int b = 0; b < c.batch; ++b) {
+            for (int r = 0; r < c.m; ++r) {
+                const float* wr = &deqw[(size_t)r * c.k];
+                const float* xr = &x[(size_t)b * c.k];
+                float sum = 0.0F;
+                for (int i = 0; i < c.k; ++i) sum += wr[i] * half_round(xr[i]);
+                const float g = got[(size_t)b * c.m + r];
+                gg += (double)g * sum;
+                kk2 += (double)g * g;
+                xx += (double)sum * sum;
+                dmax = std::max(dmax, (double)std::fabs(g - sum));
+            }
+        }
+        const double cos_d = gg / std::sqrt(kk2 * xx);
+        std::printf("dense %s (batch=%d m=%d k=%d): cosine %.8f  max_abs %.5f\n", c.name, c.batch, c.m, c.k,
+                    cos_d, dmax);
+        if (cos_d < 0.9999 || dmax > 0.05) {
+            std::fprintf(stderr, "dense parity FAILED (%s)\n", c.name);
+            return 1;
+        }
+        hipFree(w_dev);
+        hipFree(x_dev2);
+        hipFree(xh_dev2);
+        hipFree(out_dev);
+    }
+
     std::printf("gufo_routed_parity: PASS\n");
     return 0;
 }

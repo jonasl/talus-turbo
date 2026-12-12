@@ -34,7 +34,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use talus_core_api::{CoreError, Result};
+use talus_core_api::{CoreError, QuantType, Result};
 use talus_kernels::{quant_type_to_tk, FfiConfig, FfiKernelBackend};
 use talus_kernels_sys::*;
 
@@ -60,6 +60,11 @@ pub const K_MMQ_MIN_TOK: usize = 65;
 /// per-token `tk_mmvq_ids` chain is cheaper (and decode, t=1, always stays
 /// there so its bits never move).
 const GROUP_MIN_TOK: usize = 16;
+/// P7 dense WMMA prefill (vendored gufo Q8_0 F16 GEMM) kicks in from this
+/// chunk size up — the kernel's wide-tile cutoff, and gufo's fused-GeGLU
+/// minimum batch.  Below it the column-chunked `tk_mmvq` path stays (and
+/// decode never moves).
+const PF_DENSE_MIN_TOK: usize = 96;
 
 #[inline]
 fn invalid(reason: impl Into<std::string::String>) -> CoreError {
@@ -302,8 +307,10 @@ struct Scratch {
     /// (u32), the routing packet `[pad_bounds ne+1 | cursors ne | rows_token
     /// cap | rows_slot cap]` (i32, `cap = t*K_TOP_K + 15*ne` — the 16-padded
     /// bucket bound), two `(t*K_TOP_K + 15*ne)/112 + ne`-entry tile maps,
-    /// binary16 activations `[t][h]`, and the fused-GeGLU gate/up halves
-    /// `[t*K_TOP_K][f]` in natural slot order.
+    /// binary16 activations, and the fused-GeGLU gate/up halves
+    /// `[t*K_TOP_K][f]` in natural slot order.  `xh` carries P7's dense
+    /// projections too, so it spans the widest activation the engine narrows:
+    /// `[t][Q_HEADS*512]` (the global layers' o-proj input width).
     pf_counts: DevBuf,
     pf_route: DevBuf,
     pf_tiles: DevBuf,
@@ -984,7 +991,7 @@ impl Gemma4Engine {
             pf_counts: DevBuf::alloc(ne * 4)?,
             pf_route: DevBuf::alloc((2 * ne + 1 + 2 * (t * e + 15 * ne)) * 4)?,
             pf_tiles: DevBuf::alloc(2 * ((t * e + 15 * ne) / 112 + ne) * 4)?,
-            xh: DevBuf::alloc(t * h * 2)?,
+            xh: DevBuf::alloc(t * Q_HEADS * 512 * 2)?,
             gu_half: DevBuf::alloc(t * e * f * 2)?,
             eo: DevBuf::alloc(row(t * e * h))?,
             eo_host: vec![0f32; t * e * h],
@@ -1138,6 +1145,47 @@ impl Gemma4Engine {
             }
             Ok(())
         }
+    }
+
+    /// P7: dense WMMA prefill gate — kill switch, chunk-size threshold, and
+    /// the vendored Q8_0 F16 GEMM's eligibility (row-major GGUF Q8_0, k a
+    /// multiple of its 32-value block).
+    fn pf_dense_ok(&self, w: &DevTensor, t: usize) -> bool {
+        std::env::var_os("TALUS_GEMMA4_PF_DENSE").is_none_or(|v| v != "0")
+            && t >= PF_DENSE_MIN_TOK
+            && w.qtype == QuantType::Q8_0
+            && w.n_in % 32 == 0
+    }
+
+    /// P7: fp32 -> binary16 narrowing into the shared `xh` scratch (the same
+    /// kernel P6's expert path narrows activations with).
+    fn narrow_to(&self, dst: *mut c_void, src: *const f32, count: usize) -> Result<()> {
+        self.call(|c, s| unsafe { (self.tk.tk_gufo_narrow)(c, src, dst, count as i64, s) })
+    }
+
+    /// P7: dense projection on the vendored Q8_0 F16 WMMA GEMM — binary16
+    /// activation rows (`xh`, `[n_tok][w.n_in]`) against the row-major Q8_0
+    /// slab, F32 out.  Tensor-core rate at prefill chunk sizes; `project`'s
+    /// column-chunked mmvq stays for decode and small chunks.
+    fn project_f16(
+        &self,
+        w: &DevTensor,
+        xh: *const c_void,
+        y: *mut c_void,
+        n_tok: usize,
+    ) -> Result<()> {
+        self.call(|c, s| unsafe {
+            (self.tk.tk_gufo_dense_gemm)(
+                c,
+                w.dev,
+                xh,
+                y as *mut f32,
+                n_tok as i64,
+                w.n_out as i64,
+                w.n_in as i64,
+                s,
+            )
+        })
     }
 
     fn head_norm_rope(
@@ -1454,6 +1502,8 @@ impl Gemma4Engine {
         // Raw pointer: subsequent `&mut self` calls (store_kv, host_attn)
         // must not collide with a borrow of `self.model.layers[il]`.
         let layer: *const Gemma4Layer = &self.model.layers[il];
+        let ph_probe = std::env::var_os("TALUS_GEMMA4_PF_PHASE").is_some();
+        let t_proj0 = std::time::Instant::now();
 
         let normed = self.sc.normed.dev;
         self.rms_norm_to(
@@ -1464,17 +1514,39 @@ impl Gemma4Engine {
             h,
         )?;
         let xq = self.sc.xq.dev;
-        self.quantize(normed as *const f32, xq, h, t)?;
+        // P7: at prefill chunk sizes the QKV projections run on the vendored
+        // Q8_0 F16 WMMA GEMM over binary16 activations (`xh`); below the
+        // threshold (or for a non-Q8_0 weight) the q8_1 + column-chunked
+        // mmvq path stays.  The phase flag ANDs every weight this branch
+        // uses, so the narrow/quantize choice below is always consistent.
+        let wq = unsafe { &(*layer).attn_q };
+        let wk = unsafe { &(*layer).attn_k };
+        let wv = if full {
+            None
+        } else {
+            Some(unsafe { (*layer).attn_v.as_ref() }.ok_or_else(|| invalid("swa w/o attn_v"))?)
+        };
+        let dense_head = self.pf_dense_ok(wq, t)
+            && self.pf_dense_ok(wk, t)
+            && wv.is_none_or(|wv| self.pf_dense_ok(wv, t));
+        if dense_head {
+            self.narrow_to(self.sc.xh.dev, normed as *const f32, t * h)?;
+        } else {
+            self.quantize(normed as *const f32, xq, h, t)?;
+        }
         let (q, k, v) = (self.sc.q.dev, self.sc.k.dev, self.sc.v.dev);
-        self.project(unsafe { &(*layer).attn_q }, xq as *const c_void, q, t)?;
-        self.project(unsafe { &(*layer).attn_k }, xq as *const c_void, k, t)?;
-        if !full {
-            self.project(
-                unsafe { (*layer).attn_v.as_ref() }.ok_or_else(|| invalid("swa w/o attn_v"))?,
-                xq as *const c_void,
-                v,
-                t,
-            )?;
+        if dense_head {
+            self.project_f16(wq, self.sc.xh.dev as *const c_void, q, t)?;
+            self.project_f16(wk, self.sc.xh.dev as *const c_void, k, t)?;
+            if let Some(wv) = wv {
+                self.project_f16(wv, self.sc.xh.dev as *const c_void, v, t)?;
+            }
+        } else {
+            self.project(wq, xq as *const c_void, q, t)?;
+            self.project(wk, xq as *const c_void, k, t)?;
+            if let Some(wv) = wv {
+                self.project(wv, xq as *const c_void, v, t)?;
+            }
         }
 
         if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
@@ -1542,6 +1614,14 @@ impl Gemma4Engine {
                     .fold(0f32, |a, v| a.max(v))
             );
         }
+        if ph_probe {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            eprintln!(
+                "gemma4-phase il {il} t {t} proj {:.3}",
+                t_proj0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let t_attnk0 = std::time::Instant::now();
         if self.host_attn {
             self.host_attn(il, t, o)?;
         } else if t <= K_MMVQ_MAX {
@@ -1596,6 +1676,14 @@ impl Gemma4Engine {
                 )
             })?;
         }
+        if ph_probe {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            eprintln!(
+                "gemma4-phase il {il} t {t} attnk {:.3}",
+                t_attnk0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let t_oproj0 = std::time::Instant::now();
 
         if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
             unsafe { hip_sys::hipDeviceSynchronize() };
@@ -1614,15 +1702,17 @@ impl Gemma4Engine {
         // The O-projection input has n_q(il) columns (up to 8192), far wider
         // than the hidden-width scratch; quantize it into the wide region
         // reserved at the tail of `xq` so rows never overrun neighbours.
-        let oq = self.sc.xq.off((q8_1_bytes(h, t) + q8_1_bytes(2112, t)) / 4);
-        self.quantize(o as *const f32, oq, meta.n_q(il), t)?;
-
-        self.project(
-            unsafe { &(*layer).attn_output },
-            oq as *const c_void,
-            self.sc.aux.dev,
-            t,
-        )?;
+        let wo = unsafe { &(*layer).attn_output };
+        if self.pf_dense_ok(wo, t) {
+            // P7: narrow [t][n_q] to binary16 (xh spans the widest n_q) and
+            // run the F16 WMMA product instead of the chunked mmvq path.
+            self.narrow_to(self.sc.xh.dev, o as *const f32, t * meta.n_q(il))?;
+            self.project_f16(wo, self.sc.xh.dev as *const c_void, self.sc.aux.dev, t)?;
+        } else {
+            let oq = self.sc.xq.off((q8_1_bytes(h, t) + q8_1_bytes(2112, t)) / 4);
+            self.quantize(o as *const f32, oq, meta.n_q(il), t)?;
+            self.project(wo, oq as *const c_void, self.sc.aux.dev, t)?;
+        }
         if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let an = f32s(self.sc.aux.dev as *const c_void, t * h);
@@ -1701,6 +1791,13 @@ impl Gemma4Engine {
                 &row1[(t - 1) * h..((t - 1) * h + 4).min(row1.len())]
             );
         }
+        if ph_probe {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            eprintln!(
+                "gemma4-phase il {il} t {t} oproj {:.3}",
+                t_oproj0.elapsed().as_secs_f64() * 1e3
+            );
+        }
         Ok(())
     }
 
@@ -1758,24 +1855,49 @@ impl Gemma4Engine {
         let layer: *const Gemma4Layer = &self.model.layers[il];
         let down_scale = unsafe { (*layer).exp_down.expert_scale.clone() };
         let xq = self.sc.xq.dev;
+        let ph_probe = std::env::var_os("TALUS_GEMMA4_PF_PHASE").is_some();
+        let t_sh0 = std::time::Instant::now();
 
         // Shared dense expert: h1 = rmsnorm₁(down(silu(gate)·up)).
         let n = self.sc.normed.dev;
         self.rms_norm_to(n, self.sc.stream.dev, unsafe { &(*layer).ffn_norm }, t, h)?;
-        self.quantize(n as *const f32, xq, h, t)?;
+        let wg = unsafe { &(*layer).sh_gate };
+        let wu = unsafe { &(*layer).sh_up };
+        let wd = unsafe { &(*layer).sh_down };
+        // P7: same dense WMMA path as the attention projections — the GeGLU
+        // product is re-narrowed for the down projection (its gate/up inputs
+        // in `xh` are dead by then; stream order makes the reuse safe).
+        let dense_sh =
+            self.pf_dense_ok(wg, t) && self.pf_dense_ok(wu, t) && self.pf_dense_ok(wd, t);
+        if dense_sh {
+            self.narrow_to(self.sc.xh.dev, n as *const f32, t * h)?;
+        } else {
+            self.quantize(n as *const f32, xq, h, t)?;
+        }
         let g = self.sc.aux.dev;
         let u = self.sc.aux2.dev;
-        self.project(unsafe { &(*layer).sh_gate }, xq as *const c_void, g, t)?;
-        self.project(
-            unsafe { &(*layer).sh_up },
-            xq as *const c_void,
-            self.sc.eo.dev,
-            t,
-        )?;
-        self.gelu_mul(g, self.sc.eo.dev as *const c_void, t * meta.n_ffn_shared)?;
-        self.quantize(g as *const f32, xq, meta.n_ffn_shared, t)?;
-        self.project(unsafe { &(*layer).sh_down }, xq as *const c_void, u, t)?;
+        if dense_sh {
+            self.project_f16(wg, self.sc.xh.dev as *const c_void, g, t)?;
+            self.project_f16(wu, self.sc.xh.dev as *const c_void, self.sc.eo.dev, t)?;
+            self.gelu_mul(g, self.sc.eo.dev as *const c_void, t * meta.n_ffn_shared)?;
+            self.narrow_to(self.sc.xh.dev, g as *const f32, t * meta.n_ffn_shared)?;
+            self.project_f16(wd, self.sc.xh.dev as *const c_void, u, t)?;
+        } else {
+            self.project(wg, xq as *const c_void, g, t)?;
+            self.project(wu, xq as *const c_void, self.sc.eo.dev, t)?;
+            self.gelu_mul(g, self.sc.eo.dev as *const c_void, t * meta.n_ffn_shared)?;
+            self.quantize(g as *const f32, xq, meta.n_ffn_shared, t)?;
+            self.project(wd, xq as *const c_void, u, t)?;
+        }
         self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm_1 }), t, h)?; // u = h1
+        if ph_probe {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            eprintln!(
+                "gemma4-phase il {il} t {t} shared {:.3}",
+                t_sh0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let t_router0 = std::time::Instant::now();
         if let Ok(path) = std::env::var("TALUS_GEMMA4_H1_DUMP") {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let row0 = f32s(u as *const c_void, h);
@@ -1853,7 +1975,22 @@ impl Gemma4Engine {
                 let _ = f.write_all(by_f32(&self.sc.router_host[..t * ne]));
             }
         }
+        let rt_t0 = std::time::Instant::now();
         self.route_topk(t);
+        if std::env::var_os("TALUS_GEMMA4_PF_RTT").is_some() {
+            eprintln!(
+                "gemma4-rtt il {il} t {t} route_ms {:.3}",
+                rt_t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if ph_probe {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            eprintln!(
+                "gemma4-phase il {il} t {t} router {:.3}",
+                t_router0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let t_exp0 = std::time::Instant::now();
         if let Ok(path) = std::env::var("TALUS_GEMMA4_EIN_DUMP") {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let all = f32s(self.sc.ein.dev as *const c_void, t * h);
@@ -1889,6 +2026,14 @@ impl Gemma4Engine {
         } else {
             self.experts_pertoken(il, t)?;
         }
+        if ph_probe {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            eprintln!(
+                "gemma4-phase il {il} t {t} experts {:.3}",
+                t_exp0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let t_fold0 = std::time::Instant::now();
 
         // Host fold Σ wₑ·gainₑ·eoₑ → routed rows → h₂ = rmsnorm₂(routed);
         // then x += γ·rmsnorm(h1 + h₂, post_ffw_norm).
@@ -2019,6 +2164,13 @@ impl Gemma4Engine {
         self.axpy(u, rbuf, 1.0, t * h)?; // u = h1 + h2
         self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm }), t, h)?;
         self.axpy(self.sc.stream.dev, u, gamma, t * h)?;
+        if ph_probe {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            eprintln!(
+                "gemma4-phase il {il} t {t} fold {:.3}",
+                t_fold0.elapsed().as_secs_f64() * 1e3
+            );
+        }
         Ok(())
     }
 

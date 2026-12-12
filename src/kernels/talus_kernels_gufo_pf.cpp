@@ -122,4 +122,20 @@ tk_status tk_gufo_routed_gemm(tk_ctx* ctx, int32_t ggml_type, const void* w, con
     TK_TRY_END(ctx)
 }
 
+tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, float* out,
+                             int64_t batch, int64_t m, int64_t k, tk_stream stream) TK_NOEXCEPT {
+    if (w == nullptr || x_half == nullptr || out == nullptr || batch <= 0 || m <= 0 || k <= 0 ||
+        k % 32 != 0) {
+        return tk_null_err(ctx, "tk_gufo_dense_gemm: null pointer or invalid dimensions");
+    }
+    TK_TRY_BEGIN
+    const bool ok = DenseF16Gemm(w, static_cast<const __half*>(x_half), out,
+                                 static_cast<std::size_t>(batch), static_cast<std::size_t>(m),
+                                 static_cast<std::size_t>(k),
+                                 static_cast<hipStream_t>(tk_effective_stream(stream)),
+                                 DenseF16Plan::kAuto, false);
+    return ok ? TK_OK : tk_arg_err(ctx, "tk_gufo_dense_gemm: launcher rejected the shape");
+    TK_TRY_END(ctx)
+}
+
 }  // extern "C"
