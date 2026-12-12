@@ -207,7 +207,6 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
     let cap = engine.meta().logit_softcap;
     let ctx = engine.opts().max_ctx;
     let chunk = engine.opts().chunk;
-    let mut samp = default_samp();
     let mut rng = Mt19937_64::new(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -260,7 +259,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
         // (greedy), so a sticky `samp` let one sampled chat request poison
         // every following greedy one — they decoded sampled with MTP
         // speculation disabled.  Missing keys now mean the release defaults.
-        samp = default_samp();
+        let mut samp = default_samp();
         let mut think_budget = -1i64;
         let mut prompt: Vec<i32> = Vec::new();
         let mut keys_ok = true;
