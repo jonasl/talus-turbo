@@ -540,7 +540,7 @@ Shipped arguments:
 --model gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf --max-context 8192 --eos-ids 106,1
 ```
 
-No environment variables are needed. `TALUS_GEMMA4_HOST_ATTN=1` swaps in a slow reference attention for forensics; the oracle dump hooks (`TALUS_GEMMA4_STREAM_DUMP`/`_LOGITS_DUMP`/`_AUX_DUMP`) are documented in `docs/ENGINE-BRINGUP.md`. The expert-path switches `TALUS_GEMMA4_MOE_GROUPED=0` (per-token experts instead of grouped prefill) and `TALUS_GEMMA4_MOE_COMBINE=0` (host-side routed fold instead of the device combine) restore the older numerical paths for A/B forensics.
+No environment variables are needed. `TALUS_GEMMA4_HOST_ATTN=1` swaps in a slow reference attention for forensics; the oracle dump hooks (`TALUS_GEMMA4_STREAM_DUMP`/`_LOGITS_DUMP`/`_AUX_DUMP`) are documented in `docs/ENGINE-BRINGUP.md`. The expert-path switches `TALUS_GEMMA4_MOE_GROUPED=0` (per-token experts instead of grouped prefill) and `TALUS_GEMMA4_MOE_COMBINE=0` (host-side routed fold instead of the device combine) restore the older numerical paths for A/B forensics. `TALUS_GEMMA4_MTP_ADAPT=0` pins the MTP draft chain to the fixed configured budget (default: adaptive EMA depth plus a speedup-ratio pause policy); `TALUS_GEMMA4_MTP_PAUSE_COST` overrides the pause policy's per-draft step cost (default `0.19`, calibrated for gemma4 spec rounds). Both only schedule decoding — greedy output is invariant to them.
 
 ## Pinned model files
 

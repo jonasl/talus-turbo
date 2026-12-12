@@ -2487,3 +2487,55 @@ Landing bug worth remembering: the first wrapper omitted `return TK_OK;`
 before `TK_TRY_END(ctx)` (that macro is only the catch block), so the FFI
 function fell off its end — UB that presented as instant EOS on every
 prompt. Every tk_ wrapper must return explicitly inside the try block.
+
+## 2026-12-12 — P5: adaptive MTP draft scheduling (neutral on probes; pathology insurance), and the suite-contention lesson
+
+Wired the shared `talus-spec` controllers into the gemma4 serve loop
+(`serve.rs`, per-request state): `DraftLen` steps the chain depth 1..=budget
+on an EMA of round acceptance (exact q36 thresholds), and
+`AdaptivePausePolicy` halts device drafting with exponential backoff through
+pathological stretches. Acceptance-only: greedy output is invariant to D by
+construction. Kill switch `TALUS_GEMMA4_MTP_ADAPT=0` restores the fixed
+budget exactly; `TALUS_GEMMA4_MTP_PAUSE_COST` overrides the cost model.
+
+Two calibration lessons from the first landing, both measured not guessed:
+
+1. The crate-default pause economics are wrong for this engine. Default
+   metric `Combined` also pauses on `ema_accepted < 1.2` — i.e. below ~30%
+   acceptance at D=4 — and with the doubling backoff it collapsed ~75% of
+   decode steps to plain through *healthy* 60%+ acceptance stretches (first
+   A/B: 35.8 vs 44.6 tok/s fixed, telemetry showing 91 paused steps on a
+   per-pos [84/71/61/65] request). Fixed by pinning the metric to
+   `SpeedupRatio` with a gemma4-calibrated cost: a D=4 round + verify
+   measures ~1.7 plain-decode-step equivalents (contended wall times, 67 ms
+   round vs 38 ms step → c ≈ 0.19), not the crate default's ~2.5.
+2. Raising the draft cap does not transfer from gufo. `--mtp 8` with the
+   adaptive floor measured *worse* (40.1 vs 44.7 tok/s): per-position
+   acceptance collapses past 4 ([75/62/46/33/**16/7/5/2**%]) while every
+   draft still costs a step and the verify widens. Budget stays 4.
+
+A/B (same binary, contended window — absolute tok/s not comparable to the
+clean-window P1 table): high-acceptance probe 44.7 vs 44.6 fixed (parity,
+pauses now sane: 1×8 steps); g4bench rows short/med/long +2-3%, xl/xxl/maxish
+tied. The P1 −28% EOS-short regression did NOT flip: those requests run a
+single round (mean_d never moves) and the xxl round cost is verify+head
+dominated (~60% of draft traffic is the 268M-param head), so D-scheduling has
+nothing to reclaim — the levers there are the DVOC subset head or cheaper
+rounds, not shorter chains. P5 lands as pathology insurance plus a small
+short-answer edge, verified identity-safe: both arms bitwise identical to the
+pre-P5 binary on the 5-prompt greedy suite, needles HIT 200-4000.
+
+Suite lesson (affects all future baselines): this box's production qwen4
+server was actively serving during the first `bench/run_suite.py` baseline —
+chat decode measured 18.5 tok/s against a 45 clean-window expectation, and
+the gufo reference (run 36 min earlier on this box) had caught a quiet
+window. Two fixes landed with this: (a) `run_suite.py` now brackets every
+phase with a fixed canary decode probe recorded in summary.json/md, so a
+results dir self-reports contention; (b) the test server config for suite
+runs moves to `--max-context 40960` (`/tmp/opencode/gemma4-suite-ctx40k.json`)
+because the 32K depth cells 400'd against the old 8192 cap and killed the
+whole pp/tg/c_warm block (gufo's reference ran prompts that size). Clean
+baseline re-run pending a quiet window; canaries will certify it. The
+structural parallel numbers from the contended run stand as evidence for the
+roadmap item regardless: x8 agg 17.1 tok/s vs gufo's 136 (our server is
+single-sequence; TTFT p95 101 s at x8 is pure queueing).

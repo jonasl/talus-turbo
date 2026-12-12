@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use talus_core_api::Result;
+use talus_spec::adraft::DraftLen;
+use talus_spec::pause::AdaptivePausePolicy;
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
 
 use crate::gemma4::engine::{Gemma4Engine, Gemma4Options, MAX_CHUNK};
@@ -366,6 +368,42 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             let mut pos_acc = [0u64; 16];
             let mut n_rounds = 0u64;
             let mut max_d = 0usize;
+            // P5: adaptive draft scheduling (shared talus-spec controllers,
+            // acceptance-only — greedy output is invariant to D).  `DraftLen`
+            // steps the chain depth on an EMA of the round acceptance rate
+            // (fixes the short-answer regime where a fixed D=4 pays verify +
+            // 4 draft steps for ~0 accepts); `AdaptivePausePolicy` halts
+            // device drafting entirely with exponential backoff through
+            // pathological stretches.  Per-request state; TALUS_GEMMA4_-
+            // MTP_ADAPT=0 restores the fixed budget exactly.
+            let adapt = std::env::var("TALUS_GEMMA4_MTP_ADAPT")
+                .map(|v| v != "0")
+                .unwrap_or(true);
+            let mtp_budget = engine.mtp_draft_budget();
+            let mut dlen = DraftLen::new();
+            dlen.init(mtp_budget as i32, adapt);
+            // Pause-policy draft cost, calibrated for gemma4's spec rounds: a
+            // D=4 round + verify measures ~1.7 plain-decode step equivalents
+            // (MTP drafter blocks are cheap next to the 26B weight pass), so
+            // the crate default of 0.40 (~2.5 equiv) paused through healthy
+            // 60%+ acceptance stretches and cost ~20% throughput.  Measured
+            // from contended wall times (67 ms round vs 38 ms step at D=4):
+            // c ~= (67/38 - 1)/4 ~= 0.19.  TALUS_GEMMA4_MTP_PAUSE_COST
+            // overrides; the value only gates scheduling, never output.
+            let pause_cost: f32 = std::env::var("TALUS_GEMMA4_MTP_PAUSE_COST")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.19);
+            // SpeedupRatio metric only: the crate default Combined also pauses
+            // on `ema_accepted < 1.2` (accepted tokens/round), i.e. <30%
+            // acceptance at D=4 — which fired through healthy stretches and,
+            // with the doubling backoff, collapsed ~1/3 of steps to plain
+            // decode even when the round speedup was >1.5.  At cost 0.19 the
+            // speedup arm pauses below ~28% acceptance, a true pathology line.
+            let mut pause = AdaptivePausePolicy::new(talus_spec::pause::DEFAULT_PAUSE_RATIO)
+                .with_max_draft(mtp_budget as u32)
+                .with_cost_per_draft(pause_cost)
+                .with_metric(talus_spec::pause::AdaptivePauseMetric::SpeedupRatio);
             // A round's corrected/bonus token: already "sampled" (verified
             // against the target), so the next iteration consumes it instead
             // of sampling stale logits.
@@ -393,8 +431,17 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                 if gen >= max_new {
                     break;
                 }
-                let d = if spec { engine.mtp_draft_budget() } else { 0 };
+                let d = if spec && !(adapt && pause.is_paused()) {
+                    dlen.choose().max(0) as usize
+                } else {
+                    0
+                };
                 if d == 0 {
+                    // While paused, plain decode steps advance the cooldown
+                    // (the policy counts decode steps, not spec rounds).
+                    if adapt && pause.is_paused() {
+                        let _ = pause.observe_round(0, 0);
+                    }
                     let mut l = engine.decode(next)?;
                     serve_softcap(&mut l, cap);
                     logits = l;
@@ -438,6 +485,12 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                 n_rounds += 1;
                 max_d = max_d.max(d);
                 n_accepted += acc as u64;
+                if adapt {
+                    // Raw match count `a` (pre-EOS/budget truncation): the
+                    // drafter-quality signal both controllers should see.
+                    dlen.observe(d as i32, a as i32);
+                    let _ = pause.observe_round(d as u32, a as u32);
+                }
                 if eos_at.is_some() {
                     finish = "eos";
                     break;
@@ -463,6 +516,14 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                      rounds {n_rounds} per-pos [{}]",
                     per_pos.join(" ")
                 );
+                if adapt {
+                    eprintln!(
+                        "gemma4 mtp: adapt mean_d={:.2} pauses={} paused_rounds={}",
+                        dlen.mean_draft_len(),
+                        pause.pause_count,
+                        pause.paused_rounds
+                    );
+                }
             }
             if finish == "stop" && gen >= max_new {
                 finish = "length";
