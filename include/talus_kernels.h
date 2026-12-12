@@ -3225,19 +3225,21 @@ uint64_t fnp_qsa_tile_scratch_bytes_c(
  * 8 (Q8_0) or 7 (Q5_1); a shape the launcher rejects returns
  * TK_ERR_INVALID_ARG so the host falls back to the MMQ path. */
 
-tk_status tk_gufo_narrow(const float* x, void* out_half, int64_t count, tk_stream stream) TK_NOEXCEPT;
+tk_status tk_gufo_narrow(tk_ctx* ctx, const float* x, void* out_half, int64_t count, tk_stream stream) TK_NOEXCEPT;
 
-tk_status tk_gufo_route_compact(const int32_t* ids_dev, const uint32_t* counts_dev, int32_t* pad_bounds,
-                                int32_t* cursors, int32_t* rows_token, int32_t* rows_slot, int32_t n_tokens,
-                                int32_t k_per_token, int32_t n_experts, tk_stream stream) TK_NOEXCEPT;
+tk_status tk_gufo_route_compact(tk_ctx* ctx, const int32_t* ids_dev, const uint32_t* counts_dev,
+                                int32_t* pad_bounds, int32_t* cursors, int32_t* rows_token, int32_t* rows_slot,
+                                int32_t n_tokens, int32_t k_per_token, int32_t n_experts,
+                                tk_stream stream) TK_NOEXCEPT;
 
-tk_status tk_gufo_build_tiles(const uint32_t* counts_dev, int32_t n_experts, int32_t tile_rows, int32_t capacity,
-                              int32_t* tiles_a, int32_t* tiles_b, tk_stream stream) TK_NOEXCEPT;
+tk_status tk_gufo_build_tiles(tk_ctx* ctx, const uint32_t* counts_dev, int32_t n_experts, int32_t tile_rows,
+                              int32_t capacity, int32_t* tiles_a, int32_t* tiles_b,
+                              tk_stream stream) TK_NOEXCEPT;
 
-tk_status tk_gufo_routed_gemm(int32_t ggml_type, const void* w, const void* x_half, const int32_t* tiles,
-                              int32_t n_tiles, const int32_t* pad_bounds, const int32_t* rows_in,
-                              const int32_t* rows_out, float* out, void* out_half, int64_t m, int64_t k,
-                              int32_t geglu, tk_stream stream) TK_NOEXCEPT;
+tk_status tk_gufo_routed_gemm(tk_ctx* ctx, int32_t ggml_type, const void* w, const void* x_half,
+                              const int32_t* tiles, int32_t n_tiles, const int32_t* pad_bounds,
+                              const int32_t* rows_in, const int32_t* rows_out, float* out, void* out_half,
+                              int64_t m, int64_t k, int32_t geglu, tk_stream stream) TK_NOEXCEPT;
 
 #ifdef __cplusplus
 } /* extern "C" */

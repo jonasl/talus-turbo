@@ -2539,3 +2539,69 @@ baseline re-run pending a quiet window; canaries will certify it. The
 structural parallel numbers from the contended run stand as evidence for the
 roadmap item regardless: x8 agg 17.1 tok/s vs gufo's 136 (our server is
 single-sequence; TTFT p95 101 s at x8 is pure queueing).
+
+## 2026-12-11 — P6: vendored gufo binary16 WMMA prefill kernels LANDED in the grouped expert path (+8-17% prefill)
+
+Phase A (commit `216a903`): `third_party/gufo-gemma4` (MIT, attributed) — the
+routed-expert prompt GEMMs over raw GGUF K-quant super-blocks: Q4_K/Q5_K
+gate/up with the fused GeGLU epilogue on a `[gates|ups]` slab, Q5_1/Q8_0 down
+blockwise (no 256-wide K tiling — our f=704 needs no `dn_pad` on this path),
+device-side 16-padded expert compaction + tile maps, fp32→binary16 narrowing.
+MTP candidate selection excised; the gguf_reader include chain replaced with an
+inlined `core::GgmlType`. Thin `tk_gufo_*` C ABI over it, plus
+`tests/prefill/gufo_routed_parity_test`: ggml reference quantizers synthesize
+GGUF-format weights at the model's real geometry (gate/up m=1408 k=2816 fused
+GeGLU; down m=2816 k=704 multi-stage), structural checks (padded buckets, each
+slot exactly once, −1 fill masked both ways) and numerics vs a host
+dequantize-matvec reference through the same binary16 roundings — cosine
+0.99999950 / max_abs 0.0015 (gate/up), 0.99999998 / 0.00002 (down). A second
+batch poisons every routing buffer and reruns: outputs bitwise identical, so
+no stale-state dependence across the 30 layers × chunks reusing the packet.
+
+Phase B: `experts_grouped_f16` in the gemma4 engine replaces steps 1–5 of the
+MMQ grouped path (q8_1 quantize + MMQ + de-interleave + GELU + q8_1 + down)
+with narrow → route-compact → build-tiles → GeGLU gate/up → blockwise down,
+the down scattering each slot straight into P4's natural-slot `eo`. Host-side
+routing stays (our bit-validated top-k); counts upload per layer. Kill switch
+`TALUS_GEMMA4_PF_F16=0`; `TALUS_GEMMA4_PF_XCHECK=1` runs both paths per layer
+and prints the eo deltas (debug ground truth, e.g. il 0 t 40: max|Δ| 0.12 on
+degenerate repeated-ID input — q8_1 vs binary16 activation noise, not
+collapse).
+
+The bug that cost the most time was an ABI mismatch, not numerics: the Rust
+`extern "C"` declarations carried the codebase-standard leading `tk_ctx*`
+while my first C wrapper omitted it — every argument shifted one register,
+`route_compact`'s `n_experts` validation failed on a pointer-truncated value,
+and the engine aborted generation (status 2, empty message since the wrapper
+logged to a null ctx). Symptom: all five identity prompts instantly EOS while
+`PF_F16=0` stayed bitwise identical to P4. The parity test could not catch it
+(it calls the C ABI directly). Fixed by adding `ctx` on the C side (errors now
+land in the real tk_ctx); lesson: FFI signature symmetry needs its own check,
+the standalone test only validates one side of the boundary.
+
+Quality gates (f16 ON): identity suite coherent on all 5 prompts with ulp-level
+first divergence at chars 24–479 (P4-style documented divergence — activations
+move from q8_1 to binary16); needles HIT 200/900/1500/2500/4000; multi-turn
+name/preference recall and turn-3 replay correct.
+
+Prefill A/B (g4_prefill_ab harness, end-to-end wall/prompt-tok over HTTP,
+back-to-back same machine state; F16=0 arm reproduces the P4 table
+553/759/867 to within noise — no contention, no regression):
+
+| prompt tok | F16=0 (MMQ) | F16=1 (gufo f16) | gain |
+|------------|-------------|------------------|------|
+| med (~297) | 556         | 610              | +10% |
+| long (~941)| 760         | 885              | +16% |
+| xl (~2551) | 858         | 1001             | +17% |
+| xxl (~6461)| 798         | 860              | +8%  |
+
+Modest because we run the kernels on their `PrefillLayout::kNone` fallback
+(raw super-blocks read per tile). gufo's production engine (device_model.cpp)
+packs expert weights at load — `PackPrefillWeights` with `kDecoded`/`kCompact`
+selection — and that is where their pp2k≈3330 comes from; the implied expert
+rate here (~2.9 TFLOP/s at xl) vs theirs (~9.5) is the remaining ~3x. Phase
+C2: load-time packing (memory accounting first — kCompact may expand the
+~13 GiB expert slab), plus two freebies: the f16 down makes `dn_pad`'s +6 GiB
+reclaimable once PF_F16 is permanent, and the per-layer counts H2D should be
+async on the engine stream. These are end-to-end numbers; the apples-to-apples
+pp2k/pp32k comparison vs gufo still waits on the clean-window suite re-run.

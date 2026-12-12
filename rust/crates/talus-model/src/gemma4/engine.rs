@@ -298,6 +298,17 @@ struct Scratch {
     static_dev: DevBuf,
     /// The `t` the static arrays were built for (0: none yet).
     static_for: usize,
+    /// P6 (vendored gufo binary16 WMMA prefill): per-expert assignment counts
+    /// (u32), the routing packet `[pad_bounds ne+1 | cursors ne | rows_token
+    /// cap | rows_slot cap]` (i32, `cap = t*K_TOP_K + 15*ne` — the 16-padded
+    /// bucket bound), two `(t*K_TOP_K + 15*ne)/112 + ne`-entry tile maps,
+    /// binary16 activations `[t][h]`, and the fused-GeGLU gate/up halves
+    /// `[t*K_TOP_K][f]` in natural slot order.
+    pf_counts: DevBuf,
+    pf_route: DevBuf,
+    pf_tiles: DevBuf,
+    xh: DevBuf,
+    gu_half: DevBuf,
     eo: DevBuf,
     eo_host: Vec<f32>,
     /// Grouped MoE (P2): sorted-row position of each natural slot — when the
@@ -970,6 +981,11 @@ impl Gemma4Engine {
             route_dev: DevBuf::alloc(row(ne + 1 + 2 * t * e))?,
             static_dev: DevBuf::alloc(row(3 * t * e))?,
             static_for: 0,
+            pf_counts: DevBuf::alloc(ne * 4)?,
+            pf_route: DevBuf::alloc((2 * ne + 1 + 2 * (t * e + 15 * ne)) * 4)?,
+            pf_tiles: DevBuf::alloc(2 * ((t * e + 15 * ne) / 112 + ne) * 4)?,
+            xh: DevBuf::alloc(t * h * 2)?,
+            gu_half: DevBuf::alloc(t * e * f * 2)?,
             eo: DevBuf::alloc(row(t * e * h))?,
             eo_host: vec![0f32; t * e * h],
             slot_pos_host: (0..(t * e) as i32).collect(),
@@ -2032,6 +2048,66 @@ impl Gemma4Engine {
     /// grouped prefill, but NOT bitwise identical to `tk_mmvq_ids` (tile
     /// order differs); gated by [`GROUP_MIN_TOK`] so decode never moves.
     fn experts_grouped(&mut self, il: usize, t: usize, natural_out: bool) -> Result<()> {
+        // P6: the vendored gufo binary16 WMMA routed prefill replaces the q8_1
+        // MMQ pair when the layer's expert formats are supported and the
+        // device combine consumes `eo` in natural slot order (the f16 down
+        // product scatters there directly).  Kill switch
+        // TALUS_GEMMA4_PF_F16=0 restores the MMQ path.  Numerics move at the
+        // binary16 level (fp16 activations instead of q8_1) — quality gated,
+        // see docs/ENGINE-BRINGUP.md.  TALUS_GEMMA4_PF_XCHECK=1 runs both
+        // paths per layer and reports the eo deltas (port ground truth).
+        let l0: *const Gemma4Layer = &self.model.layers[il];
+        let gu_qt = unsafe { (*l0).exp_gate_up.qtype } as i32;
+        let dn_qt = unsafe { (*l0).exp_down.qtype } as i32;
+        let f16_ok = std::env::var("TALUS_GEMMA4_PF_F16")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+            && natural_out
+            && matches!(gu_qt, 12 | 13)
+            && matches!(dn_qt, 7 | 8);
+        if f16_ok && std::env::var_os("TALUS_GEMMA4_PF_XCHECK").is_none() {
+            return self.experts_grouped_f16(il, t);
+        }
+        if f16_ok {
+            // xcheck: f16 into `eo`, snapshot, then the MMQ body recomputes it;
+            // report per-layer max|Δ| and element counts.
+            self.experts_grouped_f16(il, t)?;
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            let h0 = self.model.meta.n_embd;
+            let n_eo_x = t * K_TOP_K * h0;
+            let mut snap_a = vec![0f32; n_eo_x];
+            hip_d2h(by_f32_mut(&mut snap_a), self.sc.eo.dev)?;
+            self.experts_grouped_mmq(il, t, natural_out)?;
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            let mut snap_b = vec![0f32; n_eo_x];
+            hip_d2h(by_f32_mut(&mut snap_b), self.sc.eo.dev)?;
+            let mut mx = 0f32;
+            let (mut big, mut tiny) = (0usize, 0usize);
+            for (a, b) in snap_a.iter().zip(&snap_b) {
+                let d = (a - b).abs();
+                if d > mx {
+                    mx = d;
+                }
+                if d > 1e-2 {
+                    big += 1;
+                } else if d > 1e-4 {
+                    tiny += 1;
+                }
+            }
+            let rms_a = (snap_a.iter().map(|v| v * v).sum::<f32>() / n_eo_x as f32).sqrt();
+            eprintln!(
+                "gemma4-pf-xcheck il {il} t {t}: max_abs_delta {mx:.6} n>1e-2 {big} n>1e-4 {tiny} of {} rms_a {rms_a:.5}",
+                n_eo_x / h0
+            );
+            return Ok(());
+        }
+        self.experts_grouped_mmq(il, t, natural_out)
+    }
+
+    /// P2/P4 grouped MMQ expert body: expert-sorted q8_1 activations through
+    /// two grouped products; `natural_out` scatters the down product to
+    /// natural slot order for the P4 device combine.
+    fn experts_grouped_mmq(&mut self, il: usize, t: usize, natural_out: bool) -> Result<()> {
         let meta = self.model.meta.clone();
         let h = meta.n_embd;
         let f = meta.n_ffn_expert;
@@ -2227,6 +2303,133 @@ impl Gemma4Engine {
         };
         ck(&self.tk, self.ctx, unsafe {
             crate::pf_plans::moe_mmq(&self.tk, self.ctx, &p_dn, 1, self.stream)
+        })?;
+        Ok(())
+    }
+
+    /// P6: routed-expert prefill on the vendored gufo binary16 WMMA GEMMs
+    /// (third_party/gufo-gemma4): narrow the activations to fp16, compact the
+    /// routing into device-side 16-padded expert buckets with tile maps, run
+    /// the fused-GeGLU gate/up straight off the GGUF Q4_K/Q5_K super-blocks
+    /// (no q8_1 round trip, no de-interleave + GELU pass), then the blockwise
+    /// Q5_1/Q8_0 down — which needs no K padding at 704 — scattering each
+    /// slot to its natural position in `eo`.  The device combine reads `eo`
+    /// as `[t][K_TOP_K][h]`, exactly the P4 `natural_out` layout.
+    fn experts_grouped_f16(&mut self, il: usize, t: usize) -> Result<()> {
+        let meta = self.model.meta.clone();
+        let h = meta.n_embd;
+        let f = meta.n_ffn_expert;
+        let ne = meta.n_experts;
+        let n = t * K_TOP_K;
+        let layer: *const Gemma4Layer = &self.model.layers[il];
+        let gu_qt = unsafe { (*layer).exp_gate_up.qtype } as i32;
+        let dn_qt = unsafe { (*layer).exp_down.qtype } as i32;
+
+        // Per-expert counts of the (already host-computed) routing ids.
+        let ids = &self.sc.ids_host[..n];
+        let mut counts = vec![0u32; ne];
+        for &e in ids {
+            debug_assert!((e as usize) < ne);
+            counts[e as usize] += 1;
+        }
+        let st = unsafe {
+            hip_sys::hipMemcpy(
+                self.sc.pf_counts.dev,
+                counts.as_ptr() as *const c_void,
+                counts.len() * 4,
+                hip_sys::hipMemcpyHostToDevice,
+            )
+        };
+        debug_assert_eq!(st, hip_sys::hipSuccess);
+
+        // Routing packet inside pf_route: [pad_bounds ne+1 | cursors ne |
+        // rows_token cap | rows_slot cap], cap = n + 15*ne (16-padded bound).
+        let row_cap = n + 15 * ne;
+        let cap_tiles = (n + 15 * ne) / 112 + ne;
+        let base = self.sc.pf_route.dev as *mut i32;
+        let pad_bounds = base;
+        let cursors = unsafe { base.add(ne + 1) };
+        let rows_token = unsafe { cursors.add(ne) };
+        let rows_slot = unsafe { base.add(2 * ne + 1 + row_cap) };
+        let tiles = self.sc.pf_tiles.dev as *mut i32;
+        let tiles_a = tiles;
+
+        // ids.dev holds this chunk's routing ids (uploaded by the router).
+        let ids_dev = self.sc.ids.dev as *const i32;
+        let counts_dev = self.sc.pf_counts.dev as *const u32;
+        self.call(|c, s| unsafe {
+            (self.tk.tk_gufo_route_compact)(
+                c,
+                ids_dev,
+                counts_dev,
+                pad_bounds,
+                cursors,
+                rows_token,
+                rows_slot,
+                t as i32,
+                K_TOP_K as i32,
+                ne as i32,
+                s,
+            )
+        })?;
+        self.call(|c, s| unsafe {
+            (self.tk.tk_gufo_build_tiles)(
+                c,
+                counts_dev,
+                ne as i32,
+                112,
+                cap_tiles as i32,
+                tiles_a,
+                tiles.add(cap_tiles),
+                s,
+            )
+        })?;
+        // fp16 activations [t][h] for the routed GEMMs.
+        let ein = self.sc.ein.dev as *const f32;
+        let xh = self.sc.xh.dev as *mut c_void;
+        self.call(|c, s| unsafe { (self.tk.tk_gufo_narrow)(c, ein, xh, (t * h) as i64, s) })?;
+        // gate/up with the fused GeGLU epilogue: out_half [n][f], natural slot order.
+        let gu_half = self.sc.gu_half.dev as *mut c_void;
+        self.call(|c, s| unsafe {
+            (self.tk.tk_gufo_routed_gemm)(
+                c,
+                gu_qt,
+                (*layer).exp_gate_up.dev as *const c_void,
+                xh as *const c_void,
+                tiles_a,
+                cap_tiles as i32,
+                pad_bounds,
+                rows_token,
+                rows_slot,
+                std::ptr::null_mut(),
+                gu_half,
+                (2 * f) as i64,
+                h as i64,
+                1,
+                s,
+            )
+        })?;
+        // down: gather the gu halves by slot and scatter each product row to
+        // its natural slot — `eo` comes out [t][K_TOP_K][h] for the combine.
+        let eo = self.sc.eo.dev as *mut f32;
+        self.call(|c, s| unsafe {
+            (self.tk.tk_gufo_routed_gemm)(
+                c,
+                dn_qt,
+                (*layer).exp_down.dev as *const c_void,
+                gu_half as *const c_void,
+                tiles_a,
+                cap_tiles as i32,
+                pad_bounds,
+                rows_slot,
+                rows_slot,
+                eo,
+                std::ptr::null_mut(),
+                h as i64,
+                f as i64,
+                0,
+                s,
+            )
         })?;
         Ok(())
     }

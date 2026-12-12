@@ -31,13 +31,13 @@ inline void* tk_effective_stream(tk_stream stream) noexcept {
 #endif
 }
 
-inline tk_status tk_null_err(const char* msg) noexcept {
-    tk_set_error(nullptr, msg);
+inline tk_status tk_null_err(const tk_ctx* ctx, const char* msg) noexcept {
+    tk_set_error(ctx, msg);
     return TK_ERR_NULL_PTR;
 }
 
-inline tk_status tk_arg_err(const char* msg) noexcept {
-    tk_set_error(nullptr, msg);
+inline tk_status tk_arg_err(const tk_ctx* ctx, const char* msg) noexcept {
+    tk_set_error(ctx, msg);
     return TK_ERR_INVALID_ARG;
 }
 
@@ -56,38 +56,40 @@ bool expert_format(int ggml_type, ExpertFormat* out) noexcept {
 
 extern "C" {
 
-tk_status tk_gufo_narrow(const float* x, void* out_half, int64_t count, tk_stream stream) TK_NOEXCEPT {
+tk_status tk_gufo_narrow(tk_ctx* ctx, const float* x, void* out_half, int64_t count, tk_stream stream) TK_NOEXCEPT {
     if (x == nullptr || out_half == nullptr || count <= 0) {
-        return tk_null_err("tk_gufo_narrow: null pointer or empty count");
+        return tk_null_err(ctx, "tk_gufo_narrow: null pointer or empty count");
     }
     TK_TRY_BEGIN
     NarrowActivations(x, out_half, static_cast<std::size_t>(count),
                       static_cast<hipStream_t>(tk_effective_stream(stream)));
     return TK_OK;
-    TK_TRY_END(nullptr)
+    TK_TRY_END(ctx)
 }
 
-tk_status tk_gufo_route_compact(const int32_t* ids_dev, const uint32_t* counts_dev, int32_t* pad_bounds,
-                                int32_t* cursors, int32_t* rows_token, int32_t* rows_slot, int32_t n_tokens,
-                                int32_t k_per_token, int32_t n_experts, tk_stream stream) TK_NOEXCEPT {
+tk_status tk_gufo_route_compact(tk_ctx* ctx, const int32_t* ids_dev, const uint32_t* counts_dev,
+                                int32_t* pad_bounds, int32_t* cursors, int32_t* rows_token, int32_t* rows_slot,
+                                int32_t n_tokens, int32_t k_per_token, int32_t n_experts,
+                                tk_stream stream) TK_NOEXCEPT {
     if (ids_dev == nullptr || counts_dev == nullptr || pad_bounds == nullptr || cursors == nullptr ||
         rows_token == nullptr || rows_slot == nullptr || n_tokens <= 0 || k_per_token <= 0 ||
         n_experts <= 0 || n_experts > 256) {
-        return tk_null_err("tk_gufo_route_compact: null pointer or invalid dimensions");
+        return tk_null_err(ctx, "tk_gufo_route_compact: null pointer or invalid dimensions");
     }
     TK_TRY_BEGIN
     RoutedCompact(ids_dev, counts_dev, pad_bounds, cursors, rows_token, rows_slot,
                   static_cast<std::uint32_t>(n_tokens), static_cast<std::uint32_t>(k_per_token),
                   static_cast<std::uint32_t>(n_experts), static_cast<hipStream_t>(tk_effective_stream(stream)));
     return TK_OK;
-    TK_TRY_END(nullptr)
+    TK_TRY_END(ctx)
 }
 
-tk_status tk_gufo_build_tiles(const uint32_t* counts_dev, int32_t n_experts, int32_t tile_rows, int32_t capacity,
-                              int32_t* tiles_a, int32_t* tiles_b, tk_stream stream) TK_NOEXCEPT {
+tk_status tk_gufo_build_tiles(tk_ctx* ctx, const uint32_t* counts_dev, int32_t n_experts, int32_t tile_rows,
+                              int32_t capacity, int32_t* tiles_a, int32_t* tiles_b,
+                              tk_stream stream) TK_NOEXCEPT {
     if (counts_dev == nullptr || tiles_a == nullptr || tiles_b == nullptr || n_experts <= 0 || n_experts > 256 ||
         tile_rows <= 0 || capacity <= 0) {
-        return tk_null_err("tk_gufo_build_tiles: null pointer or invalid dimensions");
+        return tk_null_err(ctx, "tk_gufo_build_tiles: null pointer or invalid dimensions");
     }
     TK_TRY_BEGIN
     BuildRoutedTiles(counts_dev, static_cast<std::uint32_t>(n_experts), static_cast<std::uint32_t>(tile_rows),
@@ -95,20 +97,20 @@ tk_status tk_gufo_build_tiles(const uint32_t* counts_dev, int32_t n_experts, int
                      static_cast<std::uint32_t>(capacity), tiles_b,
                      static_cast<hipStream_t>(tk_effective_stream(stream)));
     return TK_OK;
-    TK_TRY_END(nullptr)
+    TK_TRY_END(ctx)
 }
 
-tk_status tk_gufo_routed_gemm(int32_t ggml_type, const void* w, const void* x_half, const int32_t* tiles,
-                              int32_t n_tiles, const int32_t* pad_bounds, const int32_t* rows_in,
-                              const int32_t* rows_out, float* out, void* out_half, int64_t m, int64_t k,
-                              int32_t geglu, tk_stream stream) TK_NOEXCEPT {
+tk_status tk_gufo_routed_gemm(tk_ctx* ctx, int32_t ggml_type, const void* w, const void* x_half,
+                              const int32_t* tiles, int32_t n_tiles, const int32_t* pad_bounds,
+                              const int32_t* rows_in, const int32_t* rows_out, float* out, void* out_half,
+                              int64_t m, int64_t k, int32_t geglu, tk_stream stream) TK_NOEXCEPT {
     if (w == nullptr || x_half == nullptr || tiles == nullptr || pad_bounds == nullptr || rows_in == nullptr ||
         rows_out == nullptr || n_tiles <= 0 || m <= 0 || k <= 0 || (out == nullptr) == (out_half == nullptr)) {
-        return tk_null_err("tk_gufo_routed_gemm: null pointer or invalid dimensions");
+        return tk_null_err(ctx, "tk_gufo_routed_gemm: null pointer or invalid dimensions");
     }
     ExpertFormat format;
     if (!expert_format(ggml_type, &format)) {
-        return tk_arg_err("tk_gufo_routed_gemm: unsupported ggml type");
+        return tk_arg_err(ctx, "tk_gufo_routed_gemm: unsupported ggml type");
     }
     TK_TRY_BEGIN
     const bool ok = LaunchRoutedHalfGemm(format, w, x_half, tiles, static_cast<std::uint32_t>(n_tiles),
@@ -116,8 +118,8 @@ tk_status tk_gufo_routed_gemm(int32_t ggml_type, const void* w, const void* x_ha
                                          static_cast<std::uint32_t>(m), static_cast<std::uint32_t>(k),
                                          static_cast<hipStream_t>(tk_effective_stream(stream)),
                                          geglu != 0, PrefillLayout::kNone);
-    return ok ? TK_OK : tk_arg_err("tk_gufo_routed_gemm: launcher rejected the shape");
-    TK_TRY_END(nullptr)
+    return ok ? TK_OK : tk_arg_err(ctx, "tk_gufo_routed_gemm: launcher rejected the shape");
+    TK_TRY_END(ctx)
 }
 
 }  // extern "C"
