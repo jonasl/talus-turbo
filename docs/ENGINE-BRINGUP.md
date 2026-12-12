@@ -2408,3 +2408,36 @@ coherent.
 Prefill tok/s. Decode unchanged within noise (MTP on for both arms). The
 first-request-after-boot row reads ~2x low (warmup artifact, as noted in P2).
 `maxish` (~8.6K tok) still exceeds the 8192 max-context — harness limit.
+
+## 2026-12-11 — Rebase onto main (193 commits): think-dialect port and verification
+
+The `gemma4` branch (35 commits: bring-up + P1/P2/P3) rebased onto main's
+kernel-optimization and new-model development. Three adaptations:
+
+- **Duplicate drop**: the branch's oldest commit (`ea27c94`, qwen4exp/NPU
+  token-adaptive prefill yield) was already on main as `e1eeb72` (same
+  author date, same content) — skipped during the rebase.
+- **frontend.rs think-dialect port**: main evolved `OutputParser` heavily
+  (token-aware close #1886, `ReasoningCall`, quoted-closer fallback #537,
+  reopen #1840) while the gemma4 commit generalized the hardcoded Qwen
+  `` markers into per-model dialect fields with arm-on-encounter
+  (`await_open`). Resolved by taking main's parser and re-applying the
+  dialect semantics: `think_open`/`think_close`/`await_open` fields,
+  `with_think_dialect`, and every parse-path constant use field-ized —
+  including main's newer `end_thinking`/`quoted_think_end`/ReasoningCall
+  arms the original diff never saw. The server wiring keeps both builders:
+  `.with_think_dialect(config…)` **and** `.with_token_aware(think_end_id…)`.
+  Qwen production is byte-unchanged (dialect defaults = the constants,
+  `tagged=false` no-ops).
+- Everything else (gemma4 engine/kernels/CLI, server config/engine.rs,
+  talus-text) replayed clean; main's mmq work left the gemma4 numerics
+  untouched.
+
+Verification on the rebased tree (full kernel rebuild + workspace build):
+talus-server 180/180 tests incl. the four ported dialect tests; needle HITs
+at depths 200–4000 with MTP+grouped on; **the 5-prompt greedy suite is
+bit-identical to the pre-rebase plain baseline** (so MTP identity holds
+transitively and main's T-invariance/wide-tile dispatch moved no bits at
+these widths); `ci.sh` green except the known missing `spec_prob_test.cpp`;
+`check_claims` red as at every HEAD since (RESULTS.md figures, 0 unknown
+placeholders).
