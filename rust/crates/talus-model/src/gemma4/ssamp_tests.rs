@@ -217,8 +217,9 @@ fn ssamp_rounds_match_sequential_law() {
         rows.extend_from_slice(&target_logits(&[seed, x0, x1])); // row 2 (bonus)
 
         let (acc, tok) = ssamp_decide(
-            &rows,
+            &mut rows,
             V,
+            0.0, // the CPU model's rows carry no softcap
             &drafts,
             &qs,
             &c,

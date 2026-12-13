@@ -166,14 +166,17 @@ pub fn ssamp_dist(
 
 /// One exact speculative sampling round's decision — pure, so the statistical
 /// tests drive it without an engine.  `rows` holds the verify window's target
-/// logits (`[d+1 × v_len]`, softcap already applied by the caller); `drafts[i]`
-/// was drawn from `qs[i]`; `base_recent` is the penalty history including the
-/// round's seed token.  Returns `(accepted, token)`: the leading drafts that
-/// survived the judge, and the next position's token — the residual draw on a
-/// rejection, or a fresh sample from the final row when every draft was kept.
+/// logits (`[d+1 × v_len]`, raw head output); each row is softcapped in place
+/// (with `cap`) just before its distribution is built — the judge stops at the
+/// first rejection, so most rows never pay the cap pass.  `drafts[i]` was drawn
+/// from `qs[i]`; `base_recent` is the penalty history including the round's seed
+/// token.  Returns `(accepted, token)`: the leading drafts that survived the
+/// judge, and the next position's token — the residual draw on a rejection, or
+/// a fresh sample from the final row when every draft was kept.
 pub fn ssamp_decide(
-    rows: &[f32],
+    rows: &mut [f32],
     v_len: usize,
+    cap: f32,
     drafts: &[i32],
     qs: &[SparseDist],
     cfg: &SampCfg,
@@ -187,7 +190,8 @@ pub fn ssamp_decide(
     let mut recent = base_recent.to_vec();
     let mut acc = 0usize;
     for i in 0..d {
-        let row = &rows[i * v_len..(i + 1) * v_len];
+        let row = &mut rows[i * v_len..(i + 1) * v_len];
+        serve_softcap(row, cap);
         let p = ssamp_dist(row, cfg, &recent, scratch);
         match ssamp::judge(&p, &qs[i], drafts[i], rng) {
             Verdict::Accept => {
@@ -197,7 +201,8 @@ pub fn ssamp_decide(
             Verdict::Reject(y) => return (acc, y),
         }
     }
-    let row = &rows[d * v_len..(d + 1) * v_len];
+    let row = &mut rows[d * v_len..(d + 1) * v_len];
+    serve_softcap(row, cap);
     let bonus = sample_from_logits(row, cfg, &recent, rng);
     (acc, bonus)
 }
@@ -461,6 +466,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             let mut ms_draft = 0f64;
             let mut ms_verify = 0f64;
             let mut ms_commit = 0f64;
+            let mut ms_decide = 0f64;
             let mut ms_plain = 0f64;
             let mut n_plain = 0u64;
             // P5: adaptive draft scheduling (shared talus-spec controllers,
@@ -589,15 +595,11 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                 let mut a = 0usize;
                 let xn_samp;
                 if sampled_mode {
-                    // The verify rows are raw head output; p must be the
-                    // request's true sampling distribution, softcap included
-                    // (q already went through serve_softcap at draft time).
-                    for row in rows.chunks_mut(v_len) {
-                        serve_softcap(row, cap);
-                    }
+                    let _td = std::time::Instant::now();
                     let (acc_j, tok) = ssamp_decide(
-                        &rows,
+                        &mut rows,
                         v_len,
+                        cap,
                         &drafts,
                         &qs,
                         &samp,
@@ -607,6 +609,9 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                     );
                     a = acc_j;
                     xn_samp = tok;
+                    if mtp_stats {
+                        ms_decide += _td.elapsed().as_secs_f64() * 1e3;
+                    }
                 } else {
                     while a < d && picks[a] == drafts[a] {
                         a += 1;
@@ -675,12 +680,13 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                 );
                 let rounds_ms = ms_draft + ms_verify + ms_commit;
                 eprintln!(
-                    "gemma4 mtp: timing round_ms avg {:.1} (draft {:.1} verify {:.1} commit {:.1}) \
+                    "gemma4 mtp: timing round_ms avg {:.1} (draft {:.1} verify {:.1} commit {:.1} decide {:.1}) \
                      plain {:.1} x{n_plain}",
                     if n_rounds > 0 { rounds_ms / n_rounds as f64 } else { 0.0 },
                     if n_rounds > 0 { ms_draft / n_rounds as f64 } else { 0.0 },
                     if n_rounds > 0 { ms_verify / n_rounds as f64 } else { 0.0 },
                     if n_rounds > 0 { ms_commit / n_rounds as f64 } else { 0.0 },
+                    if n_rounds > 0 { ms_decide / n_rounds as f64 } else { 0.0 },
                     if n_plain > 0 { ms_plain / n_plain as f64 } else { 0.0 },
                 );
                 if adapt {

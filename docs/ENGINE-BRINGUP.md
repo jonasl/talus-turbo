@@ -2887,3 +2887,22 @@ t (+9 ms over decode — capture overhead), (3) the reference's p_min draft
 gate to skip hopeless chain steps. QTEMP sweep: 0.5 ≈ default 1.0 on the
 bench (38.7 vs 39.4, within noise) — kept at 1.0 like the production engines.
 
+### P10 follow-ups (same window)
+
+- **Lazy softcap in `ssamp_decide`**: rows are capped just before their
+  distribution is built instead of all `t` up front — the judge stops at the
+  first rejection, so most rows never pay the cap pass. Measured decide cost
+  5.1 → 4.2 ms/round; bench chat 39.4 → 40.2 (noise-level but strictly less
+  work, identical output). A `decide` column joined the MTP_STATS timing line.
+- **Sampled-mode pause retune: tried, bench-neutral, reverted.** Honest
+  sampled-round cost is ~0.31/draft (49.5 ms round vs 31.3 ms step at d≈1.85)
+  and acceptance is stationary (~50%, iid), so the greedy-calibrated policy
+  flaps — but ratio 1.05 + short probes measured identical on bench27 chat
+  (39.52 vs 39.41). Kept the simpler single policy.
+- Round economics for the next session: draft ~10 ms (d≈2, includes per-step
+  D2H + q build), verify ~40 ms (**+9 over a plain decode step — capture-path
+  overhead, the largest single lever left**), decide ~4 ms. At E≈2 tokens/round
+  the active-round speedup is ~1.25×; reaching gufo's 50.9 needs the verify
+  gap closed and/or acceptance lifted past the `[67 23 10 2]` drafter wall.
+
+
