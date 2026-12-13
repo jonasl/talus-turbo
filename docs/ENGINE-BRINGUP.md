@@ -2818,3 +2818,72 @@ blocking the decode mission):
   explodes (x8: 96 s) — requests queue behind whole generations; no
   chunked-prefill interleaving or continuous batching on gemma4 serve.
 - vision rows skipped (model does not advertise vision capability).
+
+## 2026-12-13 — P10: exact speculative sampling for sampled requests LANDED (chat 30.2 → 39.4 tok/s)
+
+### Change
+
+Sampled (temp > 0) requests now run exact speculative sampling
+(`talus_spec::ssamp`, Leviathan/Chen rejection sampling) instead of falling
+back to the plain loop — gemma4 was the last engine without it:
+
+- **Engine** (`gemma4/engine.rs`): `mtp_step` split into logits-compute +
+  greedy/sampled tails. New `mtp_start_round_sampled` D2Hs each draft step's
+  head-logits row so the host draws the chained token from q (the drafter is
+  an autoregressive chain — re-drawing after argmax would report a q for a
+  context the token was never drawn under). `mtp_verify(tokens, want_rows)`
+  stages the `[t × n_vocab]` verify block to the host for p construction.
+- **Verify-row scale fix (latent bug)**: the tied head's table is √h-prescaled
+  and the plain single-row path divides by `EMBD_SCALE` before host sampling —
+  the capture_all path never did, so every verify row was ~√h-inflated
+  (logits to +1400 vs the plain path's +36). Greedy never noticed (argmax is
+  scale-invariant) but softcap saturated whole sampled rows to uniform. Fixed
+  in `mtp_verify`; found by dumping p/q per judge position.
+- **Serve** (`gemma4/serve.rs`): `ssamp_dist` (the request's exact transform
+  chain — penalties → top-k → temp → min-p → top-p — as a `SparseDist`),
+  `ssamp_decide` (per-position judge, residual replacement, all-accept bonus),
+  q = the same transforms on softcapped drafter rows at
+  `TALUS_GEMMA4_QTEMP`-scaled temperature. Kill switch `TALUS_GEMMA4_SSAMP=0`
+  restores the plain loop; greedy requests keep the bitwise exact-match path.
+- **Tests** (`gemma4/ssamp_tests.rs`, qwen35 pattern): (1) `ssamp_dist` ≡
+  plain sampler's law, (2) judge acceptance ≡ Σ min(p, q) and the residual
+  law, (3) end-to-end round joint law (D=2, rejection + bonus paths through
+  `ssamp_decide`) ≡ sequential sampling — all chi²/TV gated.
+
+### Rope-position semantics: tried, measured, rejected
+
+Advancing the draft chain's rope position per step (pos0+k instead of the
+reference's frozen pos0) lifted sampled acceptance to 96.9% / 51.7 tok/s wall
+— but it **broke greedy bitwise identity** and contradicts the reference:
+vendored llama.cpp `common/speculative.cpp:1718` — "with shared memory (e.g.
+Gemma4 assistants) we use the same position for all draft tokens" (HF
+gemma4_assistant note). Reverted. The identity break is itself a finding:
+greedy output changed under different drafts ⇒ **the multi-row verify forward
+is not bit-identical to single-row decode** on some rows (latent exactness
+gap, previously masked because drafts never changed across builds). Future
+work: find the kernel-level divergence; until then greedy spec output is
+only guaranteed build-stable, not plain-loop-identical.
+
+### Results (test server :8085, quiet window, production co-resident ~17%)
+
+| bench27 line | pre-P10 (P9 certified) | **post-P10** | gufo target |
+|---|---|---|---|
+| chat (temp 1.0/top_p 0.95) | 30.2 | **39.4** | 50.9 |
+| code (greedy) | 53.9 | 54.1 | 41.0 (+32%) |
+| edit (greedy) | 72.4 | 72.2 | 40.3 (+80%) |
+
+Quality gates: greedy idtest bitwise-identical to the P9 baseline; needles
+HIT at depths 200–4000; multi-turn recall + replay intact; `gemma4::ssamp`
+statistical tests green; ci.sh green (pre-existing `spec_prob_test.cpp` red).
+
+Sampled acceptance profile (MTP_STATS, chat-like prompt): per-pos
+`[69-73% 26-29% 4-8% 1-2%]`, mean_d ≈ 2. The MTP drafter chain decays hard
+after step 0 under reference semantics — that wall (not the wiring) is the
+remaining gap to gufo's 50.9, alongside per-round host cost: each round runs
+d+t × 262K-vocab transform passes (q build + judge rows) vs the plain loop's
+one per token. Next levers, in order: (1) top-K prefilter so q/judge builds
+touch ~64 candidates instead of the full vocab row, (2) verify cost at small
+t (+9 ms over decode — capture overhead), (3) the reference's p_min draft
+gate to skip hopeless chain steps. QTEMP sweep: 0.5 ≈ default 1.0 on the
+bench (38.7 vs 39.4, within noise) — kept at 1.0 like the production engines.
+

@@ -16,7 +16,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use talus_core_api::Result;
 use talus_spec::adraft::DraftLen;
 use talus_spec::pause::AdaptivePausePolicy;
-use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
+use talus_spec::sampling::{greedy_argmax, make_dist, sample_from_logits, Mt19937_64, SampCfg};
+use talus_spec::ssamp::{self, SparseDist, Verdict};
 
 use crate::gemma4::engine::{Gemma4Engine, Gemma4Options, MAX_CHUNK};
 use crate::gemma4::weights::{TOK_CHANNEL_CLOSE, TOK_CHANNEL_OPEN, TOK_THOUGHT};
@@ -125,6 +126,80 @@ fn default_samp() -> SampCfg {
 /// sequential loop instead.
 fn spec_sampler_ok(cfg: &SampCfg) -> bool {
     cfg.is_greedy() && !cfg.has_penalties(&[]) && cfg.min_p <= 0.0 // min_p is a filter, not greedy; keep the gate strict
+}
+
+/// Exact speculative sampling knobs for gemma4 (see [`talus_spec::ssamp`]):
+/// `TALUS_GEMMA4_SSAMP=0` restores the plain loop for sampled requests, and
+/// `TALUS_GEMMA4_QTEMP` scales the drafter temperature when building q.
+pub const SSAMP_ENV: &str = "TALUS_GEMMA4_SSAMP";
+const QTEMP_ENV: &str = "TALUS_GEMMA4_QTEMP";
+
+/// The sampling distribution over one logits row under the request's full
+/// transforms — the exact code path [`sample_from_logits`] uses (penalties →
+/// top-k → temperature → min-p → top-p), as a sparse dist for
+/// [`ssamp::judge`].  A degenerate collapse becomes the point mass at the
+/// argmax, which is ssamp's exact rule for deterministic drafts.
+pub fn ssamp_dist(
+    logits: &[f32],
+    cfg: &SampCfg,
+    recent: &[i32],
+    scratch: &mut [f32],
+) -> SparseDist {
+    let n = logits.len().min(scratch.len());
+    debug_assert!(!scratch.is_empty());
+    make_dist(&logits[..n], n as i32, cfg, recent, &mut scratch[..n]);
+    let mut ids = Vec::new();
+    let mut p = Vec::new();
+    for (i, &v) in scratch[..n].iter().enumerate() {
+        if v > 0.0 {
+            ids.push(i as i32);
+            p.push(v as f64);
+        }
+    }
+    if ids.is_empty() {
+        return SparseDist::one_hot(greedy_argmax(&logits[..n]));
+    }
+    let mut d = SparseDist::from_weights(ids.into_iter().zip(p));
+    d.normalize();
+    d
+}
+
+/// One exact speculative sampling round's decision — pure, so the statistical
+/// tests drive it without an engine.  `rows` holds the verify window's target
+/// logits (`[d+1 × v_len]`, softcap already applied by the caller); `drafts[i]`
+/// was drawn from `qs[i]`; `base_recent` is the penalty history including the
+/// round's seed token.  Returns `(accepted, token)`: the leading drafts that
+/// survived the judge, and the next position's token — the residual draw on a
+/// rejection, or a fresh sample from the final row when every draft was kept.
+pub fn ssamp_decide(
+    rows: &[f32],
+    v_len: usize,
+    drafts: &[i32],
+    qs: &[SparseDist],
+    cfg: &SampCfg,
+    base_recent: &[i32],
+    scratch: &mut [f32],
+    rng: &mut Mt19937_64,
+) -> (usize, i32) {
+    let d = drafts.len();
+    debug_assert_eq!(qs.len(), d);
+    debug_assert!(rows.len() >= (d + 1) * v_len && scratch.len() >= v_len);
+    let mut recent = base_recent.to_vec();
+    let mut acc = 0usize;
+    for i in 0..d {
+        let row = &rows[i * v_len..(i + 1) * v_len];
+        let p = ssamp_dist(row, cfg, &recent, scratch);
+        match ssamp::judge(&p, &qs[i], drafts[i], rng) {
+            Verdict::Accept => {
+                acc += 1;
+                recent.push(drafts[i]);
+            }
+            Verdict::Reject(y) => return (acc, y),
+        }
+    }
+    let row = &rows[d * v_len..(d + 1) * v_len];
+    let bonus = sample_from_logits(row, cfg, &recent, rng);
+    (acc, bonus)
 }
 
 /// Final softcap: `cap·tanh(x/cap)`; no-op when the checkpoint carries none
@@ -350,15 +425,20 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
         if pp_ok && !cached.is_empty() {
             let mut logits = engine.last_logits();
             serve_softcap(&mut logits, cap);
-            // P1: MTP speculative rounds.  Only for samplers that reduce to a
-            // pure argmax — penalties are context-dependent and a batched
-            // verify row would not reproduce sequential sampling, so any
-            // penalty (or temperature) falls back to the plain loop below,
-            // whose output greedy spec decoding must match bit-for-bit.
-            let spec = engine.mtp_ready() && spec_sampler_ok(&samp);
+            // P1: MTP speculative rounds.  Greedy requests verify with exact
+            // argmax matching (bitwise identical to the plain loop).  Sampled
+            // requests (temp > 0) take exact speculative sampling
+            // ([`talus_spec::ssamp`]): each chained draft is drawn from q and
+            // judged against its row's full target distribution, reproducing
+            // sequential sampling's law exactly.  TALUS_GEMMA4_SSAMP=0 falls
+            // back to the plain loop for sampled requests.
+            let greedy_spec = spec_sampler_ok(&samp);
+            let ssamp_on = !samp.is_greedy() && ssamp::ssamp_enabled(SSAMP_ENV);
+            let spec = engine.mtp_ready() && (greedy_spec || ssamp_on);
+            let sampled_mode = spec && !samp.is_greedy();
             if std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
                 eprintln!(
-                    "gemma4 mtp: spec={spec} ready={} sampler_ok={} temp={} top_p={} top_k={} budget={}",
+                    "gemma4 mtp: spec={spec} ready={} sampler_ok={} ssamp={sampled_mode} temp={} top_p={} top_k={} budget={}",
                     engine.mtp_ready(),
                     spec_sampler_ok(&samp),
                     samp.temp,
@@ -372,6 +452,8 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             let mut pos_acc = [0u64; 16];
             let mut n_rounds = 0u64;
             let mut max_d = 0usize;
+            // Dense distribution scratch for ssamp's make_dist (one row at a time).
+            let mut dist_scratch = vec![0f32; v_len];
             // MTP_STATS round decomposition: wall ms in the three engine calls
             // of a spec round (draft chain / verify / commit) plus plain-step
             // count, so round cost can be compared against a decode step.
@@ -467,7 +549,30 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                 }
                 // ---- one spec round: seed + D chained drafts, one verify ----
                 let _t0 = std::time::Instant::now();
-                let drafts = engine.mtp_start_round(next, d)?;
+                // Sampled mode: draw each chained draft from q in-chain (the
+                // drafter conditions on the previous draft, so q must be built
+                // and drawn per step — re-drawing after the fact would report a
+                // q for a context the token was never drawn under).
+                let mut qs: Vec<SparseDist> = Vec::with_capacity(d);
+                let drafts = if sampled_mode {
+                    let q_scale = ssamp::q_temp_scale_for(QTEMP_ENV);
+                    let mut spq = samp.clone();
+                    spq.temp *= q_scale;
+                    let mut drafted: Vec<i32> = Vec::with_capacity(d);
+                    engine.mtp_start_round_sampled(next, d, &mut |_, row| {
+                        serve_softcap(row, cap);
+                        // Penalty history = what sequential decoding would see:
+                        // emitted tokens plus this round's drafts so far.
+                        let mut recent = cached.clone();
+                        recent.extend_from_slice(&drafted);
+                        qs.push(ssamp_dist(row, &spq, &recent, &mut dist_scratch));
+                        let t = ssamp::draft_from(qs.last().unwrap(), &mut rng);
+                        drafted.push(t);
+                        t
+                    })?
+                } else {
+                    engine.mtp_start_round(next, d)?
+                };
                 if mtp_stats {
                     ms_draft += _t0.elapsed().as_secs_f64() * 1e3;
                 }
@@ -475,25 +580,47 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                 let mut batch = Vec::with_capacity(d + 1);
                 batch.push(next);
                 batch.extend_from_slice(&drafts);
-                let picks = engine.mtp_verify(&batch)?;
+                let (picks, mut rows) = engine.mtp_verify(&batch, sampled_mode)?;
                 if mtp_stats {
                     ms_verify += _t1.elapsed().as_secs_f64() * 1e3;
                 }
-                // Greedy exact match: row i's argmax validates drafts[i].
+                // Decision: greedy exact match (row i's argmax validates
+                // drafts[i]) or the judge against each row's full distribution.
                 let mut a = 0usize;
-                while a < d && picks[a] == drafts[a] {
-                    a += 1;
+                let xn_samp;
+                if sampled_mode {
+                    // The verify rows are raw head output; p must be the
+                    // request's true sampling distribution, softcap included
+                    // (q already went through serve_softcap at draft time).
+                    for row in rows.chunks_mut(v_len) {
+                        serve_softcap(row, cap);
+                    }
+                    let (acc_j, tok) = ssamp_decide(
+                        &rows,
+                        v_len,
+                        &drafts,
+                        &qs,
+                        &samp,
+                        &cached,
+                        &mut dist_scratch,
+                        &mut rng,
+                    );
+                    a = acc_j;
+                    xn_samp = tok;
+                } else {
+                    while a < d && picks[a] == drafts[a] {
+                        a += 1;
+                    }
+                    xn_samp = -1; // unused in greedy mode
                 }
                 if std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
-                    for (j, (&pk, &dt)) in picks.iter().zip(drafts.iter()).enumerate() {
-                        if pk == dt {
-                            pos_acc[j] += 1;
-                        }
+                    for j in 0..a {
+                        pos_acc[j] += 1;
                     }
                 }
-                let xn = picks[a]; // correction (a < d) or bonus (a == d)
-                                   // Truncations mirror the plain loop: an EOS draft is never
-                                   // emitted, and the max_new budget caps emissions.
+                let xn = if sampled_mode { xn_samp } else { picks[a] }; // correction (a < d) or bonus (a == d)
+                                                                        // Truncations mirror the plain loop: an EOS draft is never
+                                                                        // emitted, and the max_new budget caps emissions.
                 let budget = (max_new - gen) as usize;
                 let mut acc = a.min(budget);
                 let eos_at = drafts[..acc].iter().position(|&t| eos_ids.contains(&t));

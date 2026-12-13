@@ -401,6 +401,9 @@ pub struct Gemma4Engine {
     mtp_verify_base: usize,
     /// Rows the last verify wrote (`D+1`).
     mtp_verify_rows: usize,
+    /// Host staging row for sampled draft rounds ([`Gemma4Engine::mtp_start_round_sampled`]):
+    /// one `[n_vocab]` f32 buffer reused across steps.
+    mtp_row: Vec<f32>,
 }
 
 // SAFETY: the serve loop drives one engine from one thread.
@@ -532,6 +535,7 @@ impl Gemma4Engine {
             capture_all: false,
             mtp_verify_base: 0,
             mtp_verify_rows: 0,
+            mtp_row: Vec::new(),
         };
         eng.build_rope_tables()?;
         // MTP drafter (P1): load when a `gemma4-assistant` GGUF is configured.
@@ -644,6 +648,7 @@ impl Gemma4Engine {
         hip_h2d(msc.mask_pos.dev, by_i32(&[mask]))?;
         for k in 0..n {
             self.mtp_step(k)?;
+            self.mtp_step_greedy(k)?;
         }
         let mut out = vec![0i32; n];
         hip_d2h(by_i32_mut(&mut out), msc.picks.dev)?;
@@ -651,9 +656,10 @@ impl Gemma4Engine {
     }
 
     /// One assistant-block pass: embed `tok` → pre_proj → 4 blocks (shared-KV
-    /// attention against the target pools) → own head → argmax into
-    /// `picks[k]`; `h_in` is overwritten by post_projection for the chain.
-    fn mtp_step(&self, k: usize) -> Result<()> {
+    /// attention against the target pools) → own head.  The logits row lands in
+    /// `msc.logits.dev`; the token choice and chain continuation are the tail's
+    /// job ([`Gemma4Engine::mtp_step_greedy`] or [`Gemma4Engine::mtp_step_token`]).
+    fn mtp_step(&self, _k: usize) -> Result<()> {
         let mtp = self
             .mtp
             .as_ref()
@@ -746,12 +752,26 @@ impl Gemma4Engine {
             }
         }
 
-        // Final norm → own head → argmax (ties to the lowest id, like the
-        // host sampler) → post_projection chains the next step's hidden.
+        // Final norm → own head: the logits row lands in `msc.logits.dev`; the
+        // token choice is the tail's job (greedy argmax or host-drawn sample).
         self.rms_norm(msc.cur.dev, Some(&mtp.output_norm), 1, MTP_HIDDEN)?;
         self.quantize(msc.cur.dev as *const f32, msc.xq.dev, MTP_HIDDEN, 1)?;
         self.project(&mtp.head, msc.xq.dev as *const c_void, msc.logits.dev, 1)?;
-        let vocab = meta.n_vocab as i32;
+        Ok(())
+    }
+
+    /// Greedy tail of one draft step: device argmax into `picks[k]` (ties to
+    /// the lowest id, like the host sampler), chain it, post_project.
+    fn mtp_step_greedy(&self, k: usize) -> Result<()> {
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| invalid("mtp weights missing"))?;
+        let msc = self
+            .msc
+            .as_ref()
+            .ok_or_else(|| invalid("mtp scratch missing"))?;
+        let vocab = self.model.meta.n_vocab as i32;
         self.call(|c, s| unsafe {
             (self.tk.tk_argmax_rows)(
                 c,
@@ -775,11 +795,77 @@ impl Gemma4Engine {
         Ok(())
     }
 
+    /// Sampled tail of one draft step: write the host-drawn token into the
+    /// chain input and post_project (the drafter's own head produced the
+    /// logits; the choice came from [`Gemma4Engine::mtp_start_round_sampled`]).
+    fn mtp_step_token(&self, tok_id: i32) -> Result<()> {
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| invalid("mtp weights missing"))?;
+        let msc = self
+            .msc
+            .as_ref()
+            .ok_or_else(|| invalid("mtp scratch missing"))?;
+        hip_h2d(msc.tok.dev, by_i32(&[tok_id]))?;
+        self.project(&mtp.post_proj, msc.xq.dev as *const c_void, msc.h_in.dev, 1)?;
+        Ok(())
+    }
+
+    /// Seeds the drafter like [`Gemma4Engine::mtp_start_round`] but draws each
+    /// chained token on the host: after every step the raw head logits row is
+    /// copied to `row_out` and `draw(k, row)` returns the token to chain (the
+    /// caller builds q from the row and draws from it, so the reported q and
+    /// the emitted draft agree exactly — the invariant exact speculative
+    /// sampling needs).  Returns the drafted ids.
+    pub fn mtp_start_round_sampled(
+        &mut self,
+        tok: i32,
+        n: usize,
+        draw: &mut dyn FnMut(usize, &mut [f32]) -> i32,
+    ) -> Result<Vec<i32>> {
+        let msc = self
+            .msc
+            .as_ref()
+            .ok_or_else(|| invalid("mtp scratch missing"))?;
+        let h = self.model.meta.n_embd;
+        // Same seed block as the greedy round: chain hidden ← last committed
+        // post-norm row, seed token at rope position `n_seen`, mask bound to
+        // committed keys only.
+        hip_d2d(msc.h_in.dev, msc.h_row.dev as *const c_void, h * 4)?;
+        let tok_dev = msc.tok.dev;
+        hip_h2d(tok_dev, by_i32(&[tok]))?;
+        let pos0 = self.n_seen as i32;
+        self.sc.pos_host[0] = pos0;
+        hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..1]))?;
+        let mask: i32 = pos0.wrapping_sub(1);
+        hip_h2d(msc.mask_pos.dev, by_i32(&[mask]))?;
+
+        let vocab = self.model.meta.n_vocab;
+        if self.mtp_row.len() < vocab {
+            self.mtp_row.resize(vocab, 0.0);
+        }
+        let logits_dev = msc.logits.dev as *const c_void;
+        let mut out = Vec::with_capacity(n);
+        for k in 0..n {
+            self.mtp_step(k)?;
+            let row = &mut self.mtp_row[..vocab];
+            hip_d2h(by_f32_mut(row), logits_dev)?;
+            let t = draw(k, row);
+            self.mtp_step_token(t)?;
+            out.push(t);
+        }
+        Ok(out)
+    }
+
     /// Runs the target over the verify window `[seed, drafts...]`, capturing
     /// per-row hidden rows and device picks.  Returns the picks (one argmax
-    /// per row).  KV state is left as-written; [`Gemma4Engine::mtp_commit`]
-    /// rolls it back to the accepted prefix.
-    pub fn mtp_verify(&mut self, tokens: &[i32]) -> Result<Vec<i32>> {
+    /// per row) and — when `want_rows` — the raw `[t × n_vocab]` logits block
+    /// copied to the host (exact speculative sampling judges each draft
+    /// against the target's full distribution, not its argmax).  KV state is
+    /// left as-written; [`Gemma4Engine::mtp_commit`] rolls it back to the
+    /// accepted prefix.
+    pub fn mtp_verify(&mut self, tokens: &[i32], want_rows: bool) -> Result<(Vec<i32>, Vec<f32>)> {
         let t = tokens.len();
         {
             let msc = self
@@ -808,7 +894,34 @@ impl Gemma4Engine {
             .dev;
         let mut picks = vec![0i32; t];
         hip_d2h(by_i32_mut(&mut picks), picks_dev)?;
-        Ok(picks)
+        let mut rows = Vec::new();
+        if want_rows {
+            // The verify forward already produced the [t × n_vocab] block in
+            // `logits_rows`; exact speculative sampling needs every row's full
+            // distribution, so copy it to the host (t ≤ max_rows).
+            let (v, logits_rows_dev) = {
+                let msc = self
+                    .msc
+                    .as_ref()
+                    .ok_or_else(|| invalid("mtp scratch gone"))?;
+                (
+                    self.model.meta.n_vocab,
+                    msc.logits_rows.dev as *const c_void,
+                )
+            };
+            rows.resize(t * v, 0.0);
+            hip_d2h(by_f32_mut(&mut rows), logits_rows_dev)?;
+            // The tied head's table is √h-prescaled (EMBD_SCALE); the plain
+            // single-row path undoes that before host sampling — the capture
+            // rows need the same division or softcap saturates the whole row
+            // (device argmax picks are scale-invariant, so greedy never
+            // noticed).  Consumers of `rows` see sampling-scale logits.
+            let inv = 1.0 / EMBD_SCALE;
+            for x in rows.iter_mut() {
+                *x *= inv;
+            }
+        }
+        Ok((picks, rows))
     }
 
     /// Per-pool physical rows a verify of `t` rows would write past the
