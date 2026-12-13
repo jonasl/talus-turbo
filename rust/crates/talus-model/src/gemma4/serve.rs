@@ -184,27 +184,69 @@ pub fn ssamp_decide(
     scratch: &mut [f32],
     rng: &mut Mt19937_64,
 ) -> (usize, i32) {
+    let r = ssamp_decide_timed(
+        rows,
+        v_len,
+        cap,
+        drafts,
+        qs,
+        cfg,
+        base_recent,
+        scratch,
+        rng,
+        false,
+    );
+    (r.0, r.1)
+}
+
+/// [`ssamp_decide`] with optional wall-ms accounting of the two per-row host
+/// phases: `cap` (the softcap tanh pass over the full vocab row) and `dist`
+/// (`ssamp_dist`'s make_dist + sparse conversion).  Measured only when
+/// `TALUS_GEMMA4_SPEC_TIME` is set; output is identical either way.
+pub fn ssamp_decide_timed(
+    rows: &mut [f32],
+    v_len: usize,
+    cap: f32,
+    drafts: &[i32],
+    qs: &[SparseDist],
+    cfg: &SampCfg,
+    base_recent: &[i32],
+    scratch: &mut [f32],
+    rng: &mut Mt19937_64,
+    timed: bool,
+) -> (usize, i32, f64, f64) {
     let d = drafts.len();
     debug_assert_eq!(qs.len(), d);
     debug_assert!(rows.len() >= (d + 1) * v_len && scratch.len() >= v_len);
+    let timed = timed && std::env::var_os("TALUS_GEMMA4_SPEC_TIME").is_some();
+    let mut ms_cap = 0f64;
+    let mut ms_dist = 0f64;
     let mut recent = base_recent.to_vec();
     let mut acc = 0usize;
     for i in 0..d {
         let row = &mut rows[i * v_len..(i + 1) * v_len];
+        let t0 = std::time::Instant::now();
         serve_softcap(row, cap);
+        if timed {
+            ms_cap += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t1 = std::time::Instant::now();
         let p = ssamp_dist(row, cfg, &recent, scratch);
+        if timed {
+            ms_dist += t1.elapsed().as_secs_f64() * 1e3;
+        }
         match ssamp::judge(&p, &qs[i], drafts[i], rng) {
             Verdict::Accept => {
                 acc += 1;
                 recent.push(drafts[i]);
             }
-            Verdict::Reject(y) => return (acc, y),
+            Verdict::Reject(y) => return (acc, y, ms_cap, ms_dist),
         }
     }
     let row = &mut rows[d * v_len..(d + 1) * v_len];
     serve_softcap(row, cap);
     let bonus = sample_from_logits(row, cfg, &recent, rng);
-    (acc, bonus)
+    (acc, bonus, ms_cap, ms_dist)
 }
 
 /// Final softcap: `cap·tanh(x/cap)`; no-op when the checkpoint carries none
@@ -441,6 +483,10 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             let ssamp_on = !samp.is_greedy() && ssamp::ssamp_enabled(SSAMP_ENV);
             let spec = engine.mtp_ready() && (greedy_spec || ssamp_on);
             let sampled_mode = spec && !samp.is_greedy();
+            // Device head post-pass (EMBD+softcap on-device): the engine then
+            // delivers draft/verify rows already capped, so the host must not
+            // re-cap (decide gets cap 0 and the draw callback skips softcap).
+            let dev_cap = sampled_mode && engine.dev_cap_enabled();
             if std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
                 eprintln!(
                     "gemma4 mtp: spec={spec} ready={} sampler_ok={} ssamp={sampled_mode} temp={} top_p={} top_k={} budget={}",
@@ -469,6 +515,13 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             let mut ms_decide = 0f64;
             let mut ms_plain = 0f64;
             let mut n_plain = 0u64;
+            // SPEC_TIME phase split of the two host-heavy spec phases: draft-side
+            // softcap+q-build/draw vs decide-side softcap/dist.
+            let spec_time = std::env::var_os("TALUS_GEMMA4_SPEC_TIME").is_some();
+            let mut ms_qb = 0f64;
+            let mut ms_dcap = 0f64;
+            let mut ms_dec_cap = 0f64;
+            let mut ms_dec_dist = 0f64;
             // P5: adaptive draft scheduling (shared talus-spec controllers,
             // acceptance-only — greedy output is invariant to D).  `DraftLen`
             // steps the chain depth on an EMA of the round acceptance rate
@@ -566,13 +619,23 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                     spq.temp *= q_scale;
                     let mut drafted: Vec<i32> = Vec::with_capacity(d);
                     engine.mtp_start_round_sampled(next, d, &mut |_, row| {
-                        serve_softcap(row, cap);
+                        let t0 = std::time::Instant::now();
+                        if !dev_cap {
+                            serve_softcap(row, cap);
+                        }
+                        if spec_time {
+                            ms_dcap += t0.elapsed().as_secs_f64() * 1e3;
+                        }
                         // Penalty history = what sequential decoding would see:
                         // emitted tokens plus this round's drafts so far.
                         let mut recent = cached.clone();
                         recent.extend_from_slice(&drafted);
+                        let t1 = std::time::Instant::now();
                         qs.push(ssamp_dist(row, &spq, &recent, &mut dist_scratch));
                         let t = ssamp::draft_from(qs.last().unwrap(), &mut rng);
+                        if spec_time {
+                            ms_qb += t1.elapsed().as_secs_f64() * 1e3;
+                        }
                         drafted.push(t);
                         t
                     })?
@@ -596,19 +659,22 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                 let xn_samp;
                 if sampled_mode {
                     let _td = std::time::Instant::now();
-                    let (acc_j, tok) = ssamp_decide(
+                    let (acc_j, tok, dc, dd) = ssamp_decide_timed(
                         &mut rows,
                         v_len,
-                        cap,
+                        if dev_cap { 0.0 } else { cap },
                         &drafts,
                         &qs,
                         &samp,
                         &cached,
                         &mut dist_scratch,
                         &mut rng,
+                        true,
                     );
                     a = acc_j;
                     xn_samp = tok;
+                    ms_dec_cap += dc;
+                    ms_dec_dist += dd;
                     if mtp_stats {
                         ms_decide += _td.elapsed().as_secs_f64() * 1e3;
                     }
@@ -695,6 +761,17 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                         dlen.mean_draft_len(),
                         pause.pause_count,
                         pause.paused_rounds
+                    );
+                }
+                if spec_time {
+                    let r = n_rounds.max(1) as f64;
+                    eprintln!(
+                        "gemma4 mtp: phases per-round draft-qbuild {:.2} draft-cap {:.2} \
+                         decide-cap {:.2} decide-dist {:.2}",
+                        ms_qb / r,
+                        ms_dcap / r,
+                        ms_dec_cap / r,
+                        ms_dec_dist / r,
                     );
                 }
             }

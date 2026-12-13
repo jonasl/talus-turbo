@@ -2905,4 +2905,83 @@ bench (38.7 vs 39.4, within noise) — kept at 1.0 like the production engines.
   the active-round speedup is ~1.25×; reaching gufo's 50.9 needs the verify
   gap closed and/or acceptance lifted past the `[67 23 10 2]` drafter wall.
 
+## 2026-12-13 — P11: device-side head post-pass LANDED (chat 40.2 → 44.5 tok/s; the host softcap was 15% of the round)
+
+### Diagnosis (`TALUS_GEMMA4_SPEC_TIME` phase split, new debug instrumentation)
+
+Per-round wall ms measured inside one spec round (draft fwd / d2h / draw /
+seedtail + verify save / fwd / d2h + decide cap / dist):
+
+| phase | ms/round | note |
+|---|---|---|
+| draft fwd launch | 0.3 | async; GPU completes inside the d2h sync |
+| draft d2h | 6.8 | ~2.3 ms per 1 MB head-row copy incl. GPU wait |
+| draw callback | 5.4 | **softcap 4.6** + q build 0.7 (top_k=20 fast path) |
+| verify fwd | 32–41 | +4.7 ms per extra row (multi-row MoE expert loads) |
+| verify d2h | 3.8–4.0 | t × 1 MB `[t × vocab]` rows |
+| decide | 4.8 | **softcap 3.4** + dist 0.5 |
+
+The dominant host cost was the softcap: `cap·tanh(x/cap)` is a scalar libm
+`tanhf` per element — ~1.9 ms per 262K row, paid on every draft step and every
+judged row (~8 ms/round, 15% of the round). A microbenchmark also documented
+the top_k cliff for the record (`talus-spec` `samp_microbench`, #[ignore]):
+with top_k unset the full-vocab comparator sort costs ~20 ms/call vs ~0.23 ms
+at top_k=64 — production never hits it (talus-server clamps to ≤64 and always
+sends a value), so q/dist builds were never the problem.
+
+Also settled from the gufo artifacts (`/home/jlo/src/talus-turbo/bench/results/gemma4-20261212-040731`):
+**gufo's 50.9 chat is plain AR decode with speculation OFF** (`draft_n: 0`,
+no `--speculative` flag; itl_med 19.6 ms), and gufo's own MTP mode reaches
+~73.8 tok/s (their card). Our target line is therefore their *unspeculated*
+decode, and our spec round at ~52 ms / ~2.2-4 tokens is the right shape —
+the remaining gap is verify cost and drafter acceptance, not the host path.
+
+### Change
+
+New kernel `tk_gemma4_softcap_rows` (`gemma4_attn.cu` + `talus_kernels_decode.cpp`
++ FFI): in-place `x[i] = cap·tanhf((x[i]·inv_embd)·(1/cap))`, each step a
+separate IEEE f32 op so it mirrors the host sequence operation for operation.
+`mtp_verify` applies it to the `[t × vocab]` block (inv_embd = 1/√h, undoing
+the tied table's prescale in the same pass) and `mtp_start_round_sampled` to
+each draft head row (inv_embd = 1.0 — the drafter's own head is already at
+sampling scale; applying the EMBD division there first shipped a real bug:
+q shrank 53×, acceptance collapsed to 0/12, caught immediately by MTP_STATS).
+The serve loop skips the host `serve_softcap` and passes cap 0 to the decide
+when the post-pass is active. Default ON; `TALUS_GEMMA4_DEV_CAP=0` restores
+the host sequence exactly (kill-switch pattern, cf. PF_DENSE).
+
+Numerics: greedy never reads these rows (device argmax picks are scale/cap
+invariant) — idtest stays bitwise. Sampled rows differ from the host path by
+device- vs host-`tanhf` ulps only: the parity probe (`TALUS_GEMMA4_DEV_CAP_PARITY=1`,
+compares host-recomputed row 0 bitwise against the device row) reports 37% of
+elements differing at ≤2.3e-7 max relative — distributionally invisible, and
+the ssamp statistical gates are host-side logic, unaffected.
+
+### Results (test server :8085; back-to-back A/B in one quiet window)
+
+| bench27 line | P10 baseline | dev-cap OFF (control) | **dev-cap ON (default)** | gufo target |
+|---|---|---|---|---|
+| chat | 40.2 | 42.1 | **44.5** (itl_med 22.0 ms) | 50.9 |
+| code | 54.1 | — | 54.0 | 41.0 |
+| edit | 72.2 | — | 72.3 | 40.3 |
+
+Same-window round economics: avg round 59.3 → 52.5 ms (decide 3.6–10.4 →
+0.5–1.0; draft 8.3–20.6 → 7.3–11.4). Quality gates green: greedy idtest
+bitwise vs the post-split baseline, needles HIT 200–4000, multi-turn + replay,
+`gemma4::ssamp` 3/3, acceptance profile unchanged (`[64-84% 29-65% ...]`,
+within run-to-run spread of P10).
+
+### Next levers (updated economics: verify fwd is now ~80% of the round)
+
+1. **Verify multi-row cost** (+4.7 ms/row over t=1): per-token expert loads
+   dominate; a grouped/small-t expert path would change multi-row numerics —
+   needs its own gate + golden re-baseline discussion.
+2. **Top-K row transfer**: with top_k ≤ 64 the judge only ever reads ≤64
+   candidates per row; a device top-K (+values) reduction would replace the
+   t × 1 MB D2H (3.8–4 ms) and the remaining host dist builds — but device
+   selection must replicate `select_top_k_cands` tie semantics exactly.
+3. Drafter acceptance wall `[67 23 10 2]`: reference's p_min draft gate or a
+   calibrated policy (gufo verifies runner-ups / tree-verifies up to 15).
+
+
 

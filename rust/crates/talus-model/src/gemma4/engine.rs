@@ -568,6 +568,39 @@ impl Gemma4Engine {
         &self.model.meta
     }
 
+    /// Device-side sampled-path head post-pass: EMBD rescale + softcap applied
+    /// on-device to verify `[t × vocab]` rows and draft head rows before their
+    /// D2H, removing the host tanh passes (~8 ms/round measured; chat 40.2 →
+    /// 43.5 tok/s bench27).  On by default; `TALUS_GEMMA4_DEV_CAP=0` restores
+    /// the host-side sequence exactly.  Requires the kernel symbol.  Greedy
+    /// never reads these rows (device argmax picks are scale/cap invariant —
+    /// idtest stays bitwise), so only sampled distributions move, and only by
+    /// device- vs host-`tanhf` ulps (parity probe: `TALUS_GEMMA4_DEV_CAP_PARITY=1`
+    /// reports ~2-ulp max relative difference on live rows; the ssamp
+    /// statistical gates are unaffected).
+    pub fn dev_cap_enabled(&self) -> bool {
+        !std::env::var_os("TALUS_GEMMA4_DEV_CAP").is_some_and(|v| v == "0")
+            && self.tk.tk_gemma4_softcap_rows.is_some()
+    }
+
+    /// In-place `x[i] = cap·tanhf((x[i]·inv_embd)/cap)` over `n` device floats
+    /// (see [`Self::dev_cap_enabled`]).  `inv_embd` is computed with the same
+    /// f32 expression as the host path so every op matches operation for op;
+    /// pass `1.0` for rows that are already at sampling scale (the MTP
+    /// drafter's own head — only the tied verify head carries the √h
+    /// prescale).
+    fn softcap_rows_dev(&self, x: *mut f32, n: i64, inv_embd: f32) -> Result<()> {
+        let cap = self.model.meta.logit_softcap;
+        self.call(|c, s| unsafe {
+            (self
+                .tk
+                .tk_gemma4_softcap_rows
+                .expect("gemma4 softcap kernel missing: rebuild libtalus_kernels"))(
+                c, x, n, cap, inv_embd, s,
+            )
+        })
+    }
+
     /// Context tokens since `reset`.
     #[inline]
     pub fn n_seen(&self) -> usize {
@@ -846,14 +879,55 @@ impl Gemma4Engine {
             self.mtp_row.resize(vocab, 0.0);
         }
         let logits_dev = msc.logits.dev as *const c_void;
+        // Device post-pass parity with `mtp_verify`: cap+rescale the head row
+        // on-device before its D2H so the draw callback must NOT re-cap.
+        let dev_cap = self.dev_cap_enabled();
+        // TALUS_GEMMA4_SPEC_TIME: per-phase wall ms for the sampled draft chain
+        // (fwd = drafter forward, d2h = head-row copy, draw = host q build +
+        // draw callback, seed = h2d + post_proj tail).  Debug-only accounting.
+        let spec_time = std::env::var_os("TALUS_GEMMA4_SPEC_TIME").is_some();
+        let (mut ms_fwd, mut ms_d2h, mut ms_draw, mut ms_seed) = (0f64, 0f64, 0f64, 0f64);
         let mut out = Vec::with_capacity(n);
         for k in 0..n {
-            self.mtp_step(k)?;
+            if spec_time {
+                let t = std::time::Instant::now();
+                self.mtp_step(k)?;
+                ms_fwd += t.elapsed().as_secs_f64() * 1e3;
+            } else {
+                self.mtp_step(k)?;
+            }
+            if dev_cap {
+                // Drafter head rows are already at sampling scale (no √h
+                // prescale) — cap only, inv_embd = 1.0.
+                self.softcap_rows_dev(logits_dev as *mut f32, vocab as i64, 1.0)?;
+            }
             let row = &mut self.mtp_row[..vocab];
-            hip_d2h(by_f32_mut(row), logits_dev)?;
-            let t = draw(k, row);
-            self.mtp_step_token(t)?;
-            out.push(t);
+            if spec_time {
+                let t = std::time::Instant::now();
+                hip_d2h(by_f32_mut(row), logits_dev)?;
+                ms_d2h += t.elapsed().as_secs_f64() * 1e3;
+            } else {
+                hip_d2h(by_f32_mut(row), logits_dev)?;
+            }
+            if spec_time {
+                let t = std::time::Instant::now();
+                let tok = draw(k, row);
+                ms_draw += t.elapsed().as_secs_f64() * 1e3;
+                let t2 = std::time::Instant::now();
+                self.mtp_step_token(tok)?;
+                ms_seed += t2.elapsed().as_secs_f64() * 1e3;
+                out.push(tok);
+            } else {
+                let tok = draw(k, row);
+                self.mtp_step_token(tok)?;
+                out.push(tok);
+            }
+        }
+        if spec_time {
+            eprintln!(
+                "gemma4-spec-time draft n {n} fwd {:.3} d2h {:.3} draw {:.3} seedtail {:.3}",
+                ms_fwd, ms_d2h, ms_draw, ms_seed
+            );
         }
         Ok(out)
     }
@@ -879,13 +953,36 @@ impl Gemma4Engine {
                 )));
             }
         }
-        self.mtp_save_regions(t)?;
+        // TALUS_GEMMA4_SPEC_TIME: verify phase split (save = KV save-area
+        // d2d, fwd = the capture forward, d2h = picks + [t x vocab] rows).
+        let spec_time = std::env::var_os("TALUS_GEMMA4_SPEC_TIME").is_some();
+        let mut ms_fwd = 0f64;
+        let mut ms_d2h = 0f64;
+        if spec_time {
+            let t0 = std::time::Instant::now();
+            self.mtp_save_regions(t)?;
+            eprintln!(
+                "gemma4-spec-time verify save {:.3}",
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        } else {
+            self.mtp_save_regions(t)?;
+        }
         self.mtp_verify_base = self.n_seen;
         self.mtp_verify_rows = t;
-        self.capture_all = true;
-        let r = self.forward(tokens, true);
-        self.capture_all = false;
-        r?;
+        if spec_time {
+            let t0 = std::time::Instant::now();
+            self.capture_all = true;
+            let r = self.forward(tokens, true);
+            ms_fwd += t0.elapsed().as_secs_f64() * 1e3;
+            self.capture_all = false;
+            r?;
+        } else {
+            self.capture_all = true;
+            let r = self.forward(tokens, true);
+            self.capture_all = false;
+            r?;
+        }
         let picks_dev = self
             .msc
             .as_ref()
@@ -893,7 +990,13 @@ impl Gemma4Engine {
             .picks
             .dev;
         let mut picks = vec![0i32; t];
-        hip_d2h(by_i32_mut(&mut picks), picks_dev)?;
+        if spec_time {
+            let t0 = std::time::Instant::now();
+            hip_d2h(by_i32_mut(&mut picks), picks_dev)?;
+            ms_d2h += t0.elapsed().as_secs_f64() * 1e3;
+        } else {
+            hip_d2h(by_i32_mut(&mut picks), picks_dev)?;
+        }
         let mut rows = Vec::new();
         if want_rows {
             // The verify forward already produced the [t × n_vocab] block in
@@ -910,16 +1013,79 @@ impl Gemma4Engine {
                 )
             };
             rows.resize(t * v, 0.0);
-            hip_d2h(by_f32_mut(&mut rows), logits_rows_dev)?;
+            // Device post-pass (opt-in): EMBD rescale + softcap on-device before
+            // the copy; consumers then see sampling-scale AND softcapped logits
+            // and must not re-cap (serve passes cap 0 to its decide when
+            // `dev_cap_enabled()`).  Without it the host does both below.
+            let dev_cap = want_rows && self.dev_cap_enabled();
+            // Parity probe (debug-only): grab row 0's RAW logits BEFORE the
+            // in-place kernel overwrites them, then compare the host-computed
+            // sequence bitwise against the device-capped row after the D2H.
+            let mut parity_raw: Option<Vec<f32>> = None;
+            if dev_cap && std::env::var_os("TALUS_GEMMA4_DEV_CAP_PARITY").is_some() {
+                let mut raw0 = vec![0.0f32; v];
+                hip_d2h(by_f32_mut(&mut raw0), logits_rows_dev)?;
+                parity_raw = Some(raw0);
+            }
+            if dev_cap {
+                // Verify rows come from the tied head — they carry the √h
+                // prescale, so undo it in the same pass.
+                let inv = 1.0f32 / EMBD_SCALE;
+                self.softcap_rows_dev(logits_rows_dev as *mut f32, (t * v) as i64, inv)?;
+            }
+            if spec_time {
+                let t0 = std::time::Instant::now();
+                hip_d2h(by_f32_mut(&mut rows), logits_rows_dev)?;
+                ms_d2h += t0.elapsed().as_secs_f64() * 1e3;
+            } else {
+                hip_d2h(by_f32_mut(&mut rows), logits_rows_dev)?;
+            }
             // The tied head's table is √h-prescaled (EMBD_SCALE); the plain
             // single-row path undoes that before host sampling — the capture
             // rows need the same division or softcap saturates the whole row
             // (device argmax picks are scale-invariant, so greedy never
             // noticed).  Consumers of `rows` see sampling-scale logits.
-            let inv = 1.0 / EMBD_SCALE;
-            for x in rows.iter_mut() {
-                *x *= inv;
+            if let Some(mut raw0) = parity_raw.take() {
+                let inv = 1.0f32 / EMBD_SCALE;
+                for x in raw0.iter_mut() {
+                    *x *= inv;
+                }
+                let cap = self.model.meta.logit_softcap;
+                if cap > 0.0 {
+                    let invc = 1.0f32 / cap;
+                    for x in raw0.iter_mut() {
+                        *x = cap * (*x * invc).tanh();
+                    }
+                }
+                let mut mism = 0usize;
+                let mut max_rel = 0.0f32;
+                for (i, (a, b)) in raw0.iter().zip(rows[..v].iter()).enumerate() {
+                    if a.to_bits() != b.to_bits() {
+                        mism += 1;
+                        let d = (a - b).abs() / a.abs().max(b.abs()).max(1e-30);
+                        if d > max_rel {
+                            max_rel = d;
+                        }
+                        if mism <= 3 {
+                            eprintln!("gemma4-devcap-parity i {i} host {a:?} dev {b:?}");
+                        }
+                    }
+                }
+                eprintln!(
+                    "gemma4-devcap-parity row0 n {v} mismatches {mism} max_rel {max_rel:.3e}"
+                );
+            } else if !dev_cap {
+                let inv = 1.0 / EMBD_SCALE;
+                for x in rows.iter_mut() {
+                    *x *= inv;
+                }
             }
+        }
+        if spec_time {
+            eprintln!(
+                "gemma4-spec-time verify t {t} fwd {:.3} d2h {:.3}",
+                ms_fwd, ms_d2h
+            );
         }
         Ok((picks, rows))
     }

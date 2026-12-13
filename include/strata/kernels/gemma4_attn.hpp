@@ -62,4 +62,16 @@ void gemma4_head_norm_rope(float* x, const float* w, int rows, float eps, int he
 void gemma4_kv_mirror_sync(const float* k_src, const float* v_src, void* k_dst, void* v_dst, long long log_start,
                            long long count, int ring_rows, int row_floats, void* stream);
 
+/// In-place sampled-path head post-pass over `n` FP32 logits: undo the tied
+/// table's √h prescale, then tanh softcap —
+///
+///     x[i] = cap * tanhf((x[i] * inv_embd) * (1/cap))
+///
+/// Each step is a separate IEEE f32 multiply/tanhf so the result matches the
+/// host sequence (`*= 1/EMBD_SCALE`, then `cap*tanh(v/cap)`) operation for
+/// operation; whether device `tanhf` is bitwise equal to host libm `tanhf`
+/// is verified by the engine's parity probe, not assumed.  `cap <= 0` makes
+/// the softcap a pass-through (only the EMBD scale is applied).
+void gemma4_softcap_rows(float* x, long long n, float cap, float inv_embd, void* stream);
+
 }  // namespace strata::kernels

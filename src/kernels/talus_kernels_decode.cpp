@@ -2221,4 +2221,29 @@ tk_status tk_gemma4_head_norm_rope(
     TK_TRY_END(ctx)
 }
 
+tk_status tk_gemma4_softcap_rows(
+    tk_ctx*     ctx,
+    float*      x,
+    int64_t     n,
+    float       cap,
+    float       inv_embd,
+    tk_stream   stream) TK_NOEXCEPT {
+    if (ctx == nullptr || (n > 0 && x == nullptr)) {
+        return tk_null_err(ctx, "tk_gemma4_softcap_rows: null pointer argument");
+    }
+    if (n < 0 || !std::isfinite(inv_embd) || inv_embd <= 0.0f) {
+        return tk_arg_err(ctx, "tk_gemma4_softcap_rows: invalid arguments");
+    }
+    if (n == 0) {
+        return TK_OK;
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_softcap_rows: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_softcap_rows(x, n, cap, inv_embd, tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
 }  // extern "C"

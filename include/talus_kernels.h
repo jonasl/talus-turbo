@@ -953,6 +953,22 @@ tk_status tk_gemma4_head_norm_rope(
     tk_stream stream) TK_NOEXCEPT;
 
 /**
+ * In-place sampled-path head post-pass (`strata::kernels::gemma4_softcap_rows`)
+ * over `n` FP32 logits: `x[i] = cap * tanhf((x[i] * inv_embd) * (1/cap))`, or
+ * just the EMBD rescale when `cap <= 0`.  Mirrors the host sequence operation
+ * for operation (separate IEEE f32 multiplies; device vs host `tanhf` equality
+ * is verified by parity probe, not assumed).  Used to move the MTP verify /
+ * draft-row softcap off the host.
+ */
+tk_status tk_gemma4_softcap_rows(
+    tk_ctx* ctx,
+    float* x,
+    int64_t n,
+    float cap,
+    float inv_embd,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
  * Prompt chunk causal flash attention on WMMA (`strata::prefill::fattn::attend`).
  * Caller MUST zero K and V padding cells `[p0 + n_tok, kv_padded(p0 + n_tok))` before launch so
  * WMMA `P * V` products over masked cells cannot read stale cache values (commit 468e5be1).

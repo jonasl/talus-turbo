@@ -707,4 +707,25 @@ void gemma4_kv_mirror_sync(const float* k_src, const float* v_src, void* k_dst, 
         row_floats);
 }
 
+// ---- sampled-path head post-pass ----------------------------------------------
+// One thread per logit.  The two multiplies stay separate IEEE f32 ops (no
+// add, so no FMA contraction is possible) to mirror the host sequence exactly:
+// `x *= 1/EMBD_SCALE` then `cap * tanhf(x * (1/cap))`.
+__global__ void gemma4_softcap_rows_kernel(float* __restrict__ x, long long total, float cap, float inv_cap,
+                                           float inv_embd) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const float scaled = x[i] * inv_embd;
+    x[i] = cap > 0.0f ? cap * tanhf(scaled * inv_cap) : scaled;
+}
+
+void gemma4_softcap_rows(float* x, long long n, float cap, float inv_embd, void* stream) {
+    if (n <= 0) return;
+    constexpr int kThreads = 256;
+    const unsigned blocks = static_cast<unsigned>((n + kThreads - 1) / kThreads);
+    const float inv_cap = cap > 0.0f ? 1.0f / cap : 0.0f;
+    gemma4_softcap_rows_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(x, n, cap, inv_cap,
+                                                                                            inv_embd);
+}
+
 }  // namespace strata::kernels
