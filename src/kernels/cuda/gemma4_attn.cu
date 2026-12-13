@@ -171,8 +171,15 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
     // Pass 2, same pipeline: K depth 2, V one row ahead (its load is
     // independent of the probability).  Per row the dot, the warp reduction,
     // the probability and the accumulation keep the serial loop's order.
+    // The K pipeline must be RE-PRIMED here: pass 1 leaves kA/kB holding the
+    // last clamped prefetch (row lim-1), and folding rows 0/1 with those
+    // stale scores corrupted the two oldest pool rows' V weights on every
+    // call (found via the synthetic one-hot mask probe: dims 0/1 carried
+    // exp(q·K[lim-1])/l instead of p_0/p_1).
     float vA[NH][8], vB[NH][8];
     if (lim > 0) {
+        ld8_head<NH>(k_pool, kvh, 0, head_dim, row_elems, d0, kA);
+        ld8_head<NH>(k_pool, kvh, lim > 1 ? 1 : 0, head_dim, row_elems, d0, kB);
         ld8_head<NH>(vp, kvh, 0, head_dim, row_elems, d0, vA);
         ld8_head<NH>(vp, kvh, lim > 1 ? 1 : 0, head_dim, row_elems, d0, vB);
     }

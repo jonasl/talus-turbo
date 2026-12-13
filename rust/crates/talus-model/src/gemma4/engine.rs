@@ -1960,6 +1960,9 @@ impl Gemma4Engine {
                     s,
                 )
             })?;
+            if std::env::var_os("TALUS_GEMMA4_ATTN_PARITY").is_some() && t > 1 {
+                self.attn_row_parity(il, t)?;
+            }
         } else if self.pf_wmma_attn && (hd == 256 || hd == 512) {
             // P8: vendored gufo WMMA attention over binary16 KV mirrors. Sync
             // the rows [mirror_upto, stored) — normally just this chunk — then
@@ -3119,6 +3122,92 @@ impl Gemma4Engine {
     }
 
     // ---- host attention oracle -------------------------------------------
+
+    /// `TALUS_GEMMA4_ATTN_PARITY=1` probe: after a multi-row decode call,
+    /// re-run the same kernel one row at a time in the identical call context
+    /// (same pool state, same `filled`, same per-row pos, serial path) and
+    /// bitwise-compare against the multi-row output.  Diffs here are
+    /// width-dependent kernel behavior; clean parity moves the hunt to inputs
+    /// or pool state.
+    fn attn_row_parity(&mut self, il: usize, t: usize) -> Result<()> {
+        unsafe { hip_sys::hipDeviceSynchronize() };
+        let meta = self.model.meta.clone();
+        let full = meta.is_full(il);
+        let hd = meta.head_dim(il);
+        let n_kv = meta.n_head_kv(il);
+        let (kv_stride, filled) = (self.pools[il].rows, self.pools[il].stored);
+        let window = if full { 0 } else { meta.swa_window };
+        let q = self.sc.q.dev;
+        let o = self.sc.o.dev;
+        let kp = self.pools[il].k.dev;
+        let vp = self.pools[il].v.as_ref().expect("v pool").dev;
+        let pos = self.sc.pos.dev as *const i32;
+        let n_elem = Q_HEADS * hd;
+        let o_main: Vec<f32> = f32s(o as *const c_void, t * n_elem).to_vec();
+        let one = DevBuf::alloc(n_elem * 4)?;
+        let tk = self.tk.clone();
+        // Two single-row references per row b:
+        //   same  — identical call context (same `filled`), tests kernel width
+        //           invariance alone;
+        //   short — `filled' = pos_b + 1`, the plain-decode view where no
+        //           future rows exist at all (scan bound excludes them);
+        //           tests the D>0 mask against a truly causal-only pool.
+        for (variant, short) in [("same", false), ("short", true)] {
+            let mut ndiff_rows = 0usize;
+            let posh: Vec<i32> = self.sc.pos_host[..t].to_vec();
+            for b in 0..t {
+                // `short` uses the row's TRUE position + 1 (plain-decode view);
+                // never an assumed consecutive layout.
+                let filled_b = if short {
+                    posh[b].max(0) as usize + 1
+                } else {
+                    filled
+                };
+                self.call(|c, s| unsafe {
+                    (tk.tk_gemma4_attn_decode
+                        .expect("gemma4 attn kernels missing: rebuild libtalus_kernels"))(
+                        c,
+                        (q as *const f32).add(b * n_elem),
+                        kp,
+                        vp,
+                        one.dev as *mut f32,
+                        std::ptr::null_mut(),
+                        1,
+                        Q_HEADS as i32,
+                        n_kv as i32,
+                        hd as i32,
+                        kv_stride as i32,
+                        window,
+                        filled_b as i32,
+                        1.0,
+                        (pos as *const i32).add(b),
+                        s,
+                    )
+                })?;
+                // xnack: host reads of device memory need an explicit sync.
+                unsafe { hip_sys::hipDeviceSynchronize() };
+                let o_one = f32s(one.dev as *const c_void, n_elem);
+                let base = b * n_elem;
+                let mut ndiff = 0usize;
+                let mut maxd = 0f32;
+                for i in 0..n_elem {
+                    let (a, c) = (o_main[base + i], o_one[i]);
+                    if a.to_bits() != c.to_bits() {
+                        ndiff += 1;
+                        maxd = maxd.max((a - c).abs());
+                    }
+                }
+                if ndiff > 0 {
+                    ndiff_rows += 1;
+                    eprintln!("gemma4-parity[{variant}] il {il} t {t} row {b}: {ndiff}/{n_elem} bits differ, maxabs {maxd:.3e}, filled {filled}->{filled_b} pos {:?}", &posh[..t.min(6)]);
+                }
+            }
+            if ndiff_rows == 0 {
+                eprintln!("gemma4-parity[{variant}] il {il} t {t}: all rows bitwise equal");
+            }
+        }
+        Ok(())
+    }
 
     /// FP32 single-thread attention over the same ring/window semantics as
     /// `tk_gemma4_attn_*` (bring-up parity; `TALUS_GEMMA4_HOST_ATTN=1`).

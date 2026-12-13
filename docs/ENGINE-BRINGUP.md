@@ -2983,5 +2983,72 @@ within run-to-run spread of P10).
 3. Drafter acceptance wall `[67 23 10 2]`: reference's p_min draft gate or a
    calibrated policy (gufo verifies runner-ups / tree-verifies up to 15).
 
+## 2026-12-13 — P12: decode-attention pass-2 stale-K fix LANDED (spec-greedy == plain-greedy bitwise, restored)
+
+Chasing the remaining chat gap surfaced a **correctness bug older than the whole
+spec stack**: `gemma4_decode_kernel`'s pass 2 never re-primed its K pipeline.
+Pass 1 leaves `kA`/`kB` holding the last clamped prefetch (row `lim-1`, the
+newest token), and pass 2 folded **pool rows 0 and 1 with that stale score** —
+their V contributions got weight `exp(q·K[lim-1] - m)/l` instead of `p_0`/`p_1`
+on **every** decode-attention call, plain decode included.
+
+### How it was found (the bisection chain)
+
+| Experiment | Result | Conclusion |
+| --- | --- | --- |
+| spec-greedy vs `--no-mtp` greedy, 7 prompts | **7/7 differ** | spec ≠ plain — real bug, not drafter semantics |
+| both under `TALUS_GEMMA4_HOST_ATTN=1` | 7/7 identical | width-dependence lives in the device attn path |
+| `TALUS_GEMMA4_PF_ATTN=0`, `ATTN_SPLIT=0` | still differ | not WMMA, not the split kernel |
+| mtp4 vs mtp2 greedy (device attn) | 7/7 differ | draft **width** alone moves greedy output |
+| `TALUS_GEMMA4_ATTN_PARITY` [same-filled re-run] | bitwise clean | kernel deterministic; bug reproduces in re-runs |
+| same probe [short-filled = plain-decode view] | all rows differ | output depends on `filled` beyond the mask |
+| filled sweep (row 0, filled 26→30) | D=0: maxabs 14.4; D≥1: ≤0.7 | corruption tracks the stale-row score |
+| **synthetic one-hot pool probe** (`mask_test.cpp`) | dims 0/1 carried `e^F/Z`, rows ≥2 exact | **pass-2 K pipeline stale — root cause proven outside the engine** |
+
+The per-row mask math is shift-invariant (proved and confirmed empirically);
+the only `filled`-dependent state was the leftover `kA`/`kB`.
+
+### Fix
+
+Re-prime `kA`/`kB` alongside `vA`/`vB` at pass-2 start (two extra row loads per
+block — no measurable cost). Synthetic probe now exact for all `filled`; engine:
+
+- **spec-greedy == plain-greedy bitwise, 7/7**; **mtp4 == mtp2 bitwise, 7/7**
+  (draft width no longer moves output — speculative decoding finally has its
+  defining property).
+- Quality gates: ssamp 3/3; needles HIT 200–4000; multi-turn recall + replay ✓.
+  Greedy text **moves** (the bug corrupted every generation): idtest golden
+  re-baselined as `g4_idtest_post_attnfix.json` (self-consistent A==B), old
+  goldens retire with this justification.
+- Perf, same-window A/B under production contention: old `.so` 23.5/23.2 vs
+  fixed 25.9/25.4 tok/s — the fix is **free-to-positive** (correct verify
+  logits lifted acceptance `[77 39 16 5]`). Quiet-window absolutes pending.
+
+### What this retroactively explains
+
+- P10's "rope-advance broke greedy bitwise identity": different drafts →
+  different stale `lim-1` rows/scores → different corruption of pool rows 0/1.
+  With the fix, **rope-advance is unblocked** — it can no longer move greedy
+  output, and its 96.9% acceptance / 51.7 tok/s measurement becomes a
+  correctness-safe lever toward beating gufo's 50.9.
+- The long-standing "multi-row verify ≠ single-row decode" note: rows 0/1 got
+  mode-dependent weights; rows ≥2 were always fine.
+
+### New tooling
+
+- `TALUS_GEMMA4_ATTN_PARITY=1`: per-layer probe re-running the decode kernel
+  one row at a time (same-filled and plain-view short-filled) with bitwise
+  comparison — would have caught this on day one.
+- `/tmp/opencode/mask_test.cpp` pattern: synthetic one-hot KV pool where
+  `out[h][d]` reads out the softmax weight of retained row `d` directly.
+
+### Next levers (updated)
+
+1. **Rope-advance drafter** (pos0+k): now identity-safe; re-measure acceptance
+   and chat tok/s in a quiet window — the fastest path past 50.9.
+2. Verify multi-row expert bandwidth (+4.7 ms/row) — grouped path still needs
+   its own numerics gate.
+3. Quiet-window re-baseline of the whole suite (contention was ~2× during P12).
+
 
 
