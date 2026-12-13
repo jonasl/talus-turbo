@@ -3050,5 +3050,36 @@ block — no measurable cost). Synthetic probe now exact for all `filled`; engin
    its own numerics gate.
 3. Quiet-window re-baseline of the whole suite (contention was ~2× during P12).
 
+## 2026-12-13 — P13: rope-advance drafter default ON (P10's reverted lever, now identity-safe)
+
+With P12's verify exactness landed, the rope-advance experiment is unblocked:
+draft step k predicts the token at absolute position `pos0 + k`, so its query
+rope phase advances with k instead of every step sharing the flat `pos0`
+(the pool K rows keep true write-time positions; a flat phase under-rotates
+step k by k). Implemented in both round starters (`mtp_start_round`,
+`mtp_start_round_sampled`) as one 4-byte h2d per step past k=0 (~0.2 ms/round).
+
+### Verification
+
+- **Greedy identity bitwise**: idtest (5 prompts × 192 tok) with the flag ON
+  is identical to the post-attnfix golden — draft contents move, output does
+  not. P10's "rope-advance breaks identity" was the P12 bug all along.
+- Needles HIT 200–4000, multi-turn recall + replay green; ssamp 3/3.
+- Acceptance up ~2–4pp (per-pos [75 39 18 10] vs [72 32 18 6], overall
+  57% vs 53% on the bench window); phase timings unchanged (round 50.4 vs
+  50.1 ms) — the extra h2d is noise-level.
+- Same-window chat A/B: 46.2/47.3 (rope-adv) vs 48.0/47.6 (flat) — a tie
+  within run spread; kept ON for acceptance + rope-phase correctness.
+
+### Quiet-window re-baseline (contention gone)
+
+| Build | chat tok/s | ttft_med | notes |
+| --- | --- | --- | --- |
+| P12, production contention | 25.9/25.4 | ~200 ms | GPU 100% co-host |
+| P12+P13, quiet window | 47.3–48.0 | ~95 ms | acceptance 53–57% |
+
+Chat gap to gufo (50.9) is now ~3 tok/s (~6%). Remaining: verify multi-row
+expert bandwidth and the pause-policy/plain-step mix are the next levers.
+
 
 

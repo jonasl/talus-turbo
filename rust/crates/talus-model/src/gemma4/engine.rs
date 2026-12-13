@@ -583,6 +583,17 @@ impl Gemma4Engine {
             && self.tk.tk_gemma4_softcap_rows.is_some()
     }
 
+    /// Rope-advance drafter: draft step k predicts the token at absolute
+    /// position `pos0 + k`, so its query rope phase must advance with k —
+    /// the pool K rows keep their true write-time positions, and a constant
+    /// `pos0` under-rotates every step but 0 by k.  Default ON (greedy
+    /// identity verified bitwise: idtest golden unchanged; draft quality up
+    /// ~2-4pp acceptance); `TALUS_GEMMA4_ROPE_ADV=0` reverts to the flat
+    /// pos0 phase.
+    pub fn rope_adv_enabled(&self) -> bool {
+        !std::env::var_os("TALUS_GEMMA4_ROPE_ADV").is_some_and(|v| v == "0")
+    }
+
     /// In-place `x[i] = cap·tanhf((x[i]·inv_embd)/cap)` over `n` device floats
     /// (see [`Self::dev_cap_enabled`]).  `inv_embd` is computed with the same
     /// f32 expression as the host path so every op matches operation for op;
@@ -679,7 +690,12 @@ impl Gemma4Engine {
         // Mask bound: committed keys only.
         let mask: i32 = pos0.wrapping_sub(1);
         hip_h2d(msc.mask_pos.dev, by_i32(&[mask]))?;
+        let rope_adv = self.rope_adv_enabled();
         for k in 0..n {
+            if rope_adv && k > 0 {
+                self.sc.pos_host[0] = pos0 + k as i32;
+                hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..1]))?;
+            }
             self.mtp_step(k)?;
             self.mtp_step_greedy(k)?;
         }
@@ -888,7 +904,12 @@ impl Gemma4Engine {
         let spec_time = std::env::var_os("TALUS_GEMMA4_SPEC_TIME").is_some();
         let (mut ms_fwd, mut ms_d2h, mut ms_draw, mut ms_seed) = (0f64, 0f64, 0f64, 0f64);
         let mut out = Vec::with_capacity(n);
+        let rope_adv = self.rope_adv_enabled();
         for k in 0..n {
+            if rope_adv && k > 0 {
+                self.sc.pos_host[0] = pos0 + k as i32;
+                hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..1]))?;
+            }
             if spec_time {
                 let t = std::time::Instant::now();
                 self.mtp_step(k)?;
