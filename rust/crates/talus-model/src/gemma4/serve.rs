@@ -524,15 +524,20 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             let mut ms_dec_dist = 0f64;
             // P5: adaptive draft scheduling (shared talus-spec controllers,
             // acceptance-only — greedy output is invariant to D).  `DraftLen`
-            // steps the chain depth on an EMA of the round acceptance rate
-            // (fixes the short-answer regime where a fixed D=4 pays verify +
-            // 4 draft steps for ~0 accepts); `AdaptivePausePolicy` halts
-            // device drafting entirely with exponential backoff through
-            // pathological stretches.  Per-request state; TALUS_GEMMA4_-
-            // MTP_ADAPT=0 restores the fixed budget exactly.
+            // steps the chain depth on an EMA of the round acceptance rate;
+            // `AdaptivePausePolicy` halts device drafting with exponential
+            // backoff through pathological stretches.  Per-request state.
+            // P14: default OFF — measured after P12/P13 (rope-advance lifted
+            // deep-position acceptance to [76 53 33 22]), the EMA depth-step
+            // reacts to cold streaks by shrinking D below the budget and the
+            // pause policy collapses steps to plain decode: same-window chat
+            // A/B 46.9/48.8 (adapt) vs 49.3/50.2 (fixed D).  Draft quality
+            // is now healthy enough that paying the full budget every round
+            // wins; TALUS_GEMMA4_MTP_ADAPT=1 re-enables the controllers for
+            // short-answer-dominated workloads.
             let adapt = std::env::var("TALUS_GEMMA4_MTP_ADAPT")
                 .map(|v| v != "0")
-                .unwrap_or(true);
+                .unwrap_or(false);
             let mtp_budget = engine.mtp_draft_budget();
             let mut dlen = DraftLen::new();
             dlen.init(mtp_budget as i32, adapt);

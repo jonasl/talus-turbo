@@ -3081,5 +3081,47 @@ step k by k). Implemented in both round starters (`mtp_start_round`,
 Chat gap to gufo (50.9) is now ~3 tok/s (~6%). Remaining: verify multi-row
 expert bandwidth and the pause-policy/plain-step mix are the next levers.
 
+## 2026-12-13 — P14: fixed draft budget default; chat EXCEEDS gufo (52.6 vs 50.9 tok/s)
+
+Two scheduling defaults, re-measured after P12/P13 changed the acceptance
+economics:
+
+1. **`TALUS_GEMMA4_MTP_ADAPT` now defaults OFF** (P5's DraftLen depth-step +
+   AdaptivePausePolicy were calibrated pre-P12 on contended wall times). With
+   rope-advance lifting deep-position acceptance to [76 53 33 22], the EMA
+   depth-step shrinks D through cold streaks and the pause policy collapses
+   steps to plain decode — both now cost more than they save. Same-window A/B:
+   46.9/48.8 (adapt) vs 49.3/50.2 (fixed budget). `=1` re-enables.
+2. **Bare `--mtp-gguf` default drafts 4 → 3.** Interleaved same-window series
+   with the fixed budget:
+
+   | D | chat tok/s (runs) | mean | per-pos acceptance | round ms |
+   | --- | --- | --- | --- | --- |
+   | 2 | 51.9, 50.9 | 51.4 | [74 57] | 46.2 |
+   | **3** | **51.3, 53.5, 53.1, 52.4** | **52.6** | [73 50 28] | 54.4 |
+   | 4 | 49.3, 50.2 | 49.8 | [76 53 33 22] | 62.1 |
+   | 5 | 46.6 | 46.6 | [75 49 31 19 14] | 69.4 |
+
+   The marginal verify row (~4.7 ms) outcosts position 4's ~22% acceptance;
+   D=5's positions 4-5 are pure loss. (Pre-P12 the ordering was 4>3>2 — the
+   stale-K corruption made wide verifies actively wrong AND slow.)
+
+Draft depth never moves output: greedy bitwise-invariant (idtest golden
+identical under both changes), sampling distribution-exact for any D, so both
+defaults are performance-only. Needles HIT 200-4000 and multi-turn replay
+re-run green under the new defaults; ci.sh green (one talus-sched stdio test
+flaked once under parallel load, passes on re-run and in isolation).
+
+**Headline: chat 52.6 tok/s mean vs gufo 50.9 — gap closed and exceeded**
+(code 72.3 and edit already led; the quiet-window P13 re-baseline of 47-48
+plus these two scheduling defaults clear it).
+
+### Next levers (updated)
+
+1. Verify multi-row expert bandwidth (+4.7 ms/row is now THE tax: it is why
+   D>3 loses) — grouped/small-t expert path, needs its own numerics gate.
+2. Prefill throughput (pp2k/pp32k 2215/1632 vs gufo 3330/2480) and warm TTFT.
+3. Parallel x8 (18.6 vs 136.1 tok/s aggregate) — batched verify path.
+
 
 

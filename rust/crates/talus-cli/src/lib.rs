@@ -2236,11 +2236,16 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
     if let Some(p) = cfg.mtp_gguf.as_deref() {
         opts.mtp_path = Some(std::path::PathBuf::from(p));
         // Drafts per round: an explicit `--mtp N` wins; a bare `--mtp-gguf`
-        // defaults to the reference's 4 chained drafts.
+        // defaults to 3 — measured best on chat after P12/P13 (rope-advance +
+        // verify exactness): same-window series D2 51.4 / D3 52.6 / D4 49.8 /
+        // D5 46.6 tok/s; the marginal verify row (~4.7 ms) outcosts position
+        // 4's ~22% acceptance.  Draft depth never moves output (greedy is
+        // bitwise invariant, sampling distribution-exact), so this default is
+        // performance-only.
         if cfg.no_mtp {
             opts.mtp_drafts = 0;
         } else {
-            opts.mtp_drafts = if cfg.mtp > 0 { cfg.mtp as usize } else { 4 };
+            opts.mtp_drafts = if cfg.mtp > 0 { cfg.mtp as usize } else { 3 };
         }
     }
     let mut engine = match talus_model::gemma4::Gemma4Engine::new(opts) {
