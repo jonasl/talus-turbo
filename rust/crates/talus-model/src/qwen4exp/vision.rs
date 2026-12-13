@@ -243,19 +243,42 @@ pub fn upload_mapped_pictures(
         };
         let bytes = std::mem::size_of_val(rows);
         let mut d: *mut c_void = std::ptr::null_mut();
-        // SAFETY: plain HIP runtime calls.
+        // SAFETY: plain HIP runtime calls. Use a non-blocking stream so fallback uploads never
+        // invalidate a concurrent OverlapWorker ThreadLocal graph capture.
         unsafe {
             if hip_sys::hipMalloc(&mut d, bytes) != hip_sys::hipSuccess {
                 return Err("native vision: device allocation failed".into());
             }
             uploaded.dev.push(d);
-            if hip_sys::hipMemcpy(
-                d,
-                rows.as_ptr().cast(),
-                bytes,
-                hip_sys::hipMemcpyHostToDevice,
-            ) != hip_sys::hipSuccess
-            {
+            let mut stream: hip_sys::hipStream_t = std::ptr::null_mut();
+            let copy_ok =
+                if hip_sys::hipStreamCreateWithFlags(&mut stream, hip_sys::hipStreamNonBlocking)
+                    == hip_sys::hipSuccess
+                    && !stream.is_null()
+                {
+                    let rc = hip_sys::hipMemcpyAsync(
+                        d,
+                        rows.as_ptr().cast(),
+                        bytes,
+                        hip_sys::hipMemcpyHostToDevice,
+                        stream,
+                    );
+                    let sync_rc = if rc == hip_sys::hipSuccess {
+                        hip_sys::hipStreamSynchronize(stream)
+                    } else {
+                        rc
+                    };
+                    let _ = hip_sys::hipStreamDestroy(stream);
+                    rc == hip_sys::hipSuccess && sync_rc == hip_sys::hipSuccess
+                } else {
+                    hip_sys::hipMemcpy(
+                        d,
+                        rows.as_ptr().cast(),
+                        bytes,
+                        hip_sys::hipMemcpyHostToDevice,
+                    ) == hip_sys::hipSuccess
+                };
+            if !copy_ok {
                 return Err("native vision: upload failed".into());
             }
         }

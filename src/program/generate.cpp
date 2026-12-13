@@ -9539,6 +9539,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         // #613: why the last checkpoint_at failed - a failed device sync is the GPU itself (a hang Windows then resets),
         // not the checkpoint, and the error says so
         std::string ckpt_why;
+        std::mutex* overlap_hip_mu = nullptr;   // points to batch_mu once --batch state exists
         auto gpu_sync_ok = [&]() -> bool {
             const cudaError_t e = cudaDeviceSynchronize();
             if (e == cudaSuccess) return true;
@@ -9549,6 +9550,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
             ckpt_why.clear();
             if (p5_hooks.checkpoint != nullptr) {   // ---- qwen4exp-p5: the Rust host owns the checkpoints
+                std::unique_lock<std::mutex> ov_lk;
+                if (overlap_hip_mu != nullptr) ov_lk = std::unique_lock<std::mutex>(*overlap_hip_mu);
                 char why[512] = "";
                 const int ok = p5_hooks.checkpoint(p5_hooks.user, cur.data(), cur.size(), L, as_tail ? 1 : 0, why,
                                                    sizeof why);
@@ -9573,7 +9576,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 c.dead = std::move((*parts)[0].dead);
                 c.block_pos = std::move((*parts)[0].block_pos);
                 for (size_t i = 1; i < parts->size(); ++i) c.stage_parts.push_back(std::move((*parts)[i]));
+                if (stages.empty()) strata::core::dflash_kv_capture(L, c.dflash_kv);
             } else {
+                // Serialize cudaDeviceSynchronize + cudaMemcpy against OverlapWorker's ThreadLocal graph capture.
+                std::unique_lock<std::mutex> ov_lk;
+                if (overlap_hip_mu != nullptr) ov_lk = std::unique_lock<std::mutex>(*overlap_hip_mu);
                 if (!gpu_sync_ok() || !checkpoint_save(c, ss, g)) return false;
                 for (auto& st : stages) {   // a layer split's later stages: their sessions' part
                     const strata::core::OnDevice on(st->dev);
@@ -9582,8 +9589,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (!gpu_sync_ok() || !checkpoint_save(part, st->ss, g)) return false;
                     c.stage_parts.push_back(std::move(part));
                 }
+                if (stages.empty()) strata::core::dflash_kv_capture(L, c.dflash_kv);
             }
-            if (stages.empty()) strata::core::dflash_kv_capture(L, c.dflash_kv);
             c.used = ++check_clock;
             if (as_tail) {   // only one tail checkpoint stays alive: the previous request's goes
                 const int64_t old_tail = tail_ckpt_len;
@@ -11248,6 +11255,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         }();
         std::atomic<double> session_decode_share{default_decode_share};
         std::mutex batch_mu;
+        overlap_hip_mu = &batch_mu;
         static const bool batch_overlap_env = [] {
             const char* v = std::getenv("TALUS_BATCH_OVERLAP");
             return v == nullptr || v[0] != '0';
@@ -11587,7 +11595,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             ConvCheckpoint c;
             c.ids.assign(sl.pf_ids.begin(), sl.pf_ids.begin() + L);
             c.imgs = imgs_below(sl.pf_imgs, L);
-            if (!gpu_sync_ok() || !checkpoint_save(c, *bslot_ss[0][(size_t) b], g)) return false;
+            {
+                // Serialize cudaDeviceSynchronize + cudaMemcpy against OverlapWorker's ThreadLocal graph capture.
+                std::lock_guard<std::mutex> lk(batch_mu);
+                if (!gpu_sync_ok() || !checkpoint_save(c, *bslot_ss[0][(size_t) b], g)) return false;
+            }
             c.used = ++check_clock;
             if (as_tail) {
                 const int64_t old_tail = sl.pf_tail_ckpt_len;
@@ -12686,6 +12698,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             } rreq;
 
             final_head_hook = [&](const float* R_last, int64_t pos, std::string& e) -> bool {
+                std::lock_guard<std::mutex> lk(batch_mu);
                 if (rreq.hist_n > 0) {
                     const int64_t n_cur = (int64_t) cur.size();
                     const int64_t hlen = std::min<int64_t>(rreq.hist_n, n_cur);
@@ -15288,8 +15301,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (p0 + T == sl.pf_n) {
                         const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                         sl.pf_final_R.resize(stride);
-                        if (cudaMemcpy(sl.pf_final_R.data(), R_rows + (size_t) (T - 1) * stride,
-                                       stride * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        // Stream-local D2H copy on main_stream avoids invalidating OverlapWorker's ThreadLocal capture.
+                        if (cudaMemcpyAsync(sl.pf_final_R.data(), R_rows + (size_t) (T - 1) * stride,
+                                            stride * sizeof(float), cudaMemcpyDeviceToHost, main_stream) != cudaSuccess ||
+                            cudaStreamSynchronize(main_stream) != cudaSuccess) {
                             e = "slot prefill: final R copy failed";
                             return false;
                         }

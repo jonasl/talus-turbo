@@ -493,7 +493,7 @@ int tk_qwen4exp_p2_fnp_tile_attn(const float* q, const tk_qwen4exp_p2_attn_pools
     static uint64_t have = 0;
     const uint64_t bytes = sk::fnp_qsa_tile_scratch_bytes(n_q, cap);
     if (bytes > have) {
-        if (p != nullptr) { cudaDeviceSynchronize(); cudaFree(p); p = nullptr; have = 0; }
+        if (p != nullptr) { cudaStreamSynchronize(static_cast<cudaStream_t>(stream)); cudaFree(p); p = nullptr; have = 0; }
         if (cudaMalloc(&p, bytes) != cudaSuccess) { cudaGetLastError(); p = nullptr; return 0; }
         have = bytes;
     }

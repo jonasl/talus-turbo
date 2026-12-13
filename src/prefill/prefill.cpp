@@ -438,11 +438,11 @@ inline bool fnp_tile_attn() {
     return v;
 }
 // its union scratch: one device buffer per process, grown to the largest chunk's need (the prompt stream is serial)
-void* fnp_tile_scratch(uint64_t bytes) {
+void* fnp_tile_scratch(uint64_t bytes, cudaStream_t stream) {
     static void* p = nullptr;
     static uint64_t have = 0;
     if (bytes <= have) return p;
-    if (p != nullptr) { cudaDeviceSynchronize(); cudaFree(p); p = nullptr; have = 0; }
+    if (p != nullptr) { cudaStreamSynchronize(stream); cudaFree(p); p = nullptr; have = 0; }
     if (cudaMalloc(&p, bytes) != cudaSuccess) { cudaGetLastError(); p = nullptr; return nullptr; }
     have = bytes;
     return p;
@@ -3294,7 +3294,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // of 4 neighbouring queries' cells per block (fnp_qsa_tile_attn.hpp; rounding-level, quality-gated)
                     bool fnp_done = false;
                     if (!old_attn && fnp_tile_attn() && T >= pf_switch_min_t()) {
-                        void* tsc = fnp_tile_scratch(strata::kernels::fnp_qsa_tile_scratch_bytes(T, m.cap));
+                        void* tsc = fnp_tile_scratch(strata::kernels::fnp_qsa_tile_scratch_bytes(T, m.cap), m.cs);
                         fnp_done = tsc != nullptr && strata::kernels::fnp_qsa_tile_attn(m.q, pools, m.sel_ids, m.steps_dev,
                                                                                          m.cap, s, m.attn, T, tsc, m.cs);
                     }
