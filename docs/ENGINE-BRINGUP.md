@@ -2785,3 +2785,36 @@ Kill switch: `TALUS_GEMMA4_ATTN_SPLIT=0`.
 Next levers, in order: binary16 KV reads for decode (halves bytes — the
 bandwidth wall under contention; mirrors already exist from P8), sampled
 speculation for chat's 50.9, quiet-window certification of the full suite.
+
+### P9 quiet-window certification (2026-12-12, production GPU ~17%)
+
+The contention window closed mid-iteration; the probe suite re-ran clean
+(canaries pre/post: wall 120-253 ms throughout, bench27 numbers reproduce to
+±0.1 tok/s across independent runs):
+
+| bench27 line | contended (pre-split) | **quiet (post-split)** | gufo target |
+|---|---|---|---|
+| chat | 12.3 | 30.2 | 50.9 |
+| code | 20.8 | **53.9** | 41.0 (+32%) |
+| edit | 16.0 | **72.4** | 40.3 (+80%) |
+
+Post-split phase profile at ctx 4.3K (PF_PHASE, t=5 verify): global attnk
+22.5 → 0.31 ms, SWA 4.3 → 0.15 ms per call; deep rounds now avg 66 ms
+(draft 12.7 + verify 53.7) — the remaining time is MoE/projection work, not
+attention. The bf16-KV decode lever is deprioritized on this evidence.
+
+Probe-suite cells and the gaps they expose (all future-work candidates, none
+blocking the decode mission):
+
+- pp2k 2215 / pp32k 1632 tok/s vs gufo 3330 / 2480 — prefill still behind;
+  P8's WMMA attention landed but dense/routed GEMM paths carry the rest.
+- **c_warm TTFT 18349 ms vs gufo 269 ms**: chatdepth's warm follow-up reuses
+  the last depth conversation (~30K tokens) and our server ran it with
+  `cache_n=0` — a full prefill. Gufo's 269 ms implies cross-request prefix/KV
+  reuse; gemma4 serve has none (every request re-prefills). Highest-leverage
+  known gap after chat's sampled speculation.
+- parallel agg x1/x2/x4/x8 = 32.1/34.5/34.7/**18.6** vs gufo 38.6/66.0/85.9/
+  136.1: per-req decode actually rises with batch (MTP-friendly) but TTFT p95
+  explodes (x8: 96 s) — requests queue behind whole generations; no
+  chunked-prefill interleaving or continuous batching on gemma4 serve.
+- vision rows skipped (model does not advertise vision capability).
