@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Talus</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:,">
+</head>
+<body>
+
+<header id="topbar">
+  <span class="brand">Talus</span>
+  <span id="state-pill" class="pill dim">connecting…</span>
+  <span id="model-name" class="model"></span>
+  <span class="spacer"></span>
+  <span id="server-url" class="url mono"></span>
+  <button id="key-btn" class="ghost" type="button" title="Set the server API key">key</button>
+</header>
+
+<nav id="tabs">
+  <button id="tab-monitor" class="tab active" type="button">Monitor</button>
+  <button id="tab-chat" class="tab" type="button">Chat</button>
+  <button id="tab-tune" class="tab" type="button">Tune</button>
+</nav>
+
+<div id="banner" hidden></div>
+
+<div id="key-dialog" hidden>
+  <label for="key-input">API key</label>
+  <input id="key-input" type="password" autocomplete="off" spellcheck="false" placeholder="sent as Bearer">
+  <button id="key-save" type="button">Save</button>
+  <button id="key-clear" type="button" class="ghost">Clear</button>
+</div>
+
+<main id="view-monitor">
+  <section class="panel" id="serving-panel">
+    <h2>Serving</h2>
+    <dl class="rows">
+      <div class="row"><dt>Model</dt><dd id="s-model"></dd></div>
+      <div class="row"><dt>Accuracy</dt><dd id="s-accuracy"></dd></div>
+      <div class="row"><dt>Memory</dt><dd id="s-memory"></dd></div>
+      <div class="row" id="kv-row" hidden><dt>KV</dt><dd>
+        <div class="gauge"><div class="fill accent" id="kv-fill"></div><span class="face mono" id="kv-face"></span></div>
+      </dd></div>
+      <div class="row" id="vision-row" hidden><dt>Vision</dt><dd>
+        <div class="gauge"><div class="fill accent" id="vision-fill"></div><span class="face mono" id="vision-face"></span></div>
+      </dd></div>
+      <div class="row"><dt>Server</dt><dd id="s-server" class="mono"></dd></div>
+      <div class="row"><dt>Performance</dt><dd id="s-perf" class="mono pre"></dd></div>
+      <div class="row"><dt>Requests</dt><dd id="s-requests" class="mono"></dd></div>
+    </dl>
+  </section>
+
+  <section class="panel" id="speed-panel">
+    <h2 id="speed-title">Speed, last 10 requests</h2>
+    <dl class="rows">
+      <div class="row"><dt>Answer</dt><dd><b id="sp-decode" class="mono"></b> <span class="cap">generating the reply</span></dd></div>
+      <div class="row"><dt>Prompt</dt><dd><b id="sp-prompt" class="mono"></b> <span class="cap">reading new prompt text</span></dd></div>
+      <div class="row"><dt>1st token</dt><dd><b id="sp-ttft" class="mono"></b> <span class="cap">wait before the reply starts</span></dd></div>
+      <div class="row"><dt>Accepted</dt><dd><b id="sp-accept" class="mono"></b> <span class="cap">drafted tokens kept</span></dd></div>
+    </dl>
+  </section>
+
+  <section class="panel wide" id="slots-panel">
+    <h2 id="slots-title">Slots</h2>
+    <div id="slot-rows"></div>
+    <p class="footnote" id="slots-foot" hidden>shared prompt prefix cache (reused across slots)</p>
+  </section>
+
+  <section class="panel wide" id="recent-panel">
+    <h2 id="recent-title">Recent requests</h2>
+    <div class="tablewrap">
+      <table id="recent-table">
+        <thead>
+          <tr><th>slot</th><th>prompt</th><th>reused</th><th>answer</th><th>prompt tok/s</th><th>answer tok/s</th><th>1st token</th><th>vision</th><th>accepted</th><th>end</th></tr>
+        </thead>
+        <tbody id="recent-body"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<section id="view-chat" hidden>
+  <div id="chat-log">
+    <p class="chat-note" id="chat-hint">Messages stay in this browser tab only — nothing is stored on the server. Sent to the loaded model through the same API as any client.</p>
+  </div>
+  <form id="chat-composer">
+    <textarea id="chat-input" rows="2" placeholder="Ask the model… (Enter sends, Shift+Enter adds a line)"></textarea>
+    <div class="composer-actions">
+      <button id="chat-clear" class="ghost" type="button" title="Clear the conversation">clear</button>
+      <span class="spacer"></span>
+      <span id="chat-status" class="cap"></span>
+      <button id="chat-stop" type="button" hidden>stop</button>
+      <button id="chat-send" type="submit">send</button>
+    </div>
+  </form>
+</section>
+
+<section id="view-tune" hidden>
+  <div id="tune-body">
+    <p class="chat-note" id="tune-loading">Loading the tuning catalog…</p>
+  </div>
+</section>
+
+<script src="/app.js"></script>
+</body>
+</html>

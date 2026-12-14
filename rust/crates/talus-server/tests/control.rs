@@ -155,6 +155,26 @@ fn apply_builds_config_and_restarts() {
     assert_eq!(avail("mimo-v2.6-flash"), Some(true));
     assert_eq!(avail("glm-5.3-flash"), Some(false));
 
+    // The tuning catalog rides along so a web client can render the switches: every model carries
+    // its options (with choices, groups and quality) and what each level sets.
+    let m = models
+        .iter()
+        .find(|m| m.get_str("id") == Some("mimo-v2.6-flash"))
+        .unwrap();
+    let opts = m.get("options").unwrap().as_array().unwrap();
+    assert!(!opts.is_empty());
+    for o in opts {
+        assert!(o.get_str("id").is_some() && o.get_str("group").is_some());
+        let g = o.get_str("group").unwrap();
+        assert!(
+            ["common", "accuracy", "advanced"].contains(&g),
+            "unknown group {g}"
+        );
+        assert!(!o.get("choices").unwrap().as_array().unwrap().is_empty());
+    }
+    let levels = m.get("levels").unwrap().as_object().unwrap();
+    assert_eq!(levels.len(), 3); // reference, balanced, fast
+
     // validation
     let (code, _) = http(
         port,

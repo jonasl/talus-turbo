@@ -111,6 +111,14 @@ pub struct ServerConfig {
     /// talus-tui control directory (`--control-dir`): per-model run configs `<model-id>.json` and the generated
     /// `active.json`. `None` turns the control endpoint (`POST /v1/talus/apply`) off.
     pub control_dir: Option<PathBuf>,
+    /// The web UI's second HTTP listener (`--web-port`, run config `"web_port"`). Serves the embedded
+    /// static UI and, for everything else, the same API as the main port in-process. `None` (the
+    /// default) does not open it; bind failure at startup is fatal, like the main port's.
+    pub web_port: Option<u16>,
+    /// Generation endpoints are reachable from the web UI (`--no-web-chat`, run config
+    /// `"web_chat": false`). Default `true`; `false` leaves the web port a monitor-and-control-only
+    /// surface. The main port is never affected.
+    pub web_chat: bool,
     pub raw_config: JsonValue,
 }
 
@@ -169,6 +177,8 @@ impl Default for ServerConfig {
             lib_dirs: Vec::new(),
             vision: None,
             control_dir: None,
+            web_port: None,
+            web_chat: true,
             raw_config: JsonValue::empty_obj(),
         }
     }
@@ -516,6 +526,19 @@ impl ServerConfig {
         if let Some(cd) = val.get_str("control_dir").filter(|s| !s.trim().is_empty()) {
             cfg.control_dir = Some(PathBuf::from(cd.trim()));
         }
+        // Both spellings of the web keys are accepted: the CLI flags are kebab-case
+        // (--web-port, --no-web-chat), so a run config naturally grows "web-port" - and an
+        // unknown key is dropped in silence, which would strand the UI off with no error.
+        let web_port_key = val.get_u64("web_port").or_else(|| val.get_u64("web-port"));
+        if let Some(wp) = web_port_key.and_then(|p| u16::try_from(p).ok()) {
+            cfg.web_port = Some(wp);
+        }
+        let web_chat_key = val
+            .get_bool("web_chat")
+            .or_else(|| val.get_bool("web-chat"));
+        if let Some(wc) = web_chat_key {
+            cfg.web_chat = wc;
+        }
         if val.get_bool("mock") == Some(true) {
             cfg.mock_mode = true;
         }
@@ -756,6 +779,8 @@ impl ServerConfig {
         let mut mock_scripts_override: Vec<String> = Vec::new();
         let mut extra_engine_args: Vec<String> = Vec::new();
         let mut control_dir_override: Option<PathBuf> = None;
+        let mut web_port_override: Option<u16> = None;
+        let mut no_web_chat = false;
 
         let mut i = 0;
         while i < argv.len() {
@@ -863,6 +888,17 @@ impl ServerConfig {
                     i += 1;
                     let val = argv.get(i).ok_or("--control-dir requires a path")?;
                     control_dir_override = Some(PathBuf::from(val));
+                }
+                "--web-port" => {
+                    i += 1;
+                    let val = argv.get(i).ok_or("--web-port requires a value")?;
+                    let p: u16 = val
+                        .parse()
+                        .map_err(|_| format!("invalid --web-port value: {val}"))?;
+                    web_port_override = Some(p);
+                }
+                "--no-web-chat" => {
+                    no_web_chat = true;
                 }
                 "--fit-max-tokens" => {
                     fit_max_tokens_override = Some(true);
@@ -1043,6 +1079,12 @@ impl ServerConfig {
         if control_dir_override.is_some() {
             cfg.control_dir = control_dir_override;
         }
+        if web_port_override.is_some() {
+            cfg.web_port = web_port_override;
+        }
+        if no_web_chat {
+            cfg.web_chat = false;
+        }
         Ok(cfg)
     }
 
@@ -1064,5 +1106,31 @@ impl ServerConfig {
             }
         }
         names
+    }
+}
+
+#[cfg(test)]
+mod web_key_tests {
+    use super::*;
+
+    fn cfg_for(json: &str) -> ServerConfig {
+        let val = JsonValue::parse(json).expect("valid json");
+        ServerConfig::from_json(&val).expect("parses")
+    }
+
+    #[test]
+    fn run_config_accepts_both_web_key_spellings() {
+        // The CLI flags are kebab-case, so "web-port" in a run config is the natural spelling -
+        // and unknown keys are dropped silently, so it must parse or the UI strands itself off.
+        let snake = cfg_for(r#"{"web_port": 8084, "web_chat": false}"#);
+        assert_eq!(snake.web_port, Some(8084));
+        assert!(!snake.web_chat);
+        let kebab = cfg_for(r#"{"web-port": 8085, "web-chat": false}"#);
+        assert_eq!(kebab.web_port, Some(8085));
+        assert!(!kebab.web_chat);
+        // Absent stays absent: the default server opens no web listener.
+        let none = cfg_for("{}");
+        assert_eq!(none.web_port, None);
+        assert!(none.web_chat);
     }
 }

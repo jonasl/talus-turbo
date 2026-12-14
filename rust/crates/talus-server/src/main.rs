@@ -1,4 +1,4 @@
-//! `talus-server` CLI binary target (`--config`, `--host`, `--port`, `--model-name`, `--api-key`, `--mock`).
+//! `talus-server` CLI binary target (`--config`, `--host`, `--port`, `--model-name`, `--api-key`, `--web-port`, `--mock`).
 
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: talus-server [--config <path.json>] [--host <addr>] [--port <port>] [--model-name <name>] [--model-alias <alias>] [--api-key <key>] [--adaptive-decode-share] [--mock] [--mock-stdio-worker]"
+            "Usage: talus-server [--config <path.json>] [--host <addr>] [--port <port>] [--model-name <name>] [--model-alias <alias>] [--api-key <key>] [--web-port <port>] [--no-web-chat] [--adaptive-decode-share] [--mock] [--mock-stdio-worker]"
         );
         return;
     }
@@ -75,6 +75,9 @@ fn main() {
     talus_server::control::mark_good(&server.state.config);
     let addr = server.local_addr();
     println!("[talus] listening on http://{addr}");
+    if let Some(web) = server.web_addr() {
+        println!("[talus] web UI on http://{web}");
+    }
     let _ = io::stdout().flush();
 
     server.run_blocking();

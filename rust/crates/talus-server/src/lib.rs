@@ -21,6 +21,7 @@ pub mod responses;
 pub mod server;
 pub mod tokenizer;
 pub mod vision;
+pub mod web;
 
 pub use config::{ServerConfig, DEFERRED_FEATURES, DROPPED_FEATURES};
 pub use engine::{

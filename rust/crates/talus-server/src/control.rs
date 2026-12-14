@@ -410,11 +410,93 @@ pub fn presets_json(state: &ServiceState) -> JsonValue {
                     .collect(),
                 _ => Vec::new(),
             };
+            // The tuning catalog itself, so a client can render the switches without linking the
+            // crate: every option with its choices and tradeoffs, plus what each Accuracy/Speed
+            // level sets (the Accuracy-group options only — the TUI keeps the other groups when
+            // you pick a level, and a client merging these maps does exactly the same).
+            let options: Vec<JsonValue> = m
+                .options
+                .iter()
+                .map(|o| {
+                    JsonValue::obj(vec![
+                        ("id", JsonValue::from(o.id)),
+                        ("label", JsonValue::from(o.label)),
+                        ("description", JsonValue::from(o.description)),
+                        ("tradeoff", JsonValue::from(o.tradeoff)),
+                        ("switch", JsonValue::from(o.switch)),
+                        (
+                            "group",
+                            JsonValue::from(match o.group {
+                                talus_presets::Group::Common => "common",
+                                talus_presets::Group::Accuracy => "accuracy",
+                                talus_presets::Group::Advanced => "advanced",
+                            }),
+                        ),
+                        (
+                            "quality",
+                            JsonValue::from(match o.quality {
+                                talus_presets::Quality::Exact => "exact",
+                                talus_presets::Quality::Gated => "gated",
+                                talus_presets::Quality::Reduced => "reduced",
+                            }),
+                        ),
+                        ("default", JsonValue::from(o.default)),
+                        (
+                            "requires",
+                            match o.requires {
+                                None => JsonValue::Null,
+                                Some((k, v)) => JsonValue::obj(vec![
+                                    ("option", JsonValue::from(k)),
+                                    ("value", JsonValue::from(v)),
+                                ]),
+                            },
+                        ),
+                        (
+                            "choices",
+                            JsonValue::Array(
+                                o.choices
+                                    .iter()
+                                    .map(|c| {
+                                        JsonValue::obj(vec![
+                                            ("value", JsonValue::from(c.value)),
+                                            ("label", JsonValue::from(c.label)),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ])
+                })
+                .collect();
+            let levels: Vec<(&str, JsonValue)> = talus_presets::Level::ALL
+                .into_iter()
+                .map(|l| {
+                    let sets = m
+                        .level_selection(l)
+                        .into_iter()
+                        .filter(|(k, _)| {
+                            m.option(k)
+                                .map(|o| o.group == talus_presets::Group::Accuracy)
+                                .unwrap_or(false)
+                        })
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    (
+                        l.id(),
+                        JsonValue::Object(
+                            sets.into_iter()
+                                .map(|(k, v)| (k, JsonValue::from(v.as_str())))
+                                .collect(),
+                        ),
+                    )
+                })
+                .collect();
             JsonValue::obj(vec![
                 ("id", JsonValue::from(m.id)),
                 ("name", JsonValue::from(m.name)),
                 ("available", JsonValue::from(available)),
                 ("missing", JsonValue::Array(missing)),
+                ("options", JsonValue::Array(options)),
+                ("levels", JsonValue::obj(levels)),
             ])
         })
         .collect();
@@ -761,7 +843,7 @@ pub fn exec_args(orig: &[String], config: &Path) -> Vec<String> {
         let a = orig[i].as_str();
         match a {
             "--port" | "-p" | "--control-dir" | "--idle-unload" | "--slot-save-path"
-            | "--session-dir" => {
+            | "--session-dir" | "--web-port" => {
                 if let Some(v) = orig.get(i + 1) {
                     out.push(a.to_string());
                     out.push(v.clone());
@@ -773,7 +855,8 @@ pub fn exec_args(orig: &[String], config: &Path) -> Vec<String> {
             | "--fit-max-tokens"
             | "--no-fit-max-tokens"
             | "--adaptive-decode-share"
-            | "--no-adaptive-decode-share" => out.push(a.to_string()),
+            | "--no-adaptive-decode-share"
+            | "--no-web-chat" => out.push(a.to_string()),
             // flags with a value that the run config now decides (bare flags and positionals fall through)
             "--config"
             | "-c"

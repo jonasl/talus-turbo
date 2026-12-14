@@ -489,6 +489,9 @@ pub struct ServerHandle {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// The web port's accept loop (`--web-port`), when one was opened.
+    web_thread: Option<JoinHandle<()>>,
+    web_addr: Option<SocketAddr>,
     pub state: Arc<ServiceState>,
 }
 
@@ -505,10 +508,23 @@ impl ServerHandle {
         format!("http://127.0.0.1:{}", self.addr.port())
     }
 
+    /// Where the web UI listens, when `web_port` opened a second listener (the OS-assigned port
+    /// when it was requested as 0).
+    pub fn web_addr(&self) -> Option<SocketAddr> {
+        self.web_addr
+    }
+
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+        // wake the web accept loop the same way: a blocked `incoming()` only notices the flag on a connection
+        if let Some(web) = self.web_addr {
+            let _ = TcpStream::connect_timeout(&web, Duration::from_millis(100));
+        }
         if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.web_thread.take() {
             let _ = handle.join();
         }
     }
@@ -593,6 +609,9 @@ fn warm_up(config: &ServerConfig, engine: &dyn Engine, tokenizer: &ByteTokenizer
 pub struct TalusServer {
     listener: TcpListener,
     addr: SocketAddr,
+    /// The web UI's second listener (`--web-port`): embedded static assets plus the same API.
+    web_listener: Option<TcpListener>,
+    web_addr: Option<SocketAddr>,
     pub state: Arc<ServiceState>,
 }
 
@@ -610,9 +629,28 @@ impl TalusServer {
         let addr = listener
             .local_addr()
             .map_err(|e| format!("failed to read local_addr: {e}"))?;
+        // The web port binds like the main one — same host, its own port, fatal on failure. It serves
+        // the embedded UI and forwards everything else to this same process's API handling.
+        let (web_listener, web_addr) = match state.config.web_port {
+            None => (None, None),
+            Some(p) if p == addr.port() => {
+                return Err(format!("web port {p} is the API port; pick another"));
+            }
+            Some(p) => {
+                let web_bind = format!("{}:{p}", state.config.host);
+                let l = TcpListener::bind(&web_bind)
+                    .map_err(|e| format!("failed to bind web port {web_bind}: {e}"))?;
+                let a = l
+                    .local_addr()
+                    .map_err(|e| format!("failed to read local_addr: {e}"))?;
+                (Some(l), Some(a))
+            }
+        };
         Ok(Self {
             listener,
             addr,
+            web_listener,
+            web_addr,
             state,
         })
     }
@@ -625,32 +663,68 @@ impl TalusServer {
         self.addr.port()
     }
 
+    /// Where the web UI listens, when `--web-port` opened a second listener.
+    pub fn web_addr(&self) -> Option<SocketAddr> {
+        self.web_addr
+    }
+
     pub fn start_background(self) -> ServerHandle {
         let addr = self.addr;
         let state = Arc::clone(&self.state);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
         let listener = self.listener;
+        let (web_listener, web_addr) = (self.web_listener, self.web_addr);
         spawn_idle_unloader(Arc::clone(&state), Arc::clone(&shutdown));
         spawn_engine_supervisor(Arc::clone(&state), Arc::clone(&shutdown));
 
+        let thread_state = Arc::clone(&state);
         let thread = thread::spawn(move || {
-            run_accept_loop(listener, state, shutdown_bg);
+            run_accept_loop(listener, thread_state, shutdown_bg, false);
         });
+        let (web_thread, _) =
+            Self::start_web_loop(web_listener, web_addr, state, Arc::clone(&shutdown));
 
         ServerHandle {
             addr,
             shutdown,
             thread: Some(thread),
+            web_thread,
+            web_addr,
             state: self.state,
         }
     }
 
     pub fn run_blocking(self) {
         let shutdown = Arc::new(AtomicBool::new(false));
+        let (web_listener, web_addr) = (self.web_listener, self.web_addr);
         spawn_idle_unloader(Arc::clone(&self.state), Arc::clone(&shutdown));
         spawn_engine_supervisor(Arc::clone(&self.state), Arc::clone(&shutdown));
-        run_accept_loop(self.listener, self.state, shutdown);
+        Self::start_web_loop(
+            web_listener,
+            web_addr,
+            Arc::clone(&self.state),
+            Arc::clone(&shutdown),
+        );
+        run_accept_loop(self.listener, self.state, shutdown, false);
+    }
+
+    /// The web port's accept loop on its own thread. A spawn failure (thread limit) costs the UI,
+    /// never the API: `None` comes back and the server runs as if `--web-port` were not given.
+    fn start_web_loop(
+        web_listener: Option<TcpListener>,
+        web_addr: Option<SocketAddr>,
+        state: Arc<ServiceState>,
+        shutdown: Arc<AtomicBool>,
+    ) -> (Option<JoinHandle<()>>, Option<SocketAddr>) {
+        let Some(listener) = web_listener else {
+            return (None, None);
+        };
+        let thread = thread::Builder::new()
+            .name("talus-web".to_string())
+            .spawn(move || run_accept_loop(listener, state, shutdown, true))
+            .ok();
+        (thread, web_addr)
     }
 }
 
@@ -715,7 +789,12 @@ impl Drop for ConnSlot {
     }
 }
 
-fn run_accept_loop(listener: TcpListener, state: Arc<ServiceState>, shutdown: Arc<AtomicBool>) {
+fn run_accept_loop(
+    listener: TcpListener,
+    state: Arc<ServiceState>,
+    shutdown: Arc<AtomicBool>,
+    web: bool,
+) {
     for incoming in listener.incoming() {
         if shutdown.load(Ordering::SeqCst) {
             break;
@@ -736,11 +815,11 @@ fn run_accept_loop(listener: TcpListener, state: Arc<ServiceState>, shutdown: Ar
                 // a failed spawn (thread limit) drops the closure, its stream and its slot; it used to panic the
                 // accept loop and stop the server
                 let _ = thread::Builder::new()
-                    .name("talus-http".to_string())
+                    .name(if web { "talus-web" } else { "talus-http" }.to_string())
                     .spawn(move || {
                         let _slot = slot;
                         let big = Cell::new(0usize);
-                        let _ = handle_connection(stream, st, &big);
+                        let _ = handle_connection(stream, st, &big, web);
                         // talus#93: everything the request held is dropped by now; give large bodies back to the OS
                         crate::heap::after_request(big.get());
                     });
@@ -1249,7 +1328,7 @@ fn status_reason(code: u16) -> &'static str {
     }
 }
 
-fn write_response(
+pub(crate) fn write_response(
     stream: &mut TcpStream,
     code: u16,
     content_type: &str,
@@ -1446,10 +1525,12 @@ fn handle_connection(
     mut stream: TcpStream,
     state: Arc<ServiceState>,
     big: &Cell<usize>,
+    web: bool,
 ) -> std::io::Result<()> {
     let lim = state.http_limits.clone();
     let accepted = Instant::now();
     let _ = stream.set_nodelay(true);
+
     let _ = stream.set_write_timeout(Some(lim.write_stall));
     let mut reader = BufReader::new(DeadlineReader {
         stream: stream.try_clone()?,
@@ -1466,6 +1547,30 @@ fn handle_connection(
             return res;
         }
     };
+
+    // The web port (`--web-port`), before the API's own head checks: an embedded asset is markup
+    // with no data in it, so it loads without an API key or a Host check — a browser cannot attach
+    // either to a `<script src>` or a navigation. Everything else continues through the ordinary
+    // pipeline below with its auth untouched. `--no-web-chat` then keeps the generation endpoints
+    // away from this port, leaving it a monitor-and-control surface; refused before the body is read.
+    if web {
+        if let Some(res) = serve_web_asset(&mut stream, &req) {
+            return res;
+        }
+        if req.method == "POST" && !state.config.web_chat && crate::web::is_chat_path(&req.path) {
+            let err = JsonValue::obj(vec![(
+                "error",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::from("forbidden")),
+                    (
+                        "message",
+                        JsonValue::from("chat is disabled on the web port"),
+                    ),
+                ]),
+            )]);
+            return write_json(&mut stream, 403, &err, &[]);
+        }
+    }
 
     // Host, CORS preflight, health and the API key are settled on the headers alone: an unauthenticated client
     // never gets its body buffered.
@@ -1531,6 +1636,25 @@ fn handle_connection(
             write_json(&mut stream, 405, &err, &[])
         }
     }
+}
+
+/// One embedded web UI asset on a GET (the web port only). `None` = not an asset path: the request
+/// continues to the ordinary API handling. Exact-path lookup against the build-time bundle, so no
+/// client-crafted path can reach anything else (`src/web.rs`).
+fn serve_web_asset(stream: &mut TcpStream, req: &HttpRequest) -> Option<std::io::Result<()>> {
+    if req.method != "GET" {
+        return None;
+    }
+    let asset = crate::web::find_asset(&req.path)?;
+    Some(write_response(
+        stream,
+        200,
+        asset.mime,
+        asset.body,
+        // the bundle changes only with the binary, but a stale UI during iteration costs more than
+        // the refetch: always revalidate from the server
+        &[("Cache-Control", "no-cache")],
+    ))
 }
 
 fn reply_read_error(stream: &mut TcpStream, e: ReadRequestError) -> std::io::Result<()> {

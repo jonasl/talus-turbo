@@ -1,0 +1,503 @@
+/* Talus web UI — dark, terminal-inspired, mobile first. No build step: this file is served as-is. */
+
+:root {
+  --bg: #0b0e14;
+  --panel: #11151d;
+  --border: #202836;
+  --text: #d7dde6;
+  --dim: #7c8794;
+  --good: #3dd68c;
+  --accent: #4cc3ff;
+  --warn: #e0b341;
+  --bad: #e05c5c;
+  --gauge-bg: #1a212c;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+/* The hidden attribute must win over every display rule below (author styles beat the UA's). */
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+.mono { font-family: var(--mono); }
+.spacer { flex: 1; }
+
+/* ---------------------------------------------------------------- top bar */
+
+#topbar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.brand { font-weight: 700; letter-spacing: 0.06em; }
+
+.pill {
+  padding: 1px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.pill.good   { color: var(--good);   border-color: #1d4a35; }
+.pill.accent { color: var(--accent); border-color: #1c4358; }
+.pill.warn   { color: var(--warn);   border-color: #57451a; }
+.pill.bad    { color: var(--bad);    border-color: #5c2626; }
+.pill.dim    { color: var(--dim); }
+
+.model { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46vw; }
+.url { color: var(--dim); font-size: 12px; }
+
+button.ghost {
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--dim);
+  border-radius: 6px;
+  padding: 2px 10px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+button.ghost:hover { color: var(--text); border-color: var(--dim); }
+
+/* ---------------------------------------------------------------- banner + key dialog */
+
+#banner {
+  margin: 10px 12px 0;
+  padding: 8px 12px;
+  border: 1px solid #5c2626;
+  border-radius: 8px;
+  background: #1a1114;
+  color: var(--bad);
+}
+
+#key-dialog {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 10px 12px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  flex-wrap: wrap;
+}
+#key-dialog label { color: var(--dim); font-size: 13px; }
+#key-input {
+  flex: 1;
+  min-width: 160px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 5px 8px;
+  font-family: var(--mono);
+}
+#key-save {
+  background: #1c4358;
+  border: 1px solid #2a5d78;
+  color: var(--text);
+  border-radius: 6px;
+  padding: 5px 14px;
+  cursor: pointer;
+  font: inherit;
+}
+
+/* ---------------------------------------------------------------- layout */
+
+main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px;
+  max-width: 1500px;
+  margin: 0 auto;
+}
+
+@media (min-width: 1000px) {
+  main { grid-template-columns: minmax(0, 58fr) minmax(0, 42fr); }
+  .panel.wide { grid-column: 1 / -1; }
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px 12px;
+  min-width: 0;
+}
+
+.panel h2 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+/* ---------------------------------------------------------------- serving rows */
+
+.rows { margin: 0; }
+
+.row {
+  display: flex;
+  gap: 10px;
+  padding: 3px 0;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.row dt {
+  flex: 0 0 7.5em;
+  color: var(--dim);
+  margin: 0;
+}
+
+.row dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The Performance line pads its fields to fixed cells like the TUI's; pre keeps that padding,
+ * and the scroll leg saves narrow screens from clipping it. */
+.row dd.pre {
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+}
+
+.row dd b { font-weight: 600; }
+.cap { color: var(--dim); font-size: 12px; }
+.warn-text { color: var(--warn); }
+.bad-text { color: var(--bad); }
+.good-text { color: var(--good); }
+
+/* ---------------------------------------------------------------- gauges */
+
+.gauge {
+  position: relative;
+  height: 1.7em;
+  border-radius: 5px;
+  background: var(--gauge-bg);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.gauge .fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0%;
+  border-radius: 5px 0 0 5px;
+  background: #3a4656;
+  transition: width 0.55s ease;
+}
+.gauge .fill.accent { background: #2b7ea1; }
+.gauge .fill.warn   { background: #8a6d24; }
+.gauge .fill.good   { background: #2a8a5c; }
+
+.gauge .face {
+  position: relative;
+  display: block;
+  padding: 0 8px;
+  line-height: 1.7em;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+
+/* ---------------------------------------------------------------- slots */
+
+#slot-rows { display: flex; flex-direction: column; gap: 6px; }
+
+.slotrow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px 10px;
+}
+
+@media (min-width: 760px) {
+  /* The stats column sizes to the fixed-cell row itself (.slotstats sets its own width in ch),
+   * so every row - Main included - reserves identical room and the gauges stay aligned. */
+  .slotrow { grid-template-columns: 13em minmax(0, 1fr) auto; align-items: center; }
+}
+
+.slotid { white-space: nowrap; }
+.slotid b { font-weight: 600; }
+
+.status { font-size: 12px; }
+.status.good   { color: var(--good); }
+.status.warn   { color: var(--warn); }
+.status.dim    { color: var(--dim); }
+.status.accent { color: var(--accent); }
+
+.slotstats {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--dim);
+  /* pre, not nowrap: the fixed-width stat cells are padded with literal spaces (ui.rs), and
+   * collapsing them would let digits drag every unit label sideways again. */
+  white-space: pre;
+  overflow-x: auto;
+  /* Exactly the width of one full stats row - "  prefill " + 6 + " t/s" twice, "  1st " + 5 +
+   * " s", "   MTP " + 3 + "%" = 64 characters in this font (app.js renderSlots) - so the box
+   * never clips the % and Main's shorter caption still holds the same column. */
+  width: 64ch;
+}
+.slotstats b { font-weight: 600; color: var(--text); }
+.slotstats b.dim { color: var(--dim); font-weight: 400; }
+.slotstats b.warn { color: var(--warn); }
+.slotstats b.accent { color: var(--accent); }
+
+.footnote { color: var(--dim); font-size: 12px; margin: 8px 0 0; }
+
+/* ---------------------------------------------------------------- recent table */
+
+.tablewrap { overflow-x: auto; }
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+th {
+  color: var(--dim);
+  font-weight: 500;
+  text-align: left;
+  padding: 3px 10px 3px 0;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+td {
+  padding: 2.5px 10px 2.5px 0;
+  white-space: nowrap;
+  border-bottom: 1px solid #161c26;
+}
+
+tbody tr:first-child td { color: var(--text); }
+tbody tr td { color: #b9c2cd; }
+
+.empty-row td { color: var(--dim); }
+/* ---------------------------------------------------------------- tabs */
+
+#tabs {
+  display: flex;
+  gap: 8px;
+  padding: 10px 12px 0;
+  max-width: 1500px;
+  margin: 0 auto;
+}
+
+.tab {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--dim);
+  border-radius: 8px;
+  padding: 6px 18px;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+}
+.tab:hover { color: var(--text); }
+.tab.active { color: var(--accent); border-color: #2a5d78; background: #14202b; }
+
+/* ---------------------------------------------------------------- chat */
+
+#view-chat {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 12px;
+  height: calc(100dvh - 132px);
+}
+
+#chat-log {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px;
+  scrollbar-width: thin;
+}
+
+.chat-note { color: var(--dim); font-size: 12.5px; margin: 0 2px; }
+
+.msg {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 12px;
+  max-width: 90%;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.msg .who {
+  display: block;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--dim);
+  margin-bottom: 4px;
+}
+.msg.user { align-self: flex-end; background: #14202b; border-color: #2a5d78; }
+.msg.assistant { align-self: flex-start; background: var(--panel); min-width: 0; }
+.msg .think {
+  color: var(--dim);
+  font-size: 13px;
+  border-left: 2px solid var(--border);
+  padding-left: 8px;
+  margin-bottom: 6px;
+  white-space: pre-wrap;
+}
+.msg.error { border-color: #5c2626; background: #1a1114; color: var(--bad); align-self: stretch; }
+
+#chat-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+}
+#chat-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 46px;
+  max-height: 220px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: inherit;
+}
+#chat-input:focus { outline: none; border-color: #2a5d78; }
+
+.composer-actions { display: flex; align-items: center; gap: 8px; }
+#chat-status { color: var(--dim); font-size: 12px; }
+
+#chat-send, #chat-stop {
+  background: #1c4358;
+  border: 1px solid #2a5d78;
+  color: var(--text);
+  border-radius: 6px;
+  padding: 5px 16px;
+  cursor: pointer;
+  font: inherit;
+}
+#chat-send:disabled { opacity: 0.5; cursor: default; }
+#chat-stop { background: #4a2323; border-color: #6e3535; }
+
+@media (max-width: 640px) {
+  #view-chat { height: calc(100dvh - 150px); }
+  .msg { max-width: 96%; }
+}
+
+/* ---------------------------------------------------------------- tune */
+
+#view-tune {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 12px;
+}
+
+.tune-statusline { color: var(--text); margin: 0 2px 10px; }
+
+.tune-lasterror {
+  margin: 8px 2px;
+  padding: 8px 12px;
+  border: 1px solid #5c2626;
+  border-radius: 8px;
+  background: #1a1114;
+  color: var(--bad);
+  font-size: 13px;
+}
+
+.tune-form {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tune-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tune-row > label { flex: 1; min-width: 200px; }
+.tune-row.dimrow { opacity: 0.55; }
+
+.tune-form select {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font: inherit;
+  max-width: 320px;
+}
+
+.tune-group {
+  margin: 8px 0 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.qbadge {
+  font-size: 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 7px;
+  margin-left: 4px;
+  white-space: nowrap;
+}
+.qbadge.ok { color: var(--good); border-color: #1d4a35; }
+.qbadge.warn { color: var(--warn); border-color: #57451a; }
+.qbadge.dim2 { color: var(--dim); }
+
+.levelbar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.levelbtn {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--dim);
+  border-radius: 6px;
+  padding: 4px 14px;
+  cursor: pointer;
+  font: inherit;
+}
+.levelbtn:hover { color: var(--text); }
+.levelbtn.active { color: var(--accent); border-color: #2a5d78; background: #14202b; }
+
+.tune-actions { margin-top: 6px; }
+#tune-msg { margin: 8px 2px 0; }
