@@ -586,16 +586,24 @@ function render(s) {
     acc.append(w);
   }
 
-  const memEl = $("s-memory");
-  memEl.innerHTML = "";
+  // The memory bar in the KV idiom: used over total, with the configured
+  // headroom ("keep at least N free") marked as a deep-red zone at the run's
+  // right end - the fill crossing into it is the warning state.
+  const memFill = $("mem-fill");
+  const memReserve = $("mem-reserve");
   if (s.mem_avail_gib !== null && s.mem_total_gib !== null) {
     const floor = 8; // the preset catalog's min_free_gib is not in the browser; the TUI's fallback
-    const span = document.createElement("span");
-    span.className = s.mem_avail_gib < floor ? "bad-text" : s.mem_avail_gib < floor + 4 ? "warn-text" : "good-text";
-    span.textContent = `${s.mem_avail_gib.toFixed(1)} GiB free`;
-    memEl.append(span, document.createTextNode(` of ${s.mem_total_gib.toFixed(0)} GiB   (keep at least ${floor} GiB free)`));
+    const total = s.mem_total_gib;
+    const avail = s.mem_avail_gib;
+    const used = Math.max(0, total - avail);
+    const ratio = total > 0 ? Math.min(1, used / total) : 0;
+    const cls = avail < floor ? "bad" : avail < floor + 4 ? "warn" : "good";
+    setGauge(memFill, $("mem-face"), ratio, `${avail.toFixed(1)} GiB free of ${total.toFixed(0)} GiB   (keep at least ${floor} GiB free)`, cls);
+    const rw = total > 0 ? `${Math.min(100, (floor / total) * 100)}%` : "0%";
+    if (memReserve.style.width !== rw) memReserve.style.width = rw;
   } else {
-    memEl.append(Object.assign(document.createElement("span"), { className: "cap", textContent: "not reported" }));
+    setGauge(memFill, $("mem-face"), 0, "not reported", "");
+    memReserve.style.width = "0%";
   }
 
   const kvRow = $("kv-row");

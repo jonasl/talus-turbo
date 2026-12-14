@@ -255,6 +255,96 @@ fn vision_gauge_row(f: &mut Frame, row: Rect, vr: &VisionRow) {
     );
 }
 
+/// The Serving pane's memory bar, in the KV row's geometry: used memory over
+/// total, with the headroom the config keeps free ("keep at least N GiB")
+/// marked as a deep-red zone at the run's right end - the fill crossing into
+/// it is the warning state, and the fill's own colour follows the old text
+/// line's health rule (good, warn within 4 GiB of the floor, bad under it).
+/// The face carries the reading the text line used to, placed by the same law
+/// as every `Gauge` here: centered when it fits, left with the tail clipped
+/// when it does not, and written *into* the bar - characters over a coloured
+/// block swap fg/bg (dark on the fill), characters over empty track take the
+/// bar's own foreground.  A second widget layered over the blocks would paint
+/// default-styled cells across them and eat the progress it sits on.
+/// `mem` is (free, total, floor) in GiB; None answers with a plain "not
+/// reported".
+fn memory_gauge_row(f: &mut Frame, row: Rect, mem: Option<(f64, f64, f64)>) {
+    const TRACK: Color = Color::Indexed(236);
+    /// The headroom zone's deep red - darker than BAD so a fill that eats into
+    /// it still reads as the brighter warning on top.
+    const RESERVE: Color = Color::Rgb(127, 29, 45);
+    let [lab, bar, edge_col] = Layout::horizontal([
+        Constraint::Length(14),
+        Constraint::Min(10),
+        Constraint::Length(1),
+    ])
+    .areas(row);
+    f.render_widget(
+        Paragraph::new(Span::styled(" Memory", Style::new().fg(DIM))),
+        lab,
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled("│", Style::new().fg(DIM))),
+        edge_col,
+    );
+    let Some((avail, total, floor)) = mem.filter(|(_, t, _)| *t > 0.0) else {
+        f.render_widget(
+            Paragraph::new(Span::styled("not reported", Style::new().fg(DIM))),
+            bar,
+        );
+        return;
+    };
+    let w = usize::from(bar.width);
+    let used = (total - avail).clamp(0.0, total);
+    let fill_cells = ((used / total) * w as f64).round() as usize;
+    let reserve_cells = (((floor / total) * w as f64).round() as usize).min(w);
+    let state = if avail < floor {
+        BAD
+    } else if avail < floor + 4.0 {
+        WARN
+    } else {
+        GOOD
+    };
+    let face: Vec<char> =
+        format!("{avail:.1} GiB free of {total:.0} GiB   (keep at least {floor:.0} GiB free)")
+            .chars()
+            .collect();
+    // The Gauge's placement law: centered when the reading fits the run, left
+    // with the tail clipped when it does not - so the pad is all this bar owes
+    // it, and the face lands on the same column at every pane width.
+    let pad = w.saturating_sub(face.len()) / 2;
+
+    // One pass, no overlay: each cell decides its own symbol and colours, with
+    // the label written into the blocks exactly as `Gauge` writes its own -
+    // a character over the coloured part swaps fg/bg so the reading stays legible
+    // without punching a hole through the fill, and a character over empty track
+    // takes the bar's foreground colour (the KV and Vision bars' cyan-on-track).
+    let mut spans = Vec::with_capacity(w);
+    for i in 0..w {
+        // This cell's block colour, or None for the empty track.
+        let block = if i >= w - reserve_cells {
+            Some(if i < fill_cells { BAD } else { RESERVE })
+        } else if i < fill_cells {
+            Some(state)
+        } else {
+            None
+        };
+        let label_at = i.checked_sub(pad).filter(|li| *li < face.len());
+        let span = match (block, label_at) {
+            (Some(col), Some(li)) => {
+                Span::styled(face[li].to_string(), Style::new().fg(TRACK).bg(col))
+            }
+            (Some(col), None) => Span::styled("█", Style::new().fg(col).bg(TRACK)),
+            (None, Some(li)) => {
+                Span::styled(face[li].to_string(), Style::new().fg(state).bg(TRACK))
+            }
+            (None, None) => Span::styled(" ", Style::new().bg(TRACK)),
+        };
+        spans.push(span);
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), bar);
+}
+
 fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
     let Some(s) = app.snapshot.as_ref() else {
         let mut lines = vec![
@@ -279,7 +369,78 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         return;
     };
     let kv_present = s.kv_pool.is_some();
-    let top_height = if kv_present { 10 } else { 9 };
+
+    // The vision path's claim on unified memory, in the KV idiom: one gauge
+    // over the one ledger that moves - the row cache's utilisation, filling
+    // with picture traffic and draining on evictions - with the rest of the
+    // reading on the bar's face after it, in brackets.  Counters first like
+    // KV's slot breakdown, then the tower's static reservation as a
+    // held/fenced pair, then the server's picture cache; the gauge clamps
+    // tail-first, so that order is the degradation order.  A clause appears
+    // only once its measurement exists.
+    let vision_row = s.vision.as_ref().and_then(|vi| {
+        let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+        let mut ratio: Option<f64> = None;
+        let mut face = String::new();
+        let mut bracket: Vec<String> = Vec::new();
+        if let (Some(b), Some(cap)) = (vi.row_bytes, vi.row_cap) {
+            let r = if cap > 0 {
+                (b as f64 / cap as f64).min(1.0)
+            } else {
+                0.0
+            };
+            ratio = Some(r);
+            face = format!(
+                "{:.1} of {:.0} MiB rows ({:.1}%)",
+                mib(b),
+                mib(cap),
+                r * 100.0
+            );
+            bracket.push(format!("{} kept", vi.row_entries.unwrap_or(0)));
+            bracket.push(format!("{} hits", vi.row_hits.unwrap_or(0)));
+        }
+        if let (Some(t), Some(fence)) = (vi.tower_bytes, vi.floor_bytes) {
+            if t > 0 {
+                bracket.push(format!("tower {:.1}/{:.1}G", gib(t), gib(fence)));
+            }
+        }
+        if let (Some(e), Some(cap)) = (vi.picture_entries, vi.picture_cap) {
+            let disk = vi.picture_bytes.map(|b| format!(" {:.1}G", gib(b)));
+            bracket.push(
+                match vi.picture_store.as_deref().or(vi.encoder.as_deref()) {
+                    Some("ram") | Some("native") => format!("grid {e}/{cap}"),
+                    Some("files") | Some("subprocess") => match disk {
+                        Some(g) => format!("sve {e}/{cap}{g}"),
+                        None => format!("sve {e}/{cap}"),
+                    },
+                    _ => format!("cache {e}/{cap}"),
+                },
+            );
+        }
+        if let (Some(e), Some(cap)) = (vi.video_entries, vi.video_cap) {
+            let vb = vi.video_bytes.map(|b| format!(" {:.1}M", mib(b)));
+            bracket.push(match vb {
+                Some(g) => format!("vid {e}/{cap}{g}"),
+                None => format!("vid {e}/{cap}"),
+            });
+        }
+        (!face.is_empty() || !bracket.is_empty()).then(|| VisionRow {
+            ratio: ratio.unwrap_or(0.0),
+            label: if bracket.is_empty() {
+                face
+            } else if face.is_empty() {
+                format!("[{}]", bracket.join(" · "))
+            } else {
+                format!("{} [{}]", face, bracket.join(" · "))
+            },
+        })
+    });
+
+    // The Serving pane's height follows its rows one for one: Model and
+    // Accuracy, the memory bar, whichever of KV / Vision the engine reports,
+    // then Server, Performance and Requests - plus the block's two borders.
+    let top_height = 8 + kv_present as u16 + u16::from(vision_row.is_some());
     let n_slots = s.slots.len();
     let slots_height = ((n_slots as u16) + 2).max(3);
 
@@ -311,24 +472,15 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         }
     };
     let spec = s.preset.as_deref().and_then(talus_presets::model);
+    // The memory bar's figures: (free, total, headroom floor) in GiB. The
+    // floor is the preset catalog's `min_free_gib`, the same fallback the web
+    // pane uses; None when the server reports no memory at all.
     let mem = match (s.mem_avail_gib, s.mem_total_gib) {
         (Some(a), Some(t)) => {
             let floor = spec.map(|m| m.min_free_gib as f64).unwrap_or(8.0);
-            let col = if a < floor {
-                BAD
-            } else if a < floor + 4.0 {
-                WARN
-            } else {
-                GOOD
-            };
-            vec![
-                Span::styled(format!("{a:.1} GiB free"), Style::new().fg(col)),
-                Span::raw(format!(
-                    " of {t:.0} GiB   (keep at least {floor:.0} GiB free)"
-                )),
-            ]
+            Some((a, t, floor))
         }
-        _ => vec![Span::styled("not reported", Style::new().fg(DIM))],
+        _ => None,
     };
     let key = if s.api_key {
         "API key required"
@@ -439,75 +591,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             ],
         ),
         kv("Accuracy", accuracy),
-        kv("Memory", mem),
     ];
-
-    // The vision path's claim on unified memory, in the KV idiom: one gauge
-    // over the one ledger that moves - the row cache's utilisation, filling
-    // with picture traffic and draining on evictions - with the rest of the
-    // reading on the bar's face after it, in brackets.  Counters first like
-    // KV's slot breakdown, then the tower's static reservation as a
-    // held/fenced pair, then the server's picture cache; the gauge clamps
-    // tail-first, so that order is the degradation order.  A clause appears
-    // only once its measurement exists.
-    let vision_row = s.vision.as_ref().and_then(|vi| {
-        let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
-        let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
-        let mut ratio: Option<f64> = None;
-        let mut face = String::new();
-        let mut bracket: Vec<String> = Vec::new();
-        if let (Some(b), Some(cap)) = (vi.row_bytes, vi.row_cap) {
-            let r = if cap > 0 {
-                (b as f64 / cap as f64).min(1.0)
-            } else {
-                0.0
-            };
-            ratio = Some(r);
-            face = format!(
-                "{:.1} of {:.0} MiB rows ({:.1}%)",
-                mib(b),
-                mib(cap),
-                r * 100.0
-            );
-            bracket.push(format!("{} kept", vi.row_entries.unwrap_or(0)));
-            bracket.push(format!("{} hits", vi.row_hits.unwrap_or(0)));
-        }
-        if let (Some(t), Some(fence)) = (vi.tower_bytes, vi.floor_bytes) {
-            if t > 0 {
-                bracket.push(format!("tower {:.1}/{:.1}G", gib(t), gib(fence)));
-            }
-        }
-        if let (Some(e), Some(cap)) = (vi.picture_entries, vi.picture_cap) {
-            let disk = vi.picture_bytes.map(|b| format!(" {:.1}G", gib(b)));
-            bracket.push(
-                match vi.picture_store.as_deref().or(vi.encoder.as_deref()) {
-                    Some("ram") | Some("native") => format!("grid {e}/{cap}"),
-                    Some("files") | Some("subprocess") => match disk {
-                        Some(g) => format!("sve {e}/{cap}{g}"),
-                        None => format!("sve {e}/{cap}"),
-                    },
-                    _ => format!("cache {e}/{cap}"),
-                },
-            );
-        }
-        if let (Some(e), Some(cap)) = (vi.video_entries, vi.video_cap) {
-            let vb = vi.video_bytes.map(|b| format!(" {:.1}M", mib(b)));
-            bracket.push(match vb {
-                Some(g) => format!("vid {e}/{cap}{g}"),
-                None => format!("vid {e}/{cap}"),
-            });
-        }
-        (!face.is_empty() || !bracket.is_empty()).then(|| VisionRow {
-            ratio: ratio.unwrap_or(0.0),
-            label: if bracket.is_empty() {
-                face
-            } else if face.is_empty() {
-                format!("[{}]", bracket.join(" · "))
-            } else {
-                format!("{} [{}]", face, bracket.join(" · "))
-            },
-        })
-    });
 
     let lines_bot = vec![
         kv(
@@ -527,16 +611,25 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
     let inner = block.inner(serving_area);
     f.render_widget(block, serving_area);
 
+    // One vertical stack, one row per reading: Model and Accuracy, the memory
+    // bar, then KV and Vision when the engine reports them, then Server,
+    // Performance and Requests.  The pane's height counts these rows one for
+    // one (`top_height`), so rows and borders always agree.
+    let mut rows = vec![Constraint::Length(2), Constraint::Length(1)];
+    if kv_present {
+        rows.push(Constraint::Length(1));
+    }
+    if vision_row.is_some() {
+        rows.push(Constraint::Length(1));
+    }
+    rows.push(Constraint::Length(3));
+    let mut row_areas = Layout::vertical(rows).split(inner).to_vec();
+
+    f.render_widget(Paragraph::new(lines_top), row_areas.remove(0));
+    memory_gauge_row(f, row_areas.remove(0), mem);
+
     if let Some(pool) = s.kv_pool.as_ref() {
-        let [top_info, kv_row, bot_info] = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Length(1),
-            Constraint::Length(4),
-        ])
-        .areas(inner);
-
-        f.render_widget(Paragraph::new(lines_top), top_info);
-
+        let kv_row = row_areas.remove(0);
         let [cl, cg, ce] = Layout::horizontal([
             Constraint::Length(14),
             Constraint::Min(10),
@@ -581,70 +674,49 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             cg,
         );
         f.render_widget(Paragraph::new(Span::styled("│", Style::new().fg(DIM))), ce);
-
-        if let Some(vr) = vision_row.as_ref() {
-            let [vis_row, bot_rest] =
-                Layout::vertical([Constraint::Length(1), Constraint::Length(3)]).areas(bot_info);
-            vision_gauge_row(f, vis_row, vr);
-            f.render_widget(Paragraph::new(lines_bot), bot_rest);
-        } else {
-            f.render_widget(Paragraph::new(lines_bot), bot_info);
-        }
-    } else if let Some(vr) = vision_row.as_ref() {
-        let [top_info, vis_row, bot_info] = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Length(1),
-            Constraint::Length(3),
-        ])
-        .areas(inner);
-        f.render_widget(Paragraph::new(lines_top), top_info);
-        vision_gauge_row(f, vis_row, vr);
-        f.render_widget(Paragraph::new(lines_bot), bot_info);
-    } else {
-        let mut all_lines = lines_top;
-        all_lines.extend(lines_bot);
-        f.render_widget(Paragraph::new(all_lines), inner);
     }
+
+    if let Some(vr) = vision_row.as_ref() {
+        vision_gauge_row(f, row_areas.remove(0), vr);
+    }
+    f.render_widget(Paragraph::new(lines_bot), row_areas.remove(0));
 
     // Speed
     let fmt = |v: Option<f64>, unit: &str, prec: usize| match v {
         Some(x) => format!("{x:.prec$} {unit}"),
         None => "-".to_string(),
     };
+    // The slot stats column's vocabulary, in the same order: prefill before
+    // decode, then the two per-request readings. No descriptive tails - the
+    // terms are the UI's own and a lecture here is clutter.
     let speed = vec![
         kv(
-            "Answer",
-            vec![
-                Span::styled(fmt(sum.decode_tps, "tok/s", 1), Style::new().bold()),
-                Span::styled("  generating the reply", Style::new().fg(DIM)),
-            ],
+            "Prefill",
+            vec![Span::styled(
+                fmt(sum.prompt_tps, "tok/s", 0),
+                Style::new().bold(),
+            )],
         ),
         kv(
-            "Prompt",
-            vec![
-                Span::styled(fmt(sum.prompt_tps, "tok/s", 0), Style::new().bold()),
-                Span::styled("  reading new prompt text", Style::new().fg(DIM)),
-            ],
+            "Decode",
+            vec![Span::styled(
+                fmt(sum.decode_tps, "tok/s", 1),
+                Style::new().bold(),
+            )],
         ),
         kv(
             "1st token",
-            vec![
-                Span::styled(
-                    fmt(sum.ttft_ms.map(|m| m / 1000.0), "s", 2),
-                    Style::new().bold(),
-                ),
-                Span::styled("  wait before the reply starts", Style::new().fg(DIM)),
-            ],
+            vec![Span::styled(
+                fmt(sum.ttft_ms.map(|m| m / 1000.0), "s", 2),
+                Style::new().bold(),
+            )],
         ),
         kv(
-            "Accepted",
-            vec![
-                Span::styled(
-                    fmt(sum.acceptance.map(|a| a * 100.0), "%", 0),
-                    Style::new().bold(),
-                ),
-                Span::styled("  drafted tokens kept", Style::new().fg(DIM)),
-            ],
+            "MTP",
+            vec![Span::styled(
+                fmt(sum.acceptance.map(|a| a * 100.0), "%", 0),
+                Style::new().bold(),
+            )],
         ),
     ];
     f.render_widget(
@@ -814,11 +886,16 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         // Stats: prefill rate, decode rate, 1st token, MTP hits. Fields are
         // right-aligned inside fixed widths, and the server-side caps keep the
         // values inside them, so a rate can no longer widen its field and drag
-        // every unit label after it (261111 t/s once did).
-        let p_num = slot
-            .prompt_tps
-            .map(|v| format!("{v:>6.0}"))
-            .unwrap_or_else(|| "     -".into());
+        // every unit label after it (261111 t/s once did).  A stream whose
+        // reuse covers its whole prompt never fed a fresh token to the gauge -
+        // 🚀 stands where its rate would be, as in the web pane (app.js).
+        let p_num = if slot.prefill_cached {
+            format!("{:>6}", "🚀")
+        } else {
+            slot.prompt_tps
+                .map(|v| format!("{v:>6.0}"))
+                .unwrap_or_else(|| "     -".into())
+        };
         let d_num = slot
             .decode_tps
             .map(|v| format!("{v:>6.1}"))
@@ -1580,4 +1657,88 @@ fn requests_line(s: &Snapshot) -> Vec<Span<'static>> {
         ));
     }
     v
+}
+
+#[cfg(test)]
+mod memory_bar_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// The bar's own numbers at a glance: 85 run cells (a 100-column row less
+    /// the 14-column label and the edge column), used = 50% of total, headroom
+    /// = 8 of 125 GiB.
+    fn render(width: u16, mem: Option<(f64, f64, f64)>) -> ratatui::buffer::Buffer {
+        let mut term = Terminal::new(TestBackend::new(width, 1)).unwrap();
+        term.draw(|f| memory_gauge_row(f, Rect::new(0, 0, width, 1), mem))
+            .unwrap();
+        term.backend().buffer().clone()
+    }
+
+    /// The fill lands on its tick and survives the face: the cells before the
+    /// centered reading start are solid fill (the regression - a text overlay
+    /// layered over the blocks once painted default cells across them, eating
+    /// the progress), the label swaps onto the fill instead of covering it,
+    /// track-side label characters take the bar's colour, and the headroom zone
+    /// closes the run in deep red.
+    #[test]
+    fn the_memory_bar_keeps_its_fill_under_a_centered_face() {
+        // 62.5 of 125 GiB free: the fill stops at half the run; the reserve is
+        // 8/125 of it, five cells at the far right.
+        let buf = render(100, Some((62.5, 125.0, 8.0)));
+        let face: Vec<char> = "62.5 GiB free of 125 GiB   (keep at least 8 GiB free)"
+            .chars()
+            .collect();
+        // The run: absolute columns 14..99 (85 cells).  The face is 54 wide, so
+        // the Gauge's law centers it from column 14 + (85 - 54)/2 = 29.
+        let bar0 = 14usize;
+        let label0 = bar0 + (85 - face.len()) / 2;
+
+        // Before the face: solid green fill, untouched by any text.
+        for x in bar0..label0 {
+            let cell = &buf[(x as u16, 0u16)];
+            assert_eq!(cell.symbol(), "█", "fill missing at column {x}");
+            assert_eq!(cell.fg, Color::Green, "fill colour wrong at {x}");
+        }
+
+        // On the fill: the character sits on the block's colour (fg/bg swapped),
+        // never a hole through it.  Column 45 is inside both.
+        let cell = &buf[(45, 0)];
+        assert_eq!(cell.bg, Color::Green);
+        assert_eq!(cell.fg, Color::Indexed(236));
+        assert!(face.contains(&cell.symbol().chars().next().unwrap()));
+
+        // The fill's tick: the last filled column is 14 + 43 - 1 = 56 (half of
+        // 85 rounds up), and one past it the track shows through - a label
+        // character in the bar's own colour on the plain track.
+        assert_eq!(buf[(56u16, 0u16)].bg, Color::Green);
+        let past = &buf[(70u16, 0u16)];
+        assert_ne!(past.bg, Color::Green);
+        assert_eq!(past.fg, Color::Green);
+
+        // The headroom zone closes the run: deep red blocks at the right end,
+        // clear of the face (which ends at column 82).
+        let res = &buf[(96u16, 0u16)];
+        assert_eq!(res.symbol(), "█");
+        assert_eq!(res.fg, Color::Rgb(127, 29, 45));
+    }
+
+    /// A reading wider than the run keeps the Gauge's degradation: no pad, the
+    /// face fills from the left edge, and the fill still shows behind it.
+    #[test]
+    fn an_overwide_face_falls_back_to_the_left_edge() {
+        // A 30-column row leaves a 15-cell run - far narrower than the face.
+        let buf = render(30, Some((62.5, 125.0, 8.0)));
+        // Column 14 is the run's first cell: fill (half of 15 rounds up to 8),
+        // and with no pad the face starts right here, swapped onto the block.
+        let cell = &buf[(14u16, 0u16)];
+        assert_eq!(cell.bg, Color::Green);
+        assert_eq!(cell.fg, Color::Indexed(236));
+        assert!(face_contains_fill_char(cell.symbol()));
+    }
+
+    fn face_contains_fill_char(content: &str) -> bool {
+        let c = content.chars().next().unwrap();
+        "62.5 GiB free of 125 GiB   (keep at least 8 GiB free)".contains(c)
+    }
 }

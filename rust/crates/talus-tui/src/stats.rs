@@ -156,6 +156,10 @@ pub struct SlotInfo {
     pub gen_tokens: u64,
     pub prompt_tps: Option<f64>,
     pub decode_tps: Option<f64>,
+    /// The stream's reused tokens cover its whole prompt (`cache_n` against
+    /// `prompt_tokens`): no fresh token ever crossed the window, so no prefill
+    /// rate exists to show - the stats line answers with 🚀 instead of a dash.
+    pub prefill_cached: bool,
     pub ttft_ms: Option<f64>,
     pub acceptance: Option<f64>,
     /// Seconds until the running prefill finishes, from the server's own
@@ -423,6 +427,18 @@ pub fn parse_status(v: &Value) -> Snapshot {
         // cap.  Per-request figures belong to the Recent table.
         let decode_tps = is_processing.then_some(wire_decode).flatten();
         let prompt_tps = is_processing.then_some(wire_prompt).flatten();
+        // The live reused-token count for this stream (/slots' cache_n). When it
+        // covers the whole prompt there were no fresh tokens to feed the engine,
+        // so no prefill rate exists for the request's whole life - that state gets
+        // the 🚀 glyph instead of a bare dash, the same rule the web pane reads
+        // (app.js) from the same fields.
+        let cache_n = slot_obj
+            .and_then(|sv| sv.get("cache_n"))
+            .and_then(Value::as_u64);
+        let prefill_cached = is_processing
+            && prompt_tps.is_none()
+            && slot_prompt > 0
+            && cache_n.is_some_and(|c| c >= slot_prompt);
         let prefill_eta_s = slot_obj
             .and_then(|sv| sv.get("prefill_eta_s"))
             .and_then(Value::as_f64)
@@ -475,6 +491,7 @@ pub fn parse_status(v: &Value) -> Snapshot {
             gen_tokens: slot_gen,
             prompt_tps,
             decode_tps,
+            prefill_cached,
             ttft_ms,
             acceptance,
             prefill_eta_s,
@@ -493,6 +510,7 @@ pub fn parse_status(v: &Value) -> Snapshot {
             gen_tokens: 0,
             prompt_tps: None,
             decode_tps: None,
+            prefill_cached: false,
             ttft_ms: None,
             acceptance: None,
             prefill_eta_s: None,
@@ -734,6 +752,35 @@ mod tests {
         // eta arrives as the server measured it, unparsed further.
         assert_eq!(s.slots[1].prefill_eta_s, Some(12.5));
         assert_eq!(s.slots[4].name, "Main   ");
+    }
+
+    /// The 🚀 state: a processing stream whose reuse covers its whole prompt
+    /// has no prefill rate for its life - `cache_n` against the prompt says so,
+    /// where a partial reuse (or an idle slot) keeps the bare dash.
+    #[test]
+    fn parse_prefill_cached_when_reuse_covers_the_prompt() {
+        let v = json!({
+            "running": 2,
+            "slots": [
+                {"id": 0, "is_processing": true, "status": "decoding",
+                 "n_prompt_tokens": 1000, "cache_n": 1000, "decode_tps": 40.0},
+                {"id": 1, "is_processing": true, "status": "decoding",
+                 "n_prompt_tokens": 1000, "cache_n": 480, "decode_tps": 40.0},
+                {"id": 2, "is_processing": true, "status": "prefill",
+                 "n_prompt_tokens": 1000, "cache_n": 0, "prompt_tps": 1800.0},
+                {"id": 3, "is_processing": false,
+                 "n_prompt_tokens": 1000, "cache_n": 1000}
+            ]
+        });
+        let s = parse_status(&v);
+        // Full reuse, decoding: the glyph's state.
+        assert!(s.slots[0].prefill_cached);
+        assert_eq!(s.slots[0].prompt_tps, None);
+        // Partial reuse keeps the dash; a live rate outranks the glyph.
+        assert!(!s.slots[1].prefill_cached);
+        assert!(!s.slots[2].prefill_cached);
+        // An idle slot never wears it.
+        assert!(!s.slots[3].prefill_cached);
     }
 
     #[test]

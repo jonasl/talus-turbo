@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>Talus</title>
+<title>Talus Turbo</title>
 <link rel="stylesheet" href="/style.css">
 <link rel="icon" href="data:,">
 </head>
 <body>
 
 <header id="topbar">
-  <span class="brand">Talus</span>
+  <span class="brand">Talus Turbo</span>
   <span id="state-pill" class="pill dim">connecting…</span>
   <span id="model-name" class="model"></span>
   <span class="spacer"></span>
@@ -40,7 +40,9 @@
     <dl class="rows">
       <div class="row"><dt>Model</dt><dd id="s-model"></dd></div>
       <div class="row"><dt>Accuracy</dt><dd id="s-accuracy"></dd></div>
-      <div class="row"><dt>Memory</dt><dd id="s-memory"></dd></div>
+      <div class="row" id="mem-row"><dt>Memory</dt><dd>
+        <div class="gauge"><div class="fill good" id="mem-fill"></div><div class="reserve" id="mem-reserve"></div><span class="face mono" id="mem-face"></span></div>
+      </dd></div>
       <div class="row" id="kv-row" hidden><dt>KV</dt><dd>
         <div class="gauge"><div class="fill accent" id="kv-fill"></div><span class="face mono" id="kv-face"></span></div>
       </dd></div>
@@ -56,10 +58,10 @@
   <section class="panel" id="speed-panel">
     <h2 id="speed-title">Speed, last 10 requests</h2>
     <dl class="rows">
-      <div class="row"><dt>Answer</dt><dd><b id="sp-decode" class="mono"></b> <span class="cap">generating the reply</span></dd></div>
-      <div class="row"><dt>Prompt</dt><dd><b id="sp-prompt" class="mono"></b> <span class="cap">reading new prompt text</span></dd></div>
-      <div class="row"><dt>1st token</dt><dd><b id="sp-ttft" class="mono"></b> <span class="cap">wait before the reply starts</span></dd></div>
-      <div class="row"><dt>Accepted</dt><dd><b id="sp-accept" class="mono"></b> <span class="cap">drafted tokens kept</span></dd></div>
+      <div class="row"><dt>Prefill</dt><dd><b id="sp-prompt" class="mono"></b></dd></div>
+      <div class="row"><dt>Decode</dt><dd><b id="sp-decode" class="mono"></b></dd></div>
+      <div class="row"><dt>1st token</dt><dd><b id="sp-ttft" class="mono"></b></dd></div>
+      <div class="row"><dt>MTP</dt><dd><b id="sp-accept" class="mono"></b></dd></div>
     </dl>
   </section>
 
