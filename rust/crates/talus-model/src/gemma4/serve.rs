@@ -133,6 +133,13 @@ fn spec_sampler_ok(cfg: &SampCfg) -> bool {
 /// `TALUS_GEMMA4_QTEMP` scales the drafter temperature when building q.
 pub const SSAMP_ENV: &str = "TALUS_GEMMA4_SSAMP";
 const QTEMP_ENV: &str = "TALUS_GEMMA4_QTEMP";
+/// `TALUS_GEMMA4_PREFIX_CONT=0` disables strict-prefix KV continuation
+/// (warm follow-ups fall back to full re-prefill).
+const PREFIX_CONT_ENV: &str = "TALUS_GEMMA4_PREFIX_CONT";
+
+fn cont_enabled() -> bool {
+    !std::env::var_os(PREFIX_CONT_ENV).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
 
 /// The sampling distribution over one logits row under the request's full
 /// transforms — the exact code path [`sample_from_logits`] uses (penalties →
@@ -422,22 +429,47 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             .count();
         let mut finish = "stop";
         let mut pp_ok = true;
-        // The skip-the-prefill fast path is only sound when the engine state
-        // is EXACTLY "this prompt, nothing after it": `cached` also carries
-        // the previous request's GENERATED tokens, and reusing that state let
-        // a repeated prompt continue mid-previous-generation (empty or
-        // rambling output, varying with request history).  Any mismatch —
-        // partial reuse OR leftover generation — re-prefills from scratch.
-        if reuse < prompt.len() || cached.len() != prompt.len() {
-            // v1 has no partial-rollback cursor: `engine.reset()` wipes the
-            // whole KV state, so the re-prefill must cover the FULL prompt.
-            // Skipping the `reuse`-length shared prefix — every chat prompt
-            // shares the [BOS, <|turn>, user, \n] framing tokens — left the
-            // engine context unframed for every non-first request (the model
-            // saw a bare question fragment and answered meta/unframed).
-            engine.reset();
-            cached.clear();
-            let tail: Vec<i32> = prompt.to_vec();
+        // Engine state == exactly the `cached` token sequence (invariant of
+        // this loop), so any new prompt can continue from its longest common
+        // prefix: roll the KV state back to `reuse`, prefill only the tail.
+        // Rows `[0, reuse)` are untouched by rollback, and attention is
+        // causal, so the result equals a full re-prefill (modulo chunk-bound
+        // ulp noise).  This covers conversation continuations (warm
+        // follow-ups: same history + new turn), repeated prompts (leftover
+        // generation rolled back — no mid-previous-answer rambling), and
+        // first requests (`reuse == 0` degenerates to reset).  The old gate
+        // re-prefilled everything but exact repeats.
+        let full_skip = reuse == prompt.len() && cached.len() == prompt.len();
+        if std::env::var_os("TALUS_GEMMA4_SERVE_LOG").is_some() {
+            eprintln!(
+                "gemma4 serve: reuse={reuse} cached={} prompt={} cont={}",
+                cached.len(),
+                prompt.len(),
+                cont_enabled()
+            );
+        }
+        if !full_skip {
+            let cont = cont_enabled();
+            // Empty tail (repeated prompt, leftover generation rolled back):
+            // step one token back so the re-prefill leaves fresh logits at
+            // the last prompt position — the KV row rewrite is idempotent.
+            let start = if !cont {
+                0
+            } else if reuse >= prompt.len() {
+                debug_assert!(!prompt.is_empty());
+                reuse - 1
+            } else {
+                reuse
+            };
+            if cont {
+                engine.truncate_to(start);
+                cached.truncate(start);
+            } else {
+                // v1 kill switch: pre-P22 behavior — full reset + re-prefill.
+                engine.reset();
+                cached.clear();
+            }
+            let tail: Vec<i32> = prompt[start..].to_vec();
             let mut done = 0usize;
             while done < tail.len() {
                 // Up to `chunk` per forward (clamped ≤ the runtime ring cap in

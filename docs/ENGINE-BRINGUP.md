@@ -3467,3 +3467,47 @@ experts' ~32 TF/s — both near this kernel family's roofline on the same
 vendored kernels gufo runs.  Kernel-level profiling (rocprofv3) is a dead
 end on this vGPU: dispatch traces come back empty even with graceful
 shutdown, and SDK attach injection fails.
+
+## P22 — strict-prefix KV continuation via `truncate_to` (2026-12-14)
+
+The serve loop's reuse gate re-prefilled the FULL prompt for everything but
+exact repeats, so warm follow-ups ("same conversation + new turn") paid for
+the whole history every request.  New `Gemma4Engine::truncate_to(c)` rolls the
+committed state back to `c` tokens (the MTP verify rewind generalized: pool
+cursors `next = c % rows`, `stored = c`, mirrors re-sync from the earlier of
+their point); rows `[0, c)` are untouched and attention is causal, so the
+result equals a full re-prefill.  Ring-safe because the SWA ring (>= window)
+can never wrap onto a live window row before its slot is rewritten.
+
+serve.rs now rolls back to the longest common prefix and prefills only the
+tail — covering conversation continuations, repeated prompts (leftover
+generation rolled back; an empty tail steps one token back so the re-prefill
+leaves fresh logits at the last prompt position), and first requests
+(`reuse == 0` degenerates to reset).  `TALUS_GEMMA4_PREFIX_CONT=0` restores
+the old reset+re-prefill exactly.
+
+Measured (chatdepth, pinned ratio): depth-2k warm follow-up TTFT
+**1034 -> 170ms** (gufo same-day 176); repeat-prompt TTFT **230 -> 29ms**.
+Suite `talus_p22`: c_warm 290.1 vs gufo 269.4 (then fixed by P23's depth).
+Correctness battery: repeat answers identical, needles HIT cold+continuation,
+unrelated follow-up clean (no unframed/meta state), kill-switch OFF restores
+old timings AND old answer distribution.
+
+## P23 — gemma pre-tokenizer space-run segmentation (HF parity) (2026-12-14)
+
+The gemma pattern ` ?[^ ]+| ?` emitted every space of an alignment run as its
+own segment; HF's Split(" ")+MergedWithPrevious keeps a 2+-space run as ONE
+segment (verified against `tokenizers` on gemma-4's tokenizer.json: `"a  b"`
+-> `['a', '  ', 'b']`).  On C++ sources the old pattern inflated token counts
+by up to +57% (sampling.cpp 9k chars: 4226 vs HF/gufo 2691), which was the
+entire edit-TTFT gap.  Pattern is now ` ?[^ ]+| +`; `TALUS_TEXT_GEMMA_SPACES=0`
+restores the legacy segmentation.
+
+Token counts now match gufo within +-1 token on all three edit prompts
+(2739/3005/3344 vs 2740/3006/3345).  Suite `talus_p23` at identical
+calibration (chars_per_tok 3.688 both engines): **edit TTFT med 995.0 <
+1013.8 (WIN)**, c_warm **265.9 < 269.4 (WIN)**; chat 77.8 vs 62.8, code 80.4
+vs 73.0, pp2k 677.5 vs 579.0, pp32k 12489.8 vs 12230.5 remain behind — the
+residual is a ~10% prefill-slope + small-t latency gap (same-depth raw:
+pp2k srv 626 vs 554, pp32k 12105 vs 10977), i.e. kernel-level, not plumbing.
+Battery re-passed at the flip (repeat/needles/divergence).

@@ -811,6 +811,25 @@ impl Gemma4Engine {
         }
     }
 
+    /// Rolls the committed state back to `c` tokens (the MTP verify rewind,
+    /// generalized): pool cursors and logical counts snap to `c`, mirrors
+    /// re-sync from the earlier of their point.  Rows `[0, c)` are untouched;
+    /// later writes overwrite slots `[c % rows, ...)`.  Ring-safe because the
+    /// SWA ring (>= window) can never wrap onto a live window row before its
+    /// slot is rewritten.  `c` must be <= the current committed count.
+    pub fn truncate_to(&mut self, c: usize) {
+        assert!(c <= self.n_seen, "truncate past committed state");
+        if c == self.n_seen {
+            return;
+        }
+        for p in &mut self.pools.iter_mut() {
+            p.next = c % p.rows;
+            p.stored = c;
+            p.mirror_upto = p.mirror_upto.min(c);
+        }
+        self.n_seen = c;
+    }
+
     /// Construction options (chunk size, context window).
     #[inline]
     pub fn opts(&self) -> &Gemma4Options {
@@ -1836,6 +1855,8 @@ impl Gemma4Engine {
     /// Runs one chunk (prefill when `tokens.len() > 1`). When `emit`, the
     /// final token's logits are staged to the host mirror.
     fn forward(&mut self, tokens: &[i32], emit: bool) -> Result<()> {
+        let fwd_timing = std::env::var_os("TALUS_GEMMA4_FWD_TIMING").is_some();
+        let fw0 = std::time::Instant::now();
         let t = tokens.len();
         let meta = self.model.meta.clone();
         let h = meta.n_embd;
@@ -1882,6 +1903,11 @@ impl Gemma4Engine {
                                 // block output directly; the earlier "deferred gamma" scheme kept the
                                 // residual mixture h_L coefficient at Gamma_{L-1} where HF needs
                                 // Gamma_L / Gamma_{L-1}, so stream norms drifted ~1e3 vs ~1e2.
+        let fw_embed = if fwd_timing {
+            Some(fw0.elapsed())
+        } else {
+            None
+        };
         for il in 0..meta.n_layer {
             let g0 = 1.0f32;
             self.attn_layer(il, t, g0)?;
@@ -1951,6 +1977,11 @@ impl Gemma4Engine {
             }
         }
 
+        let fw_layers = if fwd_timing {
+            Some(fw0.elapsed())
+        } else {
+            None
+        };
         // Final row (logical last token) → output_norm → tied head.  The
         // stream is in HF units (per-layer scalars applied in place), so the
         // head is literally the reference: rmsnorm, gain, tied projection.
@@ -2046,6 +2077,15 @@ impl Gemma4Engine {
             }
         }
         self.n_seen += t;
+        if let (Some(e), Some(l)) = (fw_embed, fw_layers) {
+            eprintln!(
+                "gemma4 fwd-timing: t={t} embed_us={} layers_us={} head_us={} total_us={}",
+                e.as_micros(),
+                l.saturating_sub(e).as_micros(),
+                fw0.elapsed().as_micros().saturating_sub(l.as_micros()),
+                fw0.elapsed().as_micros(),
+            );
+        }
         Ok(())
     }
 

@@ -92,7 +92,20 @@ pub const TEKKEN_NUM3_PATTERN: &str = concat!(
 /// punctuation stay inside segments. Splitting spaces off as their own pieces —
 /// what every other house pattern does — strands `Ġ` tokens BPE can never fold
 /// back, and the model then reads its prompt one re-segmentation off training.
-pub const GEMMA_PATTERN: &str = r" ?[^ ]+| ?";
+/// A run of 2+ spaces forms its own segment and the next word starts clean
+/// (HF emits e.g. `['a', '  ', 'b']` for `"a  b"` — verified against
+/// `tokenizers`); emitting each space of an alignment run separately
+/// multiplies tokens on code prompts (~57% on C++ sources).
+pub const GEMMA_PATTERN: &str = r" ?[^ ]+| +";
+/// Pre-P23 gemma pattern (each lone space its own segment); kill-switch fallback.
+pub const GEMMA_PATTERN_LEGACY: &str = r" ?[^ ]+| ?";
+
+/// Whether the gemma space-run segmentation is active (`TALUS_TEXT_GEMMA_SPACES=0`
+/// restores the legacy per-space pattern).
+pub fn gemma_spaces_fixed() -> bool {
+    !std::env::var_os("TALUS_TEXT_GEMMA_SPACES")
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
 
 /// Return the pre-tokenizer regex stages for a `tokenizer.ggml.pre` identifier.
 pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError> {
@@ -424,7 +437,13 @@ impl Tokenizer {
             merges_packed.shrink_to_fit();
         }
 
-        let patterns = pre_patterns(pre)?;
+        let patterns: &[&str] =
+            if matches!(pre, "gemma" | "gemma4" | "gemma3") && !gemma_spaces_fixed() {
+                // Kill switch: pre-P23 per-space segmentation.
+                &[GEMMA_PATTERN_LEGACY]
+            } else {
+                pre_patterns(pre)?
+            };
         let mut stages = Vec::with_capacity(patterns.len());
         for pat in patterns {
             let rx = Regex::new(pat).map_err(|e| TokenizerError::Regex(e.to_string()))?;
@@ -1962,9 +1981,11 @@ mod gemma_pre_tests {
         // a stand-alone piece; gemma4's training contract keeps it fused.
         let segs = tok.pre_tokenize("Explain systemd timers briefly.");
         assert_eq!(segs, vec!["Explain", " systemd", " timers", " briefly."]);
-        // Newlines and punctuation stay inside segments; a doubled space leaves its
-        // extra one as its own piece, matching HF Split(" ") dropping empties.
-        assert_eq!(tok.pre_tokenize("a\nb  c"), vec!["a\nb", " ", " c"]);
+        // Newlines and punctuation stay inside segments; a run of 2+ spaces forms
+        // its own piece and the next word starts clean — HF Split(" ") with
+        // MergedWithPrevious emits e.g. ['a', '  ', 'b'] for "a  b" (verified
+        // against `tokenizers` on gemma-4's tokenizer.json).
+        assert_eq!(tok.pre_tokenize("a\nb  c"), vec!["a\nb", "  ", "c"]);
     }
 }
 
