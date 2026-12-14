@@ -358,7 +358,12 @@ impl MtpScratch {
             cat: DevBuf::alloc(2 * h * 4)?,
             cur: DevBuf::alloc(MTP_HIDDEN * 4)?,
             normed: DevBuf::alloc(MTP_HIDDEN * 4)?,
-            xq: DevBuf::alloc(q8_1_bytes(2 * h, 1))?,
+            // Widest Q8_1 activation any block quantizes into `xq`: the
+            // embed-cat (2·n_embd), the GLOBAL block's attention output
+            // (MTP_N_HEAD·512 = 8192 floats — this one overflowed the old
+            // 2·n_embd sizing by 2.9 KiB on every draft step, harmless only
+            // while the next page stayed mapped), or the widest FFN row.
+            xq: DevBuf::alloc(q8_1_bytes((2 * h).max(MTP_N_HEAD * hd_max).max(ffn_w), 1))?,
             q: DevBuf::alloc(MTP_N_HEAD * hd_max * 4)?,
             o: DevBuf::alloc(MTP_N_HEAD * hd_max * 4)?,
             aux: DevBuf::alloc(MTP_HIDDEN * 4)?,

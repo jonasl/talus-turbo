@@ -1414,9 +1414,18 @@ impl Gemma4Engine {
     }
 
     fn quantize(&self, x: *const f32, dst: *mut c_void, n_in: usize, ncols: usize) -> Result<()> {
-        self.call(|c, s| unsafe {
+        let r = self.call(|c, s| unsafe {
             (self.tk.tk_quantize_q8_1)(c, x, dst, n_in as i32, ncols as i32, s)
-        })
+        });
+        if let Err(e) = &r {
+            // Fault attribution: with HIP_LAUNCH_BLOCKING=1 the failing launch
+            // surfaces here — print the exact operands.
+            eprintln!(
+                "gemma4-quantize FAIL n_in {n_in} ncols {ncols} x {:p} dst {:p}: {e:?}",
+                x as *const c_void, dst
+            );
+        }
+        r
     }
 
     /// Dense projection: `tk_mmvq` for decode-scale counts, column-chunked
