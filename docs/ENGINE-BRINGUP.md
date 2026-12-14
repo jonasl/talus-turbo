@@ -3432,3 +3432,38 @@ PASS **in both arms**; deep-context tg re-draws under the new prefill bits
 (46.6 -> 37.0 on the depth-32k suite prompt — the documented zero-mean
 greedy-chaos class, still above gufo's 33.5), while the chat-depth tg draw
 improves (52.2 -> 56.9).
+
+## 2026-12-14 — P21c: default SWA ring / chunk cap raised to 4096
+
+`RING_DEFAULT` moves 2048 -> 4096 (`TALUS_GEMMA4_RING=2048|1024` still
+select the older geometries).  Guarded silent alternating A/B (3/3 rounds):
+pp2k neutral (2994-3000 -> 2986-3001, single chunk either way) and
+**+2.2% pp32k (2479-2491 -> 2536-2540)** — at 30k tokens the prompt crosses
+a quarter as many chunk boundaries as the original 1024 ring, so expert
+weights are re-read a quarter as often.  The depth-32k tg draw also improves
+(37.0 -> 46.5 tok/s; the documented zero-mean greedy-chaos class).
+
+Correctness: idtest **bitwise-exact vs the ring-2048+P21b capture** (the
+geometry cluster {1536, 2048, 4096} shares one reduction class — confirmed),
+needles HIT 200-4000, multi-turn PASS, determinism reboot PASS.
+
+Suite at this state (full `run_suite.py`, label `talus_p21b` pre-P21c) vs
+the recorded gufo baseline: pp2k TTFT med **562.8ms < 579.0** and pp32k
+TTFT med **11496ms < 12230ms** (both now win); pp32k tok/s 2482.6 >= 2481.8
+(P21c lifts it to ~2537, +2.2% over baseline); pp2k tok/s 2982.7 (-10.4%,
+from -31%).
+
+Context for the remaining pp2k tok/s gap: a same-day re-measure of the gufo
+baseline server (extension result binary, identical harness) shows warm
+pp2k ~3747 / pp32k ~2920 — higher than the recorded 3330.9/2481.8 (the
+recorded run appears to have been partly cold: its first round measured
+1292 pp2k).  Microbenchmarks this session **rejected** every remaining
+structural lever with data: expert-weight packing is 0.96-0.97x dense /
+0.89-0.93x routed vs raw (and the routed kCompact bits differ), F16
+pre-dequantized dense weights lose 0.79-0.85x on long-K oproj and collapse
+below batch 1024, and `kStagedRowGroups8Walk7` cannot engage (our m-tile
+counts are never divisible by 7).  Dense GEMMs run ~29 TF/s vs the routed
+experts' ~32 TF/s — both near this kernel family's roofline on the same
+vendored kernels gufo runs.  Kernel-level profiling (rocprofv3) is a dead
+end on this vGPU: dispatch traces come back empty even with graceful
+shutdown, and SDK attach injection fails.

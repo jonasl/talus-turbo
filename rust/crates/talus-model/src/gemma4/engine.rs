@@ -49,17 +49,20 @@ pub const SWA_RING: usize = 1024;
 pub const MAX_CHUNK: usize = 1024;
 /// Ceiling for [`ring_cap`] (the runtime SWA-ring / chunk-cap knob).
 const RING_MAX: usize = 4096;
-/// Default runtime ring/chunk cap since P21: 2× the window.  Guarded A/B
-/// (3/3 rounds, silent alternating): pp2k +7.7%, pp32k +4.6% — a long prompt
-/// crosses half as many chunk boundaries, so expert weights are re-read half
-/// as often.  The MTP draft-acceptance delta measured across diverse >1-ring
-/// prompts is zero-mean (the per-prompt spread is greedy ulp chaos, not a
-/// ring effect).  Numerical note: prompts longer than 1024 tokens now run in
-/// the no-wrap reduction class (scan order differs from the old wrapping
+/// Default runtime ring/chunk cap since P21/P21c: 4× the window.  Guarded
+/// A/Bs (silent alternating, 3/3 rounds each): 1024 -> 2048 gave +7.7% pp2k /
+/// +4.6% pp32k (long prompts cross half as many chunk boundaries, so expert
+/// weights are re-read half as often); 2048 -> 4096 is pp2k-neutral (single
+/// chunk either way) and +2.2% pp32k (2479-2491 -> 2536-2540).  The
+/// MTP draft-acceptance delta measured across diverse >1-ring prompts is
+/// zero-mean (the per-prompt spread is greedy ulp chaos, not a ring effect);
+/// the geometry cluster {1536, 2048, 4096} shares one reduction class.
+/// Numerical note: prompts longer than the previous default ring run in the
+/// no-wrap reduction class (scan order differs from the old wrapping
 /// default), so their greedy continuations may differ from pre-P21 builds;
 /// short contexts (< 1024 committed rows) map identically and are bitwise
 /// unchanged.  Set `TALUS_GEMMA4_RING=1024` to restore the old geometry.
-const RING_DEFAULT: usize = 2048;
+const RING_DEFAULT: usize = 4096;
 
 /// Runtime SWA-ring and prefill-chunk cap: `TALUS_GEMMA4_RING` tokens
 /// (default [`RING_DEFAULT`]).  The window itself stays the model's 1024 —
