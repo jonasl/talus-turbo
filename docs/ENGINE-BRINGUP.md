@@ -3125,3 +3125,38 @@ plus these two scheduling defaults clear it).
 
 
 
+## 2026-12-13 — P15: parallel host `route_topk` LANDED (pp2k +6%, pp32k +5%)
+
+Host softmax→top-8 routing was ~57 ms of the ~81 ms per-chunk router phase at
+t=1024 (~10% of prefill wall). The per-token work is independent and each
+token writes a disjoint slice of `weights_host`/`ids_host`, so
+`std::thread::scope` over contiguous token chunks (8 threads at t≥512, 4 at
+t≥128) is bitwise-identical to the serial loop for any thread count — same
+per-token sort and f64 softmax, same order, disjoint outputs via
+`split_at_mut`. The ids h2d upload stays single, after the join.
+
+**Gate catch (why this entry exists):** the first cut of the change had an
+early-`return` on the serial branch (t<128) that skipped the ids h2d memcpy —
+the device then routed with stale/uninitialized expert ids and every greedy
+output was garbage from token 0. The idtest-vs-golden gate caught it instantly
+(5/5 prompts differ at char 0); after routing both branches through one
+upload, `g4_idtest_p15_router2.json` is **bitwise identical** to
+`g4_idtest_post_attnfix.json`. Lesson recorded: any refactor of `route_topk`
+must keep the device upload on every path.
+
+### Measurements (same window, production qwen4 co-resident, MemAvailable ~38 GiB)
+
+| run | pp2k tok/s | pp32k tok/s | notes |
+|---|---:|---:|---|
+| pre-router baseline | 2284 | 1723 | chatdepth.py 2000,32000 |
+| P15 (memcpy bug fixed) | **2426** | **1810** | tg 68.5 / 46.1 tok/s unchanged class |
+
+Same-window gufo reference measured today by engine swap: pp2k 3453.5,
+pp32k 2738.2 — the prefill gap is real and remains the open objective.
+rocprofv3 kernel traces of both engines (2017-token prompt) show we run the
+same vendored gufo kernels (RoutedHalfKQuant/Down, DenseF16GEMM,
+WmmaPrefillAttention); gufo's edge is structural: one 2017-token prefill
+chunk vs our 1024 cap (SWA ring), on-device routing (no per-layer host
+round-trip), and ~90% prefill duty cycle. Next lever: chunk/ring 2048.
+
+ci.sh green (pre-existing `spec_prob_test.cpp` red only).

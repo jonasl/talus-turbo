@@ -3099,36 +3099,54 @@ impl Gemma4Engine {
     /// (device-uploaded) and `weights_host`.
     fn route_topk(&mut self, t: usize) {
         let ne = self.model.meta.n_experts;
-        for tt in 0..t {
-            let mut pairs: Vec<(f32, usize)> = self.sc.router_host[tt * ne..(tt + 1) * ne]
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| (v, i))
-                .collect();
-            pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-            // softmax over full row, renormalize over the top-8 survivors:
-            let mx = pairs[0].0;
-            let sum: f64 = self.sc.router_host[tt * ne..(tt + 1) * ne]
-                .iter()
-                .map(|&v| ((v - mx) as f64).exp())
-                .sum();
-            let top: f64 = pairs[..K_TOP_K]
-                .iter()
-                .map(|&(v, _)| ((v - mx) as f64).exp())
-                .sum();
-            let scale = (top / sum.max(1e-30)) as f32;
-            let _ = scale; // renorm = Σ over selected probs = top/sum (renormalized ⇒ each p̂/Σ̂)
-            let mut acc = 0f32;
-            for j in 0..K_TOP_K {
-                let p = ((pairs[j].0 - mx) as f64).exp() as f32 / sum as f32;
-                self.sc.weights_host[tt * K_TOP_K + j] = p;
-                self.sc.ids_host[tt * K_TOP_K + j] = pairs[j].1 as i32;
-                acc += p;
-            }
-            let inv = 1.0 / acc.max(1e-30);
-            for j in 0..K_TOP_K {
-                self.sc.weights_host[tt * K_TOP_K + j] *= inv;
-            }
+        // Per-token routing is independent and each token writes a disjoint
+        // slice of `weights_host`/`ids_host`, so splitting the token range
+        // across threads is bitwise-identical to the serial loop for any
+        // thread count (same per-token sort + f64 softmax, same order).
+        // Host top-k measured ~1.9 ms/layer at t=1024 (~10% of prefill);
+        // 8-way scoping cuts it with no spawn-pool machinery.  The workers
+        // share the router-logits slice immutably; the output slices are
+        // handed out as disjoint `split_at_mut` chunks.
+        let nthreads = if t >= 512 {
+            8
+        } else if t >= 128 {
+            4
+        } else {
+            1
+        };
+        if nthreads > 1 {
+            let src: &[f32] = &self.sc.router_host[..t * ne];
+            std::thread::scope(|s| {
+                // Contiguous chunks from token 0 (lo_0 = 0, hi_i = lo_{i+1}), so a
+                // walking cursor over the output vecs hands each worker its exact
+                // disjoint slice.
+                let mut w_rest = &mut self.sc.weights_host[..];
+                let mut i_rest = &mut self.sc.ids_host[..];
+                let mut handles = Vec::with_capacity(nthreads);
+                for i in 0..nthreads {
+                    let lo = t * i / nthreads;
+                    let hi = t * (i + 1) / nthreads;
+                    if lo >= hi {
+                        continue;
+                    }
+                    let (w, w_tail) = w_rest.split_at_mut((hi - lo) * K_TOP_K);
+                    let (ids, i_tail) = i_rest.split_at_mut((hi - lo) * K_TOP_K);
+                    w_rest = w_tail;
+                    i_rest = i_tail;
+                    handles.push(s.spawn(move || Self::route_topk_rows(src, w, ids, ne, lo..hi)));
+                }
+                for h in handles {
+                    h.join().expect("route_topk worker");
+                }
+            });
+        } else {
+            Self::route_topk_rows(
+                &self.sc.router_host[..t * ne],
+                &mut self.sc.weights_host,
+                &mut self.sc.ids_host,
+                ne,
+                0..t,
+            );
         }
         let n = t * K_TOP_K;
         let e = unsafe {
@@ -3140,6 +3158,43 @@ impl Gemma4Engine {
             )
         };
         debug_assert_eq!(e, hip_sys::hipSuccess);
+    }
+
+    /// Serial per-token top-8 routing for `range` (the body of the former
+    /// serial loop; see [`Self::route_topk`] for the parallel wrapper).
+    /// `w_out`/`ids_out` are indexed from `range.start`.
+    fn route_topk_rows(
+        src: &[f32],
+        w_out: &mut [f32],
+        ids_out: &mut [i32],
+        ne: usize,
+        range: std::ops::Range<usize>,
+    ) {
+        for tt in range.clone() {
+            let mut pairs: Vec<(f32, usize)> = src[tt * ne..(tt + 1) * ne]
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i))
+                .collect();
+            pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            // softmax over full row, renormalize over the top-8 survivors:
+            let mx = pairs[0].0;
+            let sum: f64 = src[tt * ne..(tt + 1) * ne]
+                .iter()
+                .map(|&v| ((v - mx) as f64).exp())
+                .sum();
+            let mut acc = 0f32;
+            for j in 0..K_TOP_K {
+                let p = ((pairs[j].0 - mx) as f64).exp() as f32 / sum as f32;
+                w_out[(tt - range.start) * K_TOP_K + j] = p;
+                ids_out[(tt - range.start) * K_TOP_K + j] = pairs[j].1 as i32;
+                acc += p;
+            }
+            let inv = 1.0 / acc.max(1e-30);
+            for j in 0..K_TOP_K {
+                w_out[(tt - range.start) * K_TOP_K + j] *= inv;
+            }
+        }
     }
 
     // ---- host attention oracle -------------------------------------------
