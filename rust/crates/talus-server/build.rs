@@ -14,6 +14,27 @@ fn main() {
     let web_dir = manifest.join("web");
     println!("cargo:rerun-if-changed=web");
 
+    // The dev-proxy feature bakes in where the web port forwards non-asset requests. Compile-time
+    // on purpose: a production build (feature off) contains no such pointer at all. Only loopback
+    // targets are allowed, refused here so a mistake fails the build rather than the first request.
+    if env::var("CARGO_FEATURE_DEV_PROXY").is_ok() {
+        let target = env::var("TALUS_DEV_PROXY").unwrap_or_else(|_| "127.0.0.1:8081".to_string());
+        println!("cargo:rerun-if-env-changed=TALUS_DEV_PROXY");
+        let (host, port) = target
+            .rsplit_once(':')
+            .unwrap_or_else(|| panic!("TALUS_DEV_PROXY={target:?} is not host:port"));
+        if host != "localhost" && host.split('.').next() != Some("127") {
+            panic!("TALUS_DEV_PROXY={target:?}: the dev-proxy target must be loopback (127.x or localhost)");
+        }
+        if port.parse::<u16>().is_err() {
+            panic!("TALUS_DEV_PROXY={target:?}: port is not a number");
+        }
+        println!("cargo:rustc-env=TALUS_DEV_PROXY_TARGET={target}");
+        println!(
+            "cargo:warning=dev-proxy build: the web port forwards non-asset requests to {target}"
+        );
+    }
+
     let mut files = Vec::new();
     collect(&web_dir, &mut files);
     files.sort();

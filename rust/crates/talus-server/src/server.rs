@@ -1531,6 +1531,13 @@ fn handle_connection(
     let accepted = Instant::now();
     let _ = stream.set_nodelay(true);
 
+    // Development builds (`--features dev-proxy`): the web port serves the embedded UI itself and
+    // relays everything else to the compile-time target, bypassing this process's API entirely.
+    #[cfg(feature = "dev-proxy")]
+    if web {
+        return crate::devproxy::handle(&mut stream);
+    }
+
     let _ = stream.set_write_timeout(Some(lim.write_stall));
     let mut reader = BufReader::new(DeadlineReader {
         stream: stream.try_clone()?,

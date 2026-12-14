@@ -22,3 +22,10 @@ sha2 = "0.10"
 
 [dev-dependencies]
 talus-bench-core = { path = "../talus-bench-core" }
+
+[features]
+# Development only: the web port serves the embedded UI but forwards every non-asset request to
+# another talus-server on this machine (the `TALUS_DEV_PROXY` build-time target, default
+# 127.0.0.1:8081), so the UI can be iterated against a running server without touching it.
+# Not a default feature and never enabled in release builds; only loopback targets are accepted.
+dev-proxy = []

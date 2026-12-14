@@ -8,6 +8,8 @@ pub mod config;
 #[cfg(test)]
 mod config_native_tests;
 pub mod control;
+#[cfg(feature = "dev-proxy")]
+pub mod devproxy;
 pub mod energy;
 pub mod engine;
 pub mod ffmpeg;
