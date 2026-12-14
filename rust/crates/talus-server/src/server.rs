@@ -146,6 +146,19 @@ impl ServiceState {
 
     pub fn from_config(config: ServerConfig) -> Result<Self, String> {
         let real_engine = config.exe_path.is_some() && !config.mock_mode;
+        // A vision projector whose output width does not match the model's embedding width is another model's
+        // file: refuse here with both widths instead of starting an engine that then fails every picture request
+        // (upstream Talus 2.0's gguf_meta check). Unreadable files or missing keys are not this check's business.
+        if real_engine {
+            if let (Some(v), Some(model)) = (
+                config.vision.as_ref(),
+                crate::gguf_meta::model_gguf(&config.engine_args, &config.model_path),
+            ) {
+                if let Some(msg) = crate::gguf_meta::projector_mismatch(&v.mmproj, &model) {
+                    return Err(msg);
+                }
+            }
+        }
         let mut tokenizer = load_tokenizer(&config, real_engine)?;
         let chat_template = load_chat_template(&config, &tokenizer)?;
 

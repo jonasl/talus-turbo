@@ -15,6 +15,7 @@ pub mod engine;
 pub mod ffmpeg;
 pub mod fingerprint;
 pub mod frontend;
+pub mod gguf_meta;
 pub mod heap;
 pub mod json;
 pub mod logprobs;
