@@ -446,7 +446,8 @@ pub struct Gemma4Engine {
     /// the routed fold Σ wₑ·scaleₑ·eoₑ runs on-device via `tk_moe_combine_multi`,
     /// so `eo` never makes the D2H→host-fold→H2D round trip per MoE layer.
     moe_combine: bool,
-    /// P17 device-side MoE routing (`TALUS_GEMMA4_ROUTE_DEV=1` enables): one
+    /// P17 device-side MoE routing (default ON, `TALUS_GEMMA4_ROUTE_DEV=0`
+    /// restores the host path): one
     /// `tk_gemma4_route_topk` launch replaces the per-layer router D2H → host
     /// top-k → H2D bubble.  Selection/weights match the host path modulo f32 vs
     /// f64 rounding and exact-tie order (gufo semantics), so the greedy stream
@@ -538,14 +539,17 @@ impl Gemma4Engine {
         let moe_combine = std::env::var("TALUS_GEMMA4_MOE_COMBINE")
             .map(|v| v != "0")
             .unwrap_or(true);
-        // P17: device-side routing; opt-in (selection/weights move at the f32
-        // rounding level vs the host f64 top-k, so it is quality-gated).
+        // P17: device-side routing; default ON since the 2026-12-13 quality
+        // gate (idtest divergence class only, needles HIT 200-4000, multi-turn
+        // PASS; alternating A/B +9.0% pp2k / +6.4% pp32k across all rounds).
+        // Selection/weights move at the f32 rounding level vs the host f64
+        // top-k.  TALUS_GEMMA4_ROUTE_DEV=0 restores the host path.
         let route_dev = if std::env::var("TALUS_GEMMA4_ROUTE_DEV")
             .map(|v| v != "0")
-            .unwrap_or(false)
+            .unwrap_or(true)
         {
             if tk.tk_gemma4_route_topk.is_none() {
-                eprintln!("gemma4: TALUS_GEMMA4_ROUTE_DEV=1 but the kernels lib lacks tk_gemma4_route_topk; device routing off");
+                eprintln!("gemma4: device routing requested but the kernels lib lacks tk_gemma4_route_topk; host routing");
                 false
             } else {
                 true
@@ -629,27 +633,29 @@ impl Gemma4Engine {
             .find(|(&full, _)| full)
             .map(|(_, &a)| a)
             .unwrap_or(0);
-        // P19 derived keys: opt-in (default OFF — the f16 rounding point moves
-        // on the unrotated score terms, so it is quality-gated like P17).  The
+        // P19 derived keys: default ON since the 2026-12-13 quality gate
+        // (expected f16 rounding class only, needles HIT 200-4000, multi-turn
+        // PASS; alternating A/B +15-16% pp32k consistent across rounds).  The
         // pair count must match the vendored kernel's kGlobalPairs constant.
+        // TALUS_GEMMA4_DERIVED_K=0 restores the full-width K mirror.
         let derived_k = std::env::var("TALUS_GEMMA4_DERIVED_K")
             .map(|v| v != "0")
-            .unwrap_or(false)
+            .unwrap_or(true)
             && pf_wmma_attn
             && global_pairs == 64
             && tk.tk_gemma4_kv_mirror_kder.is_some()
             && tk.tk_gufo_wmma_attn_derived.is_some()
             && tk.tk_gemma4_head_norm_rope_post.is_some();
-        if std::env::var_os("TALUS_GEMMA4_DERIVED_K").is_some_and(|v| v != "0") {
-            eprintln!(
-                "gemma4: derived keys {} (global_pairs {}, symbols {})",
-                if derived_k { "on" } else { "off" },
-                global_pairs,
-                tk.tk_gemma4_kv_mirror_kder.is_some()
-                    && tk.tk_gufo_wmma_attn_derived.is_some()
-                    && tk.tk_gemma4_head_norm_rope_post.is_some()
-            );
-        }
+        eprintln!(
+            "gemma4: derived keys {} (global_pairs {}, symbols {}, route_dev {}, pf_wmma {})",
+            if derived_k { "on" } else { "off" },
+            global_pairs,
+            tk.tk_gemma4_kv_mirror_kder.is_some()
+                && tk.tk_gufo_wmma_attn_derived.is_some()
+                && tk.tk_gemma4_head_norm_rope_post.is_some(),
+            route_dev,
+            pf_wmma_attn
+        );
         let mut eng = Self {
             opts,
             _kb: kb,

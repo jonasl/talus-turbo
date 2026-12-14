@@ -3313,3 +3313,21 @@ gufo 3331 (-21%), pp32k ~2210 vs 2482 (-11%). Remaining gap is no
 longer attention-KV bandwidth; next levers are grouped-expert efficiency
 (20% of 32k) and projection/quantize paths (26%).
 
+## 2026-12-13 — route_dev + derived_k flipped default-ON
+
+Both P17 device routing and P19b derived keys were quality-gated during
+bring-up; with the gates now green on the final build they flip to
+default-ON (`TALUS_GEMMA4_ROUTE_DEV=0` / `TALUS_GEMMA4_DERIVED_K=0`
+restore the old paths; P18 rides the route_dev gate, kill switch
+`TALUS_GEMMA4_ROUTER_BLAS=0`). Evidence: alternating A/B — route-on
++9.0% pp2k / +6.4% pp32k (P17, all rounds), derived-on +15-16% pp32k
+(P19b, consistent); combined they lift the measured-default prefill from
+~2295/1759 toward ~2650/2210. Flip validation on the new defaults
+(MTP on, no env overrides): two identical idtest runs **exactly equal**
+(determinism), needles HIT 200-4000, multi-turn recall PASS, vs-golden
+divergence confined to the documented f32-routing + f16-derived classes
+(all finish reasons matching). Startup now prints the effective state:
+`gemma4: derived keys on (global_pairs 64, symbols true, route_dev true,
+pf_wmma true)`.
+
+
