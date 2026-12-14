@@ -90,7 +90,11 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
     // signal for a global (non-sliding) layer whose V pool is a distinct
     // allocation (HF k_eq_v values are norm-and-raw, K is roped — the two
     // never alias in the new pools, so aliasing must not imply windowing).
-    const int hi = (full || window <= 0) ? rows - 1 : window;
+    // The SWA bound is window-1 BACK-distances (the query plus the previous
+    // window-1 keys — the WMMA prefill kernel's `position+1-window` floor):
+    // with ring == window the pool's eviction capped the old `window` slack
+    // at the same key set, but a larger ring would expose it.
+    const int hi = (full || window <= 0) ? rows - 1 : window - 1;
 
     float qv[NH][8];
 #pragma unroll
@@ -116,7 +120,21 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
     // filled) are excluded by the scan bound, which the old mask folded into
     // `age > pos`.
     const int D = filled - 1 - pos;
-    const int lim = filled < rows ? filled : rows;
+    // P16b window-clamped scan: the retained set is exactly the ages
+    // X ∈ [D, min(D+hi, filled-1, rows-1)] — causal, in-window and written.
+    // In physical space it is one contiguous modular interval starting at the
+    // oldest row rA = (filled-1-hiX) % rows; walked here in ascending
+    // physical order (the old loop's order restricted to the retained
+    // subset: [0, end2) first when the interval wraps, then [rA, end1)).
+    // Same rows in the same order means bitwise-identical results, and the
+    // scan width drops from O(min(filled, rows)) to O(window + 1), so a ring
+    // wider than the window no longer taxes decode with masked-row iterations
+    // and prefetch loads.
+    const int hiX = min(min(D + hi, filled - 1), rows - 1);
+    const int cnt = hiX >= D ? hiX - D + 1 : 0;
+    const int rA = cnt > 0 ? (filled - 1 - hiX) % rows : 0;   // phys row of the oldest retained age
+    const int end1 = cnt > 0 ? min(rows, rA + cnt) : 0;       // first-segment end (exclusive)
+    const int end2 = rA + cnt > rows ? rA + cnt - rows : 0;   // wrapped young segment end
     float m = -FLT_MAX, l = 0.f;
 
     // Depth-2 software pipeline over the row scan: the serial loop paid a full
@@ -124,13 +142,8 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
     // stall behind one dependent K load).  Rows are consumed in order and the
     // dots + online-softmax updates run in the serial loop's exact operation
     // order, so results stay bitwise identical; only the loads move ahead.
-    // Out-of-range prefetch indices clamp into the pool — duplicates past the
-    // scan bound are never consumed.
-    float kA[NH][8], kB[NH][8];
-    if (lim > 0) {
-        ld8_head<NH>(k_pool, kvh, 0, head_dim, row_elems, d0, kA);
-        ld8_head<NH>(k_pool, kvh, lim > 1 ? 1 : 0, head_dim, row_elems, d0, kB);
-    }
+    // Out-of-range prefetch indices clamp into the segment — duplicates past
+    // the scan bound are never consumed.
     // One row's contribution to (m, l): the serial loop's body minus the load.
     auto apply_scores = [&](int r, float s) {
         const int X = (filled - 1 - r + rows) % rows;
@@ -140,17 +153,30 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
         l = l * __expf(m - mx) + __expf(s - mx);
         m = mx;
     };
-    int r = 0;
-    for (; r + 1 < lim; r += 2) {
-        const float s0 = dot_qk<NH>(kA, qv, head_dim, d0);
-        ld8_head<NH>(k_pool, kvh, r + 2 < lim ? r + 2 : lim - 1, head_dim, row_elems, d0, kA);
-        const float s1 = dot_qk<NH>(kB, qv, head_dim, d0);
-        ld8_head<NH>(k_pool, kvh, r + 3 < lim ? r + 3 : lim - 1, head_dim, row_elems, d0, kB);
-        apply_scores(r, s0);
-        apply_scores(r + 1, s1);
-    }
-    if (r < lim) {
-        apply_scores(r, dot_qk<NH>(kA, qv, head_dim, d0));
+    // Pass 1 over physical rows [pa, pb): scores into the running (m, l).
+    auto scan_scores = [&](int pa, int pb) {
+        if (pb <= pa) return;
+        float kA[NH][8], kB[NH][8];
+        ld8_head<NH>(k_pool, kvh, pa, head_dim, row_elems, d0, kA);
+        ld8_head<NH>(k_pool, kvh, pb > pa + 1 ? pa + 1 : pa, head_dim, row_elems, d0, kB);
+        int r = pa;
+        for (; r + 1 < pb; r += 2) {
+            const float s0 = dot_qk<NH>(kA, qv, head_dim, d0);
+            ld8_head<NH>(k_pool, kvh, r + 2 < pb ? r + 2 : pb - 1, head_dim, row_elems, d0, kA);
+            const float s1 = dot_qk<NH>(kB, qv, head_dim, d0);
+            ld8_head<NH>(k_pool, kvh, r + 3 < pb ? r + 3 : pb - 1, head_dim, row_elems, d0, kB);
+            apply_scores(r, s0);
+            apply_scores(r + 1, s1);
+        }
+        if (r < pb) {
+            apply_scores(r, dot_qk<NH>(kA, qv, head_dim, d0));
+        }
+    };
+    if (end2 > 0) {
+        scan_scores(0, end2); // wrapped: young rows first (old ascending order)
+        scan_scores(rA, end1);
+    } else {
+        scan_scores(rA, end1);
     }
     if (l == 0.f) {  // empty causal set (fresh-sequence edge)
 #pragma unroll
@@ -171,18 +197,11 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
     // Pass 2, same pipeline: K depth 2, V one row ahead (its load is
     // independent of the probability).  Per row the dot, the warp reduction,
     // the probability and the accumulation keep the serial loop's order.
-    // The K pipeline must be RE-PRIMED here: pass 1 leaves kA/kB holding the
-    // last clamped prefetch (row lim-1), and folding rows 0/1 with those
-    // stale scores corrupted the two oldest pool rows' V weights on every
-    // call (found via the synthetic one-hot mask probe: dims 0/1 carried
-    // exp(q·K[lim-1])/l instead of p_0/p_1).
-    float vA[NH][8], vB[NH][8];
-    if (lim > 0) {
-        ld8_head<NH>(k_pool, kvh, 0, head_dim, row_elems, d0, kA);
-        ld8_head<NH>(k_pool, kvh, lim > 1 ? 1 : 0, head_dim, row_elems, d0, kB);
-        ld8_head<NH>(vp, kvh, 0, head_dim, row_elems, d0, vA);
-        ld8_head<NH>(vp, kvh, lim > 1 ? 1 : 0, head_dim, row_elems, d0, vB);
-    }
+    // The K pipeline must be RE-PRIMED per segment here: a segment leaves
+    // kA/kB holding its last clamped prefetch, and folding the segment's
+    // first rows with those stale scores corrupted real rows' V weights on
+    // every call (found via the synthetic one-hot mask probe: dims 0/1
+    // carried exp(q·K[stale])/l instead of p_0/p_1).
     auto fold_row = [&](int r, float s, const float (&v)[NH][8]) {
         const int X = (filled - 1 - r + rows) % rows;
         if (X < D || X - D > hi) return;
@@ -195,20 +214,35 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
             for (int i = 0; i < 8; ++i) acc[ih][i] += p * v[ih][i];
         }
     };
-    r = 0;
-    for (; r + 1 < lim; r += 2) {
-        const float s0 = dot_qk<NH>(kA, qv, head_dim, d0);
-        ld8_head<NH>(k_pool, kvh, r + 2 < lim ? r + 2 : lim - 1, head_dim, row_elems, d0, kA);
-        fold_row(r, s0, vA);
-        const float s1 = dot_qk<NH>(kB, qv, head_dim, d0);
-        ld8_head<NH>(k_pool, kvh, r + 3 < lim ? r + 3 : lim - 1, head_dim, row_elems, d0, kB);
-        fold_row(r + 1, s1, vB);
-        // V refills land after their consumers: vA served row r, vB row r+1.
-        ld8_head<NH>(vp, kvh, r + 2 < lim ? r + 2 : lim - 1, head_dim, row_elems, d0, vA);
-        ld8_head<NH>(vp, kvh, r + 3 < lim ? r + 3 : lim - 1, head_dim, row_elems, d0, vB);
-    }
-    if (r < lim) {
-        fold_row(r, dot_qk<NH>(kA, qv, head_dim, d0), vA);
+    auto scan_fold = [&](int pa, int pb) {
+        if (pb <= pa) return;
+        float kA[NH][8], kB[NH][8];
+        float vA[NH][8], vB[NH][8];
+        ld8_head<NH>(k_pool, kvh, pa, head_dim, row_elems, d0, kA);
+        ld8_head<NH>(k_pool, kvh, pb > pa + 1 ? pa + 1 : pa, head_dim, row_elems, d0, kB);
+        ld8_head<NH>(vp, kvh, pa, head_dim, row_elems, d0, vA);
+        ld8_head<NH>(vp, kvh, pb > pa + 1 ? pa + 1 : pa, head_dim, row_elems, d0, vB);
+        int r = pa;
+        for (; r + 1 < pb; r += 2) {
+            const float s0 = dot_qk<NH>(kA, qv, head_dim, d0);
+            ld8_head<NH>(k_pool, kvh, r + 2 < pb ? r + 2 : pb - 1, head_dim, row_elems, d0, kA);
+            fold_row(r, s0, vA);
+            const float s1 = dot_qk<NH>(kB, qv, head_dim, d0);
+            ld8_head<NH>(k_pool, kvh, r + 3 < pb ? r + 3 : pb - 1, head_dim, row_elems, d0, kB);
+            fold_row(r + 1, s1, vB);
+            // V refills land after their consumers: vA served row r, vB row r+1.
+            ld8_head<NH>(vp, kvh, r + 2 < pb ? r + 2 : pb - 1, head_dim, row_elems, d0, vA);
+            ld8_head<NH>(vp, kvh, r + 3 < pb ? r + 3 : pb - 1, head_dim, row_elems, d0, vB);
+        }
+        if (r < pb) {
+            fold_row(r, dot_qk<NH>(kA, qv, head_dim, d0), vA);
+        }
+    };
+    if (end2 > 0) {
+        scan_fold(0, end2); // wrapped: young rows first (old ascending order)
+        scan_fold(rA, end1);
+    } else {
+        scan_fold(cnt > 0 ? rA : 0, end1);
     }
     const float inv = 1.f / l;
 #pragma unroll
@@ -231,6 +265,11 @@ __global__ void gemma4_decode_kernel(const float* __restrict__ q, const float* _
 // geometry).  The row partition keeps the causal/window mask exact; only the
 // softmax re-association moves vs the serial scan — numerics change class at
 // depths above the split threshold, gated by needles/multi-turn like P8.
+// P16b: chunks partition the token's RETAINED virtual rows [0, cnt) (mapped to
+// physical rows through the same rA/eB/wrapped interval as the serial kernel),
+// so a ring wider than the window no longer splits masked-out rows into
+// empty partials.  `lim` arrives as the worst-case retained count
+// min(filled, hi+1, rows), never the raw pool capacity.
 // Partial layout per (b, head): n_split slots of (head_dim + 2) floats,
 // [0] = m, [1] = l, [2 .. 2+head_dim) = acc.
 template <int G, int NH>
@@ -250,7 +289,8 @@ __global__ void gemma4_decode_split_kernel(const float* __restrict__ q, const fl
     const int row_elems = n_kv * head_dim;
     const bool full = (v_pool == nullptr);
     const float* const vp = full ? k_pool : v_pool;
-    const int hi = (full || window <= 0) ? rows - 1 : window;
+    // Window semantics match the serial kernel: window-1 back-distances.
+    const int hi = (full || window <= 0) ? rows - 1 : window - 1;
 
     float qv[NH][8];
 #pragma unroll
@@ -264,8 +304,26 @@ __global__ void gemma4_decode_split_kernel(const float* __restrict__ q, const fl
 
     const int pos = pos_dev[b];
     const int D = filled - 1 - pos;
-    const int r0 = min(split * chunk, lim);
-    const int r1 = min(r0 + chunk, lim);
+    // P16b: with a ring WIDER than the window the retained set is a small
+    // contiguous modular interval, so chunks partition its virtual rows
+    // [0, cnt) (mapped back to physical order) instead of the whole pool —
+    // otherwise half the splits would be masked-out waste.  The default
+    // ring == window keeps the historical PHYSICAL partition exactly: deep
+    // decode bits never move unless the ring was raised.
+    const bool vpart = window > 0 && rows > window;
+    const int hiX = min(min(D + hi, filled - 1), rows - 1);
+    const int cnt = hiX >= D ? hiX - D + 1 : 0;
+    const int rA = cnt > 0 ? (filled - 1 - hiX) % rows : 0;
+    const int end1 = cnt > 0 ? min(rows, rA + cnt) : 0;
+    const int end2 = rA + cnt > rows ? rA + cnt - rows : 0;
+    const int span = vpart ? cnt : lim;
+    const int j0 = min(split * chunk, span);
+    const int j1 = min(j0 + chunk, span);
+    // Virtual j -> physical row (ascending retained order; see serial kernel).
+    const auto prow = [&](int j) {
+        if (!vpart) return j;
+        return end2 > 0 && j < end2 ? j : rA + (j - end2);
+    };
 
     // Single-pass flash form: the online (m, l) update rescales acc with the
     // same correction factor, so one sweep suffices per chunk.
@@ -276,7 +334,8 @@ __global__ void gemma4_decode_split_kernel(const float* __restrict__ q, const fl
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[ih][i] = 0.f;
 
-    for (int r = r0; r < r1; ++r) {
+    for (int j = j0; j < j1; ++j) {
+        const int r = prow(j);
         const int X = (filled - 1 - r + rows) % rows;
         if (X < D || X - D > hi) continue;
         float s = 0.f;
@@ -435,7 +494,11 @@ __global__ void gemma4_prefill_kernel(const float* __restrict__ q, const float* 
     for (int r = 0; r < lim; ++r) {
         const int X = (filled - 1 - r + rows) % rows;
         if (X < D) continue;
-        if (window > 0 && X - D > window) continue;
+        // Window semantics match the WMMA prefill kernel and the decode
+        // kernels: back-distance ≤ window-1 (the query plus the previous
+        // window-1 keys).  With ring == window the pool's eviction capped the
+        // older `> window` test at the same key set; a wider ring exposes it.
+        if (window > 0 && X - D > window - 1) continue;
         float s = 0.f;
 #pragma unroll
         for (int ih = 0; ih < NH; ++ih) {
@@ -547,7 +610,11 @@ void gemma4_attn_decode_step(const float* q, const void* k_pool, const void* v_p
         const char* e = std::getenv("TALUS_GEMMA4_ATTN_SPLIT");
         return e ? std::atoi(e) : 256;
     }();
-    const int lim = filled < rows ? filled : rows;
+    // Split-path sizing span: for SWA layers the retained set never exceeds
+    // the window (P16b), so a ring wider than the window must not inflate the
+    // split count; `window <= 0` marks global layers, whose span is unchanged.
+    int lim = filled < rows ? filled : rows;
+    if (window > 0 && lim > window) lim = window;
     if (split_min > 0 && scratch != nullptr && lim >= split_min) {
         constexpr int kChunk = 128;
         // Keep partials inside 3 MiB of the engine's attn scratch.

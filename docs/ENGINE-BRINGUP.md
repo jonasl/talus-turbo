@@ -3160,3 +3160,59 @@ chunk vs our 1024 cap (SWA ring), on-device routing (no per-layer host
 round-trip), and ~90% prefill duty cycle. Next lever: chunk/ring 2048.
 
 ci.sh green (pre-existing `spec_prob_test.cpp` red only).
+
+## 2026-12-13 — P16/P16b: runtime ring & chunk cap (`TALUS_GEMMA4_RING`) + window-clamped decode scan
+
+P15's journal named the structural prefill gap: one 2017-token gufo chunk vs
+our 1024 cap — every extra chunk boundary re-reads all expert weights. P16
+makes the SWA ring and the prefill-chunk cap a runtime knob
+(`TALUS_GEMMA4_RING`, default `SWA_RING`=1024, ceiling `RING_MAX`=4096):
+`new()` clamps `opts.chunk` to the cap, pools/scratch size from it, and both
+compile-time `MAX_CHUNK` clamps (engine + serve) are gone. Contexts shorter
+than the default ring map identically (`p % rows` agrees below 1024), so
+short-prompt bits cannot move; boot logs the raise.
+
+First A/B (pre-clamp, `/tmp/opencode/p16_ab.jsonl`, alternating rounds):
+RING=2048 won pp consistently (pp2k 1782/1784 vs 1614/1577; pp32k
+1250/1274 vs 1156/1175) but **decode regressed** (chat tg 31.4 vs 37.6, deep
+tg 27.2 vs 28.8) — `lim = min(filled, rows)` made every decode step scan up
+to 2048 physical rows for a 1024-key window.
+
+**P16b fixes the tax**: the retained set at depth is exactly the ages
+`X ∈ [D, min(D+hi, filled-1, rows-1)]` — one contiguous modular interval in
+physical space, walked as ascending physical rows (wrapped: young `[0, end2)`
+first, then `[rA, end1)`). Same rows in the same order as the old masked loop
+means the serial decode path is **bitwise identical by construction** (only
+masked-row iterations and their prefetch loads disappear); scan width drops
+from O(min(filled, rows)) to O(window+1). The split kernel partitions the
+virtual retained rows when — and only when — `rows > window` (`vpart`), so
+the default ring keeps its historical physical partition and deep-decode bits
+never move unless the ring was raised; the host wrapper's split sizing span
+clamps to the window for SWA layers likewise.
+
+Window semantics were aligned at the same time: decode/fp32-prefill/host
+oracle kept back-distances ≤ `window` while WMMA prefill keeps ≤ `window-1`
+(HF set semantics). At ring == window the eviction cap made both retain the
+same keys (proven neutral, idtest bitwise), but a wider ring would have
+exposed a real off-by-one — decode now uses `hi = window - 1` everywhere.
+
+Validation: idtest **bitwise identical** vs golden at default ring; needles
+HIT 200-4000. Second A/B with the clamped scan (2 alternating rounds):
+pp2k RING=2048 wins both rounds (1813.8/1662.1 vs 1756.0/1450.8), pp32k is
+within co-tenant noise (1288.5/1281.9 vs 1427.7/1216.0), and the decode
+regression is gone (chat tg 34.7/29.6 vs pre-clamp 31.4; deep tg equal).
+
+## 2026-12-13 — latent MTP `xq` scratch overflow FIXED (bfdffd1)
+
+Adding P17's load-time `expert_scale_dev` allocations shifted the scratch
+heap and turned a **weeks-old latent overflow** into a GPU page fault:
+`MtpScratch::xq` was sized `q8_1_bytes(2·n_embd)` = 6336 B, but the MTP
+GLOBAL block quantizes its attention output at `MTP_N_HEAD·512` = 8192
+floats = **9216 B** — every draft step wrote up to 2880 B past the buffer.
+The corrupted bytes were never read (idtest stayed bitwise-identical through
+P1-P16), so it only faulted once an allocation moved under it. Found via
+`HIP_LAUNCH_BLOCKING=1` plus a `quantize()` failure wrapper that prints
+operands (`n_in 8192 ncols 1`, fault at exactly `dst+0x2000`). Fix sizes
+`xq` to the widest writer (embed-cat / global attn output / FFN row).
+Gate: idtest bitwise identical, needles HIT 200-4000. Lesson: scratch
+sizing must be derived from every writer's footprint, not one caller's.

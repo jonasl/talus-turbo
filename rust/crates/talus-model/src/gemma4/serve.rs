@@ -19,7 +19,7 @@ use talus_spec::pause::AdaptivePausePolicy;
 use talus_spec::sampling::{greedy_argmax, make_dist, sample_from_logits, Mt19937_64, SampCfg};
 use talus_spec::ssamp::{self, SparseDist, Verdict};
 
-use crate::gemma4::engine::{Gemma4Engine, Gemma4Options, MAX_CHUNK};
+use crate::gemma4::engine::{Gemma4Engine, Gemma4Options};
 use crate::gemma4::weights::{TOK_CHANNEL_CLOSE, TOK_CHANNEL_OPEN, TOK_THOUGHT};
 
 /// Writes one protocol line to stdout and flushes (serving is line-sync).
@@ -440,9 +440,10 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             let tail: Vec<i32> = prompt.to_vec();
             let mut done = 0usize;
             while done < tail.len() {
-                // Up to `chunk` (≤ MAX_CHUNK) per forward: ragged-K matrices
-                // serve large counts via column-chunked mmvq in `project` (P3).
-                let take = chunk.min(MAX_CHUNK).min(tail.len() - done);
+                // Up to `chunk` per forward (clamped ≤ the runtime ring cap in
+                // engine `new`): ragged-K matrices serve large counts via
+                // column-chunked mmvq in `project` (P3).
+                let take = chunk.min(tail.len() - done);
                 if let Err(e) = engine.prefill_chunk(&tail[done..done + take]) {
                     emit!(out, "SERR pp {done} {e}");
                     pp_ok = false;

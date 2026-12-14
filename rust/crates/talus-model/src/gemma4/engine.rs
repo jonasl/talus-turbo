@@ -47,6 +47,23 @@ use crate::gemma4::weights::{
 pub const SWA_RING: usize = 1024;
 /// Prefill chunk cap (≤ ring ⇒ at most one wrap per chunk).
 pub const MAX_CHUNK: usize = 1024;
+/// Ceiling for [`ring_cap`] (the runtime SWA-ring / chunk-cap knob).
+const RING_MAX: usize = 4096;
+
+/// Runtime SWA-ring and prefill-chunk cap: `TALUS_GEMMA4_RING` tokens
+/// (default [`SWA_RING`]).  The window itself stays the model's 1024 — only
+/// the ring capacity and the largest prefill chunk grow, so a long prompt
+/// crosses fewer chunk boundaries (expert weights are re-read per chunk) at
+/// the cost of pool/scratch memory.  Contexts shorter than the default ring
+/// are unaffected: rows below `SWA_RING` map identically (`p % rows` agrees
+/// for `p < 1024`), so short-prompt bits do not move.
+fn ring_cap() -> usize {
+    std::env::var("TALUS_GEMMA4_RING")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v| (SWA_RING..=RING_MAX).contains(v))
+        .unwrap_or(SWA_RING)
+}
 /// Default global-layer KV pool rows.
 pub const DEFAULT_MAX_CTX: usize = 8192;
 /// Verify windows of `n_tok <= K_MMVQ_MAX` run through `tk_mmvq` (ncols>1);
@@ -240,15 +257,7 @@ struct KvPools {
     stored: usize,
 }
 
-impl KvPools {
-    /// Scan width the attention kernels see: ring-full or partial.
-    #[inline]
-    fn filled(&self) -> usize {
-        self.stored.min(self.rows)
-    }
-}
-
-/// Engine construction options.
+/// Engine construction options (chunk size, context window).
 #[derive(Debug, Clone)]
 pub struct Gemma4Options {
     /// Target-model GGUF (`general.architecture == "gemma4"`).
@@ -412,6 +421,19 @@ unsafe impl Send for Gemma4Engine {}
 impl Gemma4Engine {
     /// Opens the kernel context, loads weights, allocates pools and RoPE tables.
     pub fn new(opts: Gemma4Options) -> Result<Self> {
+        // P16: the SWA ring / prefill-chunk cap is runtime-tunable
+        // (`TALUS_GEMMA4_RING`, default 1024).  A chunk at or above the old
+        // compile-time default follows the new cap; an explicitly smaller
+        // `--chunk` is honoured.
+        let ring = ring_cap();
+        let mut opts = opts;
+        if opts.chunk >= SWA_RING {
+            opts.chunk = ring;
+        }
+        opts.chunk = opts.chunk.clamp(1, ring);
+        if ring != SWA_RING {
+            eprintln!("gemma4: SWA ring / chunk cap raised to {ring} (TALUS_GEMMA4_RING; window stays the model's)");
+        }
         let kb = Arc::new(FfiKernelBackend::open_default(
             opts.device,
             Option::<&FfiConfig>::None,
@@ -502,9 +524,8 @@ impl Gemma4Engine {
             }
         }
         let max_ctx = opts.max_ctx.max(SWA_RING * 8);
-        let pools = Self::alloc_pools(&model.meta, max_ctx)?;
-        let sc = Self::alloc_scratch(&model.meta, &tk)?;
-        eprintln!("gemma4-dbg: engine meta.n_vocab {}", model.meta.n_vocab);
+        let pools = Self::alloc_pools(&model.meta, max_ctx, ring)?;
+        let sc = Self::alloc_scratch(&model.meta, &tk, ring)?;
         let host_attn = std::env::var_os("TALUS_GEMMA4_HOST_ATTN").is_some_and(|v| v != "0");
         // P8 WMMA prefill attention: needs the vendored symbol; hd 256/512 is
         // checked per call (every gemma4 layer qualifies).
@@ -1247,7 +1268,7 @@ impl Gemma4Engine {
         Ok(self.sc.logits_host.clone())
     }
 
-    fn alloc_pools(meta: &Gemma4Meta, max_ctx: usize) -> Result<Vec<KvPools>> {
+    fn alloc_pools(meta: &Gemma4Meta, max_ctx: usize, ring: usize) -> Result<Vec<KvPools>> {
         let (hd_s, kv_s) = (meta.head_dim(0), meta.n_head_kv(0));
         let (hd_f, kv_f) = (meta.head_dim(29), meta.n_head_kv(29));
         meta.is_full
@@ -1256,7 +1277,7 @@ impl Gemma4Engine {
                 let (rows, rb) = if full {
                     (max_ctx, kv_f * hd_f * 4)
                 } else {
-                    (SWA_RING, kv_s * hd_s * 4)
+                    (ring, kv_s * hd_s * 4)
                 };
                 let k = DevBuf::alloc(rows * rb)?;
                 // Global layers carry a real V pool too: HF's "k_eq_v" value is
@@ -1280,8 +1301,8 @@ impl Gemma4Engine {
             .collect()
     }
 
-    fn alloc_scratch(meta: &Gemma4Meta, lib: &LibTalusKernels) -> Result<Scratch> {
-        let t = MAX_CHUNK;
+    fn alloc_scratch(meta: &Gemma4Meta, lib: &LibTalusKernels, ring: usize) -> Result<Scratch> {
+        let t = ring;
         let h = meta.n_embd;
         let ne = meta.n_experts;
         let e = K_TOP_K;
@@ -1597,11 +1618,11 @@ impl Gemma4Engine {
         }
         let mut off = 0usize;
         while off < tokens.len() {
-            // Chunks go up to `opts.chunk` (≤ MAX_CHUNK): ragged-K matrices
-            // (the shared FFN down, K=2112) now serve large counts through
-            // column-chunked mmvq inside `project`, so the old 64-token cap
-            // that protected them is gone (P3).
-            let take = (tokens.len() - off).min(self.opts.chunk.min(MAX_CHUNK));
+            // Chunks go up to `opts.chunk` (clamped ≤ the runtime ring cap in
+            // `new`): ragged-K matrices (the shared FFN down, K=2112) now serve
+            // large counts through column-chunked mmvq inside `project`, so the
+            // old 64-token cap that protected them is gone (P3).
+            let take = (tokens.len() - off).min(self.opts.chunk);
             let last = off + take == tokens.len();
             self.forward(&tokens[off..off + take], last)?;
             off += take;
@@ -3309,7 +3330,7 @@ impl Gemma4Engine {
         let n_kv = meta.n_head_kv(il);
         let g = Q_HEADS / n_kv;
         let pool = &self.pools[il];
-        let cap = pool.filled();
+        let cap = pool.stored.min(pool.rows); // physical scan bound (rows repeat mod `rows`)
         let total = pool.stored; // after this chunk's store
         let kpool = pool.k.f32s();
         let vpool: &[f32] = match &pool.v {
@@ -3337,7 +3358,12 @@ impl Gemma4Engine {
                         // Newest logical token parked on physical row r:
                         let l =
                             (total - 1 - ((total + pool.rows - 1 - r) % pool.rows.max(1))) as i64;
-                        if l > q_logical || q_logical - l > window {
+                        // Window semantics match the device kernels: back-
+                        // distance ≤ window-1 (query + previous window-1
+                        // keys).  ring == window made the old `> window` test
+                        // unobservable via the eviction cap; a wider ring needs
+                        // the same floor.
+                        if l > q_logical || q_logical - l > window - 1 {
                             continue;
                         }
                         let kr = &kpool[(r * n_kv + kvh) * hd..(r * n_kv + kvh + 1) * hd];
