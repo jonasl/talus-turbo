@@ -3511,3 +3511,19 @@ vs 73.0, pp2k 677.5 vs 579.0, pp32k 12489.8 vs 12230.5 remain behind — the
 residual is a ~10% prefill-slope + small-t latency gap (same-depth raw:
 pp2k srv 626 vs 554, pp32k 12105 vs 10977), i.e. kernel-level, not plumbing.
 Battery re-passed at the flip (repeat/needles/divergence).
+
+### Post-P23 lever sweep (all measured, all closed)
+
+- **RING 8192** (RING_MAX raised for the probe): pp32k srv **12465 vs 11970
+  (+4% WORSE)**, tg 38.5 vs 43.8, MemAvailable 24->16 GiB — bigger rings
+  regress (pool/scratch footprint beats the boundary-re-read saving at 4096).
+  RING_MAX reverted to 4096; lever closed.
+- **Small-t latency decomposition** (FWD_TIMING + PF_RTT, steady state):
+  t=23 prefill = 61.5ms total with only **2.9ms host enqueue** — the gap to
+  gufo (~50ms) is GPU-side per-layer kernel efficiency (~0.4ms/layer), not
+  plumbing; the grouped-expert path is fully device-side (no per-layer sync).
+- **pp2k same-shape**: t=1877 prefill 646ms GPU-bound vs gufo 554ms — the
+  residual chat/code/pp2k/pp32k deficits are one ~10-15% kernel-efficiency
+  gap at identical shapes, below the granularity of any remaining config
+  knob; per-op attribution needs a kernel profiler, which returns empty
+  traces on this vGPU (documented dead end).
