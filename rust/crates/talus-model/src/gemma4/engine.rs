@@ -477,6 +477,9 @@ pub struct Gemma4Engine {
     env_pf_dense: bool,
     env_pf_f16: bool,
     env_route_quiet: bool,
+    /// P21b: fused MoeFinish fold epilogue for prefill chunks (kill switch
+    /// `TALUS_GEMMA4_MOE_FINISH=0` restores the five-launch chain).
+    env_moe_finish: bool,
     /// Grouped MoE (P2): per-layer down slabs with K zero-padded to a multiple
     /// of 256 (`dn_kpad`; empty when `n_ffn_expert` is already aligned).  MMQ
     /// iterates K in 256-wide tiles and gemma4's expert width (704) is not a
@@ -704,6 +707,7 @@ impl Gemma4Engine {
                 && std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_none()
                 && std::env::var_os("TALUS_GEMMA4_EO_DUMP").is_none()
                 && std::env::var_os("TALUS_GEMMA4_PF_XCHECK").is_none(),
+            env_moe_finish: !std::env::var_os("TALUS_GEMMA4_MOE_FINISH").is_some_and(|v| v == "0"),
             dn_pad,
             dn_kpad,
             mtp: None,
@@ -2598,6 +2602,21 @@ impl Gemma4Engine {
 
         // Shared dense expert: h1 = rmsnorm₁(down(silu(gate)·up)).
         let n = self.sc.normed.dev;
+        // P21b: fuse the fold epilogue into ONE vendored MoeFinish launch for
+        // prefill chunks (combine + rms₂ + axpy + rms_postffw + axpy·γ, five
+        // global-memory round trips -> one register-resident pass).  The
+        // predicate must match `dev_combine` below exactly; small contexts and
+        // every debug/dump mode keep the existing chain so decode bits never
+        // move.  Numerics: same formulae, different reduction trees (sequential
+        // slot fma + block-wide rms sums) — a prefill-class change gated like
+        // the other fold flips; `TALUS_GEMMA4_MOE_FINISH=0` restores the old
+        // chain bitwise.
+        let use_finish = self.env_moe_finish
+            && t >= GROUP_MIN_TOK
+            && h <= 6144
+            && self.moe_combine
+            && self.env_route_quiet
+            && self.tk.tk_gufo_moe_finish.is_some();
         self.rms_norm_to(n, self.sc.stream.dev, unsafe { &(*layer).ffn_norm }, t, h)?;
         let wg = unsafe { &(*layer).sh_gate };
         let wu = unsafe { &(*layer).sh_up };
@@ -2627,7 +2646,12 @@ impl Gemma4Engine {
             self.quantize(g as *const f32, xq, meta.n_ffn_shared, t)?;
             self.project(wd, xq as *const c_void, u, t)?;
         }
-        self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm_1 }), t, h)?; // u = h1
+        // P21b: with the fused finish the raw shared-down output stays in `u`
+        // — MoeFinish applies rms(·)·post_ffw_norm_1 itself.
+        if !use_finish {
+            self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm_1 }), t, h)?;
+            // u = h1
+        }
         if ph_probe {
             unsafe { hip_sys::hipDeviceSynchronize() };
             eprintln!(
@@ -2916,19 +2940,56 @@ impl Gemma4Engine {
                 }
                 hip_h2d(self.sc.moe_w.dev, by_f32(&self.sc.moe_w_host[..n]))?;
             }
-            self.call(|c, s| unsafe {
-                (self.tk.tk_moe_combine_multi)(
-                    c,
-                    self.sc.eo.dev as *const f32,
-                    self.sc.moe_w.dev as *const f32,
-                    self.sc.moe_zero.dev as *const f32,
-                    rbuf as *mut f32,
-                    h as i64,
-                    K_TOP_K as i32,
-                    t as i32,
-                    s,
-                )
-            })?;
+            if use_finish {
+                // P21b: one register-resident pass replaces combine + rms₂ +
+                // axpy + rms_postffw + axpy·γ (see the predicate above).
+                let finish = self
+                    .tk
+                    .tk_gufo_moe_finish
+                    .expect("use_finish implies the symbol");
+                let (n1p, n2p, npp) = unsafe {
+                    (
+                        (*layer).post_ffw_norm_1.dev as *const f32,
+                        (*layer).post_ffw_norm_2.dev as *const f32,
+                        (*layer).post_ffw_norm.dev as *const f32,
+                    )
+                };
+                let eps = self.model.meta.rms_eps;
+                self.call(|c, s| unsafe {
+                    finish(
+                        c,
+                        u as *const f32,
+                        self.sc.eo.dev as *const f32,
+                        self.sc.moe_w.dev as *const f32,
+                        n1p,
+                        n2p,
+                        npp,
+                        1.0,
+                        self.sc.stream.dev as *mut f32,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        t as i64,
+                        h as i64,
+                        K_TOP_K as i32,
+                        eps,
+                        s,
+                    )
+                })?;
+            } else {
+                self.call(|c, s| unsafe {
+                    (self.tk.tk_moe_combine_multi)(
+                        c,
+                        self.sc.eo.dev as *const f32,
+                        self.sc.moe_w.dev as *const f32,
+                        self.sc.moe_zero.dev as *const f32,
+                        rbuf as *mut f32,
+                        h as i64,
+                        K_TOP_K as i32,
+                        t as i32,
+                        s,
+                    )
+                })?;
+            }
         } else {
             let eo_dev = self.sc.eo.dev;
             let eo_slice = unsafe {
@@ -2967,24 +3028,26 @@ impl Gemma4Engine {
             }
             hip_h2d(rbuf, by_f32(&routed))?;
         }
-        self.rms_norm(rbuf, Some(unsafe { &(*layer).post_ffw_norm_2 }), t, h)?; // h2
-        if let Ok(path) = std::env::var("TALUS_GEMMA4_H2_DUMP") {
-            unsafe { hip_sys::hipDeviceSynchronize() };
-            let row0 = f32s(rbuf as *const c_void, h);
-            let row = f32s(self.sc.ein.off((t - 1) * h) as *const c_void, h);
-            use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = f.write_all(by_f32(row0));
-                let _ = f.write_all(by_f32(row));
+        if !use_finish {
+            self.rms_norm(rbuf, Some(unsafe { &(*layer).post_ffw_norm_2 }), t, h)?; // h2
+            if let Ok(path) = std::env::var("TALUS_GEMMA4_H2_DUMP") {
+                unsafe { hip_sys::hipDeviceSynchronize() };
+                let row0 = f32s(rbuf as *const c_void, h);
+                let row = f32s(self.sc.ein.off((t - 1) * h) as *const c_void, h);
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = f.write_all(by_f32(row0));
+                    let _ = f.write_all(by_f32(row));
+                }
             }
+            self.axpy(u, rbuf, 1.0, t * h)?; // u = h1 + h2
+            self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm }), t, h)?;
+            self.axpy(self.sc.stream.dev, u, gamma, t * h)?;
         }
-        self.axpy(u, rbuf, 1.0, t * h)?; // u = h1 + h2
-        self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm }), t, h)?;
-        self.axpy(self.sc.stream.dev, u, gamma, t * h)?;
         if ph_probe {
             unsafe { hip_sys::hipDeviceSynchronize() };
             eprintln!(

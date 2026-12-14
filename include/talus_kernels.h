@@ -3295,6 +3295,18 @@ tk_status tk_gufo_routed_gemm(tk_ctx* ctx, int32_t ggml_type, const void* w, con
 tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, float* out,
                              int64_t batch, int64_t m, int64_t k, tk_stream stream) TK_NOEXCEPT;
 
+/* Vendored gufo fused feed-forward residual (P21b): per row r,
+ *   f = rms(dense[r]) * norm1 + rms(Σ_j weights[r][j] * experts[r*used + j]) * norm2,
+ *   x[r] = (x[r] + rms(f) * post_norm) * scale,
+ * and optionally h[r] = rms(x[r]) * next_norm (null next_norm: skip).  One
+ * block per row; `hidden` must be ≤ 6144.  `experts` is [rows][used][hidden]
+ * in natural slot order. */
+tk_status tk_gufo_moe_finish(tk_ctx* ctx, const float* dense, const float* experts,
+                             const float* weights, const float* norm1, const float* norm2,
+                             const float* post_norm, float scale, float* x,
+                             const float* next_norm, float* h, int64_t rows, int64_t hidden,
+                             int32_t used, float eps, tk_stream stream) TK_NOEXCEPT;
+
 /* Vendored gufo WMMA prefill attention: FP32 q/out against binary16 KV caches
  * laid out [physical row][kv_head][head_dim], ring-modular rows when `ring`
  * != 0 and linear otherwise (logical key position -> slot).  Causal + sliding

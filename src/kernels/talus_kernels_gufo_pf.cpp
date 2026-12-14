@@ -162,6 +162,42 @@ tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, flo
     TK_TRY_END(ctx)
 }
 
+tk_status tk_gufo_moe_finish(tk_ctx* ctx, const float* dense, const float* experts,
+                             const float* weights, const float* norm1, const float* norm2,
+                             const float* post_norm, float scale, float* x,
+                             const float* next_norm, float* h, int64_t rows, int64_t hidden,
+                             int32_t used, float eps, tk_stream stream) TK_NOEXCEPT {
+    // P21b: the vendored fused feed-forward residual — one block per row keeps
+    // the [rows][hidden] chain (rms(dense)*norm1 + rms(Σ w·experts)*norm2,
+    // then x += rms(f)*post_norm*scale) in registers instead of five
+    // global-memory round trips.  `next_norm`/`h` may be null; the WMMA pack
+    // outputs are unused here.
+    if (dense == nullptr || experts == nullptr || weights == nullptr || norm1 == nullptr ||
+        norm2 == nullptr || post_norm == nullptr || x == nullptr || rows <= 0 || hidden <= 0 ||
+        hidden > 6144 || used <= 0) {
+        return tk_null_err(ctx, "tk_gufo_moe_finish: null pointer or invalid dimensions");
+    }
+    MoeFinishArgs args{};
+    args.dense = dense;
+    args.experts = experts;
+    args.weights = weights;
+    args.norm1 = norm1;
+    args.norm2 = norm2;
+    args.post_norm = post_norm;
+    args.scale = scale;
+    args.x = x;
+    args.next_norm = next_norm;
+    args.h = h;
+    args.rows = static_cast<std::uint32_t>(rows);
+    args.hidden = static_cast<std::uint32_t>(hidden);
+    args.used = static_cast<std::uint32_t>(used);
+    args.eps = eps;
+    TK_TRY_BEGIN
+    MoeFinish(args, static_cast<hipStream_t>(tk_effective_stream(stream)));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
 tk_status tk_gufo_wmma_attn(tk_ctx* ctx, const float* q, const void* k_cache, const void* v_cache,
                             float* out, int32_t rows, int32_t heads, int32_t kv_heads,
                             int32_t head_dim, int32_t first_position, int32_t window,

@@ -3406,3 +3406,29 @@ expansion loses more than the in-LDS dequant costs.
 Gates: `./rust/ci.sh` green (only the pre-existing `spec_prob_test.cpp`
 absence fails, as at HEAD); solo_slots flake under parallel ci run passes in
 isolation on this tree and at HEAD.
+
+## 2026-12-14 — P21b: fused MoeFinish feed-forward residual (prefill chunks)
+
+The fold epilogue — `tk_moe_combine_multi` + rms₂ + axpy + rms_postffw +
+axpy·γ, five launches and ~5 global-memory round trips over `[t][h]` buffers
+— is now ONE vendored `MoeFinish` launch (`tk_gufo_moe_finish`, one
+1024-thread block per row holding the row in registers).  The shared-down
+output stays raw in `aux2` and MoeFinish applies rms(·)·post_ffw_norm_1
+itself, so the standalone norm₁ launch folds in too.  Gated to
+`t >= GROUP_MIN_TOK` with the device-combine predicate: decode, verify
+windows, and every debug/dump mode keep the old chain **bitwise** (verified:
+`TALUS_GEMMA4_MOE_FINISH=0` reproduces the pre-flip idtest lengths exactly).
+
+Guarded silent alternating A/B on P21 defaults (3/3 rounds each arm):
+**+2.3% pp2k (2922-2927 -> 2986-2995) and +2.6% pp32k (2422-2424 ->
+2485-2489)**.  pp32k now meets/exceeds gufo's 2481.8; pp2k stands at ~2992
+vs gufo's 3330.9.
+
+Numerics: same formulae, different reduction trees (sequential slot fma in
+the combine, block-wide rms sums) — a prefill-class change like the earlier
+fold flips.  Quality gates: idtest captured in both switch states (4/15
+fields differ, expected class wobble), needles HIT 200-4000 and multi-turn
+PASS **in both arms**; deep-context tg re-draws under the new prefill bits
+(46.6 -> 37.0 on the depth-32k suite prompt — the documented zero-mean
+greedy-chaos class, still above gufo's 33.5), while the chat-depth tg draw
+improves (52.2 -> 56.9).

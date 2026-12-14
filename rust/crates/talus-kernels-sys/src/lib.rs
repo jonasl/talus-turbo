@@ -798,6 +798,28 @@ extern "C" {
         k: i64,
         stream: tk_stream,
     ) -> tk_status;
+    /// Vendored gufo fused feed-forward residual (P21b): per row,
+    /// f = rms(dense)*norm1 + rms(Σ weights·experts)*norm2, then
+    /// x = (x + rms(f)*post_norm)*scale; `next_norm`/`h` may be null.
+    /// `hidden` ≤ 6144; `experts` is [rows][used][hidden] natural order.
+    pub fn tk_gufo_moe_finish(
+        ctx: *mut tk_ctx,
+        dense: *const f32,
+        experts: *const f32,
+        weights: *const f32,
+        norm1: *const f32,
+        norm2: *const f32,
+        post_norm: *const f32,
+        scale: f32,
+        x: *mut f32,
+        next_norm: *const f32,
+        h: *mut f32,
+        rows: i64,
+        hidden: i64,
+        used: i32,
+        eps: f32,
+        stream: tk_stream,
+    ) -> tk_status;
     /// Vendored gufo WMMA prefill attention: FP32 q/out against binary16 KV
     /// caches [physical row][kv_head][head_dim], ring-modular rows when
     /// `ring` != 0.  head_dim must be 256 or 512 with heads % kv_heads == 0;
@@ -3232,6 +3254,27 @@ pub struct LibTalusKernels {
         i64,
         tk_stream,
     ) -> tk_status,
+    #[allow(clippy::type_complexity)]
+    pub tk_gufo_moe_finish: Option<
+        unsafe extern "C" fn(
+            *mut tk_ctx,
+            *const f32,
+            *const f32,
+            *const f32,
+            *const f32,
+            *const f32,
+            *const f32,
+            f32,
+            *mut f32,
+            *const f32,
+            *mut f32,
+            i64,
+            i64,
+            i32,
+            f32,
+            tk_stream,
+        ) -> tk_status,
+    >,
     #[allow(clippy::type_complexity)]
     pub tk_gufo_wmma_attn: Option<
         unsafe extern "C" fn(
@@ -5702,6 +5745,7 @@ impl LibTalusKernels {
                     tk_gufo_build_tiles: load_sym(handle, "tk_gufo_build_tiles")?,
                     tk_gufo_routed_gemm: load_sym(handle, "tk_gufo_routed_gemm")?,
                     tk_gufo_dense_gemm: load_sym(handle, "tk_gufo_dense_gemm")?,
+                    tk_gufo_moe_finish: load_sym(handle, "tk_gufo_moe_finish").ok(),
                     tk_gufo_wmma_attn: load_sym(handle, "tk_gufo_wmma_attn").ok(),
                     tk_gemma4_kv_mirror: load_sym(handle, "tk_gemma4_kv_mirror").ok(),
                     tk_gemma4_kv_mirror_kder: load_sym(handle, "tk_gemma4_kv_mirror_kder").ok(),
@@ -6008,6 +6052,7 @@ impl LibTalusKernels {
             tk_gufo_build_tiles,
             tk_gufo_routed_gemm,
             tk_gufo_dense_gemm,
+            tk_gufo_moe_finish: Some(tk_gufo_moe_finish),
             tk_gufo_wmma_attn: Some(tk_gufo_wmma_attn),
             tk_gemma4_kv_mirror: Some(tk_gemma4_kv_mirror),
             tk_gemma4_kv_mirror_kder: Some(tk_gemma4_kv_mirror_kder),
@@ -6662,6 +6707,7 @@ tk_status tk_gufo_route_compact(tk_ctx* ctx, const int32_t* ids_dev, const uint3
 tk_status tk_gufo_build_tiles(tk_ctx* ctx, const uint32_t* counts_dev, int32_t n_experts, int32_t tile_rows, int32_t capacity, int32_t* tiles_a, int32_t* tiles_b, tk_stream stream) { (void)ctx; (void)counts_dev; (void)n_experts; (void)tile_rows; (void)capacity; (void)tiles_a; (void)tiles_b; (void)stream; return TK_OK; }
 tk_status tk_gufo_routed_gemm(tk_ctx* ctx, int32_t ggml_type, const void* w, const void* x_half, const int32_t* tiles, int32_t n_tiles, const int32_t* pad_bounds, const int32_t* rows_in, const int32_t* rows_out, float* out, void* out_half, int64_t m, int64_t k, int32_t geglu, tk_stream stream) { (void)ctx; (void)ggml_type; (void)w; (void)x_half; (void)tiles; (void)n_tiles; (void)pad_bounds; (void)rows_in; (void)rows_out; (void)out; (void)out_half; (void)m; (void)k; (void)geglu; (void)stream; return TK_OK; }
 tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, float* out, int64_t batch, int64_t m, int64_t k, tk_stream stream) { (void)ctx; (void)w; (void)x_half; (void)out; (void)batch; (void)m; (void)k; (void)stream; return TK_OK; }
+tk_status tk_gufo_moe_finish(tk_ctx* ctx, const float* dense, const float* experts, const float* weights, const float* norm1, const float* norm2, const float* post_norm, float scale, float* x, const float* next_norm, float* h, int64_t rows, int64_t hidden, int32_t used, float eps, tk_stream stream) { (void)ctx; (void)dense; (void)experts; (void)weights; (void)norm1; (void)norm2; (void)post_norm; (void)scale; (void)x; (void)next_norm; (void)h; (void)rows; (void)hidden; (void)used; (void)eps; (void)stream; return TK_OK; }
 tk_status tk_gemma4_kv_mirror(tk_ctx* ctx, const float* k_src, const float* v_src, void* k_dst, void* v_dst, int64_t log_start, int64_t count, int32_t ring_rows, int32_t row_floats, tk_stream stream) { (void)ctx; (void)k_src; (void)v_src; (void)k_dst; (void)v_dst; (void)log_start; (void)count; (void)ring_rows; (void)row_floats; (void)stream; return TK_OK; }
 tk_status tk_gemma4_kv_mirror_kder(tk_ctx* ctx, const float* k_src, void* k_dst, int64_t log_start, int64_t count, int32_t ring_rows, int32_t n_kv, int32_t head_dim, int32_t pairs, tk_stream stream) { (void)ctx; (void)k_src; (void)k_dst; (void)log_start; (void)count; (void)ring_rows; (void)n_kv; (void)head_dim; (void)pairs; (void)stream; return TK_OK; }
 tk_status tk_gufo_wmma_attn_derived(tk_ctx* ctx, const float* q, const void* k_cache, const void* v_cache, float* out, int32_t rows, int32_t heads, int32_t kv_heads, int32_t head_dim, int32_t first_position, int32_t rope_pairs, tk_stream stream) { (void)ctx; (void)q; (void)k_cache; (void)v_cache; (void)out; (void)rows; (void)heads; (void)kv_heads; (void)head_dim; (void)first_position; (void)rope_pairs; (void)stream; return TK_OK; }
