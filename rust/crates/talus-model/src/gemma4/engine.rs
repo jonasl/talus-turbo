@@ -49,20 +49,31 @@ pub const SWA_RING: usize = 1024;
 pub const MAX_CHUNK: usize = 1024;
 /// Ceiling for [`ring_cap`] (the runtime SWA-ring / chunk-cap knob).
 const RING_MAX: usize = 4096;
+/// Default runtime ring/chunk cap since P21: 2× the window.  Guarded A/B
+/// (3/3 rounds, silent alternating): pp2k +7.7%, pp32k +4.6% — a long prompt
+/// crosses half as many chunk boundaries, so expert weights are re-read half
+/// as often.  The MTP draft-acceptance delta measured across diverse >1-ring
+/// prompts is zero-mean (the per-prompt spread is greedy ulp chaos, not a
+/// ring effect).  Numerical note: prompts longer than 1024 tokens now run in
+/// the no-wrap reduction class (scan order differs from the old wrapping
+/// default), so their greedy continuations may differ from pre-P21 builds;
+/// short contexts (< 1024 committed rows) map identically and are bitwise
+/// unchanged.  Set `TALUS_GEMMA4_RING=1024` to restore the old geometry.
+const RING_DEFAULT: usize = 2048;
 
 /// Runtime SWA-ring and prefill-chunk cap: `TALUS_GEMMA4_RING` tokens
-/// (default [`SWA_RING`]).  The window itself stays the model's 1024 — only
-/// the ring capacity and the largest prefill chunk grow, so a long prompt
-/// crosses fewer chunk boundaries (expert weights are re-read per chunk) at
-/// the cost of pool/scratch memory.  Contexts shorter than the default ring
-/// are unaffected: rows below `SWA_RING` map identically (`p % rows` agrees
-/// for `p < 1024`), so short-prompt bits do not move.
+/// (default [`RING_DEFAULT`]).  The window itself stays the model's 1024 —
+/// only the ring capacity and the largest prefill chunk grow, so a long
+/// prompt crosses fewer chunk boundaries (expert weights are re-read per
+/// chunk) at the cost of pool/scratch memory.  Contexts shorter than the
+/// window are unaffected: rows below `SWA_RING` map identically (`p % rows`
+/// agrees for `p < 1024`), so short-prompt bits do not move.
 fn ring_cap() -> usize {
     std::env::var("TALUS_GEMMA4_RING")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .filter(|v| (SWA_RING..=RING_MAX).contains(v))
-        .unwrap_or(SWA_RING)
+        .unwrap_or(RING_DEFAULT)
 }
 /// Default global-layer KV pool rows.
 pub const DEFAULT_MAX_CTX: usize = 8192;
@@ -505,8 +516,8 @@ impl Gemma4Engine {
             opts.chunk = ring;
         }
         opts.chunk = opts.chunk.clamp(1, ring);
-        if ring != SWA_RING {
-            eprintln!("gemma4: SWA ring / chunk cap raised to {ring} (TALUS_GEMMA4_RING; window stays the model's)");
+        if ring != RING_DEFAULT {
+            eprintln!("gemma4: SWA ring / chunk cap set to {ring} (TALUS_GEMMA4_RING; window stays the model's)");
         }
         let kb = Arc::new(FfiKernelBackend::open_default(
             opts.device,

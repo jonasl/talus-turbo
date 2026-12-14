@@ -3366,3 +3366,43 @@ Build note: the pinned SDK moved to
 `~/.venv/rocm102/lib/python3.12/site-packages/_rocm_sdk_devel` during
 maintenance; `~/rocm/install` no longer exists, so builds need
 `ROCM_SDK=<that path> ./build.sh`.
+
+## 2026-12-14 — P21: default SWA ring / prefill chunk cap raised to 2048
+
+`ring_cap()`'s default moves from `SWA_RING` (1024) to a new
+`RING_DEFAULT = 2048`; `TALUS_GEMMA4_RING=1024` restores the old geometry
+exactly.  The model window stays 1024 — only ring capacity and the prefill
+chunk cap grow, so a long prompt crosses half as many chunk boundaries and
+the expert weights are re-read half as often during prefill.
+
+Guarded silent alternating A/B (3/3 rounds, tg sanity-checked in both arms):
+**+7.7% pp2k (2688 -> 2895) and +4.6% pp32k (2284 -> 2389)**; clean
+confirmation on the flipped-default build: **pp2k 2910, pp32k 2405 tok/s**
+(chatdepth, TTFT_WARM=0), vs gufo's 3331 / 2482.
+
+Correctness gate (new default vs the ring-1024 capture): short contexts are
+bitwise unchanged — idtest **PASS**, determinism reboot **PASS**, needles HIT
+200-4000, multi-turn PASS.  Prompts longer than 1024 committed rows now run
+in the no-wrap reduction class (the P16b scan's segment splitting changes
+with `rows`), so their greedy continuations may differ from pre-P21 builds;
+a geometry cluster probe ({1536, 2048, 4096} agree with each other, ring-1024
+wrapping is the outlier class) confirms this is reduction-order chaos, not a
+geometry bug — mt1/mt4 token hashes match across all raised rings.
+
+MTP impact: a single suite prompt showed acceptance 88.6% -> 56.7% at ring
+2048 (tg 69 -> 52 tok/s on that draw), which initially looked systematic.
+A three-prompt >1-ring probe refuted that: aggregate acceptance is zero-mean
+across rings (54.6% vs 56.0%; two prompts bitwise-identical, one slightly
+better at 2048) — the per-prompt spread is greedy ulp chaos cascading through
+draft sampling, not a ring effect.  Chat-decode on the suite stays above
+gufo (51.8 vs 50.9 tok/s).
+
+Also measured and **rejected** en route: pre-dequantizing dense weights to
+F16 (`UnquantizedF16Gemm`) — microbench at our shapes shows 1.06-1.12x only
+on narrow-m batch-1024 shapes, 0.79-0.85x on the long-K oproj shapes
+(weight-bandwidth bound), and 0.46-0.71x below batch 1024, so load-time F16
+expansion loses more than the in-LDS dequant costs.
+
+Gates: `./rust/ci.sh` green (only the pre-existing `spec_prob_test.cpp`
+absence fails, as at HEAD); solo_slots flake under parallel ci run passes in
+isolation on this tree and at HEAD.
