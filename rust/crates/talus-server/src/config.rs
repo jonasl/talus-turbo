@@ -658,11 +658,19 @@ impl ServerConfig {
                 .as_ref()
                 .map(|v| v.mmproj.display().to_string())
                 .unwrap_or_default();
+            // "max_rows" (optional): the engine's per-request image-row cap, under its own
+            // environment name; unset keeps the engine's default.
+            let max_rows = cfg
+                .vision
+                .as_ref()
+                .and_then(|v| v.max_rows)
+                .map(|n| n.to_string());
             for (k, v) in [
                 ("TALUS_VISION_MM", mmproj),
                 ("TALUS_FN_RUST_VISION", "1".to_string()),
+                ("TALUS_VISION_MAX_ROWS", max_rows.unwrap_or_default()),
             ] {
-                if !cfg.engine_env.iter().any(|(ek, _)| ek == k) {
+                if !v.is_empty() && !cfg.engine_env.iter().any(|(ek, _)| ek == k) {
                     cfg.engine_env.push((k.to_string(), v));
                 }
             }

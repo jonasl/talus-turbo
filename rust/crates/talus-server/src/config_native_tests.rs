@@ -108,3 +108,62 @@ fn an_explicit_env_entry_still_wins_for_the_native_tower() {
         .collect();
     assert_eq!(seen, vec!["/m/other.gguf"]); // the config's own value; no duplicate injected
 }
+
+#[test]
+fn vision_max_rows_reaches_the_engine_as_its_environment() {
+    let cfg = ServerConfig::from_json(
+        &JsonValue::parse(
+            r#"{"exe":"/x/talus-cli","args":[],
+                "vision":{"native":true,"mmproj":"/m/mmproj.gguf","max_rows":65536}}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(cfg
+        .engine_env
+        .iter()
+        .any(|(k, v)| k == "TALUS_VISION_MAX_ROWS" && v == "65536"));
+    // unset: the engine keeps its own default, no empty entry injected
+    let plain = ServerConfig::from_json(
+        &JsonValue::parse(
+            r#"{"exe":"/x/talus-cli","args":[],
+                "vision":{"native":true,"mmproj":"/m/mmproj.gguf"}}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!plain
+        .engine_env
+        .iter()
+        .any(|(k, _)| k == "TALUS_VISION_MAX_ROWS"));
+    // an explicit "env" entry wins over the key, as for the tower's other variables
+    let won = ServerConfig::from_json(
+        &JsonValue::parse(
+            r#"{"exe":"/x/talus-cli","args":[],"env":{"TALUS_VISION_MAX_ROWS":"32768"},
+                "vision":{"native":true,"mmproj":"/m/mmproj.gguf","max_rows":65536}}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let seen: Vec<&str> = won
+        .engine_env
+        .iter()
+        .filter(|(k, _)| k == "TALUS_VISION_MAX_ROWS")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(seen, vec!["32768"]);
+    // the cap is a picture-request admission number: zero, negative, or not a number is refused
+    for bad in [
+        r#""max_rows":0"#,
+        r#""max_rows":-1"#,
+        r#""max_rows":"many""#,
+    ] {
+        let json = format!(
+            r#"{{"exe":"/x/talus-cli","args":[],"vision":{{"native":true,"mmproj":"/m/mmproj.gguf",{bad}}}}}"#
+        );
+        assert!(
+            ServerConfig::from_json(&JsonValue::parse(&json).unwrap()).is_err(),
+            "{bad} slipped through"
+        );
+    }
+}

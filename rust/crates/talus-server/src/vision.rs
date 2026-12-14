@@ -274,6 +274,11 @@ pub struct VisionConfig {
     pub threads: Option<usize>,
     pub max_image_tokens: Option<usize>,
     pub min_image_tokens: Option<usize>,
+    /// native mode only: the engine's per-request image-row cap (`TALUS_VISION_MAX_ROWS`, engine
+    /// default 16384).  The cap counts every picture's rows in one request - row-cache hits
+    /// included, since a cached picture still spends its rows in the prompt.  Unset = the engine
+    /// keeps its own default; an explicit `"env"` entry of the variable wins over this key.
+    pub max_rows: Option<usize>,
     /// how long one `ENC` may take before the encoder is declared dead mid-picture
     pub enc_timeout_secs: u64,
     /// how long `READY` may take after a spawn (mmproj load + GPU warm-up)
@@ -303,6 +308,7 @@ impl Default for VisionConfig {
             threads: None,
             max_image_tokens: None,
             min_image_tokens: None,
+            max_rows: None,
             enc_timeout_secs: 120,
             ready_timeout_secs: 300,
             lib_dirs: Vec::new(),
@@ -351,6 +357,12 @@ impl VisionConfig {
         }
         if let Some(n) = v.get("min_tokens").and_then(|x| x.as_i64()) {
             c.min_image_tokens = Some(n.max(1) as usize);
+        }
+        if let Some(x) = v.get("max_rows") {
+            let n = x.as_i64().filter(|n| *n > 0).ok_or_else(|| {
+                "vision: \"max_rows\" must be a positive integer (the engine's per-request image-row cap)".to_string()
+            })?;
+            c.max_rows = Some(n as usize);
         }
         if let Some(n) = v.get("threads").and_then(|x| x.as_i64()) {
             c.threads = Some(n.max(1) as usize);

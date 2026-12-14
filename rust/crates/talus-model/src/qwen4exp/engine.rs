@@ -1503,7 +1503,11 @@ fn finish_pixel_vision(
     let total: i64 = host_pics.iter().map(|p| p.0).sum();
     if total > max_rows {
         return Err(format!(
-            "the pictures need {total} rows; the image encoder takes at most {max_rows}"
+            "the pictures need {total} rows; the image encoder takes at most {max_rows} per \
+             request (every picture counts, cached ones included) - retrying the same pictures \
+             cannot succeed: send fewer or smaller pictures, start a fresh conversation so older \
+             pictures stop riding along, or raise the cap (\"max_rows\" in talus-server's vision \
+             config, or TALUS_VISION_MAX_ROWS in the engine's environment)"
         ));
     }
     if let Some(bad) = host_pics

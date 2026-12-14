@@ -59,8 +59,9 @@ If `"native"` is omitted or `false`, `talus-server` spawns an external `strata-v
 | `native` | `false` | Both | `true` = in-engine `tk_vision` tower (`@raw`); `false` = `strata-vision` subprocess |
 | `mmproj` | *required* | Both | Path to the GGUF vision projector (`out_dim` must equal the model's `n_embd`) |
 | `exe` | *required if `!native`* | Subprocess | Path to `strata-vision` / `strata-vision-hip` binary |
-| `min_tokens` | tower / child default | Both | Override minimum visual tokens per image for `smart_resize` |
-| `max_tokens` | tower / child default | Both | Override maximum visual tokens per image for `smart_resize` |
+| `min_tokens` | tower / child default | Both | Override minimum visual tokens per image for `smart_resize`. Native mode caveat: this changes only the server's prediction and token counting — the tower always resizes with its own bounds (see §2.2), and a prediction that drifts from the tower's is refused as a geometry-drift error |
+| `max_tokens` | tower / child default | Both | Override maximum visual tokens per image for `smart_resize`. Same native-mode caveat as `min_tokens`: it does not shrink what the tower produces, so lowering it below the tower's bound makes large pictures fail with a geometry-drift error |
+| `max_rows` | `16384` (engine default) | Native | Per-request admission cap on the total image rows of one request (`TALUS_VISION_MAX_ROWS` in the engine's environment; an explicit `"env"` entry wins). See "The per-request row cap" below |
 | `cache_entries` | `64` | Both | LRU entry cap: grid geometry cache in native mode; `.sve` embedding cache in subprocess mode |
 | `enc_timeout_secs` | `120` | Both | Timeout for `curl` image URL fetches (and per-`ENC` timeout in subprocess mode) |
 | `gpu` | `false` | Subprocess | Pass `--gpu` to `strata-vision` child process |
@@ -69,6 +70,16 @@ If `"native"` is omitted or `false`, `talus-server` spawns an external `strata-v
 | `lib_dirs` | `[]` | Subprocess | Extra `LD_LIBRARY_PATH` entries for the child process |
 | `cache_dir` | `<temp>/talus-vision-<pid>` | Subprocess | Directory for `.img` and `.sve` files |
 | `model` | unset | Compat | Accepted and ignored (kept for `serve/server.py` config compatibility) |
+
+#### The per-request row cap
+
+Native-mode requests carry every picture of the conversation, so the engine admits a request only while its **total** picture rows stay under `TALUS_VISION_MAX_ROWS` (`vision.max_rows`, default 16384). Three consequences worth knowing before a long session dies on this:
+
+- **Cached pictures count too.** The row cache (§2.6) saves the *encode*, not the *rows*: every picture's rows are placed in the prompt whichever way they were produced, so an all-cache-hit resubmission still spends its full total against the cap. Failing "with room left in the cache" is the cap, not the cache — the two budgets are independent (at width 2048 a row is 8 KiB, so the default 256 MiB row cache holds roughly 32768 rows while the admission cap sits at 16384).
+- **Clients re-send history.** An agent conversation re-sends its earlier pictures on every turn; each tall screenshot costs up to the tower's per-image bound (4096 rows by default, §2.2), so a handful of screenshots can cross the cap even though no single picture is large.
+- **The refusal is final for that request.** The engine answers `ERR` (HTTP 400) naming the total, the cap, and the remedies — fewer or smaller pictures, a fresh conversation, or a raised cap. Retrying the same pictures cannot succeed.
+
+Raising the cap is cheap on unified-memory hardware: rows are host pages already counted by the pressure floor, and the real bound on prompt size remains the context window (`--max-context`) and KV pool, which the server budgets before the request leaves.
 
 ### 1.2 API Intake & Supported Formats
 
@@ -92,7 +103,7 @@ Supported image sources and formats:
 |---|---|---|
 | `TALUS_VISION_MM` | unset | Path to `mmproj` GGUF for the in-engine native tower (set automatically by `talus-server` when `vision.native: true`) |
 | `TALUS_FN_RUST_VISION` | unset | `1` = allow the single-session Rust serve loop (`--batch 0`) to handle `--vision` `GENI` requests |
-| `TALUS_VISION_MAX_ROWS` | `16384` | Maximum total image token rows accepted per request by `NativeEncoder` |
+| `TALUS_VISION_MAX_ROWS` | `16384` | Maximum total image rows one request may carry (every picture counts, row-cache hits included); settable through the run config's `vision.max_rows` (§1.1). Above it the engine refuses the request with an actionable `ERR` — retrying cannot help |
 | `TALUS_VISION_DUMP` | unset | Directory path; writes each native encode's output as `<16-hex-key>.sve` (SVE1 format) for parity debugging |
 | `TALUS_VISION_MOCK` | unset | Directory of `<16-hex-key>.sve` files for `MockEncoder` (test seam for `@px` requests without running the GPU tower) |
 | `TALUS_VISION_MOCK_MAX_ROWS` | `16384` | Per-request row cap for `MockEncoder` |
@@ -174,6 +185,8 @@ To place the exact number of `<|image_pad|>` tokens and compute conversation-cac
 4. `talus-server` sends both the predicted pixel dimensions (`img_px=w1xh1,...`) and the raw compressed image bytes (`img_bytes=n1,... @raw`). Inside the engine, `NativeEncoder::encode_raw` verifies that the tower's prepared grid `(nx * align, ny * align)` matches `img_px` and fails explicitly on any geometry drift.
 
 Because geometry is queried from the engine and validated per request, changing `mmproj` never requires hardcoding projector bounds in `talus-server`.
+
+The token bounds themselves are the tower build's: `VitGeometry` defaults (`src/vision/vit_geometry.h`) are `min_tokens = 8`, `max_tokens = 4096` per picture, and `vit_geometry_from_gguf` reads no token-bound keys from the mmproj — so every tower resizes each picture to at most 4096 rows regardless of which mmproj is loaded. This is why the run config's `min_tokens` / `max_tokens` cannot shrink native-mode output (§1.1): `tk_vision_encode_raw` always prepares with the tower's own bounds, and a server prediction made under different bounds fails the drift check instead of producing a smaller picture.
 
 ### 2.3 Wire Protocol (`@raw`, `@px`, and `SVE1`)
 
