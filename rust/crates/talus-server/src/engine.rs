@@ -2721,6 +2721,15 @@ struct SoloTelemetry {
     /// The instant the first token reached its consumer.
     decode_started_at: Option<Instant>,
     gen_tokens: usize,
+    /// The prefill gauge's last accepted figure for this leg, refreshed on
+    /// every PP line and sampled once more as the leg flips to decoding -
+    /// the slot wires' `last_prompt_tps` on the solo wire.  The gauge has no
+    /// live reading during the answer, so the field holds what it last showed
+    /// rather than letting the intake rate become a dash to remember.  A
+    /// sample the clock's gate rejects keeps the last accepted figure; a leg
+    /// whose read never crossed a fresh token (a full cache hit) leaves it
+    /// `None` for the 🚀 state instead.
+    last_prefill_tps: Option<f64>,
 }
 
 impl SoloTelemetry {
@@ -2944,17 +2953,28 @@ impl EngineBus {
             prefill_started_at: None,
             decode_started_at: None,
             gen_tokens: 0,
+            last_prefill_tps: None,
         });
     }
 
-    /// A checkpoint's census of what it brought into the leg (`RESUME`).
+    /// A checkpoint's census of what it brought into the leg (`RESUME`).  The
+    /// count also raises `prompt_read`: a fully cached prompt emits no PP line
+    /// at all, and without this the row would answer with zero prompt tokens -
+    /// the 🚀 state's own comparison (`cache_n` against the prompt) could never
+    /// see the reuse it exists to report.  The rate law still divides only what
+    /// crossed the window, so a full restore reads as no fresh tokens.
     pub(crate) fn solo_resume(&self, restored: usize) {
         if let Some(solo) = self.inner.lock().unwrap().solo.as_mut() {
             solo.prompt_resume = restored;
+            solo.prompt_read = solo.prompt_read.max(restored);
         }
     }
 
-    /// A PP chunk of the read landed: `consumed` tokens consumed so far.
+    /// A PP chunk of the read landed: `consumed` tokens consumed so far.  Like
+    /// the batch wires' BPP refresh, every progress line renews the held figure
+    /// (whatever the gauge last actually showed is what survives the flip to
+    /// decoding, whenever it comes), and a sample the clock's gate rejects keeps
+    /// the last accepted one rather than erasing it.
     pub(crate) fn solo_prompt(&self, consumed: usize) {
         if let Some(solo) = self.inner.lock().unwrap().solo.as_mut() {
             if consumed > solo.prompt_read {
@@ -2963,13 +2983,23 @@ impl EngineBus {
             if solo.prefill_started_at.is_none() {
                 solo.prefill_started_at = Some(Instant::now());
             }
+            if let Some(rate) = solo.prefill_rate() {
+                solo.last_prefill_tps = Some(rate);
+            }
         }
     }
 
-    /// The leg delivered a token to its consumer: the decode phase begins.
+    /// The leg delivered a token to its consumer: the decode phase begins.  The
+    /// flip samples the gauge once more, exactly as the slot wires' `BPT` does -
+    /// a sample the gate rejects leaves the last PP line's figure standing.
     pub(crate) fn solo_token(&self) {
         if let Some(solo) = self.inner.lock().unwrap().solo.as_mut() {
             if solo.decode_started_at.is_none() {
+                if solo.prefill_started_at.is_some() {
+                    if let Some(rate) = solo.prefill_rate() {
+                        solo.last_prefill_tps = Some(rate);
+                    }
+                }
                 solo.decode_started_at = Some(Instant::now());
                 solo.gen_tokens = 1;
             } else {
@@ -3014,10 +3044,14 @@ impl EngineBus {
                 let st = &inner.slot[s];
                 let active = st.busy && (st.claimed || st.releasing) && !st.suppressed;
                 if !active && solo_row == Some(s) {
-                    // The row wears the solo leg's figures, with this slot's
-                    // own cache and pool cells where it has them.
+                    // The row wears the solo leg's figures.  The leg's own
+                    // `RESUME` census answers as its cache_n when it spoke one;
+                    // otherwise this slot's held cells stand in, with the pool
+                    // cells where it has them.
                     let mut row = Self::solo_row(inner.solo.as_ref().unwrap(), s);
-                    row.cache_n = st.held.len();
+                    if row.cache_n == 0 {
+                        row.cache_n = st.held.len();
+                    }
                     row.kv_cells = pool
                         .as_ref()
                         .and_then(|p| p.slots.get(s))
@@ -3073,10 +3107,14 @@ impl EngineBus {
 
     /// The solo leg's row: its phase flip - reading until the first token
     /// reaches the consumer, decoding from there on, the same flip the slot
-    /// wires make at the first BT - over its own live rates.
+    /// wires make at the first BT - over its own live rates.  The prefill
+    /// figure holds into the answer as history (the slot wires'
+    /// `last_prompt_tps` rule), and the leg's own `RESUME` census answers as
+    /// `cache_n`: a fully cached prompt emits no PP line, and the 🚀 state is
+    /// read from exactly this comparison.
     fn solo_row(sl: &SoloTelemetry, slot_id: usize) -> SlotTelemetry {
         let (status, decode_tps, prompt_tps) = if sl.decode_started_at.is_some() {
-            ("decoding", sl.decode_rate(), None)
+            ("decoding", sl.decode_rate(), sl.last_prefill_tps)
         } else {
             ("prefill", None, sl.prefill_rate())
         };
@@ -3085,7 +3123,7 @@ impl EngineBus {
             is_processing: true,
             status: status.to_string(),
             n_prompt_tokens: sl.prompt_read,
-            cache_n: 0,
+            cache_n: sl.prompt_resume,
             gen_tokens: sl.gen_tokens,
             decode_tps,
             prompt_tps,
@@ -7354,15 +7392,53 @@ mod solo_telemetry_tests {
         bus.solo_token();
         std::thread::sleep(Duration::from_millis(120));
 
-        // A token landed: the row flips to decoding with a live rate.
+        // A token landed: the row flips to decoding with a live rate, and the
+        // prefill gauge's last figure holds into the answer as history - the
+        // slot wires' `last_prompt_tps` rule on the solo wire.
         let tele = bus.slot_live_telemetry();
         assert_eq!(tele[0].status, "decoding");
         assert!(tele[0].decode_tps.is_some());
+        assert!(tele[0].prompt_tps.is_some());
 
         bus.solo_end();
 
         // The leg ended: the cell goes with it.
         assert!(bus.slot_live_telemetry().iter().all(|t| !t.is_processing));
+    }
+
+    /// A fully cached prompt emits no PP line at all - there is nothing fresh
+    /// to feed the engine - so no prefill rate ever exists for it.  The leg's
+    /// own `RESUME` census answers as both the prompt count and `cache_n`, the
+    /// comparison the 🚀 state reads, and it survives the flip to decoding.
+    #[test]
+    fn a_fully_cached_solo_leg_reports_its_reuse_instead_of_a_rate() {
+        let (bus, _feeder) = EngineBus::manual(1);
+
+        bus.solo_begin();
+        bus.solo_resume(64);
+        std::thread::sleep(Duration::from_millis(120));
+
+        // The census answers before any token: prompt and cache agree, no rate.
+        let tele = bus.slot_live_telemetry();
+        assert!(tele[0].is_processing);
+        assert_eq!(tele[0].status, "prefill");
+        assert_eq!(tele[0].n_prompt_tokens, 64);
+        assert_eq!(tele[0].cache_n, 64);
+        assert!(tele[0].prompt_tps.is_none());
+
+        bus.solo_token();
+        std::thread::sleep(Duration::from_millis(120));
+
+        // The flip keeps the state: decoding over a reuse-covered prompt still
+        // answers with no prefill rate - the 🚀 case, not a dash of missing data.
+        let tele = bus.slot_live_telemetry();
+        assert_eq!(tele[0].status, "decoding");
+        assert!(tele[0].decode_tps.is_some());
+        assert!(tele[0].prompt_tps.is_none());
+        assert_eq!(tele[0].n_prompt_tokens, 64);
+        assert_eq!(tele[0].cache_n, 64);
+
+        bus.solo_end();
     }
 
     /// An owned row keeps its own figures: the solo cell wears the next idle
