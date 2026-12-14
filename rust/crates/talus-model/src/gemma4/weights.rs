@@ -291,6 +291,9 @@ pub struct DevTensor {
     pub row_bytes: usize,
     /// Per-expert dequant gain (`ffn_down_exps.scale`), else all 1.
     pub expert_scale: Option<Box<[f32]>>,
+    /// Device copy of `expert_scale` ([n_experts] f32) for the P17 device
+    /// router's weight fold; None mirrors `expert_scale`.
+    pub expert_scale_dev: Option<DevBuf>,
 }
 
 // SAFETY: single-owner device pointers, freed in `Gemma4Model::free`.
@@ -565,6 +568,7 @@ impl Gemma4Model {
                     nbytes: router_h.len() * 4,
                     row_bytes: meta.n_embd * 4,
                     expert_scale: None,
+                    expert_scale_dev: None,
                 },
                 router_scale,
                 per_expert_scale: per_expert_scale.into_boxed_slice(),
@@ -659,6 +663,7 @@ fn upload_prescaled_q8(file: &GgufFile, t: &TensorEntry, factor: f32) -> Result<
         nbytes,
         row_bytes,
         expert_scale: None,
+        expert_scale_dev: None,
     })
 }
 
@@ -847,6 +852,18 @@ pub(crate) fn upload_tensor(
         }
         None => None,
     };
+    // P17: the device router folds the down scale into the combine weights, so
+    // it needs a device-resident copy (tiny: n_experts f32 per layer).
+    let expert_scale_dev = match &expert_scale {
+        Some(v) => {
+            let d = DevBuf::alloc(v.len() * 4)?;
+            hip_write(d.dev, unsafe {
+                std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4)
+            })?;
+            Some(d)
+        }
+        None => None,
+    };
     Ok(DevTensor {
         dev,
         qtype,
@@ -856,6 +873,7 @@ pub(crate) fn upload_tensor(
         nbytes,
         row_bytes,
         expert_scale,
+        expert_scale_dev,
     })
 }
 

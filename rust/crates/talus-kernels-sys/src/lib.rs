@@ -821,6 +821,19 @@ extern "C" {
         row_floats: i32,
         stream: tk_stream,
     ) -> tk_status;
+    /// P17: device-side MoE top-k routing over scale-folded router logits.
+    pub fn tk_gemma4_route_topk(
+        ctx: *mut tk_ctx,
+        logits: *const f32,
+        down_scale: *const f32,
+        ids: *mut i32,
+        weights: *mut f32,
+        counts: *mut u32,
+        rows: i32,
+        experts: i32,
+        used: i32,
+        stream: tk_stream,
+    ) -> tk_status;
     pub fn tk_fill_pos(
         ctx: *mut tk_ctx,
         pos_dev: *mut i32,
@@ -3177,6 +3190,22 @@ pub struct LibTalusKernels {
             *mut c_void,
             i64,
             i64,
+            i32,
+            i32,
+            tk_stream,
+        ) -> tk_status,
+    >,
+    /// P17: device-side MoE top-k routing (ids + renormalized weights +
+    /// counts in one launch; `down_scale`/`counts` may be null).
+    pub tk_gemma4_route_topk: Option<
+        unsafe extern "C" fn(
+            *mut tk_ctx,
+            *const f32,
+            *const f32,
+            *mut i32,
+            *mut f32,
+            *mut u32,
+            i32,
             i32,
             i32,
             tk_stream,
@@ -5552,6 +5581,7 @@ impl LibTalusKernels {
                     tk_gufo_dense_gemm: load_sym(handle, "tk_gufo_dense_gemm")?,
                     tk_gufo_wmma_attn: load_sym(handle, "tk_gufo_wmma_attn").ok(),
                     tk_gemma4_kv_mirror: load_sym(handle, "tk_gemma4_kv_mirror").ok(),
+                    tk_gemma4_route_topk: load_sym(handle, "tk_gemma4_route_topk").ok(),
                     tk_fill_pos: load_sym(handle, "tk_fill_pos")?,
                     tk_fill_pos_dev: load_sym(handle, "tk_fill_pos_dev")?,
                     tk_argmax_advance: load_sym(handle, "tk_argmax_advance")?,
@@ -5849,6 +5879,7 @@ impl LibTalusKernels {
             tk_gufo_dense_gemm,
             tk_gufo_wmma_attn: Some(tk_gufo_wmma_attn),
             tk_gemma4_kv_mirror: Some(tk_gemma4_kv_mirror),
+            tk_gemma4_route_topk: Some(tk_gemma4_route_topk),
             tk_fill_pos,
             tk_fill_pos_dev,
             tk_argmax_advance,
@@ -6494,6 +6525,7 @@ tk_status tk_gufo_build_tiles(tk_ctx* ctx, const uint32_t* counts_dev, int32_t n
 tk_status tk_gufo_routed_gemm(tk_ctx* ctx, int32_t ggml_type, const void* w, const void* x_half, const int32_t* tiles, int32_t n_tiles, const int32_t* pad_bounds, const int32_t* rows_in, const int32_t* rows_out, float* out, void* out_half, int64_t m, int64_t k, int32_t geglu, tk_stream stream) { (void)ctx; (void)ggml_type; (void)w; (void)x_half; (void)tiles; (void)n_tiles; (void)pad_bounds; (void)rows_in; (void)rows_out; (void)out; (void)out_half; (void)m; (void)k; (void)geglu; (void)stream; return TK_OK; }
 tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, float* out, int64_t batch, int64_t m, int64_t k, tk_stream stream) { (void)ctx; (void)w; (void)x_half; (void)out; (void)batch; (void)m; (void)k; (void)stream; return TK_OK; }
 tk_status tk_gemma4_kv_mirror(tk_ctx* ctx, const float* k_src, const float* v_src, void* k_dst, void* v_dst, int64_t log_start, int64_t count, int32_t ring_rows, int32_t row_floats, tk_stream stream) { (void)ctx; (void)k_src; (void)v_src; (void)k_dst; (void)v_dst; (void)log_start; (void)count; (void)ring_rows; (void)row_floats; (void)stream; return TK_OK; }
+tk_status tk_gemma4_route_topk(tk_ctx* ctx, const float* logits, const float* down_scale, int32_t* ids, float* weights, uint32_t* counts, int32_t rows, int32_t experts, int32_t used, tk_stream stream) { (void)ctx; (void)logits; (void)down_scale; (void)ids; (void)weights; (void)counts; (void)rows; (void)experts; (void)used; (void)stream; return TK_OK; }
 tk_status tk_gemma4_head_norm_rope(tk_ctx* ctx, float* x, const float* w, int32_t rows, float eps, int32_t head_dim, const float* omega, const int32_t* pos_dev, int32_t pos_div, tk_stream stream) { (void)ctx; (void)x; (void)w; (void)rows; (void)eps; (void)head_dim; (void)omega; (void)pos_dev; (void)pos_div; (void)stream; return TK_OK; }
 tk_status tk_gemma4_softcap_rows(tk_ctx* ctx, float* x, int64_t n, float cap, float inv_embd, tk_stream stream) { (void)ctx; (void)x; (void)n; (void)cap; (void)inv_embd; (void)stream; return TK_OK; }
 tk_status tk_prefill_moe_mmq_iq(tk_ctx* ctx, tk_qtype gu_qtype, tk_qtype down_qtype, const void* const* expert_blobs, int32_t e0, int32_t e1, int32_t n_expert, int64_t n_routed_rows, int64_t n_embd, int64_t n_ff, const void* group_scratch, const void* x_act, const int32_t* src_rows_dev, void* h_act, float* down_out, tk_stream stream) {

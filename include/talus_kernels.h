@@ -3286,6 +3286,19 @@ tk_status tk_gemma4_kv_mirror(tk_ctx* ctx, const float* k_src, const float* v_sr
                               int64_t log_start, int64_t count, int32_t ring_rows, int32_t row_floats,
                               tk_stream stream) TK_NOEXCEPT;
 
+/**
+ * Gemma 4 device-side MoE routing (`strata::kernels::gemma4_route_topk`):
+ * top-`used` experts per row of the scale-folded `logits` [rows][experts]
+ * FP32, with renormalized softmax weights (each optionally multiplied by
+ * `down_scale[e]`, null = no fold) and atomicAdd per-expert `counts`
+ * (caller zeroes).  Removes the router D2H -> host top-k -> H2D bubble.
+ * Selection: larger logit wins, ties take the lower expert id; NaN selects
+ * as -INF, +INF as FLT_MAX.  [CAPTURABLE]
+ */
+tk_status tk_gemma4_route_topk(tk_ctx* ctx, const float* logits, const float* down_scale, int32_t* ids,
+                               float* weights, uint32_t* counts, int32_t rows, int32_t experts, int32_t used,
+                               tk_stream stream) TK_NOEXCEPT;
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

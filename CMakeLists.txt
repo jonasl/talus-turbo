@@ -439,6 +439,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/gemma4_attn.cu
+                          src/kernels/cuda/gemma4_route.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
                           src/kernels/cuda/fnp_qsa_tile_attn.cu
                           src/kernels/cuda/fused_gdn.cu

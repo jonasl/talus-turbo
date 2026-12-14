@@ -11,6 +11,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/gemma4_attn.hpp"
+#include "strata/kernels/gemma4_route.hpp"
 #include "strata/kernels/mimo_kernels.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_gdn.hpp"
@@ -2184,6 +2185,32 @@ tk_status tk_gemma4_kv_mirror(tk_ctx*         ctx,
     TK_TRY_BEGIN
     strata::kernels::gemma4_kv_mirror_sync(k_src, v_src, k_dst, v_dst, log_start, count, ring_rows, row_floats,
                                            tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
+tk_status tk_gemma4_route_topk(tk_ctx*      ctx,
+                               const float* logits,
+                               const float* down_scale,
+                               int32_t*     ids,
+                               float*       weights,
+                               uint32_t*    counts,
+                               int32_t      rows,
+                               int32_t      experts,
+                               int32_t      used,
+                               tk_stream    stream) TK_NOEXCEPT {
+    if (logits == nullptr || ids == nullptr || weights == nullptr) {
+        return tk_null_err(ctx, "tk_gemma4_route_topk: null pointer argument");
+    }
+    if (rows <= 0 || experts <= 0 || used <= 0 || used > 8 || experts > 256) {
+        return tk_arg_err(ctx, "tk_gemma4_route_topk: invalid dimensions (experts in [1, 256], used in [1, 8])");
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_route_topk: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_route_topk(logits, down_scale, ids, weights, counts, rows, experts, used,
+                                       tk_effective_stream(stream));
     return TK_OK;
     TK_TRY_END(ctx)
 }

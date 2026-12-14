@@ -392,6 +392,13 @@ pub struct Gemma4Engine {
     /// the routed fold Σ wₑ·scaleₑ·eoₑ runs on-device via `tk_moe_combine_multi`,
     /// so `eo` never makes the D2H→host-fold→H2D round trip per MoE layer.
     moe_combine: bool,
+    /// P17 device-side MoE routing (`TALUS_GEMMA4_ROUTE_DEV=1` enables): one
+    /// `tk_gemma4_route_topk` launch replaces the per-layer router D2H → host
+    /// top-k → H2D bubble.  Selection/weights match the host path modulo f32 vs
+    /// f64 rounding and exact-tie order (gufo semantics), so the greedy stream
+    /// is quality-gated, not bitwise; only the f16 grouped combine path is
+    /// wired (ids/counts must stay device-resident).
+    route_dev: bool,
     /// Grouped MoE (P2): per-layer down slabs with K zero-padded to a multiple
     /// of 256 (`dn_kpad`; empty when `n_ffn_expert` is already aligned).  MMQ
     /// iterates K in 256-wide tiles and gemma4's expert width (704) is not a
@@ -473,6 +480,21 @@ impl Gemma4Engine {
         let moe_combine = std::env::var("TALUS_GEMMA4_MOE_COMBINE")
             .map(|v| v != "0")
             .unwrap_or(true);
+        // P17: device-side routing; opt-in (selection/weights move at the f32
+        // rounding level vs the host f64 top-k, so it is quality-gated).
+        let route_dev = if std::env::var("TALUS_GEMMA4_ROUTE_DEV")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+        {
+            if tk.tk_gemma4_route_topk.is_none() {
+                eprintln!("gemma4: TALUS_GEMMA4_ROUTE_DEV=1 but the kernels lib lacks tk_gemma4_route_topk; device routing off");
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
         // K-pad the grouped down slabs (see `dn_pad`): one host-side repack at
         // load, 2816×128 rows/layer of `f/32` Q5_1 blocks + zero tail.
         let mut dn_pad: Vec<DevBuf> = Vec::new();
@@ -549,6 +571,7 @@ impl Gemma4Engine {
             pf_wmma_attn,
             moe_grouped,
             moe_combine,
+            route_dev,
             dn_pad,
             dn_kpad,
             mtp: None,
@@ -2386,19 +2409,83 @@ impl Gemma4Engine {
                 )
             })?;
         }
-        hip_d2h(by_f32_mut(&mut self.sc.router_host[..t * ne]), rl)?;
-        if let Ok(path) = std::env::var("TALUS_GEMMA4_ROUTE_DUMP") {
-            use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = f.write_all(by_f32(&self.sc.router_host[..t * ne]));
-            }
-        }
+        // P17: device-side routing when the f16 grouped combine path consumes
+        // ids/weights.  The kernel mirrors gufo's TopKRow (wave argmax rounds,
+        // lower-id tie-break, softmax over the chosen logits) and folds each
+        // expert's down scale into the combine weights, so router logits never
+        // make the D2H → host top-k → H2D round trip; `counts` is atomicAdd'd
+        // into pf_counts for route_compact.  Numerics differ from the host f64
+        // renorm (f32 rounding, exact-tie order), so this path is opt-in behind
+        // TALUS_GEMMA4_ROUTE_DEV and quality-gated; every consumer that needs
+        // the HOST arrays (debug ckpts, dumps, MMQ grouped sort, host fold)
+        // stays on the host branch.
+        let lq = unsafe { (*layer).exp_gate_up.qtype } as i32;
+        let dq = unsafe { (*layer).exp_down.qtype } as i32;
+        let route_dev_on = self.route_dev
+            && self.moe_combine
+            && self.moe_grouped
+            && t >= GROUP_MIN_TOK
+            && std::env::var("TALUS_GEMMA4_PF_F16")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+            && matches!(lq, 12 | 13)
+            && matches!(dq, 7 | 8)
+            && std::env::var_os("TALUS_GEMMA4_DEBUG").is_none()
+            && std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_none()
+            && std::env::var_os("TALUS_GEMMA4_EO_DUMP").is_none()
+            && std::env::var_os("TALUS_GEMMA4_PF_XCHECK").is_none();
         let rt_t0 = std::time::Instant::now();
-        self.route_topk(t);
+        if route_dev_on {
+            // Stream-ordered zero of the count accumulator: a default-stream
+            // hipMemset would act as a two-way full-device barrier against the
+            // engine stream on EVERY layer (~960x per pp32k run — measured
+            // 2.7x TTFT collapse), and could even land after the atomicAdds.
+            let st = unsafe {
+                hip_sys::hipMemsetAsync(
+                    self.sc.pf_counts.dev,
+                    0,
+                    ne * 4,
+                    self.stream as hip_sys::hipStream_t,
+                )
+            };
+            debug_assert_eq!(st, hip_sys::hipSuccess);
+            let ds = unsafe { (*layer).exp_down.expert_scale_dev.as_ref() }
+                .map_or(std::ptr::null::<f32>(), |b| b.dev as *const f32);
+            let ids_dev = self.sc.ids.dev;
+            let mw_dev = self.sc.moe_w.dev;
+            let cnt_dev = self.sc.pf_counts.dev;
+            let route_fn = self
+                .tk
+                .tk_gemma4_route_topk
+                .expect("route_dev gated on symbol");
+            self.call(|c, s| unsafe {
+                route_fn(
+                    c,
+                    rl as *const f32,
+                    ds,
+                    ids_dev as *mut i32,
+                    mw_dev as *mut f32,
+                    cnt_dev as *mut u32,
+                    t as i32,
+                    ne_i,
+                    K_TOP_K as i32,
+                    s,
+                )
+            })?;
+        } else {
+            hip_d2h(by_f32_mut(&mut self.sc.router_host[..t * ne]), rl)?;
+            if let Ok(path) = std::env::var("TALUS_GEMMA4_ROUTE_DUMP") {
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = f.write_all(by_f32(&self.sc.router_host[..t * ne]));
+                }
+            }
+            self.route_topk(t);
+        }
         if std::env::var_os("TALUS_GEMMA4_PF_RTT").is_some() {
             eprintln!(
                 "gemma4-rtt il {il} t {t} route_ms {:.3}",
@@ -2444,7 +2531,7 @@ impl Gemma4Engine {
         if self.moe_grouped && t >= GROUP_MIN_TOK {
             // P2: expert-sorted rows through two grouped MMQ products — one
             // launch per projection instead of 2t `tk_mmvq_ids` calls.
-            self.experts_grouped(il, t, dev_combine)?;
+            self.experts_grouped(il, t, dev_combine, route_dev_on)?;
         } else {
             self.experts_pertoken(il, t)?;
         }
@@ -2508,15 +2595,19 @@ impl Gemma4Engine {
             // reused `ein` buffer — replacing the per-MoE-layer
             // [t][8][h] D2H + host fold + H2D round trip.  The zeroed
             // `moe_zero` satisfies the vec4 path's nonnull-shared requirement;
-            // adding exact zeros is bit-neutral.
-            let n = t * K_TOP_K;
-            let ids = &self.sc.ids_host[..n];
-            let wts = &mut self.sc.moe_w_host[..n];
-            for (s, &id) in ids.iter().enumerate() {
-                wts[s] =
-                    self.sc.weights_host[s] * down_scale.as_ref().map_or(1.0, |d| d[id as usize]);
+            // adding exact zeros is bit-neutral.  With P17 device routing the
+            // route kernel already folded the down scales into `moe_w.dev`, so
+            // the host fold + upload is skipped entirely.
+            if !route_dev_on {
+                let n = t * K_TOP_K;
+                let ids = &self.sc.ids_host[..n];
+                let wts = &mut self.sc.moe_w_host[..n];
+                for (s, &id) in ids.iter().enumerate() {
+                    wts[s] = self.sc.weights_host[s]
+                        * down_scale.as_ref().map_or(1.0, |d| d[id as usize]);
+                }
+                hip_h2d(self.sc.moe_w.dev, by_f32(&self.sc.moe_w_host[..n]))?;
             }
-            hip_h2d(self.sc.moe_w.dev, by_f32(&self.sc.moe_w_host[..n]))?;
             self.call(|c, s| unsafe {
                 (self.tk.tk_moe_combine_multi)(
                     c,
@@ -2621,7 +2712,13 @@ impl Gemma4Engine {
     /// Numerics: same q8_1 rounding and MMQ tile math as the other engines'
     /// grouped prefill, but NOT bitwise identical to `tk_mmvq_ids` (tile
     /// order differs); gated by [`GROUP_MIN_TOK`] so decode never moves.
-    fn experts_grouped(&mut self, il: usize, t: usize, natural_out: bool) -> Result<()> {
+    fn experts_grouped(
+        &mut self,
+        il: usize,
+        t: usize,
+        natural_out: bool,
+        counts_ready: bool,
+    ) -> Result<()> {
         // P6: the vendored gufo binary16 WMMA routed prefill replaces the q8_1
         // MMQ pair when the layer's expert formats are supported and the
         // device combine consumes `eo` in natural slot order (the f16 down
@@ -2640,12 +2737,12 @@ impl Gemma4Engine {
             && matches!(gu_qt, 12 | 13)
             && matches!(dn_qt, 7 | 8);
         if f16_ok && std::env::var_os("TALUS_GEMMA4_PF_XCHECK").is_none() {
-            return self.experts_grouped_f16(il, t);
+            return self.experts_grouped_f16(il, t, counts_ready);
         }
         if f16_ok {
             // xcheck: f16 into `eo`, snapshot, then the MMQ body recomputes it;
             // report per-layer max|Δ| and element counts.
-            self.experts_grouped_f16(il, t)?;
+            self.experts_grouped_f16(il, t, counts_ready)?;
             unsafe { hip_sys::hipDeviceSynchronize() };
             let h0 = self.model.meta.n_embd;
             let n_eo_x = t * K_TOP_K * h0;
@@ -2889,7 +2986,7 @@ impl Gemma4Engine {
     /// Q5_1/Q8_0 down — which needs no K padding at 704 — scattering each
     /// slot to its natural position in `eo`.  The device combine reads `eo`
     /// as `[t][K_TOP_K][h]`, exactly the P4 `natural_out` layout.
-    fn experts_grouped_f16(&mut self, il: usize, t: usize) -> Result<()> {
+    fn experts_grouped_f16(&mut self, il: usize, t: usize, counts_ready: bool) -> Result<()> {
         let meta = self.model.meta.clone();
         let h = meta.n_embd;
         let f = meta.n_ffn_expert;
@@ -2899,22 +2996,26 @@ impl Gemma4Engine {
         let gu_qt = unsafe { (*layer).exp_gate_up.qtype } as i32;
         let dn_qt = unsafe { (*layer).exp_down.qtype } as i32;
 
-        // Per-expert counts of the (already host-computed) routing ids.
-        let ids = &self.sc.ids_host[..n];
-        let mut counts = vec![0u32; ne];
-        for &e in ids {
-            debug_assert!((e as usize) < ne);
-            counts[e as usize] += 1;
+        // Per-expert counts of the routing ids.  With P17 device routing the
+        // route kernel already atomicAdd'd them into pf_counts and `ids` never
+        // touches the host, so the host tally (and its upload) is skipped.
+        if !counts_ready {
+            let ids = &self.sc.ids_host[..n];
+            let mut counts = vec![0u32; ne];
+            for &e in ids {
+                debug_assert!((e as usize) < ne);
+                counts[e as usize] += 1;
+            }
+            let st = unsafe {
+                hip_sys::hipMemcpy(
+                    self.sc.pf_counts.dev,
+                    counts.as_ptr() as *const c_void,
+                    counts.len() * 4,
+                    hip_sys::hipMemcpyHostToDevice,
+                )
+            };
+            debug_assert_eq!(st, hip_sys::hipSuccess);
         }
-        let st = unsafe {
-            hip_sys::hipMemcpy(
-                self.sc.pf_counts.dev,
-                counts.as_ptr() as *const c_void,
-                counts.len() * 4,
-                hip_sys::hipMemcpyHostToDevice,
-            )
-        };
-        debug_assert_eq!(st, hip_sys::hipSuccess);
 
         // Routing packet inside pf_route: [pad_bounds ne+1 | cursors ne |
         // rows_token cap | rows_slot cap], cap = n + 15*ne (16-padded bound).

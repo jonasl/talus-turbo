@@ -3216,3 +3216,34 @@ operands (`n_in 8192 ncols 1`, fault at exactly `dst+0x2000`). Fix sizes
 `xq` to the widest writer (embed-cat / global attn output / FFN row).
 Gate: idtest bitwise identical, needles HIT 200-4000. Lesson: scratch
 sizing must be derived from every writer's footprint, not one caller's.
+
+## 2026-12-13 — P17: device-side MoE routing (`TALUS_GEMMA4_ROUTE_DEV`, opt-in)
+
+The per-layer host loop was router matmul → D2H logits → host top-k
+(P15 parallel) → H2D ids/weights, a sync bubble between every pair of
+grouped MMQ launches. P17 moves selection + weight computation into the
+kernel (`tk_gemma4_route_topk`, gufo TopKRow semantics: wave argmax
+rounds, lower-id tie-break, softmax over chosen logits, down scales
+folded in), with counts atomicAdd'd straight into `pf_counts` so ids
+never touch the host. Gated off by default: f32 (device) vs f64 (host)
+rounding moves exact-tie order and weights at the last-bit level, so
+greedy streams can diverge — quality-gated, not bitwise. Engine enables
+it only for the f16 grouped-combine path with matching expert qtypes;
+every host-array consumer stays on the host branch.
+
+First A/B exposed a **2.7x pp32k TTFT collapse** with routing on: the
+counts clear used `hipMemset` on the default stream — a two-way
+full-device barrier against the engine stream on every layer (~960x per
+pp32k run). Fixed with stream-ordered `hipMemsetAsync`.
+
+Validation (post-fix build): idtest diverges only in the expected f32
+routing class (first diffs at chars 78/191/288/335, all coherent),
+needles HIT 200-4000, multi-turn recall PASS. Alternating 3-round A/B
+(silent window, clean): route-on wins **pp2k 2608.0 vs 2391.6 (+9.0%)**
+and **pp32k 1903.8 vs 1788.8 (+6.4%)**, pp32k TTFT 15631 vs 16662 ms
+(-6.2%), decode neutral (tg2k 68.0 vs 68.1, tg32k 48.1 vs 48.4).
+Consistent across all 3 rounds at both depths.
+
+Remaining prefill gap vs gufo (3331 pp2k / 2482 pp32k): ~-22% both —
+next levers are router matmul fusion and grouped-expert kernel
+efficiency at prefill sizes.
