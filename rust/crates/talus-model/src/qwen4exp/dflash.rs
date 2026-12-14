@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use hip_sys::{
-    hipFree, hipFreeHost, hipGetLastError, hipGraphDestroy, hipGraphExecDestroy, hipGraphExec_t,
-    hipGraphInstantiate, hipGraphLaunch, hipGraph_t, hipHostMalloc, hipMalloc, hipMemcpy,
-    hipMemcpyAsync, hipMemcpyDeviceToDevice, hipMemcpyDeviceToHost, hipMemcpyHostToDevice,
-    hipMemset, hipStreamBeginCapture, hipStreamCaptureMode, hipStreamEndCapture,
+    hipError_t, hipFree, hipFreeHost, hipGetLastError, hipGraphDestroy, hipGraphExecDestroy,
+    hipGraphExec_t, hipGraphInstantiate, hipGraphLaunch, hipGraph_t, hipHostMalloc, hipMalloc,
+    hipMemcpy, hipMemcpyAsync, hipMemcpyDeviceToDevice, hipMemcpyDeviceToHost,
+    hipMemcpyHostToDevice, hipMemcpyKind, hipMemset, hipStreamBeginCapture, hipStreamCaptureMode,
+    hipStreamCreateWithFlags, hipStreamDestroy, hipStreamEndCapture, hipStreamNonBlocking,
     hipStreamSynchronize, hipStream_t, hipSuccess,
 };
 use talus_gguf::{GgufFile, GgufValue};
@@ -827,6 +828,8 @@ struct Q4DFlash {
     exact_ring: Option<ExactRingSnap>,
     // Captured batched draft graphs for ng = 2..=K_MAX_BATCH
     batch_graphs: HashMap<BatchGraphKey, hipGraphExec_t>,
+    // Dedicated non-blocking stream for D2D/D2H/H2D ring copies & snapshots without global capture invalidation.
+    copy_stream: hipStream_t,
     allocs: Vec<*mut c_void>,
     host_allocs: Vec<*mut c_void>,
 }
@@ -1748,6 +1751,9 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
     let h_seed = hip_alloc_host::<u32>(1, &mut host_allocs)?;
     let h_ctr = hip_alloc_host::<u32>(1, &mut host_allocs)?;
 
+    let mut copy_stream: hipStream_t = ptr::null_mut();
+    let _ = hipStreamCreateWithFlags(&mut copy_stream, hipStreamNonBlocking);
+
     Ok(Q4DFlash {
         df: df_ffi,
         p4,
@@ -1846,12 +1852,38 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
         sessions: HashMap::new(),
         exact_ring: None,
         batch_graphs: HashMap::new(),
+        copy_stream,
         allocs,
         host_allocs,
     })
 }
 
 impl Q4DFlash {
+    unsafe fn copy_sync(
+        &self,
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        kind: hipMemcpyKind,
+        stream: *mut c_void,
+    ) -> hipError_t {
+        if bytes == 0 {
+            return hipSuccess;
+        }
+        let s = if !stream.is_null() {
+            stream as hipStream_t
+        } else {
+            self.copy_stream
+        };
+        if !s.is_null() {
+            let rc = hipMemcpyAsync(dst, src, bytes, kind, s);
+            if rc != hipSuccess {
+                return rc;
+            }
+            return hipStreamSynchronize(s);
+        }
+        hipMemcpy(dst, src, bytes, kind)
+    }
     unsafe fn ensure_logits(&mut self, rows: usize, nv: usize) -> Result<(), String> {
         let cap_rows = (K_MAX_BATCH * (self.block_size as usize - 1)).max(rows);
         let need_gk = cap_rows * nv.div_ceil(32);
@@ -2710,14 +2742,17 @@ impl Q4DFlash {
         let fuse_wo_q8 = q_w == eu;
 
         for g in 0..ng {
-            let _ = (self.df.block_tokens)(
+            if (self.df.block_tokens)(
                 ptr::null_mut(),
                 self.anchor_d.add(g),
                 self.block_tok.add(g * bu),
                 b,
                 self.mask_token_id,
                 stream,
-            );
+            ) != 0
+            {
+                return Err("dflash: block_tokens failed".into());
+            }
         }
         if (self.df.mtp_embed_buf)(mtp_ptrs[0], self.block_tok, rows, self.x, stream) != 0 {
             return Err("dflash: mtp_embed_buf failed".into());
@@ -3673,6 +3708,9 @@ impl Drop for Q4DFlash {
             for p in self.host_allocs.drain(..) {
                 let _ = hipFreeHost(p);
             }
+            if !self.copy_stream.is_null() {
+                let _ = hipStreamDestroy(self.copy_stream);
+            }
         }
     }
 }
@@ -3778,24 +3816,49 @@ pub unsafe fn copy_session(src_mtp: *mut c_void, dst_mtp: *mut c_void) {
         let sv_ring = df.sessions[&sk].v_ring;
         let dk_ring = df.sessions[&dk].k_ring;
         let dv_ring = df.sessions[&dk].v_ring;
-        for l in 0..K_LAYERS {
-            let _ = hipMemcpy(
-                dk_ring[l].cast::<c_void>(),
-                sk_ring[l].cast::<c_void>(),
-                bytes,
-                hipMemcpyDeviceToDevice,
-            );
-            let _ = hipMemcpy(
-                dv_ring[l].cast::<c_void>(),
-                sv_ring[l].cast::<c_void>(),
-                bytes,
-                hipMemcpyDeviceToDevice,
-            );
-        }
         let (vs, ve, ls) = {
             let s = &df.sessions[&sk];
             (s.ring_valid_start, s.ring_valid_end, s.last_stream)
         };
+        let cs = if !df.copy_stream.is_null() {
+            df.copy_stream
+        } else {
+            ls as hipStream_t
+        };
+        for l in 0..K_LAYERS {
+            if !cs.is_null() {
+                let _ = hipMemcpyAsync(
+                    dk_ring[l].cast::<c_void>(),
+                    sk_ring[l].cast::<c_void>(),
+                    bytes,
+                    hipMemcpyDeviceToDevice,
+                    cs,
+                );
+                let _ = hipMemcpyAsync(
+                    dv_ring[l].cast::<c_void>(),
+                    sv_ring[l].cast::<c_void>(),
+                    bytes,
+                    hipMemcpyDeviceToDevice,
+                    cs,
+                );
+            } else {
+                let _ = hipMemcpy(
+                    dk_ring[l].cast::<c_void>(),
+                    sk_ring[l].cast::<c_void>(),
+                    bytes,
+                    hipMemcpyDeviceToDevice,
+                );
+                let _ = hipMemcpy(
+                    dv_ring[l].cast::<c_void>(),
+                    sv_ring[l].cast::<c_void>(),
+                    bytes,
+                    hipMemcpyDeviceToDevice,
+                );
+            }
+        }
+        if !cs.is_null() {
+            let _ = hipStreamSynchronize(cs);
+        }
         if let Some(d) = df.sessions.get_mut(&dk) {
             d.ring_valid_start = vs;
             d.ring_valid_end = ve;
@@ -3943,36 +4006,45 @@ pub unsafe fn snapshot_ring_save(upto: i64) -> Option<Vec<u8>> {
     let v_base = DFKV_HEADER_BYTES + K_LAYERS * plane_bytes;
     let tail_bytes = tail_rows * kv_width * 2;
     let head_bytes = head_rows * kv_width * 2;
+    let cp_stream = if !df.copy_stream.is_null() {
+        df.copy_stream as *mut c_void
+    } else {
+        ss.last_stream
+    };
     for l in 0..K_LAYERS {
         let k_dst = out.as_mut_ptr().add(k_base + l * plane_bytes);
         let v_dst = out.as_mut_ptr().add(v_base + l * plane_bytes);
-        let rc1 = hipMemcpy(
+        let rc1 = df.copy_sync(
             k_dst.cast::<c_void>(),
             ss.k_ring[l].add(first_idx * kv_width).cast::<c_void>(),
             tail_bytes,
             hipMemcpyDeviceToHost,
+            cp_stream,
         );
-        let rc2 = hipMemcpy(
+        let rc2 = df.copy_sync(
             v_dst.cast::<c_void>(),
             ss.v_ring[l].add(first_idx * kv_width).cast::<c_void>(),
             tail_bytes,
             hipMemcpyDeviceToHost,
+            cp_stream,
         );
         if rc1 != hipSuccess || rc2 != hipSuccess {
             return None;
         }
         if head_bytes > 0 {
-            let rc3 = hipMemcpy(
+            let rc3 = df.copy_sync(
                 k_dst.add(tail_bytes).cast::<c_void>(),
                 ss.k_ring[l].cast::<c_void>(),
                 head_bytes,
                 hipMemcpyDeviceToHost,
+                cp_stream,
             );
-            let rc4 = hipMemcpy(
+            let rc4 = df.copy_sync(
                 v_dst.add(tail_bytes).cast::<c_void>(),
                 ss.v_ring[l].cast::<c_void>(),
                 head_bytes,
                 hipMemcpyDeviceToHost,
+                cp_stream,
             );
             if rc3 != hipSuccess || rc4 != hipSuccess {
                 return None;
@@ -4030,33 +4102,37 @@ pub unsafe fn snapshot_ring_restore(
     for l in 0..K_LAYERS {
         let k_src = data.as_ptr().add(k_base + l * plane_bytes);
         let v_src = data.as_ptr().add(v_base + l * plane_bytes);
-        let rc1 = hipMemcpy(
+        let rc1 = df.copy_sync(
             k_ring[l].add(first_idx * kv_width).cast::<c_void>(),
             k_src.cast::<c_void>(),
             tail_bytes,
             hipMemcpyHostToDevice,
+            stream,
         );
-        let rc2 = hipMemcpy(
+        let rc2 = df.copy_sync(
             v_ring[l].add(first_idx * kv_width).cast::<c_void>(),
             v_src.cast::<c_void>(),
             tail_bytes,
             hipMemcpyHostToDevice,
+            stream,
         );
         if rc1 != hipSuccess || rc2 != hipSuccess {
             return Err("dflash: snapshot_ring H2D restore failed".into());
         }
         if head_bytes > 0 {
-            let rc3 = hipMemcpy(
+            let rc3 = df.copy_sync(
                 k_ring[l].cast::<c_void>(),
                 k_src.add(tail_bytes).cast::<c_void>(),
                 head_bytes,
                 hipMemcpyHostToDevice,
+                stream,
             );
-            let rc4 = hipMemcpy(
+            let rc4 = df.copy_sync(
                 v_ring[l].cast::<c_void>(),
                 v_src.add(tail_bytes).cast::<c_void>(),
                 head_bytes,
                 hipMemcpyHostToDevice,
+                stream,
             );
             if rc3 != hipSuccess || rc4 != hipSuccess {
                 return Err("dflash: snapshot_ring H2D wrap restore failed".into());
@@ -4265,24 +4341,31 @@ pub unsafe fn exact_ring_save(n_prompt: i64) {
     let head_rows = rows - tail_rows;
     let mut k_bufs: [Vec<u16>; K_LAYERS] = std::array::from_fn(|_| vec![0u16; rows * kv_width]);
     let mut v_bufs: [Vec<u16>; K_LAYERS] = std::array::from_fn(|_| vec![0u16; rows * kv_width]);
+    let cp_stream = if !df.copy_stream.is_null() {
+        df.copy_stream as *mut c_void
+    } else {
+        ss.last_stream
+    };
     for l in 0..K_LAYERS {
-        let rc1 = hipMemcpy(
+        let rc1 = df.copy_sync(
             k_bufs[l].as_mut_ptr().cast::<c_void>(),
             ss.k_ring[l].add(first_idx * kv_width).cast::<c_void>(),
             tail_rows * kv_width * 2,
             hipMemcpyDeviceToHost,
+            cp_stream,
         );
-        let rc2 = hipMemcpy(
+        let rc2 = df.copy_sync(
             v_bufs[l].as_mut_ptr().cast::<c_void>(),
             ss.v_ring[l].add(first_idx * kv_width).cast::<c_void>(),
             tail_rows * kv_width * 2,
             hipMemcpyDeviceToHost,
+            cp_stream,
         );
         if rc1 != hipSuccess || rc2 != hipSuccess {
             return;
         }
         if head_rows > 0 {
-            let rc3 = hipMemcpy(
+            let rc3 = df.copy_sync(
                 k_bufs[l]
                     .as_mut_ptr()
                     .add(tail_rows * kv_width)
@@ -4290,8 +4373,9 @@ pub unsafe fn exact_ring_save(n_prompt: i64) {
                 ss.k_ring[l].cast::<c_void>(),
                 head_rows * kv_width * 2,
                 hipMemcpyDeviceToHost,
+                cp_stream,
             );
-            let rc4 = hipMemcpy(
+            let rc4 = df.copy_sync(
                 v_bufs[l]
                     .as_mut_ptr()
                     .add(tail_rows * kv_width)
@@ -4299,6 +4383,7 @@ pub unsafe fn exact_ring_save(n_prompt: i64) {
                 ss.v_ring[l].cast::<c_void>(),
                 head_rows * kv_width * 2,
                 hipMemcpyDeviceToHost,
+                cp_stream,
             );
             if rc3 != hipSuccess || rc4 != hipSuccess {
                 return;

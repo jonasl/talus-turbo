@@ -3460,16 +3460,30 @@ impl RustMtp {
         min_p: f32,
     ) -> Result<i32, String> {
         let hcn = self.v.hcn as usize;
+        let cs = self.v.stream as hipStream_t;
         for ti in 0..t.max(0) as usize {
-            if hipMemcpy(
-                self.v.window_r.add(ti * hcn) as *mut c_void,
-                r_row as *const c_void,
-                hcn * 4,
-                hipMemcpyDeviceToDevice,
-            ) != hipSuccess
-            {
+            let rc = if !cs.is_null() {
+                hipMemcpyAsync(
+                    self.v.window_r.add(ti * hcn) as *mut c_void,
+                    r_row as *const c_void,
+                    hcn * 4,
+                    hipMemcpyDeviceToDevice,
+                    cs,
+                )
+            } else {
+                hipMemcpy(
+                    self.v.window_r.add(ti * hcn) as *mut c_void,
+                    r_row as *const c_void,
+                    hcn * 4,
+                    hipMemcpyDeviceToDevice,
+                )
+            };
+            if rc != hipSuccess {
                 return Err("mtp: staging the first residual failed".into());
             }
+        }
+        if !cs.is_null() && t > 0 && hipStreamSynchronize(cs) != hipSuccess {
+            return Err("mtp: staging the first residual failed".into());
         }
         let toks = vec![token; t.max(0) as usize];
         self.draft(t, &toks, cell, 0, drafts, probs, min_p)
@@ -3776,12 +3790,27 @@ impl Piece4VerifyMtp {
                 b.hist_stage.resize(need, -1);
             }
             penalty_rows(consumed, window, t as usize, h, &mut b.hist_stage[..need]);
-            hipMemcpy(
+            let hs = b.ver.v.stream as hipStream_t;
+            if !hs.is_null() {
+                let rc = hipMemcpyAsync(
+                    b.info.d_hist as *mut c_void,
+                    b.hist_stage.as_ptr() as *const c_void,
+                    need * 4,
+                    hipMemcpyHostToDevice,
+                    hs,
+                );
+                if rc != hipSuccess || hipStreamSynchronize(hs) != hipSuccess {
+                    return -1;
+                }
+            } else if hipMemcpy(
                 b.info.d_hist as *mut c_void,
                 b.hist_stage.as_ptr() as *const c_void,
                 need * 4,
                 hipMemcpyHostToDevice,
-            );
+            ) != hipSuccess
+            {
+                return -1;
+            }
         }
         if Self::hook(b, TK_P4_HOOK_ENSURE_KV, pos, t as i64) < 0 {
             return -1;

@@ -8669,6 +8669,20 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         strata::core::Verifier ver_b;
         SplitDrive split_drive_b;
         std::vector<cudaStream_t> pl_stream(pipe ? (size_t) n_stages : 0, nullptr);
+        // Stream-local H2D penalty-history upload avoids invalidating concurrent ThreadLocal HIP captures.
+        auto upload_hist = [&](const int32_t* src, size_t count) -> bool {
+            if (count == 0) return true;
+            const strata::core::OnDevice on_h(hist_dev);
+            const cudaStream_t hs = (pipe && !pl_stream.empty() && pl_stream.back() != nullptr)
+                                        ? pl_stream.back()
+                                        : (last_st ? last_st->ver.stream() : ver.stream());
+            if (hs != nullptr) {
+                return cudaMemcpyAsync(d_hist, src, count * sizeof(int32_t), cudaMemcpyHostToDevice, hs) ==
+                           cudaSuccess &&
+                       cudaStreamSynchronize(hs) == cudaSuccess;
+            }
+            return cudaMemcpy(d_hist, src, count * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+        };
         // stage st's verifier of one parity (0: the even windows, 1: the odd ones)
         auto stage_ver_p = [&](int st, int par) -> strata::core::Verifier& {
             if (st == 0) return par == 0 ? ver : ver_b;
@@ -11929,9 +11943,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             hist_stage.data() + (size_t) first[a] * (size_t) batch_hist_n);
                     }
                 }
-                const strata::core::OnDevice on_h(hist_dev);
-                if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) S * (size_t) batch_hist_n * sizeof(int32_t),
-                               cudaMemcpyHostToDevice) != cudaSuccess) {
+                if (!upload_hist(hist_stage.data(), (size_t) S * (size_t) batch_hist_n)) {
                     std::printf("ERR batch penalty history H2D failed\n");
                     return false;
                 }
@@ -12705,8 +12717,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::vector<int32_t> hbuf((size_t) rreq.hist_n, -1);
                     for (int64_t i = 0; i < hlen; ++i)
                         hbuf[(size_t) (rreq.hist_n - hlen + i)] = (int32_t) cur[(size_t) (n_cur - hlen + i)];
-                    if (cudaMemcpy(d_hist, hbuf.data(), (size_t) rreq.hist_n * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                    if (!upload_hist(hbuf.data(), (size_t) rreq.hist_n)) {
                         e = "prefill final head: history H2D failed";
                         return false;
                     }
@@ -13860,9 +13871,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (rreq.hist_n > 0) {
                     strata::kernels::penalty_rows(consumed, (int64_t) n_consumed, window, t,
                                                   rreq.hist_n, hist_stage.data());
-                    const strata::core::OnDevice on_h(hist_dev);
-                    cudaMemcpy(d_hist, hist_stage.data(), (size_t) t * (size_t) rreq.hist_n * sizeof(int32_t),
-                               cudaMemcpyHostToDevice);
+                    if (!upload_hist(hist_stage.data(), (size_t) t * (size_t) rreq.hist_n)) {
+                        std::printf("ERR penalty history H2D failed\n");
+                        return -1;
+                    }
                 }
                 if (kvg.on && pos + t + 64 > kvg.cells &&
                     !kvg_ensure(pos + t + 64, adapt_quiesce)) {
@@ -13935,8 +13947,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::vector<int32_t> hbuf((size_t) rreq.hist_n, -1);
                     for (int64_t i = 0; i < hlen; ++i)
                         hbuf[(size_t) (rreq.hist_n - hlen + i)] = (int32_t) cur[(size_t) (n_prompt - hlen + i)];
-                    if (cudaMemcpy(d_hist, hbuf.data(), (size_t) rreq.hist_n * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice) != cudaSuccess)
+                    if (!upload_hist(hbuf.data(), (size_t) rreq.hist_n))
                         return -1;
                 }
                 int32_t tok = 0;
@@ -15549,9 +15560,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (pf_pen) {
                     strata::kernels::penalty_rows(sl.pf_live.data(), (int64_t) sl.pf_live.size(), &x, 1, pf_hist_n,
                                                   hist_stage.data());
-                    const strata::core::OnDevice on_h(hist_dev);
-                    if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) pf_hist_n * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                    if (!upload_hist(hist_stage.data(), (size_t) pf_hist_n)) {
                         std::printf("BPERR %d prefill penalty history H2D failed\n", slot);
                         std::fflush(stdout);
                         clear_pf();
@@ -15864,9 +15873,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                 hist_stage.data() + (size_t) first[i] * (size_t) batch_hist_n);
                         }
                     }
-                    const strata::core::OnDevice on_h(hist_dev);
-                    if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) S * (size_t) batch_hist_n * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                    if (!upload_hist(hist_stage.data(), (size_t) S * (size_t) batch_hist_n)) {
                         for (int i = 0; i < n_slots; ++i) {
                             std::printf("BPERR %d prefill batch penalty history H2D failed\n", slots[i]);
                             clear_pf(slots[i]);
@@ -16917,9 +16924,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 const int hn = std::min(sl.pf_sp.penalty_last_n, kPenaltyWindowCap);
                 strata::kernels::penalty_rows(sl.pf_live.data(), (int64_t) sl.pf_live.size(), &x, 1, hn,
                                               hist_stage.data());
-                const strata::core::OnDevice on_h(hist_dev);
-                if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) hn * sizeof(int32_t), cudaMemcpyHostToDevice) !=
-                    cudaSuccess) {
+                if (!upload_hist(hist_stage.data(), (size_t) hn)) {
                     std::printf("BPERR %d prefill penalty history H2D failed\n", p_slot);
                     std::fflush(stdout);
                     clear_pf();
@@ -19809,9 +19814,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     // was staged, and the drafted rows read unwritten slots.)
                     strata::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), window.data(), T,
                                                   hist_n, hist_stage.data());
-                    const strata::core::OnDevice on_h(hist_dev);
-                    cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
-                               cudaMemcpyHostToDevice);
+                    if (!upload_hist(hist_stage.data(), (size_t) T * (size_t) hist_n)) {
+                        std::printf("ERR penalty history H2D failed\n");
+                        return 1;
+                    }
                 }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
