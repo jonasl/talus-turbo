@@ -400,6 +400,13 @@ pub struct ChatTemplate {
     pub qwen4_dialect: bool,
     pub nemochonk_dialect: bool,
     pub caps: HashMap<String, bool>,
+    /// Pre-compiled "chat" template with the production fuel limit baked in,
+    /// built once in `from_str` (after capability detection).  Per-request
+    /// renders at [`MAX_TEMPLATE_FUEL`] reuse it instead of re-lexing and
+    /// re-parsing the source every call; minijinja fuel is tracked per render
+    /// context, so a shared immutable environment is concurrency-safe.  Any
+    /// other fuel (the caps probe) keeps the build-fresh path below.
+    cached: Option<Environment<'static>>,
 }
 
 impl ChatTemplate {
@@ -429,8 +436,20 @@ impl ChatTemplate {
             qwen4_dialect,
             nemochonk_dialect,
             caps: HashMap::new(),
+            cached: None,
         };
         tpl.caps = tpl.detect_caps();
+        // Pre-compile for the per-request fuel limit once capability probing
+        // (which uses a different fuel) is done.  Failure here degrades to the
+        // build-fresh render path, never an error.
+        let mut env = Self::build_env();
+        env.set_fuel(Some(MAX_TEMPLATE_FUEL));
+        if env
+            .add_template_owned("chat".to_string(), tpl.stripped_source.clone())
+            .is_ok()
+        {
+            tpl.cached = Some(env);
+        }
         Ok(tpl)
     }
 
@@ -502,20 +521,35 @@ impl ChatTemplate {
             Value::Bool(add_generation_prompt),
         );
 
-        let mut env = Self::build_env();
-        env.set_fuel(Some(fuel));
-        env.add_template("chat", &self.stripped_source)
-            .map_err(|e| TemplateError::Jinja(e.to_string()))?;
-        let tmpl = env
-            .get_template("chat")
-            .map_err(|e| TemplateError::Jinja(e.to_string()))?;
-
+        // Fast path: the pre-compiled environment from `from_str` (same source,
+        // same config, same fuel) — no re-parse per request.  Fallback for
+        // other fuel values builds a fresh environment exactly as before.
+        let ctx_val = MjValue::from_serialize(&ctx);
         let mut out = CappedOutput {
             text: Vec::new(),
             limit: MAX_TEMPLATE_OUTPUT,
             over: false,
         };
-        if let Err(e) = tmpl.render_captured_to(MjValue::from_serialize(&ctx), &mut out) {
+        let mj_res: Result<(), minijinja::Error> =
+            match (fuel == MAX_TEMPLATE_FUEL, self.cached.as_ref()) {
+                (true, Some(env)) => {
+                    let t = env
+                        .get_template("chat")
+                        .map_err(|e| TemplateError::Jinja(e.to_string()))?;
+                    t.render_captured_to(ctx_val, &mut out).map(|_| ())
+                }
+                _ => {
+                    let mut env = Self::build_env();
+                    env.set_fuel(Some(fuel));
+                    env.add_template("chat", &self.stripped_source)
+                        .map_err(|e| TemplateError::Jinja(e.to_string()))?;
+                    let t = env
+                        .get_template("chat")
+                        .map_err(|e| TemplateError::Jinja(e.to_string()))?;
+                    t.render_captured_to(ctx_val, &mut out).map(|_| ())
+                }
+            };
+        if let Err(e) = mj_res {
             if out.over {
                 return Err(TemplateError::Request(format!(
                     "chat template output is over {MAX_TEMPLATE_OUTPUT} bytes"

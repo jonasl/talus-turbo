@@ -541,6 +541,16 @@ impl Gemma4Model {
             }
             let exp_down = upload(&b("ffn_down_exps.weight"), Some(&b("ffn_down_exps.scale")))?;
 
+            if std::env::var_os("TALUS_GEMMA4_QTYPES").is_some() && (il == 0 || il == 5) {
+                let qt = |n: &str| by_name.get(n).map_or(0, |t| t.qtype as u8);
+                eprintln!(
+                    "gemma4-qtypes: il {il} q={} k={} v={} o={} sh_gate={} sh_up={} sh_down={} gate_up_exp={} down_exp={}",
+                    qt(&b("attn_q.weight")), qt(&b("attn_k.weight")), qt(&b("attn_v.weight")),
+                    qt(&b("attn_output.weight")), qt(&b("ffn_gate.weight")), qt(&b("ffn_up.weight")),
+                    qt(&b("ffn_down.weight")), qt(&b("ffn_gate_exps.weight")), qt(&b("ffn_down_exps.weight"))
+                );
+            }
+
             layers.push(Gemma4Layer {
                 attn_q: upload(&b("attn_q.weight"), None)?,
                 attn_k: upload(&b("attn_k.weight"), None)?,

@@ -16,6 +16,8 @@
 #include "hip/half_gemm.hpp"
 #include "hip/moe.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -125,6 +127,25 @@ tk_status tk_gufo_routed_gemm(tk_ctx* ctx, int32_t ggml_type, const void* w, con
     TK_TRY_END(ctx)
 }
 
+// Wide-batch tile plan for the dense F16 GEMM.  The staged row-groups-8 plan
+// (each staged weight fragment reused across token tiles) is the default from
+// batch >= 1024 — the kernel launcher gates it there; measured +1.8% pp2k /
+// +2.5% pp32k over kAuto in guarded alternating A/Bs (3/3 rounds, tg healthy).
+// Every plan is documented to give identical results, so this is a pure
+// scheduling knob.  TALUS_DENSE_PLAN overrides once per process:
+// "auto" | "rg8" | "w7".
+DenseF16Plan dense_gemm_plan() noexcept {
+    static const DenseF16Plan plan = [] {
+        const char* v = std::getenv("TALUS_DENSE_PLAN");
+        if (v == nullptr) return DenseF16Plan::kStagedRowGroups8;
+        if (std::strcmp(v, "auto") == 0) return DenseF16Plan::kAuto;
+        if (std::strcmp(v, "rg8") == 0) return DenseF16Plan::kRowGroups8;
+        if (std::strcmp(v, "w7") == 0) return DenseF16Plan::kStagedRowGroups8Walk7;
+        return DenseF16Plan::kStagedRowGroups8;
+    }();
+    return plan;
+}
+
 tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, float* out,
                              int64_t batch, int64_t m, int64_t k, tk_stream stream) TK_NOEXCEPT {
     if (w == nullptr || x_half == nullptr || out == nullptr || batch <= 0 || m <= 0 || k <= 0 ||
@@ -136,7 +157,7 @@ tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, flo
                                  static_cast<std::size_t>(batch), static_cast<std::size_t>(m),
                                  static_cast<std::size_t>(k),
                                  static_cast<hipStream_t>(tk_effective_stream(stream)),
-                                 DenseF16Plan::kAuto, false);
+                                 dense_gemm_plan(), false);
     return ok ? TK_OK : tk_arg_err(ctx, "tk_gufo_dense_gemm: launcher rejected the shape");
     TK_TRY_END(ctx)
 }

@@ -3331,3 +3331,38 @@ divergence confined to the documented f32-routing + f16-derived classes
 pf_wmma true)`.
 
 
+## 2026-12-14 — P20: staged row-groups-8 dense GEMM plan default + request-path trims
+
+The vendored `DenseF16Gemm` wide-batch dispatch had a planned tile family
+(`kStagedRowGroups8`: each staged weight fragment reused across token tiles,
+engaging at batch >= 1024) that our C wrapper never requested — it hard-coded
+`kAuto`.  `tk_gufo_dense_gemm` now selects the plan once per process; the
+default is `kStagedRowGroups8`, overridable with `TALUS_DENSE_PLAN=auto|rg8|w7`
+(kill switch `auto`).  Guarded alternating A/B (3/3 rounds, tg healthy in both
+arms): **+1.8% pp2k (2653-2666 -> 2705-2714) and +2.5% pp32k (2228-2232 ->
+2281-2289)**.  The vendored contract documents identical results for every
+plan; verified bitwise on this build (auto-vs-srg8 idtest **PASS**), plus
+determinism reboot PASS, needles HIT 200-4000, multi-turn PASS.  Note: the
+old pre-flip golden no longer serves as the bitwise reference — current
+defaults legitimately diverge from it in the documented f32-routing +
+f16-derived classes (see the flip entry above).
+
+Two request-path trims with no numerical surface:
+
+- **Chat template compiled once.**  `talus-text` re-lexed and re-parsed the
+  whole Jinja source on every render; `ChatTemplate` now caches the
+  environment + compiled template from construction (minijinja fuel is tracked
+  per render context, so the shared immutable env is concurrency-safe) and
+  only falls back to build-fresh for non-production fuel values.  All 42
+  talus-text tests pass; idtest outputs unchanged.
+- **Hot-loop getenv hoisted.**  The forward loop sampled `TALUS_GEMMA4_DEBUG`,
+  `PF_PHASE`, `PF_DENSE`, `PF_F16` and the route-dev dump-suppression set per
+  layer/chunk (one `var()` even allocated a String per MoE layer); these are
+  now engine fields read once at construction.  A `TALUS_GEMMA4_QTYPES=1`
+  loader diagnostic confirms every dense attn/shared tensor is Q8_0, so
+  PF_DENSE engages on all of them (no silent mmvq fallbacks).
+
+Build note: the pinned SDK moved to
+`~/.venv/rocm102/lib/python3.12/site-packages/_rocm_sdk_devel` during
+maintenance; `~/rocm/install` no longer exists, so builds need
+`ROCM_SDK=<that path> ./build.sh`.

@@ -458,6 +458,14 @@ pub struct Gemma4Engine {
     /// tiled kernel (`TALUS_GEMMA4_ROUTER_BLAS=0` disables).  Only takes
     /// effect on the P17 device-routing path, so default bits never move.
     router_blas: bool,
+    /// Environment flags sampled ONCE at construction — the forward loop must
+    /// not getenv per layer/chunk (`TALUS_GEMMA4_DEBUG`, `PF_PHASE`,
+    /// `PF_DENSE`, `PF_F16`, and the route-dev dump-suppression set).
+    env_dbg: bool,
+    env_ph_probe: bool,
+    env_pf_dense: bool,
+    env_pf_f16: bool,
+    env_route_quiet: bool,
     /// Grouped MoE (P2): per-layer down slabs with K zero-padded to a multiple
     /// of 256 (`dn_kpad`; empty when `n_ffn_expert` is already aligned).  MMQ
     /// iterates K in 256-wide tiles and gemma4's expert width (704) is not a
@@ -675,6 +683,16 @@ impl Gemma4Engine {
             moe_combine,
             route_dev,
             router_blas,
+            env_dbg: std::env::var_os("TALUS_GEMMA4_DEBUG").is_some(),
+            env_ph_probe: std::env::var_os("TALUS_GEMMA4_PF_PHASE").is_some(),
+            env_pf_dense: !std::env::var_os("TALUS_GEMMA4_PF_DENSE").is_some_and(|v| v == "0"),
+            env_pf_f16: !std::env::var("TALUS_GEMMA4_PF_F16")
+                .map(|v| v == "0")
+                .unwrap_or(false),
+            env_route_quiet: std::env::var_os("TALUS_GEMMA4_DEBUG").is_none()
+                && std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_none()
+                && std::env::var_os("TALUS_GEMMA4_EO_DUMP").is_none()
+                && std::env::var_os("TALUS_GEMMA4_PF_XCHECK").is_none(),
             dn_pad,
             dn_kpad,
             mtp: None,
@@ -1637,10 +1655,7 @@ impl Gemma4Engine {
     /// the vendored Q8_0 F16 GEMM's eligibility (row-major GGUF Q8_0, k a
     /// multiple of its 32-value block).
     fn pf_dense_ok(&self, w: &DevTensor, t: usize) -> bool {
-        std::env::var_os("TALUS_GEMMA4_PF_DENSE").is_none_or(|v| v != "0")
-            && t >= PF_DENSE_MIN_TOK
-            && w.qtype == QuantType::Q8_0
-            && w.n_in % 32 == 0
+        self.env_pf_dense && t >= PF_DENSE_MIN_TOK && w.qtype == QuantType::Q8_0 && w.n_in % 32 == 0
     }
 
     /// P7: fp32 -> binary16 narrowing into the shared `xh` scratch (the same
@@ -1852,7 +1867,7 @@ impl Gemma4Engine {
         for il in 0..meta.n_layer {
             let g0 = 1.0f32;
             self.attn_layer(il, t, g0)?;
-            if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && il == 1 {
+            if self.env_dbg && il == 1 {
                 let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
                 let n0 = sn.iter().filter(|v| v.is_nan()).count();
                 let m = sn
@@ -1876,7 +1891,7 @@ impl Gemma4Engine {
                 t * h,
             )?;
             gamma *= s;
-            if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() {
+            if self.env_dbg {
                 // f32s reads device memory directly (UMA): sync first or the
                 // probe races in-flight kernels and reports stale bytes.
                 unsafe { hip_sys::hipDeviceSynchronize() };
@@ -1983,7 +1998,7 @@ impl Gemma4Engine {
                 for v in self.sc.logits_host.iter_mut() {
                     *v /= EMBD_SCALE;
                 }
-                if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() {
+                if self.env_dbg {
                     let l = &self.sc.logits_host;
                     let mx = l.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
                     let mn = l.iter().fold(f32::INFINITY, |a, &v| a.min(v));
@@ -2026,7 +2041,7 @@ impl Gemma4Engine {
         // Raw pointer: subsequent `&mut self` calls (store_kv, host_attn)
         // must not collide with a borrow of `self.model.layers[il]`.
         let layer: *const Gemma4Layer = &self.model.layers[il];
-        let ph_probe = std::env::var_os("TALUS_GEMMA4_PF_PHASE").is_some();
+        let ph_probe = self.env_ph_probe;
         let t_proj0 = std::time::Instant::now();
 
         let normed = self.sc.normed.dev;
@@ -2073,7 +2088,7 @@ impl Gemma4Engine {
             }
         }
 
-        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+        if self.env_dbg && (il <= 5) {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let q0 = f32s(q as *const c_void, t * 16 * hd);
             let k0 = f32s(k as *const c_void, t * n_kv * hd);
@@ -2158,7 +2173,7 @@ impl Gemma4Engine {
         );
         let window = if full { 0 } else { meta.swa_window };
         let pos = self.sc.pos.dev as *const i32;
-        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+        if self.env_dbg && (il <= 5) {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let qn = f32s(q as *const c_void, t * 16 * hd);
             let kn = f32s(k as *const c_void, t * n_kv * hd);
@@ -2193,7 +2208,7 @@ impl Gemma4Engine {
         if self.host_attn {
             self.host_attn(il, t, o)?;
         } else if t <= K_MMVQ_MAX {
-            if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() {
+            if self.env_dbg {
                 eprintln!("gemma4-dbg: attn_decode il {il} t {t} n_kv {n_kv} hd {hd} stride {kv_stride} win {window} filled {filled} host_mapped_v {:?}", !full);
             }
             self.call(|c, s| unsafe {
@@ -2265,7 +2280,7 @@ impl Gemma4Engine {
                         t_mir0.elapsed().as_secs_f64() * 1e3
                     );
                 }
-                if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && il == 5 {
+                if self.env_dbg && il == 5 {
                     let rb2 = (n_kv * hd) * 2;
                     unsafe {
                         hip_sys::hipDeviceSynchronize();
@@ -2380,7 +2395,7 @@ impl Gemma4Engine {
         }
         let t_oproj0 = std::time::Instant::now();
 
-        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+        if self.env_dbg && (il <= 5) {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let on = f32s(o as *const c_void, t * 16 * hd);
             eprintln!(
@@ -2409,7 +2424,7 @@ impl Gemma4Engine {
             self.quantize(o as *const f32, oq, meta.n_q(il), t)?;
             self.project(wo, oq as *const c_void, self.sc.aux.dev, t)?;
         }
-        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+        if self.env_dbg && (il <= 5) {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let an = f32s(self.sc.aux.dev as *const c_void, t * h);
             eprintln!(
@@ -2458,7 +2473,7 @@ impl Gemma4Engine {
                 let _ = f.write_all(by_f32(all));
             }
         }
-        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && il == 1 {
+        if self.env_dbg && il == 1 {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let an = f32s(self.sc.aux.dev as *const c_void, t * h);
             let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
@@ -2482,7 +2497,7 @@ impl Gemma4Engine {
                 let _ = f.write_all(by_f32(row));
             }
         }
-        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (il <= 5) {
+        if self.env_dbg && (il <= 5) {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
             let row1 = f32s(self.sc.stream.dev as *const c_void, t * h).to_vec();
@@ -2567,7 +2582,7 @@ impl Gemma4Engine {
         let layer: *const Gemma4Layer = &self.model.layers[il];
         let down_scale = unsafe { (*layer).exp_down.expert_scale.clone() };
         let xq = self.sc.xq.dev;
-        let ph_probe = std::env::var_os("TALUS_GEMMA4_PF_PHASE").is_some();
+        let ph_probe = self.env_ph_probe;
         let t_sh0 = std::time::Instant::now();
 
         // Shared dense expert: h1 = rmsnorm₁(down(silu(gate)·up)).
@@ -2665,15 +2680,10 @@ impl Gemma4Engine {
             && self.moe_combine
             && self.moe_grouped
             && t >= GROUP_MIN_TOK
-            && std::env::var("TALUS_GEMMA4_PF_F16")
-                .map(|v| v != "0")
-                .unwrap_or(true)
+            && self.env_pf_f16
             && matches!(lq, 12 | 13)
             && matches!(dq, 7 | 8)
-            && std::env::var_os("TALUS_GEMMA4_DEBUG").is_none()
-            && std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_none()
-            && std::env::var_os("TALUS_GEMMA4_EO_DUMP").is_none()
-            && std::env::var_os("TALUS_GEMMA4_PF_XCHECK").is_none();
+            && self.env_route_quiet;
         if t <= 8 {
             self.call(|c, s| unsafe {
                 (self.tk.tk_f32_matvec_rows_n)(
@@ -2809,7 +2819,7 @@ impl Gemma4Engine {
         // scattered through `slot_of`) and the fold runs on-GPU — no memset,
         // no D2H.  Debug/dump paths read `eo_host`, so they force the host fold.
         let dev_combine = self.moe_combine
-            && std::env::var_os("TALUS_GEMMA4_DEBUG").is_none()
+            && !self.env_dbg
             && std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_none()
             && std::env::var_os("TALUS_GEMMA4_EO_DUMP").is_none();
         if !dev_combine {
@@ -2835,7 +2845,7 @@ impl Gemma4Engine {
         // then x += γ·rmsnorm(h1 + h₂, post_ffw_norm).
         let n_eo = t * K_TOP_K * h;
         let dbg_all = std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_some();
-        if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && (dbg_all || il <= 1) {
+        if self.env_dbg && (dbg_all || il <= 1) {
             let rh = &self.sc.router_host[..t * ne];
             let en = self.sc.eo_host[..n_eo]
                 .iter()
