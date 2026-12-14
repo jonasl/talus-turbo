@@ -64,6 +64,12 @@ int prompt_attn_variant(int nq);
 void f32_matmul(const float* w, const float* x, float* y, int n_in, int n_out, int n_tok, void* stream, int plan = -1);
 int f32_matmul_plan(int n_in, int n_tok);   // w3 rust-port S7
 
+/// The same product through the tuned BLAS SGEMM (a persistent handle, stream set per call).
+/// For prefill widths where the scalar tiled kernels are grid-starved (skinny N); the
+/// reduction order differs from f32_matmul, so last-bit logits may move — callers gate it.
+/// Returns 0 on success, non-zero cublas-derived status otherwise.
+int f32_sgemm(const float* w, const float* x, float* y, int n_in, int n_out, int n_tok, void* stream);
+
 /// g = silu(g) * u
 void silu_mul(float* g, const float* u, int64_t n, void* stream);
 

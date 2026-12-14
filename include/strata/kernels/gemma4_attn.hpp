@@ -54,6 +54,13 @@ void gemma4_attn_prefill_step(const float* q, const void* k_pool, const void* v_
 void gemma4_head_norm_rope(float* x, const float* w, int rows, float eps, int head_dim, const float* omega,
                            const int32_t* pos, int pos_div, void* stream);
 
+/// P19 derived keys: the same call with an extra per-dim post-weight applied
+/// AFTER rope on the unrotated dims (`d % (head_dim/2) >= pairs`).  For a
+/// global layer's QUERY this folds k_norm in, so prefill attention can read
+/// the shrunk rotated-dims K cache and take the other key dims from V.
+void gemma4_head_norm_rope_post(float* x, const float* w, int rows, float eps, int head_dim, const float* omega,
+                                const int32_t* pos, int pos_div, const float* post_w, int pairs, void* stream);
+
 /// Narrow FP32 KV pool rows [log_start, log_start + count) into a binary16
 /// mirror that keeps the pool's exact physical layout (same slot mapping,
 /// `row_floats` = n_kv * head_dim halfs per row; `ring_rows` = 0 for a linear
@@ -61,6 +68,13 @@ void gemma4_head_norm_rope(float* x, const float* w, int rows, float eps, int he
 /// pools decode reads.
 void gemma4_kv_mirror_sync(const float* k_src, const float* v_src, void* k_dst, void* v_dst, long long log_start,
                            long long count, int ring_rows, int row_floats, void* stream);
+
+/// P19 derived keys: mirror only the ROTATED dims of a global layer's K pool
+/// into the shrunk cache layout `[slot][n_kv][2 * pairs]` that the vendored
+/// WMMA attention's kGlobal path reads (unrotated key dims come from V, with
+/// k_norm folded into the query — see gemma4_head_norm_rope_post).
+void gemma4_kv_mirror_kder(const float* k_src, void* k_dst, long long log_start, long long count, int ring_rows,
+                           int n_kv, int head_dim, int pairs, void* stream);
 
 /// In-place sampled-path head post-pass over `n` FP32 logits: undo the tied
 /// table's √h prescale, then tanh softcap —

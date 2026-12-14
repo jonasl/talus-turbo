@@ -548,7 +548,9 @@ __global__ void __launch_bounds__(512) gemma4_head_norm_rope_kernel(float* __res
                                                                      const int head_dim,
                                                                      const float* __restrict__ omega,
                                                                      const int32_t* __restrict__ pos,
-                                                                     const int pos_div) {
+                                                                     const int pos_div,
+                                                                     const float* __restrict__ post_w,
+                                                                     const int pairs) {
     __shared__ float red[16];
     const int r = blockIdx.x, d = threadIdx.x;
     float* row = x + static_cast<size_t>(r) * head_dim;
@@ -576,8 +578,31 @@ __global__ void __launch_bounds__(512) gemma4_head_norm_rope_kernel(float* __res
         float c = 1.f, sn = 0.f;
         sincosf(static_cast<float>(p) * omega[d], &sn, &c);
         const float a = row[d], b = row[d + half];
-        row[d] = a * c - b * sn;
-        row[d + half] = a * sn + b * c;
+        // P19 derived keys (global layers): pairs with d % half >= `pairs` rotate
+        // by an identity angle, so the key's unrotated dims equal the value row and
+        // the QUERY carries k_norm there instead.  post_w = the layer's k_norm; the
+        // multiply lands after rope, matching gufo's QkvPost exactly (rope never
+        // touches those dims).  It MUST happen in the thread that last wrote the
+        // element: this thread owns both row[d] and row[d + half] here, while a
+        // separate post-rope pass over row[d] would race the cross-thread rope
+        // writes of row[half..head_dim) (no barrier between) — observed as
+        // run-to-run divergence of the folded query.
+        float lo = a * c - b * sn;
+        float hi = a * sn + b * c;
+        if (post_w && d >= pairs) {
+            lo *= post_w[d];           // element d in [pairs, half)
+            hi *= post_w[d + half];    // element d+half: (d+half) % half == d
+        }
+        row[d] = lo;
+        row[d + half] = hi;
+    } else if (!omega && !pos && post_w && d % half >= pairs) {
+        // Null omega/pos (norm-only call): no rope writes are in flight and
+        // every thread owns its own element.  This branch MUST stay gated on
+        // the null-omega case — with rope in flight, elements [half, head_dim)
+        // are written by the d < half threads above (row[d + half]), so an
+        // in-place multiply here would race those writes and produce
+        // run-to-run varying bytes.
+        row[d] *= post_w[d];
     }
 }
 
@@ -750,7 +775,13 @@ void gemma4_attn_prefill_step(const float* q, const void* k_pool, const void* v_
 void gemma4_head_norm_rope(float* x, const float* w, int rows, float eps, int head_dim, const float* omega,
                            const int32_t* pos, int pos_div, void* stream) {
     gemma4_head_norm_rope_kernel<<<rows, static_cast<unsigned>(head_dim), 0, (cudaStream_t)stream>>>(
-        x, w, eps, head_dim, omega, pos, pos_div);
+        x, w, eps, head_dim, omega, pos, pos_div, nullptr, 0);
+}
+
+void gemma4_head_norm_rope_post(float* x, const float* w, int rows, float eps, int head_dim, const float* omega,
+                                const int32_t* pos, int pos_div, const float* post_w, int pairs, void* stream) {
+    gemma4_head_norm_rope_kernel<<<rows, static_cast<unsigned>(head_dim), 0, (cudaStream_t)stream>>>(
+        x, w, eps, head_dim, omega, pos, pos_div, post_w, pairs);
 }
 
 // ---- binary16 mirror sync ----------------------------------------------------
@@ -779,6 +810,46 @@ void gemma4_kv_mirror_sync(const float* k_src, const float* v_src, void* k_dst, 
     gemma4_kv_mirror_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         k_src, v_src, static_cast<__half*>(k_dst), static_cast<__half*>(v_dst), log_start, total, ring_rows,
         row_floats);
+}
+
+// ---- derived-key (rotated dims only) K mirror ---------------------------------
+// P19: a global layer's p-RoPE rotates only the first `pairs` NEOX pairs; on
+// the unrotated dims the key equals the value row (the query carries k_norm
+// there instead), so prefill attention reads just [0, pairs) + [half, half+
+// pairs) of each K head.  Destination row layout per logical row:
+// [n_kv][2 * pairs] — first `pairs` from dims [0, pairs), next `pairs` from
+// [head_dim/2, head_dim/2 + pairs).  Same slot mapping as the full mirror.
+__global__ void gemma4_kv_mirror_kder_kernel(const float* __restrict__ k_src, __half* __restrict__ k_dst,
+                                             long long log_start, long long total, int ring_rows, int n_kv,
+                                             int head_dim, int pairs) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int row_floats = n_kv * head_dim;
+    const int d = static_cast<int>(i % row_floats);          // [n_kv][head_dim] source dim
+    const int kvh = d / head_dim;
+    const int dd = d % head_dim;
+    const long long logical = log_start + i / row_floats;
+    const long long slot = ring_rows > 0 ? logical % ring_rows : logical;
+    const int half = head_dim >> 1;
+    // Rotated dims only: [0, pairs) then [half, half + pairs).
+    if (dd >= pairs && (dd < half || dd >= half + pairs)) return;
+    const int dst_in = kvh * 2 * pairs + (dd < pairs ? dd : pairs + dd - half);
+    // The source pool is already in physical-slot layout (store_kv wrote it):
+    // read through the SAME slot offset the full mirror uses, not a sequential
+    // index — log_start > 0 (later chunks / continued sessions) would otherwise
+    // pull rows from the wrong place.
+    const long long src = slot * static_cast<long long>(row_floats) + d;
+    k_dst[slot * static_cast<long long>(n_kv) * 2 * pairs + dst_in] = __float2half(k_src[src]);
+}
+
+void gemma4_kv_mirror_kder(const float* k_src, void* k_dst, long long log_start, long long count, int ring_rows,
+                           int n_kv, int head_dim, int pairs, void* stream) {
+    if (count <= 0 || n_kv <= 0 || head_dim <= 0 || pairs <= 0) return;
+    const long long total = count * static_cast<long long>(n_kv) * head_dim;
+    constexpr int kThreads = 256;
+    const unsigned blocks = static_cast<unsigned>((total + kThreads - 1) / kThreads);
+    gemma4_kv_mirror_kder_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        k_src, static_cast<__half*>(k_dst), log_start, total, ring_rows, n_kv, head_dim, pairs);
 }
 
 // ---- sampled-path head post-pass ----------------------------------------------

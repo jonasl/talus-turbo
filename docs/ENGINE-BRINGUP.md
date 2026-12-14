@@ -3247,3 +3247,69 @@ Consistent across all 3 rounds at both depths.
 Remaining prefill gap vs gufo (3331 pp2k / 2482 pp32k): ~-22% both —
 next levers are router matmul fusion and grouped-expert kernel
 efficiency at prefill sizes.
+
+## 2026-12-13 — P18/P19a/P19b: router SGEMM, async KV stores, derived keys
+
+Three stacked prefill optimizations on the `gemma4` branch (all measured
+in one alternating same-window A/B; see validation below).
+
+**P18 — router matmul through cuBLAS SGEMM** (`TALUS_GEMMA4_ROUTER_BLAS`,
+default on when device routing is on): the router's `[n_tok][2112] x
+[128][2112]` product is grid-starved on the scalar tiled kernel (N=128 →
+a 2x16-block grid on 40 CUs at prefill widths). `f32_sgemm`
+(`cublasSgemm` OP_T/OP_N, persistent handle, `cublasSetStream` per call —
+verified no stream race) picks kernels an order of magnitude faster.
+Reduction order differs from the tiled kernel, so it rides behind the
+existing route-dev quality gate rather than the bitwise contract.
+
+**P19a — async KV stores**: `store_kv`'s D2D staging copies move to
+`hipMemcpyAsync` on the engine stream (V staging included), removing the
+per-layer sync bubble. Bitwise-neutral: idtest identical to golden.
+(Note: `sc.stream` is the residual tensor; the real HIP stream is
+`self.stream`.)
+
+**P19b — derived keys for global layers** (`TALUS_GEMMA4_DERIVED_K`,
+default OFF): on the four full-context layers (il 5/11/17/23/29, hd 512)
+the k_norm weights are folded into the QUERY's unrotated dims at rope
+time (`head_norm_rope_post`), so prefill attention can read a shrunk
+rotated-dims K mirror (`[slot][n_kv][2*pairs]`, pairs=64) and take the
+remaining key dims from V — 1024 → 640 floats per KV row. The vendored
+WMMA kernel grows a `_derived` variant; the FP32 pools, decode attention
+and MTP are untouched. Hard-gated on `global_pairs == 64` + symbol
+presence, and **per-forward on `t > K_MMVQ_MAX`**: t≤8 forwards (decode /
+MTP verify / ragged chunk tail) take the FP32 decode-attention path,
+which dots the FULL K pool against the query — a folded query there
+would score wrong.
+
+The derived path shipped behind a nondeterminism wall that took four
+bisect rounds to root-cause. Symptom: identical in-process requests
+diverged run-to-run (hash chain: raw-q identical → post-norm+rope q
+varied, k stable), only with `post_w != NULL`. Two compounding bugs in
+`gemma4_head_norm_rope_kernel`'s post-weight pass:
+
+1. A separate post-rope multiply over `row[d]` raced the cross-thread
+   rope writes of `row[half..head_dim)` (no barrier between).
+2. "Fixing" it by folding the multiply into the owning rope thread left
+   the old `else if` branch live for threads ≥ half — an in-place
+   `row[d] *= post_w[d]` racing the very rope writes above. Only gating
+   that branch on the null-omega (norm-only) call form made the kernel
+   deterministic (4-request hash bisect: 0 diffs, was 13-17).
+
+The kernel's ownership rule is now: with rope in flight, every element
+is written exactly once by the thread that owns its pair; post-weight
+multiplications ride inside that write.
+
+Validation: default path idtest **bitwise identical** to golden (both
+pre-commit and post-scaffold-removal builds). Derived-on runs show the
+expected f16 rounding divergence class only (char similarity 0.41-0.96,
+all finish reasons matching), needles HIT 200-4000, multi-turn recall
+PASS. Alternating A/B (3 rounds; round 3 co-tenant-contaminated in both
+arms): derived-on wins **pp32k +15-16% consistently** (2212/2207 vs
+1893/1913) and pp2k in both clean rounds (2650/2615 vs 1534*/2489;
+*co-tenant-skewed off arm), decode neutral (tg2k 68-69, tg32k ~49).
+
+State after this batch (route-dev + P18 + derived-on): pp2k ~2630 vs
+gufo 3331 (-21%), pp32k ~2210 vs 2482 (-11%). Remaining gap is no
+longer attention-KV bandwidth; next levers are grouped-expert efficiency
+(20% of 32k) and projection/quantize paths (26%).
+

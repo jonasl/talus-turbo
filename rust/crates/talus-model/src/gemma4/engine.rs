@@ -170,6 +170,37 @@ fn hip_d2d(dst: *mut c_void, src: *const c_void, nbytes: usize) -> Result<()> {
     }
     Ok(())
 }
+/// P19: device-to-device copy enqueued on the engine stream instead of the
+/// blocking `hipMemcpy`.  Same bytes and stream order (all producers and
+/// consumers of KV rows run on this stream), but a prefill chunk's four
+/// store_kv copies no longer stall the host pipeline — the synchronous form
+/// measured 14.5% of instrumented pp32k time in the phase probe.
+fn hip_d2d_on(
+    stream: *mut c_void,
+    dst: *mut c_void,
+    src: *const c_void,
+    nbytes: usize,
+) -> Result<()> {
+    if nbytes == 0 {
+        return Ok(());
+    }
+    let e = unsafe {
+        hip_sys::hipMemcpyAsync(
+            dst,
+            src,
+            nbytes,
+            hip_sys::hipMemcpyDeviceToDevice,
+            stream as hip_sys::hipStream_t,
+        )
+    };
+    if e != hip_sys::hipSuccess {
+        return Err(CoreError::HipError {
+            code: e.0,
+            message: "hipMemcpyAsync D2D".into(),
+        });
+    }
+    Ok(())
+}
 fn hip_d2h(dst: &mut [u8], src: *const c_void) -> Result<()> {
     let e = unsafe {
         hip_sys::hipMemcpy(
@@ -191,6 +222,19 @@ fn hip_d2h(dst: &mut [u8], src: *const c_void) -> Result<()> {
 #[inline]
 fn f32s<'a>(dev: *const c_void, len: usize) -> &'a [f32] {
     unsafe { std::slice::from_raw_parts(dev as *const f32, len) }
+}
+
+/// FNV-1a 64 over the raw bytes a device slice maps to — a bitwise-sensitive
+/// debug fingerprint (the maxabs/head16 dumps miss non-maximal moves).
+#[inline]
+fn dbg_hash(dev: *const c_void, nbytes: usize) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let bytes = unsafe { std::slice::from_raw_parts(dev as *const u8, nbytes) };
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// Bytes for `ncols` column-major Q8_1 blocks of `n_in` elements — exactly
@@ -386,6 +430,16 @@ pub struct Gemma4Engine {
     /// P8: vendored gufo WMMA prefill attention over binary16 KV mirrors
     /// (`TALUS_GEMMA4_PF_ATTN=0` keeps the FP32 `tk_gemma4_attn_prefill`).
     pf_wmma_attn: bool,
+    /// P19: derived keys for global (full-context) layers — prefill attention
+    /// reads only the rotated NEOX dims from a shrunk f16 K cache (the
+    /// unrotated key dims equal the value row; k_norm rides the query).  The
+    /// f32 pools decode reads stay full-width.  Opt-in (`TALUS_GEMMA4_DERIVED_K`):
+    /// the f16 rounding point moves on the unrotated score terms, so it is
+    /// quality-gated like P17, not bitwise.
+    derived_k: bool,
+    /// Rotated NEOX pairs of the global layers (leading nonzero ω entries);
+    /// 0 disables the P19 path even when gated on.
+    global_pairs: usize,
     /// Grouped MoE prefill available (probe at load; `TALUS_GEMMA4_MOE_GROUPED=0` disables).
     moe_grouped: bool,
     /// P4 device-side expert combine (`TALUS_GEMMA4_MOE_COMBINE=0` disables):
@@ -399,6 +453,10 @@ pub struct Gemma4Engine {
     /// is quality-gated, not bitwise; only the f16 grouped combine path is
     /// wired (ids/counts must stay device-resident).
     route_dev: bool,
+    /// P18: router logits through the tuned BLAS SGEMM instead of the scalar
+    /// tiled kernel (`TALUS_GEMMA4_ROUTER_BLAS=0` disables).  Only takes
+    /// effect on the P17 device-routing path, so default bits never move.
+    router_blas: bool,
     /// Grouped MoE (P2): per-layer down slabs with K zero-padded to a multiple
     /// of 256 (`dn_kpad`; empty when `n_ffn_expert` is already aligned).  MMQ
     /// iterates K in 256-wide tiles and gemma4's expert width (704) is not a
@@ -495,6 +553,11 @@ impl Gemma4Engine {
         } else {
             false
         };
+        // P18: BLAS SGEMM for the router logits (rides the route_dev gate; its
+        // own kill switch restores the scalar kernel's bits).
+        let router_blas = std::env::var("TALUS_GEMMA4_ROUTER_BLAS")
+            .map(|v| v != "0")
+            .unwrap_or(true);
         // K-pad the grouped down slabs (see `dn_pad`): one host-side repack at
         // load, 2816×128 rows/layer of `f/32` Q5_1 blocks + zero tail.
         let mut dn_pad: Vec<DevBuf> = Vec::new();
@@ -556,6 +619,37 @@ impl Gemma4Engine {
         if std::env::var_os("TALUS_GEMMA4_PF_ATTN").is_some_and(|v| v == "0") {
             eprintln!("gemma4: WMMA prefill attention disabled by TALUS_GEMMA4_PF_ATTN=0");
         }
+        // Rotated pairs of the global layers (all full layers share the p-RoPE
+        // pattern; the vendored launcher's kGlobal path wants exactly 64).
+        let global_pairs = model
+            .meta
+            .is_full
+            .iter()
+            .zip(model.meta.rope_angles.iter())
+            .find(|(&full, _)| full)
+            .map(|(_, &a)| a)
+            .unwrap_or(0);
+        // P19 derived keys: opt-in (default OFF — the f16 rounding point moves
+        // on the unrotated score terms, so it is quality-gated like P17).  The
+        // pair count must match the vendored kernel's kGlobalPairs constant.
+        let derived_k = std::env::var("TALUS_GEMMA4_DERIVED_K")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+            && pf_wmma_attn
+            && global_pairs == 64
+            && tk.tk_gemma4_kv_mirror_kder.is_some()
+            && tk.tk_gufo_wmma_attn_derived.is_some()
+            && tk.tk_gemma4_head_norm_rope_post.is_some();
+        if std::env::var_os("TALUS_GEMMA4_DERIVED_K").is_some_and(|v| v != "0") {
+            eprintln!(
+                "gemma4: derived keys {} (global_pairs {}, symbols {})",
+                if derived_k { "on" } else { "off" },
+                global_pairs,
+                tk.tk_gemma4_kv_mirror_kder.is_some()
+                    && tk.tk_gufo_wmma_attn_derived.is_some()
+                    && tk.tk_gemma4_head_norm_rope_post.is_some()
+            );
+        }
         let mut eng = Self {
             opts,
             _kb: kb,
@@ -569,9 +663,12 @@ impl Gemma4Engine {
             n_seen: 0,
             host_attn,
             pf_wmma_attn,
+            derived_k,
+            global_pairs,
             moe_grouped,
             moe_combine,
             route_dev,
+            router_blas,
             dn_pad,
             dn_kpad,
             mtp: None,
@@ -1601,6 +1698,44 @@ impl Gemma4Engine {
         })
     }
 
+    /// P19 derived keys: `head_norm_rope` with an extra per-dim post-weight
+    /// applied after rope on the unrotated dims (`d % (head_dim/2) >= pairs`).
+    /// For a global layer's query this folds k_norm in, so prefill attention
+    /// can take those key dims from V instead of a full K cache.
+    fn head_norm_rope_post(
+        &self,
+        x: *mut c_void,
+        w: &DevBuf,
+        rows: usize,
+        head_dim: usize,
+        pos_div: usize,
+        post_w: &DevBuf,
+        pairs: usize,
+    ) -> Result<()> {
+        let omega = self.rope_omega_ptr(head_dim);
+        let eps = self.model.meta.rms_eps;
+        let pos = self.sc.pos.dev as *const i32;
+        self.call(|c, s| unsafe {
+            (self
+                .tk
+                .tk_gemma4_head_norm_rope_post
+                .expect("gemma4 rope_post kernel missing: rebuild libtalus_kernels"))(
+                c,
+                x as *mut f32,
+                w.dev as *const f32,
+                rows as i32,
+                eps,
+                head_dim as i32,
+                omega,
+                pos,
+                pos_div as i32,
+                post_w.dev as *const f32,
+                pairs as i32,
+                s,
+            )
+        })
+    }
+
     /// Weightless per-head RMSNorm (HF `v_norm`, `with_scale=False`): the same
     /// kernel as `head_norm_rope` with null gain, null omega, null positions.
     pub fn head_norm_weightless(&self, x: *mut c_void, rows: usize, head_dim: usize) -> Result<()> {
@@ -1938,32 +2073,70 @@ impl Gemma4Engine {
             let k0 = f32s(k as *const c_void, t * n_kv * hd);
             let str0 = f32s(self.sc.stream.dev as *const c_void, 4).to_vec();
             let str1 = unsafe { f32s(self.sc.stream.dev.add(h * 4) as *const c_void, 4) }.to_vec();
-            eprintln!("gemma4-dbg: il {il} PRE-ATTN q nan {} maxabs {:.4?} | k nan {} | stream0 {str0:?} stream1 {str1:?}",
+            eprintln!("gemma4-dbg: il {il} PRE-ATTN q nan {} maxabs {:.4?} | k nan {} | stream0 {str0:?} stream1 {str1:?} hq {:016x}",
                     q0.iter().filter(|v| v.is_nan()).count(),
                     q0.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).fold(0f32, |a, v| a.max(v)),
-                    k0.iter().filter(|v| v.is_nan()).count());
+                    k0.iter().filter(|v| v.is_nan()).count(),
+                    dbg_hash(q as *const c_void, t * 16 * hd * 4));
         }
         // Fused per-head RMSNorm + NEOX RoPE (pos_dev[row / pos_div]).
+        // P19: on derived-key global layers the QUERY carries k_norm on the
+        // unrotated dims (post-rope multiply), so prefill attention can read
+        // the shrunk rotated-dims K cache and take those key dims from V.
+        let derived = self.derived_k
+            && full
+            && hd == 512
+            && self.global_pairs > 0
+            && self.global_pairs * 2 <= hd
+            // t <= K_MMVQ_MAX takes the FP32 decode-attention path, which dots
+            // the FULL K pool against the query — a folded query there scores
+            // wrong.  Those forwards (decode / MTP verify / ragged chunk tail)
+            // must keep the unfolded q and the full-width mirror.
+            && t > K_MMVQ_MAX;
         if full {
             // HF binds value_states = key_states BEFORE k_norm/rope: the value
             // row of a global layer is the raw k_proj output, weightless-
             // normed later.  Stage it now, before K is overwritten in place.
-            hip_d2d(self.sc.v.dev, k, t * n_kv * hd * 4)?;
+            hip_d2d_on(self.stream, self.sc.v.dev, k, t * n_kv * hd * 4)?;
         }
-        self.head_norm_rope(
-            q,
-            unsafe { &(*layer).attn_q_norm },
-            t * Q_HEADS,
-            hd,
-            Q_HEADS,
-        )?;
+        if derived {
+            let kn = unsafe { &(*layer).attn_k_norm };
+            self.head_norm_rope_post(
+                q,
+                unsafe { &(*layer).attn_q_norm },
+                t * Q_HEADS,
+                hd,
+                Q_HEADS,
+                kn,
+                self.global_pairs,
+            )?;
+        } else {
+            self.head_norm_rope(
+                q,
+                unsafe { &(*layer).attn_q_norm },
+                t * Q_HEADS,
+                hd,
+                Q_HEADS,
+            )?;
+        }
         self.head_norm_rope(k, unsafe { &(*layer).attn_k_norm }, t * n_kv, hd, n_kv)?;
         // HF v_norm: weightless per-head RMSNorm on the value row (SWA: the
         // v_proj output; global: the staged raw K), pre-store.
         self.head_norm_weightless(self.sc.v.dev, t * n_kv, hd)?;
 
         // Store K (global: the rope'd K row *is* V) and V (SWA only).
+        if ph_probe {
+            unsafe { hip_sys::hipDeviceSynchronize() }; // drain so kvst sees only the copies
+        }
+        let t_st0 = std::time::Instant::now();
         let (p0, _wrapped) = self.store_kv(il, k, self.sc.v.dev, t)?;
+        if ph_probe {
+            unsafe { hip_sys::hipDeviceSynchronize() };
+            eprintln!(
+                "gemma4-phase il {il} t {t} kvst {:.3}",
+                t_st0.elapsed().as_secs_f64() * 1e3
+            );
+        }
 
         // Attention → `o`.
         let o = self.sc.o.dev;
@@ -1984,7 +2157,7 @@ impl Gemma4Engine {
             let qn = f32s(q as *const c_void, t * 16 * hd);
             let kn = f32s(k as *const c_void, t * n_kv * hd);
             eprintln!(
-                "gemma4-dbg: il {il} POST-NORMROPE q nan {} maxabs {:.4?} | k nan {} maxabs {:.4?}",
+                "gemma4-dbg: il {il} POST-NORMROPE q nan {} maxabs {:.4?} | k nan {} maxabs {:.4?} hq {:016x} hk {:016x} hkn {:016x}",
                 qn.iter().filter(|v| v.is_nan()).count(),
                 qn.iter()
                     .filter(|v| !v.is_nan())
@@ -1994,7 +2167,13 @@ impl Gemma4Engine {
                 kn.iter()
                     .filter(|v| !v.is_nan())
                     .map(|v| v.abs())
-                    .fold(0f32, |a, v| a.max(v))
+                    .fold(0f32, |a, v| a.max(v)),
+                dbg_hash(q as *const c_void, t * 16 * hd * 4),
+                dbg_hash(k as *const c_void, t * n_kv * hd * 4),
+                dbg_hash(
+                    unsafe { &(*layer).attn_k_norm }.dev as *const c_void,
+                    hd * 4
+                )
             );
         }
         if ph_probe {
@@ -2055,6 +2234,7 @@ impl Gemma4Engine {
             if cnt > 0 {
                 let row_floats = (n_kv * hd) as i32;
                 let ring_rows = if full { 0 } else { self.pools[il].rows as i32 };
+                let t_mir0 = std::time::Instant::now();
                 self.call(|c, s| unsafe {
                     (self
                         .tk
@@ -2072,30 +2252,94 @@ impl Gemma4Engine {
                         s,
                     )
                 })?;
+                if ph_probe {
+                    unsafe { hip_sys::hipDeviceSynchronize() };
+                    eprintln!(
+                        "gemma4-phase il {il} t {t} mirror {:.3}",
+                        t_mir0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+                if std::env::var_os("TALUS_GEMMA4_DEBUG").is_some() && il == 5 {
+                    let rb2 = (n_kv * hd) * 2;
+                    unsafe {
+                        hip_sys::hipDeviceSynchronize();
+                        eprintln!(
+                            "gemma4-dbg: il 5 MIRROR mir0 {mir0} cnt {cnt} hk16 {:016x} hv16 {:016x}",
+                            dbg_hash((k16p as *const u8).add(mir0 as usize * rb2) as *const c_void, (cnt as usize) * rb2),
+                            dbg_hash((v16p as *const u8).add(mir0 as usize * rb2) as *const c_void, (cnt as usize) * rb2)
+                        );
+                    }
+                }
+                if derived {
+                    // rotated-dims layout ([slot][n_kv][2*pairs]); attention
+                    // reads nothing outside that extent, so the full-width K
+                    // halves the mirror just wrote are dead bytes.
+                    let ring_rows = if full { 0 } else { self.pools[il].rows as i32 };
+                    self.call(|c, s| unsafe {
+                        (self
+                            .tk
+                            .tk_gemma4_kv_mirror_kder
+                            .expect("gemma4 kder mirror missing: rebuild libtalus_kernels"))(
+                            c,
+                            kp as *const f32,
+                            k16p,
+                            mir0 as i64,
+                            cnt as i64,
+                            ring_rows,
+                            n_kv as i32,
+                            hd as i32,
+                            self.global_pairs as i32,
+                            s,
+                        )
+                    })?;
+                }
             }
             self.pools[il].mirror_upto = self.pools[il].stored;
             let first_position = (filled - t) as i32;
             let ring = if full { 0 } else { self.pools[il].rows as i32 };
-            self.call(|c, s| unsafe {
-                (self
-                    .tk
-                    .tk_gufo_wmma_attn
-                    .expect("gemma4 wmma attn kernel missing: rebuild libtalus_kernels"))(
-                    c,
-                    q as *const f32,
-                    k16p,
-                    v16p,
-                    o as *mut f32,
-                    t as i32,
-                    Q_HEADS as i32,
-                    n_kv as i32,
-                    hd as i32,
-                    first_position,
-                    window,
-                    ring,
-                    s,
-                )
-            })?;
+            if derived {
+                // P19: prefill attention over the shrunk rotated-dims K cache;
+                self.call(|c, s| unsafe {
+                    (self
+                        .tk
+                        .tk_gufo_wmma_attn_derived
+                        .expect("gemma4 derived attn missing: rebuild libtalus_kernels"))(
+                        c,
+                        q as *const f32,
+                        k16p,
+                        v16p,
+                        o as *mut f32,
+                        t as i32,
+                        Q_HEADS as i32,
+                        n_kv as i32,
+                        hd as i32,
+                        first_position,
+                        self.global_pairs as i32,
+                        s,
+                    )
+                })?;
+            } else {
+                self.call(|c, s| unsafe {
+                    (self
+                        .tk
+                        .tk_gufo_wmma_attn
+                        .expect("gemma4 wmma attn kernel missing: rebuild libtalus_kernels"))(
+                        c,
+                        q as *const f32,
+                        k16p,
+                        v16p,
+                        o as *mut f32,
+                        t as i32,
+                        Q_HEADS as i32,
+                        n_kv as i32,
+                        hd as i32,
+                        first_position,
+                        window,
+                        ring,
+                        s,
+                    )
+                })?;
+            }
         } else {
             self.call(|c, s| unsafe {
                 (self
@@ -2134,13 +2378,14 @@ impl Gemma4Engine {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let on = f32s(o as *const c_void, t * 16 * hd);
             eprintln!(
-                "gemma4-dbg: il {il} POST-ATTN o nan {} maxabs {:.4?} head16 {:?}",
+                "gemma4-dbg: il {il} POST-ATTN o nan {} maxabs {:.4?} head16 {:?} ho {:016x}",
                 on.iter().filter(|v| v.is_nan()).count(),
                 on.iter()
                     .filter(|v| !v.is_nan())
                     .map(|v| v.abs())
                     .fold(0f32, |a, v| a.max(v)),
-                &on[..on.len().min(8)]
+                &on[..on.len().min(8)],
+                dbg_hash(o as *const c_void, t * 16 * hd * 4)
             );
         }
         // O-projection and γ-folded residual add.
@@ -2162,12 +2407,17 @@ impl Gemma4Engine {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let an = f32s(self.sc.aux.dev as *const c_void, t * h);
             eprintln!(
-                "gemma4-dbg: il {il} POST-O-PROJ aux nan {} maxabs {:.4?}",
+                "gemma4-dbg: il {il} POST-O-PROJ aux nan {} maxabs {:.4?} ha {:016x} hx {:016x}",
                 an.iter().filter(|v| v.is_nan()).count(),
                 an.iter()
                     .filter(|v| !v.is_nan())
                     .map(|v| v.abs())
-                    .fold(0f32, |a, v| a.max(v))
+                    .fold(0f32, |a, v| a.max(v)),
+                dbg_hash(self.sc.aux.dev as *const c_void, t * h * 4),
+                dbg_hash(
+                    self.sc.xh.dev as *const c_void,
+                    t * meta.n_q(il) * 2 // f16 bytes exactly as narrow wrote them
+                )
             );
         }
         if t == 1 {
@@ -2263,6 +2513,7 @@ impl Gemma4Engine {
         let seg1 = (rows - p0).min(t);
         let kd = self.pools[il].k.dev as *mut u8;
         let vd = self.pools[il].v.as_ref().expect("v pool").dev as *mut u8;
+        let s = self.stream;
         unsafe {
             // Segment 1 lands at the write cursor `p0`; only the wrapped
             // remainder (segment 2) wraps to physical row 0.  Both segments
@@ -2271,15 +2522,25 @@ impl Gemma4Engine {
             // kernels map logical position L to physical row L % rows (see
             // `host_attn`'s `l = total-1-((total+rows-1-r) % rows)`), so all
             // decode-step KV was effectively lost.
-            hip_d2d(kd.add(p0 * row_bytes).cast(), k.cast(), seg1 * row_bytes)?;
+            hip_d2d_on(s, kd.add(p0 * row_bytes).cast(), k.cast(), seg1 * row_bytes)?;
             if !vd.is_null() {
-                hip_d2d(vd.add(p0 * row_bytes).cast(), v.cast(), seg1 * row_bytes)?;
+                hip_d2d_on(s, vd.add(p0 * row_bytes).cast(), v.cast(), seg1 * row_bytes)?;
             }
             if t > seg1 {
                 let seg2 = t - seg1;
-                hip_d2d(kd.cast(), k.add(seg1 * row_bytes).cast(), seg2 * row_bytes)?;
+                hip_d2d_on(
+                    s,
+                    kd.cast(),
+                    k.add(seg1 * row_bytes).cast(),
+                    seg2 * row_bytes,
+                )?;
                 if !vd.is_null() {
-                    hip_d2d(vd.cast(), v.add(seg1 * row_bytes).cast(), seg2 * row_bytes)?;
+                    hip_d2d_on(
+                        s,
+                        vd.cast(),
+                        v.add(seg1 * row_bytes).cast(),
+                        seg2 * row_bytes,
+                    )?;
                 }
             }
         }
@@ -2382,33 +2643,6 @@ impl Gemma4Engine {
         let rp = unsafe { (*layer).router.dev } as *const f32;
         let ne = meta.n_experts;
         let ne_i = ne as i32;
-        if t <= 8 {
-            self.call(|c, s| unsafe {
-                (self.tk.tk_f32_matvec_rows_n)(
-                    c,
-                    rp,
-                    rn as *const f32,
-                    rl as *mut f32,
-                    h as i32,
-                    ne_i,
-                    t as i32,
-                    s,
-                )
-            })?;
-        } else {
-            self.call(|c, s| unsafe {
-                (self.tk.tk_f32_matmul)(
-                    c,
-                    rp,
-                    rn as *const f32,
-                    rl as *mut f32,
-                    h as i32,
-                    ne_i,
-                    t as i32,
-                    s,
-                )
-            })?;
-        }
         // P17: device-side routing when the f16 grouped combine path consumes
         // ids/weights.  The kernel mirrors gufo's TopKRow (wave argmax rounds,
         // lower-id tie-break, softmax over the chosen logits) and folds each
@@ -2434,6 +2668,53 @@ impl Gemma4Engine {
             && std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_none()
             && std::env::var_os("TALUS_GEMMA4_EO_DUMP").is_none()
             && std::env::var_os("TALUS_GEMMA4_PF_XCHECK").is_none();
+        if t <= 8 {
+            self.call(|c, s| unsafe {
+                (self.tk.tk_f32_matvec_rows_n)(
+                    c,
+                    rp,
+                    rn as *const f32,
+                    rl as *mut f32,
+                    h as i32,
+                    ne_i,
+                    t as i32,
+                    s,
+                )
+            })?;
+        } else if route_dev_on && self.router_blas && self.tk.tk_f32_sgemm.is_some() {
+            // P18: the tuned BLAS SGEMM for the router logits.  The scalar tiled
+            // kernel is grid-starved at this shape (N=128 → a 2×16-block grid on
+            // 40 CUs, ~0.7 TFLOPS); gufo runs the same product through hipBLAS
+            // SGEMM at ~3.8 TFLOPS.  Reduction order differs from the scalar
+            // kernel (last-bit logits may move), so it rides the P17 opt-in gate
+            // with its own kill switch TALUS_GEMMA4_ROUTER_BLAS=0.
+            let sgemm = self.tk.tk_f32_sgemm.expect("checked above");
+            self.call(|c, s| unsafe {
+                sgemm(
+                    c,
+                    rp,
+                    rn as *const f32,
+                    rl as *mut f32,
+                    h as i32,
+                    ne_i,
+                    t as i32,
+                    s,
+                )
+            })?;
+        } else {
+            self.call(|c, s| unsafe {
+                (self.tk.tk_f32_matmul)(
+                    c,
+                    rp,
+                    rn as *const f32,
+                    rl as *mut f32,
+                    h as i32,
+                    ne_i,
+                    t as i32,
+                    s,
+                )
+            })?;
+        }
         let rt_t0 = std::time::Instant::now();
         if route_dev_on {
             // Stream-ordered zero of the count accumulator: a default-stream

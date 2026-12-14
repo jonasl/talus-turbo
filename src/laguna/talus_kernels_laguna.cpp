@@ -147,6 +147,23 @@ tk_status tk_f32_matmul(tk_ctx* ctx, const float* w, const float* x, float* y, i
     return tk_f32_matmul_v(ctx, w, x, y, n_in, n_out, n_tok, stream, -1);
 }
 
+tk_status tk_f32_sgemm(tk_ctx* ctx, const float* w, const float* x, float* y, int32_t n_in, int32_t n_out, int32_t n_tok,
+                       tk_stream stream) TK_NOEXCEPT {
+    (void) ctx;
+    if (!w || !x || !y) {
+        return TK_ERR_NULL_PTR;
+    }
+    if (n_in <= 0 || n_out <= 0 || n_tok <= 0) {
+        return TK_ERR_INVALID_ARG;
+    }
+    try {
+        const int rc = strata::laguna::f32_sgemm(w, x, y, n_in, n_out, n_tok, stream);
+        return rc == 0 ? TK_OK : TK_ERR_HIPBLAS;
+    } catch (...) {
+        return TK_ERR_EXCEPTION;
+    }
+}
+
 /* ==========================================================================
  * 2. Elementwise, Gating, Position & MoE Combine Kernels
  * ========================================================================== */

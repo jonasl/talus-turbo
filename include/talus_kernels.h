@@ -415,6 +415,15 @@ tk_status tk_f32_matvec_rows_n(
 /** w3 rust-port S7: with the host's plan (kind * 1000 + stream mode * 10 + config: 1 few-row family, 2 v2, 3 base), checked for one release. */
 tk_status tk_f32_matmul_v(tk_ctx* ctx, const float* w, const float* x, float* y, int32_t n_in, int32_t n_out, int32_t n_tok,
                           tk_stream stream, int32_t plan) TK_NOEXCEPT;
+
+/**
+ * The same product through the tuned BLAS SGEMM (persistent handle, stream set per call):
+ * for prefill widths where the scalar tiled kernels are grid-starved (skinny N).  The
+ * reduction order differs from `tk_f32_matmul`, so last-bit logits may move — callers gate
+ * it on their own quality contract.  [CAPTURABLE] same device-pointer contract.
+ */
+tk_status tk_f32_sgemm(tk_ctx* ctx, const float* w, const float* x, float* y, int32_t n_in, int32_t n_out, int32_t n_tok,
+                       tk_stream stream) TK_NOEXCEPT;
 tk_status tk_f32_matmul(
     tk_ctx* ctx,
     const float* w,
@@ -950,6 +959,27 @@ tk_status tk_gemma4_head_norm_rope(
     const float* omega,
     const int32_t* pos_dev,
     int32_t pos_div,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
+ * P19 derived keys: `tk_gemma4_head_norm_rope` plus a per-dim post-weight
+ * applied AFTER the rope epilogue on the unrotated dims (`d % (head_dim/2) >=
+ * pairs`).  For a global layer's query this folds k_norm in, so prefill
+ * attention can read the shrunk rotated-dims K cache (tk_gemma4_kv_mirror_kder
+ * + tk_gufo_wmma_attn_derived) and take the other key dims from V.
+ */
+tk_status tk_gemma4_head_norm_rope_post(
+    tk_ctx* ctx,
+    float* x,
+    const float* w,
+    int32_t rows,
+    float eps,
+    int32_t head_dim,
+    const float* omega,
+    const int32_t* pos_dev,
+    int32_t pos_div,
+    const float* post_w,
+    int32_t pairs,
     tk_stream stream) TK_NOEXCEPT;
 
 /**
@@ -3285,6 +3315,27 @@ tk_status tk_gufo_wmma_attn(tk_ctx* ctx, const float* q, const void* k_cache, co
 tk_status tk_gemma4_kv_mirror(tk_ctx* ctx, const float* k_src, const float* v_src, void* k_dst, void* v_dst,
                               int64_t log_start, int64_t count, int32_t ring_rows, int32_t row_floats,
                               tk_stream stream) TK_NOEXCEPT;
+
+/**
+ * P19 derived keys: mirror only the ROTATED dims of a global layer's K pool
+ * into the shrunk cache `[slot][n_kv][2 * rope_pairs]` that
+ * tk_gufo_wmma_attn_derived reads (first `pairs` from dims [0, pairs), next
+ * `pairs` from [head_dim/2, +pairs)); same slot mapping as tk_gemma4_kv_mirror.
+ */
+tk_status tk_gemma4_kv_mirror_kder(tk_ctx* ctx, const float* k_src, void* k_dst, int64_t log_start, int64_t count,
+                                   int32_t ring_rows, int32_t n_kv, int32_t head_dim, int32_t pairs,
+                                   tk_stream stream) TK_NOEXCEPT;
+
+/**
+ * P19 derived keys: tk_gufo_wmma_attn over a rotated-dims-only K cache
+ * (`rope_pairs` per KV head; full-context only — window/ring are 0).  The
+ * unrotated key dims come from the V cache with k_norm folded into the query
+ * (tk_gemma4_head_norm_rope_post), so scores match full-K attention modulo
+ * the f16 rounding point — callers gate it on their quality contract.
+ */
+tk_status tk_gufo_wmma_attn_derived(tk_ctx* ctx, const float* q, const void* k_cache, const void* v_cache,
+                                    float* out, int32_t rows, int32_t heads, int32_t kv_heads, int32_t head_dim,
+                                    int32_t first_position, int32_t rope_pairs, tk_stream stream) TK_NOEXCEPT;
 
 /**
  * Gemma 4 device-side MoE routing (`strata::kernels::gemma4_route_topk`):

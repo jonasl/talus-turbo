@@ -2189,6 +2189,33 @@ tk_status tk_gemma4_kv_mirror(tk_ctx*         ctx,
     TK_TRY_END(ctx)
 }
 
+tk_status tk_gemma4_kv_mirror_kder(tk_ctx*    ctx,
+                                   const float* k_src,
+                                   void*        k_dst,
+                                   int64_t      log_start,
+                                   int64_t      count,
+                                   int32_t      ring_rows,
+                                   int32_t      n_kv,
+                                   int32_t      head_dim,
+                                   int32_t      pairs,
+                                   tk_stream    stream) TK_NOEXCEPT {
+    if (count <= 0) {
+        return TK_OK;  // nothing to mirror
+    }
+    if (k_src == nullptr || k_dst == nullptr || log_start < 0 || ring_rows < 0 || n_kv <= 0 || head_dim <= 0 ||
+        pairs <= 0 || pairs * 2 > head_dim) {
+        return tk_null_err(ctx, "tk_gemma4_kv_mirror_kder: null pointer or invalid dimensions");
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_kv_mirror_kder: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_kv_mirror_kder(k_src, k_dst, log_start, count, ring_rows, n_kv, head_dim, pairs,
+                                           tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
 tk_status tk_gemma4_route_topk(tk_ctx*      ctx,
                                const float* logits,
                                const float* down_scale,
@@ -2244,6 +2271,39 @@ tk_status tk_gemma4_head_norm_rope(
     TK_TRY_BEGIN
     strata::kernels::gemma4_head_norm_rope(x, w, rows, eps, head_dim, omega, pos_dev, pos_div,
                                            tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
+tk_status tk_gemma4_head_norm_rope_post(
+    tk_ctx*        ctx,
+    float*         x,
+    const float*   w,
+    int32_t        rows,
+    float          eps,
+    int32_t        head_dim,
+    const float*   omega,
+    const int32_t* pos_dev,
+    int32_t        pos_div,
+    const float*   post_w,   // P19: per-dim weight applied after rope on unrotated dims
+    int32_t        pairs,    // rotated NEOX pairs; the rest carry `post_w`
+    tk_stream      stream) TK_NOEXCEPT {
+    if (ctx == nullptr || x == nullptr || post_w == nullptr) {
+        return tk_null_err(ctx, "tk_gemma4_head_norm_rope_post: null pointer argument");
+    }
+    if ((omega == nullptr) != (pos_dev == nullptr)) {
+        return tk_arg_err(ctx, "tk_gemma4_head_norm_rope_post: omega and pos_dev must be null together");
+    }
+    if (rows <= 0 || head_dim < 64 || head_dim > 512 || (head_dim & 1) != 0 || pos_div < 0 || pairs <= 0 ||
+        pairs * 2 > head_dim) {
+        return tk_arg_err(ctx, "tk_gemma4_head_norm_rope_post: invalid dimensions");
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_head_norm_rope_post: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_head_norm_rope_post(x, w, rows, eps, head_dim, omega, pos_dev, pos_div, post_w, pairs,
+                                                tk_effective_stream(stream));
     return TK_OK;
     TK_TRY_END(ctx)
 }

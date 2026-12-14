@@ -179,4 +179,44 @@ tk_status tk_gufo_wmma_attn(tk_ctx* ctx, const float* q, const void* k_cache, co
     TK_TRY_END(ctx)
 }
 
+/// P19 derived keys (global layers): the K cache holds only each head's rotated
+/// dims — `[slot][kv_heads][2 * rope_pairs]`, first `rope_pairs` from dims
+/// [0, pairs), next from [head_dim/2, +pairs) (tk_gemma4_kv_mirror_kder) — and
+/// the unrotated key dims come from the V cache with k_norm folded into the
+/// query (tk_gemma4_head_norm_rope_post).  Full-context only: window/ring must
+/// be 0 for the launcher's kGlobal fast path.
+tk_status tk_gufo_wmma_attn_derived(tk_ctx* ctx, const float* q, const void* k_cache, const void* v_cache,
+                                    float* out, int32_t rows, int32_t heads, int32_t kv_heads, int32_t head_dim,
+                                    int32_t first_position, int32_t rope_pairs, tk_stream stream) TK_NOEXCEPT {
+    if (q == nullptr || k_cache == nullptr || v_cache == nullptr || out == nullptr || rows <= 0 || heads <= 0 ||
+        kv_heads <= 0 || head_dim <= 0 || first_position < 0 || rope_pairs <= 0 || rope_pairs * 2 > head_dim) {
+        return tk_null_err(ctx, "tk_gufo_wmma_attn_derived: null pointer or invalid dimensions");
+    }
+    TK_TRY_BEGIN
+    gufo::models::gemma4::rocm::AttentionArgs a{};
+    a.q = q;
+    a.k_cache = reinterpret_cast<const std::uint16_t*>(k_cache);
+    a.v_cache = reinterpret_cast<const std::uint16_t*>(v_cache);
+    a.out = out;
+    a.partials = nullptr;
+    a.rows = static_cast<std::uint32_t>(rows);
+    a.heads = static_cast<std::uint32_t>(heads);
+    a.kv_heads = static_cast<std::uint32_t>(kv_heads);
+    a.head_dim = static_cast<std::uint32_t>(head_dim);
+    a.first_position = static_cast<std::uint32_t>(first_position);
+    a.shared_position = false;
+    a.key_limit = std::numeric_limits<std::uint32_t>::max();
+    a.window = 0;
+    a.ring = 0;
+    a.rope_pairs = static_cast<std::uint32_t>(rope_pairs);
+    a.key_ends = nullptr;
+    a.out_half = nullptr;
+    a.siblings = 1;
+    a.spare_key = static_cast<std::uint32_t>(first_position) + static_cast<std::uint32_t>(rows) - 1;
+    const bool ok = gufo::models::gemma4::rocm::LaunchWmmaPrefillAttention(
+        a, static_cast<hipStream_t>(tk_effective_stream(stream)));
+    return ok ? TK_OK : tk_arg_err(ctx, "tk_gufo_wmma_attn_derived: launcher rejected the geometry");
+    TK_TRY_END(ctx)
+}
+
 }  // extern "C"

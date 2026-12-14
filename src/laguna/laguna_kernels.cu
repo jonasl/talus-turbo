@@ -6,6 +6,7 @@
 #include "strata/kernels/rowpad.hpp"
 
 #include <cuda_runtime.h>
+#include <cublas_v2.h>   // f32_sgemm: the tuned BLAS product for grid-starved skinny-N shapes
 
 #include <cmath>
 #include <cstdint>
@@ -725,6 +726,25 @@ void f32_matmul(const float* w, const float* x, float* y, int n_in, int n_out, i
     f32_matmul_kernel<<<dim3((n_out + 63) / 64, (n_tok + 63) / 64), 256, 0, (cudaStream_t) stream>>>(w, x, y, n_in,
                                                                                                     n_out, n_tok);
     check_launch("f32_matmul");
+}
+
+// The tuned BLAS SGEMM for the same product: at prefill widths the scalar tiled kernels
+// are grid-starved (the router's N=128 gives a 2x16-block grid on 40 CUs), and cuBLAS/rocBLAS
+// picks kernels an order of magnitude faster.  w is [n_out][n_in] row-major, x [n_tok][n_in],
+// y [n_tok][n_out]; the column-major identity is Y' = op_T(w') · x' with m=n_out, n=n_tok,
+// k=n_in.  Reduction order differs from f32_matmul_kernel (last-bit logits may move), so
+// callers gate this on their own quality contract — nothing bitwise calls it.
+int f32_sgemm(const float* w, const float* x, float* y, int n_in, int n_out, int n_tok, void* stream) {
+    static cublasHandle_t h = [] {
+        cublasHandle_t hh = nullptr;
+        return cublasCreate(&hh) == CUBLAS_STATUS_SUCCESS ? hh : nullptr;
+    }();
+    if (h == nullptr) return 1;
+    if (cublasSetStream(h, (cudaStream_t) stream) != CUBLAS_STATUS_SUCCESS) return 2;
+    const float alpha = 1.0f, beta = 0.0f;
+    const cublasStatus_t s =
+        cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, n_tok, n_in, &alpha, w, n_in, x, n_in, &beta, y, n_out);
+    return s == CUBLAS_STATUS_SUCCESS ? 0 : (int) s;
 }
 
 void silu_mul(float* g, const float* u, int64_t n, void* stream) {
