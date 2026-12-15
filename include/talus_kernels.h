@@ -587,6 +587,22 @@ tk_status tk_rms_norm_to(
     tk_stream stream) TK_NOEXCEPT;
 
 /**
+ * P24: `tk_rms_norm_to` with an optional binary16 side store (`dst_h`, may be
+ * null — receives the RN-even f16 of `dst`) and an optional null weight (gain
+ * 1).  [CAPTURABLE] same conventions as `tk_rms_norm_to`.
+ */
+tk_status tk_rms_norm_to_half(
+    tk_ctx* ctx,
+    float* dst,
+    void* dst_h,
+    const float* src,
+    const float* w,
+    int32_t rows,
+    int32_t cols,
+    float eps,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
  * Per-head RMSNorm (`w[128]`, shared across heads) followed by in-place NEOX RoPE on the first
  * `n_rot` dims of each 128-dim head row (`strata::laguna::head_norm_rope`).
  * `pos_dev[row / pos_div]` supplies the token position (`pos_div == 0` uses `pos_dev[0]` for all rows).

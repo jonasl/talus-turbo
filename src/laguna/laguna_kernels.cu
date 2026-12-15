@@ -988,6 +988,41 @@ __global__ void __launch_bounds__(1024) rms_norm_to_kernel(float* __restrict__ d
     for (int i = threadIdx.x; i < cols; i += blockDim.x) yd[i] = xs[i] * scale * w[i];
 }
 
+// P24: rms_norm_to_kernel with an optional binary16 side store and an
+// optional null weight (gain 1).  dst_h[i] holds the RN-even f16 of dst[i]
+// (strata::kernels::f16_from_f32 — identical bits to a separate narrowing).
+__global__ void __launch_bounds__(1024) rms_norm_to_half_kernel(float* __restrict__ dst,
+                                                                unsigned short* __restrict__ dst_h,
+                                                                const float* __restrict__ src,
+                                                                const float* __restrict__ w, int cols, float eps) {
+    __shared__ float red[32];
+    const float* xs = src + (size_t) blockIdx.x * cols;
+    float* yd = dst + (size_t) blockIdx.x * cols;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) ss += xs[i] * xs[i];
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o, 32);
+    if (threadIdx.x % 32 == 0) red[threadIdx.x / 32] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float t = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : 0.0f;
+        for (int o = 16; o > 0; o >>= 1) t += __shfl_xor(t, o, 32);
+        if (threadIdx.x == 0) red[0] = t;
+    }
+    __syncthreads();
+    const float scale = rsqrtf(red[0] / (float) cols + eps);
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        const float y = xs[i] * scale * (w != nullptr ? w[i] : 1.0f);
+        yd[i] = y;
+        // Hardware cvt, NOT strata::kernels::f16_from_f32: the fused store must
+        // reproduce tk_gufo_narrow's bits exactly (the software converter is
+        // numpy-exact for subnormals where the cvt may flush — that 1-ulp class
+        // of difference moved pp2k generation at identical config, 2026-12-15).
+        if (dst_h != nullptr) {
+            *reinterpret_cast<__half*>(dst_h + (size_t) blockIdx.x * cols + i) = __half(y);
+        }
+    }
+}
+
 // y[o] = w[o] . x in f32, one warp per row, float4 loads (n_in % 128 == 0)
 __global__ void __launch_bounds__(256) f32_matvec_warp_kernel(const float* __restrict__ w, const float* __restrict__ x,
                                                               float* __restrict__ y, int n_in, int n_out) {
@@ -1015,6 +1050,12 @@ void head_norm_rope(float* x, const float* w, int rows, float eps, int n_rot, co
 void rms_norm_to(float* dst, const float* src, const float* w, int rows, int cols, float eps, void* stream) {
     rms_norm_to_kernel<<<rows, 1024, 0, (cudaStream_t) stream>>>(dst, src, w, cols, eps);
     check_launch("rms_norm_to");
+}
+
+void rms_norm_to_half(float* dst, unsigned short* dst_h, const float* src, const float* w,
+                      int rows, int cols, float eps, void* stream) {
+    rms_norm_to_half_kernel<<<rows, 1024, 0, (cudaStream_t) stream>>>(dst, dst_h, src, w, cols, eps);
+    check_launch("rms_norm_to_half");
 }
 
 void f32_matvec_fast(const float* w, const float* x, float* y, int n_in, int n_out, void* stream) {

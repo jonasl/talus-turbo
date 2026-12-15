@@ -586,6 +586,32 @@ tk_status tk_rms_norm_to(
     });
 }
 
+tk_status tk_rms_norm_to_half(
+    tk_ctx* ctx,
+    float* dst,
+    void* dst_h,
+    const float* src,
+    const float* w,
+    int32_t rows,
+    int32_t cols,
+    float eps,
+    tk_stream stream) TK_NOEXCEPT {
+    (void) ctx;
+    // P24: rms_norm_to with an optional binary16 side store and an optional
+    // null weight (gain 1).  dst_h receives the RN-even f16 of dst — the same
+    // bits a separate narrowing would write, one launch fewer.
+    if (!dst || !src) {
+        return TK_ERR_NULL_PTR;
+    }
+    if (rows <= 0 || cols <= 0) {
+        return TK_ERR_INVALID_ARG;
+    }
+    return invoke_noexcept([&] {
+        strata::laguna::rms_norm_to_half(dst, static_cast<unsigned short*>(dst_h), src, w, rows,
+                                         cols, eps, stream);
+    });
+}
+
 tk_status tk_add_norm_quant(
     tk_ctx* ctx,
     float* x,

@@ -3527,3 +3527,70 @@ Battery re-passed at the flip (repeat/needles/divergence).
   gap at identical shapes, below the granularity of any remaining config
   knob; per-op attribution needs a kernel profiler, which returns empty
   traces on this vGPU (documented dead end).
+
+## P24 — kernel-attribution-driven prefill fusions (2026-12-14/15)
+
+The "rocprofv3 returns empty traces" note in the P23 lever sweep was a
+tooling-path failure, not a dead end: launch-wrap (`rocprofv3 -- ...` with the
+mandatory `--` separator; attach mode fails on this vGPU, and rocprofv3
+clobbers the child's LD_LIBRARY_PATH so nix-bash wrappers must be replaced by
+the real ELF) yields full kernel traces for both engines.  Per-prefill-window
+attribution (`/tmp/opencode/kernel_attrib2.sh` + `attrib_parse2.py`) replaced
+the "~10-15% kernel-efficiency gap, below config-knob granularity" guess with
+a concrete launch census (pp2k window, GPU ms): we lost on dense GEMM call
+COUNT (205 vs gufo's 120 — same vendored kernels, different structure), plus
+~500 unfused elementwise launches (rope 90x/41ms, narrow 150x/33ms, norms
+150x/58ms, d2d copies 98x/24ms, axpy+gelu 90x/25ms).  We already won routed
+experts (-27%), attention WMMA (-66%) and MoE finish (-70%).
+
+**P24a — fused [gate | up] GEMM + GeGLU epilogue (`DenseF16GeGluGemm`).**
+The vendored launcher already exported it; our glue never wired it.  Now:
+`sh_gate_up` concatenated slab built at load (weights.rs, ~2 MiB/layer),
+`tk_gufo_dense_ge_glu` pass-through, engine branch replaces gate GEMM + up
+GEMM + gelu_mul + re-narrowing with ONE launch writing binary16 GeGLU rows
+straight into the down projection's input.  The epilogue rounds as Gemma's
+separate GeGLU pass but its operand order differs from our standalone kernel,
+so it shipped opt-in first: 2-cycle cold-probe A/B (N=9, prefix-cont off)
+**663.5 vs 679.4 ms median, non-overlapping (-2.3%)**; greedy outputs identical
+on short/code/needle, coherent rewording on pp2k; battery PASS both modes;
+suite `talus_p24g`: pp2k 677.5 -> **654.4**, pp32k 12489.8 -> **12217.8
+(flip vs gufo 12230.5)**, edit 961.6 (win kept), chat/code/c_warm unchanged.
+Default ON since; `TALUS_GEMMA4_GEGLU=0` restores the split chain bitwise.
+
+**Dense-plan lever re-closed:** with geglu in place, `TALUS_DENSE_PLAN=auto`
+(gufo's per-shape selection) is 7% WORSE than our kStagedRowGroups8 default
+(710 vs 663 ms medians, both cycles) — the old glue comment still holds;
+no change.
+
+**P24b — norm f16 side-store fusion.**  `tk_rms_norm_to_half`: rms_norm_to
+with an optional binary16 side store and an optional null weight.  Two call
+sites fold their narrowing launch into the norm on the dense path (attn-norm,
+ffn-norm).  Verified bitwise: capture identical to the geglu-only build on
+all four prompts under identical config, same-build reruns deterministic.
+Cold probe (prefix-cont off) median **656.7 vs 663.5 ms** (-1%).
+
+Two traps cost three rebuild cycles each and belong in the next agent's path:
+
+- The fused f16 store must use the **hardware `__half()` cvt**, not
+  `strata::kernels::f16_from_f32`: the software converter is numpy-exact for
+  subnormals where the cvt may flush, and that 1-ulp class of difference in
+  `xh` flipped pp2k generation at identical config.  "Bitwise-correct against
+  the oracle" is not the same as "bitwise-identical to the path being fused" —
+  match the incumbent's conversion when the goal is launch-count-only change.
+- A third candidate fusion (router's d2d + weightless in-place `tk_rms_norm`
+  -> one out-of-place norm) was **reverted**: the two kernels use different
+  reduction trees, so `scale` bits move and router-logit ties can flip expert
+  selection.  ~1-2 ms is not worth that; same-shape kernel bodies only.
+
+Also surfaced while bisecting: `TALUS_GEMMA4_PREFIX_CONT=0` vs ON changes
+cold-prompt generation text at identical build (LCP continuation reuses cached
+KV for the shared chat-template prefix instead of re-prefilling it).  Pre-
+existing P22 behavior, deterministic per config, quality-neutral in battery —
+flagged as a follow-up, not a P24 issue.
+
+Suite `talus_p24g` (geglu default-on): chat 77.7, code 79.3, edit **961.6**
+(win kept), pp2k **654.4** (was 677.5), pp32k **12217.8** (flip vs gufo
+12230.5), c_warm 270.6 (~tie).  Kill switches: `TALUS_GEMMA4_GEGLU=0`
+restores the split FFN chain bitwise; the norm fusion has no bit delta to
+restore.  Dense-plan lever re-measured with geglu in place and stays closed
+(auto is 7% worse than kStagedRowGroups8).

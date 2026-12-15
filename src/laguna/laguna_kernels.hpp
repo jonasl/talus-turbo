@@ -108,6 +108,14 @@ void head_norm_rope(float* x, const float* w, int rows, float eps, int n_rot, co
 /// dst = RMSNorm(src) * w per row of `cols` (dst may equal src)
 void rms_norm_to(float* dst, const float* src, const float* w, int rows, int cols, float eps, void* stream);
 
+// P24: rms_norm_to with an optional binary16 side store (dst_h may be null)
+// and an optional weightless form (w null == gain 1).  The f16 store uses the
+// bit-exact RN-even converter (same bits as a separate __half narrowing of
+// dst), so consumers that previously ran tk_gufo_narrow on dst see identical
+// activations with one fewer launch.
+void rms_norm_to_half(float* dst, unsigned short* dst_h, const float* src, const float* w,
+                      int rows, int cols, float eps, void* stream);
+
 /// y = W . x, F32, one warp per row, f32 accumulation (the decode router); n_in % 128 == 0
 void f32_matvec_fast(const float* w, const float* x, float* y, int n_in, int n_out, void* stream);
 

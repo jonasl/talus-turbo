@@ -162,6 +162,32 @@ tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, flo
     TK_TRY_END(ctx)
 }
 
+// P24: fused [gate | up] Q8_0 GEMM with the GeGLU epilogue — one launch
+// replaces the gate GEMM + up GEMM + separate gelu_mul + fp32->f16 narrowing
+// of the shared FFN's first half.  `w` is the concatenated row-major slab
+// (gate rows, then their up rows); `out_half` receives binary16 [batch][m/2]
+// gelu_tanh(gate) * up rows ready for the down projection.  The epilogue
+// rounds as Gemma's separate GeGLU pass (same expression and build flags),
+// but its operand order differs from the engine's standalone kernel, so this
+// is a numerics-moving path — the host gates it behind TALUS_GEMMA4_GEGLU.
+tk_status tk_gufo_dense_ge_glu(tk_ctx* ctx, const void* w, const void* x_half, void* out_half,
+                               int64_t batch, int64_t m, int64_t k, int32_t grouped,
+                               tk_stream stream) TK_NOEXCEPT {
+    if (w == nullptr || x_half == nullptr || out_half == nullptr || batch <= 0 || m <= 0 ||
+        k <= 0 || k % 32 != 0 || m % 64 != 0) {
+        return tk_null_err(ctx, "tk_gufo_dense_ge_glu: null pointer or invalid dimensions");
+    }
+    TK_TRY_BEGIN
+    const bool ok = DenseF16GeGluGemm(w, static_cast<const __half*>(x_half),
+                                      static_cast<__half*>(out_half),
+                                      static_cast<std::size_t>(batch), static_cast<std::size_t>(m),
+                                      static_cast<std::size_t>(k),
+                                      static_cast<hipStream_t>(tk_effective_stream(stream)),
+                                      grouped != 0, false);
+    return ok ? TK_OK : tk_arg_err(ctx, "tk_gufo_dense_ge_glu: launcher rejected the shape");
+    TK_TRY_END(ctx)
+}
+
 tk_status tk_gufo_moe_finish(tk_ctx* ctx, const float* dense, const float* experts,
                              const float* weights, const float* norm1, const float* norm2,
                              const float* post_norm, float scale, float* x,

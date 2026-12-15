@@ -334,6 +334,10 @@ pub struct Gemma4Layer {
     /// tensors, down n_ffn_shared).
     pub sh_gate: DevTensor,
     pub sh_up: DevTensor,
+    /// P24: concatenated [gate | up] row-major Q8_0 slab (`n_out` = gate + up
+    /// rows) for the fused GeGLU GEMM.  `None` when either half is ineligible
+    /// (non-Q8_0 wire type or mismatched geometry).
+    pub sh_gate_up: Option<DevTensor>,
     pub sh_down: DevTensor,
     /// Router projection with `ffn_gate_inp.scale` folded column-wise, FP32
     /// `[n_experts, n_embd]` on device.
@@ -551,6 +555,41 @@ impl Gemma4Model {
                 );
             }
 
+            let sh_gate = upload(&b("ffn_gate.weight"), None)?;
+            let sh_up = upload(&b("ffn_up.weight"), None)?;
+            // P24: the fused GeGLU GEMM reads one [gate | up] row-major slab —
+            // both halves share `n_in` here, so the concatenation is a plain
+            // device-side copy of the uploaded slabs (~2 MiB/layer).
+            let sh_gate_up = if matches!(sh_gate.qtype, QuantType::Q8_0)
+                && matches!(sh_up.qtype, QuantType::Q8_0)
+                && sh_gate.n_experts == 1
+                && sh_up.n_experts == 1
+                && sh_gate.n_in == sh_up.n_in
+                && sh_gate.row_bytes == sh_up.row_bytes
+            {
+                let nbytes = sh_gate.nbytes + sh_up.nbytes;
+                let dev = hip_alloc_bytes(nbytes)?;
+                hip_copy_d2d(dev, sh_gate.dev, sh_gate.nbytes)?;
+                hip_copy_d2d(
+                    unsafe { (dev as *mut u8).add(sh_gate.nbytes) as *mut c_void },
+                    sh_up.dev,
+                    sh_up.nbytes,
+                )?;
+                Some(DevTensor {
+                    dev,
+                    qtype: QuantType::Q8_0,
+                    n_experts: 1,
+                    n_in: sh_gate.n_in,
+                    n_out: sh_gate.n_out + sh_up.n_out,
+                    nbytes,
+                    row_bytes: sh_gate.row_bytes,
+                    expert_scale: None,
+                    expert_scale_dev: None,
+                })
+            } else {
+                None
+            };
+
             layers.push(Gemma4Layer {
                 attn_q: upload(&b("attn_q.weight"), None)?,
                 attn_k: upload(&b("attn_k.weight"), None)?,
@@ -566,8 +605,9 @@ impl Gemma4Model {
                 post_ffw_norm_2: upload_gains(&host_f32(&b("post_ffw_norm_2.weight"))?)?,
                 pre_ffw_norm_2: upload_gains(&host_f32(&b("pre_ffw_norm_2.weight"))?)?,
                 layer_scalar: host_f32_raw(&b("layer_output_scale.weight"))?[0],
-                sh_gate: upload(&b("ffn_gate.weight"), None)?,
-                sh_up: upload(&b("ffn_up.weight"), None)?,
+                sh_gate,
+                sh_up,
+                sh_gate_up,
                 sh_down: upload(&b("ffn_down.weight"), None)?,
                 router: DevTensor {
                     dev: hip_alloc_bytes(router_h.len() * 4)?,
@@ -950,6 +990,19 @@ fn hip_write(dst: *mut c_void, src: &[u8]) -> Result<()> {
         return Err(CoreError::HipError {
             code: err.0,
             message: "gemma4: hipMemcpy H2D failed".to_string(),
+        });
+    }
+    Ok(())
+}
+/// P24: device-to-device copy for the concatenated [gate | up] slab — both
+/// endpoints are device-resident (uploaded slabs or registered zero-copy
+/// mappings), so D2D never touches the host.
+fn hip_copy_d2d(dst: *mut c_void, src: *const c_void, n: usize) -> Result<()> {
+    let err = unsafe { hip_sys::hipMemcpy(dst, src, n, hip_sys::hipMemcpyDeviceToDevice) };
+    if err != hip_sys::hipSuccess {
+        return Err(CoreError::HipError {
+            code: err.0,
+            message: "gemma4: hipMemcpy D2D failed".to_string(),
         });
     }
     Ok(())

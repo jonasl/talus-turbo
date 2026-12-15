@@ -479,6 +479,10 @@ pub struct Gemma4Engine {
     env_ph_probe: bool,
     env_pf_dense: bool,
     env_pf_f16: bool,
+    /// P24: fused [gate | up] GEMM + GeGLU epilogue for the shared FFN's first
+    /// half (default ON; kill switch `TALUS_GEMMA4_GEGLU=0` restores the split
+    /// gate/up GEMMs + gelu_mul + narrowing chain).
+    env_gelu_fuse: bool,
     env_route_quiet: bool,
     /// P21b: fused MoeFinish fold epilogue for prefill chunks (kill switch
     /// `TALUS_GEMMA4_MOE_FINISH=0` restores the five-launch chain).
@@ -706,6 +710,10 @@ impl Gemma4Engine {
             env_pf_f16: !std::env::var("TALUS_GEMMA4_PF_F16")
                 .map(|v| v == "0")
                 .unwrap_or(false),
+            // P24: fused [gate | up] GEMM + GeGLU epilogue — default ON since
+            // the 2-cycle A/B (pp2k cold med 663.5 vs 679.4, non-overlapping)
+            // and the battery; TALUS_GEMMA4_GEGLU=0 restores the split path.
+            env_gelu_fuse: !std::env::var_os("TALUS_GEMMA4_GEGLU").is_some_and(|v| v == "0"),
             env_route_quiet: std::env::var_os("TALUS_GEMMA4_DEBUG").is_none()
                 && std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_none()
                 && std::env::var_os("TALUS_GEMMA4_EO_DUMP").is_none()
@@ -1701,6 +1709,43 @@ impl Gemma4Engine {
         self.call(|c, s| unsafe { (self.tk.tk_gufo_narrow)(c, src, dst, count as i64, s) })
     }
 
+    /// P24: `rms_norm_to` with the f16 narrowing fused into the same launch
+    /// (`dst_h` receives the RN-even binary16 of `dst` — identical bits to a
+    /// separate `narrow_to`, one launch fewer).  `w: None` is the weightless
+    /// router-norm form.  Falls back to null when the symbol is missing; call
+    /// sites keep their split chain then.
+    fn rms_norm_to_half(
+        &self,
+        dst: *mut c_void,
+        dst_h: Option<*mut c_void>,
+        src: *const c_void,
+        w: Option<&DevBuf>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        let f = self.tk.tk_rms_norm_to_half;
+        match f {
+            Some(f) => {
+                let wp = w.map_or(std::ptr::null(), |v| v.dev as *const f32);
+                let eps = self.model.meta.rms_eps;
+                self.call(|c, s| unsafe {
+                    f(
+                        c,
+                        dst as *mut f32,
+                        dst_h.unwrap_or(std::ptr::null_mut()),
+                        src as *const f32,
+                        wp,
+                        rows as i32,
+                        cols as i32,
+                        eps,
+                        s,
+                    )
+                })
+            }
+            None => Err(invalid("tk_rms_norm_to_half unavailable")),
+        }
+    }
+
     /// P7: dense projection on the vendored Q8_0 F16 WMMA GEMM — binary16
     /// activation rows (`xh`, `[n_tok][w.n_in]`) against the row-major Q8_0
     /// slab, F32 out.  Tensor-core rate at prefill chunk sizes; `project`'s
@@ -2102,14 +2147,6 @@ impl Gemma4Engine {
         let ph_probe = self.env_ph_probe;
         let t_proj0 = std::time::Instant::now();
 
-        let normed = self.sc.normed.dev;
-        self.rms_norm_to(
-            normed,
-            self.sc.stream.dev,
-            unsafe { &(*layer).attn_norm },
-            t,
-            h,
-        )?;
         let xq = self.sc.xq.dev;
         // P7: at prefill chunk sizes the QKV projections run on the vendored
         // Q8_0 F16 WMMA GEMM over binary16 activations (`xh`); below the
@@ -2126,10 +2163,31 @@ impl Gemma4Engine {
         let dense_head = self.pf_dense_ok(wq, t)
             && self.pf_dense_ok(wk, t)
             && wv.is_none_or(|wv| self.pf_dense_ok(wv, t));
-        if dense_head {
-            self.narrow_to(self.sc.xh.dev, normed as *const f32, t * h)?;
+        // P24: on the dense path the attn-norm's f16 side store replaces the
+        // separate narrowing launch (identical bits — RN-even either way).
+        let normed = self.sc.normed.dev;
+        if dense_head && self.tk.tk_rms_norm_to_half.is_some() {
+            self.rms_norm_to_half(
+                normed,
+                Some(self.sc.xh.dev),
+                self.sc.stream.dev,
+                Some(unsafe { &(*layer).attn_norm }),
+                t,
+                h,
+            )?;
         } else {
-            self.quantize(normed as *const f32, xq, h, t)?;
+            self.rms_norm_to(
+                normed,
+                self.sc.stream.dev,
+                unsafe { &(*layer).attn_norm },
+                t,
+                h,
+            )?;
+            if dense_head {
+                self.narrow_to(self.sc.xh.dev, normed as *const f32, t * h)?;
+            } else {
+                self.quantize(normed as *const f32, xq, h, t)?;
+            }
         }
         let (q, k, v) = (self.sc.q.dev, self.sc.k.dev, self.sc.v.dev);
         if dense_head {
@@ -2660,7 +2718,6 @@ impl Gemma4Engine {
             && self.moe_combine
             && self.env_route_quiet
             && self.tk.tk_gufo_moe_finish.is_some();
-        self.rms_norm_to(n, self.sc.stream.dev, unsafe { &(*layer).ffn_norm }, t, h)?;
         let wg = unsafe { &(*layer).sh_gate };
         let wu = unsafe { &(*layer).sh_up };
         let wd = unsafe { &(*layer).sh_down };
@@ -2669,14 +2726,68 @@ impl Gemma4Engine {
         // in `xh` are dead by then; stream order makes the reuse safe).
         let dense_sh =
             self.pf_dense_ok(wg, t) && self.pf_dense_ok(wu, t) && self.pf_dense_ok(wd, t);
-        if dense_sh {
-            self.narrow_to(self.sc.xh.dev, n as *const f32, t * h)?;
+        // P24: on the dense path the ffn-norm's f16 side store replaces the
+        // separate narrowing launch (identical bits — RN-even either way).
+        if dense_sh && self.tk.tk_rms_norm_to_half.is_some() {
+            self.rms_norm_to_half(
+                n,
+                Some(self.sc.xh.dev),
+                self.sc.stream.dev,
+                Some(unsafe { &(*layer).ffn_norm }),
+                t,
+                h,
+            )?;
         } else {
-            self.quantize(n as *const f32, xq, h, t)?;
+            self.rms_norm_to(n, self.sc.stream.dev, unsafe { &(*layer).ffn_norm }, t, h)?;
+            if dense_sh {
+                self.narrow_to(self.sc.xh.dev, n as *const f32, t * h)?;
+            } else {
+                self.quantize(n as *const f32, xq, h, t)?;
+            }
         }
+        // P24: the fused [gate | up] GEMM writes binary16 GeGLU rows straight
+        // into `g` (aux) for the down projection — one launch replaces the two
+        // projection GEMMs, gelu_mul, and the re-narrowing of their fp32 rows.
+        let gu_slab = unsafe { &(*layer).sh_gate_up };
+        let geglu = self.env_gelu_fuse
+            && dense_sh
+            && self.tk.tk_gufo_dense_ge_glu.is_some()
+            && gu_slab.as_ref().is_some_and(|s| {
+                s.n_in == h && s.n_out == 2 * meta.n_ffn_shared && s.n_out % 64 == 0
+            });
         let g = self.sc.aux.dev;
         let u = self.sc.aux2.dev;
-        if dense_sh {
+        if self.env_gelu_fuse && dense_sh && !geglu {
+            static MISS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if MISS.set(()).is_ok() {
+                eprintln!(
+                    "gemma4-geglu: DISABLED — symbol {} slab {:?} (t {t})",
+                    self.tk.tk_gufo_dense_ge_glu.is_some(),
+                    gu_slab.as_ref().map(|s| (s.n_in, s.n_out))
+                );
+            }
+        }
+        if geglu {
+            static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if ONCE.set(()).is_ok() {
+                eprintln!("gemma4-geglu: fused [gate|up] GEMM active il {il} t {t}");
+            }
+            let s = gu_slab.as_ref().unwrap();
+            self.call(|c, st| unsafe {
+                (self.tk.tk_gufo_dense_ge_glu.unwrap())(
+                    c,
+                    s.dev,
+                    self.sc.xh.dev as *const c_void,
+                    g,
+                    t as i64,
+                    s.n_out as i64,
+                    s.n_in as i64,
+                    0,
+                    st,
+                )
+            })?;
+            self.project_f16(wd, g, u, t)?;
+        } else if dense_sh {
             self.project_f16(wg, self.sc.xh.dev as *const c_void, g, t)?;
             self.project_f16(wu, self.sc.xh.dev as *const c_void, self.sc.eo.dev, t)?;
             self.gelu_mul(g, self.sc.eo.dev as *const c_void, t * meta.n_ffn_shared)?;
@@ -2734,6 +2845,11 @@ impl Gemma4Engine {
         // projection columns (folded at load).  `normed` is free here: the
         // dense FFN consumed and re-quantized it above.
         let rn = self.sc.normed.dev;
+        // NOTE: this pair is NOT fused into one out-of-place norm — the
+        // in-place tk_rms_norm and rms_norm_to kernels use different
+        // reduction trees, and the swap measurably moved router-logit bits
+        // (pp2k generation diverged at identical config, 2026-12-15).  The
+        // d2d + in-place norm stay bitwise.
         hip_d2d(rn, self.sc.stream.dev, t * h * 4)?;
         self.rms_norm(rn, None, t, h)?;
         // Router logits via the FP32 matvec family (`tk_mmvq` has no F32
