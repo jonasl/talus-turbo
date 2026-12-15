@@ -94,6 +94,14 @@ impl InputQueue {
             guard = self.cv.wait(guard).unwrap();
         }
     }
+
+    /// P25: non-blocking pop for the batched serve loop — `None` when no line
+    /// is queued yet (the loop then steps decode windows / blocks in
+    /// [`InputQueue::next_line`]).
+    fn try_next_line(&self) -> Option<String> {
+        let mut guard = self.mu.lock().unwrap();
+        guard.lines.pop_front()
+    }
 }
 
 /// Sampling defaults per the release recipe (temp 1.0, top-p 0.95, top-k 64);
@@ -421,107 +429,148 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             continue;
         }
 
-        let t0 = std::time::Instant::now();
-        let reuse = prompt
-            .iter()
-            .zip(cached.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let mut finish = "stop";
-        let mut pp_ok = true;
-        // Engine state == exactly the `cached` token sequence (invariant of
-        // this loop), so any new prompt can continue from its longest common
-        // prefix: roll the KV state back to `reuse`, prefill only the tail.
-        // Rows `[0, reuse)` are untouched by rollback, and attention is
-        // causal, so the result equals a full re-prefill (modulo chunk-bound
-        // ulp noise).  This covers conversation continuations (warm
-        // follow-ups: same history + new turn), repeated prompts (leftover
-        // generation rolled back — no mid-previous-answer rambling), and
-        // first requests (`reuse == 0` degenerates to reset).  The old gate
-        // re-prefilled everything but exact repeats.
-        let full_skip = reuse == prompt.len() && cached.len() == prompt.len();
-        if std::env::var_os("TALUS_GEMMA4_SERVE_LOG").is_some() {
-            eprintln!(
-                "gemma4 serve: reuse={reuse} cached={} prompt={} cont={}",
-                cached.len(),
-                prompt.len(),
-                cont_enabled()
-            );
-        }
-        if !full_skip {
-            let cont = cont_enabled();
-            // Empty tail (repeated prompt, leftover generation rolled back):
-            // step one token back so the re-prefill leaves fresh logits at
-            // the last prompt position — the KV row rewrite is idempotent.
-            let start = if !cont {
-                0
-            } else if reuse >= prompt.len() {
-                debug_assert!(!prompt.is_empty());
-                reuse - 1
-            } else {
-                reuse
-            };
-            if cont {
-                engine.truncate_to(start);
-                cached.truncate(start);
-            } else {
-                // v1 kill switch: pre-P22 behavior — full reset + re-prefill.
-                engine.reset();
-                cached.clear();
-            }
-            let tail: Vec<i32> = prompt[start..].to_vec();
-            let mut done = 0usize;
-            while done < tail.len() {
-                // Up to `chunk` per forward (clamped ≤ the runtime ring cap in
-                // engine `new`): ragged-K matrices serve large counts via
-                // column-chunked mmvq in `project` (P3).
-                let take = chunk.min(tail.len() - done);
-                if let Err(e) = engine.prefill_chunk(&tail[done..done + take]) {
-                    emit!(out, "SERR pp {done} {e}");
-                    pp_ok = false;
-                    break;
-                }
-                done += take;
-                let ms = t0.elapsed().as_secs_f64().max(1e-3) * 1e3;
-                emit!(
-                    out,
-                    "PP {done} {} {:.0} {:.1}",
-                    tail.len(),
-                    ms,
-                    f64::from(done as i32) * 1e3 / ms
-                );
-                if input.stop.swap(false, Ordering::SeqCst) {
-                    finish = "cancel";
-                    break;
-                }
-            }
-            cached.extend_from_slice(&tail[..done]);
-        }
-        let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        run_gen_leg(
+            engine,
+            &mut out,
+            &input.stop,
+            eos_ids,
+            cap,
+            v_len,
+            &mut rng,
+            samp,
+            think_budget,
+            max_new,
+            &prompt,
+            &mut cached,
+            chunk,
+        )?;
+    }
+    Ok(())
+}
 
-        let mut gen = 0i64;
-        let mut think = ThinkTracker::new(think_budget);
-        let d0 = std::time::Instant::now();
-        if pp_ok && !cached.is_empty() {
-            let mut logits = engine.last_logits();
-            serve_softcap(&mut logits, cap);
-            // P1: MTP speculative rounds.  Greedy requests verify with exact
-            // argmax matching (bitwise identical to the plain loop).  Sampled
-            // requests (temp > 0) take exact speculative sampling
-            // ([`talus_spec::ssamp`]): each chained draft is drawn from q and
-            // judged against its row's full target distribution, reproducing
-            // sequential sampling's law exactly.  TALUS_GEMMA4_SSAMP=0 falls
-            // back to the plain loop for sampled requests.
-            let greedy_spec = spec_sampler_ok(&samp);
-            let ssamp_on = !samp.is_greedy() && ssamp::ssamp_enabled(SSAMP_ENV);
-            let spec = engine.mtp_ready() && (greedy_spec || ssamp_on);
-            let sampled_mode = spec && !samp.is_greedy();
-            // Device head post-pass (EMBD+softcap on-device): the engine then
-            // delivers draft/verify rows already capped, so the host must not
-            // re-cap (decide gets cap 0 and the draw callback skips softcap).
-            let dev_cap = sampled_mode && engine.dev_cap_enabled();
-            if std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
-                eprintln!(
+/// One complete GEN leg: prefix-KV continuation prefill (with `PP` progress),
+/// the greedy-MTP / exact-ssamp decode loop (`T` per token) and the closing
+/// thirteen-field `DONE`.  Pure extraction of the solo serve-loop body — both
+/// the single-session [`serve`] path and the batched serves' dedicated solo
+/// session (logprob requests ride solo) run their legs through here, so the
+/// two can never drift.
+#[allow(clippy::too_many_arguments)]
+fn run_gen_leg(
+    engine: &mut Gemma4Engine,
+    out: &mut impl Write,
+    stop: &AtomicBool,
+    eos_ids: &[i32],
+    cap: f32,
+    v_len: usize,
+    rng: &mut Mt19937_64,
+    samp: SampCfg,
+    think_budget: i64,
+    max_new: i64,
+    prompt: &[i32],
+    cached: &mut Vec<i32>,
+    chunk: usize,
+) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let reuse = prompt
+        .iter()
+        .zip(cached.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut finish = "stop";
+    let mut pp_ok = true;
+    // Engine state == exactly the `cached` token sequence (invariant of
+    // this loop), so any new prompt can continue from its longest common
+    // prefix: roll the KV state back to `reuse`, prefill only the tail.
+    // Rows `[0, reuse)` are untouched by rollback, and attention is
+    // causal, so the result equals a full re-prefill (modulo chunk-bound
+    // ulp noise).  This covers conversation continuations (warm
+    // follow-ups: same history + new turn), repeated prompts (leftover
+    // generation rolled back — no mid-previous-answer rambling), and
+    // first requests (`reuse == 0` degenerates to reset).  The old gate
+    // re-prefilled everything but exact repeats.
+    let full_skip = reuse == prompt.len() && cached.len() == prompt.len();
+    if std::env::var_os("TALUS_GEMMA4_SERVE_LOG").is_some() {
+        eprintln!(
+            "gemma4 serve: reuse={reuse} cached={} prompt={} cont={}",
+            cached.len(),
+            prompt.len(),
+            cont_enabled()
+        );
+    }
+    if !full_skip {
+        let cont = cont_enabled();
+        // Empty tail (repeated prompt, leftover generation rolled back):
+        // step one token back so the re-prefill leaves fresh logits at
+        // the last prompt position — the KV row rewrite is idempotent.
+        let start = if !cont {
+            0
+        } else if reuse >= prompt.len() {
+            debug_assert!(!prompt.is_empty());
+            reuse - 1
+        } else {
+            reuse
+        };
+        if cont {
+            engine.truncate_to(start);
+            cached.truncate(start);
+        } else {
+            // v1 kill switch: pre-P22 behavior — full reset + re-prefill.
+            engine.reset();
+            cached.clear();
+        }
+        let tail: Vec<i32> = prompt[start..].to_vec();
+        let mut done = 0usize;
+        while done < tail.len() {
+            // Up to `chunk` per forward (clamped ≤ the runtime ring cap in
+            // engine `new`): ragged-K matrices serve large counts via
+            // column-chunked mmvq in `project` (P3).
+            let take = chunk.min(tail.len() - done);
+            if let Err(e) = engine.prefill_chunk(&tail[done..done + take]) {
+                emit!(out, "SERR pp {done} {e}");
+                pp_ok = false;
+                break;
+            }
+            done += take;
+            let ms = t0.elapsed().as_secs_f64().max(1e-3) * 1e3;
+            emit!(
+                out,
+                "PP {done} {} {:.0} {:.1}",
+                tail.len(),
+                ms,
+                f64::from(done as i32) * 1e3 / ms
+            );
+            if stop.swap(false, Ordering::SeqCst) {
+                finish = "cancel";
+                break;
+            }
+        }
+        cached.extend_from_slice(&tail[..done]);
+    }
+    let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let mut gen = 0i64;
+    let mut think = ThinkTracker::new(think_budget);
+    let d0 = std::time::Instant::now();
+    if pp_ok && !cached.is_empty() {
+        let mut logits = engine.last_logits();
+        serve_softcap(&mut logits, cap);
+        // P1: MTP speculative rounds.  Greedy requests verify with exact
+        // argmax matching (bitwise identical to the plain loop).  Sampled
+        // requests (temp > 0) take exact speculative sampling
+        // ([`talus_spec::ssamp`]): each chained draft is drawn from q and
+        // judged against its row's full target distribution, reproducing
+        // sequential sampling's law exactly.  TALUS_GEMMA4_SSAMP=0 falls
+        // back to the plain loop for sampled requests.
+        let greedy_spec = spec_sampler_ok(&samp);
+        let ssamp_on = !samp.is_greedy() && ssamp::ssamp_enabled(SSAMP_ENV);
+        let spec = engine.mtp_ready() && (greedy_spec || ssamp_on);
+        let sampled_mode = spec && !samp.is_greedy();
+        // Device head post-pass (EMBD+softcap on-device): the engine then
+        // delivers draft/verify rows already capped, so the host must not
+        // re-cap (decide gets cap 0 and the draw callback skips softcap).
+        let dev_cap = sampled_mode && engine.dev_cap_enabled();
+        if std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
+            eprintln!(
                     "gemma4 mtp: spec={spec} ready={} sampler_ok={} ssamp={sampled_mode} temp={} top_p={} top_k={} budget={}",
                     engine.mtp_ready(),
                     spec_sampler_ok(&samp),
@@ -530,260 +579,260 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                     samp.top_k,
                     engine.mtp_draft_budget()
                 );
+        }
+        let mut n_drafted = 0u64;
+        let mut n_accepted = 0u64;
+        let mut pos_acc = [0u64; 16];
+        let mut n_rounds = 0u64;
+        let mut max_d = 0usize;
+        // Dense distribution scratch for ssamp's make_dist (one row at a time).
+        let mut dist_scratch = vec![0f32; v_len];
+        // MTP_STATS round decomposition: wall ms in the three engine calls
+        // of a spec round (draft chain / verify / commit) plus plain-step
+        // count, so round cost can be compared against a decode step.
+        let mtp_stats = std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some();
+        let mut ms_draft = 0f64;
+        let mut ms_verify = 0f64;
+        let mut ms_commit = 0f64;
+        let mut ms_decide = 0f64;
+        let mut ms_plain = 0f64;
+        let mut n_plain = 0u64;
+        // SPEC_TIME phase split of the two host-heavy spec phases: draft-side
+        // softcap+q-build/draw vs decide-side softcap/dist.
+        let spec_time = std::env::var_os("TALUS_GEMMA4_SPEC_TIME").is_some();
+        let mut ms_qb = 0f64;
+        let mut ms_dcap = 0f64;
+        let mut ms_dec_cap = 0f64;
+        let mut ms_dec_dist = 0f64;
+        // P5: adaptive draft scheduling (shared talus-spec controllers,
+        // acceptance-only — greedy output is invariant to D).  `DraftLen`
+        // steps the chain depth on an EMA of the round acceptance rate;
+        // `AdaptivePausePolicy` halts device drafting with exponential
+        // backoff through pathological stretches.  Per-request state.
+        // P14: default OFF — measured after P12/P13 (rope-advance lifted
+        // deep-position acceptance to [76 53 33 22]), the EMA depth-step
+        // reacts to cold streaks by shrinking D below the budget and the
+        // pause policy collapses steps to plain decode: same-window chat
+        // A/B 46.9/48.8 (adapt) vs 49.3/50.2 (fixed D).  Draft quality
+        // is now healthy enough that paying the full budget every round
+        // wins; TALUS_GEMMA4_MTP_ADAPT=1 re-enables the controllers for
+        // short-answer-dominated workloads.
+        let adapt = std::env::var("TALUS_GEMMA4_MTP_ADAPT")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let mtp_budget = engine.mtp_draft_budget();
+        let mut dlen = DraftLen::new();
+        dlen.init(mtp_budget as i32, adapt);
+        // Pause-policy draft cost, calibrated for gemma4's spec rounds: a
+        // D=4 round + verify measures ~1.7 plain-decode step equivalents
+        // (MTP drafter blocks are cheap next to the 26B weight pass), so
+        // the crate default of 0.40 (~2.5 equiv) paused through healthy
+        // 60%+ acceptance stretches and cost ~20% throughput.  Measured
+        // from contended wall times (67 ms round vs 38 ms step at D=4):
+        // c ~= (67/38 - 1)/4 ~= 0.19.  TALUS_GEMMA4_MTP_PAUSE_COST
+        // overrides; the value only gates scheduling, never output.
+        let pause_cost: f32 = std::env::var("TALUS_GEMMA4_MTP_PAUSE_COST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.19);
+        // SpeedupRatio metric only: the crate default Combined also pauses
+        // on `ema_accepted < 1.2` (accepted tokens/round), i.e. <30%
+        // acceptance at D=4 — which fired through healthy stretches and,
+        // with the doubling backoff, collapsed ~1/3 of steps to plain
+        // decode even when the round speedup was >1.5.  At cost 0.19 the
+        // speedup arm pauses below ~28% acceptance, a true pathology line.
+        let mut pause = AdaptivePausePolicy::new(talus_spec::pause::DEFAULT_PAUSE_RATIO)
+            .with_max_draft(mtp_budget as u32)
+            .with_cost_per_draft(pause_cost)
+            .with_metric(talus_spec::pause::AdaptivePauseMetric::SpeedupRatio);
+        // A round's corrected/bonus token: already "sampled" (verified
+        // against the target), so the next iteration consumes it instead
+        // of sampling stale logits.
+        let mut pending: Option<i32> = None;
+        while gen < max_new {
+            if stop.swap(false, Ordering::SeqCst) {
+                finish = "cancel";
+                break;
             }
-            let mut n_drafted = 0u64;
-            let mut n_accepted = 0u64;
-            let mut pos_acc = [0u64; 16];
-            let mut n_rounds = 0u64;
-            let mut max_d = 0usize;
-            // Dense distribution scratch for ssamp's make_dist (one row at a time).
-            let mut dist_scratch = vec![0f32; v_len];
-            // MTP_STATS round decomposition: wall ms in the three engine calls
-            // of a spec round (draft chain / verify / commit) plus plain-step
-            // count, so round cost can be compared against a decode step.
-            let mtp_stats = std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some();
-            let mut ms_draft = 0f64;
-            let mut ms_verify = 0f64;
-            let mut ms_commit = 0f64;
-            let mut ms_decide = 0f64;
-            let mut ms_plain = 0f64;
-            let mut n_plain = 0u64;
-            // SPEC_TIME phase split of the two host-heavy spec phases: draft-side
-            // softcap+q-build/draw vs decide-side softcap/dist.
-            let spec_time = std::env::var_os("TALUS_GEMMA4_SPEC_TIME").is_some();
-            let mut ms_qb = 0f64;
-            let mut ms_dcap = 0f64;
-            let mut ms_dec_cap = 0f64;
-            let mut ms_dec_dist = 0f64;
-            // P5: adaptive draft scheduling (shared talus-spec controllers,
-            // acceptance-only — greedy output is invariant to D).  `DraftLen`
-            // steps the chain depth on an EMA of the round acceptance rate;
-            // `AdaptivePausePolicy` halts device drafting with exponential
-            // backoff through pathological stretches.  Per-request state.
-            // P14: default OFF — measured after P12/P13 (rope-advance lifted
-            // deep-position acceptance to [76 53 33 22]), the EMA depth-step
-            // reacts to cold streaks by shrinking D below the budget and the
-            // pause policy collapses steps to plain decode: same-window chat
-            // A/B 46.9/48.8 (adapt) vs 49.3/50.2 (fixed D).  Draft quality
-            // is now healthy enough that paying the full budget every round
-            // wins; TALUS_GEMMA4_MTP_ADAPT=1 re-enables the controllers for
-            // short-answer-dominated workloads.
-            let adapt = std::env::var("TALUS_GEMMA4_MTP_ADAPT")
-                .map(|v| v != "0")
-                .unwrap_or(false);
-            let mtp_budget = engine.mtp_draft_budget();
-            let mut dlen = DraftLen::new();
-            dlen.init(mtp_budget as i32, adapt);
-            // Pause-policy draft cost, calibrated for gemma4's spec rounds: a
-            // D=4 round + verify measures ~1.7 plain-decode step equivalents
-            // (MTP drafter blocks are cheap next to the 26B weight pass), so
-            // the crate default of 0.40 (~2.5 equiv) paused through healthy
-            // 60%+ acceptance stretches and cost ~20% throughput.  Measured
-            // from contended wall times (67 ms round vs 38 ms step at D=4):
-            // c ~= (67/38 - 1)/4 ~= 0.19.  TALUS_GEMMA4_MTP_PAUSE_COST
-            // overrides; the value only gates scheduling, never output.
-            let pause_cost: f32 = std::env::var("TALUS_GEMMA4_MTP_PAUSE_COST")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0.19);
-            // SpeedupRatio metric only: the crate default Combined also pauses
-            // on `ema_accepted < 1.2` (accepted tokens/round), i.e. <30%
-            // acceptance at D=4 — which fired through healthy stretches and,
-            // with the doubling backoff, collapsed ~1/3 of steps to plain
-            // decode even when the round speedup was >1.5.  At cost 0.19 the
-            // speedup arm pauses below ~28% acceptance, a true pathology line.
-            let mut pause = AdaptivePausePolicy::new(talus_spec::pause::DEFAULT_PAUSE_RATIO)
-                .with_max_draft(mtp_budget as u32)
-                .with_cost_per_draft(pause_cost)
-                .with_metric(talus_spec::pause::AdaptivePauseMetric::SpeedupRatio);
-            // A round's corrected/bonus token: already "sampled" (verified
-            // against the target), so the next iteration consumes it instead
-            // of sampling stale logits.
-            let mut pending: Option<i32> = None;
-            while gen < max_new {
-                if input.stop.swap(false, Ordering::SeqCst) {
-                    finish = "cancel";
-                    break;
-                }
-                let next = match think.take_forced() {
+            let next = match think.take_forced() {
+                Some(id) => id,
+                None => match pending.take() {
                     Some(id) => id,
-                    None => match pending.take() {
-                        Some(id) => id,
-                        None => sample_from_logits(&logits, &samp, &cached, &mut rng),
-                    },
-                };
-                if eos_ids.contains(&next) {
-                    finish = "eos";
-                    break;
-                }
-                think.observe(next);
-                cached.push(next);
-                gen += 1;
-                emit!(out, "T {next}");
-                if gen >= max_new {
-                    break;
-                }
-                let d = if spec && !(adapt && pause.is_paused()) {
-                    dlen.choose().max(0) as usize
-                } else {
-                    0
-                };
-                if d == 0 {
-                    // While paused, plain decode steps advance the cooldown
-                    // (the policy counts decode steps, not spec rounds).
-                    if adapt && pause.is_paused() {
-                        let _ = pause.observe_round(0, 0);
-                    }
-                    let _t0 = std::time::Instant::now();
-                    let mut l = engine.decode(next)?;
-                    if mtp_stats {
-                        ms_plain += _t0.elapsed().as_secs_f64() * 1e3;
-                        n_plain += 1;
-                    }
-                    serve_softcap(&mut l, cap);
-                    logits = l;
-                    continue;
-                }
-                // ---- one spec round: seed + D chained drafts, one verify ----
-                let _t0 = std::time::Instant::now();
-                // Sampled mode: draw each chained draft from q in-chain (the
-                // drafter conditions on the previous draft, so q must be built
-                // and drawn per step — re-drawing after the fact would report a
-                // q for a context the token was never drawn under).
-                let mut qs: Vec<SparseDist> = Vec::with_capacity(d);
-                let drafts = if sampled_mode {
-                    let q_scale = ssamp::q_temp_scale_for(QTEMP_ENV);
-                    let mut spq = samp.clone();
-                    spq.temp *= q_scale;
-                    let mut drafted: Vec<i32> = Vec::with_capacity(d);
-                    engine.mtp_start_round_sampled(next, d, &mut |_, row| {
-                        let t0 = std::time::Instant::now();
-                        if !dev_cap {
-                            serve_softcap(row, cap);
-                        }
-                        if spec_time {
-                            ms_dcap += t0.elapsed().as_secs_f64() * 1e3;
-                        }
-                        // Penalty history = what sequential decoding would see:
-                        // emitted tokens plus this round's drafts so far.
-                        let mut recent = cached.clone();
-                        recent.extend_from_slice(&drafted);
-                        let t1 = std::time::Instant::now();
-                        qs.push(ssamp_dist(row, &spq, &recent, &mut dist_scratch));
-                        let t = ssamp::draft_from(qs.last().unwrap(), &mut rng);
-                        if spec_time {
-                            ms_qb += t1.elapsed().as_secs_f64() * 1e3;
-                        }
-                        drafted.push(t);
-                        t
-                    })?
-                } else {
-                    engine.mtp_start_round(next, d)?
-                };
-                if mtp_stats {
-                    ms_draft += _t0.elapsed().as_secs_f64() * 1e3;
-                }
-                let _t1 = std::time::Instant::now();
-                let mut batch = Vec::with_capacity(d + 1);
-                batch.push(next);
-                batch.extend_from_slice(&drafts);
-                let (picks, mut rows) = engine.mtp_verify(&batch, sampled_mode)?;
-                if mtp_stats {
-                    ms_verify += _t1.elapsed().as_secs_f64() * 1e3;
-                }
-                // Decision: greedy exact match (row i's argmax validates
-                // drafts[i]) or the judge against each row's full distribution.
-                let mut a = 0usize;
-                let xn_samp;
-                if sampled_mode {
-                    let _td = std::time::Instant::now();
-                    let (acc_j, tok, dc, dd) = ssamp_decide_timed(
-                        &mut rows,
-                        v_len,
-                        if dev_cap { 0.0 } else { cap },
-                        &drafts,
-                        &qs,
-                        &samp,
-                        &cached,
-                        &mut dist_scratch,
-                        &mut rng,
-                        true,
-                    );
-                    a = acc_j;
-                    xn_samp = tok;
-                    ms_dec_cap += dc;
-                    ms_dec_dist += dd;
-                    if mtp_stats {
-                        ms_decide += _td.elapsed().as_secs_f64() * 1e3;
-                    }
-                } else {
-                    while a < d && picks[a] == drafts[a] {
-                        a += 1;
-                    }
-                    xn_samp = -1; // unused in greedy mode
-                }
-                if std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
-                    for j in 0..a {
-                        pos_acc[j] += 1;
-                    }
-                }
-                let xn = if sampled_mode { xn_samp } else { picks[a] }; // correction (a < d) or bonus (a == d)
-                                                                        // Truncations mirror the plain loop: an EOS draft is never
-                                                                        // emitted, and the max_new budget caps emissions.
-                let budget = (max_new - gen) as usize;
-                let mut acc = a.min(budget);
-                let eos_at = drafts[..acc].iter().position(|&t| eos_ids.contains(&t));
-                if let Some(j) = eos_at {
-                    acc = j;
-                }
-                for i in 0..acc {
-                    think.observe(drafts[i]);
-                    cached.push(drafts[i]);
-                    gen += 1;
-                    emit!(out, "T {}", drafts[i]);
-                }
-                let _t2 = std::time::Instant::now();
-                engine.mtp_commit(acc)?;
-                if mtp_stats {
-                    ms_commit += _t2.elapsed().as_secs_f64() * 1e3;
-                }
-                n_drafted += d as u64;
-                n_rounds += 1;
-                max_d = max_d.max(d);
-                n_accepted += acc as u64;
-                if adapt {
-                    // Raw match count `a` (pre-EOS/budget truncation): the
-                    // drafter-quality signal both controllers should see.
-                    dlen.observe(d as i32, a as i32);
-                    let _ = pause.observe_round(d as u32, a as u32);
-                }
-                if eos_at.is_some() {
-                    finish = "eos";
-                    break;
-                }
-                if gen >= max_new {
-                    break;
-                }
-                pending = Some(xn);
+                    None => sample_from_logits(&logits, &samp, cached, rng),
+                },
+            };
+            if eos_ids.contains(&next) {
+                finish = "eos";
+                break;
             }
-            if spec && std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
-                let rate = if n_drafted > 0 {
-                    100.0 * n_accepted as f64 / n_drafted as f64
-                } else {
-                    0.0
-                };
-                let per_pos: Vec<String> = pos_acc
-                    .iter()
-                    .take(max_d.max(1))
-                    .map(|&c| format!("{:.0}%", 100.0 * c as f64 / n_rounds as f64))
-                    .collect();
-                eprintln!(
-                    "gemma4 mtp: drafted {n_drafted} accepted {n_accepted} ({rate:.1}%) \
-                     rounds {n_rounds} per-pos [{}]",
-                    per_pos.join(" ")
+            think.observe(next);
+            cached.push(next);
+            gen += 1;
+            emit!(out, "T {next}");
+            if gen >= max_new {
+                break;
+            }
+            let d = if spec && !(adapt && pause.is_paused()) {
+                dlen.choose().max(0) as usize
+            } else {
+                0
+            };
+            if d == 0 {
+                // While paused, plain decode steps advance the cooldown
+                // (the policy counts decode steps, not spec rounds).
+                if adapt && pause.is_paused() {
+                    let _ = pause.observe_round(0, 0);
+                }
+                let _t0 = std::time::Instant::now();
+                let mut l = engine.decode(next)?;
+                if mtp_stats {
+                    ms_plain += _t0.elapsed().as_secs_f64() * 1e3;
+                    n_plain += 1;
+                }
+                serve_softcap(&mut l, cap);
+                logits = l;
+                continue;
+            }
+            // ---- one spec round: seed + D chained drafts, one verify ----
+            let _t0 = std::time::Instant::now();
+            // Sampled mode: draw each chained draft from q in-chain (the
+            // drafter conditions on the previous draft, so q must be built
+            // and drawn per step — re-drawing after the fact would report a
+            // q for a context the token was never drawn under).
+            let mut qs: Vec<SparseDist> = Vec::with_capacity(d);
+            let drafts = if sampled_mode {
+                let q_scale = ssamp::q_temp_scale_for(QTEMP_ENV);
+                let mut spq = samp.clone();
+                spq.temp *= q_scale;
+                let mut drafted: Vec<i32> = Vec::with_capacity(d);
+                engine.mtp_start_round_sampled(next, d, &mut |_, row| {
+                    let t0 = std::time::Instant::now();
+                    if !dev_cap {
+                        serve_softcap(row, cap);
+                    }
+                    if spec_time {
+                        ms_dcap += t0.elapsed().as_secs_f64() * 1e3;
+                    }
+                    // Penalty history = what sequential decoding would see:
+                    // emitted tokens plus this round's drafts so far.
+                    let mut recent = cached.clone();
+                    recent.extend_from_slice(&drafted);
+                    let t1 = std::time::Instant::now();
+                    qs.push(ssamp_dist(row, &spq, &recent, &mut dist_scratch));
+                    let t = ssamp::draft_from(qs.last().unwrap(), rng);
+                    if spec_time {
+                        ms_qb += t1.elapsed().as_secs_f64() * 1e3;
+                    }
+                    drafted.push(t);
+                    t
+                })?
+            } else {
+                engine.mtp_start_round(next, d)?
+            };
+            if mtp_stats {
+                ms_draft += _t0.elapsed().as_secs_f64() * 1e3;
+            }
+            let _t1 = std::time::Instant::now();
+            let mut batch = Vec::with_capacity(d + 1);
+            batch.push(next);
+            batch.extend_from_slice(&drafts);
+            let (picks, mut rows) = engine.mtp_verify(&batch, sampled_mode)?;
+            if mtp_stats {
+                ms_verify += _t1.elapsed().as_secs_f64() * 1e3;
+            }
+            // Decision: greedy exact match (row i's argmax validates
+            // drafts[i]) or the judge against each row's full distribution.
+            let mut a = 0usize;
+            let xn_samp;
+            if sampled_mode {
+                let _td = std::time::Instant::now();
+                let (acc_j, tok, dc, dd) = ssamp_decide_timed(
+                    &mut rows,
+                    v_len,
+                    if dev_cap { 0.0 } else { cap },
+                    &drafts,
+                    &qs,
+                    &samp,
+                    cached,
+                    &mut dist_scratch,
+                    rng,
+                    true,
                 );
-                let rounds_ms = ms_draft + ms_verify + ms_commit;
-                eprintln!(
+                a = acc_j;
+                xn_samp = tok;
+                ms_dec_cap += dc;
+                ms_dec_dist += dd;
+                if mtp_stats {
+                    ms_decide += _td.elapsed().as_secs_f64() * 1e3;
+                }
+            } else {
+                while a < d && picks[a] == drafts[a] {
+                    a += 1;
+                }
+                xn_samp = -1; // unused in greedy mode
+            }
+            if std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
+                for j in 0..a {
+                    pos_acc[j] += 1;
+                }
+            }
+            let xn = if sampled_mode { xn_samp } else { picks[a] }; // correction (a < d) or bonus (a == d)
+                                                                    // Truncations mirror the plain loop: an EOS draft is never
+                                                                    // emitted, and the max_new budget caps emissions.
+            let budget = (max_new - gen) as usize;
+            let mut acc = a.min(budget);
+            let eos_at = drafts[..acc].iter().position(|&t| eos_ids.contains(&t));
+            if let Some(j) = eos_at {
+                acc = j;
+            }
+            for i in 0..acc {
+                think.observe(drafts[i]);
+                cached.push(drafts[i]);
+                gen += 1;
+                emit!(out, "T {}", drafts[i]);
+            }
+            let _t2 = std::time::Instant::now();
+            engine.mtp_commit(acc)?;
+            if mtp_stats {
+                ms_commit += _t2.elapsed().as_secs_f64() * 1e3;
+            }
+            n_drafted += d as u64;
+            n_rounds += 1;
+            max_d = max_d.max(d);
+            n_accepted += acc as u64;
+            if adapt {
+                // Raw match count `a` (pre-EOS/budget truncation): the
+                // drafter-quality signal both controllers should see.
+                dlen.observe(d as i32, a as i32);
+                let _ = pause.observe_round(d as u32, a as u32);
+            }
+            if eos_at.is_some() {
+                finish = "eos";
+                break;
+            }
+            if gen >= max_new {
+                break;
+            }
+            pending = Some(xn);
+        }
+        if spec && std::env::var_os("TALUS_GEMMA4_MTP_STATS").is_some() {
+            let rate = if n_drafted > 0 {
+                100.0 * n_accepted as f64 / n_drafted as f64
+            } else {
+                0.0
+            };
+            let per_pos: Vec<String> = pos_acc
+                .iter()
+                .take(max_d.max(1))
+                .map(|&c| format!("{:.0}%", 100.0 * c as f64 / n_rounds as f64))
+                .collect();
+            eprintln!(
+                "gemma4 mtp: drafted {n_drafted} accepted {n_accepted} ({rate:.1}%) \
+                     rounds {n_rounds} per-pos [{}]",
+                per_pos.join(" ")
+            );
+            let rounds_ms = ms_draft + ms_verify + ms_commit;
+            eprintln!(
                     "gemma4 mtp: timing round_ms avg {:.1} (draft {:.1} verify {:.1} commit {:.1} decide {:.1}) \
                      plain {:.1} x{n_plain}",
                     if n_rounds > 0 { rounds_ms / n_rounds as f64 } else { 0.0 },
@@ -793,40 +842,940 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                     if n_rounds > 0 { ms_decide / n_rounds as f64 } else { 0.0 },
                     if n_plain > 0 { ms_plain / n_plain as f64 } else { 0.0 },
                 );
-                if adapt {
-                    eprintln!(
-                        "gemma4 mtp: adapt mean_d={:.2} pauses={} paused_rounds={}",
-                        dlen.mean_draft_len(),
-                        pause.pause_count,
-                        pause.paused_rounds
-                    );
-                }
-                if spec_time {
-                    let r = n_rounds.max(1) as f64;
-                    eprintln!(
-                        "gemma4 mtp: phases per-round draft-qbuild {:.2} draft-cap {:.2} \
+            if adapt {
+                eprintln!(
+                    "gemma4 mtp: adapt mean_d={:.2} pauses={} paused_rounds={}",
+                    dlen.mean_draft_len(),
+                    pause.pause_count,
+                    pause.paused_rounds
+                );
+            }
+            if spec_time {
+                let r = n_rounds.max(1) as f64;
+                eprintln!(
+                    "gemma4 mtp: phases per-round draft-qbuild {:.2} draft-cap {:.2} \
                          decide-cap {:.2} decide-dist {:.2}",
-                        ms_qb / r,
-                        ms_dcap / r,
-                        ms_dec_cap / r,
-                        ms_dec_dist / r,
-                    );
-                }
+                    ms_qb / r,
+                    ms_dcap / r,
+                    ms_dec_cap / r,
+                    ms_dec_dist / r,
+                );
             }
-            if finish == "stop" && gen >= max_new {
-                finish = "length";
-            }
-        } else if finish == "stop" {
-            finish = if pp_ok { "eos" } else { "error" };
         }
-        let decode_ms = d0.elapsed().as_secs_f64() * 1e3;
-        let n_read = cached.len();
-        emit!(
-            out,
-            "DONE {gen} {n_read} {prompt_ms:.1} {decode_ms:.1} {finish} 0 0 0 0 0 0 0 0 {n_read}"
+        if finish == "stop" && gen >= max_new {
+            finish = "length";
+        }
+    } else if finish == "stop" {
+        finish = if pp_ok { "eos" } else { "error" };
+    }
+    let decode_ms = d0.elapsed().as_secs_f64() * 1e3;
+    let n_read = cached.len();
+    emit!(
+        out,
+        "DONE {gen} {n_read} {prompt_ms:.1} {decode_ms:.1} {finish} 0 0 0 0 0 0 0 0 {n_read}"
+    );
+    Ok(())
+}
+
+/// P25: one conversation riding a server batch slot (`--batch N` slot mode).
+/// The engine session index equals the slot id (sessions are created in slot
+/// order at boot), and `ids` holds exactly what the session's KV has committed
+/// — the solo loop's state invariant, per slot.
+struct BatchSlot {
+    session: usize,
+    ids: Vec<i32>,
+    samp: SampCfg,
+    think: ThinkTracker,
+    max_new: i64,
+    /// Tokens emitted so far, the admission token included (the `BDONE` count).
+    emitted: usize,
+    finish: &'static str,
+    /// Capped logits of the position after the last committed token; `None`
+    /// until the first decode step runs (the admission token is not decoded
+    /// yet).
+    logits: Option<Vec<f32>>,
+    /// P25b: the next token to emit (set by the priming plain window); an MTP
+    /// round consumes it as its chain seed.
+    pending: Option<i32>,
+    /// P25b: whether `pending` was already emitted on the wire — a priming
+    /// window's sample is (emitted, pushed) before becoming pending, while an
+    /// MTP round's correction token has not been emitted yet.  The seed emit
+    /// path must skip the former or it duplicates a token.
+    seed_emitted: bool,
+    /// P25b: the slot has taken part in an MTP round — the scheduler keeps it
+    /// in MTP mode across rounds even while `pending` is momentarily None.
+    in_mtp: bool,
+    cancelled: bool,
+    t_dec: std::time::Instant,
+}
+
+/// P25 slot geometry: per-conversation global-ctx / SWA-ring rows.  Defaults
+/// keep N slots inside the memory budget (full geometry is ~4.8 GiB at
+/// `--max-context 40960`; a slot is ~1.7 GiB); `TALUS_GEMMA4_SLOT_CTX` /
+/// `_SLOT_RING` override.
+fn slot_geometry(max_ctx: usize) -> (usize, usize) {
+    let ctx = std::env::var("TALUS_GEMMA4_SLOT_CTX")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| max_ctx.min(8192))
+        .max(1024);
+    let ring = std::env::var("TALUS_GEMMA4_SLOT_RING")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| crate::gemma4::engine::ring_cap().min(2048))
+        .max((crate::gemma4::weights::SWA_WINDOW as usize).min(2048));
+    (ctx, ring)
+}
+
+/// P25: admits one `BGEN` into its slot — the prompt read runs inline on the
+/// control lines (`PP` progress), then the admission token goes out as `T`,
+/// the figures as `DONE`, and `BADM {slot} 1` says the slot decodes on (its
+/// tokens follow on the slot's own `BT`/`BDONE` wires).  Returns `false` when
+/// the leg ended during admission (`BADM {slot} 0`: no `BDONE` will come —
+/// the server settles the hold itself) or the read failed.
+#[allow(clippy::too_many_arguments)]
+fn admit_batch_slot(
+    engine: &mut Gemma4Engine,
+    out: &mut impl Write,
+    slot: usize,
+    rt: &mut BatchSlot,
+    prompt: &[i32],
+    max_new: i64,
+    stop: &AtomicBool,
+    eos_ids: &[i32],
+    cap: f32,
+    rng: &mut Mt19937_64,
+    chunk: usize,
+) -> bool {
+    engine.activate(rt.session);
+    let t0 = std::time::Instant::now();
+    // Per-slot prefix continuation (the solo leg's P22 rule): roll this
+    // session back to the longest common prefix with what it already holds
+    // and prefill only the tail.  A fresh slot degenerates to reset.
+    let reuse = prompt
+        .iter()
+        .zip(rt.ids.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let full_skip = reuse == prompt.len() && rt.ids.len() == prompt.len();
+    let mut cancelled = false;
+    if !full_skip {
+        let cont = cont_enabled();
+        let start = if !cont {
+            0
+        } else if reuse >= prompt.len() {
+            prompt.len() - 1
+        } else {
+            reuse
+        };
+        if cont {
+            engine.truncate_to(start);
+            rt.ids.truncate(start);
+        } else {
+            engine.reset();
+            rt.ids.clear();
+        }
+        let tail = &prompt[start..];
+        let mut done = 0usize;
+        while done < tail.len() {
+            let take = chunk.min(tail.len() - done);
+            if let Err(e) = engine.prefill_chunk(&tail[done..done + take]) {
+                emit!(out, "ERR pp {e}");
+                return false;
+            }
+            done += take;
+            let ms = t0.elapsed().as_secs_f64().max(1e-3) * 1e3;
+            emit!(
+                out,
+                "PP {done} {} {:.0} {:.1}",
+                tail.len(),
+                ms,
+                f64::from(done as i32) * 1e3 / ms
+            );
+            if stop.swap(false, Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+        }
+        rt.ids.extend_from_slice(&tail[..done]);
+    }
+    let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let n_read = rt.ids.len();
+    if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
+        let cont = cont_enabled();
+        eprintln!(
+            "gemma4 batch: slot {slot} admit prompt={} reuse={reuse} read={n_read} cont={cont} prompt_ms={prompt_ms:.0}",
+            prompt.len()
         );
     }
-    Ok(())
+    if cancelled {
+        emit!(out, "DONE {n_read} {prompt_ms:.1} 0.0 cancel 0 0 {reuse}");
+        emit!(out, "BADM {slot} 0");
+        return false;
+    }
+    // Admission token: sample the prefill's last-row logits under the
+    // request's full transforms (the solo loop's first iteration).
+    let mut logits = engine.last_logits();
+    serve_softcap(&mut logits, cap);
+    let next = sample_from_logits(&logits, &rt.samp, &rt.ids, rng);
+    if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
+        eprintln!(
+            "gemma4 batch: slot {slot} admission tok={next} eos={} max_new={max_new}",
+            eos_ids.contains(&next)
+        );
+    }
+    if eos_ids.contains(&next) || max_new <= 0 {
+        rt.finish = "eos";
+        emit!(out, "DONE {n_read} {prompt_ms:.1} 0.0 eos 0 0 {reuse}");
+        emit!(out, "BADM {slot} 0");
+        return false;
+    }
+    rt.think.observe(next);
+    rt.ids.push(next);
+    rt.emitted = 1;
+    if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
+        eprintln!("gemma4 batch: slot {slot} wire: T/DONE/BADM cont=1 tok={next}");
+    }
+    emit!(out, "T {next}");
+    emit!(out, "DONE {n_read} {prompt_ms:.1} 0.0 stop 0 0 {reuse}");
+    emit!(out, "BADM {slot} 1");
+    rt.t_dec = std::time::Instant::now();
+    true
+}
+
+/// P25: one plain decode step of a slot — advance a position (decoding the
+/// last committed token when its logits are not cached yet), sample, emit
+/// `BT`, and end the leg (`BDONE`) on EOS / budget / cancel.  Returns `false`
+/// when the slot finished.  Plain sequential sampling is the reference law:
+/// batched MTP windows land on top of this scheduler in P25b.
+#[allow(clippy::too_many_arguments)]
+fn step_batch_slot(
+    engine: &mut Gemma4Engine,
+    out: &mut impl Write,
+    slot: usize,
+    rt: &mut BatchSlot,
+    eos_ids: &[i32],
+    cap: f32,
+    rng: &mut Mt19937_64,
+) -> bool {
+    engine.activate(rt.session);
+    let outcome = if rt.cancelled {
+        Ok(Some("cancel"))
+    } else {
+        step_inner(engine, out, slot, rt, eos_ids, cap, rng)
+    };
+    match outcome {
+        Ok(None) => true, // still decoding
+        Ok(Some(finish)) => {
+            rt.finish = finish;
+            let decode_ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+            emit!(out, "BDONE {slot} {} {finish} {decode_ms:.1}", rt.emitted);
+            false
+        }
+        Err(e) => {
+            // A step failure must not take the process down: close the leg
+            // with a BDONE so the slot frees (the server sees finish=error).
+            eprintln!("gemma4 serve: slot {slot} step failed: {e}");
+            rt.finish = "error";
+            let decode_ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+            emit!(out, "BDONE {slot} {} error {decode_ms:.1}", rt.emitted);
+            false
+        }
+    }
+}
+
+/// The body of [`step_batch_slot`]: `Ok(None)` = still decoding, `Some(f)` =
+/// finished with reason `f`, `Err(())` = engine error (leg closed as
+/// "error" by the caller's BDONE path — reported here).
+#[allow(clippy::too_many_arguments)]
+fn step_inner(
+    engine: &mut Gemma4Engine,
+    out: &mut impl Write,
+    slot: usize,
+    rt: &mut BatchSlot,
+    eos_ids: &[i32],
+    cap: f32,
+    rng: &mut Mt19937_64,
+) -> Result<Option<&'static str>> {
+    if rt.logits.is_none() {
+        // The admission token was emitted but not yet decoded: its position's
+        // logits come first.
+        let tok = rt.ids[rt.ids.len() - 1];
+        let mut l = engine.decode(tok)?;
+        serve_softcap(&mut l, cap);
+        rt.logits = Some(l);
+    }
+    let next = match rt.think.take_forced() {
+        Some(id) => id,
+        None => {
+            let logits = rt.logits.as_ref().expect("logits cached above");
+            sample_from_logits(logits, &rt.samp, &rt.ids, rng)
+        }
+    };
+    if eos_ids.contains(&next) {
+        return Ok(Some("eos"));
+    }
+    rt.think.observe(next);
+    rt.ids.push(next);
+    rt.emitted += 1;
+    emit!(out, "BT {slot} {next}");
+    if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() && rt.emitted as i64 >= rt.max_new {
+        eprintln!(
+            "gemma4 batch: BTSEQ {slot} {:?}",
+            &rt.ids[rt.ids.len().saturating_sub(rt.emitted)..]
+        );
+    }
+    if rt.emitted as i64 >= rt.max_new {
+        return Ok(Some("length"));
+    }
+    let mut l = engine.decode(next)?;
+    serve_softcap(&mut l, cap);
+    rt.logits = Some(l);
+    Ok(None)
+}
+
+/// P25b: one packed decode window over `actives` — every active slot's last
+/// committed token rides a single multi-row forward (GEMMs shared, attention
+/// and KV stores per session), then each slot samples its row and emits its
+/// `BT`/`BDONE`.  Finished slots are dropped from `slots` by the caller's
+/// accounting here.
+#[allow(clippy::too_many_arguments)]
+fn window_pass(
+    engine: &mut Gemma4Engine,
+    out: &mut impl Write,
+    slots: &mut [Option<BatchSlot>],
+    actives: &[usize],
+    eos_ids: &[i32],
+    cap: f32,
+    rng: &mut Mt19937_64,
+    v_len: usize,
+    scratch: &mut Vec<f32>,
+) {
+    if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let at = T0
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64();
+        eprintln!("gemma4 batch: window pass t={} at={at:.2}s", actives.len());
+    }
+    // The token each row conditions on: an MTP slot's unemitted correction
+    // token (not yet in KV) when one is pending, else its last committed id.
+    // Conditioning `ids.last()` for a mid-MTP slot would re-run a token the
+    // verify window already stored and silently drop the correction.
+    let mut pend_corr: Vec<Option<i32>> = Vec::with_capacity(actives.len());
+    let tokens: Vec<i32> = actives
+        .iter()
+        .map(|&s| {
+            let rt = slots[s].as_ref().unwrap();
+            match rt.pending {
+                Some(xn) if !rt.seed_emitted => {
+                    pend_corr.push(Some(xn));
+                    xn
+                }
+                _ => {
+                    pend_corr.push(None);
+                    *rt.ids.last().expect("active slot has tokens")
+                }
+            }
+        })
+        .collect();
+    let groups: Vec<(usize, usize)> = actives
+        .iter()
+        .enumerate()
+        .map(|(b, &s)| (slots[s].as_ref().unwrap().session, b))
+        .collect();
+    let w0 = std::time::Instant::now();
+    if let Err(e) = engine.decode_window(&tokens, &groups) {
+        eprintln!("gemma4 serve: decode window failed: {e}");
+        for &s in actives {
+            if let Some(rt) = slots[s].as_mut() {
+                rt.finish = "error";
+                let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+                emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+            }
+        }
+        for &s in actives {
+            slots[s] = None;
+        }
+        return;
+    }
+    if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
+        eprintln!(
+            "gemma4 batch: window done t={} ms={:.1}",
+            actives.len(),
+            w0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    let logits = engine.window_logits();
+    for (b, &s) in actives.iter().enumerate() {
+        let Some(rt) = slots[s].as_mut() else {
+            continue;
+        };
+        // The MTP correction token rides ahead of this pass's sample: emit it
+        // first (it is the slot's next wire token), then condition on it.
+        if let Some(xn) = pend_corr[b] {
+            rt.think.observe(xn);
+            rt.ids.push(xn);
+            rt.emitted += 1;
+            emit!(out, "BT {s} {xn}");
+            if rt.emitted as i64 >= rt.max_new {
+                rt.finish = "length";
+                let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+                emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+                slots[s] = None;
+                continue;
+            }
+        }
+        scratch.clear();
+        scratch.extend_from_slice(&logits[b * v_len..(b + 1) * v_len]);
+        serve_softcap(scratch, cap);
+        let next = match rt.think.take_forced() {
+            Some(id) => id,
+            None => sample_from_logits(scratch, &rt.samp, &rt.ids, rng),
+        };
+        if eos_ids.contains(&next) {
+            rt.finish = "eos";
+            let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+            emit!(out, "BDONE {s} {} eos {ms:.1}", rt.emitted);
+            slots[s] = None;
+            continue;
+        }
+        rt.think.observe(next);
+        rt.ids.push(next);
+        rt.emitted += 1;
+        emit!(out, "BT {s} {next}");
+        rt.pending = Some(next);
+        rt.seed_emitted = true;
+        if rt.emitted as i64 >= rt.max_new {
+            rt.finish = "length";
+            let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+            emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+            slots[s] = None;
+        }
+    }
+}
+
+/// P25b: one packed MTP round over `actives` — every slot's chain
+/// `[seed, drafts...]` rides a single draft window + verify window, then each
+/// slot judges its own prefix, commits, and emits.  All slots must be greedy
+/// (exact argmax judging) and primed (`pending` set by the plain window).
+fn window_pass_mtp(
+    engine: &mut Gemma4Engine,
+    out: &mut impl Write,
+    slots: &mut [Option<BatchSlot>],
+    actives: &[usize],
+    eos_ids: &[i32],
+) {
+    if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let at = T0
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64();
+        eprintln!("gemma4 batch: mtp round s={} at={at:.2}s", actives.len());
+    }
+    // 1. Resolve seeds (forced wins; else the primed pending token) and emit
+    //    them — mirroring the solo loop's `T {next}` before the round.
+    let mut seeds: Vec<(usize, i32)> = Vec::with_capacity(actives.len());
+    let mut live: Vec<usize> = Vec::with_capacity(actives.len());
+    for &s in actives {
+        let Some(rt) = slots[s].as_mut() else {
+            continue;
+        };
+        let (seed, fresh) = match rt.think.take_forced() {
+            Some(id) => {
+                rt.pending = None; // a forced token supersedes any stale pending
+                (id, true)
+            }
+            None => match rt.pending.take() {
+                Some(id) => {
+                    // Priming-window samples were already emitted/pushed; an
+                    // MTP correction token has not been.  Only the latter is
+                    // a fresh wire emission.
+                    let fresh = !std::mem::take(&mut rt.seed_emitted);
+                    (id, fresh)
+                }
+                None => {
+                    // Unprimed: leave the slot for a plain pass next idle turn.
+                    continue;
+                }
+            },
+        };
+        rt.in_mtp = true;
+        if !fresh {
+            // Already on the wire (and observed/pushed by the priming pass):
+            // ride it as the chain seed without re-emitting.
+            seeds.push((s, seed));
+            live.push(s);
+            continue;
+        }
+        if eos_ids.contains(&seed) {
+            rt.finish = "eos";
+            let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+            emit!(out, "BDONE {s} {} eos {ms:.1}", rt.emitted);
+            slots[s] = None;
+            continue;
+        }
+        rt.think.observe(seed);
+        rt.ids.push(seed);
+        rt.emitted += 1;
+        emit!(out, "BT {s} {seed}");
+        if rt.emitted as i64 >= rt.max_new {
+            rt.finish = "length";
+            let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+            emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+            slots[s] = None;
+            continue;
+        }
+        seeds.push((s, seed));
+        live.push(s);
+    }
+    if live.is_empty() {
+        return;
+    }
+    // 2. Per-slot draft budgets and the packed draft window.
+    let budgets: Vec<usize> = live
+        .iter()
+        .map(|&s| engine.mtp_budget_for(slots[s].as_ref().unwrap().session))
+        .collect();
+    // P25b A/B knob: clamp chains shorter than the drafter's full depth —
+    // verify rows grow linearly with D while acceptance saturates.
+    let dcap: usize = std::env::var("TALUS_GEMMA4_WIN_DRAFT_CAP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(usize::MAX);
+    let budgets: Vec<usize> = budgets.into_iter().map(|b| b.min(dcap)).collect();
+    let d_max = budgets.iter().copied().max().unwrap_or(0);
+    if d_max == 0 {
+        // No drafting room anywhere: fall back to a priming-style plain pass.
+        return;
+    }
+    let seed_pairs: Vec<(usize, i32)> = live
+        .iter()
+        .zip(seeds.iter())
+        .map(|(&s, &(_, tok))| (slots[s].as_ref().unwrap().session, tok))
+        .collect();
+    if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
+        eprintln!("gemma4 batch: mtp draft s={} d_max={}", live.len(), d_max);
+    }
+    let rd0 = std::time::Instant::now();
+    let drafts = match engine.mtp_draft_window(&seed_pairs, d_max) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("gemma4 serve: draft window failed: {e}");
+            for &s in &live {
+                if let Some(rt) = slots[s].as_mut() {
+                    rt.finish = "error";
+                    let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+                    emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                }
+                slots[s] = None;
+            }
+            return;
+        }
+    };
+    // 3. Chains + packed verify.
+    let mut chains: Vec<(usize, Vec<i32>)> = Vec::with_capacity(live.len());
+    for (j, &s) in live.iter().enumerate() {
+        let sess = slots[s].as_ref().unwrap().session;
+        let mut chain = vec![seeds[j].1];
+        chain.extend_from_slice(&drafts[j * d_max..j * d_max + budgets[j]]);
+        chains.push((sess, chain));
+    }
+    let rd1 = std::time::Instant::now();
+    let rv0 = std::time::Instant::now();
+    let picks = match engine.mtp_verify_window(&chains) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("gemma4 serve: verify window failed: {e}");
+            for &s in &live {
+                if let Some(rt) = slots[s].as_mut() {
+                    rt.finish = "error";
+                    let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+                    emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                }
+                slots[s] = None;
+            }
+            return;
+        }
+    };
+    if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
+        for (j, &s) in live.iter().enumerate() {
+            eprintln!(
+                "gemma4 batch: mtp chain {j} slot {s}: seed={} drafts={:?} picks={:?}",
+                chains[j].1[0],
+                &chains[j].1[1..],
+                {
+                    let off: usize = chains[..j].iter().map(|c| c.1.len()).sum();
+                    &picks[off..off + chains[j].1.len()]
+                },
+            );
+        }
+    }
+    let rv1 = std::time::Instant::now();
+    if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
+        eprintln!(
+            "gemma4 batch: mtp timed rows={} draft_ms={:.1} verify_ms={:.1}",
+            chains.iter().map(|c| c.1.len()).sum::<usize>(),
+            (rd1 - rd0).as_secs_f64() * 1e3,
+            (rv1 - rv0).as_secs_f64() * 1e3
+        );
+    }
+    // 4. Judge every chain (accs first — commit needs one entry per chain),
+    //    then commit, then emit.
+    let mut judged: Vec<(usize, usize, i32)> = Vec::with_capacity(live.len()); // (slot, acc, xn)
+    for (j, &s) in live.iter().enumerate() {
+        let chain_len = chains[j].1.len();
+        let d_j = chain_len - 1;
+        let off: usize = chains[..j].iter().map(|c| c.1.len()).sum();
+        let picks_j = &picks[off..off + chain_len];
+        let mut a = 0;
+        // Row r's pick predicts the token after chain[r]: draft r+1 (=
+        // chains[1+r]) is confirmed by picks[r] — the solo loop's exact rule.
+        while a < d_j && picks_j[a] == chains[j].1[1 + a] {
+            a += 1;
+        }
+        // Row r's pick confirms draft r+1; at a == d_j (all drafts matched)
+        // picks_j[a] is the bonus/bonus-corrected next token — same rule as
+        // the solo loop's `picks[a]` (rows 0..d all exist in the window).
+        let xn = picks_j[a];
+        let budget = (slots[s].as_ref().unwrap().max_new
+            - slots[s].as_ref().unwrap().emitted as i64)
+            .max(0) as usize;
+        let mut acc = a.min(budget);
+        if let Some(k) = chains[j].1[1..1 + acc]
+            .iter()
+            .position(|&t| eos_ids.contains(&t))
+        {
+            acc = k;
+        }
+        judged.push((s, acc, xn));
+    }
+    if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
+        eprintln!(
+            "gemma4 batch: mtp commit acc={:?}",
+            judged.iter().map(|&(_, a, _)| a).collect::<Vec<_>>()
+        );
+    }
+    if let Err(e) = engine.mtp_commit_window(&judged.iter().map(|&(_, a, _)| a).collect::<Vec<_>>())
+    {
+        eprintln!("gemma4 serve: commit window failed: {e}");
+    }
+    for &(s, acc, xn) in &judged {
+        let Some(rt) = slots[s].as_mut() else {
+            continue;
+        };
+        let j = live.iter().position(|&x| x == s).unwrap();
+        for i in 0..acc {
+            let tok = chains[j].1[1 + i];
+            rt.think.observe(tok);
+            rt.ids.push(tok);
+            rt.emitted += 1;
+            emit!(out, "BT {s} {tok}");
+        }
+        if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
+            eprintln!(
+                "gemma4 batch: BTSEQ {s} {:?}",
+                &rt.ids[rt.ids.len().saturating_sub(rt.emitted)..]
+            );
+        }
+        if eos_ids.contains(&xn) {
+            // The corrected/bonus token is EOS: never emitted, the leg ends.
+            rt.finish = "eos";
+            let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+            emit!(out, "BDONE {s} {} eos {ms:.1}", rt.emitted);
+            slots[s] = None;
+            continue;
+        }
+        if rt.emitted as i64 >= rt.max_new {
+            rt.finish = "length";
+            let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+            emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+            slots[s] = None;
+            continue;
+        }
+        rt.pending = Some(xn);
+        rt.seed_emitted = false; // the correction token has not hit the wire yet
+    }
+}
+
+/// P25: batched multi-conversation serve.  The server claims slots and sends
+/// `BGEN <slot> …` (admission inline on the control lines), then reads each
+/// slot's run from its own `BT`/`BDONE` wires; `BSTOP <slot>` cancels one leg
+/// (no ack — the slot is free at its `BDONE`).  Solo `GEN` legs (logprob
+/// requests are not slot-eligible) run inline on a dedicated full-geometry
+/// session through [`run_gen_leg`], pausing the slot decoders for their
+/// duration.
+pub fn serve_batched(
+    engine: &mut Gemma4Engine,
+    eos_ids: &[i32],
+    n_slots: usize,
+    mtp: bool,
+) -> Result<()> {
+    let v_len = engine.meta().n_vocab;
+    let cap = engine.meta().logit_softcap;
+    let ctx = engine.opts().max_ctx;
+    let chunk = engine.opts().chunk;
+    let (slot_ctx, slot_ring) = slot_geometry(ctx);
+    // Sessions 1..n_slots back the server's slot ids; the last one is the
+    // dedicated solo session (full geometry — logprob legs keep solo ctx).
+    for _ in 1..n_slots {
+        engine.add_session(slot_ctx, slot_ring)?;
+    }
+    let solo_session = engine.add_session(0, 0)?;
+    let mut slots: Vec<Option<BatchSlot>> = (0..n_slots).map(|_| None).collect();
+    let mut solo_cached: Vec<i32> = Vec::new();
+    // P25b: packed-window row cap and the per-row softcap scratch.
+    const WIN_MAX: usize = crate::gemma4::engine::WINDOW_MAX_ROWS;
+    let mut win_scratch = vec![0f32; v_len];
+    let mut rng = Mt19937_64::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(42, |d| d.as_nanos() as u64),
+    );
+
+    let out = io::stdout();
+    let mut out = out.lock();
+    emit!(
+        out,
+        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} \
+         batch_slots={n_slots} slot_ctx={slot_ctx} slot_ring={slot_ring} load_s=0.0",
+        engine.kv_bytes()
+    );
+    emit!(out, "READY {ctx} stop");
+
+    let input = Arc::new(InputQueue::new());
+    input.attach();
+
+    loop {
+        // One command per iteration when slots are decoding (fairness: every
+        // active slot advances one step between commands); block only when
+        // idle.
+        let line = if slots.iter().any(|s| s.is_some()) {
+            match input.try_next_line() {
+                Some(l) => l,
+                None => {
+                    // Cancelled legs first: BSTOP has no ack, the slot frees
+                    // at its BDONE.
+                    for s in 0..n_slots {
+                        if slots[s].as_ref().is_some_and(|rt| rt.cancelled) {
+                            let mut rt = slots[s].take().expect("checked above");
+                            step_batch_slot(engine, &mut out, s, &mut rt, eos_ids, cap, &mut rng);
+                        }
+                    }
+                    let actives: Vec<usize> =
+                        (0..n_slots).filter(|&s| slots[s].is_some()).collect();
+                    // P25b: packed MTP rounds when the drafter is ready, every
+                    // active slot is greedy-eligible, and all are primed.
+                    let mtp_go = mtp
+                        && engine.mtp_ready()
+                        && !actives.is_empty()
+                        && actives.len() <= WIN_MAX
+                        && actives.iter().all(|&s| {
+                            let rt = slots[s].as_ref().unwrap();
+                            spec_sampler_ok(&rt.samp) && (rt.pending.is_some() || rt.in_mtp)
+                        });
+                    if mtp_go {
+                        window_pass_mtp(engine, &mut out, &mut slots, &actives, eos_ids);
+                    } else if actives.len() >= 2
+                        && actives.len() <= WIN_MAX
+                        && !std::env::var_os("TALUS_GEMMA4_NO_WINDOW").is_some_and(|v| v == "1")
+                    {
+                        // P25b: packed window — all active slots advance one
+                        // token per pass through shared multi-row GEMMs.
+                        window_pass(
+                            engine,
+                            &mut out,
+                            &mut slots,
+                            &actives,
+                            eos_ids,
+                            cap,
+                            &mut rng,
+                            v_len,
+                            &mut win_scratch,
+                        );
+                    } else {
+                        for &s in &actives {
+                            let mut rt = slots[s].take().expect("active");
+                            if step_batch_slot(engine, &mut out, s, &mut rt, eos_ids, cap, &mut rng)
+                            {
+                                slots[s] = Some(rt);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        } else {
+            match input.next_line() {
+                Some(l) => l,
+                None => return Ok(()), // stdin closed: the server is gone
+            }
+        };
+        let trimmed = line.trim().to_owned();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some()
+            && (trimmed.starts_with("BGEN") || trimmed.starts_with("GEN"))
+        {
+            eprintln!("gemma4 batch: raw line: {trimmed}");
+        }
+        let mut it = trimmed.split_whitespace();
+        let cmd = it.next().unwrap_or("");
+        match cmd {
+            "QUIT" => return Ok(()),
+            "BSTOP" => {
+                let s: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+                if let Some(rt) = slots.get_mut(s).and_then(|o| o.as_mut()) {
+                    rt.cancelled = true;
+                }
+                continue;
+            }
+            // Decode-share / give-way hints belong to the interleaved-prefill
+            // scheduler (P25b); admission is inline here, so both are moot.
+            "BSHARE" | "BYIELD" => continue,
+            "CLEAR" | "RESET" => {
+                for s in 0..n_slots {
+                    if let Some(rt) = slots[s].as_mut() {
+                        rt.cancelled = true;
+                    }
+                }
+                engine.activate(solo_session);
+                engine.reset();
+                solo_cached.clear();
+                emit!(out, "CLEAR");
+                continue;
+            }
+            "BGEN" | "BGENI" | "GEN" | "GENI" => {}
+            other => {
+                emit!(out, "SERR badcmd 0 {other}");
+                continue;
+            }
+        }
+        // `BGEN <slot> <max_new> …` carries the slot id; the solo `GEN` does not.
+        let slot_arg = if cmd == "BGEN" || cmd == "BGENI" {
+            match it.next().and_then(|v| v.parse::<usize>().ok()) {
+                Some(s) => s,
+                None => {
+                    emit!(out, "SERR nogen 0 bad slot");
+                    continue;
+                }
+            }
+        } else {
+            usize::MAX
+        };
+        let Some(max_new_str) = it.next() else {
+            emit!(out, "SERR nogen 0 missing max_new");
+            continue;
+        };
+        let Ok(max_new) = max_new_str.parse::<i64>() else {
+            emit!(out, "SERR nogen 0 bad max_new");
+            continue;
+        };
+        let mut samp = default_samp();
+        let mut think_budget = -1i64;
+        let mut prompt: Vec<i32> = Vec::new();
+        let mut keys_ok = true;
+        for tok in it.by_ref() {
+            if let Some((k, v)) = tok.split_once('=') {
+                match k {
+                    "temperature" => samp.temp = v.parse().unwrap_or(samp.temp),
+                    "top_p" => samp.top_p = v.parse().unwrap_or(samp.top_p),
+                    "top_k" => samp.top_k = v.parse().unwrap_or(samp.top_k),
+                    "max_thinking_tokens" => think_budget = v.parse().unwrap_or(-1),
+                    _ => {}
+                }
+                continue;
+            }
+            prompt = tok
+                .split(',')
+                .filter_map(|s| s.parse::<i32>().ok())
+                .collect();
+            if prompt.is_empty() {
+                keys_ok = false;
+            }
+            break;
+        }
+        if !keys_ok || prompt.is_empty() {
+            emit!(out, "SERR nogen 0 bad prompt");
+            continue;
+        }
+        if cmd == "GENI" || cmd == "BGENI" {
+            // Vision rows need the mmproj tower (phase B); a hard ERR (no
+            // `BGEN:` prefix) so the server does not retry other slots.
+            emit!(out, "ERR vision 0 mmproj pending");
+            continue;
+        }
+
+        if cmd == "BGEN" {
+            let slot = slot_arg;
+            if slot >= n_slots {
+                emit!(out, "ERR BGEN: slot {slot} out of range");
+                continue;
+            }
+            if slots[slot].is_some() {
+                // Transient (the server's claim should prevent this): the
+                // client retries another slot.
+                emit!(out, "ERR BGEN: slot {slot} busy");
+                continue;
+            }
+            let mut rt = BatchSlot {
+                session: slot,
+                ids: Vec::new(),
+                samp: std::mem::take(&mut samp),
+                think: ThinkTracker::new(think_budget),
+                max_new,
+                emitted: 0,
+                finish: "stop",
+                logits: None,
+                pending: None,
+                seed_emitted: false,
+                in_mtp: false,
+                cancelled: false,
+                t_dec: std::time::Instant::now(),
+            };
+            let cont = admit_batch_slot(
+                engine,
+                &mut out,
+                slot,
+                &mut rt,
+                &prompt,
+                max_new,
+                &input.stop,
+                eos_ids,
+                cap,
+                &mut rng,
+                chunk,
+            );
+            if cont {
+                slots[slot] = Some(rt);
+            }
+            continue;
+        }
+
+        // Solo GEN leg on the dedicated session (logprob requests and any
+        // promoted solo traffic): runs inline, slot decoders pause for it.
+        engine.activate(solo_session);
+        if let Err(e) = run_gen_leg(
+            engine,
+            &mut out,
+            &input.stop,
+            eos_ids,
+            cap,
+            v_len,
+            &mut rng,
+            samp,
+            think_budget,
+            max_new,
+            &prompt,
+            &mut solo_cached,
+            chunk,
+        ) {
+            emit!(out, "ERR leg {e}");
+        }
+    }
 }
 
 /// Argument-parsing entry point (direct invocation / smoke tests).

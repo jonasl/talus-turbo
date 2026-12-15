@@ -3594,3 +3594,76 @@ Suite `talus_p24g` (geglu default-on): chat 77.7, code 79.3, edit **961.6**
 restores the split FFN chain bitwise; the norm fusion has no bit delta to
 restore.  Dense-plan lever re-measured with geglu in place and stays closed
 (auto is 7% worse than kStagedRowGroups8).
+
+## P25 — multi-conversation batching: slot scheduler + packed windows (MTP) (2026-12-15)
+
+The parallel cell was the last structural gap: gemma4 serve ran one sequence
+at a time, so x8 aggregate decode queued behind whole generations (agg 18.6 vs
+gufo 136.1, TTFT p95 96 s).  P25 lands qwen4-style multi-conversation serving
+on the gemma4 engine, reusing the server's existing slot protocol rather than
+vendoring gufo machinery.
+
+**Architecture.**  talus-server auto-appends `--batch <n>` when its config has
+`n_parallel > 1`; gemma4 serve gains `serve_batched(mtp)`: N slot sessions
+(`SessionKV`, per-slot ctx/ring geometry ~1.7 GiB each via
+`TALUS_GEMMA4_SLOT_CTX`/`_SLOT_RING`) plus a dedicated full-geometry solo
+session for logprob legs.  The engine announces `INFO batch_slots=N`; the
+scheduler runs one command per idle turn: cancelled legs first, then packed
+MTP rounds (`--batch-mtp`), else packed plain windows (t>=2), else solo steps.
+Slot 0 is not special-cased in decode — every slot rides the same windows;
+solo `GEN` legs keep the old single-sequence path bitwise.
+
+**Packed windows.**  `decode_window` runs one multi-row forward across all
+active slots' rows (shared GEMMs), attention + KV stores grouped per session;
+t <= K_MMVQ_MAX keeps the FP32 decode-attention path.  MTP rides on top:
+per-round packed draft window (8 rows) + packed verify window (per-slot chains
+`[seed, drafts...]` as variable-length groups), device argmax picks, greedy
+exact-match judging (`picks[r]` confirms `chain[r+1]`), commit via counter
+rewind + wrapped-row restore.  Sampled (temp>0) slots fall back to plain
+windows; MTP requires all actives greedy + primed.
+
+**Three real bugs the parity hunt flushed out** (all fixed; each cost a
+distinct signature in per-slot BTSEQ dumps):
+
+1. Bonus-token clamp: the judge took `picks[a.min(chain_len-1)]`, so a fully
+   accepted round's correction token was the *last accepted draft* — every
+   slot re-emitted a stale token the next round (echo pattern, divergence at
+   char ~12).  The solo loop's unclamped `picks[a]` is the rule; window rows
+   always include row `a`.
+2. Priming double-emit: the priming plain window emits its sample *and* parks
+   it in `pending`; the first MTP round then re-emitted that same token as its
+   seed.  `seed_emitted` now distinguishes "already on the wire" from an MTP
+   correction token, which has not been emitted yet.
+3. Mid-stream admission dropped corrections: a late joiner un-primed the
+   batch, forcing a plain window over mid-MTP slots — whose `pending`
+   correction token is *not* in KV and *not* on the wire.  The window would
+   have decoded `ids.last()` (already conditioned by verify), double-advancing
+   positions and silently skipping a token.  `window_pass` now conditions on
+   the pending correction when present and emits it ahead of the pass sample.
+
+**Numerics gate (explicit, per the greedy-parity rule).**  Solo `GEN` legs are
+bitwise unchanged.  Batched slot mode is *not* bitwise-invariant against solo:
+window rows share multi-row GEMM/MoE kernels whose reduction shape moves with
+the active-row count, so near-tie argmaxes flip (single-token divergences at
+tie positions; text otherwise tracks the solo stream).  Prefix-continuation
+(KV reuse) adds a second, pre-existing axis: a promoted/continued leg reuses
+cached KV bits instead of re-prefilling.  Both are inherent to any batched
+engine (gufo's x1 vs x8 outputs differ the same way); quality is verified by
+the sustained battery (all legs complete `length`/`stop`, no skips, late-
+joiner streams match burst streams) rather than bitwise equality.
+
+**Perf levers.**  Grouped-expert decode window wants `GROUP_MIN_TOK=8` (now
+the default; quiet-window A/B: x2 agg 30 -> 76, x8 67 -> 125 vs 16).  D=4
+drafts measured worse end-to-end than D=3 (x8 116.9 vs 127.4) — verify rows
+grow faster than acceptance.  Debug knobs: `TALUS_GEMMA4_BATCH_LOG` (frames,
+chains, BTSEQ), `_WIN_TIMING`, `_WIN_VERIFY_CHK` (per-layer sync + attn/mlp
+split), `_NO_WINDOW=1` (solo steps under load), `_SLOT_CTX`/`_SLOT_RING`.
+
+**Final quiet-window parallel bench vs gufo** (`bench_parallel.py`, mixed
+prompt sizes, 256 tok greedy, 3 rounds/level, gpu 0% at start): agg x1/x2/x4/x8
+= **46.6 / 84.2 / 110.7 / 135.6** vs gufo 38.6 / 66.0 / 85.9 / 136.1 — x1 +21%,
+x2 +28%, x4 +29%, x8 a tie inside run noise (the co-resident qwen4 server ramped
+to 95% during the last round; median-of-3 stands).  TTFT p95 x8 **1761 ms** vs
+gufo 7584 ms (4.3x); per-req medians 46.7 / 45.6 / 30.3 / 18.9 tok/s.  Contended
+re-runs halve everything uniformly (x1 21, x8 78) — the co-resident's activity,
+not the scheduler; bench gates on gpu<25% + MemAvailable>=48G stable 45 s.

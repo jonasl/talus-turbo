@@ -156,6 +156,12 @@ pub struct CliConfig {
     pub top: i32,
     /// Laguna: eager reference batch size (`--batch <B>`, default `8`).
     pub batch: i32,
+    /// Whether `--batch` was passed explicitly (the server appends it for
+    /// `n_parallel > 1`; gemma4's slot mode keys off this, not the Laguna
+    /// default of 8).
+    pub batch_explicit: bool,
+    /// P25b: `--batch-mtp` — packed speculative rounds in the batched scheduler.
+    pub batch_mtp: bool,
     /// Laguna: resident MMQ prefill micro-batch size (`--ubatch <U>`, default `0`).
     pub ubatch: i32,
     /// Laguna: greedy tokens to generate (`--generate <N>`, default `0`).
@@ -267,6 +273,8 @@ impl Default for CliConfig {
             dump_logits: None,
             top: 5,
             batch: 8,
+            batch_explicit: false,
+            batch_mtp: false,
             ubatch: 0,
             generate: 0,
             kv_q8: true,
@@ -665,6 +673,10 @@ where
             "--batch" => {
                 let v = next_val(&mut i, a)?;
                 cfg.batch = parse_i32_arg(a, &v)?;
+                cfg.batch_explicit = true;
+            }
+            "--batch-mtp" => {
+                cfg.batch_mtp = true;
             }
             "--ubatch" => {
                 let v = next_val(&mut i, a)?;
@@ -2256,7 +2268,20 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
         }
     };
     if cfg.serve {
-        return match talus_model::gemma4::serve(&mut engine, &cfg.eos_ids) {
+        // P25: the server appends `--batch N` for `n_parallel > 1`; slot mode
+        // runs N conversations through the batched serve scheduler (an
+        // explicit `--batch` on the command line enables it too).
+        let res = if cfg.batch_explicit && cfg.batch >= 2 {
+            talus_model::gemma4::serve_batched(
+                &mut engine,
+                &cfg.eos_ids,
+                cfg.batch as usize,
+                cfg.batch_mtp,
+            )
+        } else {
+            talus_model::gemma4::serve(&mut engine, &cfg.eos_ids)
+        };
+        return match res {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("talus-gemma4: {e}");

@@ -71,7 +71,7 @@ const RING_DEFAULT: usize = 4096;
 /// chunk) at the cost of pool/scratch memory.  Contexts shorter than the
 /// window are unaffected: rows below `SWA_RING` map identically (`p % rows`
 /// agrees for `p < 1024`), so short-prompt bits do not move.
-fn ring_cap() -> usize {
+pub fn ring_cap() -> usize {
     std::env::var("TALUS_GEMMA4_RING")
         .ok()
         .and_then(|v| v.trim().parse().ok())
@@ -80,6 +80,9 @@ fn ring_cap() -> usize {
 }
 /// Default global-layer KV pool rows.
 pub const DEFAULT_MAX_CTX: usize = 8192;
+/// P25b: the largest packed decode window (rows ≤ `K_MMVQ_MAX` keep every
+/// group on the FP32 decode-attention path).
+pub const WINDOW_MAX_ROWS: usize = K_MMVQ_MAX;
 /// Verify windows of `n_tok <= K_MMVQ_MAX` run through `tk_mmvq` (ncols>1);
 /// larger token counts go to `tk_prefill_mmq`.
 const K_MMVQ_MAX: usize = 8;
@@ -90,7 +93,18 @@ pub const K_MMQ_MIN_TOK: usize = 65;
 /// Grouped MoE prefill (P2) kicks in from this chunk size up; below it the
 /// per-token `tk_mmvq_ids` chain is cheaper (and decode, t=1, always stays
 /// there so its bits never move).
-const GROUP_MIN_TOK: usize = 16;
+/// P25b: the batched decode/MTP windows measured fastest with grouping from 8
+/// rows up (x2 agg 30→76, x8 67→125 in quiet-window A/Bs); `TALUS_GEMMA4_
+/// GROUP_MIN_TOK` overrides.
+fn group_min_tok() -> usize {
+    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("TALUS_GEMMA4_GROUP_MIN_TOK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+    })
+}
 /// P7 dense WMMA prefill (vendored gufo Q8_0 F16 GEMM) kicks in from this
 /// chunk size up — the kernel's wide-tile cutoff, and gufo's fused-GeGLU
 /// minimum batch.  Below it the column-chunked `tk_mmvq` path stays (and
@@ -315,6 +329,16 @@ struct KvPools {
     stored: usize,
 }
 
+/// P25: one conversation's KV state.  The engine keeps N of these (slot 0 =
+/// the single-session serve path, bit-identical to the pre-P25 fields); the
+/// batched serve scheduler activates a slot per step and packs multi-slot
+/// decode windows over their pools with pointer-offset attention calls.
+struct SessionKV {
+    pools: Vec<KvPools>,
+    /// Logical tokens committed in this session.
+    n_seen: usize,
+}
+
 /// Engine construction options (chunk size, context window).
 #[derive(Debug, Clone)]
 pub struct Gemma4Options {
@@ -350,6 +374,64 @@ impl Default for Gemma4Options {
 }
 
 /// Step scratch (sized for one chunk of ≤ `MAX_CHUNK` tokens).
+/// P25b: row-scaled drafter scratch for the packed draft window — the
+/// [`MtpScratch`](super::mtp::MtpScratch) buffers multiplied by the window's
+/// row count (one row per conversation), allocated on first use.
+struct WDraft {
+    cat: DevBuf,
+    emb: DevBuf,
+    cur: DevBuf,
+    normed: DevBuf,
+    xq: DevBuf,
+    q: DevBuf,
+    o: DevBuf,
+    aux: DevBuf,
+    aux2: DevBuf,
+    g: DevBuf,
+    u: DevBuf,
+    h_in: DevBuf,
+    tok: DevBuf,
+    picks: DevBuf,
+    maskpos: DevBuf,
+    logits: DevBuf,
+}
+
+impl WDraft {
+    fn alloc(rows: usize, meta: &Gemma4Meta, ffn_w: usize) -> Result<Self> {
+        use super::mtp::{MTP_HIDDEN, MTP_N_HEAD};
+        let (h, v) = (meta.n_embd, meta.n_vocab);
+        let widest = (2 * h).max(MTP_N_HEAD * 512).max(ffn_w);
+        Ok(Self {
+            cat: DevBuf::alloc(rows * 2 * h * 4)?,
+            emb: DevBuf::alloc(rows * h * 4)?,
+            cur: DevBuf::alloc(rows * MTP_HIDDEN * 4)?,
+            normed: DevBuf::alloc(rows * MTP_HIDDEN * 4)?,
+            xq: DevBuf::alloc(q8_1_bytes(widest, rows))?,
+            q: DevBuf::alloc(rows * MTP_N_HEAD * 512 * 4)?,
+            o: DevBuf::alloc(rows * MTP_N_HEAD * 512 * 4)?,
+            aux: DevBuf::alloc(rows * MTP_HIDDEN * 4)?,
+            aux2: DevBuf::alloc(rows * MTP_HIDDEN * 4)?,
+            g: DevBuf::alloc(rows * ffn_w * 4)?,
+            u: DevBuf::alloc(rows * ffn_w * 4)?,
+            h_in: DevBuf::alloc(rows * h * 4)?,
+            tok: DevBuf::alloc(rows * 4)?,
+            picks: DevBuf::alloc(rows * 4)?,
+            maskpos: DevBuf::alloc(rows * 4)?,
+            logits: DevBuf::alloc(rows * v * 4)?,
+        })
+    }
+}
+
+/// P25b: chain geometry recorded by [`Gemma4Engine::mtp_verify_window`].
+struct WVerifyState {
+    /// Per chain: session, flat row offset, chain length, session's `n_seen`
+    /// at verify time (the chain's base position).
+    chains: Vec<(usize, usize, usize, usize)>,
+    /// Per chain: that session's pool write cursor as of the verify (before
+    /// the forward advanced it) — the save/restore region anchor.
+    next0: Vec<usize>,
+}
+
 struct Scratch {
     stream: DevBuf,
     normed: DevBuf,
@@ -419,10 +501,30 @@ struct Scratch {
     attn_scratch: DevBuf,
     logits: DevBuf,
     logits_host: Vec<f32>,
+    /// P25b: batched decode-window head output `[K_MMVQ_MAX][n_vocab]` (one
+    /// row per window group) and its host mirror.
+    win: DevBuf,
+    win_host: Vec<f32>,
 }
 
 /// Gemma 4 26B A4B engine (single-sequence, v1).
 pub struct Gemma4Engine {
+    /// P25b window timing accumulators (diagnostic only).
+    attn_layer_t: f64,
+    mlp_layer_t: f64,
+    /// P25b packed-window MTP state (all lazy): per-session seed hidden rows,
+    /// row-scaled drafter scratch, verify capture buffers, and the window
+    /// save area for the speculative-tail rollback.
+    win_h: Option<DevBuf>,
+    wdraft: Option<WDraft>,
+    wv_rows: Option<DevBuf>,
+    wlogits: Option<DevBuf>,
+    wpicks: Option<DevBuf>,
+    wsave_k: Option<DevBuf>,
+    wsave_v: Option<DevBuf>,
+    /// Chain geometry of the last [`Gemma4Engine::mtp_verify_window`] call,
+    /// consumed by [`Gemma4Engine::mtp_commit_window`].
+    wlast: Option<WVerifyState>,
     opts: Gemma4Options,
     /// The backend is retained purely for its RAII lifetime; `tk`, `ctx`
     /// and `stream` are borrowed from it.
@@ -432,14 +534,15 @@ pub struct Gemma4Engine {
     stream: tk_stream,
     /// Device weight catalog.
     pub model: Gemma4Model,
-    pools: Vec<KvPools>,
+    /// P25: per-conversation KV state; `cur` is the active slot (0 = the
+    /// single-session serve path).  All pool/position access goes through it.
+    sessions: Vec<SessionKV>,
+    cur: usize,
     sc: Scratch,
     /// ω (inverse-frequency) vectors per layer type (index = is_full):
     /// `[head_dim/2]` f32, first `rope_angles` entries nonzero (p-RoPE), the
     /// identity tail zero.  RoPE itself runs with runtime sincos on device.
     rope_dev: [Option<DevBuf>; 2],
-    /// Logical tokens processed since `reset`.
-    n_seen: usize,
     host_attn: bool,
     /// P8: vendored gufo WMMA prefill attention over binary16 KV mirrors
     /// (`TALUS_GEMMA4_PF_ATTN=0` keeps the FP32 `tk_gemma4_attn_prefill`).
@@ -686,16 +789,26 @@ impl Gemma4Engine {
             pf_wmma_attn
         );
         let mut eng = Self {
+            attn_layer_t: 0.0,
+            mlp_layer_t: 0.0,
+            win_h: None,
+            wdraft: None,
+            wv_rows: None,
+            wlogits: None,
+            wpicks: None,
+            wsave_k: None,
+            wsave_v: None,
+            wlast: None,
             opts,
             _kb: kb,
             tk,
             ctx,
             stream,
             model,
-            pools,
+            sessions: vec![SessionKV { pools, n_seen: 0 }],
+            cur: 0,
             sc,
             rope_dev: [None, None],
-            n_seen: 0,
             host_attn,
             pf_wmma_attn,
             derived_k,
@@ -806,13 +919,39 @@ impl Gemma4Engine {
     /// Context tokens since `reset`.
     #[inline]
     pub fn n_seen(&self) -> usize {
-        self.n_seen
+        self.sessions[self.cur].n_seen
+    }
+
+    /// P25: allocates another conversation session and returns its index.
+    /// `ctx`/`ring` of 0 take the engine defaults (`opts.max_ctx` / the
+    /// runtime ring cap); the batched serve scheduler passes smaller slot
+    /// geometry per conversation so N slots fit the memory budget.
+    /// Single-session serves never call this (slot 0 only).
+    pub fn add_session(&mut self, ctx: usize, ring: usize) -> Result<usize> {
+        let ctx = if ctx == 0 { self.opts.max_ctx } else { ctx };
+        let ring = if ring == 0 { ring_cap() } else { ring };
+        let pools = Self::alloc_pools(&self.model.meta, ctx, ring)?;
+        self.sessions.push(SessionKV { pools, n_seen: 0 });
+        Ok(self.sessions.len() - 1)
+    }
+
+    /// P25: activates slot `s` — every subsequent step reads/writes its KV.
+    #[inline]
+    pub fn activate(&mut self, s: usize) {
+        assert!(s < self.sessions.len(), "activate: no such session");
+        self.cur = s;
+    }
+
+    /// P25: number of allocated conversation slots.
+    #[inline]
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
     }
 
     /// Invalidates all KV state.
     pub fn reset(&mut self) {
-        self.n_seen = 0;
-        for p in &mut self.pools {
+        self.sessions[self.cur].n_seen = 0;
+        for p in &mut self.sessions[self.cur].pools {
             p.next = 0;
             p.stored = 0;
             p.mirror_upto = 0;
@@ -826,16 +965,19 @@ impl Gemma4Engine {
     /// SWA ring (>= window) can never wrap onto a live window row before its
     /// slot is rewritten.  `c` must be <= the current committed count.
     pub fn truncate_to(&mut self, c: usize) {
-        assert!(c <= self.n_seen, "truncate past committed state");
-        if c == self.n_seen {
+        assert!(
+            c <= self.sessions[self.cur].n_seen,
+            "truncate past committed state"
+        );
+        if c == self.sessions[self.cur].n_seen {
             return;
         }
-        for p in &mut self.pools.iter_mut() {
+        for p in &mut self.sessions[self.cur].pools.iter_mut() {
             p.next = c % p.rows;
             p.stored = c;
             p.mirror_upto = p.mirror_upto.min(c);
         }
-        self.n_seen = c;
+        self.sessions[self.cur].n_seen = c;
     }
 
     /// Construction options (chunk size, context window).
@@ -847,10 +989,18 @@ impl Gemma4Engine {
     /// Total KV-pool bytes across all layers (reported in the INFO line),
     /// including the binary16 prefill mirrors.
     pub fn kv_bytes(&self) -> usize {
-        self.pools
+        self.sessions
             .iter()
-            .map(|p| {
-                p.k.nbytes + p.v.as_ref().map_or(0, |b| b.nbytes) + p.k16.nbytes + p.v16.nbytes
+            .map(|s| {
+                s.pools
+                    .iter()
+                    .map(|p| {
+                        p.k.nbytes
+                            + p.v.as_ref().map_or(0, |b| b.nbytes)
+                            + p.k16.nbytes
+                            + p.v16.nbytes
+                    })
+                    .sum::<usize>()
             })
             .sum()
     }
@@ -867,6 +1017,23 @@ impl Gemma4Engine {
         self.mtp.is_some() && self.opts.mtp_drafts > 0 && self.msc.is_some()
     }
 
+    /// P25b: draft budget for an explicit session (slot geometry caps the
+    /// room below `opts.max_ctx`).
+    pub fn mtp_budget_for(&self, sess: usize) -> usize {
+        let cap = self
+            .msc
+            .as_ref()
+            .map_or(0, |m| m.max_rows.saturating_sub(1));
+        let n_seen = self.sessions[sess].n_seen;
+        let room = self.sessions[sess]
+            .pools
+            .iter()
+            .map(|p| p.rows.saturating_sub(n_seen + 1))
+            .min()
+            .unwrap_or(0);
+        self.opts.mtp_drafts.min(cap).min(room)
+    }
+
     /// Drafts for the next round, clamped by the remaining context and the
     /// scratch's row capacity.
     pub fn mtp_draft_budget(&self) -> usize {
@@ -874,7 +1041,10 @@ impl Gemma4Engine {
             .msc
             .as_ref()
             .map_or(0, |m| m.max_rows.saturating_sub(1));
-        let room = self.opts.max_ctx.saturating_sub(self.n_seen + 1);
+        let room = self
+            .opts
+            .max_ctx
+            .saturating_sub(self.sessions[self.cur].n_seen + 1);
         self.opts.mtp_drafts.min(cap).min(room)
     }
 
@@ -893,7 +1063,7 @@ impl Gemma4Engine {
         hip_d2d(msc.h_in.dev, msc.h_row.dev as *const c_void, h * 4)?;
         let tok_dev = msc.tok.dev;
         hip_h2d(tok_dev, by_i32(&[tok]))?;
-        let pos0 = self.n_seen as i32;
+        let pos0 = self.sessions[self.cur].n_seen as i32;
         // Rope position for the draft Q (fused norm+rope reads `sc.pos`).
         self.sc.pos_host[0] = pos0;
         hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..1]))?;
@@ -958,7 +1128,7 @@ impl Gemma4Engine {
             // Attention against the shared target pool.  Geometry matches the
             // source layer exactly (16 Q heads, same n_kv/head_dim), so the
             // stock decode kernel serves it; scale 1.0 like every gemma4 layer.
-            let p = &self.pools[src];
+            let p = &self.sessions[self.cur].pools[src];
             let n_kv = meta.n_head_kv(src);
             let window = if b.full { 0 } else { meta.swa_window };
             self.call(|c, s| unsafe {
@@ -1094,7 +1264,7 @@ impl Gemma4Engine {
         hip_d2d(msc.h_in.dev, msc.h_row.dev as *const c_void, h * 4)?;
         let tok_dev = msc.tok.dev;
         hip_h2d(tok_dev, by_i32(&[tok]))?;
-        let pos0 = self.n_seen as i32;
+        let pos0 = self.sessions[self.cur].n_seen as i32;
         self.sc.pos_host[0] = pos0;
         hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..1]))?;
         let mask: i32 = pos0.wrapping_sub(1);
@@ -1199,7 +1369,7 @@ impl Gemma4Engine {
         } else {
             self.mtp_save_regions(t)?;
         }
-        self.mtp_verify_base = self.n_seen;
+        self.mtp_verify_base = self.sessions[self.cur].n_seen;
         self.mtp_verify_rows = t;
         if spec_time {
             let t0 = std::time::Instant::now();
@@ -1334,7 +1504,7 @@ impl Gemma4Engine {
         let meta = &self.model.meta;
         let mut off_k = 0usize;
         let mut off_v = 0usize;
-        for (il, p) in self.pools.iter().enumerate() {
+        for (il, p) in self.sessions[self.cur].pools.iter().enumerate() {
             let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
             if p.next + t <= p.rows {
                 continue; // no wrap: nothing committed can be clobbered
@@ -1406,7 +1576,7 @@ impl Gemma4Engine {
         // wrap test mirrors `mtp_save_regions` exactly (`next0 = base % rows`).
         let mut off_k = 0usize;
         let mut off_v = 0usize;
-        for (il, p) in self.pools.iter().enumerate() {
+        for (il, p) in self.sessions[self.cur].pools.iter().enumerate() {
             let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
             let next0 = base % p.rows;
             if next0 + t_all <= p.rows {
@@ -1434,11 +1604,11 @@ impl Gemma4Engine {
         }
         // Rewind cursors + logical count to the committed state.
         let c = base + accepted + 1;
-        for p in self.pools.iter_mut() {
+        for p in self.sessions[self.cur].pools.iter_mut() {
             p.next = c % p.rows;
             p.stored = c;
         }
-        self.n_seen = c;
+        self.sessions[self.cur].n_seen = c;
         // Next round's seed hidden: the last committed row.
         unsafe {
             hip_d2d(
@@ -1548,6 +1718,8 @@ impl Gemma4Engine {
             attn_scratch: DevBuf::alloc(4 << 20)?,
             logits: DevBuf::alloc(row(meta.n_vocab))?,
             logits_host: vec![0f32; meta.n_vocab],
+            win: DevBuf::alloc(row(meta.n_vocab) * K_MMVQ_MAX)?,
+            win_host: Vec::new(),
         };
         // The combine kernel's shared operand must be a nonnull zero block for
         // the vec4 path; it is never written afterwards.
@@ -1897,6 +2069,636 @@ impl Gemma4Engine {
         Ok(self.sc.logits_host.clone())
     }
 
+    /// P25b phase 1: one packed plain-decode window.  `tokens[b]` is group
+    /// `b`'s single row (the session's last committed token); `groups` gives
+    /// its (session, row offset) — offsets are `0..t`, one row per group.
+    /// All groups share the multi-row GEMM passes; attention and KV stores
+    /// run per group against their own session's pools.  Each group's logits
+    /// land in [`window_logits`] (`[t][n_vocab]`, EMBD_SCALE undone like
+    /// `last_logits`).  Whether a t>1 row's GEMM reduction class matches the
+    /// t=1 solo decode bitwise is measured by the P25 battery, not assumed.
+    pub fn decode_window(&mut self, tokens: &[i32], groups: &[(usize, usize)]) -> Result<()> {
+        let t = groups.len();
+        assert!(!tokens.is_empty() && tokens.len() == t && t <= K_MMVQ_MAX);
+        assert!(
+            !self.host_attn,
+            "decode_window needs the device attention path"
+        );
+        for (b, &(_, off)) in groups.iter().enumerate() {
+            assert_eq!(off, b, "window rows must be contiguous, one per group");
+        }
+        let meta = self.model.meta.clone();
+        let h = meta.n_embd;
+        for (b, &(s, _)) in groups.iter().enumerate() {
+            self.sc.pos_host[b] = self.sessions[s].n_seen as i32;
+        }
+        hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..t]))?;
+        hip_h2d(self.sc.tok.dev, by_i32(tokens))?;
+        self.call(|c, strm| unsafe {
+            (self.tk.tk_embed_q8_0)(
+                c,
+                self.model.token_embd.dev,
+                self.sc.tok.dev as *const i32,
+                self.sc.stream.dev as *mut f32,
+                h as i32,
+                t as i32,
+                strm,
+            )
+        })?;
+        let g3: Vec<(usize, usize, usize)> = groups.iter().map(|&(s, off)| (s, off, 1)).collect();
+        let win_timing = std::env::var_os("TALUS_GEMMA4_WIN_TIMING").is_some();
+        let wt0 = std::time::Instant::now();
+        for il in 0..meta.n_layer {
+            let wa = std::time::Instant::now();
+            self.attn_layer(il, t, 1.0, &g3)?;
+            self.attn_layer_t += wa.elapsed().as_secs_f64();
+            let wm = std::time::Instant::now();
+            self.mlp_layer(il, t, 1.0)?;
+            self.mlp_layer_t += wm.elapsed().as_secs_f64();
+            let layer_scale = self.model.layers[il].layer_scalar;
+            self.axpy(
+                self.sc.stream.dev,
+                self.sc.stream.dev as *const c_void,
+                layer_scale - 1.0,
+                t * h,
+            )?;
+        }
+        let wt_layers = if win_timing {
+            Some(wt0.elapsed())
+        } else {
+            None
+        };
+        let wt1 = std::time::Instant::now();
+        // Head over every row in one multi-column project; stage the group
+        // rows to the host mirror (same EMBD_SCALE undo as `last_logits`).
+        let v = meta.n_vocab;
+        self.rms_norm_to(
+            self.sc.normed.dev,
+            self.sc.stream.dev,
+            &self.model.output_norm,
+            t,
+            h,
+        )?;
+        self.quantize(self.sc.normed.dev as *const f32, self.sc.xq.dev, h, t)?;
+        self.project(
+            &self.model.token_embd,
+            self.sc.xq.dev as *const c_void,
+            self.sc.win.dev,
+            t,
+        )?;
+        if self.sc.win_host.len() != t * v {
+            self.sc.win_host = vec![0f32; t * v];
+        }
+        for b in 0..t {
+            hip_d2h(
+                by_f32_mut(&mut self.sc.win_host[b * v..(b + 1) * v]),
+                self.sc.win.off(b * v),
+            )?;
+        }
+        for x in self.sc.win_host.iter_mut() {
+            *x /= EMBD_SCALE;
+        }
+        // Seed staging for a later MTP entry: each group's last row.
+        if self.mtp.is_some() && self.opts.mtp_drafts > 0 {
+            for &(sess, off, rows) in &g3 {
+                self.win_capture_hidden(sess, off + rows - 1)?;
+            }
+        }
+        for &(s, _) in groups {
+            self.sessions[s].n_seen += 1;
+        }
+        if let Some(l) = wt_layers {
+            eprintln!(
+                "gemma4 win-timing: t {t} layers {:.1}ms (attn {:.1} mlp {:.1}) head {:.1}ms",
+                l.as_secs_f64() * 1e3,
+                self.attn_layer_t * 1e3,
+                self.mlp_layer_t * 1e3,
+                wt1.elapsed().as_secs_f64() * 1e3
+            );
+            self.attn_layer_t = 0.0;
+            self.mlp_layer_t = 0.0;
+        }
+        Ok(())
+    }
+
+    /// P25b: the window's staged logits — `[groups][n_vocab]`, group `b` at
+    /// `window_logits()[b * n_vocab ..]`.
+    pub fn window_logits(&self) -> &[f32] {
+        &self.sc.win_host
+    }
+
+    // ---- P25b: packed-window MTP (multi-conversation speculative rounds) --
+
+    /// Post-norm hidden of stream row `row` for `sess` into the seed staging
+    /// buffer — the drafter's chain source when a slot enters MTP after an
+    /// admission prefill or a plain window step.
+    pub fn win_capture_hidden(&mut self, sess: usize, row: usize) -> Result<()> {
+        let h = self.model.meta.n_embd;
+        if self.win_h.is_none() {
+            self.win_h = Some(DevBuf::alloc(self.sessions.len() * h * 4)?);
+        }
+        let src = self.sc.stream.off(row * h);
+        let dst = self.win_h.as_ref().expect("win_h").off(sess * h);
+        self.rms_norm_to(dst, src, &self.model.output_norm, 1, h)?;
+        Ok(())
+    }
+
+    /// Packed draft window: `seeds[j] = (session, seed token)`; runs `d`
+    /// chained drafter steps with every row through the shared small blocks
+    /// (attention per row against its own session's target pools).  Returns
+    /// the drafted ids slot-major (`[j*d + k]`).  Greedy only — the batched
+    /// scheduler keeps sampled conversations on plain rows.
+    pub fn mtp_draft_window(&mut self, seeds: &[(usize, i32)], d: usize) -> Result<Vec<i32>> {
+        let s = seeds.len();
+        assert!(!seeds.is_empty() && s <= WINDOW_MAX_ROWS);
+        assert!(
+            d >= 1 && self.mtp.is_some(),
+            "draft window needs the drafter"
+        );
+        let h = self.model.meta.n_embd;
+        if self.wdraft.is_none() {
+            let ffn_w = self
+                .mtp
+                .as_ref()
+                .expect("mtp")
+                .blocks
+                .iter()
+                .map(|b| b.ffn)
+                .max()
+                .unwrap_or(0);
+            self.wdraft = Some(WDraft::alloc(WINDOW_MAX_ROWS, &self.model.meta, ffn_w)?);
+        }
+        if self.win_h.is_none() {
+            self.win_h = Some(DevBuf::alloc(self.sessions.len() * h * 4)?);
+        }
+        // Seed hidden rows ← staging; seed tokens → device.
+        let mut wd = self.wdraft.take().expect("wdraft");
+        {
+            let win_h = self.win_h.as_ref().expect("win_h").dev as *const c_void;
+            for j in 0..s {
+                unsafe {
+                    hip_d2d(
+                        wd.h_in.off(j * h),
+                        (win_h as *const u8).add(seeds[j].0 * h * 4) as *const c_void,
+                        h * 4,
+                    )?;
+                }
+            }
+        }
+        let seed_toks: Vec<i32> = seeds.iter().map(|&(_, t)| t).collect();
+        hip_h2d(wd.tok.dev, by_i32(&seed_toks))?;
+        // Per-row rope positions and mask bounds (committed keys only).
+        let mut pos = vec![0i32; s];
+        let mut mask = vec![0i32; s];
+        for j in 0..s {
+            pos[j] = self.sessions[seeds[j].0].n_seen as i32;
+            mask[j] = pos[j] - 1;
+        }
+        hip_h2d(self.sc.pos.dev, by_i32(&pos))?;
+        hip_h2d(wd.maskpos.dev, by_i32(&mask))?;
+        let out = self.mtp_draft_loop(&mut wd, seeds, d, &mut pos)?;
+        self.wdraft = Some(wd);
+        Ok(out)
+    }
+
+    /// Packed verify window.  `chains[j] = (session, chain tokens)` with the
+    /// chain `[seed, drafts...]`; each chain's rows are contiguous and attend
+    /// causally within the chain against that session's committed KV (the
+    /// decode kernel's position masking gives exactly the solo verify's law).
+    /// Captures post-norm hidden rows and device argmax picks; returns the
+    /// flat picks in chain order.  KV state is left as-written —
+    /// [`Gemma4Engine::mtp_commit_window`] rolls each session back to its
+    /// accepted prefix.
+    pub fn mtp_verify_window(&mut self, chains: &[(usize, Vec<i32>)]) -> Result<Vec<i32>> {
+        let total: usize = chains.iter().map(|c| c.1.len()).sum();
+        let cap_rows = WINDOW_MAX_ROWS * (self.opts.mtp_drafts + 1);
+        assert!(!chains.is_empty() && total <= cap_rows);
+        let meta = self.model.meta.clone();
+        let (h, v) = (meta.n_embd, meta.n_vocab);
+        if self.wv_rows.is_none() {
+            self.wv_rows = Some(DevBuf::alloc(cap_rows * h * 4)?);
+        }
+        if self.wlogits.is_none() {
+            self.wlogits = Some(DevBuf::alloc(cap_rows * v * 4)?);
+        }
+        if self.wpicks.is_none() {
+            self.wpicks = Some(DevBuf::alloc(cap_rows * 4)?);
+        }
+        if self.win_h.is_none() {
+            self.win_h = Some(DevBuf::alloc(self.sessions.len() * h * 4)?);
+        }
+        if self.wsave_k.is_none() {
+            let save_bytes: usize = (0..meta.n_layer)
+                .map(|il| meta.n_head_kv(il) * meta.head_dim(il) * 4 * cap_rows)
+                .sum();
+            self.wsave_k = Some(DevBuf::alloc(save_bytes)?);
+            self.wsave_v = Some(DevBuf::alloc(save_bytes)?);
+        }
+        // Flatten chains; record bases BEFORE any store moves a cursor.
+        let mut rows: Vec<i32> = Vec::with_capacity(total);
+        let mut pos: Vec<i32> = Vec::with_capacity(total);
+        let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(chains.len());
+        let mut wchains: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(chains.len());
+        for &(sess, ref chain) in chains {
+            let base = self.sessions[sess].n_seen;
+            let off = rows.len();
+            for (i, &tok) in chain.iter().enumerate() {
+                rows.push(tok);
+                pos.push(base as i32 + i as i32);
+            }
+            groups.push((sess, off, chain.len()));
+            wchains.push((sess, off, chain.len(), base));
+        }
+        let mut next0 = Vec::new();
+        self.win_save_regions(&wchains, &mut next0)?;
+        hip_h2d(self.sc.pos.dev, by_i32(&pos))?;
+        hip_h2d(self.sc.tok.dev, by_i32(&rows))?;
+        self.call(|c, strm| unsafe {
+            (self.tk.tk_embed_q8_0)(
+                c,
+                self.model.token_embd.dev,
+                self.sc.tok.dev as *const i32,
+                self.sc.stream.dev as *mut f32,
+                h as i32,
+                total as i32,
+                strm,
+            )
+        })?;
+        let wchk = std::env::var_os("TALUS_GEMMA4_WIN_VERIFY_CHK").is_some();
+        let mut v_attn = 0f64;
+        let mut v_mlp = 0f64;
+        for il in 0..meta.n_layer {
+            let va = std::time::Instant::now();
+            self.attn_layer(il, total, 1.0, &groups)?;
+            if wchk {
+                unsafe { hip_sys::hipDeviceSynchronize() };
+            }
+            v_attn += va.elapsed().as_secs_f64();
+            let vm = std::time::Instant::now();
+            self.mlp_layer(il, total, 1.0)?;
+            if wchk {
+                unsafe { hip_sys::hipDeviceSynchronize() };
+            }
+            v_mlp += vm.elapsed().as_secs_f64();
+            let layer_scale = self.model.layers[il].layer_scalar;
+            self.axpy(
+                self.sc.stream.dev,
+                self.sc.stream.dev as *const c_void,
+                layer_scale - 1.0,
+                total * h,
+            )?;
+        }
+        if wchk {
+            eprintln!(
+                "gemma4 win-chk: layers done (attn {:.1}ms mlp {:.1}ms)",
+                v_attn * 1e3,
+                v_mlp * 1e3
+            );
+            unsafe { hip_sys::hipDeviceSynchronize() };
+        }
+        // Head: norm every row, tied project, device argmax per row.
+        let wv_rows = self.wv_rows.as_ref().expect("wv_rows");
+        self.rms_norm_to(
+            wv_rows.dev,
+            self.sc.stream.dev,
+            &self.model.output_norm,
+            total,
+            h,
+        )?;
+        self.quantize(wv_rows.dev as *const f32, self.sc.xq.dev, h, total)?;
+        self.project(
+            &self.model.token_embd,
+            self.sc.xq.dev as *const c_void,
+            self.wlogits.as_ref().expect("wlogits").dev,
+            total,
+        )?;
+        if wchk {
+            eprintln!("gemma4 win-chk: head projected");
+            unsafe { hip_sys::hipDeviceSynchronize() };
+        }
+        let vocab = v as i32;
+        self.call(|c, strm| unsafe {
+            (self.tk.tk_argmax_rows)(
+                c,
+                self.wlogits.as_ref().expect("wlogits").dev as *const f32,
+                total as i32,
+                vocab,
+                self.wpicks.as_ref().expect("wpicks").dev as *mut i32,
+                strm,
+            )
+        })?;
+        if wchk {
+            eprintln!("gemma4 win-chk: argmax done");
+            unsafe { hip_sys::hipDeviceSynchronize() };
+        }
+        let mut picks = vec![0i32; total];
+        hip_d2h(
+            by_i32_mut(&mut picks),
+            self.wpicks.as_ref().expect("wpicks").dev,
+        )?;
+        self.wlast = Some(WVerifyState {
+            chains: wchains,
+            next0,
+        });
+        Ok(picks)
+    }
+
+    /// Save area layout shared by save and restore: for each chain (in order)
+    /// and each of its session's pools, the wrapping region `[next0, next0 +
+    /// len)` is stored seg1-then-seg2 at the running offset; non-wrapping
+    /// chains consume no space.
+    fn win_save_iter(
+        &self,
+        wchains: &[(usize, usize, usize, usize)],
+        next0: &[usize],
+    ) -> Vec<(usize, usize, usize, usize, usize)> {
+        // (pool layer, session, save offset k, save offset v, len)
+        let meta = &self.model.meta;
+        let mut out = Vec::new();
+        let mut off_k = 0usize;
+        let mut off_v = 0usize;
+        for &(sess, _, len, base) in wchains {
+            let _ = next0;
+            for (il, p) in self.sessions[sess].pools.iter().enumerate() {
+                let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
+                // Per-pool anchor: each layer's cursor is `n_seen % rows`.
+                if base % p.rows + len <= p.rows {
+                    continue;
+                }
+                out.push((il, sess, off_k, off_v, len));
+                off_k += len * rb;
+                off_v += len * rb;
+            }
+        }
+        out
+    }
+
+    fn win_save_regions(
+        &mut self,
+        wchains: &[(usize, usize, usize, usize)],
+        next0: &mut Vec<usize>,
+    ) -> Result<()> {
+        // Snapshot each session's write cursor first (the forward advances it).
+        next0.clear();
+        for &(sess, _, _, _) in wchains {
+            next0.push(self.sessions[sess].pools[0].next);
+        }
+        let plan = self.win_save_iter(wchains, next0);
+        let meta = &self.model.meta;
+        let sk = self.wsave_k.as_ref().expect("wsave_k").dev as *mut u8;
+        let sv = self.wsave_v.as_ref().expect("wsave_v").dev as *mut u8;
+        for &(il, sess, off_k, off_v, len) in &plan {
+            let p = &self.sessions[sess].pools[il];
+            let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
+            let base = wchains
+                .iter()
+                .find(|&&c| c.0 == sess)
+                .map(|c| c.3)
+                .unwrap_or(0);
+            let next0 = base % p.rows;
+            let seg1 = (p.rows - next0).min(len);
+            let seg2 = len - seg1;
+            let kp = p.k.dev as *const u8;
+            let vp = p.v.as_ref().expect("v pool").dev as *const u8;
+            unsafe {
+                hip_d2d(
+                    sk.add(off_k) as *mut c_void,
+                    kp.add(next0 * rb) as *const c_void,
+                    seg1 * rb,
+                )?;
+                if seg2 > 0 {
+                    hip_d2d(
+                        sk.add(off_k + seg1 * rb) as *mut c_void,
+                        kp as *const c_void,
+                        seg2 * rb,
+                    )?;
+                }
+                hip_d2d(
+                    sv.add(off_v) as *mut c_void,
+                    vp.add(next0 * rb) as *const c_void,
+                    seg1 * rb,
+                )?;
+                if seg2 > 0 {
+                    hip_d2d(
+                        sv.add(off_v + seg1 * rb) as *mut c_void,
+                        vp as *const c_void,
+                        seg2 * rb,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits a packed verify round: `accepted[j]` for chain `j` of the last
+    /// [`Gemma4Engine::mtp_verify_window`] (the accepted draft count; the seed
+    /// always stays).  Restores wrapped speculative tails, rewinds every
+    /// touched session's cursors and `n_seen`, and refreshes each session's
+    /// seed hidden to its last committed row.
+    pub fn mtp_commit_window(&mut self, accepted: &[usize]) -> Result<()> {
+        let st = self
+            .wlast
+            .take()
+            .ok_or_else(|| invalid("gemma4: commit without a window verify"))?;
+        assert_eq!(accepted.len(), st.chains.len());
+        let plan = self.win_save_iter(&st.chains, &st.next0);
+        let meta = &self.model.meta;
+        let h = meta.n_embd;
+        let sk = self.wsave_k.as_ref().expect("wsave_k").dev as *mut u8;
+        let sv = self.wsave_v.as_ref().expect("wsave_v").dev as *mut u8;
+        for (j, &(sess, off, len, base)) in st.chains.iter().enumerate() {
+            let acc = accepted[j].min(len.saturating_sub(1));
+            // Restore the clobbered committed rows of wrapping pools.
+            for &(il, s2, ok_off, ov_off, l2) in &plan {
+                if s2 != sess {
+                    continue;
+                }
+                let p = &self.sessions[sess].pools[il];
+                let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
+                let next0 = base % p.rows;
+                let kp = p.k.dev as *mut u8;
+                let vp = p.v.as_ref().expect("v pool").dev as *mut u8;
+                for jj in acc + 1..l2 {
+                    let phys = (next0 + jj) % p.rows;
+                    unsafe {
+                        hip_d2d(
+                            kp.add(phys * rb) as *mut c_void,
+                            sk.add(ok_off + jj * rb) as *const c_void,
+                            rb,
+                        )?;
+                        hip_d2d(
+                            vp.add(phys * rb) as *mut c_void,
+                            sv.add(ov_off + jj * rb) as *const c_void,
+                            rb,
+                        )?;
+                    }
+                }
+            }
+            // Rewind cursors + logical count to the committed state.
+            let c = base + acc + 1;
+            for p in self.sessions[sess].pools.iter_mut() {
+                p.next = c % p.rows;
+                p.stored = c;
+            }
+            self.sessions[sess].n_seen = c;
+            // Next round's seed hidden: the last committed row of the chain.
+            let wv = self.wv_rows.as_ref().expect("wv_rows");
+            hip_d2d(
+                self.win_h.as_ref().expect("win_h").off(sess * h),
+                wv.off((off + acc) * h) as *const c_void,
+                h * 4,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The draft chain itself (shared scratch already seeded).  `pos` is the
+    /// caller's rope-position vector, advanced in place under rope-advance.
+    fn mtp_draft_loop(
+        &self,
+        wd: &mut WDraft,
+        seeds: &[(usize, i32)],
+        d: usize,
+        pos: &mut [i32],
+    ) -> Result<Vec<i32>> {
+        use super::mtp::{MTP_HIDDEN, MTP_N_HEAD};
+        let mtp = self.mtp.as_ref().expect("mtp");
+        let meta = &self.model.meta;
+        let s = seeds.len();
+        let h = meta.n_embd;
+        let v = meta.n_vocab;
+        let rope_adv = self.rope_adv_enabled();
+        let mut out: Vec<i32> = vec![0; s * d];
+        let mut picks_host = vec![0i32; s];
+        for k in 0..d {
+            if rope_adv && k > 0 {
+                for x in pos.iter_mut() {
+                    *x += 1;
+                }
+                hip_h2d(self.sc.pos.dev, by_i32(pos))?;
+            }
+            // x = target embedding of the chain token; cat = [emb | h_in].
+            self.call(|c, strm| unsafe {
+                (self.tk.tk_embed_q8_0)(
+                    c,
+                    self.model.token_embd.dev,
+                    wd.tok.dev as *const i32,
+                    wd.emb.dev as *mut f32,
+                    h as i32,
+                    s as i32,
+                    strm,
+                )
+            })?;
+            for j in 0..s {
+                hip_d2d(
+                    wd.cat.off(j * 2 * h),
+                    wd.emb.off(j * h) as *const c_void,
+                    h * 4,
+                )?;
+                hip_d2d(
+                    wd.cat.off(j * 2 * h + h),
+                    wd.h_in.off(j * h) as *const c_void,
+                    h * 4,
+                )?;
+            }
+            self.quantize(wd.cat.dev as *const f32, wd.xq.dev, 2 * h, s)?;
+            self.project(&mtp.pre_proj, wd.xq.dev as *const c_void, wd.cur.dev, s)?;
+            for b in &mtp.blocks {
+                let src = mtp.pool_layer(b, meta);
+                let hd = b.head_dim;
+                let full = b.full;
+                self.rms_norm_to(wd.normed.dev, wd.cur.dev, &b.attn_norm, s, MTP_HIDDEN)?;
+                self.quantize(wd.normed.dev as *const f32, wd.xq.dev, MTP_HIDDEN, s)?;
+                self.project(&b.q, wd.xq.dev as *const c_void, wd.q.dev, s)?;
+                self.head_norm_rope(wd.q.dev, &b.q_norm, MTP_N_HEAD * s, hd, MTP_N_HEAD)?;
+                // Attention: one decode call per row against its session's
+                // pool (mask bound = that session's committed count).
+                for j in 0..s {
+                    let p = &self.sessions[seeds[j].0].pools[src];
+                    let n_kv = meta.n_head_kv(src);
+                    let window = if full { 0 } else { meta.swa_window };
+                    let qb =
+                        unsafe { (wd.q.dev as *mut u8).add(j * MTP_N_HEAD * hd * 4) } as *const f32;
+                    let ob =
+                        unsafe { (wd.o.dev as *mut u8).add(j * MTP_N_HEAD * hd * 4) } as *mut f32;
+                    let maskb = unsafe { (wd.maskpos.dev as *mut u8).add(j * 4) } as *const i32;
+                    let kp = p.k.dev;
+                    let vp = p.v.as_ref().expect("v pool").dev;
+                    let stride = p.rows as i32;
+                    let stored = p.stored as i32;
+                    let scratch = self.sc.attn_scratch.dev as *mut f32;
+                    self.call(|c, strm| unsafe {
+                        (self
+                            .tk
+                            .tk_gemma4_attn_decode
+                            .expect("gemma4 attn kernels missing: rebuild libtalus_kernels"))(
+                            c,
+                            qb,
+                            kp,
+                            vp,
+                            ob,
+                            scratch,
+                            1,
+                            MTP_N_HEAD as i32,
+                            n_kv as i32,
+                            hd as i32,
+                            stride,
+                            window,
+                            stored,
+                            1.0,
+                            maskb,
+                            strm,
+                        )
+                    })?;
+                }
+                self.quantize(wd.o.dev as *const f32, wd.xq.dev, MTP_N_HEAD * hd, s)?;
+                self.project(&b.o, wd.xq.dev as *const c_void, wd.aux.dev, s)?;
+                self.rms_norm(wd.aux.dev, Some(&b.post_attention_norm), s, MTP_HIDDEN)?;
+                self.axpy(wd.cur.dev, wd.aux.dev, 1.0, s * MTP_HIDDEN)?;
+                self.rms_norm_to(wd.normed.dev, wd.cur.dev, &b.ffn_norm, s, MTP_HIDDEN)?;
+                self.quantize(wd.normed.dev as *const f32, wd.xq.dev, MTP_HIDDEN, s)?;
+                self.project(&b.gate, wd.xq.dev as *const c_void, wd.g.dev, s)?;
+                self.project(&b.up, wd.xq.dev as *const c_void, wd.u.dev, s)?;
+                self.gelu_mul(wd.g.dev, wd.u.dev as *const c_void, s * b.ffn)?;
+                self.quantize(wd.g.dev as *const f32, wd.xq.dev, b.ffn, s)?;
+                self.project(&b.down, wd.xq.dev as *const c_void, wd.aux2.dev, s)?;
+                self.rms_norm(wd.aux2.dev, Some(&b.post_ffw_norm), s, MTP_HIDDEN)?;
+                self.axpy(wd.cur.dev, wd.aux2.dev, 1.0, s * MTP_HIDDEN)?;
+                if b.out_scale != 1.0 {
+                    self.axpy(wd.cur.dev, wd.cur.dev, b.out_scale - 1.0, s * MTP_HIDDEN)?;
+                }
+            }
+            self.rms_norm(wd.cur.dev, Some(&mtp.output_norm), s, MTP_HIDDEN)?;
+            self.quantize(wd.cur.dev as *const f32, wd.xq.dev, MTP_HIDDEN, s)?;
+            self.project(&mtp.head, wd.xq.dev as *const c_void, wd.logits.dev, s)?;
+            // Greedy tail: argmax per row, chain the pick, post_project.
+            let vocab = v as i32;
+            self.call(|c, strm| unsafe {
+                (self.tk.tk_argmax_rows)(
+                    c,
+                    wd.logits.dev as *const f32,
+                    s as i32,
+                    vocab,
+                    wd.picks.dev as *mut i32,
+                    strm,
+                )
+            })?;
+            hip_d2h(by_i32_mut(&mut picks_host), wd.picks.dev)?;
+            for j in 0..s {
+                out[j * d + k] = picks_host[j];
+                unsafe {
+                    hip_d2d(
+                        (wd.tok.dev as *mut u8).add(j * 4) as *mut c_void,
+                        (wd.picks.dev as *const u8).add(j * 4) as *const c_void,
+                        4,
+                    )?;
+                }
+            }
+            self.project(&mtp.post_proj, wd.xq.dev as *const c_void, wd.h_in.dev, s)?;
+        }
+        Ok(out)
+    }
+
     /// Runs one chunk (prefill when `tokens.len() > 1`). When `emit`, the
     /// final token's logits are staged to the host mirror.
     fn forward(&mut self, tokens: &[i32], emit: bool) -> Result<()> {
@@ -1909,7 +2711,7 @@ impl Gemma4Engine {
         // Physical positions (ring for SWA, direct for globals; kernels
         // translate via `filled`/`rows`, so upload the *logical* position).
         for (i, ph) in self.sc.pos_host[..t].iter_mut().enumerate() {
-            *ph = (self.n_seen + i) as i32;
+            *ph = (self.sessions[self.cur].n_seen + i) as i32;
         }
         hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..t]))?;
 
@@ -1955,7 +2757,7 @@ impl Gemma4Engine {
         };
         for il in 0..meta.n_layer {
             let g0 = 1.0f32;
-            self.attn_layer(il, t, g0)?;
+            self.attn_layer(il, t, g0, &[(self.cur, 0, t)])?;
             if self.env_dbg && il == 1 {
                 let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
                 let n0 = sn.iter().filter(|v| v.is_nan()).count();
@@ -2121,7 +2923,7 @@ impl Gemma4Engine {
                 }
             }
         }
-        self.n_seen += t;
+        self.sessions[self.cur].n_seen += t;
         if let (Some(e), Some(l)) = (fw_embed, fw_layers) {
             eprintln!(
                 "gemma4 fwd-timing: t={t} embed_us={} layers_us={} head_us={} total_us={}",
@@ -2135,7 +2937,18 @@ impl Gemma4Engine {
     }
 
     /// Attention sub-layer for chunk `tokens[..t]` at layer `il`.
-    fn attn_layer(&mut self, il: usize, t: usize, gamma: f32) -> Result<()> {
+    /// P25b: `groups` lists the window's (session, first row, rows) triples —
+    /// rows of one group are contiguous in the q/k/v/o scratch and belong to
+    /// that session's KV.  The solo/verify paths pass a single
+    /// `(cur, 0, t)` group; the batched decode window passes one single-row
+    /// group per conversation (phase 1).
+    fn attn_layer(
+        &mut self,
+        il: usize,
+        t: usize,
+        gamma: f32,
+        groups: &[(usize, usize, usize)],
+    ) -> Result<()> {
         let meta = self.model.meta.clone();
         let full = meta.is_full(il);
         let hd = meta.head_dim(il);
@@ -2266,7 +3079,21 @@ impl Gemma4Engine {
             unsafe { hip_sys::hipDeviceSynchronize() }; // drain so kvst sees only the copies
         }
         let t_st0 = std::time::Instant::now();
-        let (p0, _wrapped) = self.store_kv(il, k, self.sc.v.dev, t)?;
+        let (p0, _wrapped) = {
+            // P25b: each group's rows land in their own session's pools.
+            let kv_row_bytes = n_kv * hd * 4;
+            let mut last = (0usize, false);
+            for &(sess, off, rows) in groups {
+                last = self.store_kv_at(
+                    il,
+                    sess,
+                    unsafe { k.add(off * kv_row_bytes) },
+                    unsafe { (self.sc.v.dev as *mut u8).add(off * kv_row_bytes) as *mut c_void },
+                    rows,
+                )?;
+            }
+            last
+        };
         if ph_probe {
             unsafe { hip_sys::hipDeviceSynchronize() };
             eprintln!(
@@ -2282,11 +3109,6 @@ impl Gemma4Engine {
         // Absolute stored count: the attention kernels mask by modular row
         // age against it and stay correct across ring wraps (the old capped
         // `filled()` zeroed every SWA row past the first 1024-token fill).
-        let (kv_stride, filled) = (self.pools[il].rows, self.pools[il].stored);
-        let (kp, vp) = (
-            self.pools[il].k.dev,
-            self.pools[il].v.as_ref().expect("v pool").dev,
-        );
         let window = if full { 0 } else { meta.swa_window };
         let pos = self.sc.pos.dev as *const i32;
         if self.env_dbg && (il <= 5) {
@@ -2322,45 +3144,96 @@ impl Gemma4Engine {
         }
         let t_attnk0 = std::time::Instant::now();
         if self.host_attn {
+            debug_assert!(
+                groups.len() == 1 && groups[0] == (self.cur, 0, t),
+                "host attention is single-session only"
+            );
             self.host_attn(il, t, o)?;
-        } else if t <= K_MMVQ_MAX {
-            if self.env_dbg {
-                eprintln!("gemma4-dbg: attn_decode il {il} t {t} n_kv {n_kv} hd {hd} stride {kv_stride} win {window} filled {filled} host_mapped_v {:?}", !full);
+        } else if t <= K_MMVQ_MAX || groups.len() > 1 {
+            // P25b: one decode-attention call per group — each row batch
+            // reads its own session's pools at that session's committed
+            // depth, so rows of different conversations never see each
+            // other.  Solo/verify pass a single (cur, 0, t) group and run
+            // exactly the old call.
+            let mut g_attn_ms = 0f64;
+            for &(sess, off, rows) in groups {
+                let (kv_stride, filled) = (
+                    self.sessions[sess].pools[il].rows,
+                    self.sessions[sess].pools[il].stored,
+                );
+                let (kp, vp) = (
+                    self.sessions[sess].pools[il].k.dev,
+                    self.sessions[sess].pools[il]
+                        .v
+                        .as_ref()
+                        .expect("v pool")
+                        .dev,
+                );
+                if self.env_dbg {
+                    eprintln!("gemma4-dbg: attn_decode il {il} sess {sess} off {off} t {rows} n_kv {n_kv} hd {hd} stride {kv_stride} win {window} filled {filled}");
+                }
+                let qb = unsafe { (q as *mut u8).add(off * Q_HEADS * hd * 4) as *const f32 };
+                let ob = unsafe { (o as *mut u8).add(off * Q_HEADS * hd * 4) as *mut f32 };
+                let posb = unsafe { pos.add(off) };
+                let ga0 = std::time::Instant::now();
+                self.call(|c, strm| unsafe {
+                    (self
+                        .tk
+                        .tk_gemma4_attn_decode
+                        .expect("gemma4 attn kernels missing: rebuild libtalus_kernels"))(
+                        c,
+                        qb,
+                        kp,
+                        vp,
+                        ob,
+                        self.sc.attn_scratch.dev as *mut f32,
+                        rows as i32,
+                        Q_HEADS as i32,
+                        n_kv as i32,
+                        hd as i32,
+                        kv_stride as i32,
+                        window,
+                        filled as i32,
+                        1.0,
+                        posb,
+                        strm,
+                    )
+                })?;
+
+                g_attn_ms += ga0.elapsed().as_secs_f64() * 1e3;
             }
-            self.call(|c, s| unsafe {
-                (self
-                    .tk
-                    .tk_gemma4_attn_decode
-                    .expect("gemma4 attn kernels missing: rebuild libtalus_kernels"))(
-                    c,
-                    q as *const f32,
-                    kp,
-                    vp,
-                    o as *mut f32,
-                    self.sc.attn_scratch.dev as *mut f32,
-                    t as i32,
-                    Q_HEADS as i32,
-                    n_kv as i32,
-                    hd as i32,
-                    kv_stride as i32,
-                    window,
-                    filled as i32,
-                    1.0,
-                    pos,
-                    s,
-                )
-            })?;
-            if std::env::var_os("TALUS_GEMMA4_ATTN_PARITY").is_some() && t > 1 {
+            if std::env::var_os("TALUS_GEMMA4_WIN_VERIFY_CHK").is_some() && groups.len() > 1 {
+                eprintln!("gemma4 grp-attn il {il} t {t} kernel_ms {g_attn_ms:.2}");
+            }
+            if std::env::var_os("TALUS_GEMMA4_ATTN_PARITY").is_some() && t > 1 && groups.len() == 1
+            {
                 self.attn_row_parity(il, t)?;
             }
         } else if self.pf_wmma_attn && (hd == 256 || hd == 512) {
+            debug_assert!(
+                groups.len() == 1 && groups[0] == (self.cur, 0, t),
+                "the WMMA prefill path is single-sequence; windows stay <= K_MMVQ_MAX"
+            );
+            let (kv_stride, filled) = (
+                self.sessions[self.cur].pools[il].rows,
+                self.sessions[self.cur].pools[il].stored,
+            );
+            let _ = kv_stride;
+            let (kp, vp) = (
+                self.sessions[self.cur].pools[il].k.dev,
+                self.sessions[self.cur].pools[il]
+                    .v
+                    .as_ref()
+                    .expect("v pool")
+                    .dev,
+            );
             // P8: vendored gufo WMMA attention over binary16 KV mirrors. Sync
             // the rows [mirror_upto, stored) — normally just this chunk — then
             // run the tensor-core kernel across the same physical slots decode
             // reads in FP32. Row 0 of the chunk sits at logical position
             // `filled - t`; SWA layers keep their window over a ring pool.
             let (k16p, v16p, mir0, cnt) = {
-                let p = &self.pools[il];
+                let p = &self.sessions[self.cur].pools[il];
                 (
                     p.k16.dev,
                     p.v16.dev,
@@ -2370,7 +3243,11 @@ impl Gemma4Engine {
             };
             if cnt > 0 {
                 let row_floats = (n_kv * hd) as i32;
-                let ring_rows = if full { 0 } else { self.pools[il].rows as i32 };
+                let ring_rows = if full {
+                    0
+                } else {
+                    self.sessions[self.cur].pools[il].rows as i32
+                };
                 let t_mir0 = std::time::Instant::now();
                 self.call(|c, s| unsafe {
                     (self
@@ -2411,7 +3288,11 @@ impl Gemma4Engine {
                     // rotated-dims layout ([slot][n_kv][2*pairs]); attention
                     // reads nothing outside that extent, so the full-width K
                     // halves the mirror just wrote are dead bytes.
-                    let ring_rows = if full { 0 } else { self.pools[il].rows as i32 };
+                    let ring_rows = if full {
+                        0
+                    } else {
+                        self.sessions[self.cur].pools[il].rows as i32
+                    };
                     self.call(|c, s| unsafe {
                         (self
                             .tk
@@ -2431,9 +3312,14 @@ impl Gemma4Engine {
                     })?;
                 }
             }
-            self.pools[il].mirror_upto = self.pools[il].stored;
+            self.sessions[self.cur].pools[il].mirror_upto =
+                self.sessions[self.cur].pools[il].stored;
             let first_position = (filled - t) as i32;
-            let ring = if full { 0 } else { self.pools[il].rows as i32 };
+            let ring = if full {
+                0
+            } else {
+                self.sessions[self.cur].pools[il].rows as i32
+            };
             if derived {
                 // P19: prefill attention over the shrunk rotated-dims K cache;
                 self.call(|c, s| unsafe {
@@ -2478,6 +3364,17 @@ impl Gemma4Engine {
                 })?;
             }
         } else {
+            debug_assert!(
+                groups.len() == 1 && groups[0] == (self.cur, 0, t),
+                "the FP32 prefill path is single-sequence; windows stay <= K_MMVQ_MAX"
+            );
+            let kp = self.sessions[self.cur].pools[il].k.dev;
+            let vp = self.sessions[self.cur].pools[il]
+                .v
+                .as_ref()
+                .expect("v pool")
+                .dev;
+            let filled = self.sessions[self.cur].pools[il].stored;
             self.call(|c, s| unsafe {
                 (self
                     .tk
@@ -2495,7 +3392,7 @@ impl Gemma4Engine {
                     p0 as i32,
                     window,
                     filled as i32,
-                    self.pools[il].rows as i32,
+                    self.sessions[self.cur].pools[il].rows as i32,
                     1.0,
                     std::ptr::null_mut(), // causal (drafter passes a mask later)
                     s,
@@ -2633,23 +3530,33 @@ impl Gemma4Engine {
         Ok(())
     }
 
-    /// Stores `t` KV rows at the layer's write cursor; returns
-    /// `(p0, wrapped)`. Global layers alias V≡K (single pool row).
-    fn store_kv(
+    /// Stores `t` KV rows at the layer's write cursor of session `sess`;
+    /// returns `(p0, wrapped)`. Global layers alias V≡K (single pool row).
+    /// P25b: session-explicit — the batched decode window stores each
+    /// group's rows into its own conversation's pools. — the batched decode
+    /// window stores each group's rows into its own conversation's pools.
+    fn store_kv_at(
         &mut self,
         il: usize,
+        sess: usize,
         k: *mut c_void,
-
         v: *mut c_void,
         t: usize,
     ) -> Result<(usize, bool)> {
         let meta = self.model.meta.clone();
         let row_bytes = meta.n_head_kv(il) * meta.head_dim(il) * 4;
-        let (p0, rows) = (self.pools[il].next, self.pools[il].rows);
+        let (p0, rows) = (
+            self.sessions[sess].pools[il].next,
+            self.sessions[sess].pools[il].rows,
+        );
         let wrapped = p0 + t > rows;
         let seg1 = (rows - p0).min(t);
-        let kd = self.pools[il].k.dev as *mut u8;
-        let vd = self.pools[il].v.as_ref().expect("v pool").dev as *mut u8;
+        let kd = self.sessions[sess].pools[il].k.dev as *mut u8;
+        let vd = self.sessions[sess].pools[il]
+            .v
+            .as_ref()
+            .expect("v pool")
+            .dev as *mut u8;
         let s = self.stream;
         unsafe {
             // Segment 1 lands at the write cursor `p0`; only the wrapped
@@ -2681,8 +3588,8 @@ impl Gemma4Engine {
                 }
             }
         }
-        self.pools[il].next = (p0 + t) % rows;
-        self.pools[il].stored += t;
+        self.sessions[sess].pools[il].next = (p0 + t) % rows;
+        self.sessions[sess].pools[il].stored += t;
         Ok((p0, wrapped))
     }
 
@@ -2713,7 +3620,7 @@ impl Gemma4Engine {
         // the other fold flips; `TALUS_GEMMA4_MOE_FINISH=0` restores the old
         // chain bitwise.
         let use_finish = self.env_moe_finish
-            && t >= GROUP_MIN_TOK
+            && t >= group_min_tok()
             && h <= 6144
             && self.moe_combine
             && self.env_route_quiet
@@ -2873,7 +3780,7 @@ impl Gemma4Engine {
         let route_dev_on = self.route_dev
             && self.moe_combine
             && self.moe_grouped
-            && t >= GROUP_MIN_TOK
+            && t >= group_min_tok()
             && self.env_pf_f16
             && matches!(lq, 12 | 13)
             && matches!(dq, 7 | 8)
@@ -3019,7 +3926,7 @@ impl Gemma4Engine {
         if !dev_combine {
             unsafe { hip_sys::hipMemset(self.sc.eo.dev, 0, (t * K_TOP_K * h * 4) as _) };
         }
-        if self.moe_grouped && t >= GROUP_MIN_TOK {
+        if self.moe_grouped && t >= group_min_tok() {
             // P2: expert-sorted rows through two grouped MMQ products — one
             // launch per projection instead of 2t `tk_mmvq_ids` calls.
             self.experts_grouped(il, t, dev_combine, route_dev_on)?;
@@ -3169,7 +4076,7 @@ impl Gemma4Engine {
             let mut routed = vec![0f32; t * h];
             // Grouped path: `eo` rows are in expert-sorted order — map each natural
             // slot to its sorted row via `slot_pos_host` (identity otherwise).
-            let grouped_ran = self.moe_grouped && t >= GROUP_MIN_TOK;
+            let grouped_ran = self.moe_grouped && t >= group_min_tok();
             for tt in 0..t {
                 for j in 0..K_TOP_K {
                     let s = tt * K_TOP_K + j;
@@ -3217,7 +4124,7 @@ impl Gemma4Engine {
         Ok(())
     }
 
-    /// Grouped routed experts for prefill chunks ≥ [`GROUP_MIN_TOK`] (P2):
+    /// Grouped routed experts for prefill chunks ≥ `group_min_tok()` (P2, P25b):
     /// the `t·K_TOP_K` slots are counting-sorted by expert on the host, the
     /// activations quantized once into MMQ-layout q8_1 rows in that order
     /// (`tk_q36_mmq_quantize`), and each projection runs as ONE grouped
@@ -3241,7 +4148,7 @@ impl Gemma4Engine {
     ///
     /// Numerics: same q8_1 rounding and MMQ tile math as the other engines'
     /// grouped prefill, but NOT bitwise identical to `tk_mmvq_ids` (tile
-    /// order differs); gated by [`GROUP_MIN_TOK`] so decode never moves.
+    /// order differs); gated by `group_min_tok()` (P25b lowers it for batched windows).
     fn experts_grouped(
         &mut self,
         il: usize,
@@ -3872,12 +4779,19 @@ impl Gemma4Engine {
         let full = meta.is_full(il);
         let hd = meta.head_dim(il);
         let n_kv = meta.n_head_kv(il);
-        let (kv_stride, filled) = (self.pools[il].rows, self.pools[il].stored);
+        let (kv_stride, filled) = (
+            self.sessions[self.cur].pools[il].rows,
+            self.sessions[self.cur].pools[il].stored,
+        );
         let window = if full { 0 } else { meta.swa_window };
         let q = self.sc.q.dev;
         let o = self.sc.o.dev;
-        let kp = self.pools[il].k.dev;
-        let vp = self.pools[il].v.as_ref().expect("v pool").dev;
+        let kp = self.sessions[self.cur].pools[il].k.dev;
+        let vp = self.sessions[self.cur].pools[il]
+            .v
+            .as_ref()
+            .expect("v pool")
+            .dev;
         let pos = self.sc.pos.dev as *const i32;
         let n_elem = Q_HEADS * hd;
         let o_main: Vec<f32> = f32s(o as *const c_void, t * n_elem).to_vec();
@@ -3960,7 +4874,7 @@ impl Gemma4Engine {
         let hd = meta.head_dim(il);
         let n_kv = meta.n_head_kv(il);
         let g = Q_HEADS / n_kv;
-        let pool = &self.pools[il];
+        let pool = &self.sessions[self.cur].pools[il];
         let cap = pool.stored.min(pool.rows); // physical scan bound (rows repeat mod `rows`)
         let total = pool.stored; // after this chunk's store
         let kpool = pool.k.f32s();
