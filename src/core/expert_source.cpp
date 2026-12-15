@@ -4637,6 +4637,53 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             std::ifstream f(path, std::ios::binary | std::ios::ate);
             if (f) have = (uint64_t) f.tellg();
         }
+        // tools/iq_pack.py --experts-bin writes the expert bytes with no pad blob; the mapping needs one more
+        // blob so a whole-slot copy may start at any expert (the first-start writer's convention below).  A file
+        // exactly one blob short is padded in place - said, not silent - and mapped from this start.  When it
+        // cannot be written (a read-only pack dir), say so loudly and keep the resident arena for this start:
+        // never fail a run over the pad.
+        if (have == want) {
+            int pad_errno = 0;
+            const int pfd = ::open(path.c_str(), O_WRONLY | O_APPEND);
+            bool ok = false;
+            if (pfd >= 0) {
+                std::vector<uint8_t> zeros((size_t) blob, 0);
+                uint64_t done = 0;
+                while (done < zeros.size()) {
+                    const ssize_t n = ::write(pfd, zeros.data() + done, zeros.size() - done);
+                    if (n <= 0) { pad_errno = errno; break; }
+                    done += (uint64_t) n;
+                }
+                ok = done == zeros.size();
+                if (::close(pfd) != 0) { ok = false; if (!pad_errno) pad_errno = errno; }
+            } else {
+                pad_errno = errno;
+            }
+            if (ok) {
+                have = file_bytes;
+                std::fprintf(stderr, "talus generate: STRATA_ARENA_MMAP: %s was %llu B (no pad blob); appended one "
+                             "%lld B zero blob - this start maps it\n",
+                             path.c_str(), (unsigned long long) want, (long long) blob);
+            } else {
+                std::fprintf(stderr, "talus generate: WARNING: STRATA_ARENA_MMAP: %s is %llu B and the mapping needs "
+                             "%llu (the expert bytes plus one %lld B pad blob), but the pad could not be appended (%s): "
+                             "this start keeps the fully resident arena (~%.1f GiB of RAM).  Pad it by hand to map it "
+                             "from the next start: truncate -s +%lld %s\n",
+                             path.c_str(), (unsigned long long) have, (unsigned long long) file_bytes, (long long) blob,
+                             std::strerror(pad_errno ? pad_errno : EACCES), (double) want / 1073741824.0,
+                             (long long) blob, path.c_str());
+            }
+        }
+        if (have != 0 && have != file_bytes && have != want) {
+            // an experts.bin that exists but is neither the size the mapping needs nor one-blob-short (the pad
+            // branch above says its own story): said, not silently skipped into the resident arena
+            std::fprintf(stderr, "talus generate: WARNING: STRATA_ARENA_MMAP: %s is %llu B; the mapping needs exactly "
+                         "%llu (%llu expert bytes + one %lld B pad blob): not mapped - this start keeps the resident arena\n",
+                         path.c_str(), (unsigned long long) have, (unsigned long long) file_bytes,
+                         (unsigned long long) want, (long long) blob);
+        }
+        // have == 0: no experts.bin (the experts come from the GGUF); the first-start writer below creates the
+        // padded file for later starts - it says so itself.
         if (have == file_bytes) {
             const int fd = ::open(path.c_str(), O_RDONLY);
             void* v = fd >= 0 ? mmap(nullptr, (size_t) file_bytes, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
@@ -4644,6 +4691,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             if (v == MAP_FAILED) { err = "ArenaExpertSource: mmap of " + path + " failed"; return false; }
             map_ = v;
             map_bytes_ = file_bytes;
+            released_ = 0;
             base_ = (const uint8_t*) v;
             pinned_bytes_ = 0;
             dev_slice_.clear();
@@ -4919,6 +4967,7 @@ void ArenaExpertSource::close() {
 #endif
     map_ = nullptr;
     map_bytes_ = 0;
+    released_ = 0;
     inputs_.clear();
     if (arena_ != nullptr) {
         delete (PinnedArena*) arena_;
@@ -4958,6 +5007,7 @@ uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
     const uint64_t end = (lay.blob_offset(layer, expert) + lay.blob_bytes(layer)) & ~(uint64_t) 4095;
     if (end <= off) return 0;
     if (madvise((uint8_t*) map_ + off, (size_t) (end - off), MADV_DONTNEED) != 0) return 0;
+    released_ += end - off;
     return end - off;
 #endif
 }

@@ -953,6 +953,13 @@ public:
     void close();
 
     bool mapped() const { return base_ != nullptr; }
+    /// True when the arena is the pack's experts.bin mapped read-only (STRATA_ARENA_MMAP), not a resident PinnedArena.
+    bool file_mapped() const { return map_ != nullptr; }
+    /// Bytes of that mapping the engine still holds: what was never dropped, minus what `release` handed back
+    /// (MADV_DONTNEED on the experts the VRAM cache now computes - generate.cpp's post-fill release).  A later CPU
+    /// read can fault a dropped page back in; this figure does not count it again, so it errs toward "more
+    /// reclaimable" - which is what a footprint bucket should say about pages the OS may drop at will.
+    uint64_t mapped_resident_bytes() const { return map_ && map_bytes_ > released_ ? map_bytes_ - released_ : 0; }
     int64_t blobs() const { return blobs_; }
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     /// `blob` without the read counter: a pure pointer into the arena, safe from another thread (the async adaptive
@@ -997,6 +1004,7 @@ private:
     void* arena_ = nullptr;          ///< the PinnedArena, owned
     void* map_ = nullptr;            ///< STRATA_ARENA_MMAP: the arena file, mapped read-only (not the PinnedArena)
     uint64_t map_bytes_ = 0;
+    uint64_t released_ = 0;          ///< bytes of that mapping release() dropped (MADV_DONTNEED), for mapped_resident_bytes
     std::vector<const uint8_t*> dev_slice_;   ///< device alias of each registered slice (or of the whole range)
     uint64_t slice_bytes_ = 0;
     const uint8_t* base_ = nullptr;

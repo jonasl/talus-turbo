@@ -10978,7 +10978,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         (long long) slots_primary, (long long) mib_primary,
                         o.spec, o.mtp_max_t,
                         o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
-                        (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),
+                        (long long) ((o.mmap_experts ? src.resident_bytes()
+                                                      : arena_src.file_mapped() ? arena_src.mapped_resident_bytes()
+                                                                               : strata::kernels::cpu::expert_layout().total) >> 20),
                         pool.workers(), o.pcie_frac,
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                         (long long) o.conversation_cache_min_free_mib, (long long) o.conversation_cache_min_tokens,
@@ -10992,7 +10994,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                      20),
                         (long long) slot_session_mib,
                         (long long) (file_kib >> 10),
-                        (int) o.mmap_experts,
+                        (int) (o.mmap_experts || arena_src.file_mapped()),
                         (long long) ple_mib,
                         (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
                         footprint_mib > 0 ? (" footprint_mib=" + std::to_string((long long) footprint_mib)).c_str() : "",
