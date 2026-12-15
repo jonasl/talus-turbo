@@ -53,6 +53,7 @@ use crate::qwen4exp::ffi::{load_sym_from, Qwen4ExpKernels, TkQwen4ExpGenCtx, TkQ
 // ---- qwen4exp-r2v: Verifier::init / set_logit_bias and MtpDrafter::load / bind in Rust (verify_mtp/setup.rs)
 mod setup;
 use crate::qwen4exp::skeleton::Qwen4ExpModelConfig;
+pub use setup::mtp_footprint_bytes;
 
 // ============================================================================
 // Constants shared with the C++ side

@@ -185,6 +185,30 @@ impl FakeState {
             _ => 83.0,
         };
         let avail = ((total - weights) - self.rand() * 2.0) * 10.0;
+        // The footprint demo: buckets that add up to the total, in the shape a real
+        // server reports (bytes), scaled off the model's weight figure.
+        let gib = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        let fp_weights = gib(weights);
+        let fp_kv = gib(9.5);
+        let fp_mtp = gib(1.2);
+        let fp_dflash = gib(0.9);
+        let fp_expert = gib(2.0);
+        let fp_experts_host = gib(18.0);
+        let fp_slots = gib(3.1);
+        let fp_ple = gib(10.7);
+        let fp_conv = gib(1.8);
+        let fp_server = 96u64 * 1024 * 1024;
+        let fp_engine = fp_weights
+            + fp_kv
+            + fp_mtp
+            + fp_dflash
+            + fp_expert
+            + fp_experts_host
+            + fp_slots
+            + fp_ple
+            + fp_conv
+            + gib(1.2);
+        let fp_total = fp_engine + fp_server;
         let recent: Vec<Value> = self.history.iter().rev().take(20).cloned().collect();
         let level = spec
             .level_of(&self.selection)
@@ -202,6 +226,13 @@ impl FakeState {
             "uptime_s": self.started.elapsed().as_secs(),
             "context": {"max": ctx, "in_use": in_use},
             "memory": {"available_gib": avail.round() / 10.0, "total_gib": total},
+            "footprint": {"total_bytes": fp_total, "engine_bytes": fp_engine, "server_bytes": fp_server,
+                          "weights_bytes": fp_weights, "expert_cache_bytes": fp_expert,
+                          "experts_host_bytes": fp_experts_host, "slot_session_bytes": fp_slots,
+                          "ple_bytes": fp_ple, "conv_cache_bytes": fp_conv,
+                          "kv_bytes": fp_kv, "mtp_bytes": fp_mtp, "dflash_bytes": fp_dflash,
+                          "other_bytes": fp_total - fp_weights - fp_expert - fp_kv - fp_mtp - fp_dflash
+                              - fp_experts_host - fp_slots - fp_ple - fp_conv},
             "totals": {"requests": self.totals[0], "prompt_tokens": self.totals[1], "reused": 0,
                        "output_tokens": self.totals[2], "prompt_ms": 0.0, "decode_ms": 0.0,
                        "drafts_offered": self.totals[3], "drafts_accepted": self.totals[4]},

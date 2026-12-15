@@ -362,10 +362,14 @@ pub struct KvPoolMetrics {
     pub free: i64,
     pub main: i64,
     pub slots: Vec<i64>,
+    /// The pool's resident bytes right now (MiB), as the trailing `mib=` of a POOL line -
+    /// what the footprint's KV bucket reads live. None on lines without it.
+    pub resident_mib: Option<u64>,
 }
 
 impl KvPoolMetrics {
-    /// Parse `POOL <cells> <free> <main> <slot>,<slot>,...` (rest after `"POOL "`).
+    /// Parse `POOL <cells> <free> <main> <slot>,<slot>,... [mib=<N>]` (rest after `"POOL "`).
+    /// The trailing figure is optional; a malformed one leaves the rest of the line intact.
     pub fn parse_pool_line(rest: &str) -> Option<Self> {
         let f: Vec<&str> = rest.split_whitespace().collect();
         if f.len() < 4 {
@@ -382,16 +386,21 @@ impl KvPoolMetrics {
                 .collect::<Result<Vec<_>, _>>()
                 .ok()?
         };
+        let resident_mib = f
+            .get(4)
+            .and_then(|t| t.strip_prefix("mib="))
+            .and_then(|v| v.parse::<u64>().ok());
         Some(Self {
             cells,
             free,
             main,
             slots,
+            resident_mib,
         })
     }
 
     pub fn to_json(&self) -> JsonValue {
-        JsonValue::obj(vec![
+        let mut fields = vec![
             ("cells", JsonValue::from(self.cells)),
             ("free", JsonValue::from(self.free)),
             ("main", JsonValue::from(self.main)),
@@ -399,7 +408,40 @@ impl KvPoolMetrics {
                 "slots",
                 JsonValue::Array(self.slots.iter().copied().map(JsonValue::from).collect()),
             ),
-        ])
+        ];
+        if let Some(m) = self.resident_mib {
+            fields.push(("resident_mib", JsonValue::from(m as i64)));
+        }
+        JsonValue::obj(fields)
+    }
+}
+
+/// `MEM k=v ...`: the engine's per-category breakdown of the host memory it holds, in bytes
+/// (`weights=`, `expert_cache=`, `mtp=`, `dflash=`; vision reports on `VROW`). Instance-level
+/// like POOL and VROW: it routes no queue, and `/v1/talus/status`'s footprint object reads the
+/// latest one. Unknown keys are kept so a newer engine can add buckets without a server change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemReport {
+    pub fields: std::collections::BTreeMap<String, u64>,
+}
+
+impl MemReport {
+    /// Parse `MEM k=v k=v ...` (everything after `"MEM "`); None when no pair parses.
+    pub fn parse_mem_line(rest: &str) -> Option<Self> {
+        let mut fields = std::collections::BTreeMap::new();
+        for kv in rest.split_whitespace() {
+            if let Some((k, v)) = kv.split_once('=') {
+                if let Ok(n) = v.parse::<u64>() {
+                    fields.insert(k.to_string(), n);
+                }
+            }
+        }
+        (!fields.is_empty()).then_some(Self { fields })
+    }
+
+    /// The bytes recorded under `key`, 0 when the engine did not report it.
+    pub fn get(&self, key: &str) -> u64 {
+        self.fields.get(key).copied().unwrap_or(0)
     }
 }
 
@@ -688,6 +730,18 @@ pub trait Engine: Send + Sync {
     /// The engine's last `VROW` line: what the vision path holds in unified
     /// memory, for `/v1/talus/status`'s `vision` object.
     fn vision_rowcache(&self) -> Option<VisionRowReport> {
+        None
+    }
+
+    /// The engine's last `MEM` line: its per-category host-memory breakdown in
+    /// bytes, for `/v1/talus/status`'s `footprint` object.
+    fn mem_report(&self) -> Option<MemReport> {
+        None
+    }
+
+    /// The engine's self-reported conservative host footprint in MiB (VmRSS + GTT), from
+    /// `INFO footprint_mib=`; None when the engine reported none and none was measured.
+    fn reported_footprint_mib(&self) -> Option<u64> {
         None
     }
 
@@ -2817,6 +2871,9 @@ pub(crate) struct EngineBus {
     /// The same routing for the engine's unsolicited `VROW` line (`--vision`): what the
     /// vision path holds in unified memory, shared with the engine for its status payloads.
     vision: Arc<Mutex<Option<VisionRowReport>>>,
+    /// The same routing for the engine's unsolicited `MEM` line: its per-category host-memory
+    /// breakdown in bytes, shared with the engine for `/v1/talus/status`'s footprint object.
+    mem: Arc<Mutex<Option<MemReport>>>,
 }
 
 /// Which queue a receive reads: the engine's control lines, or one batch slot's own lines.
@@ -2835,8 +2892,9 @@ impl EngineBus {
         nslots: usize,
         pool: Arc<Mutex<Option<KvPoolMetrics>>>,
         vision: Arc<Mutex<Option<VisionRowReport>>>,
+        mem: Arc<Mutex<Option<MemReport>>>,
     ) -> Arc<EngineBus> {
-        let bus = Arc::new(EngineBus::new_with_pool(nslots, pool, vision));
+        let bus = Arc::new(EngineBus::new_with_pool(nslots, pool, vision, mem));
         let feeding = Arc::clone(&bus);
         let result = thread::Builder::new()
             .name("talus-engine-stdout".to_string())
@@ -2872,6 +2930,7 @@ impl EngineBus {
             nslots,
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
         ));
         let feeder = BusFeeder {
             bus: Arc::clone(&bus),
@@ -2883,6 +2942,7 @@ impl EngineBus {
         nslots: usize,
         pool: Arc<Mutex<Option<KvPoolMetrics>>>,
         vision: Arc<Mutex<Option<VisionRowReport>>>,
+        mem: Arc<Mutex<Option<MemReport>>>,
     ) -> EngineBus {
         EngineBus {
             inner: Mutex::new(BusInner {
@@ -2926,6 +2986,7 @@ impl EngineBus {
             slot_park_ns: AtomicU64::new(Duration::from_secs(2).as_nanos() as u64),
             pool,
             vision,
+            mem,
         }
     }
 
@@ -3150,6 +3211,20 @@ impl EngineBus {
             // claim it causes. Instance-level like POOL: a VROW line routes no queue.
             if let Some(m) = VisionRowReport::parse_vrow_line(rest.trim_end_matches(['\r', '\n'])) {
                 *self.vision.lock().unwrap() = Some(m);
+            }
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("MEM ") {
+            // The engine's per-category host-memory breakdown (bytes): instance-level like
+            // POOL and VROW, a MEM line routes no queue; the status payload reads the latest.
+            // Partial lines MERGE into the first report: the engine re-sends `conv_cache`
+            // live as the parked cache moves, and must not wipe the setup buckets.
+            if let Some(m) = MemReport::parse_mem_line(rest.trim_end_matches(['\r', '\n'])) {
+                let mut slot = self.mem.lock().unwrap();
+                match slot.as_mut() {
+                    Some(prev) => prev.fields.extend(m.fields),
+                    None => *slot = Some(m),
+                }
             }
             return;
         }
@@ -4329,6 +4404,9 @@ pub struct StdioSubprocessEngine {
     /// The engine's side of the `VROW`-line routing: what the vision path holds
     /// in unified memory, surfaced through `/v1/talus/status`.
     vision: Arc<Mutex<Option<VisionRowReport>>>,
+    /// The engine's side of the `MEM`-line routing: its per-category host-memory
+    /// breakdown in bytes, surfaced through `/v1/talus/status`'s footprint object.
+    mem: Arc<Mutex<Option<MemReport>>>,
     /// The running engine process; None after `unload` until the next `load` or request.
     proc: Mutex<Option<SubprocessHandle>>,
     /// The running process's bus, held outside `proc` on purpose: a solo leg
@@ -4881,6 +4959,7 @@ impl StdioSubprocessEngine {
         let stderr_tail = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let pool = Arc::new(Mutex::new(None));
         let vision = Arc::new(Mutex::new(None));
+        let mem = Arc::new(Mutex::new(None));
         let start_avail = host_mem_available_mib();
         let (handle, ready) = Self::start(
             &exe_path,
@@ -4892,6 +4971,7 @@ impl StdioSubprocessEngine {
             &stderr_tail,
             &pool,
             &vision,
+            &mem,
         )?;
         let after_avail = host_mem_available_mib();
         let reported_footprint_mib = parse_info_footprint_mib(&ready.info);
@@ -4939,6 +5019,7 @@ impl StdioSubprocessEngine {
             info: ready.info,
             pool,
             vision,
+            mem,
             proc: Mutex::new(None),
             live_bus: Mutex::new(None),
             pid: std::sync::atomic::AtomicU32::new(0),
@@ -4970,6 +5051,7 @@ impl StdioSubprocessEngine {
         stderr_tail: &Arc<Mutex<std::collections::VecDeque<String>>>,
         pool: &Arc<Mutex<Option<KvPoolMetrics>>>,
         vision: &Arc<Mutex<Option<VisionRowReport>>>,
+        mem: &Arc<Mutex<Option<MemReport>>>,
     ) -> Result<(SubprocessHandle, Ready), EngineError> {
         let log_file = log.and_then(|p| match open_engine_log(p) {
             Ok(f) => Some(f),
@@ -5088,6 +5170,12 @@ impl StdioSubprocessEngine {
                 if let Some(m) = VisionRowReport::parse_vrow_line(rest) {
                     *vision.lock().unwrap() = Some(m);
                 }
+            } else if let Some(rest) = trimmed.strip_prefix("MEM ") {
+                // The engine's setup prints its bucket breakdown before READY, the
+                // same window: store it where the bus and the status payload read it.
+                if let Some(m) = MemReport::parse_mem_line(rest) {
+                    *mem.lock().unwrap() = Some(m);
+                }
             } else if let Some(rest) = trimmed.strip_prefix("READY") {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
                 if let Some(first) = parts.first() {
@@ -5114,7 +5202,13 @@ impl StdioSubprocessEngine {
             SubprocessHandle {
                 child,
                 stdin: Arc::new(Mutex::new(EngineStdin(Some(stdin)))),
-                bus: EngineBus::spawn(reader, nslots, Arc::clone(pool), Arc::clone(vision)),
+                bus: EngineBus::spawn(
+                    reader,
+                    nslots,
+                    Arc::clone(pool),
+                    Arc::clone(vision),
+                    Arc::clone(mem),
+                ),
                 _keeper: keeper,
             },
             Ready {
@@ -5198,6 +5292,7 @@ impl StdioSubprocessEngine {
                 &self.stderr_tail,
                 &self.pool,
                 &self.vision,
+                &self.mem,
             )
             .and_then(|(mut handle, ready)| {
                 if ready.max_context != self.max_context || ready.stop_token != self.stop_token {
@@ -6728,6 +6823,28 @@ impl Engine for StdioSubprocessEngine {
         self.vision.lock().unwrap().clone()
     }
 
+    fn mem_report(&self) -> Option<MemReport> {
+        self.mem.lock().unwrap().clone()
+    }
+
+    fn reported_footprint_mib(&self) -> Option<u64> {
+        // The live MEM line's `fp_mib=` outranks the one-shot INFO snapshot: as KV, parking and
+        // expert paging move under load the startup figure freezes while the buckets grow, and
+        // a stale summary would let them exceed it. The INFO snapshot remains the fallback for
+        // engines whose live reporter has not fired yet (or that never grew anything).
+        if let Some(fp) = self
+            .mem
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.fields.get("fp_mib"))
+        {
+            return Some(*fp);
+        }
+        let c = self.crash.lock().unwrap();
+        c.effective_footprint_mib()
+    }
+
     fn slots_telemetry(&self) -> Vec<SlotTelemetry> {
         // The bus is read from `live_bus`, never through `proc`: a solo leg
         // holds `proc` for its whole run, and `/slots` must answer while it
@@ -7315,6 +7432,7 @@ mod engine_bus_tests {
             0,
             std::sync::Arc::new(std::sync::Mutex::new(None)),
             std::sync::Arc::new(std::sync::Mutex::new(None)),
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
         );
         assert_eq!(bus.recv().unwrap().as_deref(), Some("T 1\n"));
         assert_eq!(bus.recv().unwrap().as_deref(), Some("T 2\n"));
@@ -7353,6 +7471,7 @@ mod engine_bus_tests {
         let bus = EngineBus::spawn(
             BufReader::new(inner),
             0,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
             std::sync::Arc::new(std::sync::Mutex::new(None)),
             std::sync::Arc::new(std::sync::Mutex::new(None)),
         );
@@ -7747,6 +7866,39 @@ mod vrow_tests {
         // queue stays empty: a VROW routes no queue.
         feeder.push("VROW 1 2");
         assert_eq!(bus.vision.lock().unwrap().clone().unwrap().row_bytes, 100);
+        assert_eq!(bus.inner.lock().unwrap().ctl.len(), 0);
+    }
+
+    #[test]
+    fn mem_line_parses_pairs_and_lands_without_queueing() {
+        use super::MemReport;
+        let m =
+            MemReport::parse_mem_line("weights=34359738368 mtp=1073741824").expect("pairs parse");
+        assert_eq!(m.get("weights"), 34359738368);
+        assert_eq!(m.get("mtp"), 1073741824);
+        // Unparseable values are skipped; a line without a single pair is not a report.
+        assert_eq!(
+            MemReport::parse_mem_line("weights=x kv=5")
+                .unwrap()
+                .get("kv"),
+            5
+        );
+        assert!(MemReport::parse_mem_line("nonsense").is_none());
+
+        let (bus, feeder) = EngineBus::manual(1);
+        assert!(bus.mem.lock().unwrap().is_none());
+        feeder.push("MEM weights=100 expert_cache=7");
+        let stored = bus.mem.lock().unwrap().clone().expect("MEM stored");
+        assert_eq!(stored.get("weights"), 100);
+        // A malformed line leaves the last good report standing, and no queue takes it.
+        feeder.push("MEM broken");
+        assert_eq!(bus.mem.lock().unwrap().clone().unwrap().get("weights"), 100);
+        // A partial second MEM line MERGES into the report: the live `conv_cache` re-emission
+        // must not wipe the setup buckets, and still routes no queue.
+        feeder.push("MEM conv_cache=2048");
+        let merged = bus.mem.lock().unwrap().clone().expect("merged MEM stored");
+        assert_eq!(merged.get("weights"), 100);
+        assert_eq!(merged.get("conv_cache"), 2048);
         assert_eq!(bus.inner.lock().unwrap().ctl.len(), 0);
     }
 

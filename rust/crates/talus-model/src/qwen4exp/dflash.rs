@@ -697,7 +697,7 @@ struct SessionState {
     ring_valid_start: i64,
     ring_valid_end: i64,
     last_stream: *mut c_void,
-    allocs: Vec<*mut c_void>,
+    allocs: AllocLedger,
 }
 
 impl SessionState {
@@ -830,8 +830,8 @@ struct Q4DFlash {
     batch_graphs: HashMap<BatchGraphKey, hipGraphExec_t>,
     // Dedicated non-blocking stream for D2D/D2H/H2D ring copies & snapshots without global capture invalidation.
     copy_stream: hipStream_t,
-    allocs: Vec<*mut c_void>,
-    host_allocs: Vec<*mut c_void>,
+    allocs: AllocLedger,
+    host_allocs: AllocLedger,
 }
 
 unsafe impl Send for Q4DFlash {}
@@ -859,6 +859,24 @@ struct CliDrafterConfig {
 
 static CLI_CFG: OnceLock<CliDrafterConfig> = OnceLock::new();
 static GLOBAL_DF: OnceLock<Option<Mutex<Q4DFlash>>> = OnceLock::new();
+
+/// What DFlash2 holds in unified memory, in bytes: `(device, host)` summed over the global
+/// ledgers and every live session's ring ledger. For the server's `MEM` footprint line;
+/// `(0, 0)` when no drafter is loaded.
+pub fn dflash_footprint_bytes() -> (u64, u64) {
+    let Some(Some(mu)) = GLOBAL_DF.get() else {
+        return (0, 0);
+    };
+    let Ok(df) = mu.lock() else {
+        return (0, 0);
+    };
+    let mut dev = df.allocs.dev_bytes;
+    let host = df.host_allocs.host_bytes;
+    for ss in df.sessions.values() {
+        dev = dev.saturating_add(ss.allocs.dev_bytes);
+    }
+    (dev, host)
+}
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_TAP_IS_VERIFY: AtomicBool = AtomicBool::new(false);
 static LAST_ROUND_DFLASH: AtomicBool = AtomicBool::new(false);
@@ -1188,7 +1206,29 @@ fn row_bytes_for(qtype: u32, cols: usize) -> Result<usize, String> {
         .ok_or_else(|| format!("dflash: unsupported qtype {qtype} or unaligned cols {cols}"))
 }
 
-unsafe fn hip_alloc<T>(count: usize, allocs: &mut Vec<*mut c_void>) -> Result<*mut T, String> {
+/// The allocation ledger the drafter's `hip_alloc`/`hip_alloc_host` push into: the pointers
+/// (drained on free) plus running byte totals per domain, so a footprint report can price what
+/// DFlash2 holds without walking the GPU heap.
+#[derive(Default)]
+struct AllocLedger {
+    ptrs: Vec<*mut c_void>,
+    dev_bytes: u64,
+    host_bytes: u64,
+}
+
+impl AllocLedger {
+    fn add_dev(&mut self, p: *mut c_void, bytes: u64) {
+        self.ptrs.push(p);
+        self.dev_bytes += bytes;
+    }
+
+    fn add_host(&mut self, p: *mut c_void, bytes: u64) {
+        self.ptrs.push(p);
+        self.host_bytes += bytes;
+    }
+}
+
+unsafe fn hip_alloc<T>(count: usize, allocs: &mut AllocLedger) -> Result<*mut T, String> {
     let bytes = count.max(1) * std::mem::size_of::<T>();
     let mut p: *mut c_void = ptr::null_mut();
     let rc = hipMalloc(&mut p, bytes);
@@ -1196,11 +1236,11 @@ unsafe fn hip_alloc<T>(count: usize, allocs: &mut Vec<*mut c_void>) -> Result<*m
         return Err(format!("dflash: hipMalloc({bytes}) failed ({rc:?})"));
     }
     let _ = hipMemset(p, 0, bytes);
-    allocs.push(p);
+    allocs.add_dev(p, bytes as u64);
     Ok(p.cast::<T>())
 }
 
-unsafe fn hip_alloc_host<T>(count: usize, allocs: &mut Vec<*mut c_void>) -> Result<*mut T, String> {
+unsafe fn hip_alloc_host<T>(count: usize, allocs: &mut AllocLedger) -> Result<*mut T, String> {
     let bytes = count.max(1) * std::mem::size_of::<T>();
     let mut p: *mut c_void = ptr::null_mut();
     let rc = hipHostMalloc(&mut p, bytes, 0);
@@ -1208,11 +1248,11 @@ unsafe fn hip_alloc_host<T>(count: usize, allocs: &mut Vec<*mut c_void>) -> Resu
         return Err(format!("dflash: hipHostMalloc({bytes}) failed ({rc:?})"));
     }
     ptr::write_bytes(p.cast::<u8>(), 0, bytes);
-    allocs.push(p);
+    allocs.add_host(p, bytes as u64);
     Ok(p.cast::<T>())
 }
 
-unsafe fn upload_bytes(src: &[u8], allocs: &mut Vec<*mut c_void>) -> Result<*mut u8, String> {
+unsafe fn upload_bytes(src: &[u8], allocs: &mut AllocLedger) -> Result<*mut u8, String> {
     let d = hip_alloc::<u8>(src.len(), allocs)?;
     let rc = hipMemcpy(
         d.cast::<c_void>(),
@@ -1354,11 +1394,11 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
         _ => return Err("dflash.target_layers missing or wrong length".into()),
     }
 
-    let mut allocs: Vec<*mut c_void> = Vec::new();
-    let mut host_allocs: Vec<*mut c_void> = Vec::new();
+    let mut allocs = AllocLedger::default();
+    let mut host_allocs = AllocLedger::default();
 
     let load_f32 =
-        |name: &str, want: usize, allocs: &mut Vec<*mut c_void>| -> Result<*mut f32, String> {
+        |name: &str, want: usize, allocs: &mut AllocLedger| -> Result<*mut f32, String> {
             let ti = f.tensor(name).ok_or_else(|| format!("missing {name}"))?;
             if ti.ggml_type_u32() != 0 || ti.n_elements() as usize != want {
                 return Err(format!("{name}: want F32 x {want}"));
@@ -1371,7 +1411,7 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
                       qtype: i32,
                       n_in: i32,
                       n_out: i32,
-                      allocs: &mut Vec<*mut c_void>|
+                      allocs: &mut AllocLedger|
      -> Result<*mut u8, String> {
         if (n_in & 255) != 0 || (qtype != 12 && qtype != 14) {
             return Ok(ptr::null_mut());
@@ -1403,7 +1443,7 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
     };
 
     let load_mat =
-        |name: &str, n_in: i32, n_out: i32, allocs: &mut Vec<*mut c_void>| -> Result<Mat, String> {
+        |name: &str, n_in: i32, n_out: i32, allocs: &mut AllocLedger| -> Result<Mat, String> {
             let ti = f.tensor(name).ok_or_else(|| format!("missing {name}"))?;
             let dims = ti.dimensions();
             if dims.len() < 2 || dims[0] as i32 != n_in || dims[1] as i32 != n_out {
@@ -1502,7 +1542,7 @@ unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q
     let out_norm = load_f32("output_norm.weight", d_model as usize, &mut allocs)?;
     let sel_hidden = load_mat("selector_hidden.weight", d_model, 256, &mut allocs)?;
 
-    let load_selector = |name: &str, allocs: &mut Vec<*mut c_void>| -> Result<*mut u8, String> {
+    let load_selector = |name: &str, allocs: &mut AllocLedger| -> Result<*mut u8, String> {
         let ti = f.tensor(name).ok_or_else(|| format!("missing {name}"))?;
         if ti.ggml_type_u32() != 12 || ti.dimensions().first().copied() != Some(256) {
             return Err(format!("{name}: want Q4_K [256 x vocab]"));
@@ -1908,7 +1948,7 @@ impl Q4DFlash {
         }
         let kv_width = (self.n_kv * self.head_dim) as usize;
         let ring_elems = (self.ring_len as usize) * kv_width;
-        let mut allocs = Vec::with_capacity(2 * K_LAYERS);
+        let mut allocs = AllocLedger::default();
         let mut k_ring = [ptr::null_mut(); K_LAYERS];
         let mut v_ring = [ptr::null_mut(); K_LAYERS];
         for l in 0..K_LAYERS {
@@ -3698,16 +3738,18 @@ impl Drop for Q4DFlash {
                         let _ = hipGraphExecDestroy(g);
                     }
                 }
-                for p in ss.allocs {
+                for p in ss.allocs.ptrs.iter().copied() {
                     let _ = hipFree(p);
                 }
             }
-            for p in self.allocs.drain(..) {
+            for p in self.allocs.ptrs.drain(..) {
                 let _ = hipFree(p);
             }
-            for p in self.host_allocs.drain(..) {
+            self.allocs.dev_bytes = 0;
+            for p in self.host_allocs.ptrs.drain(..) {
                 let _ = hipFreeHost(p);
             }
+            self.host_allocs.host_bytes = 0;
             if !self.copy_stream.is_null() {
                 let _ = hipStreamDestroy(self.copy_stream);
             }
@@ -4749,7 +4791,7 @@ mod tests {
             ring_valid_start: 0,
             ring_valid_end: 0,
             last_stream: ptr::null_mut(),
-            allocs: Vec::new(),
+            allocs: AllocLedger::default(),
         };
         // Cold prefill [0..2858) then 1500 generated tokens -> [262..4358) in a 4096 ring.
         ss.note_written(0, 2858, 4096, ptr::null_mut());

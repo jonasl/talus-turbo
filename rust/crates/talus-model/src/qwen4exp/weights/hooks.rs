@@ -350,6 +350,16 @@ pub(super) unsafe fn skip_set(skip: *const *const c_char, n: usize) -> Option<Ha
     Some(s)
 }
 
+/// The device arena bytes the C++ pack path asked for (and allocated itself), recorded when
+/// [`hook_pack_pool_bytes`] priced it - the Rust loaders never see that arena, so without this
+/// record the footprint report would miss the biggest weight bucket. 0 on the native-GGUF path.
+static PACK_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The pack arena's device bytes, as recorded at load; 0 when no pack arena was built.
+pub fn pack_pool_bytes_recorded() -> u64 {
+    PACK_POOL_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 unsafe extern "C" fn hook_pack_pool_bytes(
     _user: *mut c_void,
     pack_dir: *const c_char,
@@ -367,6 +377,7 @@ unsafe extern "C" fn hook_pack_pool_bytes(
     match PackIndex::pool_bytes(&dir, skip.as_ref()) {
         Ok(b) => {
             *out_bytes = b;
+            PACK_POOL_BYTES.store(b, std::sync::atomic::Ordering::Relaxed);
             0
         }
         Err(e) => {

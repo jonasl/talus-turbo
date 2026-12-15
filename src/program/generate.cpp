@@ -131,6 +131,7 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <array>
 #include <chrono>
 #include <algorithm>
+#include <numeric>
 #include <memory>
 #include <iostream>
 #include <functional>
@@ -2069,6 +2070,112 @@ static bool qwen4exp_p1_on() {
            qwen4exp_p1::hooks() != nullptr;
 }
 // ---- qwen4exp-p1 end ----
+
+#if defined(__linux__)
+/// This process's conservative footprint - VmRSS plus GTT/VRAM resident - and the file-backed
+/// share of RSS, as two out-params (either may be null). Self-contained: reads only /proc/self
+/// and the kfd sysfs. INFO reports it once at serve setup; the live reporter re-probes when
+/// memory moved, so the status summary tracks a grown KV pool instead of freezing at startup.
+static void probe_mem_figures(int64_t* out_footprint_mib, unsigned long long* out_file_kib) {
+    unsigned long long rss_kib = 0;
+    if (FILE* f = std::fopen("/proc/self/status", "r")) {
+        char buf[256];
+        while (std::fgets(buf, sizeof buf, f)) {
+            if (std::strncmp(buf, "VmRSS:", 6) == 0) {
+                rss_kib = std::strtoull(buf + 6, nullptr, 10);
+            } else if (out_file_kib && std::strncmp(buf, "RssFile:", 8) == 0) {
+                // the file-backed share of RSS: mmap'd model shards and libraries.
+                *out_file_kib = std::strtoull(buf + 8, nullptr, 10);
+            }
+        }
+        std::fclose(f);
+    }
+    auto parse_kib = [](const char* s) -> unsigned long long {
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(s, &end, 10);
+        while (end && (*end == ' ' || *end == '\t')) ++end;
+        if (!end || *end == '\0' || *end == '\n' || *end == 'B') return v / 1024;
+        if (std::strncmp(end, "KiB", 3) == 0 || std::strncmp(end, "kB", 2) == 0) return v;
+        if (std::strncmp(end, "MiB", 3) == 0) return v * 1024ULL;
+        if (std::strncmp(end, "GiB", 3) == 0) return v * 1024ULL * 1024ULL;
+        return 0;
+    };
+    std::map<unsigned long long, unsigned long long> gtt_by_client;
+    unsigned long long anon_gtt_kib = 0;
+    if (DIR* d = ::opendir("/proc/self/fdinfo")) {
+        while (struct dirent* ent = ::readdir(d)) {
+            if (ent->d_name[0] == '.') continue;
+            std::string path = std::string("/proc/self/fdinfo/") + ent->d_name;
+            FILE* f = std::fopen(path.c_str(), "r");
+            if (!f) continue;
+            bool is_amdgpu = false, has_cid = false, has_res = false;
+            unsigned long long cid = 0, res_kib = 0, mem_kib = 0;
+            char line[256];
+            while (std::fgets(line, sizeof line, f)) {
+                if (std::strncmp(line, "drm-driver:", 11) == 0) {
+                    const char* v = line + 11;
+                    while (*v == ' ' || *v == '\t') ++v;
+                    is_amdgpu = std::strncmp(v, "amdgpu", 6) == 0 && (v[6] == '\n' || v[6] == '\0' || v[6] == ' ');
+                    if (!is_amdgpu) break;
+                } else if (std::strncmp(line, "drm-client-id:", 14) == 0) {
+                    cid = std::strtoull(line + 14, nullptr, 10);
+                    has_cid = true;
+                } else if (std::strncmp(line, "drm-resident-gtt:", 17) == 0) {
+                    res_kib = parse_kib(line + 17);
+                    has_res = true;
+                } else if (std::strncmp(line, "drm-memory-gtt:", 15) == 0) {
+                    mem_kib = parse_kib(line + 15);
+                }
+            }
+            std::fclose(f);
+            if (is_amdgpu) {
+                const unsigned long long gtt = has_res ? res_kib : mem_kib;
+                if (has_cid) gtt_by_client[cid] = std::max(gtt_by_client[cid], gtt);
+                else anon_gtt_kib += gtt;
+            }
+        }
+        ::closedir(d);
+    }
+    unsigned long long gtt_kib = anon_gtt_kib;
+    for (const auto& kv : gtt_by_client) gtt_kib += kv.second;
+    if (gtt_kib == 0) {
+        const long pid = (long) ::getpid();
+        if (DIR* nd = ::opendir("/sys/class/kfd/kfd/topology/nodes")) {
+            while (struct dirent* ne = ::readdir(nd)) {
+                if (ne->d_name[0] == '.') continue;
+                std::string base = std::string("/sys/class/kfd/kfd/topology/nodes/") + ne->d_name;
+                bool is_apu = false;
+                if (FILE* pf = std::fopen((base + "/properties").c_str(), "r")) {
+                    char line[256];
+                    while (std::fgets(line, sizeof line, pf)) {
+                        unsigned long long lm = 1;
+                        if (std::sscanf(line, "local_mem_size %llu", &lm) == 1 && lm == 0) {
+                            is_apu = true;
+                            break;
+                        }
+                    }
+                    std::fclose(pf);
+                }
+                if (!is_apu) continue;
+                unsigned long long gpu_id = 0;
+                if (FILE* gf = std::fopen((base + "/gpu_id").c_str(), "r")) {
+                    if (std::fscanf(gf, "%llu", &gpu_id) != 1) gpu_id = 0;
+                    std::fclose(gf);
+                }
+                if (gpu_id == 0) continue;
+                std::string vp = "/sys/class/kfd/kfd/proc/" + std::to_string(pid) + "/vram_" + std::to_string(gpu_id);
+                if (FILE* vf = std::fopen(vp.c_str(), "r")) {
+                    unsigned long long b = 0;
+                    if (std::fscanf(vf, "%llu", &b) == 1) gtt_kib += b >> 10;
+                    std::fclose(vf);
+                }
+            }
+            ::closedir(nd);
+        }
+    }
+    if (out_footprint_mib) *out_footprint_mib = (int64_t) ((rss_kib + gtt_kib) >> 10);
+}
+#endif
 
 static int qwen4exp_engine_main(int argc, char** argv) {
     // ---- qwen4exp-r1 begin ----
@@ -4812,6 +4919,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
     strata::core::KvPool kv_pool;   // --kv-pool-tokens: the sessions' shared K/V (VRAM or streamed host)
+    int64_t slot_session_mib = 0;   // the batch slot sessions' device bytes, set when o.batch settles (INFO/footprint)
     bool kv_pool_grow = false;
     {
         const strata::core::OnDevice on0(0);
@@ -5109,6 +5217,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             o.batch = fit;
             resolve_groups_auto();   // (the slots that fit may not be the ones asked for)
             if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) o.batch_groups = 1;
+            slot_session_mib = (int64_t) ((bytes0 * (uint64_t) o.batch) >> 20);
             // the sessions' VRAM is the expert cache's: say what it costs (docs/BATCHING.md has the measured trade)
             std::fprintf(stderr, "talus generate: --batch %d: the slot sessions take %.2f GiB of VRAM on CUDA0 that the "
                                  "expert cache would otherwise hold\n", o.batch,
@@ -9023,6 +9132,24 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
+#if defined(__linux__)
+        // The live footprint MEM line: re-probe only when the parked bytes moved, so the request
+        // loop pays nothing while idle and the status summary tracks a grown KV pool or parked
+        // cache instead of freezing at the startup INFO snapshot. `fp_mib` is the engine's own
+        // VmRSS+GTT figure; the server prefers it over INFO for the footprint summary.
+        size_t live_reported_bytes = (size_t) -1;   // force one report on the first call
+        auto report_live = [&]() {
+            const size_t bytes = conversations.bytes();
+            if (bytes == live_reported_bytes) return;
+            live_reported_bytes = bytes;
+            int64_t fp_mib = 0;
+            probe_mem_figures(&fp_mib, nullptr);
+            std::printf("MEM conv_cache=%zu fp_mib=%lld\n", bytes, (long long) fp_mib);
+            std::fflush(stdout);
+        };
+#else
+        auto report_live = []() {};
+#endif
         // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
@@ -9507,8 +9634,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         // #752: the whole park (the checkpoint split included) is under one try, so a host OOM skips parking instead of
         // ending the server
         auto park_current = [&](size_t held, bool move_checks = false, int64_t next_need_cells = 0) -> bool {
-            try { return park_current_body(held, move_checks, next_need_cells); }
-            catch (const std::bad_alloc&) {
+            try {
+                const bool r = park_current_body(held, move_checks, next_need_cells);
+                report_live();
+                return r;
+            } catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "talus serve: conversation cache: allocation failed; skip parking\n");
                 return true;
             }
@@ -10823,110 +10953,23 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                          !o.prefill_head_alias && !kvg.on && !remote_opt && !peer.valid() &&
                                          !slot_borrows_cache;
             int64_t footprint_mib = 0;
-#if defined(__linux__)
-            {
-                unsigned long long rss_kib = 0;
-                if (FILE* f = std::fopen("/proc/self/status", "r")) {
-                    char buf[256];
-                    while (std::fgets(buf, sizeof buf, f)) {
-                        if (std::strncmp(buf, "VmRSS:", 6) == 0) {
-                            rss_kib = std::strtoull(buf + 6, nullptr, 10);
-                            break;
-                        }
-                    }
-                    std::fclose(f);
-                }
-                auto parse_kib = [](const char* s) -> unsigned long long {
-                    char* end = nullptr;
-                    const unsigned long long v = std::strtoull(s, &end, 10);
-                    while (end && (*end == ' ' || *end == '\t')) ++end;
-                    if (!end || *end == '\0' || *end == '\n' || *end == 'B') return v / 1024;
-                    if (std::strncmp(end, "KiB", 3) == 0 || std::strncmp(end, "kB", 2) == 0) return v;
-                    if (std::strncmp(end, "MiB", 3) == 0) return v * 1024ULL;
-                    if (std::strncmp(end, "GiB", 3) == 0) return v * 1024ULL * 1024ULL;
-                    return 0;
-                };
-                std::map<unsigned long long, unsigned long long> gtt_by_client;
-                unsigned long long anon_gtt_kib = 0;
-                if (DIR* d = ::opendir("/proc/self/fdinfo")) {
-                    while (struct dirent* ent = ::readdir(d)) {
-                        if (ent->d_name[0] == '.') continue;
-                        std::string path = std::string("/proc/self/fdinfo/") + ent->d_name;
-                        FILE* f = std::fopen(path.c_str(), "r");
-                        if (!f) continue;
-                        bool is_amdgpu = false, has_cid = false, has_res = false;
-                        unsigned long long cid = 0, res_kib = 0, mem_kib = 0;
-                        char line[256];
-                        while (std::fgets(line, sizeof line, f)) {
-                            if (std::strncmp(line, "drm-driver:", 11) == 0) {
-                                const char* v = line + 11;
-                                while (*v == ' ' || *v == '\t') ++v;
-                                is_amdgpu = std::strncmp(v, "amdgpu", 6) == 0 && (v[6] == '\n' || v[6] == '\0' || v[6] == ' ');
-                                if (!is_amdgpu) break;
-                            } else if (std::strncmp(line, "drm-client-id:", 14) == 0) {
-                                cid = std::strtoull(line + 14, nullptr, 10);
-                                has_cid = true;
-                            } else if (std::strncmp(line, "drm-resident-gtt:", 17) == 0) {
-                                res_kib = parse_kib(line + 17);
-                                has_res = true;
-                            } else if (std::strncmp(line, "drm-memory-gtt:", 15) == 0) {
-                                mem_kib = parse_kib(line + 15);
-                            }
-                        }
-                        std::fclose(f);
-                        if (is_amdgpu) {
-                            const unsigned long long gtt = has_res ? res_kib : mem_kib;
-                            if (has_cid) gtt_by_client[cid] = std::max(gtt_by_client[cid], gtt);
-                            else anon_gtt_kib += gtt;
-                        }
-                    }
-                    ::closedir(d);
-                }
-                unsigned long long gtt_kib = anon_gtt_kib;
-                for (const auto& kv : gtt_by_client) gtt_kib += kv.second;
-                if (gtt_kib == 0) {
-                    const long pid = (long) ::getpid();
-                    if (DIR* nd = ::opendir("/sys/class/kfd/kfd/topology/nodes")) {
-                        while (struct dirent* ne = ::readdir(nd)) {
-                            if (ne->d_name[0] == '.') continue;
-                            std::string base = std::string("/sys/class/kfd/kfd/topology/nodes/") + ne->d_name;
-                            bool is_apu = false;
-                            if (FILE* pf = std::fopen((base + "/properties").c_str(), "r")) {
-                                char line[256];
-                                while (std::fgets(line, sizeof line, pf)) {
-                                    unsigned long long lm = 1;
-                                    if (std::sscanf(line, "local_mem_size %llu", &lm) == 1 && lm == 0) {
-                                        is_apu = true;
-                                        break;
-                                    }
-                                }
-                                std::fclose(pf);
-                            }
-                            if (!is_apu) continue;
-                            unsigned long long gpu_id = 0;
-                            if (FILE* gf = std::fopen((base + "/gpu_id").c_str(), "r")) {
-                                if (std::fscanf(gf, "%llu", &gpu_id) != 1) gpu_id = 0;
-                                std::fclose(gf);
-                            }
-                            if (gpu_id == 0) continue;
-                            std::string vp = "/sys/class/kfd/kfd/proc/" + std::to_string(pid) + "/vram_" + std::to_string(gpu_id);
-                            if (FILE* vf = std::fopen(vp.c_str(), "r")) {
-                                unsigned long long b = 0;
-                                if (std::fscanf(vf, "%llu", &b) == 1) gtt_kib += b >> 10;
-                                std::fclose(vf);
-                            }
-                        }
-                        ::closedir(nd);
-                    }
-                }
-                footprint_mib = (int64_t) ((rss_kib + gtt_kib) >> 10);
+            unsigned long long file_kib = 0;   // RssFile at setup: the mmap'd shards' resident share
+            // The PLE/n-gram shard (`--ple-gguf`): the engine's own figure for the mapped table
+            // file - a named bucket beats swallowing it into a generic file-resident one.
+            int64_t ple_mib = 0;
+            if (!o.ple_gguf.empty()) {
+                struct stat sbbuf;
+                if (::stat(o.ple_gguf.c_str(), &sbbuf) == 0) ple_mib = (int64_t) (sbbuf.st_size >> 20);
             }
+#if defined(__linux__)
+            probe_mem_figures(&footprint_mib, &file_kib);
 #endif
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
+                        "kv_pool_mib=%lld mtp_mib=%lld slot_session_mib=%lld file_mib=%lld mmap_arena=%d ple_mib=%lld "
                         "tail_role_token=%lld vram_elastic=%d%s%s engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
@@ -10939,6 +10982,18 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         pool.workers(), o.pcie_frac,
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                         (long long) o.conversation_cache_min_free_mib, (long long) o.conversation_cache_min_tokens,
+                        // The footprint buckets the server's status names: the KV pool's resident
+                        // bytes (VRAM-mapped chunks plus any pinned host pool) and the MTP drafter's
+                        // own VRAM hold (the per-slot drafters too when batch MTP is on).
+                        (long long) ((kv_pool.vram_bytes() + kv_pool.pinned_bytes()) >> 20),
+                        (long long) ((mtp.vram_bytes() +
+                                          std::accumulate(slot_mtp.begin(), slot_mtp.end(), (uint64_t) 0,
+                                                          [](uint64_t a, const auto& d) { return a + (d ? d->vram_bytes() : 0); })) >>
+                                     20),
+                        (long long) slot_session_mib,
+                        (long long) (file_kib >> 10),
+                        (int) o.mmap_experts,
+                        (long long) ple_mib,
                         (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
                         footprint_mib > 0 ? (" footprint_mib=" + std::to_string((long long) footprint_mib)).c_str() : "",
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
@@ -11341,8 +11396,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
             return kv_pool.reserve(s, cells);
         };
-        // --kv-pool-tokens: `POOL <cells> <free> <main> <slot 0>,<slot 1>,...` (cells held) whenever it changed - the
-        // server keeps the last one for /metrics
+        // --kv-pool-tokens: `POOL <cells> <free> <main> <slot 0>,<slot 1>,... mib=<N>` (cells held;
+        // the trailing figure is the pool's resident bytes right now, which feeds the server's
+        // footprint KV bucket live) whenever it changed - the server keeps the last one for /metrics
         uint64_t pool_said = ~0ull;
         auto pool_report = [&] {
             if (!kv_pool.active() || kv_pool.version() == pool_said) return;
@@ -11350,9 +11406,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::string held;
             for (size_t b = 0; b < bs.size(); ++b)
                 held += (b ? "," : "") + std::to_string(kv_pool.reserved_cells(*bslot_ss[0][b]));
-            std::printf("POOL %lld %lld %lld %s\n", (long long) kv_pool.total_cells(), (long long) kv_pool.free_cells(),
-                        (long long) kv_pool.reserved_cells(ss), held.empty() ? "-" : held.c_str());
+            std::printf("POOL %lld %lld %lld %s mib=%lld\n", (long long) kv_pool.total_cells(), (long long) kv_pool.free_cells(),
+                        (long long) kv_pool.reserved_cells(ss), held.empty() ? "-" : held.c_str(),
+                        (long long) ((kv_pool.vram_bytes() + kv_pool.pinned_bytes()) >> 20));
             std::fflush(stdout);
+            report_live();   // pool movement usually moved the footprint too
         };
         // say it once at boot: the server's /metrics live.kv_pool wants the pool's shape before the first request
         pool_report();
@@ -11655,11 +11713,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (!strata::core::conversation_snapshot_bytes(view, *bslot_ss[0][(size_t) b], g, draft0, estimate, pe))
                     return;
                 const size_t avail_bytes = conversations.make_room(estimate, held);
+                report_live();   // the eviction alone moves bytes even when nothing is admitted
                 if (avail_bytes < estimate) return;
                 strata::core::SavedConversation saved;
                 if (strata::core::conversation_snapshot_save(saved, view, *bslot_ss[0][(size_t) b], g, draft0, pe)) {
                     saved.cvec = sl.cvec;
                     conversations.put(std::move(saved), false);
+                    report_live();
                 }
             } catch (const std::bad_alloc&) {
             }
@@ -13242,6 +13302,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         conversations.take_reuse();
                         live_ok = false;
                         blocking("transfer", bytes);
+                        report_live();
                         if (strata::core::conversation_snapshot_restore(image, ss, g, mtp.kv_state(), err) !=
                             strata::core::ConversationRestore::restored) {
                             std::fprintf(stderr, "talus serve: session restore %s: transfer failed: %s\n", path.c_str(),
@@ -13262,6 +13323,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             bg_park.flush(false);
                             nan_flush = false;
                             const size_t n_parked = conversations.clear();
+                            report_live();
                             std::fprintf(stderr, "talus serve: after non-finite logits (#879): the restored session "
                                                  "replaces the live one; dropped %zu parked conversation%s\n", n_parked,
                                          n_parked == 1 ? "" : "s");
@@ -13402,6 +13464,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         bg_park.flush(false);
                         tail_ckpt_len = -1;
                         const size_t n_parked = conversations.clear();
+                        report_live();
                         size_t n_slots = 0, n_running = 0;
                         for (BSlot& sl : bs)
                             if (sl.active) {

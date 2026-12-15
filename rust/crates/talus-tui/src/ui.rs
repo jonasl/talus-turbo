@@ -1,7 +1,7 @@
 //! Drawing. One function per screen; `draw` picks the screen and overlays a dialog when one is open.
 
 use crate::app::{App, Modal, Row, Screen};
-use crate::stats::{fmt_tokens, fmt_uptime, summarize, SlotStatus, Snapshot};
+use crate::stats::{fmt_tokens, fmt_uptime, summarize, FootprintInfo, SlotStatus, Snapshot};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -213,6 +213,112 @@ fn kv(k: &str, v: Vec<Span<'static>>) -> Line<'static> {
     let mut spans = vec![Span::styled(format!(" {k:<12} "), Style::new().fg(DIM))];
     spans.extend(v);
     Line::from(spans)
+}
+
+/// Bytes as a short human label: `55G`, `1.2G`, `93M`. One decimal under 10 of
+/// the unit, none at or above; the Serving pane has no room for more.
+fn human_bytes(b: u64) -> String {
+    const GIB: f64 = 1073741824.0;
+    const MIB: f64 = 1048576.0;
+    let x = b as f64;
+    let (v, unit) = if x >= GIB {
+        (x / GIB, 'G')
+    } else if x >= MIB {
+        (x / MIB, 'M')
+    } else {
+        (((b + 1024) / 2048) as f64, 'K')
+    };
+    let s = if v >= 10.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    };
+    // Trim a trailing ".0" / fractional zeros - never the integer's own: "20"
+    // must stay "20", not become "2".
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &s
+    };
+    format!("{s}{unit}")
+}
+
+/// One bucket of the Footprint reading, appended when the server reported a nonzero figure.
+fn push_part(parts: &mut Vec<String>, label: &str, v: Option<u64>) {
+    if let Some(b) = v.filter(|&b| b > 0) {
+        parts.push(format!("{label} {}", human_bytes(b)));
+    }
+}
+
+/// Wrap the footprint reading to full labels within `width` columns, breaking at
+/// spaces only - one line when it fits. A word wider than the run keeps a line of
+/// its own (the Paragraph clips it); nothing is abbreviated to make room.
+fn wrap_footprint(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if cur.is_empty() {
+            cur.push_str(word);
+        } else if cur.chars().count() + 1 + word.chars().count() <= width {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur.push_str(word);
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// The Footprint line's reading. The total is engine + server, and the buckets price the
+/// engine's share, so they nest *under* it in brackets - a flat list would read as if the
+/// buckets and `other` were siblings of engine and added up to more than the total:
+/// `69G · server 14M · engine 68G [weights 2.7G, KV 80M, experts 20G, ..., other 19G]`.
+fn footprint_text(fp: &FootprintInfo) -> String {
+    let Some(total) = fp.total_bytes.map(human_bytes) else {
+        return "not reported".to_string();
+    };
+    // The engine's inside: its buckets and the residual, which add up to it by construction.
+    let mut inner: Vec<String> = Vec::new();
+    push_part(&mut inner, "weights", fp.weights_bytes);
+    push_part(&mut inner, "KV", fp.kv_bytes);
+    push_part(&mut inner, "slots", fp.slot_session_bytes);
+    push_part(&mut inner, "experts", fp.experts_host_bytes);
+    push_part(&mut inner, "expert-cache", fp.expert_cache_bytes);
+    push_part(&mut inner, "MTP", fp.mtp_bytes);
+    push_part(&mut inner, "DFlash", fp.dflash_bytes);
+    let vision = fp
+        .vision_tower_bytes
+        .unwrap_or(0)
+        .saturating_add(fp.vision_rows_bytes.unwrap_or(0))
+        .saturating_add(fp.server_video_bytes.unwrap_or(0));
+    if vision > 0 {
+        inner.push(format!("vision {}", human_bytes(vision)));
+    }
+    push_part(&mut inner, "files", fp.file_pages_bytes);
+    push_part(&mut inner, "ple", fp.ple_bytes);
+    push_part(&mut inner, "conv-cache", fp.conv_cache_bytes);
+    push_part(&mut inner, "other", fp.other_bytes);
+    // The total's outside: the two processes' shares.
+    let mut outer: Vec<String> = Vec::new();
+    if let Some(b) = fp.server_bytes.filter(|&b| b > 0) {
+        outer.push(format!("server {}", human_bytes(b)));
+    }
+    match fp.engine_bytes.filter(|&b| b > 0) {
+        Some(e) if !inner.is_empty() => {
+            outer.push(format!("engine {} [{}]", human_bytes(e), inner.join(", ")))
+        }
+        Some(e) => outer.push(format!("engine {}", human_bytes(e))),
+        None => outer.extend(inner),
+    }
+    if outer.is_empty() {
+        total
+    } else {
+        format!("{total} · {}", outer.join(" · "))
+    }
 }
 
 /// One Serving-pane line for the vision path: a row-cache utilisation gauge
@@ -438,9 +544,23 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
     });
 
     // The Serving pane's height follows its rows one for one: Model and
-    // Accuracy, the memory bar, whichever of KV / Vision the engine reports,
-    // then Server, Performance and Requests - plus the block's two borders.
-    let top_height = 8 + kv_present as u16 + u16::from(vision_row.is_some());
+    // Accuracy, the footprint line (however many wrapped lines it takes), the
+    // memory bar, whichever of KV / Vision the engine reports, then Server,
+    // Performance and Requests - plus the block's two borders.
+    // The Speed pane keeps a fixed narrow share; Serving takes the rest, so the
+    // footprint's face width - and thus its wrap count - is known before layout.
+    const SPEED_PANE_W: u16 = 30;
+    let fp_lines: Vec<String> = match s.footprint.as_ref() {
+        Some(fp) => wrap_footprint(
+            &footprint_text(fp),
+            area.width
+                .saturating_sub(SPEED_PANE_W)
+                .saturating_sub(2 + 14) as usize,
+        ),
+        None => Vec::new(),
+    };
+    let top_height =
+        8 + kv_present as u16 + u16::from(vision_row.is_some()) + fp_lines.len() as u16;
     let n_slots = s.slots.len();
     let slots_height = ((n_slots as u16) + 2).max(3);
 
@@ -452,7 +572,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
     .areas(area);
 
     let [serving_area, speed_area] =
-        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(top);
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(SPEED_PANE_W)]).areas(top);
 
     // Serving
     let is_busy = s.running > 0
@@ -611,11 +731,18 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
     let inner = block.inner(serving_area);
     f.render_widget(block, serving_area);
 
-    // One vertical stack, one row per reading: Model and Accuracy, the memory
-    // bar, then KV and Vision when the engine reports them, then Server,
-    // Performance and Requests.  The pane's height counts these rows one for
+    // One vertical stack, one row per reading: Model and Accuracy, the footprint
+    // line (however many wrapped lines it takes), the memory bar, then KV and
+    // Vision when the engine reports them, then Server, Performance and Requests.
+    // The order here is the order the widgets below remove areas in - a mismatch
+    // would render the footprint into the memory bar's single row and clip every
+    // wrapped chunk but the first.  The pane's height counts these rows one for
     // one (`top_height`), so rows and borders always agree.
-    let mut rows = vec![Constraint::Length(2), Constraint::Length(1)];
+    let mut rows = vec![Constraint::Length(2)];
+    if !fp_lines.is_empty() {
+        rows.push(Constraint::Length(fp_lines.len() as u16));
+    }
+    rows.push(Constraint::Length(1));
     if kv_present {
         rows.push(Constraint::Length(1));
     }
@@ -626,6 +753,25 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
     let mut row_areas = Layout::vertical(rows).split(inner).to_vec();
 
     f.render_widget(Paragraph::new(lines_top), row_areas.remove(0));
+    if !fp_lines.is_empty() {
+        // The first line carries the `Footprint` label; continuations indent to
+        // the face's column so wrapped buckets read as one sentence continued.
+        let fp_row: Vec<Line> = fp_lines
+            .iter()
+            .enumerate()
+            .map(|(i, chunk)| {
+                if i == 0 {
+                    kv("Footprint", vec![Span::styled(chunk.clone(), Style::new())])
+                } else {
+                    Line::from(vec![
+                        Span::raw(" ".repeat(14)),
+                        Span::styled(chunk.clone(), Style::new()),
+                    ])
+                }
+            })
+            .collect();
+        f.render_widget(Paragraph::new(fp_row), row_areas.remove(0));
+    }
     memory_gauge_row(f, row_areas.remove(0), mem);
 
     if let Some(pool) = s.kv_pool.as_ref() {
@@ -1740,5 +1886,117 @@ mod memory_bar_tests {
     fn face_contains_fill_char(content: &str) -> bool {
         let c = content.chars().next().unwrap();
         "62.5 GiB free of 125 GiB   (keep at least 8 GiB free)".contains(c)
+    }
+}
+
+#[cfg(test)]
+mod footprint_wrap_tests {
+    use super::*;
+
+    /// The wrapped reading renders in full: every chunk lands on its own row of
+    /// the Serving pane (indented to the face's column), and the rows below -
+    /// the memory bar first - still follow.  The regression this pins: the row
+    /// constraints and the widget removal order disagreed, so all chunks were
+    /// crammed into the memory bar's single row (clipped to the first) and the
+    /// footprint's reserved rows stayed empty ghosts under a misplaced bar.
+    #[test]
+    fn every_wrapped_chunk_renders_on_its_own_row() {
+        let mut app = App::new(crate::settings::Settings::default());
+        let gib = 1024u64 * 1024 * 1024;
+        let snap = Snapshot {
+            footprint: Some(FootprintInfo {
+                total_bytes: Some(69 * gib),
+                engine_bytes: Some(68 * gib),
+                server_bytes: Some(145 * 1024 * 1024),
+                weights_bytes: Some(3 * gib + 700 * 1024 * 1024),
+                kv_bytes: Some(720 * 1024 * 1024),
+                slot_session_bytes: Some(3 * gib + 100 * 1024 * 1024),
+                experts_host_bytes: Some(20 * gib),
+                expert_cache_bytes: Some(20 * gib),
+                mtp_bytes: Some(4800 * 1024 * 1024),
+                dflash_bytes: Some(556 * 1024 * 1024),
+                vision_tower_bytes: Some(1200 * 1024 * 1024),
+                ple_bytes: Some(11 * gib),
+                other_bytes: Some(5700 * 1024 * 1024),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app.snapshot = Some(snap);
+        let out = render_to_string(&app, "http://127.0.0.1:8000", 100, 34);
+        let lines: Vec<&str> = out.lines().collect();
+        // Width 100 leaves a 54-column face for the reading; it wraps to three.
+        let fp_at = lines
+            .iter()
+            .position(|l| l.contains("Footprint"))
+            .expect("footprint line");
+        assert!(lines[fp_at].contains("69G"), "first chunk missing");
+        // The continuation chunks render indented, each on its own row between
+        // the labelled first line and the memory bar.
+        let mem_at = lines
+            .iter()
+            .position(|l| l.contains("Memory"))
+            .expect("memory line");
+        let cont: Vec<&&str> = lines[fp_at + 1..mem_at]
+            .iter()
+            .filter(|l| {
+                let body = l.trim_start_matches('│');
+                !body.trim().is_empty()
+            })
+            .collect();
+        assert_eq!(cont.len(), 2, "wrapped chunks not rendered: {lines:?}");
+        assert!(cont[0].contains("slots"), "second chunk missing");
+        assert!(cont[1].contains("other"), "last chunk missing");
+    }
+
+    /// The integer's own trailing zero survives: 20 GiB reads "20G", never "2G" -
+    /// the trim only applies to a fractional part.
+    #[test]
+    fn human_bytes_keeps_integer_trailing_zeros() {
+        assert_eq!(human_bytes(21390950400), "20G");
+        assert_eq!(human_bytes(20u64 * 1024 * 1024 * 1024), "20G");
+        assert_eq!(human_bytes(10 * 1024 * 1024 * 1024), "10G");
+        assert_eq!(human_bytes(96 * 1024 * 1024), "96M");
+        // Fractional forms still trim: 1.0 reads "1G", not "1.0G".
+        assert_eq!(human_bytes(1024u64 * 1024 * 1024), "1G");
+    }
+
+    const TEXT: &str = "69G · server 136M · engine 68G [weights 2.7G, KV 80M, experts 20G, expert-cache 20G, MTP 4.8G, DFlash 556M, other 19G]";
+
+    /// A wide pane keeps the whole reading on one line, untouched.
+    #[test]
+    fn a_line_that_fits_is_never_wrapped() {
+        let lines = wrap_footprint(TEXT, 200);
+        assert_eq!(lines, vec![TEXT.to_string()]);
+    }
+
+    /// A narrow pane wraps at spaces only: every line fits (or holds one word
+    /// that cannot), and the words reassemble into the original text.
+    #[test]
+    fn a_narrow_face_wraps_at_spaces_and_keeps_every_word() {
+        let width = 40;
+        let lines = wrap_footprint(TEXT, width);
+        assert!(lines.len() > 1, "expected wrapping at {width} columns");
+        for line in &lines {
+            let n = line.chars().count();
+            assert!(
+                n <= width.max(
+                    line.split_whitespace()
+                        .map(|w| w.chars().count())
+                        .max()
+                        .unwrap_or(0)
+                ),
+                "line overruns the face: {line:?}"
+            );
+        }
+        let rejoined: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+        assert_eq!(rejoined, TEXT.split_whitespace().collect::<Vec<_>>());
+    }
+
+    /// The degenerate widths still terminate with one word per line.
+    #[test]
+    fn a_tiny_face_gives_one_word_per_line() {
+        let lines = wrap_footprint("a bb ccc", 1);
+        assert_eq!(lines, vec!["a", "bb", "ccc"]);
     }
 }

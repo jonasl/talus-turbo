@@ -2776,6 +2776,30 @@ unsafe extern "C" fn cb_run_serve_loop(
         .rust_engine
         .piece5_conv_state
         .query_state_sizes(&k, ctx);
+    // The server's Serving-pane footprint line: the per-category host bytes this engine holds.
+    // Vision already reports on `VROW`; what is not named here (the KV pool, conversation
+    // checkpoints) lands in the server's residual "other". Emitted once at setup: the buckets
+    // it names are load-time facts, and the row cache keeps itself current on `VROW`.
+    {
+        let pw = &state.rust_engine.piece1_weights;
+        let snap = &pw.snapshot;
+        let weights = crate::qwen4exp::weights::hooks::pack_pool_bytes_recorded().saturating_add(
+            snap.weights
+                .as_ref()
+                .map_or(0, |w| w.arena_bytes)
+                .saturating_add(snap.native.as_ref().map_or(0, |n| n.bytes))
+                .saturating_add(snap.head.as_ref().map_or(0, |h| h.bytes))
+                .saturating_add(snap.embed.as_ref().map_or(0, |e| e.bytes)),
+        );
+        let (df_dev, df_host) = crate::qwen4exp::dflash::dflash_footprint_bytes();
+        println!(
+            "MEM weights={weights} expert_cache={} mtp={} dflash={}",
+            pw.expert_cache.cache_bytes,
+            crate::qwen4exp::verify_mtp::mtp_footprint_bytes(),
+            df_dev.saturating_add(df_host)
+        );
+        let _ = std::io::stdout().flush();
+    }
     // ---- qwen4exp-p5: the conversation state (checkpoints, parking, SAVE/RESTORE) is Rust-owned (conv_state.rs)
     // for single-stream serves (`batch <= 0`). When `batch > 0`, C++ owns the unified `live`/`checks`/`bs[]`/`kv_pool`
     // state across GEN, BGEN, and BPREFILL.
@@ -3250,6 +3274,11 @@ unsafe extern "C" fn cb_run_serve_loop(
             println!("ERR a token id is outside the vocabulary");
             let _ = std::io::stdout().flush();
             continue;
+        }
+        // The parked-cache figure moves with every command (park, resume, pressure shed):
+        // report it whenever it changed, so the server's footprint bucket tracks live.
+        if let Some(conv) = state.rust_engine.piece5_conv_state.serve.as_ref() {
+            conv.report_parked();
         }
         // #40: shed rebuildable caches and refuse just this request when the host is under the MemAvailable floor
         let mut shed = Qwen4ExpShed {

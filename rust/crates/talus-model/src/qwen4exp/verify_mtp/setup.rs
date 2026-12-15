@@ -271,6 +271,15 @@ unsafe impl Sync for R2vFfi {}
 
 static R2V_FFI: OnceLock<Option<R2vFfi>> = OnceLock::new();
 
+/// The VRAM bytes the MTP draft layer holds, stored when it is adopted (for the server's `MEM`
+/// footprint line); 0 until loaded.
+static MTP_VRAM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the MTP draft layer holds in unified memory, in bytes; 0 when no draft is loaded.
+pub fn mtp_footprint_bytes() -> u64 {
+    MTP_VRAM_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn ffi() -> Option<&'static R2vFfi> {
     R2V_FFI.get().and_then(|f| f.as_ref())
 }
@@ -1231,6 +1240,7 @@ unsafe fn mtp_load(f: &R2vFfi, mtp: *mut c_void, window: i64) -> Result<bool, St
         }
     }
     st.vram = vram_add;
+    MTP_VRAM_BYTES.store(vram_add, std::sync::atomic::Ordering::Relaxed);
     let vram = (f.mtp_adopt)(mtp, &st);
     let files_s = t_files.elapsed().as_secs_f64();
     let ex_mib = ex_bytes as f64 / MIB;

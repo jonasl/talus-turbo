@@ -101,6 +101,14 @@ fn error_mapping_and_pool_line_parse() {
     assert_eq!(parsed.free, 507904);
     assert_eq!(parsed.main, 4096);
     assert_eq!(parsed.slots, vec![0, 8192, 4096, 0]);
+    assert_eq!(parsed.resident_mib, None);
+
+    // The trailing `mib=` rides along; a malformed one is ignored, not fatal.
+    let with_mib = KvPoolMetrics::parse_pool_line("524288 507904 4096 0,8192 mib=96").unwrap();
+    assert_eq!(with_mib.resident_mib, Some(96));
+    assert_eq!(with_mib.slots, vec![0, 8192]);
+    let bad_mib = KvPoolMetrics::parse_pool_line("524288 507904 4096 - mib=oops").unwrap();
+    assert_eq!(bad_mib.resident_mib, None);
 
     let empty = KvPoolMetrics::parse_pool_line("8192 8192 0 -").unwrap();
     assert_eq!(empty.slots, Vec::<i64>::new());
@@ -246,6 +254,7 @@ fn truncated_flag_and_metrics_kv_pool() {
         free: 4096,
         main: 4096,
         slots: vec![0, 0],
+        resident_mib: None,
     }));
     let (st, body) = get(port, "/metrics");
     assert_eq!(st, 200);
@@ -359,6 +368,7 @@ for raw in sys.stdin:
             free: 524288,
             main: 0,
             slots: vec![0, 0],
+            resident_mib: None,
         })
     );
 

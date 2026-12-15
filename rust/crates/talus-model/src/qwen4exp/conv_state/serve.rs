@@ -205,6 +205,8 @@ pub struct ConvServe {
     pub tail_ckpt_len: i64,
     pub cvec_cached: bool,
     pub conversations: ConversationCache,
+    /// The parked bytes last reported on stdout (`report_parked`), usize::MAX before the first.
+    parked_reported: std::sync::atomic::AtomicUsize,
     model_fp: Option<u64>,
     config_fp: Option<u64>,
 }
@@ -224,6 +226,18 @@ impl std::fmt::Debug for ConvServe {
 }
 
 impl ConvServe {
+    /// The parked cache's live figure for the server's footprint: `MEM conv_cache=N` on stdout
+    /// when it changed since the last command - POOL-style, routes no queue. The server merges
+    /// partial MEM lines into the setup report instead of replacing it.
+    pub fn report_parked(&self) {
+        use std::sync::atomic::Ordering;
+        let b = self.conversations.bytes();
+        if self.parked_reported.swap(b, Ordering::Relaxed) != b {
+            println!("MEM conv_cache={b}");
+            let _ = std::io::stdout().flush();
+        }
+    }
+
     pub unsafe fn resolve(ctx: Ctx) -> Result<Box<Self>, String> {
         let api = P5Api::resolve()?;
         Self::with_api(ctx, api)
@@ -265,6 +279,7 @@ impl ConvServe {
                 opts.conversation_cache_slots.max(0) as usize,
                 opts.conversation_cache_min_tokens,
             ),
+            parked_reported: std::sync::atomic::AtomicUsize::new(usize::MAX),
             model_fp: None,
             config_fp: None,
         }))

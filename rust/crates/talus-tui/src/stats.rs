@@ -188,6 +188,10 @@ pub struct Snapshot {
     pub live_prompt_tps: Option<f64>,
     pub mem_avail_gib: Option<f64>,
     pub mem_total_gib: Option<f64>,
+    /// The instance's own memory footprint (status `footprint`), in bytes: the
+    /// conservative total plus its per-category buckets. None against a server
+    /// that does not report it.
+    pub footprint: Option<FootprintInfo>,
     /// What the vision path holds in unified memory, as reported on the
     /// engine's `VROW` wire line and the server's own counts (status `vision`).
     /// Every field is absent until its measurement exists: no engine report
@@ -209,6 +213,53 @@ pub struct Snapshot {
     pub engine_restarts: u64,
     /// Why the engine stays down (crash-loop cap); None while it may restart.
     pub engine_down: Option<String>,
+}
+
+/// The instance's own host-memory footprint, as the status `footprint` object reports it:
+/// every figure in bytes, each absent until its measurement exists. `total_bytes` is what a
+/// kill would (conservatively) return to `MemAvailable`; the buckets price it by category and
+/// `other_bytes` is the remainder, so they add up to the total.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FootprintInfo {
+    pub total_bytes: Option<u64>,
+    pub engine_bytes: Option<u64>,
+    pub server_bytes: Option<u64>,
+    pub weights_bytes: Option<u64>,
+    pub expert_cache_bytes: Option<u64>,
+    pub experts_host_bytes: Option<u64>,
+    pub slot_session_bytes: Option<u64>,
+    pub file_pages_bytes: Option<u64>,
+    pub ple_bytes: Option<u64>,
+    pub conv_cache_bytes: Option<u64>,
+    pub kv_bytes: Option<u64>,
+    pub mtp_bytes: Option<u64>,
+    pub dflash_bytes: Option<u64>,
+    pub vision_tower_bytes: Option<u64>,
+    pub vision_rows_bytes: Option<u64>,
+    pub server_video_bytes: Option<u64>,
+    pub other_bytes: Option<u64>,
+}
+
+pub fn parse_footprint(v: &Value) -> Option<FootprintInfo> {
+    Some(FootprintInfo {
+        total_bytes: ou(v, "total_bytes"),
+        engine_bytes: ou(v, "engine_bytes"),
+        server_bytes: ou(v, "server_bytes"),
+        weights_bytes: ou(v, "weights_bytes"),
+        expert_cache_bytes: ou(v, "expert_cache_bytes"),
+        experts_host_bytes: ou(v, "experts_host_bytes"),
+        slot_session_bytes: ou(v, "slot_session_bytes"),
+        file_pages_bytes: ou(v, "file_pages_bytes"),
+        ple_bytes: ou(v, "ple_bytes"),
+        conv_cache_bytes: ou(v, "conv_cache_bytes"),
+        kv_bytes: ou(v, "kv_bytes"),
+        mtp_bytes: ou(v, "mtp_bytes"),
+        dflash_bytes: ou(v, "dflash_bytes"),
+        vision_tower_bytes: ou(v, "vision_tower_bytes"),
+        vision_rows_bytes: ou(v, "vision_rows_bytes"),
+        server_video_bytes: ou(v, "server_video_bytes"),
+        other_bytes: ou(v, "other_bytes"),
+    })
 }
 
 fn u(v: &Value, k: &str) -> u64 {
@@ -255,6 +306,7 @@ pub fn parse_status(v: &Value) -> Snapshot {
     let null = Value::Null;
     let ctx = v.get("context").unwrap_or(&null);
     let mem = v.get("memory").unwrap_or(&null);
+    let footprint = v.get("footprint").and_then(parse_footprint);
     let vision = v.get("vision").map(|vi| VisionInfo {
         row_bytes: ou(vi, "row_bytes"),
         row_cap: ou(vi, "row_cap"),
@@ -554,6 +606,7 @@ pub fn parse_status(v: &Value) -> Snapshot {
         live_prompt_tps,
         mem_avail_gib: mem.get("available_gib").and_then(Value::as_f64),
         mem_total_gib: mem.get("total_gib").and_then(Value::as_f64),
+        footprint,
         vision,
         totals: Totals {
             requests: u(tot, "requests"),
@@ -700,6 +753,31 @@ mod tests {
         assert_eq!(summarize(&empty.recent, 10).decode_tps, None);
         assert_eq!(empty.slots.len(), 1);
         assert_eq!(empty.kv_pool, None);
+        assert_eq!(empty.footprint, None);
+    }
+
+    #[test]
+    fn parse_footprint_buckets() {
+        let v = json!({
+            "footprint": {
+                "total_bytes": 59055804211u64, "engine_bytes": 58919862195u64, "server_bytes": 135942016u64,
+                "weights_bytes": 34359738368u64, "expert_cache_bytes": 2147483648u64,
+                "mtp_bytes": 1073741824u64, "dflash_bytes": 939524096u64,
+                "vision_tower_bytes": 1254861760u64, "vision_rows_bytes": 33554432u64,
+                "other_bytes": 18892102811u64
+            }
+        });
+        let fp = parse_footprint(&v["footprint"]).expect("footprint parses");
+        assert_eq!(fp.total_bytes, Some(59055804211));
+        assert_eq!(fp.dflash_bytes, Some(939524096));
+        // the engine's and the server's shares add up to the total
+        let sum = fp.engine_bytes.unwrap() + fp.server_bytes.unwrap();
+        assert_eq!(sum, fp.total_bytes.unwrap());
+        // A server without the object reports nothing at all (the snapshot keeps None);
+        // an empty object still parses, into an all-absent line.
+        assert!(parse_status(&json!({})).footprint.is_none());
+        let bare = parse_footprint(&json!({})).expect("an empty object still parses");
+        assert_eq!(bare.total_bytes, None);
     }
 
     #[test]

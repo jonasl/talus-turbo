@@ -344,6 +344,66 @@ function mapVision(vi) {
     : null;
 }
 
+// The instance's own footprint (status `footprint`): the conservative total and its
+// per-category buckets, in bytes; every figure absent until the server reports it.
+function mapFootprint(v) {
+  const fp = v.footprint;
+  if (!fp || typeof fp !== "object") return null;
+  const g = (k) => (typeof fp[k] === "number" && fp[k] >= 0 ? fp[k] : null);
+  return {
+    total: g("total_bytes"), engine: g("engine_bytes"), server: g("server_bytes"),
+    weights: g("weights_bytes"), expert: g("expert_cache_bytes"), expertsHost: g("experts_host_bytes"),
+    slots: g("slot_session_bytes"), files: g("file_pages_bytes"),
+    ple: g("ple_bytes"), convCache: g("conv_cache_bytes"),
+    kv: g("kv_bytes"), mtp: g("mtp_bytes"),
+    dflash: g("dflash_bytes"), tower: g("vision_tower_bytes"), rows: g("vision_rows_bytes"),
+    video: g("server_video_bytes"), other: g("other_bytes"),
+  };
+}
+
+// Bytes as a short human label - `55G`, `1.2G`, `93M`; the TUI's ui.rs keeps the same law.
+function humanBytes(b) {
+  const GIB = 1073741824, MIB = 1048576;
+  let val, unit;
+  if (b >= GIB) { val = b / GIB; unit = "G"; }
+  else if (b >= MIB) { val = b / MIB; unit = "M"; }
+  else { val = Math.round((b + 1024) / 2048); unit = "K"; }
+  const s = (val >= 10 ? val.toFixed(0) : val.toFixed(1)).replace(/\.0$/, "");
+  return s + unit;
+}
+
+// The Footprint line's reading. The total is engine + server, and the buckets price the
+// engine's share, so they nest under it in brackets - a flat list would read as if the
+// buckets and `other` were siblings of engine summing past the total:
+// `69G · server 14M · engine 68G [weights 2.7G, KV 80M, experts 20G, ..., other 19G]`.
+function footprintText(fp) {
+  if (fp.total === null) return "not reported";
+  const total = humanBytes(fp.total);
+  const inner = [];
+  const noteIn = (label, b) => { if (b !== null && b > 0) inner.push(`${label} ${humanBytes(b)}`); };
+  noteIn("weights", fp.weights);
+  noteIn("KV", fp.kv);
+  noteIn("slots", fp.slots);
+  noteIn("experts", fp.expertsHost);
+  noteIn("expert-cache", fp.expert);
+  noteIn("MTP", fp.mtp);
+  noteIn("DFlash", fp.dflash);
+  const vision = (fp.tower || 0) + (fp.rows || 0) + (fp.video || 0);
+  if (vision > 0) inner.push(`vision ${humanBytes(vision)}`);
+  noteIn("files", fp.files);
+  noteIn("ple", fp.ple);
+  noteIn("conv-cache", fp.convCache);
+  noteIn("other", fp.other);
+  const outer = [];
+  if (fp.server !== null && fp.server > 0) outer.push(`server ${humanBytes(fp.server)}`);
+  if (fp.engine !== null && fp.engine > 0) {
+    outer.push(inner.length ? `engine ${humanBytes(fp.engine)} [${inner.join(", ")}]` : `engine ${humanBytes(fp.engine)}`);
+  } else {
+    outer.push(...inner);
+  }
+  return outer.length ? `${total} · ${outer.join(" · ")}` : total;
+}
+
 function baseFields(v) {
   const ctx = v.context || {};
   const mem = v.memory || {};
@@ -362,6 +422,7 @@ function baseFields(v) {
     ctx_in_use: u64(ctx, "in_use"),
     mem_avail_gib: typeof mem.available_gib === "number" ? mem.available_gib : null,
     mem_total_gib: typeof mem.total_gib === "number" ? mem.total_gib : null,
+    footprint: mapFootprint(v),
     vision: v.vision || null,
     totals: {
       requests: u64(tot, "requests"),
@@ -584,6 +645,16 @@ function render(s) {
     w.className = "warn-text";
     w.textContent = `   last change failed: ${s.last_error}`;
     acc.append(w);
+  }
+
+  // The instance's own footprint above the memory bar: a text line to begin
+  // with - the conservative total and its buckets, which add up to it.
+  const fpRow = $("fp-row");
+  if (s.footprint) {
+    fpRow.hidden = false;
+    setText($("fp-face"), footprintText(s.footprint));
+  } else {
+    fpRow.hidden = true;
   }
 
   // The memory bar in the KV idiom: used over total, with the configured

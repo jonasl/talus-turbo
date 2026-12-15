@@ -151,6 +151,156 @@ pub fn parse_vm_rss(text: &str) -> Option<u64> {
         .map(|kib| kib * 1024)
 }
 
+/// `RssAnon` in bytes from `/proc/<pid>/status` text: the private anonymous memory a kill
+/// actually returns to `MemAvailable` (file-backed pages stay in the page cache either way).
+pub fn parse_rss_anon(text: &str) -> Option<u64> {
+    text.lines()
+        .find(|l| l.starts_with("RssAnon:"))
+        .and_then(|l| l["RssAnon:".len()..].split_whitespace().next())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|kib| kib * 1024)
+}
+
+/// This server process's anonymous RSS in bytes.
+fn self_rss_anon() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|t| parse_rss_anon(&t))
+}
+
+/// The instance's own memory footprint, for the Serving pane's Footprint line: what this
+/// server + engine hold on the host, in bytes. `total_bytes` is the conservative measure -
+/// the engine's self-reported VmRSS+GTT (its `INFO footprint_mib=`, else the MemAvailable
+/// drop measured across its load) plus the server's anonymous RSS - an upper bound on what
+/// killing the instance would return to `MemAvailable`. The bucket fields price it by
+/// category (the engine's `MEM` line, the vision figures off `VROW` and the server's own
+/// caches); `other_bytes` is the remainder, so the details always add up to the total.
+fn footprint_json(state: &ServiceState) -> JsonValue {
+    const MIB: u64 = 1048576;
+    let engine_fp = state.engine.reported_footprint_mib().map(|m| m * MIB);
+    let server_anon = self_rss_anon();
+    let total = match (engine_fp, server_anon) {
+        (Some(e), s) => Some(e.saturating_add(s.unwrap_or(0))),
+        (None, _) => None,
+    };
+    let mut buckets: Vec<(&str, u64)> = Vec::new();
+    let mut sum = 0u64;
+    fn note<'a>(k: &'a str, v: u64, buckets: &mut Vec<(&'a str, u64)>, sum: &mut u64) {
+        if v > 0 {
+            buckets.push((k, v));
+            *sum = sum.saturating_add(v);
+        }
+    }
+    // Bucket keys carry the same `_bytes` suffix as the total and the process shares, so
+    // every figure on the wire reads alike.
+    if let Some(m) = state.engine.mem_report() {
+        for (src, dst) in [
+            ("weights", "weights_bytes"),
+            ("expert_cache", "expert_cache_bytes"),
+            ("mtp", "mtp_bytes"),
+            ("dflash", "dflash_bytes"),
+            ("conv_cache", "conv_cache_bytes"),
+        ] {
+            note(dst, m.get(src), &mut buckets, &mut sum);
+        }
+    }
+    // The C++ engine's INFO line carries the buckets Rust cannot price: the KV pool's resident
+    // bytes and the MTP drafter's own VRAM hold. They fill in whatever the `MEM` line left at
+    // zero (the Rust-side MTP capture only fires on the Rust loader path).
+    let info_mib = |k: &'static str| {
+        state
+            .engine
+            .info_value(k)
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|m| m * MIB)
+    };
+    // The KV pool's resident bytes ride the POOL line (emitted whenever the pool
+    // changes), so the bucket tracks growth live; the startup INFO snapshot only
+    // covers a pool that never said POOL.
+    let live_kv_mib = state.engine.kv_pool().and_then(|p| p.resident_mib);
+    note(
+        "kv_bytes",
+        match live_kv_mib {
+            Some(m) => m * MIB,
+            None => info_mib("kv_pool_mib").unwrap_or(0),
+        },
+        &mut buckets,
+        &mut sum,
+    );
+    if !buckets.iter().any(|&(k, _)| k == "mtp_bytes") {
+        note(
+            "mtp_bytes",
+            info_mib("mtp_mib").unwrap_or(0),
+            &mut buckets,
+            &mut sum,
+        );
+    }
+    // The host expert tier (FileExpertSource's resident complement): C++ prices it as
+    // `arena_mib` - the mmap fallback's mapped bytes when experts are mmap'd, else the CPU
+    // layout's total. It is weight memory like any other, just not in the VRAM cache.
+    note(
+        "experts_host_bytes",
+        info_mib("arena_mib").unwrap_or(0),
+        &mut buckets,
+        &mut sum,
+    );
+    // The batch slot sessions' device bytes: per-lane decode machinery (RoPE tables, GDN
+    // state, lane cells) that scales with --batch - it belongs to the footprint like any
+    // other engine allocation.
+    note(
+        "slot_session_bytes",
+        info_mib("slot_session_mib").unwrap_or(0),
+        &mut buckets,
+        &mut sum,
+    );
+    // The PLE/n-gram table shard (`--ple-gguf`, engine-reported): the mmap'd model pages a
+    // generic RssFile figure would otherwise swallow whole. It falls back to that generic
+    // figure when no PLE shard is named - and both skip under STRATA_ARENA_MMAP, where the
+    // expert arena's own file-mapped pages already sit in experts_host.
+    let ple_mib = info_mib("ple_mib").unwrap_or(0);
+    if ple_mib > 0 {
+        note("ple_bytes", ple_mib, &mut buckets, &mut sum);
+    } else {
+        let mmap_arena = state
+            .engine
+            .info_value("mmap_arena")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        if mmap_arena == 0 {
+            note(
+                "file_pages_bytes",
+                info_mib("file_mib").unwrap_or(0),
+                &mut buckets,
+                &mut sum,
+            );
+        }
+    }
+    // Vision: what is allocated at this moment - the tower's device hold and the row cache's
+    // live bytes ride on `VROW`; the server's own video frames it counts itself.
+    if let Some(v) = state.engine.vision_rowcache() {
+        note("vision_tower_bytes", v.tower_bytes, &mut buckets, &mut sum);
+        note("vision_rows_bytes", v.row_bytes, &mut buckets, &mut sum);
+    }
+    if let Some(v) = state.vision.as_ref() {
+        if let Some(b) = v.video_cache_bytes().filter(|&b| b > 0) {
+            note("server_video_bytes", b as u64, &mut buckets, &mut sum);
+        }
+    }
+    let mut fields: Vec<(&str, JsonValue)> = Vec::new();
+    let opt = |v: Option<u64>| match v {
+        Some(b) => JsonValue::from(b as i64),
+        None => JsonValue::Null,
+    };
+    fields.push(("total_bytes", opt(total)));
+    fields.push(("engine_bytes", opt(engine_fp)));
+    fields.push(("server_bytes", opt(server_anon)));
+    for (k, v) in &buckets {
+        fields.push((k, JsonValue::from(*v as i64)));
+    }
+    fields.push(("other_bytes", opt(total.map(|t| t.saturating_sub(sum)))));
+    JsonValue::obj(fields)
+}
+
 fn rss_bytes(proc_dir: &str) -> JsonValue {
     std::fs::read_to_string(format!("/proc/{proc_dir}/status"))
         .ok()
@@ -305,6 +455,7 @@ pub fn status_json(state: &ServiceState) -> JsonValue {
             ]),
         ),
         ("memory", memory_json()),
+        ("footprint", footprint_json(state)),
         ("vision", vision_json(state)),
         ("totals", totals),
         ("recent", JsonValue::Array(recent)),
