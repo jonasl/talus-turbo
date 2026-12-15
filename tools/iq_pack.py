@@ -639,7 +639,10 @@ def main() -> int:
     path = out / "experts.bin"
     sidecar = out / "experts.bin.src.json"
     want = experts_source(model, text, offset)
-    reuse = path.exists() and path.stat().st_size == offset and read_json(sidecar) == want
+    # one zero pad blob after the expert bytes: a whole-slot copy may then start at any expert, and an engine
+    # started with STRATA_ARENA_MMAP=1 maps exactly `total + one max blob` (it pads an unpadded file in place)
+    pad_blob = max(t[4] for t in layout)
+    reuse = path.exists() and path.stat().st_size in (offset, offset + pad_blob) and read_json(sidecar) == want
 
     def nvfp4_tails(l, ts):
         """(n_expert, NVFP4_TAIL) bytes {s_gate, s_up, s_down, 0} of a layer with an NVFP4 projection; a projection in
@@ -729,6 +732,8 @@ def main() -> int:
             if l % 8 == 0:
                 print("  layer %2d  %-8s/%-7s blob %8d  at %.2f GiB" % (l, ts[0].type_name, ts[2].type_name, blob,
                                                                         off / 2**30), flush=True)
+        fo.write(b"\0" * pad_blob)   # the pad blob: experts.bin ends up `total + one max blob`, the size an
+                                     # engine with STRATA_ARENA_MMAP=1 maps (and pads in place when it is missing)
     part.replace(path)
     side_tmp = out / "experts.bin.src.json.tmp"
     side_tmp.write_text(json.dumps(want, indent=2) + "\n", encoding="utf-8")
