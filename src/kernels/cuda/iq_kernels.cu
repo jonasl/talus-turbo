@@ -3594,12 +3594,21 @@ template<> struct SplitLds<13> {   // Q5_K
 };
 template<> struct SplitLds<14> {   // Q6_K
     struct W { int vi[QR6_K]; int8_t sc[QR6_K]; float d; };
+    __device__ static __forceinline__ int ld_b2_u16(const void* __restrict__ p, int idx32) {
+        const uint16_t* p16 = (const uint16_t*) p + 2 * idx32;
+        return (int) ((uint32_t) p16[0] | ((uint32_t) p16[1] << 16));
+    }
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        static_assert(QI6_K == 32 && QR6_K == 2, "SplitLds<14> bitshifts assume QI6_K=32, QR6_K=2");
         const block_q6_K* bq6_K = (const block_q6_K*) vbq + kbx;
-        const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
-        const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
-        const int vl = get_int_b2(bq6_K->ql, iqs);
-        const int vh = get_int_b2(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+        const int u = iqs;
+        const int half_b = u >> 4;
+        const int lo16 = u & 15;
+        const int scale_offset = (half_b << 3) + (lo16 >> 2);
+        const int vh_shift = (lo16 >> 3) << 1;
+        const int qh_idx = (half_b << 3) + (u & 7);
+        const int vl = ld_b2_u16(bq6_K->ql, u);
+        const int vh = ld_b2_u16(bq6_K->qh, qh_idx) >> vh_shift;
         W r;
         r.d = __half2float(bq6_K->d);
 #pragma unroll
@@ -3612,11 +3621,13 @@ template<> struct SplitLds<14> {   // Q6_K
         return r;
     }
     __device__ static __forceinline__ float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
-        const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+        static_assert(QI6_K == 32 && QR6_K == 2 && QI8_1 == 8, "SplitLds<14> bitshifts assume QI6_K=32, QR6_K=2, QI8_1=8");
+        const int bq8_offset = ((iqs >> 4) << 2) + ((iqs & 15) >> 3);
+        const int q8_idx = iqs & 7;
         float sumf = 0.0f;
 #pragma unroll
         for (int i = 0; i < QR6_K; ++i) {
-            const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
+            const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, q8_idx);
             const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
             sumf += d8 * (STRATA_DP4A(r.vi[i], u, 0) * (int) r.sc[i]);
         }
@@ -4082,7 +4093,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool fused_gu_iq = em0 == 8 && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
                              L.n_ff % 32 == 0;
     const bool fused_gu_split = lds_split_on && em0 == 8 && L.n_ff % 32 == 0 &&
-                                (L.gu_type == 2 || ((L.gu_type == 12 || L.gu_type == 13) && L.n_embd != 2560));
+                                (L.gu_type == 2 || L.gu_type == 12 || L.gu_type == 13);
     const bool fused_gu = fused_gu_iq || fused_gu_split;
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
