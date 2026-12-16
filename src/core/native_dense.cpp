@@ -489,11 +489,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             weights_.push_back(item.data.release());
         }
-        if (packed_count)
+        if (packed_count) {
+            strata::kernels::g_packed_overhead_bytes += packed_bytes;
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);
+        }
         scratch_ = scratch.release();
         bytes_ = total + hc_q8_bytes;
+        strata::kernels::g_hc_q8_overhead_bytes += hc_q8_bytes;
         allocated_ = allocated;
         if (hc_q8_env())
             std::fprintf(stderr, "talus: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",

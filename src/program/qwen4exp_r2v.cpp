@@ -237,6 +237,7 @@ struct Qwen4expR2vAccess {
         v.attn_scratch_floats_ = st->attn_scratch_floats;
         v.le_ = st->le;
         v.arena_ = st->arena;
+        v.arena_bytes_ = st->arena_bytes;   // Rust's count.used: the window buffers it allocated
         i = 0;
 #define R2V_ADOPT_A(m) v.m = (decltype(v.m)) st->arena_ptrs[i++];
         R2V_VER_ARENA(R2V_ADOPT_A)

@@ -50,6 +50,10 @@ pub struct TkQwen4ExpP1Services {
         n_out: c_int,
         what: *const c_char,
     ) -> c_int,
+    /// Adds to the process-wide packed-overhead counter (`INFO packed_mib=`).
+    pub note_packed_bytes: unsafe extern "C" fn(bytes: u64),
+    /// Adds to the process-wide HC-Q8-overhead counter (`INFO hc_q8_mib=`).
+    pub note_hc_q8_bytes: unsafe extern "C" fn(bytes: u64),
 }
 
 pub(super) fn services() -> Option<&'static TkQwen4ExpP1Services> {
@@ -702,6 +706,7 @@ pub fn native_dense_load(
         nd.weights.push(item.data);
     }
     if packed_count > 0 {
+        unsafe { (svc.note_packed_bytes)(packed_bytes) };
         eprintln!(
             "native dense: STRATA_Q8_PACKED=1 packed {packed_count} Q8_0 matrices for decode (+{:.1} MiB)",
             packed_bytes as f64 / 1048576.0
@@ -711,6 +716,7 @@ pub fn native_dense_load(
     nd.bytes = total + hc_q8_bytes;
     nd.allocated = allocated;
     if hc_q8 {
+        unsafe { (svc.note_hc_q8_bytes)(hc_q8_bytes) };
         eprintln!(
             "talus: STRATA_HC_Q8=1: {:.2} GiB of Q8_0 hyper-connection projections for the verify read",
             hc_q8_bytes as f64 / 1073741824.0

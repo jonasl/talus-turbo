@@ -52,6 +52,9 @@
 
 namespace strata::kernels {
 
+std::atomic<uint64_t> g_packed_overhead_bytes{0};   // see native_mmvq.hpp
+std::atomic<uint64_t> g_hc_q8_overhead_bytes{0};    // see native_mmvq.hpp
+
 // rdna_mmvq.cu: the RDNA3 / RDNA3.5 Wave32 DPP decode GEMV & T=8..16 INT8 WMMA verify GEMM
 // (STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151; hip_unsloth_wmma.hpp / _dp4a.hpp for RDNA4).
 bool rdna_q6k_enabled();
@@ -2346,6 +2349,7 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
                                              reinterpret_cast<const int*>(base + o_qh),
                                              reinterpret_cast<const int8_t*>(base + o_sc),
                                              reinterpret_cast<const half*>(base + o_d), n_in, n_out};
+    g_packed_overhead_bytes += total;
     std::fprintf(stderr, "talus: STRATA_Q6_PACKED=1 packed the %s (%d x %d, +%.1f MiB)\n", what, n_out, n_in,
                  total / 1048576.0);
     // STRATA_Q6P_SELFTEST=1: bitwise check against the GGUF-layout kernels (1..4 columns) and paired timings

@@ -286,6 +286,10 @@ fn footprint_text(fp: &FootprintInfo) -> String {
     push_part(&mut inner, "weights", fp.weights_bytes);
     push_part(&mut inner, "KV", fp.kv_bytes);
     push_part(&mut inner, "slots", fp.slot_session_bytes);
+    push_part(&mut inner, "verify", fp.verify_bytes);
+    push_part(&mut inner, "packed", fp.packed_bytes);
+    push_part(&mut inner, "hc-q8", fp.hc_q8_bytes);
+    push_part(&mut inner, "prefill", fp.prefill_bytes);
     push_part(&mut inner, "experts", fp.experts_host_bytes);
     push_part(&mut inner, "expert-cache", fp.expert_cache_bytes);
     push_part(&mut inner, "MTP", fp.mtp_bytes);

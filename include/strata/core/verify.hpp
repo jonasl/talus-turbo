@@ -119,6 +119,9 @@ public:
     bool run_head_from_R(const float* dev_R_row, int64_t pos, const strata::kernels::SamplerParams& sp,
                          int32_t& out_tok, bool& out_nf, std::string& err);
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
+    /// The device arena's bytes - the window buffers carved from it at init ("window up to T tokens,
+    /// N MiB of device buffers") - for the footprint's `verify_mib=` figure.
+    uint64_t arena_bytes() const { return arena_bytes_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
     /// checks its T rows on the device beside the greedy pick (logits_nonfinite_rows into mapped flags, read after
@@ -526,6 +529,7 @@ private:
 
     // device
     void* arena_ = nullptr;
+    size_t arena_bytes_ = 0;   ///< arena_'s size (count.used at init): the window buffers' hold
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;

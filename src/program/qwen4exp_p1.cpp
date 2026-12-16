@@ -105,11 +105,17 @@ int svc_q6_packed_enabled() { return strata::kernels::native_q6_k_packed_enabled
 int svc_q6_pack(const void* w, int n_in, int n_out, const char* what) {
     return strata::kernels::native_q6_k_pack(w, n_in, n_out, what) ? 1 : 0;
 }
+void svc_note_packed_bytes(uint64_t bytes) {
+    strata::kernels::g_packed_overhead_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+void svc_note_hc_q8_bytes(uint64_t bytes) {
+    strata::kernels::g_hc_q8_overhead_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
 const tk_qwen4exp_p1_services_t g_services = {
     svc_mmvq_supported, svc_mmvq_weight_bytes, svc_q8_1_bytes, svc_check_model, svc_check_shard_arch,
     svc_q8_packed_enabled, svc_q8_packed_eligible, svc_q8_pack_host, svc_q8_packed_register, svc_hc_q8_requested,
     svc_fused_gr_quantize_q8_0, svc_hc_scratch_install, svc_embed_type_supported, svc_iq_row_bytes,
-    svc_q6_packed_enabled, svc_q6_pack,
+    svc_q6_packed_enabled, svc_q6_pack, svc_note_packed_bytes, svc_note_hc_q8_bytes,
 };
 
 struct ShardList {

@@ -1614,6 +1614,12 @@ typedef struct tk_qwen4exp_p1_services {
     uint64_t (*iq_row_bytes)(int type, int64_t n);
     int (*q6_k_packed_enabled)(void);
     int (*q6_k_pack)(const void* w, int n_in, int n_out, const char* what);
+    /// Adds to the process-wide packed-overhead counter (`INFO packed_mib=`): the Rust loaders pack Q8_0 dense
+    /// copies themselves, so they report their bytes here.
+    void (*note_packed_bytes)(uint64_t bytes);
+    /// Adds to the process-wide HC-Q8-overhead counter (`INFO hc_q8_mib=`): the Rust loader allocates the
+    /// hyper-connection Q8 projections itself, so it reports their bytes here.
+    void (*note_hc_q8_bytes)(uint64_t bytes);
 } tk_qwen4exp_p1_services_t;
 const tk_qwen4exp_p1_services_t* tk_qwen4exp_p1_services(void);
 

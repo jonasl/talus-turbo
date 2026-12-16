@@ -353,7 +353,8 @@ function mapFootprint(v) {
   return {
     total: g("total_bytes"), engine: g("engine_bytes"), server: g("server_bytes"),
     weights: g("weights_bytes"), expert: g("expert_cache_bytes"), expertsHost: g("experts_host_bytes"),
-    slots: g("slot_session_bytes"), files: g("file_pages_bytes"),
+    slots: g("slot_session_bytes"), verify: g("verify_bytes"), packed: g("packed_bytes"), files: g("file_pages_bytes"),
+    hcQ8: g("hc_q8_bytes"), prefill: g("prefill_bytes"),
     ple: g("ple_bytes"), convCache: g("conv_cache_bytes"),
     kv: g("kv_bytes"), mtp: g("mtp_bytes"),
     dflash: g("dflash_bytes"), tower: g("vision_tower_bytes"), rows: g("vision_rows_bytes"),
@@ -384,6 +385,10 @@ function footprintText(fp) {
   noteIn("weights", fp.weights);
   noteIn("KV", fp.kv);
   noteIn("slots", fp.slots);
+  noteIn("verify", fp.verify);
+  noteIn("packed", fp.packed);
+  noteIn("hc-q8", fp.hcQ8);
+  noteIn("prefill", fp.prefill);
   noteIn("experts", fp.expertsHost);
   noteIn("expert-cache", fp.expert);
   noteIn("MTP", fp.mtp);

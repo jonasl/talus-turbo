@@ -192,8 +192,10 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
         }
     }
     // Bucket keys carry the same `_bytes` suffix as the total and the process shares, so
-    // every figure on the wire reads alike.
-    if let Some(m) = state.engine.mem_report() {
+    // every figure on the wire reads alike.  `mem` also carries the live `file_bytes=` figure
+    // the files bucket below subtracts the named shards from.
+    let mem = state.engine.mem_report();
+    if let Some(m) = mem.as_ref() {
         for (src, dst) in [
             ("weights", "weights_bytes"),
             ("expert_cache", "expert_cache_bytes"),
@@ -253,27 +255,73 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
         &mut buckets,
         &mut sum,
     );
+    // The verifiers' window-buffer arenas (`verify_mib`): fixed engine-side device machinery every
+    // slot shares - priced on its own line so it never masquerades as per-slot state.
+    note(
+        "verify_bytes",
+        info_mib("verify_mib").unwrap_or(0),
+        &mut buckets,
+        &mut sum,
+    );
+    // The packed decode copies' extra device bytes (`packed_mib`): Q8_0 dense packs and Q6_K heads
+    // that sit beside their source matrices for the fast decode path - named, not sunk into `other`.
+    note(
+        "packed_bytes",
+        info_mib("packed_mib").unwrap_or(0),
+        &mut buckets,
+        &mut sum,
+    );
+    // The HC-Q8 hyper-connection projections' extra device bytes (`hc_q8_mib`): Q8_0 copies of the
+    // hyper-connection matrices the verify read consumes - named, not sunk into `other`.
+    note(
+        "hc_q8_bytes",
+        info_mib("hc_q8_mib").unwrap_or(0),
+        &mut buckets,
+        &mut sum,
+    );
+    // The prompt path's own device buffers (`prefill_mib`): nonzero only when the prompt path allocates its
+    // chunk/ring on top instead of lending expert-cache slots; when it borrows, those bytes are already
+    // priced under expert_cache_bytes and this reads 0.
+    note(
+        "prefill_bytes",
+        info_mib("prefill_mib").unwrap_or(0),
+        &mut buckets,
+        &mut sum,
+    );
     // The PLE/n-gram table shard (`--ple-gguf`, engine-reported): the mmap'd model pages a
-    // generic RssFile figure would otherwise swallow whole. It falls back to that generic
-    // figure when no PLE shard is named - and both skip under STRATA_ARENA_MMAP, where the
-    // expert arena's own file-mapped pages already sit in experts_host.
+    // generic RssFile figure would otherwise swallow whole.
     let ple_mib = info_mib("ple_mib").unwrap_or(0);
     if ple_mib > 0 {
         note("ple_bytes", ple_mib, &mut buckets, &mut sum);
-    } else {
+    }
+    // The file-resident pages that belong to no named mmap bucket - libraries, other shards - get a
+    // figure of their own instead of sinking into `other`: the engine's live RssFile (the MEM line's
+    // `file_bytes=`, else the setup-time INFO figure) minus the PLE shard's resident share and, under
+    // STRATA_ARENA_MMAP, the expert arena's mapped pages (already priced as experts_host).  An engine
+    // without the new figures keeps the old behaviour: a generic one only when no PLE shard is named.
+    let file_res = mem
+        .as_ref()
+        .map_or(0, |m| m.get("file_bytes"))
+        .max(info_mib("file_mib").unwrap_or(0));
+    if file_res > 0 {
         let mmap_arena = state
             .engine
             .info_value("mmap_arena")
             .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
-        if mmap_arena == 0 {
-            note(
-                "file_pages_bytes",
-                info_mib("file_mib").unwrap_or(0),
-                &mut buckets,
-                &mut sum,
-            );
-        }
+            .unwrap_or(0)
+            != 0;
+        note(
+            "file_pages_bytes",
+            files_bucket_bytes(
+                file_res,
+                ple_mib,
+                info_mib("ple_resident_mib"),
+                mmap_arena,
+                info_mib("arena_mib").unwrap_or(0),
+            ),
+            &mut buckets,
+            &mut sum,
+        );
     }
     // Vision: what is allocated at this moment - the tower's device hold and the row cache's
     // live bytes ride on `VROW`; the server's own video frames it counts itself.
@@ -299,6 +347,26 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
     }
     fields.push(("other_bytes", opt(total.map(|t| t.saturating_sub(sum)))));
     JsonValue::obj(fields)
+}
+
+/// The file-resident pages that belong to no named mmap bucket: the engine's RssFile figure minus
+/// what the PLE shard and (under STRATA_ARENA_MMAP) the expert arena already price elsewhere.  An
+/// engine without the `ple_resident_mib=` figure is assumed to hold the whole PLE shard resident -
+/// the old `st_size` behaviour - so a partly-mapped table never double-counts into `files`.
+fn files_bucket_bytes(
+    file_res: u64,
+    ple_mib: u64,
+    ple_resident_mib: Option<u64>,
+    mmap_arena: bool,
+    arena_mib: u64,
+) -> u64 {
+    let ple_res = if ple_mib > 0 {
+        ple_resident_mib.unwrap_or(ple_mib)
+    } else {
+        0
+    };
+    let arena_res = if mmap_arena { arena_mib } else { 0 };
+    file_res.saturating_sub(ple_res).saturating_sub(arena_res)
 }
 
 fn rss_bytes(proc_dir: &str) -> JsonValue {
@@ -1183,6 +1251,33 @@ mod tests {
         let t = "MemTotal:       131072000 kB\nMemFree:  1 kB\nMemAvailable:   65536000 kB\n";
         assert_eq!(parse_meminfo(t), Some((65536000, 131072000)));
         assert_eq!(parse_meminfo("MemTotal: 5 kB\n"), None);
+    }
+
+    #[test]
+    fn files_bucket_subtracts_named_shards() {
+        let mib = 1048576u64;
+        // The prod shape: RssFile is the PLE shard's resident share plus libraries.
+        assert_eq!(
+            files_bucket_bytes(10_400 * mib, 10_700 * mib, Some(10_350 * mib), false, 0),
+            50 * mib
+        );
+        // No PLE figure from the engine: assume the whole shard resident, never double-count.
+        assert_eq!(
+            files_bucket_bytes(10_400 * mib, 10_700 * mib, None, false, 0),
+            0
+        );
+        // No PLE shard at all: everything file-resident is unbucketed.
+        assert_eq!(files_bucket_bytes(300 * mib, 0, None, false, 0), 300 * mib);
+        // Under STRATA_ARENA_MMAP the arena's mapped pages already sit in experts_host.
+        assert_eq!(
+            files_bucket_bytes(1_200 * mib, 0, None, true, 900 * mib),
+            300 * mib
+        );
+        // Saturating: a smaller-than-expected RssFile never wraps into a huge bucket.
+        assert_eq!(
+            files_bucket_bytes(mib, 10_700 * mib, Some(10_350 * mib), false, 0),
+            0
+        );
     }
 
     #[test]

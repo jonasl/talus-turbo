@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -118,6 +119,16 @@ void native_q8_0_unpack(const void* weights);
 bool native_q6_k_packed_enabled();
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what);
 void native_q6_k_unpack(const void* weights);
+
+/// Extra device bytes of the packed decode copies (the Q6_K heads through native_q6_k_pack, the Q8_0 dense packs in
+/// NativeDense::load): a process-wide total the engine reports as `INFO packed_mib=`, so the footprint names them
+/// instead of letting them sink into `other`.
+extern std::atomic<uint64_t> g_packed_overhead_bytes;
+
+/// Extra device bytes of the HC-Q8 hyper-connection projections (STRATA_HC_Q8): the Q8_0 copies of the
+/// hyper-connection matrices the verify read consumes.  A process-wide total the engine reports as
+/// `INFO hc_q8_mib=`, so the footprint names them instead of letting them sink into `other`.
+extern std::atomic<uint64_t> g_hc_q8_overhead_bytes;
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);

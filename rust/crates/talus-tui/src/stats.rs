@@ -228,6 +228,15 @@ pub struct FootprintInfo {
     pub expert_cache_bytes: Option<u64>,
     pub experts_host_bytes: Option<u64>,
     pub slot_session_bytes: Option<u64>,
+    /// The verifiers' window-buffer arenas (`verify_mib`): fixed engine-side device machinery
+    /// every slot shares, priced on its own line.
+    pub verify_bytes: Option<u64>,
+    /// The packed decode copies' extra device bytes (`packed_mib`): Q8_0/Q6_K fast-decode copies.
+    pub packed_bytes: Option<u64>,
+    /// The HC-Q8 hyper-connection projections' extra device bytes (`hc_q8_mib`).
+    pub hc_q8_bytes: Option<u64>,
+    /// The prompt path's own device buffers (`prefill_mib`): 0 when it lends expert-cache slots.
+    pub prefill_bytes: Option<u64>,
     pub file_pages_bytes: Option<u64>,
     pub ple_bytes: Option<u64>,
     pub conv_cache_bytes: Option<u64>,
@@ -249,6 +258,10 @@ pub fn parse_footprint(v: &Value) -> Option<FootprintInfo> {
         expert_cache_bytes: ou(v, "expert_cache_bytes"),
         experts_host_bytes: ou(v, "experts_host_bytes"),
         slot_session_bytes: ou(v, "slot_session_bytes"),
+        verify_bytes: ou(v, "verify_bytes"),
+        packed_bytes: ou(v, "packed_bytes"),
+        hc_q8_bytes: ou(v, "hc_q8_bytes"),
+        prefill_bytes: ou(v, "prefill_bytes"),
         file_pages_bytes: ou(v, "file_pages_bytes"),
         ple_bytes: ou(v, "ple_bytes"),
         conv_cache_bytes: ou(v, "conv_cache_bytes"),

@@ -79,6 +79,7 @@ void dflash_copy_session(void* src_mtp, void* dst_mtp);
 #include "strata/core/native_head.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/prefill/prefill.hpp"
 #if defined(STRATA_PREFILL_MMQ)
@@ -2174,6 +2175,39 @@ static void probe_mem_figures(int64_t* out_footprint_mib, unsigned long long* ou
         }
     }
     if (out_footprint_mib) *out_footprint_mib = (int64_t) ((rss_kib + gtt_kib) >> 10);
+}
+
+/// The resident bytes of one file's mappings in this process: what RssFile actually holds of a
+/// shard that is mmap'd whole (`--ple-io mmap` maps the PLE table but only touches part of it),
+/// so the server can price the file-resident pages no named bucket covers without swallowing
+/// the shard twice.  One smaps pass, called once at setup.
+static unsigned long long file_resident_kib(const std::string& path) {
+    unsigned long long kib = 0;
+    FILE* f = ::fopen("/proc/self/smaps", "r");
+    if (!f) return 0;
+    char line[1024];
+    bool in_match = false;
+    while (::fgets(line, sizeof line, f)) {
+        if (((line[0] >= '0' && line[0] <= '9') || (line[0] >= 'a' && line[0] <= 'f') ||
+             (line[0] >= 'A' && line[0] <= 'F')) &&
+            ::strchr(line, '-') != nullptr) {
+            // a mapping header: `<start>-<end> perms offset dev inode [pathname]`.  The address
+            // range, perms, offset, dev and inode never contain '/', so the FIRST '/' starts the
+            // pathname (the last one would only be its final component).
+            in_match = false;
+            char* slash = ::strchr(line, '/');
+            if (slash != nullptr) {
+                size_t n = ::strlen(slash);
+                while (n > 0 && (slash[n - 1] == '\n' || slash[n - 1] == ' ' || slash[n - 1] == '\r')) --n;
+                slash[n] = '\0';
+                in_match = path == slash;
+            }
+        } else if (in_match && ::strncmp(line, "Rss:", 4) == 0) {
+            kib += ::strtoull(line + 4, nullptr, 10);
+        }
+    }
+    ::fclose(f);
+    return kib;
 }
 #endif
 
@@ -9133,18 +9167,25 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
 #if defined(__linux__)
-        // The live footprint MEM line: re-probe only when the parked bytes moved, so the request
-        // loop pays nothing while idle and the status summary tracks a grown KV pool or parked
-        // cache instead of freezing at the startup INFO snapshot. `fp_mib` is the engine's own
-        // VmRSS+GTT figure; the server prefers it over INFO for the footprint summary.
+        // The live footprint MEM line: re-probe only when the parked bytes or the expert cache moved, so the request
+        // loop pays nothing while idle and the status summary tracks a grown KV pool, parked
+        // cache, or elastic expert-cache segments instead of freezing at the startup INFO snapshot. `fp_mib` is the engine's own
+        // VmRSS+GTT figure; the server prefers it over INFO for the footprint summary. The cache's bytes ride along
+        // because --expert-cache segments are elastic (grow() maps more VRAM at runtime), and `file_bytes=` is the
+        // live RssFile, which prices the file-resident pages no named bucket covers (libraries, other shards).
         size_t live_reported_bytes = (size_t) -1;   // force one report on the first call
+        int64_t live_reported_cache = -1;
         auto report_live = [&]() {
             const size_t bytes = conversations.bytes();
-            if (bytes == live_reported_bytes) return;
+            const int64_t cache_b = std::max<int64_t>(0, xcache.bytes());
+            if (bytes == live_reported_bytes && cache_b == live_reported_cache) return;
             live_reported_bytes = bytes;
+            live_reported_cache = cache_b;
             int64_t fp_mib = 0;
-            probe_mem_figures(&fp_mib, nullptr);
-            std::printf("MEM conv_cache=%zu fp_mib=%lld\n", bytes, (long long) fp_mib);
+            unsigned long long file_kib = 0;
+            probe_mem_figures(&fp_mib, &file_kib);
+            std::printf("MEM conv_cache=%zu expert_cache=%lld fp_mib=%lld file_bytes=%llu\n",
+                        bytes, (long long) cache_b, (long long) fp_mib, file_kib * 1024);
             std::fflush(stdout);
         };
 #else
@@ -10961,6 +11002,35 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 struct stat sbbuf;
                 if (::stat(o.ple_gguf.c_str(), &sbbuf) == 0) ple_mib = (int64_t) (sbbuf.st_size >> 20);
             }
+            // The shard's resident share of RssFile: the `files` bucket prices what is left of
+            // RssFile after this, so an mmap'd-but-partly-untouched table must not be subtracted whole.
+            int64_t ple_resident_mib = 0;
+#if defined(__linux__)
+            if (!o.ple_gguf.empty()) ple_resident_mib = (int64_t) (file_resident_kib(o.ple_gguf) >> 10);
+#endif
+            // The verifiers' device arenas: the window buffers ("window up to T tokens, N MiB of
+            // device buffers"), summed over every verifier this serve runs - stage 0's, the
+            // --split-device-0 twin, each split stage's own, and the pipeline-windows odd one.
+            int64_t verify_mib = 0;
+            {
+                uint64_t vb = ver.arena_bytes();
+                if (split_same) {
+                    vb += ver_same.arena_bytes();
+                } else {
+                    for (const auto& st : stages) vb += st->ver.arena_bytes();
+                }
+                if (pipe) vb += ver_b.arena_bytes();
+                verify_mib = (int64_t) (vb >> 20);
+            }
+            // The packed decode copies' extra device bytes (Q8_0 dense packs, Q6_K heads): the counter the packers
+            // accumulate, named so they stop sinking into `other`.
+            int64_t packed_mib = (int64_t) (strata::kernels::g_packed_overhead_bytes.load(std::memory_order_relaxed) >> 20);
+            // The HC-Q8 hyper-connection projections' extra device bytes: the counter the loaders accumulate, named
+            // so they stop sinking into `other`.  And the prompt path's own buffers - nonzero only when it allocates
+            // its chunk/ring on top rather than lending expert-cache slots (pf_borrow), in which case those bytes
+            // are already priced under expert_cache and this reads 0.
+            int64_t hc_q8_mib = (int64_t) (strata::kernels::g_hc_q8_overhead_bytes.load(std::memory_order_relaxed) >> 20);
+            int64_t prefill_own_mib = owned_prefill_mib();
 #if defined(__linux__)
             probe_mem_figures(&footprint_mib, &file_kib);
 #endif
@@ -10970,6 +11040,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "kv_pool_mib=%lld mtp_mib=%lld slot_session_mib=%lld file_mib=%lld mmap_arena=%d ple_mib=%lld "
+                        "ple_resident_mib=%lld verify_mib=%lld packed_mib=%lld hc_q8_mib=%lld prefill_mib=%lld "
                         "tail_role_token=%lld vram_elastic=%d%s%s engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
@@ -10996,6 +11067,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         (long long) (file_kib >> 10),
                         (int) (o.mmap_experts || arena_src.file_mapped()),
                         (long long) ple_mib,
+                        (long long) ple_resident_mib,
+                        (long long) verify_mib,
+                        (long long) packed_mib,
+                        (long long) hc_q8_mib,
+                        (long long) prefill_own_mib,
                         (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
                         footprint_mib > 0 ? (" footprint_mib=" + std::to_string((long long) footprint_mib)).c_str() : "",
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
