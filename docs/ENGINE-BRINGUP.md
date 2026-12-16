@@ -3825,4 +3825,13 @@ CPU with the command loop back at the queue means the engine ANSWERED
 
 Verified live on :8085 beside prod: solo single/double picture (277/544 prompt
 tokens = the exact predicted grids), three concurrent BGENI admissions
-(~130 ms prefill each).  Bench numbers land with the quiet-window run.
+(~130 ms prefill each).
+
+**Bench (quiet window, gpu 5% / 80 GiB available).** Solo: 50.2 agg tok/s
+(49.9 warm-med), TTFT p50 139 ms, tower 175.5 ms per picture.  Batched x4:
+round-median 61-62 agg tok/s (per-round spread 57-70 tracks the vary-prompt
+completion lengths; TTFT p50 steady at ~862 ms), `vision_ms` med 174.6 — which
+took a fix to surface: the bus router claims any `VMS <slot>` head into that
+slot's private queue, where a BGENI leg's ctl reader never sees it (and the
+router's telemetry state machine misfires on the line), so the engine emits the
+`-1` convention for both GENI and BGENI.
