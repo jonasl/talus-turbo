@@ -40,7 +40,20 @@
     <dl class="rows">
       <div class="row"><dt>Model</dt><dd id="s-model"></dd></div>
       <div class="row"><dt>Accuracy</dt><dd id="s-accuracy"></dd></div>
-      <div class="row" id="fp-row" hidden><dt>Footprint</dt><dd id="fp-face" class="mono"></dd></div>
+      <div class="row"><dt>Server</dt><dd id="s-server" class="mono"></dd></div>
+      <div class="row"><dt>Performance</dt><dd id="s-perf" class="mono pre"></dd></div>
+      <div class="row"><dt class="r">last 10</dt><dd id="s-speed" class="mono pre"></dd></div>
+      <div class="row"><dt>Requests</dt><dd id="s-requests" class="mono"></dd></div>
+    </dl>
+  </section>
+
+  <section class="panel" id="memory-panel">
+    <h2>Memory</h2>
+    <dl class="rows">
+      <div class="row" id="fp-row" hidden><dt>Footprint</dt><dd>
+        <div id="fp-face" class="mono"></div>
+        <div id="fp-buckets" class="mono fp-buckets" hidden></div>
+      </dd></div>
       <div class="row" id="mem-row"><dt>Memory</dt><dd>
         <div class="gauge"><div class="fill good" id="mem-fill"></div><div class="reserve" id="mem-reserve"></div><span class="face mono" id="mem-face"></span></div>
       </dd></div>
@@ -50,19 +63,6 @@
       <div class="row" id="vision-row" hidden><dt>Vision</dt><dd>
         <div class="gauge"><div class="fill accent" id="vision-fill"></div><span class="face mono" id="vision-face"></span></div>
       </dd></div>
-      <div class="row"><dt>Server</dt><dd id="s-server" class="mono"></dd></div>
-      <div class="row"><dt>Performance</dt><dd id="s-perf" class="mono pre"></dd></div>
-      <div class="row"><dt>Requests</dt><dd id="s-requests" class="mono"></dd></div>
-    </dl>
-  </section>
-
-  <section class="panel" id="speed-panel">
-    <h2 id="speed-title">Speed, last 10 requests</h2>
-    <dl class="rows">
-      <div class="row"><dt>Prefill</dt><dd><b id="sp-prompt" class="mono"></b></dd></div>
-      <div class="row"><dt>Decode</dt><dd><b id="sp-decode" class="mono"></b></dd></div>
-      <div class="row"><dt>1st token</dt><dd><b id="sp-ttft" class="mono"></b></dd></div>
-      <div class="row"><dt>MTP</dt><dd><b id="sp-accept" class="mono"></b></dd></div>
     </dl>
   </section>
 

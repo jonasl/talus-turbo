@@ -378,9 +378,18 @@ function humanBytes(b) {
 // engine's share, so they nest under it in brackets - a flat list would read as if the
 // buckets and `other` were siblings of engine summing past the total:
 // `69G · server 14M · engine 68G [weights 2.7G, KV 80M, experts 20G, ..., other 19G]`.
-function footprintText(fp) {
+// The Footprint summary: the total and the two processes' shares. The buckets that price the
+// engine's share open one disclosure deeper (footprintBuckets), so the line itself stays short.
+function footprintSummary(fp) {
   if (fp.total === null) return "not reported";
-  const total = humanBytes(fp.total);
+  const outer = [];
+  if (fp.server !== null && fp.server > 0) outer.push(`server ${humanBytes(fp.server)}`);
+  if (fp.engine !== null && fp.engine > 0) outer.push(`engine ${humanBytes(fp.engine)}`);
+  return outer.length ? `${humanBytes(fp.total)} · ${outer.join(" · ")}` : humanBytes(fp.total);
+}
+
+// The engine's buckets, comma-joined; null when the server reported none of them.
+function footprintBuckets(fp) {
   const inner = [];
   const noteIn = (label, b) => { if (b !== null && b > 0) inner.push(`${label} ${humanBytes(b)}`); };
   noteIn("weights", fp.weights);
@@ -402,14 +411,7 @@ function footprintText(fp) {
   noteIn("conv-cache", fp.convCache);
   noteIn("runtime", fp.runtime);
   noteIn("other", fp.other);
-  const outer = [];
-  if (fp.server !== null && fp.server > 0) outer.push(`server ${humanBytes(fp.server)}`);
-  if (fp.engine !== null && fp.engine > 0) {
-    outer.push(inner.length ? `engine ${humanBytes(fp.engine)} [${inner.join(", ")}]` : `engine ${humanBytes(fp.engine)}`);
-  } else {
-    outer.push(...inner);
-  }
-  return outer.length ? `${total} · ${outer.join(" · ")}` : total;
+  return inner.length ? inner.join(", ") : null;
 }
 
 function baseFields(v) {
@@ -546,9 +548,6 @@ function fmtUptime(s) {
   return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
 }
 
-const fix = (v, p) => (v === null || v === undefined ? "-" : v.toFixed(p));
-const unit = (v, p, u) => (v === null || v === undefined ? "-" : `${v.toFixed(p)} ${u}`);
-
 function bindLabel(host) {
   if (host === "127.0.0.1" || host === "localhost" || host === "::1") return "This computer only";
   if (host === "0.0.0.0") return "Local network (API key required)";
@@ -655,12 +654,16 @@ function render(s) {
     acc.append(w);
   }
 
-  // The instance's own footprint above the memory bar: a text line to begin
-  // with - the conservative total and its buckets, which add up to it.
+  // The instance's own footprint in the Memory pane: the summary line - the conservative
+  // total and the two processes' shares - with the engine's buckets wrapped beneath it.
   const fpRow = $("fp-row");
   if (s.footprint) {
     fpRow.hidden = false;
-    setText($("fp-face"), footprintText(s.footprint));
+    setText($("fp-face"), footprintSummary(s.footprint));
+    const buckets = footprintBuckets(s.footprint);
+    const bd = $("fp-buckets");
+    bd.hidden = !buckets;
+    if (buckets) setText(bd, buckets);
   } else {
     fpRow.hidden = true;
   }
@@ -712,20 +715,42 @@ function render(s) {
 
   const busy = s.running > 0 || s.state === "generating" || s.slots.some((x) => x.status !== "idle");
   const activeSlots = s.slots.filter((x) => x.status !== "idle").length;
-  let prefillTxt, decodeTxt, note;
+  let pVal = null, dVal = null, note;
   if (busy) {
-    const prefilling = s.slots.some((x) => x.status === "prefill");
     const pSum = s.slots.filter((x) => x.status === "prefill").reduce((a, x) => a + (x.prompt_tps || 0), 0);
-    prefillTxt = !prefilling ? "idle" : pSum > 0 ? `${pSum.toFixed(0)} tok/s` : "-";
-    const decoding = s.slots.some((x) => x.status === "decoding");
     const dSum = s.slots.filter((x) => x.status === "decoding").reduce((a, x) => a + (x.decode_tps || 0), 0);
-    decodeTxt = !decoding ? "idle" : dSum > 0 ? `${dSum.toFixed(1)} tok/s` : "-";
+    pVal = pSum > 0 ? pSum : null;
+    dVal = dSum > 0 ? dSum : null;
     note = activeSlots > 0 ? `   (${activeSlots} slot${activeSlots === 1 ? "" : "s"} active)` : "   (in flight, no slot held)";
   } else {
-    prefillTxt = decodeTxt = "idle";
     note = "   (all slots idle)";
   }
-  setText($("s-perf"), `prefill ${prefillTxt.padEnd(11)}   decode ${decodeTxt.padEnd(11)}${note}`);
+
+  // The slot stats column's law in HTML: dim label, right-aligned figure inside a fixed cell,
+  // dim unit - and a faded dash where no rate exists (idle phase, empty window), plain while
+  // the reading is live. Performance and the Speed line below share these cells, so prefill
+  // and decode land in one pair of columns.
+  const fld = (host, label, text, active, unit, width) => {
+    const l = document.createElement("span");
+    l.className = "dim";
+    l.textContent = label;
+    const v = document.createElement("span");
+    if (!active) v.className = "dim";
+    v.textContent = String(text).padStart(width ?? 7, " ");
+    const u = document.createElement("span");
+    u.className = "dim";
+    u.textContent = unit;
+    host.append(l, v, u);
+  };
+  const perfEl = $("s-perf");
+  perfEl.innerHTML = "";
+  fld(perfEl, "prefill ", pVal === null ? "-" : pVal.toFixed(0), pVal !== null, " tok/s");
+  perfEl.append(document.createTextNode("   "));
+  fld(perfEl, "decode ", dVal === null ? "-" : dVal.toFixed(1), dVal !== null, " tok/s");
+  const nt = document.createElement("span");
+  nt.className = "dim";
+  nt.textContent = note;
+  perfEl.append(nt);
 
   const busySlots = s.slots.filter((x) => x.status !== "idle").length;
   let reqTxt = `${fmtTokens(s.totals.requests)} served · ${s.running} in engine · ${s.queued} waiting`;
@@ -746,13 +771,18 @@ function render(s) {
     reqEl.append(d);
   }
 
-  // ---- Speed, last N
+  // ---- Speed, last N: one line under Performance, its figures in the columns the live
+  // rates above own; same cells, faded dashes where a window holds no sample.
   const sum = summarize(s.recent, SUMMARY_N);
-  setText($("speed-title"), `Speed, last ${sum.n} requests`);
-  setText($("sp-decode"), unit(sum.decode_tps, 1, "tok/s"));
-  setText($("sp-prompt"), unit(sum.prompt_tps, 0, "tok/s"));
-  setText($("sp-ttft"), unit(sum.ttft_ms === null ? null : sum.ttft_ms / 1000, 2, "s"));
-  setText($("sp-accept"), unit(sum.acceptance === null ? null : sum.acceptance * 100, 0, "%"));
+  const spEl = $("s-speed");
+  spEl.innerHTML = "";
+  fld(spEl, "prefill ", sum.prompt_tps === null ? "-" : sum.prompt_tps.toFixed(0), sum.prompt_tps !== null, " tok/s");
+  spEl.append(document.createTextNode("   "));
+  fld(spEl, "decode ", sum.decode_tps === null ? "-" : sum.decode_tps.toFixed(1), sum.decode_tps !== null, " tok/s");
+  spEl.append(document.createTextNode("  "));
+  fld(spEl, "1st ", sum.ttft_ms === null ? "-" : (sum.ttft_ms / 1000).toFixed(2), sum.ttft_ms !== null, " s", 5);
+  spEl.append(document.createTextNode("  "));
+  fld(spEl, "MTP ", sum.acceptance === null ? "--%" : `${(sum.acceptance * 100).toFixed(0)}`.padStart(3, " ") + "%", sum.acceptance !== null, "", 4);
 
   // ---- Slots
   renderSlots(s);
@@ -899,9 +929,10 @@ function renderSlots(s) {
       field(
         "  prefill ",
         pCell,
-        // The rocket owns the whole figure: no unit claims a speed there, but the spaces keep the
-        // field's width so decode does not hop sideways between cached and fresh turns.
-        slot.prefill_cached ? "    " : " t/s",
+        // The unit belongs to the field, not the figure: even under the 🚀 the cell reads
+        // `t/s`, exactly as the TUI's stats line does (ui.rs draw_status), so both panes show
+        // `prefill 🚀 t/s` and the decode column never hops between cached and fresh turns.
+        " t/s",
         slot.status === "prefill" ? "warn" : "dim",
       );
       field("   decode ", dCell, " t/s", slot.status === "decoding" ? "accent" : "dim");

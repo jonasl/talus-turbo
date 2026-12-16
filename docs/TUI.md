@@ -72,41 +72,33 @@ Switch screens with `1`, `2`, `3` or Tab. Press `?` for the keys.
 
 ### 1 Status
 
-The model being served and its state, the accuracy level, free memory (with the minimum to keep for this model),
-how the server can be reached, and how much of the context the last request used. "Speed" averages the last 10
-requests:
-
-- **Answer**: tokens per second while writing the reply.
-- **Prompt**: tokens per second while reading new prompt text (text reused from the prompt cache is not counted).
-- **1st token**: time from the request to the first token of the reply.
-- **Accepted**: the share of drafted tokens the model kept (speculative decoding).
+Two panes side by side. **Serving** holds the model being served and its state, the accuracy level, how the
+server can be reached, the live rates of the slots doing the work now, and - right beneath them, sharing the
+same columns - the averages over the last 10 requests: prefill and decode tokens per second (prompt text
+reused from the cache is not counted), the wait before the first token, and the share of drafted tokens kept
+(speculative decoding). **Memory** holds this instance's own footprint - its total and the two processes'
+shares, with the engine's buckets wrapped beneath - plus the free-memory bar with the minimum to keep for
+this model, and the KV and Vision bars when the engine reports them.
 
 ```
  Talus   1 Status  2 Models  3 Tuning  4 Bench                              ● http://127.0.0.1:8000
-┌ Serving ─────────────────────────────────────────────────────────────────────────────────────────┐
-│ Model      MiMo-V2.6-Flash   ● generating   up 0s                                                │
-│ Accuracy   Balanced (our tuned defaults)                                                         │
-│ Memory     16.1 GiB free of 125 GiB   (keep at least 9 GiB free)                                │
-│ Server     127.0.0.1:8000 · This computer only · no API key                                      │
-│ Context    ██                       5,128 of 192K tokens (last request)                          │
-└──────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌ Speed, last 10 requests ───────────────────────────────┐┌ Answer tok/s per request ──────────────┐
-│ Answer     xx.x tok/s  generating the reply            ││▄▄▆██▄▃▂▃▃▅▅▄▇▅▆                        │
-│ Prompt     xxx tok/s  reading new prompt text          ││████████████████                        │
-│ 1st token  x.xx s  wait before the reply starts        ││████████████████                        │
-│ Accepted   xx %  drafted tokens kept                   ││████████████████                        │
-└────────────────────────────────────────────────────────┘└────────────────────────────────────────┘
-┌ Recent requests, newest first ───────────────────────────────────────────────────────────────────┐
-│prompt   reused   answer  prompt tok/s  answer tok/s  1st token  accepted  end                    │
-│4,623    2,754    505     xxx           xx.x          x.xx s     xx%       stop                   │
-│10,087   0        538     xxx           xx.x          xx.xx s    xx%       stop                   │
-│18,855   11,065   389     xxx           xx.x          x.xx s     xx%       stop                   │
-│2,823    1,998    149     xxx           xx.x          x.xx s     xx%       stop                   │
-│1,148    644      93      xxx           xx.x          x.xx s     xx%       stop                   │
-│23,712   16,880   202     xxx           xx.x          x.xx s     xx%       stop                   │
-│22,821   14,577   622     xxx           xx.x          x.xx s     xx%       stop                   │
-│17,278   12,970   568     xxx           xx.x          x.xx s     xx%       length                 │
-└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌ Serving ────────────────────────────────────────────────┐┌ Memory ──────────────────────────────────┐
+│ Model      MiMo-V2.6-Flash   ● generating   up 0s       ││ Footprint  91G · server 96M · engine 91G │
+│ Accuracy   Balanced (our tuned defaults)                ││ Memory     ██ 82.0 GiB free of 125 GiB   │
+│ Server     127.0.0.1:8000 · This computer only          ││ KV         ██ 512K of 768K entries (xx%) │
+│ Performance  prefill     - tok/s   decode     - tok/s   ││ Vision     ██ 0.0 of 256 MiB rows (xx%)   │
+│      last 10 prefill xxx tok/s decode xx.x tok/s        │└───────────────────────────────────────────┘
+│ Requests   134 served · 0 in engine · 0 waiting         │
+└─────────────────────────────────────────────────────────┘
+┌ Slots (8) ──────────────────────────────────────────────────────────────────────────────────────────┐
+│ Slot 0   ● idle   ██ 160K of 256K (xx%) [cached]   prefill - t/s decode - t/s 1st x.xx s MTP xx%   │
+│ ...                                                                                                 │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌ Recent requests, newest first ──────────────────────────────────────────────────────────────────────┐
+│slot  prompt   reused   answer  prompt tok/s  answer tok/s  1st token  vision  accepted  end         │
+│0     4,623    2,754    505     xxx           xx.x          x.xx s     -       xx%       stop        │
+│0     10,087   0        538     xxx           xx.x          xx.xx s    -       xx%       stop        │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────┘
  1-4 screens · g refresh · ? keys · q quit (the server keeps running)
 ```
 
