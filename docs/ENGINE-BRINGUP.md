@@ -3719,3 +3719,36 @@ item 2 (grouped decode expert kernel: fewer, fatter launches + tile
 efficiency at small t, the named answer to the +4.7 ms/row tax).  Revisit
 capture only if a profiler ever shows enqueue on the critical path — per-op
 attribution remains a documented dead end on this vGPU.
+
+### P26b: `GROUP_MIN_TOK` 8 -> 1 — the grouped f16 expert path now serves every t (2026-12-16)
+
+P26a removed the last host-side blocker below the grouped gate, and with it
+the reason the gate existed at 8: `experts_grouped_f16` is fully device-side
+(`tk_gufo_route_compact` builds the expert-sorted packet from `pf_counts`,
+which P26a's route kernel now fills at every t) and shape-agnostic (caps are
+`n + 15*ne`).  The quiet A/B (both arms under the same co-resident ramp,
+GPU ~95%): **x1 46.6/46.6 -> 53.1/58.7 tok/s (+14-26%)**, x2 78.9/79.1 ->
+74.5/80.3 (neutral — its rounds already grouped at t=8), x8 134.4 -> 135.8
+(neutral, same reason).  A 1200-token sustained generation (> ring) passes;
+the prefix battery PASSes; solo-vs-batched parity shows only the documented
+near-tie class (single-token divergences at scattered positions).
+
+This closes P11's lever #1 — the **+4.7 ms/row verify-forward tax** was the
+per-token chain's multi-row expert loads; the grouped path reads each expert
+slab once per round regardless of row count, so verify fwd no longer scales
+with draft depth at the MoE layer.  It also discharges plan item 2 more
+cheaply than ported: `native_expert_grouped` (GELU-tanh variant + split
+gu/down blob pointers) was scoped for exactly this tax, and the existing f16
+grouped path already covers decode shapes at zero new kernels.  The port stays
+a fallback if grouped f16 ever shows a weak shape; nothing on the roadmap
+needs it now.
+
+Numerics: the documented P6/P25b gate class — grouped tile order and binary16
+activations vs the q8_1 `tk_mmvq_ids` chain, NOT bitwise (same class as batched
+slot mode, which gufo's own x1-vs-x8 behaves like).  Quality-gated per house
+rules: battery + parity + sustained verified above; `TALUS_GEMMA4_
+GROUP_MIN_TOK=8` restores the old routing exactly.
+
+Follow-ups this reopens: D=4 drafts (verify rows got cheaper — the old
+"rows grow faster than acceptance" verdict predates P26b) and P11's lever #2
+(device top-K row transfer, the remaining 3.8-4 ms/round of t x 1 MB D2H).

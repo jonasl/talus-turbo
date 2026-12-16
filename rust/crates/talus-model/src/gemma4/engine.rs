@@ -96,13 +96,22 @@ pub const K_MMQ_MIN_TOK: usize = 65;
 /// P25b: the batched decode/MTP windows measured fastest with grouping from 8
 /// rows up (x2 agg 30→76, x8 67→125 in quiet-window A/Bs); `TALUS_GEMMA4_
 /// GROUP_MIN_TOK` overrides.
+/// P26b: the floor drops to 1 — with device routing below the grouped gate
+/// (P26a) the grouped f16 path is shape-agnostic, and the quiet A/B shows it
+/// beats the per-token chain at every t: solo decode +14-26% (x1 46.6 →
+/// 53.1/58.7 tok/s), x2/x8 neutral (their rounds already grouped at t=8).
+/// The +4.7 ms/row verify-forward tax (P11) was the per-token chain's
+/// multi-row expert loads; grouped MMQ/WMMA reads each expert slab once per
+/// round regardless of row count.  Numerics: the documented P6/P25b class
+/// (grouped tile order, binary16 activations vs the q8_1 `tk_mmvq_ids`
+/// chain) — not bitwise; battery + parity verified 2026-12-16.
 fn group_min_tok() -> usize {
     static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
         std::env::var("TALUS_GEMMA4_GROUP_MIN_TOK")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(8)
+            .unwrap_or(1)
     })
 }
 /// P7 dense WMMA prefill (vendored gufo Q8_0 F16 GEMM) kicks in from this
