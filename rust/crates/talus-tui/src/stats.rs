@@ -237,6 +237,10 @@ pub struct FootprintInfo {
     pub hc_q8_bytes: Option<u64>,
     /// The prompt path's own device buffers (`prefill_mib`): 0 when it lends expert-cache slots.
     pub prefill_bytes: Option<u64>,
+    /// The GPU compute stack's untracked device hold: engine GTT minus the device-side buckets.
+    pub rocm_kernels_bytes: Option<u64>,
+    /// Host runtime overhead: RssAnon less the conversation cache (HIP context, stacks, allocator).
+    pub runtime_bytes: Option<u64>,
     pub file_pages_bytes: Option<u64>,
     pub ple_bytes: Option<u64>,
     pub conv_cache_bytes: Option<u64>,
@@ -262,6 +266,8 @@ pub fn parse_footprint(v: &Value) -> Option<FootprintInfo> {
         packed_bytes: ou(v, "packed_bytes"),
         hc_q8_bytes: ou(v, "hc_q8_bytes"),
         prefill_bytes: ou(v, "prefill_bytes"),
+        rocm_kernels_bytes: ou(v, "rocm_kernels_bytes"),
+        runtime_bytes: ou(v, "runtime_bytes"),
         file_pages_bytes: ou(v, "file_pages_bytes"),
         ple_bytes: ou(v, "ple_bytes"),
         conv_cache_bytes: ou(v, "conv_cache_bytes"),

@@ -290,6 +290,7 @@ fn footprint_text(fp: &FootprintInfo) -> String {
     push_part(&mut inner, "packed", fp.packed_bytes);
     push_part(&mut inner, "hc-q8", fp.hc_q8_bytes);
     push_part(&mut inner, "prefill", fp.prefill_bytes);
+    push_part(&mut inner, "rocm-kernels", fp.rocm_kernels_bytes);
     push_part(&mut inner, "experts", fp.experts_host_bytes);
     push_part(&mut inner, "expert-cache", fp.expert_cache_bytes);
     push_part(&mut inner, "MTP", fp.mtp_bytes);
@@ -305,6 +306,7 @@ fn footprint_text(fp: &FootprintInfo) -> String {
     push_part(&mut inner, "files", fp.file_pages_bytes);
     push_part(&mut inner, "ple", fp.ple_bytes);
     push_part(&mut inner, "conv-cache", fp.conv_cache_bytes);
+    push_part(&mut inner, "runtime", fp.runtime_bytes);
     push_part(&mut inner, "other", fp.other_bytes);
     // The total's outside: the two processes' shares.
     let mut outer: Vec<String> = Vec::new();

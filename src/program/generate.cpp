@@ -2077,8 +2077,11 @@ static bool qwen4exp_p1_on() {
 /// share of RSS, as two out-params (either may be null). Self-contained: reads only /proc/self
 /// and the kfd sysfs. INFO reports it once at serve setup; the live reporter re-probes when
 /// memory moved, so the status summary tracks a grown KV pool instead of freezing at startup.
-static void probe_mem_figures(int64_t* out_footprint_mib, unsigned long long* out_file_kib) {
+static void probe_mem_figures(int64_t* out_footprint_mib, unsigned long long* out_file_kib,
+                              unsigned long long* out_gtt_kib = nullptr,
+                              unsigned long long* out_anon_kib = nullptr) {
     unsigned long long rss_kib = 0;
+    unsigned long long anon_kib = 0;
     if (FILE* f = std::fopen("/proc/self/status", "r")) {
         char buf[256];
         while (std::fgets(buf, sizeof buf, f)) {
@@ -2087,6 +2090,9 @@ static void probe_mem_figures(int64_t* out_footprint_mib, unsigned long long* ou
             } else if (out_file_kib && std::strncmp(buf, "RssFile:", 8) == 0) {
                 // the file-backed share of RSS: mmap'd model shards and libraries.
                 *out_file_kib = std::strtoull(buf + 8, nullptr, 10);
+            } else if (out_anon_kib && std::strncmp(buf, "RssAnon:", 8) == 0) {
+                // the private anonymous share: runtime heaps, stacks, allocator arenas - no model bucket.
+                anon_kib = std::strtoull(buf + 8, nullptr, 10);
             }
         }
         std::fclose(f);
@@ -2175,6 +2181,8 @@ static void probe_mem_figures(int64_t* out_footprint_mib, unsigned long long* ou
         }
     }
     if (out_footprint_mib) *out_footprint_mib = (int64_t) ((rss_kib + gtt_kib) >> 10);
+    if (out_gtt_kib) *out_gtt_kib = gtt_kib;
+    if (out_anon_kib) *out_anon_kib = anon_kib;
 }
 
 /// The resident bytes of one file's mappings in this process: what RssFile actually holds of a
@@ -9182,10 +9190,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             live_reported_bytes = bytes;
             live_reported_cache = cache_b;
             int64_t fp_mib = 0;
-            unsigned long long file_kib = 0;
-            probe_mem_figures(&fp_mib, &file_kib);
-            std::printf("MEM conv_cache=%zu expert_cache=%lld fp_mib=%lld file_bytes=%llu\n",
-                        bytes, (long long) cache_b, (long long) fp_mib, file_kib * 1024);
+            unsigned long long file_kib = 0, gtt_kib = 0, anon_kib = 0;
+            probe_mem_figures(&fp_mib, &file_kib, &gtt_kib, &anon_kib);
+            std::printf("MEM conv_cache=%zu expert_cache=%lld fp_mib=%lld file_bytes=%llu gtt_mib=%llu anon_mib=%llu\n",
+                        bytes, (long long) cache_b, (long long) fp_mib, file_kib * 1024,
+                        gtt_kib >> 10, anon_kib >> 10);
             std::fflush(stdout);
         };
 #else
@@ -10995,6 +11004,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                          !slot_borrows_cache;
             int64_t footprint_mib = 0;
             unsigned long long file_kib = 0;   // RssFile at setup: the mmap'd shards' resident share
+            unsigned long long gtt_kib = 0, anon_kib = 0;   // engine GTT + host anon, for the runtime partition
             // The PLE/n-gram shard (`--ple-gguf`): the engine's own figure for the mapped table
             // file - a named bucket beats swallowing it into a generic file-resident one.
             int64_t ple_mib = 0;
@@ -11032,7 +11042,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             int64_t hc_q8_mib = (int64_t) (strata::kernels::g_hc_q8_overhead_bytes.load(std::memory_order_relaxed) >> 20);
             int64_t prefill_own_mib = owned_prefill_mib();
 #if defined(__linux__)
-            probe_mem_figures(&footprint_mib, &file_kib);
+            probe_mem_figures(&footprint_mib, &file_kib, &gtt_kib, &anon_kib);
 #endif
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
@@ -11041,6 +11051,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "kv_pool_mib=%lld mtp_mib=%lld slot_session_mib=%lld file_mib=%lld mmap_arena=%d ple_mib=%lld "
                         "ple_resident_mib=%lld verify_mib=%lld packed_mib=%lld hc_q8_mib=%lld prefill_mib=%lld "
+                        "gtt_mib=%llu anon_mib=%llu "
                         "tail_role_token=%lld vram_elastic=%d%s%s engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
@@ -11072,6 +11083,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         (long long) packed_mib,
                         (long long) hc_q8_mib,
                         (long long) prefill_own_mib,
+                        gtt_kib >> 10,
+                        anon_kib >> 10,
                         (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
                         footprint_mib > 0 ? (" footprint_mib=" + std::to_string((long long) footprint_mib)).c_str() : "",
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +

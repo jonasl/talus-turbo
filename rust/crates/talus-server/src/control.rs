@@ -334,6 +334,61 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
             note("server_video_bytes", b as u64, &mut buckets, &mut sum);
         }
     }
+    // Partition the residual for the tuning reader: what is left after every named allocation is two
+    // runtime pools the engine measures process-wide, so neither needs a per-allocation counter.
+    //   rocm-kernels = the engine's own GTT minus the device-side buckets - the GPU compute stack's
+    //                  untracked hold (hipblaslt workspace, kernel scratch, ROCm device bores);
+    //   runtime      = host RssAnon less the conversation cache - HIP's host context, stacks and
+    //                  allocator arenas.  What remains in `other` is file-resident slack and the server.
+    const DEVICE_KEYS: [&str; 11] = [
+        "weights_bytes",
+        "expert_cache_bytes",
+        "mtp_bytes",
+        "slot_session_bytes",
+        "kv_bytes",
+        "packed_bytes",
+        "hc_q8_bytes",
+        "verify_bytes",
+        "dflash_bytes",
+        "vision_tower_bytes",
+        "vision_rows_bytes",
+    ];
+    let dev_sum: u64 = buckets
+        .iter()
+        .filter(|&&(k, _)| DEVICE_KEYS.contains(&k))
+        .map(|&(_, v)| v)
+        .sum();
+    let gtt_bytes = mem
+        .as_ref()
+        .map(|m| m.get("gtt_mib") * MIB)
+        .or_else(|| info_mib("gtt_mib"))
+        .unwrap_or(0);
+    let anon_bytes = mem
+        .as_ref()
+        .map(|m| m.get("anon_mib") * MIB)
+        .or_else(|| info_mib("anon_mib"))
+        .unwrap_or(0);
+    let conv_bytes: u64 = buckets
+        .iter()
+        .find(|&&(k, _)| k == "conv_cache_bytes")
+        .map(|&(_, v)| v)
+        .unwrap_or(0);
+    if gtt_bytes > dev_sum {
+        note(
+            "rocm_kernels_bytes",
+            gtt_bytes - dev_sum,
+            &mut buckets,
+            &mut sum,
+        );
+    }
+    if anon_bytes > conv_bytes {
+        note(
+            "runtime_bytes",
+            anon_bytes - conv_bytes,
+            &mut buckets,
+            &mut sum,
+        );
+    }
     let mut fields: Vec<(&str, JsonValue)> = Vec::new();
     let opt = |v: Option<u64>| match v {
         Some(b) => JsonValue::from(b as i64),

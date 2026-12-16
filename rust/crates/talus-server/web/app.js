@@ -355,6 +355,7 @@ function mapFootprint(v) {
     weights: g("weights_bytes"), expert: g("expert_cache_bytes"), expertsHost: g("experts_host_bytes"),
     slots: g("slot_session_bytes"), verify: g("verify_bytes"), packed: g("packed_bytes"), files: g("file_pages_bytes"),
     hcQ8: g("hc_q8_bytes"), prefill: g("prefill_bytes"),
+    rocmKernels: g("rocm_kernels_bytes"), runtime: g("runtime_bytes"),
     ple: g("ple_bytes"), convCache: g("conv_cache_bytes"),
     kv: g("kv_bytes"), mtp: g("mtp_bytes"),
     dflash: g("dflash_bytes"), tower: g("vision_tower_bytes"), rows: g("vision_rows_bytes"),
@@ -389,6 +390,7 @@ function footprintText(fp) {
   noteIn("packed", fp.packed);
   noteIn("hc-q8", fp.hcQ8);
   noteIn("prefill", fp.prefill);
+  noteIn("rocm-kernels", fp.rocmKernels);
   noteIn("experts", fp.expertsHost);
   noteIn("expert-cache", fp.expert);
   noteIn("MTP", fp.mtp);
@@ -398,6 +400,7 @@ function footprintText(fp) {
   noteIn("files", fp.files);
   noteIn("ple", fp.ple);
   noteIn("conv-cache", fp.convCache);
+  noteIn("runtime", fp.runtime);
   noteIn("other", fp.other);
   const outer = [];
   if (fp.server !== null && fp.server > 0) outer.push(`server ${humanBytes(fp.server)}`);
