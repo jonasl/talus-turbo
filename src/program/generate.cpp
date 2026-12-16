@@ -11891,6 +11891,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }();
             return std::clamp(env_cap, strata::kernels::kVerifyMaxTBase, hard);
         };
+        cudaEvent_t overlap_pre_ev = nullptr;
+        cudaEvent_t overlap_dec_ev = nullptr;
         auto batch_step = [&]() -> bool {
             const int bmax = batch_max_t();
             int S = 0;
@@ -12101,6 +12103,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 ver.set_history(d_hist, batch_hist_n);
             } else {
                 ver.set_history(nullptr, 0);
+            }
+            cudaEvent_t consumed_pre_ev = nullptr;
+            if (overlap_pre_ev != nullptr) {
+                consumed_pre_ev = overlap_pre_ev;
+                overlap_pre_ev = nullptr;
+                ver.set_wait_event(consumed_pre_ev);
             }
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
@@ -12320,6 +12328,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 post_guard.w->wait();
                 post_guard.w = nullptr;
             }
+            if (consumed_pre_ev != nullptr && overlap_dec_ev != nullptr && ver.stream() != nullptr) {
+                (void) cudaEventRecord(overlap_dec_ev, ver.stream());
+                (void) cudaEventSynchronize(overlap_dec_ev);
+            }
             bt_emit += msd(w2, Clock::now());
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();
@@ -12395,14 +12407,61 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::atomic<bool> err{false};
             std::atomic<uint64_t> seq{0};
             std::atomic<double>* decode_share = nullptr;   // set by start() (the session's STRATA_BATCH_DECODE_SHARE)
+            cudaEvent_t pre_ev = nullptr;
+            cudaEvent_t prev_pre_ev = nullptr;
+            cudaEvent_t dec_ev = nullptr;
+            cudaEvent_t pending_pre_ev = nullptr;
+            cudaEvent_t* step_pre_ev = nullptr;
+            cudaEvent_t* step_dec_ev = nullptr;
+            bool use_events = false;
+            bool prev_pre_ev_valid = false;
 
             static int64_t now_ms() {
                 return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
             }
 
+            void ensure_events(bool allow_events, cudaEvent_t* out_pre_ev, cudaEvent_t* out_dec_ev) {
+                step_pre_ev = out_pre_ev;
+                step_dec_ev = out_dec_ev;
+                static const bool ev_env = [] {
+                    const char* v = std::getenv("TALUS_OVERLAP_EVENT");
+                    return v == nullptr || v[0] == '\0' || v[0] != '0';
+                }();
+                if (!allow_events || !ev_env) {
+                    use_events = false;
+                    if (step_dec_ev) *step_dec_ev = nullptr;
+                    return;
+                }
+                if (pre_ev == nullptr) {
+                    const strata::core::OnDevice on_dev(0);
+                    if (cudaEventCreate(&pre_ev) != cudaSuccess ||
+                        cudaEventCreate(&prev_pre_ev) != cudaSuccess ||
+                        cudaEventCreate(&dec_ev) != cudaSuccess) {
+                        if (pre_ev) { (void) cudaEventDestroy(pre_ev); pre_ev = nullptr; }
+                        if (prev_pre_ev) { (void) cudaEventDestroy(prev_pre_ev); prev_pre_ev = nullptr; }
+                        if (dec_ev) { (void) cudaEventDestroy(dec_ev); dec_ev = nullptr; }
+                        use_events = false;
+                        if (step_dec_ev) *step_dec_ev = nullptr;
+                        return;
+                    }
+                }
+                use_events = true;
+                if (step_dec_ev) *step_dec_ev = dec_ev;
+            }
+
+            void stamp_prev_ev(void* cs) {
+                if (use_events && cs != nullptr && prev_pre_ev != nullptr) {
+                    prev_pre_ev_valid = cudaEventRecord(prev_pre_ev, static_cast<cudaStream_t>(cs)) == cudaSuccess;
+                } else {
+                    prev_pre_ev_valid = false;
+                }
+            }
+
             void start(const std::function<bool()>& step_fn, const std::function<bool()>& batch_on_fn,
-                       std::atomic<double>& share_ref, std::mutex& batch_mu_ref, bool& in_prompt_read_ref) {
+                       std::atomic<double>& share_ref, std::mutex& batch_mu_ref, bool& in_prompt_read_ref,
+                       bool allow_events, cudaEvent_t* out_pre_ev, cudaEvent_t* out_dec_ev) {
                 decode_share = &share_ref;
+                ensure_events(allow_events, out_pre_ev, out_dec_ev);
                 if (!thr.joinable()) {
                     thr = std::thread([this, step_fn, batch_on_fn, &share_ref, &batch_mu_ref, &in_prompt_read_ref] {
                         const strata::core::OnDevice on_dev(0);
@@ -12429,6 +12488,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                     }
                                 }
                                 const bool was_forced = force_step;
+                                cudaEvent_t armed_ev = pending_pre_ev;
+                                pending_pre_ev = nullptr;
                                 lk.unlock();
                                 const auto td0 = Clock::now();
                                 bool ran = false;
@@ -12438,7 +12499,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                     if (batch_on_fn()) {
                                         ran = true;
                                         in_prompt_read_ref = true;
+                                        if (step_pre_ev) *step_pre_ev = armed_ev;
                                         bok = step_fn();
+                                        if (step_pre_ev) *step_pre_ev = nullptr;
                                         in_prompt_read_ref = false;
                                     }
                                 }
@@ -12474,6 +12537,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(mu);
                 err.store(false, std::memory_order_release);
                 force_step = false;
+                pending_pre_ev = nullptr;
+                prev_pre_ev_valid = false;
                 yield_engaged.store(false, std::memory_order_release);
                 last_yield_ms.store(now_ms(), std::memory_order_release);
                 last_step_ms.store(now_ms(), std::memory_order_release);
@@ -12493,23 +12558,33 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 last_yield_ms.store(now_ms(), std::memory_order_release);
             }
 
-            // Hand the GPU to the decode worker for the yield: drain the prefill stream, then let windows run.
-            // `quantum_ms` is the prefill time elapsed since the last yield; the decode share buys
-            // `share * quantum_ms` of windows (one window at least, none of it when the quantum is unmeasured).
+            // Hand the GPU to the decode worker for the yield: order decode behind a prefill HIP event
+            // (eliminating the CPU cudaStreamSynchronize drain bubble) and let windows run within budget.
             void yield_point(void* cs, double quantum_ms) {
                 if (!active.load(std::memory_order_acquire)) return;
                 const double share = decode_share != nullptr ? decode_share->load(std::memory_order_acquire) : 0.0;
                 if (share <= 0.0) return;
                 yield_engaged.store(true, std::memory_order_release);
                 last_yield_ms.store(now_ms(), std::memory_order_release);
-                if (cs != nullptr) (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cs));
+                bool ev_armed = false;
+                if (cs != nullptr) {
+                    if (use_events && pre_ev != nullptr &&
+                        cudaEventRecord(pre_ev, static_cast<cudaStream_t>(cs)) == cudaSuccess) {
+                        ev_armed = true;
+                    } else {
+                        (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cs));
+                    }
+                }
                 std::unique_lock<std::mutex> lk(mu);
                 if (!active.load(std::memory_order_acquire)) return;
                 const double cur_share = decode_share != nullptr ? decode_share->load(std::memory_order_acquire) : 0.0;
                 if (cur_share <= 0.0) return;
-                const double budget_ms = quantum_ms > 0.0 ? cur_share * quantum_ms : 0.0;
+                if (ev_armed) pending_pre_ev = pre_ev;
+                double eff_quantum_ms = quantum_ms;
+                double budget_ms = eff_quantum_ms > 0.0 ? cur_share * eff_quantum_ms : 0.0;
                 const uint64_t s0 = seq.load(std::memory_order_acquire);
-                const auto t0 = Clock::now();
+                auto t0 = Clock::now();
+                double spent_base_ms = 0.0;
                 for (int w = 0; w < 16; ++w) {
                     force_step = true;
                     cv.notify_all();
@@ -12517,8 +12592,30 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         return quit || !active.load(std::memory_order_relaxed) ||
                                seq.load(std::memory_order_acquire) > s0 + (uint64_t) w;
                     });
+                    if (w == 0 && ev_armed && pending_pre_ev == nullptr &&
+                        seq.load(std::memory_order_acquire) > s0) {
+                        if (prev_pre_ev_valid && quantum_ms > 0.0) {
+                            float qf = 0.0f;
+                            if (cudaEventElapsedTime(&qf, prev_pre_ev, pre_ev) == cudaSuccess && qf > 0.0f) {
+                                eff_quantum_ms = (double) qf;
+                                budget_ms = cur_share * eff_quantum_ms;
+                            }
+                        }
+                        float w0f = 0.0f;
+                        if (dec_ev != nullptr &&
+                            cudaEventElapsedTime(&w0f, pre_ev, dec_ev) == cudaSuccess && w0f >= 0.0f) {
+                            spent_base_ms = (double) w0f;
+                            t0 = Clock::now();
+                        }
+                    }
                     if (!woke || !active.load(std::memory_order_relaxed) || budget_ms <= 0.0) break;
-                    if (std::chrono::duration<double, std::milli>(Clock::now() - t0).count() >= budget_ms) break;
+                    const double spent_ms =
+                        spent_base_ms + std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    if (spent_ms >= budget_ms) break;
+                }
+                pending_pre_ev = nullptr;
+                if (ev_armed) {
+                    stamp_prev_ev(cs);
                 }
                 last_yield_ms.store(now_ms(), std::memory_order_release);
             }
@@ -12528,20 +12625,28 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::unique_lock<std::mutex> lk(mu);
                 active.store(false, std::memory_order_release);
                 force_step = false;
+                pending_pre_ev = nullptr;
                 yield_engaged.store(false, std::memory_order_release);
                 cv.notify_all();
                 cv.wait(lk, [&] { return !running; });
             }
 
             ~OverlapWorker() {
-                if (!thr.joinable()) return;
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    quit = true;
-                    active.store(false, std::memory_order_release);
-                    cv.notify_all();
+                if (thr.joinable()) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        quit = true;
+                        active.store(false, std::memory_order_release);
+                        cv.notify_all();
+                    }
+                    thr.join();
                 }
-                thr.join();
+                if (pre_ev != nullptr || prev_pre_ev != nullptr || dec_ev != nullptr) {
+                    const strata::core::OnDevice on_dev(0);
+                    if (pre_ev != nullptr) (void) cudaEventDestroy(pre_ev);
+                    if (prev_pre_ev != nullptr) (void) cudaEventDestroy(prev_pre_ev);
+                    if (dec_ev != nullptr) (void) cudaEventDestroy(dec_ev);
+                }
             }
         } ov_worker;
         const int prefill_yield_layers = [] {
@@ -12571,6 +12676,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     const int64_t since_step = OverlapWorker::now_ms() - self->ov->last_step_ms.load(std::memory_order_acquire);
                     if (self->quantum_open && since_step >= 0 && since_step < 60) {
                         self->ov->reengage_yield();
+                        self->ov->stamp_prev_ev(cs);
                         self->quantum_t = Clock::now();
                         return;
                     }
@@ -13096,7 +13202,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         if (on) w.stop();
                     }
                 } og{ov_worker, ov};
-                if (ov) ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read);
+                if (ov) ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read,
+                                        stages.empty(), &overlap_pre_ev, &overlap_dec_ev);
                 const bool ok = [&] {
                     LayerYieldGuard ly(&ov_worker, prefill_yield_layers, prefill_yield_tokens, ov);
                     return sp.run(cur.data() + a0, b0 - a0, a0, e);
@@ -15567,7 +15674,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     }
                 } else {
                     if (overlap_active) {
-                        ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read);
+                        ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read,
+                                        stages.empty(), &overlap_pre_ev, &overlap_dec_ev);
                     }
                     ok = [&] {
                         LayerYieldGuard ly(&ov_worker, prefill_yield_layers, prefill_yield_tokens, overlap_active);
@@ -17397,7 +17505,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             };
 
             if (overlap_active) {
-                ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read);
+                ov_worker.start(batch_step, batch_on, session_decode_share, batch_mu, in_prompt_read,
+                                stages.empty(), &overlap_pre_ev, &overlap_dec_ev);
             }
 
             std::string rerr;

@@ -3677,7 +3677,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     refresh_ar();
     const bool use_npu = npu_verify_active(S);
-    if (!stage_batch(rows, S, 0, tokens, pos, err, /*gather_ple=*/false, /*capture_graphs=*/!use_npu)) return false;
+    if (!stage_batch(rows, S, 0, tokens, pos, err, /*gather_ple=*/false, /*capture_graphs=*/!use_npu)) {
+        wait_ev_ = nullptr;
+        return false;
+    }
+    const cudaEvent_t pending_wait = wait_ev_;
+    wait_ev_ = nullptr;
     if (use_npu) {
         if (ss_->ple.ready() && ple_stage()) {
             progress_at("verify batch: PLE", (int64_t) S);
@@ -3685,6 +3690,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         }
         *h_flag_ = 1;
         std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (pending_wait != nullptr) {
+            const cudaError_t we = cudaStreamWaitEvent(cs_, pending_wait, 0);
+            if (we != cudaSuccess) { err = std::string("verify batch (npu): wait event: ") + cudaGetErrorString(we); return false; }
+        }
         batch_rec_ = true;
         row_base_ = 0;
         for (int t = 0; t < S; ++t) brow_[t] = rows[t];
@@ -3721,6 +3730,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             if (ms_since(tp) > 0.5) s_batch_ple_pre = false;
             batch_ple_done_pre = true;
         }
+    }
+    if (pending_wait != nullptr) {
+        const cudaError_t we = cudaStreamWaitEvent(cs_, pending_wait, 0);
+        if (we != cudaSuccess) { err = std::string("verify: wait event: ") + cudaGetErrorString(we); return false; }
     }
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
