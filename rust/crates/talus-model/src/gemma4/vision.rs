@@ -88,6 +88,8 @@ pub struct Gemma4Vision {
     cache: HashMap<String, CacheEntry>,
     order: Vec<String>,
     cap_bytes: usize,
+    /// Row-cache hits since load (the `VROW` fourth field).
+    hits: u64,
     /// Per-request image-row cap (`TALUS_VISION_MAX_ROWS`, same name and default as
     /// the qwen encoder's): every picture's rows count, cache hits included.
     max_rows: usize,
@@ -144,6 +146,7 @@ impl Gemma4Vision {
             cache: HashMap::new(),
             order: Vec::new(),
             cap_bytes: cap_bytes.max(1),
+            hits: 0,
             max_rows: std::env::var("TALUS_VISION_MAX_ROWS")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -171,6 +174,25 @@ impl Gemma4Vision {
         // SAFETY: two doubles out; the handle is live for the engine's duration.
         unsafe { (self.last_phase)(self.handle as *const _, &mut prep, &mut tower) };
         (prep, tower)
+    }
+
+    /// `VROW <row_bytes> <row_cap> <entries> <hits> <tower_bytes> <floor_bytes>` —
+    /// the server's memory-facing surfaces read it instance-wide (the bus router
+    /// keeps no queue for it).  Floor is 0: this engine claims no pressure floor.
+    pub fn vrow_line(&self) -> String {
+        let bytes: usize = self
+            .cache
+            .values()
+            .map(|e| e.pic.n * e.pic.width * std::mem::size_of::<f32>())
+            .sum();
+        format!(
+            "VROW {} {} {} {} {} 0",
+            bytes,
+            self.cap_bytes,
+            self.cache.len(),
+            self.hits,
+            self.resident_bytes()
+        )
     }
 
     /// One GENI request's pictures: split the frame by `img_bytes`, encode each
@@ -260,6 +282,7 @@ impl Gemma4Vision {
         if let Some(e) = self.cache.remove(key) {
             self.order.retain(|k| k != key);
             self.order.push(key.to_string());
+            self.hits += 1;
             let pic = e.pic.clone();
             self.cache
                 .insert(key.to_string(), CacheEntry { pic: pic.clone() });

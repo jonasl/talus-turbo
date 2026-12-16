@@ -378,6 +378,10 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
         engine.kv_bytes()
     );
     emit!(out, "READY {ctx} stop");
+    // The tower's footprint belongs on the wire from boot, before any picture.
+    if let Some(v) = engine.vision() {
+        emit!(out, "{}", v.vrow_line());
+    }
 
     let input = Arc::new(InputQueue::new());
     input.attach();
@@ -1665,6 +1669,10 @@ pub fn serve_batched(
         engine.kv_bytes()
     );
     emit!(out, "READY {ctx} stop");
+    // The tower's footprint belongs on the wire from boot, before any picture.
+    if let Some(v) = engine.vision() {
+        emit!(out, "{}", v.vrow_line());
+    }
 
     let input = Arc::new(InputQueue::new());
     input.attach();
@@ -1864,6 +1872,10 @@ pub fn serve_batched(
             };
             match admit_vision(engine, ks, bs, img_px.as_deref(), frame, &prompt) {
                 Ok((prep, tower)) => {
+                    if let Some(v) = engine.vision() {
+                        // The cache's footprint and hit count just moved.
+                        emit!(out, "{}", v.vrow_line());
+                    }
                     if tower >= 0.0 {
                         // Always the solo copy (`-1`): the bus router claims any
                         // `VMS <slot>` head into the slot's private queue (where a
