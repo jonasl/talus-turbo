@@ -2017,6 +2017,7 @@ uint64_t tk_qwen4exp_p2_decode_attn_scratch_floats(int64_t cap, const tk_qwen4ex
 // ---- MoE
 void tk_qwen4exp_p2_route(const float* logits, int32_t* ids, float* w, int64_t t, int64_t n_expert, void* stream);
 void tk_qwen4exp_p2_swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
+void tk_qwen4exp_p2_swiglu_pair_ld(const float* g, const float* u, uint16_t* h16, int64_t n, int64_t ld16, void* stream);
 void tk_qwen4exp_p2_swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
 void tk_qwen4exp_p2_copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);
 void tk_qwen4exp_p2_gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width,

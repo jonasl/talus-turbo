@@ -2818,11 +2818,12 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
     h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
 }
 __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
-                                   int64_t n) {
+                                   int64_t n, int64_t ld16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * FF) return;
     const float a = g[i];
-    h16[i] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);
+    const int64_t dst = ld16 == FF ? i : (i / FF) * ld16 + (i % FF);
+    h16[dst] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);
 }
 __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
                                      uint16_t* __restrict__ dst, int64_t n, int64_t width) {
@@ -3415,7 +3416,7 @@ __global__ void __launch_bounds__(512) gr16_upmix_kernel(const uint16_t* __restr
                                                          const uint16_t* __restrict__ R, const float* __restrict__ rs,
                                                          const float* __restrict__ w, float* __restrict__ mixed,
                                                          uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
-                                                         int64_t T, int64_t ldh) {
+                                                         int64_t T, int64_t ldh, int64_t ldm16) {
     __shared__ __align__(16) uint16_t sB[HC * UM_D][UM_LD];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int64_t tb0 = (int64_t) blockIdx.y * UM_T * NTT + 16 * wave;
@@ -3454,7 +3455,7 @@ __global__ void __launch_bounds__(512) gr16_upmix_kernel(const uint16_t* __restr
         }
         s /= (float) HC;
         if (mixed) mixed[t * N + d] = s;
-        if (mixed16) mixed16[t * N + d] = act16(s);
+        if (mixed16) mixed16[t * ldm16 + d] = act16(s);
         if (mixed_h) mixed_h[t * ldh + d] = hf(s);
     }
     }
@@ -3472,7 +3473,7 @@ __global__ void __launch_bounds__(256, 2) gr16_upmix_64x64_kernel(const uint16_t
                                                                   float* __restrict__ mixed,
                                                                   uint16_t* __restrict__ mixed16,
                                                                   uint16_t* __restrict__ mixed_h,
-                                                                  int64_t T, int64_t ldh) {
+                                                                  int64_t T, int64_t ldh, int64_t ldm16) {
     constexpr int BMT = 64, BND = 64, BK32 = 32, LDK32 = BK32 + 8;
     union SharedBuf {
         struct {
@@ -3610,7 +3611,7 @@ __global__ void __launch_bounds__(256, 2) gr16_upmix_64x64_kernel(const uint16_t
             *reinterpret_cast<float4*>(mixed + off) = f0;
             *reinterpret_cast<float4*>(mixed + off + 4) = f1;
         }
-        if (mixed16) *reinterpret_cast<uint4*>(mixed16 + off) = pack8_act16(f0, f1);
+        if (mixed16) *reinterpret_cast<uint4*>(mixed16 + t * ldm16 + d0 + 8 * q_ld) = pack8_act16(f0, f1);
         if (mixed_h) *reinterpret_cast<uint4*>(mixed_h + t * ldh + d0 + 8 * q_ld) = pack8_hf(f0, f1);
     };
     emit_row(r_ld, t_ld0);
@@ -3763,7 +3764,7 @@ void gr16_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const f
 }
 bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
                 float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, int fmt, void* stream,
-                int64_t ldh) {
+                int64_t ldh, int64_t ldm16) {
 #if defined(__HIPCC__)
     static const bool gfx11 = [] {
         int dev = 0;
@@ -3773,6 +3774,7 @@ bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, c
     }();
     if (!gfx11 || T <= 0) return false;
     const int64_t ld_mh = ldh > 0 ? ldh : N;
+    const int64_t ld_m16 = ldm16 > 0 ? ldm16 : N;
     cudaStream_t s = (cudaStream_t) stream;
     static const bool upmix64 = [] {
         const char* v = std::getenv("STRATA_HC_UPMIX_64");
@@ -3780,8 +3782,8 @@ bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, c
     }();
     if (upmix64 && (N % 64 == 0) && (LR % 32 == 0)) {
         const dim3 g64((unsigned) (N / 64), (unsigned) ((T + 63) / 64));
-        if (fmt == 1) gr16_upmix_64x64_kernel<1><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
-        else gr16_upmix_64x64_kernel<2><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
+        if (fmt == 1) gr16_upmix_64x64_kernel<1><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh, ld_m16);
+        else gr16_upmix_64x64_kernel<2><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh, ld_m16);
         check("gr16_upmix");
         return true;
     }
@@ -3789,19 +3791,19 @@ bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, c
     const int nt = ntt == 4 ? 4 : ntt == 2 ? 2 : 1;
     const dim3 g(N / UM_D, (unsigned) ((T + nt * UM_T - 1) / (nt * UM_T)));
     if (fmt == 1) {
-        if (nt == 4) gr16_upmix_kernel<4, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
-        else if (nt == 2) gr16_upmix_kernel<2, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
-        else gr16_upmix_kernel<1, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
+        if (nt == 4) gr16_upmix_kernel<4, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh, ld_m16);
+        else if (nt == 2) gr16_upmix_kernel<2, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh, ld_m16);
+        else gr16_upmix_kernel<1, 1><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh, ld_m16);
     } else {
-        if (nt == 4) gr16_upmix_kernel<4, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
-        else if (nt == 2) gr16_upmix_kernel<2, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
-        else gr16_upmix_kernel<1, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh);
+        if (nt == 4) gr16_upmix_kernel<4, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh, ld_m16);
+        else if (nt == 2) gr16_upmix_kernel<2, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh, ld_m16);
+        else gr16_upmix_kernel<1, 2><<<g, 512, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh, ld_m16);
     }
     check("gr16_upmix");
     return true;
 #else
     (void) lo16; (void) w_up; (void) R; (void) rs; (void) w_norm; (void) mixed; (void) mixed16; (void) mixed_h;
-    (void) T; (void) fmt; (void) stream; (void) ldh;
+    (void) T; (void) fmt; (void) stream; (void) ldh; (void) ldm16;
     return false;
 #endif
 }
@@ -4071,8 +4073,9 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
     swiglu_il_kernel<<<blocks_for(n * FF), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
     check("swiglu_interleaved");
 }
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
-    swiglu_pair_kernel<<<blocks_for(n * FF), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int64_t ld16) {
+    const int64_t ld = ld16 > 0 ? ld16 : FF;
+    swiglu_pair_kernel<<<blocks_for(n * FF), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n, ld);
     check("swiglu_pair");
 }
 namespace {

@@ -2731,6 +2731,7 @@ unsafe fn run_chunks(
                 (f.gr_silu)(m.lo, m.lo16, t_n, cs, m.lo16_lo);
                 let mut upmixed = false;
                 let mut ld_mh = nn;
+                let mut ld_mbf = nn;
                 if e.hc_upmix
                     && t_n >= e.pf_switch_min_t
                     && !e.gr_unfused
@@ -2746,17 +2747,28 @@ unsafe fn run_chunks(
                     } else {
                         m.mixed
                     };
-                    if half == 0
-                        && hc16
-                        && e.pf_pad
-                        && nn % 2048 == 0
-                        && t_n >= e.pf_switch_min_t.max(64)
-                    {
-                        ld_mh = nn + ZV_PAD;
+                    let can_pad_mh = if half == 0 {
+                        true
+                    } else {
+                        let fm = host.fmts[l as usize];
+                        let native = fm.native != 0;
+                        let use_mmq = m.mmq_any != 0 && fm.mmq_layer != 0;
+                        let fused_only = m.mmq_any != 0 && fm.mmq_fo != 0;
+                        let fused_nat = (use_mmq || fused_only)
+                            && stream_all
+                            && native
+                            && fm.native_supported != 0;
+                        (use_mmq && stream_all && !native && (f.fused_enabled)() != 0) || fused_nat
+                    };
+                    if hc16 && e.pf_pad && nn % 2048 == 0 && t_n >= e.pf_switch_min_t.max(64) {
+                        if can_pad_mh {
+                            ld_mh = nn + ZV_PAD;
+                        }
+                        ld_mbf = nn + ZV_PAD;
                     }
                     upmixed = if hc16 {
-                        if ld_mh != nn {
-                            (f.gr16_upmix_ld)(
+                        if ld_mh != nn || ld_mbf != nn {
+                            (f.gr16_upmix_ld2)(
                                 m.lo16,
                                 wu.data.cast(),
                                 r16,
@@ -2768,6 +2780,7 @@ unsafe fn run_chunks(
                                 t_n,
                                 h16,
                                 ld_mh,
+                                ld_mbf,
                                 cs,
                             ) != 0
                         } else {
@@ -2801,6 +2814,7 @@ unsafe fn run_chunks(
                     };
                     if !upmixed {
                         ld_mh = nn;
+                        ld_mbf = nn;
                     }
                 }
                 if let Some(n) = npu {
@@ -2809,6 +2823,7 @@ unsafe fn run_chunks(
                     }
                 }
                 let ld_mh_arg = if ld_mh != nn { ld_mh } else { 0 };
+                let ld_mbf_arg = if ld_mbf != nn { ld_mbf } else { 0 };
                 if !upmixed {
                     c.bf16_proj(&wu, m.lo16, m.gated, t_n, || wname(l, su), 0, m.lo16_lo, 0)?;
                 }
@@ -2956,7 +2971,7 @@ unsafe fn run_chunks(
                             || wname(l, "ssm_alpha.weight"),
                             2 * hv,
                             m.mixed_bf_lo,
-                            0,
+                            ld_mbf_arg,
                         )?;
                         c.bf16_proj(
                             &wb,
@@ -2966,7 +2981,7 @@ unsafe fn run_chunks(
                             || wname(l, "ssm_beta.weight"),
                             2 * hv,
                             m.mixed_bf_lo,
-                            0,
+                            ld_mbf_arg,
                         )?;
                         (f.gdn_gates)(
                             m.ab,
@@ -3071,7 +3086,7 @@ unsafe fn run_chunks(
                             || wname(l, "ssm_alpha.weight"),
                             2 * hv,
                             m.mixed_bf_lo,
-                            0,
+                            ld_mbf_arg,
                         )?;
                         c.bf16_proj(
                             &wb,
@@ -3081,7 +3096,7 @@ unsafe fn run_chunks(
                             || wname(l, "ssm_beta.weight"),
                             2 * hv,
                             m.mixed_bf_lo,
-                            0,
+                            ld_mbf_arg,
                         )?;
                         c.pt.mark(PF_GDN_CONV, cs);
                         (f.gdn_gates)(
@@ -3377,7 +3392,7 @@ unsafe fn run_chunks(
                         || wname(l, "indexer.k_proj.weight"),
                         0,
                         m.mixed_bf_lo,
-                        0,
+                        ld_mbf_arg,
                     )?;
                     c.bf16_proj(
                         &wiq,
@@ -3387,7 +3402,7 @@ unsafe fn run_chunks(
                         || wname(l, "indexer.q_proj.weight"),
                         0,
                         m.mixed_bf_lo,
-                        0,
+                        ld_mbf_arg,
                     )?;
                     if qsa_fuse_nr() {
                         (f.rms_rope_rows)(
@@ -3931,7 +3946,7 @@ unsafe fn run_chunks(
                         || wname(l, "ffn_gate_inp.weight"),
                         0,
                         m.mixed_bf_lo,
-                        0,
+                        ld_mbf_arg,
                     )?;
                     (f.route)(m.logits, m.ids, m.w, t_n, ne, cs);
                     // the shared expert and its scalar gate
@@ -3943,7 +3958,7 @@ unsafe fn run_chunks(
                             t_n,
                             || wname(l, "ffn_gate_shexp.weight"),
                             0,
-                            0,
+                            ld_mh_arg,
                         )?;
                         c.native_proj(
                             &wsu,
@@ -3952,9 +3967,20 @@ unsafe fn run_chunks(
                             t_n,
                             || wname(l, "ffn_up_shexp.weight"),
                             0,
-                            0,
+                            ld_mh_arg,
                         )?;
-                        (f.swiglu_pair)(m.sgate, m.sup, m.sh_h, t_n, cs);
+                        let ld_sh =
+                            if e.pf_pad && wsg.ne1 % 512 == 0 && t_n >= e.pf_switch_min_t.max(64) {
+                                wsg.ne1 + ZV_PAD
+                            } else {
+                                wsg.ne1
+                            };
+                        let ld_sh_arg = if ld_sh != wsg.ne1 { ld_sh } else { 0 };
+                        if ld_sh != wsg.ne1 {
+                            (f.swiglu_pair_ld)(m.sgate, m.sup, m.sh_h, t_n, ld_sh, cs);
+                        } else {
+                            (f.swiglu_pair)(m.sgate, m.sup, m.sh_h, t_n, cs);
+                        }
                         c.native_proj(
                             &wsd,
                             m.sh_h,
@@ -3962,7 +3988,7 @@ unsafe fn run_chunks(
                             t_n,
                             || wname(l, "ffn_down_shexp.weight"),
                             0,
-                            0,
+                            ld_sh_arg,
                         )?;
                         if wgi.bf16 == 0 {
                             return Err("prefill: shared gate is not BF16".into());
@@ -3977,7 +4003,7 @@ unsafe fn run_chunks(
                             nn,
                             0,
                             0.0,
-                            0,
+                            ld_mbf_arg,
                         );
                         if !m.mixed_bf_lo.is_null() {
                             (f.gemm_bf16)(
@@ -4010,7 +4036,7 @@ unsafe fn run_chunks(
                     });
                     if npu_sh.is_some() && npu_sh_rows < t_n {
                         let t_tail = t_n - npu_sh_rows;
-                        let x_tail = m.mixed_h.add((npu_sh_rows * nn) as usize);
+                        let x_tail = m.mixed_h.add((npu_sh_rows * ld_mh) as usize);
                         c.native_proj(
                             &wsg,
                             x_tail,
@@ -4018,7 +4044,7 @@ unsafe fn run_chunks(
                             t_tail,
                             || wname(l, "ffn_gate_shexp.weight"),
                             0,
-                            0,
+                            ld_mh_arg,
                         )?;
                         c.native_proj(
                             &wsu,
@@ -4027,7 +4053,7 @@ unsafe fn run_chunks(
                             t_tail,
                             || wname(l, "ffn_up_shexp.weight"),
                             0,
-                            0,
+                            ld_mh_arg,
                         )?;
                         (f.swiglu_pair)(
                             m.sgate,
@@ -4091,6 +4117,7 @@ unsafe fn run_chunks(
                             && fm.n_embd == nn
                             && !m.host_res.is_null()
                             && !m.mixed_h.is_null()
+                            && ld_mh == nn
                             && npu.is_some_and(|n| {
                                 n.hot_moe_info
                                     .is_some_and(|hi| (hi)(&mut hot_min_rows, &mut hot_max) != 0)
@@ -4313,7 +4340,7 @@ unsafe fn run_chunks(
                             nn,
                             0,
                             0.0,
-                            0,
+                            ld_mbf_arg,
                         );
                         if !m.mixed_bf_lo.is_null() {
                             (f.gemm_bf16)(

@@ -286,7 +286,12 @@ int tk_qwen4exp_p2_gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const 
 int tk_qwen4exp_p2_gr16_upmix_ld(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* r, const float* rs,
                                  const float* w, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t t,
                                  int32_t fmt, int64_t ldh, void* stream) {
-    return pf::gr16_upmix(lo16, w_up, r, rs, w, mixed, mixed16, mixed_h, t, fmt, stream, ldh) ? 1 : 0;
+    return pf::gr16_upmix(lo16, w_up, r, rs, w, mixed, mixed16, mixed_h, t, fmt, stream, ldh, 0) ? 1 : 0;
+}
+int tk_qwen4exp_p2_gr16_upmix_ld2(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* r, const float* rs,
+                                  const float* w, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t t,
+                                  int32_t fmt, int64_t ldh, int64_t ldm16, void* stream) {
+    return pf::gr16_upmix(lo16, w_up, r, rs, w, mixed, mixed16, mixed_h, t, fmt, stream, ldh, ldm16) ? 1 : 0;
 }
 void tk_qwen4exp_p2_gr16_write_norm_rs(uint16_t* r, const float* bo, const float* inj, int64_t inj_ld,
                                        const float* w_next, float eps, float* rs, uint16_t* xn16, int64_t t,
@@ -527,6 +532,9 @@ void tk_qwen4exp_p2_route(const float* logits, int32_t* ids, float* w, int64_t t
 }
 void tk_qwen4exp_p2_swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
     pf::swiglu_pair(g, u, h16, n, stream);
+}
+void tk_qwen4exp_p2_swiglu_pair_ld(const float* g, const float* u, uint16_t* h16, int64_t n, int64_t ld16, void* stream) {
+    pf::swiglu_pair(g, u, h16, n, stream, ld16);
 }
 void tk_qwen4exp_p2_swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream) {
     pf::swiglu_interleaved(gu, h16, n, stream);

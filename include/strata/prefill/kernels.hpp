@@ -58,7 +58,7 @@ void gr16_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const f
                 uint16_t* mixed16, int64_t T, int fmt, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo);
 bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
                 float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, int fmt, void* stream,
-                int64_t ldh = 0);
+                int64_t ldh = 0, int64_t ldm16 = 0);
 void gr16_write_norm_rs(uint16_t* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                         float eps, float* rs, uint16_t* xn16, int64_t T, int fmt, void* stream, uint16_t* xn16_lo,
                         int64_t ldx);
@@ -101,8 +101,8 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
-/// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width 640)
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
+/// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width FF; ld16: row stride, 0 = FF)
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int64_t ld16 = 0);
 /// dst[i] = src[i] for n int32s, as a kernel: either side may be mapped host memory, and the copy never waits
 /// behind the copy engine's queue (the prompt path's grouping tables, while the expert stream fills it).
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);

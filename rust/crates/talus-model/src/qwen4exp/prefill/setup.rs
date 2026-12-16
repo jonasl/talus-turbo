@@ -906,7 +906,14 @@ fn moe_set_bytes(t: u64, n_expert: i64, fused: bool) -> u64 {
     a.f32(t * k * nn);
     a.f32(t * ff);
     a.f32(t * ff);
-    a.u16(t * ff);
+    a.u16(
+        t * (ff
+            + if env().pf_pad && ff.is_multiple_of(512) {
+                ZV_PAD
+            } else {
+                0
+            }),
+    );
     a.f32(t * nn);
     a.f32(t);
     if mp.any {
@@ -996,7 +1003,14 @@ fn bytes_needed_impl(c: &CarveCtx, chunk: i64, owned_pages: bool) -> u64 {
     o.f32(t * d);
     o.f32(t * hc);
     o.f32(t * nn);
-    o.u16(t * nn);
+    o.u16(
+        t * (nn
+            + if e.pf_pad && nn.is_multiple_of(2048) {
+                ZV_PAD
+            } else {
+                0
+            }),
+    );
     o.u16(
         t * (nn
             + if e.pf_pad && nn.is_multiple_of(2048) {
@@ -1108,10 +1122,17 @@ fn carve(c: &CarveCtx, t_i: i64, o: &mut Alloc) -> Carved {
     b.gated = o.f32(t * d);
     b.inj = o.f32(t * hc);
     b.mixed = o.f32(t * nn);
-    b.mixed_bf = o.u16(t * nn);
+    b.mixed_bf = o.u16(
+        t * (nn
+            + if e.pf_pad && nn.is_multiple_of(2048) {
+                ZV_PAD
+            } else {
+                0
+            }),
+    );
     b.mixed_h = o.u16(
         t * (nn
-            + if env().pf_pad && nn.is_multiple_of(2048) {
+            + if e.pf_pad && nn.is_multiple_of(2048) {
                 ZV_PAD
             } else {
                 0
@@ -1189,7 +1210,14 @@ fn carve(c: &CarveCtx, t_i: i64, o: &mut Alloc) -> Carved {
             b.dm = m.f32(t * k * nn);
             b.sgate = m.f32(t * ff);
             b.sup = m.f32(t * ff);
-            b.sh_h = m.u16(t * ff);
+            b.sh_h = m.u16(
+                t * (ff
+                    + if e.pf_pad && ff.is_multiple_of(512) {
+                        ZV_PAD
+                    } else {
+                        0
+                    }),
+            );
             b.shared = m.f32(t * nn);
             b.sg = m.f32(t);
             if mp.any {
