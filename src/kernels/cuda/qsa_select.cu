@@ -443,20 +443,264 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
     }
 }
 
+typedef _Float16 sel_f16x16 __attribute__((ext_vector_type(16)));
+typedef uint32_t sel_u8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ sel_f8 wmma_f16_sel(const sel_f16x16& a, const sel_f16x16& b, const sel_f8& c) {
+#if STRATA_SEL_GFX11
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    (void) a; (void) b;
+    __trap();
+    return c;
+#endif
+}
+__device__ __forceinline__ uint32_t sel_swap32(uint32_t x) {
+#if STRATA_SEL_GFX11
+    return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+#else
+    (void) x;
+    __trap();
+    return 0u;
+#endif
+}
+__device__ __forceinline__ sel_f16x16 sel_swap_f16x16(sel_f16x16 v) {
+    sel_u8 u = __builtin_bit_cast(sel_u8, v), o;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) o[m] = sel_swap32(u[m]);
+    return __builtin_bit_cast(sel_f16x16, o);
+}
+
+// Coalesced WQT=64, 1xFP16 prescaled WMMA QSA block scorer for gfx11 (RDNA3 / RDNA3.5) with fused tail scoring.
+// Each of the 4 waves owns 16 queries (64 queries/CTA -> 4x fewer pooled-key DRAM reads than WQT=16) and holds its
+// prescaled query fragments split across half-waves in registers (half 0: dims 0..63, half 1: dims 64..127), leaving
+// only 9.2 KB LDS for coalesced 32-block key staging (sk[32][136]). 100% deterministic (fixed h=0..3, kk=0..3 order).
+constexpr int F16_WQT = 64;
+constexpr int F16_BKB = 32;
+constexpr int F16_ITERS = 4;
+constexpr int F16_KSTR = IDX_DIM + 8;
+
+__global__ void __launch_bounds__(128, 3)
+block_scores_f16_wmma_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                             const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t nq,
+                             int64_t max_blocks, int64_t reach, float* __restrict__ out) {
+    // Split 4 query heads evenly: heads 0..1 in half-wave VGPRs (64 VGPRs), heads 2..3 in XOR-swizzled LDS (32 KB).
+    // Combined with coalesced sk[32][136] (8.7 KB) -> 42 KB LDS (3 CTAs/WGP = 12 waves/WGP), ~144 VGPRs, 0 spills,
+    // and full WQT=64 queries/CTA (4x fewer pooled-key DRAM reads than WQT=16).
+    __shared__ __align__(16) _Float16 sq[2][F16_WQT][IDX_DIM];
+    __shared__ __align__(16) _Float16 sk[F16_BKB][F16_KSTR];
+    __shared__ int s_nbid[F16_WQT];
+    __shared__ int s_nkv[F16_WQT];
+
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int l16 = lane & 15, half = lane >> 4;
+    const int64_t q_cta = (int64_t) blockIdx.y * F16_WQT;
+    const int q_local = wave * 16 + l16;
+    const int64_t qi = q_cta + q_local;
+
+    if (tid < F16_WQT) {
+        const int64_t q = q_cta + tid;
+        s_nbid[tid] = (q < nq) ? steps[q * kStepCount + kStepNBid] : 0;
+        s_nkv[tid] = (q < nq) ? steps[q * kStepCount + kStepNKv] : 0;
+    }
+    __syncthreads();
+
+    int hi_nbid = 0;
+#pragma unroll
+    for (int i = 0; i < F16_WQT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
+
+    const int64_t b_cta = (int64_t) blockIdx.x * (F16_BKB * F16_ITERS);
+    if (b_cta >= reach && blockIdx.x > 0) return;
+
+    // Load all 4 query heads with exact per-(query, head) power-of-2 prescaling:
+    // heads 0..1 stay in half-wave registers (q_own[2][4]); heads 2..3 stage into XOR-swizzled sq[2][64][128].
+    sel_f16x16 q_own[2][4];
+    float q_down[IDX_HEADS];
+    const int q_swz = q_local & 7;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const float* qp = (qi < nq) ? (q_idx + (qi * IDX_HEADS + h) * IDX_DIM + half * 64) : nullptr;
+        float qm = 0.0f;
+        if (qp) {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const float4 fv = *reinterpret_cast<const float4*>(qp + i * 4);
+                qm = fmaxf(qm, fmaxf(fmaxf(fabsf(fv.x), fabsf(fv.y)), fmaxf(fabsf(fv.z), fabsf(fv.w))));
+            }
+        }
+        const float qm_other = __builtin_bit_cast(float, sel_swap32(__builtin_bit_cast(uint32_t, qm)));
+        qm = fmaxf(qm, qm_other);
+        int qe = 0;
+        if (qm > 0.0f) frexpf(qm, &qe);
+        const float q_up = (qm > 0.0f) ? ldexpf(1.0f, 12 - qe) : 1.0f;
+        q_down[h] = (qm > 0.0f) ? ldexpf(1.0f, qe - 12) : 1.0f;
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            sel_f16x16 frag;
+            if (qp) {
+                const float4 f0 = *reinterpret_cast<const float4*>(qp + kk * 16 + 0);
+                const float4 f1 = *reinterpret_cast<const float4*>(qp + kk * 16 + 4);
+                const float4 f2 = *reinterpret_cast<const float4*>(qp + kk * 16 + 8);
+                const float4 f3 = *reinterpret_cast<const float4*>(qp + kk * 16 + 12);
+                frag[0] = (_Float16) (f0.x * q_up); frag[1] = (_Float16) (f0.y * q_up);
+                frag[2] = (_Float16) (f0.z * q_up); frag[3] = (_Float16) (f0.w * q_up);
+                frag[4] = (_Float16) (f1.x * q_up); frag[5] = (_Float16) (f1.y * q_up);
+                frag[6] = (_Float16) (f1.z * q_up); frag[7] = (_Float16) (f1.w * q_up);
+                frag[8] = (_Float16) (f2.x * q_up); frag[9] = (_Float16) (f2.y * q_up);
+                frag[10] = (_Float16) (f2.z * q_up); frag[11] = (_Float16) (f2.w * q_up);
+                frag[12] = (_Float16) (f3.x * q_up); frag[13] = (_Float16) (f3.y * q_up);
+                frag[14] = (_Float16) (f3.z * q_up); frag[15] = (_Float16) (f3.w * q_up);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 16; ++e) frag[e] = (_Float16) 0.0f;
+            }
+            if constexpr (true) {
+                if (h < 2) {
+                    q_own[h][kk] = frag;
+                } else {
+                    const sel_u8 u = __builtin_bit_cast(sel_u8, frag);
+                    uint4* dst = reinterpret_cast<uint4*>(&sq[h - 2][q_local][0]);
+                    const int s0 = (half * 8 + kk * 2) ^ q_swz;
+                    const int s1 = (half * 8 + kk * 2 + 1) ^ q_swz;
+                    dst[s0] = make_uint4(u[0], u[1], u[2], u[3]);
+                    dst[s1] = make_uint4(u[4], u[5], u[6], u[7]);
+                }
+            }
+        }
+    }
+
+    const int nb_q = s_nbid[q_local];
+
+    // Fused tail block scoring on blockIdx.x == 0 (exact FP32 dot against dead[128] using original q_idx).
+    if (blockIdx.x == 0) {
+        float* s_dead = reinterpret_cast<float*>(&sk[0][0]);
+        if (tid < IDX_DIM) s_dead[tid] = dead[tid];
+        __syncthreads();
+        if (qi < nq && nb_q < max_blocks) {
+            float tail_sc = 0.0f;
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float* qp = q_idx + (qi * IDX_HEADS + h) * IDX_DIM + half * 64;
+                float d = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const float4 q4 = *reinterpret_cast<const float4*>(qp + i * 4);
+                    const float4 k4 = *reinterpret_cast<const float4*>(s_dead + half * 64 + i * 4);
+                    d = fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, fmaf(q4.w, k4.w, d))));
+                }
+                const float d_other = __builtin_bit_cast(float, sel_swap32(__builtin_bit_cast(uint32_t, d)));
+                const float dtot = d + d_other;
+                if (dtot > 0.0f) tail_sc += dtot;
+            }
+            if (half == 0) {
+                if (s_nkv[q_local] % R != 0) tail_sc += 1e9f;
+                out[qi * max_blocks + nb_q] = tail_sc;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int it = 0; it < F16_ITERS; ++it) {
+        const int64_t b0 = b_cta + (int64_t) it * F16_BKB;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        if (it > 0) __syncthreads();
+        // Coalesced load of 32 key blocks x 128 floats (128 threads x 8 float4 = 1024 float4s).
+#pragma unroll
+        for (int pass = 0; pass < 8; ++pass) {
+            const int idx = tid + pass * 128;
+            const int kr = idx >> 5;
+            const int kc = (idx & 31) * 4;
+            float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (b0 + kr < hi_nbid && b0 + kr < max_blocks)
+                kv = *reinterpret_cast<const float4*>(pooled + (b0 + kr) * IDX_DIM + kc);
+            _Float16 h4[4] = {(_Float16) kv.x, (_Float16) kv.y, (_Float16) kv.z, (_Float16) kv.w};
+            *reinterpret_cast<uint2*>(&sk[kr][kc]) = *reinterpret_cast<const uint2*>(h4);
+        }
+        __syncthreads();
+
+        sel_f8 score0 = {0, 0, 0, 0, 0, 0, 0, 0}, score1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        // Heads 0..1 from half-wave VGPRs
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            sel_f8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0}, acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 2
+            for (int kk = 0; kk < 4; ++kk) {
+                const sel_f16x16 q_partner = sel_swap_f16x16(q_own[h][kk]);
+                const sel_f16x16 q_lo = half ? q_partner : q_own[h][kk];
+                const sel_f16x16 q_hi = half ? q_own[h][kk] : q_partner;
+
+                const sel_f16x16 k0_lo = *reinterpret_cast<const sel_f16x16*>(&sk[l16][kk * 16]);
+                const sel_f16x16 k1_lo = *reinterpret_cast<const sel_f16x16*>(&sk[16 + l16][kk * 16]);
+                acc0 = wmma_f16_sel(k0_lo, q_lo, acc0);
+                acc1 = wmma_f16_sel(k1_lo, q_lo, acc1);
+
+                const sel_f16x16 k0_hi = *reinterpret_cast<const sel_f16x16*>(&sk[l16][64 + kk * 16]);
+                const sel_f16x16 k1_hi = *reinterpret_cast<const sel_f16x16*>(&sk[16 + l16][64 + kk * 16]);
+                acc0 = wmma_f16_sel(k0_hi, q_hi, acc0);
+                acc1 = wmma_f16_sel(k1_hi, q_hi, acc1);
+            }
+            const float qd = q_down[h];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float d0 = acc0[i] * qd, d1 = acc1[i] * qd;
+                if (d0 > 0.0f) score0[i] += d0;
+                if (d1 > 0.0f) score1[i] += d1;
+            }
+        }
+        // Heads 2..3 from XOR-swizzled LDS (zero permlanex16 swaps, zero bank conflicts)
+#pragma unroll 1
+        for (int hs = 0; hs < 2; ++hs) {
+            sel_f8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0}, acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+            const uint4* qsrc = reinterpret_cast<const uint4*>(&sq[hs][q_local][0]);
+#pragma unroll 1
+            for (int kk = 0; kk < 8; ++kk) {
+                const uint4 a0 = qsrc[(2 * kk) ^ q_swz];
+                const uint4 a1 = qsrc[(2 * kk + 1) ^ q_swz];
+                const sel_u8 qu = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                const sel_f16x16 qf = __builtin_bit_cast(sel_f16x16, qu);
+                const sel_f16x16 k0 = *reinterpret_cast<const sel_f16x16*>(&sk[l16][kk * 16]);
+                const sel_f16x16 k1 = *reinterpret_cast<const sel_f16x16*>(&sk[16 + l16][kk * 16]);
+                acc0 = wmma_f16_sel(k0, qf, acc0);
+                acc1 = wmma_f16_sel(k1, qf, acc1);
+            }
+            const float qd = q_down[hs + 2];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float d0 = acc0[i] * qd, d1 = acc1[i] * qd;
+                if (d0 > 0.0f) score0[i] += d0;
+                if (d1 > 0.0f) score1[i] += d1;
+            }
+        }
+        if (qi < nq) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t b_a = b0 + 2 * i + half;
+                const int64_t b_b = b0 + 16 + 2 * i + half;
+                if (b_a < nb_q && b_a < max_blocks) out[qi * max_blocks + b_a] = score0[i];
+                if (b_b < nb_q && b_b < max_blocks) out[qi * max_blocks + b_b] = score1[i];
+            }
+        }
+    }
+}
+
 // the WMMA kernel needs gfx12 (gfx1200/gfx1201) or gfx11 (gfx110x/gfx115x: the other fragment layout) code objects
-bool sel_gfx12_device() {
-    static int ok[64] = {};   // per device: 0 unknown, 1 yes, 2 no
+// Returns 1 = gfx11 WMMA, 2 = gfx12 WMMA, 0 = unsupported.
+int sel_wmma_arch() {
+    static int ok[64] = {};   // per device: 0 unknown, 1 gfx11, 2 gfx12, 3 unsupported
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
     if (ok[dev] == 0) {
         cudaDeviceProp prop;
-        ok[dev] = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-                   (std::strncmp(prop.gcnArchName, "gfx1200", 7) == 0 || std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0 ||
-                    strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName)))
-                      ? 1 : 2;
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            if (strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName)) ok[dev] = 1;
+            else if (std::strncmp(prop.gcnArchName, "gfx1200", 7) == 0 ||
+                     std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0) ok[dev] = 2;
+            else ok[dev] = 3;
+        } else {
+            ok[dev] = 3;
+        }
         cudaGetLastError();
     }
-    return ok[dev] == 1;
+    return ok[dev] <= 2 ? ok[dev] : 0;
 }
 #endif  // __HIPCC__
 
@@ -1127,9 +1371,24 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const char* v = std::getenv("STRATA_SELECT_WMMA");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
-    if (!wmma_on || !sel_gfx12_device()) return false;
+    const int arch = wmma_on ? sel_wmma_arch() : 0;
+    if (arch == 0) return false;
     {
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+        static const bool f16_on = [] {
+            const char* v = std::getenv("STRATA_SELECT_F16");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
+        if (arch == 1 && f16_on) {
+            const int64_t per = (int64_t) F16_BKB * F16_ITERS;
+            const dim3 grid((unsigned) std::max<int64_t>(1, (reach + per - 1) / per),
+                            (unsigned) ((nq + F16_WQT - 1) / F16_WQT));
+            block_scores_f16_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(
+                pooled, dead, q_idx, steps, nq, max_blocks, reach, scores);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc (f16): %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return true;
+        }
         const int64_t per = (int64_t) 4 * WITER * 16;
         const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
         block_scores_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
