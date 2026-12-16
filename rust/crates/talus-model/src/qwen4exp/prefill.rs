@@ -1418,6 +1418,42 @@ impl<'a> Ctx<'a> {
     }
 }
 
+fn stacked_shexp_gu(
+    wsg: &TkP2Weight,
+    wsu: &TkP2Weight,
+    sgate: *mut f32,
+    sup: *mut f32,
+    t_cap: i64,
+) -> Option<TkP2Weight> {
+    if wsg.native_data.is_null()
+        || wsu.native_data.is_null()
+        || wsg.native_type != wsu.native_type
+        || wsg.ne0 != wsu.ne0
+        || wsg.ne1 != wsu.ne1
+        || wsg.ne0 <= 0
+        || wsg.ne1 <= 0
+    {
+        return None;
+    }
+    if (sup as usize) != (sgate as usize) + (t_cap * wsg.ne1) as usize * std::mem::size_of::<f32>()
+    {
+        return None;
+    }
+    let (be, bb) = super::weights::native::block_geometry(wsg.native_type as u32)?;
+    let ne0 = wsg.ne0 as u64;
+    let ne1 = wsg.ne1 as u64;
+    if !ne0.is_multiple_of(be) {
+        return None;
+    }
+    let g_bytes = (ne0 / be * bb * ne1) as usize;
+    if (wsu.native_data as usize) != (wsg.native_data as usize) + g_bytes {
+        return None;
+    }
+    let mut stacked = *wsg;
+    stacked.ne1 = wsg.ne1 * 2;
+    Some(stacked)
+}
+
 /// PLE rows for chunk `c0` (prefill.cpp's ple_gather): the n-gram rows of every token, then one batched table read
 /// (several threads on disjoint token ranges for a mapped table).  Runs on its own thread, a chunk ahead.
 #[allow(clippy::too_many_arguments)]
@@ -3985,25 +4021,8 @@ unsafe fn run_chunks(
                     )?;
                     (f.route)(m.logits, m.ids, m.w, t_n, ne, cs);
                     // the shared expert and its scalar gate
+                    let shexp_gu = stacked_shexp_gu(&wsg, &wsu, m.sgate, m.sup, m.t);
                     let shared_expert = |c: &Ctx| -> Result<(), String> {
-                        c.native_proj(
-                            &wsg,
-                            m.mixed_h,
-                            m.sgate,
-                            t_n,
-                            || wname(l, "ffn_gate_shexp.weight"),
-                            0,
-                            ld_mh_arg,
-                        )?;
-                        c.native_proj(
-                            &wsu,
-                            m.mixed_h,
-                            m.sup,
-                            t_n,
-                            || wname(l, "ffn_up_shexp.weight"),
-                            0,
-                            ld_mh_arg,
-                        )?;
                         let ld_sh =
                             if e.pf_pad && wsg.ne1 % 512 == 0 && t_n >= e.pf_switch_min_t.max(64) {
                                 wsg.ne1 + ZV_PAD
@@ -4011,10 +4030,52 @@ unsafe fn run_chunks(
                                 wsg.ne1
                             };
                         let ld_sh_arg = if ld_sh != wsg.ne1 { ld_sh } else { 0 };
-                        if ld_sh != wsg.ne1 {
-                            (f.swiglu_pair_ld)(m.sgate, m.sup, m.sh_h, t_n, ld_sh, cs);
+                        if let Some(ref w_gu) = shexp_gu {
+                            c.native_proj(
+                                w_gu,
+                                m.mixed_h,
+                                m.sgate,
+                                t_n,
+                                || wname(l, "ffn_gate_shexp.weight"),
+                                0,
+                                ld_mh_arg,
+                            )?;
+                            if ld_sh != wsg.ne1 {
+                                (f.swiglu_pair_ld)(
+                                    m.sgate,
+                                    std::ptr::null(),
+                                    m.sh_h,
+                                    t_n,
+                                    ld_sh,
+                                    cs,
+                                );
+                            } else {
+                                (f.swiglu_pair)(m.sgate, std::ptr::null(), m.sh_h, t_n, cs);
+                            }
                         } else {
-                            (f.swiglu_pair)(m.sgate, m.sup, m.sh_h, t_n, cs);
+                            c.native_proj(
+                                &wsg,
+                                m.mixed_h,
+                                m.sgate,
+                                t_n,
+                                || wname(l, "ffn_gate_shexp.weight"),
+                                0,
+                                ld_mh_arg,
+                            )?;
+                            c.native_proj(
+                                &wsu,
+                                m.mixed_h,
+                                m.sup,
+                                t_n,
+                                || wname(l, "ffn_up_shexp.weight"),
+                                0,
+                                ld_mh_arg,
+                            )?;
+                            if ld_sh != wsg.ne1 {
+                                (f.swiglu_pair_ld)(m.sgate, m.sup, m.sh_h, t_n, ld_sh, cs);
+                            } else {
+                                (f.swiglu_pair)(m.sgate, m.sup, m.sh_h, t_n, cs);
+                            }
                         }
                         c.native_proj(
                             &wsd,
@@ -4072,31 +4133,50 @@ unsafe fn run_chunks(
                     if npu_sh.is_some() && npu_sh_rows < t_n {
                         let t_tail = t_n - npu_sh_rows;
                         let x_tail = m.mixed_h.add((npu_sh_rows * ld_mh) as usize);
-                        c.native_proj(
-                            &wsg,
-                            x_tail,
-                            m.sgate,
-                            t_tail,
-                            || wname(l, "ffn_gate_shexp.weight"),
-                            0,
-                            ld_mh_arg,
-                        )?;
-                        c.native_proj(
-                            &wsu,
-                            x_tail,
-                            m.sup,
-                            t_tail,
-                            || wname(l, "ffn_up_shexp.weight"),
-                            0,
-                            ld_mh_arg,
-                        )?;
-                        (f.swiglu_pair)(
-                            m.sgate,
-                            m.sup,
-                            m.sh_h.add((npu_sh_rows * wsg.ne1) as usize),
-                            t_tail,
-                            cs,
-                        );
+                        if let Some(ref w_gu) = shexp_gu {
+                            c.native_proj(
+                                w_gu,
+                                x_tail,
+                                m.sgate,
+                                t_tail,
+                                || wname(l, "ffn_gate_shexp.weight"),
+                                0,
+                                ld_mh_arg,
+                            )?;
+                            (f.swiglu_pair)(
+                                m.sgate,
+                                std::ptr::null(),
+                                m.sh_h.add((npu_sh_rows * wsg.ne1) as usize),
+                                t_tail,
+                                cs,
+                            );
+                        } else {
+                            c.native_proj(
+                                &wsg,
+                                x_tail,
+                                m.sgate,
+                                t_tail,
+                                || wname(l, "ffn_gate_shexp.weight"),
+                                0,
+                                ld_mh_arg,
+                            )?;
+                            c.native_proj(
+                                &wsu,
+                                x_tail,
+                                m.sup,
+                                t_tail,
+                                || wname(l, "ffn_up_shexp.weight"),
+                                0,
+                                ld_mh_arg,
+                            )?;
+                            (f.swiglu_pair)(
+                                m.sgate,
+                                m.sup,
+                                m.sh_h.add((npu_sh_rows * wsg.ne1) as usize),
+                                t_tail,
+                                cs,
+                            );
+                        }
                     }
                     let defer_shared = npu_sh.is_none() && !stream_all && e.stream_ahead;
                     if npu_sh.is_none() && !defer_shared {
@@ -6009,5 +6089,39 @@ mod tests {
         assert_eq!(resolve_pf_hcdown_min(None, Some("1")), 4096);
         assert_eq!(resolve_pf_hcdown_min(Some("8192"), Some("1")), 8192);
         assert_eq!(resolve_pf_hcdown_min(Some("0"), None), 1);
+    }
+    #[test]
+    fn stacked_shexp_gu_requires_contiguous_weights_and_scratch() {
+        let base_w = 0x1000_0000usize;
+        let q8_bytes = (2048 / 32) * 34 * 512;
+        let wsg = TkP2Weight {
+            ne0: 2048,
+            ne1: 512,
+            native_type: 8,
+            native_data: base_w as *const c_void,
+            ..TkP2Weight::default()
+        };
+        let wsu = TkP2Weight {
+            native_data: (base_w + q8_bytes) as *const c_void,
+            ..wsg
+        };
+        let sgate = 0x2000_0000usize as *mut f32;
+        let sup = (0x2000_0000usize + 8192 * 512 * 4) as *mut f32;
+        let stacked = stacked_shexp_gu(&wsg, &wsu, sgate, sup, 8192).unwrap();
+        assert_eq!(stacked.ne1, 1024);
+        assert_eq!(stacked.native_data, wsg.native_data);
+
+        let wsu_gap = TkP2Weight {
+            native_data: (base_w + q8_bytes + 64) as *const c_void,
+            ..wsu
+        };
+        assert!(stacked_shexp_gu(&wsg, &wsu_gap, sgate, sup, 8192).is_none());
+        let wsu_diff_ty = TkP2Weight {
+            native_type: 12,
+            ..wsu
+        };
+        assert!(stacked_shexp_gu(&wsg, &wsu_diff_ty, sgate, sup, 8192).is_none());
+        let sup_gap = (0x2000_0000usize + 8192 * 512 * 4 + 256) as *mut f32;
+        assert!(stacked_shexp_gu(&wsg, &wsu, sgate, sup_gap, 8192).is_none());
     }
 }

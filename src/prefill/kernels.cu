@@ -2821,9 +2821,11 @@ __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __r
                                    int64_t n, int64_t ld16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * FF) return;
-    const float a = g[i];
-    const int64_t dst = ld16 == FF ? i : (i / FF) * ld16 + (i % FF);
-    h16[dst] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);
+    const int64_t r = i / FF, k = i % FF;
+    const float a = u ? g[i] : g[r * (2 * FF) + k];
+    const float b = u ? u[i] : g[r * (2 * FF) + FF + k];
+    const int64_t dst = ld16 == FF ? i : r * ld16 + k;
+    h16[dst] = hf_sat(a / (1.0f + __expf(-a)) * b);
 }
 __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
                                      uint16_t* __restrict__ dst, int64_t n, int64_t width) {

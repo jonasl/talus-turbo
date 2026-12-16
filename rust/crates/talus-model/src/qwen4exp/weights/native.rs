@@ -2,6 +2,8 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+use std::collections::HashMap;
+
 use super::*;
 
 // =====================================================================================================================
@@ -390,6 +392,7 @@ pub fn native_dense_load(
         packed: usize,
         ne0: i64,
         ne1: i64,
+        own_data: bool,
     }
     let mut owned: Vec<usize> = Vec::new();
     let mut guard = Guard(&mut owned, false);
@@ -541,6 +544,7 @@ pub fn native_dense_load(
                 packed,
                 ne0: r.ne0,
                 ne1: r.ne1,
+                own_data: true,
             });
         }
         if hc_q8 {
@@ -678,6 +682,68 @@ pub fn native_dense_load(
     if pending.is_empty() {
         return Err("native dense: no supported GDN/QSA matrices in supplied shards".into());
     }
+    // Stack each layer's ffn_gate_shexp + ffn_up_shexp contiguously ([2*FF, K]) so prefill runs
+    // one stacked GEMM without extra VRAM, while keeping individual pointers valid for decode/NPU.
+    {
+        let mut by_name: HashMap<String, usize> = HashMap::with_capacity(pending.len());
+        for (idx, item) in pending.iter().enumerate() {
+            by_name.insert(item.name.clone(), idx);
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (gi, g_item) in pending.iter().enumerate() {
+            if let Some(prefix) = g_item.name.strip_suffix(".ffn_gate_shexp.weight") {
+                let uname = format!("{prefix}.ffn_up_shexp.weight");
+                if let Some(&ui) = by_name.get(&uname) {
+                    let u_item = &pending[ui];
+                    if g_item.ty == u_item.ty
+                        && g_item.ne0 == u_item.ne0
+                        && g_item.ne1 == u_item.ne1
+                        && g_item.bytes > 0
+                        && u_item.bytes > 0
+                    {
+                        pairs.push((gi, ui));
+                    }
+                }
+            }
+        }
+        for (gi, ui) in pairs {
+            let g_bytes = pending[gi].bytes as usize;
+            let u_bytes = pending[ui].bytes as usize;
+            let g_old = pending[gi].data;
+            let u_old = pending[ui].data;
+            let comb = unsafe { dev_alloc_copy(std::ptr::null(), g_bytes + u_bytes) }
+                .map_err(|e| format!("native dense stack {}: {e}", pending[gi].name))?;
+            let ok = unsafe {
+                hip_sys::hipMemcpy(
+                    comb,
+                    g_old as *const c_void,
+                    g_bytes,
+                    hip_sys::hipMemcpyDeviceToDevice,
+                ) == hip_sys::hipSuccess
+                    && hip_sys::hipMemcpy(
+                        comb.cast::<u8>().add(g_bytes).cast(),
+                        u_old as *const c_void,
+                        u_bytes,
+                        hip_sys::hipMemcpyDeviceToDevice,
+                    ) == hip_sys::hipSuccess
+            };
+            if !ok {
+                unsafe {
+                    let _ = hip_sys::hipFree(comb);
+                }
+                return Err(format!("native dense stack copy {}", pending[gi].name));
+            }
+            guard.0.retain(|&p| p != g_old && p != u_old);
+            unsafe {
+                let _ = hip_sys::hipFree(g_old as *mut c_void);
+                let _ = hip_sys::hipFree(u_old as *mut c_void);
+            }
+            guard.0.push(comb as usize);
+            pending[gi].data = comb as usize;
+            pending[ui].data = comb as usize + g_bytes;
+            pending[ui].own_data = false;
+        }
+    }
     let sb = unsafe { (svc.native_q8_1_bytes)(max_in as c_int, 1) } as usize;
     let scratch = unsafe { dev_alloc_copy(std::ptr::null(), sb) }
         .map_err(|e| format!("native dense scratch: {e}"))?;
@@ -703,7 +769,9 @@ pub fn native_dense_load(
             packed_count += 1;
             nd.weights.push(item.packed);
         }
-        nd.weights.push(item.data);
+        if item.own_data {
+            nd.weights.push(item.data);
+        }
     }
     if packed_count > 0 {
         unsafe { (svc.note_packed_bytes)(packed_bytes) };
