@@ -3096,16 +3096,9 @@ __global__ void __launch_bounds__(256) native_gu_amd_kernel(const unsigned long 
                                                             const int32_t* __restrict__ ent_tok,
                                                             const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                             float* __restrict__ gate, float* __restrict__ up) {
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
-    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int ng = *n_groups;
     const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = 2 * (int) L.n_ff;
-    auto wrow = [&](int row) -> const uint8_t* {
-        const bool is_up = row >= L.n_ff;
-        return blob + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
-    };
     auto put = [&](int row, int e, float v) {
         const bool is_up = row >= L.n_ff;
         (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
@@ -3113,36 +3106,61 @@ __global__ void __launch_bounds__(256) native_gu_amd_kernel(const unsigned long 
     if constexpr (MODE == 1) {
         const int lane = threadIdx.x & 63, row = blockIdx.x * 4 + (threadIdx.x >> 6);
         if (row >= nrow) return;
-        const uint8_t* wr = wrow(row);
-        for (int e = e0; e < e1; ++e) {
-            const float v = row_dot64<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane);
-            if (lane == 0) put(row, e, v);
+        const bool is_up = row >= L.n_ff;
+        const size_t row_off = (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
+        for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+            const uint8_t* wr = (const uint8_t*) grp_ptr[g] + row_off;
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; ++e) {
+                const float v = row_dot64<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane);
+                if (lane == 0) put(row, e, v);
+            }
         }
     } else if constexpr (MODE == 4) {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
         const int row0 = blockIdx.x * 32 + warp;
         if (row0 >= nrow) return;
-        const uint8_t* w[4];
+        size_t roff[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) w[i] = wrow(row0 + 8 * i < nrow ? row0 + 8 * i : row0);
-        for (int e = e0; e < e1; ++e) {
-            float o[4];
-            row_dotn<TG, 4>(w, xq + (size_t) ent_tok[e] * xb, nb, lane, o);
-            if (lane == 0)
+        for (int i = 0; i < 4; ++i) {
+            const int r = row0 + 8 * i < nrow ? row0 + 8 * i : row0;
+            const bool is_up = r >= L.n_ff;
+            roff[i] = (is_up ? L.up_off : 0) + (size_t) (is_up ? r - (int) L.n_ff : r) * L.gu_row;
+        }
+        for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+            const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+            const uint8_t* w[4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) if (row0 + 8 * i < nrow) put(row0 + 8 * i, e, o[i]);
+            for (int i = 0; i < 4; ++i) w[i] = blob + roff[i];
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; ++e) {
+                float o[4];
+                row_dotn<TG, 4>(w, xq + (size_t) ent_tok[e] * xb, nb, lane, o);
+                if (lane == 0)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) if (row0 + 8 * i < nrow) put(row0 + 8 * i, e, o[i]);
+            }
         }
     } else {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
         const int row0 = blockIdx.x * 16 + warp, row1 = row0 + 8;
         if (row0 >= nrow) return;
         const bool two = row1 < nrow;
-        const uint8_t* w0 = wrow(row0);
-        const uint8_t* w1 = wrow(two ? row1 : row0);
-        for (int e = e0; e < e1; ++e) {
-            float a, b;
-            row_dot2<TG>(w0, w1, xq + (size_t) ent_tok[e] * xb, nb, lane, a, b);
-            if (lane == 0) { put(row0, e, a); if (two) put(row1, e, b); }
+        const bool u0 = row0 >= L.n_ff;
+        const size_t roff0 = (u0 ? L.up_off : 0) + (size_t) (u0 ? row0 - (int) L.n_ff : row0) * L.gu_row;
+        const int r1c = two ? row1 : row0;
+        const bool u1 = r1c >= L.n_ff;
+        const size_t roff1 = (u1 ? L.up_off : 0) + (size_t) (u1 ? r1c - (int) L.n_ff : r1c) * L.gu_row;
+        for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+            const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+            const uint8_t* w0 = blob + roff0;
+            const uint8_t* w1 = blob + roff1;
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; ++e) {
+                float a, b;
+                row_dot2<TG>(w0, w1, xq + (size_t) ent_tok[e] * xb, nb, lane, a, b);
+                if (lane == 0) { put(row0, e, a); if (two) put(row1, e, b); }
+            }
         }
     }
 }
@@ -3153,47 +3171,55 @@ __global__ void __launch_bounds__(256) native_down_amd_kernel(const unsigned lon
                                                               const int32_t* __restrict__ ent_dst,
                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                               float* __restrict__ out) {
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
-    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int ng = *n_groups;
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = (int) L.n_embd;
     if constexpr (MODE == 1) {
         const int lane = threadIdx.x & 63, r = blockIdx.x * 4 + (threadIdx.x >> 6);
         if (r >= nrow) return;
-        const uint8_t* wr = blob + L.down_off + (size_t) r * L.d_row;
-        for (int e = e0; e < e1; ++e) {
-            const float v = row_dot64<TD>(wr, hq + (size_t) e * hb, nb, lane);
-            if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = v;
+        for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+            const uint8_t* wr = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) r * L.d_row;
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; ++e) {
+                const float v = row_dot64<TD>(wr, hq + (size_t) e * hb, nb, lane);
+                if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = v;
+            }
         }
     } else if constexpr (MODE == 4) {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
         const int r0 = blockIdx.x * 32 + warp;
         if (r0 >= nrow) return;
-        const uint8_t* w[4];
+        for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+            const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+            const uint8_t* w[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) w[i] = blob + L.down_off + (size_t) (r0 + 8 * i < nrow ? r0 + 8 * i : r0) * L.d_row;
-        for (int e = e0; e < e1; ++e) {
-            float o[4];
-            row_dotn<TD, 4>(w, hq + (size_t) e * hb, nb, lane, o);
-            if (lane == 0)
+            for (int i = 0; i < 4; ++i) w[i] = blob + L.down_off + (size_t) (r0 + 8 * i < nrow ? r0 + 8 * i : r0) * L.d_row;
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; ++e) {
+                float o[4];
+                row_dotn<TD, 4>(w, hq + (size_t) e * hb, nb, lane, o);
+                if (lane == 0)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) if (r0 + 8 * i < nrow) out[(size_t) ent_dst[e] * L.n_embd + r0 + 8 * i] = o[i];
+                    for (int i = 0; i < 4; ++i) if (r0 + 8 * i < nrow) out[(size_t) ent_dst[e] * L.n_embd + r0 + 8 * i] = o[i];
+            }
         }
     } else {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
         const int r0 = blockIdx.x * 16 + warp, r1 = r0 + 8;
         if (r0 >= nrow) return;
         const bool two = r1 < nrow;
-        const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
-        const uint8_t* w1 = blob + L.down_off + (size_t) (two ? r1 : r0) * L.d_row;
-        for (int e = e0; e < e1; ++e) {
-            float a, b;
-            row_dot2<TD>(w0, w1, hq + (size_t) e * hb, nb, lane, a, b);
-            if (lane == 0) {
-                out[(size_t) ent_dst[e] * L.n_embd + r0] = a;
-                if (two) out[(size_t) ent_dst[e] * L.n_embd + r1] = b;
+        for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+            const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+            const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
+            const uint8_t* w1 = blob + L.down_off + (size_t) (two ? r1 : r0) * L.d_row;
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; ++e) {
+                float a, b;
+                row_dot2<TD>(w0, w1, hq + (size_t) e * hb, nb, lane, a, b);
+                if (lane == 0) {
+                    out[(size_t) ent_dst[e] * L.n_embd + r0] = a;
+                    if (two) out[(size_t) ent_dst[e] * L.n_embd + r1] = b;
+                }
             }
         }
     }
@@ -3403,23 +3429,23 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
     using F = Fmt<TG>;
     __shared__ GT sgrid[GridOf<TG>::N];
     extern __shared__ int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;       // uniform over the block
+    const int ng = *n_groups;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const GT* gsrc = GridOf<TG>::src();
     for (int i = tid; i < GridOf<TG>::N; i += 256) sgrid[i] = gsrc[i];
-    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = 2 * (int) L.n_ff;
     const block_q8_1* sx = (const block_q8_1*) sx_raw;
-    auto wrow = [&](int row) -> const uint8_t* {
-        const bool is_up = row >= L.n_ff;
-        return blob + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
-    };
     auto put = [&](int row, int e, float v) {
         const bool is_up = row >= L.n_ff;
         (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
+    };
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    auto wrow = [&](int row) -> const uint8_t* {
+        const bool is_up = row >= L.n_ff;
+        return blob + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
     };
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
@@ -3482,6 +3508,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
                 if (lane == 0) { put(row0, c0 + j, s0); if (two) put(row1, c0 + j, s1); }
             }
         }
+    }
     }
 }
 
@@ -3646,14 +3673,14 @@ __global__ void __launch_bounds__(256) native_down_lds_split_kernel(const unsign
     using F = Fmt<TD>;
     using S = SplitLds<TD>;
     extern __shared__ int sh_raw[];
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
+    const int ng = *n_groups;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const int nb = (int) (L.n_ff / F::qk), hb = (int) (L.n_ff / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = (int) L.n_embd;
     const block_q8_1* sh = (const block_q8_1*) sh_raw;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
@@ -3701,6 +3728,7 @@ __global__ void __launch_bounds__(256) native_down_lds_split_kernel(const unsign
             }
         }
     }
+    }
 }
 
 // Multi-token LDS-staged fused gate/up + SwiGLU + q8_1 kernel with single weight load per row (Q4_0 / Q4_K).
@@ -3715,14 +3743,14 @@ __global__ void __launch_bounds__(256) native_gu_fused_split_kernel(const unsign
     using S = SplitLds<TG>;
     __shared__ float res[LDS_NT][64];
     extern __shared__ int sx_raw[];
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
+    const int ng = *n_groups;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int r0 = blockIdx.x * 32;
     const block_q8_1* sx = (const block_q8_1*) sx_raw;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     auto wrow = [&](int i) -> const uint8_t* {
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
@@ -3784,6 +3812,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_split_kernel(const unsign
             if (lane == 0) dst->ds = __halves2half2(__float2half(d), __float2half(sum));
         }
     }
+    }
 }
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
@@ -3797,14 +3826,14 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
                                                               float* __restrict__ out) {
     using F = Fmt<TD>;
     extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
+    const int ng = *n_groups;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const int nb = (int) (L.n_ff / F::qk), hb = (int) (L.n_ff / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = (int) L.n_embd;
     const block_q8_1* sh = (const block_q8_1*) sh_raw;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
@@ -3852,6 +3881,7 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
             }
         }
     }
+    }
 }
 
 // ---- 8: mode 7's gate/up with SwiGLU and the q8_1 quantization in the epilogue.  A block takes h rows
@@ -3870,16 +3900,16 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
     __shared__ GT sgrid[GridOf<TG>::N];
     __shared__ float res[LDS_NT][64];
     extern __shared__ int sx_raw[];
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
+    const int ng = *n_groups;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const GT* gsrc = GridOf<TG>::src();
     for (int i = tid; i < GridOf<TG>::N; i += 256) sgrid[i] = gsrc[i];
-    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int r0 = blockIdx.x * 32;
     const block_q8_1* sx = (const block_q8_1*) sx_raw;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
     auto wrow = [&](int i) -> const uint8_t* {   // i < 32: gate row r0 + i, else up row r0 + i - 32
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
@@ -3940,6 +3970,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
             y->qs[lane] = q;
             if (lane == 0) y->ds = q8_1_ds(d, sum);
         }
+    }
     }
 }
 
@@ -4077,7 +4108,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int gu_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_embd == 2560 && gu_split(L.gu_type)) ? 16 : GU_ROWS;
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
-#if defined(STRATA_HIP_GFX906)
+#if defined(STRATA_HIP_GFX906) || defined(__HIPCC__)
     const int em0 = exp_mode();
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
@@ -4096,7 +4127,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                 (L.gu_type == 2 || L.gu_type == 12 || L.gu_type == 13);
     const bool fused_gu = fused_gu_iq || fused_gu_split;
     if (fused_gu && g_exp_phase != 2) {
-        const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
+        const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) gy);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         if (fused_gu_split) {
             if (L.gu_type == 12) native_gu_fused_split_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
@@ -4119,7 +4150,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #if STRATA_EXP_LAYOUTS
     const bool lds_gu = (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
-        const dim3 gl((unsigned) ((2 * L.n_ff + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
+        const dim3 gl((unsigned) ((2 * L.n_ff + LDS_RB - 1) / LDS_RB), (unsigned) gy);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         switch (L.gu_type) {
             case 16: if (em0 >= 7) native_gu_lds_kernel<16, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<16, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<16, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
@@ -4131,7 +4162,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         }
     } else {
     const int em = em0 >= 5 ? kExpFallback : em0;
-    const dim3 ggu_amd((unsigned) ((2 * L.n_ff + (em == 1 ? 3 : em == 4 ? 31 : 15)) / (em == 1 ? 4 : em == 4 ? 32 : 16)), (unsigned) cap_groups);
+    const dim3 ggu_amd((unsigned) ((2 * L.n_ff + (em == 1 ? 3 : em == 4 ? 31 : 15)) / (em == 1 ? 4 : em == 4 ? 32 : 16)), (unsigned) gy);
 #define STRATA_GU_AMD(T) \
     case T: if (em == 1) native_gu_amd_kernel<T, 1><<<ggu_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
             else if (em == 4) native_gu_amd_kernel<T, 4><<<ggu_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
@@ -4184,7 +4215,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool down_lds_split = lds_split_on && (em0 == 7 || em0 == 8) &&
                                 (L.d_type == 12 || L.d_type == 13 || L.d_type == 14 || L.d_type == 2);
     if (down_lds_split) {
-        const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
+        const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) gy);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         if (L.d_type == 12) native_down_lds_split_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else if (L.d_type == 13) native_down_lds_split_kernel<13><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -4196,7 +4227,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool down_lds = (em0 == 7 || em0 == 8) &&
                           (L.d_type == 42 || (L.d_type == 20 && !exp_gfx1151()));
     if (down_lds) {
-        const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
+        const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) gy);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         if (L.d_type == 20) native_down_lds_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_lds_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -4204,7 +4235,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
     const int em = em0 >= 5 ? kExpFallback : em0;
-    const dim3 gd_amd((unsigned) ((L.n_embd + (em == 1 ? 3 : em == 4 ? 31 : 15)) / (em == 1 ? 4 : em == 4 ? 32 : 16)), (unsigned) cap_groups);
+    const dim3 gd_amd((unsigned) ((L.n_embd + (em == 1 ? 3 : em == 4 ? 31 : 15)) / (em == 1 ? 4 : em == 4 ? 32 : 16)), (unsigned) gy);
 #define STRATA_D_AMD(T) \
     case T: if (em == 1) native_down_amd_kernel<T, 1><<<gd_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
             else if (em == 4) native_down_amd_kernel<T, 4><<<gd_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
