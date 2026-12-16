@@ -692,8 +692,13 @@ const STEP_POS: usize = 0;
 const STEP_NBID: usize = 2;
 const KQ8_0: i32 = 8; // GGML_TYPE_Q8_0
 
-#[derive(Clone, Copy)]
 struct SendPtr<T>(*mut T);
+impl<T> Clone for SendPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SendPtr<T> {}
 unsafe impl<T> Send for SendPtr<T> {}
 unsafe impl<T> Sync for SendPtr<T> {}
 impl<T> SendPtr<T> {
@@ -824,6 +829,120 @@ impl Drop for PfTimer {
 // ============================================================================================ per-object host state
 
 /// The host side of one C++ Prefill object's prompt path: the routing scratch and the weights resolved once.
+struct PleSubTask {
+    f: P2Ffi,
+    table: SendPtr<c_void>,
+    direct: bool,
+    tok: SendPtr<i64>,
+    prev0: [i32; 2],
+    c0: i64,
+    rows: SendPtr<u32>,
+    emb_h: SendPtr<f32>,
+    pnh: i64,
+    nge: i64,
+    a: i64,
+    b: i64,
+}
+
+struct PleSubWorkerInner {
+    quit: bool,
+    task: Option<PleSubTask>,
+    busy: bool,
+    done: Option<Result<(), String>>,
+}
+
+struct PleSubWorkerState {
+    mu: Mutex<PleSubWorkerInner>,
+    cv: Condvar,
+}
+
+struct PleSubWorker {
+    st: Arc<PleSubWorkerState>,
+    thr: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PleSubWorker {
+    fn new(pin_thread: unsafe extern "C" fn()) -> Self {
+        let st = Arc::new(PleSubWorkerState {
+            mu: Mutex::new(PleSubWorkerInner {
+                quit: false,
+                task: None,
+                busy: false,
+                done: None,
+            }),
+            cv: Condvar::new(),
+        });
+        let st2 = st.clone();
+        let thr = std::thread::spawn(move || {
+            unsafe { pin_thread() };
+            let mut g = st2.mu.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                while !g.quit && g.task.is_none() {
+                    g = st2.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                if g.quit {
+                    break;
+                }
+                let task = g.task.take().unwrap();
+                drop(g);
+                let res = ple_gather_slice(
+                    task.f,
+                    task.table,
+                    task.direct,
+                    task.tok,
+                    task.prev0,
+                    task.c0,
+                    task.rows,
+                    task.emb_h,
+                    task.pnh,
+                    task.nge,
+                    task.a,
+                    task.b,
+                );
+                g = st2.mu.lock().unwrap_or_else(|e| e.into_inner());
+                g.done = Some(res);
+                g.busy = false;
+                st2.cv.notify_all();
+            }
+        });
+        Self { st, thr: Some(thr) }
+    }
+
+    fn submit(&self, task: PleSubTask) {
+        let mut g = self.st.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while g.busy {
+            g = self.st.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.done = None;
+        g.task = Some(task);
+        g.busy = true;
+        self.st.cv.notify_all();
+    }
+
+    fn wait(&self) -> Result<(), String> {
+        let mut g = self.st.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while g.busy {
+            g = self.st.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.done
+            .take()
+            .unwrap_or_else(|| Err("prefill: PLE sub-worker produced no result".into()))
+    }
+}
+
+impl Drop for PleSubWorker {
+    fn drop(&mut self) {
+        {
+            let mut g = self.st.mu.lock().unwrap_or_else(|e| e.into_inner());
+            g.quit = true;
+            self.st.cv.notify_all();
+        }
+        if let Some(t) = self.thr.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 struct PleJob {
     f: P2Ffi,
     table: SendPtr<c_void>,
@@ -871,6 +990,7 @@ impl PleWorker {
         let st2 = st.clone();
         let thr = std::thread::spawn(move || {
             unsafe { pin_thread() };
+            let mut sub_pool: Vec<PleSubWorker> = Vec::new();
             let mut g = st2.mu.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 while !g.quit && g.job.is_none() {
@@ -895,6 +1015,7 @@ impl PleWorker {
                     job.emb_h,
                     job.pnh,
                     job.nge,
+                    &mut sub_pool,
                 );
                 g = st2.mu.lock().unwrap_or_else(|e| e.into_inner());
                 g.done = Some(res);
@@ -1454,6 +1575,87 @@ fn stacked_shexp_gu(
     Some(stacked)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn ple_hash_range(
+    tokens: SendPtr<i64>,
+    prev0: [i32; 2],
+    c0: i64,
+    rows: SendPtr<u32>,
+    ple_n_heads: i64,
+    a: i64,
+    b: i64,
+) {
+    let at = |i: i64| -> i32 {
+        if i < 2 {
+            prev0[i as usize]
+        } else {
+            unsafe { *tokens.get().add((i - 2) as usize) as i32 }
+        }
+    };
+    let mut pv = [at(c0 + a), at(c0 + a + 1)];
+    for t in a..b {
+        let tok = unsafe { *tokens.get().add((c0 + t) as usize) as i32 };
+        // SAFETY: `rows` holds t_n * ple_n_heads (16) rows; each thread owns disjoint slices.
+        let out = unsafe {
+            std::slice::from_raw_parts_mut(rows.get().add((t * ple_n_heads) as usize), 16)
+        };
+        super::weights::ngram_rows_one(tok, pv, out);
+        pv[0] = pv[1];
+        pv[1] = tok;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ple_gather_batch_range(
+    f: P2Ffi,
+    table: SendPtr<c_void>,
+    rows: SendPtr<u32>,
+    emb_host: SendPtr<f32>,
+    ple_n_heads: i64,
+    ng_n_embd: i64,
+    a: i64,
+    b: i64,
+) -> Result<(), String> {
+    let mut eb = [0 as c_char; 512];
+    let ok = unsafe {
+        (f.ple_gather_batch)(
+            table.get(),
+            rows.get().add((a * ple_n_heads) as usize),
+            (b - a) as u64,
+            emb_host.get().add((a * ng_n_embd) as usize),
+            eb.as_mut_ptr(),
+            eb.len(),
+        )
+    };
+    if ok == 0 {
+        return Err(unsafe { CStr::from_ptr(eb.as_ptr()).to_string_lossy().into_owned() });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ple_gather_slice(
+    f: P2Ffi,
+    table: SendPtr<c_void>,
+    direct: bool,
+    tokens: SendPtr<i64>,
+    prev0: [i32; 2],
+    c0: i64,
+    rows: SendPtr<u32>,
+    emb_host: SendPtr<f32>,
+    ple_n_heads: i64,
+    ng_n_embd: i64,
+    a: i64,
+    b: i64,
+) -> Result<(), String> {
+    ple_hash_range(tokens, prev0, c0, rows, ple_n_heads, a, b);
+    if !direct {
+        ple_gather_batch_range(f, table, rows, emb_host, ple_n_heads, ng_n_embd, a, b)
+    } else {
+        Ok(())
+    }
+}
+
 /// PLE rows for chunk `c0` (prefill.cpp's ple_gather): the n-gram rows of every token, then one batched table read
 /// (several threads on disjoint token ranges for a mapped table).  Runs on its own thread, a chunk ahead.
 #[allow(clippy::too_many_arguments)]
@@ -1471,80 +1673,64 @@ fn ple_gather(
     emb_host: SendPtr<f32>,
     ple_n_heads: i64,
     ng_n_embd: i64,
+    sub_pool: &mut Vec<PleSubWorker>,
 ) -> Result<(), String> {
     let t_n = chunk.min(n - c0);
-    let at = |i: i64| -> i32 {
-        if i < 2 {
-            prev0[i as usize]
-        } else {
-            unsafe { *tokens.get().add((i - 2) as usize) as i32 }
-        }
-    };
-    let hash_range = |a: i64, b: i64| {
-        let mut pv = [at(c0 + a), at(c0 + a + 1)];
-        for t in a..b {
-            let tok = unsafe { *tokens.get().add((c0 + t) as usize) as i32 };
-            // SAFETY: `rows` holds t_n * ple_n_heads (16) rows; each thread owns disjoint slices.
-            let out = unsafe {
-                std::slice::from_raw_parts_mut(rows.get().add((t * ple_n_heads) as usize), 16)
-            };
-            super::weights::ngram_rows_one(tok, pv, out);
-            pv[0] = pv[1];
-            pv[1] = tok;
-        }
-    };
-    let gather = |a: i64, b: i64| -> Result<(), String> {
-        let mut eb = [0 as c_char; 512];
-        let ok = unsafe {
-            (f.ple_gather_batch)(
-                table.get(),
-                rows.get().add((a * ple_n_heads) as usize),
-                (b - a) as u64,
-                emb_host.get().add((a * ng_n_embd) as usize),
-                eb.as_mut_ptr(),
-                eb.len(),
-            )
-        };
-        if ok == 0 {
-            return Err(unsafe { CStr::from_ptr(eb.as_ptr()).to_string_lossy().into_owned() });
-        }
-        Ok(())
-    };
     if threads > 1 && t_n >= 512 {
         let nth = threads.min(t_n / 256);
-        let results: Vec<Result<(), String>> = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..nth)
-                .map(|k| {
-                    let (a, b) = (t_n * k / nth, t_n * (k + 1) / nth);
-                    let hr = &hash_range;
-                    let g = &gather;
-                    sc.spawn(move || {
-                        hr(a, b);
-                        if !direct {
-                            g(a, b)
-                        } else {
-                            Ok(())
-                        }
-                    })
-                })
-                .collect();
-            hs.into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err("prefill: PLE gather thread panicked".into()))
-                })
-                .collect()
-        });
-        for r in results {
-            r?;
+        let need_workers = (nth - 1).max(0) as usize;
+        while sub_pool.len() < need_workers {
+            sub_pool.push(PleSubWorker::new(f.pin_thread));
+        }
+        for k in 1..nth {
+            let (a, b) = (t_n * k / nth, t_n * (k + 1) / nth);
+            sub_pool[(k - 1) as usize].submit(PleSubTask {
+                f,
+                table,
+                direct,
+                tok: tokens,
+                prev0,
+                c0,
+                rows,
+                emb_h: emb_host,
+                pnh: ple_n_heads,
+                nge: ng_n_embd,
+                a,
+                b,
+            });
+        }
+        let mut first_err: Option<String> = ple_gather_slice(
+            f,
+            table,
+            direct,
+            tokens,
+            prev0,
+            c0,
+            rows,
+            emb_host,
+            ple_n_heads,
+            ng_n_embd,
+            0,
+            t_n / nth,
+        )
+        .err();
+        for w in &sub_pool[..need_workers] {
+            if let Err(e) = w.wait() {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         if !direct {
             return Ok(());
         }
     } else {
-        hash_range(0, t_n);
+        ple_hash_range(tokens, prev0, c0, rows, ple_n_heads, 0, t_n);
     }
-    gather(0, t_n)
+    ple_gather_batch_range(f, table, rows, emb_host, ple_n_heads, ng_n_embd, 0, t_n)
 }
 
 /// D3b-1: the picture-row entries (optional symbols; a library without them keeps declining picture rows).
@@ -6090,6 +6276,7 @@ mod tests {
         assert_eq!(resolve_pf_hcdown_min(Some("8192"), Some("1")), 8192);
         assert_eq!(resolve_pf_hcdown_min(Some("0"), None), 1);
     }
+
     #[test]
     fn stacked_shexp_gu_requires_contiguous_weights_and_scratch() {
         let base_w = 0x1000_0000usize;
