@@ -1841,12 +1841,13 @@ pub fn serve_batched(
             match admit_vision(engine, ks, bs, img_px.as_deref(), frame, &prompt) {
                 Ok((prep, tower)) => {
                     if tower >= 0.0 {
-                        let slot = if cmd == "BGENI" && slot_arg < n_slots {
-                            slot_arg.to_string()
-                        } else {
-                            "-1".into() // the solo leg's copy (prod convention)
-                        };
-                        emit!(out, "VMS {slot} {:.1} {:.1}", prep + tower, prep);
+                        // Always the solo copy (`-1`): the bus router claims any
+                        // `VMS <slot>` head into the slot's private queue (where a
+                        // BGENI leg's ctl reader never sees it and the router's own
+                        // prefill/decode telemetry would misfire), while `-1` fails
+                        // the usize parse and lands on the ctl queue admit_with_imgs
+                        // reads.  The batch parser sums what arrives, slot value or not.
+                        emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
                     }
                 }
                 Err(e) => {
