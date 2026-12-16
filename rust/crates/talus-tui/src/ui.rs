@@ -250,6 +250,18 @@ fn push_part(parts: &mut Vec<String>, label: &str, v: Option<u64>) {
     }
 }
 
+/// Right-pad `s` with spaces to `w` terminal columns. Rust's `{:>n}` pads by
+/// char count, which misaligns any double-width glyph (🚀 counts as one char
+/// but paints two cells) - this measures the painted width instead.
+fn pad_display_right(s: &str, w: usize) -> String {
+    let dw = unicode_width::UnicodeWidthStr::width(s);
+    if dw >= w {
+        s.to_string()
+    } else {
+        format!("{}{s}", " ".repeat(w - dw))
+    }
+}
+
 /// Wrap the footprint reading to full labels within `width` columns, breaking at
 /// spaces only - one line when it fits. A word wider than the run keeps a line of
 /// its own (the Paragraph clips it); nothing is abbreviated to make room.
@@ -1042,7 +1054,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         // reuse covers its whole prompt never fed a fresh token to the gauge -
         // 🚀 stands where its rate would be, as in the web pane (app.js).
         let p_num = if slot.prefill_cached {
-            format!("{:>6}", "🚀")
+            pad_display_right("🚀", 6)
         } else {
             slot.prompt_tps
                 .map(|v| format!("{v:>6.0}"))
@@ -1892,6 +1904,29 @@ mod memory_bar_tests {
     fn face_contains_fill_char(content: &str) -> bool {
         let c = content.chars().next().unwrap();
         "62.5 GiB free of 125 GiB   (keep at least 8 GiB free)".contains(c)
+    }
+}
+
+#[cfg(test)]
+mod pad_display_tests {
+    use super::*;
+
+    /// The stats line's fixed-width fields must paint the same number of
+    /// terminal columns whether the value is a dash, a number, or the 🚀 -
+    /// Rust's `{:>n}` counts chars, and 🚀 paints two cells per char-count one,
+    /// which dragged every unit label after it off its column.
+    #[test]
+    fn double_width_values_pad_to_the_same_columns() {
+        assert_eq!(pad_display_right("🚀", 6).chars().count(), 5);
+        for s in ["🚀", "     -", " 26111", "74.4 t"] {
+            assert_eq!(
+                unicode_width::UnicodeWidthStr::width(pad_display_right(s, 6).as_str()),
+                6,
+                "field width drifted for {s:?}"
+            );
+        }
+        // Already at or over the width: never truncated, never shrunk.
+        assert_eq!(pad_display_right("1234567", 6), "1234567");
     }
 }
 
