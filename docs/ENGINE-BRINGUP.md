@@ -3852,3 +3852,18 @@ router's telemetry state machine misfires on the line), so the engine emits the
    interleaved A/B (base 3072/3066 vs ring 3066/2515 srv pp tok/s — contention
    noise). The gap needs a quiet-window stage profile before any kernel work;
    do not retry the ring knob blind.
+
+**Footprint line tie-in (2026-12-16).** The prod checkout's local `main` carries
+unpushed work the running TUI already renders against: the Footprint line
+(`db326b8`, `2b8f156`, `44f76e7`) — per-instance memory summary + category
+buckets off `INFO footprint_mib=`/MEM/POOL/VROW. None of it is on origin yet
+(`prod-local` = 15 commits ahead), so a rebase onto main brought nothing; the
+three commits are cherry-picked here verbatim (`5d4a6d8`, `879e75f`, `95297d3`)
+and will dedup by patch-id when prod pushes. Gemma4 tie-in: INFO now reports
+`kv_pool_mib=` (`b7cd8d1`), naming the ~17 GiB resident session-KV bucket that
+previously sank into `other`. Live `/v1/talus/status`: footprint total 31.5 GB
+= engine (measured MemAvailable drop) + server RSS; buckets kv 16.8 GiB, tower
+1.2 GB, rest `other` (weights are untracked by the Rust loader). Also vendored
+`spec_prob_test.cpp` (`d845586`, from the `upstream` branch) — ci.sh now passes
+end to end for the first time on this branch. Kernel `.so` rebuild for the
+cherry-picked src/ hunks is queued (qwen-path only; gemma4 runtime unaffected).
