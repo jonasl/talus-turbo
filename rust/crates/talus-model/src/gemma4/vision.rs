@@ -88,6 +88,9 @@ pub struct Gemma4Vision {
     cache: HashMap<String, CacheEntry>,
     order: Vec<String>,
     cap_bytes: usize,
+    /// Per-request image-row cap (`TALUS_VISION_MAX_ROWS`, same name and default as
+    /// the qwen encoder's): every picture's rows count, cache hits included.
+    max_rows: usize,
 }
 
 impl Drop for Gemma4Vision {
@@ -141,6 +144,11 @@ impl Gemma4Vision {
             cache: HashMap::new(),
             order: Vec::new(),
             cap_bytes: cap_bytes.max(1),
+            max_rows: std::env::var("TALUS_VISION_MAX_ROWS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(16384),
         })
     }
 
@@ -226,6 +234,18 @@ impl Gemma4Vision {
             off += len as usize;
             let pic = self.encode_one(key, bytes, px[i])?;
             out.push(pic);
+        }
+        let total: usize = out.iter().map(|p| p.n).sum();
+        if total > self.max_rows {
+            return Err(format!(
+                "the pictures need {total} rows; this engine takes at most {} per \
+                 request (every picture counts, cached ones included) - retrying the same \
+                 pictures cannot succeed: send fewer or smaller pictures, start a fresh \
+                 conversation so older pictures stop riding along, or raise the cap \
+                 (\"max_rows\" in talus-server's vision config, or TALUS_VISION_MAX_ROWS \
+                 in the engine's environment)",
+                self.max_rows
+            ));
         }
         Ok(out)
     }
