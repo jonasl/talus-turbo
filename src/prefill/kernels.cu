@@ -3035,6 +3035,62 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
         o[tid] = sv[tid];
     }
 }
+template <bool TAB, int DIM>
+__global__ void __launch_bounds__(256) rms_rope_rows_warp_kernel(const float* in, int64_t in_ts, int64_t in_hs,
+                                                                 float* out, int64_t out_ts,
+                                                                 const float* __restrict__ w, int64_t total_rows,
+                                                                 int64_t heads, float eps, int64_t pos0,
+                                                                 float theta_scale, float freq_scale, float corr_low,
+                                                                 float corr_high, float ext_factor, float mscale,
+                                                                 const int32_t* __restrict__ mtab,
+                                                                 strata::kernels::RopeTab rt) {
+    static_assert(DIM == 128 || DIM == 256, "rms_rope_rows_warp_kernel supports dim 128 or 256");
+    constexpr int K_ELEMS = DIM / 32;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int64_t row = (int64_t) blockIdx.x * 8 + wave;
+    if (row >= total_rows) return;
+    const int64_t t = row / heads, h = row % heads;
+    const float* src = in + t * in_ts + h * in_hs;
+    float* dst = out + t * out_ts + h * DIM;
+    float v[K_ELEMS], ws[K_ELEMS];
+#pragma unroll
+    for (int k = 0; k < K_ELEMS; ++k) {
+        v[k] = src[k * 32 + lane];
+        float sq = v[k] * v[k];
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("" : "+v"(sq));
+#endif
+        ws[k] = warp_sum(sq);
+    }
+    // Exact binary-tree reduction order of block_sum(ss, sh) for blockDim.x == 256 (8 warps).
+    float tot;
+    if constexpr (K_ELEMS == 8) {
+        const float a0 = __fadd_rn(ws[0], ws[4]), a1 = __fadd_rn(ws[1], ws[5]);
+        const float a2 = __fadd_rn(ws[2], ws[6]), a3 = __fadd_rn(ws[3], ws[7]);
+        tot = __fadd_rn(__fadd_rn(a0, a2), __fadd_rn(a1, a3));
+    } else {
+        tot = __fadd_rn(__fadd_rn(ws[0], ws[2]), __fadd_rn(ws[1], ws[3]));
+    }
+    const float sc = rsqrtf(tot / (float) DIM + eps);
+#pragma unroll
+    for (int k = 0; k < K_ELEMS; ++k) v[k] = sc * v[k] * w[k * 32 + lane];
+    float a = v[0], b = v[1];
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(a), "+v"(b));
+#endif
+    float c, s;
+    if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), lane), lane, c,
+                                              s))) {
+        const float theta_extrap =
+            (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), lane) * powf(theta_scale, (float) lane);
+        strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, lane, c,
+                                           s);
+    }
+    dst[lane] = a * c - b * s;
+    dst[lane + 32] = a * s + b * c;
+#pragma unroll
+    for (int k = 2; k < K_ELEMS; ++k) dst[k * 32 + lane] = v[k];
+}
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -3048,51 +3104,59 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
     o16[CompiledQsaQueryRows::output_offset(i, ld16)] = hf(a[i] * (1.0f / (1.0f + expf(-gate))));
 }
 
-// one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
-// resident (table >= 0), and the host copy and the prompt path's staging pool (both identity layout) when given.
-__global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
-                                 const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
-                                 uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-                                 strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage) {
+// One 256-thread block (8 waves) per token: wave (kvh, g) processes both K and V for 64 dims
+// with coalesced float2 loads and warp-shuffle max reduction (zero LDS, zero barriers, 16x fewer CTAs).
+__global__ void __launch_bounds__(256)
+kv_append_warp_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
+                      const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool,
+                      int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
+                      strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage) {
     const int64_t t = blockIdx.x;
-    const int kvh = blockIdx.y, g = blockIdx.z >> 1;
-    const bool is_v = (blockIdx.z & 1) != 0;
-    const int d = g * 64 + threadIdx.x;
-    const float x = (is_v ? V : K)[t * 512 + kvh * 256 + d];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kvh = wave >> 2, g = wave & 3;
+    const int d0 = g * 64 + 2 * lane;
     const int64_t pos = pos0 + t;
-    const int64_t page = table[pos / page_size];
-    const int64_t row = (page * 2 + kvh) * page_size + pos % page_size;
-    const int64_t row_id = ((pos / page_size) * 2 + kvh) * page_size + pos % page_size;
+    const int64_t p_idx = pos / page_size, p_rem = pos % page_size;
+    const int64_t page = table[p_idx];
+    const int64_t row = (page * 2 + kvh) * page_size + p_rem;
+    const int64_t row_id = (p_idx * 2 + kvh) * page_size + p_rem;
     const int64_t hrow = host.k_pool != nullptr || host.k_q != nullptr
-                             ? (host.block(pos / page_size) * 2 + kvh) * page_size + pos % page_size : 0;
-    if (k_pool != nullptr) {
-        const uint16_t h = hf(x);
-        if (page >= 0) (is_v ? v_pool : k_pool)[row * 256 + d] = h;
-        if (host.k_pool != nullptr) (is_v ? host.v_pool : host.k_pool)[hrow * 256 + d] = h;
-        if (stage.k_pool != nullptr) (is_v ? stage.v_pool : stage.k_pool)[row_id * 256 + d] = h;
-        return;
-    }
-    float a = fabsf(x);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    __shared__ float wm[2];
-    if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
-    __syncthreads();
-    const float amax = fmaxf(wm[0], wm[1]);
-    const uint16_t sb = hf(amax / 127.0f);
-    const float sf = __half2float(__ushort_as_half(sb));
-    int q = 0;
-    if (sf > 0.0f) { q = __float2int_rn(x / sf); q = q < -127 ? -127 : (q > 127 ? 127 : q); }
-    if (page >= 0) {
-        (is_v ? v_q : k_q)[row * 256 + d] = (int8_t) q;
-        if (threadIdx.x == 0) (is_v ? v_scale : k_scale)[row * 4 + g] = sb;
-    }
-    if (host.k_q != nullptr) {
-        (is_v ? host.v_q : host.k_q)[hrow * 256 + d] = (int8_t) q;
-        if (threadIdx.x == 0) (is_v ? host.v_scale : host.k_scale)[hrow * 4 + g] = sb;
-    }
-    if (stage.k_q != nullptr) {
-        (is_v ? stage.v_q : stage.k_q)[row_id * 256 + d] = (int8_t) q;
-        if (threadIdx.x == 0) (is_v ? stage.v_scale : stage.k_scale)[row_id * 4 + g] = sb;
+                             ? (host.block(p_idx) * 2 + kvh) * page_size + p_rem : 0;
+#pragma unroll
+    for (int iv = 0; iv < 2; ++iv) {
+        const float2 x2 = *reinterpret_cast<const float2*>((iv ? V : K) + t * 512 + kvh * 256 + d0);
+        if (k_pool != nullptr) {
+            const uint32_t pair_h = (uint32_t) hf(x2.x) | ((uint32_t) hf(x2.y) << 16);
+            if (page >= 0) *reinterpret_cast<uint32_t*>((iv ? v_pool : k_pool) + row * 256 + d0) = pair_h;
+            if (host.k_pool != nullptr)
+                *reinterpret_cast<uint32_t*>((iv ? host.v_pool : host.k_pool) + hrow * 256 + d0) = pair_h;
+            if (stage.k_pool != nullptr)
+                *reinterpret_cast<uint32_t*>((iv ? stage.v_pool : stage.k_pool) + row_id * 256 + d0) = pair_h;
+            continue;
+        }
+        float a = fmaxf(fabsf(x2.x), fabsf(x2.y));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+        const uint16_t sb = hf(a / 127.0f);
+        const float sf = __half2float(__ushort_as_half(sb));
+        int q0 = 0, q1 = 0;
+        if (sf > 0.0f) {
+            q0 = __float2int_rn(x2.x / sf); q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+            q1 = __float2int_rn(x2.y / sf); q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+        }
+        const uint16_t pair_q = (uint16_t) (uint8_t) q0 | ((uint16_t) (uint8_t) q1 << 8);
+        if (page >= 0) {
+            *reinterpret_cast<uint16_t*>((iv ? v_q : k_q) + row * 256 + d0) = pair_q;
+            if (lane == 0) (iv ? v_scale : k_scale)[row * 4 + g] = sb;
+        }
+        if (host.k_q != nullptr) {
+            *reinterpret_cast<uint16_t*>((iv ? host.v_q : host.k_q) + hrow * 256 + d0) = pair_q;
+            if (lane == 0) (iv ? host.v_scale : host.k_scale)[hrow * 4 + g] = sb;
+        }
+        if (stage.k_q != nullptr) {
+            *reinterpret_cast<uint16_t*>((iv ? stage.v_q : stage.k_q) + row_id * 256 + d0) = pair_q;
+            if (lane == 0) (iv ? stage.v_scale : stage.k_scale)[row_id * 4 + g] = sb;
+        }
     }
 }
 __global__ void to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
@@ -3656,9 +3720,10 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage) {
     if (T <= 0) return;
-    kv_append_kernel<<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
-        K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
-        host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{});
+    const auto h = host ? *host : strata::kernels::KvHostPools{};
+    const auto st = stage ? *stage : strata::kernels::KvHostPools{};
+    kv_append_warp_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, h, st);
     check("kv_append");
 }
 void set_act_f16(bool on) {
@@ -4367,14 +4432,36 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
     const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);   // none: the identity constants
     const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
-    if (rt.cos != nullptr)
-        rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+    const int32_t* mtab = strata::kernels::mrope_table();
+    const int64_t total_rows = T * heads;
+    if (dim == 256) {
+        const unsigned grid = (unsigned) ((total_rows + 7) / 8);
+        if (rt.cos != nullptr)
+            rms_rope_rows_warp_kernel<true, 256><<<grid, 256, 0, (cudaStream_t) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, total_rows, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
+                k.corr_high, k.ext_factor, k.attn_factor, mtab, rt);
+        else
+            rms_rope_rows_warp_kernel<false, 256><<<grid, 256, 0, (cudaStream_t) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, total_rows, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
+                k.corr_high, k.ext_factor, k.attn_factor, mtab, rt);
+    } else if (dim == 128) {
+        const unsigned grid = (unsigned) ((total_rows + 7) / 8);
+        if (rt.cos != nullptr)
+            rms_rope_rows_warp_kernel<true, 128><<<grid, 256, 0, (cudaStream_t) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, total_rows, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
+                k.corr_high, k.ext_factor, k.attn_factor, mtab, rt);
+        else
+            rms_rope_rows_warp_kernel<false, 128><<<grid, 256, 0, (cudaStream_t) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, total_rows, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
+                k.corr_high, k.ext_factor, k.attn_factor, mtab, rt);
+    } else if (rt.cos != nullptr)
+        rms_rope_rows_kernel<true><<<(unsigned) total_rows, 256, 0, (cudaStream_t) stream>>>(
             in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
-            k.corr_high, k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+            k.corr_high, k.ext_factor, k.attn_factor, mtab, rt);
     else
-        rms_rope_rows_kernel<false><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+        rms_rope_rows_kernel<false><<<(unsigned) total_rows, 256, 0, (cudaStream_t) stream>>>(
             in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
-            k.corr_high, k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+            k.corr_high, k.ext_factor, k.attn_factor, mtab, rt);
     check("rms_rope_rows");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
