@@ -3678,3 +3678,44 @@ speed while agg caps at ~136 and TTFT queues to 7.6 s; talus runs all eight
 concurrently (~agg/8 per req) with no queueing.  Unchanged pre-existing gaps
 outside the parallel mission: chat/code TTFT med (+20/+7%), pp2k (-7%), vision
 rows skipped (model does not advertise vision cap).
+
+## P26 — co-residency dial-down + device routing below the grouped gate (2026-12-16)
+
+Serving config (`~/.config/talus/gemma-4-26b-a4B-it-turbo.json`) gained
+`TALUS_GEMMA4_SLOT_RING=1024` — the ring floor (SWA window is exactly 1024
+cells; the ring-safety invariant holds at equality).  Per-slot KV drops
+1.76 -> 1.13 GiB, total KV ~19 -> ~14 GiB, conversation context untouched, so
+8 gemma slots fit beside 8 prod qwen4 slots: booted with MemAvailable 44 GB,
+settled at 20-25 GB (prod self-exit floor ~8), x8 sustained PASS and
+1200-token generations (> ring) exercised the SWA wrap cleanly.
+
+**P26a: `route_dev_on` extended below `group_min_tok()`.**  The device-router
+gate previously required the grouped-expert path (t >= 8, f16 combine), so
+every solo/batch decode under t=8 paid a per-layer D2H -> host f64 top-k ->
+H2D round trip — 30 sync bubbles per step and a hard blocker for any future
+graph capture.  Below the gate the consumers are already device-side: the
+per-token expert chain reads `ids.dev` directly and the dev-combine fold
+consumes the scale-folded `moe_w.dev` the route kernel writes (the host branch
+merely pre-multiplies `weights_host * down_scale[id]` into the same buffer).
+The new predicate keeps the grouped path's conditions verbatim for t >= 8 and
+adds `t < group_min_tok() && moe_combine` under the same qtype/quiet gates;
+debug/dump consumers still force the host branch via `env_route_quiet`.
+Numerics are the documented P17 class (f32 device softmax + wave-argmax tie
+order vs the host f64 sort) — not bitwise, quality-gated like its predecessor.
+Verification: prefix battery PASS (repeat identical, needle-after-continue HIT
+x2, divergence clean); x8 sustained 134.4 agg / x1 46.6 tok/s under prod
+contention; `TALUS_GEMMA4_ROUTE_DEV=0` restores the old behavior everywhere.
+
+**Whole-step HIP graph capture (plan item 3): measured, deprioritized.**
+Before building the capture machinery (per-slot graphs + KV-cursor
+indirection), the premise was checked two ways: (1) PF_PHASE's standing
+evidence — t=23 prefill spends 2.9 ms of 61.5 ms on host enqueue; (2) fresh:
+the engine child (`talus-cli --serve`, not the proxy parent) sits at ~100% of
+one core through x1 AND x8 decode while wall-clock per token is ~20 ms — the
+spin-sync/enqueue mix leaves GPU round time the binding constraint, which a
+graph cannot shrink (HIP node dispatch saves ~1-2 us/node at best).  The plan's
+launch-count win is captured more cheaply and with better GPU-side payoff by
+item 2 (grouped decode expert kernel: fewer, fatter launches + tile
+efficiency at small t, the named answer to the +4.7 ms/row tax).  Revisit
+capture only if a profiler ever shows enqueue on the critical path — per-op
+attribution remains a documented dead end on this vGPU.

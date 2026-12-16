@@ -3777,14 +3777,21 @@ impl Gemma4Engine {
         // stays on the host branch.
         let lq = unsafe { (*layer).exp_gate_up.qtype } as i32;
         let dq = unsafe { (*layer).exp_down.qtype } as i32;
+        let route_qtypes = matches!(lq, 12 | 13) && matches!(dq, 7 | 8);
+        // P26a: device routing for small windows too.  Below `group_min_tok()`
+        // the expert path is per-token (`tk_mmvq_ids` reads `ids.dev` directly)
+        // and the dev-combine fold consumes the scale-folded `moe_w.dev` the
+        // route kernel writes, so the host branch only adds the D2H → host
+        // top-k → H2D round trip: a sync bubble per layer at every t<8 decode
+        // and a hard blocker for whole-step graph capture.  Numerics are the
+        // same P17 class as the grouped path (f32 device softmax + wave-argmax
+        // tie order vs the host f64 sort), already quality-gated;
+        // TALUS_GEMMA4_ROUTE_DEV=0 restores the host round trip everywhere.
         let route_dev_on = self.route_dev
-            && self.moe_combine
-            && self.moe_grouped
-            && t >= group_min_tok()
-            && self.env_pf_f16
-            && matches!(lq, 12 | 13)
-            && matches!(dq, 7 | 8)
-            && self.env_route_quiet;
+            && route_qtypes
+            && self.env_route_quiet
+            && ((self.moe_combine && self.moe_grouped && t >= group_min_tok() && self.env_pf_f16)
+                || (t < group_min_tok() && self.moe_combine));
         if t <= 8 {
             self.call(|c, s| unsafe {
                 (self.tk.tk_f32_matvec_rows_n)(
