@@ -2730,8 +2730,11 @@ unsafe fn run_chunks(
                 }
                 (f.gr_silu)(m.lo, m.lo16, t_n, cs, m.lo16_lo);
                 let mut upmixed = false;
+                let mut upmix_xq_done = false;
                 let mut ld_mh = nn;
                 let mut ld_mbf = nn;
+                let need_tap =
+                    half == 0 && crate::qwen4exp::dflash::tap_needed_for_chunk(l, n - (c0 + t_n));
                 if e.hc_upmix
                     && t_n >= e.pf_switch_min_t
                     && !e.gr_unfused
@@ -2742,13 +2745,8 @@ unsafe fn run_chunks(
                     && wu.ne0 == lr
                     && wu.ne1 == d
                 {
-                    let upmix_mixed = if half == 0 && !crate::qwen4exp::dflash::is_tap_layer(l) {
-                        std::ptr::null_mut()
-                    } else {
-                        m.mixed
-                    };
-                    let can_pad_mh = if half == 0 {
-                        true
+                    let (can_pad_mh, want_qact) = if half == 0 {
+                        (true, false)
                     } else {
                         let fm = host.fmts[l as usize];
                         let native = fm.native != 0;
@@ -2758,7 +2756,10 @@ unsafe fn run_chunks(
                             && stream_all
                             && native
                             && fm.native_supported != 0;
-                        (use_mmq && stream_all && !native && (f.fused_enabled)() != 0) || fused_nat
+                        let fused_l_h1 =
+                            (use_mmq && stream_all && !native && (f.fused_enabled)() != 0)
+                                || fused_nat;
+                        (fused_l_h1, fused_nat && !m.xq.is_null())
                     };
                     if hc16 && e.pf_pad && nn % 2048 == 0 && t_n >= e.pf_switch_min_t.max(64) {
                         if can_pad_mh {
@@ -2766,52 +2767,83 @@ unsafe fn run_chunks(
                         }
                         ld_mbf = nn + ZV_PAD;
                     }
-                    upmixed = if hc16 {
-                        if ld_mh != nn || ld_mbf != nn {
-                            (f.gr16_upmix_ld2)(
-                                m.lo16,
-                                wu.data.cast(),
-                                r16,
-                                m.grs,
-                                wn.data.cast(),
-                                upmix_mixed,
-                                m.mixed_bf,
-                                m.mixed_h,
-                                t_n,
-                                h16,
-                                ld_mh,
-                                ld_mbf,
-                                cs,
-                            ) != 0
-                        } else {
-                            (f.gr16_upmix)(
-                                m.lo16,
-                                wu.data.cast(),
-                                r16,
-                                m.grs,
-                                wn.data.cast(),
-                                upmix_mixed,
-                                m.mixed_bf,
-                                m.mixed_h,
-                                t_n,
-                                h16,
-                                cs,
-                            ) != 0
-                        }
-                    } else {
-                        (f.gr_upmix)(
+                    if hc16 && want_qact {
+                        // Fused upmix + quant_act_nat directly from sOut[64][64]: skips writing and
+                        // re-reading 67.1 MiB FP32 m.mixed on half == 1 (bitwise identical xq).
+                        if (f.gr16_upmix_qact)(
                             m.lo16,
                             wu.data.cast(),
-                            m.r,
+                            r16,
                             m.grs,
                             wn.data.cast(),
-                            upmix_mixed,
+                            std::ptr::null_mut(),
                             m.mixed_bf,
                             m.mixed_h,
+                            m.xq.cast(),
                             t_n,
+                            h16,
+                            ld_mh,
+                            ld_mbf,
                             cs,
                         ) != 0
-                    };
+                        {
+                            upmixed = true;
+                            upmix_xq_done = true;
+                        }
+                    }
+                    if !upmixed {
+                        let upmix_mixed = if half == 0 && !need_tap {
+                            std::ptr::null_mut()
+                        } else {
+                            m.mixed
+                        };
+                        upmixed = if hc16 {
+                            if ld_mh != nn || ld_mbf != nn {
+                                (f.gr16_upmix_ld2)(
+                                    m.lo16,
+                                    wu.data.cast(),
+                                    r16,
+                                    m.grs,
+                                    wn.data.cast(),
+                                    upmix_mixed,
+                                    m.mixed_bf,
+                                    m.mixed_h,
+                                    t_n,
+                                    h16,
+                                    ld_mh,
+                                    ld_mbf,
+                                    cs,
+                                ) != 0
+                            } else {
+                                (f.gr16_upmix)(
+                                    m.lo16,
+                                    wu.data.cast(),
+                                    r16,
+                                    m.grs,
+                                    wn.data.cast(),
+                                    upmix_mixed,
+                                    m.mixed_bf,
+                                    m.mixed_h,
+                                    t_n,
+                                    h16,
+                                    cs,
+                                ) != 0
+                            }
+                        } else {
+                            (f.gr_upmix)(
+                                m.lo16,
+                                wu.data.cast(),
+                                m.r,
+                                m.grs,
+                                wn.data.cast(),
+                                upmix_mixed,
+                                m.mixed_bf,
+                                m.mixed_h,
+                                t_n,
+                                cs,
+                            ) != 0
+                        };
+                    }
                     if !upmixed {
                         ld_mh = nn;
                         ld_mbf = nn;
@@ -2883,7 +2915,7 @@ unsafe fn run_chunks(
                     (f.hc_bf16_release)(cs, 0, 0);
                     (f.hc_bf16_release)(cs, 1, 0);
                 }
-                if half == 0 {
+                if need_tap {
                     crate::qwen4exp::dflash::tap_prefill(l, m.mixed, t_n, cs);
                 }
                 let mut fold_pending = false;
@@ -4098,7 +4130,9 @@ unsafe fn run_chunks(
                             eprintln!("talus: prompt experts on the fused int8 kernels (STRATA_PF_FUSED=1, #136)");
                         }
                         c.pt.mark(PF_GATHER, cs);
-                        (f.fused_quantize_act)(m.mixed, t_n, nn, m.xq, cs, fused_nat as i32);
+                        if !upmix_xq_done {
+                            (f.fused_quantize_act)(m.mixed, t_n, nn, m.xq, cs, fused_nat as i32);
+                        }
                         (f.fused_group)(
                             m.ids,
                             t_n * k_used,

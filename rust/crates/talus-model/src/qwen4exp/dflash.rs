@@ -3757,6 +3757,27 @@ impl Drop for Q4DFlash {
     }
 }
 
+/// Whether `tap_prefill` (and FP32 `mixed` materialization on `half == 0`) is needed for a chunk
+/// with `rem_after` tokens remaining in the same prefill segment. `prefill_from_pf` skips any
+/// chunk ending at or before `prompt_len - (window + 64)`, and `pos0 + n <= prompt_len`, so
+/// non-tail chunks with `rem_after >= max(window + 64, K_PF_TAP_CAP)` are never consumed.
+pub fn tap_needed_for_chunk(layer: i64, rem_after: i64) -> bool {
+    if !is_active() || !is_tap_layer(layer) {
+        return false;
+    }
+    if rem_after <= 0 {
+        return true;
+    }
+    let Some(Some(mu)) = GLOBAL_DF.get() else {
+        return true;
+    };
+    if let Ok(df) = mu.lock() {
+        let cap = (df.window as i64 + 64).max(K_PF_TAP_CAP as i64);
+        return rem_after < cap;
+    }
+    true
+}
+
 /// Record a prefill layer's `hc_mixed` feature (`[t_n, 2048]` FP32) if `layer` is a DFlash tap.
 pub unsafe fn tap_prefill(layer: i64, mixed: *const f32, t_n: i64, stream: *mut c_void) {
     if !is_active() || mixed.is_null() || t_n <= 0 {

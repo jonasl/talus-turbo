@@ -3464,7 +3464,7 @@ __global__ void __launch_bounds__(512) gr16_upmix_kernel(const uint16_t* __restr
 // - Stages lo16 (sA) and wu (sB) in 25.6 KB LDS (shared across 4 col-waves, 2 CTAs/CU).
 // - Loads R in 100% coalesced 128-byte uint4 cache lines into sR, eliminating the 4x overfetch of UM_D=16.
 // - Transposes outputs through sOut for 100% coalesced 128-byte uint4/float4 stores to mixed/mixed16/mixed_h.
-template <int RF>
+template <int RF, bool QACT = false>
 __global__ void __launch_bounds__(256, 2) gr16_upmix_64x64_kernel(const uint16_t* __restrict__ lo16,
                                                                   const uint16_t* __restrict__ wu,
                                                                   const uint16_t* __restrict__ R,
@@ -3473,6 +3473,7 @@ __global__ void __launch_bounds__(256, 2) gr16_upmix_64x64_kernel(const uint16_t
                                                                   float* __restrict__ mixed,
                                                                   uint16_t* __restrict__ mixed16,
                                                                   uint16_t* __restrict__ mixed_h,
+                                                                  uint8_t* __restrict__ xq,
                                                                   int64_t T, int64_t ldh, int64_t ldm16) {
     constexpr int BMT = 64, BND = 64, BK32 = 32, LDK32 = BK32 + 8;
     union SharedBuf {
@@ -3616,6 +3617,37 @@ __global__ void __launch_bounds__(256, 2) gr16_upmix_64x64_kernel(const uint16_t
     };
     emit_row(r_ld, t_ld0);
     emit_row(r_ld + 32, t_ld1);
+    if constexpr (QACT) {
+        // Fused inline quant_act_nat_kernel directly from smem.sOut[64][64] (BND == 64 is one AB=80 block):
+        // 8 waves handle 8 rows each with identical warp reductions and rounding as quant_act_nat_kernel.
+        constexpr int AB = 80;
+        const int blk_col = (int) blockIdx.x;
+        const int nblk_row = N / 64;
+#pragma unroll
+        for (int r = wave; r < BMT; r += 8) {
+            const int64_t t = t0 + r;
+            if (t >= T) break;
+            const float v0 = smem.sOut[r][lane], v1 = smem.sOut[r][32 + lane];
+            float a0 = fabsf(v0), a1 = fabsf(v1);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
+                a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
+            }
+            const int c0 = a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0;
+            const int c1 = a1 > 0.0f ? __float2int_rn(v1 * (127.0f / a1)) : 0;
+            uint8_t* out = xq + (t * nblk_row + blk_col) * AB;
+            out[lane] = (uint8_t) (int8_t) c0;
+            out[32 + lane] = (uint8_t) (int8_t) c1;
+            int s0 = c0, s1 = c1;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                s0 += __shfl_xor_sync(0xffffffffu, s0, o);
+                s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+            }
+            if (lane == 0) *reinterpret_cast<float4*>(out + 64) = make_float4(a0 / 127.0f, a1 / 127.0f, (float) s0, (float) s1);
+        }
+    }
 }
 #endif
 }  // namespace
@@ -3764,7 +3796,7 @@ void gr16_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const f
 }
 bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
                 float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, int fmt, void* stream,
-                int64_t ldh, int64_t ldm16) {
+                int64_t ldh, int64_t ldm16, uint8_t* xq) {
 #if defined(__HIPCC__)
     static const bool gfx11 = [] {
         int dev = 0;
@@ -3782,11 +3814,17 @@ bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, c
     }();
     if (upmix64 && (N % 64 == 0) && (LR % 32 == 0)) {
         const dim3 g64((unsigned) (N / 64), (unsigned) ((T + 63) / 64));
-        if (fmt == 1) gr16_upmix_64x64_kernel<1><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh, ld_m16);
-        else gr16_upmix_64x64_kernel<2><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ld_mh, ld_m16);
+        if (xq != nullptr) {
+            if (fmt == 1) gr16_upmix_64x64_kernel<1, true><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, xq, T, ld_mh, ld_m16);
+            else gr16_upmix_64x64_kernel<2, true><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, xq, T, ld_mh, ld_m16);
+        } else {
+            if (fmt == 1) gr16_upmix_64x64_kernel<1, false><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, nullptr, T, ld_mh, ld_m16);
+            else gr16_upmix_64x64_kernel<2, false><<<g64, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, nullptr, T, ld_mh, ld_m16);
+        }
         check("gr16_upmix");
         return true;
     }
+    if (xq != nullptr) return false;
     static const int ntt = [] { const char* v = std::getenv("STRATA_HC_UPMIX_TT"); return v ? std::atoi(v) : 4; }();
     const int nt = ntt == 4 ? 4 : ntt == 2 ? 2 : 1;
     const dim3 g(N / UM_D, (unsigned) ((T + nt * UM_T - 1) / (nt * UM_T)));
@@ -3803,7 +3841,7 @@ bool gr16_upmix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, c
     return true;
 #else
     (void) lo16; (void) w_up; (void) R; (void) rs; (void) w_norm; (void) mixed; (void) mixed16; (void) mixed_h;
-    (void) T; (void) fmt; (void) stream; (void) ldh; (void) ldm16;
+    (void) T; (void) fmt; (void) stream; (void) ldh; (void) ldm16; (void) xq;
     return false;
 #endif
 }

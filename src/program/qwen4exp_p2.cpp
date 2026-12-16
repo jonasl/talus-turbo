@@ -293,6 +293,11 @@ int tk_qwen4exp_p2_gr16_upmix_ld2(const uint16_t* lo16, const uint16_t* w_up, co
                                   int32_t fmt, int64_t ldh, int64_t ldm16, void* stream) {
     return pf::gr16_upmix(lo16, w_up, r, rs, w, mixed, mixed16, mixed_h, t, fmt, stream, ldh, ldm16) ? 1 : 0;
 }
+int tk_qwen4exp_p2_gr16_upmix_qact(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* r, const float* rs,
+                                   const float* w, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, uint8_t* xq,
+                                   int64_t t, int32_t fmt, int64_t ldh, int64_t ldm16, void* stream) {
+    return pf::gr16_upmix(lo16, w_up, r, rs, w, mixed, mixed16, mixed_h, t, fmt, stream, ldh, ldm16, xq) ? 1 : 0;
+}
 void tk_qwen4exp_p2_gr16_write_norm_rs(uint16_t* r, const float* bo, const float* inj, int64_t inj_ld,
                                        const float* w_next, float eps, float* rs, uint16_t* xn16, int64_t t,
                                        int32_t fmt, void* stream, uint16_t* xn16_lo, int64_t ldx) {
