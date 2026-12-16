@@ -520,11 +520,17 @@ template <> struct Fmt<T_Q4_K> {
     static constexpr int GS = 4, GB = 144, TK = 2, NGRID = 0;
     static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
     static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
-    struct R { uint32_t hdr[4], qs[8]; };
+    struct R { uint32_t hdr[4], hdr_n[4], qs[2][8]; };
     struct Tab { uint32_t lo[4], hi[4]; };
     template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
-        if constexpr (ST == 0) fetch_aligned<4>(r, go, x.hdr);
-        fetch_aligned<8>(r, go + 16 + 32 * ST, x.qs);
+        if constexpr (ST == 0) fetch_aligned<4>(r, go, x.hdr_n);
+        fetch_aligned<8>(r, go + 16 + 32 * ST, x.qs[ST & 1]);
+    }
+    template <int ST> static __device__ __forceinline__ void commit_hdr(R& x) {
+        if constexpr (ST == 0) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x.hdr[i] = x.hdr_n[i];
+        }
     }
     template <int ST> static __device__ __forceinline__ void prep(R&, uint32_t) {}
     template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
@@ -558,7 +564,7 @@ template <> struct Fmt<T_Q4_K> {
         constexpr int sh = 4 * (KK >> 1), q0 = 4 * (KK & 1);
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
-            const uint32_t n = (x.qs[q0 + m] >> sh) & 0x0f0f0f0fu;
+            const uint32_t n = (x.qs[ST & 1][q0 + m] >> sh) & 0x0f0f0f0fu;
             const uint32_t sel = n & 0x07070707u;
             const uint32_t msk = perm(0u, 0u, ((n >> 3) & 0x01010101u) | 0x0c0c0c0cu);
             const uint32_t lo = (msk & perm(t.lo[3], t.lo[2], sel)) | (~msk & perm(t.lo[1], t.lo[0], sel));
@@ -574,14 +580,22 @@ template <> struct Fmt<T_Q5_K> {
     static constexpr int GS = 4, GB = 176, TK = 2, NGRID = 0;
     static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
     static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
-    struct R { uint32_t hdr[4], qh[8], qs[8]; };
+    struct R { uint32_t hdr[4], qh[8], hdr_n[4], qh_n[8], qs[2][8]; };
     struct Tab { float ds, ms; };
     template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
         if constexpr (ST == 0) {
-            fetch_aligned<4>(r, go, x.hdr);
-            fetch_aligned<8>(r, go + 16, x.qh);
+            fetch_aligned<4>(r, go, x.hdr_n);
+            fetch_aligned<8>(r, go + 16, x.qh_n);
         }
-        fetch_aligned<8>(r, go + 48 + 32 * ST, x.qs);
+        fetch_aligned<8>(r, go + 48 + 32 * ST, x.qs[ST & 1]);
+    }
+    template <int ST> static __device__ __forceinline__ void commit_hdr(R& x) {
+        if constexpr (ST == 0) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x.hdr[i] = x.hdr_n[i];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) x.qh[i] = x.qh_n[i];
+        }
     }
     template <int ST> static __device__ __forceinline__ void prep(R&, uint32_t) {}
     template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
@@ -601,7 +615,7 @@ template <> struct Fmt<T_Q5_K> {
         constexpr int IB = 2 * ST + KK / 2, sh = 4 * (KK >> 1), q0 = 4 * (KK & 1);
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
-            const uint32_t q = ((x.qs[q0 + m] >> sh) & 0x0f0f0f0fu) | (((x.qh[q0 + m] >> IB) & 0x01010101u) << 4);
+            const uint32_t q = ((x.qs[ST & 1][q0 + m] >> sh) & 0x0f0f0f0fu) | (((x.qh[q0 + m] >> IB) & 0x01010101u) << 4);
             o[2 * m] = pk16<H>(fmaf((float) (q & 0xffu), t.ds, t.ms), fmaf((float) ((q >> 8) & 0xffu), t.ds, t.ms));
             o[2 * m + 1] = pk16<H>(fmaf((float) ((q >> 16) & 0xffu), t.ds, t.ms), fmaf((float) (q >> 24), t.ds, t.ms));
         }
@@ -706,7 +720,7 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
     constexpr int BT = BM / 16;                 // token tiles
     const int ACT_LD = (K / 64) * AB;           // (native) bytes per activation row
     constexpr int UPT = BM * 4 / 256;           // 16-value staging units per thread (1 or 2)
-    constexpr bool LB = (V & 1) != 0, CSV = (V & 2) != 0, XR = (V & 4) != 0;
+    constexpr bool LB = (V & 1) != 0, CSV = (V & 2) != 0, XR = (V & 4) != 0, NCMP = !MQ && ((V & 8) != 0);
     __shared__ __attribute__((aligned(16))) __bf16 abuf[2][BM][XR ? 64 : ASTR];
     __shared__ uint32_t amax_s[GU && !MQ && !XR ? BM : 1][4];
     __shared__ int csum_s[GU && !MQ && !XR ? BM : 1][4];
@@ -717,8 +731,35 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
     __shared__ uint4 ssgn[F::NGRID > 0 && !CSV ? 256 : 1];
     const int tid = threadIdx.x, lane = tid & 31, wv = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     static_assert(!CMP || MQ, "CMP: tp_moe contract only");
-    __shared__ int citem[CMP ? 3 : 1];
-    __shared__ int cwsum[CMP ? 8 : 1];
+    __shared__ int citem[(CMP || NCMP) ? 3 : 1];
+    __shared__ int cwsum[(CMP || NCMP) ? 8 : 1];
+    if constexpr (NCMP) {
+        // Compact native item grid: 256-thread scan over tb.off[b.e0..b.e1] to find item blockIdx.y (0 odd-tile skips)
+        const int e0 = b.e0, E = b.e1 - e0, ea = 2 * tid, eb = ea + 1;
+        int ba = 0, bb = 0, bc = 0;
+        if (ea < E) { ba = tb.off[e0 + ea]; bb = tb.off[e0 + ea + 1]; }
+        if (eb < E) bc = tb.off[e0 + eb + 1];
+        const int ca = ea < E ? (bb - ba + BM - 1) / BM : 0, cb_ = eb < E ? (bc - bb + BM - 1) / BM : 0;
+        int inc = ca + cb_;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int o = __shfl_up(inc, d, 32);
+            if (lane >= d) inc += o;
+        }
+        if (lane == 31) cwsum[wv] = inc;
+        if (tid == 0) citem[0] = -1;
+        __syncthreads();
+        for (int w = 0; w < wv; ++w) inc += cwsum[w];
+        const int it = (int) blockIdx.y, ex = inc - ca - cb_;
+        if (it >= ex && it < inc) {
+            const bool fa = it < ex + ca;
+            citem[0] = e0 + (fa ? ea : eb);
+            citem[1] = fa ? ba + (it - ex) * BM : bb + (it - ex - ca) * BM;
+            citem[2] = fa ? bb : bc;
+        }
+        __syncthreads();
+        if (citem[0] < 0) return;
+    }
     if constexpr (CMP) {
         // item blockIdx.y of the experts' BM-row chunks (expert order): thread t covers experts 2t, 2t + 1
         const int E = mq.n_experts, ea = 2 * tid, eb = ea + 1;
@@ -764,10 +805,10 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
     if constexpr (F::NGRID > 0) lds = &lw;
     // native: a persistent / per-item grid over the batch's 64-row tiles x weight blocks; MQ: one item a block
     // (grid: 128-row chunks of the expert x weight blocks x experts)
-    const int nwork = MQ ? 1 : (tb.ts[b.e1] - tb.ts[b.e0]) * NFB;
-    for (int wk = MQ ? 0 : (int) blockIdx.x; wk < nwork; wk += MQ ? 1 : (int) gridDim.x) {
+    const int nwork = (MQ || NCMP) ? 1 : (tb.ts[b.e1] - tb.ts[b.e0]) * NFB;
+    for (int wk = (MQ || NCMP) ? 0 : (int) blockIdx.x; wk < nwork; wk += (MQ || NCMP) ? 1 : (int) gridDim.x) {
         int e, row0, nrows, fb;
-        if constexpr (CMP) {
+        if constexpr (CMP || NCMP) {
             e = citem[0];
             fb = (int) blockIdx.x;
             row0 = citem[1];
@@ -879,25 +920,40 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
                     rsc[r] = ldexpf(1.0f, -k);
                     rinv[r] = ldexpf(1.0f, k);
                 }
-            } else
-            for (int r = tid; r < 16 * ntt; r += 256) {
-                const int rr = row0 + min(r, nrows - 1);
+            } else if constexpr (!MQ) {
+                // Parallel TPR (256 / BM) threads per row for fp16 scale-max prologue (order-independent fmaxf)
+                constexpr int TPR = 256 / BM;
+                const int r = tid / TPR, sub = tid % TPR;
                 float mx = 0.0f;
-                if constexpr (MQ) {
-                    const uint8_t* p = mq.xq + (size_t) rr * MQ_XB;
-                    for (int u = 0; u < K / 128; ++u) {
-                        const float4 dd = *(const float4*) (p + (size_t) u * mq.xstride);
-                        mx = fmaxf(mx, fmaxf(fmaxf(dd.x, dd.y), fmaxf(dd.z, dd.w)));
-                    }
-                } else {
+                if (r < 16 * ntt) {
+                    const int rr = row0 + min(r, nrows - 1);
                     const uint8_t* p = act + (size_t) (GU ? src[rr] : rr) * ACT_LD + 64;
-                    for (int u = 0; u < K / 64; ++u) {
+                    constexpr int NU = (GU ? W16_EMBD : W16_FF) / 64;
+#pragma unroll
+                    for (int u = sub; u < NU; u += TPR) {
                         const float2 dd = *(const float2*) (p + (size_t) u * AB);
                         mx = fmaxf(mx, fmaxf(dd.x, dd.y));
                     }
                 }
+#pragma unroll
+                for (int d = 1; d < TPR; d <<= 1) mx = fmaxf(mx, __shfl_xor(mx, d, 32));
+                if (r < 16 * ntt && sub == 0) {
+                    const float m = mx * 127.0f;
+                    // scaled to [2^12, 2^13): in range and well above fp16's subnormals (which would lose small rows)
+                    const int k = m > 0.0f ? ilogbf(m) - 12 : 0;
+                    rsc[r] = ldexpf(1.0f, -k);
+                    rinv[r] = ldexpf(1.0f, k);
+                }
+            } else
+            for (int r = tid; r < 16 * ntt; r += 256) {
+                const int rr = row0 + min(r, nrows - 1);
+                float mx = 0.0f;
+                const uint8_t* p = mq.xq + (size_t) rr * MQ_XB;
+                for (int u = 0; u < K / 128; ++u) {
+                    const float4 dd = *(const float4*) (p + (size_t) u * mq.xstride);
+                    mx = fmaxf(mx, fmaxf(fmaxf(dd.x, dd.y), fmaxf(dd.z, dd.w)));
+                }
                 const float m = mx * 127.0f;
-                // scaled to [2^12, 2^13): in range and well above fp16's subnormals (which would lose small rows)
                 const int k = m > 0.0f ? ilogbf(m) - 12 : 0;
                 rsc[r] = ldexpf(1.0f, -k);
                 rinv[r] = ldexpf(1.0f, k);
@@ -968,7 +1024,15 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
                 const int s = gi * F::GS + ST;
                 const int cb = s & 1;
                 typename F::R& cur = rw[SR ? 0 : (ST & 1)];
-                if constexpr (SR) {
+                constexpr bool DBQ = SR && (WT == T_Q4_K || WT == T_Q5_K);
+                if constexpr (DBQ) {
+                    if constexpr (CMP || LB) __builtin_amdgcn_s_waitcnt(0x03F7);
+                    F::template commit_hdr<ST>(cur);
+                    F::template prep<ST>(cur, go);
+                    if (s + 1 < NST) aload(s + 1);
+                    if constexpr (ST + 1 < F::GS) wfetch.template operator()<ST + 1>(go, cur);
+                    else if (gi + 1 < NG) wfetch.template operator()<0>(go + F::GB, cur);
+                } else if constexpr (SR) {
                     if constexpr (CMP || LB) __builtin_amdgcn_s_waitcnt(0x03F7);
                     F::template prep<ST>(cur, go);
                     if (s + 1 < NST) aload(s + 1);
@@ -1036,7 +1100,7 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
                 sub.template operator()<1>();
                 sub.template operator()<2>();
                 sub.template operator()<3>();
-                if constexpr (SR) {
+                if constexpr (SR && !DBQ) {
                     if constexpr (ST + 1 < F::GS) wfetch.template operator()<ST + 1>(go, rw[0]);
                     else if (gi + 1 < NG) wfetch.template operator()<0>(go + F::GB, rw[0]);
                 }
@@ -1292,12 +1356,19 @@ bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64
     // blocks per CU of a persistent grid (by the item rows), or (0: gfx1151's for 128-row items) a block per work item:
     // the hardware then overlaps an item's prologue / epilogue with the others' main loops on large chunks (while
     // 64-row items keep 2 blocks per CU on the persistent grid)
-    auto grid = [&](int bm) {
-        const int per = env_per > 0 ? env_per : bm == 128 ? tu.pf_w16_blocks128 : tu.pf_w16_blocks;
-        constexpr int64_t kMaxNfb = W16_EMBD / WROWS;
-        return (unsigned) std::min<int64_t>(tiles * kMaxNfb, per > 0 ? (int64_t) sms() * per : tiles * kMaxNfb);
+    constexpr int64_t kNfbGu = W16_FF / (WROWS / 2);
+    constexpr int64_t kNfbD = W16_EMBD / WROWS;
+    auto per_of = [&](int bm) { return env_per > 0 ? env_per : bm == 128 ? tu.pf_w16_blocks128 : tu.pf_w16_blocks; };
+    auto grid = [&](int bm, int64_t nfb) {
+        const int per = per_of(bm);
+        return (unsigned) std::min<int64_t>(tiles * nfb, per > 0 ? (int64_t) sms() * per : tiles * nfb);
     };
-    const unsigned g_gu = grid(bm_gu), g_d = grid(bm_d);
+    const unsigned g_gu = grid(bm_gu, kNfbGu), g_d = grid(bm_d, kNfbD);
+    static const bool ncmp_env = [] { const char* v = std::getenv("TALUS_PF_W16_NCMP"); return v == nullptr || v[0] != '0'; }();
+    const bool ncmp_gu = ncmp_env && per_of(bm_gu) == 0 && (b.e1 - b.e0) <= 512;
+    const bool ncmp_d = ncmp_env && per_of(bm_d) == 0 && (b.e1 - b.e0) <= 512;
+    const dim3 gc_gu((unsigned) kNfbGu, (unsigned) ((n + bm_gu - 1) / bm_gu + (b.e1 - b.e0)), 1u);
+    const dim3 gc_d((unsigned) kNfbD, (unsigned) ((n + bm_d - 1) / bm_d + (b.e1 - b.e0)), 1u);
     // STRATA_PF_W16_BF16=1: bf16 operands (8-bit mantissa) instead of fp16 (11-bit, the default for higher mantissa
     // precision; see docs/RESULTS.md); STRATA_PF_W16_DIAG=1 / 2 (timing only, wrong output): no weight
     // decode / no WMMA (BM 128)
@@ -1308,8 +1379,24 @@ bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64
     uint8_t* ha8 = (uint8_t*) ha;
     MqArgs mq_d;   // STRATA_PF_DM16: dst16 routes the down rows out as FP16 (the store's native branch)
     mq_d.dst16 = d16 ? 1 : 0;
-#define W16_GU_T(T, BM, H, DG) w16_kernel<T, true, BM, H, DG, false, false, false, (T == T_Q4_K || T == T_Q5_K) ? 5 : 0><<<g_gu, 256, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr, MqArgs{})
-#define W16_D_T(T, BM, H, DG) w16_kernel<T, false, BM, H, DG, false, false, false, (T == T_Q4_K || T == T_Q5_K || T == T_Q6_K) ? 5 : 0><<<g_d, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, mq_d)
+#define W16_GU_T(T, BM, H, DG) do { \
+    constexpr int V_BASE = (T == T_Q4_K || T == T_Q5_K) ? 5 : 0; \
+    if constexpr (BM == 128 && H && DG == 0 && V_BASE == 5) { \
+        if (ncmp_gu) w16_kernel<T, true, BM, H, DG, false, false, false, V_BASE | 8><<<gc_gu, 256, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr, MqArgs{}); \
+        else w16_kernel<T, true, BM, H, DG, false, false, false, V_BASE><<<g_gu, 256, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr, MqArgs{}); \
+    } else { \
+        w16_kernel<T, true, BM, H, DG, false, false, false, V_BASE><<<g_gu, 256, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr, MqArgs{}); \
+    } \
+} while (0)
+#define W16_D_T(T, BM, H, DG) do { \
+    constexpr int V_BASE = (T == T_Q4_K || T == T_Q5_K || T == T_Q6_K) ? 5 : 0; \
+    if constexpr (BM == 128 && H && DG == 0 && V_BASE == 5) { \
+        if (ncmp_d) w16_kernel<T, false, BM, H, DG, false, false, false, V_BASE | 8><<<gc_d, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, mq_d); \
+        else w16_kernel<T, false, BM, H, DG, false, false, false, V_BASE><<<g_d, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, mq_d); \
+    } else { \
+        w16_kernel<T, false, BM, H, DG, false, false, false, V_BASE><<<g_d, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, mq_d); \
+    } \
+} while (0)
 #define W16_GU(BM, H, DG) do { \
     if (g.gu_type == T_IQ3_S) W16_GU_T(T_IQ3_S, BM, H, DG); \
     else if constexpr (kW16KqDownGeo) { \
