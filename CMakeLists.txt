@@ -725,6 +725,29 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(talus-vision-selftest PRIVATE strata_vision)
   endif()
 
+  # The gemma4v vision sidecar (gufo port, MIT — THIRD_PARTY_NOTICES.md): golden
+  # device-vs-reference test.  Skips (77) without TALUS_GEMMA4_MMPROJ.
+  if(STRATA_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vision/gemma4v/gemma4v_gpu.hip.cpp")
+    add_executable(gemma4v_golden tests/vision/gemma4v_golden.cpp
+      src/vision/gguf_lite.cpp
+      src/vision/image_prep.cpp
+      src/vision/gemma4v/gemma4v_load.cpp
+      src/vision/gemma4v/gemma4v_ref.cpp
+      src/vision/gemma4v/gemma4v_gpu.hip.cpp
+      third_party/gufo-gemma4/hip/half_gemm.hip.cpp)
+    set_source_files_properties(
+      src/vision/gemma4v/gemma4v_gpu.hip.cpp
+      third_party/gufo-gemma4/hip/half_gemm.hip.cpp
+      PROPERTIES LANGUAGE HIP)
+    target_compile_features(gemma4v_golden PRIVATE cxx_std_17)
+    target_include_directories(gemma4v_golden PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/gemma4v
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/gufo-gemma4)
+    target_link_libraries(gemma4v_golden PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME gemma4v_golden COMMAND gemma4v_golden)
+  endif()
+
   if(STRATA_ENABLE_HIP AND STRATA_PREFILL_MMQ)
     # Talus: parity / timing of the Talus prefill kernels against the kernels they replace
     # (src/program/qwen4exp_r2v.cpp: libstrata_engine.a's mtp.cpp calls into it since qwen4exp-r2v)
@@ -1882,6 +1905,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       third_party/gufo-gemma4/hip/attention_wmma.hip.cpp
       PROPERTIES LANGUAGE HIP)
   endif()
+  # The gemma4v vision tower behind its own C ABI (tk_gemma4v_*), dlsym'd by the
+  # Rust gemma4 engine from libtalus_kernels.so exactly like prod's tk_vision_*.
+  # gguf_lite/image_prep come along inside strata_vision (whole-archive below).
+  if(STRATA_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vision/gemma4v/gemma4v_gpu.hip.cpp")
+    list(APPEND _talus_kernels_sources
+      src/vision/gemma4v/gemma4v_load.cpp
+      src/vision/gemma4v/tk_gemma4v.cpp
+      src/vision/gemma4v/gemma4v_gpu.hip.cpp)
+    set_source_files_properties(src/vision/gemma4v/gemma4v_gpu.hip.cpp PROPERTIES LANGUAGE HIP)
+  endif()
   if(STRATA_ENABLE_HIP)
     set_source_files_properties(
       src/laguna/laguna_kernels.cu
@@ -1930,6 +1963,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill
       ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35
       ${CMAKE_CURRENT_SOURCE_DIR}/third_party/gufo-gemma4
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
   )
   if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
     target_compile_definitions(talus_kernels PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)

@@ -9,7 +9,7 @@
 //! (`GENI`) and tower geometry (`VGEOM`) arrive with the vision mmproj.
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead as _, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -32,6 +32,9 @@ macro_rules! emit {
 
 /// Input queue of the laguna pattern: one background stdin thread feeds the
 /// command loop; `STOP` flips a flag the generator polls between steps.
+/// P27: entries carry the binary frame (the GENI `@raw` picture bytes) that
+/// immediately followed each line — read raw here so no byte of a frame is ever
+/// taken for a line (a `STOP` inside the pixels stays data, prod's rule).
 struct InputQueue {
     mu: Mutex<QueueState>,
     cv: Condvar,
@@ -39,7 +42,7 @@ struct InputQueue {
 }
 
 struct QueueState {
-    lines: VecDeque<String>,
+    lines: VecDeque<(String, Option<Vec<u8>>)>,
     eof: bool,
 }
 
@@ -60,29 +63,45 @@ impl InputQueue {
         let bg = Arc::clone(self);
         std::thread::spawn(move || {
             let stdin = io::stdin();
-            for line_res in stdin.lock().lines() {
-                match line_res {
-                    Ok(mut line) => {
-                        if line.ends_with('\r') {
-                            line.pop();
+            let mut reader = stdin.lock();
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
+                            buf.pop();
                         }
+                        let line = String::from_utf8_lossy(&buf).into_owned();
                         if line == "STOP" {
                             bg.stop.store(true, Ordering::SeqCst);
                             continue;
                         }
+                        // P27: a GENI/BGENI pixel-form line is followed at once by
+                        // exactly `frame_len` raw bytes (prod's read_frame).
+                        let frame = match crate::qwen4exp::vision::read_frame(&line, &mut reader) {
+                            Ok(f) => f.filter(|v| !v.is_empty()),
+                            Err(()) => {
+                                // EOF inside a frame: the end of input.
+                                bg.mu.lock().unwrap().eof = true;
+                                bg.cv.notify_all();
+                                break;
+                            }
+                        };
                         let mut guard = bg.mu.lock().unwrap();
-                        guard.lines.push_back(line);
+                        guard.lines.push_back((line, frame));
                         bg.cv.notify_one();
                     }
                     Err(_) => break,
                 }
             }
             bg.mu.lock().unwrap().eof = true;
-            bg.cv.notify_one();
+            bg.cv.notify_all();
         });
     }
 
-    fn next_line(&self) -> Option<String> {
+    fn next_line(&self) -> Option<(String, Option<Vec<u8>>)> {
         let mut guard = self.mu.lock().unwrap();
         loop {
             if let Some(line) = guard.lines.pop_front() {
@@ -98,7 +117,7 @@ impl InputQueue {
     /// P25: non-blocking pop for the batched serve loop — `None` when no line
     /// is queued yet (the loop then steps decode windows / blocks in
     /// [`InputQueue::next_line`]).
-    fn try_next_line(&self) -> Option<String> {
+    fn try_next_line(&self) -> Option<(String, Option<Vec<u8>>)> {
         let mut guard = self.mu.lock().unwrap();
         guard.lines.pop_front()
     }
@@ -363,7 +382,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
     let input = Arc::new(InputQueue::new());
     input.attach();
 
-    while let Some(line) = input.next_line() {
+    while let Some((line, frame)) = input.next_line() {
         let trimmed = line.trim().to_owned();
         if trimmed.is_empty() {
             continue;
@@ -375,6 +394,21 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                 engine.reset();
                 cached.clear();
                 emit!(out, "CLEAR");
+                continue;
+            }
+            // P27: geometry handshake for the server's own predictor — align
+            // and the soft-token budget (the v1 tower runs one fixed budget).
+            "VGEOM" => {
+                match engine.vision() {
+                    Some(v) => emit!(
+                        out,
+                        "VGEOM {} {} {}",
+                        super::vision::ALIGN,
+                        v.soft_tokens(),
+                        v.soft_tokens()
+                    ),
+                    None => emit!(out, "ERR VGEOM: this engine has no native tower"),
+                }
                 continue;
             }
             "GEN" | "GENI" => {}
@@ -400,13 +434,23 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
         let mut think_budget = -1i64;
         let mut prompt: Vec<i32> = Vec::new();
         let mut keys_ok = true;
+        // P27: the GENI vision keys and the `@raw` marker (the ids follow it).
+        let mut img_keys: Option<String> = None;
+        let mut img_bytes: Option<String> = None;
+        let mut img_px: Option<String> = None;
         for tok in it.by_ref() {
+            if tok == "@raw" {
+                continue; // the comma-list ids follow
+            }
             if let Some((k, v)) = tok.split_once('=') {
                 match k {
                     "temperature" => samp.temp = v.parse().unwrap_or(samp.temp),
                     "top_p" => samp.top_p = v.parse().unwrap_or(samp.top_p),
                     "top_k" => samp.top_k = v.parse().unwrap_or(samp.top_k),
                     "max_thinking_tokens" => think_budget = v.parse().unwrap_or(-1),
+                    "img_keys" => img_keys = Some(v.to_owned()),
+                    "img_bytes" => img_bytes = Some(v.to_owned()),
+                    "img_px" => img_px = Some(v.to_owned()),
                     _ => {}
                 }
                 continue;
@@ -425,11 +469,26 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             continue;
         }
         if trimmed.starts_with("GENI") {
-            emit!(out, "SERR vision 0 mmproj pending"); // phase B
-            continue;
+            // P27: split the @raw frame, encode through the tower's row cache,
+            // and arm the prefill injector.
+            let (Some(ks), Some(bs)) = (img_keys.as_deref(), img_bytes.as_deref()) else {
+                emit!(out, "SERR vision 0 GENI without img_keys/img_bytes");
+                continue;
+            };
+            if let Err(e) = admit_vision(engine, ks, bs, img_px.as_deref(), frame, &prompt) {
+                emit!(out, "SERR vision 0 {e}");
+                continue;
+            }
+            // The tower cost of this request, spoken at intake (the server
+            // sums legs and reports it as vision_ms / vision_prep_ms).
+            if let Some((prep, tower)) = engine.vision().map(|v| v.last_phase_ms()) {
+                if tower >= 0.0 {
+                    emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
+                }
+            }
         }
 
-        run_gen_leg(
+        let r = run_gen_leg(
             engine,
             &mut out,
             &input.stop,
@@ -443,9 +502,52 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             &prompt,
             &mut cached,
             chunk,
-        )?;
+        );
+        engine.clear_vision(); // prefill ran (or failed); decode never re-arms
+        r?;
     }
     Ok(())
+}
+
+/// P27: the GENI/BGENI vision admission — splits the request's `@raw` frame by
+/// `img_bytes`, encodes each picture through the tower's row cache (validating
+/// the server's `img_px` predictions against the tower's actual grids), checks
+/// the server-expanded prompt (`IMG_SOFT` count == summed rows), and arms the
+/// engine's prefill injector.  Returns the (prep_ms, tower_ms) phase split of
+/// the last encode for the VMS line.
+fn admit_vision(
+    engine: &mut Gemma4Engine,
+    keys: &str,
+    lens: &str,
+    px: Option<&str>,
+    frame: Option<Vec<u8>>,
+    prompt: &[i32],
+) -> std::result::Result<(f64, f64), String> {
+    let Some(frame) = frame else {
+        return Err("a GENI request without its @raw frame".to_string());
+    };
+    let pics = {
+        let Some(vision) = engine.vision_mut() else {
+            return Err("this engine has no native tower (no mmproj loaded)".to_string());
+        };
+        vision.plan(keys, lens, px, &frame)?
+    };
+    let need: usize = pics.iter().map(|p| p.n).sum();
+    let have = prompt
+        .iter()
+        .filter(|&&t| t == super::vision::IMG_SOFT)
+        .count();
+    if have != need {
+        return Err(format!(
+            "the prompt carries {have} <|image|> rows for {} pictures ({need} expected)",
+            pics.len()
+        ));
+    }
+    engine.set_vision(super::vision::spans(pics));
+    Ok(engine
+        .vision()
+        .map(|v| v.last_phase_ms())
+        .unwrap_or((-1.0, -1.0)))
 }
 
 /// One complete GEN leg: prefix-KV continuation prefill (with `PP` progress),
@@ -1554,7 +1656,7 @@ pub fn serve_batched(
         // idle.
         let line = if slots.iter().any(|s| s.is_some()) {
             match input.try_next_line() {
-                Some(l) => l,
+                Some(l) => Some(l),
                 None => {
                     // Cancelled legs first: BSTOP has no ack, the slot frees
                     // at its BDONE.
@@ -1609,10 +1711,11 @@ pub fn serve_batched(
             }
         } else {
             match input.next_line() {
-                Some(l) => l,
+                Some(l) => Some(l),
                 None => return Ok(()), // stdin closed: the server is gone
             }
         };
+        let Some((line, frame)) = line else { continue };
         let trimmed = line.trim().to_owned();
         if trimmed.is_empty() {
             continue;
@@ -1649,6 +1752,21 @@ pub fn serve_batched(
                 continue;
             }
             "BGEN" | "BGENI" | "GEN" | "GENI" => {}
+            // P27: geometry handshake for the server's own predictor — align
+            // and the soft-token budget (the v1 tower runs one fixed budget).
+            "VGEOM" => {
+                match engine.vision() {
+                    Some(v) => emit!(
+                        out,
+                        "VGEOM {} {} {}",
+                        super::vision::ALIGN,
+                        v.soft_tokens(),
+                        v.soft_tokens()
+                    ),
+                    None => emit!(out, "ERR VGEOM: this engine has no native tower"),
+                }
+                continue;
+            }
             other => {
                 emit!(out, "SERR badcmd 0 {other}");
                 continue;
@@ -1678,13 +1796,23 @@ pub fn serve_batched(
         let mut think_budget = -1i64;
         let mut prompt: Vec<i32> = Vec::new();
         let mut keys_ok = true;
+        // P27: the GENI vision keys and the `@raw` marker (the ids follow it).
+        let mut img_keys: Option<String> = None;
+        let mut img_bytes: Option<String> = None;
+        let mut img_px: Option<String> = None;
         for tok in it.by_ref() {
+            if tok == "@raw" {
+                continue; // the comma-list ids follow
+            }
             if let Some((k, v)) = tok.split_once('=') {
                 match k {
                     "temperature" => samp.temp = v.parse().unwrap_or(samp.temp),
                     "top_p" => samp.top_p = v.parse().unwrap_or(samp.top_p),
                     "top_k" => samp.top_k = v.parse().unwrap_or(samp.top_k),
                     "max_thinking_tokens" => think_budget = v.parse().unwrap_or(-1),
+                    "img_keys" => img_keys = Some(v.to_owned()),
+                    "img_bytes" => img_bytes = Some(v.to_owned()),
+                    "img_px" => img_px = Some(v.to_owned()),
                     _ => {}
                 }
                 continue;
@@ -1703,13 +1831,32 @@ pub fn serve_batched(
             continue;
         }
         if cmd == "GENI" || cmd == "BGENI" {
-            // Vision rows need the mmproj tower (phase B); a hard ERR (no
-            // `BGEN:` prefix) so the server does not retry other slots.
-            emit!(out, "ERR vision 0 mmproj pending");
-            continue;
+            // P27: split the @raw frame, encode through the tower's row cache,
+            // and arm the prefill injector.  A hard ERR (no `BGEN:` prefix) so
+            // the server does not retry other slots.
+            let (Some(ks), Some(bs)) = (img_keys.as_deref(), img_bytes.as_deref()) else {
+                emit!(out, "ERR vision 0 GENI without img_keys/img_bytes");
+                continue;
+            };
+            match admit_vision(engine, ks, bs, img_px.as_deref(), frame, &prompt) {
+                Ok((prep, tower)) => {
+                    if tower >= 0.0 {
+                        let slot = if cmd == "BGENI" && slot_arg < n_slots {
+                            slot_arg.to_string()
+                        } else {
+                            "-1".into() // the solo leg's copy (prod convention)
+                        };
+                        emit!(out, "VMS {slot} {:.1} {:.1}", prep + tower, prep);
+                    }
+                }
+                Err(e) => {
+                    emit!(out, "ERR vision 0 {e}");
+                    continue;
+                }
+            }
         }
 
-        if cmd == "BGEN" {
+        if cmd == "BGEN" || cmd == "BGENI" {
             let slot = slot_arg;
             if slot >= n_slots {
                 emit!(out, "ERR BGEN: slot {slot} out of range");
@@ -1749,6 +1896,7 @@ pub fn serve_batched(
                 &mut rng,
                 chunk,
             );
+            engine.clear_vision(); // the prefill ran (or failed); decode never re-arms
             if cont {
                 slots[slot] = Some(rt);
             }
@@ -1758,7 +1906,7 @@ pub fn serve_batched(
         // Solo GEN leg on the dedicated session (logprob requests and any
         // promoted solo traffic): runs inline, slot decoders pause for it.
         engine.activate(solo_session);
-        if let Err(e) = run_gen_leg(
+        let r = run_gen_leg(
             engine,
             &mut out,
             &input.stop,
@@ -1772,7 +1920,9 @@ pub fn serve_batched(
             &prompt,
             &mut solo_cached,
             chunk,
-        ) {
+        );
+        engine.clear_vision();
+        if let Err(e) = r {
             emit!(out, "ERR leg {e}");
         }
     }

@@ -30,6 +30,7 @@
 pub mod engine;
 pub mod mtp;
 pub mod serve;
+pub mod vision;
 pub mod weights;
 
 #[cfg(test)]

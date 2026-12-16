@@ -4117,6 +4117,22 @@ fn attach_pictures(
             )?;
         let rows: Vec<i64> = payload.pictures.iter().map(|p| p.n).collect();
         *ids = crate::frontend::splice_nemochonk_ids(ids, &rows, img_tok, img_end)?;
+    } else if enc.family() == "gemma4" {
+        // gemma-4's contract: the template already wrote one `<|image|>` per picture;
+        // expand each to `<|image>` + rows x `<|image|>` + `<image|>` (gufo's shape).
+        // A quoted `<|image|>` in message text trips the count mismatch below, same
+        // stance as qwen's splice.  (Video never reaches here: the family has no
+        // `"video"` config, refused above.)
+        let one = |s: &str| {
+            tok.encode(s, true).into_iter().next().ok_or_else(|| {
+                format!("the tokenizer has no {s} token: this model was not built for images")
+            })
+        };
+        let soft = one(crate::tokenizer::GEMMA4_IMAGE_SOFT)?;
+        let start = one(crate::tokenizer::GEMMA4_IMAGE_START)?;
+        let end = one(crate::tokenizer::GEMMA4_IMAGE_END)?;
+        let rows: Vec<i64> = payload.pictures.iter().map(|p| p.n).collect();
+        *ids = crate::frontend::splice_gemma4_ids(ids, &rows, soft, start, end)?;
     } else {
         let pad = tok
             .encode(crate::tokenizer::IMAGE_PAD, true)

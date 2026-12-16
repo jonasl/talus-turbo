@@ -3772,3 +3772,57 @@ production config at all; it is a sampled-traffic lever only.  The remaining
 decode-side levers are the drafter acceptance wall (P11 lever #3: reference's
 p_min draft gate or a calibrated policy) and whatever a quiet-window re-baseline
 shows for the P26a/b stack.
+
+## P27 — native vision: the gemma4v tower behind GENI (2026-12-16)
+
+Gemma-4 26B-A4B serves images now, end to end: the local `mmproj-BF16.gguf`
+(356 tensors, projection_dim 2816 = the LM's n_embd) runs as a vendored port of
+the MIT gemma4-gufo-extension vision stack (`src/vision/gemma4v/`, kernels
+verbatim), exported through its own C ABI (`tk_gemma4v_*`) from
+libtalus_kernels.so and dlsym'd by the Rust engine like prod's `tk_vision_*`.
+
+**Tower.** 27-block SigLIP-style ViT: patchify -> learned 2D positions ->
+RMSNorm/attn/FFN blocks with per-head q/k/v norms, NEOX rope (theta 100),
+3x3 avg-pool, std-normalize, unweighted final norm, projection to 2816.
+GPU path: bf16 weights converted to binary16 on device, f16 activations /
+f32-accum WMMA GEMMs (`UnquantizedF16Gemm`, hipblas fallback), attention pads
+head dim to 80 and keys to 64-tiles.  The golden test (144x96 texture -> 6
+rows, gufo's limits: patch < 1e-5, rest < 1e-2 rel RMS) passes on all 30
+stages — embedding rel-rms 1.6e-3.  Two bugs found on the way, both worth
+remembering: `UploadHalf` copied `bytes.size()` *elements* as bytes (half of
+every BF16 slab never landed), and the reference's duplicate
+`observe("layer")` made the harness compare mismatched states.
+
+**Wire contract.** Server-side family dispatch (`"vision": {"native": true,
+"family": "gemma4", ...}`): gemma-4's chat template already writes one
+`<|image|>` (258880) per picture part; the server splices each into
+`<|image>` (255999) + rows x `<|image|>` + `<image|>` (258882) with rows from
+gufo's aspect-preserving `ResizedSize` math ported to Rust term for term
+(double, floor-to-48 under the 280-soft-token budget — NOT qwen's
+smart_resize).  The GENI line carries `img_keys=`/`img_bytes=`/`img_px=` and
+the picture bytes ride as an `@raw` frame; the engine's stdin reader is now
+byte-level (prod's read_frame pattern) so no frame byte is ever taken for a
+line.  `VGEOM` answers `48 280 280` (align, fixed budget bounds).
+
+**Engine.** The row cache keys on the server's picture key (a repeat sighting
+skips decode+resize+encode); the tower's actual grid is checked against the
+server's `img_px` prediction (drift fails the request, never corrupts the
+prompt).  Injection is content-driven: `forward` scans each freshly embedded
+chunk for `<|image|>` slots and D2D-copies the pooled rows over them on the
+engine stream — chunk boundaries mid-picture just resume on the next chunk,
+and the injector disarms itself once every row is placed (a later generated
+`<|image|>` id can never pull stale rows).  MTP untouched: vision only moves
+prefill embeddings; greedy stays bitwise for text, and `--batch 8 --batch-mtp`
+serves concurrent image requests through the slot scheduler.
+
+**The BGENI lesson.** First batched test wedged every later request: the batch
+loop routed `BGENI` to the solo-leg fallthrough (only `cmd == "BGEN"` matched
+the slot branch), so the engine answered on the control stream while the
+server waited on the slot's queue — and a wedge in the reader's `read_exact`
+would have looked identical.  Symptom map for next time: engine idle at 0%
+CPU with the command loop back at the queue means the engine ANSWERED
+(somewhere the server is not listening), not that it hung.
+
+Verified live on :8085 beside prod: solo single/double picture (277/544 prompt
+tokens = the exact predicted grids), three concurrent BGENI admissions
+(~130 ms prefill each).  Bench numbers land with the quiet-window run.

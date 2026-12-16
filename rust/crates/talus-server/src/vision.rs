@@ -265,8 +265,11 @@ pub struct VisionConfig {
     /// files.  The config's mmproj names the tower's weights for the engine (its environment),
     /// and pictures travel with each request's line instead.
     pub native: bool,
-    /// Which model family's vision contract the native tower speaks: `""` = qwen/Strata,
-    /// `"nemochonk"` = Mistral 5 Pixtral (`[IMG]` × n_rows + `[IMG_END]`, longest-edge align=28).
+    /// Which model family's vision contract the native tower speaks: `""`/absent = qwen/Strata
+    /// (`<|vision_start|><|image_pad|>` markers, `smart_resize` prediction), `"nemochonk"` =
+    /// Mistral 5 Pixtral (`[IMG]` × n_rows + `[IMG_END]`, longest-edge align=28), `"gemma4"` =
+    /// gemma-4 (the chat template writes one `<|image|>` per picture; the splice expands
+    /// start/soft/end around it and predicts rows with gemma-4's aspect-preserving resize).
     pub family: String,
     /// accepted by the CLI and ignored (our tower never tokenizes the text model) — kept so
     /// `server.py` run configs transfer unchanged
@@ -351,6 +354,7 @@ impl VisionConfig {
         c.native = v.get_bool("native") == Some(true);
         c.family = v
             .get_str("family")
+            .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
         c.model = v
@@ -436,6 +440,44 @@ pub fn smart_resize(
         w_bar = ceil_by_factor(w as f32 * beta);
     }
     (w_bar, h_bar)
+}
+
+/// gemma-4's soft-token budget default (Gemma4ImageProcessor's `max_soft_tokens`).
+pub const GEMMA4_SOFT_TOKENS: u32 = 280;
+/// gemma-4 vision resize granularity: patch 16 x pool 3.
+pub const GEMMA4_ALIGN: i64 = 48;
+
+/// gemma-4's target size for a `width x height` picture (transformers'
+/// `get_aspect_ratio_preserving_size`, term for term like gufo's `ResizedSize`:
+/// double math, floor to the 48-multiple grid under the pooled-cell budget).
+/// `None` when the picture cannot fit the budget at all — gufo throws there too.
+pub fn gemma4_resized_size(width: i64, height: i64, soft_tokens: u32) -> Option<(i64, i64)> {
+    if width <= 0 || height <= 0 || soft_tokens == 0 {
+        return None;
+    }
+    const POOL: f64 = 3.0; // kPoolSize
+    const PATCH: f64 = 16.0; // kPatchSize
+    const SIDE: u64 = 48; // kSideMultiple = patch * pool
+    let max_patches = soft_tokens as f64 * POOL * POOL;
+    let target_pixels = max_patches * PATCH * PATCH;
+    let factor = (target_pixels / (height as f64 * width as f64)).sqrt();
+    let mut th = ((factor * height as f64 / SIDE as f64).floor() as u64) * SIDE;
+    let mut tw = ((factor * width as f64 / SIDE as f64).floor() as u64) * SIDE;
+    if th == 0 && tw == 0 {
+        return None;
+    }
+    let max_side = soft_tokens as u64 * SIDE;
+    if th == 0 {
+        th = SIDE;
+        tw = ((width / height) as u64 * SIDE).min(max_side);
+    } else if tw == 0 {
+        tw = SIDE;
+        th = ((height / width) as u64 * SIDE).min(max_side);
+    }
+    if (th * tw) as f64 > target_pixels {
+        return None;
+    }
+    Some((tw as i64, th as i64))
 }
 
 /// The picture's pixel size from its header - `sniff`'s four formats are the four readable
@@ -782,6 +824,12 @@ impl VisionEncoder {
         self.cfg.native
     }
 
+    /// The vision contract family (`""` = qwen/Strata, `"gemma4"` = gemma-4's
+    /// markers + aspect-preserving resize).
+    pub fn family(&self) -> &str {
+        &self.cfg.family
+    }
+
     /// The run config's `"video"` block: `Some` when video input is configured
     /// (docs/VIDEO.md).  Video works in native mode only.
     pub fn video_config(&self) -> Option<&crate::ffmpeg::VideoConfig> {
@@ -923,6 +971,14 @@ impl VisionEncoder {
         }
         let (align, min_t, max_t) = st.geom.unwrap();
         let is_nemochonk = self.cfg.family == "nemochonk";
+        // gemma-4's contract ignores the token limits' pixel bounds: one fixed
+        // soft-token budget (`max_tokens` overrides it), aspect-preserving grid.
+        let g4 = self.cfg.family == "gemma4";
+        let budget = self
+            .cfg
+            .max_image_tokens
+            .map(|n| n as u32)
+            .unwrap_or(GEMMA4_SOFT_TOKENS);
         // the vision section's min_tokens/max_tokens override the tower's, as --min-tokens/
         // --max-tokens do for the child encoder
         let min_t = self.cfg.min_image_tokens.map(|n| n as i64).unwrap_or(min_t);
@@ -938,6 +994,11 @@ impl VisionEncoder {
                 let (pw, ph, n) = if is_nemochonk {
                     // For nemochonk, VGEOM carries (align=28, longest_edge=1540, max_tokens=3079).
                     pixtral_resized_size(w, h, min_t, align)
+                } else if g4 {
+                    let (pw, ph) = gemma4_resized_size(w, h, budget).ok_or_else(|| {
+                        "vision: the picture cannot fit the token budget".to_string()
+                    })?;
+                    (pw, ph, (pw / align) * (ph / align))
                 } else {
                     let (pw, ph) =
                         smart_resize(w, h, align, min_t * align * align, max_t * align * align);

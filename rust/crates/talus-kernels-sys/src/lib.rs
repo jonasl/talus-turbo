@@ -1698,6 +1698,35 @@ extern "C" {
         inv_embd: f32,
         stream: tk_stream,
     ) -> tk_status;
+    // The gemma4v vision sidecar (src/vision/gemma4v/tk_gemma4v.h); dlsym'd like
+    // the rest — a libtalus_kernels.so without the tower simply lacks them.
+    pub fn tk_gemma4v_load(
+        mmproj: *const c_char,
+        output_width: i64,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> *mut c_void;
+    pub fn tk_gemma4v_grid(
+        t: *const c_void,
+        w: i32,
+        h: i32,
+        soft_tokens: i64,
+        out_w: *mut i32,
+        out_h: *mut i32,
+    ) -> i32;
+    pub fn tk_gemma4v_encode(
+        t: *mut c_void,
+        bytes: *const u8,
+        n: i64,
+        rows_out: *mut f32,
+        cap_rows: i64,
+        soft_tokens: i64,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> i64;
+    pub fn tk_gemma4v_last_phase_ms(t: *const c_void, prep_ms: *mut f64, tower_ms: *mut f64);
+    pub fn tk_gemma4v_resident(t: *const c_void) -> usize;
+    pub fn tk_gemma4v_destroy(t: *mut c_void);
     pub fn tk_prefill_moe_mmq_iq(
         ctx: *mut tk_ctx,
         gu_qtype: tk_qtype,
@@ -4093,6 +4122,30 @@ pub struct LibTalusKernels {
     #[allow(clippy::type_complexity)]
     pub tk_gemma4_softcap_rows:
         Option<unsafe extern "C" fn(*mut tk_ctx, *mut f32, i64, f32, f32, tk_stream) -> tk_status>,
+    /// The gemma4v vision sidecar (tk_gemma4v_*); None on a library without it.
+    #[allow(clippy::type_complexity)]
+    pub tk_gemma4v_load:
+        Option<unsafe extern "C" fn(*const c_char, i64, *mut c_char, usize) -> *mut c_void>,
+    #[allow(clippy::type_complexity)]
+    pub tk_gemma4v_grid:
+        Option<unsafe extern "C" fn(*const c_void, i32, i32, i64, *mut i32, *mut i32) -> i32>,
+    #[allow(clippy::type_complexity)]
+    pub tk_gemma4v_encode: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const u8,
+            i64,
+            *mut f32,
+            i64,
+            i64,
+            *mut c_char,
+            usize,
+        ) -> i64,
+    >,
+    #[allow(clippy::type_complexity)]
+    pub tk_gemma4v_last_phase_ms: Option<unsafe extern "C" fn(*const c_void, *mut f64, *mut f64)>,
+    pub tk_gemma4v_resident: Option<unsafe extern "C" fn(*const c_void) -> usize>,
+    pub tk_gemma4v_destroy: Option<unsafe extern "C" fn(*mut c_void)>,
     pub tk_prefill_moe_mmq_iq: unsafe extern "C" fn(
         *mut tk_ctx,
         tk_qtype,
@@ -5867,6 +5920,12 @@ impl LibTalusKernels {
                     )
                     .ok(),
                     tk_gemma4_softcap_rows: load_sym(handle, "tk_gemma4_softcap_rows").ok(),
+                    tk_gemma4v_load: load_sym(handle, "tk_gemma4v_load").ok(),
+                    tk_gemma4v_grid: load_sym(handle, "tk_gemma4v_grid").ok(),
+                    tk_gemma4v_encode: load_sym(handle, "tk_gemma4v_encode").ok(),
+                    tk_gemma4v_last_phase_ms: load_sym(handle, "tk_gemma4v_last_phase_ms").ok(),
+                    tk_gemma4v_resident: load_sym(handle, "tk_gemma4v_resident").ok(),
+                    tk_gemma4v_destroy: load_sym(handle, "tk_gemma4v_destroy").ok(),
                     tk_prefill_moe_mmq_iq: load_sym(handle, "tk_prefill_moe_mmq_iq")?,
 
                     tk_q8_1_bytes: load_sym(handle, "tk_q8_1_bytes")?,
@@ -6168,6 +6227,12 @@ impl LibTalusKernels {
             tk_gemma4_head_norm_rope: Some(tk_gemma4_head_norm_rope),
             tk_gemma4_head_norm_rope_post: Some(tk_gemma4_head_norm_rope_post),
             tk_gemma4_softcap_rows: Some(tk_gemma4_softcap_rows),
+            tk_gemma4v_load: Some(tk_gemma4v_load),
+            tk_gemma4v_grid: Some(tk_gemma4v_grid),
+            tk_gemma4v_encode: Some(tk_gemma4v_encode),
+            tk_gemma4v_last_phase_ms: Some(tk_gemma4v_last_phase_ms),
+            tk_gemma4v_resident: Some(tk_gemma4v_resident),
+            tk_gemma4v_destroy: Some(tk_gemma4v_destroy),
             tk_prefill_moe_mmq_iq,
             tk_q8_1_bytes,
             tk_swiglu_quantize_q8_1,
@@ -6778,6 +6843,12 @@ tk_status tk_gemma4_route_topk(tk_ctx* ctx, const float* logits, const float* do
 tk_status tk_gemma4_head_norm_rope(tk_ctx* ctx, float* x, const float* w, int32_t rows, float eps, int32_t head_dim, const float* omega, const int32_t* pos_dev, int32_t pos_div, tk_stream stream) { (void)ctx; (void)x; (void)w; (void)rows; (void)eps; (void)head_dim; (void)omega; (void)pos_dev; (void)pos_div; (void)stream; return TK_OK; }
 tk_status tk_gemma4_head_norm_rope_post(tk_ctx* ctx, float* x, const float* w, int32_t rows, float eps, int32_t head_dim, const float* omega, const int32_t* pos_dev, int32_t pos_div, const float* post_w, int32_t pairs, tk_stream stream) { (void)ctx; (void)x; (void)w; (void)rows; (void)eps; (void)head_dim; (void)omega; (void)pos_dev; (void)pos_div; (void)post_w; (void)pairs; (void)stream; return TK_OK; }
 tk_status tk_gemma4_softcap_rows(tk_ctx* ctx, float* x, int64_t n, float cap, float inv_embd, tk_stream stream) { (void)ctx; (void)x; (void)n; (void)cap; (void)inv_embd; (void)stream; return TK_OK; }
+void* tk_gemma4v_load(const char* mmproj, long output_width, char* err, size_t errlen) { (void)mmproj; (void)output_width; if (err && errlen) err[0] = '\0'; return (void*)0; }
+int tk_gemma4v_grid(const void* t, int w, int h, long soft_tokens, int* out_w, int* out_h) { (void)t; (void)w; (void)h; (void)soft_tokens; (void)out_w; (void)out_h; return -1; }
+long tk_gemma4v_encode(void* t, const uint8_t* bytes, long n, float* rows_out, long cap_rows, long soft_tokens, char* err, size_t errlen) { (void)t; (void)bytes; (void)n; (void)rows_out; (void)cap_rows; (void)soft_tokens; if (err && errlen) err[0] = '\0'; return -1; }
+void tk_gemma4v_last_phase_ms(const void* t, double* prep_ms, double* tower_ms) { (void)t; if (prep_ms) *prep_ms = -1.0; if (tower_ms) *tower_ms = -1.0; }
+size_t tk_gemma4v_resident(const void* t) { (void)t; return 0; }
+void tk_gemma4v_destroy(void* t) { (void)t; }
 tk_status tk_prefill_moe_mmq_iq(tk_ctx* ctx, tk_qtype gu_qtype, tk_qtype down_qtype, const void* const* expert_blobs, int32_t e0, int32_t e1, int32_t n_expert, int64_t n_routed_rows, int64_t n_embd, int64_t n_ff, const void* group_scratch, const void* x_act, const int32_t* src_rows_dev, void* h_act, float* down_out, tk_stream stream) {
     (void)ctx; (void)gu_qtype; (void)down_qtype; (void)expert_blobs; (void)e0; (void)e1; (void)n_expert; (void)n_routed_rows; (void)n_embd; (void)n_ff; (void)group_scratch; (void)x_act; (void)src_rows_dev; (void)h_act; (void)down_out; (void)stream;
     return TK_OK;

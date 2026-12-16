@@ -260,3 +260,18 @@ The binary16 WMMA prefill GEMMs the Gemma-4 26B-A4B engine uses for its routed-e
 
 The WMMA prefill attention (`third_party/gufo-gemma4/hip/attention_wmma.{hip.cpp,hpp}`) is vendored byte-identical from the same MIT-licensed gemma4-gufo-extension (`hip/attention_wmma.*`). Its `hip/kernels.hpp` include resolves to a Talus-written excerpt that declares only the `AttentionArgs` struct and two constants the kernel needs (the upstream header's decode/split kernels are not vendored); `WmmaPackOut` comes from the already-vendored `wmma_gemv.hpp` declarations.
 
+
+### Vendored Gemma-4 vision tower (`src/vision/gemma4v/`)
+
+The gemma-4 native vision sidecar in `src/vision/gemma4v/` ports the MIT-licensed
+[gemma4-gufo-extension](https://github.com/gufo-org/gufo) vision stack
+(`Copyright (c) 2026 Mostafa` / gufo contributors): the GPU encoder kernels
+(`vision/encoder.hip`) are vendored verbatim into `gemma4v_gpu.hip.cpp` (numerics
+preserved exactly; only the C++ surface around them is re-expressed on this repo's
+`strata_vit::Gguf` loader and stb `image_decode`), and the reference implementation
+(`vision/reference.cpp`), PyTorch-style bicubic resize (`vision/resize.cpp`), and the
+aspect-preserving `ResizedSize` budget math (`vision/prompt.cpp`) are ported term for
+term (`gemma4v_ref.cpp`, `gemma4v_load.cpp`, and the server-side predictor in
+`rust/crates/talus-server/src/vision.rs`). The prompt contract (one `<|image|>` per
+picture expanded to `<|image>` + rows x `<|image|>` + `<image|>`) follows gufo's
+`vision/prompt.cpp` and the model's HF `chat_template.jinja`.

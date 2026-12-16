@@ -620,6 +620,18 @@ pub struct Gemma4Engine {
     /// Host staging row for sampled draft rounds ([`Gemma4Engine::mtp_start_round_sampled`]):
     /// one `[n_vocab]` f32 buffer reused across steps.
     mtp_row: Vec<f32>,
+    /// P27: the gemma4v mmproj tower (`TALUS_VISION_MM` / `--mmproj`); None keeps
+    /// the engine text-only and GENI refuses as before.
+    vision: Option<super::vision::Gemma4Vision>,
+    /// The picture spans of the request being prefilled right now (set by the
+    /// serve loop after [`super::vision::spans`], consumed by `forward`'s
+    /// embedding injection): each span's rows D2D-copy over the placeholder
+    /// slots once `tk_embed_q8_0` has gathered the text rows.
+    vision_pending: Option<Vec<super::vision::PicSpan>>,
+    /// Scan state of [`Gemma4Engine::inject_vision_rows`]: which span and how
+    /// many of its rows are already placed (reset by [`Gemma4Engine::set_vision`]).
+    vision_pic: usize,
+    vision_row: usize,
 }
 
 // SAFETY: the serve loop drives one engine from one thread.
@@ -849,6 +861,10 @@ impl Gemma4Engine {
             mtp_verify_base: 0,
             mtp_verify_rows: 0,
             mtp_row: Vec::new(),
+            vision: None,
+            vision_pending: None,
+            vision_pic: 0,
+            vision_row: 0,
         };
         eng.build_rope_tables()?;
         // MTP drafter (P1): load when a `gemma4-assistant` GGUF is configured.
@@ -872,7 +888,130 @@ impl Gemma4Engine {
                 eng.msc = Some(msc);
             }
         }
+        // P27: the vision tower.  Loaded when `--mmproj` names one or
+        // `TALUS_VISION_MM` points at an mmproj GGUF; a bad path is fatal (the
+        // operator asked for vision), an absent one keeps text-only serving and
+        // GENI refuses as before.  The row cache caps at 256 pooled rows (~2.9
+        // MiB f32 each) so two full-budget pictures stay resident.
+        let mmproj = eng.opts.mmproj_path.clone().or_else(|| {
+            std::env::var_os("TALUS_VISION_MM")
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+        });
+        if let Some(path) = mmproj {
+            let vision = super::vision::Gemma4Vision::open(
+                &eng.tk,
+                &path,
+                eng.model.meta.n_embd,
+                2 * 256 * eng.model.meta.n_embd * std::mem::size_of::<f32>(),
+            )
+            .map_err(invalid)?;
+            eprintln!(
+                "gemma4: gemma4v tower ready ({} resident, {} soft tokens)",
+                vision.resident_bytes(),
+                vision.soft_tokens()
+            );
+            eng.vision = Some(vision);
+        }
         Ok(eng)
+    }
+
+    /// P27: the vision tower handle (`None` text-only).  The serve loop uses it
+    /// for GENI planning (`plan`) and the VGEOM handshake; `None` keeps every
+    /// picture request on the refusal path.
+    pub fn vision(&self) -> Option<&super::vision::Gemma4Vision> {
+        self.vision.as_ref()
+    }
+
+    /// P27: mutable tower access for [`super::vision::Gemma4Vision::plan`].
+    pub fn vision_mut(&mut self) -> Option<&mut super::vision::Gemma4Vision> {
+        self.vision.as_mut()
+    }
+
+    /// P27: arms the picture spans of a vision request (ids already expanded by
+    /// [`super::vision::expand_ids`]); `forward`'s injection places each span's
+    /// rows over its `<|image|>` slots as chunks flow through.
+    pub fn set_vision(&mut self, spans: Vec<super::vision::PicSpan>) {
+        self.vision_pending = Some(spans);
+        self.vision_pic = 0;
+        self.vision_row = 0;
+    }
+
+    /// P27: clears the armed spans (call after the request's prefill completes,
+    /// on success or failure — decode never sees placeholder tokens).
+    pub fn clear_vision(&mut self) {
+        self.vision_pending = None;
+        self.vision_pic = 0;
+        self.vision_row = 0;
+    }
+
+    /// P27: overwrites the placeholder rows in a freshly embedded chunk with
+    /// tower rows.  The token stream itself carries the structure (every span
+    /// is `IMG_START`, n x `IMG_SOFT`, `IMG_END` from [`super::vision::
+    /// expand_ids`]), so a chunk boundary mid-picture just resumes on the next
+    /// chunk — no offset bookkeeping.  Copies run on the engine stream after
+    /// `tk_embed_q8_0` gathered the text rows, ordered before everything else
+    /// in the chunk.
+    fn inject_vision_rows(&mut self, tokens: &[i32]) -> Result<()> {
+        let Some(spans) = self.vision_pending.as_ref() else {
+            return Ok(());
+        };
+        if spans.is_empty() {
+            return Ok(());
+        }
+        let h = self.model.meta.n_embd;
+        let mut all_placed = false;
+        for (i, &tok) in tokens.iter().enumerate() {
+            if tok != super::vision::IMG_SOFT {
+                continue;
+            }
+            while self.vision_pic < spans.len() && self.vision_row >= spans[self.vision_pic].n {
+                self.vision_pic += 1;
+                self.vision_row = 0;
+            }
+            let Some(span) = spans.get(self.vision_pic) else {
+                return Err(invalid(
+                    "more <|image|> placeholders than vision rows in the prompt",
+                ));
+            };
+            let dst =
+                unsafe { (self.sc.stream.dev as *mut u8).add(i * h * std::mem::size_of::<f32>()) }
+                    as *mut c_void;
+            match span.pic.rows.dev_ptr() {
+                Some(dev) => hip_d2d_on(
+                    self.stream,
+                    dst,
+                    unsafe {
+                        (dev as *const u8).add(self.vision_row * h * std::mem::size_of::<f32>())
+                    } as *const c_void,
+                    h * std::mem::size_of::<f32>(),
+                )?,
+                None => {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            span.pic
+                                .rows
+                                .as_slice()
+                                .as_ptr_range()
+                                .start
+                                .add(self.vision_row * h),
+                            h,
+                        )
+                    };
+                    hip_h2d(dst, by_f32(bytes))?;
+                }
+            }
+            self.vision_row += 1;
+            // The last row of the last picture: disarm so a later generated
+            // <|image|> id can never pull stale rows mid-decode.
+            if self.vision_pic + 1 == spans.len() && self.vision_row == span.n {
+                all_placed = true;
+            }
+        }
+        if all_placed {
+            self.clear_vision();
+        }
+        Ok(())
     }
 
     /// Metadata (layer geometry, caps).
@@ -2738,6 +2877,8 @@ impl Gemma4Engine {
                 s,
             )
         })?;
+        // P27: tower rows overwrite the <|image|> placeholder slots.
+        self.inject_vision_rows(tokens)?;
 
         if let Ok(path) = std::env::var("TALUS_GEMMA4_EMBD_DUMP") {
             unsafe { hip_sys::hipDeviceSynchronize() };

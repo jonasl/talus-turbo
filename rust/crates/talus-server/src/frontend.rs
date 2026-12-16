@@ -443,6 +443,38 @@ pub fn splice_nemochonk_ids(
     Ok(out)
 }
 
+/// The gemma-4 sibling of `splice_image_ids`: the template writes exactly one
+/// `<|image|>` (soft) per picture; each expands to `<|image>` + that picture's rows
+/// (`soft` repeated `n` times, prompt order) + `<image|>`.  A count mismatch is a
+/// 400.  (Engine-side: the tower's actual grids must match these predictions —
+/// the GENI `img_px=` check fails the request on drift.)
+pub fn splice_gemma4_ids(
+    ids: &[u32],
+    n_rows: &[i64],
+    soft: u32,
+    start: u32,
+    end: u32,
+) -> Result<Vec<u32>, String> {
+    let mismatch = || "the prompt and its images do not match".to_string();
+    let mut out = Vec::with_capacity(ids.len());
+    let mut k = 0usize;
+    for &t in ids {
+        if t == soft {
+            let n = *n_rows.get(k).ok_or_else(mismatch)? as usize;
+            out.push(start);
+            out.resize(out.len() + n, soft);
+            out.push(end);
+            k += 1;
+        } else {
+            out.push(t);
+        }
+    }
+    if k != n_rows.len() {
+        return Err(mismatch());
+    }
+    Ok(out)
+}
+
 /// Extract text from a content field (string, array of content parts, or null).
 pub fn text_of_content(content: Option<&JsonValue>) -> Result<String, String> {
     match content {

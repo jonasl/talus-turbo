@@ -12,6 +12,11 @@ pub const TOOL_RESPONSE_CLOSE: &str = "</tool_response>";
 pub const IMAGE_PAD: &str = "<|image_pad|>";
 pub const VISION_START: &str = "<|vision_start|>";
 pub const VISION_END: &str = "<|vision_end|>";
+/// gemma-4's vision trio (gemma-4's chat template writes one `GEMMA4_IMAGE_SOFT` per
+/// picture part; the splice expands it to start + rows x soft + end, gufo's prompt.cpp shape).
+pub const GEMMA4_IMAGE_START: &str = "<|image>";
+pub const GEMMA4_IMAGE_SOFT: &str = "<|image|>";
+pub const GEMMA4_IMAGE_END: &str = "<image|>";
 /// The video's pad token: the template wraps one `<|vision_start|><|video_pad|><|vision_end|>`
 /// triple around every video item, and the server splices it out to that video's frame rows
 /// (the same way an `<|image_pad|>` pair expands to a picture's rows).
