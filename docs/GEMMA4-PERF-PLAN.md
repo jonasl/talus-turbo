@@ -30,6 +30,17 @@ workaround exists only because of MMQ).
 
 ## Ranked work items
 
+> **Status 2026-12-16 (P25/P26):** item 2 landed as P26a (the existing
+> `tk_gemma4_route_topk` gate extended below `group_min_tok()` — no new
+> instantiation needed); item 4 discharged as P26b (`GROUP_MIN_TOK` 8→1: the
+> existing grouped f16 path serves every t, +14-26% solo decode, closing the
+> +4.7 ms/row verify tax — the `native_expert_grouped` port is now a fallback,
+> not roadmap); item 3 deprioritized on measurement (engine child pinned at
+> ~1 core through decode while GPU round time dominates — a graph cannot shrink
+> it; see P26 journal); item 10 landed as P25.  Reopened follow-ups: D=4 draft
+> retest (verify rows got cheaper) and P11 lever #2 (device top-K row
+> transfer, the remaining t×1 MB D2H per round).
+
 ### Decode (target ≥ 51, ideally 70+ with MTP fully leveraged)
 1. **Adaptive draft policy** (approved item 1): wire `talus-spec`'s
    `DraftLen` EMA controller + `AdaptivePausePolicy` into the gemma4 spec

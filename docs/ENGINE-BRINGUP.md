@@ -3752,3 +3752,23 @@ GROUP_MIN_TOK=8` restores the old routing exactly.
 Follow-ups this reopens: D=4 drafts (verify rows got cheaper — the old
 "rows grow faster than acceptance" verdict predates P26b) and P11's lever #2
 (device top-K row transfer, the remaining 3.8-4 ms/round of t x 1 MB D2H).
+
+### P26c: D=4 draft retest after P26b — still loses; D=3 stands (2026-12-16)
+
+The old "verify rows grow faster than acceptance" verdict predated the
+grouped-expert path at small t, so it was re-run as an interleaved A/B
+(`--mtp 4` vs default 3, alternating restarts under the same heavy co-resident
+load, gpu 95-100%, two reps per arm): **x8 D4 loses all four paired runs**
+(67.2/66.8/65.5/68.9 vs 73.9/74.9/71.9/70.6, ~-7%) and x1 loses all four too
+(-2%).  Grouping flattened the per-row MoE tax but a verify row still costs
+more than the acceptance it buys at D=4.  Config left at the default 3; no
+code change.
+
+Also settled while reading the judge: **greedy never transfers the [t x vocab]
+rows** — `mtp_verify(tokens, want_rows=sampled_mode)` and the greedy decision
+compares device-side `picks[a] == drafts[a]` only.  P11's lever #2 (device
+top-K row transfer, 3.8-4 ms/round) therefore does not apply to the greedy
+production config at all; it is a sampled-traffic lever only.  The remaining
+decode-side levers are the drafter acceptance wall (P11 lever #3: reference's
+p_min draft gate or a calibrated policy) and whatever a quiet-window re-baseline
+shows for the P26a/b stack.
