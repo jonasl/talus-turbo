@@ -2366,16 +2366,13 @@ impl<'a> BatchRuntime<'a> {
                 sl.req_short_read,
                 sl.resumed_checkpoint,
             );
-            let has_pic_to_end = sl.uploaded.is_some();
             let use_pf_head = prefill_final_head_env
                 && single_pass_cuts_ok
                 && end_ckpt_planned <= 0
-                && !has_pic_to_end
                 && sl.max_new >= 1
                 && !row_hash
                 && rem_total > max_fuse + 1
                 && rem_total > sl.req_short_read
-                && rem_total <= 3072
                 && std::env::var_os("STRATA_LOGPOS").is_none()
                 && std::env::var_os("STRATA_CKPT_REREAD").is_none()
                 && std::env::var_os("STRATA_DUMP_FIRST_LOGITS").is_none();
@@ -3428,19 +3425,14 @@ unsafe extern "C" fn cb_run_serve_loop(
                     && (cut_plan.message_at <= at || cut_plan.message_at == cut_plan.turn_at)
                     && pin_at <= at
                     && can_store_in_pass);
-            let has_pic_to_end = req_pictures.as_ref().is_some_and(|pc| {
-                (at..n_prompt).any(|i| pc.row_of.get(i as usize).is_some_and(|&r| r >= 0))
-            });
             if let Some(take_fn) = k.serve_take_prefill_head.filter(|_| {
                 prefill_final_head_env
                     && single_pass_cuts_ok
                     && end_ckpt_planned <= 0
-                    && !has_pic_to_end
                     && parsed.max_new >= 1
                     && !row_hash
                     && rem_total > max_fuse + 1
                     && rem_total > info.short_read
-                    && rem_total <= 3072
                     && std::env::var_os("STRATA_LOGPOS").is_none()
                     && std::env::var_os("STRATA_CKPT_REREAD").is_none()
                     && std::env::var_os("STRATA_DUMP_FIRST_LOGITS").is_none()

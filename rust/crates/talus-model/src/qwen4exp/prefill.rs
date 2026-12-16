@@ -2160,7 +2160,7 @@ unsafe fn run_chunks(
         let mut in_pass_dead_bytes: usize = 0;
         let mut in_pass_bpos_bytes: usize = 0;
         if let Ok(ip) = IN_PASS_CKPT.lock() {
-            if !ip.captured && ip.target_pos > p0 && ip.target_pos < p0 + t_n {
+            if !ip.captured && ip.target_pos > p0 && ip.target_pos <= p0 + t_n {
                 in_pass_k = Some(ip.target_pos - p0);
                 in_pass_gdn_ptr = ip.gdn_dev.ptr;
                 in_pass_gdn_len = ip.gdn_bytes;
@@ -3199,29 +3199,31 @@ unsafe fn run_chunks(
                             }
                         }
                         let rem = t_n - k;
-                        (f.gdn_conv)(
-                            conv,
-                            m.qkv.add((k * qkv_stride) as usize),
-                            wc.data.cast(),
-                            m.hbuf.add((k * qkv_stride) as usize),
-                            rem,
-                            eps,
-                            cs,
-                        );
-                        (f.gdn_recurrence)(
-                            state,
-                            m.hbuf.add((k * qkv_stride) as usize),
-                            m.gate.add((k * hv) as usize),
-                            m.beta.add((k * hv) as usize),
-                            m.z.add((k * zv) as usize),
-                            wnm.data.cast(),
-                            eps,
-                            m.y.add((k * zv) as usize),
-                            m.y_h.add((k * stride_y) as usize),
-                            rem,
-                            cs,
-                            ld_y,
-                        );
+                        if rem > 0 {
+                            (f.gdn_conv)(
+                                conv,
+                                m.qkv.add((k * qkv_stride) as usize),
+                                wc.data.cast(),
+                                m.hbuf.add((k * qkv_stride) as usize),
+                                rem,
+                                eps,
+                                cs,
+                            );
+                            (f.gdn_recurrence)(
+                                state,
+                                m.hbuf.add((k * qkv_stride) as usize),
+                                m.gate.add((k * hv) as usize),
+                                m.beta.add((k * hv) as usize),
+                                m.z.add((k * zv) as usize),
+                                wnm.data.cast(),
+                                eps,
+                                m.y.add((k * zv) as usize),
+                                m.y_h.add((k * stride_y) as usize),
+                                rem,
+                                cs,
+                                ld_y,
+                            );
+                        }
                     } else {
                         (f.gdn_conv)(conv, m.qkv, wc.data.cast(), m.hbuf, t_n, eps, cs);
                         c.pt.mark(PF_GDN_REC, cs);
@@ -3705,19 +3707,20 @@ unsafe fn run_chunks(
                                     .into_owned());
                             }
                             snap_qsa((qsa_index - m.qsa_ord0) as usize)?;
-                            if (f.indexer_append_batch)(
-                                m.idx_raw.add((k * idxd) as usize),
-                                t_n - k,
-                                p0 + k,
-                                wikn.data.cast(),
-                                eps,
-                                &st.idx,
-                                &s,
-                                st.max_cells,
-                                cs,
-                                eb.as_mut_ptr(),
-                                eb.len(),
-                            ) == 0
+                            if t_n > k
+                                && (f.indexer_append_batch)(
+                                    m.idx_raw.add((k * idxd) as usize),
+                                    t_n - k,
+                                    p0 + k,
+                                    wikn.data.cast(),
+                                    eps,
+                                    &st.idx,
+                                    &s,
+                                    st.max_cells,
+                                    cs,
+                                    eb.as_mut_ptr(),
+                                    eb.len(),
+                                ) == 0
                             {
                                 return Err(CStr::from_ptr(eb.as_ptr())
                                     .to_string_lossy()
