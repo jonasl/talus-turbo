@@ -1236,6 +1236,19 @@ fn step_inner(
     Ok(None)
 }
 
+/// P28: retire a finished slot.  A cleanly-finished leg (eos/length) stashes
+/// its committed token log so the next admission to this slot rolls the still-
+/// resident session KV back to the common prefix instead of re-prefilling from
+/// zero (the repeat-prompt TTFT win); anything else (error/cancel — KV state
+/// suspect) clears the stash.  The KV arena is per-slot and fixed, so stashing
+/// costs a `Vec<i32>`, never an allocation of rows.
+fn retire(slots: &mut [Option<BatchSlot>], stashed: &mut [Option<Vec<i32>>], s: usize) {
+    if let Some(mut rt) = slots[s].take() {
+        stashed[s] = (rt.finish == "eos" || rt.finish == "length")
+            .then(|| std::mem::take(&mut rt.ids));
+    }
+}
+
 /// P25b: one packed decode window over `actives` — every active slot's last
 /// committed token rides a single multi-row forward (GEMMs shared, attention
 /// and KV stores per session), then each slot samples its row and emits its
@@ -1246,6 +1259,7 @@ fn window_pass(
     engine: &mut Gemma4Engine,
     out: &mut impl Write,
     slots: &mut [Option<BatchSlot>],
+    stashed: &mut [Option<Vec<i32>>],
     actives: &[usize],
     eos_ids: &[i32],
     cap: f32,
@@ -1298,7 +1312,7 @@ fn window_pass(
             }
         }
         for &s in actives {
-            slots[s] = None;
+            retire(slots, stashed, s);
         }
         return;
     }
@@ -1325,7 +1339,7 @@ fn window_pass(
                 rt.finish = "length";
                 let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
                 emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
-                slots[s] = None;
+                retire(slots, stashed, s);
                 continue;
             }
         }
@@ -1340,7 +1354,7 @@ fn window_pass(
             rt.finish = "eos";
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
             emit!(out, "BDONE {s} {} eos {ms:.1}", rt.emitted);
-            slots[s] = None;
+            retire(slots, stashed, s);
             continue;
         }
         rt.think.observe(next);
@@ -1353,7 +1367,7 @@ fn window_pass(
             rt.finish = "length";
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
             emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
-            slots[s] = None;
+            retire(slots, stashed, s);
         }
     }
 }
@@ -1366,6 +1380,7 @@ fn window_pass_mtp(
     engine: &mut Gemma4Engine,
     out: &mut impl Write,
     slots: &mut [Option<BatchSlot>],
+    stashed: &mut [Option<Vec<i32>>],
     actives: &[usize],
     eos_ids: &[i32],
 ) {
@@ -1416,7 +1431,7 @@ fn window_pass_mtp(
             rt.finish = "eos";
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
             emit!(out, "BDONE {s} {} eos {ms:.1}", rt.emitted);
-            slots[s] = None;
+            retire(slots, stashed, s);
             continue;
         }
         rt.think.observe(seed);
@@ -1427,7 +1442,7 @@ fn window_pass_mtp(
             rt.finish = "length";
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
             emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
-            slots[s] = None;
+            retire(slots, stashed, s);
             continue;
         }
         seeds.push((s, seed));
@@ -1472,7 +1487,7 @@ fn window_pass_mtp(
                     let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
                     emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
                 }
-                slots[s] = None;
+                retire(slots, stashed, s);
             }
             return;
         }
@@ -1497,7 +1512,7 @@ fn window_pass_mtp(
                     let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
                     emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
                 }
-                slots[s] = None;
+                retire(slots, stashed, s);
             }
             return;
         }
@@ -1587,14 +1602,14 @@ fn window_pass_mtp(
             rt.finish = "eos";
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
             emit!(out, "BDONE {s} {} eos {ms:.1}", rt.emitted);
-            slots[s] = None;
+            retire(slots, stashed, s);
             continue;
         }
         if rt.emitted as i64 >= rt.max_new {
             rt.finish = "length";
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
             emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
-            slots[s] = None;
+            retire(slots, stashed, s);
             continue;
         }
         rt.pending = Some(xn);
@@ -1627,6 +1642,10 @@ pub fn serve_batched(
     }
     let solo_session = engine.add_session(0, 0)?;
     let mut slots: Vec<Option<BatchSlot>> = (0..n_slots).map(|_| None).collect();
+    // P28: finished slots' committed token logs (see `retire`) — the session KV
+    // stays resident, so a re-admission rolls back to the common prefix instead
+    // of re-prefilling.  Cleared by CLEAR/RESET like everything else.
+    let mut stashed: Vec<Option<Vec<i32>>> = (0..n_slots).map(|_| None).collect();
     let mut solo_cached: Vec<i32> = Vec::new();
     // P25b: packed-window row cap and the per-row softcap scratch.
     const WIN_MAX: usize = crate::gemma4::engine::WINDOW_MAX_ROWS;
@@ -1679,7 +1698,7 @@ pub fn serve_batched(
                             spec_sampler_ok(&rt.samp) && (rt.pending.is_some() || rt.in_mtp)
                         });
                     if mtp_go {
-                        window_pass_mtp(engine, &mut out, &mut slots, &actives, eos_ids);
+                        window_pass_mtp(engine, &mut out, &mut slots, &mut stashed, &actives, eos_ids);
                     } else if actives.len() >= 2
                         && actives.len() <= WIN_MAX
                         && !std::env::var_os("TALUS_GEMMA4_NO_WINDOW").is_some_and(|v| v == "1")
@@ -1690,6 +1709,7 @@ pub fn serve_batched(
                             engine,
                             &mut out,
                             &mut slots,
+                            &mut stashed,
                             &actives,
                             eos_ids,
                             cap,
@@ -1748,6 +1768,10 @@ pub fn serve_batched(
                 engine.activate(solo_session);
                 engine.reset();
                 solo_cached.clear();
+                // The KV is gone; every stashed log would lie about it.
+                for x in stashed.iter_mut() {
+                    *x = None;
+                }
                 emit!(out, "CLEAR");
                 continue;
             }
@@ -1871,7 +1895,10 @@ pub fn serve_batched(
             }
             let mut rt = BatchSlot {
                 session: slot,
-                ids: Vec::new(),
+                // P28: the finished leg's log (if this slot served one and the
+                // KV was never touched since) seeds the admission's prefix
+                // rollback — see `retire`/`admit_batch_slot`.
+                ids: stashed[slot].take().unwrap_or_default(),
                 samp: std::mem::take(&mut samp),
                 think: ThinkTracker::new(think_budget),
                 max_new,

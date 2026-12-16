@@ -3835,3 +3835,19 @@ took a fix to surface: the bus router claims any `VMS <slot>` head into that
 slot's private queue, where a BGENI leg's ctl reader never sees it (and the
 router's telemetry state machine misfires on the line), so the engine emits the
 `-1` convention for both GENI and BGENI.
+
+**TODO (from the 2026-12-16 scorecard vs gufo):**
+
+1. **TUI/web Footprint line empty for gemma4.** The Serving pane's vision/footprint
+   row reads the engine's `VROW <row_bytes> <row_cap> <entries> <hits> <tower_bytes>
+   <floor_bytes>` lines (qwen4exp emits on load and every footprint/hit change;
+   the bus router parses them instance-wide). The gemma4 tower emits none, so
+   `VisionInfo` stays empty and no Footprint line renders. Fix: emit VROW from
+   `gemma4/vision.rs` (the row cache already tracks bytes/cap/entries; add a hit
+   counter; `tk_gemma4v_resident` is the tower figure; floor 0 unless the engine
+   claims pressure). Small, self-contained.
+2. **Parallel TTFT p95 (x2/x4: ~380/790 ms vs gufo's 4/40 ms)** — repeated prompts
+   re-prefill every round: completed batch slots drop their token log at BDONE
+   (`slots[s] = None`), so the next admission to the same slot computes reuse=0
+   even though the session KV still holds the conversation. Fix in flight: stash
+   finished slots' ids, seed the next admission's rollback from them.
