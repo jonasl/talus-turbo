@@ -3667,3 +3667,14 @@ to 95% during the last round; median-of-3 stands).  TTFT p95 x8 **1761 ms** vs
 gufo 7584 ms (4.3x); per-req medians 46.7 / 45.6 / 30.3 / 18.9 tok/s.  Contended
 re-runs halve everything uniformly (x1 21, x8 78) — the co-resident's activity,
 not the scheduler; bench gates on gpu<25% + MemAvailable>=48G stable 45 s.
+
+Independent clean-window full-suite verification (no GPU contention, suite
+`bench/results/talus_gemma4_dec15-20261216-072104` vs gufo reference
+`gemma4_gufo-20261212-040731`) confirms the parallel cells: agg x1/x2/x4 =
+**51.2 / 84.2 / 111.3** (+32.8 / +27.5 / +29.7%) and x8 **135.6 vs 136.1**
+(tie), TTFT p95 x8 **1757 ms vs 7584 ms**.  The x8 per-req gap (18.6 vs 34.2)
+is a scheduling artifact: gufo staggers legs so each request keeps near-solo
+speed while agg caps at ~136 and TTFT queues to 7.6 s; talus runs all eight
+concurrently (~agg/8 per req) with no queueing.  Unchanged pre-existing gaps
+outside the parallel mission: chat/code TTFT med (+20/+7%), pp2k (-7%), vision
+rows skipped (model does not advertise vision cap).
