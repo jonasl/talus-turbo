@@ -35,6 +35,49 @@ mod tests {
     }
 
     #[test]
+    fn suffix_drafter_sync_prefix_matches_full_rebuild() {
+        let mut inc = SuffixDrafter::new(4, 64, 1024);
+        let mut full = SuffixDrafter::new(4, 64, 1024);
+
+        let check_eq = |a: &mut SuffixDrafter, b: &mut SuffixDrafter| {
+            assert_eq!(a.history(), b.history());
+            let mut oa = [0i32; 8];
+            let mut ob = [0i32; 8];
+            let ka = a.propose(6, &mut oa);
+            let kb = b.propose(6, &mut ob);
+            assert_eq!(ka, kb);
+            assert_eq!(a.last_match(), b.last_match());
+            assert_eq!(&oa[..ka as usize], &ob[..kb as usize]);
+        };
+
+        let cases: &[&[i64]] = &[
+            &[10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30, 40],
+            // Exact prefix extension (multi-turn warm continuation)
+            &[
+                10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30, 40, 50, 88, 10, 20, 30, 40,
+            ],
+            // Identical prompt (no-op)
+            &[
+                10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30, 40, 50, 88, 10, 20, 30, 40,
+            ],
+            // Truncation (must reset & rebuild)
+            &[10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30, 40],
+            // Diverged prefix (new conversation -> must reset & rebuild)
+            &[1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4],
+            // Empty prompt
+            &[],
+        ];
+        for seq in cases {
+            inc.sync_prefix_i64(seq);
+            full.reset();
+            for &id in *seq {
+                full.append(id as i32);
+            }
+            check_eq(&mut inc, &mut full);
+        }
+    }
+
+    #[test]
     fn draft_policy_matches_cpp_behavior() {
         let mut pol = DraftPolicy::new(4, 0.05);
         assert_eq!(DraftPolicy::bucket(4), 0);

@@ -534,6 +534,31 @@ impl SuffixDrafter {
         self.last_match = 0;
     }
 
+    /// Synchronize history to `ids` (cast to `i32`). When the current history is already an exact
+    /// prefix of `ids` (the common multi-turn warm-cache case), appends only the new tail tokens
+    /// instead of zeroing the entire hash table and re-indexing all prior tokens. The resulting
+    /// table and proposals are identical to `reset()` followed by `append()` for every id.
+    pub fn sync_prefix_i64(&mut self, ids: &[i64]) {
+        let cur_len = self.hist.len();
+        if cur_len <= ids.len()
+            && self
+                .hist
+                .iter()
+                .zip(ids.iter())
+                .all(|(&h, &id)| h == id as i32)
+        {
+            self.last_match = 0;
+            for &id in &ids[cur_len..] {
+                self.append(id as i32);
+            }
+            return;
+        }
+        self.reset();
+        for &id in ids {
+            self.append(id as i32);
+        }
+    }
+
     #[inline]
     pub fn history(&self) -> &[i32] {
         &self.hist

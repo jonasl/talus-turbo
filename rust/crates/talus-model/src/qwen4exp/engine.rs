@@ -836,12 +836,11 @@ unsafe extern "C" fn cb_reset_request_spec(
     let Some(ref mut spec) = state.spec else {
         return;
     };
-    spec.sfx.reset();
     if !prompt_ids.is_null() && n_prompt > 0 {
         let p_slice = std::slice::from_raw_parts(prompt_ids, n_prompt);
-        for &tok in p_slice {
-            spec.sfx.append(tok as i32);
-        }
+        spec.sfx.sync_prefix_i64(p_slice);
+    } else {
+        spec.sfx.reset();
     }
     if !produced_ids.is_null() && n_produced > 0 {
         let prod_slice = std::slice::from_raw_parts(produced_ids, n_produced);
@@ -3641,10 +3640,7 @@ unsafe extern "C" fn cb_run_serve_loop(
         let sfx_on = info.suffix_draft > 0 || info.lookup_chain > 0;
         if let Some(ref mut spec) = state.spec {
             if sfx_on {
-                spec.sfx.reset();
-                for &id in &parsed.ids {
-                    spec.sfx.append(id as i32);
-                }
+                spec.sfx.sync_prefix_i64(&parsed.ids);
             }
         }
         let sampled = parsed.temperature > 0.0;
