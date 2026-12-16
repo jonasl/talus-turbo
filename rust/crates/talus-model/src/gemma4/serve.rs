@@ -1249,8 +1249,8 @@ fn step_inner(
 /// costs a `Vec<i32>`, never an allocation of rows.
 fn retire(slots: &mut [Option<BatchSlot>], stashed: &mut [Option<Vec<i32>>], s: usize) {
     if let Some(mut rt) = slots[s].take() {
-        stashed[s] = (rt.finish == "eos" || rt.finish == "length")
-            .then(|| std::mem::take(&mut rt.ids));
+        stashed[s] =
+            (rt.finish == "eos" || rt.finish == "length").then(|| std::mem::take(&mut rt.ids));
     }
 }
 
@@ -1708,7 +1708,14 @@ pub fn serve_batched(
                             spec_sampler_ok(&rt.samp) && (rt.pending.is_some() || rt.in_mtp)
                         });
                     if mtp_go {
-                        window_pass_mtp(engine, &mut out, &mut slots, &mut stashed, &actives, eos_ids);
+                        window_pass_mtp(
+                            engine,
+                            &mut out,
+                            &mut slots,
+                            &mut stashed,
+                            &actives,
+                            eos_ids,
+                        );
                     } else if actives.len() >= 2
                         && actives.len() <= WIN_MAX
                         && !std::env::var_os("TALUS_GEMMA4_NO_WINDOW").is_some_and(|v| v == "1")
