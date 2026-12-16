@@ -3847,3 +3847,8 @@ router's telemetry state machine misfires on the line), so the engine emits the
    session KV back to the common prefix. Contended-GPU probe: x2 p95 382→118 ms,
    x4 788→340 ms, agg +16-22%. Remaining gap is admission/window queuing, not
    prefill; a quiet-window re-measure lands with the next full comparison.
+3. **pp2k −7.3% investigated, not the chunk cap.** `TALUS_GEMMA4_RING=2048`
+   (chunk 1024→2048, one forward per 2k prompt) moved nothing under
+   interleaved A/B (base 3072/3066 vs ring 3066/2515 srv pp tok/s — contention
+   noise). The gap needs a quiet-window stage profile before any kernel work;
+   do not retry the ring knob blind.
