@@ -374,8 +374,9 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
     let mut out = out.lock();
     emit!(
         out,
-        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} load_s=0.0",
-        engine.kv_bytes()
+        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_pool_mib={} load_s=0.0",
+        engine.kv_bytes(),
+        engine.kv_bytes() as u64 / 1048576
     );
     emit!(out, "READY {ctx} stop");
     // The tower's footprint belongs on the wire from boot, before any picture.
@@ -1664,9 +1665,10 @@ pub fn serve_batched(
     let mut out = out.lock();
     emit!(
         out,
-        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} \
+        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_pool_mib={} \
          batch_slots={n_slots} slot_ctx={slot_ctx} slot_ring={slot_ring} load_s=0.0",
-        engine.kv_bytes()
+        engine.kv_bytes(),
+        engine.kv_bytes() as u64 / 1048576
     );
     emit!(out, "READY {ctx} stop");
     // The tower's footprint belongs on the wire from boot, before any picture.
