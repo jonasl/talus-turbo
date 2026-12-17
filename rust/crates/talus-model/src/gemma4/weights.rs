@@ -347,6 +347,8 @@ pub struct Gemma4Layer {
     /// ineligible.  Accumulation order differs from the Q8 dequant path.
     pub attn_qkv_h: Option<DevBuf>,
     pub attn_o_h: Option<DevBuf>,
+    /// P34 follow-on: binary16 twin of the fused [gate|up] slab.
+    pub sh_gate_up_h: Option<DevBuf>,
     pub sh_down: DevTensor,
     /// Router projection with `ffn_gate_inp.scale` folded column-wise, FP32
     /// `[n_experts, n_embd]` on device.
@@ -655,7 +657,7 @@ impl Gemma4Model {
                     attn_output.qtype as i32
                 );
             }
-            let (attn_qkv_h, attn_o_h) = if f16w {
+            let (attn_qkv_h, attn_o_h, sh_gate_up_h) = if f16w {
                 (
                     attn_qkv
                         .as_ref()
@@ -665,9 +667,10 @@ impl Gemma4Model {
                     } else {
                         None
                     },
+                    sh_gate_up.as_ref().and_then(|s| q8_dev_to_f16(s.dev, s.nbytes, s.n_in)),
                 )
             } else {
-                (None, None)
+                (None, None, None)
             };
             layers.push(Gemma4Layer {
                 attn_q,
@@ -676,6 +679,7 @@ impl Gemma4Model {
                 attn_qkv,
                 attn_qkv_h,
                 attn_o_h,
+                sh_gate_up_h,
                 attn_output,
                 attn_k_norm: upload_gains(&host_f32_raw(&b("attn_k_norm.weight"))?)?,
                 attn_q_norm: upload_gains(&attn_q_norm)?,

@@ -4184,18 +4184,22 @@ impl Gemma4Engine {
             if self.env_shape_dump {
                 eprintln!("shape-dump geglu m={} n_out={} n_in={}", t, s.n_out, s.n_in);
             }
+            let gu_h = if self.env_f16w {
+                unsafe { (*layer).sh_gate_up_h.as_ref() }
+            } else {
+                None
+            };
             self.call_on(ffn_stream, |c, st| unsafe {
-                (self.tk.tk_gufo_dense_ge_glu.unwrap())(
-                    c,
-                    s.dev,
-                    self.sc.xh.dev as *const c_void,
-                    g,
-                    t as i64,
-                    s.n_out as i64,
-                    s.n_in as i64,
-                    0,
-                    st,
-                )
+                match (self.env_f16w, gu_h) {
+                    (true, Some(h)) => (self.tk.tk_gufo_dense_ge_glu_h.expect("f16w gated"))(
+                        c, h.dev, self.sc.xh.dev as *const c_void, g, t as i64, s.n_out as i64,
+                        s.n_in as i64, 0, st,
+                    ),
+                    _ => (self.tk.tk_gufo_dense_ge_glu.unwrap())(
+                        c, s.dev, self.sc.xh.dev as *const c_void, g, t as i64, s.n_out as i64,
+                        s.n_in as i64, 0, st,
+                    ),
+                }
             })?;
             self.project_f16_on(ffn_stream, wd, g, u, t)?;
             if overlap {
