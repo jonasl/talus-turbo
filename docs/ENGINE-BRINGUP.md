@@ -3867,3 +3867,13 @@ previously sank into `other`. Live `/v1/talus/status`: footprint total 31.5 GB
 `spec_prob_test.cpp` (`d845586`, from the `upstream` branch) — ci.sh now passes
 end to end for the first time on this branch. Kernel `.so` rebuild for the
 cherry-picked src/ hunks is queued (qwen-path only; gemma4 runtime unaffected).
+
+**Parallel re-measure dial-down (2026-12-16).** MemAvailable tops out ~30 GiB
+with two talus-servers resident, so the old ≥48 GiB quiet gate could never
+fire. The bench is pure HTTP (allocates nothing); what mattered was headroom
+for the co-resident prod stack. Config dialled: `--max-context` 40960→8192
+(KV 16.8→13.0 GiB — gemma4's SWA ring pools don't scale with ctx, only the
+global-attention ones do), `n_parallel` stays 8 for x8 coverage. Gate re-armed
+at gpu <25% + MemAvailable ≥24 GiB, stable over two samples 30 s apart.
+Dial-down sanity: x2 repeat agg 80.3 tok/s, p50 75 ms (contended) — stash
+reuse intact at 8K ctx. Restore 40960 after the record run.
