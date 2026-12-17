@@ -1727,6 +1727,12 @@ pub fn serve_batched(
             .map_or(42, |d| d.as_nanos() as u64),
     );
 
+    if std::env::var_os("TALUS_GEMMA4_MEMDEBUG").is_some() {
+        for (i, (sr, fr, b)) in engine.kv_debug().iter().enumerate() {
+            eprintln!("gemma4-memdebug session {i}: swa_rows {sr} full_rows {fr} bytes {b}");
+        }
+    }
+
     let out = io::stdout();
     let mut out = out.lock();
     emit!(

@@ -1335,6 +1335,36 @@ impl Gemma4Engine {
             logits,
             win
         );
+        let mut scratch = scratch;
+        // The MTP verify-window machinery (mtp.rs): device buffers on a par with
+        // the prefill arena — price them under scratch instead of leaving them
+        // unaccounted.
+        if let Some(m) = &self.msc {
+            for b in [
+                &m.cat,
+                &m.cur,
+                &m.normed,
+                &m.xq,
+                &m.q,
+                &m.o,
+                &m.aux,
+                &m.aux2,
+                &m.g,
+                &m.u,
+                &m.h_in,
+                &m.tok,
+                &m.picks,
+                &m.mask_pos,
+                &m.logits,
+                &m.logits_rows,
+                &m.h_all,
+                &m.h_row,
+                &m.save_k,
+                &m.save_v,
+            ] {
+                scratch += b.nbytes;
+            }
+        }
         Gemma4MemFigures {
             weights: w,
             mtp,
@@ -1361,6 +1391,29 @@ impl Gemma4Engine {
                     .sum::<usize>()
             })
             .sum()
+    }
+
+    /// Debug breakdown for memory accounting probes (`TALUS_GEMMA4_MEMDEBUG`):
+    /// per session, the SWA ring rows / global pool rows / total pool bytes.
+    pub fn kv_debug(&self) -> Vec<(usize, usize, usize)> {
+        self.sessions
+            .iter()
+            .map(|s| {
+                let (mut swa_rows, mut full_rows, mut bytes) = (0, 0, 0);
+                for (il, p) in s.pools.iter().enumerate() {
+                    bytes += p.k.nbytes
+                        + p.v.as_ref().map_or(0, |b| b.nbytes)
+                        + p.k16.nbytes
+                        + p.v16.nbytes;
+                    if self.model.meta.is_full[il] {
+                        full_rows = p.rows;
+                    } else {
+                        swa_rows = p.rows;
+                    }
+                }
+                (swa_rows, full_rows, bytes)
+            })
+            .collect()
     }
 
     /// Host logits of the most recent emitted step (`[n_vocab]`).

@@ -203,6 +203,10 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
             ("dflash", "dflash_bytes"),
             ("conv_cache", "conv_cache_bytes"),
             ("scratch", "scratch_bytes"),
+            // gemma4's packed copies (QKV/gate-up slabs, K-padded downs, f16
+            // twins) ride the MEM line; qwen4 prices them off INFO `packed_mib`
+            // below (its MEM line has no such key), so the guard keeps both.
+            ("packed", "packed_bytes"),
         ] {
             note(dst, m.get(src), &mut buckets, &mut sum);
         }
@@ -266,12 +270,14 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
     );
     // The packed decode copies' extra device bytes (`packed_mib`): Q8_0 dense packs and Q6_K heads
     // that sit beside their source matrices for the fast decode path - named, not sunk into `other`.
-    note(
-        "packed_bytes",
-        info_mib("packed_mib").unwrap_or(0),
-        &mut buckets,
-        &mut sum,
-    );
+    if !buckets.iter().any(|&(k, _)| k == "packed_bytes") {
+        note(
+            "packed_bytes",
+            info_mib("packed_mib").unwrap_or(0),
+            &mut buckets,
+            &mut sum,
+        );
+    }
     // The HC-Q8 hyper-connection projections' extra device bytes (`hc_q8_mib`): Q8_0 copies of the
     // hyper-connection matrices the verify read consumes - named, not sunk into `other`.
     note(
