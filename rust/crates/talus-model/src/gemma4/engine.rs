@@ -485,6 +485,9 @@ struct Scratch {
     pf_route: DevBuf,
     pf_tiles: DevBuf,
     xh: DevBuf,
+    /// P33: private f16 activation buffer for the expert branch when the
+    /// shared FFN overlaps it on the side stream (geglu reads `xh` there).
+    xh2: DevBuf,
     gu_half: DevBuf,
     eo: DevBuf,
     eo_host: Vec<f32>,
@@ -544,6 +547,10 @@ pub struct Gemma4Engine {
     tk: Arc<LibTalusKernels>,
     ctx: *mut tk_ctx,
     stream: tk_stream,
+    /// P33: side stream + fork/join events for the shared-FFN/expert overlap.
+    ffn_side: *mut c_void,
+    ev_fork: *mut c_void,
+    ev_join: *mut c_void,
     /// Device weight catalog.
     pub model: Gemma4Model,
     /// P25: per-conversation KV state; `cur` is the active slot (0 = the
@@ -592,6 +599,11 @@ pub struct Gemma4Engine {
     /// `PF_DENSE`, `PF_F16`, and the route-dev dump-suppression set).
     env_dbg: bool,
     env_ph_probe: bool,
+    env_shape_dump: bool,
+    /// P33: shared-FFN branch on a side stream overlapping the expert chain
+    /// (same kernels, disjoint buffers — bitwise by construction).
+    /// `TALUS_GEMMA4_FFN_OVERLAP=0` disables.
+    env_ffn_overlap: bool,
     env_pf_dense: bool,
     env_pf_f16: bool,
     /// P24: fused [gate | up] GEMM + GeGLU epilogue for the shared FFN's first
@@ -816,6 +828,28 @@ impl Gemma4Engine {
             route_dev,
             pf_wmma_attn
         );
+        // P33: side stream + events for the shared-FFN/expert overlap.  Any
+        // failure leaves them null and the overlap gate disables itself.
+        let (ffn_side, ev_fork, ev_join) = unsafe {
+            let mut st: hip_sys::hipStream_t = std::ptr::null_mut();
+            let mut e1: hip_sys::hipEvent_t = std::ptr::null_mut();
+            let mut e2: hip_sys::hipEvent_t = std::ptr::null_mut();
+            if hip_sys::hipStreamCreateWithFlags(&mut st, hip_sys::hipStreamNonBlocking)
+                != hip_sys::hipSuccess
+                || hip_sys::hipEventCreateWithFlags(&mut e1, hip_sys::hipEventDisableTiming)
+                    != hip_sys::hipSuccess
+                || hip_sys::hipEventCreateWithFlags(&mut e2, hip_sys::hipEventDisableTiming)
+                    != hip_sys::hipSuccess
+            {
+                (
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            } else {
+                (st as *mut c_void, e1 as *mut c_void, e2 as *mut c_void)
+            }
+        };
         let mut eng = Self {
             attn_layer_t: 0.0,
             mlp_layer_t: 0.0,
@@ -832,6 +866,9 @@ impl Gemma4Engine {
             tk,
             ctx,
             stream,
+            ffn_side,
+            ev_fork,
+            ev_join,
             model,
             sessions: vec![SessionKV { pools, n_seen: 0 }],
             cur: 0,
@@ -847,6 +884,9 @@ impl Gemma4Engine {
             router_blas,
             env_dbg: std::env::var_os("TALUS_GEMMA4_DEBUG").is_some(),
             env_ph_probe: std::env::var_os("TALUS_GEMMA4_PF_PHASE").is_some(),
+            env_shape_dump: std::env::var_os("TALUS_GEMMA4_SHAPE_DUMP").is_some(),
+            env_ffn_overlap: !std::env::var_os("TALUS_GEMMA4_FFN_OVERLAP")
+                .is_some_and(|v| v == "0"),
             env_pf_dense: !std::env::var_os("TALUS_GEMMA4_PF_DENSE").is_some_and(|v| v == "0"),
             env_pf_f16: !std::env::var("TALUS_GEMMA4_PF_F16")
                 .map(|v| v == "0")
@@ -1864,6 +1904,7 @@ impl Gemma4Engine {
             pf_route: DevBuf::alloc((2 * ne + 1 + 2 * (t * e + 15 * ne)) * 4)?,
             pf_tiles: DevBuf::alloc(2 * ((t * e + 15 * ne) / 112 + ne) * 4)?,
             xh: DevBuf::alloc(t * Q_HEADS * 512 * 2)?,
+            xh2: DevBuf::alloc(t * h * 2)?,
             gu_half: DevBuf::alloc(t * e * f * 2)?,
             eo: DevBuf::alloc(row(t * e * h))?,
             eo_host: vec![0f32; t * e * h],
@@ -1907,6 +1948,39 @@ impl Gemma4Engine {
     #[inline]
     fn call(&self, f: impl FnOnce(*mut tk_ctx, tk_stream) -> tk_status) -> Result<()> {
         ck(&self.tk, self.ctx, f(self.ctx, self.stream))
+    }
+
+    /// P33: like `call` but on an explicit stream (the FFN side stream).
+    #[inline]
+    fn call_on(
+        &self,
+        stream: *mut c_void,
+        f: impl FnOnce(*mut tk_ctx, tk_stream) -> tk_status,
+    ) -> Result<()> {
+        ck(&self.tk, self.ctx, f(self.ctx, stream))
+    }
+
+    /// P33: `project_f16` on an explicit stream.
+    fn project_f16_on(
+        &self,
+        stream: *mut c_void,
+        w: &DevTensor,
+        xh: *const c_void,
+        y: *mut c_void,
+        n_tok: usize,
+    ) -> Result<()> {
+        self.call_on(stream, |c, s| unsafe {
+            (self.tk.tk_gufo_dense_gemm)(
+                c,
+                w.dev,
+                xh,
+                y as *mut f32,
+                n_tok as i64,
+                w.n_out as i64,
+                w.n_in as i64,
+                s,
+            )
+        })
     }
 
     fn rms_norm(&self, x: *mut c_void, w: Option<&DevBuf>, rows: usize, cols: usize) -> Result<()> {
@@ -2091,6 +2165,12 @@ impl Gemma4Engine {
         y: *mut c_void,
         n_tok: usize,
     ) -> Result<()> {
+        if self.env_shape_dump {
+            eprintln!(
+                "shape-dump dense_gemm m={} n_out={} n_in={}",
+                n_tok, w.n_out, w.n_in
+            );
+        }
         self.call(|c, s| unsafe {
             (self.tk.tk_gufo_dense_gemm)(
                 c,
@@ -3988,13 +4068,65 @@ impl Gemma4Engine {
                 );
             }
         }
+        // P33: run the shared-FFN branch (geglu + down) on the side stream so
+        // it overlaps the expert chain (ein norm → router → grouped experts).
+        // Dependencies are disjoint after `xh` is ready: geglu/sh_down write
+        // aux/aux2, the expert chain writes ein/normed/ids/eo — and MoeFinish
+        // joins them.  Same kernels in the same order per stream, so this is
+        // bitwise by construction; the expert branch's f16 activations move to
+        // `xh2` because `xh` stays live for geglu.  Kill switch
+        // TALUS_GEMMA4_FFN_OVERLAP=0.
+        let overlap = self.env_ffn_overlap
+            && geglu
+            && use_finish
+            && self.moe_grouped
+            && t >= group_min_tok()
+            && !self.ffn_side.is_null();
+        if self.env_shape_dump {
+            static GATEDBG: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if GATEDBG.set(()).is_ok() {
+                eprintln!(
+                    "overlap-gate env {} geglu {} finish {} grouped {} side_null {}",
+                    self.env_ffn_overlap,
+                    geglu,
+                    use_finish,
+                    self.moe_grouped,
+                    self.ffn_side.is_null()
+                );
+            }
+        }
+        if overlap {
+            static OVLP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if OVLP.set(()).is_ok() {
+                eprintln!("gemma4-ffn-overlap: shared FFN on side stream active (il {il} t {t})");
+            }
+            let st = unsafe {
+                hip_sys::hipEventRecord(
+                    self.ev_fork as hip_sys::hipEvent_t,
+                    self.stream as hip_sys::hipStream_t,
+                )
+            };
+            debug_assert_eq!(st, hip_sys::hipSuccess);
+            let st = unsafe {
+                hip_sys::hipStreamWaitEvent(
+                    self.ffn_side as hip_sys::hipStream_t,
+                    self.ev_fork as hip_sys::hipEvent_t,
+                    0,
+                )
+            };
+            debug_assert_eq!(st, hip_sys::hipSuccess);
+        }
+        let ffn_stream = if overlap { self.ffn_side } else { self.stream };
         if geglu {
             static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if ONCE.set(()).is_ok() {
                 eprintln!("gemma4-geglu: fused [gate|up] GEMM active il {il} t {t}");
             }
             let s = gu_slab.as_ref().unwrap();
-            self.call(|c, st| unsafe {
+            if self.env_shape_dump {
+                eprintln!("shape-dump geglu m={} n_out={} n_in={}", t, s.n_out, s.n_in);
+            }
+            self.call_on(ffn_stream, |c, st| unsafe {
                 (self.tk.tk_gufo_dense_ge_glu.unwrap())(
                     c,
                     s.dev,
@@ -4007,7 +4139,16 @@ impl Gemma4Engine {
                     st,
                 )
             })?;
-            self.project_f16(wd, g, u, t)?;
+            self.project_f16_on(ffn_stream, wd, g, u, t)?;
+            if overlap {
+                let st = unsafe {
+                    hip_sys::hipEventRecord(
+                        self.ev_join as hip_sys::hipEvent_t,
+                        self.ffn_side as hip_sys::hipStream_t,
+                    )
+                };
+                debug_assert_eq!(st, hip_sys::hipSuccess);
+            }
         } else if dense_sh {
             self.project_f16(wg, self.sc.xh.dev as *const c_void, g, t)?;
             self.project_f16(wu, self.sc.xh.dev as *const c_void, self.sc.eo.dev, t)?;
@@ -4250,7 +4391,17 @@ impl Gemma4Engine {
         if self.moe_grouped && t >= group_min_tok() {
             // P2: expert-sorted rows through two grouped MMQ products — one
             // launch per projection instead of 2t `tk_mmvq_ids` calls.
-            self.experts_grouped(il, t, dev_combine, route_dev_on)?;
+            self.experts_grouped(
+                il,
+                t,
+                dev_combine,
+                route_dev_on,
+                if overlap {
+                    self.sc.xh2.dev
+                } else {
+                    self.sc.xh.dev
+                },
+            )?;
         } else {
             self.experts_pertoken(il, t)?;
         }
@@ -4260,6 +4411,17 @@ impl Gemma4Engine {
                 "gemma4-phase il {il} t {t} experts {:.3}",
                 t_exp0.elapsed().as_secs_f64() * 1e3
             );
+        }
+        if overlap {
+            // Join: MoeFinish (below) consumes the side branch's `u`.
+            let st = unsafe {
+                hip_sys::hipStreamWaitEvent(
+                    self.stream as hip_sys::hipStream_t,
+                    self.ev_join as hip_sys::hipEvent_t,
+                    0,
+                )
+            };
+            debug_assert_eq!(st, hip_sys::hipSuccess);
         }
         let t_fold0 = std::time::Instant::now();
 
@@ -4476,6 +4638,7 @@ impl Gemma4Engine {
         t: usize,
         natural_out: bool,
         counts_ready: bool,
+        xh_in: *mut c_void,
     ) -> Result<()> {
         // P6: the vendored gufo binary16 WMMA routed prefill replaces the q8_1
         // MMQ pair when the layer's expert formats are supported and the
@@ -4495,12 +4658,12 @@ impl Gemma4Engine {
             && matches!(gu_qt, 12 | 13)
             && matches!(dn_qt, 7 | 8);
         if f16_ok && std::env::var_os("TALUS_GEMMA4_PF_XCHECK").is_none() {
-            return self.experts_grouped_f16(il, t, counts_ready);
+            return self.experts_grouped_f16(il, t, counts_ready, xh_in);
         }
         if f16_ok {
             // xcheck: f16 into `eo`, snapshot, then the MMQ body recomputes it;
             // report per-layer max|Δ| and element counts.
-            self.experts_grouped_f16(il, t, counts_ready)?;
+            self.experts_grouped_f16(il, t, counts_ready, xh_in)?;
             unsafe { hip_sys::hipDeviceSynchronize() };
             let h0 = self.model.meta.n_embd;
             let n_eo_x = t * K_TOP_K * h0;
@@ -4744,7 +4907,13 @@ impl Gemma4Engine {
     /// Q5_1/Q8_0 down — which needs no K padding at 704 — scattering each
     /// slot to its natural position in `eo`.  The device combine reads `eo`
     /// as `[t][K_TOP_K][h]`, exactly the P4 `natural_out` layout.
-    fn experts_grouped_f16(&mut self, il: usize, t: usize, counts_ready: bool) -> Result<()> {
+    fn experts_grouped_f16(
+        &mut self,
+        il: usize,
+        t: usize,
+        counts_ready: bool,
+        xh_in: *mut c_void,
+    ) -> Result<()> {
         let meta = self.model.meta.clone();
         let h = meta.n_embd;
         let f = meta.n_ffn_expert;
@@ -4819,7 +4988,9 @@ impl Gemma4Engine {
         })?;
         // fp16 activations [t][h] for the routed GEMMs.
         let ein = self.sc.ein.dev as *const f32;
-        let xh = self.sc.xh.dev as *mut c_void;
+        // P33: `xh_in` is `xh2` when the shared FFN overlaps on the side
+        // stream (geglu keeps `xh` live); otherwise the incumbent buffer.
+        let xh = xh_in;
         self.call(|c, s| unsafe { (self.tk.tk_gufo_narrow)(c, ein, xh, (t * h) as i64, s) })?;
         // gate/up with the fused GeGLU epilogue: out_half [n][f], natural slot order.
         let gu_half = self.sc.gu_half.dev as *mut c_void;
