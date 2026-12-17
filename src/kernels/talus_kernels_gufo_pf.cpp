@@ -56,6 +56,10 @@ bool expert_format(int ggml_type, ExpertFormat* out) noexcept {
         case 13: *out = ExpertFormat::kQ5_K; return true;   // GGML_TYPE_Q5_K
         case 8:  *out = ExpertFormat::kQ8_0; return true;   // GGML_TYPE_Q8_0
         case 7:  *out = ExpertFormat::kQ5_1; return true;   // GGML_TYPE_Q5_1
+        // QAT checkpoints (smart-Q4_0 export): the routed prefill kernel has a
+        // native blockwise kQ4_0 decode (64-value stages); gemma4's expert K
+        // dims (h 2816, f 704) are exact multiples of the stage.
+        case 2:  *out = ExpertFormat::kQ4_0; return true;   // GGML_TYPE_Q4_0
         default: return false;
     }
 }

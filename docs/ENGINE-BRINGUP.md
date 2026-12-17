@@ -4075,3 +4075,73 @@ in `src/program/generate.cpp` (qwen4exp TU no longer compiled).
 
 Live config `~/.config/talus/gemma-4-26b-a4B-it-qat.json` serves on 8086
 (QAT) alongside the standard checkpoint on 8085.
+
+**Dec-16/17 census refresh (item-2 gate) — dense GEMM is the entire remaining
+gap.**  Gated rocprofv3 attribution rerun (post-P29…P35, pp2k window): ours
+582.2 GPU-ms/757 dispatches vs gufo 488.8/519.  Category deltas: routed
+experts −21% (we win), moefinish −9%, route −60%; attn +17% (+6ms); and the
+elementwise/norm glue nets out at parity once our fused qkv_post_store is
+priced against gufo's QkvPost+PostAttentionNorm pair.  **dense_gemm is
++90.7ms (236.1 vs 145.4, +62%) — every other category sums to +2.7ms.**
+Per-kernel: our walk7 plan (`DenseF16GEMMKernel<256,128,2,8,…>` ×90, P31's
+regime) vs gufo running the AUTO dispatch shapes (`<256,128,1,4>` ×60 incl.
+the always-`<1,4>` GeGLU + `<256,128,1,8>` ×30).  P31's "w7 optimal at every
+site" predates P33 overlap + P35 fusions; the regime is re-tested by
+`/tmp/opencode/p36_plan_ab.sh` (base w7 / auto / rg8, alternating rounds).
+Also noted: the vendored grouped-weight layout ("same bytes, same results")
+is a DECODE-gemv read-bandwidth lever (210→220-230 GB/s), not a prefill one —
+"the prefill GEMMs read it as before" — so it is not an item-1 lever despite
+the packed-layout phrasing in the standing correction.
+
+**P36 dense-plan regime re-test — NEGATIVE, knob stays closed (`p36_plan_ab.sh`).**
+The census showed gufo's pp2k dense launches on the AUTO dispatch shapes while
+we run P31's walk7; alternating gated A/B (chatdepth 2000, srv_pp_tps): base
+w7 {3154.4, 3263.0}, auto {3114.5, 1676.0-contention-outlier tg 7.8}, rg8
+{2057.4, 2679.4}.  Clean-round verdict: w7 >= auto (tie within noise) >> rg8;
+tile shape alone does not carry gufo's dense edge.
+
+**Item-1 conclusion — the safe levers are exhausted; the remainder is a scoped
+structural project.**  Evidence chain: (1) census — dense GEMM is the entire
+gap (+90.7ms; all other categories +2.7ms net); (2) P36 — plan/tile regime is
+not it; (3) P34 — weight precision is not it (f16 −6.2%, bandwidth-bound);
+(4) the vendored grouped-weight layout is a decode-gemv read lever only
+("the prefill GEMMs read it as before"); (5) gufo's launch-count edge
+(90 vs 120 dense/layer-set) traces to `LaunchDenseHalfGemm` — shared-down
+riding the MoE-prefill down kernel — but per-launch math shows no gain
+(their Down avg 2.0ms vs our w7 ~1.96ms; it is not exported in our glue and
+its benefit on their side reads as executor concurrency, not kernel speed).
+What remains is the item-8-class port itself: load-time packed weight layouts
+for prefill + multi-stream dense/expert overlap — a dedicated project with
+bitwise-greedy risk, not a knob or a fusion.  Session ledger unchanged:
+P29 +0.9, P30 +1.0, P31 w7 +4.5, P33 +1.6, P34 −6.2 (rejected), P35 +0.8,
+P36 negative.
+
+**P37 QAT expert WMMA routed prefill — the 243 tok/s wall was expert routing,
+not dense.**  The item-4 repack A/B boot showed QAT pp2k at 243.6 srv tok/s vs
+REF ~3200 with the battery clean (60/Canberra/5): the load-time dense repack
+worked (both repack log lines fired) but the smart-Q4_0 *experts* missed every
+grouped gate — `tk_q36_mmq_supported_fits` refuses qtype 2, so `moe_grouped`
+was false and every prefill chunk ran the per-token `tk_mmvq_ids` chain (and
+host routing round-trips on top).  The vendored `LaunchRoutedHalfGemm` has a
+native blockwise `kQ4_0` decode (64-value stages; gemma4 expert K dims h=2816,
+f=704 are exact multiples — no tail), geglu-legal for Q4_0 (only kQ5_1/kQ5_0
+are excluded), and the glue only lacked the ggml-type-2 mapping.
+
+Changes: glue `expert_format` case 2 → `kQ4_0`; engine `moe_grouped` gate becomes
+`mmq_fits || q4_pair` with the dispatcher picking the body (`f16_ok` format set
+extended to the Q4_0 pair, `route_qtypes` likewise so device routing arms);
+`dn_pad` K-padding is MMQ-only and now gated on `mmq_fits` (the f16 body reads
+raw slabs); new `mmq_ok` field lets the dispatcher fall back to per-token when
+neither body takes a pair (`TALUS_GEMMA4_PF_F16=0` on QAT stays correct, just
+slow).  REF behavior is untouched (its pairs still satisfy the original gates;
+`dn_pad`/xcheck paths identical).  Measurement: same-window A/B on :8086 —
+default (WMMA grouped) vs `TALUS_GEMMA4_PF_F16=0` — battery both rounds.
+
+**P37 measurement (same-window A/B, :8086).** Round 1 default (dense repack +
+WMMA grouped Q4_0 experts): battery 60/Canberra/5 identical to per-token and
+REF; chatdepth srv_pp_tps **3059.3** (was 243.6 pre-P37, a 12.6x jump), tg 75.9,
+ttft_srv 615.5 ms — on par with REF's same-window ~3100-3260.  Round 2
+`TALUS_GEMMA4_PF_F16=0`: battery identical, srv_pp_tps 247.4 — the kill switch
+restores the correct per-token chain (no MMQ fit for qtype 2 → new `mmq_ok`
+fallback), just slow.  REF smoke on the new binary: identical answers (shared
+gates additive-only).  QAT 3-way batch smoke (`--batch-mtp`): clean, 0.7 s wall.

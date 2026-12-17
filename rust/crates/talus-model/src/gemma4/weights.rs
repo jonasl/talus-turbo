@@ -507,10 +507,32 @@ impl Gemma4Model {
             let t = tensor(name)?;
             upload_tensor(&file, t, scale_tensor.map(tensor).transpose()?, zero_copy)
         };
-        let upload_opt = |name: &str| -> Result<Option<DevTensor>> {
-            match by_name.get(name) {
-                Some(_) => upload(name, None).map(Some),
-                None => Ok(None),
+        // Item 4 (QAT WMMA fast paths): the QAT export is uniform smart-Q4_0,
+        // so every dense projection lands as Q4_0 and the Q8_0-gated prefill
+        // fast paths — the P30 attn_qkv slab, the P24a fused GeGLU, and the P7
+        // dense WMMA GEMM (`pf_dense_ok`) — all refuse and fall back to mmvq.
+        // Repack those dense tensors to Q8_0 at load (exact: the centred 4-bit
+        // codes sit on the Q8_0 grid, factor 1.0 = no rescale) so the fast
+        // paths arm.  Routed experts stay Q4_0; the grouped prefill now decodes
+        // them natively via the vendored kQ4_0 routed GEMM (see engine.rs).
+        // Kill switch TALUS_GEMMA4_Q4_DENSE_REPACK=0 restores the Q4_0/mmvq
+        // behavior for A/B against the fallback.
+        let q4_dense_repack = std::env::var("TALUS_GEMMA4_Q4_DENSE_REPACK")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let upload_dense = |name: &str| -> Result<DevTensor> {
+            let t = tensor(name)?;
+            if q4_dense_repack && t.qtype == QuantType::Q4_0 {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "gemma4: QAT dense Q4_0 -> Q8_0 repack ON (TALUS_GEMMA4_Q4_DENSE_REPACK=0 restores mmvq)"
+                    );
+                }
+                upload_prescaled_q4_emb(&file, t, 1.0)
+            } else {
+                upload_tensor(&file, t, None, zero_copy)
             }
         };
 
@@ -574,8 +596,8 @@ impl Gemma4Model {
                 );
             }
 
-            let sh_gate = upload(&b("ffn_gate.weight"), None)?;
-            let sh_up = upload(&b("ffn_up.weight"), None)?;
+            let sh_gate = upload_dense(&b("ffn_gate.weight"))?;
+            let sh_up = upload_dense(&b("ffn_up.weight"))?;
             // P24: the fused GeGLU GEMM reads one [gate | up] row-major slab —
             // both halves share `n_in` here, so the concatenation is a plain
             // device-side copy of the uploaded slabs (~2 MiB/layer).
@@ -613,9 +635,12 @@ impl Gemma4Model {
             // Q8_0 slab ([q | k | v], v omitted on global layers) so the fused
             // post-pass runs a single WMMA GEMM — same precedent as
             // `sh_gate_up` above (plain device-side copy of uploaded slabs).
-            let attn_q = upload(&b("attn_q.weight"), None)?;
-            let attn_k = upload(&b("attn_k.weight"), None)?;
-            let attn_v = upload_opt(&b("attn_v.weight"))?;
+            let attn_q = upload_dense(&b("attn_q.weight"))?;
+            let attn_k = upload_dense(&b("attn_k.weight"))?;
+            let attn_v = match by_name.get(b("attn_v.weight").as_str()) {
+                Some(_) => Some(upload_dense(&b("attn_v.weight"))?),
+                None => None,
+            };
             let seg_ok = |w: &DevTensor| {
                 matches!(w.qtype, QuantType::Q8_0) && w.n_experts == 1 && w.n_in == meta.n_embd
             };
@@ -654,7 +679,7 @@ impl Gemma4Model {
                     })
                 }
             };
-            let attn_output = upload(&b("attn_output.weight"), None)?;
+            let attn_output = upload_dense(&b("attn_output.weight"))?;
             let f16w = std::env::var_os("TALUS_GEMMA4_F16W")
                 .map(|v| v != "0")
                 .unwrap_or(false);
@@ -704,7 +729,7 @@ impl Gemma4Model {
                 sh_gate,
                 sh_up,
                 sh_gate_up,
-                sh_down: upload(&b("ffn_down.weight"), None)?,
+                sh_down: upload_dense(&b("ffn_down.weight"))?,
                 router: DevTensor {
                     dev: hip_alloc_bytes(router_h.len() * 4)?,
                     qtype: QuantType::F32,
@@ -867,10 +892,12 @@ fn upload_prescaled_q4_emb(file: &GgufFile, t: &TensorEntry, factor: f32) -> Res
     }
     let dev = hip_alloc_bytes(n_out * out_row)?;
     hip_write(dev, &buf)?;
-    eprintln!(
-        "gemma4: token_embd.weight Q4_0 -> prescaled Q8_0 ({} MiB host pass)",
-        (n_out * out_row) >> 20
-    );
+    let mib = (n_out * out_row) >> 20;
+    if mib >= 64 {
+        // Only the embedding table is worth a boot-log line; the QAT dense
+        // repack runs this per projection (30 layers x 7) at a few MiB each.
+        eprintln!("gemma4: Q4_0 -> prescaled Q8_0 repack ({mib} MiB host pass)");
+    }
     Ok(DevTensor {
         dev,
         qtype: QuantType::Q8_0,

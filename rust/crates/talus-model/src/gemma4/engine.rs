@@ -649,6 +649,11 @@ pub struct Gemma4Engine {
     /// activation columns quantize to zero, so the product is unchanged.
     dn_pad: Vec<DevBuf>,
     dn_kpad: usize,
+    /// MMQ grouped pair usable in this process (build + tile fit on both
+    /// routed products).  The dispatcher falls back to the per-token path
+    /// when a layer's formats suit neither body (e.g. `TALUS_GEMMA4_PF_F16=0`
+    /// on a Q4_0 pair).
+    mmq_ok: bool,
     /// MTP drafter weights (P1); `None` unless a `gemma4-assistant` GGUF loaded.
     mtp: Option<Gemma4Mtp>,
     /// Set when a KV pool grew since the last MEM/POOL report.
@@ -707,30 +712,36 @@ impl Gemma4Engine {
         let ctx = kb.raw_ctx();
         let stream = kb.stream().raw as tk_stream;
         let model = Gemma4Model::load(&opts.model_path, opts.device)?;
-        // Grouped MoE prefill (P2): both routed products must have an MMQ tile
-        // on this GPU (the library's own fit test); otherwise the per-token
-        // `tk_mmvq_ids` chain stays.  TALUS_GEMMA4_MOE_GROUPED=0 forces off.
-        let mut moe_grouped = {
-            let l0 = &model.layers[0];
-            std::env::var("TALUS_GEMMA4_MOE_GROUPED")
-                .map(|v| v != "0")
-                .unwrap_or(true)
-                && unsafe { (tk.tk_q36_mmq_built)() }
-                && unsafe {
-                    (tk.tk_q36_mmq_supported_fits)(
-                        l0.exp_gate_up.qtype as i32,
-                        (2 * model.meta.n_ffn_expert) as i64,
-                    )
-                }
-                && unsafe {
-                    (tk.tk_q36_mmq_supported_fits)(
-                        l0.exp_down.qtype as i32,
-                        model.meta.n_embd as i64,
-                    )
-                }
-        };
+        // Grouped MoE prefill (P2) has two bodies: the MMQ pair (needs a tile
+        // fit on both routed products; the library's own fit test) and the
+        // vendored f16 WMMA routed GEMM (P6).  QAT smart-Q4_0 experts miss
+        // the MMQ fit but the routed kernel decodes kQ4_0 natively, so the
+        // gate is `mmq_fits || q4_pair` and the dispatcher picks.  Otherwise
+        // the per-token `tk_mmvq_ids` chain stays.  TALUS_GEMMA4_MOE_GROUPED=0
+        // forces off.
+        let l0 = &model.layers[0];
+        let mmq_env_on = std::env::var("TALUS_GEMMA4_MOE_GROUPED")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let mmq_fits = mmq_env_on
+            && unsafe { (tk.tk_q36_mmq_built)() }
+            && unsafe {
+                (tk.tk_q36_mmq_supported_fits)(
+                    l0.exp_gate_up.qtype as i32,
+                    (2 * model.meta.n_ffn_expert) as i64,
+                )
+            }
+            && unsafe {
+                (tk.tk_q36_mmq_supported_fits)(l0.exp_down.qtype as i32, model.meta.n_embd as i64)
+            };
+        // Q4_0 expert pair: routed prefill only (glue maps ggml type 2 ->
+        // ExpertFormat::kQ4_0); the MMQ pair does not take it.
+        let q4_pair = l0.exp_gate_up.qtype as i32 == 2 && l0.exp_down.qtype as i32 == 2;
+        let mut moe_grouped = mmq_fits || q4_pair;
         if !moe_grouped {
-            eprintln!("gemma4: grouped MoE prefill unavailable (MMQ fit or env); keeping the per-token expert path");
+            eprintln!("gemma4: grouped MoE prefill unavailable (no MMQ fit, not a Q4_0 pair, or env); keeping the per-token expert path");
+        } else if q4_pair && !mmq_fits {
+            eprintln!("gemma4: Q4_0 expert pair -> f16 WMMA routed prefill (no MMQ fit; TALUS_GEMMA4_PF_F16=0 falls back to per-token)");
         }
         // P4: device-side expert combine; env kill switch for A/B against the
         // host fold.  Debug/dump paths that read `eo_host` force the fold.
@@ -761,10 +772,11 @@ impl Gemma4Engine {
             .map(|v| v != "0")
             .unwrap_or(true);
         // K-pad the grouped down slabs (see `dn_pad`): one host-side repack at
-        // load, 2816×128 rows/layer of `f/32` Q5_1 blocks + zero tail.
+        // load, 2816×128 rows/layer of `f/32` Q5_1 blocks + zero tail.  MMQ-only
+        // (the f16 WMMA body reads the raw slabs); a Q4_0 pair never fits MMQ.
         let mut dn_pad: Vec<DevBuf> = Vec::new();
         let mut dn_kpad = 0usize;
-        if moe_grouped {
+        if mmq_fits {
             let (f, h, ne) = (
                 model.meta.n_ffn_expert,
                 model.meta.n_embd,
@@ -931,6 +943,7 @@ impl Gemma4Engine {
                 .is_some_and(|v| v == "0"),
             dn_pad,
             dn_kpad,
+            mmq_ok: mmq_fits,
             mtp: None,
             mem_dirty: false,
             msc: None,
@@ -4575,7 +4588,9 @@ impl Gemma4Engine {
         // stays on the host branch.
         let lq = unsafe { (*layer).exp_gate_up.qtype } as i32;
         let dq = unsafe { (*layer).exp_down.qtype } as i32;
-        let route_qtypes = matches!(lq, 12 | 13) && matches!(dq, 7 | 8);
+        // Q4_0 pair included: routing/combine are format-agnostic, and the
+        // grouped body now covers it (P6 f16 WMMA decodes kQ4_0 natively).
+        let route_qtypes = (matches!(lq, 12 | 13) && matches!(dq, 7 | 8)) || (lq == 2 && dq == 2);
         // P26a: device routing for small windows too.  Below `group_min_tok()`
         // the expert path is per-token (`tk_mmvq_ids` reads `ids.dev` directly)
         // and the dev-combine fold consumes the scale-folded `moe_w.dev` the
@@ -4998,12 +5013,14 @@ impl Gemma4Engine {
             .map(|v| v != "0")
             .unwrap_or(true)
             && natural_out
-            && matches!(gu_qt, 12 | 13)
-            && matches!(dn_qt, 7 | 8);
+            // QAT smart-Q4_0 pair: the routed kernel decodes kQ4_0 natively
+            // (glue maps ggml type 2); expert K dims are exact 64-stages.
+            && ((matches!(gu_qt, 12 | 13) && matches!(dn_qt, 7 | 8))
+                || (gu_qt == 2 && dn_qt == 2));
         if f16_ok && std::env::var_os("TALUS_GEMMA4_PF_XCHECK").is_none() {
             return self.experts_grouped_f16(il, t, counts_ready, xh_in);
         }
-        if f16_ok {
+        if f16_ok && self.mmq_ok {
             // xcheck: f16 into `eo`, snapshot, then the MMQ body recomputes it;
             // report per-layer max|Δ| and element counts.
             self.experts_grouped_f16(il, t, counts_ready, xh_in)?;
@@ -5036,7 +5053,13 @@ impl Gemma4Engine {
             );
             return Ok(());
         }
-        self.experts_grouped_mmq(il, t, natural_out)
+        if self.mmq_ok {
+            self.experts_grouped_mmq(il, t, natural_out)
+        } else {
+            // Neither body takes this format pair (e.g. TALUS_GEMMA4_PF_F16=0
+            // on a Q4_0 checkpoint): stay correct on the per-token chain.
+            self.experts_pertoken(il, t)
+        }
     }
 
     /// P2/P4 grouped MMQ expert body: expert-sorted q8_1 activations through
