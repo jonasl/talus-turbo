@@ -4013,3 +4013,22 @@ but the structural remainder lives in gufo's load-time packed/binary16 weight
 layouts (their dense census 128-145ms vs our 220-236ms across the same Q8_0
 shapes — the vendored `DenseF16GeGluGemm` half_weights / UnquantizedF16Gemm
 launchers exist and skip per-tile dequant) plus their deeper concurrency.
+
+**P34 binary16-weight dense twins — measured NEGATIVE (−6.2%), hypothesis
+rejected (`17d32af` + `P34b`).**  The census showed gufo's dense GEMMs at
+128-145ms vs our 220-236ms on identical shapes; the leading suspect was the
+Q8_0 dequant-to-f16 LDS path, so the attn_qkv slab + o_proj weights got a
+host-side load-time f16 conversion feeding the vendored `UnquantizedF16Gemm`
+(`TALUS_GEMMA4_F16W=1`, quality-gated: capture IDENTICAL on the live path —
+verified by one-shot logs — battery PASS).  Quiet A/B: ON 3010.9 vs OFF
+3208.9 srv_pp_tps = **−6.2%**.  The dense GEMMs are weight-bandwidth bound at
+these shapes; f16's 2× weight bytes cost more than the dequant ALU saves.
+Gufo's dense advantage must be their packed/WMMA weight layouts and deeper
+concurrency, not the arithmetic precision of the weights.  The path ships
+default-OFF behind the flag (geglu twin wired too, unmeasured).
+
+Session ledger (within-window deltas): P29 +0.9, P30 +1.0, P31 w7 +4.5,
+P33 overlap +1.6, P34 −6.2 (rejected).  Standing vs gufo remains **−9.4%**
+client-side (same-window chatdepth, warmup-equalized); the remainder needs
+the item-8-class structural port (packed layouts / full expert concurrency),
+not further precision or launch-count work.
