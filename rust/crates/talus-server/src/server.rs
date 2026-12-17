@@ -626,6 +626,10 @@ fn warm_up(config: &ServerConfig, engine: &dyn Engine, tokenizer: &ByteTokenizer
 /// short bursts at C=2/4/8 here pre-captures the uniform all-slots layouts those bursts hit; arbitrary subsets still
 /// capture on first use. Same throwaway-request discipline as `warm_up`: no prompt cache, no checkpoint, and a failure
 /// only costs the warm start. Off with TALUS_WARMUP_BATCH=0; pointless when the engine has one slot.
+/// Off with TALUS_WARMUP_BATCH=0 — in the server's own env or the config's
+/// engine-env block (the latter only reaches engine children, so scan both).
+/// Lazy-KV engines (--kv-grow) want this off: the x2/x4/x8 bursts would
+/// allocate every session's pools at boot and defeat the stubs.
 fn warm_up_batch(engine: &dyn Engine, tokenizer: &ByteTokenizer, engine_env: &[(String, String)]) {
     let env_off = std::env::var("TALUS_WARMUP_BATCH")
         .map(|v| v == "0")

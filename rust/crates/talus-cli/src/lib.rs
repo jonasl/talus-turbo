@@ -44,11 +44,14 @@ pub struct CliConfig {
     pub model: Option<String>,
     /// Maximum context length (`--max-context` / `--ctx <N>`, default `32768`).
     pub max_context: i32,
-    /// Initial global KV pool rows for the gemma4 engine
-    /// (`--kv-pool-tokens <N>`, default `0` = the engine's own default; the
-    /// pools grow on demand up to `--max-context`).
+    /// Engine-wide KV token-row budget (`--kv-pool-tokens <N>`, default `0` =
+    /// uncapped): the qwen4 meaning, same everywhere — total token rows of KV
+    /// the engine holds.  gemma4's pools are isolated per session, so the CLI
+    /// splits N by session count into each one's global growth ceiling; the
+    /// pools still start small and grow on demand.
     pub kv_pool_tokens: i32,
-    /// gemma4 `--kv-grow`: batched serve starts session KV as unallocated stubs.
+    /// gemma4 `--kv-grow` (default on): batched serve keeps slot 0 eager and
+    /// stubs the other sessions; `--no-kv-grow` restores the fully-eager boot.
     pub kv_grow: bool,
     /// gemma4 `--kv-idle-evict <seconds>`: free idle sessions' KV after N s.
     pub kv_idle_evict_s: i32,
@@ -226,7 +229,7 @@ impl Default for CliConfig {
             model: None,
             max_context: 32768,
             kv_pool_tokens: 0,
-            kv_grow: false,
+            kv_grow: true,
             kv_idle_evict_s: 0,
             chunk: 0,
             use_graph: true,
@@ -2268,11 +2271,19 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
         opts.max_ctx = cfg.max_context.max(256) as usize;
     }
     if cfg.kv_pool_tokens > 0 {
-        opts.kv_pool_rows = (cfg.kv_pool_tokens as usize).max(1024);
+        // The qwen4 meaning, same everywhere: an engine-wide KV token-row
+        // budget.  gemma4's pools are isolated per session, so the CLI splits
+        // the budget by session count (n_slots + solo) into each one's global
+        // growth ceiling — total resident rows stay ≤ the budget.
+        let n = cfg.kv_pool_tokens as usize;
+        let sessions = if cfg.batch_explicit && cfg.batch >= 2 {
+            (cfg.batch as usize) + 1
+        } else {
+            1
+        };
+        opts.kv_growth_cap = (n / sessions).max(1024);
     }
-    if cfg.kv_grow {
-        opts.kv_grow = true;
-    }
+    opts.kv_grow = cfg.kv_grow;
     if cfg.kv_idle_evict_s > 0 {
         opts.kv_idle_evict_s = cfg.kv_idle_evict_s as u64;
     }

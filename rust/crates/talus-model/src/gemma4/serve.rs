@@ -416,19 +416,31 @@ fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut impl Write) {
     }
     emit!(
         out,
-        "MEM weights={} mtp={} packed={} scratch={} gtt_mib={} anon_mib={} file_bytes={}",
+        "MEM weights={} mtp={} packed={} scratch={} slots={} gtt_mib={} anon_mib={} file_bytes={}",
         f.weights,
         f.mtp,
         f.packed,
         f.scratch,
+        engine.kv_slots_bytes(),
         rss_kib / 1024,
         anon_kib / 1024,
         file_kib * 1024
     );
     // cells/free/main in the pool's row unit; `mib=` is what the KV bucket
-    // reads live (grows with the pool).  The shared parser needs the `main`
-    // figure (the current session's global-pool rows) before the slot list.
-    let kv_mib = engine.kv_bytes() as u64 / 1048576;
+    // reads live — the primary (slot-0) share; the lazy/evictable sessions ride
+    // the MEM line's `slots=` figure (qwen4's slots-bucket analog, so the two
+    // buckets partition KV without double-counting).  The shared parser needs
+    // the `main` figure (the current session's global-pool rows) before the
+    // slot list.
+    let kv_mib = engine.kv_primary_bytes() as u64 / 1048576;
+    if std::env::var_os("TALUS_GEMMA4_MEMDEBUG").is_some() {
+        eprintln!(
+            "gemma4-memdebug MEM slots={} primary_mib={} total={}",
+            engine.kv_slots_bytes(),
+            kv_mib,
+            engine.kv_bytes()
+        );
+    }
     emit!(
         out,
         "POOL {} 0 {} - mib={}",
@@ -1753,7 +1765,7 @@ pub fn serve_batched(
     if engine.opts().kv_grow {
         engine.make_sessions_lazy(slot_ctx, slot_ring, solo_session)?;
         eprintln!(
-            "gemma4: --kv-grow lazy session KV (slots {slot_ctx}/{slot_ring}, solo full); idle eviction {evict_s}s"
+            "gemma4: --kv-grow session KV lazy (slot 0 eager {slot_ctx}/{slot_ring}, rest stubs; solo full geometry); idle eviction {evict_s}s"
         );
     }
     let mut last_active: Vec<std::time::Instant> =
@@ -1886,6 +1898,9 @@ pub fn serve_batched(
                             && engine.free_session(s)
                         {
                             stashed[s] = None;
+                            // The server's prefix mirror for this slot is stale
+                            // with the rows (same contract qwen4's evict honours).
+                            emit!(out, "BEVICT {s}");
                             eprintln!("gemma4: idle eviction session {s}");
                         }
                     }

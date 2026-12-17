@@ -4190,3 +4190,32 @@ first-alloc), agg 118.7 tok/s.  CI green; default stays eager (`--kv-grow` opt-i
 kill-switch by absence).  Open design decisions for the merge: whether batch serve
 should default lazy-on, and whether per-slot KV deserves its own footprint line
 (qwen4's `slots` bucket analog) instead of hiding inside `kv_bytes`.
+
+**P38 follow-ups — unified `--kv-pool-tokens`, hybrid-lazy default, slot-KV line,
+warmup off with lazy KV.**  Flag semantics now match qwen4 everywhere:
+`--kv-pool-tokens N` is the engine-wide KV token-row budget; the CLI splits it by
+session count (n_slots+1) into each session's global growth ceiling (prod-scale
+786432/9 ≈ 87k rows — slots' 8192 ctx unaffected, solo capped below max_ctx by
+design, the shared-pool meaning translated to isolated pools).  Batch serve now
+defaults lazy-on with slot 0 eager at slot geometry (the primary lane is ready at
+boot; `--no-kv-grow` restores fully-eager); solo mode (no `--batch`) was and stays
+eager — `make_sessions_lazy` only runs in `serve_batched`.  Per-slot KV gets its
+own footprint line, qwen4's `slots` analog: the MEM line carries `slots=` (every
+session but slot 0) mapped to `slot_session_bytes`, while POOL `mib=` prices the
+primary share — the two buckets partition KV without double-counting, and both
+track live through the mem-dirty re-report.  Eviction now emits `BEVICT <slot>`
+so the server's prefix mirror clears with the rows (qwen4's contract).
+
+The boot-time "KV is back" scare was the server's x2/x4/x8 warm-up bursts: they
+admit every slot, allocating all seven lazy pools (7 x 720 MiB) seconds after the
+stubs went up.  `TALUS_WARMUP_BATCH=0` now also reads the config's engine-env
+block (the env block only reaches engine children; the bursts run server-side).
+Both live configs carry it, plus prod-scale values: `--max-context 262144`
+(HF `max_position_embeddings`; RoPE cos/sin compute on device — no table scales
+with ctx), `--kv-pool-tokens 786432`, `--kv-grow`, `--kv-idle-evict 43200`.
+
+Measured after clean restart (REF :8085 / QAT :8086): boot footprint 28.3 /
+20.9 GiB total with kv 720 MiB and no slots bucket (was 37 GiB with KV 9.8G on
+the pre-P38 binary the TUI comparison ran against); single requests allocate and
+answer on both; idle eviction verified earlier at a 5 s window (all sessions
+freed once, re-request reprefills).  CI green.

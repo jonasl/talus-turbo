@@ -395,13 +395,18 @@ pub struct Gemma4Options {
     pub mmproj_path: Option<PathBuf>,
     /// Global-layer KV context window (the growth ceiling of the pools).
     pub max_ctx: usize,
-    /// Initial global-layer KV pool rows (`--kv-pool-tokens`): the pools start
-    /// here and double on demand up to `max_ctx`, so an idle engine does not
-    /// reserve the full window's KV bytes upfront.
+    /// Initial global-layer KV pool rows (engine default; the pools start here
+    /// and double on demand up to their growth ceiling, so an idle engine does
+    /// not reserve the full window's KV bytes upfront).
     pub kv_pool_rows: usize,
-    /// P38 (`--kv-grow`): batched serve starts every session's KV pools as
-    /// unallocated stubs; admission allocates on first use and
-    /// `kv_idle_evict_s` frees idle sessions again.  Default off (eager).
+    /// Per-session global-layer growth ceiling (rows), derived from the CLI's
+    /// `--kv-pool-tokens` budget split; 0 = grow to the session's context
+    /// window (the pre-P38 behaviour).
+    pub kv_growth_cap: usize,
+    /// P38 (`--kv-grow`, on by default): batched serve keeps slot 0's pools
+    /// eager (the primary lane is ready at boot) and stubs every other session;
+    /// admission allocates on first use and `kv_idle_evict_s` frees idle
+    /// sessions again.  `--no-kv-grow` restores the fully-eager boot.
     pub kv_grow: bool,
     /// P38 (`--kv-idle-evict <seconds>`): free a session's KV when it has been
     /// idle this long (stash cleared with it; re-admission reprefills).  0 = off.
@@ -420,8 +425,9 @@ impl Default for Gemma4Options {
             mtp_drafts: 0,
             mmproj_path: None,
             max_ctx: DEFAULT_MAX_CTX,
-            kv_pool_rows: DEFAULT_MAX_CTX,
-            kv_grow: false,
+            kv_pool_rows: 2048,
+            kv_growth_cap: 0,
+            kv_grow: true,
             kv_idle_evict_s: 0,
             chunk: 1024,
             device: 0,
@@ -851,7 +857,8 @@ impl Gemma4Engine {
         }
         let max_ctx = opts.max_ctx.max(SWA_RING * 8);
         let pool_rows = opts.kv_pool_rows;
-        let pools = Self::alloc_pools(&model.meta, max_ctx, ring, pool_rows, false)?;
+        let growth_cap = opts.kv_growth_cap;
+        let pools = Self::alloc_pools(&model.meta, max_ctx, ring, pool_rows, false, growth_cap)?;
         let sc = Self::alloc_scratch(&model.meta, &tk, ring)?;
         let host_attn = std::env::var_os("TALUS_GEMMA4_HOST_ATTN").is_some_and(|v| v != "0");
         // P8 WMMA prefill attention: needs the vendored symbol; hd 256/512 is
@@ -1219,6 +1226,7 @@ impl Gemma4Engine {
             ring,
             self.opts.kv_pool_rows.min(ctx),
             false,
+            self.opts.kv_growth_cap,
         )?;
         self.sessions.push(SessionKV {
             pools,
@@ -1239,11 +1247,11 @@ impl Gemma4Engine {
         self.cur = s;
     }
 
-    /// P38 (`--kv-grow`): turn every session into unallocated stubs so idle
-    /// conversations hold no KV bytes.  Batch slots take the scheduler's slot
-    /// geometry (session 0 backs batch slot 0, so it matches too); the solo
-    /// session keeps full geometry.  `activate` allocates on first use and
-    /// `free_session` hands the buffers back.
+    /// P38 (`--kv-grow`, batched serve default): slot 0 keeps real buffers at
+    /// slot geometry — the primary conversation lane is ready to go from boot —
+    /// while every other session (slots 1..n, solo) starts as an unallocated
+    /// stub.  `activate` paths allocate on first admission and `free_session`
+    /// hands idle buffers back.
     pub fn make_sessions_lazy(
         &mut self,
         slot_ctx: usize,
@@ -1258,9 +1266,18 @@ impl Gemma4Engine {
                 (slot_ctx, slot_ring)
             };
             let init = floor.min(ctx);
-            sess.pools = Self::alloc_pools(&self.model.meta, ctx, ring, init, true)?;
+            // Session 0 backs batch slot 0: eager at slot geometry.
+            let lazy = s != 0;
+            sess.pools = Self::alloc_pools(
+                &self.model.meta,
+                ctx,
+                ring,
+                init,
+                lazy,
+                self.opts.kv_growth_cap,
+            )?;
             sess.n_seen = 0;
-            sess.lazy = true;
+            sess.lazy = lazy;
             sess.params = (ctx, ring, init);
         }
         self.mem_dirty = true;
@@ -1507,6 +1524,46 @@ impl Gemma4Engine {
     pub fn kv_bytes(&self) -> usize {
         self.sessions
             .iter()
+            .map(|s| {
+                s.pools
+                    .iter()
+                    .map(|p| {
+                        p.k.nbytes
+                            + p.v.as_ref().map_or(0, |b| b.nbytes)
+                            + p.k16.nbytes
+                            + p.v16.nbytes
+                    })
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+
+    /// P38: session 0's pool bytes — the primary KV (slot 0 stays eager under
+    /// `--kv-grow`, so this is the always-resident share).
+    pub fn kv_primary_bytes(&self) -> usize {
+        self.sessions
+            .first()
+            .map(|s| {
+                s.pools
+                    .iter()
+                    .map(|p| {
+                        p.k.nbytes
+                            + p.v.as_ref().map_or(0, |b| b.nbytes)
+                            + p.k16.nbytes
+                            + p.v16.nbytes
+                    })
+                    .sum::<usize>()
+            })
+            .unwrap_or(0)
+    }
+
+    /// P38: every session but slot 0 — the lazy/evictable share, priced on its
+    /// own wire figure so per-slot KV is visible apart (qwen4's `slots` bucket
+    /// analog).
+    pub fn kv_slots_bytes(&self) -> usize {
+        self.sessions
+            .iter()
+            .skip(1)
             .map(|s| {
                 s.pools
                     .iter()
@@ -2172,6 +2229,7 @@ impl Gemma4Engine {
         ring: usize,
         init_rows: usize,
         lazy: bool,
+        growth_cap: usize,
     ) -> Result<Vec<KvPools>> {
         let (hd_s, kv_s) = (meta.head_dim(0), meta.n_head_kv(0));
         let (hd_f, kv_f) = (meta.head_dim(29), meta.n_head_kv(29));
@@ -2180,13 +2238,25 @@ impl Gemma4Engine {
             .map(|&full| {
                 // Global layers start at `init_rows` and grow on demand
                 // (`ensure_pool_rows`); SWA rings keep their fixed capacity.
-                let rows = if full { init_rows.min(max_ctx) } else { ring };
+                // The budget's growth ceiling caps global rows (qwen4's
+                // shared-pool meaning: the engine never holds more token rows
+                // of KV than the budget split across its sessions).
+                let cap = if full && growth_cap > 0 {
+                    growth_cap
+                } else {
+                    usize::MAX
+                };
+                let rows = if full {
+                    init_rows.min(max_ctx).min(cap)
+                } else {
+                    ring
+                };
                 let (rows, rb) = if full {
                     (rows, kv_f * hd_f * 4)
                 } else {
                     (rows, kv_s * hd_s * 4)
                 };
-                let grow_max = if full { max_ctx } else { rows };
+                let grow_max = if full { max_ctx.min(cap) } else { rows };
                 // P38: lazy sessions keep the geometry and stub out the buffers.
                 let (k, v, k16, v16) = if lazy {
                     (

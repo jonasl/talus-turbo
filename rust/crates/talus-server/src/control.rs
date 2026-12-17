@@ -203,6 +203,11 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
             // twins) ride the MEM line; qwen4 prices them off INFO `packed_mib`
             // below (its MEM line has no such key), so the guard keeps both.
             ("packed", "packed_bytes"),
+            // gemma4's per-slot KV share (every session but slot 0) rides MEM
+            // `slots=`; qwen4 prices its slot machinery off INFO
+            // `slot_session_mib` below (its MEM has no such key) — same
+            // mutually-exclusive guard, one `slot_session_bytes` bucket.
+            ("slots", "slot_session_bytes"),
         ] {
             note(dst, m.get(src), &mut buckets, &mut sum);
         }
