@@ -3922,3 +3922,17 @@ same story at depth. Bonus confirmation of item 1 in the harness itself:
 cold run reports cache_n=3, warm continuations prompt_n=464/cache_n=1882 and
 prompt_n=463/cache_n=30186 with ttft ~200/268 ms — the 🚀 reuse state is now
 visible in bench output for the first time.
+
+**x8 MTP A/B verdict (quiet windows; item 3 closed).** Concurrency 8, repeat
+mode, 3 rounds: mtp-on **agg 150.6 tok/s** (per-req 18.8, TTFT p95 634 ms —
+already down from the pre-stash 1757), mtp-off **83.2 / 82.5** across two
+quiet probes (per-req 10.4). MTP nearly doubles the x8 ceiling, so the
+per-req gap vs gufo (18.8 vs 34.2) is not an MTP artifact — it is the price
+of running all eight legs concurrently on one device: gufo staggers into a
+7.6 s TTFT queue to buy per-req speed; talus holds agg +10% (150.6 vs 136.1)
+with no queueing and p95 TTFT 12x better. Policy stands as-is; `--batch-mtp`
+stays on. No code change.
+
+Scorecard triage complete: parallel TTFT fixed (stash, `bc10c15`), solo
+telemetry fixed (`5d54d8f`), pp2k localised device-side for PERF-PLAN items
+6–9 (`edde8fa`), x8 per-req documented as an accepted policy trade.
