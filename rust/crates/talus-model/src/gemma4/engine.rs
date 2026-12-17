@@ -297,6 +297,16 @@ impl DevBuf {
             nbytes,
         })
     }
+
+    /// Unallocated stub for the lazy session pools (`--kv-grow`): zero bytes,
+    /// no device pointer; `ensure_session` fills it on first admission.
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            dev: std::ptr::null_mut(),
+            nbytes: 0,
+        }
+    }
     #[inline]
     pub fn off(&self, elems: usize) -> *mut c_void {
         unsafe { (self.dev as *mut f32).add(elems) as *mut c_void }
@@ -313,7 +323,9 @@ unsafe impl Sync for DevBuf {}
 
 impl Drop for DevBuf {
     fn drop(&mut self) {
-        unsafe { hip_sys::hipFree(self.dev) };
+        if !self.dev.is_null() {
+            unsafe { hip_sys::hipFree(self.dev) };
+        }
     }
 }
 
@@ -351,6 +363,12 @@ struct SessionKV {
     pools: Vec<KvPools>,
     /// Logical tokens committed in this session.
     n_seen: usize,
+    /// P38 (`--kv-grow`): the pool buffers are stubs until [`Gemma4Engine::ensure_session`]
+    /// allocates them on first admission/activation; `--kv-idle-evict` hands
+    /// them back via `free_session`.  Geometry fields stay valid while lazy.
+    lazy: bool,
+    /// Allocation geometry for the stubs: (max_ctx, ring, init rows).
+    params: (usize, usize, usize),
 }
 
 /// Engine construction options (chunk size, context window).
@@ -381,6 +399,13 @@ pub struct Gemma4Options {
     /// here and double on demand up to `max_ctx`, so an idle engine does not
     /// reserve the full window's KV bytes upfront.
     pub kv_pool_rows: usize,
+    /// P38 (`--kv-grow`): batched serve starts every session's KV pools as
+    /// unallocated stubs; admission allocates on first use and
+    /// `kv_idle_evict_s` frees idle sessions again.  Default off (eager).
+    pub kv_grow: bool,
+    /// P38 (`--kv-idle-evict <seconds>`): free a session's KV when it has been
+    /// idle this long (stash cleared with it; re-admission reprefills).  0 = off.
+    pub kv_idle_evict_s: u64,
     /// Prefill chunk size (≤ [`MAX_CHUNK`]).
     pub chunk: usize,
     /// HIP device ordinal.
@@ -396,6 +421,8 @@ impl Default for Gemma4Options {
             mmproj_path: None,
             max_ctx: DEFAULT_MAX_CTX,
             kv_pool_rows: DEFAULT_MAX_CTX,
+            kv_grow: false,
+            kv_idle_evict_s: 0,
             chunk: 1024,
             device: 0,
         }
@@ -823,7 +850,8 @@ impl Gemma4Engine {
             }
         }
         let max_ctx = opts.max_ctx.max(SWA_RING * 8);
-        let pools = Self::alloc_pools(&model.meta, max_ctx, ring, opts.kv_pool_rows)?;
+        let pool_rows = opts.kv_pool_rows;
+        let pools = Self::alloc_pools(&model.meta, max_ctx, ring, pool_rows, false)?;
         let sc = Self::alloc_scratch(&model.meta, &tk, ring)?;
         let host_attn = std::env::var_os("TALUS_GEMMA4_HOST_ATTN").is_some_and(|v| v != "0");
         // P8 WMMA prefill attention: needs the vendored symbol; hd 256/512 is
@@ -908,7 +936,12 @@ impl Gemma4Engine {
             ev_fork,
             ev_join,
             model,
-            sessions: vec![SessionKV { pools, n_seen: 0 }],
+            sessions: vec![SessionKV {
+                pools,
+                n_seen: 0,
+                lazy: false,
+                params: (max_ctx, ring, pool_rows),
+            }],
             cur: 0,
             sc,
             rope_dev: [None, None],
@@ -1160,6 +1193,18 @@ impl Gemma4Engine {
         self.sessions[self.cur].n_seen
     }
 
+    /// P38: the current session's global-layer pool rows — the `main` figure of
+    /// the wire POOL line (the shared parser requires cells/free/main/slots).
+    pub fn kv_main_rows(&self) -> usize {
+        self.sessions[self.cur]
+            .pools
+            .iter()
+            .enumerate()
+            .find(|(il, _)| self.model.meta.is_full[*il])
+            .map(|(_, p)| p.rows)
+            .unwrap_or(0)
+    }
+
     /// P25: allocates another conversation session and returns its index.
     /// `ctx`/`ring` of 0 take the engine defaults (`opts.max_ctx` / the
     /// runtime ring cap); the batched serve scheduler passes smaller slot
@@ -1168,17 +1213,100 @@ impl Gemma4Engine {
     pub fn add_session(&mut self, ctx: usize, ring: usize) -> Result<usize> {
         let ctx = if ctx == 0 { self.opts.max_ctx } else { ctx };
         let ring = if ring == 0 { ring_cap() } else { ring };
-        let pools =
-            Self::alloc_pools(&self.model.meta, ctx, ring, self.opts.kv_pool_rows.min(ctx))?;
-        self.sessions.push(SessionKV { pools, n_seen: 0 });
+        let pools = Self::alloc_pools(
+            &self.model.meta,
+            ctx,
+            ring,
+            self.opts.kv_pool_rows.min(ctx),
+            false,
+        )?;
+        self.sessions.push(SessionKV {
+            pools,
+            n_seen: 0,
+            lazy: false,
+            params: (ctx, ring, self.opts.kv_pool_rows.min(ctx)),
+        });
         Ok(self.sessions.len() - 1)
     }
 
     /// P25: activates slot `s` — every subsequent step reads/writes its KV.
+    /// P38: lazy sessions must be [`Gemma4Engine::ensure_session`]ed by their
+    /// admission/handler path first (those have the Result context); every
+    /// pool dereference downstream then sees real buffers.
     #[inline]
     pub fn activate(&mut self, s: usize) {
         assert!(s < self.sessions.len(), "activate: no such session");
         self.cur = s;
+    }
+
+    /// P38 (`--kv-grow`): turn every session into unallocated stubs so idle
+    /// conversations hold no KV bytes.  Batch slots take the scheduler's slot
+    /// geometry (session 0 backs batch slot 0, so it matches too); the solo
+    /// session keeps full geometry.  `activate` allocates on first use and
+    /// `free_session` hands the buffers back.
+    pub fn make_sessions_lazy(
+        &mut self,
+        slot_ctx: usize,
+        slot_ring: usize,
+        solo: usize,
+    ) -> Result<()> {
+        let floor = self.opts.kv_pool_rows;
+        for (s, sess) in self.sessions.iter_mut().enumerate() {
+            let (ctx, ring) = if s == solo {
+                (self.opts.max_ctx, ring_cap())
+            } else {
+                (slot_ctx, slot_ring)
+            };
+            let init = floor.min(ctx);
+            sess.pools = Self::alloc_pools(&self.model.meta, ctx, ring, init, true)?;
+            sess.n_seen = 0;
+            sess.lazy = true;
+            sess.params = (ctx, ring, init);
+        }
+        self.mem_dirty = true;
+        Ok(())
+    }
+
+    /// P38: allocates a lazy session's stub buffers from its stored geometry.
+    pub fn ensure_session(&mut self, s: usize) -> Result<()> {
+        let sess = &mut self.sessions[s];
+        if !sess.lazy {
+            return Ok(());
+        }
+        for (il, p) in sess.pools.iter_mut().enumerate() {
+            let rb = self.model.meta.n_head_kv(il) * self.model.meta.head_dim(il) * 4;
+            p.k = DevBuf::alloc(p.rows * rb)?;
+            p.v = Some(DevBuf::alloc(p.rows * rb)?);
+            p.k16 = DevBuf::alloc(p.rows * rb / 2)?;
+            p.v16 = DevBuf::alloc(p.rows * rb / 2)?;
+        }
+        sess.lazy = false;
+        self.mem_dirty = true;
+        Ok(())
+    }
+
+    /// P38 (`--kv-idle-evict`): hand a session's buffers back — stubs out,
+    /// cursors and logical count reset.  The scheduler clears the slot's stash
+    /// alongside so re-admission reprefills instead of rolling back to rows
+    /// that no longer exist.
+    pub fn free_session(&mut self, s: usize) -> bool {
+        let sess = &mut self.sessions[s];
+        if sess.lazy {
+            return false;
+        }
+        for p in sess.pools.iter_mut() {
+            p.k = DevBuf::empty();
+            p.v = Some(DevBuf::empty());
+            p.k16 = DevBuf::empty();
+            p.v16 = DevBuf::empty();
+            p.next = 0;
+            p.stored = 0;
+            p.mirror_upto = 0;
+        }
+        sess.n_seen = 0;
+        sess.lazy = true;
+        self.mem_dirty = true;
+        true
     }
 
     /// P25: number of allocated conversation slots.
@@ -2043,6 +2171,7 @@ impl Gemma4Engine {
         max_ctx: usize,
         ring: usize,
         init_rows: usize,
+        lazy: bool,
     ) -> Result<Vec<KvPools>> {
         let (hd_s, kv_s) = (meta.head_dim(0), meta.n_head_kv(0));
         let (hd_f, kv_f) = (meta.head_dim(29), meta.n_head_kv(29));
@@ -2058,14 +2187,27 @@ impl Gemma4Engine {
                     (rows, kv_s * hd_s * 4)
                 };
                 let grow_max = if full { max_ctx } else { rows };
-                let k = DevBuf::alloc(rows * rb)?;
-                // Global layers carry a real V pool too: HF's "k_eq_v" value is
-                // the *weightless-normed, un-roped* raw k_proj row, not the
-                // norm+rope'd key.
-                let v = Some(DevBuf::alloc(rows * rb)?);
-                // Binary16 mirrors at half the row width (P8 WMMA prefill attn).
-                let k16 = DevBuf::alloc(rows * rb / 2)?;
-                let v16 = DevBuf::alloc(rows * rb / 2)?;
+                // P38: lazy sessions keep the geometry and stub out the buffers.
+                let (k, v, k16, v16) = if lazy {
+                    (
+                        DevBuf::empty(),
+                        DevBuf::empty(),
+                        DevBuf::empty(),
+                        DevBuf::empty(),
+                    )
+                } else {
+                    (
+                        DevBuf::alloc(rows * rb)?,
+                        // Global layers carry a real V pool too: HF's "k_eq_v" value is
+                        // the *weightless-normed, un-roped* raw k_proj row, not the
+                        // norm+rope'd key.
+                        DevBuf::alloc(rows * rb)?,
+                        // Binary16 mirrors at half the row width (P8 WMMA prefill attn).
+                        DevBuf::alloc(rows * rb / 2)?,
+                        DevBuf::alloc(rows * rb / 2)?,
+                    )
+                };
+                let v = Some(v);
                 Ok(KvPools {
                     k,
                     v,

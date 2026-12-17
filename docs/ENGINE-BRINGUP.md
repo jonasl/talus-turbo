@@ -4151,3 +4151,42 @@ with REF's post-stash record run, no admission queueing through the new expert
 path; agg 72.2/108.8 tok/s. Session ledger: P37 closes the QAT bring-up gap
 (243.6 -> 3059.3 srv pp2k); solo pp2k vs gufo remainder stays the scoped
 dense-layout/overlap project per the item-1 conclusion above.
+
+**P38 memory accounting — lazy session KV (`--kv-grow`), idle eviction, live-first
+footprint.**  The gemma4/qwen4 TUI comparison exposed three accounting gaps: the
+packed bucket was dropped entirely (gemma4 emits `packed=` on MEM; control.rs only
+read qwen4's INFO `packed_mib` — REF's packed copies are 6.93 GiB), MtpScratch was
+allocated but priced by no bucket, and the KV figure read 9.84 GiB at idle.  The
+KV question settled via a new `TALUS_GEMMA4_MEMDEBUG=1` per-session probe: nine
+isolated session pools — engine-init session-0 + scheduler solo (SWA ring 4096,
+2.4 GiB each) plus 7 batch slots (`--batch 8`, SLOT_RING 1024, 720 MiB each);
+3 row-bytes = K+V f32 + the binary16 WMMA mirror.  qwen4 by contrast runs one
+shared int8 pool with slot machinery priced apart — different isolation model.
+
+Fixes landed in two steps (`ca3882b`, then this): MEM `packed=` mapped with a
+presence guard, MTP scratch joined into `scratch`, and the batched serve session
+pools go lazy under `--kv-grow` — every session starts as unallocated stubs
+(geometry valid, buffers null), admission's `ensure_session` allocates on first
+use, and `--kv-idle-evict <seconds>` sweeps the idle wait (1 s tick via a timed
+condvar) freeing sessions idle that long: stash cleared with them so re-admission
+reprefills instead of rolling back to rows that no longer exist; solo's cached log
+clears likewise.  "Idle" = no re-admission since `last_active` (per-step updates
+keep running legs live).  Session 0 — which backs batch slot 0 but carried the
+engine-init full geometry — takes slot geometry under lazy mode, fixing the
+inconsistency.  The wire POOL line was malformed for the shared parser (missing
+the `main` field), so the kv bucket only ever read the boot INFO snapshot; it now
+emits `cells free main - mib=` and tracks live.  Footprint headline is now
+live-first: `total_bytes` = sum of the named buckets (details always add up),
+with the measured load-time figure kept as the `engine_bytes` cross-check.
+
+**P38 measurement (:8085, `--kv-grow --kv-idle-evict 5`).** Boot footprint: KV
+bucket absent (all nine sessions stubbed), total 27.61 GiB vs the ~37 GiB nominal
+sum pre-fix.  One request: kv_bytes 2.40 GiB live (solo geometry).  Idle past the
+evict window: all ten sessions freed exactly once (no per-tick re-log), KV back to
+zero, total returns to 27.61 GiB; re-request reprefills and answers.  Eight-way
+concurrent batch (MTP on): all slots correct.  chatdepth warm-cache path intact
+(cache_n 1882).  x4 parallel: TTFT p95 261 ms warm / 859 ms cold (cold includes
+first-alloc), agg 118.7 tok/s.  CI green; default stays eager (`--kv-grow` opt-in,
+kill-switch by absence).  Open design decisions for the merge: whether batch serve
+should default lazy-on, and whether per-slot KV deserves its own footprint line
+(qwen4's `slots` bucket analog) instead of hiding inside `kv_bytes`.

@@ -179,10 +179,6 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
     const MIB: u64 = 1048576;
     let engine_fp = state.engine.reported_footprint_mib().map(|m| m * MIB);
     let server_anon = self_rss_anon();
-    let total = match (engine_fp, server_anon) {
-        (Some(e), s) => Some(e.saturating_add(s.unwrap_or(0))),
-        (None, _) => None,
-    };
     let mut buckets: Vec<(&str, u64)> = Vec::new();
     let mut sum = 0u64;
     fn note<'a>(k: &'a str, v: u64, buckets: &mut Vec<(&'a str, u64)>, sum: &mut u64) {
@@ -402,6 +398,12 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
         Some(b) => JsonValue::from(b as i64),
         None => JsonValue::Null,
     };
+    // P38 live-first accounting: the headline is the sum of the named, live-
+    // sourced engine buckets, so the details always add up to it; the measured
+    // load-time figure stays as the `engine_bytes` cross-check instead of a
+    // stale snapshot standing in for live data.  The server's own RSS rides
+    // its own field.
+    let total = Some(sum);
     fields.push(("total_bytes", opt(total)));
     fields.push(("engine_bytes", opt(engine_fp)));
     fields.push(("server_bytes", opt(server_anon)));

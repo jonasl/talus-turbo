@@ -121,6 +121,32 @@ impl InputQueue {
         let mut guard = self.mu.lock().unwrap();
         guard.lines.pop_front()
     }
+
+    /// P38: blocking pop with a timeout for the idle loop's eviction sweep —
+    /// distinguishes an expired wait from stream EOF.
+    fn next_line_timed(&self, timeout: std::time::Duration) -> WaitLine {
+        let mut guard = self.mu.lock().unwrap();
+        loop {
+            if let Some(line) = guard.lines.pop_front() {
+                return WaitLine::Line(line);
+            }
+            if guard.eof {
+                return WaitLine::Eof;
+            }
+            let (g, status) = self.cv.wait_timeout(guard, timeout).unwrap();
+            guard = g;
+            if status.timed_out() {
+                return WaitLine::Timeout;
+            }
+        }
+    }
+}
+
+/// P38: [`InputQueue::next_line_timed`] outcome.
+enum WaitLine {
+    Line((String, Option<Vec<u8>>)),
+    Eof,
+    Timeout,
 }
 
 /// Sampling defaults per the release recipe (temp 1.0, top-p 0.95, top-k 64);
@@ -400,9 +426,16 @@ fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut impl Write) {
         file_kib * 1024
     );
     // cells/free/main in the pool's row unit; `mib=` is what the KV bucket
-    // reads live (grows with the pool).
+    // reads live (grows with the pool).  The shared parser needs the `main`
+    // figure (the current session's global-pool rows) before the slot list.
     let kv_mib = engine.kv_bytes() as u64 / 1048576;
-    emit!(out, "POOL {} 0 - mib={}", engine.n_seen(), kv_mib);
+    emit!(
+        out,
+        "POOL {} 0 {} - mib={}",
+        engine.n_seen(),
+        engine.kv_main_rows(),
+        kv_mib
+    );
 }
 
 pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
@@ -1712,6 +1745,19 @@ pub fn serve_batched(
         engine.add_session(slot_ctx, slot_ring)?;
     }
     let solo_session = engine.add_session(0, 0)?;
+    // P38 (--kv-grow): idle conversations hold no KV bytes — slots allocate on
+    // first admission and --kv-idle-evict hands them back.  "Idle" for a slot
+    // means no re-admission since `last_active` (per-step updates keep it live
+    // while legs run).
+    let evict_s = engine.opts().kv_idle_evict_s;
+    if engine.opts().kv_grow {
+        engine.make_sessions_lazy(slot_ctx, slot_ring, solo_session)?;
+        eprintln!(
+            "gemma4: --kv-grow lazy session KV (slots {slot_ctx}/{slot_ring}, solo full); idle eviction {evict_s}s"
+        );
+    }
+    let mut last_active: Vec<std::time::Instant> =
+        vec![std::time::Instant::now(); engine.session_count()];
     let mut slots: Vec<Option<BatchSlot>> = (0..n_slots).map(|_| None).collect();
     // P28: finished slots' committed token logs (see `retire`) — the session KV
     // stays resident, so a re-admission rolls back to the common prefix instead
@@ -1821,7 +1867,35 @@ pub fn serve_batched(
                             }
                         }
                     }
+                    for &s in &actives {
+                        last_active[s] = std::time::Instant::now();
+                    }
                     continue;
+                }
+            }
+        } else if evict_s > 0 {
+            // P38: idle wait with a 1 s tick; on expiry, free the sessions idle
+            // for evict_s+ (stash cleared with them — re-admission reprefills).
+            match input.next_line_timed(std::time::Duration::from_secs(1)) {
+                WaitLine::Line(l) => Some(l),
+                WaitLine::Eof => return Ok(()), // stdin closed: the server is gone
+                WaitLine::Timeout => {
+                    for s in 0..n_slots {
+                        if slots[s].is_none()
+                            && last_active[s].elapsed().as_secs() >= evict_s
+                            && engine.free_session(s)
+                        {
+                            stashed[s] = None;
+                            eprintln!("gemma4: idle eviction session {s}");
+                        }
+                    }
+                    if last_active[solo_session].elapsed().as_secs() >= evict_s
+                        && engine.free_session(solo_session)
+                    {
+                        solo_cached.clear();
+                        eprintln!("gemma4: idle eviction solo session");
+                    }
+                    None
                 }
             }
         } else {
@@ -1992,6 +2066,10 @@ pub fn serve_batched(
                 emit!(out, "ERR BGEN: slot {slot} busy");
                 continue;
             }
+            // P38: allocate the slot's KV now (--kv-grow lazy stubs) — the
+            // admission prefill below writes into it.
+            engine.ensure_session(slot)?;
+            last_active[slot] = std::time::Instant::now();
             let mut rt = BatchSlot {
                 session: slot,
                 // P28: the finished leg's log (if this slot served one and the
@@ -2032,7 +2110,9 @@ pub fn serve_batched(
 
         // Solo GEN leg on the dedicated session (logprob requests and any
         // promoted solo traffic): runs inline, slot decoders pause for it.
+        engine.ensure_session(solo_session)?;
         engine.activate(solo_session);
+        last_active[solo_session] = std::time::Instant::now();
         let r = run_gen_leg(
             engine,
             &mut out,

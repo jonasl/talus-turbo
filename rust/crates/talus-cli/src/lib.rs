@@ -48,6 +48,10 @@ pub struct CliConfig {
     /// (`--kv-pool-tokens <N>`, default `0` = the engine's own default; the
     /// pools grow on demand up to `--max-context`).
     pub kv_pool_tokens: i32,
+    /// gemma4 `--kv-grow`: batched serve starts session KV as unallocated stubs.
+    pub kv_grow: bool,
+    /// gemma4 `--kv-idle-evict <seconds>`: free idle sessions' KV after N s.
+    pub kv_idle_evict_s: i32,
     /// Prefill chunk size (`--chunk` / `--prefill <N|auto>`, default `0` = auto).
     pub chunk: i32,
     /// Whether single-token / verify HIP graphs are enabled (`true` unless `--no-graph` / `--no-token-graph`).
@@ -222,6 +226,8 @@ impl Default for CliConfig {
             model: None,
             max_context: 32768,
             kv_pool_tokens: 0,
+            kv_grow: false,
+            kv_idle_evict_s: 0,
             chunk: 0,
             use_graph: true,
             no_graph: false,
@@ -461,6 +467,10 @@ where
                 let v = next_val(&mut i, a)?;
                 cfg.kv_pool_tokens = parse_i32_arg(a, &v)?;
             }
+            "--kv-idle-evict" => {
+                let v = next_val(&mut i, a)?;
+                cfg.kv_idle_evict_s = parse_i32_arg(a, &v)?;
+            }
             "--chunk" | "--prefill" => {
                 let v = next_val(&mut i, a)?;
                 cfg.chunk = if v == "auto" {
@@ -686,6 +696,12 @@ where
             }
             "--batch-mtp" => {
                 cfg.batch_mtp = true;
+            }
+            "--kv-grow" => {
+                cfg.kv_grow = true;
+            }
+            "--no-kv-grow" => {
+                cfg.kv_grow = false;
             }
             "--ubatch" => {
                 let v = next_val(&mut i, a)?;
@@ -2253,6 +2269,12 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
     }
     if cfg.kv_pool_tokens > 0 {
         opts.kv_pool_rows = (cfg.kv_pool_tokens as usize).max(1024);
+    }
+    if cfg.kv_grow {
+        opts.kv_grow = true;
+    }
+    if cfg.kv_idle_evict_s > 0 {
+        opts.kv_idle_evict_s = cfg.kv_idle_evict_s as u64;
     }
     if cfg.chunk > 0 {
         opts.chunk = cfg.chunk as usize;
