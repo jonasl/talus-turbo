@@ -342,6 +342,11 @@ pub struct Gemma4Layer {
     /// the segments' rows) so one WMMA GEMM feeds the fused QKV post-pass.
     /// `None` when any segment is ineligible (non-Q8_0 or mismatched geometry).
     pub attn_qkv: Option<DevTensor>,
+    /// P34: host-converted binary16 twins of the QKV slab and o_proj weights
+    /// (`TALUS_GEMMA4_F16W`); `None` when the flag is off or shapes are
+    /// ineligible.  Accumulation order differs from the Q8 dequant path.
+    pub attn_qkv_h: Option<DevBuf>,
+    pub attn_o_h: Option<DevBuf>,
     pub sh_down: DevTensor,
     /// Router projection with `ffn_gate_inp.scale` folded column-wise, FP32
     /// `[n_experts, n_embd]` on device.
@@ -639,12 +644,39 @@ impl Gemma4Model {
                     })
                 }
             };
+            let attn_output = upload(&b("attn_output.weight"), None)?;
+            let f16w = std::env::var_os("TALUS_GEMMA4_F16W")
+                .map(|v| v != "0")
+                .unwrap_or(false);
+            if il == 0 && std::env::var_os("TALUS_GEMMA4_F16W").is_some() {
+                eprintln!(
+                    "gemma4-f16w-load: flag set, qkv slab {} o qtype {}",
+                    attn_qkv.is_some(),
+                    attn_output.qtype as i32
+                );
+            }
+            let (attn_qkv_h, attn_o_h) = if f16w {
+                (
+                    attn_qkv
+                        .as_ref()
+                        .and_then(|s| q8_dev_to_f16(s.dev, s.nbytes, s.n_in)),
+                    if matches!(attn_output.qtype, QuantType::Q8_0) && attn_output.n_experts == 1 {
+                        q8_dev_to_f16(attn_output.dev, attn_output.nbytes, attn_output.n_in)
+                    } else {
+                        None
+                    },
+                )
+            } else {
+                (None, None)
+            };
             layers.push(Gemma4Layer {
                 attn_q,
                 attn_k,
                 attn_v,
                 attn_qkv,
-                attn_output: upload(&b("attn_output.weight"), None)?,
+                attn_qkv_h,
+                attn_o_h,
+                attn_output,
                 attn_k_norm: upload_gains(&host_f32_raw(&b("attn_k_norm.weight"))?)?,
                 attn_q_norm: upload_gains(&attn_q_norm)?,
                 attn_norm: upload_gains(&host_f32(&b("attn_norm.weight"))?)?,
@@ -765,6 +797,48 @@ fn upload_prescaled_q8(file: &GgufFile, t: &TensorEntry, factor: f32) -> Result<
         expert_scale: None,
         expert_scale_dev: None,
     })
+}
+
+/// P34: host-side Q8_0 (34-byte blocks, row-major [n_out][n_in]) -> binary16
+/// conversion for the f16-weight dense twins.  `None` on ineligible shapes.
+fn q8_dev_to_f16(dev: *mut c_void, nbytes: usize, n_in: usize) -> Option<DevBuf> {
+    use talus_kernels::f32_to_f16;
+    if n_in % 32 != 0 {
+        return None;
+    }
+    let blocks = n_in / 32;
+    let row_bytes = blocks * 34;
+    if nbytes % row_bytes != 0 {
+        return None;
+    }
+    let rows = nbytes / row_bytes;
+    let mut raw = vec![0u8; nbytes];
+    let st = unsafe {
+        hip_sys::hipMemcpy(
+            raw.as_mut_ptr() as *mut c_void,
+            dev,
+            nbytes,
+            hip_sys::hipMemcpyDeviceToHost,
+        )
+    };
+    if st != hip_sys::hipSuccess {
+        return None;
+    }
+    let mut out = vec![0u8; rows * n_in * 2];
+    for r in 0..rows {
+        for b in 0..blocks {
+            let blk = &raw[r * row_bytes + b * 34..][..34];
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            for j in 0..32 {
+                let q = blk[2 + j] as i8 as f32;
+                let h = f32_to_f16(q * d).to_le_bytes();
+                out[(r * n_in + b * 32 + j) * 2..][..2].copy_from_slice(&h);
+            }
+        }
+    }
+    let db = DevBuf::alloc(rows * n_in * 2).ok()?;
+    hip_write(db.dev, &out).ok()?;
+    Some(db)
 }
 
 // ---- helpers -------------------------------------------------------------

@@ -3311,6 +3311,16 @@ tk_status tk_gufo_routed_gemm(tk_ctx* ctx, int32_t ggml_type, const void* w, con
 tk_status tk_gufo_dense_gemm(tk_ctx* ctx, const void* w, const void* x_half, float* out,
                              int64_t batch, int64_t m, int64_t k, tk_stream stream) TK_NOEXCEPT;
 
+/* P34: binary16-weight twins (host-converted row-major [m][k] half at load
+ * time).  Same shapes/conventions as the Q8_0 entries; accumulation order
+ * differs — host-gated (TALUS_GEMMA4_F16W). */
+tk_status tk_gufo_dense_gemm_f16w(tk_ctx* ctx, const void* w, const void* x_half, float* out,
+                                  int64_t batch, int64_t m, int64_t k, tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_gufo_dense_ge_glu_h(tk_ctx* ctx, const void* w, const void* x_half, void* out_half,
+                                 int64_t batch, int64_t m, int64_t k, int32_t grouped,
+                                 tk_stream stream) TK_NOEXCEPT;
+
 /* Vendored gufo fused feed-forward residual (P21b): per row r,
  *   f = rms(dense[r]) * norm1 + rms(Σ_j weights[r][j] * experts[r*used + j]) * norm2,
  *   x[r] = (x[r] + rms(f) * post_norm) * scale,

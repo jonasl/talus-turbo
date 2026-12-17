@@ -604,6 +604,10 @@ pub struct Gemma4Engine {
     /// (same kernels, disjoint buffers — bitwise by construction).
     /// `TALUS_GEMMA4_FFN_OVERLAP=0` disables.
     env_ffn_overlap: bool,
+    /// P34: binary16-weight dense twins for the attention projections
+    /// (`TALUS_GEMMA4_F16W=1`; accumulation order differs from the Q8_0
+    /// dequant path — quality-gated).
+    env_f16w: bool,
     env_pf_dense: bool,
     env_pf_f16: bool,
     /// P24: fused [gate | up] GEMM + GeGLU epilogue for the shared FFN's first
@@ -887,6 +891,7 @@ impl Gemma4Engine {
             env_shape_dump: std::env::var_os("TALUS_GEMMA4_SHAPE_DUMP").is_some(),
             env_ffn_overlap: !std::env::var_os("TALUS_GEMMA4_FFN_OVERLAP")
                 .is_some_and(|v| v == "0"),
+            env_f16w: std::env::var_os("TALUS_GEMMA4_F16W").is_some_and(|v| v == "1"),
             env_pf_dense: !std::env::var_os("TALUS_GEMMA4_PF_DENSE").is_some_and(|v| v == "0"),
             env_pf_f16: !std::env::var("TALUS_GEMMA4_PF_F16")
                 .map(|v| v == "0")
@@ -2158,6 +2163,37 @@ impl Gemma4Engine {
     /// activation rows (`xh`, `[n_tok][w.n_in]`) against the row-major Q8_0
     /// slab, F32 out.  Tensor-core rate at prefill chunk sizes; `project`'s
     /// column-chunked mmvq stays for decode and small chunks.
+    /// P34: binary16-weight twin of `project_f16` (pre-converted slab).
+    fn project_f16_h(
+        &self,
+        w: *const c_void,
+        n_out: usize,
+        n_in: usize,
+        xh: *const c_void,
+        y: *mut c_void,
+        n_tok: usize,
+    ) -> Result<()> {
+        static F16W: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if F16W.set(()).is_ok() {
+            eprintln!("gemma4-f16w: binary16-weight dense gemm active (n_out {n_out} n_in {n_in})");
+        }
+        self.call(|c, s| unsafe {
+            (self
+                .tk
+                .tk_gufo_dense_gemm_f16w
+                .expect("f16w gated on symbol"))(
+                c,
+                w,
+                xh,
+                y as *mut f32,
+                n_tok as i64,
+                n_out as i64,
+                n_in as i64,
+                s,
+            )
+        })
+    }
+
     fn project_f16(
         &self,
         w: &DevTensor,
@@ -3270,7 +3306,19 @@ impl Gemma4Engine {
         };
         let (q, k, v) = match slab {
             Some(s) => {
-                self.project_f16(s, self.sc.xh.dev as *const c_void, self.sc.qkv.dev, t)?;
+                match (self.env_f16w, unsafe { (*layer).attn_qkv_h.as_ref() }) {
+                    (true, Some(h)) => self.project_f16_h(
+                        h.dev,
+                        s.n_out,
+                        s.n_in,
+                        self.sc.xh.dev as *const c_void,
+                        self.sc.qkv.dev,
+                        t,
+                    )?,
+                    _ => {
+                        self.project_f16(s, self.sc.xh.dev as *const c_void, self.sc.qkv.dev, t)?
+                    }
+                }
                 let qo = unsafe { (*layer).attn_q.n_out };
                 let ko = unsafe { (*layer).attn_k.n_out };
                 // `q` stays the contiguous [t][Q_HEADS*hd] buffer the WMMA
@@ -3825,7 +3873,17 @@ impl Gemma4Engine {
             // P7: narrow [t][n_q] to binary16 (xh spans the widest n_q) and
             // run the F16 WMMA product instead of the chunked mmvq path.
             self.narrow_to(self.sc.xh.dev, o as *const f32, t * meta.n_q(il))?;
-            self.project_f16(wo, self.sc.xh.dev as *const c_void, self.sc.aux.dev, t)?;
+            match (self.env_f16w, unsafe { (*layer).attn_o_h.as_ref() }) {
+                (true, Some(h)) => self.project_f16_h(
+                    h.dev,
+                    wo.n_out,
+                    wo.n_in,
+                    self.sc.xh.dev as *const c_void,
+                    self.sc.aux.dev,
+                    t,
+                )?,
+                _ => self.project_f16(wo, self.sc.xh.dev as *const c_void, self.sc.aux.dev, t)?,
+            }
         } else {
             let oq = self.sc.xq.off((q8_1_bytes(h, t) + q8_1_bytes(2112, t)) / 4);
             self.quantize(o as *const f32, oq, meta.n_q(il), t)?;
