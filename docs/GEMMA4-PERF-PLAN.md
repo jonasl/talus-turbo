@@ -41,6 +41,17 @@ workaround exists only because of MMQ).
 > retest (verify rows got cheaper) and P11 lever #2 (device top-K row
 > transfer, the remaining t×1 MB D2H per round).
 
+> **Status 2026-12-16 (P29–P31, prefill):** item 9's WMMA prefill attention is
+> already in place (`WmmaPrefillAttentionKernel`); the pp2k gap closed via
+> launch-count/shape work instead: P29 fused QKV post-pass
+> (`gemma4_qkv_post_store_kernel`, rope×3+store×2+mirror → 1 launch, +0.9%),
+> P30 single concatenated `attn_qkv` GEMM slab (DenseF16 3→1/layer, +1.0%),
+> P31 dense-GEMM tile plan rg8→w7 (+4.5% after the P30 m-tile mix change).
+> All bitwise-verified (capture IDENTICAL / battery PASS / ci.sh green).
+> Post-census residual is per-kernel efficiency: gufo folds shared-expert down
+> into `RoutedHalfDown` (−92ms dense) and fuses the norm/axpy/narrow aux chain
+> (+19ms); item 8's port would cover both.
+
 ### Decode (target ≥ 51, ideally 70+ with MTP fully leveraged)
 1. **Adaptive draft policy** (approved item 1): wire `talus-spec`'s
    `DraftLen` EMA controller + `AdaptivePausePolicy` into the gemma4 spec
