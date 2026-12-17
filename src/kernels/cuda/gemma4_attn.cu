@@ -904,6 +904,7 @@ __global__ void __launch_bounds__(512) gemma4_qkv_post_store_kernel(float* __res
     } else {
         const int j = r - qrows;
         store_k = j < t * n_kv;
+        store_v = !store_k;
         tok = store_k ? j / n_kv : (j - t * n_kv) / n_kv;
         kvh = store_k ? j % n_kv : (j - t * n_kv) % n_kv;
         row = (store_k ? k : v) + (static_cast<size_t>(tok) * n_kv + kvh) * head_dim;
@@ -931,7 +932,11 @@ __global__ void __launch_bounds__(512) gemma4_qkv_post_store_kernel(float* __res
     // ---- rope on q/k rows; the register finals feed the stores below ----
     float lo = y, hi = y;  // final elements d and d+half when rope ran
     if (!store_v && d < half) {
-        const int p = pos[r / (store_k ? n_kv : q_heads)];
+        // Row-local token index: q rows start at block 0; k/v rows after the
+        // q segment (r - qrows).  Using the global r here reads pos out of
+        // bounds (HSA memory fault at ring-sized chunks).
+        const int tok_row = store_k ? r - qrows : r;
+        const int p = pos[tok_row / (store_k ? n_kv : q_heads)];
         float c = 1.f, sn = 0.f;
         sincosf(static_cast<float>(p) * omega[d], &sn, &c);
         const float a = row[d], b = row[d + half];

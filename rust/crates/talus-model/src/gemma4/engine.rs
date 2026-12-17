@@ -3213,7 +3213,6 @@ impl Gemma4Engine {
         // removes launches and the pool re-read.  `TALUS_GEMMA4_FUSED_KVPOST=0`
         // restores the split path bitwise.
         let fused_kvpost = self.env_fused_kvpost
-            && self.env_route_quiet
             && !self.host_attn
             && t > K_MMVQ_MAX
             && groups.len() == 1
@@ -3221,6 +3220,23 @@ impl Gemma4Engine {
             && self.pf_wmma_attn
             && (hd == 256 || hd == 512)
             && self.tk.tk_gemma4_qkv_post_store.is_some();
+        if il == 0 && t > 512 && std::env::var_os("TALUS_GEMMA4_KVPOST_PROBE").is_some() {
+            use std::sync::OnceLock;
+            static PROBE: OnceLock<()> = OnceLock::new();
+            if PROBE.set(()).is_ok() {
+                eprintln!(
+                    "gemma4-kvpost-probe: env {} quiet {} host {} t {} groups {:?} pf_wmma {} hd {} sym {}",
+                    self.env_fused_kvpost,
+                    self.env_route_quiet,
+                    self.host_attn,
+                    t,
+                    groups,
+                    self.pf_wmma_attn,
+                    hd,
+                    self.tk.tk_gemma4_qkv_post_store.is_some()
+                );
+            }
+        }
         let (p0, _wrapped) = if fused_kvpost {
             let qn = unsafe { &(*layer).attn_q_norm }.dev as *const f32;
             let kn = unsafe { &(*layer).attn_k_norm }.dev as *const f32;
