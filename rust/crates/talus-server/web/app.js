@@ -590,7 +590,7 @@ function visionGauge(vi) {
   if (vi.row_bytes !== undefined && vi.row_cap !== undefined) {
     const r = vi.row_cap > 0 ? Math.min(1, vi.row_bytes / vi.row_cap) : 0;
     ratio = r;
-    face = `${mib(vi.row_bytes).toFixed(1)} of ${mib(vi.row_cap).toFixed(0)} MiB rows (${(r * 100).toFixed(1)}%)`;
+    face = `${mib(vi.row_bytes).toFixed(1)} of ${mib(vi.row_cap).toFixed(0)} MiB (${(r * 100).toFixed(1)}%)`;
     bracket.push(`${vi.row_entries ?? 0} kept`);
     bracket.push(`${vi.row_hits ?? 0} hits`);
   }
@@ -721,22 +721,22 @@ function render(s) {
     const dSum = s.slots.filter((x) => x.status === "decoding").reduce((a, x) => a + (x.decode_tps || 0), 0);
     pVal = pSum > 0 ? pSum : null;
     dVal = dSum > 0 ? dSum : null;
-    note = activeSlots > 0 ? `   (${activeSlots} slot${activeSlots === 1 ? "" : "s"} active)` : "   (in flight, no slot held)";
+    note = activeSlots > 0 ? `   (${activeSlots} active)` : "   (no slot held)";
   } else {
-    note = "   (all slots idle)";
+    note = "   (idle)";
   }
 
   // The slot stats column's law in HTML: dim label, right-aligned figure inside a fixed cell,
-  // dim unit - and a faded dash where no rate exists (idle phase, empty window), plain while
-  // the reading is live. Performance and the Speed line below share these cells, so prefill
-  // and decode land in one pair of columns.
-  const fld = (host, label, text, active, unit, width) => {
+  // dim unit - and the phase colors from those rows on the live figures: warm while prefill
+  // runs, cool while decode runs, faded where no reading exists. Performance and the Speed
+  // line below share these cells, so prefill and decode land in one pair of columns.
+  const fld = (host, label, text, cls, unit, width) => {
     const l = document.createElement("span");
     l.className = "dim";
     l.textContent = label;
     const v = document.createElement("span");
-    if (!active) v.className = "dim";
-    v.textContent = String(text).padStart(width ?? 7, " ");
+    if (cls) v.className = cls;
+    v.textContent = String(text).padStart(width ?? 6, " ");
     const u = document.createElement("span");
     u.className = "dim";
     u.textContent = unit;
@@ -744,9 +744,9 @@ function render(s) {
   };
   const perfEl = $("s-perf");
   perfEl.innerHTML = "";
-  fld(perfEl, "prefill ", pVal === null ? "-" : pVal.toFixed(0), pVal !== null, " tok/s");
+  fld(perfEl, "prefill ", pVal === null ? "-" : pVal.toFixed(0), pVal === null ? "dim" : "warn", " tok/s");
   perfEl.append(document.createTextNode("   "));
-  fld(perfEl, "decode ", dVal === null ? "-" : dVal.toFixed(1), dVal !== null, " tok/s");
+  fld(perfEl, "decode ", dVal === null ? "-" : dVal.toFixed(1), dVal === null ? "dim" : "accent", " tok/s");
   const nt = document.createElement("span");
   nt.className = "dim";
   nt.textContent = note;
@@ -772,17 +772,18 @@ function render(s) {
   }
 
   // ---- Speed, last N: one line under Performance, its figures in the columns the live
-  // rates above own; same cells, faded dashes where a window holds no sample.
+  // rates above own. Averages are history, so every figure - sample or dash - wears the
+  // slots pane's faded historical treatment; nothing on this line claims to be live.
   const sum = summarize(s.recent, SUMMARY_N);
   const spEl = $("s-speed");
   spEl.innerHTML = "";
-  fld(spEl, "prefill ", sum.prompt_tps === null ? "-" : sum.prompt_tps.toFixed(0), sum.prompt_tps !== null, " tok/s");
+  fld(spEl, "prefill ", sum.prompt_tps === null ? "-" : sum.prompt_tps.toFixed(0), "dim", " tok/s");
   spEl.append(document.createTextNode("   "));
-  fld(spEl, "decode ", sum.decode_tps === null ? "-" : sum.decode_tps.toFixed(1), sum.decode_tps !== null, " tok/s");
+  fld(spEl, "decode ", sum.decode_tps === null ? "-" : sum.decode_tps.toFixed(1), "dim", " tok/s");
   spEl.append(document.createTextNode("  "));
-  fld(spEl, "1st ", sum.ttft_ms === null ? "-" : (sum.ttft_ms / 1000).toFixed(2), sum.ttft_ms !== null, " s", 5);
+  fld(spEl, "1st ", sum.ttft_ms === null ? "-" : (sum.ttft_ms / 1000).toFixed(2), "dim", " s", 5);
   spEl.append(document.createTextNode("  "));
-  fld(spEl, "MTP ", sum.acceptance === null ? "--%" : `${(sum.acceptance * 100).toFixed(0)}`.padStart(3, " ") + "%", sum.acceptance !== null, "", 4);
+  fld(spEl, "MTP ", sum.acceptance === null ? "--%" : `${(sum.acceptance * 100).toFixed(0)}`.padStart(3, " ") + "%", "dim", "", 4);
 
   // ---- Slots
   renderSlots(s);

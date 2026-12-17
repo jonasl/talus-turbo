@@ -86,7 +86,7 @@ this model, and the KV and Vision bars when the engine reports them.
 │ Model      MiMo-V2.6-Flash   ● generating   up 0s       ││ Footprint  91G · server 96M · engine 91G │
 │ Accuracy   Balanced (our tuned defaults)                ││ Memory     ██ 82.0 GiB free of 125 GiB   │
 │ Server     127.0.0.1:8000 · This computer only          ││ KV         ██ 512K of 768K entries (xx%) │
-│ Performance  prefill     - tok/s   decode     - tok/s   ││ Vision     ██ 0.0 of 256 MiB rows (xx%)   │
+│ Performance  prefill     - tok/s   decode     - tok/s   ││ Vision     ██ 0.0 of 256 MiB (xx%)        │
 │      last 10 prefill xxx tok/s decode xx.x tok/s        │└───────────────────────────────────────────┘
 │ Requests   134 served · 0 in engine · 0 waiting         │
 └─────────────────────────────────────────────────────────┘

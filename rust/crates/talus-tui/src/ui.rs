@@ -529,12 +529,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
                 0.0
             };
             ratio = Some(r);
-            face = format!(
-                "{:.1} of {:.0} MiB rows ({:.1}%)",
-                mib(b),
-                mib(cap),
-                r * 100.0
-            );
+            face = format!("{:.1} of {:.0} MiB ({:.1}%)", mib(b), mib(cap), r * 100.0);
             bracket.push(format!("{} kept", vi.row_entries.unwrap_or(0)));
             bracket.push(format!("{} hits", vi.row_hits.unwrap_or(0)));
         }
@@ -644,12 +639,9 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             .filter_map(|slot| slot.decode_tps)
             .sum();
         let note = if active_slots > 0 {
-            format!(
-                "   ({active_slots} slot{} active)",
-                if active_slots == 1 { "" } else { "s" }
-            )
+            format!("   ({active_slots} active)")
         } else {
-            "   (in flight, no slot held)".to_string()
+            "   (no slot held)".to_string()
         };
         (
             (p_sum > 0.0).then(|| format!("{p_sum:.0}")),
@@ -657,17 +649,19 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             note,
         )
     } else {
-        (None, None, "   (all slots idle)".to_string())
+        (None, None, "   (idle)".to_string())
     };
 
     // The slot stats column's law, carried over whole: dim label, right-aligned figure, dim
-    // unit - and a faded dash where no rate exists (idle phase, empty window), bold while the
-    // reading is live. Both lines share the cells, so prefill and decode land in one pair of
-    // columns; the Speed line's short label hugs its figures right-aligned.
-    let num = |v: &Option<String>| format!("{:>7}", v.as_deref().unwrap_or("-"));
-    let live = |on: bool| {
+    // unit - and a faded dash where no rate exists (idle phase, empty window). Both lines share
+    // the cells, so prefill and decode land in one pair of columns; the Speed line's short label
+    // hugs its figures right-aligned. The live rates wear the slots' phase colors: warm while
+    // prefill runs, cool while decode runs - the averages below are history, faded like the
+    // slots' idle readings.
+    let num = |v: &Option<String>| format!("{:>6}", v.as_deref().unwrap_or("-"));
+    let phase = |on: bool, col: Color| {
         if on {
-            Style::new().bold()
+            Style::new().bold().fg(col)
         } else {
             Style::new().fg(DIM)
         }
@@ -676,11 +670,11 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         "Performance",
         vec![
             Span::styled("prefill ", Style::new().fg(DIM)),
-            Span::styled(num(&perf_prefill), live(perf_prefill.is_some())),
+            Span::styled(num(&perf_prefill), phase(perf_prefill.is_some(), WARN)),
             Span::styled(" tok/s", Style::new().fg(DIM)),
             Span::raw("   "),
             Span::styled("decode ", Style::new().fg(DIM)),
-            Span::styled(num(&perf_decode), live(perf_decode.is_some())),
+            Span::styled(num(&perf_decode), phase(perf_decode.is_some(), ACCENT)),
             Span::styled(" tok/s", Style::new().fg(DIM)),
             Span::styled(perf_note, Style::new().fg(DIM)),
         ],
@@ -692,14 +686,14 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             Span::styled("prefill ", Style::new().fg(DIM)),
             Span::styled(
                 num(&sum.prompt_tps.map(|v| format!("{v:.0}"))),
-                live(sum.prompt_tps.is_some()),
+                Style::new().fg(DIM),
             ),
             Span::styled(" tok/s", Style::new().fg(DIM)),
             Span::raw("   "),
             Span::styled("decode ", Style::new().fg(DIM)),
             Span::styled(
                 num(&sum.decode_tps.map(|v| format!("{v:.1}"))),
-                live(sum.decode_tps.is_some()),
+                Style::new().fg(DIM),
             ),
             Span::styled(" tok/s", Style::new().fg(DIM)),
             Span::raw("  1st "),
@@ -707,7 +701,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
                 sum.ttft_ms
                     .map(|ms| format!("{:>5.2}", ms / 1000.0))
                     .unwrap_or_else(|| "    -".into()),
-                live(sum.ttft_ms.is_some()),
+                Style::new().fg(DIM),
             ),
             Span::styled(" s", Style::new().fg(DIM)),
             Span::raw("  MTP "),
@@ -715,7 +709,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
                 sum.acceptance
                     .map(|a| format!("{:>3.0}%", a * 100.0))
                     .unwrap_or_else(|| " --%".into()),
-                live(sum.acceptance.is_some()),
+                Style::new().fg(DIM),
             ),
         ],
     );
@@ -1094,7 +1088,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
         };
 
         let d_style = if is_decoding {
-            Style::new().bold()
+            Style::new().bold().fg(ACCENT)
         } else {
             Style::new().fg(DIM)
         };
@@ -1785,7 +1779,7 @@ fn requests_line(s: &Snapshot) -> Vec<Span<'static>> {
     // exceed the slot count. The second is every accepted stream minus that:
     // requests the server holds but has not yet handed over, waiting *for the
     // engine* in the strict sense. Parked legs are not in it; they are inside.
-    // Actual hardware occupancy is the Slots pane and its "(N slots active)".
+    // Actual hardware occupancy is the Slots pane and its "(N active)".
     // The two counts can legitimately disagree for a moment's wind-down:
     // a cancelled stream leaves the server's books the instant the cancel
     // lands, but it keeps its slot - and the engine's breath - until the
