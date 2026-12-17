@@ -583,6 +583,12 @@ fn run_gen_leg(
         .zip(cached.iter())
         .take_while(|(a, b)| a == b)
         .count();
+    // Telemetry: the server prices `cache_n` off this line (and progress off
+    // it), so a warm leg reports its reused prefix instead of looking cold.
+    // The CONT=0 kill switch below resets and re-prefills everything, so the
+    // reported reuse follows the same gate (zero when continuation is off).
+    let cont_on = cont_enabled();
+    emit!(out, "RESUME {}", if cont_on { reuse } else { 0 });
     let mut finish = "stop";
     let mut pp_ok = true;
     // Engine state == exactly the `cached` token sequence (invariant of
@@ -976,10 +982,17 @@ fn run_gen_leg(
         finish = if pp_ok { "eos" } else { "error" };
     }
     let decode_ms = d0.elapsed().as_secs_f64() * 1e3;
-    let n_read = cached.len();
+    // Field layout (the server's solo DONE parser): f[5]=draft_accepted,
+    // f[6]=draft_n, f[7]=done_reused — at eight fields the done_reused slot
+    // outranks the RESUME census, so it must carry the real reuse count (it
+    // used to be a hard zero, pinning cache_n at 0), and f[1] is the request's
+    // prompt length, not `cached.len()` (prefix + tail + generated — which
+    // overstated prompt_n as the conversation total).
     emit!(
         out,
-        "DONE {gen} {n_read} {prompt_ms:.1} {decode_ms:.1} {finish} 0 0 0 0 0 0 0 0 {n_read}"
+        "DONE {gen} {} {prompt_ms:.1} {decode_ms:.1} {finish} 0 0 {}",
+        prompt.len(),
+        if cont_on { reuse } else { 0 }
     );
     Ok(())
 }
