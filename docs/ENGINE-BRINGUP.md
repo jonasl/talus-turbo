@@ -3959,3 +3959,27 @@ gufo 90) — P30: load-time concatenated `attn_qkv` Q8_0 slab, one GEMM into a
 strided scratch, post-kernel takes per-segment base+stride and folds global-
 layer V staging into the K block (`v_from_k`, matching gufo's V≡K). Verified
 before commit: 4-prompt capture IDENTICAL, battery PASS, t=4096 chunk ON==OFF.
+
+**P30 single QKV GEMM — landed, +1.0% device pp2k on top of P30's base
+(`dfc1cf4`).** Load-time `attn_qkv` Q8_0 slab ([q|k(|v)], the `sh_gate_up`
+precedent) feeds ONE `tk_gufo_dense_gemm` per layer into a strided scratch —
+DenseF16 launches 3→1 (the census' biggest remaining count gap: 175 vs gufo's
+90). The fused kvpost kernel grew per-segment `qstride`/`stride`, a `q_out`
+contiguous copy target (the vendored WMMA attention reads q as
+[rows][heads*D] — feeding it slab-strided q was the first corruption), and
+`vk` mode folding the global-layer V≡K staging + weightless norm into the k
+block (same reduction tree, bitwise by construction). Kill switch
+`TALUS_GEMMA4_QKV_SLAB=0`.
+
+Two bugs caught by the ON/OFF capture bisect before landing: the legacy
+per-token stride is `n_kv*head_dim` (not `head_dim`), and the attention-q
+layout above. Mid-bisect scare: a hipMalloc OOM under prod load left a stale
+engine answering captures — always confirm the probe line's env/slab state in
+the server log before trusting an A/B.
+
+Quiet-window A/B (same harness as P29): P29+P30 ON srv_pp_tps **3199.9**
+(client 3167.6) vs kill-switch OFF **3140.2** (3106.1) — **+1.9%** combined;
+tg_tps 54.2 in both phases (no decode impact). Verified: 4-prompt capture
+IDENTICAL with slab active, battery PASS, t=4096 chunk ON==OFF, ci.sh green.
+Residual vs gufo's 3331: **−3.9%** device-side — launch-count parity reached;
+the remainder lives in per-kernel efficiency (PERF-PLAN items 6–9).
