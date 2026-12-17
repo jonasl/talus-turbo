@@ -3936,3 +3936,26 @@ stays on. No code change.
 Scorecard triage complete: parallel TTFT fixed (stash, `bc10c15`), solo
 telemetry fixed (`5d54d8f`), pp2k localised device-side for PERF-PLAN items
 6–9 (`edde8fa`), x8 per-req documented as an accepted policy trade.
+
+**P29 fused QKV post-pass — landed, +0.9% device pp2k (`90bd87c` + fix
+`075b21f`).** One launch (`gemma4_qkv_post_store_kernel`) replaces the
+split chain on the WMMA prefill path: q/k norm+roPE (with the P19 derived-key
+query fold), the weightless v norm, and the FP32-pool + binary16-mirror stores
+— same reduction tree, same sincosf, same `__float2half`, so bit-identical to
+the chain it replaces (kill switch `TALUS_GEMMA4_FUSED_KVPOST=0`). Two latent
+bugs shipped in the first cut and were caught only by the hash-bisect harness:
+`store_v` was never assigned (V pool/mirror stores silently skipped — attention
+read stale V), and the k-row pos index used the global block id (OOB read →
+HSA fault at ring-sized chunks). The bisect that found it: sentinel memsets on
+the pool segments + pre/post scratch hashes, ON vs kill-switch OFF.
+
+Quiet-window A/B (one window, 3 chatdepth pp2k rounds each; cold round 1 only,
+rounds 2–3 are prefix-cache artifacts): fused ON srv_pp_tps **3168.7** (client
+3135.5) vs OFF **3139.1** (3110.1) — **+0.9%**, positive but far short of the
+~58 ms norm/rope/copy chain the kernel census attributed to us vs gufo
+(~95 vs ~37 ms/pp window). The launch-count win is real; the bulk of the
+census delta must be the three per-layer projection GEMMs (DenseF16 175 vs
+gufo 90) — P30: load-time concatenated `attn_qkv` Q8_0 slab, one GEMM into a
+strided scratch, post-kernel takes per-segment base+stride and folds global-
+layer V staging into the K block (`v_from_k`, matching gufo's V≡K). Verified
+before commit: 4-prompt capture IDENTICAL, battery PASS, t=4096 chunk ON==OFF.
