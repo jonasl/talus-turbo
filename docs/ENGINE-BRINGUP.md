@@ -4032,3 +4032,13 @@ P33 overlap +1.6, P34 −6.2 (rejected).  Standing vs gufo remains **−9.4%**
 client-side (same-window chatdepth, warmup-equalized); the remainder needs
 the item-8-class structural port (packed layouts / full expert concurrency),
 not further precision or launch-count work.
+
+**P35 fused norm pairs — measured POSITIVE (+0.82%), landed (`671088c` →
+rebased `51d72bd`).**  The post-attn rms_norm+axpy collapses to one kernel and
+the router-prep d2d+in-place-norm to one out-of-place launch; both copy
+`rms_norm_weighted_kernel`'s per-row tree verbatim (bitwise by construction:
+capture IDENTICAL, battery PASS).  Quiet alternating A/B: ON 3165.3 vs OFF
+3139.7 srv_pp_tps (+0.82%), fusion logs verified live in the on-rounds only.
+Kill switches `TALUS_GEMMA4_FUSE_POSTATTN=0` / `TALUS_GEMMA4_FUSE_ROUTERPREP=0`.
+
+Session ledger update: P35 +0.8 (additive within-window).
