@@ -3983,3 +3983,33 @@ tg_tps 54.2 in both phases (no decode impact). Verified: 4-prompt capture
 IDENTICAL with slab active, battery PASS, t=4096 chunk ON==OFF, ci.sh green.
 Residual vs gufo's 3331: **−3.9%** device-side — launch-count parity reached;
 the remainder lives in per-kernel efficiency (PERF-PLAN items 6–9).
+
+**P33 shared-FFN/expert overlap — landed, +1.6% device pp2k (`daabb32`).**
+The census after P30/P31 showed gufo's executor runs its expert chain on a
+side stream (`concurrent` + `expert_join_` events); ours serialized geglu +
+sh_down ahead of the router/experts.  P33 moves the shared-FFN branch onto a
+non-blocking side stream (fork event once `xh` is ready, join before
+MoeFinish), with the expert branch's f16 activations moved to a new `xh2`
+scratch because geglu keeps `xh` live.  Same kernels, same order per stream,
+disjoint buffers — bitwise by construction; capture IDENTICAL + battery PASS
+verified with overlap live, tg unchanged (53.8 both phases), ci.sh green.
+Kill switch `TALUS_GEMMA4_FFN_OVERLAP=0`.  Quiet A/B: ON 3193.4 vs OFF
+3143.9 srv_pp_tps (+1.57%), overlap-log line confirms activation per phase.
+
+Also landed in the same commit: `TALUS_DENSE_PLAN_N` per-shape plan table
+(census scout: w7 optimal at every site — mixA −4.6%, mixB +0.2% — so it
+ships unset as a diagnostic knob) and `TALUS_GEMMA4_SHAPE_DUMP` one-shot
+launch-shape logging (qkv [2816→9216/8192], o [8192|4096→2816], geglu
+[2816→4224], sh_down [2112→2816] at t=1880).
+
+**Standing correction — the real gap is ~−9%, not −4%.**  Same-window,
+warmup-equalized chatdepth against a live gufo serve (client-measured pp_tps,
+the scorecard metric): ours 3179.2 vs gufo 3507.3 = **−9.4%** (srv 3201/3226
+vs 3519/3580).  The earlier "−3.9% residual" compared our srv_pp_tps against
+the stale 3331 reference from the 12-12 suite; gufo measures well above that
+reference today, so cross-window arithmetic was flattering us.  Session gains
+are real and additive within-window (+0.9 P29, +1.0 P30, +4.5 P31, +1.6 P33)
+but the structural remainder lives in gufo's load-time packed/binary16 weight
+layouts (their dense census 128-145ms vs our 220-236ms across the same Q8_0
+shapes — the vendored `DenseF16GeGluGemm` half_weights / UnquantizedF16Gemm
+launchers exist and skip per-tile dequant) plus their deeper concurrency.
