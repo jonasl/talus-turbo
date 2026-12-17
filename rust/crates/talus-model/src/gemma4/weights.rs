@@ -338,6 +338,10 @@ pub struct Gemma4Layer {
     /// rows) for the fused GeGLU GEMM.  `None` when either half is ineligible
     /// (non-Q8_0 wire type or mismatched geometry).
     pub sh_gate_up: Option<DevTensor>,
+    /// P30: concatenated [q | k (| v)] row-major Q8_0 slab (`n_out` = sum of
+    /// the segments' rows) so one WMMA GEMM feeds the fused QKV post-pass.
+    /// `None` when any segment is ineligible (non-Q8_0 or mismatched geometry).
+    pub attn_qkv: Option<DevTensor>,
     pub sh_down: DevTensor,
     /// Router projection with `ffn_gate_inp.scale` folded column-wise, FP32
     /// `[n_experts, n_embd]` on device.
@@ -590,10 +594,56 @@ impl Gemma4Model {
                 None
             };
 
+            // P30: concatenate the attention projections into one row-major
+            // Q8_0 slab ([q | k | v], v omitted on global layers) so the fused
+            // post-pass runs a single WMMA GEMM — same precedent as
+            // `sh_gate_up` above (plain device-side copy of uploaded slabs).
+            let attn_q = upload(&b("attn_q.weight"), None)?;
+            let attn_k = upload(&b("attn_k.weight"), None)?;
+            let attn_v = upload_opt(&b("attn_v.weight"))?;
+            let seg_ok = |w: &DevTensor| {
+                matches!(w.qtype, QuantType::Q8_0) && w.n_experts == 1 && w.n_in == meta.n_embd
+            };
+            let attn_qkv = {
+                let mut segs: Vec<&DevTensor> = vec![&attn_q, &attn_k];
+                if let Some(v) = attn_v.as_ref() {
+                    segs.push(v);
+                }
+                let homogeneous = segs.iter().all(|w| seg_ok(w))
+                    && segs[0].n_in == segs[1].n_in
+                    && segs.windows(2).all(|p| p[0].row_bytes == p[1].row_bytes);
+                if !homogeneous {
+                    None
+                } else {
+                    let nbytes: usize = segs.iter().map(|w| w.nbytes).sum();
+                    let dev = hip_alloc_bytes(nbytes)?;
+                    let mut off = 0usize;
+                    for w in &segs {
+                        hip_copy_d2d(
+                            unsafe { (dev as *mut u8).add(off) as *mut c_void },
+                            w.dev,
+                            w.nbytes,
+                        )?;
+                        off += w.nbytes;
+                    }
+                    Some(DevTensor {
+                        dev,
+                        qtype: QuantType::Q8_0,
+                        n_experts: 1,
+                        n_in: segs[0].n_in,
+                        n_out: segs.iter().map(|w| w.n_out).sum(),
+                        nbytes,
+                        row_bytes: segs[0].row_bytes,
+                        expert_scale: None,
+                        expert_scale_dev: None,
+                    })
+                }
+            };
             layers.push(Gemma4Layer {
-                attn_q: upload(&b("attn_q.weight"), None)?,
-                attn_k: upload(&b("attn_k.weight"), None)?,
-                attn_v: upload_opt(&b("attn_v.weight"))?,
+                attn_q,
+                attn_k,
+                attn_v,
+                attn_qkv,
                 attn_output: upload(&b("attn_output.weight"), None)?,
                 attn_k_norm: upload_gains(&host_f32_raw(&b("attn_k_norm.weight"))?)?,
                 attn_q_norm: upload_gains(&attn_q_norm)?,

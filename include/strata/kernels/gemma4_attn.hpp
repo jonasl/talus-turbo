@@ -87,7 +87,8 @@ void gemma4_kv_mirror_kder(const float* k_src, void* k_dst, long long log_start,
 void gemma4_qkv_post_store(float* q, float* k, float* v, const float* q_norm, const float* k_norm, float eps,
                            int head_dim, int n_kv, int q_heads, int t, const float* omega, const int32_t* pos,
                            const float* post_w, int pairs, float* kp_pool, float* vp_pool, void* k16, void* v16,
-                           long long p0, int pool_rows, int kder, void* stream);
+                           long long p0, int pool_rows, int kder, long long qstride, long long stride, int vk,
+                           float* q_out, void* stream);
 
 /// In-place sampled-path head post-pass over `n` FP32 logits: undo the tied
 /// table's √h prescale, then tanh softcap —

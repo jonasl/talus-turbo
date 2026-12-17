@@ -3363,13 +3363,17 @@ tk_status tk_gemma4_kv_mirror_kder(tk_ctx* ctx, const float* k_src, void* k_dst,
  * that split chain.  Rows: [0, t*q_heads) q, next t*n_kv k, last t*n_kv v;
  * `post_w`/`pairs` carry the P19 derived-key query fold (null/0 = none);
  * `kder` selects the shrunk rotated-dims K mirror (the FP32 pool stays full
- * width).  head_dim must be 256 or 512.
+ * width).  head_dim must be 256 or 512.  P30: `stride` is the per-token row
+ * length in floats of the (strided) q/k/v scratch — pass `head_dim` for the
+ * legacy contiguous buffers; `vk` folds the global-layer V≡K store into the
+ * k block (no v rows, no pre-staged v scratch).
  */
 tk_status tk_gemma4_qkv_post_store(tk_ctx* ctx, float* q, float* k, float* v, const float* q_norm,
                                    const float* k_norm, float eps, int32_t head_dim, int32_t n_kv, int32_t q_heads,
                                    int32_t t, const float* omega, const int32_t* pos, const float* post_w,
                                    int32_t pairs, float* kp_pool, float* vp_pool, void* k16, void* v16,
-                                   int64_t p0, int32_t pool_rows, int32_t kder, tk_stream stream) TK_NOEXCEPT;
+                                   int64_t p0, int32_t pool_rows, int32_t kder, int64_t qstride, int64_t stride, int32_t vk,
+                                   float* q_out, tk_stream stream) TK_NOEXCEPT;
 
 /**
  * P19 derived keys: tk_gufo_wmma_attn over a rotated-dims-only K cache

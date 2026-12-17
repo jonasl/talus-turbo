@@ -921,6 +921,10 @@ extern "C" {
         p0: i64,
         pool_rows: i32,
         kder: i32,
+        qstride: i64,
+        stride: i64,
+        vk: i32,
+        q_out: *mut f32,
         stream: tk_stream,
     ) -> tk_status;
     /// P19: WMMA prefill attention over a rotated-dims-only K cache
@@ -3461,6 +3465,10 @@ pub struct LibTalusKernels {
             i64,
             i32,
             i32,
+            i64,
+            i64,
+            i32,
+            *mut f32,
             tk_stream,
         ) -> tk_status,
     >,
@@ -6898,7 +6906,7 @@ tk_status tk_gufo_dense_ge_glu(tk_ctx* ctx, const void* w, const void* x_half, v
 tk_status tk_gufo_moe_finish(tk_ctx* ctx, const float* dense, const float* experts, const float* weights, const float* norm1, const float* norm2, const float* post_norm, float scale, float* x, const float* next_norm, float* h, int64_t rows, int64_t hidden, int32_t used, float eps, tk_stream stream) { (void)ctx; (void)dense; (void)experts; (void)weights; (void)norm1; (void)norm2; (void)post_norm; (void)scale; (void)x; (void)next_norm; (void)h; (void)rows; (void)hidden; (void)used; (void)eps; (void)stream; return TK_OK; }
 tk_status tk_gemma4_kv_mirror(tk_ctx* ctx, const float* k_src, const float* v_src, void* k_dst, void* v_dst, int64_t log_start, int64_t count, int32_t ring_rows, int32_t row_floats, tk_stream stream) { (void)ctx; (void)k_src; (void)v_src; (void)k_dst; (void)v_dst; (void)log_start; (void)count; (void)ring_rows; (void)row_floats; (void)stream; return TK_OK; }
 tk_status tk_gemma4_kv_mirror_kder(tk_ctx* ctx, const float* k_src, void* k_dst, int64_t log_start, int64_t count, int32_t ring_rows, int32_t n_kv, int32_t head_dim, int32_t pairs, tk_stream stream) { (void)ctx; (void)k_src; (void)k_dst; (void)log_start; (void)count; (void)ring_rows; (void)n_kv; (void)head_dim; (void)pairs; (void)stream; return TK_OK; }
-tk_status tk_gemma4_qkv_post_store(tk_ctx* ctx, float* q, float* k, float* v, const float* q_norm, const float* k_norm, float eps, int32_t head_dim, int32_t n_kv, int32_t q_heads, int32_t t, const float* omega, const int32_t* pos, const float* post_w, int32_t pairs, float* kp_pool, float* vp_pool, void* k16, void* v16, int64_t p0, int32_t pool_rows, int32_t kder, tk_stream stream) { (void)ctx; (void)q; (void)k; (void)v; (void)q_norm; (void)k_norm; (void)eps; (void)head_dim; (void)n_kv; (void)q_heads; (void)t; (void)omega; (void)pos; (void)post_w; (void)pairs; (void)kp_pool; (void)vp_pool; (void)k16; (void)v16; (void)p0; (void)pool_rows; (void)kder; (void)stream; return TK_OK; }
+tk_status tk_gemma4_qkv_post_store(tk_ctx* ctx, float* q, float* k, float* v, const float* q_norm, const float* k_norm, float eps, int32_t head_dim, int32_t n_kv, int32_t q_heads, int32_t t, const float* omega, const int32_t* pos, const float* post_w, int32_t pairs, float* kp_pool, float* vp_pool, void* k16, void* v16, int64_t p0, int32_t pool_rows, int32_t kder, int64_t qstride, int64_t stride, int32_t vk, float* q_out, tk_stream stream) { (void)ctx; (void)q; (void)k; (void)v; (void)q_norm; (void)k_norm; (void)eps; (void)head_dim; (void)n_kv; (void)q_heads; (void)t; (void)omega; (void)pos; (void)post_w; (void)pairs; (void)kp_pool; (void)vp_pool; (void)k16; (void)v16; (void)p0; (void)pool_rows; (void)kder; (void)qstride; (void)stride; (void)vk; (void)q_out; (void)stream; return TK_OK; }
 tk_status tk_gufo_wmma_attn_derived(tk_ctx* ctx, const float* q, const void* k_cache, const void* v_cache, float* out, int32_t rows, int32_t heads, int32_t kv_heads, int32_t head_dim, int32_t first_position, int32_t rope_pairs, tk_stream stream) { (void)ctx; (void)q; (void)k_cache; (void)v_cache; (void)out; (void)rows; (void)heads; (void)kv_heads; (void)head_dim; (void)first_position; (void)rope_pairs; (void)stream; return TK_OK; }
 tk_status tk_gemma4_route_topk(tk_ctx* ctx, const float* logits, const float* down_scale, int32_t* ids, float* weights, uint32_t* counts, int32_t rows, int32_t experts, int32_t used, tk_stream stream) { (void)ctx; (void)logits; (void)down_scale; (void)ids; (void)weights; (void)counts; (void)rows; (void)experts; (void)used; (void)stream; return TK_OK; }
 tk_status tk_gemma4_head_norm_rope(tk_ctx* ctx, float* x, const float* w, int32_t rows, float eps, int32_t head_dim, const float* omega, const int32_t* pos_dev, int32_t pos_div, tk_stream stream) { (void)ctx; (void)x; (void)w; (void)rows; (void)eps; (void)head_dim; (void)omega; (void)pos_dev; (void)pos_div; (void)stream; return TK_OK; }

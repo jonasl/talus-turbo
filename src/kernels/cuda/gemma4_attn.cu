@@ -862,7 +862,11 @@ void gemma4_kv_mirror_kder(const float* k_src, void* k_dst, long long log_start,
 // so every stored byte is bit-identical to the split chain; the fusion only
 // removes launches and the pool re-read pass.  Slot mapping matches both
 // incumbents: phys row = (p0 + chunk_token) % pool_rows.
-// Row layout: [0, t*q_heads) q rows, next t*n_kv k rows, last t*n_kv v rows.
+// Row layout: [0, t*q_heads) q rows, next t*n_kv k rows, last t*n_kv v rows
+// (v rows omitted when `vk` — global layers fold V≡K into the k block).  P30:
+// scratch rows are strided views of one concatenated QKV GEMM output;
+// `stride` is the per-token row length in floats (= head_dim for the legacy
+// contiguous buffers, = the slab's n_out otherwise).
 // One block per row; blockDim.x == head_dim in {256, 512}.
 __global__ void __launch_bounds__(512) gemma4_qkv_post_store_kernel(float* __restrict__ q,
                                                                      float* __restrict__ k,
@@ -880,7 +884,9 @@ __global__ void __launch_bounds__(512) gemma4_qkv_post_store_kernel(float* __res
                                                                      __half* __restrict__ k16,
                                                                      __half* __restrict__ v16,
                                                                      const long long p0, const int pool_rows,
-                                                                     const int kder) {
+                                                                     const int kder, const long long qstride,
+                                                                     const long long stride, const int vk,
+                                                                     float* __restrict__ q_out) {
     __shared__ float red[16];
     const int d = threadIdx.x;
     const int r = blockIdx.x;
@@ -896,18 +902,24 @@ __global__ void __launch_bounds__(512) gemma4_qkv_post_store_kernel(float* __res
     bool store_k = false, store_v = false;
     long long tok = 0;
     int kvh = 0;
+    // P30: q rows may land in a contiguous `q_out` (the WMMA prefill
+    // attention reads q as [rows][heads*D]); k/v stay in place.
+    float* dst;
     if (r < qrows) {
-        row = q + static_cast<size_t>(r) * head_dim;
+        const int qt = r / q_heads;  // P30: strided slab rows
+        row = q + static_cast<size_t>(qt) * qstride + static_cast<size_t>(r - qt * q_heads) * head_dim;
+        dst = q_out ? q_out + static_cast<size_t>(r) * head_dim : row;
         w = q_norm;
         pw = post_w;
         pr = pairs;
     } else {
         const int j = r - qrows;
-        store_k = j < t * n_kv;
+        store_k = vk || j < t * n_kv;
         store_v = !store_k;
         tok = store_k ? j / n_kv : (j - t * n_kv) / n_kv;
         kvh = store_k ? j % n_kv : (j - t * n_kv) % n_kv;
-        row = (store_k ? k : v) + (static_cast<size_t>(tok) * n_kv + kvh) * head_dim;
+        row = (store_k ? k : v) + static_cast<size_t>(tok) * stride + static_cast<size_t>(kvh) * head_dim;
+        dst = row;
         w = store_k ? k_norm : nullptr;
     }
 
@@ -925,8 +937,14 @@ __global__ void __launch_bounds__(512) gemma4_qkv_post_store_kernel(float* __res
         red[0] = acc;
     }
     __syncthreads();
-    const float y = x0 * rsqrtf(red[0] / static_cast<float>(head_dim) + eps) * (w ? w[d] : 1.f);
-    row[d] = y;
+    const float rs = rsqrtf(red[0] / static_cast<float>(head_dim) + eps);
+    const float y = x0 * rs * (w ? w[d] : 1.f);
+    // P30 v_from_k: the global-layer V row is the RAW k_proj output with the
+    // weightless norm — same reduction tree as the standalone v-row path, so
+    // `x0 * rs` reproduces its bytes exactly (the old path's `* 1.f` gain is
+    // an exact identity).
+    const float yv = x0 * rs;
+    dst[d] = y;
     __syncthreads();
 
     // ---- rope on q/k rows; the register finals feed the stores below ----
@@ -939,7 +957,7 @@ __global__ void __launch_bounds__(512) gemma4_qkv_post_store_kernel(float* __res
         const int p = pos[tok_row / (store_k ? n_kv : q_heads)];
         float c = 1.f, sn = 0.f;
         sincosf(static_cast<float>(p) * omega[d], &sn, &c);
-        const float a = row[d], b = row[d + half];
+        const float a = dst[d], b = dst[d + half];
         // Same post-rope fold placement as the incumbent (see the race note in
         // gemma4_head_norm_rope_kernel): this thread owns both elements.
         lo = a * c - b * sn;
@@ -948,8 +966,8 @@ __global__ void __launch_bounds__(512) gemma4_qkv_post_store_kernel(float* __res
             lo *= pw[d];         // element d in [pairs, half)
             hi *= pw[d + half];  // element d+half: (d+half) % half == d
         }
-        row[d] = lo;
-        row[d + half] = hi;
+        dst[d] = lo;
+        dst[d + half] = hi;
     }
 
     // ---- pool + mirror stores (k/v rows only) ----
@@ -957,10 +975,10 @@ __global__ void __launch_bounds__(512) gemma4_qkv_post_store_kernel(float* __res
         const long long slot = (p0 + tok) % static_cast<long long>(pool_rows);
         const int row_floats = n_kv * head_dim;
         const long long base = slot * static_cast<long long>(row_floats) + kvh * head_dim;
-        if (store_v) {
+        if (store_v && !vk) {
             // Every thread owns its own element (norm-only path).
-            vp_pool[base + d] = y;
-            v16[base + d] = __float2half(y);
+            vp_pool[base + d] = yv;
+            v16[base + d] = __float2half(yv);
         } else if (d < half) {
             kp_pool[base + d] = lo;
             kp_pool[base + d + half] = hi;
@@ -975,20 +993,27 @@ __global__ void __launch_bounds__(512) gemma4_qkv_post_store_kernel(float* __res
                 k16[kb + pairs + d] = __float2half(hi);
             }
         }
+        if (vk && store_k) {
+            // P30 v_from_k: every thread owns element d of the raw-k row; the
+            // weightless norm of it IS this global layer's V.
+            vp_pool[base + d] = yv;
+            v16[base + d] = __float2half(yv);
+        }
     }
 }
 
 void gemma4_qkv_post_store(float* q, float* k, float* v, const float* q_norm, const float* k_norm, float eps,
                            int head_dim, int n_kv, int q_heads, int t, const float* omega, const int32_t* pos,
                            const float* post_w, int pairs, float* kp_pool, float* vp_pool, void* k16, void* v16,
-                           long long p0, int pool_rows, int kder, void* stream) {
+                           long long p0, int pool_rows, int kder, long long qstride, long long stride, int vk,
+                           float* q_out, void* stream) {
     if (t <= 0 || n_kv <= 0 || q_heads <= 0 || head_dim <= 0 || pool_rows <= 0) return;
-    const long long rows = static_cast<long long>(t) * (q_heads + 2 * n_kv);
+    const long long rows = static_cast<long long>(t) * (q_heads + (vk ? n_kv : 2 * n_kv));
     gemma4_qkv_post_store_kernel<<<static_cast<unsigned>(rows), static_cast<unsigned>(head_dim), 0,
                                    (cudaStream_t)stream>>>(q, k, v, q_norm, k_norm, eps, head_dim, n_kv, q_heads, t,
                                                            omega, pos, post_w, pairs, kp_pool, vp_pool,
                                                            static_cast<__half*>(k16), static_cast<__half*>(v16), p0,
-                                                           pool_rows, kder);
+                                                           pool_rows, kder, qstride, stride, vk, q_out);
 }
 
 // ---- sampled-path head post-pass ----------------------------------------------

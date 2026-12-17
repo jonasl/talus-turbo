@@ -447,6 +447,9 @@ struct Scratch {
     q: DevBuf,
     k: DevBuf,
     v: DevBuf,
+    /// P30: strided [t][attn_qkv.n_out] output of the fused single QKV GEMM;
+    /// q/k/v are segment views into it on the fused post-pass path.
+    qkv: DevBuf,
     o: DevBuf,
     aux: DevBuf,
     aux2: DevBuf,
@@ -1827,6 +1830,11 @@ impl Gemma4Engine {
             q: DevBuf::alloc(row(t * Q_HEADS * 512))?,
             k: DevBuf::alloc(row(t * 16 * 512))?,
             v: DevBuf::alloc(row(t * 8 * 256))?,
+            // P30: widest per-token QKV slab row across both layer kinds
+            // (SWA q+k+v at hd_s; global q+k at hd_f — no v segment).
+            qkv: DevBuf::alloc(row(t
+                * (Q_HEADS * meta.head_dim(29)
+                    + 2 * meta.n_head_kv(29) * meta.head_dim(29))))?,
             // Attention output is [t, n_head·head_dim] — 8192 floats/token on
             // the global layers (16×512), 4096 on SWA (16×256) — NOT n_embd.
             // Sizing this by `h` overflowed every prefill past the allocation;
@@ -3158,22 +3166,65 @@ impl Gemma4Engine {
                 self.quantize(normed as *const f32, xq, h, t)?;
             }
         }
-        let (q, k, v) = (self.sc.q.dev, self.sc.k.dev, self.sc.v.dev);
-        if dense_head {
-            self.project_f16(wq, self.sc.xh.dev as *const c_void, q, t)?;
-            self.project_f16(wk, self.sc.xh.dev as *const c_void, k, t)?;
-            if let Some(wv) = wv {
-                self.project_f16(wv, self.sc.xh.dev as *const c_void, v, t)?;
-            }
+        // P29: fused post-pass eligibility — single-session WMMA prefill chunk.
+        // ONE launch does q/k norm+roPE, the weightless v norm, and the FP32-
+        // pool + binary16-mirror stores (bit-identical to the split chain);
+        // `TALUS_GEMMA4_FUSED_KVPOST=0` restores the split path bitwise.
+        let fused_kvpost = self.env_fused_kvpost
+            && !self.host_attn
+            && t > K_MMVQ_MAX
+            && groups.len() == 1
+            && groups[0] == (self.cur, 0, t)
+            && self.pf_wmma_attn
+            && (hd == 256 || hd == 512)
+            && self.tk.tk_gemma4_qkv_post_store.is_some();
+        // P30: on the fused path, one concatenated [q|k(|v)] Q8_0 GEMM feeds
+        // strided segment views of a single scratch (DenseF16 3→1 per layer).
+        let slab = if dense_head
+            && fused_kvpost
+            && !std::env::var_os("TALUS_GEMMA4_QKV_SLAB").is_some_and(|v| v == "0")
+        {
+            unsafe { (*layer).attn_qkv.as_ref() }
         } else {
-            self.project(wq, xq as *const c_void, q, t)?;
-            self.project(wk, xq as *const c_void, k, t)?;
-            if let Some(wv) = wv {
-                self.project(wv, xq as *const c_void, v, t)?;
+            None
+        };
+        let (q, k, v) = match slab {
+            Some(s) => {
+                self.project_f16(s, self.sc.xh.dev as *const c_void, self.sc.qkv.dev, t)?;
+                let qo = unsafe { (*layer).attn_q.n_out };
+                let ko = unsafe { (*layer).attn_k.n_out };
+                // `q` stays the contiguous [t][Q_HEADS*hd] buffer the WMMA
+                // prefill attention reads; the kernel pulls q from the slab
+                // segment and writes it back here via `q_out`.
+                (
+                    self.sc.q.dev,
+                    unsafe { (self.sc.qkv.dev as *mut u8).add(qo * 4) as *mut c_void },
+                    if full {
+                        self.sc.v.dev // unused in vk mode; wrapper rejects null
+                    } else {
+                        unsafe { (self.sc.qkv.dev as *mut u8).add((qo + ko) * 4) as *mut c_void }
+                    },
+                )
             }
-        }
+            None => {
+                if dense_head {
+                    self.project_f16(wq, self.sc.xh.dev as *const c_void, self.sc.q.dev, t)?;
+                    self.project_f16(wk, self.sc.xh.dev as *const c_void, self.sc.k.dev, t)?;
+                    if let Some(wv) = wv {
+                        self.project_f16(wv, self.sc.xh.dev as *const c_void, self.sc.v.dev, t)?;
+                    }
+                } else {
+                    self.project(wq, xq as *const c_void, self.sc.q.dev, t)?;
+                    self.project(wk, xq as *const c_void, self.sc.k.dev, t)?;
+                    if let Some(wv) = wv {
+                        self.project(wv, xq as *const c_void, self.sc.v.dev, t)?;
+                    }
+                }
+                (self.sc.q.dev, self.sc.k.dev, self.sc.v.dev)
+            }
+        };
 
-        if self.env_dbg && (il <= 5) {
+        if self.env_dbg && (il <= 5) && slab.is_none() {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let q0 = f32s(q as *const c_void, t * 16 * hd);
             let k0 = f32s(k as *const c_void, t * n_kv * hd);
@@ -3199,33 +3250,19 @@ impl Gemma4Engine {
             // wrong.  Those forwards (decode / MTP verify / ragged chunk tail)
             // must keep the unfolded q and the full-width mirror.
             && t > K_MMVQ_MAX;
-        if full {
+        if full && slab.is_none() {
             // HF binds value_states = key_states BEFORE k_norm/rope: the value
             // row of a global layer is the raw k_proj output, weightless-
             // normed later.  Stage it now, before K is overwritten in place.
+            // (P30 vk mode folds this staging into the fused kernel's k block.)
             hip_d2d_on(self.stream, self.sc.v.dev, k, t * n_kv * hd * 4)?;
         }
-        // P29: fused post-pass.  When this chunk takes the WMMA prefill branch
-        // below (single session, t > K_MMVQ_MAX), ONE launch does the q/k
-        // norm+roPE, the weightless v norm, and the FP32-pool + binary16-
-        // mirror stores — bit-identical to the split chain in the else branch
-        // (same reduction tree, same sincosf, same __float2half); it only
-        // removes launches and the pool re-read.  `TALUS_GEMMA4_FUSED_KVPOST=0`
-        // restores the split path bitwise.
-        let fused_kvpost = self.env_fused_kvpost
-            && !self.host_attn
-            && t > K_MMVQ_MAX
-            && groups.len() == 1
-            && groups[0] == (self.cur, 0, t)
-            && self.pf_wmma_attn
-            && (hd == 256 || hd == 512)
-            && self.tk.tk_gemma4_qkv_post_store.is_some();
         if il == 0 && t > 512 && std::env::var_os("TALUS_GEMMA4_KVPOST_PROBE").is_some() {
             use std::sync::OnceLock;
             static PROBE: OnceLock<()> = OnceLock::new();
             if PROBE.set(()).is_ok() {
                 eprintln!(
-                    "gemma4-kvpost-probe: env {} quiet {} host {} t {} groups {:?} pf_wmma {} hd {} sym {}",
+                    "gemma4-kvpost-probe: env {} quiet {} host {} t {} groups {:?} pf_wmma {} hd {} sym {} slab {}",
                     self.env_fused_kvpost,
                     self.env_route_quiet,
                     self.host_attn,
@@ -3233,7 +3270,8 @@ impl Gemma4Engine {
                     groups,
                     self.pf_wmma_attn,
                     hd,
-                    self.tk.tk_gemma4_qkv_post_store.is_some()
+                    self.tk.tk_gemma4_qkv_post_store.is_some(),
+                    slab.is_some()
                 );
             }
         }
@@ -3265,9 +3303,12 @@ impl Gemma4Engine {
                     .tk_gemma4_qkv_post_store
                     .expect("gemma4 fused kvpost kernel missing: rebuild libtalus_kernels"))(
                     c,
-                    q as *mut f32,
+                    match slab {
+                        Some(_) => self.sc.qkv.dev as *mut f32, // slab q segment (offset 0)
+                        None => q as *mut f32,
+                    },
                     k as *mut f32,
-                    self.sc.v.dev as *mut f32,
+                    v as *mut f32,
                     qn,
                     kn,
                     eps,
@@ -3286,6 +3327,22 @@ impl Gemma4Engine {
                     cur_p0,
                     pool_rows,
                     i32::from(derived),
+                    match slab {
+                        Some(s) => s.n_out as i64,
+                        None => (Q_HEADS * hd) as i64,
+                    },
+                    match slab {
+                        Some(s) => s.n_out as i64,
+                        None => (n_kv * hd) as i64,
+                    },
+                    match slab {
+                        Some(_) => i32::from(full),
+                        None => 0,
+                    },
+                    match slab {
+                        Some(_) => q as *mut f32, // contiguous copy target for attention
+                        None => std::ptr::null_mut(),
+                    },
                     s,
                 )
             })?;
