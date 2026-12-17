@@ -4145,3 +4145,9 @@ ttft_srv 615.5 ms — on par with REF's same-window ~3100-3260.  Round 2
 restores the correct per-token chain (no MMQ fit for qtype 2 → new `mmq_ok`
 fallback), just slow.  REF smoke on the new binary: identical answers (shared
 gates additive-only).  QAT 3-way batch smoke (`--batch-mtp`): clean, 0.7 s wall.
+
+QAT x2/x4 parallel (repeat, 1 round): all ok, TTFT p95 389.9/551.0 ms — on par
+with REF's post-stash record run, no admission queueing through the new expert
+path; agg 72.2/108.8 tok/s. Session ledger: P37 closes the QAT bring-up gap
+(243.6 -> 3059.3 srv pp2k); solo pp2k vs gufo remainder stays the scoped
+dense-layout/overlap project per the item-1 conclusion above.
