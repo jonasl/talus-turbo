@@ -599,6 +599,10 @@ pub struct Gemma4Engine {
     /// P21b: fused MoeFinish fold epilogue for prefill chunks (kill switch
     /// `TALUS_GEMMA4_MOE_FINISH=0` restores the five-launch chain).
     env_moe_finish: bool,
+    /// P29: fused QKV post-pass on the WMMA prefill path — norm+roPE + pool/
+    /// mirror stores in one launch (kill switch `TALUS_GEMMA4_FUSED_KVPOST=0`
+    /// restores the split rope/store/mirror chain).
+    env_fused_kvpost: bool,
     /// Grouped MoE (P2): per-layer down slabs with K zero-padded to a multiple
     /// of 256 (`dn_kpad`; empty when `n_ffn_expert` is already aligned).  MMQ
     /// iterates K in 256-wide tiles and gemma4's expert width (704) is not a
@@ -853,6 +857,8 @@ impl Gemma4Engine {
                 && std::env::var_os("TALUS_GEMMA4_EO_DUMP").is_none()
                 && std::env::var_os("TALUS_GEMMA4_PF_XCHECK").is_none(),
             env_moe_finish: !std::env::var_os("TALUS_GEMMA4_MOE_FINISH").is_some_and(|v| v == "0"),
+            env_fused_kvpost: !std::env::var_os("TALUS_GEMMA4_FUSED_KVPOST")
+                .is_some_and(|v| v == "0"),
             dn_pad,
             dn_kpad,
             mtp: None,
@@ -3199,58 +3205,135 @@ impl Gemma4Engine {
             // normed later.  Stage it now, before K is overwritten in place.
             hip_d2d_on(self.stream, self.sc.v.dev, k, t * n_kv * hd * 4)?;
         }
-        if derived {
-            let kn = unsafe { &(*layer).attn_k_norm };
-            self.head_norm_rope_post(
-                q,
-                unsafe { &(*layer).attn_q_norm },
-                t * Q_HEADS,
-                hd,
-                Q_HEADS,
-                kn,
-                self.global_pairs,
-            )?;
+        // P29: fused post-pass.  When this chunk takes the WMMA prefill branch
+        // below (single session, t > K_MMVQ_MAX), ONE launch does the q/k
+        // norm+roPE, the weightless v norm, and the FP32-pool + binary16-
+        // mirror stores — bit-identical to the split chain in the else branch
+        // (same reduction tree, same sincosf, same __float2half); it only
+        // removes launches and the pool re-read.  `TALUS_GEMMA4_FUSED_KVPOST=0`
+        // restores the split path bitwise.
+        let fused_kvpost = self.env_fused_kvpost
+            && self.env_route_quiet
+            && !self.host_attn
+            && t > K_MMVQ_MAX
+            && groups.len() == 1
+            && groups[0] == (self.cur, 0, t)
+            && self.pf_wmma_attn
+            && (hd == 256 || hd == 512)
+            && self.tk.tk_gemma4_qkv_post_store.is_some();
+        let (p0, _wrapped) = if fused_kvpost {
+            let qn = unsafe { &(*layer).attn_q_norm }.dev as *const f32;
+            let kn = unsafe { &(*layer).attn_k_norm }.dev as *const f32;
+            let (kp, vp, k16p, v16p, cur_p0, pool_rows) = {
+                let p = &self.sessions[self.cur].pools[il];
+                (
+                    p.k.dev as *mut f32,
+                    p.v.as_ref().expect("v pool").dev as *mut f32,
+                    p.k16.dev,
+                    p.v16.dev,
+                    p.next as i64,
+                    p.rows as i32,
+                )
+            };
+            let omega = self.rope_omega_ptr(hd);
+            let pos = self.sc.pos.dev as *const i32;
+            let eps = self.model.meta.rms_eps;
+            let (post_w, pairs) = if derived {
+                (kn, self.global_pairs as i32)
+            } else {
+                (std::ptr::null(), 0)
+            };
+            self.call(|c, s| unsafe {
+                (self
+                    .tk
+                    .tk_gemma4_qkv_post_store
+                    .expect("gemma4 fused kvpost kernel missing: rebuild libtalus_kernels"))(
+                    c,
+                    q as *mut f32,
+                    k as *mut f32,
+                    self.sc.v.dev as *mut f32,
+                    qn,
+                    kn,
+                    eps,
+                    hd as i32,
+                    n_kv as i32,
+                    Q_HEADS as i32,
+                    t as i32,
+                    omega,
+                    pos,
+                    post_w,
+                    pairs,
+                    kp,
+                    vp,
+                    k16p,
+                    v16p,
+                    cur_p0,
+                    pool_rows,
+                    i32::from(derived),
+                    s,
+                )
+            })?;
+            let p = &mut self.sessions[self.cur].pools[il];
+            p.next = (cur_p0 as usize + t) % p.rows.max(1);
+            p.stored += t;
+            (cur_p0 as usize, false)
         } else {
-            self.head_norm_rope(
-                q,
-                unsafe { &(*layer).attn_q_norm },
-                t * Q_HEADS,
-                hd,
-                Q_HEADS,
-            )?;
-        }
-        self.head_norm_rope(k, unsafe { &(*layer).attn_k_norm }, t * n_kv, hd, n_kv)?;
-        // HF v_norm: weightless per-head RMSNorm on the value row (SWA: the
-        // v_proj output; global: the staged raw K), pre-store.
-        self.head_norm_weightless(self.sc.v.dev, t * n_kv, hd)?;
-
-        // Store K (global: the rope'd K row *is* V) and V (SWA only).
-        if ph_probe {
-            unsafe { hip_sys::hipDeviceSynchronize() }; // drain so kvst sees only the copies
-        }
-        let t_st0 = std::time::Instant::now();
-        let (p0, _wrapped) = {
-            // P25b: each group's rows land in their own session's pools.
-            let kv_row_bytes = n_kv * hd * 4;
-            let mut last = (0usize, false);
-            for &(sess, off, rows) in groups {
-                last = self.store_kv_at(
-                    il,
-                    sess,
-                    unsafe { k.add(off * kv_row_bytes) },
-                    unsafe { (self.sc.v.dev as *mut u8).add(off * kv_row_bytes) as *mut c_void },
-                    rows,
+            if derived {
+                let kn = unsafe { &(*layer).attn_k_norm };
+                self.head_norm_rope_post(
+                    q,
+                    unsafe { &(*layer).attn_q_norm },
+                    t * Q_HEADS,
+                    hd,
+                    Q_HEADS,
+                    kn,
+                    self.global_pairs,
                 )?;
+            } else {
+                self.head_norm_rope(
+                    q,
+                    unsafe { &(*layer).attn_q_norm },
+                    t * Q_HEADS,
+                    hd,
+                    Q_HEADS,
+                )?;
+            }
+            self.head_norm_rope(k, unsafe { &(*layer).attn_k_norm }, t * n_kv, hd, n_kv)?;
+            // HF v_norm: weightless per-head RMSNorm on the value row (SWA: the
+            // v_proj output; global: the staged raw K), pre-store.
+            self.head_norm_weightless(self.sc.v.dev, t * n_kv, hd)?;
+
+            // Store K (global: the rope'd K row *is* V) and V (SWA only).
+            if ph_probe {
+                unsafe { hip_sys::hipDeviceSynchronize() }; // drain so kvst sees only the copies
+            }
+            let t_st0 = std::time::Instant::now();
+            let last = {
+                // P25b: each group's rows land in their own session's pools.
+                let kv_row_bytes = n_kv * hd * 4;
+                let mut last = (0usize, false);
+                for &(sess, off, rows) in groups {
+                    last = self.store_kv_at(
+                        il,
+                        sess,
+                        unsafe { k.add(off * kv_row_bytes) },
+                        unsafe {
+                            (self.sc.v.dev as *mut u8).add(off * kv_row_bytes) as *mut c_void
+                        },
+                        rows,
+                    )?;
+                }
+                last
+            };
+            if ph_probe {
+                unsafe { hip_sys::hipDeviceSynchronize() };
+                eprintln!(
+                    "gemma4-phase il {il} t {t} kvst {:.3}",
+                    t_st0.elapsed().as_secs_f64() * 1e3
+                );
             }
             last
         };
-        if ph_probe {
-            unsafe { hip_sys::hipDeviceSynchronize() };
-            eprintln!(
-                "gemma4-phase il {il} t {t} kvst {:.3}",
-                t_st0.elapsed().as_secs_f64() * 1e3
-            );
-        }
 
         // Attention → `o`.
         let o = self.sc.o.dev;
@@ -3391,7 +3474,15 @@ impl Gemma4Engine {
                     p.stored.saturating_sub(p.mirror_upto),
                 )
             };
-            if cnt > 0 {
+            // P29: the fused post-pass already wrote this chunk's mirror rows;
+            // only rows behind it (lag from small tail chunks stored without
+            // mirroring on the MMQ path) still need the sync chain.
+            let m_cnt = if fused_kvpost {
+                cnt.saturating_sub(t)
+            } else {
+                cnt
+            };
+            if m_cnt > 0 {
                 let row_floats = (n_kv * hd) as i32;
                 let ring_rows = if full {
                     0
@@ -3410,7 +3501,7 @@ impl Gemma4Engine {
                         k16p,
                         v16p,
                         mir0 as i64,
-                        cnt as i64,
+                        m_cnt as i64,
                         ring_rows,
                         row_floats,
                         s,
@@ -3452,7 +3543,7 @@ impl Gemma4Engine {
                             kp as *const f32,
                             k16p,
                             mir0 as i64,
-                            cnt as i64,
+                            m_cnt as i64,
                             ring_rows,
                             n_kv as i32,
                             hd as i32,

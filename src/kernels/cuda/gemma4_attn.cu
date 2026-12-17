@@ -852,6 +852,140 @@ void gemma4_kv_mirror_kder(const float* k_src, void* k_dst, long long log_start,
         k_src, static_cast<__half*>(k_dst), log_start, total, ring_rows, n_kv, head_dim, pairs);
 }
 
+// ---- P29 fused QKV post-pass (WMMA prefill) -----------------------------------
+// One launch replaces the split chain [head_norm_rope x3 + store_kv d2d x2 +
+// kv_mirror (+ kv_mirror_kder)]: per-head RMSNorm+roPE in place on the q/k
+// rows, the weightless norm on the v rows, and the k/v rows written into BOTH
+// the FP32 pool slot and the binary16 mirror.  The arithmetic is copied
+// verbatim from gemma4_head_norm_rope_kernel (same reduction tree, same
+// sincosf) and the mirror uses the same __float2half as gemma4_kv_mirror_kernel,
+// so every stored byte is bit-identical to the split chain; the fusion only
+// removes launches and the pool re-read pass.  Slot mapping matches both
+// incumbents: phys row = (p0 + chunk_token) % pool_rows.
+// Row layout: [0, t*q_heads) q rows, next t*n_kv k rows, last t*n_kv v rows.
+// One block per row; blockDim.x == head_dim in {256, 512}.
+__global__ void __launch_bounds__(512) gemma4_qkv_post_store_kernel(float* __restrict__ q,
+                                                                     float* __restrict__ k,
+                                                                     float* __restrict__ v,
+                                                                     const float* __restrict__ q_norm,
+                                                                     const float* __restrict__ k_norm,
+                                                                     const float eps, const int head_dim,
+                                                                     const int n_kv, const int q_heads,
+                                                                     const int t,
+                                                                     const float* __restrict__ omega,
+                                                                     const int32_t* __restrict__ pos,
+                                                                     const float* __restrict__ post_w,
+                                                                     const int pairs, float* __restrict__ kp_pool,
+                                                                     float* __restrict__ vp_pool,
+                                                                     __half* __restrict__ k16,
+                                                                     __half* __restrict__ v16,
+                                                                     const long long p0, const int pool_rows,
+                                                                     const int kder) {
+    __shared__ float red[16];
+    const int d = threadIdx.x;
+    const int r = blockIdx.x;
+    const int half = head_dim >> 1;
+    const int qrows = t * q_heads;
+
+    // Row classification: which scratch row, its norm weight, and (for k/v)
+    // the pool slot inputs.  `pw`/`pr` carry the P19 derived-key query fold.
+    float* row;
+    const float* w;
+    const float* pw = nullptr;
+    int pr = 0;
+    bool store_k = false, store_v = false;
+    long long tok = 0;
+    int kvh = 0;
+    if (r < qrows) {
+        row = q + static_cast<size_t>(r) * head_dim;
+        w = q_norm;
+        pw = post_w;
+        pr = pairs;
+    } else {
+        const int j = r - qrows;
+        store_k = j < t * n_kv;
+        tok = store_k ? j / n_kv : (j - t * n_kv) / n_kv;
+        kvh = store_k ? j % n_kv : (j - t * n_kv) % n_kv;
+        row = (store_k ? k : v) + (static_cast<size_t>(tok) * n_kv + kvh) * head_dim;
+        w = store_k ? k_norm : nullptr;
+    }
+
+    // ---- RMSNorm (verbatim from gemma4_head_norm_rope_kernel) ----
+    const float x0 = row[d];
+    float ss = x0 * x0;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o, 32);
+    const int nw = head_dim >> 5;
+    if ((d & 31) == 0) red[d >> 5] = ss;
+    __syncthreads();
+    if (d == 0) {
+        float acc = 0.f;
+        for (int i = 0; i < nw; ++i) acc += red[i];
+        red[0] = acc;
+    }
+    __syncthreads();
+    const float y = x0 * rsqrtf(red[0] / static_cast<float>(head_dim) + eps) * (w ? w[d] : 1.f);
+    row[d] = y;
+    __syncthreads();
+
+    // ---- rope on q/k rows; the register finals feed the stores below ----
+    float lo = y, hi = y;  // final elements d and d+half when rope ran
+    if (!store_v && d < half) {
+        const int p = pos[r / (store_k ? n_kv : q_heads)];
+        float c = 1.f, sn = 0.f;
+        sincosf(static_cast<float>(p) * omega[d], &sn, &c);
+        const float a = row[d], b = row[d + half];
+        // Same post-rope fold placement as the incumbent (see the race note in
+        // gemma4_head_norm_rope_kernel): this thread owns both elements.
+        lo = a * c - b * sn;
+        hi = a * sn + b * c;
+        if (pw && d >= pr) {
+            lo *= pw[d];         // element d in [pairs, half)
+            hi *= pw[d + half];  // element d+half: (d+half) % half == d
+        }
+        row[d] = lo;
+        row[d + half] = hi;
+    }
+
+    // ---- pool + mirror stores (k/v rows only) ----
+    if (store_k || store_v) {
+        const long long slot = (p0 + tok) % static_cast<long long>(pool_rows);
+        const int row_floats = n_kv * head_dim;
+        const long long base = slot * static_cast<long long>(row_floats) + kvh * head_dim;
+        if (store_v) {
+            // Every thread owns its own element (norm-only path).
+            vp_pool[base + d] = y;
+            v16[base + d] = __float2half(y);
+        } else if (d < half) {
+            kp_pool[base + d] = lo;
+            kp_pool[base + d + half] = hi;
+            if (!kder) {
+                k16[base + d] = __float2half(lo);
+                k16[base + d + half] = __float2half(hi);
+            } else if (d < pairs) {
+                // Shrunk rotated-dims layout [slot][n_kv][2*pairs] (P19): the
+                // FP32 pool stays full width — decode's MMQ path reads it.
+                const long long kb = slot * static_cast<long long>(n_kv) * 2 * pairs + kvh * 2 * pairs;
+                k16[kb + d] = __float2half(lo);
+                k16[kb + pairs + d] = __float2half(hi);
+            }
+        }
+    }
+}
+
+void gemma4_qkv_post_store(float* q, float* k, float* v, const float* q_norm, const float* k_norm, float eps,
+                           int head_dim, int n_kv, int q_heads, int t, const float* omega, const int32_t* pos,
+                           const float* post_w, int pairs, float* kp_pool, float* vp_pool, void* k16, void* v16,
+                           long long p0, int pool_rows, int kder, void* stream) {
+    if (t <= 0 || n_kv <= 0 || q_heads <= 0 || head_dim <= 0 || pool_rows <= 0) return;
+    const long long rows = static_cast<long long>(t) * (q_heads + 2 * n_kv);
+    gemma4_qkv_post_store_kernel<<<static_cast<unsigned>(rows), static_cast<unsigned>(head_dim), 0,
+                                   (cudaStream_t)stream>>>(q, k, v, q_norm, k_norm, eps, head_dim, n_kv, q_heads, t,
+                                                           omega, pos, post_w, pairs, kp_pool, vp_pool,
+                                                           static_cast<__half*>(k16), static_cast<__half*>(v16), p0,
+                                                           pool_rows, kder);
+}
+
 // ---- sampled-path head post-pass ----------------------------------------------
 // One thread per logit.  The two multiplies stay separate IEEE f32 ops (no
 // add, so no FMA contraction is possible) to mirror the host sequence exactly:

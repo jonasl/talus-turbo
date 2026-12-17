@@ -2216,6 +2216,32 @@ tk_status tk_gemma4_kv_mirror_kder(tk_ctx*    ctx,
     TK_TRY_END(ctx)
 }
 
+tk_status tk_gemma4_qkv_post_store(tk_ctx* ctx, float* q, float* k, float* v, const float* q_norm,
+                                   const float* k_norm, float eps, int32_t head_dim, int32_t n_kv, int32_t q_heads,
+                                   int32_t t, const float* omega, const int32_t* pos, const float* post_w,
+                                   int32_t pairs, float* kp_pool, float* vp_pool, void* k16, void* v16, int64_t p0,
+                                   int32_t pool_rows, int32_t kder, tk_stream stream) TK_NOEXCEPT {
+    if (q == nullptr || k == nullptr || v == nullptr || kp_pool == nullptr || vp_pool == nullptr || k16 == nullptr ||
+        v16 == nullptr || omega == nullptr || pos == nullptr || t <= 0 || n_kv <= 0 || q_heads <= 0 || p0 < 0) {
+        return tk_null_err(ctx, "tk_gemma4_qkv_post_store: null pointer or invalid dimensions");
+    }
+    if (head_dim != 256 && head_dim != 512) {
+        return tk_arg_err(ctx, "tk_gemma4_qkv_post_store: head_dim must be 256 or 512");
+    }
+    if (kder && (pairs <= 0 || pairs * 2 > head_dim)) {
+        return tk_arg_err(ctx, "tk_gemma4_qkv_post_store: invalid derived-key pairs");
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_qkv_post_store: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_qkv_post_store(q, k, v, q_norm, k_norm, eps, head_dim, n_kv, q_heads, t, omega, pos,
+                                           post_w, pairs, kp_pool, vp_pool, k16, v16, p0, pool_rows, kder,
+                                           tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
 tk_status tk_gemma4_route_topk(tk_ctx*      ctx,
                                const float* logits,
                                const float* down_scale,

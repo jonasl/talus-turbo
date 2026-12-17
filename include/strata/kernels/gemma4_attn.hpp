@@ -76,6 +76,19 @@ void gemma4_kv_mirror_sync(const float* k_src, const float* v_src, void* k_dst, 
 void gemma4_kv_mirror_kder(const float* k_src, void* k_dst, long long log_start, long long count, int ring_rows,
                            int n_kv, int head_dim, int pairs, void* stream);
 
+/// P29 fused QKV post-pass (WMMA prefill): per-head RMSNorm+roPE in place on
+/// the q/k rows and the weightless norm on the v rows, with the k/v rows
+/// written into BOTH the FP32 pool slot (`phys = (p0 + tok) % pool_rows`) and
+/// the binary16 mirror — one launch replacing head_norm_rope x3 + the store
+/// d2d pair + kv_mirror (+ kder).  Bit-identical to the split chain: same
+/// reduction tree, same sincosf, same __float2half.  `post_w`/`pairs` carry
+/// the P19 derived-key query fold (null/0 = none); `kder` selects the shrunk
+/// rotated-dims K mirror layout (the FP32 pool stays full width).
+void gemma4_qkv_post_store(float* q, float* k, float* v, const float* q_norm, const float* k_norm, float eps,
+                           int head_dim, int n_kv, int q_heads, int t, const float* omega, const int32_t* pos,
+                           const float* post_w, int pairs, float* kp_pool, float* vp_pool, void* k16, void* v16,
+                           long long p0, int pool_rows, int kder, void* stream);
+
 /// In-place sampled-path head post-pass over `n` FP32 logits: undo the tied
 /// table's √h prescale, then tanh softcap —
 ///
