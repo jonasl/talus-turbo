@@ -3877,3 +3877,18 @@ global-attention ones do), `n_parallel` stays 8 for x8 coverage. Gate re-armed
 at gpu <25% + MemAvailable ≥24 GiB, stable over two samples 30 s apart.
 Dial-down sanity: x2 repeat agg 80.3 tok/s, p50 75 ms (contended) — stash
 reuse intact at 8K ctx. Restore 40960 after the record run.
+
+**P28 record run (quiet window, gpu 0%, 32 GiB avail).** Repeat-mode parallel
+levels after the stash fix (`bc10c15`), dialled config (`--max-context 8192`,
+prompts ≤600 tok so prefill is a 1-token tail either way), 3 rounds:
+
+| conc | agg tok/s | TTFT p50 ms | TTFT p95 ms | gufo p95 (scorecard) | talus pre-stash |
+|------|-----------|-------------|-------------|----------------------|-----------------|
+| x1   | 59.0      | 28.7        | 28.7        | 1.9                 | 28.9            |
+| x2   | 87.9      | 75.9        | 120.2       | 4                   | 379             |
+| x4   | 116.3     | 155.5       | 265.6       | 40                  | 786             |
+| x8   | 131.5     | 303.8       | 644.5       | —                   | —               |
+
+p95 fell 3.2x (x2) / 3.0x (x4) vs the pre-stash contended probe; the residual
+is admission/window queuing, not prefill (reuse hits every steady round).
+Config restored to 40960 afterwards (KV back to 16.76 GiB, smoke clean).
