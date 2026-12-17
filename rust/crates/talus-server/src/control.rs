@@ -202,6 +202,7 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
             ("mtp", "mtp_bytes"),
             ("dflash", "dflash_bytes"),
             ("conv_cache", "conv_cache_bytes"),
+            ("scratch", "scratch_bytes"),
         ] {
             note(dst, m.get(src), &mut buckets, &mut sum);
         }
@@ -340,8 +341,9 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
     //                  untracked hold (hipblaslt workspace, kernel scratch, ROCm device bores);
     //   runtime      = host RssAnon less the conversation cache - HIP's host context, stacks and
     //                  allocator arenas.  What remains in `other` is file-resident slack and the server.
-    const DEVICE_KEYS: [&str; 11] = [
+    const DEVICE_KEYS: [&str; 12] = [
         "weights_bytes",
+        "scratch_bytes",
         "expert_cache_bytes",
         "mtp_bytes",
         "slot_session_bytes",

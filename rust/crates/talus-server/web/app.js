@@ -352,7 +352,7 @@ function mapFootprint(v) {
   const g = (k) => (typeof fp[k] === "number" && fp[k] >= 0 ? fp[k] : null);
   return {
     total: g("total_bytes"), engine: g("engine_bytes"), server: g("server_bytes"),
-    weights: g("weights_bytes"), expert: g("expert_cache_bytes"), expertsHost: g("experts_host_bytes"),
+    weights: g("weights_bytes"), scratch: g("scratch_bytes"), expert: g("expert_cache_bytes"), expertsHost: g("experts_host_bytes"),
     slots: g("slot_session_bytes"), verify: g("verify_bytes"), packed: g("packed_bytes"), files: g("file_pages_bytes"),
     hcQ8: g("hc_q8_bytes"), prefill: g("prefill_bytes"),
     rocmKernels: g("rocm_kernels_bytes"), runtime: g("runtime_bytes"),
@@ -393,6 +393,7 @@ function footprintBuckets(fp) {
   const inner = [];
   const noteIn = (label, b) => { if (b !== null && b > 0) inner.push(`${label} ${humanBytes(b)}`); };
   noteIn("weights", fp.weights);
+  noteIn("scratch", fp.scratch);
   noteIn("KV", fp.kv);
   noteIn("slots", fp.slots);
   noteIn("verify", fp.verify);

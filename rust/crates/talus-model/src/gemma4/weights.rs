@@ -421,6 +421,14 @@ pub(crate) fn check_baked_norm(name: &str, w: &[f32]) -> Result<()> {
 }
 
 impl Gemma4Model {
+    /// Whether the big weight tensors alias the registered GGUF mapping
+    /// (zero-copy residency): their bytes are file-resident pages, so a MEM
+    /// reporter must not also price them as `file_bytes=`.
+    #[inline]
+    pub fn weights_are_mapped(&self) -> bool {
+        self.zero_copy.is_some()
+    }
+
     /// Loads and uploads the catalog. All large weights keep their GGUF
     /// quantization; norms, router fold and scalars become host FP32.
     pub fn load(path: &Path, device: i32) -> Result<Self> {

@@ -36,7 +36,7 @@ pub mod weights;
 #[cfg(test)]
 mod ssamp_tests;
 
-pub use engine::{Gemma4Engine, Gemma4Options};
+pub use engine::{Gemma4Engine, Gemma4MemFigures, Gemma4Options};
 pub use mtp::{Gemma4Mtp, MTP_DRAFT_LAYERS};
 pub use serve::{serve, serve_batched, serve_main, serve_softcap};
 pub use weights::{

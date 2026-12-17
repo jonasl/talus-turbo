@@ -332,6 +332,11 @@ struct KvPools {
     /// mirror holds pre-speculation values for every committed row).
     mirror_upto: usize,
     rows: usize,
+    /// Largest `rows` this pool may grow to.  Global layers start at
+    /// `opts.kv_pool_rows` and double on demand up to their context window;
+    /// SWA rings are fixed (`grow_max == rows`) because their wrap arithmetic
+    /// keys off the capacity.
+    grow_max: usize,
     /// Next physical row (write cursor, mod `rows`).
     next: usize,
     /// Logical tokens ever stored (uncapped; ring-valid count = `min(rows, .)`).
@@ -349,6 +354,16 @@ struct SessionKV {
 }
 
 /// Engine construction options (chunk size, context window).
+/// Per-category device bytes (see `Gemma4Engine::mem_figures`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Gemma4MemFigures {
+    pub weights: usize,
+    pub mtp: usize,
+    pub packed: usize,
+    pub scratch: usize,
+    pub kv: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Gemma4Options {
     /// Target-model GGUF (`general.architecture == "gemma4"`).
@@ -360,8 +375,12 @@ pub struct Gemma4Options {
     pub mtp_drafts: usize,
     /// Optional vision mmproj GGUF.
     pub mmproj_path: Option<PathBuf>,
-    /// Global-layer KV pool rows.
+    /// Global-layer KV context window (the growth ceiling of the pools).
     pub max_ctx: usize,
+    /// Initial global-layer KV pool rows (`--kv-pool-tokens`): the pools start
+    /// here and double on demand up to `max_ctx`, so an idle engine does not
+    /// reserve the full window's KV bytes upfront.
+    pub kv_pool_rows: usize,
     /// Prefill chunk size (≤ [`MAX_CHUNK`]).
     pub chunk: usize,
     /// HIP device ordinal.
@@ -376,6 +395,7 @@ impl Default for Gemma4Options {
             mtp_drafts: 0,
             mmproj_path: None,
             max_ctx: DEFAULT_MAX_CTX,
+            kv_pool_rows: DEFAULT_MAX_CTX,
             chunk: 1024,
             device: 0,
         }
@@ -631,6 +651,8 @@ pub struct Gemma4Engine {
     dn_kpad: usize,
     /// MTP drafter weights (P1); `None` unless a `gemma4-assistant` GGUF loaded.
     mtp: Option<Gemma4Mtp>,
+    /// Set when a KV pool grew since the last MEM/POOL report.
+    mem_dirty: bool,
     /// Drafter scratch + verify-window capture buffers.
     msc: Option<MtpScratch>,
     /// Set around the verify forward: capture per-row post-norm hidden rows,
@@ -789,7 +811,7 @@ impl Gemma4Engine {
             }
         }
         let max_ctx = opts.max_ctx.max(SWA_RING * 8);
-        let pools = Self::alloc_pools(&model.meta, max_ctx, ring)?;
+        let pools = Self::alloc_pools(&model.meta, max_ctx, ring, opts.kv_pool_rows)?;
         let sc = Self::alloc_scratch(&model.meta, &tk, ring)?;
         let host_attn = std::env::var_os("TALUS_GEMMA4_HOST_ATTN").is_some_and(|v| v != "0");
         // P8 WMMA prefill attention: needs the vendored symbol; hd 256/512 is
@@ -910,6 +932,7 @@ impl Gemma4Engine {
             dn_pad,
             dn_kpad,
             mtp: None,
+            mem_dirty: false,
             msc: None,
             capture_all: false,
             mtp_verify_base: 0,
@@ -1132,7 +1155,8 @@ impl Gemma4Engine {
     pub fn add_session(&mut self, ctx: usize, ring: usize) -> Result<usize> {
         let ctx = if ctx == 0 { self.opts.max_ctx } else { ctx };
         let ring = if ring == 0 { ring_cap() } else { ring };
-        let pools = Self::alloc_pools(&self.model.meta, ctx, ring)?;
+        let pools =
+            Self::alloc_pools(&self.model.meta, ctx, ring, self.opts.kv_pool_rows.min(ctx))?;
         self.sessions.push(SessionKV { pools, n_seen: 0 });
         Ok(self.sessions.len() - 1)
     }
@@ -1186,6 +1210,125 @@ impl Gemma4Engine {
     #[inline]
     pub fn opts(&self) -> &Gemma4Options {
         &self.opts
+    }
+
+    /// Whether a KV pool grew since the last `take_mem_dirty` call.
+    #[inline]
+    pub fn take_mem_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.mem_dirty)
+    }
+
+    /// Per-category device bytes for the server's footprint buckets: the
+    /// weight tensors, the MTP drafter's own copies, the extra packed copies
+    /// (QKV/gate-up slabs, K-padded down slabs, f16 twins) and the prefill
+    /// scratch arena.  Nominal allocation sizes, same convention as `kv_bytes`.
+    pub fn mem_figures(&self) -> Gemma4MemFigures {
+        let mut w = 0usize;
+        let mut packed = 0usize;
+        for l in self.model.layers.iter() {
+            w += l.attn_q.nbytes
+                + l.attn_k.nbytes
+                + l.attn_output.nbytes
+                + l.sh_gate.nbytes
+                + l.sh_up.nbytes
+                + l.sh_down.nbytes
+                + l.router.nbytes
+                + l.exp_gate_up.nbytes
+                + l.exp_down.nbytes
+                + l.attn_q_norm.nbytes
+                + l.attn_k_norm.nbytes
+                + l.attn_norm.nbytes
+                + l.post_attention_norm.nbytes
+                + l.ffn_norm.nbytes
+                + l.post_ffw_norm.nbytes
+                + l.post_ffw_norm_1.nbytes
+                + l.post_ffw_norm_2.nbytes
+                + l.pre_ffw_norm_2.nbytes;
+            if let Some(v) = &l.attn_v {
+                w += v.nbytes;
+            }
+            if let Some(b) = &l.sh_gate_up {
+                packed += b.nbytes;
+            }
+            if let Some(b) = &l.attn_qkv {
+                packed += b.nbytes;
+            }
+            for b in [&l.attn_qkv_h, &l.attn_o_h, &l.sh_gate_up_h]
+                .into_iter()
+                .flatten()
+            {
+                packed += b.nbytes;
+            }
+        }
+        w += self.model.token_embd.nbytes + self.model.output_norm.nbytes;
+        packed += self.dn_pad.iter().map(|b| b.nbytes).sum::<usize>();
+        let mtp = self.mtp.as_ref().map_or(0, |m| {
+            m.pre_proj.nbytes
+                + m.post_proj.nbytes
+                + m.head.nbytes
+                + m.output_norm.nbytes
+                + m.blocks
+                    .iter()
+                    .map(|b| {
+                        b.q.nbytes
+                            + b.o.nbytes
+                            + b.gate.nbytes
+                            + b.up.nbytes
+                            + b.down.nbytes
+                            + b.attn_norm.nbytes
+                            + b.q_norm.nbytes
+                            + b.post_attention_norm.nbytes
+                            + b.post_ffw_norm.nbytes
+                    })
+                    .sum::<usize>()
+        });
+        macro_rules! sc {
+            ($($f:ident),+ $(,)?) => { vec![$(self.sc.$f.nbytes),+].iter().sum() };
+        }
+        let scratch = sc!(
+            stream,
+            normed,
+            q,
+            k,
+            v,
+            qkv,
+            o,
+            aux,
+            aux2,
+            xq,
+            router,
+            ein,
+            gu,
+            gu_up,
+            gu_q,
+            mq_in,
+            mq_dn,
+            gu_full,
+            route_dev,
+            static_dev,
+            pf_counts,
+            pf_route,
+            pf_tiles,
+            xh,
+            xh2,
+            gu_half,
+            eo,
+            ids,
+            pos,
+            tok,
+            moe_w,
+            moe_zero,
+            attn_scratch,
+            logits,
+            win
+        );
+        Gemma4MemFigures {
+            weights: w,
+            mtp,
+            packed,
+            scratch,
+            kv: self.kv_bytes(),
+        }
     }
 
     /// Total KV-pool bytes across all layers (reported in the INFO line),
@@ -1829,17 +1972,26 @@ impl Gemma4Engine {
         Ok(self.sc.logits_host.clone())
     }
 
-    fn alloc_pools(meta: &Gemma4Meta, max_ctx: usize, ring: usize) -> Result<Vec<KvPools>> {
+    fn alloc_pools(
+        meta: &Gemma4Meta,
+        max_ctx: usize,
+        ring: usize,
+        init_rows: usize,
+    ) -> Result<Vec<KvPools>> {
         let (hd_s, kv_s) = (meta.head_dim(0), meta.n_head_kv(0));
         let (hd_f, kv_f) = (meta.head_dim(29), meta.n_head_kv(29));
         meta.is_full
             .iter()
             .map(|&full| {
+                // Global layers start at `init_rows` and grow on demand
+                // (`ensure_pool_rows`); SWA rings keep their fixed capacity.
+                let rows = if full { init_rows.min(max_ctx) } else { ring };
                 let (rows, rb) = if full {
-                    (max_ctx, kv_f * hd_f * 4)
+                    (rows, kv_f * hd_f * 4)
                 } else {
-                    (ring, kv_s * hd_s * 4)
+                    (rows, kv_s * hd_s * 4)
                 };
+                let grow_max = if full { max_ctx } else { rows };
                 let k = DevBuf::alloc(rows * rb)?;
                 // Global layers carry a real V pool too: HF's "k_eq_v" value is
                 // the *weightless-normed, un-roped* raw k_proj row, not the
@@ -1855,11 +2007,69 @@ impl Gemma4Engine {
                     v16,
                     mirror_upto: 0,
                     rows,
+                    grow_max,
                     next: 0,
                     stored: 0,
                 })
             })
             .collect()
+    }
+
+    /// Grows the active session's global-layer KV pools so `add` more rows fit
+    /// without a wrap (`stored + add <= rows`).  Called once per forward with
+    /// that step's row count; doubling keeps the amortised copy cost O(1) and
+    /// the copied prefix is exactly the committed rows, so every kernel-visible
+    /// byte is unchanged (bitwise by construction).  SWA rings never grow.
+    fn ensure_pool_rows(&mut self, add: usize) -> Result<()> {
+        let mut grew = false;
+        for p in self.sessions[self.cur].pools.iter_mut() {
+            if p.stored + add <= p.rows || p.rows >= p.grow_max {
+                continue;
+            }
+            let new_rows = p.grow_max.min((p.rows * 2).max(p.stored + add));
+            let copy = p.stored.min(p.rows);
+            let grow_one = |buf: &mut DevBuf| -> Result<()> {
+                let row_bytes = buf.nbytes / p.rows;
+                if row_bytes == 0 {
+                    return Ok(());
+                }
+                let fresh = DevBuf::alloc(new_rows * row_bytes)?;
+                if copy > 0 {
+                    hip_d2d(fresh.dev, buf.dev, copy * row_bytes)?;
+                }
+                *buf = fresh;
+                Ok(())
+            };
+            grow_one(&mut p.k)?;
+            if let Some(v) = p.v.as_mut() {
+                grow_one(v)?;
+            }
+            grow_one(&mut p.k16)?;
+            grow_one(&mut p.v16)?;
+            p.rows = new_rows;
+            grew = true;
+        }
+        if grew {
+            self.mem_dirty = true;
+            eprintln!(
+                "gemma4: KV pool grown to {} rows ({})",
+                self.sessions[self.cur].pools[0].rows,
+                Self::kv_mib(self)
+            );
+        }
+        Ok(())
+    }
+
+    /// Nominal KV-pool MiB across the active session's pools.
+    fn kv_mib(engine: &Self) -> usize {
+        engine.sessions[engine.cur]
+            .pools
+            .iter()
+            .map(|p| {
+                p.k.nbytes + p.v.as_ref().map_or(0, |b| b.nbytes) + p.k16.nbytes + p.v16.nbytes
+            })
+            .sum::<usize>()
+            >> 20
     }
 
     fn alloc_scratch(meta: &Gemma4Meta, lib: &LibTalusKernels, ring: usize) -> Result<Scratch> {
@@ -2983,6 +3193,9 @@ impl Gemma4Engine {
         let fwd_timing = std::env::var_os("TALUS_GEMMA4_FWD_TIMING").is_some();
         let fw0 = std::time::Instant::now();
         let t = tokens.len();
+        // Grow the global KV pools before any layer writes rows (every
+        // pool-writing path funnels through here).
+        self.ensure_pool_rows(t)?;
         let meta = self.model.meta.clone();
         let h = meta.n_embd;
 

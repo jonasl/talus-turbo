@@ -225,6 +225,8 @@ pub struct FootprintInfo {
     pub engine_bytes: Option<u64>,
     pub server_bytes: Option<u64>,
     pub weights_bytes: Option<u64>,
+    /// The engine's prefill scratch arena (gemma4: the named untracked device hold).
+    pub scratch_bytes: Option<u64>,
     pub expert_cache_bytes: Option<u64>,
     pub experts_host_bytes: Option<u64>,
     pub slot_session_bytes: Option<u64>,
@@ -259,6 +261,7 @@ pub fn parse_footprint(v: &Value) -> Option<FootprintInfo> {
         engine_bytes: ou(v, "engine_bytes"),
         server_bytes: ou(v, "server_bytes"),
         weights_bytes: ou(v, "weights_bytes"),
+        scratch_bytes: ou(v, "scratch_bytes"),
         expert_cache_bytes: ou(v, "expert_cache_bytes"),
         experts_host_bytes: ou(v, "experts_host_bytes"),
         slot_session_bytes: ou(v, "slot_session_bytes"),

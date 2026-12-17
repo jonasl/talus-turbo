@@ -44,6 +44,10 @@ pub struct CliConfig {
     pub model: Option<String>,
     /// Maximum context length (`--max-context` / `--ctx <N>`, default `32768`).
     pub max_context: i32,
+    /// Initial global KV pool rows for the gemma4 engine
+    /// (`--kv-pool-tokens <N>`, default `0` = the engine's own default; the
+    /// pools grow on demand up to `--max-context`).
+    pub kv_pool_tokens: i32,
     /// Prefill chunk size (`--chunk` / `--prefill <N|auto>`, default `0` = auto).
     pub chunk: i32,
     /// Whether single-token / verify HIP graphs are enabled (`true` unless `--no-graph` / `--no-token-graph`).
@@ -217,6 +221,7 @@ impl Default for CliConfig {
         Self {
             model: None,
             max_context: 32768,
+            kv_pool_tokens: 0,
             chunk: 0,
             use_graph: true,
             no_graph: false,
@@ -451,6 +456,10 @@ where
                     cfg.max_context = parse_i32_arg(a, &v)?;
                     cfg.ctx_explicit = true;
                 }
+            }
+            "--kv-pool-tokens" => {
+                let v = next_val(&mut i, a)?;
+                cfg.kv_pool_tokens = parse_i32_arg(a, &v)?;
             }
             "--chunk" | "--prefill" => {
                 let v = next_val(&mut i, a)?;
@@ -2241,6 +2250,9 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
     );
     if cfg.ctx_explicit {
         opts.max_ctx = cfg.max_context.max(256) as usize;
+    }
+    if cfg.kv_pool_tokens > 0 {
+        opts.kv_pool_rows = (cfg.kv_pool_tokens as usize).max(1024);
     }
     if cfg.chunk > 0 {
         opts.chunk = cfg.chunk as usize;

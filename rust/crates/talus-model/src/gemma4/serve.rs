@@ -358,6 +358,53 @@ impl ThinkTracker {
     }
 }
 
+/// The engine's `/proc/self/status` shares, in the units the server's MEM
+/// line uses: `anon_mib=` (RssAnon), `file_bytes=` (RssFile) and `gtt_mib=`
+/// (VmRSS — on this UMA part every device allocation is resident host memory,
+/// so RSS is the honest GTT-side ceiling).  All zeros when unreadable.
+fn proc_mem_kib() -> (u64, u64, u64) {
+    let (mut anon, mut file, mut rss) = (0u64, 0u64, 0u64);
+    if let Ok(t) = std::fs::read_to_string("/proc/self/status") {
+        for line in t.lines() {
+            let mut parts = line.split_whitespace();
+            match parts.next() {
+                Some("RssAnon:") => anon = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                Some("RssFile:") => file = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                Some("VmRSS:") => rss = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    (anon, file, rss)
+}
+
+/// `MEM k=v ...` + `POOL ... mib=`: the footprint buckets the server's status
+/// endpoint prices.  Emitted at boot and again whenever a KV pool grew.
+fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut impl Write) {
+    let f = engine.mem_figures();
+    let (anon_kib, mut file_kib, rss_kib) = proc_mem_kib();
+    if engine.model.weights_are_mapped() {
+        // The weights bucket already prices these pages (zero-copy residency);
+        // reporting them as file-resident too would double-count.
+        file_kib = 0;
+    }
+    emit!(
+        out,
+        "MEM weights={} mtp={} packed={} scratch={} gtt_mib={} anon_mib={} file_bytes={}",
+        f.weights,
+        f.mtp,
+        f.packed,
+        f.scratch,
+        rss_kib / 1024,
+        anon_kib / 1024,
+        file_kib * 1024
+    );
+    // cells/free/main in the pool's row unit; `mib=` is what the KV bucket
+    // reads live (grows with the pool).
+    let kv_mib = engine.kv_bytes() as u64 / 1048576;
+    emit!(out, "POOL {} 0 - mib={}", engine.n_seen(), kv_mib);
+}
+
 pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
     let v_len = engine.meta().n_vocab;
     let cap = engine.meta().logit_softcap;
@@ -379,6 +426,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
         engine.kv_bytes() as u64 / 1048576
     );
     emit!(out, "READY {ctx} stop");
+    emit_mem_report(engine, &mut out);
     // The tower's footprint belongs on the wire from boot, before any picture.
     if let Some(v) = engine.vision() {
         emit!(out, "{}", v.vrow_line());
@@ -391,6 +439,11 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
         let trimmed = line.trim().to_owned();
         if trimmed.is_empty() {
             continue;
+        }
+        // A KV pool that grew during the previous request re-prices the
+        // footprint's KV bucket (the boot INFO snapshot is stale by then).
+        if engine.take_mem_dirty() {
+            emit_mem_report(engine, &mut out);
         }
         let mut it = trimmed.split_whitespace();
         match it.next().unwrap_or("") {
@@ -1688,11 +1741,17 @@ pub fn serve_batched(
     if let Some(v) = engine.vision() {
         emit!(out, "{}", v.vrow_line());
     }
+    emit_mem_report(engine, &mut out);
 
     let input = Arc::new(InputQueue::new());
     input.attach();
 
     loop {
+        // A KV pool that grew during the previous request re-prices the
+        // footprint's KV bucket (the boot INFO snapshot is stale by then).
+        if engine.take_mem_dirty() {
+            emit_mem_report(engine, &mut out);
+        }
         // One command per iteration when slots are decoding (fairness: every
         // active slot advances one step between commands); block only when
         // idle.

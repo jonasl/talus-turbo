@@ -322,6 +322,7 @@ fn footprint_summary(fp: &FootprintInfo) -> String {
 fn footprint_buckets(fp: &FootprintInfo) -> Option<String> {
     let mut inner: Vec<String> = Vec::new();
     push_part(&mut inner, "weights", fp.weights_bytes);
+    push_part(&mut inner, "scratch", fp.scratch_bytes);
     push_part(&mut inner, "KV", fp.kv_bytes);
     push_part(&mut inner, "slots", fp.slot_session_bytes);
     push_part(&mut inner, "verify", fp.verify_bytes);
