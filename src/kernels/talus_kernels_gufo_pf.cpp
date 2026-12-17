@@ -127,21 +127,23 @@ tk_status tk_gufo_routed_gemm(tk_ctx* ctx, int32_t ggml_type, const void* w, con
     TK_TRY_END(ctx)
 }
 
-// Wide-batch tile plan for the dense F16 GEMM.  The staged row-groups-8 plan
-// (each staged weight fragment reused across token tiles) is the default from
-// batch >= 1024 — the kernel launcher gates it there; measured +1.8% pp2k /
-// +2.5% pp32k over kAuto in guarded alternating A/Bs (3/3 rounds, tg healthy).
-// Every plan is documented to give identical results, so this is a pure
-// scheduling knob.  TALUS_DENSE_PLAN overrides once per process:
-// "auto" | "rg8" | "w7".
+// Wide-batch tile plan for the dense F16 GEMM.  The staged row-groups-8-walk7
+// plan (staged weight fragments reused across token tiles, wave-7 walk order)
+// is the default from batch >= 1024 — the kernel launcher gates it there;
+// measured +1.8% pp2k / +2.5% pp32k over kAuto, and a further ~+1% pp2k over
+// plain rg8 in guarded alternating cold-round A/Bs after P30 (the concatenated
+// QKV slab changed the m-tile mix: w7's walk order covers the wider staged
+// fragments with fewer idle waves).  Every plan is documented to give identical
+// results, so this is a pure scheduling knob.  TALUS_DENSE_PLAN overrides once
+// per process: "auto" | "rg8" | "w7".
 DenseF16Plan dense_gemm_plan() noexcept {
     static const DenseF16Plan plan = [] {
         const char* v = std::getenv("TALUS_DENSE_PLAN");
-        if (v == nullptr) return DenseF16Plan::kStagedRowGroups8;
+        if (v == nullptr) return DenseF16Plan::kStagedRowGroups8Walk7;
         if (std::strcmp(v, "auto") == 0) return DenseF16Plan::kAuto;
         if (std::strcmp(v, "rg8") == 0) return DenseF16Plan::kRowGroups8;
         if (std::strcmp(v, "w7") == 0) return DenseF16Plan::kStagedRowGroups8Walk7;
-        return DenseF16Plan::kStagedRowGroups8;
+        return DenseF16Plan::kStagedRowGroups8Walk7;
     }();
     return plan;
 }
