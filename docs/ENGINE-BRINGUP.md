@@ -3892,3 +3892,22 @@ prompts ≤600 tok so prefill is a 1-token tail either way), 3 rounds:
 p95 fell 3.2x (x2) / 3.0x (x4) vs the pre-stash contended probe; the residual
 is admission/window queuing, not prefill (reuse hits every steady round).
 Config restored to 40960 afterwards (KV back to 16.76 GiB, smoke clean).
+
+**Item 1 landed (`5d54d8f`); items 2-3 gated (2026-12-16).** Solo DONE
+telemetry verified live: cold prompt_n=20/cache_n=0, exact repeat 0/20 (the 🚀
+full-cache state), extended turn 23/11 — engine's own reuse log agrees. The
+root cause of the always-zero cache_n: the server's solo parser takes f[7] as
+done_reused whenever the line carries eight fields, and gemma4 padded zeros
+there, outranking any RESUME census; f[1] additionally carried the
+conversation total.  Both fixed (RESUME + f[7]=reuse, CONT-gated).
+
+pp2k (-7.3%): the dec15/dec16 runs already localise it — server-side srv_pp_tps
+~3318-3366 vs gufo's 3331 client-side, while client pp_tps reads 3087-3113:
+the gap lives in queue/template/transport latency, not the device prefill.
+Quiet-window chatdepth profile (2k×3 + 32k×1) armed to decompose it exactly.
+
+x8 per-req (-46%, agg tie): journal P25 already ruled it a scheduling policy
+artifact (gufo staggers → 7.6 s TTFT queue; talus runs all eight concurrent).
+One empirical question remains — does MTP raise or cap the x8 aggregate
+ceiling? --batch-mtp on/off A/B at concurrency 8 armed to fire after the pp2k
+profile, so the two benches never share the GPU.
