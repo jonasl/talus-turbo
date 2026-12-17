@@ -116,5 +116,4 @@ suite before/after. Numbers in Markdown docs still go through
 `tools/check_claims.py` release placeholders; this table records the
 external competitor's published run as the target, not our results.
 
-The execution plan (gap analysis vs gufo's source + our qwen4exp/laguna
-machinery, ranked work items) lives in `docs/GEMMA4-PERF-PLAN.md`.
+The execution history, verdicts, and ledger live in `docs/ENGINE-BRINGUP.md`.

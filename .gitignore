@@ -64,3 +64,6 @@ build-vision-cuda12.bat
 build/
 rust/target/
 artifacts/
+
+# WIP working doc (kept locally, not source-controlled)
+docs/GEMMA4-PERF-PLAN.md
