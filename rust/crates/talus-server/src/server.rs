@@ -205,6 +205,7 @@ impl ServiceState {
         };
         if config.exe_path.is_some() && !config.mock_mode {
             warm_up(&config, engine.as_ref(), &tokenizer);
+            warm_up_batch(engine.as_ref(), &tokenizer);
         }
         let mut st = Self::new(config, engine, tokenizer);
         st.chat_template = chat_template;
@@ -616,6 +617,100 @@ fn warm_up(config: &ServerConfig, engine: &dyn Engine, tokenizer: &ByteTokenizer
             t0.elapsed().as_secs_f64() * 1000.0
         ),
         Err(e) => eprintln!("[talus-server] warm-up failed: {e}"),
+    }
+}
+
+/// The solo warm-up captures only the C=1 graphs. A batch window's graphs are keyed by the exact active-slot list
+/// (verify.cpp `bkey`), so the first mixed-concurrency burst after a restart pays a capture per layout on its
+/// critical path (~1.9 s x8 round-0 TTFT measured 2026-12-17; 73 subset captures in one production session). Firing
+/// short bursts at C=2/4/8 here pre-captures the uniform all-slots layouts those bursts hit; arbitrary subsets still
+/// capture on first use. Same throwaway-request discipline as `warm_up`: no prompt cache, no checkpoint, and a failure
+/// only costs the warm start. Off with TALUS_WARMUP_BATCH=0; pointless when the engine has one slot.
+fn warm_up_batch(engine: &dyn Engine, tokenizer: &ByteTokenizer) {
+    if std::env::var("TALUS_WARMUP_BATCH")
+        .map(|v| v == "0")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let slots = engine.total_slots();
+    if slots < 2 {
+        return;
+    }
+    let n = 64.min(engine.max_context().saturating_sub(32));
+    if n == 0 {
+        return;
+    }
+    let mut ids = Vec::with_capacity(n);
+    while ids.len() < n {
+        let piece = tokenizer.encode(WARMUP_TEXT, false);
+        if piece.is_empty() {
+            return;
+        }
+        ids.extend(piece);
+    }
+    ids.truncate(n);
+    for &c in [2usize, 4, 8].iter() {
+        if c > slots {
+            break;
+        }
+        let t0 = Instant::now();
+        let mut fails = 0;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(c));
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(c);
+            for _ in 0..c {
+                let ids = ids.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    let req = GenerateRequest {
+                        prompt_ids: ids,
+                        max_new_tokens: 16,
+                        sampling: SamplingParams {
+                            temperature: 0.0,
+                            ignore_eos: true,
+                            cache_prompt: false,
+                            checkpoint: false,
+                            ..SamplingParams::default()
+                        },
+                        stop_tokens: Vec::new(),
+                        stop_strings: Vec::new(),
+                        embeddings: None,
+                        img_keys: None,
+                        raw_frame: None,
+                        lens: Vec::new(),
+                        img_px: None,
+                        vid_keys: None,
+                        vid_pad: None,
+                        vid_frames: None,
+                    };
+                    engine.generate(
+                        &req,
+                        Arc::new(AtomicBool::new(false)),
+                        &mut |_| true,
+                        &mut |_, _| {},
+                    )
+                }));
+            }
+            for h in handles {
+                if !h.join().map(|r| r.is_ok()).unwrap_or(false) {
+                    fails += 1;
+                }
+            }
+        });
+        // The engine's slots are all fresh; erase keeps the warm bursts' K/V and any parked state out of slot 0.
+        for slot in 0..slots {
+            let _ = engine.erase_slot(slot);
+        }
+        if fails > 0 {
+            eprintln!("[talus-server] warm-up batch x{c}: {fails}/{c} requests failed");
+        } else {
+            eprintln!(
+                "[talus-server] warm-up batch x{c}: {:.0} ms",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
 }
 
