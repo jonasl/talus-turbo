@@ -3911,3 +3911,14 @@ artifact (gufo staggers → 7.6 s TTFT queue; talus runs all eight concurrent).
 One empirical question remains — does MTP raise or cap the x8 aggregate
 ceiling? --batch-mtp on/off A/B at concurrency 8 armed to fire after the pp2k
 profile, so the two benches never share the GPU.
+
+**pp2k profile result (quiet window, gpu 2%).** The queue/transport hypothesis
+is dead: client `ttft_ms` 607.9 vs server `ttft_srv_ms` 601.6 — within noise,
+and client pp_tps 3103 ≈ srv_pp_tps 3130. Against gufo's 3331 the −6.8% is
+real device-side prefill throughput, exactly where GEMMA4-PERF-PLAN items 6–9
+live (i8 WMMA cache, tp_moe expert GEMM, binary16 routed-prefill port, WMMA
+prefill attention). pp32k: client 2671 vs srv 2509 tok/s, ttft 11.3 s ≈ srv —
+same story at depth. Bonus confirmation of item 1 in the harness itself:
+cold run reports cache_n=3, warm continuations prompt_n=464/cache_n=1882 and
+prompt_n=463/cache_n=30186 with ttft ~200/268 ms — the 🚀 reuse state is now
+visible in bench output for the first time.
