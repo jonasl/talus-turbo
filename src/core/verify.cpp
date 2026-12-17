@@ -289,6 +289,10 @@ const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
 const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
 #endif
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
+// STRATA_DRAIN_TRACE=1: count the host-blocking drains at the tail of a solo verify window (W2 evidence — which sync
+// dominates a chat turn's round time). One summary line every 128 windows; counters only, no ordering change.
+const bool g_drain_trace = env_on("STRATA_DRAIN_TRACE");
+std::atomic<uint64_t> g_drain_windows{0}, g_drain_gpuwait{0}, g_drain_copysync{0}, g_drain_samplesync{0};
 const bool g_no_multi_gr = env_on("STRATA_NO_MULTI_GR");   // #783 PR-g: per-token GR reads/writes and generic-T kernels again
 const bool g_no_batch_kv = env_on("STRATA_NO_BATCH_KV_STEP");   // #783 PR-d: per-token K/V and indexer appends again
 
@@ -2951,6 +2955,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     trace_ev("SYNC", -1, -1, 0);
     const cudaError_t se = sync_stream_blocking(cs_, ev_done_);
+    if (g_drain_trace) {
+        g_drain_gpuwait.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t w = g_drain_windows.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (w % 128 == 0)
+            std::fprintf(stderr, "talus verify drains: %llu windows: gpu-wait %.2f/w, copy-sync %.2f/w, sample-sync %.2f/w\n",
+                         (unsigned long long) w, (double) g_drain_gpuwait.load() / w,
+                         (double) g_drain_copysync.load() / w, (double) g_drain_samplesync.load() / w);
+    }
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
@@ -2963,6 +2975,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (copy_used_) {
         cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
         copy_used_ = false;
+        if (g_drain_trace) g_drain_copysync.fetch_add(1, std::memory_order_relaxed);
     }
     if (prof_on_ && G == 1) collect_profile();   // the window's GPU stage stamps
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
@@ -3005,6 +3018,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             err = "verify: the head sampling failed";
             return false;
         }
+        if (g_drain_trace) g_drain_samplesync.fetch_add(1, std::memory_order_relaxed);
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(T, nullptr);

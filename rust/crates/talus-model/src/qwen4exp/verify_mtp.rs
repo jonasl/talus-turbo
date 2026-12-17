@@ -36,7 +36,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Write;
-use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -1075,6 +1075,23 @@ fn spin_backoff(spins: &mut u32) {
         std::thread::sleep(Duration::from_micros(50));
     }
 }
+
+// STRATA_DRAIN_TRACE=1: count the host-blocking drains at the tail of a p4 verify window (W2 evidence — which sync
+// dominates a chat turn's round time). One summary line every 128 windows on stderr; counters only, no ordering change.
+// The C++ Verifier::run tail carries the same counters for non-p4 builds; production decode runs here.
+fn drain_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("STRATA_DRAIN_TRACE")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+static DRAIN_WINDOWS: AtomicU64 = AtomicU64::new(0);
+static DRAIN_GPUWAIT: AtomicU64 = AtomicU64::new(0);
+static DRAIN_COPYSYNC: AtomicU64 = AtomicU64::new(0);
+static DRAIN_SAMPLESYNC: AtomicU64 = AtomicU64::new(0);
+static DRAIN_COMMITSYNC: AtomicU64 = AtomicU64::new(0);
 
 unsafe fn sync_stream_blocking(cs: hipStream_t, ev_slot: &mut Option<hipEvent_t>) -> hipError_t {
     if hip_spin_requested() {
@@ -2185,6 +2202,20 @@ impl RustVerifier {
         }
         self.progress("finish", t as i64);
         let se = sync_stream_blocking(cs, &mut self.sync_ev);
+        if drain_on() {
+            DRAIN_GPUWAIT.fetch_add(1, Ordering::Relaxed);
+            let w = DRAIN_WINDOWS.fetch_add(1, Ordering::Relaxed) + 1;
+            if w % 128 == 0 {
+                eprintln!(
+                    "talus verify drains(p4): {} windows: gpu-wait {:.2}/w, copy-sync {:.2}/w, sample-sync {:.2}/w, commit-sync {:.2}/w",
+                    w,
+                    DRAIN_GPUWAIT.load(Ordering::Relaxed) as f64 / w as f64,
+                    DRAIN_COPYSYNC.load(Ordering::Relaxed) as f64 / w as f64,
+                    DRAIN_SAMPLESYNC.load(Ordering::Relaxed) as f64 / w as f64,
+                    DRAIN_COMMITSYNC.load(Ordering::Relaxed) as f64 / w as f64
+                );
+            }
+        }
         if se != hipSuccess {
             return Err(format!("verify: {}", hip_err_str(se)));
         }
@@ -2197,6 +2228,9 @@ impl RustVerifier {
         if *v.copy_used != 0 {
             let _ = hipStreamSynchronize(v.copy_stream as hipStream_t);
             *v.copy_used = 0;
+            if drain_on() {
+                DRAIN_COPYSYNC.fetch_add(1, Ordering::Relaxed);
+            }
         }
         // the head's sampling again, host-side so its parameters are this call's own; row t draws
         // Philox(seed, pos0 + t)
@@ -2272,6 +2306,9 @@ impl RustVerifier {
             }
             if hipStreamSynchronize(cs) != hipSuccess {
                 return Err("verify: the head sampling failed".into());
+            }
+            if drain_on() {
+                DRAIN_SAMPLESYNC.fetch_add(1, Ordering::Relaxed);
             }
         }
         for ti in 0..tu {
@@ -2380,6 +2417,9 @@ impl RustVerifier {
             }
             if !commit_async {
                 let se = hipStreamSynchronize(cs);
+                if drain_on() {
+                    DRAIN_COMMITSYNC.fetch_add(1, Ordering::Relaxed);
+                }
                 if se != hipSuccess {
                     return Err(format!("verify: commit: {}", hip_err_str(se)));
                 }
