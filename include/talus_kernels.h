@@ -572,6 +572,15 @@ tk_status tk_rms_norm(
     float eps,
     tk_stream stream) TK_NOEXCEPT;
 
+/* P35: fused pairs (see talus_kernels_decode.cpp).  Bitwise by construction —
+ * the reduction trees are verbatim copies of tk_rms_norm's kernel. */
+tk_status tk_gemma4_post_attn_fuse(tk_ctx* ctx, float* x, const float* w, float* y, float gamma,
+                                   int64_t rows, int64_t cols, float eps,
+                                   tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_gemma4_router_prep(tk_ctx* ctx, const float* x, float* y, int64_t rows, int64_t cols,
+                                float eps, tk_stream stream) TK_NOEXCEPT;
+
 /**
  * Out-of-place (or in-place when `dst == src`) weighted RMSNorm: `dst = RMSNorm(src) * w`.
  * [CAPTURABLE] `dst`, `src`, `w` are device pointers; `rows`, `cols`, `eps` are baked at capture time.

@@ -3920,12 +3920,41 @@ impl Gemma4Engine {
                 }
             }
         }
-        self.rms_norm(
-            self.sc.aux.dev,
-            Some(unsafe { &(*layer).post_attention_norm }),
-            t,
-            h,
-        )?;
+        // P35: fuse the post-attn norm with its residual axpy (one launch, one
+        // fewer [t][h] round trip).  Bitwise tree copy; skipped whenever a
+        // debug dump reads `aux` after the norm.  TALUS_GEMMA4_FUSE_POSTATTN=0
+        // restores the pair.
+        let fuse_pa = self.tk.tk_gemma4_post_attn_fuse.is_some()
+            && !self.env_dbg
+            && std::env::var_os("TALUS_GEMMA4_AUX_DUMP").is_none()
+            && std::env::var_os("TALUS_GEMMA4_POSTATTN_DUMP").is_none()
+            && !std::env::var_os("TALUS_GEMMA4_FUSE_POSTATTN").is_some_and(|v| v == "0");
+        if fuse_pa {
+            static PA: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if PA.set(()).is_ok() {
+                eprintln!("gemma4-fuse-pa: post-attn norm+residual fused");
+            }
+            self.call(|c, st| unsafe {
+                (self.tk.tk_gemma4_post_attn_fuse.expect("gated"))(
+                    c,
+                    self.sc.aux.dev as *mut f32,
+                    (*layer).post_attention_norm.dev as *const f32,
+                    self.sc.stream.dev as *mut f32,
+                    gamma,
+                    t as i64,
+                    h as i64,
+                    self.model.meta.rms_eps,
+                    st,
+                )
+            })?;
+        } else {
+            self.rms_norm(
+                self.sc.aux.dev,
+                Some(unsafe { &(*layer).post_attention_norm }),
+                t,
+                h,
+            )?;
+        }
         if let Ok(path) = std::env::var("TALUS_GEMMA4_POSTATTN_DUMP") {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let all = f32s(self.sc.aux.dev as *const c_void, t * h);
@@ -3947,7 +3976,9 @@ impl Gemma4Engine {
                 sn.iter().filter(|v| v.is_nan()).count(),
                 sn.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).fold(0f32, |a, v| a.max(v)));
         }
-        self.axpy(self.sc.stream.dev, self.sc.aux.dev, gamma, t * h)?;
+        if !fuse_pa {
+            self.axpy(self.sc.stream.dev, self.sc.aux.dev, gamma, t * h)?;
+        }
         if let Ok(path) = std::env::var("TALUS_GEMMA4_ATTN_EXIT_DUMP") {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let row0 = f32s(self.sc.stream.dev as *const c_void, h);
@@ -4192,12 +4223,26 @@ impl Gemma4Engine {
             self.call_on(ffn_stream, |c, st| unsafe {
                 match (self.env_f16w, gu_h) {
                     (true, Some(h)) => (self.tk.tk_gufo_dense_ge_glu_h.expect("f16w gated"))(
-                        c, h.dev, self.sc.xh.dev as *const c_void, g, t as i64, s.n_out as i64,
-                        s.n_in as i64, 0, st,
+                        c,
+                        h.dev,
+                        self.sc.xh.dev as *const c_void,
+                        g,
+                        t as i64,
+                        s.n_out as i64,
+                        s.n_in as i64,
+                        0,
+                        st,
                     ),
                     _ => (self.tk.tk_gufo_dense_ge_glu.unwrap())(
-                        c, s.dev, self.sc.xh.dev as *const c_void, g, t as i64, s.n_out as i64,
-                        s.n_in as i64, 0, st,
+                        c,
+                        s.dev,
+                        self.sc.xh.dev as *const c_void,
+                        g,
+                        t as i64,
+                        s.n_out as i64,
+                        s.n_in as i64,
+                        0,
+                        st,
                     ),
                 }
             })?;
@@ -4274,8 +4319,31 @@ impl Gemma4Engine {
         // reduction trees, and the swap measurably moved router-logit bits
         // (pp2k generation diverged at identical config, 2026-12-15).  The
         // d2d + in-place norm stay bitwise.
-        hip_d2d(rn, self.sc.stream.dev, t * h * 4)?;
-        self.rms_norm(rn, None, t, h)?;
+        // P35: d2d + in-place norm collapse into one out-of-place launch with
+        // the IN-PLACE kernel's tree (the banned rms_norm_to has a different
+        // one).  TALUS_GEMMA4_FUSE_ROUTERPREP=0 restores the pair.
+        if self.tk.tk_gemma4_router_prep.is_some()
+            && !std::env::var_os("TALUS_GEMMA4_FUSE_ROUTERPREP").is_some_and(|v| v == "0")
+        {
+            static RP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if RP.set(()).is_ok() {
+                eprintln!("gemma4-fuse-rp: router-prep norm fused");
+            }
+            self.call(|c, st| unsafe {
+                (self.tk.tk_gemma4_router_prep.expect("gated"))(
+                    c,
+                    self.sc.stream.dev as *const f32,
+                    rn as *mut f32,
+                    t as i64,
+                    h as i64,
+                    self.model.meta.rms_eps,
+                    st,
+                )
+            })?;
+        } else {
+            hip_d2d(rn, self.sc.stream.dev, t * h * 4)?;
+            self.rms_norm(rn, None, t, h)?;
+        }
         // Router logits via the FP32 matvec family (`tk_mmvq` has no F32
         // path); the experts quantize their own inputs from `ein` below.
         let rl = self.sc.router.dev;

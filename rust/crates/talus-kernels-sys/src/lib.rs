@@ -593,6 +593,28 @@ extern "C" {
         eps: f32,
         stream: tk_stream,
     ) -> tk_status;
+    /// P35: fused post-attn norm+residual (bitwise tree copy of tk_rms_norm).
+    pub fn tk_gemma4_post_attn_fuse(
+        ctx: *mut tk_ctx,
+        x: *mut f32,
+        w: *const f32,
+        y: *mut f32,
+        gamma: f32,
+        rows: i64,
+        cols: i64,
+        eps: f32,
+        stream: tk_stream,
+    ) -> tk_status;
+    /// P35: weightless out-of-place norm, in-place kernel's tree.
+    pub fn tk_gemma4_router_prep(
+        ctx: *mut tk_ctx,
+        x: *const f32,
+        y: *mut f32,
+        rows: i64,
+        cols: i64,
+        eps: f32,
+        stream: tk_stream,
+    ) -> tk_status;
     pub fn tk_rms_norm_to(
         ctx: *mut tk_ctx,
         dst: *mut f32,
@@ -3215,6 +3237,30 @@ pub struct LibTalusKernels {
             *const f32,
             i32,
             i32,
+            f32,
+            tk_stream,
+        ) -> tk_status,
+    >,
+    pub tk_gemma4_post_attn_fuse: Option<
+        unsafe extern "C" fn(
+            *mut tk_ctx,
+            *mut f32,
+            *const f32,
+            *mut f32,
+            f32,
+            i64,
+            i64,
+            f32,
+            tk_stream,
+        ) -> tk_status,
+    >,
+    pub tk_gemma4_router_prep: Option<
+        unsafe extern "C" fn(
+            *mut tk_ctx,
+            *const f32,
+            *mut f32,
+            i64,
+            i64,
             f32,
             tk_stream,
         ) -> tk_status,
@@ -5955,6 +6001,8 @@ impl LibTalusKernels {
                     tk_rms_norm: load_sym(handle, "tk_rms_norm")?,
                     tk_rms_norm_to: load_sym(handle, "tk_rms_norm_to")?,
                     tk_rms_norm_to_half: load_sym(handle, "tk_rms_norm_to_half").ok(),
+                    tk_gemma4_post_attn_fuse: load_sym(handle, "tk_gemma4_post_attn_fuse").ok(),
+                    tk_gemma4_router_prep: load_sym(handle, "tk_gemma4_router_prep").ok(),
                     tk_head_norm_rope: load_sym(handle, "tk_head_norm_rope")?,
                     tk_qkv_norm_rope_store: load_sym(handle, "tk_qkv_norm_rope_store")?,
                     tk_rope_neox: load_sym(handle, "tk_rope_neox")?,
@@ -6273,6 +6321,8 @@ impl LibTalusKernels {
             tk_rms_norm,
             tk_rms_norm_to,
             tk_rms_norm_to_half: Some(tk_rms_norm_to_half),
+            tk_gemma4_post_attn_fuse: Some(tk_gemma4_post_attn_fuse),
+            tk_gemma4_router_prep: Some(tk_gemma4_router_prep),
             tk_head_norm_rope,
             tk_qkv_norm_rope_store,
             tk_rope_neox,
@@ -6704,6 +6754,8 @@ tk_status tk_rms_norm(tk_ctx* ctx, float* x, const float* w, int64_t rows, int64
     (void)ctx; (void)x; (void)w; (void)rows; (void)cols; (void)eps; (void)stream;
     return TK_OK;
 }
+tk_status tk_gemma4_post_attn_fuse(tk_ctx* ctx, float* x, const float* w, float* y, float gamma, int64_t rows, int64_t cols, float eps, tk_stream stream) { (void)ctx; (void)x; (void)w; (void)y; (void)gamma; (void)rows; (void)cols; (void)eps; (void)stream; return TK_ERR_UNSUPPORTED; }
+tk_status tk_gemma4_router_prep(tk_ctx* ctx, const float* x, float* y, int64_t rows, int64_t cols, float eps, tk_stream stream) { (void)ctx; (void)x; (void)y; (void)rows; (void)cols; (void)eps; (void)stream; return TK_ERR_UNSUPPORTED; }
 tk_status tk_rms_norm_to(tk_ctx* ctx, float* dst, const float* src, const float* w, int32_t rows, int32_t cols, float eps, tk_stream stream) {
     (void)ctx; (void)dst; (void)src; (void)w; (void)rows; (void)cols; (void)eps; (void)stream;
     return TK_OK;

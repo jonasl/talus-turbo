@@ -667,7 +667,9 @@ impl Gemma4Model {
                     } else {
                         None
                     },
-                    sh_gate_up.as_ref().and_then(|s| q8_dev_to_f16(s.dev, s.nbytes, s.n_in)),
+                    sh_gate_up
+                        .as_ref()
+                        .and_then(|s| q8_dev_to_f16(s.dev, s.nbytes, s.n_in)),
                 )
             } else {
                 (None, None, None)

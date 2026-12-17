@@ -115,6 +115,48 @@ __global__ void rms_norm_weighted_kernel(float* __restrict__ x, const float* __r
     for (int64_t c = lane; c < cols; c += 32) r[c] = (w ? r[c] * w[c] : r[c]) * inv;
 }
 
+// ---- P35: fused post-attention norm+residual and router-prep norms ------------
+// Both copy `rms_norm_weighted_kernel`'s per-row reduction tree VERBATIM (lane
+// strided sum, shfl_down chain, lane-0 rsqrt broadcast), so every output value
+// is bitwise that of the two-kernel chains they replace:
+//  - post_attn_norm_residual: aux = rms(aux)*w ; stream += gamma*aux  (the aux
+//    write is skipped — nothing downstream reads the normalized rows).
+//  - router_prep: dst = rms(src)  (weightless; replaces d2d + in-place norm,
+//    which the engine keeps because the OUT-OF-PLACE rms_norm_to kernel has a
+//    different reduction tree — this one does not).
+__global__ void post_attn_norm_residual_kernel(float* __restrict__ x, const float* __restrict__ w,
+                                               float* __restrict__ y, float gamma, int64_t rows,
+                                               int64_t cols, float eps) {
+    const int lane = threadIdx.x & 31;
+    const int64_t row = ((int64_t)blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const float* r = x + row * cols;
+    float* o = y + row * cols;
+    float acc = 0.0f;
+    for (int64_t c = lane; c < cols; c += 32) acc += r[c] * r[c];
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    float inv = 0.0f;
+    if (lane == 0) inv = rsqrtf(acc / (float)cols + eps);
+    inv = __shfl_sync(0xFFFFFFFFu, inv, 0);
+    for (int64_t c = lane; c < cols; c += 32) o[c] = o[c] + gamma * (r[c] * w[c] * inv);
+}
+
+__global__ void router_prep_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t rows,
+                                   int64_t cols, float eps) {
+    const int lane = threadIdx.x & 31;
+    const int64_t row = ((int64_t)blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const float* r = x + row * cols;
+    float* o = y + row * cols;
+    float acc = 0.0f;
+    for (int64_t c = lane; c < cols; c += 32) acc += r[c] * r[c];
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    float inv = 0.0f;
+    if (lane == 0) inv = rsqrtf(acc / (float)cols + eps);
+    inv = __shfl_sync(0xFFFFFFFFu, inv, 0);
+    for (int64_t c = lane; c < cols; c += 32) o[c] = r[c] * inv;
+}
+
 void sync_if_needed(void* stream, const char* what) {
     if (stream != nullptr) return;
     const cudaError_t e = cudaDeviceSynchronize();
@@ -461,6 +503,25 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     rms_norm_weighted_kernel<<<grid, warps_per_block * 32, 0, (cudaStream_t) stream>>>(x, w, rows, cols, eps);
     check_launch("rms_norm_weighted");
     sync_if_needed(stream, "rms_norm_weighted");
+}
+
+void post_attn_norm_residual(float* x, const float* w, float* y, float gamma, int64_t rows,
+                             int64_t cols, float eps, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    const unsigned warps_per_block = 4;
+    const unsigned grid = (unsigned)((rows + warps_per_block - 1) / warps_per_block);
+    post_attn_norm_residual_kernel<<<grid, warps_per_block * 32, 0, (cudaStream_t)stream>>>(x, w, y, gamma, rows, cols, eps);
+    check_launch("post_attn_norm_residual");
+    sync_if_needed(stream, "post_attn_norm_residual");
+}
+
+void router_prep(const float* x, float* y, int64_t rows, int64_t cols, float eps, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    const unsigned warps_per_block = 4;
+    const unsigned grid = (unsigned)((rows + warps_per_block - 1) / warps_per_block);
+    router_prep_kernel<<<grid, warps_per_block * 32, 0, (cudaStream_t)stream>>>(x, y, rows, cols, eps);
+    check_launch("router_prep");
+    sync_if_needed(stream, "router_prep");
 }
 
 }  // namespace strata::kernels

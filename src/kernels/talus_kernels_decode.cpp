@@ -998,6 +998,36 @@ tk_status tk_rms_norm(
     TK_TRY_END(ctx)
 }
 
+/* P35: fused post-attention norm+residual — `x` is read but NOT written (the
+ * normalized rows have no other consumer); `y += gamma * rms(x)*w`.  Same
+ * per-row reduction tree as tk_rms_norm, so bitwise by construction. */
+tk_status tk_gemma4_post_attn_fuse(tk_ctx* ctx, float* x, const float* w, float* y, float gamma,
+                                   int64_t rows, int64_t cols, float eps,
+                                   tk_stream stream) TK_NOEXCEPT {
+    if (x == nullptr || w == nullptr || y == nullptr || rows <= 0 || cols <= 0) {
+        return tk_null_err(ctx, "tk_gemma4_post_attn_fuse: null pointer or invalid dimensions");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::post_attn_norm_residual(x, w, y, gamma, rows, cols, eps,
+                                             tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
+/* P35: weightless out-of-place norm with the IN-PLACE kernel's tree — replaces
+ * the d2d + in-place pair without moving bits (the standalone rms_norm_to has
+ * a different tree and stays banned for this site). */
+tk_status tk_gemma4_router_prep(tk_ctx* ctx, const float* x, float* y, int64_t rows, int64_t cols,
+                                float eps, tk_stream stream) TK_NOEXCEPT {
+    if (x == nullptr || y == nullptr || rows <= 0 || cols <= 0) {
+        return tk_null_err(ctx, "tk_gemma4_router_prep: null pointer or invalid dimensions");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::router_prep(x, y, rows, cols, eps, tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
 tk_status tk_gr_norm(
     tk_ctx*       ctx,
     const float*  x_dev,
