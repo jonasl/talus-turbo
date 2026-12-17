@@ -763,10 +763,17 @@ impl Gemma4Model {
             "gemma4-dbg: n_vocab {emb_rows} (tokenizer {})",
             if meta.n_vocab == 0 { 0 } else { emb_rows }
         );
-        let token_embd = if emb_t.qtype == QuantType::Q8_0 {
-            upload_prescaled_q8(&file, emb_t, EMBD_SCALE)?
-        } else {
-            upload("token_embd.weight", None)?
+        let token_embd = match emb_t.qtype {
+            QuantType::Q8_0 => upload_prescaled_q8(&file, emb_t, EMBD_SCALE)?,
+            // QAT exports ship the table as smart-Q4_0; requantize at load so
+            // `tk_embed_q8_0` and the tied head see their Q8_0 layout.
+            QuantType::Q4_0 => upload_prescaled_q4_emb(&file, emb_t, EMBD_SCALE)?,
+            other => {
+                return Err(invalid(format!(
+                    "gemma4: token_embd.weight is {other:?}; the embed kernel reads Q8_0 rows \
+                     (convert the checkpoint first — Q4_0 requantizes at load)"
+                )))
+            }
         };
         let _ = n_vocab;
 
@@ -808,6 +815,70 @@ fn upload_prescaled_q8(file: &GgufFile, t: &TensorEntry, factor: f32) -> Result<
         n_out,
         nbytes,
         row_bytes,
+        expert_scale: None,
+        expert_scale_dev: None,
+    })
+}
+
+/// Uploads a Q4_0 tensor as prescaled Q8_0: every 32-weight block dequantizes
+/// host-side (`d * (q - 8)`, the centred ggml code) and requantizes with
+/// `factor` folded into the new block delta.  The centred codes (-8..=7) sit
+/// exactly on the Q8_0 grid, so this is lossless up to the same f16-delta
+/// rounding as `upload_prescaled_q8`.  Used for QAT exports whose
+/// `token_embd.weight` is smart-Q4_0 while `tk_embed_q8_0` (and the tied
+/// head) read Q8_0 rows.
+fn upload_prescaled_q4_emb(file: &GgufFile, t: &TensorEntry, factor: f32) -> Result<DevTensor> {
+    use talus_kernels::f32_to_f16;
+    let shape = t.shape();
+    if shape.len() != 2 {
+        return Err(invalid(format!(
+            "gemma4: Q4_0 token_embd.weight has rank {}",
+            shape.len()
+        )));
+    }
+    let (n_in, n_out) = (shape[0] as usize, shape[1] as usize);
+    if n_in % 32 != 0 {
+        return Err(invalid(format!(
+            "gemma4: Q4_0 token_embd width {n_in} not a multiple of 32"
+        )));
+    }
+    let in_row = block_bytes(QuantType::Q4_0, n_in)?;
+    let out_row = block_bytes(QuantType::Q8_0, n_in)?;
+    let nbytes_in = n_out * in_row;
+    let raw = file.tensor_data(t)?[..nbytes_in].to_vec();
+    let mut buf = vec![0u8; n_out * out_row];
+    for col in 0..n_out {
+        for b in 0..n_in / 32 {
+            let src = &raw[col * in_row + b * 18..][..18];
+            let d = f16_to_f32(u16::from_le_bytes([src[0], src[1]])) * factor;
+            let dst = &mut buf[col * out_row + b * 34..][..34];
+            dst[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+            // Canonical ggml Q4_0: byte j holds element j in its low nibble and
+            // element j+16 in its high one, and the codes are CENTRED — the
+            // value is d*(q-8), not d*q (ggml-quants.c dequantize_row_q4_0).
+            // Store the centred code on the Q8_0 grid so tk_embed_q8_0's
+            // d*int8(code) reproduces the true value.
+            for j in 0..32 {
+                let byte = src[2 + j % 16];
+                let q = if j < 16 { byte & 0xF } else { byte >> 4 };
+                dst[2 + j] = (q as i8).wrapping_sub(8) as u8; // -8..=7: exact on the Q8_0 grid
+            }
+        }
+    }
+    let dev = hip_alloc_bytes(n_out * out_row)?;
+    hip_write(dev, &buf)?;
+    eprintln!(
+        "gemma4: token_embd.weight Q4_0 -> prescaled Q8_0 ({} MiB host pass)",
+        (n_out * out_row) >> 20
+    );
+    Ok(DevTensor {
+        dev,
+        qtype: QuantType::Q8_0,
+        n_experts: 1,
+        n_in,
+        n_out,
+        nbytes: n_out * out_row,
+        row_bytes: out_row,
         expert_scale: None,
         expert_scale_dev: None,
     })

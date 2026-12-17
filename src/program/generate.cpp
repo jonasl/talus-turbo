@@ -2218,38 +2218,6 @@ static unsigned long long file_resident_kib(const std::string& path) {
     return kib;
 }
 
-/// The resident bytes of one file's mappings in this process: what RssFile actually holds of a
-/// shard that is mmap'd whole (`--ple-io mmap` maps the PLE table but only touches part of it),
-/// so the server can price the file-resident pages no named bucket covers without swallowing
-/// the shard twice.  One smaps pass, called once at setup.
-static unsigned long long file_resident_kib(const std::string& path) {
-    unsigned long long kib = 0;
-    FILE* f = ::fopen("/proc/self/smaps", "r");
-    if (!f) return 0;
-    char line[1024];
-    bool in_match = false;
-    while (::fgets(line, sizeof line, f)) {
-        if (((line[0] >= '0' && line[0] <= '9') || (line[0] >= 'a' && line[0] <= 'f') ||
-             (line[0] >= 'A' && line[0] <= 'F')) &&
-            ::strchr(line, '-') != nullptr) {
-            // a mapping header: `<start>-<end> perms offset dev inode [pathname]`.  The address
-            // range, perms, offset, dev and inode never contain '/', so the FIRST '/' starts the
-            // pathname (the last one would only be its final component).
-            in_match = false;
-            char* slash = ::strchr(line, '/');
-            if (slash != nullptr) {
-                size_t n = ::strlen(slash);
-                while (n > 0 && (slash[n - 1] == '\n' || slash[n - 1] == ' ' || slash[n - 1] == '\r')) --n;
-                slash[n] = '\0';
-                in_match = path == slash;
-            }
-        } else if (in_match && ::strncmp(line, "Rss:", 4) == 0) {
-            kib += ::strtoull(line + 4, nullptr, 10);
-        }
-    }
-    ::fclose(f);
-    return kib;
-}
 #endif
 
 static int qwen4exp_engine_main(int argc, char** argv) {
@@ -11048,32 +11016,6 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             // The shard's resident share of RssFile: the `files` bucket prices what is left of
             // RssFile after this, so an mmap'd-but-partly-untouched table must not be subtracted whole.
             int64_t ple_resident_mib = 0;
-#if defined(__linux__)
-            if (!o.ple_gguf.empty()) ple_resident_mib = (int64_t) (file_resident_kib(o.ple_gguf) >> 10);
-#endif
-            // The verifiers' device arenas: the window buffers ("window up to T tokens, N MiB of
-            // device buffers"), summed over every verifier this serve runs - stage 0's, the
-            // --split-device-0 twin, each split stage's own, and the pipeline-windows odd one.
-            int64_t verify_mib = 0;
-            {
-                uint64_t vb = ver.arena_bytes();
-                if (split_same) {
-                    vb += ver_same.arena_bytes();
-                } else {
-                    for (const auto& st : stages) vb += st->ver.arena_bytes();
-                }
-                if (pipe) vb += ver_b.arena_bytes();
-                verify_mib = (int64_t) (vb >> 20);
-            }
-            // The packed decode copies' extra device bytes (Q8_0 dense packs, Q6_K heads): the counter the packers
-            // accumulate, named so they stop sinking into `other`.
-            int64_t packed_mib = (int64_t) (strata::kernels::g_packed_overhead_bytes.load(std::memory_order_relaxed) >> 20);
-            // The HC-Q8 hyper-connection projections' extra device bytes: the counter the loaders accumulate, named
-            // so they stop sinking into `other`.  And the prompt path's own buffers - nonzero only when it allocates
-            // its chunk/ring on top rather than lending expert-cache slots (pf_borrow), in which case those bytes
-            // are already priced under expert_cache and this reads 0.
-            int64_t hc_q8_mib = (int64_t) (strata::kernels::g_hc_q8_overhead_bytes.load(std::memory_order_relaxed) >> 20);
-            int64_t prefill_own_mib = owned_prefill_mib();
 #if defined(__linux__)
             if (!o.ple_gguf.empty()) ple_resident_mib = (int64_t) (file_resident_kib(o.ple_gguf) >> 10);
 #endif

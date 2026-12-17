@@ -198,6 +198,7 @@ inline int tk_ggml_type(tk_qtype qtype) noexcept {
 inline bool tk_is_supported_ids_qtype(tk_qtype qtype) noexcept {
     switch (qtype) {
         case TK_QTYPE_Q2_K:
+        case TK_QTYPE_Q4_0:  // gemma4 QAT exports are uniform smart-Q4_0; native_mmvq_ids case 2
         case TK_QTYPE_Q4_K:
         case TK_QTYPE_Q5_K:
         case TK_QTYPE_Q5_1:  // gemma4 routed down slabs; native_mmvq_ids case 7

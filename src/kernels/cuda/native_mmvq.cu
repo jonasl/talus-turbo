@@ -3473,6 +3473,7 @@ void native_mmvq_ids_cols(int ggml_type, const void* weights, int ncols, const v
     case 13: validate_shape(n_in, 1, 256); launch_ids_cols<Q5KTraits>(weights, ncols, x_q8_1, y, n_in, n_out, s, weights2, y2); break;
     case 14: validate_shape(n_in, 1, 256); launch_ids_cols<Q6KTraits>(weights, ncols, x_q8_1, y, n_in, n_out, s, weights2, y2); break;
     case 8:  validate_shape(n_in, 1, 32);  launch_ids_cols<SmallTraits<Q80Block, 8>>(weights, ncols, x_q8_1, y, n_in, n_out, s, weights2, y2); break;
+    case 2:  validate_shape(n_in, 1, 32);  launch_ids_cols<SmallTraits<Q40Block, 4>>(weights, ncols, x_q8_1, y, n_in, n_out, s, weights2, y2); break;  // Q4_0 (gemma4 QAT)
     default: throw std::invalid_argument("native_mmvq_ids_cols: ggml type " + std::to_string(ggml_type) + " not covered");
     }
     launch_check();
@@ -3496,6 +3497,7 @@ void native_mmvq_ids(int ggml_type, const void* weights, std::size_t expert_byte
     case 14: validate_shape(n_in, 1, 256); launch_ids<Q6KTraits>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, s, weights2, y2); break;
     case 8:  validate_shape(n_in, 1, 32);  launch_ids<SmallTraits<Q80Block, 8>>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, s, weights2, y2); break;
     case 7:  validate_shape(n_in, 1, 32);  launch_ids<SmallTraits<Q51Block, 4>>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, s, weights2, y2); break;  // Q5_1 (gemma4 down slabs)
+    case 2:  validate_shape(n_in, 1, 32);  launch_ids<SmallTraits<Q40Block, 4>>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, s, weights2, y2); break;  // Q4_0 (gemma4 QAT)
     default: throw std::invalid_argument("native_mmvq_ids: ggml type " + std::to_string(ggml_type) + " not covered");
     }
     launch_check();

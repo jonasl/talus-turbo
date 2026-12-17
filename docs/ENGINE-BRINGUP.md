@@ -4042,3 +4042,36 @@ capture IDENTICAL, battery PASS).  Quiet alternating A/B: ON 3165.3 vs OFF
 Kill switches `TALUS_GEMMA4_FUSE_POSTATTN=0` / `TALUS_GEMMA4_FUSE_ROUTERPREP=0`.
 
 Session ledger update: P35 +0.8 (additive within-window).
+
+**QAT checkpoint bring-up — landed (`docs/WORKORDER-gemma4-qat.md`).**
+`unsloth/gemma-4-26B-A4B-it-qat-GGUF` is a uniform smart-Q4_0 export (266
+Q4_0 + 392 F32 tensors; the UD-Q4_K_XL filename notwithstanding), so two
+loader/kernel gaps stood between it and serving:
+
+1. `token_embd.weight` Q4_0 → prescaled Q8_0 at load (`upload_prescaled_q4_emb`,
+   the work order's one blocker): 32-weight blocks dequant host-side and
+   requant with `EMBD_SCALE` folded into the delta.  Two traps caught on the
+   way: ggml packs the codes split-half (byte j = element j low / j+16 high,
+   NOT interleaved — the interleaved read scrambled rows to salad), and the
+   codes are CENTRED (`d*(q-8)`, ggml-quants.c): writing unsigned `q` added a
+   spurious +8·d per block and every generation collapsed to `<|channel>`
+   repetition.  Non-Q8_0/Q4_0 embeddings now refuse loudly.
+2. The expert lane: `tk_is_supported_ids_qtype` + the `native_mmvq_ids` /
+   `native_mmvq_ids_cols` switches did not cover ggml type 2 (the work order's
+   audit claimed they did).  Q4_0 rides the existing `SmallTraits<Q40Block, 4>`
+   instantiation (one case each; dense mmvq already covered type 2).  The
+   device-router fast path stays disarmed on Q4_0 (`route_qtypes` gate), and
+   the Q8_0-gated WMMA prefill paths fall back to mmvq as designed — prefill
+   is slower on this checkpoint by construction, not "fixed".
+
+Verified: load-time embd branch logs; greedy chat matches REF token-for-token
+("391"), 4-prompt sanity battery tracks (math/fact/reason identical, code
+differs-but-valid), native vision describes a screenshot correctly, 3-way
+concurrent batch serves cleanly; MTP drafter loads and behaves identically to
+REF under the same load (draft counters parity — both 0 on short solo turns).
+REF side untouched: capture battery IDENTICAL, ci green.  Also fixed en route:
+the rebase had left duplicated `file_resident_kib` / footprint-bucket blocks
+in `src/program/generate.cpp` (qwen4exp TU no longer compiled).
+
+Live config `~/.config/talus/gemma-4-26b-a4B-it-qat.json` serves on 8086
+(QAT) alongside the standard checkpoint on 8085.
