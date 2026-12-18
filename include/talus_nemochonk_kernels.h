@@ -1,0 +1,224 @@
+/*
+ * talus_nemochonk_kernels.h - Mistral 5 Nano / Flash ("nemochonk") kernels for the Talus Rust host.
+ *
+ * Separate shared library: build-nemochonk/libtalus_kernels_nemochonk.so (C ABI, dlopen'd by talus-model::nemochonk).
+ * Plain device pointers + hipStream_t (passed as void*), return 0 on success or a hipError_t code.
+ * Activations are row-major [T][dim] (T = tokens in the window).
+ *
+ * Mathematical semantics follow Mistral 5 Nano (params.json) and the llama.cpp nemochonk implementation
+ * (PRs #35025, #35028, #35052, MIT). Block formats (Q8_0, MXFP4) follow ggml (MIT). See THIRD_PARTY_NOTICES.md.
+ */
+#ifndef TALUS_NEMOCHONK_KERNELS_H
+#define TALUS_NEMOCHONK_KERNELS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TKN_ABI_VERSION 3
+
+/* GGML tensor type IDs supported by libtalus_kernels_nemochonk.so */
+#define TKN_QTYPE_F32   0
+#define TKN_QTYPE_F16   1
+#define TKN_QTYPE_Q8_0  8
+#define TKN_QTYPE_BF16  30
+#define TKN_QTYPE_MXFP4 39
+
+int tkn_abi_version(void);
+
+/* ---- hipBLAS lifecycle (owned by host, used for batched prompt GEMMs) ---- */
+int tkn_blas_create(void** out_handle);
+int tkn_blas_destroy(void* handle);
+
+/* ---- Wide-Residual hyper-connections (3 static streams: [T][3][n_embd]) ---- */
+
+/* streams[t][s][i] = x[t][i] for s in 0..n_stream-1 */
+int tkn_hc_repeat(const float* x, float* streams, int T, int n_stream, int n_embd, void* stream);
+
+/* sum[t][i] = sum_s w_read[s] * streams[t][s][i]; out[t][i] = rmsnorm(sum[t], eps) * norm_w[i] */
+int tkn_hc_read_norm(const float* streams, const float* w_read, const float* norm_w,
+                     float* out, int T, int n_stream, int n_embd, float eps, void* stream);
+
+/* streams_new[t][d][i] = (sum_s mix[d * n_stream + s] * streams[t][s][i]) + w_write[d] * update[t][i]
+ * mix is stored in GGML row-major [dst][src] (ne0 = src, ne1 = dst). Operates safely in-place on streams. */
+int tkn_hc_write(float* streams, const float* mix, const float* w_write, const float* update,
+                 int T, int n_stream, int n_embd, void* stream);
+
+/* ---- Generic elementwise / norms / embeddings / sampling ---- */
+
+/* y[r][i] = x[r][i] * rsqrt(mean(x[r]^2) + eps) * (w ? w[i] : 1) */
+int tkn_rms_norm(const float* x, const float* w, float* y, int rows, int cols, float eps, void* stream);
+
+/* y[r][i] = ((x[r][i] - mean) * rsqrt(var + eps)) * (w ? w[i] : 1) + (b ? b[i] : 0) */
+int tkn_layer_norm(const float* x, const float* w, const float* b, float* y,
+                   int rows, int cols, float eps, void* stream);
+
+/* y[i] = relu(limit * tanh(x[i] / limit))^2  (if limit <= 0: relu(x[i])^2); may alias y == x */
+int tkn_relu_clamp_sqr(const float* x, float* y, int n, float limit, void* stream);
+
+/* y[i] += x[i] */
+int tkn_add(float* y, const float* x, int n, void* stream);
+
+/* Fused MTP input prep: out[t][0..cols] = rmsnorm(e[t], enorm, eps),
+ *                       out[t][cols..2*cols] = rmsnorm(h[t], hnorm, eps). */
+int tkn_concat_norm2(const float* e, const float* enorm, const float* h, const float* hnorm,
+                     float* out, int T, int cols, float eps, void* stream);
+
+/* Gather token embeddings: out[t][0..n_embd-1] = dequant(table[tok[t]]), tok is device int32[T].
+ * Supports qtype = TKN_QTYPE_Q8_0, TKN_QTYPE_BF16, TKN_QTYPE_F32, TKN_QTYPE_F16. */
+int tkn_embed(int qtype, const void* table, const int32_t* tok, float* out,
+              int T, int n_embd, void* stream);
+
+/* Greedy argmax per row: x is [rows][n] with row stride ld >= n. out_idx is device int32[rows]. */
+int tkn_argmax_rows(const float* x, int n, int rows, int ld, int32_t* out_idx, void* stream);
+
+/* ---- Dense linear projections (F32 / Q8_0 / BF16) ---- */
+
+/* y[t][r] = dot(W[r], x[t]), W is F32 [n_out][n_in], x is F32 [T][n_in], y is F32 [T][n_out]. */
+int tkn_f32_matvec(const float* W, const float* x, float* y, int n_in, int n_out, int T, void* stream);
+
+/* y[t][r] = dot(W[r], x[t]), W is Q8_0/BF16/F32 [n_out][n_in], x is F32 [T][n_in], y is F32 [T][n_out].
+ * For T <= 8 uses direct wave32 matvec. For T > 8 uses dequant-to-f16 (into scratch_f16) + hipBLAS GEMM
+ * when blas_handle and scratch_f16 (>= (size_t)n_out * n_in * 2 + (size_t)T * n_in * 2 bytes) are provided,
+ * otherwise falls back to direct matvec. */
+int tkn_linear(void* blas_handle, int qtype, const void* W, const float* x, float* y,
+               int n_in, int n_out, int T, void* scratch_f16, void* stream);
+
+/* ---- MXFP4 kernels (routed experts) ---- */
+
+/* Dequantize n_rows x n_cols MXFP4 matrix to FP32 or FP16 (n_cols % 32 == 0). */
+int tkn_dequant_mxfp4_f32(const void* src, float* dst, int n_rows, int n_cols, void* stream);
+int tkn_dequant_mxfp4_f16(const void* src, void* dst_f16, int n_rows, int n_cols, void* stream);
+
+/* Routed expert matvec over MXFP4 3D expert tensor W[n_expert][n_out][n_in]:
+ * For each routing entry idx in 0..T*k-1:
+ *   e = ids[idx]
+ *   x_row = x_per_id ? x[idx] : x[idx / k]
+ *   y[idx][r] = dot(dequant(W[e][r]), x_row)
+ * expert_bytes = byte stride of one expert slab W[e] (= (size_t)n_out * (n_in / 32) * 17). */
+int tkn_mxfp4_ids_matvec(const void* W, size_t expert_bytes, const int32_t* ids,
+                         int T, int k, const float* x, int x_per_id,
+                         float* y, int n_in, int n_out, void* stream);
+
+/* ---- MoE routing and combine ---- */
+
+/* Sigmoid routing with bias (score space when bias_on_logits == 0, logit space when != 0):
+ *   probs = sigmoid(logits)
+ *   sel = (bias_on_logits ? logits : probs) + bias
+ *   ids[t][0..k-1] = top_k(sel[t])
+ *   w[t][j] = probs[ids[t][j]] / (norm_w ? max(sum, 6.103515625e-5f) : 1.0f) * scale */
+int tkn_router(const float* logits, const float* bias, int32_t* ids, float* weights,
+               int T, int n_exp, int k, float scale, int norm_w, int bias_on_logits, void* stream);
+
+/* out[t][i] = sum_{j=0..k-1} weights[t][j] * expert_out[t*k + j][i] */
+int tkn_moe_combine(const float* expert_out, const float* weights, float* out,
+                    int T, int k, int dim, void* stream);
+
+/* ---- GDP (Gated Delta Product, r = 3 Householder updates per token) ---- */
+
+/* Causal depthwise conv1d (kernel size 4) + SiLU over concatenated [q_raw | k_raw | v_raw]:
+ *   q_raw: [T][c_q]     (c_q = H * d_k = 3072)
+ *   k_raw: [T][c_k]     (c_k = r * H * d_k = 9216)
+ *   v_raw: [T][c_v]     (c_v = r * H * d_v = 4608)
+ *   conv_state: [C][3]  (C = c_q + c_k + c_v = 16896; col 0 oldest .. col 2 newest; updated in-place)
+ *   conv_w:     [C][4]  (F32 weights; w[c*4 + 0..3] multiplies [t-3, t-2, t-1, t])
+ *   q_out: [T][c_q], k_out: [T][c_k], v_out: [T][c_v] (SiLU-activated) */
+int tkn_gdp_conv_silu(const float* q_raw, const float* k_raw, const float* v_raw,
+                      float* conv_state, const float* conv_w,
+                      float* q_out, float* k_out, float* v_out,
+                      int T, int c_q, int c_k, int c_v, void* stream);
+
+/* GDP rectangular recurrence (H=24, d_k=128, d_v=64, r=3):
+ *   q_mixed:   [T][H][d_k]          (L2-normed inside kernel with l2_eps = 1e-6)
+ *   k_mixed:   [T][r][H][d_k]       (L2-normed inside kernel with l2_eps = 1e-6)
+ *   v_mixed:   [T][r][H][d_v]
+ *   alpha_raw: [T][H]               (decay g = softplus(alpha + dt_b) * ssm_a; clamped to [decay_min, 0] if decay_min < 0)
+ *   beta_raw:  [T][r][H]            (sigmoid applied inside kernel)
+ *   ssm_a:     [H]                  (already -exp(A_log) from GGUF)
+ *   dt_b:      [H]
+ *   state:     [H][d_v][d_k]        (F32 transposed state S[h][j][i], updated in-place)
+ *   out:       [T][H][d_v]          (scaled by 1/sqrt(d_k)) */
+int tkn_gdp_step(const float* q_mixed, const float* k_mixed, const float* v_mixed,
+                 const float* alpha_raw, const float* beta_raw,
+                 const float* ssm_a, const float* dt_b,
+                 float* state, float* out,
+                 int T, int H, int d_k, int d_v, int r,
+                 float l2_eps, float decay_min, void* stream);
+
+/* Mamba2 output gate + per-head RMSNorm + channel weight:
+ *   y[t][h][j] = rmsnorm_dv(out[t][h] * silu(gate_raw[t][h]), eps)[j] * ssm_norm[h*d_v + j] */
+int tkn_gdp_gate_norm(const float* out, const float* gate_raw, const float* ssm_norm,
+                      float* y, int T, int H, int d_v, float eps, void* stream);
+
+/* Multi-slot batched GDP decode (1 token per slot across B independent slots in one launch):
+ *   conv_states_ptrs: device array of B pointers, each pointing to slot b's [C][3] F32 conv state.
+ *   ssm_states_ptrs:  device array of B pointers, each pointing to slot b's [H][d_v][d_k] F32 state. */
+int tkn_gdp_conv_silu_batch(const float* q_raw, const float* k_raw, const float* v_raw,
+                            float* const* conv_states_ptrs, const float* conv_w,
+                            float* q_out, float* k_out, float* v_out,
+                            int B, int c_q, int c_k, int c_v, void* stream);
+
+int tkn_gdp_step_batch(const float* q_mixed, const float* k_mixed, const float* v_mixed,
+                       const float* alpha_raw, const float* beta_raw,
+                       const float* ssm_a, const float* dt_b,
+                       float* const* ssm_states_ptrs, float* out,
+                       int B, int H, int d_k, int d_v, int r,
+                       float l2_eps, float decay_min, void* stream);
+
+/* Verify-window GDP kernels (T tokens of one slot, saving post-token state after every token t):
+ *   conv_snaps: [T][C][3] F32; conv_state is updated to post-(T-1) state.
+ *   ssm_snaps:  [T][H][d_v][d_k] F32; state is updated to post-(T-1) state. */
+int tkn_gdp_conv_silu_snaps(const float* q_raw, const float* k_raw, const float* v_raw,
+                            float* conv_state, float* conv_snaps, const float* conv_w,
+                            float* q_out, float* k_out, float* v_out,
+                            int T, int c_q, int c_k, int c_v, void* stream);
+
+int tkn_gdp_step_snaps(const float* q_mixed, const float* k_mixed, const float* v_mixed,
+                       const float* alpha_raw, const float* beta_raw,
+                       const float* ssm_a, const float* dt_b,
+                       float* state, float* ssm_snaps, float* out,
+                       int T, int H, int d_k, int d_v, int r,
+                       float l2_eps, float decay_min, void* stream);
+
+/* ---- NoPE MQA (16Q : 1KV, head_dim = 256) + DSA Lightning Indexer (4H x 128, top_k = 2048) ---- */
+
+/* Append K and V (F32 [T][head_dim]) into F16 KV caches at rows [pos0 .. pos0 + T - 1]. */
+int tkn_kv_store_f16(const float* k, const float* v, void* k_cache_f16, void* v_cache_f16,
+                     int pos0, int T, int n_kv_heads, int head_dim, void* stream);
+
+/* LayerNorm(ik, ln_w, ln_b, eps) -> store as F16 into k_idx_cache[pos0 .. pos0 + T - 1][idx_dim]. */
+int tkn_idx_store_f16(const float* ik, const float* ln_w, const float* ln_b, float ln_eps,
+                      void* k_idx_cache_f16, int pos0, int T, int idx_dim, void* stream);
+
+/* DSA Lightning Indexer scoring:
+ *   q_idx: [T][idx_heads][idx_dim] (F32)
+ *   k_idx_cache_f16: [>= pos0 + T][idx_dim] (F16)
+ *   w_idx: [T][idx_heads] (F32, pre-scaled by 1/sqrt(idx_heads * idx_dim) or scaled inside via w_scale)
+ *   scores: [T][n_kv] (F32, n_kv = pos0 + T; ik > pos0 + t gets -INFINITY) */
+int tkn_idx_scores(const float* q_idx, const void* k_idx_cache_f16, const float* w_idx,
+                   float* scores, int pos0, int T, int idx_heads, int idx_dim,
+                   float w_scale, void* stream);
+
+/* Select top-K key indices per token from scores[T][n_kv] -> topk_idx[T][top_k] (int32).
+ * Only positions <= pos0 + t can be selected (others are -INFINITY). */
+int tkn_idx_topk(const float* scores, int32_t* topk_idx,
+                 int pos0, int T, int n_kv, int top_k, void* stream);
+
+/* NoPE MQA attention:
+ *   q: [T][n_heads][head_dim] (F32)
+ *   k_cache_f16, v_cache_f16: [>= pos0 + T][n_kv_heads][head_dim] (F16)
+ *   topk_idx: NULL for dense causal attention (over 0..pos0+t), or device int32[T][top_k] for sparse DSA.
+ *   out: [T][n_heads][head_dim] (F32), scale = 1/sqrt(head_dim). */
+int tkn_mqa_attn(const float* q, const void* k_cache_f16, const void* v_cache_f16,
+                 const int32_t* topk_idx, int top_k,
+                 float* out, int pos0, int T, int n_heads, int n_kv_heads, int head_dim,
+                 float scale, void* stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TALUS_NEMOCHONK_KERNELS_H */

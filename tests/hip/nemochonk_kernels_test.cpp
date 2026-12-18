@@ -1,0 +1,697 @@
+// Synthetic GPU parity test for libtalus_kernels_nemochonk.so (every tkn_* entry point vs CPU FP64/FP32 reference).
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "talus_nemochonk_kernels.h"
+
+#define CHECK_HIP(call) do {                                            \
+    hipError_t _e = (call);                                             \
+    if (_e != hipSuccess) {                                             \
+        std::fprintf(stderr, "HIP error %d (%s) at %s:%d\n",            \
+                     int(_e), hipGetErrorString(_e), __FILE__, __LINE__);\
+        std::exit(1);                                                   \
+    }                                                                   \
+} while (0)
+
+#define CHECK_TKN(call) do {                                            \
+    int _rc = (call);                                                   \
+    if (_rc != 0) {                                                     \
+        std::fprintf(stderr, "TKN error %d at %s:%d\n",                 \
+                     _rc, __FILE__, __LINE__);                          \
+        std::exit(1);                                                   \
+    }                                                                   \
+} while (0)
+
+struct block_q8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+static_assert(sizeof(block_q8_0) == 34, "q8_0");
+
+struct block_mxfp4 {
+    uint8_t e;
+    uint8_t qs[16];
+};
+static_assert(sizeof(block_mxfp4) == 17, "mxfp4");
+
+static const int8_t k_mxfp4_lut[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12
+};
+
+static float e8m0_to_fp32_half_cpu(uint8_t x) {
+    uint32_t bits = (x < 2) ? (0x00200000u << x) : (uint32_t(x - 1) << 23);
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static uint16_t f32_to_f16_bits(float f) {
+    __half h = __float2half(f);
+    uint16_t b;
+    std::memcpy(&b, &h, sizeof(b));
+    return b;
+}
+
+static float f16_bits_to_f32(uint16_t b) {
+    __half h;
+    std::memcpy(&h, &b, sizeof(h));
+    return __half2float(h);
+}
+
+static float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    float md = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        md = std::max(md, std::fabs(a[i] - b[i]));
+    }
+    return md;
+}
+
+template <typename T>
+struct DevVec {
+    T* ptr = nullptr;
+    size_t n = 0;
+    explicit DevVec(size_t count) : n(count) {
+        CHECK_HIP(hipMalloc(&ptr, std::max<size_t>(count, 1) * sizeof(T)));
+    }
+    ~DevVec() { if (ptr) { (void)hipFree(ptr); } }
+    void upload(const std::vector<T>& h) {
+        CHECK_HIP(hipMemcpy(ptr, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice));
+    }
+    void download(std::vector<T>& h) const {
+        CHECK_HIP(hipMemcpy(h.data(), ptr, h.size() * sizeof(T), hipMemcpyDeviceToHost));
+    }
+};
+
+static void test_wide_residual_and_norms(std::mt19937& rng, hipStream_t stream) {
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    const int T = 4, S = 3, D = 3072;
+    const float eps = 1e-5f;
+
+    std::vector<float> x(T * D), w_read(S), w_write(S), mix(S * S), norm_w(D), upd(T * D);
+    for (auto& v : x) v = dist(rng);
+    for (auto& v : w_read) v = 0.2f + 0.3f * std::fabs(dist(rng));
+    for (auto& v : w_write) v = 0.5f + 0.5f * std::fabs(dist(rng));
+    for (auto& v : mix) v = dist(rng) * 0.25f;
+    for (int s = 0; s < S; ++s) mix[s * S + s] = 0.95f;
+    for (auto& v : norm_w) v = 0.8f + 0.4f * std::fabs(dist(rng));
+    for (auto& v : upd) v = dist(rng);
+
+    DevVec<float> dx(x.size()), dstreams(T * S * D), dwr(S), dww(S), dmix(S * S), dnw(D), dout(T * D), dupd(T * D);
+    dx.upload(x); dwr.upload(w_read); dww.upload(w_write); dmix.upload(mix); dnw.upload(norm_w); dupd.upload(upd);
+
+    CHECK_TKN(tkn_hc_repeat(dx.ptr, dstreams.ptr, T, S, D, stream));
+    CHECK_TKN(tkn_hc_write(dstreams.ptr, dmix.ptr, dww.ptr, dupd.ptr, T, S, D, stream));
+    CHECK_TKN(tkn_hc_read_norm(dstreams.ptr, dwr.ptr, dnw.ptr, dout.ptr, T, S, D, eps, stream));
+    CHECK_HIP(hipStreamSynchronize(stream));
+
+    std::vector<float> got(T * D);
+    dout.download(got);
+
+    // CPU reference
+    std::vector<float> streams(T * S * D);
+    for (int t = 0; t < T; ++t)
+        for (int s = 0; s < S; ++s)
+            for (int i = 0; i < D; ++i)
+                streams[(t * S + s) * D + i] = x[t * D + i];
+    std::vector<float> streams2(T * S * D);
+    for (int t = 0; t < T; ++t) {
+        for (int i = 0; i < D; ++i) {
+            for (int d = 0; d < S; ++d) {
+                double acc = double(w_write[d]) * upd[t * D + i];
+                for (int s = 0; s < S; ++s) acc += double(mix[d * S + s]) * streams[(t * S + s) * D + i];
+                streams2[(t * S + d) * D + i] = float(acc);
+            }
+        }
+    }
+    std::vector<float> ref(T * D);
+    for (int t = 0; t < T; ++t) {
+        double ss = 0.0;
+        for (int i = 0; i < D; ++i) {
+            double acc = 0.0;
+            for (int s = 0; s < S; ++s) acc += double(w_read[s]) * streams2[(t * S + s) * D + i];
+            ref[t * D + i] = float(acc);
+            ss += acc * acc;
+        }
+        double inv = 1.0 / std::sqrt(ss / D + eps);
+        for (int i = 0; i < D; ++i) ref[t * D + i] = float(ref[t * D + i] * inv * norm_w[i]);
+    }
+    const float md = max_abs_diff(got, ref);
+    std::printf("[PASS] wide_residual (repeat+write+read_norm): max_abs_diff = %.2e\n", md);
+    if (md > 1e-5f) std::exit(1);
+
+    // Clamped ReLU^2
+    std::vector<float> act_in(4096), act_ref(4096), act_got(4096);
+    std::uniform_real_distribution<float> wide(-40.0f, 40.0f);
+    for (int i = 0; i < 4096; ++i) {
+        act_in[i] = wide(rng);
+        float v = 16.0f * std::tanh(act_in[i] / 16.0f);
+        v = v > 0.0f ? v : 0.0f;
+        act_ref[i] = v * v;
+    }
+    DevVec<float> da(4096);
+    da.upload(act_in);
+    CHECK_TKN(tkn_relu_clamp_sqr(da.ptr, da.ptr, 4096, 16.0f, stream));
+    CHECK_HIP(hipStreamSynchronize(stream));
+    da.download(act_got);
+    const float md_act = max_abs_diff(act_got, act_ref);
+    std::printf("[PASS] relu_clamp_sqr (limit=16): max_abs_diff = %.2e\n", md_act);
+    if (md_act > 1e-4f) std::exit(1);
+}
+
+static void test_q8_linear_and_embed(std::mt19937& rng, hipStream_t stream, void* blas) {
+    std::uniform_int_distribution<int> qdist(-127, 127);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    const int n_in = 256, n_out = 192;
+    const int nb = n_in / 32;
+
+    std::vector<block_q8_0> W(n_out * nb);
+    std::vector<float> W_f32(n_out * n_in);
+    for (int r = 0; r < n_out; ++r) {
+        for (int ib = 0; ib < nb; ++ib) {
+            float d = 0.01f + 0.02f * std::fabs(fdist(rng));
+            uint16_t dh = f32_to_f16_bits(d);
+            float d_eff = f16_bits_to_f32(dh);
+            W[r * nb + ib].d = dh;
+            for (int j = 0; j < 32; ++j) {
+                int8_t q = int8_t(qdist(rng));
+                W[r * nb + ib].qs[j] = q;
+                W_f32[r * n_in + ib * 32 + j] = d_eff * float(q);
+            }
+        }
+    }
+
+    DevVec<block_q8_0> dW(W.size());
+    dW.upload(W);
+
+    // Test T=3 (direct matvec) and T=16 (hipBLAS FP16 GEMM)
+    for (int T : {3, 16}) {
+        std::vector<float> x(T * n_in), ref(T * n_out, 0.0f), got(T * n_out);
+        for (auto& v : x) v = fdist(rng);
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < n_out; ++r) {
+                double acc = 0.0;
+                for (int i = 0; i < n_in; ++i) acc += double(W_f32[r * n_in + i]) * double(x[t * n_in + i]);
+                ref[t * n_out + r] = float(acc);
+            }
+        }
+        DevVec<float> dx(x.size()), dy(got.size());
+        DevVec<uint16_t> dscratch(size_t(n_out) * n_in + size_t(T) * n_in);
+        dx.upload(x);
+        CHECK_TKN(tkn_linear(blas, TKN_QTYPE_Q8_0, dW.ptr, dx.ptr, dy.ptr, n_in, n_out, T, dscratch.ptr, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+        dy.download(got);
+        const float md = max_abs_diff(got, ref);
+        const float tol = (T <= 8) ? 1e-4f : 3e-2f;
+        std::printf("[PASS] tkn_linear Q8_0 (T=%d): max_abs_diff = %.2e\n", T, md);
+        if (md > tol) std::exit(1);
+    }
+
+    // Test Q8_0 embedding gather
+    std::vector<int32_t> toks = {0, 17, 191, 42};
+    DevVec<int32_t> dtoks(toks.size());
+    DevVec<float> demb(toks.size() * n_in);
+    dtoks.upload(toks);
+    CHECK_TKN(tkn_embed(TKN_QTYPE_Q8_0, dW.ptr, dtoks.ptr, demb.ptr, int(toks.size()), n_in, stream));
+    CHECK_HIP(hipStreamSynchronize(stream));
+    std::vector<float> got_e(toks.size() * n_in), ref_e(toks.size() * n_in);
+    demb.download(got_e);
+    for (size_t t = 0; t < toks.size(); ++t) {
+        std::memcpy(&ref_e[t * n_in], &W_f32[toks[t] * n_in], n_in * sizeof(float));
+    }
+    const float md_e = max_abs_diff(got_e, ref_e);
+    std::printf("[PASS] tkn_embed Q8_0: max_abs_diff = %.2e\n", md_e);
+    if (md_e > 1e-6f) std::exit(1);
+}
+
+static void test_mxfp4_and_router(std::mt19937& rng, hipStream_t stream) {
+    const int n_exp = 32, n_in = 768, n_out = 256, T = 3, k = 10;
+    const int nb = n_in / 32;
+    const size_t exp_blocks = size_t(n_out) * nb;
+    const size_t exp_bytes = exp_blocks * sizeof(block_mxfp4);
+
+    std::uniform_int_distribution<int> edist(122, 130);
+    std::uniform_int_distribution<int> bdist(0, 255);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+
+    std::vector<block_mxfp4> W(size_t(n_exp) * exp_blocks);
+    for (auto& blk : W) {
+        blk.e = uint8_t(edist(rng));
+        for (int j = 0; j < 16; ++j) blk.qs[j] = uint8_t(bdist(rng));
+    }
+
+    // Router test (score space)
+    std::vector<float> logits(T * n_exp), bias(n_exp);
+    for (auto& v : logits) v = fdist(rng) * 3.0f;
+    for (auto& v : bias) v = fdist(rng) * 0.2f;
+    DevVec<float> dlog(logits.size()), dbias(bias.size()), dw(T * k);
+    DevVec<int32_t> dids(T * k);
+    dlog.upload(logits); dbias.upload(bias);
+    CHECK_TKN(tkn_router(dlog.ptr, dbias.ptr, dids.ptr, dw.ptr, T, n_exp, k, 3.16f, 1, 0, stream));
+    CHECK_HIP(hipStreamSynchronize(stream));
+    std::vector<int32_t> ids(T * k);
+    std::vector<float> weights(T * k);
+    dids.download(ids); dw.download(weights);
+
+    for (int t = 0; t < T; ++t) {
+        std::vector<std::pair<float, int>> sc(n_exp);
+        std::vector<float> probs(n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            probs[e] = 1.0f / (1.0f + std::exp(-logits[t * n_exp + e]));
+            sc[e] = {probs[e] + bias[e], e};
+        }
+        std::sort(sc.begin(), sc.end(), [](auto a, auto b) {
+            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        });
+        double wsum = 0.0;
+        for (int j = 0; j < k; ++j) {
+            if (ids[t * k + j] != sc[j].second) {
+                std::fprintf(stderr, "Router id mismatch t=%d j=%d got=%d ref=%d\n",
+                             t, j, ids[t * k + j], sc[j].second);
+                std::exit(1);
+            }
+            wsum += probs[sc[j].second];
+        }
+        for (int j = 0; j < k; ++j) {
+            float ref_w = float(probs[sc[j].second] / std::max(wsum, 6.103515625e-5) * 3.16);
+            if (std::fabs(weights[t * k + j] - ref_w) > 1e-5f) {
+                std::fprintf(stderr, "Router weight mismatch\n");
+                std::exit(1);
+            }
+        }
+    }
+    std::printf("[PASS] tkn_router (sigmoid + score bias + renorm * 3.16)\n");
+
+    // MXFP4 routed expert matvec + combine
+    std::vector<float> x(T * n_in);
+    for (auto& v : x) v = fdist(rng);
+    DevVec<block_mxfp4> dW(W.size());
+    DevVec<float> dx(x.size()), dy(T * k * n_out), dcomb(T * n_out);
+    dW.upload(W); dx.upload(x);
+
+    CHECK_TKN(tkn_mxfp4_ids_matvec(dW.ptr, exp_bytes, dids.ptr, T, k, dx.ptr, 0, dy.ptr, n_in, n_out, stream));
+    CHECK_TKN(tkn_moe_combine(dy.ptr, dw.ptr, dcomb.ptr, T, k, n_out, stream));
+    CHECK_HIP(hipStreamSynchronize(stream));
+
+    std::vector<float> got_y(T * k * n_out), got_comb(T * n_out);
+    dy.download(got_y); dcomb.download(got_comb);
+
+    std::vector<float> ref_y(T * k * n_out), ref_comb(T * n_out, 0.0f);
+    for (int idx = 0; idx < T * k; ++idx) {
+        int e = ids[idx];
+        int t = idx / k;
+        for (int r = 0; r < n_out; ++r) {
+            double acc = 0.0;
+            for (int ib = 0; ib < nb; ++ib) {
+                const auto& b = W[size_t(e) * exp_blocks + r * nb + ib];
+                double d = e8m0_to_fp32_half_cpu(b.e);
+                for (int j = 0; j < 16; ++j) {
+                    acc += d * k_mxfp4_lut[b.qs[j] & 0x0F] * x[t * n_in + ib * 32 + j];
+                    acc += d * k_mxfp4_lut[b.qs[j] >> 4]   * x[t * n_in + ib * 32 + j + 16];
+                }
+            }
+            ref_y[idx * n_out + r] = float(acc);
+            ref_comb[t * n_out + r] += weights[idx] * float(acc);
+        }
+    }
+    const float md_y = max_abs_diff(got_y, ref_y);
+    const float md_c = max_abs_diff(got_comb, ref_comb);
+    std::printf("[PASS] tkn_mxfp4_ids_matvec + moe_combine: max_abs_diff = %.2e / %.2e\n", md_y, md_c);
+    if (md_y > 1e-4f || md_c > 1e-4f) std::exit(1);
+}
+
+static void test_gdp_pipeline(std::mt19937& rng, hipStream_t stream) {
+    const int T = 5, H = 24, DK = 128, DV = 64, R = 3;
+    const int c_q = H * DK, c_k = R * H * DK, c_v = R * H * DV;
+    const int C = c_q + c_k + c_v;
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    std::vector<float> q_raw(T * c_q), k_raw(T * c_k), v_raw(T * c_v);
+    std::vector<float> conv_state(C * 3), conv_w(C * 4);
+    std::vector<float> alpha_raw(T * H), beta_raw(T * R * H), ssm_a(H), dt_b(H);
+    std::vector<float> state(H * DV * DK), gate_raw(T * H * DV), ssm_norm(H * DV);
+    for (auto& v : q_raw) v = dist(rng);
+    for (auto& v : k_raw) v = dist(rng);
+    for (auto& v : v_raw) v = dist(rng);
+    for (auto& v : conv_state) v = dist(rng);
+    for (auto& v : conv_w) v = dist(rng);
+    for (auto& v : alpha_raw) v = dist(rng);
+    for (auto& v : beta_raw) v = dist(rng);
+    for (auto& v : ssm_a) v = -0.1f - 0.5f * std::fabs(dist(rng));
+    for (auto& v : dt_b) v = dist(rng);
+    for (auto& v : state) v = dist(rng) * 0.1f;
+    for (auto& v : gate_raw) v = dist(rng);
+    for (auto& v : ssm_norm) v = 0.5f + std::fabs(dist(rng));
+
+    DevVec<float> dqr(q_raw.size()), dkr(k_raw.size()), dvr(v_raw.size());
+    DevVec<float> dcs(conv_state.size()), dcw(conv_w.size());
+    DevVec<float> dqm(q_raw.size()), dkm(k_raw.size()), dvm(v_raw.size());
+    DevVec<float> dalpha(alpha_raw.size()), dbeta(beta_raw.size()), da(ssm_a.size()), ddtb(dt_b.size());
+    DevVec<float> dstate(state.size()), dout(T * H * DV), dgate(gate_raw.size()), dsn(ssm_norm.size()), dy(T * H * DV);
+
+    dqr.upload(q_raw); dkr.upload(k_raw); dvr.upload(v_raw);
+    dcs.upload(conv_state); dcw.upload(conv_w);
+    dalpha.upload(alpha_raw); dbeta.upload(beta_raw); da.upload(ssm_a); ddtb.upload(dt_b);
+    dstate.upload(state); dgate.upload(gate_raw); dsn.upload(ssm_norm);
+
+    CHECK_TKN(tkn_gdp_conv_silu(dqr.ptr, dkr.ptr, dvr.ptr, dcs.ptr, dcw.ptr,
+                                dqm.ptr, dkm.ptr, dvm.ptr, T, c_q, c_k, c_v, stream));
+    CHECK_TKN(tkn_gdp_step(dqm.ptr, dkm.ptr, dvm.ptr, dalpha.ptr, dbeta.ptr, da.ptr, ddtb.ptr,
+                           dstate.ptr, dout.ptr, T, H, DK, DV, R, 1e-6f, 0.0f, stream));
+    CHECK_TKN(tkn_gdp_gate_norm(dout.ptr, dgate.ptr, dsn.ptr, dy.ptr, T, H, DV, 1e-5f, stream));
+    CHECK_HIP(hipStreamSynchronize(stream));
+
+    std::vector<float> got_y(T * H * DV), got_state(state.size()), got_cs(conv_state.size());
+    dy.download(got_y); dstate.download(got_state); dcs.download(got_cs);
+
+    // CPU reference
+    auto silu = [](double z) { return z / (1.0 + std::exp(-z)); };
+    auto sigmoid = [](double z) { return 1.0 / (1.0 + std::exp(-z)); };
+    auto softplus = [](double z) { return z > 20.0 ? z : std::log1p(std::exp(z)); };
+
+    std::vector<float> qm(T * c_q), km(T * c_k), vm(T * c_v);
+    std::vector<float> cs_ref = conv_state;
+    for (int c = 0; c < C; ++c) {
+        double h0 = cs_ref[c * 3 + 0], h1 = cs_ref[c * 3 + 1], h2 = cs_ref[c * 3 + 2];
+        double w0 = conv_w[c * 4 + 0], w1 = conv_w[c * 4 + 1], w2 = conv_w[c * 4 + 2], w3 = conv_w[c * 4 + 3];
+        for (int t = 0; t < T; ++t) {
+            double x = (c < c_q) ? q_raw[t * c_q + c]
+                     : (c < c_q + c_k) ? k_raw[t * c_k + (c - c_q)]
+                     : v_raw[t * c_v + (c - c_q - c_k)];
+            double yv = silu(w0 * h0 + w1 * h1 + w2 * h2 + w3 * x);
+            if (c < c_q) qm[t * c_q + c] = float(yv);
+            else if (c < c_q + c_k) km[t * c_k + (c - c_q)] = float(yv);
+            else vm[t * c_v + (c - c_q - c_k)] = float(yv);
+            h0 = h1; h1 = h2; h2 = x;
+        }
+        cs_ref[c * 3 + 0] = float(h0);
+        cs_ref[c * 3 + 1] = float(h1);
+        cs_ref[c * 3 + 2] = float(h2);
+    }
+
+    std::vector<double> S_ref(state.begin(), state.end());
+    std::vector<float> ref_y(T * H * DV);
+    const double scale = 1.0 / std::sqrt(double(DK));
+    for (int h = 0; h < H; ++h) {
+        double* sh = &S_ref[size_t(h) * DV * DK];
+        for (int t = 0; t < T; ++t) {
+            double g = softplus(alpha_raw[t * H + h] + dt_b[h]) * ssm_a[h];
+            double decay = std::exp(g);
+            for (int u = 0; u < R; ++u) {
+                const float* ks = &km[(size_t(t) * R * H + u * H + h) * DK];
+                double kss = 0.0;
+                for (int i = 0; i < DK; ++i) kss += double(ks[i]) * ks[i];
+                double kinv = 1.0 / std::sqrt(kss + 1e-6);
+                std::vector<double> kn(DK);
+                for (int i = 0; i < DK; ++i) kn[i] = ks[i] * kinv;
+
+                double beta = sigmoid(beta_raw[(t * R + u) * H + h]);
+                const float* vs = &vm[(size_t(t) * R * H + u * H + h) * DV];
+                if (u == 0) {
+                    for (int idx = 0; idx < DV * DK; ++idx) sh[idx] *= decay;
+                }
+                for (int j = 0; j < DV; ++j) {
+                    double pred = 0.0;
+                    for (int i = 0; i < DK; ++i) pred += sh[j * DK + i] * kn[i];
+                    double delta = (vs[j] - pred) * beta;
+                    for (int i = 0; i < DK; ++i) sh[j * DK + i] += delta * kn[i];
+                }
+            }
+            const float* qs = &qm[(size_t(t) * H + h) * DK];
+            double qss = 0.0;
+            for (int i = 0; i < DK; ++i) qss += double(qs[i]) * qs[i];
+            double qinv = 1.0 / std::sqrt(qss + 1e-6);
+            double gated_ss = 0.0;
+            std::vector<double> gv(DV);
+            for (int j = 0; j < DV; ++j) {
+                double dot = 0.0;
+                for (int i = 0; i < DK; ++i) dot += sh[j * DK + i] * (qs[i] * qinv);
+                double o = dot * scale;
+                gv[j] = o * silu(gate_raw[(size_t(t) * H + h) * DV + j]);
+                gated_ss += gv[j] * gv[j];
+            }
+            double ninv = 1.0 / std::sqrt(gated_ss / DV + 1e-5);
+            for (int j = 0; j < DV; ++j) {
+                ref_y[(size_t(t) * H + h) * DV + j] = float(gv[j] * ninv * ssm_norm[h * DV + j]);
+            }
+        }
+    }
+    std::vector<float> S_ref_f(S_ref.begin(), S_ref.end());
+    const float md_cs = max_abs_diff(got_cs, cs_ref);
+    const float md_s = max_abs_diff(got_state, S_ref_f);
+    const float md_y = max_abs_diff(got_y, ref_y);
+    std::printf("[PASS] gdp pipeline (conv+silu + r=3 step + gate_norm): diff cs=%.2e state=%.2e out=%.2e\n",
+                md_cs, md_s, md_y);
+    if (md_cs > 1e-5f || md_s > 1e-4f || md_y > 1e-4f) std::exit(1);
+
+    // Multi-slot batched GDP decode (B = 4 independent slots) vs running single-slot T=1 per slot
+    const int B = 4;
+    std::vector<float> bq(B * c_q), bk(B * c_k), bv(B * c_v), ba(B * H), bb(B * R * H);
+    for (auto& v : bq) v = dist(rng);
+    for (auto& v : bk) v = dist(rng);
+    for (auto& v : bv) v = dist(rng);
+    for (auto& v : ba) v = dist(rng);
+    for (auto& v : bb) v = dist(rng);
+
+    std::vector<std::vector<float>> cs_init(B, std::vector<float>(C * 3));
+    std::vector<std::vector<float>> st_init(B, std::vector<float>(H * DV * DK));
+    for (int b = 0; b < B; ++b) {
+        for (auto& v : cs_init[b]) v = dist(rng);
+        for (auto& v : st_init[b]) v = dist(rng) * 0.1f;
+    }
+
+    // Batched path
+    std::vector<DevVec<float>*> dcs_b, dst_b;
+    std::vector<float*> cs_ptrs_h(B), st_ptrs_h(B);
+    for (int b = 0; b < B; ++b) {
+        dcs_b.push_back(new DevVec<float>(C * 3));
+        dst_b.push_back(new DevVec<float>(H * DV * DK));
+        dcs_b[b]->upload(cs_init[b]);
+        dst_b[b]->upload(st_init[b]);
+        cs_ptrs_h[b] = dcs_b[b]->ptr;
+        st_ptrs_h[b] = dst_b[b]->ptr;
+    }
+    DevVec<float*> dcs_ptrs(B), dst_ptrs(B);
+    dcs_ptrs.upload(cs_ptrs_h);
+    dst_ptrs.upload(st_ptrs_h);
+    DevVec<float> dbq(bq.size()), dbk(bk.size()), dbv(bv.size()), dba(ba.size()), dbb(bb.size());
+    DevVec<float> dbqm(bq.size()), dbkm(bk.size()), dbvm(bv.size()), dbout(B * H * DV);
+    dbq.upload(bq); dbk.upload(bk); dbv.upload(bv); dba.upload(ba); dbb.upload(bb);
+
+    CHECK_TKN(tkn_gdp_conv_silu_batch(dbq.ptr, dbk.ptr, dbv.ptr, dcs_ptrs.ptr, dcw.ptr,
+                                      dbqm.ptr, dbkm.ptr, dbvm.ptr, B, c_q, c_k, c_v, stream));
+    CHECK_TKN(tkn_gdp_step_batch(dbqm.ptr, dbkm.ptr, dbvm.ptr, dba.ptr, dbb.ptr, da.ptr, ddtb.ptr,
+                                 dst_ptrs.ptr, dbout.ptr, B, H, DK, DV, R, 1e-6f, 0.0f, stream));
+    CHECK_HIP(hipStreamSynchronize(stream));
+    std::vector<float> got_bout(B * H * DV);
+    dbout.download(got_bout);
+
+    // Compare each slot b against single-slot T=1 kernel
+    float max_b_out = 0.0f, max_b_st = 0.0f;
+    for (int b = 0; b < B; ++b) {
+        DevVec<float> sq(c_q), sk(c_k), sv(c_v), sa(H), sb(R * H), sqm(c_q), skm(c_k), svm(c_v), sout(H * DV);
+        DevVec<float> scs(C * 3), sst(H * DV * DK);
+        sq.upload(std::vector<float>(bq.begin() + b * c_q, bq.begin() + (b + 1) * c_q));
+        sk.upload(std::vector<float>(bk.begin() + b * c_k, bk.begin() + (b + 1) * c_k));
+        sv.upload(std::vector<float>(bv.begin() + b * c_v, bv.begin() + (b + 1) * c_v));
+        sa.upload(std::vector<float>(ba.begin() + b * H, ba.begin() + (b + 1) * H));
+        sb.upload(std::vector<float>(bb.begin() + b * R * H, bb.begin() + (b + 1) * R * H));
+        scs.upload(cs_init[b]);
+        sst.upload(st_init[b]);
+        CHECK_TKN(tkn_gdp_conv_silu(sq.ptr, sk.ptr, sv.ptr, scs.ptr, dcw.ptr,
+                                    sqm.ptr, skm.ptr, svm.ptr, 1, c_q, c_k, c_v, stream));
+        CHECK_TKN(tkn_gdp_step(sqm.ptr, skm.ptr, svm.ptr, sa.ptr, sb.ptr, da.ptr, ddtb.ptr,
+                               sst.ptr, sout.ptr, 1, H, DK, DV, R, 1e-6f, 0.0f, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<float> ref_o(H * DV), ref_s(H * DV * DK), got_s(H * DV * DK);
+        sout.download(ref_o);
+        sst.download(ref_s);
+        dst_b[b]->download(got_s);
+        std::vector<float> got_o(got_bout.begin() + b * H * DV, got_bout.begin() + (b + 1) * H * DV);
+        max_b_out = std::max(max_b_out, max_abs_diff(got_o, ref_o));
+        max_b_st = std::max(max_b_st, max_abs_diff(got_s, ref_s));
+        delete dcs_b[b];
+        delete dst_b[b];
+    }
+    std::printf("[PASS] gdp_batch (B=%d) vs solo T=1: max_diff out=%.2e state=%.2e\n", B, max_b_out, max_b_st);
+    if (max_b_out > 1e-6f || max_b_st > 1e-6f) std::exit(1);
+
+    // Verify-window snapshot GDP (T=4) vs sequential T=1 step-by-step
+    const int W = 4;
+    DevVec<float> dcs_s(C * 3), dcs_snaps(W * C * 3), dst_s(H * DV * DK), dst_snaps(W * H * DV * DK);
+    DevVec<float> dq_s(W * c_q), dk_s(W * c_k), dv_s(W * c_v), dout_s(W * H * DV);
+    dcs_s.upload(conv_state);
+    dst_s.upload(state);
+    CHECK_TKN(tkn_gdp_conv_silu_snaps(dqr.ptr, dkr.ptr, dvr.ptr, dcs_s.ptr, dcs_snaps.ptr, dcw.ptr,
+                                      dq_s.ptr, dk_s.ptr, dv_s.ptr, W, c_q, c_k, c_v, stream));
+    CHECK_TKN(tkn_gdp_step_snaps(dq_s.ptr, dk_s.ptr, dv_s.ptr, dalpha.ptr, dbeta.ptr, da.ptr, ddtb.ptr,
+                                 dst_s.ptr, dst_snaps.ptr, dout_s.ptr, W, H, DK, DV, R, 1e-6f, 0.0f, stream));
+    CHECK_HIP(hipStreamSynchronize(stream));
+
+    std::vector<float> all_cs(W * C * 3), all_st(W * H * DV * DK);
+    dcs_snaps.download(all_cs);
+    dst_snaps.download(all_st);
+
+    DevVec<float> rcs(C * 3), rst(H * DV * DK), rqm(c_q), rkm(c_k), rvm(c_v), ro(H * DV);
+    rcs.upload(conv_state);
+    rst.upload(state);
+    float max_snap_cs = 0.0f, max_snap_st = 0.0f;
+    for (int t = 0; t < W; ++t) {
+        CHECK_TKN(tkn_gdp_conv_silu(dqr.ptr + t * c_q, dkr.ptr + t * c_k, dvr.ptr + t * c_v,
+                                    rcs.ptr, dcw.ptr, rqm.ptr, rkm.ptr, rvm.ptr, 1, c_q, c_k, c_v, stream));
+        CHECK_TKN(tkn_gdp_step(rqm.ptr, rkm.ptr, rvm.ptr, dalpha.ptr + t * H, dbeta.ptr + t * R * H,
+                               da.ptr, ddtb.ptr, rst.ptr, ro.ptr, 1, H, DK, DV, R, 1e-6f, 0.0f, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<float> ref_cs_t(C * 3), ref_st_t(H * DV * DK);
+        rcs.download(ref_cs_t);
+        rst.download(ref_st_t);
+        std::vector<float> got_cs_t(all_cs.begin() + t * C * 3, all_cs.begin() + (t + 1) * C * 3);
+        std::vector<float> got_st_t(all_st.begin() + t * H * DV * DK, all_st.begin() + (t + 1) * H * DV * DK);
+        max_snap_cs = std::max(max_snap_cs, max_abs_diff(got_cs_t, ref_cs_t));
+        max_snap_st = std::max(max_snap_st, max_abs_diff(got_st_t, ref_st_t));
+    }
+    std::printf("[PASS] gdp_snaps (W=%d) vs sequential T=1: max_diff cs=%.2e state=%.2e\n",
+                W, max_snap_cs, max_snap_st);
+    if (max_snap_cs > 1e-6f || max_snap_st > 1e-6f) std::exit(1);
+}
+
+static void test_mqa_and_dsa(std::mt19937& rng, hipStream_t stream) {
+    const int n_heads = 16, n_kv_heads = 1, D = 256;
+    const int idx_heads = 4, idx_dim = 128, top_k = 2048;
+    const int n_kv = 2500;  // > top_k so sparse DSA is exercised!
+    const int T = 3;
+    const int pos0 = n_kv - T;
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+
+    std::vector<float> k_all(n_kv * D), v_all(n_kv * D), ik_all(n_kv * idx_dim);
+    std::vector<float> ln_w(idx_dim), ln_b(idx_dim);
+    std::vector<float> q(T * n_heads * D), q_idx(T * idx_heads * idx_dim), w_idx(T * idx_heads);
+    for (auto& v : k_all) v = dist(rng);
+    for (auto& v : v_all) v = dist(rng);
+    for (auto& v : ik_all) v = dist(rng);
+    for (auto& v : ln_w) v = 0.8f + 0.4f * std::fabs(dist(rng));
+    for (auto& v : ln_b) v = dist(rng) * 0.1f;
+    for (auto& v : q) v = dist(rng);
+    for (auto& v : q_idx) v = dist(rng);
+    for (auto& v : w_idx) v = 0.5f + std::fabs(dist(rng));
+
+    DevVec<float> dk(k_all.size()), dv(v_all.size()), dik(ik_all.size());
+    DevVec<float> dlnw(idx_dim), dlnb(idx_dim), dq(q.size()), dqi(q_idx.size()), dwi(w_idx.size());
+    DevVec<uint16_t> dkc(n_kv * D), dvc(n_kv * D), dkic(n_kv * idx_dim);
+    DevVec<float> dscores(T * n_kv), dout_dense(T * n_heads * D), dout_sparse(T * n_heads * D);
+    DevVec<int32_t> dtopk(T * top_k);
+
+    dk.upload(k_all); dv.upload(v_all); dik.upload(ik_all);
+    dlnw.upload(ln_w); dlnb.upload(ln_b); dq.upload(q); dqi.upload(q_idx); dwi.upload(w_idx);
+
+    CHECK_TKN(tkn_kv_store_f16(dk.ptr, dv.ptr, dkc.ptr, dvc.ptr, 0, n_kv, n_kv_heads, D, stream));
+    CHECK_TKN(tkn_idx_store_f16(dik.ptr, dlnw.ptr, dlnb.ptr, 1e-6f, dkic.ptr, 0, n_kv, idx_dim, stream));
+    const float w_scale = 1.0f / std::sqrt(float(idx_heads * idx_dim));
+    CHECK_TKN(tkn_idx_scores(dqi.ptr, dkic.ptr, dwi.ptr, dscores.ptr, pos0, T, idx_heads, idx_dim, w_scale, stream));
+    CHECK_TKN(tkn_idx_topk(dscores.ptr, dtopk.ptr, pos0, T, n_kv, top_k, stream));
+    const float attn_scale = 1.0f / std::sqrt(float(D));
+    CHECK_TKN(tkn_mqa_attn(dq.ptr, dkc.ptr, dvc.ptr, nullptr, 0, dout_dense.ptr,
+                           pos0, T, n_heads, n_kv_heads, D, attn_scale, stream));
+    CHECK_TKN(tkn_mqa_attn(dq.ptr, dkc.ptr, dvc.ptr, dtopk.ptr, top_k, dout_sparse.ptr,
+                           pos0, T, n_heads, n_kv_heads, D, attn_scale, stream));
+    CHECK_HIP(hipStreamSynchronize(stream));
+
+    std::vector<uint16_t> kc_h(n_kv * D), vc_h(n_kv * D), kic_h(n_kv * idx_dim);
+    std::vector<float> sc_h(T * n_kv), out_d_h(T * n_heads * D), out_s_h(T * n_heads * D);
+    std::vector<int32_t> topk_h(T * top_k);
+    dkc.download(kc_h); dvc.download(vc_h); dkic.download(kic_h);
+    dscores.download(sc_h); dtopk.download(topk_h);
+    dout_dense.download(out_d_h); dout_sparse.download(out_s_h);
+
+    // Verify topk actually picks the top 2048 scores for each token t
+    for (int t = 0; t < T; ++t) {
+        int n_valid = pos0 + t + 1;
+        std::vector<float> sorted_sc(sc_h.begin() + t * n_kv, sc_h.begin() + t * n_kv + n_valid);
+        std::sort(sorted_sc.begin(), sorted_sc.end(), std::greater<float>());
+        float kth = sorted_sc[top_k - 1];
+        std::vector<int32_t> chosen(topk_h.begin() + t * top_k, topk_h.begin() + (t + 1) * top_k);
+        std::sort(chosen.begin(), chosen.end());
+        for (int j = 0; j < top_k; ++j) {
+            if (chosen[j] < 0 || chosen[j] >= n_valid) {
+                std::fprintf(stderr, "topk out of bounds: %d\n", chosen[j]);
+                std::exit(1);
+            }
+            if (j > 0 && chosen[j] == chosen[j - 1]) {
+                std::fprintf(stderr, "topk duplicate index: %d\n", chosen[j]);
+                std::exit(1);
+            }
+            if (sc_h[t * n_kv + chosen[j]] < kth) {
+                std::fprintf(stderr, "topk selected score %.6f < kth %.6f\n",
+                             sc_h[t * n_kv + chosen[j]], kth);
+                std::exit(1);
+            }
+        }
+    }
+
+    // Verify sparse attention output against CPU reference using the chosen topk indices
+    std::vector<float> ref_s(T * n_heads * D, 0.0f);
+    for (int t = 0; t < T; ++t) {
+        for (int h = 0; h < n_heads; ++h) {
+            double mmax = -1e30;
+            std::vector<double> logits(top_k);
+            for (int j = 0; j < top_k; ++j) {
+                int ik = topk_h[t * top_k + j];
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    dot += double(q[(t * n_heads + h) * D + d]) * double(f16_bits_to_f32(kc_h[ik * D + d]));
+                }
+                logits[j] = dot * attn_scale;
+                mmax = std::max(mmax, logits[j]);
+            }
+            double lsum = 0.0;
+            for (int j = 0; j < top_k; ++j) {
+                logits[j] = std::exp(logits[j] - mmax);
+                lsum += logits[j];
+            }
+            for (int d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (int j = 0; j < top_k; ++j) {
+                    int ik = topk_h[t * top_k + j];
+                    acc += logits[j] * double(f16_bits_to_f32(vc_h[ik * D + d]));
+                }
+                ref_s[(t * n_heads + h) * D + d] = float(acc / lsum);
+            }
+        }
+    }
+    const float md_s = max_abs_diff(out_s_h, ref_s);
+    std::printf("[PASS] mqa + dsa lightning indexer (n_kv=%d, top_k=%d): sparse max_abs_diff = %.2e\n",
+                n_kv, top_k, md_s);
+    if (md_s > 1e-4f) std::exit(1);
+}
+
+int main() {
+    if (tkn_abi_version() != TKN_ABI_VERSION) {
+        std::fprintf(stderr, "ABI version mismatch\n");
+        return 1;
+    }
+    hipStream_t stream = nullptr;
+    CHECK_HIP(hipStreamCreate(&stream));
+    void* blas = nullptr;
+    CHECK_TKN(tkn_blas_create(&blas));
+
+    std::mt19937 rng(42);
+    test_wide_residual_and_norms(rng, stream);
+    test_q8_linear_and_embed(rng, stream, blas);
+    test_mxfp4_and_router(rng, stream);
+    test_gdp_pipeline(rng, stream);
+    test_mqa_and_dsa(rng, stream);
+
+    CHECK_TKN(tkn_blas_destroy(blas));
+    CHECK_HIP(hipStreamDestroy(stream));
+    std::printf("ALL NEMOCHONK KERNEL PARITY TESTS PASSED\n");
+    return 0;
+}

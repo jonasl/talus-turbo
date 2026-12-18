@@ -1,0 +1,745 @@
+// Core NemoChonk HIP kernels: wide-residual HC, norms, clamped ReLU^2, embeddings,
+// dense linear (Q8_0/BF16/F32 wave32 matvec + hipBLAS FP16 GEMM), MoE router & combine.
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hipblas/hipblas.h>
+
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#include "talus_nemochonk_kernels.h"
+
+namespace {
+
+constexpr int WS = 32;
+
+inline int err(hipError_t e) { return static_cast<int>(e); }
+inline int last() { return static_cast<int>(hipGetLastError()); }
+inline hipStream_t S(void* s) { return reinterpret_cast<hipStream_t>(s); }
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, WS);
+    return v;
+}
+
+__device__ __forceinline__ float block_sum(float v, float* sh) {
+    const int lane = threadIdx.x & 31;
+    const int w = threadIdx.x >> 5;
+    const int nw = (blockDim.x + 31) >> 5;
+    v = warp_sum(v);
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    float r = (threadIdx.x < nw) ? sh[threadIdx.x] : 0.0f;
+    if (w == 0) r = warp_sum(r);
+    if (threadIdx.x == 0) sh[0] = r;
+    __syncthreads();
+    r = sh[0];
+    __syncthreads();
+    return r;
+}
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ float sigmoidf_(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+struct block_q8_0 {
+    __half d;
+    int8_t qs[32];
+};
+static_assert(sizeof(block_q8_0) == 34, "q8_0 size");
+
+// ---- Wide-Residual (HC) ----
+
+__global__ void k_hc_repeat(const float* __restrict__ x, float* __restrict__ streams,
+                            int T, int n_stream, int n_embd) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = T * n_embd;
+    if (idx >= total) return;
+    const int t = idx / n_embd;
+    const int i = idx - t * n_embd;
+    const float v = x[idx];
+    float* dst = streams + static_cast<size_t>(t) * n_stream * n_embd + i;
+    for (int s = 0; s < n_stream; ++s) {
+        dst[static_cast<size_t>(s) * n_embd] = v;
+    }
+}
+
+__global__ void k_hc_read_norm(const float* __restrict__ streams, const float* __restrict__ w_read,
+                               const float* __restrict__ norm_w, float* __restrict__ out,
+                               int n_stream, int n_embd, float eps) {
+    __shared__ float sh[32];
+    __shared__ float wr[8];
+    const int t = blockIdx.x;
+    if (threadIdx.x < n_stream) wr[threadIdx.x] = w_read[threadIdx.x];
+    __syncthreads();
+
+    const float* base = streams + static_cast<size_t>(t) * n_stream * n_embd;
+    float* y = out + static_cast<size_t>(t) * n_embd;
+
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s < n_stream; ++s) {
+            acc += wr[s] * base[static_cast<size_t>(s) * n_embd + i];
+        }
+        y[i] = acc;
+        ss += acc * acc;
+    }
+    const float inv = rsqrtf(block_sum(ss, sh) / static_cast<float>(n_embd) + eps);
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        y[i] = y[i] * inv * (norm_w ? norm_w[i] : 1.0f);
+    }
+}
+
+__global__ void k_hc_write(float* __restrict__ streams, const float* __restrict__ mix,
+                           const float* __restrict__ w_write, const float* __restrict__ update,
+                           int T, int n_stream, int n_embd) {
+    __shared__ float m_sh[64];
+    __shared__ float ww_sh[8];
+    if (threadIdx.x < n_stream * n_stream) m_sh[threadIdx.x] = mix[threadIdx.x];
+    if (threadIdx.x < n_stream) ww_sh[threadIdx.x] = w_write[threadIdx.x];
+    __syncthreads();
+
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = T * n_embd;
+    if (idx >= total) return;
+    const int t = idx / n_embd;
+    const int i = idx - t * n_embd;
+
+    float* base = streams + static_cast<size_t>(t) * n_stream * n_embd + i;
+    float cur[8];
+    for (int s = 0; s < n_stream; ++s) {
+        cur[s] = base[static_cast<size_t>(s) * n_embd];
+    }
+    const float u = update[idx];
+    for (int d = 0; d < n_stream; ++d) {
+        float acc = ww_sh[d] * u;
+        for (int s = 0; s < n_stream; ++s) {
+            acc += m_sh[d * n_stream + s] * cur[s];
+        }
+        base[static_cast<size_t>(d) * n_embd] = acc;
+    }
+}
+
+// ---- Generic norms / elementwise / embed / argmax ----
+
+__global__ void k_rms_norm(const float* __restrict__ x, const float* __restrict__ w,
+                           float* __restrict__ y, int cols, float eps) {
+    __shared__ float sh[32];
+    const int r = blockIdx.x;
+    const float* xr = x + static_cast<size_t>(r) * cols;
+    float* yr = y + static_cast<size_t>(r) * cols;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        const float v = xr[i];
+        ss += v * v;
+    }
+    const float inv = rsqrtf(block_sum(ss, sh) / static_cast<float>(cols) + eps);
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        yr[i] = xr[i] * inv * (w ? w[i] : 1.0f);
+    }
+}
+
+__global__ void k_layer_norm(const float* __restrict__ x, const float* __restrict__ w,
+                             const float* __restrict__ b, float* __restrict__ y,
+                             int cols, float eps) {
+    __shared__ float sh[32];
+    const int r = blockIdx.x;
+    const float* xr = x + static_cast<size_t>(r) * cols;
+    float* yr = y + static_cast<size_t>(r) * cols;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) sum += xr[i];
+    const float mean = block_sum(sum, sh) / static_cast<float>(cols);
+
+    float var = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        const float d = xr[i] - mean;
+        var += d * d;
+    }
+    const float inv = rsqrtf(block_sum(var, sh) / static_cast<float>(cols) + eps);
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        float v = (xr[i] - mean) * inv;
+        if (w) v *= w[i];
+        if (b) v += b[i];
+        yr[i] = v;
+    }
+}
+
+__global__ void k_relu_clamp_sqr(const float* __restrict__ x, float* __restrict__ y,
+                                 int n, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    if (limit > 0.0f) {
+        v = limit * tanhf(v / limit);
+    }
+    v = v > 0.0f ? v : 0.0f;
+    y[i] = v * v;
+}
+
+__global__ void k_add(float* __restrict__ y, const float* __restrict__ x, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += x[i];
+}
+
+__global__ void k_concat_norm2(const float* __restrict__ e, const float* __restrict__ enorm,
+                               const float* __restrict__ h, const float* __restrict__ hnorm,
+                               float* __restrict__ out, int cols, float eps) {
+    __shared__ float sh[32];
+    const int t = blockIdx.x;
+    const float* er = e + static_cast<size_t>(t) * cols;
+    const float* hr = h + static_cast<size_t>(t) * cols;
+    float* dst = out + static_cast<size_t>(t) * (2 * cols);
+
+    float sse = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) sse += er[i] * er[i];
+    const float inve = rsqrtf(block_sum(sse, sh) / static_cast<float>(cols) + eps);
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        dst[i] = er[i] * inve * (enorm ? enorm[i] : 1.0f);
+    }
+
+    float ssh = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) ssh += hr[i] * hr[i];
+    const float invh = rsqrtf(block_sum(ssh, sh) / static_cast<float>(cols) + eps);
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        dst[cols + i] = hr[i] * invh * (hnorm ? hnorm[i] : 1.0f);
+    }
+}
+
+__global__ void k_embed_q8_0(const block_q8_0* __restrict__ table, const int32_t* __restrict__ tok,
+                             float* __restrict__ out, int n_embd) {
+    const int t = blockIdx.x;
+    const int tid = tok[t];
+    const int nb = n_embd / 32;
+    const block_q8_0* row = table + static_cast<size_t>(tid) * nb;
+    float* dst = out + static_cast<size_t>(t) * n_embd;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        const int ib = i >> 5;
+        const int iq = i & 31;
+        dst[i] = __half2float(row[ib].d) * static_cast<float>(row[ib].qs[iq]);
+    }
+}
+
+__global__ void k_embed_bf16(const uint16_t* __restrict__ table, const int32_t* __restrict__ tok,
+                             float* __restrict__ out, int n_embd) {
+    const int t = blockIdx.x;
+    const int tid = tok[t];
+    const uint16_t* row = table + static_cast<size_t>(tid) * n_embd;
+    float* dst = out + static_cast<size_t>(t) * n_embd;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) dst[i] = bf16_to_f32(row[i]);
+}
+
+__global__ void k_embed_f16(const __half* __restrict__ table, const int32_t* __restrict__ tok,
+                            float* __restrict__ out, int n_embd) {
+    const int t = blockIdx.x;
+    const int tid = tok[t];
+    const __half* row = table + static_cast<size_t>(tid) * n_embd;
+    float* dst = out + static_cast<size_t>(t) * n_embd;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) dst[i] = __half2float(row[i]);
+}
+
+__global__ void k_embed_f32(const float* __restrict__ table, const int32_t* __restrict__ tok,
+                            float* __restrict__ out, int n_embd) {
+    const int t = blockIdx.x;
+    const int tid = tok[t];
+    const float* row = table + static_cast<size_t>(tid) * n_embd;
+    float* dst = out + static_cast<size_t>(t) * n_embd;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) dst[i] = row[i];
+}
+
+__global__ void k_argmax_rows(const float* __restrict__ x, int n, int ld, int32_t* __restrict__ out_idx) {
+    __shared__ float sh_v[32];
+    __shared__ int sh_i[32];
+    const int r = blockIdx.x;
+    const float* row = x + static_cast<size_t>(r) * ld;
+
+    float best_v = -FLT_MAX;
+    int best_i = 0;
+    bool have = false;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = row[i];
+        if (!isnan(v) && (!have || v > best_v || (v == best_v && i < best_i))) {
+            best_v = v;
+            best_i = i;
+            have = true;
+        }
+    }
+    if (!have) best_v = -INFINITY;
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor(best_v, o, WS);
+        const int oi = __shfl_xor(best_i, o, WS);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    const int lane = threadIdx.x & 31;
+    const int w = threadIdx.x >> 5;
+    const int nw = (blockDim.x + 31) >> 5;
+    if (lane == 0) {
+        sh_v[w] = best_v;
+        sh_i[w] = best_i;
+    }
+    __syncthreads();
+    if (w == 0) {
+        float bv = (lane < nw) ? sh_v[lane] : -INFINITY;
+        int bi = (lane < nw) ? sh_i[lane] : n;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(bv, o, WS);
+            const int oi = __shfl_xor(bi, o, WS);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) out_idx[r] = bi;
+    }
+}
+
+// ---- Dense linear (F32, Q8_0, BF16, F16) ----
+// Compile-time TN specialization keeps accumulators in VGPRs (zero scratch spills on gfx1151)
+// while reading every weight row ONCE across all TN tokens.
+
+template <int TN>
+__global__ void k_f32_matvec_t(const float* __restrict__ W, const float* __restrict__ x,
+                               float* __restrict__ y, int n_in, int n_out, int t0, int T) {
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + warp_in_block;
+    if (r >= n_out) return;
+    const float* wr = W + static_cast<size_t>(r) * n_in;
+
+    float acc[TN];
+#pragma unroll
+    for (int k = 0; k < TN; ++k) acc[k] = 0.0f;
+    for (int i = lane; i < n_in; i += 32) {
+        const float wv = wr[i];
+#pragma unroll
+        for (int k = 0; k < TN; ++k) {
+            if (t0 + k < T) {
+                acc[k] = fmaf(wv, x[static_cast<size_t>(t0 + k) * n_in + i], acc[k]);
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < TN; ++k) {
+        if (t0 + k < T) {
+            float v = warp_sum(acc[k]);
+            if (lane == 0) y[static_cast<size_t>(t0 + k) * n_out + r] = v;
+        }
+    }
+}
+
+template <int TN>
+__global__ void k_q8_0_matvec_t(const block_q8_0* __restrict__ W, const float* __restrict__ x,
+                                float* __restrict__ y, int n_in, int n_out, int t0, int T) {
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + warp_in_block;
+    if (r >= n_out) return;
+    const int nb = n_in / 32;
+    const block_q8_0* row = W + static_cast<size_t>(r) * nb;
+
+    float acc[TN];
+#pragma unroll
+    for (int k = 0; k < TN; ++k) acc[k] = 0.0f;
+    for (int ib = lane; ib < nb; ib += 32) {
+        const float d = __half2float(row[ib].d);
+        const int8_t* qs = row[ib].qs;
+        float bsum[TN];
+#pragma unroll
+        for (int k = 0; k < TN; ++k) bsum[k] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const float qf = static_cast<float>(qs[j]);
+            const int col = ib * 32 + j;
+#pragma unroll
+            for (int k = 0; k < TN; ++k) {
+                if (t0 + k < T) {
+                    bsum[k] = fmaf(qf, x[static_cast<size_t>(t0 + k) * n_in + col], bsum[k]);
+                }
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < TN; ++k) {
+            if (t0 + k < T) acc[k] = fmaf(d, bsum[k], acc[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < TN; ++k) {
+        if (t0 + k < T) {
+            float v = warp_sum(acc[k]);
+            if (lane == 0) y[static_cast<size_t>(t0 + k) * n_out + r] = v;
+        }
+    }
+}
+
+template <int TN>
+__global__ void k_bf16_matvec_t(const uint16_t* __restrict__ W, const float* __restrict__ x,
+                                float* __restrict__ y, int n_in, int n_out, int t0, int T) {
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + warp_in_block;
+    if (r >= n_out) return;
+    const uint16_t* wr = W + static_cast<size_t>(r) * n_in;
+
+    float acc[TN];
+#pragma unroll
+    for (int k = 0; k < TN; ++k) acc[k] = 0.0f;
+    for (int i = lane; i < n_in; i += 32) {
+        const float wv = bf16_to_f32(wr[i]);
+#pragma unroll
+        for (int k = 0; k < TN; ++k) {
+            if (t0 + k < T) {
+                acc[k] = fmaf(wv, x[static_cast<size_t>(t0 + k) * n_in + i], acc[k]);
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < TN; ++k) {
+        if (t0 + k < T) {
+            float v = warp_sum(acc[k]);
+            if (lane == 0) y[static_cast<size_t>(t0 + k) * n_out + r] = v;
+        }
+    }
+}
+
+template <int TN>
+__global__ void k_f16_matvec_t(const __half* __restrict__ W, const float* __restrict__ x,
+                               float* __restrict__ y, int n_in, int n_out, int t0, int T) {
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + warp_in_block;
+    if (r >= n_out) return;
+    const __half* wr = W + static_cast<size_t>(r) * n_in;
+
+    float acc[TN];
+#pragma unroll
+    for (int k = 0; k < TN; ++k) acc[k] = 0.0f;
+    for (int i = lane; i < n_in; i += 32) {
+        const float wv = __half2float(wr[i]);
+#pragma unroll
+        for (int k = 0; k < TN; ++k) {
+            if (t0 + k < T) {
+                acc[k] = fmaf(wv, x[static_cast<size_t>(t0 + k) * n_in + i], acc[k]);
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < TN; ++k) {
+        if (t0 + k < T) {
+            float v = warp_sum(acc[k]);
+            if (lane == 0) y[static_cast<size_t>(t0 + k) * n_out + r] = v;
+        }
+    }
+}
+
+#define LAUNCH_MATVEC(KERNEL, W, X, Y, NIN, NOUT, T, STREAM) do {              \
+    const int _blocks = ((NOUT) + 3) / 4;                                       \
+    int _t0 = 0;                                                                \
+    while (_t0 < (T)) {                                                         \
+        const int _rem = (T) - _t0;                                             \
+        if (_rem >= 8) {                                                        \
+            KERNEL<8><<<_blocks, 128, 0, (STREAM)>>>((W), (X), (Y), (NIN), (NOUT), _t0, (T)); \
+            _t0 += 8;                                                           \
+        } else if (_rem >= 4) {                                                 \
+            KERNEL<4><<<_blocks, 128, 0, (STREAM)>>>((W), (X), (Y), (NIN), (NOUT), _t0, (T)); \
+            _t0 += 4;                                                           \
+        } else if (_rem == 3) {                                                 \
+            KERNEL<3><<<_blocks, 128, 0, (STREAM)>>>((W), (X), (Y), (NIN), (NOUT), _t0, (T)); \
+            _t0 += 3;                                                           \
+        } else if (_rem == 2) {                                                 \
+            KERNEL<2><<<_blocks, 128, 0, (STREAM)>>>((W), (X), (Y), (NIN), (NOUT), _t0, (T)); \
+            _t0 += 2;                                                           \
+        } else {                                                                \
+            KERNEL<1><<<_blocks, 128, 0, (STREAM)>>>((W), (X), (Y), (NIN), (NOUT), _t0, (T)); \
+            _t0 += 1;                                                           \
+        }                                                                       \
+    }                                                                           \
+} while (0)
+
+__global__ void k_dequant_q8_0_to_f16(const block_q8_0* __restrict__ src, __half* __restrict__ dst,
+                                      int64_t total_elems) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total_elems) return;
+    const int64_t ib = i >> 5;
+    const int iq = static_cast<int>(i & 31);
+    dst[i] = __float2half(__half2float(src[ib].d) * static_cast<float>(src[ib].qs[iq]));
+}
+
+__global__ void k_cast_bf16_to_f16(const uint16_t* __restrict__ src, __half* __restrict__ dst,
+                                   int64_t total_elems) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < total_elems) dst[i] = __float2half(bf16_to_f32(src[i]));
+}
+
+__global__ void k_cast_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst,
+                                  int64_t total_elems) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < total_elems) dst[i] = __float2half(src[i]);
+}
+
+// ---- MoE router & combine ----
+
+__global__ void k_router(const float* __restrict__ logits, const float* __restrict__ bias,
+                         int32_t* __restrict__ ids, float* __restrict__ weights,
+                         int n_exp, int k, float scale, int norm_w, int bias_on_logits) {
+    extern __shared__ float smem[];
+    float* sel_sh = smem;            // [n_exp]
+    float* prob_sh = smem + n_exp;   // [n_exp]
+    const int t = blockIdx.x;
+    const float* row = logits + static_cast<size_t>(t) * n_exp;
+
+    for (int e = threadIdx.x; e < n_exp; e += blockDim.x) {
+        const float l = row[e];
+        const float p = sigmoidf_(l);
+        prob_sh[e] = p;
+        const float b = bias ? bias[e] : 0.0f;
+        sel_sh[e] = (bias_on_logits ? l : p) + b;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        int32_t* out_ids = ids + static_cast<size_t>(t) * k;
+        float* out_w = weights + static_cast<size_t>(t) * k;
+        float wsum = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            int best_e = 0;
+            float best_s = -FLT_MAX;
+            for (int e = 0; e < n_exp; ++e) {
+                const float s = sel_sh[e];
+                if (s > best_s) {
+                    best_s = s;
+                    best_e = e;
+                }
+            }
+            sel_sh[best_e] = -FLT_MAX;
+            out_ids[j] = best_e;
+            const float w = prob_sh[best_e];
+            out_w[j] = w;
+            wsum += w;
+        }
+        const float denom = norm_w ? fmaxf(wsum, 6.103515625e-5f) : 1.0f;
+        const float mult = scale / denom;
+        for (int j = 0; j < k; ++j) {
+            out_w[j] *= mult;
+        }
+    }
+}
+
+__global__ void k_moe_combine(const float* __restrict__ expert_out, const float* __restrict__ weights,
+                              float* __restrict__ out, int T, int k, int dim) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = T * dim;
+    if (idx >= total) return;
+    const int t = idx / dim;
+    const int i = idx - t * dim;
+    const float* wt = weights + static_cast<size_t>(t) * k;
+    const float* base = expert_out + static_cast<size_t>(t) * k * dim + i;
+    float acc = 0.0f;
+    for (int j = 0; j < k; ++j) {
+        acc = fmaf(wt[j], base[static_cast<size_t>(j) * dim], acc);
+    }
+    out[idx] = acc;
+}
+
+}  // namespace
+
+extern "C" {
+
+int tkn_abi_version(void) { return TKN_ABI_VERSION; }
+
+int tkn_blas_create(void** out_handle) {
+    if (!out_handle) return static_cast<int>(hipErrorInvalidValue);
+    hipblasHandle_t h = nullptr;
+    hipblasStatus_t st = hipblasCreate(&h);
+    if (st != HIPBLAS_STATUS_SUCCESS) return static_cast<int>(hipErrorUnknown);
+    *out_handle = reinterpret_cast<void*>(h);
+    return 0;
+}
+
+int tkn_blas_destroy(void* handle) {
+    if (!handle) return 0;
+    hipblasStatus_t st = hipblasDestroy(reinterpret_cast<hipblasHandle_t>(handle));
+    return st == HIPBLAS_STATUS_SUCCESS ? 0 : static_cast<int>(hipErrorUnknown);
+}
+
+int tkn_hc_repeat(const float* x, float* streams, int T, int n_stream, int n_embd, void* stream) {
+    if (T <= 0 || n_stream <= 0 || n_embd <= 0) return 0;
+    const int total = T * n_embd;
+    k_hc_repeat<<<(total + 255) / 256, 256, 0, S(stream)>>>(x, streams, T, n_stream, n_embd);
+    return last();
+}
+
+int tkn_hc_read_norm(const float* streams, const float* w_read, const float* norm_w,
+                     float* out, int T, int n_stream, int n_embd, float eps, void* stream) {
+    if (T <= 0 || n_stream <= 0 || n_stream > 8 || n_embd <= 0) return static_cast<int>(hipErrorInvalidValue);
+    k_hc_read_norm<<<T, 256, 0, S(stream)>>>(streams, w_read, norm_w, out, n_stream, n_embd, eps);
+    return last();
+}
+
+int tkn_hc_write(float* streams, const float* mix, const float* w_write, const float* update,
+                 int T, int n_stream, int n_embd, void* stream) {
+    if (T <= 0 || n_stream <= 0 || n_stream > 8 || n_embd <= 0) return static_cast<int>(hipErrorInvalidValue);
+    const int total = T * n_embd;
+    k_hc_write<<<(total + 255) / 256, 256, 0, S(stream)>>>(streams, mix, w_write, update, T, n_stream, n_embd);
+    return last();
+}
+
+int tkn_rms_norm(const float* x, const float* w, float* y, int rows, int cols, float eps, void* stream) {
+    if (rows <= 0 || cols <= 0) return 0;
+    k_rms_norm<<<rows, 256, 0, S(stream)>>>(x, w, y, cols, eps);
+    return last();
+}
+
+int tkn_layer_norm(const float* x, const float* w, const float* b, float* y,
+                   int rows, int cols, float eps, void* stream) {
+    if (rows <= 0 || cols <= 0) return 0;
+    k_layer_norm<<<rows, 256, 0, S(stream)>>>(x, w, b, y, cols, eps);
+    return last();
+}
+
+int tkn_relu_clamp_sqr(const float* x, float* y, int n, float limit, void* stream) {
+    if (n <= 0) return 0;
+    k_relu_clamp_sqr<<<(n + 255) / 256, 256, 0, S(stream)>>>(x, y, n, limit);
+    return last();
+}
+
+int tkn_add(float* y, const float* x, int n, void* stream) {
+    if (n <= 0) return 0;
+    k_add<<<(n + 255) / 256, 256, 0, S(stream)>>>(y, x, n);
+    return last();
+}
+
+int tkn_concat_norm2(const float* e, const float* enorm, const float* h, const float* hnorm,
+                     float* out, int T, int cols, float eps, void* stream) {
+    if (T <= 0 || cols <= 0) return 0;
+    k_concat_norm2<<<T, 256, 0, S(stream)>>>(e, enorm, h, hnorm, out, cols, eps);
+    return last();
+}
+
+int tkn_embed(int qtype, const void* table, const int32_t* tok, float* out,
+              int T, int n_embd, void* stream) {
+    if (T <= 0 || n_embd <= 0) return 0;
+    switch (qtype) {
+        case TKN_QTYPE_Q8_0:
+            k_embed_q8_0<<<T, 256, 0, S(stream)>>>(static_cast<const block_q8_0*>(table), tok, out, n_embd);
+            return last();
+        case TKN_QTYPE_BF16:
+            k_embed_bf16<<<T, 256, 0, S(stream)>>>(static_cast<const uint16_t*>(table), tok, out, n_embd);
+            return last();
+        case TKN_QTYPE_F16:
+            k_embed_f16<<<T, 256, 0, S(stream)>>>(static_cast<const __half*>(table), tok, out, n_embd);
+            return last();
+        case TKN_QTYPE_F32:
+            k_embed_f32<<<T, 256, 0, S(stream)>>>(static_cast<const float*>(table), tok, out, n_embd);
+            return last();
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+}
+
+int tkn_argmax_rows(const float* x, int n, int rows, int ld, int32_t* out_idx, void* stream) {
+    if (rows <= 0 || n <= 0) return 0;
+    k_argmax_rows<<<rows, 256, 0, S(stream)>>>(x, n, ld, out_idx);
+    return last();
+}
+
+int tkn_f32_matvec(const float* W, const float* x, float* y, int n_in, int n_out, int T, void* stream) {
+    if (T <= 0 || n_in <= 0 || n_out <= 0) return 0;
+    LAUNCH_MATVEC(k_f32_matvec_t, W, x, y, n_in, n_out, T, S(stream));
+    return last();
+}
+
+int tkn_linear(void* blas_handle, int qtype, const void* W, const float* x, float* y,
+               int n_in, int n_out, int T, void* scratch_f16, void* stream) {
+    if (T <= 0 || n_in <= 0 || n_out <= 0) return 0;
+
+    if (T > 8 && blas_handle != nullptr && scratch_f16 != nullptr &&
+        (qtype == TKN_QTYPE_Q8_0 || qtype == TKN_QTYPE_BF16 || qtype == TKN_QTYPE_F32 || qtype == TKN_QTYPE_F16)) {
+        const int64_t w_elems = static_cast<int64_t>(n_out) * n_in;
+        const int64_t x_elems = static_cast<int64_t>(T) * n_in;
+        __half* w_f16 = static_cast<__half*>(scratch_f16);
+        __half* x_f16 = w_f16 + w_elems;
+
+        const void* w_ptr = w_f16;
+        if (qtype == TKN_QTYPE_Q8_0) {
+            k_dequant_q8_0_to_f16<<<(w_elems + 255) / 256, 256, 0, S(stream)>>>(
+                static_cast<const block_q8_0*>(W), w_f16, w_elems);
+        } else if (qtype == TKN_QTYPE_BF16) {
+            k_cast_bf16_to_f16<<<(w_elems + 255) / 256, 256, 0, S(stream)>>>(
+                static_cast<const uint16_t*>(W), w_f16, w_elems);
+        } else if (qtype == TKN_QTYPE_F32) {
+            k_cast_f32_to_f16<<<(w_elems + 255) / 256, 256, 0, S(stream)>>>(
+                static_cast<const float*>(W), w_f16, w_elems);
+        } else {
+            w_ptr = W;
+            x_f16 = w_f16;
+        }
+        k_cast_f32_to_f16<<<(x_elems + 255) / 256, 256, 0, S(stream)>>>(x, x_f16, x_elems);
+        const int rc = last();
+        if (rc != 0) return rc;
+
+        auto h = reinterpret_cast<hipblasHandle_t>(blas_handle);
+        hipblasSetStream(h, S(stream));
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        hipblasStatus_t st = hipblasGemmEx(
+            h, HIPBLAS_OP_T, HIPBLAS_OP_N,
+            n_out, T, n_in,
+            &alpha,
+            w_ptr, HIP_R_16F, n_in,
+            x_f16, HIP_R_16F, n_in,
+            &beta,
+            y, HIP_R_32F, n_out,
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+        return st == HIPBLAS_STATUS_SUCCESS ? 0 : static_cast<int>(hipErrorUnknown);
+    }
+
+    switch (qtype) {
+        case TKN_QTYPE_Q8_0:
+            LAUNCH_MATVEC(k_q8_0_matvec_t, static_cast<const block_q8_0*>(W), x, y, n_in, n_out, T, S(stream));
+            return last();
+        case TKN_QTYPE_BF16:
+            LAUNCH_MATVEC(k_bf16_matvec_t, static_cast<const uint16_t*>(W), x, y, n_in, n_out, T, S(stream));
+            return last();
+        case TKN_QTYPE_F16:
+            LAUNCH_MATVEC(k_f16_matvec_t, static_cast<const __half*>(W), x, y, n_in, n_out, T, S(stream));
+            return last();
+        case TKN_QTYPE_F32:
+            LAUNCH_MATVEC(k_f32_matvec_t, static_cast<const float*>(W), x, y, n_in, n_out, T, S(stream));
+            return last();
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+}
+
+int tkn_router(const float* logits, const float* bias, int32_t* ids, float* weights,
+               int T, int n_exp, int k, float scale, int norm_w, int bias_on_logits, void* stream) {
+    if (T <= 0 || n_exp <= 0 || k <= 0 || k > n_exp) return static_cast<int>(hipErrorInvalidValue);
+    const size_t smem = static_cast<size_t>(n_exp) * 2 * sizeof(float);
+    k_router<<<T, 256, smem, S(stream)>>>(logits, bias, ids, weights, n_exp, k, scale, norm_w, bias_on_logits);
+    return last();
+}
+
+int tkn_moe_combine(const float* expert_out, const float* weights, float* out,
+                    int T, int k, int dim, void* stream) {
+    if (T <= 0 || k <= 0 || dim <= 0) return 0;
+    const int total = T * dim;
+    k_moe_combine<<<(total + 255) / 256, 256, 0, S(stream)>>>(expert_out, weights, out, T, k, dim);
+    return last();
+}
+
+}  // extern "C"

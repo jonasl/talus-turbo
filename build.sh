@@ -82,6 +82,17 @@ if [ -f "$BUILD/CMakeCache.txt" ]; then
   fi
 fi
 GEO_FLAG=""
+if [ "${STRATA_GEOMETRY:-}" = "nemochonk" ]; then
+  cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DTALUS_BUILD_NEMOCHONK=ON \
+    -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DGPU_TARGETS=gfx1151 -DAMDGPU_TARGETS=gfx1151 \
+    -DCMAKE_HIP_COMPILER=$CXX_HIP -DCMAKE_HIP_COMPILER_ROCM_ROOT=$SDK \
+    "-DCMAKE_PREFIX_PATH=$SDK;$SDK/lib/rocm_sysdeps;$SDK/lib/llvm" \
+    "-DCMAKE_HIP_FLAGS=$HIPFLAGS" ${CMAKE_EXTRA:-}
+  cmake --build "$BUILD" --target ${TARGETS:-talus_kernels_nemochonk nemochonk_kernels_test} \
+    -j ${JOBS:-12} 2>&1 | { grep -v "^\[" || [ $? -eq 1 ]; }
+  exit 0
+fi
 if [ -n "${STRATA_GEOMETRY:-}" ] && [ "$STRATA_GEOMETRY" != "flash_next" ]; then
   GEO_FLAG="-DSTRATA_GEOMETRY=$STRATA_GEOMETRY"
 fi

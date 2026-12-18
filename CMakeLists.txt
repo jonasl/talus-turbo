@@ -25,6 +25,36 @@ if(STRATA_ENABLE_SYCL)
   add_subdirectory(sycl)
   return()
 endif()
+# Standalone NemoChonk (Mistral 5 Nano/Flash) HIP kernel library: build-nemochonk/libtalus_kernels_nemochonk.so
+option(TALUS_BUILD_NEMOCHONK "Build standalone NemoChonk HIP kernel library (libtalus_kernels_nemochonk.so)" OFF)
+if(TALUS_BUILD_NEMOCHONK)
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+  endif()
+  enable_language(HIP)
+  find_package(hip REQUIRED)
+  find_package(hipblas REQUIRED)
+  set(_nemochonk_sources
+    src/nemochonk/nemochonk_kernels.cu
+    src/nemochonk/nemochonk_mxfp4.cu
+    src/nemochonk/nemochonk_gdp.cu
+    src/nemochonk/nemochonk_attn.cu
+  )
+  set_source_files_properties(${_nemochonk_sources} PROPERTIES LANGUAGE HIP)
+  add_library(talus_kernels_nemochonk SHARED ${_nemochonk_sources})
+  target_include_directories(talus_kernels_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(talus_kernels_nemochonk PUBLIC hip::host roc::hipblas)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/nemochonk_kernels_test.cpp")
+    add_executable(nemochonk_kernels_test tests/hip/nemochonk_kernels_test.cpp)
+    set_source_files_properties(tests/hip/nemochonk_kernels_test.cpp PROPERTIES LANGUAGE HIP)
+    target_include_directories(nemochonk_kernels_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(nemochonk_kernels_test PRIVATE talus_kernels_nemochonk hip::host)
+    set_target_properties(nemochonk_kernels_test PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+  endif()
+  return()
+endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}" TALUS_VERSION="${TALUS_VERSION}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line

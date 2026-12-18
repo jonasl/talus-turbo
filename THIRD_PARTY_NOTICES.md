@@ -36,7 +36,7 @@ SOFTWARE.
 
 ## 2. ggml and llama.cpp
 
-Kernel and host components (including `third_party/ggml/ggml-common.h` at commit `3cf03257f219afbe7334045ff7c6a06ac68c627d` recorded in `third_party/ggml/VERSION.txt`, `src/prefill/fattn-mma-f16-f32acc.cuh`, `src/prefill/fattn-common.cuh`, `src/prefill/fattn-mma.cuh`, `src/prefill/fattn-cp-async.cuh`, `src/kernels/cuda/talus_iq_split.cuh`, `src/kernels/cuda/ggml_cuda_host.cu`, `src/kernels/cuda/mimo_kernels.cu`, `bench/editsrc/{sampling.cpp,speculative.cpp,llama-batch.cpp}`, MMQ kernels, FlashAttention, IQ quantization tables, `kv_q4`/router code, and ported ngram-mod, draft-vocab `.bin` format, DFlash, and block-sparse designs) are derived from [ggml](https://github.com/ggml-org/ggml) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
+Kernel and host components (including `third_party/ggml/ggml-common.h` at commit `3cf03257f219afbe7334045ff7c6a06ac68c627d` recorded in `third_party/ggml/VERSION.txt`, `src/prefill/fattn-mma-f16-f32acc.cuh`, `src/prefill/fattn-common.cuh`, `src/prefill/fattn-mma.cuh`, `src/prefill/fattn-cp-async.cuh`, `src/kernels/cuda/talus_iq_split.cuh`, `src/kernels/cuda/ggml_cuda_host.cu`, `src/kernels/cuda/mimo_kernels.cu`, `bench/editsrc/{sampling.cpp,speculative.cpp,llama-batch.cpp}`, MMQ kernels, FlashAttention, IQ quantization tables, `kv_q4`/router code, ported ngram-mod, draft-vocab `.bin` format, DFlash, block-sparse designs, and NemoChonk architecture/MXFP4/GDP/DSA reference semantics informed by PRs #35025, #35028, and #35052) are derived from [ggml](https://github.com/ggml-org/ggml) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 ```text
 MIT License
