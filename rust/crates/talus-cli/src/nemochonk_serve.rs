@@ -2119,8 +2119,23 @@ fn serve_batched(
                         let (pick_s, is_fast_admit) = if let Some(s) = fast_pf_slot {
                             (s, true)
                         } else {
-                            let s = pf_actives[pf_rr % pf_actives.len()];
-                            pf_rr = pf_rr.wrapping_add(1);
+                            // Shortest-Remaining-Tokens-First (SJF, tie-break oldest t_pp) so
+                            // queued batch prefills (e.g. vision batch x4) finish one by one and
+                            // join active decode promptly instead of stalling all slots in round-robin.
+                            let _ = &mut pf_rr;
+                            let s = pf_actives
+                                .iter()
+                                .copied()
+                                .min_by_key(|&s| {
+                                    let pf = prefills[s].as_ref().unwrap();
+                                    let rem = pf
+                                        .prompt_ids
+                                        .len()
+                                        .saturating_sub(pf.reuse)
+                                        .saturating_sub(pf.tail_off);
+                                    (rem, pf.t_pp)
+                                })
+                                .unwrap();
                             (s, false)
                         };
                         let mut pf = prefills[pick_s].take().unwrap();
@@ -2134,17 +2149,21 @@ fn serve_batched(
                                 .map(|()| true)
                                 .map_err(|e| e.to_string())
                         } else {
-                            let eff_chunk = if actives.is_empty() {
+                            let rem_now = tail_len.saturating_sub(pf.tail_off);
+                            // Avoid splitting single-image / medium prompts (<= 1536 tok) into two
+                            // chunks with a decode-debt pause in between; only cap to 1024 when
+                            // genuinely long prompts (> 1536 tok) interleave with active decoders.
+                            let eff_chunk = if actives.is_empty() || rem_now <= chunk.min(1536) {
                                 chunk
                             } else {
                                 chunk.min(1024)
                             };
-                            let mut step_n = (tail_len - pf.tail_off).min(eff_chunk);
-                            // If a long prompt ends with `[/INST][THINK][/THINK]` ([4, 34, 35],
-                            // `enable_thinking=false`), stop right at `[/INST]` (tail_len - 2)
-                            // to snapshot for multi-turn warm cache hits (`c_warm`), then admit the
-                            // remaining 2 tokens immediately via `fast_pf_slot`.
-                            let pre_think_split = if tail_len >= 512
+                            let mut step_n = rem_now.min(eff_chunk);
+                            // If a long prompt (>= 2048 tok) ends with `[/INST][THINK][/THINK]`
+                            // ([4, 34, 35], `enable_thinking=false`), stop right at `[/INST]`
+                            // (tail_len - 2) to snapshot for multi-turn warm cache hits (`c_warm`),
+                            // then admit the remaining 2 tokens immediately via `fast_pf_slot`.
+                            let pre_think_split = if tail_len >= 2048
                                 && plen >= 3
                                 && pf.prompt_ids[plen - 3] == 4
                                 && pf.prompt_ids[plen - 2] == 34
@@ -2218,9 +2237,17 @@ fn serve_batched(
                         let chunk_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
                         if !is_fast_admit && !actives.is_empty() && decode_share > 0.0 {
                             let ratio = (decode_share / (1.0 - decode_share).max(0.01)).min(10.0);
-                            // Cap decode_debt_ms so waiting batch prefills (e.g. vision x4) join
-                            // active decode promptly instead of stalling while early slots drain.
-                            decode_debt_ms = (chunk_ms * ratio).clamp(1.0, 450.0);
+                            // Cap decode_debt_ms tightly when more slots are waiting to join a small
+                            // active batch (e.g. vision batch x4) so all slots reach B=4 decode
+                            // together instead of letting slot 0 finish solo while others wait.
+                            let more_waiting =
+                                pf_actives.len() > 1 || has_vision || matches!(step_res, Ok(false));
+                            let debt_cap = if more_waiting && actives.len() < 4 {
+                                150.0
+                            } else {
+                                450.0
+                            };
+                            decode_debt_ms = (chunk_ms * ratio).clamp(1.0, debt_cap);
                         }
                         last_active[pick_s] = Instant::now();
 
