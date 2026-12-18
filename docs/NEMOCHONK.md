@@ -31,18 +31,20 @@ experts, an external 1-layer MoE Multi-Token Prediction (MTP) drafter, and a
 The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
 
 - **Shared kernel library**: Built standalone as
-  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v11, declared in
+  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v12, declared in
   `include/talus_nemochonk_kernels.h`) via
   `BUILD=build-nemochonk STRATA_GEOMETRY=nemochonk BUILD_Q4LITE=0 ./build.sh`
   and dynamically loaded (`dlopen`/`dlsym`) by `talus-model::nemochonk::ffi`.
 - **Kernel sources (`src/nemochonk/`)**:
   - `nemochonk_kernels.cu`: Wide-Residual HC fusions (`tkn_hc_read_norm_q8`,
     `tkn_hc_write_read_norm_q8`), `Q8_0`/`Q4_0`/`Q5_0`/`Q6_0` Wave32 `sudot4`
-    decode/verify, `hipBLASLt` BF16 prefill (`T >= 64`) with shared `cur_bf16`
-    activations (`tkn_dequant_q8_1_to_bf16`, `tkn_linear_bf16_x`), on-the-fly
-    GPU requantizer (`tkn_requant_q8_0`), sigmoid router, fused MoE combine +
-    RMSNorm + `Q8_1`, and 2-stage split-16 GPU top-128 logits extraction
-    (`tkn_topk_logits_rows`).
+    decode/verify (including single-pass `TN = 16` `LAUNCH_MATVEC` and
+    `k_q8_0_q8_1_wmma` gated to `T >= 32` for cold-DRAM bandwidth across
+    `T = 8..16` verify and batch windows), `hipBLASLt` BF16 prefill (`T >= 64`)
+    with shared `cur_bf16` activations (`tkn_dequant_q8_1_to_bf16`,
+    `tkn_linear_bf16_x`), on-the-fly GPU requantizer (`tkn_requant_q8_0`),
+    sigmoid router, fused MoE combine + RMSNorm + `Q8_1`, and 2-stage split-16
+    GPU top-128 logits extraction (`tkn_topk_logits_rows`).
   - `nemochonk_mxfp4.cu`: Routed `MXFP4` grouped expert kernels — `sudot4`
     decode/verify (`tkn_mxfp4_up_relu2_q8`, `tkn_mxfp4_ids_matvec_q8`),
     `moe_w16`-style 32-token Wave32 BF16 WMMA prefill (`T >= 32`), and
@@ -50,19 +52,27 @@ The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
     `up` at `16 KiB` LDS / `down` at `26.2 KiB` LDS so `chunk = 2048` reads
     expert weights once).
   - `nemochonk_gdp.cu`: Causal depthwise `conv1d + SiLU`, register-resident
-    `128x64` GDP decode/batch/snapshot kernels, fused Mamba2 gate + RMSNorm +
-    `Q8_1`, and Chunked WY + Wave32 FP16 WMMA GDP prefill (`T >= 32`, with
-    coalesced `float4`/`float2` loads and LDS-staged `uint4` stores in
+    `128x64` GDP decode/batch/snapshot kernels (plus slot-independent `_view`
+    variants reading `tkn_slot_view_t` device pointers), fused Mamba2 gate +
+    RMSNorm + `Q8_1`, and Chunked WY + Wave32 FP16 WMMA GDP prefill (`T >= 32`,
+    with coalesced `float4`/`float2` loads and LDS-staged `uint4` stores in
     `k_gdp_wy_prep`).
-  - `nemochonk_attn.cu`: FP16 KV/indexer store (direct and graph-safe `pos_d`),
-    Split-K FlashDecoding (`T <= 16`) for both dense and sparse DSA `pos_d`
-    HIP graphs (`tkn_idx_scores_posd`, `tkn_idx_topk_posd`,
-    `tkn_mqa_attn_sparse_posd`), Wave32 FP16 WMMA NoPE MQA FlashAttention for
-    both dense causal and sparse DSA prefill (`T >= 16`), tiled FP16 WMMA DSA
-    Lightning Indexer scoring (`k_idx_scores_wmma`), and 4-pass LDS radix
-    top-K selection (`k_idx_topk`).
-  - `nemochonk_vision.cu`: Native Pixtral 30-layer ViT encoder running on BF16
-    `hipBLASLt` with in-process image decoding and resizing.
+  - `nemochonk_attn.cu`: FP16 KV/indexer store (direct, graph-safe `pos_d`,
+    and slot-independent `_view` variants via `tkn_slot_view_t`), Split-K
+    FlashDecoding (`T <= 16`) for both dense and sparse DSA HIP graphs
+    (`tkn_idx_scores_view`, `tkn_idx_topk_view`, `tkn_mqa_attn_dense_view`,
+    `tkn_mqa_attn_sparse_view` plus `pos_d` variants), Wave32 FP16 WMMA NoPE MQA
+    FlashAttention for both dense causal and sparse DSA prefill (`T >= 16`),
+    tiled FP16 WMMA DSA Lightning Indexer scoring (`k_idx_scores_wmma`), and
+    4-pass LDS radix top-K selection (`k_idx_topk`).
+  - `nemochonk_vision.cu`: Native Pixtral 30-layer ViT encoder running on a
+    dedicated BF16 `hipBLASLt` runner (`runner_vision()`) and low-priority
+    non-blocking HIP stream with persistent `PixtralScratch` (zero per-image
+    `hipMalloc`/`hipFree`), BF16-native zero-roundtrip kernels
+    (`k_vit_rms_norm_bf16`, `k_pixtral_rope_2d_bf16_to_hnd`,
+    `k_nhd_bf16_to_hnd_bf16`, `k_swiglu_bf16`, `k_add_bf16_to_f32`), optional
+    load-time `BF16 -> Q8_0` ViT requantization (`TALUS_VISION_Q8=1`), and
+    in-process image decoding and resizing.
   - `nemochonk_npu.cu`: XDNA 2 (`aie2p`) hybrid prefill bridge reusing
     `src/npu/npu_gemm.cpp` (`dlopen` on `libxrt_coreutil.so.2`, zero build-time
     XRT dependency) and `src/npu/npu_stage.cu`.
@@ -70,8 +80,9 @@ The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
   - Auto-dispatches from `general.architecture == "nemochonk"` in `talus-cli`.
   - Owns weight loading (`weights.rs`), dynamic load-time GPU trunk/MTP
     requantization, MTP loader (`mtp.rs`), Pixtral LRU row cache (`vision.rs`),
-    multi-slot sessions, HIP graph cache, prefix/parked caches, and the full
-    stdio serve protocol (`nemochonk_serve.rs`).
+    multi-slot sessions, slot-independent HIP graph cache, prefix/parked
+    caches, background `VisionWorker` thread, and the full stdio serve protocol
+    (`nemochonk_serve.rs`).
 
 ## 3. GPU & NPU Optimizations
 
@@ -152,14 +163,18 @@ disk:
 
 ### 3.3 Decode, Speculative Execution & Serving
 
-- **HIP Graph Capture (`B = 1..8`, Dense & Sparse DSA)**: Captures solo `T = 1`,
-  verify windows `W = 2..16` (all widths pre-warmed at boot), batched decode
-  `B = 2..8`, and single-step MTP drafting (including `argmax`/`argmax_prob`)
-  into `graph_cache` across both dense (`pos < 2048`) and sparse DSA
-  (`pos >= 2048`, keyed by `sparse_mask`) regimes using indirect
-  device-resident `pos_d` KV/indexer/attention kernels, realloc-free pre-sized
-  scratch (`chunk <= 4096`), and event-synchronized `sh_stream` shared-expert
-  overlap.
+- **Slot-Independent HIP Graph Capture (`B = 1..8`, Dense & Sparse DSA)**:
+  Captures solo `T = 1`, verify windows `W = 2..16` (all widths pre-warmed at
+  boot), batched decode `B = 2..8`, and ping-pong (`mtp_h_in <-> mtp_h_out`)
+  single-step MTP drafting (even/odd steps pre-warmed at boot with zero
+  inter-step D2D copies, including `argmax`/`argmax_prob`) into `graph_cache`
+  across both dense (`pos < 2048`) and sparse DSA (`pos >= 2048`, keyed by
+  `sparse_mask`) regimes. All `B = 1` graphs indirect per-slot GDP/KV/indexer
+  pointers, `pos`, and `ld_scores` through a device `tkn_slot_view_t`
+  descriptor so a single boot-captured graph set serves every batch slot and
+  every `--kv-grow` KV capacity with zero per-slot cold captures or grow
+  invalidations, paired with realloc-free pre-sized scratch (`chunk <= 4096`)
+  and event-synchronized `sh_stream` shared-expert overlap.
 - **Multi-Tier Speculative Decoding & Chaining**:
   1. Long-span `CopyProposer` (`talus_spec`, up to `W = 16` / 15 drafts) for
      code edits and repeated spans.
@@ -170,9 +185,10 @@ disk:
      zero-cost `CopyProposer`/`SuffixDrafter` chaining after MTP drafts (up to
      `W = 16`), confidence early-stop (`--spec-min-p 0.45`), compact
      English/code/special draft head (`--mtp-draft-vocab en:49152`),
-     concurrency cap `TALUS_BATCH_MTP_MAX_B` (default `2`, automatically
-     skipping `blk.40` MTP catch-up on `B >= 3` `decode_batch` steps), and
-     bit-exact per-token GDP conv+SSM state snapshots (`tkn_gdp_*_snaps`).
+     concurrency cap `TALUS_BATCH_MTP_MAX_B` (default `1`, keeping solo
+     requests on full speculative MTP+suffix/copy while skipping `blk.40` MTP
+     catch-up on `B >= 2` `decode_batch` steps), and bit-exact per-token GDP
+     conv+SSM state snapshots (`tkn_gdp_*_snaps_view`).
 - **GPU Top-128 Sampling & Speculative Verification (`temperature > 0`)**:
   `tkn_topk_logits_rows` extracts exact sorted top-128 `(id, logit)` pairs plus
   exact full-vocab `(max, sum_exp)` in a 2-stage split-16 kernel, eliminating
@@ -180,10 +196,17 @@ disk:
   `top_k` / `top_p` / `min_p` requests (with automatic exact fallback to full
   host logits whenever penalties, `logit_bias`, `json_schema`, or flat tail
   distributions require it).
-- **Continuous Batching, Caching & Persistence**:
-  - Chunk-interleaved `BPREFILL` + `BSHARE` + `BSTOP` (`INFO slot_prefill=1
-    slot_prefill_vision=1`) with immediate zero-tail / short-tail (`<= 32` tok)
-    slot admission (bypassing `decode_debt_ms` stagger), unconditional GDP
+- **Async Pixtral Vision Worker & Continuous Batching**:
+  - Dedicated background `VisionWorker` thread owning `NemochonkVision` on its
+    own low-priority non-blocking HIP stream and isolated `hipBLASLt`
+    `runner_vision()`, so `BPREFILL` vision intake (`INFO slot_prefill=1
+    slot_prefill_vision=1`) overlaps Pixtral ViT encoding with LLM prefill and
+    decode without blocking active decoders; optional `TALUS_VISION_Q8=1`
+    requantizes ViT weights from BF16 to `Q8_0` at load time to save VRAM.
+  - Chunk-interleaved `BPREFILL` + `BSHARE` + `BSTOP` with bounded interleave
+    chunks (`<= 1024`), capped `decode_debt_ms`, immediate zero-tail /
+    short-tail (`<= 32` tok) slot admission, pre-suffix `[/INST][THINK][/THINK]`
+    snapshot splitting for warm multi-turn prefix reuse, unconditional GDP
     snapshotting on `BPREFILL` completion and `BSTOP`, KV pre-grow before
     decode, and `draft_accepted`/`draft_offered` reporting on `BDONE`.
   - Lazy growing shared KV pool (`--kv-pool-tokens`, `--kv-grow`,
