@@ -13,8 +13,8 @@ use std::path::Path;
 use talus_core_api::{CoreError, Result};
 use talus_gguf::{GgufModel, TensorEntry, TensorLocation};
 
-use super::ffi::DevBuf;
-use super::weights::{DevTensor, NemochonkHparams};
+use super::ffi::{hipStream_t, DevBuf, Tkn};
+use super::weights::{DevTensor, NemochonkHparams, TrunkQuant};
 
 const ALIGN: usize = 4096;
 
@@ -144,8 +144,14 @@ pub fn validate_mtp_gguf(
 }
 
 impl NemochonkMtpWeights {
-    pub fn load(path: &Path, trunk_hp: &NemochonkHparams) -> Result<Self> {
-        let (block_idx, n_ff_exp, total_aligned) = validate_mtp_gguf(path, trunk_hp)?;
+    pub fn load(
+        path: &Path,
+        trunk_hp: &NemochonkHparams,
+        trunk_quant: TrunkQuant,
+        tkn: &Tkn,
+        stream: hipStream_t,
+    ) -> Result<Self> {
+        let (block_idx, n_ff_exp, _raw_aligned) = validate_mtp_gguf(path, trunk_hp)?;
         let g = GgufModel::open(path)?;
 
         let mut names: Vec<String> = REQUIRED_MTP_SUFFIXES
@@ -158,15 +164,24 @@ impl NemochonkMtpWeights {
             names.push(pre_exp_name.clone());
         }
 
-        let mut entries: Vec<(String, TensorEntry, TensorLocation)> =
+        let mut entries: Vec<(String, TensorEntry, TensorLocation, u32)> =
             Vec::with_capacity(names.len());
+        let mut total_aligned = 0usize;
+        let mut any_requant = false;
+        let mut saved_bytes = 0usize;
         for name in names {
             let (e, loc) = g
                 .find_tensor(&name)
                 .ok_or_else(|| CoreError::InvalidArgument {
                     reason: format!("nemochonk mtp: missing tensor {name}"),
                 })?;
-            entries.push((name, e.clone(), loc));
+            let (t_qt, t_bytes) = trunk_quant.target_bytes(&name, e);
+            if t_qt != e.qtype as u32 {
+                any_requant = true;
+                saved_bytes += (e.byte_size as usize).saturating_sub(t_bytes);
+            }
+            total_aligned += align_up(t_bytes, ALIGN);
+            entries.push((name, e.clone(), loc, t_qt));
         }
 
         let arena = DevBuf::alloc(total_aligned)?;
@@ -187,24 +202,23 @@ impl NemochonkMtpWeights {
 
         const CHUNK: usize = 64 * 1024 * 1024;
         let mut stage = vec![0u8; CHUNK];
+        let dev_stage = if any_requant {
+            Some(DevBuf::alloc(CHUNK)?)
+        } else {
+            None
+        };
         let mut map: HashMap<String, DevTensor> = HashMap::with_capacity(entries.len());
         let mut cur_off = 0usize;
 
-        for (name, e, loc) in &entries {
+        for (name, e, loc, t_qt) in &entries {
             cur_off = align_up(cur_off, ALIGN);
             let bytes = e.byte_size as usize;
             let dst = unsafe { base_ptr.add(cur_off) };
             let file = &files[loc.shard_idx];
             let start_pos = data_offsets[loc.shard_idx] + loc.offset;
+            let req_ctx = dev_stage.as_ref().map(|ds| (ds, tkn, stream));
             let (qtype, final_bytes) = super::weights::upload_tensor_maybe_requant(
-                file,
-                start_pos,
-                name,
-                e,
-                e.qtype as u32,
-                dst,
-                &mut stage,
-                None,
+                file, start_pos, name, e, *t_qt, dst, &mut stage, req_ctx,
             )?;
             #[cfg(target_os = "linux")]
             unsafe {
@@ -228,6 +242,13 @@ impl NemochonkMtpWeights {
                 },
             );
             cur_off += final_bytes;
+        }
+        if any_requant {
+            eprintln!(
+                "talus-nemochonk: mtp trunk_quant={trunk_quant:?} saved {:.1} MiB ({:.1} MiB total)",
+                saved_bytes as f64 / (1024.0 * 1024.0),
+                total_aligned as f64 / (1024.0 * 1024.0),
+            );
         }
 
         let bget = |s: &str| -> DevTensor {

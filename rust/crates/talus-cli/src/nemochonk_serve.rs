@@ -25,8 +25,9 @@ use talus_sched::{
     parse_gen_line, write_done_line, write_pp_line, write_resume_line, write_token_line,
     CancelToken, DoneStats, GenCommand,
 };
-use talus_spec::sampling::{decide_sampled, sample_from_logits, Mt19937_64, SampCfg};
-use talus_spec::service::SuffixDrafter;
+use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
+use talus_spec::service::{DraftPolicy, SuffixDrafter};
+use talus_spec::{copy_cfg_from_env, copy_enabled, CopyMatch, CopyProposer};
 use talus_text::json_grammar::Matcher;
 
 use crate::grammar::{self, GrammarCtx};
@@ -616,16 +617,15 @@ fn strip_vision_tokens(tokens: &[&str]) -> (String, Option<String>, Option<Strin
     (format!("GEN {}", kept.join(" ")), img_keys, img_bytes)
 }
 
-/// Encodes all pictures in a `GENI`/`BGENI` `@raw` frame through `NemochonkVision`, checks
-/// `[IMG]` count parity against `prompt_ids`, and uploads the flattened rows to `eng`.
-fn admit_vision_frame(
-    eng: &mut NemochonkEngine,
+/// Encodes all pictures in a `GENI`/`BGENI`/`BPREFILL` `@raw` frame through `NemochonkVision`, checks
+/// `[IMG]` count parity against `prompt_ids`, and returns `(all_rows, prep_ms, tower_ms)`.
+fn encode_vision_frame_rows(
     vision: Option<&mut NemochonkVision>,
     img_keys: Option<&str>,
     img_bytes: Option<&str>,
     frame: Option<&[u8]>,
     prompt_ids: &[i32],
-) -> Result<(f64, f64), String> {
+) -> Result<(Vec<f32>, f64, f64), String> {
     let vis = vision.ok_or_else(|| "this engine has no vision tower loaded".to_string())?;
     let keys_str = img_keys.ok_or_else(|| "GENI/BGENI missing img_keys".to_string())?;
     let bytes_str = img_bytes.ok_or_else(|| "GENI/BGENI missing img_bytes".to_string())?;
@@ -669,9 +669,70 @@ fn admit_vision_frame(
             "vision row count mismatch: prompt has {prompt_imgs} [IMG] tokens, tower produced {total_rows}"
         ));
     }
+    Ok((all_rows, prep_ms, tower_ms))
+}
 
+fn admit_vision_frame(
+    eng: &mut NemochonkEngine,
+    vision: Option<&mut NemochonkVision>,
+    img_keys: Option<&str>,
+    img_bytes: Option<&str>,
+    frame: Option<&[u8]>,
+    prompt_ids: &[i32],
+) -> Result<(f64, f64), String> {
+    let (all_rows, prep_ms, tower_ms) =
+        encode_vision_frame_rows(vision, img_keys, img_bytes, frame, prompt_ids)?;
     eng.set_vision_rows(&all_rows).map_err(|e| e.to_string())?;
     Ok((prep_ms, tower_ms))
+}
+
+/// Proposes zero-cost drafts using `CopyProposer` (long spans up to `max_copy`) or `SuffixDrafter`
+/// gated by `DraftPolicy`, returning `Some((drafts, copy_match, suf_match_len))` if lookup wins.
+fn propose_zero_cost_drafts(
+    copy: Option<&CopyProposer>,
+    suffix: &mut SuffixDrafter,
+    policy: &DraftPolicy,
+    mtp_depth: usize,
+    max_room: usize,
+    sampled: bool,
+    eos_ids: &[i32],
+) -> Option<(Vec<i32>, Option<CopyMatch>, i32)> {
+    if max_room < 2 {
+        return None;
+    }
+    // 1. Long-span CopyProposer (up to MAX_VERIFY_ROWS - 1 = 15 tokens!)
+    if let Some(cp) = copy {
+        let cap = (MAX_VERIFY_ROWS - 1).min(max_room);
+        let mut cbuf = Vec::with_capacity(cap);
+        if let Some(m) = cp.propose(
+            &[],
+            cap,
+            sampled,
+            false,
+            |t| eos_ids.contains(&t),
+            &mut cbuf,
+        ) {
+            let best_k = cp.choose_len(&m, cbuf.len(), 0.08, 0.05);
+            if best_k >= 2 {
+                cbuf.truncate(best_k);
+                return Some((cbuf, Some(m), 0));
+            }
+        }
+    }
+    // 2. Short n-gram SuffixDrafter gated by DraftPolicy
+    let s_lim = 7.min(max_room);
+    let mut sbuf = [0i32; 7];
+    let n_suf = suffix.propose(s_lim as i32, &mut sbuf) as usize;
+    if n_suf >= 2 {
+        let pick = policy.choose((mtp_depth + 1) as i32, n_suf as i32, n_suf as i32);
+        if pick.lookup && pick.t >= 2 {
+            let k = ((pick.t - 1) as usize).min(n_suf);
+            if k >= 2 {
+                return Some((sbuf[..k].to_vec(), None, n_suf as i32));
+            }
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -825,11 +886,10 @@ fn run_solo_gen(
 
     let samp = samp_from_cmd(cmd);
     let greedy = !cmd.needs_logits() || samp.is_greedy();
-    let needs_host_logits = !greedy || logit_bias.is_some() || matcher.is_some();
+    let needs_host_logits = logit_bias.is_some() || matcher.is_some();
     let mut rng = Mt19937_64::new(cmd.seed);
     let mut hist: Vec<i32> = ids.clone();
     let mut scratch: Vec<f32> = Vec::new();
-    let n_vocab_i32 = n_vocab as i32;
 
     let t_dec = Instant::now();
     let max_new = cmd.max_new.max(0) as usize;
@@ -839,7 +899,7 @@ fn run_solo_gen(
     let finish;
 
     let first_tok = if !needs_host_logits {
-        eng.greedy_argmax().map(Some)
+        eng.sample_row_gpu(0, &samp, &hist, &mut rng).map(Some)
     } else {
         eng.host_logits().map(|l| {
             pick_token_from_logits(
@@ -887,15 +947,25 @@ fn run_solo_gen(
     let use_mtp = eng.has_mtp() && mtp_depth > 0 && matcher.is_none() && logit_bias.is_none();
 
     if use_mtp {
-        // Hybrid SuffixDrafter + MTP: zero-cost prompt/history n-gram matches up to spec=7 on edits/code,
-        // seamlessly falling back to 1-layer MTP when no suffix match >= 2 tokens exists.
+        // Hybrid CopyProposer (up to 15 tok) + SuffixDrafter + DraftPolicy + graphed 1-layer MTP.
         let mut suffix = SuffixDrafter::new(5, 32, 32768);
         suffix.append_slice(ids);
+        let mut copy = copy_enabled().then(|| {
+            let mut c = CopyProposer::new(copy_cfg_from_env());
+            c.extend(ids);
+            c.begin_request();
+            c
+        });
+        let mut policy = DraftPolicy::new(8, 0.05);
+
         // Emit the first (prefill-sampled) token; it becomes the seed for round 0.
         write_token_line(out, nx)?;
         produced += 1;
         hist.push(nx);
         suffix.append(nx);
+        if let Some(ref mut cp) = copy {
+            cp.push(nx);
+        }
 
         if !cmd.ignore_eos && eos_ids.contains(&nx) {
             finish = "stop";
@@ -925,12 +995,7 @@ fn run_solo_gen(
                         writeln!(out, "ERR {e}")?;
                         return out.flush();
                     }
-                    let tok = match if greedy {
-                        eng.greedy_argmax()
-                    } else {
-                        eng.host_logits()
-                            .map(|l| sample_from_logits(l, &samp, &hist, &mut rng))
-                    } {
+                    let tok = match eng.sample_row_gpu(0, &samp, &hist, &mut rng) {
                         Ok(t) => t,
                         Err(e) => {
                             if let Some(prev) = prev_spec_min_p {
@@ -951,14 +1016,21 @@ fn run_solo_gen(
                     break;
                 }
 
-                let mut sbuf = [0i32; 7];
-                let s_lim = 7.min(d_max_room);
-                let n_suf = suffix.propose(s_lim as i32, &mut sbuf) as usize;
-                let (drafts, mtp_pos0_ready) = if n_suf >= 2 {
-                    (sbuf[..n_suf].to_vec(), false)
+                let t_round = Instant::now();
+                let (drafts, mtp_pos0_ready, copy_match, suf_mlen) = if let Some((dr, cm, ml)) =
+                    propose_zero_cost_drafts(
+                        copy.as_ref(),
+                        &mut suffix,
+                        &policy,
+                        d,
+                        d_max_room,
+                        !greedy,
+                        eos_ids,
+                    ) {
+                    (dr, false, cm, ml)
                 } else {
                     match eng.mtp_draft_batch(&[session], &[seed], d) {
-                        Ok(mut v) => (v.remove(0), true),
+                        Ok(mut v) => (v.remove(0), true, None, 0),
                         Err(e) => {
                             if let Some(prev) = prev_spec_min_p {
                                 eng.set_spec_min_p(prev);
@@ -1000,8 +1072,8 @@ fn run_solo_gen(
                     hist.push(b_tok);
                     (acc, b_tok)
                 } else {
-                    let logits = match eng.host_logits_range(0, window.len()) {
-                        Ok(l) => l,
+                    match eng.decide_sampled_gpu(0, &drafts, &samp, &mut hist, &mut rng) {
+                        Ok(pair) => pair,
                         Err(e) => {
                             if let Some(prev) = prev_spec_min_p {
                                 eng.set_spec_min_p(prev);
@@ -1009,21 +1081,23 @@ fn run_solo_gen(
                             writeln!(out, "ERR {e}")?;
                             return out.flush();
                         }
-                    };
-                    let mut acc = 0usize;
-                    let b_tok = decide_sampled(
-                        logits,
-                        n_vocab_i32,
-                        &drafts,
-                        drafts.len(),
-                        &samp,
-                        &mut hist,
-                        &mut rng,
-                        &mut acc,
-                        None,
-                    );
-                    (acc, b_tok)
+                    }
                 };
+
+                let round_ms = t_round.elapsed().as_secs_f64() * 1000.0;
+                if let Some(ref cm) = copy_match {
+                    if let Some(ref mut cp) = copy {
+                        cp.observe(cm, drafts.len(), n_acc, false);
+                    }
+                } else {
+                    policy.observe(
+                        !mtp_pos0_ready,
+                        window.len() as i32,
+                        n_acc as i32,
+                        suf_mlen,
+                        round_ms,
+                    );
+                }
 
                 offered_total += drafts.len() as i64;
                 accepted_total += n_acc as i64;
@@ -1045,6 +1119,9 @@ fn run_solo_gen(
                     write_token_line(out, tok)?;
                     produced += 1;
                     suffix.append(tok);
+                    if let Some(ref mut cp) = copy {
+                        cp.push(tok);
+                    }
                     if !cmd.ignore_eos && eos_ids.contains(&tok) {
                         hit_end = Some("stop");
                         break;
@@ -1098,7 +1175,7 @@ fn run_solo_gen(
                 return out.flush();
             }
             let next_res = if !needs_host_logits {
-                eng.greedy_argmax().map(Some)
+                eng.sample_row_gpu(0, &samp, &hist, &mut rng).map(Some)
             } else {
                 eng.host_logits().map(|l| {
                     pick_token_from_logits(
@@ -1293,6 +1370,8 @@ impl InputQueue {
 struct BatchSlot {
     hist: Vec<i32>,
     suffix: SuffixDrafter,
+    copy: Option<CopyProposer>,
+    policy: DraftPolicy,
     last_tok: i32,
     samp: SampCfg,
     needs_logits: bool,
@@ -1307,6 +1386,25 @@ struct BatchSlot {
     offered: usize,
     cancelled: bool,
     t_dec: Instant,
+}
+
+/// Chunk-interleaved `BPREFILL` state for a slot so incoming prompts never stall active decoders.
+struct PendingPrefill {
+    prompt_ids: Vec<i32>,
+    reuse: usize,
+    tail_off: usize,
+    samp: SampCfg,
+    needs_logits: bool,
+    logit_bias: Option<Vec<f32>>,
+    matcher: Option<Matcher>,
+    rng: Mt19937_64,
+    ignore_eos: bool,
+    use_cache: bool,
+    max_new: usize,
+    t_pp: Instant,
+    vision_rows: Option<Vec<f32>>,
+    vision_row_off: usize,
+    cancelled: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1334,9 +1432,10 @@ fn serve_batched(
     let stdout = io::stdout();
     let mut out = stdout.lock();
     if n_slots > 1 {
+        let vis_pf = if vision.is_some() { 1 } else { 0 };
         emit!(
             out,
-            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} batch_slots={n_slots} slot_cache=1 grammar=json_schema load_s={load_s:.2}",
+            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} batch_slots={n_slots} slot_cache=1 slot_prefill=1 slot_prefill_vision={vis_pf} grammar=json_schema load_s={load_s:.2}",
             boot_mf.fp_mib
         );
     } else {
@@ -1358,6 +1457,10 @@ fn serve_batched(
     input.attach();
 
     let mut slots: Vec<Option<BatchSlot>> = (0..n_slots).map(|_| None).collect();
+    let mut prefills: Vec<Option<PendingPrefill>> = (0..n_slots).map(|_| None).collect();
+    let mut decode_share: f64 = 0.5;
+    let mut decode_debt_ms: f64 = 0.0;
+    let mut pf_rr: usize = 0;
     let mut last_active: Vec<Instant> = (0..=n_slots).map(|_| Instant::now()).collect();
     let mut last_pool_n = usize::MAX;
     let mut last_pool_t = Instant::now() - Duration::from_secs(1);
@@ -1372,7 +1475,10 @@ fn serve_batched(
             last_pool_t = Instant::now();
         }
 
-        let line = if slots.iter().any(|s| s.is_some()) {
+        let has_decode = slots.iter().any(|s| s.is_some());
+        let has_prefill = prefills.iter().any(|p| p.is_some());
+
+        let line = if has_decode || has_prefill {
             match input.try_next_line() {
                 Some(l) => Some(l),
                 None => {
@@ -1382,13 +1488,222 @@ fn serve_batched(
                             let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
                             emit!(out, "BDONE {s} {} cancel {ms:.1}", rt.emitted);
                         }
+                        if prefills[s].as_ref().is_some_and(|pf| pf.cancelled) {
+                            let pf = prefills[s].take().unwrap();
+                            let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
+                            emit!(
+                                out,
+                                "BPDONE {s} {} {ms:.1} 0.0 cancel {}",
+                                pf.prompt_ids.len(),
+                                pf.reuse
+                            );
+                            emit!(out, "BPADMIT {s} 0");
+                        }
                     }
 
                     let actives: Vec<usize> =
                         (0..n_slots).filter(|&s| slots[s].is_some()).collect();
+                    let pf_actives: Vec<usize> =
+                        (0..n_slots).filter(|&s| prefills[s].is_some()).collect();
+
+                    // Interleave BPREFILL chunks with active decode steps according to `decode_share`!
+                    let run_prefill_now = !pf_actives.is_empty()
+                        && (actives.is_empty() || (decode_share < 0.99 && decode_debt_ms <= 0.0));
+
+                    if run_prefill_now {
+                        let pick_s = pf_actives[pf_rr % pf_actives.len()];
+                        pf_rr = pf_rr.wrapping_add(1);
+                        let mut pf = prefills[pick_s].take().unwrap();
+                        let t_chunk = Instant::now();
+                        let plen = pf.prompt_ids.len();
+                        let tail_len = plen.saturating_sub(pf.reuse);
+                        let n_embd = eng.hp().n_embd;
+
+                        let step_res: Result<bool, String> = if tail_len == 0 {
+                            eng.logits_from_pending_h(pick_s)
+                                .map(|()| true)
+                                .map_err(|e| e.to_string())
+                        } else {
+                            let step_n = (tail_len - pf.tail_off).min(chunk);
+                            let beg = pf.reuse + pf.tail_off;
+                            let end = beg + step_n;
+                            let is_last = pf.tail_off + step_n == tail_len;
+                            let chunk_toks = &pf.prompt_ids[beg..end];
+                            let n_img_in_chunk =
+                                chunk_toks.iter().filter(|&&id| id == IMG_TOK).count();
+                            let vis_res = if n_img_in_chunk > 0 {
+                                if let Some(ref rows) = pf.vision_rows {
+                                    let r0 = pf.vision_row_off * n_embd;
+                                    let r1 = (pf.vision_row_off + n_img_in_chunk) * n_embd;
+                                    if r1 <= rows.len() {
+                                        eng.set_vision_rows(&rows[r0..r1])
+                                            .map_err(|e| e.to_string())
+                                    } else {
+                                        Err("BPREFILL vision slice overflow".to_string())
+                                    }
+                                } else {
+                                    Ok(())
+                                }
+                            } else {
+                                Ok(())
+                            };
+                            let r = vis_res.and_then(|()| {
+                                eng.prefill_one_chunk(pick_s, chunk_toks, is_last)
+                                    .map_err(|e| e.to_string())
+                            });
+                            eng.clear_vision_rows();
+                            if r.is_ok() {
+                                pf.vision_row_off += n_img_in_chunk;
+                                pf.tail_off += step_n;
+                                let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
+                                let tps = if ms > 0.0 {
+                                    (pf.tail_off as f64) * 1000.0 / ms
+                                } else {
+                                    0.0
+                                };
+                                emit!(
+                                    out,
+                                    "BPP {pick_s} {} {} {ms:.1} {tps:.1}",
+                                    pf.reuse + pf.tail_off,
+                                    plen
+                                );
+                                emit_mem_report(eng, n_slots, solo_session, &mut out);
+                                let _ = eng.take_mem_dirty();
+                                last_pool_n = eng.total_pos();
+                                last_pool_t = Instant::now();
+                            }
+                            r.map(|()| is_last)
+                        };
+
+                        let chunk_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
+                        if !actives.is_empty() && decode_share > 0.0 {
+                            let ratio = (decode_share / (1.0 - decode_share).max(0.01)).min(10.0);
+                            decode_debt_ms = (chunk_ms * ratio).max(1.0);
+                        }
+                        last_active[pick_s] = Instant::now();
+
+                        match step_res {
+                            Err(e) => {
+                                emit!(out, "BPERR {pick_s} prefill failed: {e}");
+                            }
+                            Ok(false) => {
+                                prefills[pick_s] = Some(pf);
+                            }
+                            Ok(true) => {
+                                let prompt_ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
+                                if pf.use_cache && tail_len > 0 {
+                                    let _ = eng.save_gdp_snapshot(pick_s);
+                                }
+                                let greedy = !pf.needs_logits || pf.samp.is_greedy();
+                                let first_res = if pf.logit_bias.is_none() && pf.matcher.is_none() {
+                                    eng.sample_row_gpu(0, &pf.samp, &pf.prompt_ids, &mut pf.rng)
+                                        .map(Some)
+                                } else {
+                                    eng.host_logits().map(|l| {
+                                        pick_token_from_logits(
+                                            l,
+                                            &pf.samp,
+                                            greedy,
+                                            &pf.prompt_ids,
+                                            &mut pf.rng,
+                                            pf.logit_bias.as_deref(),
+                                            pf.matcher.as_ref(),
+                                            &mut scratch,
+                                        )
+                                    })
+                                };
+                                match first_res {
+                                    Err(e) => {
+                                        emit!(out, "BPERR {pick_s} sample failed: {e}");
+                                    }
+                                    Ok(None) => {
+                                        emit!(
+                                            out,
+                                            "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 stop {}",
+                                            pf.reuse
+                                        );
+                                        emit!(out, "BPADMIT {pick_s} 0");
+                                    }
+                                    Ok(Some(first_tok)) => {
+                                        if pf.max_new == 0 {
+                                            emit!(
+                                                out,
+                                                "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 length {}",
+                                                pf.reuse
+                                            );
+                                            emit!(out, "BPADMIT {pick_s} 0");
+                                        } else {
+                                            emit!(out, "BPT {pick_s} {first_tok}");
+                                            let mut hist = pf.prompt_ids;
+                                            hist.push(first_tok);
+                                            if let Some(ref mut m) = pf.matcher {
+                                                m.advance(first_tok as u32);
+                                            }
+                                            let slot_cap = eng.session_cap_limit(pick_s);
+                                            let hit_eos =
+                                                !pf.ignore_eos && eos_ids.contains(&first_tok);
+                                            if hit_eos
+                                                || pf.max_new <= 1
+                                                || eng.session_pos(pick_s) + 1 >= slot_cap
+                                            {
+                                                let fin = if hit_eos { "stop" } else { "length" };
+                                                emit!(
+                                                    out,
+                                                    "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 {fin} {}",
+                                                    pf.reuse
+                                                );
+                                                emit!(out, "BPADMIT {pick_s} 0");
+                                            } else {
+                                                emit!(
+                                                    out,
+                                                    "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 length {}",
+                                                    pf.reuse
+                                                );
+                                                emit!(out, "BPADMIT {pick_s} 1");
+                                                let mut suffix = SuffixDrafter::new(5, 32, 32768);
+                                                suffix.append_slice(&hist);
+                                                let copy = copy_enabled().then(|| {
+                                                    let mut c =
+                                                        CopyProposer::new(copy_cfg_from_env());
+                                                    c.extend(&hist[..hist.len() - 1]);
+                                                    c.begin_request();
+                                                    c.push(first_tok);
+                                                    c
+                                                });
+                                                slots[pick_s] = Some(BatchSlot {
+                                                    hist,
+                                                    suffix,
+                                                    copy,
+                                                    policy: DraftPolicy::new(8, 0.05),
+                                                    last_tok: first_tok,
+                                                    samp: pf.samp,
+                                                    needs_logits: pf.needs_logits,
+                                                    logit_bias: pf.logit_bias,
+                                                    matcher: pf.matcher,
+                                                    rng: pf.rng,
+                                                    ignore_eos: pf.ignore_eos,
+                                                    use_cache: pf.use_cache,
+                                                    max_new: pf.max_new,
+                                                    emitted: 1,
+                                                    accepted: 0,
+                                                    offered: 0,
+                                                    cancelled: false,
+                                                    t_dec: Instant::now(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
                     if actives.is_empty() {
                         continue;
                     }
+
+                    let t_dec_step = Instant::now();
 
                     // Determine whether packed --batch-mtp can run on this active set
                     let b = actives.len();
@@ -1420,34 +1735,47 @@ fn serve_batched(
                     };
 
                     if d_batch > 0 {
-                        // Hybrid batch drafting: when all active slots have a zero-cost SuffixDrafter match >= 2,
-                        // skip MTP drafting completely (up to spec=7 when b==1, or d_cap when b>1)!
+                        // Hybrid batch drafting: CopyProposer (up to 15 tok when b==1) + SuffixDrafter + DraftPolicy + graphed MTP
                         let seeds: Vec<i32> = actives
                             .iter()
                             .map(|&s| slots[s].as_ref().unwrap().last_tok)
                             .collect();
-                        let s_cap = if b == 1 { 7 } else { d_cap.min(7) };
-                        let mut suf_all_ok = true;
-                        let mut suf_drafts: Vec<Vec<i32>> = Vec::with_capacity(b);
+                        let mut lookup_all_ok = true;
+                        let mut lookup_drafts: Vec<Vec<i32>> = Vec::with_capacity(b);
+                        let mut lookup_cm: Vec<Option<CopyMatch>> = Vec::with_capacity(b);
+                        let mut lookup_ml: Vec<i32> = Vec::with_capacity(b);
                         for &s in &actives {
                             let rt = slots[s].as_mut().unwrap();
                             let room_ctx = eng
                                 .session_cap_limit(s)
                                 .saturating_sub(eng.session_pos(s) + 1);
                             let room_gen = rt.max_new.saturating_sub(rt.emitted);
-                            let lim = s_cap.min(room_ctx).min(room_gen.saturating_sub(1));
-                            let mut sbuf = [0i32; 7];
-                            let n_suf = rt.suffix.propose(lim as i32, &mut sbuf) as usize;
-                            if n_suf >= 2 {
-                                suf_drafts.push(sbuf[..n_suf].to_vec());
+                            let lim = d_cap.min(room_ctx).min(room_gen.saturating_sub(1));
+                            let sampled = rt.needs_logits && !rt.samp.is_greedy();
+                            if let Some((dr, cm, ml)) = propose_zero_cost_drafts(
+                                rt.copy.as_ref(),
+                                &mut rt.suffix,
+                                &rt.policy,
+                                d_batch,
+                                lim,
+                                sampled,
+                                eos_ids,
+                            ) {
+                                lookup_drafts.push(dr);
+                                lookup_cm.push(cm);
+                                lookup_ml.push(ml);
                             } else {
-                                suf_all_ok = false;
+                                lookup_all_ok = false;
                                 break;
                             }
                         }
-                        let (drafts_vec, mtp_pos0_ready) = if suf_all_ok && suf_drafts.len() == b {
-                            (suf_drafts, false)
+                        let (drafts_vec, mtp_pos0_ready) = if lookup_all_ok
+                            && lookup_drafts.len() == b
+                        {
+                            (lookup_drafts, false)
                         } else {
+                            lookup_cm.clear();
+                            lookup_ml.clear();
                             match eng.mtp_draft_batch(&actives, &seeds, d_batch) {
                                 Ok(v) => (v, true),
                                 Err(e) => {
@@ -1521,55 +1849,43 @@ fn serve_batched(
                                 }
                             }
                         } else {
-                            let nv = v_len as i32;
                             let mut base = 0usize;
                             for (bi, &s) in actives.iter().enumerate() {
                                 let rt = slots[s].as_mut().unwrap();
                                 let d_bi = drafts_vec[bi].len();
                                 let wlen_bi = 1 + d_bi;
-                                match eng.host_logits_range(base, wlen_bi) {
-                                    Ok(logits) => {
-                                        if !rt.needs_logits || rt.samp.is_greedy() {
+                                let greedy_bi = !rt.needs_logits || rt.samp.is_greedy();
+                                if greedy_bi {
+                                    match eng.greedy_argmax_batch(base + wlen_bi) {
+                                        Ok(argmaxes) => {
                                             let mut acc = 0usize;
-                                            while acc < d_bi {
-                                                let row = &logits[acc * v_len..(acc + 1) * v_len];
-                                                let top = talus_spec::sampling::greedy_argmax(row);
-                                                if top == drafts_vec[bi][acc] {
-                                                    rt.hist.push(top);
-                                                    acc += 1;
-                                                } else {
-                                                    rt.hist.push(top);
-                                                    k_commits[bi] = acc + 1;
-                                                    outcomes.push(Ok((acc, top)));
-                                                    break;
-                                                }
+                                            while acc < d_bi
+                                                && argmaxes[base + acc] == drafts_vec[bi][acc]
+                                            {
+                                                rt.hist.push(drafts_vec[bi][acc]);
+                                                acc += 1;
                                             }
-                                            if outcomes.len() == bi {
-                                                let row = &logits[acc * v_len..(acc + 1) * v_len];
-                                                let bonus =
-                                                    talus_spec::sampling::greedy_argmax(row);
-                                                rt.hist.push(bonus);
-                                                k_commits[bi] = acc + 1;
-                                                outcomes.push(Ok((acc, bonus)));
-                                            }
-                                        } else {
-                                            let mut acc = 0usize;
-                                            let bonus = decide_sampled(
-                                                logits,
-                                                nv,
-                                                &drafts_vec[bi],
-                                                d_bi,
-                                                &rt.samp,
-                                                &mut rt.hist,
-                                                &mut rt.rng,
-                                                &mut acc,
-                                                None,
-                                            );
+                                            let bonus = argmaxes[base + acc];
+                                            rt.hist.push(bonus);
                                             k_commits[bi] = acc + 1;
                                             outcomes.push(Ok((acc, bonus)));
                                         }
+                                        Err(e) => outcomes.push(Err(e.to_string())),
                                     }
-                                    Err(e) => outcomes.push(Err(e.to_string())),
+                                } else {
+                                    match eng.decide_sampled_gpu(
+                                        base,
+                                        &drafts_vec[bi],
+                                        &rt.samp,
+                                        &mut rt.hist,
+                                        &mut rt.rng,
+                                    ) {
+                                        Ok((acc, bonus)) => {
+                                            k_commits[bi] = acc + 1;
+                                            outcomes.push(Ok((acc, bonus)));
+                                        }
+                                        Err(e) => outcomes.push(Err(e.to_string())),
+                                    }
                                 }
                                 base += wlen_bi;
                             }
@@ -1591,6 +1907,9 @@ fn serve_batched(
                             continue;
                         }
 
+                        let round_ms = t_dec_step.elapsed().as_secs_f64() * 1000.0;
+                        decode_debt_ms = (decode_debt_ms - round_ms).max(0.0);
+
                         for (bi, &s) in actives.iter().enumerate() {
                             last_active[s] = Instant::now();
                             let mut finished: Option<&'static str> = None;
@@ -1608,6 +1927,20 @@ fn serve_batched(
                                     }
                                     Ok((n_acc, bonus)) => {
                                         let (n_acc, bonus) = (*n_acc, *bonus);
+                                        if let Some(Some(ref cm)) = lookup_cm.get(bi) {
+                                            if let Some(ref mut cp) = rt.copy {
+                                                cp.observe(cm, drafts_vec[bi].len(), n_acc, false);
+                                            }
+                                        } else {
+                                            let ml = lookup_ml.get(bi).copied().unwrap_or(0);
+                                            rt.policy.observe(
+                                                !mtp_pos0_ready,
+                                                (1 + drafts_vec[bi].len()) as i32,
+                                                n_acc as i32,
+                                                ml,
+                                                round_ms,
+                                            );
+                                        }
                                         rt.offered += drafts_vec[bi].len();
                                         rt.accepted += n_acc;
                                         for &tok in drafts_vec[bi][..n_acc]
@@ -1618,6 +1951,9 @@ fn serve_batched(
                                             rt.emitted += 1;
                                             rt.last_tok = tok;
                                             rt.suffix.append(tok);
+                                            if let Some(ref mut cp) = rt.copy {
+                                                cp.push(tok);
+                                            }
                                             if !rt.ignore_eos && eos_ids.contains(&tok) {
                                                 finished = Some("stop");
                                                 break;
@@ -1657,7 +1993,7 @@ fn serve_batched(
                         continue;
                     }
 
-                    // Plain packed decode_batch fallback (no MTP or 1 token remaining)
+                    // Plain packed decode_batch fallback (no MTP or constrained decoding or 1 token remaining)
                     let step_toks: Vec<i32> = actives
                         .iter()
                         .map(|&s| slots[s].as_ref().unwrap().last_tok)
@@ -1695,25 +2031,34 @@ fn serve_batched(
                             .enumerate()
                             .map(|(bi, &s)| {
                                 let rt = slots[s].as_mut().unwrap();
-                                match eng.host_logits_row(bi) {
-                                    Ok(logits) => {
-                                        let greedy = !rt.needs_logits || rt.samp.is_greedy();
-                                        Ok(pick_token_from_logits(
-                                            logits,
-                                            &rt.samp,
-                                            greedy,
-                                            &rt.hist,
-                                            &mut rt.rng,
-                                            rt.logit_bias.as_deref(),
-                                            rt.matcher.as_ref(),
-                                            &mut scratch,
-                                        ))
+                                if rt.logit_bias.is_none() && rt.matcher.is_none() {
+                                    eng.sample_row_gpu(bi, &rt.samp, &rt.hist, &mut rt.rng)
+                                        .map(Some)
+                                        .map_err(|e| e.to_string())
+                                } else {
+                                    match eng.host_logits_row(bi) {
+                                        Ok(logits) => {
+                                            let greedy = !rt.needs_logits || rt.samp.is_greedy();
+                                            Ok(pick_token_from_logits(
+                                                logits,
+                                                &rt.samp,
+                                                greedy,
+                                                &rt.hist,
+                                                &mut rt.rng,
+                                                rt.logit_bias.as_deref(),
+                                                rt.matcher.as_ref(),
+                                                &mut scratch,
+                                            ))
+                                        }
+                                        Err(e) => Err(e.to_string()),
                                     }
-                                    Err(e) => Err(e.to_string()),
                                 }
                             })
                             .collect()
                     };
+
+                    let step_ms = t_dec_step.elapsed().as_secs_f64() * 1000.0;
+                    decode_debt_ms = (decode_debt_ms - step_ms).max(0.0);
 
                     for (bi, &s) in actives.iter().enumerate() {
                         last_active[s] = Instant::now();
@@ -1738,6 +2083,9 @@ fn serve_batched(
                                     rt.last_tok = tok;
                                     rt.hist.push(tok);
                                     rt.suffix.append(tok);
+                                    if let Some(ref mut cp) = rt.copy {
+                                        cp.push(tok);
+                                    }
                                     if let Some(ref mut m) = rt.matcher {
                                         m.advance(tok as u32);
                                     }
@@ -1780,6 +2128,7 @@ fn serve_batched(
                 WaitLine::Timeout => {
                     for s in 0..n_slots {
                         if slots[s].is_none()
+                            && prefills[s].is_none()
                             && last_active[s].elapsed().as_secs() >= evict_s
                             && eng.free_session(s)
                         {
@@ -1833,13 +2182,31 @@ fn serve_batched(
                 if let Some(rt) = slots.get_mut(s).and_then(|o| o.as_mut()) {
                     rt.cancelled = true;
                 }
+                if let Some(pf) = prefills.get_mut(s).and_then(|o| o.as_mut()) {
+                    pf.cancelled = true;
+                }
             }
-            "BSHARE" | "BYIELD" => {}
+            "BSHARE" => {
+                if let Some(v) = parts.next().and_then(|s| s.parse::<f64>().ok()) {
+                    decode_share = v.clamp(0.0, 1.0);
+                }
+            }
+            "BYIELD" => {}
             "CLEAR" | "RESET" => {
                 for s in 0..n_slots {
                     if let Some(rt) = slots[s].take() {
                         let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
                         emit!(out, "BDONE {s} {} cancel {ms:.1}", rt.emitted);
+                    }
+                    if let Some(pf) = prefills[s].take() {
+                        let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
+                        emit!(
+                            out,
+                            "BPDONE {s} {} {ms:.1} 0.0 cancel {}",
+                            pf.prompt_ids.len(),
+                            pf.reuse
+                        );
+                        emit!(out, "BPADMIT {s} 0");
                     }
                     let _ = eng.reset_session(s);
                     if n_slots > 1 {
@@ -1852,6 +2219,127 @@ fn serve_batched(
                 last_pool_n = eng.total_pos();
                 last_pool_t = Instant::now();
                 emit!(out, "CLEAR");
+            }
+            "BPREFILL" => {
+                let Some(slot_str) = parts.next() else {
+                    emit!(out, "ERR BPREFILL: missing slot");
+                    continue;
+                };
+                let Ok(slot) = slot_str.parse::<usize>() else {
+                    emit!(out, "ERR BPREFILL: invalid slot {slot_str}");
+                    continue;
+                };
+                if slot >= n_slots {
+                    emit!(out, "BPERR {slot} slot {slot} out of range");
+                    continue;
+                }
+                if slots[slot].is_some() || prefills[slot].is_some() {
+                    emit!(out, "BPERR {slot} slot {slot} is busy");
+                    continue;
+                }
+                let rest: Vec<&str> = parts.collect();
+                let (synthetic_gen, img_keys, img_bytes) = strip_vision_tokens(&rest);
+                let is_img = img_keys.is_some() || img_bytes.is_some() || frame.is_some();
+                let Ok(mut gen_cmd) = parse_gen_line(&synthetic_gen) else {
+                    emit!(out, "BPERR {slot} malformed command");
+                    continue;
+                };
+                let slot_cap = eng.session_cap_limit(slot);
+                let plen = gen_cmd.prompt_ids.len();
+                if plen == 0 || plen >= slot_cap {
+                    emit!(out, "BPRESUME {slot} 0");
+                    emit!(out, "BPDONE {slot} {plen} 0.0 0.0 length 0");
+                    emit!(out, "BPADMIT {slot} 0");
+                    continue;
+                }
+
+                let logit_bias: Option<Vec<f32>> = match gen_cmd.logit_bias.as_deref() {
+                    Some(spec) if !spec.is_empty() => match parse_logit_bias(spec, v_len) {
+                        Ok(v) if !v.is_empty() => Some(v),
+                        Ok(_) => None,
+                        Err(e) => {
+                            emit!(out, "BPERR {slot} logit_bias: {e}");
+                            continue;
+                        }
+                    },
+                    _ => None,
+                };
+                let matcher: Option<Matcher> = if let Some(ref schema) = gen_cmd.json_schema {
+                    if grammar_ctx.is_none() {
+                        match GrammarCtx::load(model_path, v_len, eos_ids) {
+                            Ok(ctx) => grammar_ctx = Some(ctx),
+                            Err(e) => {
+                                emit!(out, "BPERR {slot} {e}");
+                                continue;
+                            }
+                        }
+                    }
+                    match grammar_ctx.as_mut().unwrap().matcher(schema) {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            emit!(out, "BPERR {slot} json_schema: {e}");
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let vision_rows = if is_img {
+                    match encode_vision_frame_rows(
+                        vision.as_mut(),
+                        img_keys.as_deref(),
+                        img_bytes.as_deref(),
+                        frame.as_deref(),
+                        &gen_cmd.prompt_ids,
+                    ) {
+                        Ok((rows, prep, tower)) => {
+                            if let Some(ref v) = vision {
+                                emit!(out, "{}", v.vrow_line());
+                            }
+                            emit!(out, "VMS {slot} {:.1} {:.1}", prep + tower, prep);
+                            gen_cmd.use_cache = false;
+                            Some(rows)
+                        }
+                        Err(e) => {
+                            emit!(out, "BPERR {slot} vision: {e}");
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                last_active[slot] = Instant::now();
+                let reuse = match eng.prepare_prefix(slot, &gen_cmd.prompt_ids, gen_cmd.use_cache) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        emit!(out, "BPERR {slot} {e}");
+                        continue;
+                    }
+                };
+                emit!(out, "BPRESUME {slot} {reuse}");
+                let samp = samp_from_cmd(&gen_cmd);
+                let rng = Mt19937_64::new(gen_cmd.seed);
+                let needs_logits = gen_cmd.needs_logits();
+                let max_new = gen_cmd.max_new.max(0) as usize;
+                prefills[slot] = Some(PendingPrefill {
+                    prompt_ids: gen_cmd.prompt_ids,
+                    reuse,
+                    tail_off: 0,
+                    samp,
+                    needs_logits,
+                    logit_bias,
+                    matcher,
+                    rng,
+                    ignore_eos: gen_cmd.ignore_eos,
+                    use_cache: gen_cmd.use_cache,
+                    max_new,
+                    t_pp: Instant::now(),
+                    vision_rows,
+                    vision_row_off: 0,
+                    cancelled: false,
+                });
             }
             "GEN" | "GENI" => {
                 input.cancel_token().reset();
@@ -1921,7 +2409,7 @@ fn serve_batched(
                     emit!(out, "ERR BGEN: slot {slot} out of range");
                     continue;
                 }
-                if slots[slot].is_some() {
+                if slots[slot].is_some() || prefills[slot].is_some() {
                     emit!(out, "ERR BGEN: slot {slot} busy");
                     continue;
                 }
@@ -2056,8 +2544,8 @@ fn serve_batched(
                 let mut hist = gen_cmd.prompt_ids.clone();
                 let needs_logits = gen_cmd.needs_logits();
                 let greedy = !needs_logits || samp.is_greedy();
-                let first_res = if greedy && logit_bias.is_none() && matcher.is_none() {
-                    eng.greedy_argmax().map(Some)
+                let first_res = if logit_bias.is_none() && matcher.is_none() {
+                    eng.sample_row_gpu(0, &samp, &hist, &mut rng).map(Some)
                 } else {
                     eng.host_logits().map(|l| {
                         pick_token_from_logits(
@@ -2109,9 +2597,18 @@ fn serve_batched(
                 emit!(out, "BADM {slot} 1");
                 let mut suffix = SuffixDrafter::new(5, 32, 32768);
                 suffix.append_slice(&hist);
+                let copy = copy_enabled().then(|| {
+                    let mut c = CopyProposer::new(copy_cfg_from_env());
+                    c.extend(&hist[..hist.len() - 1]);
+                    c.begin_request();
+                    c.push(first_tok);
+                    c
+                });
                 slots[slot] = Some(BatchSlot {
                     hist,
                     suffix,
+                    copy,
+                    policy: DraftPolicy::new(8, 0.05),
                     last_tok: first_tok,
                     samp,
                     needs_logits,

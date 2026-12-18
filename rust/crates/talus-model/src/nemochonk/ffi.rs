@@ -10,7 +10,7 @@ use std::ptr;
 pub use hip_sys::{hipError_t, hipStream_t, hipSuccess};
 use talus_core_api::{CoreError, Result};
 
-pub const TKN_ABI_VERSION: c_int = 9;
+pub const TKN_ABI_VERSION: c_int = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -165,6 +165,19 @@ pub struct Tkn {
     pub argmax_rows: unsafe extern "C" fn(*const f32, c_int, c_int, c_int, *mut i32, S) -> c_int,
     pub argmax_prob_rows:
         unsafe extern "C" fn(*const f32, c_int, c_int, c_int, *mut i32, *mut f32, S) -> c_int,
+    pub topk_logits_rows: unsafe extern "C" fn(
+        *const f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        *mut i32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        S,
+    ) -> c_int,
     pub quantize_q8_1: unsafe extern "C" fn(*const f32, *mut c_void, c_int, c_int, S) -> c_int,
     pub hc_read_norm_q8: unsafe extern "C" fn(
         *const f32,
@@ -709,6 +722,7 @@ impl Tkn {
                 embed: load_sym(h, "tkn_embed")?,
                 argmax_rows: load_sym(h, "tkn_argmax_rows")?,
                 argmax_prob_rows: load_sym(h, "tkn_argmax_prob_rows")?,
+                topk_logits_rows: load_sym(h, "tkn_topk_logits_rows")?,
                 quantize_q8_1: load_sym(h, "tkn_quantize_q8_1")?,
                 hc_read_norm_q8: load_sym(h, "tkn_hc_read_norm_q8")?,
                 hc_write_read_norm_q8: load_sym(h, "tkn_hc_write_read_norm_q8")?,

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use talus_core_api::{CoreError, Result};
+use talus_spec::sampling::{decide_sampled, sample_from_logits, Mt19937_64, SampCfg};
 
 use super::ffi::{
     block32_bytes, ck, ckh, hipStream_t, is_q8_1_weight_qtype, DevBuf, Tkn, TknNpuStats,
@@ -637,6 +638,10 @@ pub struct NemochonkEngine {
     logits_d: DevBuf,
     argmax_d: DevBuf,
     argmax_prob_d: DevBuf,
+    topk_ids_d: DevBuf,
+    topk_vals_d: DevBuf,
+    topk_max_d: DevBuf,
+    topk_sum_d: DevBuf,
     logits_h: Vec<f32>,
 
     // Optional compact gathered MTP draft head (`--mtp-draft-vocab en:N`, e.g. 49152 rows = 160 MiB)
@@ -756,7 +761,7 @@ impl NemochonkEngine {
         let hp = weights.hp.clone();
 
         let mtp = if let Some(ref mp) = opt.mtp_gguf {
-            let m = NemochonkMtpWeights::load(mp, &hp)?;
+            let m = NemochonkMtpWeights::load(mp, &hp, opt.trunk_quant, &tkn, stream)?;
             eprintln!(
                 "talus-nemochonk: loaded MTP {} (blk.{}, {:.2} GiB)",
                 mp.display(),
@@ -995,6 +1000,10 @@ impl NemochonkEngine {
         let logits_d = DevBuf::alloc(MAX_VERIFY_ROWS * hp.n_vocab * 4)?;
         let argmax_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
         let argmax_prob_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
+        let topk_ids_d = DevBuf::alloc(MAX_VERIFY_ROWS * 128 * 4)?;
+        let topk_vals_d = DevBuf::alloc(MAX_VERIFY_ROWS * 128 * 4)?;
+        let topk_max_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
+        let topk_sum_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
         let pos_d = DevBuf::alloc(MAX_BATCH_SLOTS * 4)?;
 
         // Optionally build compact English/code/special MTP draft head directly from GGUF tokenizer
@@ -1147,6 +1156,10 @@ impl NemochonkEngine {
             logits_d,
             argmax_d,
             argmax_prob_d,
+            topk_ids_d,
+            topk_vals_d,
+            topk_max_d,
+            topk_sum_d,
             logits_h: vec![0.0f32; MAX_VERIFY_ROWS * hp.n_vocab],
             draft_output_d,
             draft_to_target,
@@ -1271,19 +1284,26 @@ impl NemochonkEngine {
         Ok((dst, selected))
     }
 
-    /// Pre-captures solo/verify HIP graphs (including W=2..=8 for SuffixDrafter + MTP) on session 0
-    /// during server boot so live requests pay 0 ms capture overhead.
+    /// Pre-captures solo/verify/MTP HIP graphs (including W=2..=8 + W=16 for CopyProposer/SuffixDrafter/MTP)
+    /// on session 0 during server boot so live requests pay 0 ms capture overhead.
     pub fn warmup_graphs(&mut self, mtp_depth: usize) -> Result<()> {
         if !self.use_graphs {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
-        let dummy = [1i32; 8];
+        let dummy = [1i32; MAX_VERIFY_ROWS];
         if self.mtp.is_some() && mtp_depth > 0 {
             let max_w = (mtp_depth + 1).clamp(8, MAX_VERIFY_ROWS);
             for w in 2..=max_w {
                 self.launch_or_capture_batch_graph(&[0], &[&dummy[..w]], &[0], 1)?;
             }
+            if max_w < MAX_VERIFY_ROWS {
+                self.launch_or_capture_batch_graph(&[0], &[&dummy[..MAX_VERIFY_ROWS]], &[0], 1)?;
+            }
+            // Also pre-capture B=1 MTP single-step draft graphs (both prob-gated and argmax-only)
+            let draft_vocab = self.mtp_draft_vocab_len();
+            self.launch_or_capture_mtp_step_graph(&[0], &[1], &[0], draft_vocab, true)?;
+            self.launch_or_capture_mtp_step_graph(&[0], &[1], &[0], draft_vocab, false)?;
         } else {
             self.launch_or_capture_batch_graph(&[0], &[&dummy[..1]], &[0], 0)?;
         }
@@ -2763,10 +2783,20 @@ impl NemochonkEngine {
         }
     }
 
-    /// Runs the 1-layer MTP block on a packed set of `(session_idx, pos0, len)` segments
-    /// (total `T = sum(len)` rows), reading `tokens[0..T]` (already in `self.tok_d`) and `h_in_ptr` (`[T][n_embd]`).
-    /// Writes post-`shared_head_norm` hidden states into `self.mtp_h_out[0..T]` and optionally computes
-    /// `logits_d[0..T]` via `output.weight`.
+    fn mtp_draft_vocab_len(&self) -> usize {
+        let hp = &self.weights.hp;
+        if !self.draft_to_target.is_empty() {
+            self.draft_to_target.len()
+        } else if self.opts.mtp_draft_vocab > 0
+            && self.opts.mtp_draft_vocab < hp.n_vocab
+            && is_q8_1_weight_qtype(self.weights.output.qtype)
+        {
+            self.opts.mtp_draft_vocab
+        } else {
+            hp.n_vocab
+        }
+    }
+
     fn run_mtp_segments(
         &self,
         segments: &[(usize, usize, usize)], // (session_idx, pos0, count)
@@ -2774,6 +2804,28 @@ impl NemochonkEngine {
         mtp_vcur: Option<&mut usize>,
         h_in_ptr: *const f32,
         compute_logits: bool,
+    ) -> Result<()> {
+        self.run_mtp_segments_ex(
+            segments,
+            tokens_opt,
+            mtp_vcur,
+            h_in_ptr,
+            compute_logits,
+            None,
+        )
+    }
+
+    /// Runs the 1-layer MTP block on a packed set of `(session_idx, pos0, len)` segments
+    /// (total `T = sum(len)` rows), reading `tokens[0..T]` (already in `self.tok_d`) and `h_in_ptr` (`[T][n_embd]`).
+    /// When `pos_d_base` is `Some(p)`, uses graph-capturable `*_posd` KV/attention kernels with `p.add(seg_idx)`.
+    fn run_mtp_segments_ex(
+        &self,
+        segments: &[(usize, usize, usize)], // (session_idx, pos0, count)
+        tokens_opt: Option<&[i32]>,
+        mtp_vcur: Option<&mut usize>,
+        h_in_ptr: *const f32,
+        compute_logits: bool,
+        pos_d_base: Option<*const i32>,
     ) -> Result<()> {
         let Some(ref mtp) = self.mtp else {
             return Ok(());
@@ -2832,9 +2884,10 @@ impl NemochonkEngine {
         )?;
 
         // 2. Attention pre-norm + batched Q/K/V/idx_K projections (pre-quantized once into cur_q8!)
-        let need_any_sparse = segments
-            .iter()
-            .any(|&(_, pos0, cnt)| pos0 + cnt > hp.idx_topk);
+        let need_any_sparse = pos_d_base.is_none()
+            && segments
+                .iter()
+                .any(|&(_, pos0, cnt)| pos0 + cnt > hp.idx_topk);
         ck(
             unsafe {
                 (self.tkn.rms_norm_q8)(
@@ -2930,11 +2983,66 @@ impl NemochonkEngine {
         let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
         let w_scale = 1.0f32 / ((hp.idx_heads * hp.idx_dim) as f32).sqrt();
         let mut row_off = 0usize;
-        for &(si, pos0, cnt) in segments {
+        for (seg_idx, &(si, pos0, cnt)) in segments.iter().enumerate() {
             let ms = self.sessions[si]
                 .mtp_kv
                 .as_ref()
                 .expect("mtp_kv allocated when mtp loaded");
+            if let Some(pd_base) = pos_d_base {
+                let pd = unsafe { pd_base.add(seg_idx) };
+                ck(
+                    unsafe {
+                        (self.tkn.kv_store_f16_posd)(
+                            self.mqa_k.as_f32().add(row_off * hp.head_dim),
+                            self.mqa_v.as_f32().add(row_off * hp.head_dim),
+                            ms.k_cache.as_mut_ptr(),
+                            ms.v_cache.as_mut_ptr(),
+                            pd,
+                            cnt as c_int,
+                            1,
+                            hp.head_dim as c_int,
+                            s,
+                        )
+                    },
+                    "tkn_kv_store_f16_posd mtp",
+                )?;
+                ck(
+                    unsafe {
+                        (self.tkn.idx_store_f16_posd)(
+                            self.idx_k_buf.as_f32().add(row_off * hp.idx_dim),
+                            mtp.idx_k_norm.as_f32(),
+                            mtp.idx_k_norm_b.as_f32(),
+                            hp.norm_eps,
+                            ms.k_idx_cache.as_mut_ptr(),
+                            pd,
+                            cnt as c_int,
+                            hp.idx_dim as c_int,
+                            s,
+                        )
+                    },
+                    "tkn_idx_store_f16_posd mtp",
+                )?;
+                ck(
+                    unsafe {
+                        (self.tkn.mqa_attn_posd)(
+                            self.mqa_q.as_f32().add(row_off * q_dim),
+                            ms.k_cache.as_ptr(),
+                            ms.v_cache.as_ptr(),
+                            self.mqa_out.as_mut_f32().add(row_off * q_dim),
+                            pd,
+                            cnt as c_int,
+                            hp.n_head as c_int,
+                            1,
+                            hp.head_dim as c_int,
+                            attn_scale,
+                            s,
+                        )
+                    },
+                    "tkn_mqa_attn_posd mtp",
+                )?;
+                row_off += cnt;
+                continue;
+            }
             ck(
                 unsafe {
                     (self.tkn.kv_store_f16)(
@@ -3055,9 +3163,22 @@ impl NemochonkEngine {
         }
 
         // 3. Attention output projection + standard residual: mtp_res_buf = mtp_x_buf + wo * mqa_out
-        self.linear(
+        ck(
+            unsafe {
+                (self.tkn.quantize_q8_1)(
+                    self.mqa_out.as_f32(),
+                    self.act_q8.as_mut_ptr(),
+                    t as c_int,
+                    q_dim as c_int,
+                    s,
+                )
+            },
+            "tkn_quantize_q8_1 mtp mqa_out",
+        )?;
+        self.linear_q8(
             mtp.wo,
-            self.mqa_out.as_f32(),
+            self.act_q8.as_ptr(),
+            Some(self.mqa_out.as_f32()),
             self.mtp_res_buf.as_mut_f32(),
             q_dim,
             n_embd,
@@ -4806,47 +4927,25 @@ impl NemochonkEngine {
         let mut drafts: Vec<Vec<i32>> = vec![Vec::with_capacity(depth); b];
         let hp = &self.weights.hp;
         let has_en_map = !self.draft_to_target.is_empty();
-        let draft_vocab = if has_en_map {
-            self.draft_to_target.len()
-        } else if self.opts.mtp_draft_vocab > 0
-            && self.opts.mtp_draft_vocab < hp.n_vocab
-            && is_q8_1_weight_qtype(self.weights.output.qtype)
-        {
-            self.opts.mtp_draft_vocab
-        } else {
-            hp.n_vocab
-        };
+        let draft_vocab = self.mtp_draft_vocab_len();
         let min_p = self.opts.spec_min_p;
+        let idx_topk = hp.idx_topk;
 
         for step in 0..depth {
-            ckh(
-                unsafe {
-                    hip_sys::hipMemcpyAsync(
-                        self.tok_d.as_mut_ptr(),
-                        cur_toks.as_ptr() as *const c_void,
-                        b * 4,
-                        hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
-                        self.stream,
-                    )
-                },
-                "mtp draft tokens",
-            )?;
-            let segs: Vec<(usize, usize, usize)> = slots
+            let positions: Vec<usize> = slots
                 .iter()
-                .map(|&si| (si, self.sessions[si].pos + step, 1))
+                .map(|&si| self.sessions[si].pos + step)
                 .collect();
-            let h_ptr = if step == 0 {
-                self.mtp_h_in.as_f32()
-            } else {
-                self.mtp_h_out.as_f32()
-            };
-            // On step > 0, copy previous mtp_h_out -> mtp_h_in before run_mtp_segments overwrites mtp_h_out
+            let can_graph = self.use_graphs && positions.iter().all(|&p| p < idx_topk);
+            let want_prob = min_p > 0.0 && step + 1 < depth;
+
+            // On step > 0, copy previous mtp_h_out -> mtp_h_in before MTP step overwrites mtp_h_out
             if step > 0 {
                 ckh(
                     unsafe {
                         hip_sys::hipMemcpyAsync(
                             self.mtp_h_in.as_mut_ptr(),
-                            h_ptr as *const c_void,
+                            self.mtp_h_out.as_ptr(),
                             b * row_bytes,
                             hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
                             self.stream,
@@ -4855,9 +4954,47 @@ impl NemochonkEngine {
                     "mtp draft chain h",
                 )?;
             }
-            self.run_mtp_segments(&segs, None, None, self.mtp_h_in.as_f32(), true)?;
-            if min_p > 0.0 && step + 1 < depth {
-                let (mut next_ids, probs) = self.greedy_argmax_prob_batch(b, draft_vocab)?;
+
+            if can_graph {
+                self.launch_or_capture_mtp_step_graph(
+                    slots,
+                    &cur_toks,
+                    &positions,
+                    draft_vocab,
+                    want_prob,
+                )?;
+                let mut next_ids = vec![0i32; b];
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            next_ids.as_mut_ptr() as *mut c_void,
+                            self.argmax_d.as_ptr(),
+                            b * 4,
+                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                            self.stream,
+                        )
+                    },
+                    "hipMemcpyAsync mtp graph ids",
+                )?;
+                let mut probs = vec![0.0f32; if want_prob { b } else { 0 }];
+                if want_prob {
+                    ckh(
+                        unsafe {
+                            hip_sys::hipMemcpyAsync(
+                                probs.as_mut_ptr() as *mut c_void,
+                                self.argmax_prob_d.as_ptr(),
+                                b * 4,
+                                hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                                self.stream,
+                            )
+                        },
+                        "hipMemcpyAsync mtp graph probs",
+                    )?;
+                }
+                ckh(
+                    unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                    "hipStreamSynchronize mtp graph",
+                )?;
                 if has_en_map {
                     for id in &mut next_ids {
                         *id = self.draft_to_target[*id as usize];
@@ -4866,24 +5003,203 @@ impl NemochonkEngine {
                 for bi in 0..b {
                     drafts[bi].push(next_ids[bi]);
                 }
-                if probs.iter().all(|&p| p < min_p) {
+                if want_prob && probs.iter().all(|&p| p < min_p) {
                     break;
                 }
                 cur_toks = next_ids;
             } else {
-                let mut next_ids = self.greedy_argmax_batch_cols(b, draft_vocab)?;
-                if has_en_map {
-                    for id in &mut next_ids {
-                        *id = self.draft_to_target[*id as usize];
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            self.tok_d.as_mut_ptr(),
+                            cur_toks.as_ptr() as *const c_void,
+                            b * 4,
+                            hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                            self.stream,
+                        )
+                    },
+                    "mtp draft tokens",
+                )?;
+                let segs: Vec<(usize, usize, usize)> = slots
+                    .iter()
+                    .zip(positions.iter())
+                    .map(|(&si, &p)| (si, p, 1))
+                    .collect();
+                self.run_mtp_segments(&segs, None, None, self.mtp_h_in.as_f32(), true)?;
+                if want_prob {
+                    let (mut next_ids, probs) = self.greedy_argmax_prob_batch(b, draft_vocab)?;
+                    if has_en_map {
+                        for id in &mut next_ids {
+                            *id = self.draft_to_target[*id as usize];
+                        }
                     }
+                    for bi in 0..b {
+                        drafts[bi].push(next_ids[bi]);
+                    }
+                    if probs.iter().all(|&p| p < min_p) {
+                        break;
+                    }
+                    cur_toks = next_ids;
+                } else {
+                    let mut next_ids = self.greedy_argmax_batch_cols(b, draft_vocab)?;
+                    if has_en_map {
+                        for id in &mut next_ids {
+                            *id = self.draft_to_target[*id as usize];
+                        }
+                    }
+                    for bi in 0..b {
+                        drafts[bi].push(next_ids[bi]);
+                    }
+                    cur_toks = next_ids;
                 }
-                for bi in 0..b {
-                    drafts[bi].push(next_ids[bi]);
-                }
-                cur_toks = next_ids;
             }
         }
         Ok(drafts)
+    }
+
+    /// Launches (or captures once into `graph_cache`) a 1-token-per-slot MTP draft step
+    /// including `argmax_prob_rows`/`argmax_rows` inside the HIP graph!
+    fn launch_or_capture_mtp_step_graph(
+        &mut self,
+        slots: &[usize],
+        tokens: &[i32],
+        positions: &[usize],
+        draft_vocab: usize,
+        want_prob: bool,
+    ) -> Result<()> {
+        let b = slots.len();
+        let mut caps = [0usize; MAX_BATCH_SLOTS];
+        let mut wlens = [1usize; MAX_BATCH_SLOTS];
+        let mut pos_i32 = [0i32; MAX_BATCH_SLOTS];
+        for bi in 0..b {
+            caps[bi] = self.sessions[slots[bi]].cap_rows;
+            wlens[bi] = 1;
+            pos_i32[bi] = positions[bi] as i32;
+        }
+        let kind: u8 = if want_prob { 3 } else { 4 };
+        let key = GraphKey::new(kind, slots, &caps[..b], &wlens[..b]);
+
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    self.tok_d.as_mut_ptr(),
+                    tokens.as_ptr() as *const c_void,
+                    b * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync mtp graph tokens",
+        )?;
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    self.pos_d.as_mut_ptr(),
+                    pos_i32.as_ptr() as *const c_void,
+                    b * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync mtp graph pos",
+        )?;
+
+        if let Some(&exec) = self.graph_cache.get(&key) {
+            return ckh(
+                unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
+                "hipGraphLaunch mtp",
+            );
+        }
+
+        let hp = &self.weights.hp;
+        ck(
+            unsafe {
+                (self.tkn.graph_prepare)(
+                    (MAX_VERIFY_ROWS * hp.n_expert_used) as c_int,
+                    (MAX_VERIFY_ROWS * hp.n_head) as c_int,
+                )
+            },
+            "tkn_graph_prepare mtp",
+        )?;
+        ckh(
+            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+            "hipStreamSynchronize pre-capture mtp",
+        )?;
+        ckh(
+            unsafe {
+                hip_sys::hipStreamBeginCapture(
+                    self.stream,
+                    hip_sys::hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                )
+            },
+            "hipStreamBeginCapture mtp",
+        )?;
+        let segs: Vec<(usize, usize, usize)> = slots.iter().map(|&si| (si, 0, 1)).collect();
+        let body_res = self
+            .run_mtp_segments_ex(
+                &segs,
+                None,
+                None,
+                self.mtp_h_in.as_f32(),
+                true,
+                Some(self.pos_d.as_i32()),
+            )
+            .and_then(|()| {
+                if want_prob {
+                    ck(
+                        unsafe {
+                            (self.tkn.argmax_prob_rows)(
+                                self.logits_d.as_f32(),
+                                draft_vocab as c_int,
+                                b as c_int,
+                                draft_vocab as c_int,
+                                self.argmax_d.as_mut_i32(),
+                                self.argmax_prob_d.as_mut_f32(),
+                                self.stream as *mut c_void,
+                            )
+                        },
+                        "tkn_argmax_prob_rows mtp graph",
+                    )
+                } else {
+                    ck(
+                        unsafe {
+                            (self.tkn.argmax_rows)(
+                                self.logits_d.as_f32(),
+                                draft_vocab as c_int,
+                                b as c_int,
+                                draft_vocab as c_int,
+                                self.argmax_d.as_mut_i32(),
+                                self.stream as *mut c_void,
+                            )
+                        },
+                        "tkn_argmax_rows mtp graph",
+                    )
+                }
+            });
+        let mut graph: hip_sys::hipGraph_t = ptr::null_mut();
+        let end_rc = unsafe { hip_sys::hipStreamEndCapture(self.stream, &mut graph) };
+        if let Err(e) = body_res {
+            if !graph.is_null() {
+                unsafe {
+                    hip_sys::hipGraphDestroy(graph);
+                }
+            }
+            return Err(e);
+        }
+        ckh(end_rc, "hipStreamEndCapture mtp")?;
+        let mut exec: hip_sys::hipGraphExec_t = ptr::null_mut();
+        let inst_rc = unsafe {
+            hip_sys::hipGraphInstantiate(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0)
+        };
+        unsafe {
+            hip_sys::hipGraphDestroy(graph);
+        }
+        ckh(inst_rc, "hipGraphInstantiate mtp")?;
+        self.graph_cache.insert(key, exec);
+        ckh(
+            unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
+            "hipGraphLaunch mtp first",
+        )
     }
 
     /// Runs GPU argmax on the first `n_rows` rows of `logits_d` with row width `cols` (used by draft vocab).
@@ -6437,6 +6753,36 @@ impl NemochonkEngine {
         Ok(toks)
     }
 
+    /// Runs a single prefill chunk on `session` (synchronizing the stream and taking periodic
+    /// ladder GDP snapshots), used by chunk-interleaved `BPREFILL`.
+    pub fn prefill_one_chunk(
+        &mut self,
+        session: usize,
+        tokens: &[i32],
+        compute_logits: bool,
+    ) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let prev_active = self.active_session;
+        self.active_session = session;
+        let prev_bucket = self.sessions[session].pos / SNAP_LADDER_TOKENS;
+        let res = self.forward_chunk(tokens, compute_logits).and_then(|()| {
+            ckh(
+                unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                "hipStreamSynchronize prefill_one_chunk",
+            )
+        });
+        if res.is_ok() && !compute_logits {
+            let cur_bucket = self.sessions[session].pos / SNAP_LADDER_TOKENS;
+            if cur_bucket > prev_bucket {
+                let _ = self.save_gdp_snapshot(session);
+            }
+        }
+        self.active_session = prev_active;
+        res
+    }
+
     pub fn host_logits(&mut self) -> Result<&[f32]> {
         self.host_logits_row(0)
     }
@@ -6468,5 +6814,319 @@ impl NemochonkEngine {
             "hipStreamSynchronize logits",
         )?;
         Ok(&self.logits_h[row0 * n_vocab..(row0 + count) * n_vocab])
+    }
+
+    /// Extracts exact top-128 `(id, logit)` pairs + full-vocab `(max_v, sum_exp)` on GPU for
+    /// rows `row0..row0+count` (`~1 KiB/row` D2H instead of `512 KiB/row` full logits).
+    #[allow(clippy::type_complexity)]
+    fn gpu_topk128_rows(
+        &self,
+        row0: usize,
+        count: usize,
+        inv_temp: f32,
+    ) -> Result<(Vec<i32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+        const K: usize = 128;
+        let n_vocab = self.weights.hp.n_vocab;
+        let src = unsafe { self.logits_d.as_f32().add(row0 * n_vocab) };
+        ck(
+            unsafe {
+                (self.tkn.topk_logits_rows)(
+                    src,
+                    n_vocab as c_int,
+                    count as c_int,
+                    n_vocab as c_int,
+                    K as c_int,
+                    inv_temp,
+                    self.topk_ids_d.as_mut_i32(),
+                    self.topk_vals_d.as_mut_f32(),
+                    self.topk_max_d.as_mut_f32(),
+                    self.topk_sum_d.as_mut_f32(),
+                    self.stream as *mut c_void,
+                )
+            },
+            "tkn_topk_logits_rows",
+        )?;
+        let mut ids = vec![0i32; count * K];
+        let mut vals = vec![0.0f32; count * K];
+        let mut maxes = vec![0.0f32; count];
+        let mut sums = vec![0.0f32; count];
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    ids.as_mut_ptr() as *mut c_void,
+                    self.topk_ids_d.as_ptr(),
+                    ids.len() * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync topk ids",
+        )?;
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    vals.as_mut_ptr() as *mut c_void,
+                    self.topk_vals_d.as_ptr(),
+                    vals.len() * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync topk vals",
+        )?;
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    maxes.as_mut_ptr() as *mut c_void,
+                    self.topk_max_d.as_ptr(),
+                    maxes.len() * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync topk max",
+        )?;
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    sums.as_mut_ptr() as *mut c_void,
+                    self.topk_sum_d.as_ptr(),
+                    sums.len() * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync topk sum",
+        )?;
+        ckh(
+            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+            "hipStreamSynchronize topk",
+        )?;
+        Ok((ids, vals, maxes, sums))
+    }
+
+    /// Builds the exact filtered sparse probability distribution from GPU top-128 candidates,
+    /// returning `None` if the active probability mass spills past rank 128 (triggering full-logit fallback).
+    fn dist_from_topk128(
+        ids: &[i32],
+        vals: &[f32],
+        row_max: f32,
+        row_sum_exp: f32,
+        samp: &SampCfg,
+        out_ids: &mut Vec<i32>,
+        out_p: &mut Vec<f64>,
+    ) -> bool {
+        const K: usize = 128;
+        out_ids.clear();
+        out_p.clear();
+        if ids.is_empty() || !row_max.is_finite() {
+            return false;
+        }
+        let inv_t = 1.0 / (samp.temp as f64);
+        let k_limit = if samp.top_k > 0 && (samp.top_k as usize) <= K {
+            samp.top_k as usize
+        } else {
+            K
+        };
+        let mut w = [0.0f64; K];
+        let mut sum_k = 0.0f64;
+        for j in 0..k_limit {
+            if ids[j] < 0 {
+                break;
+            }
+            let e = (((vals[j] - row_max) as f64) * inv_t).exp();
+            w[j] = e;
+            sum_k += e;
+        }
+        let exact_topk = samp.top_k > 0 && (samp.top_k as usize) <= K;
+        let exact_minp = samp.min_p > 0.0 && w[k_limit.saturating_sub(1)] < (samp.min_p as f64);
+        let exact_topp = samp.top_p > 0.0
+            && samp.top_p < 1.0
+            && row_sum_exp > 0.0
+            && sum_k >= (samp.top_p as f64) * (row_sum_exp as f64);
+        if !exact_topk && !exact_minp && !exact_topp {
+            return false;
+        }
+
+        // Apply min_p relative to max_p (w[0] == 1.0)
+        let min_p = (samp.min_p as f64).max(0.0);
+        let mut kept = 0usize;
+        let mut z = 0.0f64;
+        for j in 0..k_limit {
+            if ids[j] < 0 {
+                break;
+            }
+            if j > 0 && min_p > 0.0 && w[j] < min_p {
+                break;
+            }
+            out_ids.push(ids[j]);
+            out_p.push(w[j]);
+            z += w[j];
+            kept += 1;
+        }
+        if kept == 0 || z <= 0.0 {
+            out_ids.clear();
+            out_p.clear();
+            out_ids.push(ids[0].max(0));
+            out_p.push(1.0);
+            return true;
+        }
+
+        // Apply top_p nucleus truncation
+        if samp.top_p > 0.0 && samp.top_p < 1.0 {
+            let cut = (samp.top_p as f64) * z;
+            let mut cum = 0.0f64;
+            let mut n_nuc = 0usize;
+            for &pj in out_p.iter() {
+                cum += pj;
+                n_nuc += 1;
+                if cum >= cut {
+                    break;
+                }
+            }
+            out_ids.truncate(n_nuc.max(1));
+            out_p.truncate(n_nuc.max(1));
+            z = out_p.iter().sum();
+        }
+
+        let inv_z = if z > 0.0 { 1.0 / z } else { 1.0 };
+        for pj in out_p.iter_mut() {
+            *pj *= inv_z;
+        }
+        true
+    }
+
+    fn draw_sparse(ids: &[i32], p: &[f64], tot: f64, rng: &mut Mt19937_64) -> i32 {
+        let mut r = rng.uniform_01() * tot;
+        for (&id, &pj) in ids.iter().zip(p.iter()) {
+            r -= pj;
+            if r <= 0.0 {
+                return id;
+            }
+        }
+        *ids.last().unwrap_or(&0)
+    }
+
+    /// Fast GPU-accelerated temperature/top-k/top-p/min-p sampling for row `row` (zero full-vocab D2H).
+    /// Falls back cleanly to full host logits when penalties are active or mass spills past top-128.
+    pub fn sample_row_gpu(
+        &mut self,
+        row: usize,
+        samp: &SampCfg,
+        hist: &[i32],
+        rng: &mut Mt19937_64,
+    ) -> Result<i32> {
+        if samp.is_greedy() && !samp.has_penalties(hist) {
+            return if row == 0 {
+                self.greedy_argmax()
+            } else {
+                let v = self.greedy_argmax_batch(row + 1)?;
+                Ok(v[row])
+            };
+        }
+        if !samp.has_penalties(hist) && samp.temp > 0.0 {
+            let (ids, vals, maxes, sums) = self.gpu_topk128_rows(row, 1, 1.0 / samp.temp)?;
+            let mut c_ids = Vec::with_capacity(128);
+            let mut c_p = Vec::with_capacity(128);
+            if Self::dist_from_topk128(&ids, &vals, maxes[0], sums[0], samp, &mut c_ids, &mut c_p) {
+                return Ok(Self::draw_sparse(&c_ids, &c_p, 1.0, rng));
+            }
+        }
+        let logits = self.host_logits_row(row)?;
+        Ok(sample_from_logits(logits, samp, hist, rng))
+    }
+
+    /// Fast GPU-accelerated speculative verification (`decide_sampled`) for rows `row0..row0+drafts.len()+1`.
+    /// Transfers only `~1 KiB/row` instead of `512 KiB/row`; falls back to full logits if penalties are
+    /// active or any row's distribution spills past top-128.
+    pub fn decide_sampled_gpu(
+        &mut self,
+        row0: usize,
+        drafts: &[i32],
+        samp: &SampCfg,
+        hist: &mut Vec<i32>,
+        rng: &mut Mt19937_64,
+    ) -> Result<(usize, i32)> {
+        const K: usize = 128;
+        let nd = drafts.len();
+        let wlen = nd + 1;
+        if !samp.has_penalties(hist) && samp.temp > 0.0 {
+            let (ids, vals, maxes, sums) = self.gpu_topk128_rows(row0, wlen, 1.0 / samp.temp)?;
+            // Pre-build all rows' sparse distributions; if any spills past top-128, fall back cleanly
+            // BEFORE consuming any RNG draws so host fallback stays exact!
+            let mut row_ids: Vec<Vec<i32>> = Vec::with_capacity(wlen);
+            let mut row_p: Vec<Vec<f64>> = Vec::with_capacity(wlen);
+            let mut all_exact = true;
+            for r in 0..wlen {
+                let mut ci = Vec::with_capacity(64);
+                let mut cp = Vec::with_capacity(64);
+                if !Self::dist_from_topk128(
+                    &ids[r * K..(r + 1) * K],
+                    &vals[r * K..(r + 1) * K],
+                    maxes[r],
+                    sums[r],
+                    samp,
+                    &mut ci,
+                    &mut cp,
+                ) {
+                    all_exact = false;
+                    break;
+                }
+                row_ids.push(ci);
+                row_p.push(cp);
+            }
+            if all_exact {
+                let mut acc = 0usize;
+                for i in 0..nd {
+                    let draft_tok = drafts[i];
+                    let ci = &row_ids[i];
+                    let cp = &mut row_p[i];
+                    if ci.len() == 1 {
+                        if ci[0] == draft_tok {
+                            acc += 1;
+                            hist.push(draft_tok);
+                            continue;
+                        }
+                        let b_tok = ci[0];
+                        hist.push(b_tok);
+                        return Ok((acc, b_tok));
+                    }
+                    let mut p_d = 0.0f64;
+                    let mut pos_d: Option<usize> = None;
+                    for (k, &id) in ci.iter().enumerate() {
+                        if id == draft_tok {
+                            p_d = cp[k];
+                            pos_d = Some(k);
+                            break;
+                        }
+                    }
+                    if p_d > 0.0 && rng.uniform_01() < p_d {
+                        acc += 1;
+                        hist.push(draft_tok);
+                        continue;
+                    }
+                    if let Some(k) = pos_d {
+                        cp[k] = 0.0;
+                    }
+                    let tot: f64 = cp.iter().sum();
+                    let b_tok = if tot > 0.0 {
+                        Self::draw_sparse(ci, cp, tot, rng)
+                    } else {
+                        ci[0]
+                    };
+                    hist.push(b_tok);
+                    return Ok((acc, b_tok));
+                }
+                // All drafts accepted: sample bonus from final row
+                let b_tok = Self::draw_sparse(&row_ids[nd], &row_p[nd], 1.0, rng);
+                hist.push(b_tok);
+                return Ok((acc, b_tok));
+            }
+        }
+        let n_vocab = self.weights.hp.n_vocab as i32;
+        let logits = self.host_logits_range(row0, wlen)?;
+        let mut acc = 0usize;
+        let b_tok = decide_sampled(logits, n_vocab, drafts, nd, samp, hist, rng, &mut acc, None);
+        Ok((acc, b_tok))
     }
 }
