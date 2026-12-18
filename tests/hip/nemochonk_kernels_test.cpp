@@ -194,15 +194,36 @@ static void test_q8_linear_and_embed(std::mt19937& rng, hipStream_t stream, void
     DevVec<block_q8_0> dW(W.size());
     dW.upload(W);
 
-    // Test T=3 (direct matvec) and T=16 (hipBLAS FP16 GEMM)
-    for (int T : {3, 16}) {
-        std::vector<float> x(T * n_in), ref(T * n_out, 0.0f), got(T * n_out);
+    // Test T=1, T=3 (sudot4 matvec) and T=16 (direct Wave32 INT8 WMMA) against exact Q8_0 x Q8_1 ref + FP32 ref
+    auto quant_q8_1 = [](const float* src, int n_in, std::vector<float>& x_deq) {
+        x_deq.resize(n_in);
+        for (int ib = 0; ib < n_in / 32; ++ib) {
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[ib * 32 + j]));
+            float d = amax / 127.0f;
+            float dh = f16_bits_to_f32(f32_to_f16_bits(d));
+            float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                int q = int(std::nearbyint(src[ib * 32 + j] * inv));
+                q = std::max(-127, std::min(127, q));
+                x_deq[ib * 32 + j] = dh * float(q);
+            }
+        }
+    };
+    for (int T : {1, 3, 16}) {
+        std::vector<float> x(T * n_in), ref_q81(T * n_out, 0.0f), ref_f32(T * n_out, 0.0f), got(T * n_out);
         for (auto& v : x) v = fdist(rng);
         for (int t = 0; t < T; ++t) {
+            std::vector<float> xq;
+            quant_q8_1(&x[t * n_in], n_in, xq);
             for (int r = 0; r < n_out; ++r) {
-                double acc = 0.0;
-                for (int i = 0; i < n_in; ++i) acc += double(W_f32[r * n_in + i]) * double(x[t * n_in + i]);
-                ref[t * n_out + r] = float(acc);
+                double acc_q = 0.0, acc_f = 0.0;
+                for (int i = 0; i < n_in; ++i) {
+                    acc_q += double(W_f32[r * n_in + i]) * double(xq[i]);
+                    acc_f += double(W_f32[r * n_in + i]) * double(x[t * n_in + i]);
+                }
+                ref_q81[t * n_out + r] = float(acc_q);
+                ref_f32[t * n_out + r] = float(acc_f);
             }
         }
         DevVec<float> dx(x.size()), dy(got.size());
@@ -211,10 +232,72 @@ static void test_q8_linear_and_embed(std::mt19937& rng, hipStream_t stream, void
         CHECK_TKN(tkn_linear(blas, TKN_QTYPE_Q8_0, dW.ptr, dx.ptr, dy.ptr, n_in, n_out, T, dscratch.ptr, stream));
         CHECK_HIP(hipStreamSynchronize(stream));
         dy.download(got);
-        const float md = max_abs_diff(got, ref);
-        const float tol = (T <= 8) ? 1e-4f : 3e-2f;
-        std::printf("[PASS] tkn_linear Q8_0 (T=%d): max_abs_diff = %.2e\n", T, md);
-        if (md > tol) std::exit(1);
+        const float md_q = max_abs_diff(got, ref_q81);
+        const float md_f = max_abs_diff(got, ref_f32);
+        std::printf("[PASS] tkn_linear Q8_0 (T=%d): max_abs_diff(vs Q8_1)=%.2e (vs F32)=%.2e\n", T, md_q, md_f);
+        if (md_q > 5e-4f || md_f > 0.35f) std::exit(1);
+
+        // Verify lossless Q8_0_PACKED (TKN_QTYPE_Q8_0_PACKED) + pre-quantized tkn_linear_q8 + prefix slice!
+        std::vector<uint8_t> W_packed(size_t(n_out) * n_in + size_t(n_out) * nb * 2);
+        int8_t* qs_p = reinterpret_cast<int8_t*>(W_packed.data());
+        uint16_t* d_p = reinterpret_cast<uint16_t*>(W_packed.data() + size_t(n_out) * n_in);
+        for (int r = 0; r < n_out; ++r) {
+            for (int ib = 0; ib < nb; ++ib) {
+                d_p[r * nb + ib] = W[r * nb + ib].d;
+                std::memcpy(&qs_p[r * n_in + ib * 32], W[r * nb + ib].qs, 32);
+            }
+        }
+        DevVec<uint8_t> dWp(W_packed.size());
+        dWp.upload(W_packed);
+        DevVec<uint8_t> dxq(size_t(T) * nb * 36);
+        CHECK_TKN(tkn_quantize_q8_1(dx.ptr, dxq.ptr, T, n_in, stream));
+        CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q8_0_PACKED, dWp.ptr, n_out, dxq.ptr, dy.ptr, n_in, n_out, T, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<float> got_p(T * n_out);
+        dy.download(got_p);
+        const float md_p = max_abs_diff(got_p, ref_q81);
+        std::printf("[PASS] tkn_linear_q8 Q8_0_PACKED (T=%d): max_abs_diff(vs Q8_1)=%.2e\n", T, md_p);
+        if (md_p > 5e-4f) std::exit(1);
+
+        // Prefix slice check (first 128 rows of 192-row packed matrix, 0 extra VRAM)
+        const int n_slice = 128;
+        DevVec<float> dy_s(size_t(T) * n_slice);
+        CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q8_0_PACKED, dWp.ptr, n_out, dxq.ptr, dy_s.ptr, n_in, n_slice, T, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<float> got_s(T * n_slice), ref_s(T * n_slice);
+        dy_s.download(got_s);
+        for (int t = 0; t < T; ++t) {
+            std::memcpy(&ref_s[t * n_slice], &ref_q81[t * n_out], n_slice * sizeof(float));
+        }
+        const float md_s = max_abs_diff(got_s, ref_s);
+        if (md_s > 5e-4f) {
+            std::fprintf(stderr, "Q8_0_PACKED prefix slice mismatch T=%d md=%.2e\n", T, md_s);
+            std::exit(1);
+        }
+    }
+
+    // Verify tkn_argmax_prob_rows
+    {
+        std::vector<float> lg = {-1.0f, 2.0f, 0.5f, 2.0f, -3.0f, 1.0f, 4.0f, 0.0f};
+        DevVec<float> dlg(lg.size()), dprob(2);
+        DevVec<int32_t> didx(2);
+        dlg.upload(lg);
+        CHECK_TKN(tkn_argmax_prob_rows(dlg.ptr, 4, 2, 4, didx.ptr, dprob.ptr, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<int32_t> idx(2);
+        std::vector<float> prob(2);
+        didx.download(idx);
+        dprob.download(prob);
+        double denom0 = std::exp(-3.0) + 1.0 + std::exp(-1.5) + 1.0;
+        double denom1 = std::exp(-7.0) + std::exp(-3.0) + 1.0 + std::exp(-4.0);
+        if (idx[0] != 1 || idx[1] != 2 || std::fabs(prob[0] - float(1.0 / denom0)) > 1e-5f ||
+            std::fabs(prob[1] - float(1.0 / denom1)) > 1e-5f) {
+            std::fprintf(stderr, "argmax_prob mismatch: idx=(%d,%d) prob=(%.6f,%.6f)\n",
+                         idx[0], idx[1], prob[0], prob[1]);
+            std::exit(1);
+        }
+        std::printf("[PASS] tkn_argmax_prob_rows: idx=(%d,%d) prob=(%.4f,%.4f)\n",
+                    idx[0], idx[1], prob[0], prob[1]);
     }
 
     // Test Q8_0 embedding gather
@@ -307,6 +390,21 @@ static void test_mxfp4_and_router(std::mt19937& rng, hipStream_t stream) {
     dy.download(got_y); dcomb.download(got_comb);
 
     std::vector<float> ref_y(T * k * n_out), ref_comb(T * n_out, 0.0f);
+    // Exact Q8_1 quantized x reference (matching ggml vec_dot_mxfp4_q8_1)
+    std::vector<float> x_q81(T * n_in);
+    for (int t = 0; t < T; ++t) {
+        for (int ib = 0; ib < nb; ++ib) {
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[t * n_in + ib * 32 + j]));
+            float dh = f16_bits_to_f32(f32_to_f16_bits(amax / 127.0f));
+            float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                int q = int(std::nearbyint(x[t * n_in + ib * 32 + j] * inv));
+                q = std::max(-127, std::min(127, q));
+                x_q81[t * n_in + ib * 32 + j] = dh * float(q);
+            }
+        }
+    }
     for (int idx = 0; idx < T * k; ++idx) {
         int e = ids[idx];
         int t = idx / k;
@@ -316,8 +414,8 @@ static void test_mxfp4_and_router(std::mt19937& rng, hipStream_t stream) {
                 const auto& b = W[size_t(e) * exp_blocks + r * nb + ib];
                 double d = e8m0_to_fp32_half_cpu(b.e);
                 for (int j = 0; j < 16; ++j) {
-                    acc += d * k_mxfp4_lut[b.qs[j] & 0x0F] * x[t * n_in + ib * 32 + j];
-                    acc += d * k_mxfp4_lut[b.qs[j] >> 4]   * x[t * n_in + ib * 32 + j + 16];
+                    acc += d * k_mxfp4_lut[b.qs[j] & 0x0F] * x_q81[t * n_in + ib * 32 + j];
+                    acc += d * k_mxfp4_lut[b.qs[j] >> 4]   * x_q81[t * n_in + ib * 32 + j + 16];
                 }
             }
             ref_y[idx * n_out + r] = float(acc);
@@ -326,8 +424,33 @@ static void test_mxfp4_and_router(std::mt19937& rng, hipStream_t stream) {
     }
     const float md_y = max_abs_diff(got_y, ref_y);
     const float md_c = max_abs_diff(got_comb, ref_comb);
-    std::printf("[PASS] tkn_mxfp4_ids_matvec + moe_combine: max_abs_diff = %.2e / %.2e\n", md_y, md_c);
-    if (md_y > 1e-4f || md_c > 1e-4f) std::exit(1);
+    std::printf("[PASS] tkn_mxfp4_ids_matvec (grouped, T=%d) + moe_combine: max_abs_diff = %.2e / %.2e\n", T, md_y, md_c);
+    if (md_y > 5e-4f || md_c > 1e-3f) std::exit(1);
+
+    // Also test fused tkn_mxfp4_up_relu2_q8 -> tkn_mxfp4_ids_matvec_q8 -> tkn_moe_combine_norm_q8 (T=1 and T=3)
+    for (int Tm : {1, 3}) {
+        const int n_pairs_m = Tm * k;
+        DevVec<uint8_t> dxq(size_t(Tm) * nb * 36);
+        DevVec<uint8_t> dmid_q8(size_t(n_pairs_m) * (n_out / 32) * 36);
+        DevVec<float> dmid_f(size_t(n_pairs_m) * n_out);
+        DevVec<uint8_t> dmid_q8_ref(size_t(n_pairs_m) * (n_out / 32) * 36);
+
+        CHECK_TKN(tkn_quantize_q8_1(dx.ptr, dxq.ptr, Tm, n_in, stream));
+        // Fused path
+        CHECK_TKN(tkn_mxfp4_up_relu2_q8(dW.ptr, exp_bytes, dids.ptr, Tm, k, dxq.ptr, 0, dmid_q8.ptr, n_in, n_out, 16.0f, stream));
+        // Unfused reference path
+        CHECK_TKN(tkn_mxfp4_ids_matvec_q8(dW.ptr, exp_bytes, dids.ptr, Tm, k, dxq.ptr, 0, dmid_f.ptr, n_in, n_out, stream));
+        CHECK_TKN(tkn_relu_clamp_sqr_q8(dmid_f.ptr, dmid_q8_ref.ptr, n_pairs_m, n_out, 16.0f, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        std::vector<uint8_t> got_b(dmid_q8.n), ref_b(dmid_q8_ref.n);
+        dmid_q8.download(got_b);
+        dmid_q8_ref.download(ref_b);
+        int byte_diffs = 0;
+        for (size_t i = 0; i < got_b.size(); ++i) if (got_b[i] != ref_b[i]) ++byte_diffs;
+        std::printf("[PASS] tkn_mxfp4_up_relu2_q8 (T=%d): byte_diffs vs unfused = %d / %zu\n", Tm, byte_diffs, got_b.size());
+        if (byte_diffs > 0) std::exit(1);
+    }
 }
 
 static void test_gdp_pipeline(std::mt19937& rng, hipStream_t stream) {
@@ -724,8 +847,17 @@ int main() {
             sum_sq += double(rows[i]) * double(rows[i]);
         }
         const double rms = std::sqrt(sum_sq / (double(n_rows) * pdim));
-        std::printf("[PASS] pixtral vision encode (test-1.jpeg): rows=%d dim=%d rms=%.4f prep=%.1fms tower=%.1fms\n",
+        std::printf("[PASS] pixtral vision encode (test-1.jpeg, cold): rows=%d dim=%d rms=%.4f prep=%.1fms tower=%.1fms\n",
                     n_rows, pdim, rms, prep_ms, tower_ms);
+        double prep2 = 0.0, tower2 = 0.0;
+        int n_rows2 = 0;
+        if (tkn_vision_encode(vctx, jpeg.data(), jpeg.size(), rows.data(), max_tok,
+                              &n_rows2, &prep2, &tower2, ebuf, sizeof(ebuf)) != 0 || n_rows2 != n_rows) {
+            std::fprintf(stderr, "tkn_vision_encode warm failed: %s\n", ebuf);
+            return 1;
+        }
+        std::printf("[PASS] pixtral vision encode (test-1.jpeg, warm): rows=%d dim=%d prep=%.1fms tower=%.1fms\n",
+                    n_rows2, pdim, prep2, tower2);
         tkn_vision_destroy(vctx);
     }
 

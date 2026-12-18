@@ -18,14 +18,16 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 4
+#define TKN_ABI_VERSION 7
 
 /* GGML tensor type IDs supported by libtalus_kernels_nemochonk.so */
-#define TKN_QTYPE_F32   0
-#define TKN_QTYPE_F16   1
-#define TKN_QTYPE_Q8_0  8
-#define TKN_QTYPE_BF16  30
-#define TKN_QTYPE_MXFP4 39
+#define TKN_QTYPE_F32          0
+#define TKN_QTYPE_F16          1
+#define TKN_QTYPE_Q8_0         8
+#define TKN_QTYPE_BF16         30
+#define TKN_QTYPE_MXFP4        39
+/* Lossless in-place packed Q8_0 layout: [qs_plane (n_out * n_in int8) | d_plane (n_out * (n_in/32) __half)] */
+#define TKN_QTYPE_Q8_0_PACKED  108
 
 int tkn_abi_version(void);
 
@@ -75,17 +77,57 @@ int tkn_embed(int qtype, const void* table, const int32_t* tok, float* out,
 /* Greedy argmax per row: x is [rows][n] with row stride ld >= n. out_idx is device int32[rows]. */
 int tkn_argmax_rows(const float* x, int n, int rows, int ld, int32_t* out_idx, void* stream);
 
-/* ---- Dense linear projections (F32 / Q8_0 / BF16) ---- */
+/* Greedy argmax + top-1 softmax probability per row (for --spec-min-p early-stop without D2H logits).
+ * Writes out_idx[r] and out_prob[r] = exp(max_v - max_v) / sum_j exp(x[r][j] - max_v). */
+int tkn_argmax_prob_rows(const float* x, int n, int rows, int ld,
+                         int32_t* out_idx, float* out_prob, void* stream);
+
+/* ---- Pre-quantized Q8_1 (36 bytes / 32 elements) + Fused HC/Norm/Act (STRATA_QFUSE) ---- */
+
+/* Quantize F32 [T][n_in] -> block_q8_1 [T][n_in / 32]. */
+int tkn_quantize_q8_1(const float* x, void* out_q8, int T, int n_in, void* stream);
+
+/* Fused hc_read_norm + optional F32 write + Q8_1 quantize (out_f32 may be NULL). */
+int tkn_hc_read_norm_q8(const float* streams, const float* w_read, const float* norm_w,
+                        float* out_f32, void* out_q8,
+                        int T, int n_stream, int n_embd, float eps, void* stream);
+
+/* Fused hc_write(streams, mix, w_write, update) + next hc_read_norm_q8(streams, next_w_read, next_norm_w).
+ * Updates streams in-place and produces next_out_f32 (may be NULL) + next_out_q8 in one kernel! */
+int tkn_hc_write_read_norm_q8(float* streams, const float* mix, const float* w_write, const float* update,
+                              const float* next_w_read, const float* next_norm_w,
+                              float* next_out_f32, void* next_out_q8,
+                              int T, int n_stream, int n_embd, float eps, void* stream);
+
+/* Fused rms_norm + optional F32 write + Q8_1 quantize (out_f32 may be NULL). */
+int tkn_rms_norm_q8(const float* x, const float* w, float* out_f32, void* out_q8,
+                    int rows, int cols, float eps, void* stream);
+
+/* Fused relu_clamp_sqr + Q8_1 quantize (writes directly to block_q8_1 [T][cols/32]). */
+int tkn_relu_clamp_sqr_q8(const float* x, void* out_q8, int T, int cols, float limit, void* stream);
+
+/* Fused MTP concat_norm2 + Q8_1 quantize: writes block_q8_1 [T][(2*cols)/32] directly. */
+int tkn_concat_norm2_q8(const float* e, const float* enorm, const float* h, const float* hnorm,
+                        void* out_q8, int T, int cols, float eps, void* stream);
+
+/* ---- Dense linear projections (F32 / Q8_0 / Q8_0_PACKED / BF16) ---- */
 
 /* y[t][r] = dot(W[r], x[t]), W is F32 [n_out][n_in], x is F32 [T][n_in], y is F32 [T][n_out]. */
 int tkn_f32_matvec(const float* W, const float* x, float* y, int n_in, int n_out, int T, void* stream);
 
-/* y[t][r] = dot(W[r], x[t]), W is Q8_0/BF16/F32 [n_out][n_in], x is F32 [T][n_in], y is F32 [T][n_out].
- * For T <= 8 uses direct wave32 matvec. For T > 8 uses dequant-to-f16 (into scratch_f16) + hipBLAS GEMM
- * when blas_handle and scratch_f16 (>= (size_t)n_out * n_in * 2 + (size_t)T * n_in * 2 bytes) are provided,
- * otherwise falls back to direct matvec. */
+/* y[t][r] = dot(W[r], x[t]), W is Q8_0/Q8_0_PACKED/BF16/F32 [n_out][n_in], x is F32 [T][n_in], y is F32 [T][n_out]. */
 int tkn_linear(void* blas_handle, int qtype, const void* W, const float* x, float* y,
                int n_in, int n_out, int T, void* scratch_f16, void* stream);
+
+/* Pre-quantized Q8_0 / Q8_0_PACKED x Q8_1 linear (zero re-quantization of x!).
+ * For Q8_0_PACKED: n_out_total is the full matrix row count (locates d_plane = W + n_out_total * n_in);
+ * n_out <= n_out_total computes only rows [0 .. n_out - 1] (zero-VRAM prefix slice for MTP draft vocab!). */
+int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, float* y,
+                  int n_in, int n_out, int T, void* stream);
+
+/* Gather n_rows arbitrary rows of row_bytes each from src -> dst on GPU (for compact MTP draft vocab head). */
+int tkn_gather_rows(const void* src, const int32_t* row_ids, void* dst,
+                    int n_rows, size_t row_bytes, void* stream);
 
 /* ---- MXFP4 kernels (routed experts) ---- */
 
@@ -103,6 +145,18 @@ int tkn_mxfp4_ids_matvec(const void* W, size_t expert_bytes, const int32_t* ids,
                          int T, int k, const float* x, int x_per_id,
                          float* y, int n_in, int n_out, void* stream);
 
+/* Fused MXFP4 up-projection + relu_clamp_sqr + direct Q8_1 output (zero F32 exp_up round-trip!).
+ * Input x_q8 is block_q8_1 [T][n_in / 32] (when x_per_id == 0) or [T*k][n_in / 32].
+ * Output out_q8 is block_q8_1 [T*k][n_out / 32] (n_out % 32 == 0). */
+int tkn_mxfp4_up_relu2_q8(const void* W, size_t expert_bytes, const int32_t* ids,
+                          int T, int k, const void* x_q8, int x_per_id,
+                          void* out_q8, int n_in, int n_out, float relu_limit, void* stream);
+
+/* MXFP4 routed expert matvec taking pre-quantized block_q8_1 activations directly. */
+int tkn_mxfp4_ids_matvec_q8(const void* W, size_t expert_bytes, const int32_t* ids,
+                            int T, int k, const void* x_q8, int x_per_id,
+                            float* y, int n_in, int n_out, void* stream);
+
 /* ---- MoE routing and combine ---- */
 
 /* Sigmoid routing with bias (score space when bias_on_logits == 0, logit space when != 0):
@@ -116,6 +170,11 @@ int tkn_router(const float* logits, const float* bias, int32_t* ids, float* weig
 /* out[t][i] = sum_{j=0..k-1} weights[t][j] * expert_out[t*k + j][i] */
 int tkn_moe_combine(const float* expert_out, const float* weights, float* out,
                     int T, int k, int dim, void* stream);
+
+/* Fused moe_combine + rms_norm(norm_w, eps) + Q8_1 quantize (out_f32 may be NULL). */
+int tkn_moe_combine_norm_q8(const float* expert_out, const float* weights, const float* norm_w,
+                            float* out_f32, void* out_q8,
+                            int T, int k, int dim, float eps, void* stream);
 
 /* ---- GDP (Gated Delta Product, r = 3 Householder updates per token) ---- */
 
@@ -152,6 +211,10 @@ int tkn_gdp_step(const float* q_mixed, const float* k_mixed, const float* v_mixe
  *   y[t][h][j] = rmsnorm_dv(out[t][h] * silu(gate_raw[t][h]), eps)[j] * ssm_norm[h*d_v + j] */
 int tkn_gdp_gate_norm(const float* out, const float* gate_raw, const float* ssm_norm,
                       float* y, int T, int H, int d_v, float eps, void* stream);
+
+/* Fused Mamba2 output gate + per-head RMSNorm + direct Q8_1 quantization (d_v % 32 == 0). */
+int tkn_gdp_gate_norm_q8(const float* out, const float* gate_raw, const float* ssm_norm,
+                         void* out_q8, int T, int H, int d_v, float eps, void* stream);
 
 /* Multi-slot batched GDP decode (1 token per slot across B independent slots in one launch):
  *   conv_states_ptrs: device array of B pointers, each pointing to slot b's [C][3] F32 conv state.
@@ -216,6 +279,19 @@ int tkn_mqa_attn(const float* q, const void* k_cache_f16, const void* v_cache_f1
                  const int32_t* topk_idx, int top_k,
                  float* out, int pos0, int T, int n_heads, int n_kv_heads, int head_dim,
                  float scale, void* stream);
+
+/* HIP-graph-capturable dense MQA/KV variants taking a device-resident int32_t* pos_d. */
+int tkn_graph_prepare(int max_pairs, int max_mqa_rows);
+
+int tkn_kv_store_f16_posd(const float* k, const float* v, void* k_cache_f16, void* v_cache_f16,
+                          const int32_t* pos_d, int T, int n_kv_heads, int head_dim, void* stream);
+
+int tkn_idx_store_f16_posd(const float* ik, const float* ln_w, const float* ln_b, float ln_eps,
+                           void* k_idx_cache_f16, const int32_t* pos_d, int T, int idx_dim, void* stream);
+
+int tkn_mqa_attn_posd(const float* q, const void* k_cache_f16, const void* v_cache_f16,
+                      float* out, const int32_t* pos_d, int T, int n_heads, int n_kv_heads,
+                      int head_dim, float scale, void* stream);
 
 /* ---- Pixtral native vision tower (mmproj-NemoChonk-*-BF16.gguf) ---- */
 

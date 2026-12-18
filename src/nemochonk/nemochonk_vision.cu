@@ -13,6 +13,7 @@
 //   (total output rows = p_x * p_y + p_y - 1).
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
 #include <hipblas/hipblas.h>
 
@@ -65,13 +66,81 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
     return r;
 }
 
-__global__ void k_f32_to_bf16(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+__device__ __forceinline__ __half f32_to_f16_rn(float v) {
+    return __float2half(v);
+}
+
+__global__ void k_bf16_to_f16_inplace(uint16_t* __restrict__ buf, int64_t n) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    // Round-to-nearest-even F32 -> BF16
-    uint32_t u = __float_as_uint(src[i]);
-    uint32_t r = 0x7FFFu + ((u >> 16) & 1u);
-    dst[i] = static_cast<uint16_t>((u + r) >> 16);
+    const uint32_t u = static_cast<uint32_t>(buf[i]) << 16;
+    const float v = __uint_as_float(u);
+    reinterpret_cast<__half*>(buf)[i] = __float2half(v);
+}
+
+__global__ void k_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = __float2half(src[i]);
+}
+
+// Transpose [N][H][HD] F32 -> [H][N][HD] F16 for strided-batched hipBLAS attention.
+__global__ void k_nhd_f32_to_hnd_f16(const float* __restrict__ src, __half* __restrict__ dst,
+                                     int N, int H, int HD) {
+    const int p = blockIdx.y;
+    const int h = blockIdx.x;
+    if (p >= N || h >= H) return;
+    const float* s = src + (static_cast<size_t>(p) * H + h) * HD;
+    __half* d = dst + (static_cast<size_t>(h) * N + p) * HD;
+    for (int i = threadIdx.x; i < HD; i += blockDim.x) {
+        d[i] = __float2half(s[i]);
+    }
+}
+
+// Transpose [H][N][HD] F32 -> [N][H][HD] F32.
+__global__ void k_hnd_to_nhd_f32(const float* __restrict__ src, float* __restrict__ dst,
+                                 int N, int H, int HD) {
+    const int p = blockIdx.y;
+    const int h = blockIdx.x;
+    if (p >= N || h >= H) return;
+    const float* s = src + (static_cast<size_t>(h) * N + p) * HD;
+    float* d = dst + (static_cast<size_t>(p) * H + h) * HD;
+    for (int i = threadIdx.x; i < HD; i += blockDim.x) {
+        d[i] = s[i];
+    }
+}
+
+// Row-wise FP32 softmax -> F16 output: [rows][N].
+__global__ void __launch_bounds__(256) k_softmax_f32_to_f16(
+    const float* __restrict__ src, __half* __restrict__ dst, int N) {
+    __shared__ float sh[32];
+    const int r = blockIdx.x;
+    const float* row = src + static_cast<size_t>(r) * N;
+    __half* out = dst + static_cast<size_t>(r) * N;
+
+    float m = -INFINITY;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) m = fmaxf(m, row[i]);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, WS));
+    const int lane = threadIdx.x & 31;
+    const int w = threadIdx.x >> 5;
+    if (lane == 0) sh[w] = m;
+    __syncthreads();
+    if (w == 0) {
+        float bm = (lane < 8) ? sh[lane] : -INFINITY;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) bm = fmaxf(bm, __shfl_xor(bm, o, WS));
+        if (lane == 0) sh[0] = bm;
+    }
+    __syncthreads();
+    const float mv = sh[0];
+
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) sum += expf(row[i] - mv);
+    const float inv = 1.0f / block_sum(sum, sh);
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        out[i] = __float2half(expf(row[i] - mv) * inv);
+    }
 }
 
 // 2D interleaved RoPE for Pixtral (interleave_freq = true, mode = 0 standard adjacent pairs).
@@ -477,24 +546,30 @@ static std::vector<float> resize_bicubic_opencv_rgb(const uint8_t* src, int sw, 
     return out;
 }
 
-static bool gemm_bf16_f32out(hipblasHandle_t blas, hipStream_t stream,
-                             const uint16_t* W_bf16, const float* X_f32, uint16_t* X_bf16_scratch,
+static bool gemm_f16_precast(hipblasHandle_t blas, hipStream_t stream,
+                             const uint16_t* W_f16, const __half* X_f16,
                              float* Y_f32, int n_in, int n_out, int T) {
-    const int64_t x_elems = static_cast<int64_t>(T) * n_in;
-    k_f32_to_bf16<<<(x_elems + 255) / 256, 256, 0, stream>>>(X_f32, X_bf16_scratch, x_elems);
-    if (hipGetLastError() != hipSuccess) return false;
     hipblasSetStream(blas, stream);
     const float alpha = 1.0f, beta = 0.0f;
     hipblasStatus_t st = hipblasGemmEx(
         blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
         n_out, T, n_in,
         &alpha,
-        W_bf16, HIP_R_16BF, n_in,
-        X_bf16_scratch, HIP_R_16BF, n_in,
+        W_f16, HIP_R_16F, n_in,
+        X_f16, HIP_R_16F, n_in,
         &beta,
         Y_f32, HIP_R_32F, n_out,
         HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
     return st == HIPBLAS_STATUS_SUCCESS;
+}
+
+static bool gemm_f16_f32out(hipblasHandle_t blas, hipStream_t stream,
+                            const uint16_t* W_f16, const float* X_f32, __half* X_f16_scratch,
+                            float* Y_f32, int n_in, int n_out, int T) {
+    const int64_t x_elems = static_cast<int64_t>(T) * n_in;
+    k_f32_to_f16<<<(x_elems + 255) / 256, 256, 0, stream>>>(X_f32, X_f16_scratch, x_elems);
+    if (hipGetLastError() != hipSuccess) return false;
+    return gemm_f16_precast(blas, stream, W_f16, X_f16_scratch, Y_f32, n_in, n_out, T);
 }
 
 static bool gemm_f32(hipblasHandle_t blas, hipStream_t stream,
@@ -598,9 +673,16 @@ int tkn_vision_load(const char* mmproj_path, void** out_ctx, char* err_buf, size
             }
             done += n;
         }
+        // Convert BF16 (qtype 30) weights in-place to FP16 on GPU for full RDNA 3.5 FP16 WMMA speed!
+        if (ti.qtype == 30) {
+            const int64_t n_elems = static_cast<int64_t>(sz / 2);
+            k_bf16_to_f16_inplace<<<(n_elems + 255) / 256, 256, 0, ctx->stream>>>(
+                reinterpret_cast<uint16_t*>(dst), n_elems);
+        }
         ptrs[name] = dst;
         cur_off += sz;
     }
+    (void)hipStreamSynchronize(ctx->stream);
 
     ctx->patch_embd      = static_cast<const float*>(ptrs["v.patch_embd.weight"]);
     ctx->pre_ln          = static_cast<const float*>(ptrs["v.pre_ln.weight"]);
@@ -744,27 +826,39 @@ int tkn_vision_encode(void* vctx, const uint8_t* img_bytes, size_t img_len,
     float* d_attn    = static_cast<float*>(d_alloc(static_cast<size_t>(n_patches) * D * 4));
     float* d_gate    = static_cast<float*>(d_alloc(static_cast<size_t>(n_patches) * FF * 4));
     float* d_up      = static_cast<float*>(d_alloc(static_cast<size_t>(n_patches) * FF * 4));
-    uint16_t* d_bf16 = static_cast<uint16_t*>(d_alloc(static_cast<size_t>(n_patches) * std::max(FF, TD) * 2));
+    __half* d_f16    = static_cast<__half*>(d_alloc(static_cast<size_t>(n_patches) * std::max(FF, TD) * 2));
     float* d_unfold  = static_cast<float*>(d_alloc(static_cast<size_t>(n_merged) * 4 * D * 4));
     float* d_merged  = static_cast<float*>(d_alloc(static_cast<size_t>(n_merged) * D * 4));
     float* d_proj1   = static_cast<float*>(d_alloc(static_cast<size_t>(n_merged) * TD * 4));
     float* d_proj2   = static_cast<float*>(d_alloc(static_cast<size_t>(n_merged) * TD * 4));
     float* d_out     = static_cast<float*>(d_alloc(static_cast<size_t>(n_out) * TD * 4));
+    // Tiled strided-batched FP16 GEMM attention scratch (full RDNA 3.5 FP16 WMMA throughput!)
+    const int BQ = (n_patches > 4096) ? 128 : 256;
+    __half* d_qh     = static_cast<__half*>(d_alloc(static_cast<size_t>(n_patches) * D * 2));
+    __half* d_kh     = static_cast<__half*>(d_alloc(static_cast<size_t>(n_patches) * D * 2));
+    __half* d_vh     = static_cast<__half*>(d_alloc(static_cast<size_t>(n_patches) * D * 2));
+    float* d_oh      = static_cast<float*>(d_alloc(static_cast<size_t>(n_patches) * D * 4));
+    float* d_scores  = static_cast<float*>(d_alloc(static_cast<size_t>(H) * BQ * n_patches * 4));
+    __half* d_prob   = static_cast<__half*>(d_alloc(static_cast<size_t>(H) * BQ * n_patches * 2));
 
     auto free_all = [&]() {
         for (void* p : {static_cast<void*>(d_patches), static_cast<void*>(d_cur),
                         static_cast<void*>(d_norm), static_cast<void*>(d_q),
                         static_cast<void*>(d_k), static_cast<void*>(d_v),
                         static_cast<void*>(d_attn), static_cast<void*>(d_gate),
-                        static_cast<void*>(d_up), static_cast<void*>(d_bf16),
+                        static_cast<void*>(d_up), static_cast<void*>(d_f16),
                         static_cast<void*>(d_unfold), static_cast<void*>(d_merged),
                         static_cast<void*>(d_proj1), static_cast<void*>(d_proj2),
-                        static_cast<void*>(d_out)}) {
+                        static_cast<void*>(d_out), static_cast<void*>(d_qh),
+                        static_cast<void*>(d_kh), static_cast<void*>(d_vh),
+                        static_cast<void*>(d_oh), static_cast<void*>(d_scores),
+                        static_cast<void*>(d_prob)}) {
             if (p) (void)hipFree(p);
         }
     };
     if (!d_patches || !d_cur || !d_norm || !d_q || !d_k || !d_v || !d_attn ||
-        !d_gate || !d_up || !d_bf16 || !d_unfold || !d_merged || !d_proj1 || !d_proj2 || !d_out) {
+        !d_gate || !d_up || !d_f16 || !d_unfold || !d_merged || !d_proj1 || !d_proj2 || !d_out ||
+        !d_qh || !d_kh || !d_vh || !d_oh || !d_scores || !d_prob) {
         free_all();
         set_err(err_buf, err_cap, "HIP scratch OOM during Pixtral vision encode");
         return -1;
@@ -779,32 +873,75 @@ int tkn_vision_encode(void* vctx, const uint8_t* img_bytes, size_t img_len,
 
     // 30 Pixtral ViT blocks
     const float attn_scale = 1.0f / std::sqrt(float(HD));
+    const float one = 1.0f, zero = 0.0f;
     const dim3 rope_grid(H, n_patches, 1);
-    const dim3 attn_grid(H, n_patches, 1);
+    const int64_t norm_elems = static_cast<int64_t>(n_patches) * D;
+    const long long stride_qkv = static_cast<long long>(n_patches) * HD;
     for (int il = 0; ok && il < ctx->meta.n_layers; ++il) {
         const auto& l = ctx->layers[il];
         ok = tkn_rms_norm(d_cur, l.ln1, d_norm, n_patches, D, eps, st) == 0;
-        if (ok) ok = gemm_bf16_f32out(ctx->blas, st, l.wq, d_norm, d_bf16, d_q, D, D, n_patches);
-        if (ok) ok = gemm_bf16_f32out(ctx->blas, st, l.wk, d_norm, d_bf16, d_k, D, D, n_patches);
-        if (ok) ok = gemm_bf16_f32out(ctx->blas, st, l.wv, d_norm, d_bf16, d_v, D, D, n_patches);
+        if (ok) {
+            k_f32_to_f16<<<(norm_elems + 255) / 256, 256, 0, st>>>(d_norm, d_f16, norm_elems);
+            ok = hipGetLastError() == hipSuccess;
+        }
+        if (ok) ok = gemm_f16_precast(ctx->blas, st, l.wq, d_f16, d_q, D, D, n_patches);
+        if (ok) ok = gemm_f16_precast(ctx->blas, st, l.wk, d_f16, d_k, D, D, n_patches);
+        if (ok) ok = gemm_f16_precast(ctx->blas, st, l.wv, d_f16, d_v, D, D, n_patches);
         if (ok) {
             k_pixtral_rope_2d<<<rope_grid, HD / 2, 0, st>>>(d_q, n_patches, nx, H, HD, ctx->meta.rope_theta);
             k_pixtral_rope_2d<<<rope_grid, HD / 2, 0, st>>>(d_k, n_patches, nx, H, HD, ctx->meta.rope_theta);
-            k_pixtral_attn<<<attn_grid, HD, 0, st>>>(d_q, d_k, d_v, d_attn, n_patches, H, HD, attn_scale);
+            k_nhd_f32_to_hnd_f16<<<rope_grid, HD, 0, st>>>(d_q, d_qh, n_patches, H, HD);
+            k_nhd_f32_to_hnd_f16<<<rope_grid, HD, 0, st>>>(d_k, d_kh, n_patches, H, HD);
+            k_nhd_f32_to_hnd_f16<<<rope_grid, HD, 0, st>>>(d_v, d_vh, n_patches, H, HD);
             ok = hipGetLastError() == hipSuccess;
         }
-        if (ok) ok = gemm_bf16_f32out(ctx->blas, st, l.wo, d_attn, d_bf16, d_norm, D, D, n_patches);
+        hipblasSetStream(ctx->blas, st);
+        for (int q0 = 0; ok && q0 < n_patches; q0 += BQ) {
+            const int bq = std::min(BQ, n_patches - q0);
+            const long long stride_sp = static_cast<long long>(bq) * n_patches;
+            hipblasStatus_t st1 = hipblasGemmStridedBatchedEx(
+                ctx->blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                n_patches, bq, HD,
+                &attn_scale,
+                d_kh, HIP_R_16F, HD, stride_qkv,
+                d_qh + static_cast<size_t>(q0) * HD, HIP_R_16F, HD, stride_qkv,
+                &zero,
+                d_scores, HIP_R_32F, n_patches, stride_sp,
+                H, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            if (st1 != HIPBLAS_STATUS_SUCCESS) { ok = false; break; }
+            k_softmax_f32_to_f16<<<H * bq, 256, 0, st>>>(d_scores, d_prob, n_patches);
+            if (hipGetLastError() != hipSuccess) { ok = false; break; }
+            hipblasStatus_t st2 = hipblasGemmStridedBatchedEx(
+                ctx->blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                HD, bq, n_patches,
+                &one,
+                d_vh, HIP_R_16F, HD, stride_qkv,
+                d_prob, HIP_R_16F, n_patches, stride_sp,
+                &zero,
+                d_oh + static_cast<size_t>(q0) * HD, HIP_R_32F, HD, stride_qkv,
+                H, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            if (st2 != HIPBLAS_STATUS_SUCCESS) { ok = false; break; }
+        }
+        if (ok) {
+            k_hnd_to_nhd_f32<<<rope_grid, HD, 0, st>>>(d_oh, d_attn, n_patches, H, HD);
+            ok = hipGetLastError() == hipSuccess;
+        }
+        if (ok) ok = gemm_f16_f32out(ctx->blas, st, l.wo, d_attn, d_f16, d_norm, D, D, n_patches);
         if (ok) ok = tkn_add(d_cur, d_norm, n_patches * D, st) == 0;
 
         if (ok) ok = tkn_rms_norm(d_cur, l.ln2, d_norm, n_patches, D, eps, st) == 0;
-        if (ok) ok = gemm_bf16_f32out(ctx->blas, st, l.wgate, d_norm, d_bf16, d_gate, D, FF, n_patches);
-        if (ok) ok = gemm_bf16_f32out(ctx->blas, st, l.wup, d_norm, d_bf16, d_up, D, FF, n_patches);
+        if (ok) {
+            k_f32_to_f16<<<(norm_elems + 255) / 256, 256, 0, st>>>(d_norm, d_f16, norm_elems);
+            ok = hipGetLastError() == hipSuccess;
+        }
+        if (ok) ok = gemm_f16_precast(ctx->blas, st, l.wgate, d_f16, d_gate, D, FF, n_patches);
+        if (ok) ok = gemm_f16_precast(ctx->blas, st, l.wup, d_f16, d_up, D, FF, n_patches);
         if (ok) {
             const int64_t nff = static_cast<int64_t>(n_patches) * FF;
             k_swiglu_mul<<<(nff + 255) / 256, 256, 0, st>>>(d_gate, d_up, d_gate, nff);
             ok = hipGetLastError() == hipSuccess;
         }
-        if (ok) ok = gemm_bf16_f32out(ctx->blas, st, l.wdown, d_gate, d_bf16, d_norm, FF, D, n_patches);
+        if (ok) ok = gemm_f16_f32out(ctx->blas, st, l.wdown, d_gate, d_f16, d_norm, FF, D, n_patches);
         if (ok) ok = tkn_add(d_cur, d_norm, n_patches * D, st) == 0;
     }
 
@@ -815,13 +952,13 @@ int tkn_vision_encode(void* vctx, const uint8_t* img_bytes, size_t img_len,
         ok = hipGetLastError() == hipSuccess;
     }
     if (ok) ok = gemm_f32(ctx->blas, st, ctx->mm_patch_merger, d_unfold, d_merged, 4 * D, D, n_merged);
-    if (ok) ok = gemm_bf16_f32out(ctx->blas, st, ctx->mm_1, d_merged, d_bf16, d_proj1, D, TD, n_merged);
+    if (ok) ok = gemm_f16_f32out(ctx->blas, st, ctx->mm_1, d_merged, d_f16, d_proj1, D, TD, n_merged);
     if (ok) {
         const int64_t np = static_cast<int64_t>(n_merged) * TD;
         k_gelu_tanh<<<(np + 255) / 256, 256, 0, st>>>(d_proj1, np);
         ok = hipGetLastError() == hipSuccess;
     }
-    if (ok) ok = gemm_bf16_f32out(ctx->blas, st, ctx->mm_2, d_proj1, d_bf16, d_proj2, TD, TD, n_merged);
+    if (ok) ok = gemm_f16_f32out(ctx->blas, st, ctx->mm_2, d_proj1, d_f16, d_proj2, TD, TD, n_merged);
     if (ok) {
         k_pixtral_insert_breaks<<<n_out, 256, 0, st>>>(d_proj2, ctx->img_break, d_out, p_x, p_y, TD);
         ok = hipGetLastError() == hipSuccess;

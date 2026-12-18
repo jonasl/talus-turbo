@@ -9,6 +9,7 @@
 //     output read on u = 2 only, scaled by 1/sqrt(d_k) (= 1/sqrt(128))
 // - Mamba2 output gate * silu(gate_raw), followed by per-head RMSNorm(d_v=64, eps=1e-5) * ssm_norm
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 
 #include <cmath>
 #include <cstdint>
@@ -19,14 +20,43 @@ namespace {
 
 constexpr int WS = 32;
 
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+#define TKN_GDP_GFX11 1
+#else
+#define TKN_GDP_GFX11 0
+#endif
+
 inline int last() { return static_cast<int>(hipGetLastError()); }
 inline hipStream_t S(void* s) { return reinterpret_cast<hipStream_t>(s); }
 
 __device__ __forceinline__ float warp_sum(float v) {
+#if TKN_GDP_GFX11
+#define TKN_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    v += TKN_DPP(v, 0x161);
+    v += TKN_DPP(v, 0x162);
+    v += TKN_DPP(v, 0x164);
+    v += TKN_DPP(v, 0x168);
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#undef TKN_DPP
+    return v;
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, WS);
     return v;
+#endif
 }
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, WS));
+    return v;
+}
+
+struct block_q8_1 {
+    __half2 ds;
+    int8_t qs[32];
+};
 
 __device__ __forceinline__ float siluf_(float x) {
     return x / (1.0f + expf(-x));
@@ -276,6 +306,48 @@ __global__ void k_gdp_gate_norm(const float* __restrict__ out,
     for (int j = threadIdx.x; j < d_v; j += blockDim.x) {
         y_row[j] = y_row[j] * inv * n_row[j];
     }
+}
+
+// Fused Mamba2 output gate * silu(gate_raw) + per-head RMSNorm(d_v) * ssm_norm + direct Q8_1 output!
+// Grid: T * H blocks. Block: d_v threads (64 = 2 warps -> 2 exact Q8_1 blocks per head).
+__global__ void k_gdp_gate_norm_q8(const float* __restrict__ out,
+                                   const float* __restrict__ gate_raw,
+                                   const float* __restrict__ ssm_norm,
+                                   block_q8_1* __restrict__ out_q8,
+                                   int H, int d_v, float eps) {
+    __shared__ float sh[8];
+    const int blk = blockIdx.x;
+    const int t = blk / H;
+    const int h = blk - t * H;
+    const int lane = threadIdx.x & 31;
+    const int w = threadIdx.x >> 5;
+    const int nw = (blockDim.x + 31) >> 5;
+
+    const size_t base = (static_cast<size_t>(t) * H + h) * d_v;
+    const float* o_row = out + base;
+    const float* g_row = gate_raw + base;
+    const float* n_row = ssm_norm + static_cast<size_t>(h) * d_v;
+
+    const int j = threadIdx.x;
+    const float gated = o_row[j] * siluf_(g_row[j]);
+    float ss = warp_sum(gated * gated);
+    if (lane == 0) sh[w] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int i = 0; i < nw; ++i) tot += sh[i];
+    const float inv = rsqrtf(tot / static_cast<float>(d_v) + eps);
+    const float val = gated * inv * n_row[j];
+
+    const float amax = warp_max(fabsf(val));
+    const float d = amax / 127.0f;
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(val * inv_d);
+    q = max(-127, min(127, q));
+
+    const int nb_per_head = d_v >> 5;
+    block_q8_1* dst = out_q8 + (static_cast<size_t>(t) * H + h) * nb_per_head + w;
+    dst->qs[lane] = static_cast<int8_t>(q);
+    if (lane == 0) dst->ds = __floats2half2_rn(d, 0.0f);
 }
 
 // Multi-slot batched conv1d + SiLU (1 token per slot across B independent slots).
@@ -682,6 +754,15 @@ int tkn_gdp_gate_norm(const float* out, const float* gate_raw, const float* ssm_
     if (T <= 0 || H <= 0 || d_v <= 0) return 0;
     const int threads = (d_v <= 32) ? 32 : 64;
     k_gdp_gate_norm<<<T * H, threads, 0, S(stream)>>>(out, gate_raw, ssm_norm, y, H, d_v, eps);
+    return last();
+}
+
+int tkn_gdp_gate_norm_q8(const float* out, const float* gate_raw, const float* ssm_norm,
+                         void* out_q8, int T, int H, int d_v, float eps, void* stream) {
+    if (T <= 0 || H <= 0 || d_v <= 0) return 0;
+    if ((d_v % 32) != 0 || d_v > 256) return static_cast<int>(hipErrorInvalidValue);
+    k_gdp_gate_norm_q8<<<T * H, d_v, 0, S(stream)>>>(
+        out, gate_raw, ssm_norm, static_cast<block_q8_1*>(out_q8), H, d_v, eps);
     return last();
 }
 
