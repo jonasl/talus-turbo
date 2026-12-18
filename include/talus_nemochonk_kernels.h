@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 10
+#define TKN_ABI_VERSION 11
 
 /* GGML tensor type IDs supported by libtalus_kernels_nemochonk.so */
 #define TKN_QTYPE_F32          0
@@ -137,6 +137,14 @@ int tkn_linear(void* blas_handle, int qtype, const void* W, const float* x, floa
  * n_out <= n_out_total computes only rows [0 .. n_out - 1] (zero-VRAM prefix slice for MTP draft vocab!). */
 int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, float* y,
                   int n_in, int n_out, int T, void* stream);
+
+/* Dequantize Q8_1 [T][n_in/32] -> BF16 [T][n_in] once so sibling prefill projections share x_bf16. */
+int tkn_dequant_q8_1_to_bf16(const void* x_q8, void* x_bf16, int T, int n_in, void* stream);
+
+/* Prefill linear taking pre-dequantized BF16 activations x_bf16 [T][n_in] directly (T >= 64).
+ * Falls back to error if qtype/shape is unsupported on BF16 hipBLASLt path. */
+int tkn_linear_bf16_x(int qtype, const void* W, int n_out_total, const void* x_bf16, float* y,
+                      int n_in, int n_out, int T, void* stream);
 
 /* Gather n_rows arbitrary rows of row_bytes each from src -> dst on GPU (for compact MTP draft vocab head). */
 int tkn_gather_rows(const void* src, const int32_t* row_ids, void* dst,
@@ -309,6 +317,19 @@ int tkn_idx_store_f16_posd(const float* ik, const float* ln_w, const float* ln_b
 int tkn_mqa_attn_posd(const float* q, const void* k_cache_f16, const void* v_cache_f16,
                       float* out, const int32_t* pos_d, int T, int n_heads, int n_kv_heads,
                       int head_dim, float scale, void* stream);
+
+/* HIP-graph-capturable sparse DSA MQA/indexer variants taking a device-resident int32_t* pos_d. */
+int tkn_idx_scores_posd(const float* q_idx, const void* k_idx_cache_f16, const float* w_idx,
+                        float* scores, const int32_t* pos_d, int T, int ld_scores,
+                        int idx_heads, int idx_dim, float w_scale, void* stream);
+
+int tkn_idx_topk_posd(const float* scores, int32_t* topk_idx,
+                      const int32_t* pos_d, int T, int ld_scores, int top_k, void* stream);
+
+int tkn_mqa_attn_sparse_posd(const float* q, const void* k_cache_f16, const void* v_cache_f16,
+                             const int32_t* topk_idx, int top_k,
+                             float* out, const int32_t* pos_d, int T, int n_heads, int n_kv_heads,
+                             int head_dim, float scale, void* stream);
 
 /* ---- Pixtral native vision tower (mmproj-NemoChonk-*-BF16.gguf) ---- */
 

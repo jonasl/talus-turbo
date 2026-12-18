@@ -2302,6 +2302,59 @@ int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, f
     return static_cast<int>(hipErrorInvalidValue);
 }
 
+int tkn_dequant_q8_1_to_bf16(const void* x_q8, void* x_bf16, int T, int n_in, void* stream) {
+    if (T <= 0 || n_in <= 0) return 0;
+    if ((n_in % 32) != 0) return static_cast<int>(hipErrorInvalidValue);
+    const int64_t x_blks = static_cast<int64_t>(T) * (n_in / 32);
+    k_dequant_q8_1_to_bf16<<<(x_blks + 7) / 8, 256, 0, S(stream)>>>(
+        static_cast<const block_q8_1*>(x_q8), static_cast<uint16_t*>(x_bf16), x_blks);
+    return last();
+}
+
+int tkn_linear_bf16_x(int qtype, const void* W, int n_out_total, const void* x_bf16, float* y,
+                      int n_in, int n_out, int T, void* stream) {
+    (void)n_out_total;
+    if (T <= 0 || n_in <= 0 || n_out <= 0) return 0;
+    if ((n_in % 32) != 0) return static_cast<int>(hipErrorInvalidValue);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (T >= 64 && n_out >= 128 && n_out <= 32768
+        && (qtype == TKN_QTYPE_Q8_0 || qtype == TKN_QTYPE_Q4_0
+            || qtype == TKN_QTYPE_Q5_0 || qtype == TKN_QTYPE_Q6_0)) {
+        const size_t w_elems = static_cast<size_t>(n_out) * n_in;
+        const size_t y_elems = static_cast<size_t>(T) * n_out;
+        if (g_pf_f16.ensure(w_elems, 0, y_elems)) {
+            const int64_t w_blks = static_cast<int64_t>(w_elems / 32);
+            auto* w_bf = reinterpret_cast<uint16_t*>(g_pf_f16.w_f16);
+            auto* y_bf = reinterpret_cast<uint16_t*>(g_pf_f16.y_f16);
+            if (qtype == TKN_QTYPE_Q8_0) {
+                k_dequant_q8_0_to_bf16<<<(w_blks + 7) / 8, 256, 0, S(stream)>>>(
+                    static_cast<const block_q8_0*>(W), w_bf, w_blks);
+            } else if (qtype == TKN_QTYPE_Q4_0) {
+                k_dequant_q4_0_to_bf16<<<(w_blks + 7) / 8, 256, 0, S(stream)>>>(
+                    static_cast<const block_q4_0*>(W), w_bf, w_blks);
+            } else if (qtype == TKN_QTYPE_Q5_0) {
+                k_dequant_q5_0_to_bf16<<<(w_blks + 7) / 8, 256, 0, S(stream)>>>(
+                    static_cast<const block_q5_0*>(W), w_bf, w_blks);
+            } else {
+                k_dequant_q6_0_to_bf16<<<(w_blks + 7) / 8, 256, 0, S(stream)>>>(
+                    static_cast<const block_q6_0*>(W), w_bf, w_blks);
+            }
+            if (tkn_lt::gemm_bf16_bf16_acc32(
+                    nullptr, S(stream), true, false, n_out, T, n_in,
+                    1.0f, w_bf, n_in, 0,
+                    x_bf16, n_in, 0,
+                    0.0f, y_bf, n_out, 0, 1)) {
+                const int64_t n2 = static_cast<int64_t>((y_elems + 1) / 2);
+                k_bf16_to_f32<<<(n2 + 255) / 256, 256, 0, S(stream)>>>(
+                    y_bf, y, static_cast<int64_t>(y_elems));
+                return last();
+            }
+        }
+    }
+#endif
+    return static_cast<int>(hipErrorInvalidValue);
+}
+
 int tkn_gather_rows(const void* src, const int32_t* row_ids, void* dst,
                     int n_rows, size_t row_bytes, void* stream) {
     if (n_rows <= 0 || row_bytes == 0) return 0;

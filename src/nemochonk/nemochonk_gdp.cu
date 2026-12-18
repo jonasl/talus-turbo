@@ -821,45 +821,53 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
     }
     __syncthreads();
 
-    // 2. Load and L2-normalize K[48][128] -> s_k + K_tail (1 warp per row, ZERO barriers!)
+    // 2. Load and L2-normalize K[48][128] -> s_k + K_tail (coalesced float4 loads + uint2 stores!)
     const float g_end = s_G[WY_C - 1];
     _Float16* kt_dst = K_tail_out + cid * WY_L * DK;
     for (int i = wv; i < WY_L; i += 4) {
         const int tc = i / 3;
         const int u = i - tc * 3;
         const float* ks = k_mixed + (static_cast<size_t>(t0 + tc) * 3 * H + static_cast<size_t>(u) * H + h) * DK;
-        const float k0 = ks[lane], k1 = ks[lane + 32], k2 = ks[lane + 64], k3 = ks[lane + 96];
-        const float sq = warp_sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+        const float4 kv = reinterpret_cast<const float4*>(ks)[lane];
+        const float sq = warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
         const float inv = rsqrtf(sq + l2_eps);
-        const float n0 = k0 * inv, n1 = k1 * inv, n2 = k2 * inv, n3 = k3 * inv;
-        s_k[i][lane]      = static_cast<_Float16>(n0);
-        s_k[i][lane + 32] = static_cast<_Float16>(n1);
-        s_k[i][lane + 64] = static_cast<_Float16>(n2);
-        s_k[i][lane + 96] = static_cast<_Float16>(n3);
+        const float n0 = kv.x * inv, n1 = kv.y * inv, n2 = kv.z * inv, n3 = kv.w * inv;
+        const int c4 = lane * 4;
+        _Float16* sk_row = &s_k[i][c4];
+        sk_row[0] = static_cast<_Float16>(n0);
+        sk_row[1] = static_cast<_Float16>(n1);
+        sk_row[2] = static_cast<_Float16>(n2);
+        sk_row[3] = static_cast<_Float16>(n3);
         const float sc = expf(g_end - s_G[tc]);
-        kt_dst[i * DK + lane]      = static_cast<_Float16>(n0 * sc);
-        kt_dst[i * DK + lane + 32] = static_cast<_Float16>(n1 * sc);
-        kt_dst[i * DK + lane + 64] = static_cast<_Float16>(n2 * sc);
-        kt_dst[i * DK + lane + 96] = static_cast<_Float16>(n3 * sc);
+        __half2 h01 = __floats2half2_rn(n0 * sc, n1 * sc);
+        __half2 h23 = __floats2half2_rn(n2 * sc, n3 * sc);
+        uint2 out4;
+        out4.x = *reinterpret_cast<const uint32_t*>(&h01);
+        out4.y = *reinterpret_cast<const uint32_t*>(&h23);
+        reinterpret_cast<uint2*>(kt_dst + i * DK)[lane] = out4;
     }
 
-    // 3. Load and L2-normalize Q[16][128] -> s_q + Q_inter (1 warp per row, ZERO barriers!)
+    // 3. Load and L2-normalize Q[16][128] -> s_q + Q_inter (coalesced float4 loads + uint2 stores!)
     _Float16* qi_dst = Q_inter_out + cid * WY_C * DK;
     for (int tc = wv; tc < WY_C; tc += 4) {
         const float* qs = q_mixed + (static_cast<size_t>(t0 + tc) * H + h) * DK;
-        const float q0 = qs[lane], q1 = qs[lane + 32], q2 = qs[lane + 64], q3 = qs[lane + 96];
-        const float sq = warp_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+        const float4 qv = reinterpret_cast<const float4*>(qs)[lane];
+        const float sq = warp_sum(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w);
         const float inv = rsqrtf(sq + l2_eps);
-        const float n0 = q0 * inv, n1 = q1 * inv, n2 = q2 * inv, n3 = q3 * inv;
-        s_q[tc][lane]      = static_cast<_Float16>(n0);
-        s_q[tc][lane + 32] = static_cast<_Float16>(n1);
-        s_q[tc][lane + 64] = static_cast<_Float16>(n2);
-        s_q[tc][lane + 96] = static_cast<_Float16>(n3);
+        const float n0 = qv.x * inv, n1 = qv.y * inv, n2 = qv.z * inv, n3 = qv.w * inv;
+        const int c4 = lane * 4;
+        _Float16* sq_row = &s_q[tc][c4];
+        sq_row[0] = static_cast<_Float16>(n0);
+        sq_row[1] = static_cast<_Float16>(n1);
+        sq_row[2] = static_cast<_Float16>(n2);
+        sq_row[3] = static_cast<_Float16>(n3);
         const float sc = expf(s_G[tc]) * out_scale;
-        qi_dst[tc * DK + lane]      = static_cast<_Float16>(n0 * sc);
-        qi_dst[tc * DK + lane + 32] = static_cast<_Float16>(n1 * sc);
-        qi_dst[tc * DK + lane + 64] = static_cast<_Float16>(n2 * sc);
-        qi_dst[tc * DK + lane + 96] = static_cast<_Float16>(n3 * sc);
+        __half2 h01 = __floats2half2_rn(n0 * sc, n1 * sc);
+        __half2 h23 = __floats2half2_rn(n2 * sc, n3 * sc);
+        uint2 out4;
+        out4.x = *reinterpret_cast<const uint32_t*>(&h01);
+        out4.y = *reinterpret_cast<const uint32_t*>(&h23);
+        reinterpret_cast<uint2*>(qi_dst + tc * DK)[lane] = out4;
     }
     __syncthreads();
 
@@ -886,7 +894,7 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
         }
     }
 
-    // 5. Compute P_intra[16][48] = (j <= 3*tc+2) ? exp(G[tc]-G[j/3])*out_scale*<q_tc, k_j> via WMMA (waves 0..2)
+    // 5. Compute P_intra[16][48] staged in s_Minv[0..15][0..47] (unused until step 6) -> coalesced uint4 store!
     _Float16* pi_dst = P_intra_out + cid * WY_C * WY_L;
     if (wv < 3) {
         const int bj = wv * 16;
@@ -903,8 +911,14 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
         for (int kk = 0; kk < 8; ++kk) {
             const int tc = 2 * kk + hi;
             const float v = (j <= 3 * tc + 2) ? (expf(s_G[tc] - gj) * out_scale * acc[kk]) : 0.0f;
-            pi_dst[tc * WY_L + j] = static_cast<_Float16>(v);
+            s_Minv[tc][j] = static_cast<_Float16>(v);
         }
+    }
+    __syncthreads();
+    if (tid < 96) {  // 16 * 48 / 8 = 96 uint4 stores
+        const int r = tid / 6;
+        const int c8 = (tid % 6) * 8;
+        *reinterpret_cast<uint4*>(pi_dst + r * WY_L + c8) = *reinterpret_cast<const uint4*>(&s_Minv[r][c8]);
     }
     __syncthreads();
 
@@ -1011,42 +1025,51 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
     }
     __syncthreads();
 
-    // 7. W[48][128] = s_Minv[48][48] @ K_scaled[48][128] via FP16 WMMA! (24 tiles across 4 waves = 6 tiles/wave)
+    // 7. W[48][128] = s_Minv[48][48] @ K_scaled[48][128] via WMMA, staged in dead s_q[16][136] -> coalesced uint4 stores!
     _Float16* w_dst = W_out + cid * WY_L * DK;
-    for (int tile = wv; tile < 24; tile += 4) {
-        const int ib = tile >> 3;        // 0..2
-        const int db = (tile & 7) * 16;  // 0,16..112
-        const int d_col = db + l16;
-        f32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int kb = 0; kb <= ib; ++kb) {
-            const f16x16 A = *reinterpret_cast<const f16x16*>(&s_Minv[ib * 16 + l16][kb * 16]);
-            f16x16 B;
+    for (int ib = 0; ib < 3; ++ib) {
+        for (int db_idx = wv; db_idx < 8; db_idx += 4) {
+            const int db = db_idx * 16;
+            const int d_col = db + l16;
+            f32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (int kb = 0; kb <= ib; ++kb) {
+                const f16x16 A = *reinterpret_cast<const f16x16*>(&s_Minv[ib * 16 + l16][kb * 16]);
+                f16x16 B;
 #pragma unroll
-            for (int jj = 0; jj < 16; ++jj) B[jj] = s_k[kb * 16 + jj][d_col];
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, acc);
-        }
+                for (int jj = 0; jj < 16; ++jj) B[jj] = s_k[kb * 16 + jj][d_col];
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, acc);
+            }
 #pragma unroll
-        for (int kk = 0; kk < 8; ++kk) {
-            w_dst[(ib * 16 + 2 * kk + hi) * DK + d_col] = static_cast<_Float16>(acc[kk]);
+            for (int kk = 0; kk < 8; ++kk) {
+                s_q[2 * kk + hi][d_col] = static_cast<_Float16>(acc[kk]);
+            }
         }
+        __syncthreads();
+        // 16 * 128 / 8 = 256 uint4 stores across 128 threads = 2 per thread
+        for (int idx = tid; idx < 256; idx += 128) {
+            const int r = idx >> 4;
+            const int c8 = (idx & 15) * 8;
+            *reinterpret_cast<uint4*>(w_dst + (ib * 16 + r) * DK + c8) =
+                *reinterpret_cast<const uint4*>(&s_q[r][c8]);
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
-    // 8. Load V_scaled[48][64] -> s_k[48][64], then U[48][64] = s_Minv[48][48] @ V_scaled[48][64] via WMMA!
+    // 8. Load V_scaled[48][64] (coalesced float2 loads) -> s_k[48][64], then U[48][64] staged in s_q -> coalesced uint4 stores!
     for (int i = wv; i < WY_L; i += 4) {
         const int tc = i / 3;
         const int u = i - tc * 3;
         const float* vs = v_mixed + (static_cast<size_t>(t0 + tc) * 3 * H + static_cast<size_t>(u) * H + h) * DV;
         const float b = s_beta[i];
-        s_k[i][lane]      = static_cast<_Float16>(b * vs[lane]);
-        s_k[i][lane + 32] = static_cast<_Float16>(b * vs[lane + 32]);
+        const float2 vv = reinterpret_cast<const float2*>(vs)[lane];
+        s_k[i][lane * 2 + 0] = static_cast<_Float16>(b * vv.x);
+        s_k[i][lane * 2 + 1] = static_cast<_Float16>(b * vv.y);
     }
     __syncthreads();
 
     _Float16* u_dst = U_out + cid * WY_L * DV;
-    for (int tile = wv; tile < 12; tile += 4) {
-        const int ib = tile >> 2;        // 0..2
-        const int db = (tile & 3) * 16;  // 0,16,32,48
+    for (int ib = 0; ib < 3; ++ib) {
+        const int db = wv * 16;  // 4 waves cover all 4 tiles (0, 16, 32, 48) in parallel!
         const int d_col = db + l16;
         f32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
         for (int kb = 0; kb <= ib; ++kb) {
@@ -1058,8 +1081,15 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
         }
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk) {
-            u_dst[(ib * 16 + 2 * kk + hi) * DV + d_col] = static_cast<_Float16>(acc[kk]);
+            s_q[2 * kk + hi][d_col] = static_cast<_Float16>(acc[kk]);
         }
+        __syncthreads();
+        // 16 * 64 / 8 = 128 uint4 stores across 128 threads = 1 per thread
+        const int r = tid >> 3;
+        const int c8 = (tid & 7) * 8;
+        *reinterpret_cast<uint4*>(u_dst + (ib * 16 + r) * DV + c8) =
+            *reinterpret_cast<const uint4*>(&s_q[r][c8]);
+        __syncthreads();
     }
 #else
     (void)q_mixed; (void)k_mixed; (void)v_mixed; (void)alpha_raw; (void)beta_raw;
