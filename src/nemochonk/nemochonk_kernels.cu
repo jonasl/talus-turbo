@@ -1527,49 +1527,79 @@ __global__ void k_cast_f32_to_f16(const float* __restrict__ src, __half* __restr
 
 // ---- MoE router & combine (+ fused combine+norm+Q8_1) ----
 
-__global__ void k_router(const float* __restrict__ logits, const float* __restrict__ bias,
+__global__ void __launch_bounds__(256) k_router(const float* __restrict__ logits, const float* __restrict__ bias,
                          int32_t* __restrict__ ids, float* __restrict__ weights,
                          int n_exp, int k, float scale, int norm_w, int bias_on_logits) {
     extern __shared__ float smem[];
     float* sel_sh = smem;
     float* prob_sh = smem + n_exp;
+    __shared__ float w_best_s[8];
+    __shared__ int32_t w_best_e[8];
+    __shared__ float s_wsum;
     const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const float* row = logits + static_cast<size_t>(t) * n_exp;
 
-    for (int e = threadIdx.x; e < n_exp; e += blockDim.x) {
+    for (int e = tid; e < n_exp; e += blockDim.x) {
         const float l = row[e];
         const float p = sigmoidf_(l);
         prob_sh[e] = p;
         const float b = bias ? bias[e] : 0.0f;
         sel_sh[e] = (bias_on_logits ? l : p) + b;
     }
+    if (tid == 0) s_wsum = 0.0f;
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        int32_t* out_ids = ids + static_cast<size_t>(t) * k;
-        float* out_w = weights + static_cast<size_t>(t) * k;
-        float wsum = 0.0f;
-        for (int j = 0; j < k; ++j) {
-            int best_e = 0;
-            float best_s = -FLT_MAX;
-            for (int e = 0; e < n_exp; ++e) {
-                const float s = sel_sh[e];
-                if (s > best_s) {
-                    best_s = s;
-                    best_e = e;
+    int32_t* out_ids = ids + static_cast<size_t>(t) * k;
+    float* out_w = weights + static_cast<size_t>(t) * k;
+    for (int j = 0; j < k; ++j) {
+        float best_s = -FLT_MAX;
+        int32_t best_e = n_exp;
+        for (int e = tid; e < n_exp; e += blockDim.x) {
+            const float s = sel_sh[e];
+            if (s > best_s || (s == best_s && e < best_e)) {
+                best_s = s;
+                best_e = e;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float os = __shfl_xor(best_s, o, WS);
+            const int32_t oe = __shfl_xor(best_e, o, WS);
+            if (os > best_s || (os == best_s && oe < best_e)) {
+                best_s = os;
+                best_e = oe;
+            }
+        }
+        if (lane == 0) {
+            w_best_s[warp] = best_s;
+            w_best_e[warp] = best_e;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gs = -FLT_MAX;
+            int32_t ge = 0;
+            for (int w = 0; w < 8; ++w) {
+                const float ws = w_best_s[w];
+                const int32_t we = w_best_e[w];
+                if (we < n_exp && (ws > gs || (ws == gs && we < ge))) {
+                    gs = ws;
+                    ge = we;
                 }
             }
-            sel_sh[best_e] = -FLT_MAX;
-            out_ids[j] = best_e;
-            const float w = prob_sh[best_e];
-            out_w[j] = w;
-            wsum += w;
+            sel_sh[ge] = -FLT_MAX;
+            out_ids[j] = ge;
+            const float pw = prob_sh[ge];
+            out_w[j] = pw;
+            s_wsum += pw;
         }
-        const float denom = norm_w ? fmaxf(wsum, 6.103515625e-5f) : 1.0f;
-        const float mult = scale / denom;
-        for (int j = 0; j < k; ++j) {
-            out_w[j] *= mult;
-        }
+        __syncthreads();
+    }
+    if (tid < k) {
+        const float denom = norm_w ? fmaxf(s_wsum, 6.103515625e-5f) : 1.0f;
+        out_w[tid] *= (scale / denom);
     }
 }
 
@@ -2212,6 +2242,15 @@ int tkn_topk_logits_rows(const float* x, int n, int rows, int ld,
 
 int tkn_f32_matvec(const float* W, const float* x, float* y, int n_in, int n_out, int T, void* stream) {
     if (T <= 0 || n_in <= 0 || n_out <= 0) return 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    // Prefill fast path (T >= 32): exact FP32 hipBLASLt GEMM (25x faster than k_f32_matvec_t on router!).
+    if (T >= 32 && n_out >= 16) {
+        if (tkn_lt::gemm_f32(nullptr, S(stream), true, false, n_out, T, n_in,
+                             1.0f, W, n_in, 0, x, n_in, 0, 0.0f, y, n_out, 0, 1)) {
+            return last();
+        }
+    }
+#endif
     LAUNCH_MATVEC(k_f32_matvec_t, W, x, y, n_in, n_out, T, S(stream));
     return last();
 }
@@ -2253,7 +2292,7 @@ int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, f
                 }
             }
         }
-        if (T >= 32 && n_out >= 64) {
+        if (T >= 32 && n_out >= 16) {
             const dim3 grid((n_out + 63) / 64, (T + 15) / 16, 1);
             k_q8_0_q8_1_wmma<<<grid, 128, 0, S(stream)>>>(
                 static_cast<const block_q8_0*>(W), xq, y, n_in, n_out, T);

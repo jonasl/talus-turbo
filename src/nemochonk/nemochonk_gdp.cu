@@ -1175,13 +1175,14 @@ __global__ void __launch_bounds__(256) k_gdp_wy_scan(
     constexpr int DK = 128;
     constexpr int DV = 64;
     constexpr int DS = 136;
-    constexpr int VS = 72;
-    __shared__ __attribute__((aligned(16))) _Float16 s_S[DV][DS];      // 17.4 KiB
-    __shared__ __attribute__((aligned(16))) _Float16 s_WK[WY_L][DS];   // 13.1 KiB (W then K_tail)
-    __shared__ __attribute__((aligned(16))) _Float16 s_D[WY_L][VS];    //  6.9 KiB (Delta)
-    __shared__ __attribute__((aligned(16))) _Float16 s_Q[WY_C][DS];    //  4.4 KiB (Q_inter)
-    __shared__ __attribute__((aligned(16))) _Float16 s_P[WY_C][WY_L];  //  1.5 KiB (P_intra)
-    __shared__ float s_O[WY_C][DV];                                    //  4.0 KiB (partial O)
+    constexpr int DT_STR = 56;  // 48 + 8 pad (112 B, 16-byte aligned for transposed s_Dt[DV][48])
+    __shared__ __attribute__((aligned(16))) _Float16 s_S[DV][DS];         // 17.4 KiB
+    __shared__ __attribute__((aligned(16))) _Float16 s_WK[WY_L][DS];      // 13.1 KiB (W then K_tail)
+    __shared__ __attribute__((aligned(16))) _Float16 s_Dt[DV][DT_STR];    //  7.2 KiB (Delta^T[64][48])
+    __shared__ __attribute__((aligned(16))) _Float16 s_U[WY_L][DV + 8];   //  6.9 KiB (U[48][64] coalesced)
+    __shared__ __attribute__((aligned(16))) _Float16 s_Q[WY_C][DS];       //  4.4 KiB (Q_inter)
+    __shared__ __attribute__((aligned(16))) _Float16 s_P[WY_C][WY_L];     //  1.5 KiB (P_intra)
+    __shared__ float s_O[WY_C][DV];                                       //  4.0 KiB (partial O)
 
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1238,9 +1239,14 @@ __global__ void __launch_bounds__(256) k_gdp_wy_scan(
             const int c8 = (idx % (WY_L / 8)) * 8;
             *reinterpret_cast<uint4*>(&s_P[r][c8]) = *reinterpret_cast<const uint4*>(Pc + r * WY_L + c8);
         }
+        for (int idx = tid; idx < WY_L * (DV / 8); idx += 256) {
+            const int r = idx / (DV / 8);
+            const int c8 = (idx % (DV / 8)) * 8;
+            *reinterpret_cast<uint4*>(&s_U[r][c8]) = *reinterpret_cast<const uint4*>(Uc + r * DV + c8);
+        }
         __syncthreads();
 
-        // 2. Delta[48][64] = U[48][64] - W[48][128] @ S[64][128]^T  (12 tiles of 16x16 across 8 waves)
+        // 2. Delta^T[64][48] = (U[48][64] - W[48][128] @ S[64][128]^T)^T (12 tiles: wv 0..3 do 2, wv 4..7 do 1)
         for (int tile = wv; tile < 12; tile += 8) {
             const int ib = (tile >> 2) * 16;  // 0, 16, 32
             const int jb = (tile & 3) * 16;   // 0, 16, 32, 48
@@ -1255,13 +1261,13 @@ __global__ void __launch_bounds__(256) k_gdp_wy_scan(
 #pragma unroll
             for (int kk = 0; kk < 8; ++kk) {
                 const int i = ib + 2 * kk + hi;
-                const float u_val = static_cast<float>(Uc[i * DV + j]);
-                s_D[i][j] = static_cast<_Float16>(u_val - acc[kk]);
+                const float u_val = static_cast<float>(s_U[i][j]);
+                s_Dt[j][i] = static_cast<_Float16>(u_val - acc[kk]);
             }
         }
-        // Waves 0..3 also compute O_inter = Q_inter[16][128] @ S[64][128]^T (4 tiles) right away!
-        if (wv < 4) {
-            const int jb = wv * 16;
+        // Waves 4..7 compute O_inter = Q_inter[16][128] @ S[64][128]^T (4 tiles -> 2 tiles/wave balanced!)
+        if (wv >= 4) {
+            const int jb = (wv - 4) * 16;
             f32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
             for (int d = 0; d < DK; d += 16) {
@@ -1277,7 +1283,7 @@ __global__ void __launch_bounds__(256) k_gdp_wy_scan(
         }
         __syncthreads();
 
-        // 3. Load K_tail -> s_WK[48][128] AND compute O_intra = P_intra[16][48] @ Delta[48][64]
+        // 3. Load K_tail -> s_WK[48][128] AND compute O_intra = P_intra[16][48] @ Delta[48][64] (coalesced s_Dt!)
         for (int idx = tid; idx < WY_L * (DK / 8); idx += 256) {
             const int r = idx / (DK / 8);
             const int d8 = (idx % (DK / 8)) * 8;
@@ -1290,9 +1296,7 @@ __global__ void __launch_bounds__(256) k_gdp_wy_scan(
 #pragma unroll
             for (int lb = 0; lb < WY_L; lb += 16) {
                 const f16x16 A = *reinterpret_cast<const f16x16*>(&s_P[l16][lb]);
-                f16x16 B;
-#pragma unroll
-                for (int jj = 0; jj < 16; ++jj) B[jj] = s_D[lb + jj][j];
+                const f16x16 B = *reinterpret_cast<const f16x16*>(&s_Dt[j][lb]);
                 acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, acc);
             }
 #pragma unroll
@@ -1312,9 +1316,7 @@ __global__ void __launch_bounds__(256) k_gdp_wy_scan(
 #pragma unroll
         for (int lb = 0; lb < WY_L; lb += 16) {
             const int j_row = wr * 16 + l16;
-            f16x16 A;
-#pragma unroll
-            for (int jj = 0; jj < 16; ++jj) A[jj] = s_D[lb + jj][j_row];
+            const f16x16 A = *reinterpret_cast<const f16x16*>(&s_Dt[j_row][lb]);
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
                 const int d_col = wc * 64 + m * 16 + l16;

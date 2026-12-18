@@ -185,6 +185,33 @@ inline LtRunner& runner_vision() {
 
 #endif  // TKN_HAVE_HIPBLASLT
 
+inline bool gemm_f32(hipblasHandle_t fallback_blas, hipStream_t stream,
+                     bool ta, bool tb, int m, int n, int k,
+                     float alpha,
+                     const void* A, int lda, long long sa,
+                     const void* B, int ldb, long long sb,
+                     float beta,
+                     void* C, int ldc, long long sc,
+                     int batch = 1) {
+#if defined(TKN_HAVE_HIPBLASLT) && TKN_HAVE_HIPBLASLT
+    if (runner().gemm(ta, tb, m, n, k, alpha,
+                      A, HIP_R_32F, lda, sa,
+                      B, HIP_R_32F, ldb, sb,
+                      beta, C, HIP_R_32F, ldc, sc, batch, stream)) {
+        return true;
+    }
+#endif
+    if (!fallback_blas || batch > 1) return false;
+    hipblasSetStream(fallback_blas, stream);
+    const hipblasOperation_t oa = ta ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+    const hipblasOperation_t ob = tb ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+    return hipblasSgemm(
+               fallback_blas, oa, ob, m, n, k, &alpha,
+               static_cast<const float*>(A), lda,
+               static_cast<const float*>(B), ldb,
+               &beta, static_cast<float*>(C), ldc) == HIPBLAS_STATUS_SUCCESS;
+}
+
 inline bool gemm_f16_f16_acc32(hipblasHandle_t fallback_blas, hipStream_t stream,
                                bool ta, bool tb, int m, int n, int k,
                                float alpha,
