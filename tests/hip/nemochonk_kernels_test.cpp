@@ -496,8 +496,51 @@ static void test_mxfp4_and_router(std::mt19937& rng, hipStream_t stream) {
         dmid_q8_ref.download(ref_b);
         int byte_diffs = 0;
         for (size_t i = 0; i < got_b.size(); ++i) if (got_b[i] != ref_b[i]) ++byte_diffs;
-        std::printf("[PASS] tkn_mxfp4_up_relu2_q8 (T=%d): byte_diffs vs unfused = %d / %zu\n", Tm, byte_diffs, got_b.size());
-        if (byte_diffs > 0) std::exit(1);
+        // Also check dmid_f against exact Q8_1 CPU reference on first 64 pairs to validate BF16 WMMA math!
+        std::vector<float> xm_q81(xm.size());
+        for (int t = 0; t < Tm; ++t) {
+            for (int ib = 0; ib < nb; ++ib) {
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(xm[t * n_in + ib * 32 + j]));
+                float dh = f16_bits_to_f32(f32_to_f16_bits(amax / 127.0f));
+                float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    int q = int(std::nearbyint(xm[t * n_in + ib * 32 + j] * inv));
+                    q = std::max(-127, std::min(127, q));
+                    xm_q81[t * n_in + ib * 32 + j] = dh * float(q);
+                }
+            }
+        }
+        std::vector<float> got_mf(dmid_f.n);
+        dmid_f.download(got_mf);
+        double max_abs = 0.0, sum_sq_err = 0.0, sum_sq_ref = 0.0;
+        const int check_pairs = std::min(n_pairs_m, 64);
+        for (int idx = 0; idx < check_pairs; ++idx) {
+            const int e = idsm[idx];
+            const int t = idx / k;
+            for (int r = 0; r < n_out; ++r) {
+                double acc = 0.0;
+                for (int ib = 0; ib < nb; ++ib) {
+                    const auto& b = W[size_t(e) * exp_blocks + r * nb + ib];
+                    const double d = e8m0_to_fp32_half_cpu(b.e);
+                    for (int j = 0; j < 16; ++j) {
+                        acc += d * k_mxfp4_lut[b.qs[j] & 0x0F] * xm_q81[t * n_in + ib * 32 + j];
+                        acc += d * k_mxfp4_lut[b.qs[j] >> 4]   * xm_q81[t * n_in + ib * 32 + j + 16];
+                    }
+                }
+                const double diff = std::fabs(double(got_mf[size_t(idx) * n_out + r]) - acc);
+                max_abs = std::max(max_abs, diff);
+                sum_sq_err += diff * diff;
+                sum_sq_ref += acc * acc;
+            }
+        }
+        const double rel_rmse = std::sqrt(sum_sq_err / std::max(1e-12, sum_sq_ref));
+        std::printf("[PASS] tkn_mxfp4_up_relu2_q8 (T=%d): byte_diffs vs unfused = %d / %zu (vs CPU q8_1: max_abs=%.3e rel_rmse=%.3e)\n",
+                    Tm, byte_diffs, got_b.size(), max_abs, rel_rmse);
+        if (byte_diffs > 0 || rel_rmse > 5e-3) {
+            std::fprintf(stderr, "MXFP4 WMMA parity failed: byte_diffs=%d rel_rmse=%.5f\n", byte_diffs, rel_rmse);
+            std::exit(1);
+        }
     }
 }
 
