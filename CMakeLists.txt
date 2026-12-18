@@ -37,21 +37,24 @@ if(TALUS_BUILD_NEMOCHONK)
   find_package(hip REQUIRED)
   find_package(hipblas REQUIRED)
   find_package(hipblaslt QUIET)
-  set(_nemochonk_sources
+  set(_nemochonk_hip_sources
     src/nemochonk/nemochonk_kernels.cu
     src/nemochonk/nemochonk_mxfp4.cu
     src/nemochonk/nemochonk_gdp.cu
     src/nemochonk/nemochonk_attn.cu
     src/nemochonk/nemochonk_vision.cu
+    src/nemochonk/nemochonk_npu.cu
+    src/npu/npu_stage.cu
   )
-  set_source_files_properties(${_nemochonk_sources} PROPERTIES LANGUAGE HIP)
-  add_library(talus_kernels_nemochonk SHARED ${_nemochonk_sources})
+  set_source_files_properties(${_nemochonk_hip_sources} PROPERTIES LANGUAGE HIP)
+  add_library(talus_kernels_nemochonk SHARED ${_nemochonk_hip_sources} src/npu/npu_gemm.cpp)
   target_include_directories(talus_kernels_nemochonk
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
             ${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/npu
   )
-  target_link_libraries(talus_kernels_nemochonk PUBLIC hip::host roc::hipblas)
+  target_link_libraries(talus_kernels_nemochonk PUBLIC hip::host roc::hipblas ${CMAKE_DL_LIBS})
   if(TARGET roc::hipblaslt)
     target_link_libraries(talus_kernels_nemochonk PUBLIC roc::hipblaslt)
     target_compile_definitions(talus_kernels_nemochonk PRIVATE TKN_HAVE_HIPBLASLT=1)

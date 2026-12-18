@@ -952,6 +952,67 @@ int main() {
         tkn_vision_destroy(vctx);
     }
 
+    // Optional XDNA2 NPU parity check (runs when tools/npu/talus_npu_nemochonk_aie2p.xclbin & /dev/accel/accel0 exist)
+    {
+        char nerr[256] = {};
+        void* nctx = nullptr;
+        if (tkn_npu_create("tools/npu", &nctx, nerr, sizeof(nerr)) == 0 && nctx != nullptr) {
+            const int Tn = 256, K3 = 3072, N1 = 2048;
+            std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+            std::vector<block_q8_0> wq8(size_t(N1) * (K3 / 32));
+            for (auto& b : wq8) {
+                float tmp[32], amax = 0.0f;
+                for (int i = 0; i < 32; ++i) { tmp[i] = dist(rng); amax = std::max(amax, std::fabs(tmp[i])); }
+                b.d = f32_to_f16_bits(amax / 127.0f);
+                float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                for (int i = 0; i < 32; ++i) b.qs[i] = int8_t(std::nearbyint(tmp[i] * inv));
+            }
+            std::vector<float> hx(size_t(Tn) * K3);
+            for (auto& v : hx) v = dist(rng) * 2.0f;
+            DevVec<block_q8_0> dW8(wq8.size()); dW8.upload(wq8);
+            DevVec<uint8_t> dW4(size_t(N1) * (K3 / 32) * 18);
+            CHECK_TKN(tkn_requant_q8_0(dW8.ptr, dW4.ptr, TKN_QTYPE_Q4_0, K3, N1, stream));
+            DevVec<float> dx(hx.size()), dy_g(size_t(Tn) * N1), dy_n(size_t(Tn) * N1);
+            DevVec<uint8_t> dxq(size_t(Tn) * (K3 / 32) * 36);
+            dx.upload(hx);
+            CHECK_TKN(tkn_quantize_q8_1(dx.ptr, dxq.ptr, Tn, K3, stream));
+            int32_t aid = -1, cids[2] = {-1, -1};
+            CHECK_TKN(tkn_npu_alloc_a(nctx, Tn, K3, &aid));
+            CHECK_TKN(tkn_npu_alloc_c(nctx, Tn, 1024, &cids[0]));
+            CHECK_TKN(tkn_npu_alloc_c(nctx, Tn, 1024, &cids[1]));
+            for (int qt : {TKN_QTYPE_Q8_0, TKN_QTYPE_Q4_0}) {
+                const void* dW = (qt == TKN_QTYPE_Q8_0) ? static_cast<const void*>(dW8.ptr)
+                                                        : static_cast<const void*>(dW4.ptr);
+                int32_t bids[2] = {-1, -1}; int ns = 0;
+                CHECK_TKN(tkn_npu_encode_weight_slices(nctx, qt, dW, K3, N1, 0, K3, bids, 2, &ns, stream));
+                CHECK_TKN(tkn_linear_q8(qt, dW, N1, dxq.ptr, dy_g.ptr, K3, N1, Tn, stream));
+                if (qt == TKN_QTYPE_Q8_0) {
+                    CHECK_TKN(tkn_npu_submit_f32(nctx, dx.ptr, Tn, Tn, K3, 1024, aid, bids, cids, ns, stream));
+                } else {
+                    CHECK_TKN(tkn_npu_submit_reuse_a(nctx, Tn, K3, 1024, aid, bids, cids, ns, stream));
+                }
+                CHECK_TKN(tkn_npu_wait(nctx, stream));
+                CHECK_TKN(tkn_npu_decode_slices_f32(nctx, cids, ns, Tn, Tn, 1024, N1, dy_n.ptr, 0, stream));
+                CHECK_HIP(hipStreamSynchronize(stream));
+                std::vector<float> hg(size_t(Tn) * N1), hn(size_t(Tn) * N1);
+                dy_g.download(hg); dy_n.download(hn);
+                double se = 0.0, sr = 0.0;
+                for (size_t i = 0; i < hg.size(); ++i) {
+                    double d = double(hg[i]) - double(hn[i]);
+                    se += d * d; sr += double(hg[i]) * double(hg[i]);
+                }
+                const double rel_rmse = std::sqrt(se / std::max(1e-12, sr));
+                std::printf("[PASS] xdna2 npu linear qt=%d (256x3072->2048): rel_rmse=%.4f\n", qt, rel_rmse);
+                if (rel_rmse > 0.03) {
+                    std::fprintf(stderr, "NPU parity failed qt=%d rel_rmse=%.4f\n", qt, rel_rmse);
+                    tkn_npu_destroy(nctx);
+                    return 1;
+                }
+            }
+            tkn_npu_destroy(nctx);
+        }
+    }
+
     CHECK_TKN(tkn_blas_destroy(blas));
     CHECK_HIP(hipStreamDestroy(stream));
     std::printf("ALL NEMOCHONK KERNEL PARITY TESTS PASSED\n");

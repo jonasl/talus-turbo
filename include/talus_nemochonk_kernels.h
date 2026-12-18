@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 8
+#define TKN_ABI_VERSION 9
 
 /* GGML tensor type IDs supported by libtalus_kernels_nemochonk.so */
 #define TKN_QTYPE_F32          0
@@ -312,6 +312,65 @@ int tkn_vision_encode(void* ctx, const uint8_t* img_bytes, size_t img_len,
                       float* out_rows_host, int max_rows, int* out_n_rows,
                       double* out_prep_ms, double* out_tower_ms,
                       char* err_buf, size_t err_cap);
+
+/* ---- XDNA2 NPU hybrid GPU+NPU prefill (opt-in; zero build-time XRT dependency) ---- */
+
+typedef struct tkn_npu_stats {
+    uint64_t submits;
+    uint64_t waits;
+    uint64_t slices_run;
+    double encode_us_total;
+    double npu_wait_us_total;
+    double host_wait_us_total;
+} tkn_npu_stats_t;
+
+int tkn_npu_create(const char* npu_dir, void** out_ctx, char* err_buf, size_t err_cap);
+void tkn_npu_destroy(void* ctx);
+int tkn_npu_healthy(const void* ctx);
+int tkn_npu_has_shape(const void* ctx, int M, int K, int N);
+void tkn_npu_get_stats(const void* ctx, tkn_npu_stats_t* out);
+
+/* Pre-encode a quantized GPU weight W [n_out, n_in] (Q8_0/Q4_0/Q5_0/Q6_0) into ceil(n_out / 1024)
+ * NPU v8bfp16ebs8 B-buffers (1024 cols/slice, zero-padded on tail). */
+int tkn_npu_encode_weight_slices(
+    void* ctx, int qtype, const void* W_dev,
+    int n_in, int n_out, int k_offset, int k_slice,
+    int32_t* out_b_ids, int max_slices, int* out_n_slices, void* stream);
+
+int tkn_npu_alloc_a(void* ctx, int max_M, int K, int32_t* out_a_id);
+int tkn_npu_alloc_c(void* ctx, int max_M, int N, int32_t* out_c_id);
+
+/* Encode FP32 x [T, K] (padded to pad_M in {256,512,1024,2048}) on ctx's non-blocking stage_stream
+ * synced via event from ready_stream, then asynchronously submit n_slices NPU GEMMs. */
+int tkn_npu_submit_f32(
+    void* ctx, const float* x_f32, int T, int pad_M, int K, int N_slice,
+    int32_t a_id, const int32_t* b_ids, const int32_t* c_ids, int n_slices,
+    void* ready_stream);
+
+/* Submit n_slices NPU GEMMs reusing an already-encoded A buffer a_id (zero re-encode!). */
+int tkn_npu_submit_reuse_a(
+    void* ctx, int pad_M, int K, int N_slice,
+    int32_t a_id, const int32_t* b_ids, const int32_t* c_ids, int n_slices,
+    void* ready_stream);
+
+/* Order consumer_stream to wait until all previously submitted NPU slices finish. */
+int tkn_npu_wait(void* ctx, void* consumer_stream);
+
+/* Decode n_slices C buffers (each pad_M x N_slice) into FP32 out_f32 [T, n_out].
+ * accumulate=0 overwrites out_f32, accumulate=1 adds into out_f32. */
+int tkn_npu_decode_slices_f32(
+    void* ctx, const int32_t* c_ids, int n_slices,
+    int pad_M, int T, int N_slice, int n_out,
+    float* out_f32, int accumulate, void* stream);
+
+/* Decode prev_c_ids[0..n_prev_slices) (each pad_M x 1024) -> apply relu_clamp_sqr(limit) ->
+ * encode into A buffer a_id (pad_M x K) -> submit b_ids[0..n_slices) -> c_ids[0..n_slices).
+ * Requires prior tkn_npu_wait on ready_stream. */
+int tkn_npu_chain_relu2_submit(
+    void* ctx, const int32_t* prev_c_ids, int n_prev_slices, float relu_limit,
+    int T, int pad_M, int K, int N_slice,
+    int32_t a_id, const int32_t* b_ids, const int32_t* c_ids, int n_slices,
+    void* ready_stream);
 
 #ifdef __cplusplus
 }
