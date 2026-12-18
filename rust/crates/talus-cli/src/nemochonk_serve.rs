@@ -26,6 +26,7 @@ use talus_sched::{
     CancelToken, DoneStats, GenCommand,
 };
 use talus_spec::sampling::{decide_sampled, sample_from_logits, Mt19937_64, SampCfg};
+use talus_spec::service::SuffixDrafter;
 
 use crate::parse_ids_arg;
 
@@ -66,7 +67,7 @@ struct NemochonkCli {
 fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut model: Option<PathBuf> = None;
     let mut max_context: usize = 32768;
-    let mut max_chunk: usize = 256;
+    let mut max_chunk: usize = 1024;
     let mut batch: usize = 1;
     let mut kv_pool_tokens: usize = 0;
     let mut kv_grow: Option<bool> = None;
@@ -518,14 +519,18 @@ fn run_solo_gen(
     let tail = &ids[reuse..];
     let t_pp = Instant::now();
     let mut pp_io_err: Option<io::Error> = None;
-    let prefill_res = eng.prefill(tail, |done, total| {
-        let ms = t_pp.elapsed().as_secs_f64() * 1000.0;
-        if let Err(e) = write_pp_line(out, done as i64, total as i64, ms) {
-            pp_io_err = Some(e);
-            return false;
-        }
-        !cancel.is_cancelled()
-    });
+    let prefill_res = if tail.is_empty() {
+        eng.logits_from_pending_h(session).map(|()| true)
+    } else {
+        eng.prefill(tail, |done, total| {
+            let ms = t_pp.elapsed().as_secs_f64() * 1000.0;
+            if let Err(e) = write_pp_line(out, done as i64, total as i64, ms) {
+                pp_io_err = Some(e);
+                return false;
+            }
+            !cancel.is_cancelled()
+        })
+    };
     if let Some(e) = pp_io_err {
         return Err(e);
     }
@@ -552,7 +557,7 @@ fn run_solo_gen(
         return write_done_line(out, &done);
     }
 
-    if cmd.use_cache {
+    if cmd.use_cache && !tail.is_empty() {
         let _ = eng.save_gdp_snapshot(session);
     }
 
@@ -585,10 +590,15 @@ fn run_solo_gen(
     let use_mtp = eng.has_mtp() && mtp_depth > 0;
 
     if use_mtp {
+        // Hybrid SuffixDrafter + MTP: zero-cost prompt/history n-gram matches up to spec=7 on edits/code,
+        // seamlessly falling back to 1-layer MTP when no suffix match >= 2 tokens exists.
+        let mut suffix = SuffixDrafter::new(5, 32, 32768);
+        suffix.append_slice(ids);
         // Emit the first (prefill-sampled) token; it becomes the seed for round 0.
         write_token_line(out, nx)?;
         produced += 1;
         hist.push(nx);
+        suffix.append(nx);
 
         if !cmd.ignore_eos && eos_ids.contains(&nx) {
             finish = "stop";
@@ -603,7 +613,8 @@ fn run_solo_gen(
                 }
                 let room_ctx = max_ctx.saturating_sub(eng.session_pos(session) + 1);
                 let room_gen = max_new.saturating_sub(produced);
-                let d = mtp_depth.min(room_ctx).min(room_gen.saturating_sub(1));
+                let d_max_room = room_ctx.min(room_gen.saturating_sub(1));
+                let d = mtp_depth.min(d_max_room);
                 if d == 0 {
                     // Only 1 token left to emit — plain single step
                     if let Err(e) = eng.step(seed) {
@@ -633,11 +644,18 @@ fn run_solo_gen(
                     break;
                 }
 
-                let drafts = match eng.mtp_draft_batch(&[session], &[seed], d) {
-                    Ok(mut v) => v.remove(0),
-                    Err(e) => {
-                        writeln!(out, "ERR {e}")?;
-                        return out.flush();
+                let mut sbuf = [0i32; 7];
+                let s_lim = 7.min(d_max_room);
+                let n_suf = suffix.propose(s_lim as i32, &mut sbuf) as usize;
+                let (drafts, mtp_pos0_ready) = if n_suf >= 2 {
+                    (sbuf[..n_suf].to_vec(), false)
+                } else {
+                    match eng.mtp_draft_batch(&[session], &[seed], d) {
+                        Ok(mut v) => (v.remove(0), true),
+                        Err(e) => {
+                            writeln!(out, "ERR {e}")?;
+                            return out.flush();
+                        }
                     }
                 };
                 let mut window = Vec::with_capacity(1 + drafts.len());
@@ -692,7 +710,9 @@ fn run_solo_gen(
                 accepted_total += n_acc as i64;
 
                 let k_commit = n_acc + 1;
-                if let Err(e) = eng.commit_verify_batch(&[session], &[&window], &[k_commit]) {
+                if let Err(e) =
+                    eng.commit_verify_batch_ex(&[session], &[&window], &[k_commit], mtp_pos0_ready)
+                {
                     writeln!(out, "ERR {e}")?;
                     return out.flush();
                 }
@@ -702,6 +722,7 @@ fn run_solo_gen(
                 for &tok in drafts[..n_acc].iter().chain(std::iter::once(&bonus)) {
                     write_token_line(out, tok)?;
                     produced += 1;
+                    suffix.append(tok);
                     if !cmd.ignore_eos && eos_ids.contains(&tok) {
                         hit_end = Some("stop");
                         break;
@@ -912,6 +933,7 @@ impl InputQueue {
 
 struct BatchSlot {
     hist: Vec<i32>,
+    suffix: SuffixDrafter,
     last_tok: i32,
     samp: SampCfg,
     needs_logits: bool,
@@ -1021,22 +1043,46 @@ fn serve_batched(
                     };
 
                     if d_batch > 0 {
-                        // Packed --batch-mtp round across all `b` active slots!
+                        // Hybrid batch drafting: when all active slots have a zero-cost SuffixDrafter match >= 2,
+                        // skip MTP drafting completely (up to spec=7 when b==1, or d_cap when b>1)!
                         let seeds: Vec<i32> = actives
                             .iter()
                             .map(|&s| slots[s].as_ref().unwrap().last_tok)
                             .collect();
-                        let drafts_vec = match eng.mtp_draft_batch(&actives, &seeds, d_batch) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                eprintln!("talus-nemochonk: mtp_draft_batch failed: {e}");
-                                for &s in &actives {
-                                    if let Some(rt) = slots[s].take() {
-                                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                        let s_cap = if b == 1 { 7 } else { d_cap.min(7) };
+                        let mut suf_all_ok = true;
+                        let mut suf_drafts: Vec<Vec<i32>> = Vec::with_capacity(b);
+                        for &s in &actives {
+                            let rt = slots[s].as_mut().unwrap();
+                            let room_ctx = eng
+                                .session_cap_limit(s)
+                                .saturating_sub(eng.session_pos(s) + 1);
+                            let room_gen = rt.max_new.saturating_sub(rt.emitted);
+                            let lim = s_cap.min(room_ctx).min(room_gen.saturating_sub(1));
+                            let mut sbuf = [0i32; 7];
+                            let n_suf = rt.suffix.propose(lim as i32, &mut sbuf) as usize;
+                            if n_suf >= 2 {
+                                suf_drafts.push(sbuf[..n_suf].to_vec());
+                            } else {
+                                suf_all_ok = false;
+                                break;
+                            }
+                        }
+                        let (drafts_vec, mtp_pos0_ready) = if suf_all_ok && suf_drafts.len() == b {
+                            (suf_drafts, false)
+                        } else {
+                            match eng.mtp_draft_batch(&actives, &seeds, d_batch) {
+                                Ok(v) => (v, true),
+                                Err(e) => {
+                                    eprintln!("talus-nemochonk: mtp_draft_batch failed: {e}");
+                                    for &s in &actives {
+                                        if let Some(rt) = slots[s].take() {
+                                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                                        }
                                     }
+                                    continue;
                                 }
-                                continue;
                             }
                         };
 
@@ -1152,8 +1198,12 @@ fn serve_batched(
                             }
                         }
 
-                        if let Err(e) = eng.commit_verify_batch(&actives, &windows_ref, &k_commits)
-                        {
+                        if let Err(e) = eng.commit_verify_batch_ex(
+                            &actives,
+                            &windows_ref,
+                            &k_commits,
+                            mtp_pos0_ready,
+                        ) {
                             eprintln!("talus-nemochonk: commit_verify_batch failed: {e}");
                             for &s in &actives {
                                 if let Some(rt) = slots[s].take() {
@@ -1190,6 +1240,7 @@ fn serve_batched(
                                             emit!(out, "BT {s} {tok}");
                                             rt.emitted += 1;
                                             rt.last_tok = tok;
+                                            rt.suffix.append(tok);
                                             if !rt.ignore_eos && eos_ids.contains(&tok) {
                                                 finished = Some("stop");
                                                 break;
@@ -1303,6 +1354,7 @@ fn serve_batched(
                                     rt.emitted += 1;
                                     rt.last_tok = tok;
                                     rt.hist.push(tok);
+                                    rt.suffix.append(tok);
                                     if !rt.ignore_eos && eos_ids.contains(&tok) {
                                         finished = Some("stop");
                                     } else if rt.emitted >= rt.max_new
@@ -1526,11 +1578,15 @@ fn serve_batched(
                 let tail = &gen_cmd.prompt_ids[reuse..];
 
                 let t_pp = Instant::now();
-                let prefill_ok = eng.prefill(tail, |done, total| {
-                    let ms = t_pp.elapsed().as_secs_f64() * 1000.0;
-                    let _ = write_pp_line(&mut out, done as i64, total as i64, ms);
-                    !input.stop.load(Ordering::SeqCst)
-                });
+                let prefill_ok = if tail.is_empty() {
+                    eng.logits_from_pending_h(slot).map(|()| true)
+                } else {
+                    eng.prefill(tail, |done, total| {
+                        let ms = t_pp.elapsed().as_secs_f64() * 1000.0;
+                        let _ = write_pp_line(&mut out, done as i64, total as i64, ms);
+                        !input.stop.load(Ordering::SeqCst)
+                    })
+                };
                 eng.clear_vision_rows();
                 let prompt_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
 
@@ -1547,7 +1603,7 @@ fn serve_batched(
                     Ok(true) => {}
                 }
 
-                if gen_cmd.use_cache {
+                if gen_cmd.use_cache && !tail.is_empty() {
                     let _ = eng.save_gdp_snapshot(slot);
                 }
 
@@ -1588,8 +1644,11 @@ fn serve_batched(
 
                 emit!(out, "DONE 1 {plen} {prompt_ms:.1} 0.0 length 0 0 {reuse}");
                 emit!(out, "BADM {slot} 1");
+                let mut suffix = SuffixDrafter::new(5, 32, 32768);
+                suffix.append_slice(&hist);
                 slots[slot] = Some(BatchSlot {
                     hist,
+                    suffix,
                     last_tok: first_tok,
                     samp,
                     needs_logits,

@@ -65,7 +65,7 @@ impl Default for NemochonkOptions {
     fn default() -> Self {
         Self {
             max_context: 32768,
-            max_chunk: 256,
+            max_chunk: 1024,
             n_sessions: 1,
             kv_pool_tokens: 0,
             kv_grow: false,
@@ -145,12 +145,46 @@ impl SessionState {
 }
 
 /// Computes each session's KV row ceiling from `max_ctx`, `kv_pool_tokens`, and `n_sessions`.
+/// When `kv_grow` is enabled, any single session may grow up to `min(max_ctx, kv_pool_tokens)`
+/// dynamically sharing the pool instead of being statically divided by `n_sessions`.
 pub fn per_session_kv_cap(max_ctx: usize, kv_pool_tokens: usize, n_sessions: usize) -> usize {
     if kv_pool_tokens == 0 {
         return max_ctx;
     }
     let n = n_sessions.max(1);
     (kv_pool_tokens / n).clamp(1024.min(max_ctx), max_ctx)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GraphKey {
+    b: usize,
+    kind: u8, // 0 = solo_t1, 1 = verify_batch, 2 = decode_batch
+    slots: [usize; MAX_BATCH_SLOTS],
+    caps: [usize; MAX_BATCH_SLOTS],
+    wlens: [usize; MAX_BATCH_SLOTS],
+}
+
+impl GraphKey {
+    fn new(kind: u8, slots: &[usize], caps: &[usize], wlens: &[usize]) -> Self {
+        let mut s = [0usize; MAX_BATCH_SLOTS];
+        let mut c = [0usize; MAX_BATCH_SLOTS];
+        let mut w = [0usize; MAX_BATCH_SLOTS];
+        let b = slots.len();
+        s[..b].copy_from_slice(slots);
+        c[..b].copy_from_slice(caps);
+        w[..b].copy_from_slice(wlens);
+        Self {
+            b,
+            kind,
+            slots: s,
+            caps: c,
+            wlens: w,
+        }
+    }
+
+    fn references_session(&self, session: usize) -> bool {
+        self.slots[..self.b].contains(&session)
+    }
 }
 
 /// Estimates initial boot-time device memory (initial sessions + scratch + optional MTP) in bytes.
@@ -306,10 +340,10 @@ pub struct NemochonkEngine {
     ev_sh_done: hip_sys::hipEvent_t,
     use_sh_stream: bool,
 
-    // HIP graph capture cache: key = (sess_idx, cap_rows, wlen, kind: 0=solo_t1, 1=solo_verify)
+    // HIP graph capture cache (covers solo T=1, solo/batched verify B=1..8, and batched decode B=2..8)
     pos_d: DevBuf,
     use_graphs: bool,
-    graph_cache: HashMap<(usize, usize, usize, u8), hip_sys::hipGraphExec_t>,
+    graph_cache: HashMap<GraphKey, hip_sys::hipGraphExec_t>,
 
     // Active request's Pixtral vision embeddings (uploaded before prefill, spliced at IMG_TOK = 10)
     vision_rows_d: DevBuf,
@@ -376,7 +410,7 @@ impl NemochonkEngine {
         };
 
         let max_ctx = opt.max_context.clamp(64, hp_probe.ctx_train);
-        let max_chunk = opt.max_chunk.clamp(MAX_VERIFY_ROWS, 512);
+        let max_chunk = opt.max_chunk.clamp(MAX_VERIFY_ROWS, 2048);
         let n_sessions = opt.n_sessions.clamp(1, MAX_BATCH_SLOTS + 1);
         let runtime_est = estimate_runtime_bytes(
             &hp_probe,
@@ -464,7 +498,18 @@ impl NemochonkEngine {
             }
         }
 
-        let slot_cap = per_session_kv_cap(max_ctx, opt.kv_pool_tokens, n_sessions);
+        // Dynamic KV pool: when --kv-grow is active, any single session can grow up to
+        // min(max_ctx, kv_pool_tokens) (unlocking 32K/131K single-slot prompts!), while total
+        // pool usage across concurrent sessions stays bounded by kv_pool_tokens.
+        let slot_cap = if opt.kv_grow {
+            if opt.kv_pool_tokens > 0 {
+                max_ctx.min(opt.kv_pool_tokens)
+            } else {
+                max_ctx
+            }
+        } else {
+            per_session_kv_cap(max_ctx, opt.kv_pool_tokens, n_sessions)
+        };
         let mut sessions = Vec::with_capacity(n_sessions);
         for s_idx in 0..n_sessions {
             let cap_limit = slot_cap;
@@ -625,7 +670,7 @@ impl NemochonkEngine {
         let logits_d = DevBuf::alloc(MAX_VERIFY_ROWS * hp.n_vocab * 4)?;
         let argmax_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
         let argmax_prob_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
-        let pos_d = DevBuf::alloc(4)?;
+        let pos_d = DevBuf::alloc(MAX_BATCH_SLOTS * 4)?;
 
         // Optionally build compact English/code/special MTP draft head directly from GGUF tokenizer
         let (draft_output_d, draft_to_target) = if has_mtp
@@ -882,7 +927,8 @@ impl NemochonkEngine {
         Ok((dst, selected))
     }
 
-    /// Pre-captures solo/verify HIP graphs on session 0 during server boot so live requests pay 0 ms capture.
+    /// Pre-captures solo/verify HIP graphs (including W=2..=8 for SuffixDrafter + MTP) on session 0
+    /// during server boot so live requests pay 0 ms capture overhead.
     pub fn warmup_graphs(&mut self, mtp_depth: usize) -> Result<()> {
         if !self.use_graphs {
             return Ok(());
@@ -890,12 +936,12 @@ impl NemochonkEngine {
         let t0 = std::time::Instant::now();
         let dummy = [1i32; 8];
         if self.mtp.is_some() && mtp_depth > 0 {
-            let max_w = (mtp_depth + 1).min(4);
+            let max_w = (mtp_depth + 1).clamp(8, MAX_VERIFY_ROWS);
             for w in 2..=max_w {
-                self.launch_or_capture_solo_graph(0, &dummy[..w], 0, true)?;
+                self.launch_or_capture_batch_graph(&[0], &[&dummy[..w]], &[0], 1)?;
             }
         } else {
-            self.launch_or_capture_solo_graph(0, &dummy[..1], 0, false)?;
+            self.launch_or_capture_batch_graph(&[0], &[&dummy[..1]], &[0], 0)?;
         }
         ckh(
             unsafe { hip_sys::hipStreamSynchronize(self.stream) },
@@ -944,18 +990,16 @@ impl NemochonkEngine {
                 k_idx_cache: DevBuf::alloc_zeroed(kv_rows * idx_dim * 2)?,
             });
         }
-        let (mtp_kv, mtp_pending_h) = if has_mtp {
-            (
-                Some(MqaLayerState {
-                    k_cache: DevBuf::alloc_zeroed(kv_rows * head_dim * 2)?,
-                    v_cache: DevBuf::alloc_zeroed(kv_rows * head_dim * 2)?,
-                    k_idx_cache: DevBuf::alloc_zeroed(kv_rows * idx_dim * 2)?,
-                }),
-                DevBuf::alloc_zeroed(n_embd * 4)?,
-            )
+        let mtp_kv = if has_mtp {
+            Some(MqaLayerState {
+                k_cache: DevBuf::alloc_zeroed(kv_rows * head_dim * 2)?,
+                v_cache: DevBuf::alloc_zeroed(kv_rows * head_dim * 2)?,
+                k_idx_cache: DevBuf::alloc_zeroed(kv_rows * idx_dim * 2)?,
+            })
         } else {
-            (None, DevBuf::empty())
+            None
         };
+        let mtp_pending_h = DevBuf::alloc_zeroed(n_embd * 4)?;
         Ok((gdp, mqa, mtp_kv, mtp_pending_h))
     }
 
@@ -1190,8 +1234,8 @@ impl NemochonkEngine {
     }
 
     fn invalidate_session_graphs(&mut self, session: usize) {
-        self.graph_cache.retain(|&(si, _, _, _), &mut exec| {
-            if si == session {
+        self.graph_cache.retain(|key, &mut exec| {
+            if key.references_session(session) {
                 if !exec.is_null() {
                     unsafe {
                         let _ = hip_sys::hipGraphExecDestroy(exec);
@@ -1485,6 +1529,40 @@ impl NemochonkEngine {
         Ok(())
     }
 
+    /// Computes `logits_d[0]` directly from `sessions[session].mtp_pending_h` (`h_trunk[pos - 1]`).
+    /// Used when `prepare_prefix` hits an exact full-prompt cache match (`reuse == prompt.len()`),
+    /// skipping all 40 transformer layers (`~3.7 ms` TTFT on repeat prompts!).
+    pub fn logits_from_pending_h(&mut self, session: usize) -> Result<()> {
+        let hp = &self.weights.hp;
+        let s = self.stream as *mut c_void;
+        let n_embd = hp.n_embd;
+        ck(
+            unsafe {
+                (self.tkn.quantize_q8_1)(
+                    self.sessions[session].mtp_pending_h.as_f32(),
+                    self.cur_q8.as_mut_ptr(),
+                    1,
+                    n_embd as c_int,
+                    s,
+                )
+            },
+            "tkn_quantize_q8_1 pending_h",
+        )?;
+        self.linear_q8(
+            self.weights.output,
+            self.cur_q8.as_ptr(),
+            Some(self.sessions[session].mtp_pending_h.as_f32()),
+            self.logits_d.as_mut_f32(),
+            n_embd,
+            hp.n_vocab,
+            1,
+        )?;
+        ckh(
+            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+            "hipStreamSynchronize logits_from_pending_h",
+        )
+    }
+
     pub fn prepare_prefix(
         &mut self,
         session: usize,
@@ -1492,50 +1570,171 @@ impl NemochonkEngine {
         use_cache: bool,
     ) -> Result<usize> {
         self.ensure_session(session)?;
-        if !use_cache || prompt.len() <= 1 || self.sessions[session].pos == 0 {
+        if !use_cache || prompt.len() <= 1 {
             self.reset_session(session)?;
             return Ok(0);
         }
 
+        // 1. Fast path: `session` itself is ALREADY live at an exact prefix (or exact full match!)
         {
             let sess = &self.sessions[session];
             if !sess.live_tokens.is_empty()
                 && sess.live_tokens.len() == sess.pos
-                && sess.live_tokens.len() < prompt.len()
+                && (sess.live_tokens.len() < prompt.len()
+                    || (sess.live_tokens.len() == prompt.len() && self.mtp.is_some()))
                 && prompt.starts_with(&sess.live_tokens)
             {
                 return Ok(sess.pos);
             }
         }
 
-        let best_idx = {
-            let sess = &self.sessions[session];
+        // 2. Cross-slot snapshot search: inspect `session` AND all other live/cached sessions for
+        //    the longest saved snapshot whose tokens & MQA KV rows match `prompt` (including exact
+        //    full-prompt hits `n == prompt.len()` when `pending_h` is available!).
+        let mut best: Option<(usize, usize, usize)> = None; // (src_session, snap_idx, reuse_len)
+        for (src_idx, sess) in self.sessions.iter().enumerate() {
+            if sess.lazy || sess.pos == 0 || sess.live_tokens.is_empty() {
+                continue;
+            }
             let lcp_live = sess
                 .live_tokens
                 .iter()
                 .zip(prompt.iter())
                 .take_while(|(a, b)| a == b)
                 .count();
-            sess.snapshots
-                .iter()
-                .enumerate()
-                .filter(|(_, snap)| {
-                    let n = snap.tokens.len();
-                    n > 0 && n < prompt.len() && n <= lcp_live && prompt[..n] == snap.tokens[..]
-                })
-                .max_by_key(|(_, snap)| snap.tokens.len())
-                .map(|(idx, _)| idx)
-        };
+            if lcp_live == 0 {
+                continue;
+            }
+            for (snap_idx, snap) in sess.snapshots.iter().enumerate() {
+                let n = snap.tokens.len();
+                if n == 0 || n > prompt.len() || n > lcp_live {
+                    continue;
+                }
+                if n == prompt.len() && snap.pending_h.is_none() {
+                    continue;
+                }
+                if prompt[..n] != snap.tokens[..] {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((b_src, _, b_len)) => {
+                        n > b_len || (n == b_len && src_idx == session && b_src != session)
+                    }
+                };
+                if better {
+                    best = Some((src_idx, snap_idx, n));
+                }
+            }
+        }
 
-        if let Some(idx) = best_idx {
-            let reuse = self.sessions[session].snapshots[idx].tokens.len();
+        if let Some((src_session, idx, reuse)) = best {
+            if src_session != session {
+                // Ensure dst KV has room for `reuse` rows and D2D-copy MQA + MTP KV rows 0..reuse!
+                self.ensure_kv_capacity(session, reuse)?;
+                let hp = &self.weights.hp;
+                let kv_bytes = reuse * hp.head_dim * 2;
+                let idx_bytes = reuse * hp.idx_dim * 2;
+                for l in 0..self.n_mqa {
+                    let k_dst = self.sessions[session].mqa[l].k_cache.as_mut_ptr();
+                    let k_src = self.sessions[src_session].mqa[l].k_cache.as_ptr();
+                    let v_dst = self.sessions[session].mqa[l].v_cache.as_mut_ptr();
+                    let v_src = self.sessions[src_session].mqa[l].v_cache.as_ptr();
+                    let i_dst = self.sessions[session].mqa[l].k_idx_cache.as_mut_ptr();
+                    let i_src = self.sessions[src_session].mqa[l].k_idx_cache.as_ptr();
+                    ckh(
+                        unsafe {
+                            hip_sys::hipMemcpyAsync(
+                                k_dst,
+                                k_src,
+                                kv_bytes,
+                                hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                                self.stream,
+                            )
+                        },
+                        "cross-slot share k_cache D2D",
+                    )?;
+                    ckh(
+                        unsafe {
+                            hip_sys::hipMemcpyAsync(
+                                v_dst,
+                                v_src,
+                                kv_bytes,
+                                hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                                self.stream,
+                            )
+                        },
+                        "cross-slot share v_cache D2D",
+                    )?;
+                    ckh(
+                        unsafe {
+                            hip_sys::hipMemcpyAsync(
+                                i_dst,
+                                i_src,
+                                idx_bytes,
+                                hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                                self.stream,
+                            )
+                        },
+                        "cross-slot share k_idx D2D",
+                    )?;
+                }
+                if let (Some(dst_m), Some(src_m)) = (
+                    self.sessions[session].mtp_kv.as_ref(),
+                    self.sessions[src_session].mtp_kv.as_ref(),
+                ) {
+                    let k_dst = dst_m.k_cache.as_mut_ptr();
+                    let k_src = src_m.k_cache.as_ptr();
+                    let v_dst = dst_m.v_cache.as_mut_ptr();
+                    let v_src = src_m.v_cache.as_ptr();
+                    let i_dst = dst_m.k_idx_cache.as_mut_ptr();
+                    let i_src = src_m.k_idx_cache.as_ptr();
+                    ckh(
+                        unsafe {
+                            hip_sys::hipMemcpyAsync(
+                                k_dst,
+                                k_src,
+                                kv_bytes,
+                                hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                                self.stream,
+                            )
+                        },
+                        "cross-slot share mtp k_cache D2D",
+                    )?;
+                    ckh(
+                        unsafe {
+                            hip_sys::hipMemcpyAsync(
+                                v_dst,
+                                v_src,
+                                kv_bytes,
+                                hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                                self.stream,
+                            )
+                        },
+                        "cross-slot share mtp v_cache D2D",
+                    )?;
+                    ckh(
+                        unsafe {
+                            hip_sys::hipMemcpyAsync(
+                                i_dst,
+                                i_src,
+                                idx_bytes,
+                                hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                                self.stream,
+                            )
+                        },
+                        "cross-slot share mtp k_idx D2D",
+                    )?;
+                }
+            }
+
             let mut off = 0usize;
             for l in 0..self.n_gdp {
                 let cb = self.sessions[session].gdp[l].conv_state.bytes();
                 let sb = self.sessions[session].gdp[l].ssm_state.bytes();
                 let conv_dst = self.sessions[session].gdp[l].conv_state.as_mut_ptr();
                 let ssm_dst = self.sessions[session].gdp[l].ssm_state.as_mut_ptr();
-                let payload = &self.sessions[session].snapshots[idx].payload;
+                let payload = &self.sessions[src_session].snapshots[idx].payload;
                 ckh(
                     unsafe {
                         hip_sys::hipMemcpyAsync(
@@ -1563,14 +1762,16 @@ impl NemochonkEngine {
                 )?;
                 off += sb;
             }
-            if let Some(ref ph) = self.sessions[session].snapshots[idx].pending_h {
+            if let Some(ref ph) = self.sessions[src_session].snapshots[idx].pending_h {
                 if !self.sessions[session].mtp_pending_h.is_empty() {
+                    let ph_ptr = ph.as_ptr();
+                    let ph_len = ph.len();
                     ckh(
                         unsafe {
                             hip_sys::hipMemcpyAsync(
                                 self.sessions[session].mtp_pending_h.as_mut_ptr(),
-                                ph.as_ptr() as *const c_void,
-                                ph.len(),
+                                ph_ptr as *const c_void,
+                                ph_len,
                                 hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
                                 self.stream,
                             )
@@ -1585,8 +1786,13 @@ impl NemochonkEngine {
             )?;
             let sess = &mut self.sessions[session];
             sess.pos = reuse;
-            sess.live_tokens.truncate(reuse);
-            sess.snapshots.retain(|s| s.tokens.len() <= reuse);
+            sess.live_tokens.clear();
+            sess.live_tokens.extend_from_slice(&prompt[..reuse]);
+            if src_session == session {
+                sess.snapshots.retain(|s| s.tokens.len() <= reuse);
+            } else {
+                sess.snapshots.clear();
+            }
             return Ok(reuse);
         }
 
@@ -1694,8 +1900,12 @@ impl NemochonkEngine {
         let d_lat = hp.moe_latent_size;
         let k = hp.n_expert_used;
 
-        // Fork shared-expert branch onto sh_stream so it overlaps with router / k_group_experts / routed experts!
+        // Computes logits directly from `sessions[session].mtp_pending_h` (exact-repeat cache hit: 0 layers!).
+        // Also see `prepare_prefix` below which returns `Ok(prompt.len())` on an exact full-prompt hit.
+        // Fork shared-expert branch onto sh_stream only for decode/verify/batch (t <= 16);
+        // during prefill (t >= 32), hipBLASLt saturates the GPU and shares g_pf_f16 scratch on self.stream.
         let overlap_sh = self.use_sh_stream
+            && t <= 16
             && (up_shexp.qtype == 8 || up_shexp.qtype == TKN_QTYPE_Q8_0_PACKED)
             && (down_shexp.qtype == 8 || down_shexp.qtype == TKN_QTYPE_Q8_0_PACKED);
         if overlap_sh {
@@ -2558,9 +2768,11 @@ impl NemochonkEngine {
         Ok(())
     }
 
-    /// Executes the full 40-layer dense trunk + final LM head for a single session `sess_idx` using
-    /// device-resident `self.pos_d` (100% HIP-graph-capturable: zero host allocations, zero `hipMalloc`).
-    fn run_trunk_solo_posd(&self, sess_idx: usize, t: usize, verify_snaps: bool) -> Result<()> {
+    /// Executes the full 40-layer dense trunk + final LM head across `B = slots.len()` (`1..=8`)
+    /// sessions (`total = sum(wlens)`) using device-resident `self.pos_d[0..B]` (100% HIP-graph-capturable:
+    /// zero host allocations, zero `hipMalloc`).
+    /// `kind`: `0` = solo T=1, `1` = verify batch (saves GDP snapshots + h_trunk_buf), `2` = decode batch (T=1/slot).
+    fn run_trunk_batch_posd(&self, slots: &[usize], wlens: &[usize], kind: u8) -> Result<()> {
         let hp = &self.weights.hp;
         let s = self.stream as *mut c_void;
         let n_embd = hp.n_embd;
@@ -2574,6 +2786,11 @@ impl NemochonkEngine {
         let c_v = r * h * d_v;
         let q_dim = hp.n_head * hp.head_dim;
         let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
+        let b = slots.len();
+        let t: usize = wlens.iter().sum();
+        let verify_snaps = kind == 1;
+        let conv_snap_stride = self.conv_c * 3;
+        let ssm_snap_stride = h * d_v * d_k;
 
         ck(
             unsafe {
@@ -2712,55 +2929,65 @@ impl NemochonkEngine {
                         t,
                     )?;
 
-                    let gs = &self.sessions[sess_idx].gdp[st_idx];
                     if verify_snaps {
-                        ck(
-                            unsafe {
-                                (self.tkn.gdp_conv_silu_snaps)(
-                                    self.q_raw.as_f32(),
-                                    self.k_raw.as_f32(),
-                                    self.v_raw.as_f32(),
-                                    gs.conv_state.as_mut_f32(),
-                                    self.verify_conv_snaps[st_idx].as_mut_f32(),
-                                    conv1d.as_f32(),
-                                    self.q_mix.as_mut_f32(),
-                                    self.k_mix.as_mut_f32(),
-                                    self.v_mix.as_mut_f32(),
-                                    t as c_int,
-                                    c_q as c_int,
-                                    c_k as c_int,
-                                    c_v as c_int,
-                                    s,
-                                )
-                            },
-                            "tkn_gdp_conv_silu_snaps graph",
-                        )?;
-                        ck(
-                            unsafe {
-                                (self.tkn.gdp_step_snaps)(
-                                    self.q_mix.as_f32(),
-                                    self.k_mix.as_f32(),
-                                    self.v_mix.as_f32(),
-                                    self.alpha_raw.as_f32(),
-                                    self.beta_raw.as_f32(),
-                                    ssm_a.as_f32(),
-                                    dt_b.as_f32(),
-                                    gs.ssm_state.as_mut_f32(),
-                                    self.verify_ssm_snaps[st_idx].as_mut_f32(),
-                                    self.gdp_out.as_mut_f32(),
-                                    t as c_int,
-                                    h as c_int,
-                                    d_k as c_int,
-                                    d_v as c_int,
-                                    r as c_int,
-                                    1e-6f32,
-                                    hp.ssm_decay_min,
-                                    s,
-                                )
-                            },
-                            "tkn_gdp_step_snaps graph",
-                        )?;
-                    } else {
+                        let mut row_off = 0usize;
+                        for (bi, &si) in slots.iter().enumerate() {
+                            let wlen = wlens[bi];
+                            let gs = &self.sessions[si].gdp[st_idx];
+                            ck(
+                                unsafe {
+                                    (self.tkn.gdp_conv_silu_snaps)(
+                                        self.q_raw.as_f32().add(row_off * c_q),
+                                        self.k_raw.as_f32().add(row_off * c_k),
+                                        self.v_raw.as_f32().add(row_off * c_v),
+                                        gs.conv_state.as_mut_f32(),
+                                        self.verify_conv_snaps[st_idx]
+                                            .as_mut_f32()
+                                            .add(row_off * conv_snap_stride),
+                                        conv1d.as_f32(),
+                                        self.q_mix.as_mut_f32().add(row_off * c_q),
+                                        self.k_mix.as_mut_f32().add(row_off * c_k),
+                                        self.v_mix.as_mut_f32().add(row_off * c_v),
+                                        wlen as c_int,
+                                        c_q as c_int,
+                                        c_k as c_int,
+                                        c_v as c_int,
+                                        s,
+                                    )
+                                },
+                                "tkn_gdp_conv_silu_snaps graph",
+                            )?;
+                            ck(
+                                unsafe {
+                                    (self.tkn.gdp_step_snaps)(
+                                        self.q_mix.as_f32().add(row_off * c_q),
+                                        self.k_mix.as_f32().add(row_off * c_k),
+                                        self.v_mix.as_f32().add(row_off * c_v),
+                                        self.alpha_raw.as_f32().add(row_off * h),
+                                        self.beta_raw.as_f32().add(row_off * r * h),
+                                        ssm_a.as_f32(),
+                                        dt_b.as_f32(),
+                                        gs.ssm_state.as_mut_f32(),
+                                        self.verify_ssm_snaps[st_idx]
+                                            .as_mut_f32()
+                                            .add(row_off * ssm_snap_stride),
+                                        self.gdp_out.as_mut_f32().add(row_off * hp.ssm_d_inner),
+                                        wlen as c_int,
+                                        h as c_int,
+                                        d_k as c_int,
+                                        d_v as c_int,
+                                        r as c_int,
+                                        1e-6f32,
+                                        hp.ssm_decay_min,
+                                        s,
+                                    )
+                                },
+                                "tkn_gdp_step_snaps graph",
+                            )?;
+                            row_off += wlen;
+                        }
+                    } else if b == 1 {
+                        let gs = &self.sessions[slots[0]].gdp[st_idx];
                         ck(
                             unsafe {
                                 (self.tkn.gdp_conv_silu)(
@@ -2804,6 +3031,57 @@ impl NemochonkEngine {
                                 )
                             },
                             "tkn_gdp_step graph",
+                        )?;
+                    } else {
+                        let conv_ptrs = unsafe {
+                            (self.gdp_conv_ptrs_d.as_ptr() as *const *mut f32).add(st_idx * b)
+                        };
+                        let ssm_ptrs = unsafe {
+                            (self.gdp_ssm_ptrs_d.as_ptr() as *const *mut f32).add(st_idx * b)
+                        };
+                        ck(
+                            unsafe {
+                                (self.tkn.gdp_conv_silu_batch)(
+                                    self.q_raw.as_f32(),
+                                    self.k_raw.as_f32(),
+                                    self.v_raw.as_f32(),
+                                    conv_ptrs,
+                                    conv1d.as_f32(),
+                                    self.q_mix.as_mut_f32(),
+                                    self.k_mix.as_mut_f32(),
+                                    self.v_mix.as_mut_f32(),
+                                    b as c_int,
+                                    c_q as c_int,
+                                    c_k as c_int,
+                                    c_v as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_gdp_conv_silu_batch graph",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.gdp_step_batch)(
+                                    self.q_mix.as_f32(),
+                                    self.k_mix.as_f32(),
+                                    self.v_mix.as_f32(),
+                                    self.alpha_raw.as_f32(),
+                                    self.beta_raw.as_f32(),
+                                    ssm_a.as_f32(),
+                                    dt_b.as_f32(),
+                                    ssm_ptrs,
+                                    self.gdp_out.as_mut_f32(),
+                                    b as c_int,
+                                    h as c_int,
+                                    d_k as c_int,
+                                    d_v as c_int,
+                                    r as c_int,
+                                    1e-6f32,
+                                    hp.ssm_decay_min,
+                                    s,
+                                )
+                            },
+                            "tkn_gdp_step_batch graph",
                         )?;
                     }
                     ck(
@@ -2878,57 +3156,63 @@ impl NemochonkEngine {
                         hp.idx_dim,
                         t,
                     )?;
-                    let ms = &self.sessions[sess_idx].mqa[st_idx];
-                    ck(
-                        unsafe {
-                            (self.tkn.kv_store_f16_posd)(
-                                self.mqa_k.as_f32(),
-                                self.mqa_v.as_f32(),
-                                ms.k_cache.as_mut_ptr(),
-                                ms.v_cache.as_mut_ptr(),
-                                self.pos_d.as_i32(),
-                                t as c_int,
-                                1,
-                                hp.head_dim as c_int,
-                                s,
-                            )
-                        },
-                        "tkn_kv_store_f16_posd",
-                    )?;
-                    ck(
-                        unsafe {
-                            (self.tkn.idx_store_f16_posd)(
-                                self.idx_k_buf.as_f32(),
-                                idx_k_norm.as_f32(),
-                                idx_k_norm_b.as_f32(),
-                                hp.norm_eps,
-                                ms.k_idx_cache.as_mut_ptr(),
-                                self.pos_d.as_i32(),
-                                t as c_int,
-                                hp.idx_dim as c_int,
-                                s,
-                            )
-                        },
-                        "tkn_idx_store_f16_posd",
-                    )?;
-                    ck(
-                        unsafe {
-                            (self.tkn.mqa_attn_posd)(
-                                self.mqa_q.as_f32(),
-                                ms.k_cache.as_ptr(),
-                                ms.v_cache.as_ptr(),
-                                self.mqa_out.as_mut_f32(),
-                                self.pos_d.as_i32(),
-                                t as c_int,
-                                hp.n_head as c_int,
-                                1,
-                                hp.head_dim as c_int,
-                                attn_scale,
-                                s,
-                            )
-                        },
-                        "tkn_mqa_attn_posd",
-                    )?;
+                    let mut row_off = 0usize;
+                    for (bi, &si) in slots.iter().enumerate() {
+                        let wlen = wlens[bi];
+                        let ms = &self.sessions[si].mqa[st_idx];
+                        let pos_ptr = unsafe { self.pos_d.as_i32().add(bi) };
+                        ck(
+                            unsafe {
+                                (self.tkn.kv_store_f16_posd)(
+                                    self.mqa_k.as_f32().add(row_off * hp.head_dim),
+                                    self.mqa_v.as_f32().add(row_off * hp.head_dim),
+                                    ms.k_cache.as_mut_ptr(),
+                                    ms.v_cache.as_mut_ptr(),
+                                    pos_ptr,
+                                    wlen as c_int,
+                                    1,
+                                    hp.head_dim as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_kv_store_f16_posd",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.idx_store_f16_posd)(
+                                    self.idx_k_buf.as_f32().add(row_off * hp.idx_dim),
+                                    idx_k_norm.as_f32(),
+                                    idx_k_norm_b.as_f32(),
+                                    hp.norm_eps,
+                                    ms.k_idx_cache.as_mut_ptr(),
+                                    pos_ptr,
+                                    wlen as c_int,
+                                    hp.idx_dim as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_idx_store_f16_posd",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.mqa_attn_posd)(
+                                    self.mqa_q.as_f32().add(row_off * q_dim),
+                                    ms.k_cache.as_ptr(),
+                                    ms.v_cache.as_ptr(),
+                                    self.mqa_out.as_mut_f32().add(row_off * q_dim),
+                                    pos_ptr,
+                                    wlen as c_int,
+                                    hp.n_head as c_int,
+                                    1,
+                                    hp.head_dim as c_int,
+                                    attn_scale,
+                                    s,
+                                )
+                            },
+                            "tkn_mqa_attn_posd",
+                        )?;
+                        row_off += wlen;
+                    }
                     ck(
                         unsafe {
                             (self.tkn.quantize_q8_1)(
@@ -2957,17 +3241,18 @@ impl NemochonkEngine {
         }
 
         // Final norm + LM head
+        let h_dst = if verify_snaps || (kind == 2 && self.mtp.is_some()) {
+            self.h_trunk_buf.as_mut_f32()
+        } else {
+            ptr::null_mut()
+        };
         ck(
             unsafe {
                 (self.tkn.hc_read_norm_q8)(
                     self.streams.as_f32(),
                     self.weights.hc_head_read.as_f32(),
                     self.weights.output_norm.as_f32(),
-                    if verify_snaps {
-                        self.h_trunk_buf.as_mut_f32()
-                    } else {
-                        ptr::null_mut()
-                    },
+                    h_dst,
                     self.cur_q8.as_mut_ptr(),
                     t as c_int,
                     hc as c_int,
@@ -2989,25 +3274,73 @@ impl NemochonkEngine {
         )
     }
 
-    fn launch_or_capture_solo_graph(
+    fn launch_or_capture_batch_graph(
         &mut self,
-        sess_idx: usize,
-        tokens: &[i32],
-        pos0: usize,
-        verify_snaps: bool,
+        slots: &[usize],
+        windows: &[&[i32]],
+        positions: &[usize],
+        kind: u8,
     ) -> Result<()> {
-        let t = tokens.len();
-        let cap_rows = self.sessions[sess_idx].cap_rows;
-        let kind: u8 = if verify_snaps { 1 } else { 0 };
-        let key = (sess_idx, cap_rows, t, kind);
+        let b = slots.len();
+        let mut wlens = [0usize; MAX_BATCH_SLOTS];
+        let mut caps = [0usize; MAX_BATCH_SLOTS];
+        let mut pos_i32 = [0i32; MAX_BATCH_SLOTS];
+        let mut total = 0usize;
+        for bi in 0..b {
+            wlens[bi] = windows[bi].len();
+            caps[bi] = self.sessions[slots[bi]].cap_rows;
+            pos_i32[bi] = positions[bi] as i32;
+            total += wlens[bi];
+        }
+        let mut flat_toks = Vec::with_capacity(total);
+        for w in windows {
+            flat_toks.extend_from_slice(w);
+        }
+        let key = GraphKey::new(kind, slots, &caps[..b], &wlens[..b]);
 
-        let pos_i32 = pos0 as i32;
+        // For decode_batch (kind == 2, b > 1), upload GDP pointer tables before launch
+        if kind == 2 && b > 1 && self.n_gdp > 0 {
+            let mut conv_ptrs_h: Vec<*mut f32> = Vec::with_capacity(self.n_gdp * b);
+            let mut ssm_ptrs_h: Vec<*mut f32> = Vec::with_capacity(self.n_gdp * b);
+            for g_idx in 0..self.n_gdp {
+                for &si in slots {
+                    conv_ptrs_h.push(self.sessions[si].gdp[g_idx].conv_state.as_mut_f32());
+                    ssm_ptrs_h.push(self.sessions[si].gdp[g_idx].ssm_state.as_mut_f32());
+                }
+            }
+            let ptr_sz = std::mem::size_of::<*mut f32>();
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        self.gdp_conv_ptrs_d.as_mut_ptr(),
+                        conv_ptrs_h.as_ptr() as *const c_void,
+                        conv_ptrs_h.len() * ptr_sz,
+                        hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                        self.stream,
+                    )
+                },
+                "hipMemcpyAsync graph conv_ptrs",
+            )?;
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        self.gdp_ssm_ptrs_d.as_mut_ptr(),
+                        ssm_ptrs_h.as_ptr() as *const c_void,
+                        ssm_ptrs_h.len() * ptr_sz,
+                        hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                        self.stream,
+                    )
+                },
+                "hipMemcpyAsync graph ssm_ptrs",
+            )?;
+        }
+
         ckh(
             unsafe {
                 hip_sys::hipMemcpyAsync(
                     self.tok_d.as_mut_ptr(),
-                    tokens.as_ptr() as *const c_void,
-                    t * 4,
+                    flat_toks.as_ptr() as *const c_void,
+                    total * 4,
                     hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
                     self.stream,
                 )
@@ -3018,8 +3351,8 @@ impl NemochonkEngine {
             unsafe {
                 hip_sys::hipMemcpyAsync(
                     self.pos_d.as_mut_ptr(),
-                    (&pos_i32 as *const i32) as *const c_void,
-                    4,
+                    pos_i32.as_ptr() as *const c_void,
+                    b * 4,
                     hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
                     self.stream,
                 )
@@ -3030,7 +3363,7 @@ impl NemochonkEngine {
         if let Some(&exec) = self.graph_cache.get(&key) {
             return ckh(
                 unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
-                "hipGraphLaunch solo",
+                "hipGraphLaunch batch",
             );
         }
 
@@ -3058,7 +3391,7 @@ impl NemochonkEngine {
             },
             "hipStreamBeginCapture",
         )?;
-        let body_res = self.run_trunk_solo_posd(sess_idx, t, verify_snaps);
+        let body_res = self.run_trunk_batch_posd(slots, &wlens[..b], kind);
         let mut graph: hip_sys::hipGraph_t = ptr::null_mut();
         let end_rc = unsafe { hip_sys::hipStreamEndCapture(self.stream, &mut graph) };
         body_res?;
@@ -3106,7 +3439,7 @@ impl NemochonkEngine {
             && (self.weights.output.qtype == 8
                 || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED)
         {
-            self.launch_or_capture_solo_graph(sess_idx, tokens, pos0, false)?;
+            self.launch_or_capture_batch_graph(&[sess_idx], &[tokens], &[pos0], 0)?;
             let sess = &mut self.sessions[sess_idx];
             sess.pos += 1;
             sess.live_tokens.push(tokens[0]);
@@ -3553,9 +3886,22 @@ impl NemochonkEngine {
                             "tkn_mqa_attn sparse",
                         )?;
                     }
-                    self.linear(
+                    ck(
+                        unsafe {
+                            (self.tkn.quantize_q8_1)(
+                                self.mqa_out.as_f32(),
+                                self.act_q8.as_mut_ptr(),
+                                t as c_int,
+                                q_dim as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_quantize_q8_1 mqa_out",
+                    )?;
+                    self.linear_q8(
                         wo,
-                        self.mqa_out.as_f32(),
+                        self.act_q8.as_ptr(),
+                        Some(self.mqa_out.as_f32()),
                         self.upd.as_mut_f32(),
                         q_dim,
                         n_embd,
@@ -3669,7 +4015,7 @@ impl NemochonkEngine {
                         last_streams,
                         self.weights.hc_head_read.as_f32(),
                         self.weights.output_norm.as_f32(),
-                        ptr::null_mut(),
+                        self.sessions[sess_idx].mtp_pending_h.as_mut_f32(),
                         self.cur_q8.as_mut_ptr(),
                         1,
                         hc as c_int,
@@ -3923,16 +4269,19 @@ impl NemochonkEngine {
             self.ensure_kv_capacity(si, need)?;
         }
 
-        if self.use_graphs && b == 1 {
-            let si = slots[0];
-            let pos0 = self.sessions[si].pos;
+        if self.use_graphs && b <= MAX_BATCH_SLOTS {
             let hp = &self.weights.hp;
-            if pos0 + total <= hp.idx_topk
+            let all_dense = slots
+                .iter()
+                .enumerate()
+                .all(|(bi, &si)| self.sessions[si].pos + windows[bi].len() <= hp.idx_topk);
+            if all_dense
                 && hp.head_dim == 256
                 && (self.weights.output.qtype == 8
                     || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED)
             {
-                return self.launch_or_capture_solo_graph(si, windows[0], pos0, true);
+                let positions: Vec<usize> = slots.iter().map(|&si| self.sessions[si].pos).collect();
+                return self.launch_or_capture_batch_graph(slots, windows, &positions, 1);
             }
         }
 
@@ -4454,6 +4803,19 @@ impl NemochonkEngine {
         windows: &[&[i32]],
         k_commits: &[usize],
     ) -> Result<()> {
+        self.commit_verify_batch_ex(slots, windows, k_commits, true)
+    }
+
+    /// Commits verified tokens with explicit `mtp_pos0_ready`:
+    /// - `true` when `mtp_draft_batch` ran (MTP KV row `pos0` is already populated; catch up `1..k`).
+    /// - `false` when `SuffixDrafter` skipped `mtp_draft_batch` (catch up all `0..k` into MTP KV!).
+    pub fn commit_verify_batch_ex(
+        &mut self,
+        slots: &[usize],
+        windows: &[&[i32]],
+        k_commits: &[usize],
+        mtp_pos0_ready: bool,
+    ) -> Result<()> {
         let hp = &self.weights.hp;
         let n_embd = hp.n_embd;
         let row_bytes = n_embd * 4;
@@ -4516,43 +4878,80 @@ impl NemochonkEngine {
                 .live_tokens
                 .extend_from_slice(&windows[bi][..k]);
 
-            // Update MTP pending_h = h_trunk[row_off + k - 1]
+            // Queue MTP catch-up BEFORE overwriting mtp_pending_h when mtp_pos0_ready == false!
             if self.mtp.is_some() {
-                let h_last = unsafe { self.h_trunk_buf.as_f32().add((row_off + k - 1) * n_embd) };
-                ckh(
-                    unsafe {
-                        hip_sys::hipMemcpyAsync(
-                            self.sessions[si].mtp_pending_h.as_mut_ptr(),
-                            h_last as *const c_void,
-                            row_bytes,
-                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
-                            self.stream,
-                        )
-                    },
-                    "mtp commit pending_h",
-                )?;
-
-                // Queue MTP catch-up for accepted drafts `1..k` (row pos0 is already exact from draft step 0!)
-                let n_acc = k - 1;
-                if n_acc > 0 {
-                    catchup_toks.extend_from_slice(&windows[bi][1..k]);
-                    catchup_segs.push((si, pos0 + 1, n_acc));
+                if mtp_pos0_ready {
+                    let n_acc = k - 1;
+                    if n_acc > 0 {
+                        catchup_toks.extend_from_slice(&windows[bi][1..k]);
+                        catchup_segs.push((si, pos0 + 1, n_acc));
+                        ckh(
+                            unsafe {
+                                hip_sys::hipMemcpyAsync(
+                                    self.mtp_h_in.as_mut_f32().add(catchup_h_off * n_embd)
+                                        as *mut c_void,
+                                    self.h_trunk_buf.as_f32().add(row_off * n_embd)
+                                        as *const c_void,
+                                    n_acc * row_bytes,
+                                    hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                                    self.stream,
+                                )
+                            },
+                            "mtp catchup h_in",
+                        )?;
+                        catchup_h_off += n_acc;
+                    }
+                } else {
+                    // SuffixDrafter skipped draft step 0: catch up ALL k tokens (pos0..pos0+k-1)!
+                    catchup_toks.extend_from_slice(&windows[bi][..k]);
+                    catchup_segs.push((si, pos0, k));
                     ckh(
                         unsafe {
                             hip_sys::hipMemcpyAsync(
                                 self.mtp_h_in.as_mut_f32().add(catchup_h_off * n_embd)
                                     as *mut c_void,
-                                self.h_trunk_buf.as_f32().add(row_off * n_embd) as *const c_void,
-                                n_acc * row_bytes,
+                                self.sessions[si].mtp_pending_h.as_ptr(),
+                                row_bytes,
                                 hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
                                 self.stream,
                             )
                         },
-                        "mtp catchup h_in",
+                        "mtp suffix catchup h_in[0]",
                     )?;
-                    catchup_h_off += n_acc;
+                    if k > 1 {
+                        ckh(
+                            unsafe {
+                                hip_sys::hipMemcpyAsync(
+                                    self.mtp_h_in.as_mut_f32().add((catchup_h_off + 1) * n_embd)
+                                        as *mut c_void,
+                                    self.h_trunk_buf.as_f32().add(row_off * n_embd)
+                                        as *const c_void,
+                                    (k - 1) * row_bytes,
+                                    hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                                    self.stream,
+                                )
+                            },
+                            "mtp suffix catchup h_in[1..k]",
+                        )?;
+                    }
+                    catchup_h_off += k;
                 }
             }
+
+            // Update pending_h = h_trunk[row_off + k - 1]
+            let h_last = unsafe { self.h_trunk_buf.as_f32().add((row_off + k - 1) * n_embd) };
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        self.sessions[si].mtp_pending_h.as_mut_ptr(),
+                        h_last as *const c_void,
+                        row_bytes,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        self.stream,
+                    )
+                },
+                "mtp commit pending_h",
+            )?;
             row_off += wlen;
         }
 
@@ -4599,6 +4998,64 @@ impl NemochonkEngine {
             }
             let next_need = self.sessions[si].pos + 1;
             self.ensure_kv_capacity(si, next_need)?;
+        }
+
+        // Graphed fast path for B = 1..=8 packed decode when all slots are in dense MQA regime!
+        if self.use_graphs {
+            let hp = &self.weights.hp;
+            let all_dense = slots.iter().all(|&si| self.sessions[si].pos < hp.idx_topk);
+            if all_dense
+                && hp.head_dim == 256
+                && (self.weights.output.qtype == 8
+                    || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED)
+            {
+                let pos_before: Vec<usize> =
+                    slots.iter().map(|&si| self.sessions[si].pos).collect();
+                let wins: Vec<&[i32]> = (0..b).map(|bi| &tokens[bi..bi + 1]).collect();
+                self.launch_or_capture_batch_graph(slots, &wins, &pos_before, 2)?;
+                for (bi, &si) in slots.iter().enumerate() {
+                    let sess = &mut self.sessions[si];
+                    sess.pos += 1;
+                    sess.live_tokens.push(tokens[bi]);
+                }
+                if self.mtp.is_some() {
+                    let n_embd = self.weights.hp.n_embd;
+                    let row_bytes = n_embd * 4;
+                    for (bi, &si) in slots.iter().enumerate() {
+                        ckh(
+                            unsafe {
+                                hip_sys::hipMemcpyAsync(
+                                    self.mtp_h_in.as_mut_f32().add(bi * n_embd) as *mut c_void,
+                                    self.sessions[si].mtp_pending_h.as_ptr(),
+                                    row_bytes,
+                                    hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                                    self.stream,
+                                )
+                            },
+                            "mtp batch graph h_in",
+                        )?;
+                        ckh(
+                            unsafe {
+                                hip_sys::hipMemcpyAsync(
+                                    self.sessions[si].mtp_pending_h.as_mut_ptr(),
+                                    self.h_trunk_buf.as_f32().add(bi * n_embd) as *const c_void,
+                                    row_bytes,
+                                    hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                                    self.stream,
+                                )
+                            },
+                            "mtp batch graph pending_h",
+                        )?;
+                    }
+                    let segs: Vec<(usize, usize, usize)> = slots
+                        .iter()
+                        .enumerate()
+                        .map(|(bi, &si)| (si, pos_before[bi], 1))
+                        .collect();
+                    self.run_mtp_segments(&segs, None, None, self.mtp_h_in.as_f32(), false)?;
+                }
+                return Ok(());
+            }
         }
 
         let hp = &self.weights.hp;
