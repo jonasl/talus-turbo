@@ -60,6 +60,30 @@ pub const GLM4_PATTERN: &str = concat!(
 pub const GPT2_PATTERN: &str =
     r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
+/// Mistral Tekken pre-tokenizer regex pattern (`tokenizer.ggml.pre == "tekken"` / `"pixtral"`).
+pub const TEKKEN_PATTERN: &str = concat!(
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
+    r"|\p{N}",
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*",
+    r"|\s*[\r\n]+",
+    r"|\s+(?!\S)",
+    r"|\s+",
+);
+
+/// Mistral Tekken-Num3 pre-tokenizer regex pattern (`tokenizer.ggml.pre == "tekken-num3"`, NemoChonk).
+/// Same as Tekken, except digits are grouped right-aligned into chunks of up to 3.
+pub const TEKKEN_NUM3_PATTERN: &str = concat!(
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))",
+    r"|\p{N}{1,2}",
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*",
+    r"|\s*[\r\n]+",
+    r"|\s+(?!\S)",
+    r"|\s+",
+);
+
 /// Return the pre-tokenizer regex stages for a `tokenizer.ggml.pre` identifier.
 pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError> {
     match pre {
@@ -68,6 +92,8 @@ pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError
         "qwen2" => Ok(&[QWEN2_PATTERN]),
         "glm4" | "glm5" | "chatglm4" | "llama3" | "llama-bpe" => Ok(&[GLM4_PATTERN]),
         "gpt2" => Ok(&[GPT2_PATTERN]),
+        "tekken" | "pixtral" => Ok(&[TEKKEN_PATTERN]),
+        "tekken-num3" => Ok(&[TEKKEN_NUM3_PATTERN]),
         other => Err(TokenizerError::UnknownPreTokenizer(other.to_string())),
     }
 }
@@ -75,7 +101,10 @@ pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError
 /// Whether `tokenizer.ggml.pre` uses `ignore_merges` (emit a pre-token piece directly when
 /// its byte-mapped string is already in the vocabulary, matching `llama-vocab.cpp`).
 pub fn pre_ignores_merges(pre: &str) -> bool {
-    matches!(pre, "qwen4" | "glm4" | "glm5" | "chatglm4")
+    matches!(
+        pre,
+        "qwen4" | "glm4" | "glm5" | "chatglm4" | "tekken" | "pixtral" | "tekken-num3"
+    )
 }
 
 /// Errors produced when loading or using a [`Tokenizer`].
@@ -1662,6 +1691,51 @@ mod bpe_cache_tests {
         let hello_id = t4.token_to_id("hello").unwrap();
         assert_eq!(t35.encode("hello", false), vec![he_id, ll_id, o_id]);
         assert_eq!(t4.encode("hello", false), vec![hello_id]);
+    }
+
+    #[test]
+    fn tekken_num3_pre_tokenizer_and_real_nemochonk_gguf() {
+        let pats = pre_patterns("tekken-num3").unwrap();
+        assert_eq!(pats.len(), 1);
+        assert!(pre_ignores_merges("tekken-num3"));
+        assert!(pre_ignores_merges("tekken"));
+
+        let p = Path::new("/home/jlo/hf/loom-fun/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf");
+        if !p.exists() {
+            return;
+        }
+        let tok = Tokenizer::from_gguf(p).expect("load Tekken tokenizer from real NemoChonk GGUF");
+        assert_eq!(tok.vocab_size(), 262144);
+        assert_eq!(tok.bos_token_id(), Some(1));
+        assert_eq!(tok.eos_token_id(), Some(2));
+        assert!(tok.ignore_merges);
+
+        let tpl_src = tok
+            .chat_template
+            .as_deref()
+            .expect("embedded NemoChonk chat template");
+        let tpl = crate::ChatTemplate::from_str(tpl_src).expect("parse NemoChonk template");
+        assert!(tpl.nemochonk_dialect);
+
+        let msgs = vec![serde_json::json!({"role": "user", "content": "What is 17 * 23?"})];
+        let mut kw = serde_json::Map::new();
+        kw.insert("bos_token".into(), serde_json::Value::String("<s>".into()));
+        kw.insert("eos_token".into(), serde_json::Value::String("</s>".into()));
+        kw.insert(
+            "reasoning_effort".into(),
+            serde_json::Value::String("low".into()),
+        );
+        let rendered = tpl
+            .render(&msgs, None, true, Some(&kw))
+            .expect("render NemoChonk chat prompt");
+        assert!(rendered.starts_with("<s>[MODEL_SETTINGS]"));
+        assert!(rendered.contains("[INST]What is 17 * 23?[/INST]"));
+
+        let ids = tok.encode(&rendered, true);
+        assert_eq!(ids[0], 1); // <s>
+        assert_eq!(ids[1], 36); // [MODEL_SETTINGS]
+        assert!(ids.contains(&3)); // [INST]
+        assert_eq!(*ids.last().unwrap(), 4); // [/INST]
     }
 }
 

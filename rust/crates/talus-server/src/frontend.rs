@@ -128,6 +128,20 @@ impl TemplateKwargs {
         }
         out
     }
+
+    /// Normalize `reasoning_effort` for Mistral 5 / NemoChonk (`low`, `high`, or `max`).
+    pub fn normalized_for_nemochonk(&self) -> Self {
+        let mut out = self.clone();
+        if let Some(ref eff) = out.reasoning_effort {
+            out.reasoning_effort = Some(match eff.trim().to_ascii_lowercase().as_str() {
+                "none" | "off" | "minimal" | "disabled" | "false" | "low" => "low".to_string(),
+                "medium" | "high" => "high".to_string(),
+                "xhigh" | "max" | "maximum" => "max".to_string(),
+                _ => "high".to_string(),
+            });
+        }
+        out
+    }
 }
 
 /// Message suffix of a non-text content part refusal; `content_err_code` maps it to `unsupported_content`.
@@ -2791,6 +2805,9 @@ pub struct OutputParser {
     token_aware: bool,
     last_reasoning_char: Option<char>,
     code: CodeSpans,
+    think_open: String,
+    think_close: String,
+    await_open: bool,
     pub rescued: usize,
     pub refused: usize,
     pub recovered_from_reasoning: bool,
@@ -2866,6 +2883,9 @@ impl OutputParser {
             token_aware: false,
             last_reasoning_char: None,
             code: CodeSpans::default(),
+            think_open: THINK_OPEN.to_string(),
+            think_close: THINK_CLOSE.to_string(),
+            await_open: false,
             rescued: 0,
             refused: 0,
             recovered_from_reasoning: false,
@@ -3243,7 +3263,7 @@ impl OutputParser {
         match self.state {
             ParserState::Reasoning => {
                 let mut rest = std::mem::take(&mut self.buf);
-                if let Some(stripped) = rest.strip_prefix(THINK_OPEN) {
+                if let Some(stripped) = rest.strip_prefix(self.think_open.as_str()) {
                     rest = stripped.to_string();
                 }
                 if !rest.is_empty() {
@@ -3305,22 +3325,23 @@ impl OutputParser {
                 self.state = ParserState::Content;
             }
             ParserState::Content | ParserState::Call => {
-                out.extend(self.feed(THINK_CLOSE));
+                let close = self.think_close.clone();
+                out.extend(self.feed(&close));
             }
         }
         out
     }
 
-    /// Fallback for non-token-aware streams (#537): whether `THINK_CLOSE` at
+    /// Fallback for non-token-aware streams (#537): whether `think_close` at
     /// `self.buf[i]` is quoted or inside an open code fence/inline code span.
-    /// Returns `None` while waiting for the character after `THINK_CLOSE`.
+    /// Returns `None` while waiting for the character after `think_close`.
     fn quoted_think_end(&self, i: usize) -> Option<bool> {
         let mut code_at = self.code;
         code_at.push(&self.buf[..i]);
         if code_at.in_fence() {
             return Some(true);
         }
-        let after = &self.buf[i + THINK_CLOSE.len()..];
+        let after = &self.buf[i + self.think_close.len()..];
         let before = if i > 0 {
             self.buf[..i].chars().next_back()
         } else {
@@ -3379,6 +3400,19 @@ impl OutputParser {
         c.in_line_code()
     }
 
+    /// This model's thought-channel dialect; defaults are Qwen's `<think>`/`</think>`.
+    /// When `tagged` is true, an armed stream starts as content and transitions into
+    /// reasoning only when `open` arrives (Mistral 5 `[THINK]`/`[/THINK]`, Gemma 4).
+    pub fn with_think_dialect(mut self, open: String, close: String, tagged: bool) -> Self {
+        self.think_open = open;
+        self.think_close = close;
+        if tagged && self.state == ParserState::Reasoning {
+            self.state = ParserState::Content;
+            self.await_open = true;
+        }
+        self
+    }
+
     /// Text fed but not emitted yet: a possible tag, or a tool call still being read.
     pub fn holds_text(&self) -> bool {
         !self.buf.is_empty()
@@ -3390,14 +3424,14 @@ impl OutputParser {
         loop {
             match self.state {
                 ParserState::Reasoning => {
-                    // Strip leading <think> if model emitted it redundantly
-                    if let Some(stripped) = self.buf.strip_prefix(THINK_OPEN) {
+                    // Strip leading open marker if model emitted it redundantly
+                    if let Some(stripped) = self.buf.strip_prefix(self.think_open.as_str()) {
                         self.buf = stripped.to_string();
                     }
                     let think_pos = if self.token_aware {
                         None
                     } else {
-                        self.buf.find(THINK_CLOSE)
+                        self.buf.find(self.think_close.as_str())
                     };
                     // A call opened inside the thinking region is followed now rather than waited
                     // for: the end of sequence may beat a think closer. It continues the thinking
@@ -3453,7 +3487,7 @@ impl OutputParser {
                                 break;
                             }
                             Some(true) => {
-                                let end_pos = pos + THINK_CLOSE.len();
+                                let end_pos = pos + self.think_close.len();
                                 let chunk = self.buf[..end_pos].to_string();
                                 self.buf.drain(..end_pos);
                                 out.push(self.sent_reasoning(chunk));
@@ -3461,8 +3495,10 @@ impl OutputParser {
                             }
                             Some(false) => {
                                 let before = self.buf[..pos].to_string();
-                                self.buf.drain(..pos + THINK_CLOSE.len());
-                                let clean = before.strip_prefix(THINK_OPEN).unwrap_or(&before);
+                                self.buf.drain(..pos + self.think_close.len());
+                                let clean = before
+                                    .strip_prefix(self.think_open.as_str())
+                                    .unwrap_or(&before);
                                 if !clean.is_empty() {
                                     out.push(self.sent_reasoning(clean.to_string()));
                                 }
@@ -3476,9 +3512,9 @@ impl OutputParser {
                     // The start of a `<tool_call>` is held just as the think closers are:
                     // flushing `<tool` out as prose would strand the opener's other half.
                     let mut hold_tags: Vec<&str> = if self.token_aware {
-                        vec![THINK_OPEN]
+                        vec![self.think_open.as_str()]
                     } else {
-                        vec![THINK_CLOSE, THINK_OPEN]
+                        vec![self.think_close.as_str(), self.think_open.as_str()]
                     };
                     if self.has_tools && self.reasoning_rescue {
                         hold_tags.push(TOOL_OPEN);
@@ -3503,6 +3539,26 @@ impl OutputParser {
                             break;
                         }
                         self.lead = false;
+                    }
+                    if self.await_open {
+                        if let Some(pos) = self.buf.find(self.think_open.as_str()) {
+                            if pos > 0 {
+                                let head = self.buf[..pos].to_string();
+                                out.push(self.sent_content(head));
+                            }
+                            self.buf.drain(..pos + self.think_open.len());
+                            self.await_open = false;
+                            self.state = ParserState::Reasoning;
+                            continue;
+                        }
+                        let hold = partial_suffix_len(&self.buf, &[self.think_open.as_str()]);
+                        let emit_len = self.buf.len().saturating_sub(hold);
+                        if emit_len > 0 && self.buf.is_char_boundary(emit_len) {
+                            let text = self.buf[..emit_len].to_string();
+                            self.buf.drain(..emit_len);
+                            out.push(self.sent_content(text));
+                        }
+                        break;
                     }
                     // Check for <tool_call>, DSML (< | | | DSML | | | tool_calls>), or (when recover is true) bare <function=
                     let tc_pos = if self.has_tools {

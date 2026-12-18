@@ -385,6 +385,12 @@ pub fn is_qwen4_template(source: &str) -> bool {
     source.contains("Reasoning effort is set to") && source.contains("<function={function-name}>")
 }
 
+/// True when `source` is Mistral 5 / NemoChonk's chat template (`[MODEL_SETTINGS]` + `low`/`high`/`max` effort).
+pub fn is_nemochonk_template(source: &str) -> bool {
+    source.contains("[MODEL_SETTINGS]")
+        && source.contains("reasoning_effort must be low, high or max")
+}
+
 /// Model chat template engine matching `serve/frontend.py`'s `ChatTemplate`.
 #[derive(Debug, Clone)]
 pub struct ChatTemplate {
@@ -392,6 +398,7 @@ pub struct ChatTemplate {
     pub stripped_source: String,
     pub glm_tools: bool,
     pub qwen4_dialect: bool,
+    pub nemochonk_dialect: bool,
     pub caps: HashMap<String, bool>,
 }
 
@@ -407,6 +414,7 @@ impl ChatTemplate {
     pub fn from_str(source: &str) -> Result<Self, TemplateError> {
         let glm_tools = source.contains("<arg_key>");
         let qwen4_dialect = is_qwen4_template(source);
+        let nemochonk_dialect = is_nemochonk_template(source);
         let stripped_source = strip_generation_tags(source);
 
         // Validate compilation eagerly.
@@ -419,6 +427,7 @@ impl ChatTemplate {
             stripped_source,
             glm_tools,
             qwen4_dialect,
+            nemochonk_dialect,
             caps: HashMap::new(),
         };
         tpl.caps = tpl.detect_caps();

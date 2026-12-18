@@ -26,6 +26,10 @@ const STRUCTURAL_TAGS: &[&str] = &[
     TOOL_CALL_CLOSE,
     TOOL_RESPONSE_OPEN,
     TOOL_RESPONSE_CLOSE,
+    "[THINK]",
+    "[/THINK]",
+    "[TOOL_CALLS]",
+    "[ARGS]",
 ];
 
 pub const ID_ENDOFTEXT: u32 = 248044;
@@ -235,12 +239,31 @@ impl ByteTokenizer {
 
     /// Single non-stop token ID for `</think>`, when the tokenizer defines one.
     pub fn think_end_id(&self) -> Option<u32> {
+        self.think_end_id_for(THINK_CLOSE)
+    }
+
+    /// Single non-stop token ID for `close_tag`, when the tokenizer defines one.
+    pub fn think_end_id_for(&self, close_tag: &str) -> Option<u32> {
         if let Some(ref real) = self.real {
             return real
-                .token_to_id(THINK_CLOSE)
+                .token_to_id(close_tag)
                 .filter(|id| !self.is_stop_token(*id));
         }
-        Some(ID_THINK_CLOSE)
+        (close_tag == THINK_CLOSE).then_some(ID_THINK_CLOSE)
+    }
+
+    /// Tokenizer BOS token text (when defined in metadata), e.g. `"<s>"` for Tekken.
+    pub fn bos_token_str(&self) -> Option<&str> {
+        let real = self.real.as_ref()?;
+        let id = real.bos_token_id()? as usize;
+        real.tokens.get(id).map(String::as_str)
+    }
+
+    /// Tokenizer EOS token text (when defined in metadata), e.g. `"</s>"` for Tekken.
+    pub fn eos_token_str(&self) -> Option<&str> {
+        let real = self.real.as_ref()?;
+        let id = real.eos_token_id()? as usize;
+        real.tokens.get(id).map(String::as_str)
     }
 
     /// Encode `text` purely as ordinary BPE/byte tokens without matching any

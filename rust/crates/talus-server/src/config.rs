@@ -48,6 +48,11 @@ pub struct ServerConfig {
     pub tokenizer_path: Option<PathBuf>,
     pub chat_template_path: Option<PathBuf>,
     pub stop_tokens: Vec<String>,
+    /// Response splitter's thought-channel markers; default Qwen's `<think>`/`</think>`.
+    pub think_open: String,
+    pub think_close: String,
+    /// Armed streams start as content and arm reasoning only on encountering `think_open`.
+    pub thinking_tagged: bool,
     pub max_context: usize,
     pub n_predict: i64,
     pub reasoning_effort: String,
@@ -143,6 +148,9 @@ impl Default for ServerConfig {
             tokenizer_path: None,
             chat_template_path: None,
             stop_tokens: Vec::new(),
+            think_open: "<think>".to_string(),
+            think_close: "</think>".to_string(),
+            thinking_tagged: false,
             max_context: 32768,
             n_predict: 32768,
             reasoning_effort: "high".to_string(),
@@ -299,6 +307,15 @@ impl ServerConfig {
                     cfg.stop_tokens.push(s.to_string());
                 }
             }
+        }
+        if let Some(t) = val.get_str("think_open").filter(|s| !s.trim().is_empty()) {
+            cfg.think_open = t.to_string();
+        }
+        if let Some(t) = val.get_str("think_close").filter(|s| !s.trim().is_empty()) {
+            cfg.think_close = t.to_string();
+        }
+        if let Some(t) = val.get_bool("thinking_tagged") {
+            cfg.thinking_tagged = t;
         }
         if let Some(key) = val
             .get_str("api_key")

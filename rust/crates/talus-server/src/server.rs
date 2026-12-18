@@ -205,7 +205,7 @@ impl ServiceState {
         };
         if config.exe_path.is_some() && !config.mock_mode {
             warm_up(&config, engine.as_ref(), &tokenizer);
-            warm_up_batch(engine.as_ref(), &tokenizer);
+            warm_up_batch(engine.as_ref(), &tokenizer, &config.engine_env);
         }
         let mut st = Self::new(config, engine, tokenizer);
         st.chat_template = chat_template;
@@ -626,11 +626,14 @@ fn warm_up(config: &ServerConfig, engine: &dyn Engine, tokenizer: &ByteTokenizer
 /// short bursts at C=2/4/8 here pre-captures the uniform all-slots layouts those bursts hit; arbitrary subsets still
 /// capture on first use. Same throwaway-request discipline as `warm_up`: no prompt cache, no checkpoint, and a failure
 /// only costs the warm start. Off with TALUS_WARMUP_BATCH=0; pointless when the engine has one slot.
-fn warm_up_batch(engine: &dyn Engine, tokenizer: &ByteTokenizer) {
-    if std::env::var("TALUS_WARMUP_BATCH")
+fn warm_up_batch(engine: &dyn Engine, tokenizer: &ByteTokenizer, engine_env: &[(String, String)]) {
+    let env_off = std::env::var("TALUS_WARMUP_BATCH")
         .map(|v| v == "0")
         .unwrap_or(false)
-    {
+        || engine_env
+            .iter()
+            .any(|(k, v)| k == "TALUS_WARMUP_BATCH" && v == "0");
+    if env_off {
         return;
     }
     let slots = engine.total_slots();
@@ -4199,6 +4202,8 @@ fn render_and_encode_ids(
     if let Some(ref tpl) = state.chat_template {
         let effective_kw = if tpl.qwen4_dialect {
             kw.normalized_for_qwen4()
+        } else if tpl.nemochonk_dialect {
+            kw.normalized_for_nemochonk()
         } else {
             kw.clone()
         };
@@ -4206,6 +4211,18 @@ fn render_and_encode_ids(
         let s_tools: Option<Vec<serde_json::Value>> =
             tools.map(|ts| ts.iter().map(crate::frontend::to_serde_value).collect());
         let mut kw_map = serde_json::Map::new();
+        if let Some(bos) = state.tokenizer.bos_token_str() {
+            kw_map.insert(
+                "bos_token".to_string(),
+                serde_json::Value::String(bos.to_string()),
+            );
+        }
+        if let Some(eos) = state.tokenizer.eos_token_str() {
+            kw_map.insert(
+                "eos_token".to_string(),
+                serde_json::Value::String(eos.to_string()),
+            );
+        }
         if let Some(et) = effective_kw.enable_thinking {
             kw_map.insert("enable_thinking".to_string(), serde_json::Value::Bool(et));
         }
@@ -4467,7 +4484,7 @@ fn run_chat_generation<F>(
 where
     F: FnMut(&Event) -> bool,
 {
-    let think_end_id = state.tokenizer.think_end_id();
+    let think_end_id = state.tokenizer.think_end_id_for(&state.config.think_close);
     let mut parser = OutputParser::new(
         prep.thinking,
         prep.tools.clone(),
@@ -4477,6 +4494,11 @@ where
     )
     .with_reasoning_rescue(state.config.reasoning_recovery)
     .with_tight_recovery(state.config.tool_call_recovery_tight)
+    .with_think_dialect(
+        state.config.think_open.clone(),
+        state.config.think_close.clone(),
+        state.config.thinking_tagged,
+    )
     .with_token_aware(think_end_id.is_some());
     let mut detok = Detokenizer::new(&state.tokenizer);
     let mut stop_matcher = if prep.stops.is_empty() {
