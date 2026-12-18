@@ -39,12 +39,15 @@ The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
   - `nemochonk_kernels.cu`: Wide-Residual HC fusions (`tkn_hc_read_norm_q8`,
     `tkn_hc_write_read_norm_q8`), `Q8_0`/`Q4_0`/`Q5_0`/`Q6_0` Wave32 `sudot4`
     decode/verify (including single-pass `TN = 16` `LAUNCH_MATVEC` and
-    `k_q8_0_q8_1_wmma` gated to `T >= 32` for cold-DRAM bandwidth across
-    `T = 8..16` verify and batch windows), `hipBLASLt` BF16 prefill (`T >= 64`)
-    with shared `cur_bf16` activations (`tkn_dequant_q8_1_to_bf16`,
-    `tkn_linear_bf16_x`), on-the-fly GPU requantizer (`tkn_requant_q8_0`),
-    sigmoid router, fused MoE combine + RMSNorm + `Q8_1`, and 2-stage split-16
-    GPU top-128 logits extraction (`tkn_topk_logits_rows`).
+    `k_q8_0_q8_1_wmma` gated to `T >= 32, n_out >= 16` for cold-DRAM bandwidth
+    across `T = 8..16` verify/batch windows and narrow `alpha`/`beta` prefill
+    projections), exact FP32 `hipBLASLt` prefill GEMM (`tkn_lt::gemm_f32` in
+    `tkn_f32_matvec` for `T >= 32` MoE router projections), `hipBLASLt` BF16
+    prefill (`T >= 64`) with shared `cur_bf16` activations
+    (`tkn_dequant_q8_1_to_bf16`, `tkn_linear_bf16_x`), on-the-fly GPU
+    requantizer (`tkn_requant_q8_0`), parallel 256-thread block-reduced
+    sigmoid router (`k_router`), fused MoE combine + RMSNorm + `Q8_1`, and
+    2-stage split-16 GPU top-128 logits extraction (`tkn_topk_logits_rows`).
   - `nemochonk_mxfp4.cu`: Routed `MXFP4` grouped expert kernels — `sudot4`
     decode/verify (`tkn_mxfp4_up_relu2_q8`, `tkn_mxfp4_ids_matvec_q8`),
     `moe_w16`-style 32-token Wave32 BF16 WMMA prefill (`T >= 32`), and
@@ -226,8 +229,11 @@ disk:
     `PIN`/`UNPIN`, and atomic binary disk `SAVE`/`RESTORE` (`NCHK0001`).
   - Constrained decoding (`json_schema=` via `GrammarCtx`, `INFO
     grammar=json_schema`), `logit_bias=`, `PING`/`WARMUP`, immediate `STOP`
-    cancellation, `enable_thinking=false` `[THINK][/THINK]` prompt prefill, and
-    dialect-aware `think_repair` using configured `think_close` (`[/THINK]`).
+    cancellation, `enable_thinking=false` `[THINK][/THINK]` prompt prefill,
+    dialect-aware `think_repair` using configured `think_close` (`[/THINK]`),
+    OpenAI-wrapped `tools` normalization for NemoChonk's chat template, and
+    native Mistral 5 `[TOOL_CALLS]name[ARGS]{...}` streaming tool-call parsing
+    (`CallKind::Mistral`) with dialect-aware `tool_choice` forcing.
 
 ## 4. Building & Running
 
