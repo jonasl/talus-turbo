@@ -265,6 +265,9 @@ pub struct VisionConfig {
     /// files.  The config's mmproj names the tower's weights for the engine (its environment),
     /// and pictures travel with each request's line instead.
     pub native: bool,
+    /// Which model family's vision contract the native tower speaks: `""` = qwen/Strata,
+    /// `"nemochonk"` = Mistral 5 Pixtral (`[IMG]` × n_rows + `[IMG_END]`, longest-edge align=28).
+    pub family: String,
     /// accepted by the CLI and ignored (our tower never tokenizes the text model) — kept so
     /// `server.py` run configs transfer unchanged
     pub model: Option<PathBuf>,
@@ -303,6 +306,7 @@ impl Default for VisionConfig {
             exe: PathBuf::new(),
             mmproj: PathBuf::new(),
             native: false,
+            family: String::new(),
             model: None,
             gpu: false,
             threads: None,
@@ -345,6 +349,10 @@ impl VisionConfig {
         };
         c.mmproj = req("mmproj")?;
         c.native = v.get_bool("native") == Some(true);
+        c.family = v
+            .get_str("family")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
         c.model = v
             .get_str("model")
             .filter(|s| !s.trim().is_empty())
@@ -663,6 +671,47 @@ pub struct VisionEncoder {
     state: Mutex<State>,
 }
 
+/// Exact Pixtral longest-edge target size matching `nemochonk_vision.cu::pixtral_target_size`
+/// and `llama.cpp` `mtmd_image_preprocessor_longest_edge` (`bicubic_opencv`, `round_half_even`).
+/// Returns `(resized_w, resized_h, n_rows)` where `n_rows = (pw/align)*(ph/align) + (ph/align) - 1`.
+pub fn pixtral_resized_size(
+    in_w: i64,
+    in_h: i64,
+    longest_edge: i64,
+    align: i64,
+) -> (i64, i64, i64) {
+    let mut w = in_w.max(1);
+    let mut h = in_h.max(1);
+    let ratio = (w.max(h) as f64) / (longest_edge.max(1) as f64);
+    if ratio > 1.0 {
+        w = ((w as f64) / ratio).round_ties_even().max(1.0) as i64;
+        h = ((h as f64) / ratio).round_ties_even().max(1.0) as i64;
+    }
+    let n_side = (longest_edge + align - 1) / align;
+    let max_pixels = (n_side * align) * (n_side * align);
+    let le = longest_edge.min(w.max(h));
+    let scale = (le as f32 / w as f32).min(le as f32 / h as f32);
+    let ceil_align = |x: f32| -> i64 { ((x / align as f32).ceil() as i64 * align).max(align) };
+    let floor_align = |x: f32| -> i64 { ((x / align as f32).floor() as i64 * align).max(align) };
+    let mut w_bar = ceil_align(w as f32 * scale);
+    let mut h_bar = ceil_align(h as f32 * scale);
+    if w_bar * h_bar > max_pixels {
+        let beta = ((h as f32) * (w as f32) / (max_pixels as f32)).sqrt();
+        h_bar = floor_align(h as f32 / beta);
+        w_bar = floor_align(w as f32 / beta);
+    }
+    let px = w_bar / align;
+    let py = h_bar / align;
+    (w_bar, h_bar, px * py + py - 1)
+}
+
+impl VisionEncoder {
+    /// The vision contract family (`""` = qwen/Strata, `"nemochonk"` = Mistral 5 Pixtral).
+    pub fn family(&self) -> &str {
+        &self.cfg.family
+    }
+}
+
 impl VisionEncoder {
     pub fn new(cfg: VisionConfig) -> Result<Self, String> {
         let dir = cfg.cache_dir.clone().unwrap_or_else(|| {
@@ -873,6 +922,7 @@ impl VisionEncoder {
             st.geom = Some(geom_of()?);
         }
         let (align, min_t, max_t) = st.geom.unwrap();
+        let is_nemochonk = self.cfg.family == "nemochonk";
         // the vision section's min_tokens/max_tokens override the tower's, as --min-tokens/
         // --max-tokens do for the child encoder
         let min_t = self.cfg.min_image_tokens.map(|n| n as i64).unwrap_or(min_t);
@@ -885,9 +935,14 @@ impl VisionEncoder {
             let key = picture_key(bytes);
             if !st.cache.contains_key(&key) {
                 let (w, h) = image_size(bytes)?;
-                let (pw, ph) =
-                    smart_resize(w, h, align, min_t * align * align, max_t * align * align);
-                let n = (pw / align) * (ph / align);
+                let (pw, ph, n) = if is_nemochonk {
+                    // For nemochonk, VGEOM carries (align=28, longest_edge=1540, max_tokens=3079).
+                    pixtral_resized_size(w, h, min_t, align)
+                } else {
+                    let (pw, ph) =
+                        smart_resize(w, h, align, min_t * align * align, max_t * align * align);
+                    (pw, ph, (pw / align) * (ph / align))
+                };
                 st.cache.insert(
                     key.clone(),
                     Cached {

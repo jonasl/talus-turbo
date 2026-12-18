@@ -279,6 +279,12 @@ pub struct NemochonkEngine {
     logits_d: DevBuf,
     argmax_d: DevBuf,
     logits_h: Vec<f32>,
+
+    // Active request's Pixtral vision embeddings (uploaded before prefill, spliced at IMG_TOK = 10)
+    vision_rows_d: DevBuf,
+    vision_total_rows: usize,
+    vision_cursor: usize,
+    mtp_vision_cursor: usize,
 }
 
 unsafe impl Send for NemochonkEngine {}
@@ -650,6 +656,10 @@ impl NemochonkEngine {
             logits_d,
             argmax_d,
             logits_h: vec![0.0f32; MAX_VERIFY_ROWS * hp.n_vocab],
+            vision_rows_d: DevBuf::empty(),
+            vision_total_rows: 0,
+            vision_cursor: 0,
+            mtp_vision_cursor: 0,
         })
     }
 
@@ -700,6 +710,93 @@ impl NemochonkEngine {
             (None, DevBuf::empty())
         };
         Ok((gdp, mqa, mtp_kv, mtp_pending_h))
+    }
+
+    pub fn tkn(&self) -> Tkn {
+        self.tkn
+    }
+
+    /// Uploads pre-computed Pixtral vision embedding rows (`n_rows * n_embd` F32) to device
+    /// memory so subsequent `prefill` chunks overwrite `[IMG]` (token ID 10) embeddings in order.
+    pub fn set_vision_rows(&mut self, rows_flat: &[f32]) -> Result<()> {
+        let n_embd = self.weights.hp.n_embd;
+        if rows_flat.is_empty() {
+            self.clear_vision_rows();
+            return Ok(());
+        }
+        if rows_flat.len() % n_embd != 0 {
+            return Err(CoreError::InvalidArgument {
+                reason: format!(
+                    "nemochonk vision: rows length {} not divisible by n_embd {n_embd}",
+                    rows_flat.len()
+                ),
+            });
+        }
+        let n_bytes = rows_flat.len() * 4;
+        if self.vision_rows_d.bytes() < n_bytes {
+            self.vision_rows_d = DevBuf::alloc(n_bytes)?;
+        }
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    self.vision_rows_d.as_mut_ptr(),
+                    rows_flat.as_ptr() as *const c_void,
+                    n_bytes,
+                    hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync vision_rows",
+        )?;
+        self.vision_total_rows = rows_flat.len() / n_embd;
+        self.vision_cursor = 0;
+        self.mtp_vision_cursor = 0;
+        Ok(())
+    }
+
+    pub fn clear_vision_rows(&mut self) {
+        self.vision_total_rows = 0;
+        self.vision_cursor = 0;
+        self.mtp_vision_cursor = 0;
+    }
+
+    fn splice_vision_into_cur(&self, tokens: &[i32], cursor: &mut usize) -> Result<()> {
+        if self.vision_total_rows == 0 || *cursor >= self.vision_total_rows {
+            return Ok(());
+        }
+        let n_embd = self.weights.hp.n_embd;
+        let row_bytes = n_embd * 4;
+        let mut i = 0usize;
+        while i < tokens.len() && *cursor < self.vision_total_rows {
+            if tokens[i] != super::vision::IMG_TOK {
+                i += 1;
+                continue;
+            }
+            // Coalesce contiguous runs of [IMG] tokens into one D2D memcpy!
+            let start = i;
+            let mut run = 0usize;
+            while i < tokens.len()
+                && tokens[i] == super::vision::IMG_TOK
+                && *cursor + run < self.vision_total_rows
+            {
+                i += 1;
+                run += 1;
+            }
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        self.cur.as_mut_f32().add(start * n_embd) as *mut c_void,
+                        self.vision_rows_d.as_f32().add(*cursor * n_embd) as *const c_void,
+                        run * row_bytes,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        self.stream,
+                    )
+                },
+                "hipMemcpyAsync splice vision",
+            )?;
+            *cursor += run;
+        }
+        Ok(())
     }
 
     pub fn hp(&self) -> &NemochonkHparams {
@@ -1598,6 +1695,8 @@ impl NemochonkEngine {
     fn run_mtp_segments(
         &self,
         segments: &[(usize, usize, usize)], // (session_idx, pos0, count)
+        tokens_opt: Option<&[i32]>,
+        mtp_vcur: Option<&mut usize>,
         h_in_ptr: *const f32,
         compute_logits: bool,
     ) -> Result<()> {
@@ -1613,7 +1712,7 @@ impl NemochonkEngine {
         let n_embd = hp.n_embd;
         let q_dim = hp.n_head * hp.head_dim;
 
-        // 1. Embed tokens -> self.cur, concat_norm2(e, enorm, h, hnorm) -> mtp_eh_buf, eh_proj -> mtp_x_buf
+        // 1. Embed tokens -> self.cur, optional vision splice, concat_norm2(e, enorm, h, hnorm) -> mtp_eh_buf
         ck(
             unsafe {
                 (self.tkn.embed)(
@@ -1628,6 +1727,9 @@ impl NemochonkEngine {
             },
             "tkn_embed mtp",
         )?;
+        if let (Some(toks), Some(cur)) = (tokens_opt, mtp_vcur) {
+            self.splice_vision_into_cur(toks, cur)?;
+        }
         ck(
             unsafe {
                 (self.tkn.concat_norm2)(
@@ -2042,6 +2144,9 @@ impl NemochonkEngine {
             },
             "tkn_embed",
         )?;
+        let mut vcur = self.vision_cursor;
+        self.splice_vision_into_cur(tokens, &mut vcur)?;
+        self.vision_cursor = vcur;
         ck(
             unsafe {
                 (self.tkn.hc_repeat)(
@@ -2518,7 +2623,15 @@ impl NemochonkEngine {
                 "mtp pending_h = h_trunk[t-1]",
             )?;
             // Run 1-layer MTP catch-up on positions pos0..pos0+t-1 (tok_d still holds tokens!)
-            self.run_mtp_segments(&[(sess_idx, pos0, t)], self.mtp_h_in.as_f32(), false)?;
+            let mut mvcur = self.mtp_vision_cursor;
+            self.run_mtp_segments(
+                &[(sess_idx, pos0, t)],
+                Some(tokens),
+                Some(&mut mvcur),
+                self.mtp_h_in.as_f32(),
+                false,
+            )?;
+            self.mtp_vision_cursor = mvcur;
 
             if compute_logits {
                 let last_h = unsafe { self.h_trunk_buf.as_f32().add((t - 1) * n_embd) };
@@ -2660,7 +2773,7 @@ impl NemochonkEngine {
                     "mtp draft chain h",
                 )?;
             }
-            self.run_mtp_segments(&segs, self.mtp_h_in.as_f32(), true)?;
+            self.run_mtp_segments(&segs, None, None, self.mtp_h_in.as_f32(), true)?;
             let next_ids = self.greedy_argmax_batch(b)?;
             for bi in 0..b {
                 drafts[bi].push(next_ids[bi]);
@@ -3329,7 +3442,7 @@ impl NemochonkEngine {
                 },
                 "mtp catchup tokens",
             )?;
-            self.run_mtp_segments(&catchup_segs, self.mtp_h_in.as_f32(), false)?;
+            self.run_mtp_segments(&catchup_segs, None, None, self.mtp_h_in.as_f32(), false)?;
         }
         Ok(())
     }
@@ -3914,7 +4027,7 @@ impl NemochonkEngine {
                 .enumerate()
                 .map(|(bi, &si)| (si, pos_before[bi], 1))
                 .collect();
-            self.run_mtp_segments(&segs, self.mtp_h_in.as_f32(), false)?;
+            self.run_mtp_segments(&segs, None, None, self.mtp_h_in.as_f32(), false)?;
         }
 
         ck(

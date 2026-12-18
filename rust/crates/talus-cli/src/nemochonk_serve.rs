@@ -17,10 +17,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use talus_model::nemochonk::{NemochonkEngine, NemochonkOptions, MAX_BATCH_SLOTS, MAX_VERIFY_ROWS};
+use talus_model::nemochonk::{
+    NemochonkEngine, NemochonkOptions, NemochonkVision, IMG_END_TOK, IMG_TOK, MAX_BATCH_SLOTS,
+    MAX_VERIFY_ROWS,
+};
 use talus_sched::{
-    parse_gen_line, serve_stdio, write_done_line, write_pp_line, write_resume_line,
-    write_token_line, CancelToken, DoneStats, EngineProtocolBackend, GenCommand,
+    parse_gen_line, write_done_line, write_pp_line, write_resume_line, write_token_line,
+    CancelToken, DoneStats, GenCommand,
 };
 use talus_spec::sampling::{decide_sampled, sample_from_logits, Mt19937_64, SampCfg};
 
@@ -45,6 +48,9 @@ struct NemochonkCli {
     mtp_gguf: Option<PathBuf>,
     mtp_depth: usize,
     batch_mtp: bool,
+    vision: bool,
+    mmproj: Option<PathBuf>,
+    image: Option<PathBuf>,
     serve: bool,
     tokens: Option<String>,
     prompt: Option<String>,
@@ -65,6 +71,9 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut mtp_depth: Option<usize> = None;
     let mut batch_mtp = false;
     let mut no_mtp = false;
+    let mut vision = false;
+    let mut mmproj: Option<PathBuf> = None;
+    let mut image: Option<PathBuf> = None;
     let mut serve = false;
     let mut tokens: Option<String> = None;
     let mut prompt: Option<String> = None;
@@ -164,6 +173,17 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
             "--no-mtp" => {
                 no_mtp = true;
             }
+            "--vision" => {
+                vision = true;
+            }
+            "--mmproj" => {
+                vision = true;
+                mmproj = Some(PathBuf::from(next(&mut i, a)?));
+            }
+            "--image" => {
+                vision = true;
+                image = Some(PathBuf::from(next(&mut i, a)?));
+            }
             "--tokens" => {
                 tokens = Some(next(&mut i, a)?);
             }
@@ -217,6 +237,14 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     } else {
         mtp_depth.unwrap_or(3).clamp(0, 3)
     };
+    if mmproj.is_none() {
+        if let Ok(p) = std::env::var("TALUS_VISION_MM") {
+            if !p.trim().is_empty() {
+                mmproj = Some(PathBuf::from(p));
+                vision = true;
+            }
+        }
+    }
     Ok(NemochonkCli {
         model,
         max_context,
@@ -228,6 +256,9 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         mtp_gguf,
         mtp_depth,
         batch_mtp,
+        vision,
+        mmproj,
+        image,
         serve,
         tokens,
         prompt,
@@ -278,12 +309,13 @@ fn proc_mem_kib() -> (u64, u64, u64) {
     (anon, file, rss)
 }
 
-fn emit_mem_report(eng: &NemochonkEngine, out: &mut impl Write) {
+fn emit_mem_report(eng: &NemochonkEngine, vision: Option<&NemochonkVision>, out: &mut impl Write) {
     let (anon_kib, file_kib, rss_kib) = proc_mem_kib();
+    let vis_bytes = vision.map(|v| v.weight_bytes).unwrap_or(0);
     emit!(
         out,
         "MEM weights={} mtp={} packed=0 scratch={} slots={} gtt_mib={} anon_mib={} file_bytes={}",
-        eng.weights_bytes(),
+        eng.weights_bytes() + vis_bytes,
         eng.mtp_bytes(),
         eng.scratch_bytes(),
         eng.kv_slots_bytes(),
@@ -305,41 +337,94 @@ fn emit_mem_report(eng: &NemochonkEngine, out: &mut impl Write) {
     emit!(out, "POOL {cells} {free} {main} {slots_s} mib={kv_mib}");
 }
 
-// ============================================================================
-// Solo serve backend (`--batch 1`)
-// ============================================================================
-
-struct NemochonkBackend {
-    eng: NemochonkEngine,
-    eos_ids: Vec<i32>,
-    mtp_depth: usize,
+/// Strips `GENI`/`BGENI` vision tokens (`img_keys=`, `img_bytes=`, `img_px=`, `vid_*=`, `@raw`)
+/// so `talus_sched::parse_gen_line` parses sampling keys & prompt CSV identically.
+/// Returns `(synthetic_gen_line, img_keys, img_bytes)`.
+fn strip_vision_tokens(tokens: &[&str]) -> (String, Option<String>, Option<String>) {
+    let mut img_keys: Option<String> = None;
+    let mut img_bytes: Option<String> = None;
+    let mut kept: Vec<&str> = Vec::with_capacity(tokens.len());
+    for &tok in tokens {
+        if tok == "@raw" {
+            continue;
+        }
+        if let Some((k, v)) = tok.split_once('=') {
+            match k {
+                "img_keys" => {
+                    img_keys = Some(v.to_string());
+                    continue;
+                }
+                "img_bytes" => {
+                    img_bytes = Some(v.to_string());
+                    continue;
+                }
+                "img_px" | "vid_keys" | "vid_frames" | "vid_pad" => {
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        kept.push(tok);
+    }
+    (format!("GEN {}", kept.join(" ")), img_keys, img_bytes)
 }
 
-impl EngineProtocolBackend for NemochonkBackend {
-    fn max_context(&self) -> i32 {
-        self.eng.max_context() as i32
+/// Encodes all pictures in a `GENI`/`BGENI` `@raw` frame through `NemochonkVision`, checks
+/// `[IMG]` count parity against `prompt_ids`, and uploads the flattened rows to `eng`.
+fn admit_vision_frame(
+    eng: &mut NemochonkEngine,
+    vision: Option<&mut NemochonkVision>,
+    img_keys: Option<&str>,
+    img_bytes: Option<&str>,
+    frame: Option<&[u8]>,
+    prompt_ids: &[i32],
+) -> Result<(f64, f64), String> {
+    let vis = vision.ok_or_else(|| "this engine has no vision tower loaded".to_string())?;
+    let keys_str = img_keys.ok_or_else(|| "GENI/BGENI missing img_keys".to_string())?;
+    let bytes_str = img_bytes.ok_or_else(|| "GENI/BGENI missing img_bytes".to_string())?;
+    let raw = frame.ok_or_else(|| "GENI/BGENI missing @raw binary frame".to_string())?;
+
+    let keys: Vec<&str> = keys_str.split(',').filter(|s| !s.is_empty()).collect();
+    let lens: Vec<usize> = bytes_str
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<usize>().map_err(|_| format!("bad img_bytes {s}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if keys.len() != lens.len() || keys.is_empty() {
+        return Err("GENI/BGENI img_keys / img_bytes length mismatch".to_string());
+    }
+    let total_len: usize = lens.iter().sum();
+    if total_len != raw.len() {
+        return Err(format!(
+            "GENI/BGENI frame len {} != sum(img_bytes) {total_len}",
+            raw.len()
+        ));
     }
 
-    fn n_vocab(&self) -> i32 {
-        self.eng.hp().n_vocab as i32
+    let mut all_rows: Vec<f32> = Vec::new();
+    let mut total_rows = 0usize;
+    let mut prep_ms = 0.0f64;
+    let mut tower_ms = 0.0f64;
+    let mut off = 0usize;
+    for (key, &len) in keys.iter().zip(lens.iter()) {
+        let slice = &raw[off..off + len];
+        off += len;
+        let (rows, n_rows, pm, tm) = vis.encode_cached(key, slice).map_err(|e| e.to_string())?;
+        all_rows.extend_from_slice(&rows);
+        total_rows += n_rows;
+        prep_ms += pm;
+        tower_ms += tm;
     }
 
-    fn handle_gen(
-        &mut self,
-        cmd: &GenCommand,
-        cancel: &CancelToken,
-        out: &mut dyn Write,
-    ) -> io::Result<()> {
-        run_solo_gen(
-            &mut self.eng,
-            &self.eos_ids,
-            0,
-            self.mtp_depth,
-            cmd,
-            cancel,
-            out,
-        )
+    let prompt_imgs = prompt_ids.iter().filter(|&&id| id == IMG_TOK).count();
+    if prompt_imgs != total_rows {
+        return Err(format!(
+            "vision row count mismatch: prompt has {prompt_imgs} [IMG] tokens, tower produced {total_rows}"
+        ));
     }
+
+    eng.set_vision_rows(&all_rows).map_err(|e| e.to_string())?;
+    Ok((prep_ms, tower_ms))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -674,7 +759,7 @@ fn run_solo_gen(
 // ============================================================================
 
 enum WaitLine {
-    Line(String),
+    Line((String, Option<Vec<u8>>)),
     Timeout,
     Eof,
 }
@@ -686,7 +771,7 @@ struct InputQueue {
 }
 
 struct QueueState {
-    lines: VecDeque<String>,
+    lines: VecDeque<(String, Option<Vec<u8>>)>,
     eof: bool,
 }
 
@@ -707,19 +792,33 @@ impl InputQueue {
         std::thread::spawn(move || {
             let stdin = io::stdin();
             let mut reader = stdin.lock();
-            let mut line = String::new();
+            let mut buf: Vec<u8> = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
                     Ok(0) => break,
                     Ok(_) => {
-                        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                        while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
+                            buf.pop();
+                        }
+                        let trimmed = String::from_utf8_lossy(&buf).into_owned();
                         if trimmed == "STOP" {
                             bg.stop.store(true, Ordering::SeqCst);
                             continue;
                         }
+                        let frame = match talus_model::qwen4exp::vision::read_frame(
+                            &trimmed,
+                            &mut reader,
+                        ) {
+                            Ok(f) => f.filter(|v| !v.is_empty()),
+                            Err(()) => {
+                                bg.mu.lock().unwrap().eof = true;
+                                bg.cv.notify_all();
+                                break;
+                            }
+                        };
                         let mut g = bg.mu.lock().unwrap();
-                        g.lines.push_back(trimmed);
+                        g.lines.push_back((trimmed, frame));
                         bg.cv.notify_one();
                     }
                     Err(_) => break,
@@ -730,7 +829,7 @@ impl InputQueue {
         });
     }
 
-    fn next_line(&self) -> Option<String> {
+    fn next_line(&self) -> Option<(String, Option<Vec<u8>>)> {
         let mut g = self.mu.lock().unwrap();
         loop {
             if let Some(l) = g.lines.pop_front() {
@@ -761,7 +860,7 @@ impl InputQueue {
         }
     }
 
-    fn try_next_line(&self) -> Option<String> {
+    fn try_next_line(&self) -> Option<(String, Option<Vec<u8>>)> {
         self.mu.lock().unwrap().lines.pop_front()
     }
 }
@@ -784,13 +883,14 @@ struct BatchSlot {
 
 fn serve_batched(
     eng: &mut NemochonkEngine,
+    mut vision: Option<NemochonkVision>,
     eos_ids: &[i32],
     n_slots: usize,
     mtp_depth: usize,
     batch_mtp: bool,
     load_s: f64,
 ) -> i32 {
-    let solo_session = n_slots;
+    let solo_session = if n_slots > 1 { n_slots } else { 0 };
     let ctx = eng.session_cap_limit(0);
     let v_len = eng.hp().n_vocab;
     let chunk = eng.max_chunk();
@@ -800,12 +900,22 @@ fn serve_batched(
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    emit!(
-        out,
-        "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} batch_slots={n_slots} slot_cache=1 load_s={load_s:.2}"
-    );
+    if n_slots > 1 {
+        emit!(
+            out,
+            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} batch_slots={n_slots} slot_cache=1 load_s={load_s:.2}"
+        );
+    } else {
+        emit!(
+            out,
+            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} load_s={load_s:.2}"
+        );
+    }
     emit!(out, "READY {ctx} stop");
-    emit_mem_report(eng, &mut out);
+    if let Some(ref v) = vision {
+        emit!(out, "{}", v.vrow_line());
+    }
+    emit_mem_report(eng, vision.as_ref(), &mut out);
     let _ = eng.take_mem_dirty();
 
     let input = Arc::new(InputQueue::new());
@@ -821,7 +931,7 @@ fn serve_batched(
         if eng.take_mem_dirty()
             || (now_n != last_pool_n && last_pool_t.elapsed() >= Duration::from_millis(200))
         {
-            emit_mem_report(eng, &mut out);
+            emit_mem_report(eng, vision.as_ref(), &mut out);
             last_pool_n = now_n;
             last_pool_t = Instant::now();
         }
@@ -1203,7 +1313,7 @@ fn serve_batched(
             }
         };
 
-        let Some(raw) = line else {
+        let Some((raw, frame)) = line else {
             continue;
         };
         let trimmed = raw.trim();
@@ -1214,6 +1324,10 @@ fn serve_batched(
         let cmd_word = parts.next().unwrap_or("");
         match cmd_word {
             "QUIT" => return 0,
+            "VGEOM" => match vision.as_ref() {
+                Some(v) => emit!(out, "{}", v.vgeom_line()),
+                None => emit!(out, "ERR VGEOM: this engine has no vision tower"),
+            },
             "BSTOP" => {
                 let s = parts
                     .next()
@@ -1231,17 +1345,49 @@ fn serve_batched(
                         emit!(out, "BDONE {s} {} cancel {ms:.1}", rt.emitted);
                     }
                     let _ = eng.reset_session(s);
-                    emit!(out, "BEVICT {s}");
+                    if n_slots > 1 {
+                        emit!(out, "BEVICT {s}");
+                    }
                 }
                 let _ = eng.reset_session(solo_session);
                 emit!(out, "CLEAR");
             }
-            "GEN" => {
+            "GEN" | "GENI" => {
                 input.stop.store(false, Ordering::SeqCst);
-                let Ok(gen_cmd) = parse_gen_line(trimmed) else {
-                    emit!(out, "ERR bad GEN line");
+                let is_img = cmd_word == "GENI";
+                let rest: Vec<&str> = parts.collect();
+                let (gen_str, img_keys, img_bytes) = if is_img {
+                    strip_vision_tokens(&rest)
+                } else {
+                    (trimmed.to_string(), None, None)
+                };
+                let Ok(mut gen_cmd) = parse_gen_line(&gen_str) else {
+                    emit!(out, "ERR bad {cmd_word} line");
                     continue;
                 };
+                if is_img {
+                    match admit_vision_frame(
+                        eng,
+                        vision.as_mut(),
+                        img_keys.as_deref(),
+                        img_bytes.as_deref(),
+                        frame.as_deref(),
+                        &gen_cmd.prompt_ids,
+                    ) {
+                        Ok((prep, tower)) => {
+                            if let Some(ref v) = vision {
+                                emit!(out, "{}", v.vrow_line());
+                            }
+                            emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
+                            // Keep multimodal prompts fresh (don't reuse text-only snapshots across images)
+                            gen_cmd.use_cache = false;
+                        }
+                        Err(e) => {
+                            emit!(out, "ERR vision: {e}");
+                            continue;
+                        }
+                    }
+                }
                 last_active[solo_session] = Instant::now();
                 let cancel = CancelToken::new();
                 let _ = run_solo_gen(
@@ -1253,9 +1399,11 @@ fn serve_batched(
                     &cancel,
                     &mut out,
                 );
+                eng.clear_vision_rows();
                 last_active[solo_session] = Instant::now();
             }
-            "BGEN" => {
+            "BGEN" | "BGENI" => {
+                let is_img = cmd_word == "BGENI";
                 let Some(slot_str) = parts.next() else {
                     emit!(out, "ERR BGEN: missing slot");
                     continue;
@@ -1273,8 +1421,12 @@ fn serve_batched(
                     continue;
                 }
                 let rest: Vec<&str> = parts.collect();
-                let synthetic_gen = format!("GEN {}", rest.join(" "));
-                let Ok(gen_cmd) = parse_gen_line(&synthetic_gen) else {
+                let (synthetic_gen, img_keys, img_bytes) = if is_img {
+                    strip_vision_tokens(&rest)
+                } else {
+                    (format!("GEN {}", rest.join(" ")), None, None)
+                };
+                let Ok(mut gen_cmd) = parse_gen_line(&synthetic_gen) else {
                     emit!(out, "ERR BGEN: malformed command");
                     continue;
                 };
@@ -1286,12 +1438,36 @@ fn serve_batched(
                     continue;
                 }
 
+                if is_img {
+                    match admit_vision_frame(
+                        eng,
+                        vision.as_mut(),
+                        img_keys.as_deref(),
+                        img_bytes.as_deref(),
+                        frame.as_deref(),
+                        &gen_cmd.prompt_ids,
+                    ) {
+                        Ok((prep, tower)) => {
+                            if let Some(ref v) = vision {
+                                emit!(out, "{}", v.vrow_line());
+                            }
+                            emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
+                            gen_cmd.use_cache = false;
+                        }
+                        Err(e) => {
+                            emit!(out, "ERR vision: {e}");
+                            continue;
+                        }
+                    }
+                }
+
                 input.stop.store(false, Ordering::SeqCst);
                 last_active[slot] = Instant::now();
                 eng.activate(slot);
                 let reuse = match eng.prepare_prefix(slot, &gen_cmd.prompt_ids, gen_cmd.use_cache) {
                     Ok(r) => r,
                     Err(e) => {
+                        eng.clear_vision_rows();
                         emit!(out, "ERR BGEN: {e}");
                         continue;
                     }
@@ -1304,6 +1480,7 @@ fn serve_batched(
                     let _ = write_pp_line(&mut out, done as i64, total as i64, ms);
                     !input.stop.load(Ordering::SeqCst)
                 });
+                eng.clear_vision_rows();
                 let prompt_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
 
                 match prefill_ok {
@@ -1387,7 +1564,12 @@ fn serve_batched(
 // One-shot CLI mode (supports optional --mtp-gguf + --spec N)
 // ============================================================================
 
-fn run_oneshot(cfg: &NemochonkCli, eng: &mut NemochonkEngine, eos_ids: &[i32]) -> i32 {
+fn run_oneshot(
+    cfg: &NemochonkCli,
+    eng: &mut NemochonkEngine,
+    mut vision: Option<NemochonkVision>,
+    eos_ids: &[i32],
+) -> i32 {
     let tok_opt = if cfg.prompt.is_some() {
         match talus_text::Tokenizer::from_gguf(&cfg.model) {
             Ok(t) => Some(t),
@@ -1400,14 +1582,19 @@ fn run_oneshot(cfg: &NemochonkCli, eng: &mut NemochonkEngine, eos_ids: &[i32]) -
         None
     };
 
-    let prompt_ids: Vec<i32> = if let Some(ref ptext) = cfg.prompt {
+    let mut prompt_ids: Vec<i32> = if let Some(ref ptext) = cfg.prompt {
         let tok = tok_opt.as_ref().unwrap();
         let effort = match cfg.reasoning_effort.trim() {
             "low" | "high" | "max" => cfg.reasoning_effort.trim(),
             _ => "low",
         };
+        let body = if cfg.image.is_some() {
+            format!("[IMG]{ptext}")
+        } else {
+            ptext.clone()
+        };
         let rendered = format!(
-            "<s>[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS][INST]{ptext}[/INST]"
+            "<s>[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS][INST]{body}[/INST]"
         );
         tok.encode(&rendered, true)
             .into_iter()
@@ -1430,6 +1617,47 @@ fn run_oneshot(cfg: &NemochonkCli, eng: &mut NemochonkEngine, eos_ids: &[i32]) -
         return 2;
     };
 
+    if let Some(ref img_path) = cfg.image {
+        let Some(ref mut vis) = vision else {
+            eprintln!(
+                "talus-nemochonk: --image requires --mmproj (or mmproj-*.gguf next to --model)"
+            );
+            return 1;
+        };
+        let bytes = match std::fs::read(img_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("talus-nemochonk: read {}: {e}", img_path.display());
+                return 1;
+            }
+        };
+        let (rows, n_rows, prep_ms, tower_ms) = match vis.encode_cached("cli", &bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("talus-nemochonk: vision encode failed: {e}");
+                return 1;
+            }
+        };
+        eprintln!(
+            "talus-nemochonk: encoded {} -> {n_rows} vision rows (prep {prep_ms:.1} ms, tower {tower_ms:.1} ms)",
+            img_path.display()
+        );
+        let mut expanded = Vec::with_capacity(prompt_ids.len() + n_rows);
+        for &id in &prompt_ids {
+            if id == IMG_TOK {
+                expanded.resize(expanded.len() + n_rows, IMG_TOK);
+                expanded.push(IMG_END_TOK);
+            } else {
+                expanded.push(id);
+            }
+        }
+        prompt_ids = expanded;
+        if let Err(e) = eng.set_vision_rows(&rows) {
+            eprintln!("talus-nemochonk: set_vision_rows failed: {e}");
+            return 1;
+        }
+    }
+
     if let Err(e) = eng.reset() {
         eprintln!("talus-nemochonk: reset failed: {e}");
         return 1;
@@ -1440,6 +1668,7 @@ fn run_oneshot(cfg: &NemochonkCli, eng: &mut NemochonkEngine, eos_ids: &[i32]) -
         eprintln!("talus-nemochonk: prefill failed: {e}");
         return 1;
     }
+    eng.clear_vision_rows();
     let pp_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
 
     let t_dec = Instant::now();
@@ -1625,8 +1854,50 @@ pub fn run(argv: &[String]) -> i32 {
         }
     };
     let load_s = t0.elapsed().as_secs_f64();
+
+    // Load native Pixtral vision tower when --vision / --mmproj / --image / TALUS_VISION_MM is active
+    let mmproj_path = cfg.mmproj.clone().or_else(|| {
+        if !cfg.vision {
+            return None;
+        }
+        let dir = cfg.model.parent()?;
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("mmproj") && n.ends_with(".gguf"))
+            })
+            .collect();
+        found.sort();
+        found.into_iter().next()
+    });
+    let vision = if let Some(ref mp) = mmproj_path {
+        match NemochonkVision::load(eng.tkn(), mp, eng.hp().n_embd, 256 * 1024 * 1024) {
+            Ok(v) => {
+                eprintln!(
+                    "talus-nemochonk: loaded vision {} (align={}, longest={}, max_tok={}, {:.2} GiB)",
+                    mp.display(),
+                    v.align,
+                    v.longest_edge,
+                    v.max_tokens,
+                    v.weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+                Some(v)
+            }
+            Err(e) => {
+                eprintln!("talus-nemochonk: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
     eprintln!(
-        "talus-nemochonk: loaded {} ({} layers = {} GDP + {} MQA, ctx={}, slot_cap={}, batch_slots={}, kv_grow={}, evict={}s, boot_kv={:.1} MiB, mtp={} d={} batch_mtp={}) in {:.2} s",
+        "talus-nemochonk: loaded {} ({} layers = {} GDP + {} MQA, ctx={}, slot_cap={}, batch_slots={}, kv_grow={}, evict={}s, boot_kv={:.1} MiB, mtp={} d={} batch_mtp={}, vision={}) in {:.2} s",
         cfg.model.display(),
         eng.hp().n_layer,
         eng.hp().n_gdp_layers(),
@@ -1640,6 +1911,7 @@ pub fn run(argv: &[String]) -> i32 {
         eng.has_mtp(),
         cfg.mtp_depth,
         cfg.batch_mtp,
+        vision.is_some(),
         load_s,
     );
 
@@ -1650,24 +1922,16 @@ pub fn run(argv: &[String]) -> i32 {
     };
 
     if cfg.serve {
-        if cfg.batch > 1 {
-            serve_batched(
-                &mut eng,
-                &eos_ids,
-                cfg.batch,
-                cfg.mtp_depth,
-                cfg.batch_mtp,
-                load_s,
-            )
-        } else {
-            let mut backend = NemochonkBackend {
-                eng,
-                eos_ids,
-                mtp_depth: cfg.mtp_depth,
-            };
-            serve_stdio(&mut backend)
-        }
+        serve_batched(
+            &mut eng,
+            vision,
+            &eos_ids,
+            cfg.batch,
+            cfg.mtp_depth,
+            cfg.batch_mtp,
+            load_s,
+        )
     } else {
-        run_oneshot(&cfg, &mut eng, &eos_ids)
+        run_oneshot(&cfg, &mut eng, vision, &eos_ids)
     }
 }

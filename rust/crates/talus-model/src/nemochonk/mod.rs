@@ -12,6 +12,7 @@
 pub mod engine;
 pub mod ffi;
 pub mod mtp;
+pub mod vision;
 pub mod weights;
 
 pub use engine::{
@@ -20,6 +21,7 @@ pub use engine::{
 };
 pub use ffi::{DevBuf, Tkn, KERNELS_LIB_NEMOCHONK, TKN_ABI_VERSION};
 pub use mtp::{validate_mtp_gguf, NemochonkMtpWeights};
+pub use vision::{NemochonkVision, IMG_END_TOK, IMG_TOK};
 pub use weights::{
     FfnKind, MixerKind, NemochonkHparams, NemochonkLayer, NemochonkWeights, ARCH_NAME,
 };

@@ -413,6 +413,34 @@ pub fn splice_video_ids(
     Ok(out)
 }
 
+/// Mistral 5 / NemoChonk Pixtral image splice: the template writes one `[IMG]` per picture;
+/// each expands to `n` copies of `[IMG]` (replaced with the Pixtral tower's rows, which already
+/// include `[IMG_BREAK]` row separators) followed by one `[IMG_END]`.
+pub fn splice_nemochonk_ids(
+    ids: &[u32],
+    n_rows: &[i64],
+    img_tok: u32,
+    img_end: u32,
+) -> Result<Vec<u32>, String> {
+    let mismatch = || "the prompt and its images do not match".to_string();
+    let mut out = Vec::with_capacity(ids.len());
+    let mut k = 0usize;
+    for &t in ids {
+        if t == img_tok {
+            let n = *n_rows.get(k).ok_or_else(mismatch)? as usize;
+            out.resize(out.len() + n, img_tok);
+            out.push(img_end);
+            k += 1;
+        } else {
+            out.push(t);
+        }
+    }
+    if k != n_rows.len() {
+        return Err(mismatch());
+    }
+    Ok(out)
+}
+
 /// Extract text from a content field (string, array of content parts, or null).
 pub fn text_of_content(content: Option<&JsonValue>) -> Result<String, String> {
     match content {

@@ -4093,52 +4093,68 @@ fn attach_pictures(
         state.engine.vgeom().map_err(|e| format!("vision: {e}"))
     })?;
     let tok = &state.tokenizer;
-    let pad = tok
-        .encode(crate::tokenizer::IMAGE_PAD, true)
-        .into_iter()
-        .next()
-        .ok_or("the tokenizer has no <|image_pad|> token: this model was not built for images")?;
-    let start = tok
-        .encode(crate::tokenizer::VISION_START, true)
-        .into_iter()
-        .next()
-        .ok_or(
-            "the tokenizer has no <|vision_start|> token: this model was not built for images",
-        )?;
-    let literal = tok.encode(crate::tokenizer::IMAGE_PAD, false);
-    // per prompt item: its rows (a video's rows are its frames' rows, summed);
-    // the picture entries stand in prompt order, so the walk consumes them in the
-    // same order the sources were fetched
-    let mut image_n_rows: Vec<i64> = Vec::new();
-    let mut video_n_rows: Vec<i64> = Vec::new();
-    let mut k = 0usize;
-    for (n_entries, is_video) in item_entries.iter().zip(item_is_video.iter()) {
-        let mut rows = 0i64;
-        for _ in 0..*n_entries {
-            rows += payload.pictures[k].n;
-            k += 1;
-        }
-        if *is_video {
-            video_n_rows.push(rows);
-        } else {
-            image_n_rows.push(rows);
-        }
-    }
-    if !image_n_rows.is_empty() {
-        *ids = crate::frontend::splice_image_ids(ids, &image_n_rows, pad, start, &literal)?;
-    }
     let mut vid_pad: Option<u32> = None;
-    if !video_n_rows.is_empty() {
-        let vpad = tok
-            .encode(crate::tokenizer::VIDEO_PAD, true)
+    if enc.family() == "nemochonk" {
+        let img_tok = tok
+            .encode("[IMG]", true)
+            .into_iter()
+            .next()
+            .ok_or("the tokenizer has no [IMG] token: this model was not built for images")?;
+        let img_end =
+            tok.encode("[IMG_END]", true).into_iter().next().ok_or(
+                "the tokenizer has no [IMG_END] token: this model was not built for images",
+            )?;
+        let rows: Vec<i64> = payload.pictures.iter().map(|p| p.n).collect();
+        *ids = crate::frontend::splice_nemochonk_ids(ids, &rows, img_tok, img_end)?;
+    } else {
+        let pad = tok
+            .encode(crate::tokenizer::IMAGE_PAD, true)
             .into_iter()
             .next()
             .ok_or(
-                "the tokenizer has no <|video_pad|> token: this model was not built for videos",
+                "the tokenizer has no <|image_pad|> token: this model was not built for images",
             )?;
-        let vliteral = tok.encode(crate::tokenizer::VIDEO_PAD, false);
-        *ids = crate::frontend::splice_video_ids(ids, &video_n_rows, vpad, start, &vliteral)?;
-        vid_pad = Some(vpad);
+        let start = tok
+            .encode(crate::tokenizer::VISION_START, true)
+            .into_iter()
+            .next()
+            .ok_or(
+                "the tokenizer has no <|vision_start|> token: this model was not built for images",
+            )?;
+        let literal = tok.encode(crate::tokenizer::IMAGE_PAD, false);
+        // per prompt item: its rows (a video's rows are its frames' rows, summed);
+        // the picture entries stand in prompt order, so the walk consumes them in the
+        // same order the sources were fetched
+        let mut image_n_rows: Vec<i64> = Vec::new();
+        let mut video_n_rows: Vec<i64> = Vec::new();
+        let mut k = 0usize;
+        for (n_entries, is_video) in item_entries.iter().zip(item_is_video.iter()) {
+            let mut rows = 0i64;
+            for _ in 0..*n_entries {
+                rows += payload.pictures[k].n;
+                k += 1;
+            }
+            if *is_video {
+                video_n_rows.push(rows);
+            } else {
+                image_n_rows.push(rows);
+            }
+        }
+        if !image_n_rows.is_empty() {
+            *ids = crate::frontend::splice_image_ids(ids, &image_n_rows, pad, start, &literal)?;
+        }
+        if !video_n_rows.is_empty() {
+            let vpad = tok
+                .encode(crate::tokenizer::VIDEO_PAD, true)
+                .into_iter()
+                .next()
+                .ok_or(
+                    "the tokenizer has no <|video_pad|> token: this model was not built for videos",
+                )?;
+            let vliteral = tok.encode(crate::tokenizer::VIDEO_PAD, false);
+            *ids = crate::frontend::splice_video_ids(ids, &video_n_rows, vpad, start, &vliteral)?;
+            vid_pad = Some(vpad);
+        }
     }
     Ok(Some(VisionHandoff {
         embeddings: payload.combine.to_string_lossy().into_owned(),

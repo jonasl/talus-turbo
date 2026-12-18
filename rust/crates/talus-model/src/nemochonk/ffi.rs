@@ -10,7 +10,7 @@ use std::ptr;
 pub use hip_sys::{hipError_t, hipStream_t, hipSuccess};
 use talus_core_api::{CoreError, Result};
 
-pub const TKN_ABI_VERSION: c_int = 3;
+pub const TKN_ABI_VERSION: c_int = 4;
 pub const KERNELS_LIB_NEMOCHONK: &str = "libtalus_kernels_nemochonk.so";
 
 unsafe extern "C" {
@@ -337,6 +337,32 @@ pub struct Tkn {
         f32,
         S,
     ) -> c_int,
+    pub vision_load:
+        unsafe extern "C" fn(*const c_char, *mut *mut c_void, *mut c_char, usize) -> c_int,
+    pub vision_destroy: unsafe extern "C" fn(*mut c_void),
+    pub vision_mem_bytes: unsafe extern "C" fn(*const c_void) -> usize,
+    pub vision_geom:
+        unsafe extern "C" fn(*const c_void, *mut c_int, *mut c_int, *mut c_int, *mut c_int),
+    pub vision_predict_rows: unsafe extern "C" fn(
+        *const c_void,
+        c_int,
+        c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+    ) -> c_int,
+    pub vision_encode: unsafe extern "C" fn(
+        *mut c_void,
+        *const u8,
+        usize,
+        *mut f32,
+        c_int,
+        *mut c_int,
+        *mut f64,
+        *mut f64,
+        *mut c_char,
+        usize,
+    ) -> c_int,
 }
 
 unsafe impl Send for Tkn {}
@@ -437,6 +463,12 @@ impl Tkn {
                 idx_scores: load_sym(h, "tkn_idx_scores")?,
                 idx_topk: load_sym(h, "tkn_idx_topk")?,
                 mqa_attn: load_sym(h, "tkn_mqa_attn")?,
+                vision_load: load_sym(h, "tkn_vision_load")?,
+                vision_destroy: load_sym(h, "tkn_vision_destroy")?,
+                vision_mem_bytes: load_sym(h, "tkn_vision_mem_bytes")?,
+                vision_geom: load_sym(h, "tkn_vision_geom")?,
+                vision_predict_rows: load_sym(h, "tkn_vision_predict_rows")?,
+                vision_encode: load_sym(h, "tkn_vision_encode")?,
             };
             let v = unsafe { (tkn.abi_version)() };
             if v != TKN_ABI_VERSION {
