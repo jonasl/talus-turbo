@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 3
+#define TKN_ABI_VERSION 4
 
 /* GGML tensor type IDs supported by libtalus_kernels_nemochonk.so */
 #define TKN_QTYPE_F32   0
@@ -216,6 +216,18 @@ int tkn_mqa_attn(const float* q, const void* k_cache_f16, const void* v_cache_f1
                  const int32_t* topk_idx, int top_k,
                  float* out, int pos0, int T, int n_heads, int n_kv_heads, int head_dim,
                  float scale, void* stream);
+
+/* ---- Pixtral native vision tower (mmproj-NemoChonk-*-BF16.gguf) ---- */
+
+int tkn_vision_load(const char* mmproj_path, void** out_ctx, char* err_buf, size_t err_cap);
+void tkn_vision_destroy(void* ctx);
+size_t tkn_vision_mem_bytes(const void* ctx);
+void tkn_vision_geom(const void* ctx, int* align, int* longest_edge, int* max_tokens, int* proj_dim);
+int tkn_vision_predict_rows(const void* ctx, int w, int h, int* out_w, int* out_h, int* out_rows);
+int tkn_vision_encode(void* ctx, const uint8_t* img_bytes, size_t img_len,
+                      float* out_rows_host, int max_rows, int* out_n_rows,
+                      double* out_prep_ms, double* out_tower_ms,
+                      char* err_buf, size_t err_cap);
 
 #ifdef __cplusplus
 }

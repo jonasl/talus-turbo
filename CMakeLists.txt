@@ -41,10 +41,14 @@ if(TALUS_BUILD_NEMOCHONK)
     src/nemochonk/nemochonk_mxfp4.cu
     src/nemochonk/nemochonk_gdp.cu
     src/nemochonk/nemochonk_attn.cu
+    src/nemochonk/nemochonk_vision.cu
   )
   set_source_files_properties(${_nemochonk_sources} PROPERTIES LANGUAGE HIP)
   add_library(talus_kernels_nemochonk SHARED ${_nemochonk_sources})
-  target_include_directories(talus_kernels_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_include_directories(talus_kernels_nemochonk
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
+  )
   target_link_libraries(talus_kernels_nemochonk PUBLIC hip::host roc::hipblas)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/nemochonk_kernels_test.cpp")
     add_executable(nemochonk_kernels_test tests/hip/nemochonk_kernels_test.cpp)

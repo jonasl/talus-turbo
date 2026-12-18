@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <vector>
 
@@ -689,6 +690,44 @@ int main() {
     test_mxfp4_and_router(rng, stream);
     test_gdp_pipeline(rng, stream);
     test_mqa_and_dsa(rng, stream);
+
+    // Optional real-mmproj Pixtral smoke check (runs when local GGUF + llama.cpp test-1.jpeg exist)
+    const char* mm_path = "/home/jlo/hf/loom-fun/NemoChonk-Nano-95B-A7B-Preview-GGUF/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf";
+    const char* img_path = "/home/jlo/src/llama.cpp/tools/mtmd/test-1.jpeg";
+    std::ifstream f_mm(mm_path, std::ios::binary), f_img(img_path, std::ios::binary);
+    if (f_mm.good() && f_img.good()) {
+        std::vector<uint8_t> jpeg((std::istreambuf_iterator<char>(f_img)), std::istreambuf_iterator<char>());
+        void* vctx = nullptr;
+        char ebuf[256] = {};
+        if (tkn_vision_load(mm_path, &vctx, ebuf, sizeof(ebuf)) != 0) {
+            std::fprintf(stderr, "tkn_vision_load failed: %s\n", ebuf);
+            return 1;
+        }
+        int align = 0, ledge = 0, max_tok = 0, pdim = 0;
+        tkn_vision_geom(vctx, &align, &ledge, &max_tok, &pdim);
+        std::vector<float> rows(size_t(max_tok) * pdim);
+        int n_rows = 0;
+        double prep_ms = 0.0, tower_ms = 0.0;
+        if (tkn_vision_encode(vctx, jpeg.data(), jpeg.size(), rows.data(), max_tok,
+                              &n_rows, &prep_ms, &tower_ms, ebuf, sizeof(ebuf)) != 0) {
+            std::fprintf(stderr, "tkn_vision_encode failed: %s\n", ebuf);
+            tkn_vision_destroy(vctx);
+            return 1;
+        }
+        double sum_sq = 0.0;
+        for (int i = 0; i < n_rows * pdim; ++i) {
+            if (!std::isfinite(rows[i])) {
+                std::fprintf(stderr, "NaN/Inf in Pixtral output at %d\n", i);
+                tkn_vision_destroy(vctx);
+                return 1;
+            }
+            sum_sq += double(rows[i]) * double(rows[i]);
+        }
+        const double rms = std::sqrt(sum_sq / (double(n_rows) * pdim));
+        std::printf("[PASS] pixtral vision encode (test-1.jpeg): rows=%d dim=%d rms=%.4f prep=%.1fms tower=%.1fms\n",
+                    n_rows, pdim, rms, prep_ms, tower_ms);
+        tkn_vision_destroy(vctx);
+    }
 
     CHECK_TKN(tkn_blas_destroy(blas));
     CHECK_HIP(hipStreamDestroy(stream));
