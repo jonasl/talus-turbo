@@ -5,13 +5,14 @@
 //! - Stage 6: native 1-layer MoE MTP speculative decoding (`--mtp-gguf`, `--spec`, `--batch-mtp`) with
 //!   per-token GDP snapshot rollback (0.15 ms D2D, bitwise identical to step-by-step T=1).
 
+use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use talus_core_api::{CoreError, Result};
 
-use super::ffi::{ck, ckh, hipStream_t, DevBuf, Tkn};
+use super::ffi::{ck, ckh, hipStream_t, DevBuf, Tkn, TKN_QTYPE_Q8_0_PACKED};
 use super::mtp::{validate_mtp_gguf, NemochonkMtpWeights};
 use super::weights::{
     DevTensor, FfnKind, FfnWeights, MixerKind, MixerWeights, NemochonkHparams, NemochonkWeights,
@@ -47,6 +48,16 @@ pub struct NemochonkOptions {
     pub kv_idle_evict_s: u64,
     /// Optional path to NemoChonk MTP GGUF (`--mtp-gguf PATH`).
     pub mtp_gguf: Option<PathBuf>,
+    /// Draft vocabulary size used for MTP LM head (`0` = full `n_vocab`, default `49152`).
+    /// Trunk verify always evaluates the full vocabulary so output is 100% lossless.
+    pub mtp_draft_vocab: usize,
+    /// When `true` and `mtp_draft_vocab > 0`, auto-selects the top `mtp_draft_vocab` special +
+    /// ASCII/code/English Tekken tokens from the GGUF tokenizer into a compact GPU draft head
+    /// (~160 MiB for 49152 rows, 5.4x faster than full 262K). When `false`, uses a zero-VRAM prefix slice.
+    pub mtp_draft_vocab_en: bool,
+    /// Confidence early-stop threshold (`--spec-min-p`, `0.0` = disabled, default `0.45`).
+    /// After draft step `s`, if top-1 softmax prob < `spec_min_p`, stop drafting further steps.
+    pub spec_min_p: f32,
     pub kernels_lib: Option<PathBuf>,
 }
 
@@ -60,6 +71,9 @@ impl Default for NemochonkOptions {
             kv_grow: false,
             kv_idle_evict_s: 0,
             mtp_gguf: None,
+            mtp_draft_vocab: 49152,
+            mtp_draft_vocab_en: true,
+            spec_min_p: 0.45,
             kernels_lib: None,
         }
     }
@@ -223,7 +237,6 @@ pub struct NemochonkEngine {
     verify_conv_snaps: Vec<DevBuf>,
     verify_ssm_snaps: Vec<DevBuf>,
     h_trunk_buf: DevBuf,
-    mtp_eh_buf: DevBuf,
     mtp_x_buf: DevBuf,
     mtp_res_buf: DevBuf,
     mtp_h_out: DevBuf,
@@ -233,7 +246,10 @@ pub struct NemochonkEngine {
     tok_d: DevBuf,
     streams: DevBuf,
     cur: DevBuf,
+    cur_q8: DevBuf,
     shortcut: DevBuf,
+    shortcut_q8: DevBuf,
+    act_q8: DevBuf,
     upd: DevBuf,
 
     // GDP scratch
@@ -247,7 +263,6 @@ pub struct NemochonkEngine {
     beta_raw: DevBuf,
     gate_raw: DevBuf,
     gdp_out: DevBuf,
-    gdp_normed: DevBuf,
 
     // MQA + DSA scratch
     mqa_q: DevBuf,
@@ -266,10 +281,10 @@ pub struct NemochonkEngine {
     router_ids: DevBuf,
     router_w: DevBuf,
     latent: DevBuf,
-    exp_up: DevBuf,
+    exp_up_q8: DevBuf,
     exp_down: DevBuf,
-    latent_out: DevBuf,
     shexp_mid: DevBuf,
+    shexp_q8: DevBuf,
     shexp_out: DevBuf,
 
     // hipBLAS FP16 dequant scratch
@@ -278,7 +293,23 @@ pub struct NemochonkEngine {
     // Output logits (up to MAX_VERIFY_ROWS rows)
     logits_d: DevBuf,
     argmax_d: DevBuf,
+    argmax_prob_d: DevBuf,
     logits_h: Vec<f32>,
+
+    // Optional compact gathered MTP draft head (`--mtp-draft-vocab en:N`, e.g. 49152 rows = 160 MiB)
+    draft_output_d: DevBuf,
+    draft_to_target: Vec<i32>,
+
+    // Shared-expert concurrent stream overlap (fork/join via HIP events, graph-capturable)
+    sh_stream: hipStream_t,
+    ev_sh_start: hip_sys::hipEvent_t,
+    ev_sh_done: hip_sys::hipEvent_t,
+    use_sh_stream: bool,
+
+    // HIP graph capture cache: key = (sess_idx, cap_rows, wlen, kind: 0=solo_t1, 1=solo_verify)
+    pos_d: DevBuf,
+    use_graphs: bool,
+    graph_cache: HashMap<(usize, usize, usize, u8), hip_sys::hipGraphExec_t>,
 
     // Active request's Pixtral vision embeddings (uploaded before prefill, spliced at IMG_TOK = 10)
     vision_rows_d: DevBuf,
@@ -291,6 +322,31 @@ unsafe impl Send for NemochonkEngine {}
 
 impl Drop for NemochonkEngine {
     fn drop(&mut self) {
+        for (_, exec) in self.graph_cache.drain() {
+            if !exec.is_null() {
+                unsafe {
+                    let _ = hip_sys::hipGraphExecDestroy(exec);
+                }
+            }
+        }
+        if !self.ev_sh_start.is_null() {
+            unsafe {
+                let _ = hip_sys::hipEventDestroy(self.ev_sh_start);
+            }
+            self.ev_sh_start = ptr::null_mut();
+        }
+        if !self.ev_sh_done.is_null() {
+            unsafe {
+                let _ = hip_sys::hipEventDestroy(self.ev_sh_done);
+            }
+            self.ev_sh_done = ptr::null_mut();
+        }
+        if !self.sh_stream.is_null() {
+            unsafe {
+                let _ = hip_sys::hipStreamDestroy(self.sh_stream);
+            }
+            self.sh_stream = ptr::null_mut();
+        }
         if !self.blas.is_null() {
             unsafe {
                 let _ = (self.tkn.blas_destroy)(self.blas);
@@ -354,6 +410,31 @@ impl NemochonkEngine {
             unsafe { hip_sys::hipStreamCreate(&mut stream) },
             "hipStreamCreate",
         )?;
+        let mut sh_stream: hipStream_t = ptr::null_mut();
+        ckh(
+            unsafe { hip_sys::hipStreamCreate(&mut sh_stream) },
+            "hipStreamCreate sh_stream",
+        )?;
+        let mut ev_sh_start: hip_sys::hipEvent_t = ptr::null_mut();
+        let mut ev_sh_done: hip_sys::hipEvent_t = ptr::null_mut();
+        ckh(
+            unsafe {
+                hip_sys::hipEventCreateWithFlags(&mut ev_sh_start, hip_sys::hipEventDisableTiming)
+            },
+            "hipEventCreate ev_sh_start",
+        )?;
+        ckh(
+            unsafe {
+                hip_sys::hipEventCreateWithFlags(&mut ev_sh_done, hip_sys::hipEventDisableTiming)
+            },
+            "hipEventCreate ev_sh_done",
+        )?;
+        let use_sh_stream = std::env::var("TALUS_SH_STREAM")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let use_graphs = std::env::var("TALUS_NO_GRAPH")
+            .map(|v| v != "1")
+            .unwrap_or(true);
 
         let mut blas: *mut c_void = ptr::null_mut();
         ck(unsafe { (tkn.blas_create)(&mut blas) }, "tkn_blas_create")?;
@@ -475,14 +556,13 @@ impl NemochonkEngine {
         // Verify rollback buffers + MTP activation scratch (allocated only when MTP is loaded)
         let mut verify_conv_snaps = Vec::new();
         let mut verify_ssm_snaps = Vec::new();
-        let (h_trunk_buf, mtp_eh_buf, mtp_x_buf, mtp_res_buf, mtp_h_out, mtp_h_in) = if has_mtp {
+        let (h_trunk_buf, mtp_x_buf, mtp_res_buf, mtp_h_out, mtp_h_in) = if has_mtp {
             for _ in 0..n_gdp {
                 verify_conv_snaps.push(DevBuf::alloc(MAX_VERIFY_ROWS * conv_c * 3 * 4)?);
                 verify_ssm_snaps.push(DevBuf::alloc(MAX_VERIFY_ROWS * h * d_v * d_k * 4)?);
             }
             (
                 DevBuf::alloc(max_chunk * n_embd * 4)?,
-                DevBuf::alloc(max_chunk * 2 * n_embd * 4)?,
                 DevBuf::alloc(max_chunk * n_embd * 4)?,
                 DevBuf::alloc(max_chunk * n_embd * 4)?,
                 DevBuf::alloc(max_chunk * n_embd * 4)?,
@@ -490,7 +570,6 @@ impl NemochonkEngine {
             )
         } else {
             (
-                DevBuf::empty(),
                 DevBuf::empty(),
                 DevBuf::empty(),
                 DevBuf::empty(),
@@ -504,7 +583,15 @@ impl NemochonkEngine {
         let tok_d = DevBuf::alloc(max_chunk * 4)?;
         let streams = DevBuf::alloc(max_chunk * hp.hc_mult * n_embd * 4)?;
         let cur = DevBuf::alloc(max_chunk * n_embd * 4)?;
+        let cur_q8 = DevBuf::alloc(max_chunk * (n_embd / 32) * 36)?;
         let shortcut = DevBuf::alloc(max_chunk * n_embd * 4)?;
+        let shortcut_q8 = DevBuf::alloc(max_chunk * (n_embd / 32) * 36)?;
+        let act_q8_cols = max_dense_ff
+            .max(max_exp_ff)
+            .max(2 * n_embd)
+            .max(q_dim)
+            .max(hp.moe_latent_size);
+        let act_q8 = DevBuf::alloc(max_chunk * (act_q8_cols / 32) * 36)?;
         let upd = DevBuf::alloc(max_chunk * n_embd * 4)?;
         let q_raw = DevBuf::alloc(max_chunk * c_q * 4)?;
         let k_raw = DevBuf::alloc(max_chunk * c_k * 4)?;
@@ -516,7 +603,6 @@ impl NemochonkEngine {
         let beta_raw = DevBuf::alloc(max_chunk * r * h * 4)?;
         let gate_raw = DevBuf::alloc(max_chunk * hp.ssm_d_inner * 4)?;
         let gdp_out = DevBuf::alloc(max_chunk * hp.ssm_d_inner * 4)?;
-        let gdp_normed = DevBuf::alloc(max_chunk * hp.ssm_d_inner * 4)?;
         let mqa_q = DevBuf::alloc(max_chunk * q_dim * 4)?;
         let mqa_k = DevBuf::alloc(max_chunk * hp.head_dim * 4)?;
         let mqa_v = DevBuf::alloc(max_chunk * hp.head_dim * 4)?;
@@ -531,19 +617,41 @@ impl NemochonkEngine {
         let router_ids = DevBuf::alloc(max_chunk * hp.n_expert_used * 4)?;
         let router_w = DevBuf::alloc(max_chunk * hp.n_expert_used * 4)?;
         let latent = DevBuf::alloc(max_chunk * hp.moe_latent_size * 4)?;
-        let exp_up = DevBuf::alloc(max_chunk * hp.n_expert_used * max_exp_ff * 4)?;
+        let exp_up_q8 = DevBuf::alloc(max_chunk * hp.n_expert_used * (max_exp_ff / 32) * 36)?;
         let exp_down = DevBuf::alloc(max_chunk * hp.n_expert_used * hp.moe_latent_size * 4)?;
-        let latent_out = DevBuf::alloc(max_chunk * hp.moe_latent_size * 4)?;
         let shexp_mid = DevBuf::alloc(max_chunk * max_exp_ff * 4)?;
+        let shexp_q8 = DevBuf::alloc(max_chunk * (max_exp_ff / 32) * 36)?;
         let shexp_out = DevBuf::alloc(max_chunk * n_embd * 4)?;
         let logits_d = DevBuf::alloc(MAX_VERIFY_ROWS * hp.n_vocab * 4)?;
         let argmax_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
+        let argmax_prob_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
+        let pos_d = DevBuf::alloc(4)?;
+
+        // Optionally build compact English/code/special MTP draft head directly from GGUF tokenizer
+        let (draft_output_d, draft_to_target) = if has_mtp
+            && opt.mtp_draft_vocab_en
+            && opt.mtp_draft_vocab > 0
+            && opt.mtp_draft_vocab < hp.n_vocab
+            && weights.output.qtype == 8
+            && (n_embd % 32) == 0
+        {
+            Self::build_en_draft_head(
+                model_path,
+                &tkn,
+                weights.output,
+                n_embd,
+                hp.n_vocab,
+                opt.mtp_draft_vocab,
+                stream,
+            )?
+        } else {
+            (DevBuf::empty(), Vec::new())
+        };
 
         let snap_bytes: usize = verify_conv_snaps.iter().map(DevBuf::bytes).sum::<usize>()
             + verify_ssm_snaps.iter().map(DevBuf::bytes).sum::<usize>();
         let scratch_bytes = snap_bytes
             + h_trunk_buf.bytes()
-            + mtp_eh_buf.bytes()
             + mtp_x_buf.bytes()
             + mtp_res_buf.bytes()
             + mtp_h_out.bytes()
@@ -553,7 +661,10 @@ impl NemochonkEngine {
             + tok_d.bytes()
             + streams.bytes()
             + cur.bytes()
+            + cur_q8.bytes()
             + shortcut.bytes()
+            + shortcut_q8.bytes()
+            + act_q8.bytes()
             + upd.bytes()
             + q_raw.bytes()
             + k_raw.bytes()
@@ -565,7 +676,6 @@ impl NemochonkEngine {
             + beta_raw.bytes()
             + gate_raw.bytes()
             + gdp_out.bytes()
-            + gdp_normed.bytes()
             + mqa_q.bytes()
             + mqa_k.bytes()
             + mqa_v.bytes()
@@ -580,14 +690,16 @@ impl NemochonkEngine {
             + router_ids.bytes()
             + router_w.bytes()
             + latent.bytes()
-            + exp_up.bytes()
+            + exp_up_q8.bytes()
             + exp_down.bytes()
-            + latent_out.bytes()
             + shexp_mid.bytes()
+            + shexp_q8.bytes()
             + shexp_out.bytes()
             + scratch_f16.bytes()
             + logits_d.bytes()
-            + argmax_d.bytes();
+            + argmax_d.bytes()
+            + argmax_prob_d.bytes()
+            + draft_output_d.bytes();
 
         Ok(Self {
             tkn,
@@ -612,7 +724,6 @@ impl NemochonkEngine {
             verify_conv_snaps,
             verify_ssm_snaps,
             h_trunk_buf,
-            mtp_eh_buf,
             mtp_x_buf,
             mtp_res_buf,
             mtp_h_out,
@@ -620,7 +731,10 @@ impl NemochonkEngine {
             tok_d,
             streams,
             cur,
+            cur_q8,
             shortcut,
+            shortcut_q8,
+            act_q8,
             upd,
             q_raw,
             k_raw,
@@ -632,7 +746,6 @@ impl NemochonkEngine {
             beta_raw,
             gate_raw,
             gdp_out,
-            gdp_normed,
             mqa_q,
             mqa_k,
             mqa_v,
@@ -647,20 +760,154 @@ impl NemochonkEngine {
             router_ids,
             router_w,
             latent,
-            exp_up,
+            exp_up_q8,
             exp_down,
-            latent_out,
             shexp_mid,
+            shexp_q8,
             shexp_out,
             scratch_f16,
             logits_d,
             argmax_d,
+            argmax_prob_d,
             logits_h: vec![0.0f32; MAX_VERIFY_ROWS * hp.n_vocab],
+            draft_output_d,
+            draft_to_target,
+            sh_stream,
+            ev_sh_start,
+            ev_sh_done,
+            use_sh_stream,
+            pos_d,
+            use_graphs,
+            graph_cache: HashMap::new(),
             vision_rows_d: DevBuf::empty(),
             vision_total_rows: 0,
             vision_cursor: 0,
             mtp_vision_cursor: 0,
         })
+    }
+
+    fn build_en_draft_head(
+        model_path: &Path,
+        tkn: &Tkn,
+        output_w: DevTensor,
+        n_embd: usize,
+        n_vocab: usize,
+        cap: usize,
+        stream: hipStream_t,
+    ) -> Result<(DevBuf, Vec<i32>)> {
+        let g = talus_gguf::GgufModel::open(model_path)?;
+        let Some(talus_gguf::GgufValue::Array(arr)) = g.get_metadata("tokenizer.ggml.tokens")
+        else {
+            return Ok((DevBuf::empty(), Vec::new()));
+        };
+        let mut selected: Vec<i32> = Vec::with_capacity(cap);
+        for (idx, val) in arr.iter().enumerate() {
+            if idx >= n_vocab || selected.len() >= cap {
+                break;
+            }
+            let keep = if idx < 1256 {
+                true
+            } else if let Some(s) = val.as_str() {
+                s.chars().all(|c| {
+                    c.is_ascii()
+                        || matches!(
+                            c,
+                            'Ġ' | 'Ċ'
+                                | 'ĉ'
+                                | '’'
+                                | '‘'
+                                | '“'
+                                | '”'
+                                | '—'
+                                | '–'
+                                | '•'
+                                | '×'
+                                | '÷'
+                                | '≤'
+                                | '≥'
+                                | '≠'
+                                | '→'
+                                | '²'
+                                | '³'
+                        )
+                })
+            } else {
+                false
+            };
+            if keep {
+                selected.push(idx as i32);
+            }
+        }
+        if selected.len() < 1024 || selected.len() >= n_vocab {
+            return Ok((DevBuf::empty(), Vec::new()));
+        }
+        let n_rows = selected.len();
+        let row_bytes = (n_embd / 32) * 34;
+        let dst = DevBuf::alloc(n_rows * row_bytes)?;
+        let ids_d = DevBuf::alloc(n_rows * 4)?;
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    ids_d.as_mut_ptr(),
+                    selected.as_ptr() as *const c_void,
+                    n_rows * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                    stream,
+                )
+            },
+            "hipMemcpyAsync draft_vocab ids",
+        )?;
+        ck(
+            unsafe {
+                (tkn.gather_rows)(
+                    output_w.ptr,
+                    ids_d.as_i32(),
+                    dst.as_mut_ptr(),
+                    n_rows as c_int,
+                    row_bytes,
+                    stream as *mut c_void,
+                )
+            },
+            "tkn_gather_rows draft_vocab",
+        )?;
+        ckh(
+            unsafe { hip_sys::hipStreamSynchronize(stream) },
+            "hipStreamSynchronize draft_vocab",
+        )?;
+        eprintln!(
+            "talus-nemochonk: built compact MTP draft head ({n_rows} en/code/special rows up to id {}, {:.1} MiB)",
+            selected.last().copied().unwrap_or(0),
+            dst.bytes() as f64 / (1024.0 * 1024.0),
+        );
+        Ok((dst, selected))
+    }
+
+    /// Pre-captures solo/verify HIP graphs on session 0 during server boot so live requests pay 0 ms capture.
+    pub fn warmup_graphs(&mut self, mtp_depth: usize) -> Result<()> {
+        if !self.use_graphs {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let dummy = [1i32; 8];
+        if self.mtp.is_some() && mtp_depth > 0 {
+            let max_w = (mtp_depth + 1).min(4);
+            for w in 2..=max_w {
+                self.launch_or_capture_solo_graph(0, &dummy[..w], 0, true)?;
+            }
+        } else {
+            self.launch_or_capture_solo_graph(0, &dummy[..1], 0, false)?;
+        }
+        ckh(
+            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+            "hipStreamSynchronize warmup_graphs",
+        )?;
+        self.reset_session(0)?;
+        eprintln!(
+            "talus-nemochonk: pre-captured {} HIP graph(s) in {:.1} ms",
+            self.graph_cache.len(),
+            t0.elapsed().as_secs_f64() * 1000.0,
+        );
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -942,7 +1189,23 @@ impl NemochonkEngine {
         Ok(())
     }
 
+    fn invalidate_session_graphs(&mut self, session: usize) {
+        self.graph_cache.retain(|&(si, _, _, _), &mut exec| {
+            if si == session {
+                if !exec.is_null() {
+                    unsafe {
+                        let _ = hip_sys::hipGraphExecDestroy(exec);
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub fn free_session(&mut self, session: usize) -> bool {
+        self.invalidate_session_graphs(session);
         let sess = &mut self.sessions[session];
         if sess.lazy {
             return false;
@@ -1031,6 +1294,7 @@ impl NemochonkEngine {
                 ),
             });
         }
+        self.invalidate_session_graphs(session);
         let mut new_cap = cap_rows.max(INITIAL_KV_ROWS);
         while new_cap < needed_rows {
             new_cap = new_cap.saturating_mul(2);
@@ -1365,8 +1629,45 @@ impl NemochonkEngine {
         )
     }
 
+    #[inline]
+    fn linear_q8(
+        &self,
+        w: DevTensor,
+        x_q8: *const c_void,
+        x_f32_fallback: Option<*const f32>,
+        y: *mut f32,
+        n_in: usize,
+        n_out: usize,
+        t: usize,
+    ) -> Result<()> {
+        if (w.qtype == TKN_QTYPE_Q8_0_PACKED || w.qtype == 8) && (n_in % 32) == 0 {
+            ck(
+                unsafe {
+                    (self.tkn.linear_q8)(
+                        w.qtype as c_int,
+                        w.ptr,
+                        n_out as c_int,
+                        x_q8,
+                        y,
+                        n_in as c_int,
+                        n_out as c_int,
+                        t as c_int,
+                        self.stream as *mut c_void,
+                    )
+                },
+                "tkn_linear_q8",
+            )
+        } else {
+            let xf = x_f32_fallback.ok_or_else(|| CoreError::InvalidArgument {
+                reason: format!("nemochonk: missing f32 fallback for qtype {}", w.qtype),
+            })?;
+            self.linear(w, xf, y, n_in, n_out, t)
+        }
+    }
+
     /// Runs the latent MoE + shared expert block (shared between trunk MoE layers and the MTP block).
-    /// Reads `shared_in` (`cur_ptr`) and `routed_in` (`shortcut_ptr`), writes `shared_out + routed_out` to `out_ptr`.
+    /// Reads `shared_in_q8` (pre-quantized `cur_q8`), `routed_in_f32` (for F32 router), and
+    /// `routed_in_q8` (for `latent_down`), writing `shared_out + routed_out` to `out_ptr`.
     #[allow(clippy::too_many_arguments)]
     fn run_moe_core(
         &self,
@@ -1380,8 +1681,10 @@ impl NemochonkEngine {
         up_shexp: DevTensor,
         down_shexp: DevTensor,
         n_ff_exp: usize,
-        shared_in: *const f32,
-        routed_in: *const f32,
+        shared_in_f32: Option<*const f32>,
+        shared_in_q8: *const c_void,
+        routed_in_f32: *const f32,
+        routed_in_q8: *const c_void,
         out_ptr: *mut f32,
         t: usize,
     ) -> Result<()> {
@@ -1391,11 +1694,76 @@ impl NemochonkEngine {
         let d_lat = hp.moe_latent_size;
         let k = hp.n_expert_used;
 
+        // Fork shared-expert branch onto sh_stream so it overlaps with router / k_group_experts / routed experts!
+        let overlap_sh = self.use_sh_stream
+            && (up_shexp.qtype == 8 || up_shexp.qtype == TKN_QTYPE_Q8_0_PACKED)
+            && (down_shexp.qtype == 8 || down_shexp.qtype == TKN_QTYPE_Q8_0_PACKED);
+        if overlap_sh {
+            let sh_s = self.sh_stream as *mut c_void;
+            ckh(
+                unsafe { hip_sys::hipEventRecord(self.ev_sh_start, self.stream) },
+                "hipEventRecord sh_start",
+            )?;
+            ckh(
+                unsafe { hip_sys::hipStreamWaitEvent(self.sh_stream, self.ev_sh_start, 0) },
+                "hipStreamWaitEvent sh_start",
+            )?;
+            ck(
+                unsafe {
+                    (self.tkn.linear_q8)(
+                        up_shexp.qtype as c_int,
+                        up_shexp.ptr,
+                        n_ff_exp as c_int,
+                        shared_in_q8,
+                        self.shexp_mid.as_mut_f32(),
+                        n_embd as c_int,
+                        n_ff_exp as c_int,
+                        t as c_int,
+                        sh_s,
+                    )
+                },
+                "tkn_linear_q8 up_shexp sh",
+            )?;
+            ck(
+                unsafe {
+                    (self.tkn.relu_clamp_sqr_q8)(
+                        self.shexp_mid.as_f32(),
+                        self.shexp_q8.as_mut_ptr(),
+                        t as c_int,
+                        n_ff_exp as c_int,
+                        hp.relu_clamp,
+                        sh_s,
+                    )
+                },
+                "tkn_relu_clamp_sqr_q8 shexp sh",
+            )?;
+            ck(
+                unsafe {
+                    (self.tkn.linear_q8)(
+                        down_shexp.qtype as c_int,
+                        down_shexp.ptr,
+                        n_embd as c_int,
+                        self.shexp_q8.as_ptr(),
+                        self.shexp_out.as_mut_f32(),
+                        n_ff_exp as c_int,
+                        n_embd as c_int,
+                        t as c_int,
+                        sh_s,
+                    )
+                },
+                "tkn_linear_q8 down_shexp sh",
+            )?;
+            ckh(
+                unsafe { hip_sys::hipEventRecord(self.ev_sh_done, self.sh_stream) },
+                "hipEventRecord sh_done",
+            )?;
+        }
+
         ck(
             unsafe {
                 (self.tkn.f32_matvec)(
                     gate_inp.as_f32(),
-                    routed_in,
+                    routed_in_f32,
                     self.router_logits.as_mut_f32(),
                     n_embd as c_int,
                     hp.n_expert as c_int,
@@ -1423,55 +1791,57 @@ impl NemochonkEngine {
             },
             "tkn_router",
         )?;
-        self.linear(
+        self.linear_q8(
             latent_down,
-            routed_in,
+            routed_in_q8,
+            Some(routed_in_f32),
             self.latent.as_mut_f32(),
             n_embd,
             d_lat,
             t,
         )?;
+        ck(
+            unsafe {
+                (self.tkn.quantize_q8_1)(
+                    self.latent.as_f32(),
+                    self.act_q8.as_mut_ptr(),
+                    t as c_int,
+                    d_lat as c_int,
+                    s,
+                )
+            },
+            "tkn_quantize_q8_1 latent",
+        )?;
         let up_exp_bytes = n_ff_exp * (d_lat / 32) * 17;
         let down_exp_bytes = d_lat * (n_ff_exp / 32) * 17;
         ck(
             unsafe {
-                (self.tkn.mxfp4_ids_matvec)(
+                (self.tkn.mxfp4_up_relu2_q8)(
                     up_exps.ptr,
                     up_exp_bytes,
                     self.router_ids.as_i32(),
                     t as c_int,
                     k as c_int,
-                    self.latent.as_f32(),
+                    self.act_q8.as_ptr(),
                     0,
-                    self.exp_up.as_mut_f32(),
+                    self.exp_up_q8.as_mut_ptr(),
                     d_lat as c_int,
                     n_ff_exp as c_int,
-                    s,
-                )
-            },
-            "tkn_mxfp4_ids_matvec up",
-        )?;
-        ck(
-            unsafe {
-                (self.tkn.relu_clamp_sqr)(
-                    self.exp_up.as_f32(),
-                    self.exp_up.as_mut_f32(),
-                    (t * k * n_ff_exp) as c_int,
                     hp.relu_clamp,
                     s,
                 )
             },
-            "tkn_relu_clamp_sqr routed",
+            "tkn_mxfp4_up_relu2_q8",
         )?;
         ck(
             unsafe {
-                (self.tkn.mxfp4_ids_matvec)(
+                (self.tkn.mxfp4_ids_matvec_q8)(
                     down_exps.ptr,
                     down_exp_bytes,
                     self.router_ids.as_i32(),
                     t as c_int,
                     k as c_int,
-                    self.exp_up.as_f32(),
+                    self.exp_up_q8.as_ptr(),
                     1,
                     self.exp_down.as_mut_f32(),
                     n_ff_exp as c_int,
@@ -1479,79 +1849,81 @@ impl NemochonkEngine {
                     s,
                 )
             },
-            "tkn_mxfp4_ids_matvec down",
+            "tkn_mxfp4_ids_matvec_q8 down",
         )?;
         ck(
             unsafe {
-                (self.tkn.moe_combine)(
+                (self.tkn.moe_combine_norm_q8)(
                     self.exp_down.as_f32(),
                     self.router_w.as_f32(),
-                    self.latent_out.as_mut_f32(),
+                    routed_norm.as_f32(),
+                    ptr::null_mut(),
+                    self.act_q8.as_mut_ptr(),
                     t as c_int,
                     k as c_int,
-                    d_lat as c_int,
-                    s,
-                )
-            },
-            "tkn_moe_combine",
-        )?;
-        ck(
-            unsafe {
-                (self.tkn.rms_norm)(
-                    self.latent_out.as_f32(),
-                    routed_norm.as_f32(),
-                    self.latent_out.as_mut_f32(),
-                    t as c_int,
                     d_lat as c_int,
                     hp.rms_eps,
                     s,
                 )
             },
-            "tkn_rms_norm routed",
+            "tkn_moe_combine_norm_q8",
         )?;
-        self.linear(
+        self.linear_q8(
             latent_up,
-            self.latent_out.as_f32(),
+            self.act_q8.as_ptr(),
+            None,
             out_ptr,
             d_lat,
             n_embd,
             t,
         )?;
-        self.linear(
-            up_shexp,
-            shared_in,
-            self.shexp_mid.as_mut_f32(),
-            n_embd,
-            n_ff_exp,
-            t,
-        )?;
-        ck(
-            unsafe {
-                (self.tkn.relu_clamp_sqr)(
-                    self.shexp_mid.as_f32(),
-                    self.shexp_mid.as_mut_f32(),
-                    (t * n_ff_exp) as c_int,
-                    hp.relu_clamp,
-                    s,
-                )
-            },
-            "tkn_relu_clamp_sqr shexp",
-        )?;
-        self.linear(
-            down_shexp,
-            self.shexp_mid.as_f32(),
-            self.shexp_out.as_mut_f32(),
-            n_ff_exp,
-            n_embd,
-            t,
-        )?;
+        if overlap_sh {
+            ckh(
+                unsafe { hip_sys::hipStreamWaitEvent(self.stream, self.ev_sh_done, 0) },
+                "hipStreamWaitEvent sh_done",
+            )?;
+        } else {
+            self.linear_q8(
+                up_shexp,
+                shared_in_q8,
+                shared_in_f32,
+                self.shexp_mid.as_mut_f32(),
+                n_embd,
+                n_ff_exp,
+                t,
+            )?;
+            ck(
+                unsafe {
+                    (self.tkn.relu_clamp_sqr_q8)(
+                        self.shexp_mid.as_f32(),
+                        self.shexp_q8.as_mut_ptr(),
+                        t as c_int,
+                        n_ff_exp as c_int,
+                        hp.relu_clamp,
+                        s,
+                    )
+                },
+                "tkn_relu_clamp_sqr_q8 shexp",
+            )?;
+            self.linear_q8(
+                down_shexp,
+                self.shexp_q8.as_ptr(),
+                None,
+                self.shexp_out.as_mut_f32(),
+                n_ff_exp,
+                n_embd,
+                t,
+            )?;
+        }
         ck(
             unsafe { (self.tkn.add)(out_ptr, self.shexp_out.as_f32(), (t * n_embd) as c_int, s) },
             "tkn_add moe+shexp",
         )
     }
 
-    fn run_ffn_block(&self, il: usize, t: usize) -> Result<()> {
+    /// Commits attention `self.upd` into `self.streams` (fusing `hc_write + hc_read_norm_q8` whenever
+    /// the layer has an FFN) and executes the layer's Dense or MoE FFN block.
+    fn finish_attn_and_run_ffn(&self, il: usize, t: usize) -> Result<()> {
         let hp = &self.weights.hp;
         let l = &self.weights.layers[il];
         let s = self.stream as *mut c_void;
@@ -1559,7 +1931,21 @@ impl NemochonkEngine {
         let hc = hp.hc_mult;
 
         match l.ffn {
-            FfnWeights::None => Ok(()),
+            FfnWeights::None => ck(
+                unsafe {
+                    (self.tkn.hc_write)(
+                        self.streams.as_mut_f32(),
+                        l.hc_attn_mix.as_f32(),
+                        l.hc_attn_write.as_f32(),
+                        self.upd.as_f32(),
+                        t as c_int,
+                        hc as c_int,
+                        n_embd as c_int,
+                        s,
+                    )
+                },
+                "tkn_hc_write attn_only",
+            ),
             FfnWeights::Dense {
                 ffn_norm,
                 hc_ffn_read,
@@ -1574,11 +1960,15 @@ impl NemochonkEngine {
                 };
                 ck(
                     unsafe {
-                        (self.tkn.hc_read_norm)(
-                            self.streams.as_f32(),
+                        (self.tkn.hc_write_read_norm_q8)(
+                            self.streams.as_mut_f32(),
+                            l.hc_attn_mix.as_f32(),
+                            l.hc_attn_write.as_f32(),
+                            self.upd.as_f32(),
                             hc_ffn_read.as_f32(),
                             ffn_norm.as_f32(),
-                            self.cur.as_mut_f32(),
+                            ptr::null_mut(),
+                            self.cur_q8.as_mut_ptr(),
                             t as c_int,
                             hc as c_int,
                             n_embd as c_int,
@@ -1586,11 +1976,12 @@ impl NemochonkEngine {
                             s,
                         )
                     },
-                    "tkn_hc_read_norm dense_ffn",
+                    "tkn_hc_write_read_norm_q8 dense",
                 )?;
-                self.linear(
+                self.linear_q8(
                     up,
-                    self.cur.as_f32(),
+                    self.cur_q8.as_ptr(),
+                    None,
                     self.dense_mid.as_mut_f32(),
                     n_embd,
                     n_ff,
@@ -1598,19 +1989,21 @@ impl NemochonkEngine {
                 )?;
                 ck(
                     unsafe {
-                        (self.tkn.relu_clamp_sqr)(
+                        (self.tkn.relu_clamp_sqr_q8)(
                             self.dense_mid.as_f32(),
-                            self.dense_mid.as_mut_f32(),
-                            (t * n_ff) as c_int,
+                            self.act_q8.as_mut_ptr(),
+                            t as c_int,
+                            n_ff as c_int,
                             hp.relu_clamp,
                             s,
                         )
                     },
-                    "tkn_relu_clamp_sqr dense",
+                    "tkn_relu_clamp_sqr_q8 dense",
                 )?;
-                self.linear(
+                self.linear_q8(
                     down,
-                    self.dense_mid.as_f32(),
+                    self.act_q8.as_ptr(),
+                    None,
                     self.upd.as_mut_f32(),
                     n_ff,
                     n_embd,
@@ -1639,11 +2032,15 @@ impl NemochonkEngine {
                 };
                 ck(
                     unsafe {
-                        (self.tkn.hc_read_norm)(
-                            self.streams.as_f32(),
+                        (self.tkn.hc_write_read_norm_q8)(
+                            self.streams.as_mut_f32(),
+                            l.hc_attn_mix.as_f32(),
+                            l.hc_attn_write.as_f32(),
+                            self.upd.as_f32(),
                             moe.hc_ffn_read.as_f32(),
                             moe.ffn_norm.as_f32(),
-                            self.cur.as_mut_f32(),
+                            ptr::null_mut(),
+                            self.cur_q8.as_mut_ptr(),
                             t as c_int,
                             hc as c_int,
                             n_embd as c_int,
@@ -1651,7 +2048,7 @@ impl NemochonkEngine {
                             s,
                         )
                     },
-                    "tkn_hc_read_norm moe_shexp",
+                    "tkn_hc_write_read_norm_q8 moe",
                 )?;
                 self.run_moe_core(
                     moe.gate_inp,
@@ -1664,8 +2061,10 @@ impl NemochonkEngine {
                     moe.up_shexp,
                     moe.down_shexp,
                     n_ff_exp,
-                    self.cur.as_f32(),
+                    None,
+                    self.cur_q8.as_ptr(),
                     self.shortcut.as_f32(),
+                    self.shortcut_q8.as_ptr(),
                     self.upd.as_mut_f32(),
                     t,
                 )?;
@@ -1732,80 +2131,90 @@ impl NemochonkEngine {
         }
         ck(
             unsafe {
-                (self.tkn.concat_norm2)(
+                (self.tkn.concat_norm2_q8)(
                     self.cur.as_f32(),
                     mtp.enorm.as_f32(),
                     h_in_ptr,
                     mtp.hnorm.as_f32(),
-                    self.mtp_eh_buf.as_mut_f32(),
+                    self.act_q8.as_mut_ptr(),
                     t as c_int,
                     n_embd as c_int,
                     hp.rms_eps,
                     s,
                 )
             },
-            "tkn_concat_norm2 mtp",
+            "tkn_concat_norm2_q8 mtp",
         )?;
-        self.linear(
+        self.linear_q8(
             mtp.eh_proj,
-            self.mtp_eh_buf.as_f32(),
+            self.act_q8.as_ptr(),
+            None,
             self.mtp_x_buf.as_mut_f32(),
             2 * n_embd,
             n_embd,
             t,
         )?;
 
-        // 2. Attention pre-norm + batched Q/K/V/idx_K projections
+        // 2. Attention pre-norm + batched Q/K/V/idx_K projections (pre-quantized once into cur_q8!)
+        let need_any_sparse = segments
+            .iter()
+            .any(|&(_, pos0, cnt)| pos0 + cnt > hp.idx_topk);
         ck(
             unsafe {
-                (self.tkn.rms_norm)(
+                (self.tkn.rms_norm_q8)(
                     self.mtp_x_buf.as_f32(),
                     mtp.attn_norm.as_f32(),
-                    self.cur.as_mut_f32(),
+                    if need_any_sparse {
+                        self.cur.as_mut_f32()
+                    } else {
+                        ptr::null_mut()
+                    },
+                    self.cur_q8.as_mut_ptr(),
                     t as c_int,
                     n_embd as c_int,
                     hp.rms_eps,
                     s,
                 )
             },
-            "tkn_rms_norm mtp attn",
+            "tkn_rms_norm_q8 mtp attn",
         )?;
-        self.linear(
+        self.linear_q8(
             mtp.wq,
-            self.cur.as_f32(),
+            self.cur_q8.as_ptr(),
+            None,
             self.mqa_q.as_mut_f32(),
             n_embd,
             q_dim,
             t,
         )?;
-        self.linear(
+        self.linear_q8(
             mtp.wk,
-            self.cur.as_f32(),
+            self.cur_q8.as_ptr(),
+            None,
             self.mqa_k.as_mut_f32(),
             n_embd,
             hp.head_dim,
             t,
         )?;
-        self.linear(
+        self.linear_q8(
             mtp.wv,
-            self.cur.as_f32(),
+            self.cur_q8.as_ptr(),
+            None,
             self.mqa_v.as_mut_f32(),
             n_embd,
             hp.head_dim,
             t,
         )?;
-        self.linear(
+        self.linear_q8(
             mtp.idx_k,
-            self.cur.as_f32(),
+            self.cur_q8.as_ptr(),
+            None,
             self.idx_k_buf.as_mut_f32(),
             n_embd,
             hp.idx_dim,
             t,
         )?;
 
-        let need_any_sparse = segments
-            .iter()
-            .any(|&(_, pos0, cnt)| pos0 + cnt > hp.idx_topk);
         if need_any_sparse {
             ck(
                 unsafe {
@@ -1830,9 +2239,10 @@ impl NemochonkEngine {
                 hp.idx_heads * hp.idx_dim,
                 t,
             )?;
-            self.linear(
+            self.linear_q8(
                 mtp.idx_proj,
-                self.cur.as_f32(),
+                self.cur_q8.as_ptr(),
+                Some(self.cur.as_f32()),
                 self.idx_w_buf.as_mut_f32(),
                 n_embd,
                 hp.idx_heads,
@@ -1989,39 +2399,45 @@ impl NemochonkEngine {
             "tkn_add mtp attn_res",
         )?;
 
-        // 4. MoE FFN: shared_in = rms_norm(res, ffn_norm), routed_in = rms_norm(x, pre_exp_norm) (if present else shared_in)
+        // 4. MoE FFN: shared_in = rms_norm_q8(res, ffn_norm), routed_in = rms_norm_q8(x, pre_exp_norm)
         ck(
             unsafe {
-                (self.tkn.rms_norm)(
+                (self.tkn.rms_norm_q8)(
                     self.mtp_res_buf.as_f32(),
                     mtp.ffn_norm.as_f32(),
-                    self.cur.as_mut_f32(),
+                    if mtp.pre_exp_norm.is_none() {
+                        self.cur.as_mut_f32()
+                    } else {
+                        ptr::null_mut()
+                    },
+                    self.cur_q8.as_mut_ptr(),
                     t as c_int,
                     n_embd as c_int,
                     hp.rms_eps,
                     s,
                 )
             },
-            "tkn_rms_norm mtp ffn",
+            "tkn_rms_norm_q8 mtp ffn",
         )?;
-        let routed_ptr = if let Some(pen) = mtp.pre_exp_norm {
+        let (routed_f32, routed_q8) = if let Some(pen) = mtp.pre_exp_norm {
             ck(
                 unsafe {
-                    (self.tkn.rms_norm)(
+                    (self.tkn.rms_norm_q8)(
                         self.mtp_x_buf.as_f32(),
                         pen.as_f32(),
                         self.shortcut.as_mut_f32(),
+                        self.shortcut_q8.as_mut_ptr(),
                         t as c_int,
                         n_embd as c_int,
                         hp.rms_eps,
                         s,
                     )
                 },
-                "tkn_rms_norm mtp pre_exp",
+                "tkn_rms_norm_q8 mtp pre_exp",
             )?;
-            self.shortcut.as_f32()
+            (self.shortcut.as_f32(), self.shortcut_q8.as_ptr())
         } else {
-            self.cur.as_f32()
+            (self.cur.as_f32(), self.cur_q8.as_ptr())
         };
         self.run_moe_core(
             mtp.gate_inp,
@@ -2034,13 +2450,15 @@ impl NemochonkEngine {
             mtp.up_shexp,
             mtp.down_shexp,
             mtp.n_ff_exp,
-            self.cur.as_f32(),
-            routed_ptr,
+            None,
+            self.cur_q8.as_ptr(),
+            routed_f32,
+            routed_q8,
             self.upd.as_mut_f32(),
             t,
         )?;
 
-        // 5. FFN residual + shared_head_norm -> mtp_h_out
+        // 5. FFN residual + shared_head_norm -> mtp_h_out (+ cur_q8 when computing logits)
         ck(
             unsafe {
                 (self.tkn.add)(
@@ -2052,41 +2470,613 @@ impl NemochonkEngine {
             },
             "tkn_add mtp ffn_res",
         )?;
+        if compute_logits {
+            ck(
+                unsafe {
+                    (self.tkn.rms_norm_q8)(
+                        self.mtp_res_buf.as_f32(),
+                        mtp.shared_head_norm.as_f32(),
+                        self.mtp_h_out.as_mut_f32(),
+                        self.cur_q8.as_mut_ptr(),
+                        t as c_int,
+                        n_embd as c_int,
+                        hp.rms_eps,
+                        s,
+                    )
+                },
+                "tkn_rms_norm_q8 mtp head",
+            )?;
+            if !self.draft_to_target.is_empty() {
+                let dv = self.draft_to_target.len();
+                ck(
+                    unsafe {
+                        (self.tkn.linear_q8)(
+                            8,
+                            self.draft_output_d.as_ptr(),
+                            dv as c_int,
+                            self.cur_q8.as_ptr(),
+                            self.logits_d.as_mut_f32(),
+                            n_embd as c_int,
+                            dv as c_int,
+                            t as c_int,
+                            s,
+                        )
+                    },
+                    "tkn_linear_q8 mtp draft_head",
+                )?;
+            } else if self.weights.output.qtype == 8
+                || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED
+            {
+                let draft_vocab =
+                    if self.opts.mtp_draft_vocab > 0 && self.opts.mtp_draft_vocab < hp.n_vocab {
+                        self.opts.mtp_draft_vocab
+                    } else {
+                        hp.n_vocab
+                    };
+                ck(
+                    unsafe {
+                        (self.tkn.linear_q8)(
+                            self.weights.output.qtype as c_int,
+                            self.weights.output.ptr,
+                            hp.n_vocab as c_int,
+                            self.cur_q8.as_ptr(),
+                            self.logits_d.as_mut_f32(),
+                            n_embd as c_int,
+                            draft_vocab as c_int,
+                            t as c_int,
+                            s,
+                        )
+                    },
+                    "tkn_linear_q8 mtp lm_head",
+                )?;
+            } else {
+                self.linear(
+                    self.weights.output,
+                    self.mtp_h_out.as_f32(),
+                    self.logits_d.as_mut_f32(),
+                    n_embd,
+                    hp.n_vocab,
+                    t,
+                )?;
+            }
+        } else {
+            ck(
+                unsafe {
+                    (self.tkn.rms_norm)(
+                        self.mtp_res_buf.as_f32(),
+                        mtp.shared_head_norm.as_f32(),
+                        self.mtp_h_out.as_mut_f32(),
+                        t as c_int,
+                        n_embd as c_int,
+                        hp.rms_eps,
+                        s,
+                    )
+                },
+                "tkn_rms_norm mtp head",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Executes the full 40-layer dense trunk + final LM head for a single session `sess_idx` using
+    /// device-resident `self.pos_d` (100% HIP-graph-capturable: zero host allocations, zero `hipMalloc`).
+    fn run_trunk_solo_posd(&self, sess_idx: usize, t: usize, verify_snaps: bool) -> Result<()> {
+        let hp = &self.weights.hp;
+        let s = self.stream as *mut c_void;
+        let n_embd = hp.n_embd;
+        let hc = hp.hc_mult;
+        let h = hp.ssm_n_group;
+        let d_k = hp.ssm_d_state;
+        let d_v = hp.ssm_d_inner / h;
+        let r = hp.ssm_householder;
+        let c_q = h * d_k;
+        let c_k = r * h * d_k;
+        let c_v = r * h * d_v;
+        let q_dim = hp.n_head * hp.head_dim;
+        let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
+
         ck(
             unsafe {
-                (self.tkn.rms_norm)(
-                    self.mtp_res_buf.as_f32(),
-                    mtp.shared_head_norm.as_f32(),
-                    self.mtp_h_out.as_mut_f32(),
+                (self.tkn.embed)(
+                    self.weights.tok_embd.qtype as c_int,
+                    self.weights.tok_embd.ptr,
+                    self.tok_d.as_i32(),
+                    self.cur.as_mut_f32(),
                     t as c_int,
+                    n_embd as c_int,
+                    s,
+                )
+            },
+            "tkn_embed graph",
+        )?;
+        ck(
+            unsafe {
+                (self.tkn.hc_repeat)(
+                    self.cur.as_f32(),
+                    self.streams.as_mut_f32(),
+                    t as c_int,
+                    hc as c_int,
+                    n_embd as c_int,
+                    s,
+                )
+            },
+            "tkn_hc_repeat graph",
+        )?;
+
+        for il in 0..hp.n_layer {
+            let l = &self.weights.layers[il];
+            ck(
+                unsafe {
+                    (self.tkn.hc_read_norm_q8)(
+                        self.streams.as_f32(),
+                        l.hc_attn_read.as_f32(),
+                        l.attn_norm.as_f32(),
+                        ptr::null_mut(),
+                        self.cur_q8.as_mut_ptr(),
+                        t as c_int,
+                        hc as c_int,
+                        n_embd as c_int,
+                        hp.rms_eps,
+                        s,
+                    )
+                },
+                "tkn_hc_read_norm_q8 graph attn",
+            )?;
+            if let FfnWeights::Moe(ref moe) = l.ffn {
+                ck(
+                    unsafe {
+                        (self.tkn.hc_read_norm_q8)(
+                            self.streams.as_f32(),
+                            moe.hc_moe_read.as_f32(),
+                            moe.pre_exp_norm.as_f32(),
+                            self.shortcut.as_mut_f32(),
+                            self.shortcut_q8.as_mut_ptr(),
+                            t as c_int,
+                            hc as c_int,
+                            n_embd as c_int,
+                            hp.rms_eps,
+                            s,
+                        )
+                    },
+                    "tkn_hc_read_norm_q8 graph moe_shortcut",
+                )?;
+            }
+
+            let st_idx = self.layer_to_state_idx[il];
+            match l.mixer {
+                MixerWeights::Gdp {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    wg,
+                    conv1d,
+                    alpha,
+                    beta,
+                    ssm_a,
+                    dt_b,
+                    ssm_norm,
+                } => {
+                    self.linear_q8(
+                        wq,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.q_raw.as_mut_f32(),
+                        n_embd,
+                        c_q,
+                        t,
+                    )?;
+                    self.linear_q8(
+                        wk,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.k_raw.as_mut_f32(),
+                        n_embd,
+                        c_k,
+                        t,
+                    )?;
+                    self.linear_q8(
+                        wv,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.v_raw.as_mut_f32(),
+                        n_embd,
+                        c_v,
+                        t,
+                    )?;
+                    self.linear_q8(
+                        alpha,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.alpha_raw.as_mut_f32(),
+                        n_embd,
+                        h,
+                        t,
+                    )?;
+                    self.linear_q8(
+                        beta,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.beta_raw.as_mut_f32(),
+                        n_embd,
+                        r * h,
+                        t,
+                    )?;
+                    self.linear_q8(
+                        wg,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.gate_raw.as_mut_f32(),
+                        n_embd,
+                        hp.ssm_d_inner,
+                        t,
+                    )?;
+
+                    let gs = &self.sessions[sess_idx].gdp[st_idx];
+                    if verify_snaps {
+                        ck(
+                            unsafe {
+                                (self.tkn.gdp_conv_silu_snaps)(
+                                    self.q_raw.as_f32(),
+                                    self.k_raw.as_f32(),
+                                    self.v_raw.as_f32(),
+                                    gs.conv_state.as_mut_f32(),
+                                    self.verify_conv_snaps[st_idx].as_mut_f32(),
+                                    conv1d.as_f32(),
+                                    self.q_mix.as_mut_f32(),
+                                    self.k_mix.as_mut_f32(),
+                                    self.v_mix.as_mut_f32(),
+                                    t as c_int,
+                                    c_q as c_int,
+                                    c_k as c_int,
+                                    c_v as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_gdp_conv_silu_snaps graph",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.gdp_step_snaps)(
+                                    self.q_mix.as_f32(),
+                                    self.k_mix.as_f32(),
+                                    self.v_mix.as_f32(),
+                                    self.alpha_raw.as_f32(),
+                                    self.beta_raw.as_f32(),
+                                    ssm_a.as_f32(),
+                                    dt_b.as_f32(),
+                                    gs.ssm_state.as_mut_f32(),
+                                    self.verify_ssm_snaps[st_idx].as_mut_f32(),
+                                    self.gdp_out.as_mut_f32(),
+                                    t as c_int,
+                                    h as c_int,
+                                    d_k as c_int,
+                                    d_v as c_int,
+                                    r as c_int,
+                                    1e-6f32,
+                                    hp.ssm_decay_min,
+                                    s,
+                                )
+                            },
+                            "tkn_gdp_step_snaps graph",
+                        )?;
+                    } else {
+                        ck(
+                            unsafe {
+                                (self.tkn.gdp_conv_silu)(
+                                    self.q_raw.as_f32(),
+                                    self.k_raw.as_f32(),
+                                    self.v_raw.as_f32(),
+                                    gs.conv_state.as_mut_f32(),
+                                    conv1d.as_f32(),
+                                    self.q_mix.as_mut_f32(),
+                                    self.k_mix.as_mut_f32(),
+                                    self.v_mix.as_mut_f32(),
+                                    t as c_int,
+                                    c_q as c_int,
+                                    c_k as c_int,
+                                    c_v as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_gdp_conv_silu graph",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.gdp_step)(
+                                    self.q_mix.as_f32(),
+                                    self.k_mix.as_f32(),
+                                    self.v_mix.as_f32(),
+                                    self.alpha_raw.as_f32(),
+                                    self.beta_raw.as_f32(),
+                                    ssm_a.as_f32(),
+                                    dt_b.as_f32(),
+                                    gs.ssm_state.as_mut_f32(),
+                                    self.gdp_out.as_mut_f32(),
+                                    t as c_int,
+                                    h as c_int,
+                                    d_k as c_int,
+                                    d_v as c_int,
+                                    r as c_int,
+                                    1e-6f32,
+                                    hp.ssm_decay_min,
+                                    s,
+                                )
+                            },
+                            "tkn_gdp_step graph",
+                        )?;
+                    }
+                    ck(
+                        unsafe {
+                            (self.tkn.gdp_gate_norm_q8)(
+                                self.gdp_out.as_f32(),
+                                self.gate_raw.as_f32(),
+                                ssm_norm.as_f32(),
+                                self.act_q8.as_mut_ptr(),
+                                t as c_int,
+                                h as c_int,
+                                d_v as c_int,
+                                hp.rms_eps,
+                                s,
+                            )
+                        },
+                        "tkn_gdp_gate_norm_q8 graph",
+                    )?;
+                    self.linear_q8(
+                        wo,
+                        self.act_q8.as_ptr(),
+                        None,
+                        self.upd.as_mut_f32(),
+                        hp.ssm_d_inner,
+                        n_embd,
+                        t,
+                    )?;
+                }
+                MixerWeights::Mqa {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    idx_k_norm,
+                    idx_k_norm_b,
+                    idx_k,
+                    ..
+                } => {
+                    self.linear_q8(
+                        wq,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.mqa_q.as_mut_f32(),
+                        n_embd,
+                        q_dim,
+                        t,
+                    )?;
+                    self.linear_q8(
+                        wk,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.mqa_k.as_mut_f32(),
+                        n_embd,
+                        hp.head_dim,
+                        t,
+                    )?;
+                    self.linear_q8(
+                        wv,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.mqa_v.as_mut_f32(),
+                        n_embd,
+                        hp.head_dim,
+                        t,
+                    )?;
+                    self.linear_q8(
+                        idx_k,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.idx_k_buf.as_mut_f32(),
+                        n_embd,
+                        hp.idx_dim,
+                        t,
+                    )?;
+                    let ms = &self.sessions[sess_idx].mqa[st_idx];
+                    ck(
+                        unsafe {
+                            (self.tkn.kv_store_f16_posd)(
+                                self.mqa_k.as_f32(),
+                                self.mqa_v.as_f32(),
+                                ms.k_cache.as_mut_ptr(),
+                                ms.v_cache.as_mut_ptr(),
+                                self.pos_d.as_i32(),
+                                t as c_int,
+                                1,
+                                hp.head_dim as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_kv_store_f16_posd",
+                    )?;
+                    ck(
+                        unsafe {
+                            (self.tkn.idx_store_f16_posd)(
+                                self.idx_k_buf.as_f32(),
+                                idx_k_norm.as_f32(),
+                                idx_k_norm_b.as_f32(),
+                                hp.norm_eps,
+                                ms.k_idx_cache.as_mut_ptr(),
+                                self.pos_d.as_i32(),
+                                t as c_int,
+                                hp.idx_dim as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_idx_store_f16_posd",
+                    )?;
+                    ck(
+                        unsafe {
+                            (self.tkn.mqa_attn_posd)(
+                                self.mqa_q.as_f32(),
+                                ms.k_cache.as_ptr(),
+                                ms.v_cache.as_ptr(),
+                                self.mqa_out.as_mut_f32(),
+                                self.pos_d.as_i32(),
+                                t as c_int,
+                                hp.n_head as c_int,
+                                1,
+                                hp.head_dim as c_int,
+                                attn_scale,
+                                s,
+                            )
+                        },
+                        "tkn_mqa_attn_posd",
+                    )?;
+                    ck(
+                        unsafe {
+                            (self.tkn.quantize_q8_1)(
+                                self.mqa_out.as_f32(),
+                                self.act_q8.as_mut_ptr(),
+                                t as c_int,
+                                q_dim as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_quantize_q8_1 mqa_out graph",
+                    )?;
+                    self.linear_q8(
+                        wo,
+                        self.act_q8.as_ptr(),
+                        None,
+                        self.upd.as_mut_f32(),
+                        q_dim,
+                        n_embd,
+                        t,
+                    )?;
+                }
+            }
+
+            self.finish_attn_and_run_ffn(il, t)?;
+        }
+
+        // Final norm + LM head
+        ck(
+            unsafe {
+                (self.tkn.hc_read_norm_q8)(
+                    self.streams.as_f32(),
+                    self.weights.hc_head_read.as_f32(),
+                    self.weights.output_norm.as_f32(),
+                    if verify_snaps {
+                        self.h_trunk_buf.as_mut_f32()
+                    } else {
+                        ptr::null_mut()
+                    },
+                    self.cur_q8.as_mut_ptr(),
+                    t as c_int,
+                    hc as c_int,
                     n_embd as c_int,
                     hp.rms_eps,
                     s,
                 )
             },
-            "tkn_rms_norm mtp head",
+            "tkn_hc_read_norm_q8 graph head",
+        )?;
+        self.linear_q8(
+            self.weights.output,
+            self.cur_q8.as_ptr(),
+            None,
+            self.logits_d.as_mut_f32(),
+            n_embd,
+            hp.n_vocab,
+            t,
+        )
+    }
+
+    fn launch_or_capture_solo_graph(
+        &mut self,
+        sess_idx: usize,
+        tokens: &[i32],
+        pos0: usize,
+        verify_snaps: bool,
+    ) -> Result<()> {
+        let t = tokens.len();
+        let cap_rows = self.sessions[sess_idx].cap_rows;
+        let kind: u8 = if verify_snaps { 1 } else { 0 };
+        let key = (sess_idx, cap_rows, t, kind);
+
+        let pos_i32 = pos0 as i32;
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    self.tok_d.as_mut_ptr(),
+                    tokens.as_ptr() as *const c_void,
+                    t * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync graph tokens",
+        )?;
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    self.pos_d.as_mut_ptr(),
+                    (&pos_i32 as *const i32) as *const c_void,
+                    4,
+                    hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync graph pos",
         )?;
 
-        if compute_logits {
-            ck(
-                unsafe {
-                    (self.tkn.linear)(
-                        ptr::null_mut(),
-                        self.weights.output.qtype as c_int,
-                        self.weights.output.ptr,
-                        self.mtp_h_out.as_f32(),
-                        self.logits_d.as_mut_f32(),
-                        n_embd as c_int,
-                        hp.n_vocab as c_int,
-                        t as c_int,
-                        ptr::null_mut(),
-                        s,
-                    )
-                },
-                "tkn_linear mtp lm_head",
-            )?;
+        if let Some(&exec) = self.graph_cache.get(&key) {
+            return ckh(
+                unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
+                "hipGraphLaunch solo",
+            );
         }
-        Ok(())
+
+        // Pre-allocate internal kernel scratch before capture so capture never calls hipMalloc!
+        let hp = &self.weights.hp;
+        ck(
+            unsafe {
+                (self.tkn.graph_prepare)(
+                    (MAX_VERIFY_ROWS * hp.n_expert_used) as c_int,
+                    (MAX_VERIFY_ROWS * hp.n_head) as c_int,
+                )
+            },
+            "tkn_graph_prepare",
+        )?;
+        ckh(
+            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+            "hipStreamSynchronize pre-capture",
+        )?;
+        ckh(
+            unsafe {
+                hip_sys::hipStreamBeginCapture(
+                    self.stream,
+                    hip_sys::hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                )
+            },
+            "hipStreamBeginCapture",
+        )?;
+        let body_res = self.run_trunk_solo_posd(sess_idx, t, verify_snaps);
+        let mut graph: hip_sys::hipGraph_t = ptr::null_mut();
+        let end_rc = unsafe { hip_sys::hipStreamEndCapture(self.stream, &mut graph) };
+        body_res?;
+        ckh(end_rc, "hipStreamEndCapture")?;
+
+        let mut exec: hip_sys::hipGraphExec_t = ptr::null_mut();
+        let inst_rc = unsafe {
+            hip_sys::hipGraphInstantiate(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0)
+        };
+        unsafe {
+            let _ = hip_sys::hipGraphDestroy(graph);
+        }
+        ckh(inst_rc, "hipGraphInstantiate")?;
+        self.graph_cache.insert(key, exec);
+        ckh(
+            unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
+            "hipGraphLaunch first",
+        )
     }
 
     /// Runs a chunk of `1..=max_chunk` contiguous tokens into the active session.
@@ -2106,6 +3096,22 @@ impl NemochonkEngine {
         self.ensure_kv_capacity(sess_idx, pos0 + t)?;
 
         let hp = &self.weights.hp;
+        if self.use_graphs
+            && t == 1
+            && compute_logits
+            && self.mtp.is_none()
+            && self.vision_total_rows == 0
+            && pos0 < hp.idx_topk
+            && hp.head_dim == 256
+            && (self.weights.output.qtype == 8
+                || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED)
+        {
+            self.launch_or_capture_solo_graph(sess_idx, tokens, pos0, false)?;
+            let sess = &mut self.sessions[sess_idx];
+            sess.pos += 1;
+            sess.live_tokens.push(tokens[0]);
+            return Ok(());
+        }
         let s = self.stream as *mut c_void;
         let n_embd = hp.n_embd;
         let hc = hp.hc_mult;
@@ -2163,13 +3169,19 @@ impl NemochonkEngine {
 
         for il in 0..hp.n_layer {
             let l = &self.weights.layers[il];
+            let need_cur_f32 = matches!(l.mixer, MixerWeights::Mqa { .. });
             ck(
                 unsafe {
-                    (self.tkn.hc_read_norm)(
+                    (self.tkn.hc_read_norm_q8)(
                         self.streams.as_f32(),
                         l.hc_attn_read.as_f32(),
                         l.attn_norm.as_f32(),
-                        self.cur.as_mut_f32(),
+                        if need_cur_f32 {
+                            self.cur.as_mut_f32()
+                        } else {
+                            ptr::null_mut()
+                        },
+                        self.cur_q8.as_mut_ptr(),
                         t as c_int,
                         hc as c_int,
                         n_embd as c_int,
@@ -2177,16 +3189,17 @@ impl NemochonkEngine {
                         s,
                     )
                 },
-                "tkn_hc_read_norm attn",
+                "tkn_hc_read_norm_q8 attn",
             )?;
             if let FfnWeights::Moe(ref moe) = l.ffn {
                 ck(
                     unsafe {
-                        (self.tkn.hc_read_norm)(
+                        (self.tkn.hc_read_norm_q8)(
                             self.streams.as_f32(),
                             moe.hc_moe_read.as_f32(),
                             moe.pre_exp_norm.as_f32(),
                             self.shortcut.as_mut_f32(),
+                            self.shortcut_q8.as_mut_ptr(),
                             t as c_int,
                             hc as c_int,
                             n_embd as c_int,
@@ -2194,7 +3207,7 @@ impl NemochonkEngine {
                             s,
                         )
                     },
-                    "tkn_hc_read_norm moe_shortcut",
+                    "tkn_hc_read_norm_q8 moe_shortcut",
                 )?;
             }
 
@@ -2213,49 +3226,55 @@ impl NemochonkEngine {
                     dt_b,
                     ssm_norm,
                 } => {
-                    self.linear(
+                    self.linear_q8(
                         wq,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.q_raw.as_mut_f32(),
                         n_embd,
                         c_q,
                         t,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wk,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.k_raw.as_mut_f32(),
                         n_embd,
                         c_k,
                         t,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wv,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.v_raw.as_mut_f32(),
                         n_embd,
                         c_v,
                         t,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         alpha,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.alpha_raw.as_mut_f32(),
                         n_embd,
                         h,
                         t,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         beta,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.beta_raw.as_mut_f32(),
                         n_embd,
                         r * h,
                         t,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wg,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.gate_raw.as_mut_f32(),
                         n_embd,
                         hp.ssm_d_inner,
@@ -2309,11 +3328,11 @@ impl NemochonkEngine {
                     )?;
                     ck(
                         unsafe {
-                            (self.tkn.gdp_gate_norm)(
+                            (self.tkn.gdp_gate_norm_q8)(
                                 self.gdp_out.as_f32(),
                                 self.gate_raw.as_f32(),
                                 ssm_norm.as_f32(),
-                                self.gdp_normed.as_mut_f32(),
+                                self.act_q8.as_mut_ptr(),
                                 t as c_int,
                                 h as c_int,
                                 d_v as c_int,
@@ -2321,11 +3340,12 @@ impl NemochonkEngine {
                                 s,
                             )
                         },
-                        "tkn_gdp_gate_norm",
+                        "tkn_gdp_gate_norm_q8",
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wo,
-                        self.gdp_normed.as_f32(),
+                        self.act_q8.as_ptr(),
+                        None,
                         self.upd.as_mut_f32(),
                         hp.ssm_d_inner,
                         n_embd,
@@ -2345,25 +3365,28 @@ impl NemochonkEngine {
                     idx_k,
                     idx_proj,
                 } => {
-                    self.linear(
+                    self.linear_q8(
                         wq,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.mqa_q.as_mut_f32(),
                         n_embd,
                         q_dim,
                         t,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wk,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.mqa_k.as_mut_f32(),
                         n_embd,
                         hp.head_dim,
                         t,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wv,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.mqa_v.as_mut_f32(),
                         n_embd,
                         hp.head_dim,
@@ -2387,9 +3410,10 @@ impl NemochonkEngine {
                         },
                         "tkn_kv_store_f16",
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         idx_k,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.idx_k_buf.as_mut_f32(),
                         n_embd,
                         hp.idx_dim,
@@ -2540,23 +3564,7 @@ impl NemochonkEngine {
                 }
             }
 
-            ck(
-                unsafe {
-                    (self.tkn.hc_write)(
-                        self.streams.as_mut_f32(),
-                        l.hc_attn_mix.as_f32(),
-                        l.hc_attn_write.as_f32(),
-                        self.upd.as_f32(),
-                        t as c_int,
-                        hc as c_int,
-                        n_embd as c_int,
-                        s,
-                    )
-                },
-                "tkn_hc_write attn",
-            )?;
-
-            self.run_ffn_block(il, t)?;
+            self.finish_attn_and_run_ffn(il, t)?;
         }
 
         let sess = &mut self.sessions[sess_idx];
@@ -2657,11 +3665,12 @@ impl NemochonkEngine {
             let last_streams = unsafe { self.streams.as_f32().add((t - 1) * hc * n_embd) };
             ck(
                 unsafe {
-                    (self.tkn.hc_read_norm)(
+                    (self.tkn.hc_read_norm_q8)(
                         last_streams,
                         self.weights.hc_head_read.as_f32(),
                         self.weights.output_norm.as_f32(),
-                        self.cur.as_mut_f32(),
+                        ptr::null_mut(),
+                        self.cur_q8.as_mut_ptr(),
                         1,
                         hc as c_int,
                         n_embd as c_int,
@@ -2669,24 +3678,16 @@ impl NemochonkEngine {
                         s,
                     )
                 },
-                "tkn_hc_read_norm head",
+                "tkn_hc_read_norm_q8 head",
             )?;
-            ck(
-                unsafe {
-                    (self.tkn.linear)(
-                        ptr::null_mut(),
-                        self.weights.output.qtype as c_int,
-                        self.weights.output.ptr,
-                        self.cur.as_f32(),
-                        self.logits_d.as_mut_f32(),
-                        n_embd as c_int,
-                        hp.n_vocab as c_int,
-                        1,
-                        ptr::null_mut(),
-                        s,
-                    )
-                },
-                "tkn_linear lm_head",
+            self.linear_q8(
+                self.weights.output,
+                self.cur_q8.as_ptr(),
+                None,
+                self.logits_d.as_mut_f32(),
+                n_embd,
+                hp.n_vocab,
+                1,
             )?;
         }
 
@@ -2735,6 +3736,20 @@ impl NemochonkEngine {
 
         let mut cur_toks: Vec<i32> = seeds.to_vec();
         let mut drafts: Vec<Vec<i32>> = vec![Vec::with_capacity(depth); b];
+        let hp = &self.weights.hp;
+        let has_en_map = !self.draft_to_target.is_empty();
+        let draft_vocab = if has_en_map {
+            self.draft_to_target.len()
+        } else if self.opts.mtp_draft_vocab > 0
+            && self.opts.mtp_draft_vocab < hp.n_vocab
+            && (self.weights.output.qtype == 8
+                || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED)
+        {
+            self.opts.mtp_draft_vocab
+        } else {
+            hp.n_vocab
+        };
+        let min_p = self.opts.spec_min_p;
 
         for step in 0..depth {
             ckh(
@@ -2774,13 +3789,118 @@ impl NemochonkEngine {
                 )?;
             }
             self.run_mtp_segments(&segs, None, None, self.mtp_h_in.as_f32(), true)?;
-            let next_ids = self.greedy_argmax_batch(b)?;
-            for bi in 0..b {
-                drafts[bi].push(next_ids[bi]);
+            if min_p > 0.0 && step + 1 < depth {
+                let (mut next_ids, probs) = self.greedy_argmax_prob_batch(b, draft_vocab)?;
+                if has_en_map {
+                    for id in &mut next_ids {
+                        *id = self.draft_to_target[*id as usize];
+                    }
+                }
+                for bi in 0..b {
+                    drafts[bi].push(next_ids[bi]);
+                }
+                if probs.iter().all(|&p| p < min_p) {
+                    break;
+                }
+                cur_toks = next_ids;
+            } else {
+                let mut next_ids = self.greedy_argmax_batch_cols(b, draft_vocab)?;
+                if has_en_map {
+                    for id in &mut next_ids {
+                        *id = self.draft_to_target[*id as usize];
+                    }
+                }
+                for bi in 0..b {
+                    drafts[bi].push(next_ids[bi]);
+                }
+                cur_toks = next_ids;
             }
-            cur_toks = next_ids;
         }
         Ok(drafts)
+    }
+
+    /// Runs GPU argmax on the first `n_rows` rows of `logits_d` with row width `cols` (used by draft vocab).
+    fn greedy_argmax_batch_cols(&self, n_rows: usize, cols: usize) -> Result<Vec<i32>> {
+        ck(
+            unsafe {
+                (self.tkn.argmax_rows)(
+                    self.logits_d.as_f32(),
+                    cols as c_int,
+                    n_rows as c_int,
+                    cols as c_int,
+                    self.argmax_d.as_mut_i32(),
+                    self.stream as *mut c_void,
+                )
+            },
+            "tkn_argmax_rows cols",
+        )?;
+        let mut out = vec![0i32; n_rows];
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    out.as_mut_ptr() as *mut c_void,
+                    self.argmax_d.as_ptr(),
+                    n_rows * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync argmax_cols",
+        )?;
+        ckh(
+            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+            "hipStreamSynchronize argmax_cols",
+        )?;
+        Ok(out)
+    }
+
+    /// Runs GPU argmax + top-1 softmax probability on `n_rows` rows of `logits_d` (`cols` columns).
+    fn greedy_argmax_prob_batch(&self, n_rows: usize, cols: usize) -> Result<(Vec<i32>, Vec<f32>)> {
+        ck(
+            unsafe {
+                (self.tkn.argmax_prob_rows)(
+                    self.logits_d.as_f32(),
+                    cols as c_int,
+                    n_rows as c_int,
+                    cols as c_int,
+                    self.argmax_d.as_mut_i32(),
+                    self.argmax_prob_d.as_mut_f32(),
+                    self.stream as *mut c_void,
+                )
+            },
+            "tkn_argmax_prob_rows",
+        )?;
+        let mut ids = vec![0i32; n_rows];
+        let mut probs = vec![0.0f32; n_rows];
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    ids.as_mut_ptr() as *mut c_void,
+                    self.argmax_d.as_ptr(),
+                    n_rows * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync argmax_prob ids",
+        )?;
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    probs.as_mut_ptr() as *mut c_void,
+                    self.argmax_prob_d.as_ptr(),
+                    n_rows * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync argmax_prob probs",
+        )?;
+        ckh(
+            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+            "hipStreamSynchronize argmax_prob",
+        )?;
+        Ok((ids, probs))
     }
 
     /// Runs ONE packed trunk verify pass over `B = slots.len()` slots' windows (`windows[bi]` of length `W_bi`),
@@ -2801,6 +3921,19 @@ impl NemochonkEngine {
         for (bi, &si) in slots.iter().enumerate() {
             let need = self.sessions[si].pos + windows[bi].len();
             self.ensure_kv_capacity(si, need)?;
+        }
+
+        if self.use_graphs && b == 1 {
+            let si = slots[0];
+            let pos0 = self.sessions[si].pos;
+            let hp = &self.weights.hp;
+            if pos0 + total <= hp.idx_topk
+                && hp.head_dim == 256
+                && (self.weights.output.qtype == 8
+                    || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED)
+            {
+                return self.launch_or_capture_solo_graph(si, windows[0], pos0, true);
+            }
         }
 
         let mut flat_toks = Vec::with_capacity(total);
@@ -2863,13 +3996,19 @@ impl NemochonkEngine {
 
         for il in 0..hp.n_layer {
             let l = &self.weights.layers[il];
+            let need_cur_f32 = matches!(l.mixer, MixerWeights::Mqa { .. });
             ck(
                 unsafe {
-                    (self.tkn.hc_read_norm)(
+                    (self.tkn.hc_read_norm_q8)(
                         self.streams.as_f32(),
                         l.hc_attn_read.as_f32(),
                         l.attn_norm.as_f32(),
-                        self.cur.as_mut_f32(),
+                        if need_cur_f32 {
+                            self.cur.as_mut_f32()
+                        } else {
+                            ptr::null_mut()
+                        },
+                        self.cur_q8.as_mut_ptr(),
                         total as c_int,
                         hc as c_int,
                         n_embd as c_int,
@@ -2877,16 +4016,17 @@ impl NemochonkEngine {
                         s,
                     )
                 },
-                "tkn_hc_read_norm verify attn",
+                "tkn_hc_read_norm_q8 verify attn",
             )?;
             if let FfnWeights::Moe(ref moe) = l.ffn {
                 ck(
                     unsafe {
-                        (self.tkn.hc_read_norm)(
+                        (self.tkn.hc_read_norm_q8)(
                             self.streams.as_f32(),
                             moe.hc_moe_read.as_f32(),
                             moe.pre_exp_norm.as_f32(),
                             self.shortcut.as_mut_f32(),
+                            self.shortcut_q8.as_mut_ptr(),
                             total as c_int,
                             hc as c_int,
                             n_embd as c_int,
@@ -2894,7 +4034,7 @@ impl NemochonkEngine {
                             s,
                         )
                     },
-                    "tkn_hc_read_norm verify moe_shortcut",
+                    "tkn_hc_read_norm_q8 verify moe_shortcut",
                 )?;
             }
 
@@ -2913,49 +4053,55 @@ impl NemochonkEngine {
                     dt_b,
                     ssm_norm,
                 } => {
-                    self.linear(
+                    self.linear_q8(
                         wq,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.q_raw.as_mut_f32(),
                         n_embd,
                         c_q,
                         total,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wk,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.k_raw.as_mut_f32(),
                         n_embd,
                         c_k,
                         total,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wv,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.v_raw.as_mut_f32(),
                         n_embd,
                         c_v,
                         total,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         alpha,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.alpha_raw.as_mut_f32(),
                         n_embd,
                         h,
                         total,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         beta,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.beta_raw.as_mut_f32(),
                         n_embd,
                         r * h,
                         total,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wg,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.gate_raw.as_mut_f32(),
                         n_embd,
                         hp.ssm_d_inner,
@@ -3023,11 +4169,11 @@ impl NemochonkEngine {
 
                     ck(
                         unsafe {
-                            (self.tkn.gdp_gate_norm)(
+                            (self.tkn.gdp_gate_norm_q8)(
                                 self.gdp_out.as_f32(),
                                 self.gate_raw.as_f32(),
                                 ssm_norm.as_f32(),
-                                self.gdp_normed.as_mut_f32(),
+                                self.act_q8.as_mut_ptr(),
                                 total as c_int,
                                 h as c_int,
                                 d_v as c_int,
@@ -3035,11 +4181,12 @@ impl NemochonkEngine {
                                 s,
                             )
                         },
-                        "tkn_gdp_gate_norm verify",
+                        "tkn_gdp_gate_norm_q8 verify",
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wo,
-                        self.gdp_normed.as_f32(),
+                        self.act_q8.as_ptr(),
+                        None,
                         self.upd.as_mut_f32(),
                         hp.ssm_d_inner,
                         n_embd,
@@ -3059,33 +4206,37 @@ impl NemochonkEngine {
                     idx_k,
                     idx_proj,
                 } => {
-                    self.linear(
+                    self.linear_q8(
                         wq,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.mqa_q.as_mut_f32(),
                         n_embd,
                         q_dim,
                         total,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wk,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.mqa_k.as_mut_f32(),
                         n_embd,
                         hp.head_dim,
                         total,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wv,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.mqa_v.as_mut_f32(),
                         n_embd,
                         hp.head_dim,
                         total,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         idx_k,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.idx_k_buf.as_mut_f32(),
                         n_embd,
                         hp.idx_dim,
@@ -3259,33 +4410,18 @@ impl NemochonkEngine {
                 }
             }
 
-            ck(
-                unsafe {
-                    (self.tkn.hc_write)(
-                        self.streams.as_mut_f32(),
-                        l.hc_attn_mix.as_f32(),
-                        l.hc_attn_write.as_f32(),
-                        self.upd.as_f32(),
-                        total as c_int,
-                        hc as c_int,
-                        n_embd as c_int,
-                        s,
-                    )
-                },
-                "tkn_hc_write verify attn",
-            )?;
-
-            self.run_ffn_block(il, total)?;
+            self.finish_attn_and_run_ffn(il, total)?;
         }
 
-        // Compute all `total` normalized trunk hidden states -> h_trunk_buf, and all `total` logit rows -> logits_d!
+        // Compute all `total` normalized trunk hidden states -> h_trunk_buf + cur_q8, and all `total` logit rows -> logits_d!
         ck(
             unsafe {
-                (self.tkn.hc_read_norm)(
+                (self.tkn.hc_read_norm_q8)(
                     self.streams.as_f32(),
                     self.weights.hc_head_read.as_f32(),
                     self.weights.output_norm.as_f32(),
                     self.h_trunk_buf.as_mut_f32(),
+                    self.cur_q8.as_mut_ptr(),
                     total as c_int,
                     hc as c_int,
                     n_embd as c_int,
@@ -3293,24 +4429,16 @@ impl NemochonkEngine {
                     s,
                 )
             },
-            "tkn_hc_read_norm verify head",
+            "tkn_hc_read_norm_q8 verify head",
         )?;
-        ck(
-            unsafe {
-                (self.tkn.linear)(
-                    ptr::null_mut(),
-                    self.weights.output.qtype as c_int,
-                    self.weights.output.ptr,
-                    self.h_trunk_buf.as_f32(),
-                    self.logits_d.as_mut_f32(),
-                    n_embd as c_int,
-                    hp.n_vocab as c_int,
-                    total as c_int,
-                    ptr::null_mut(),
-                    s,
-                )
-            },
-            "tkn_linear verify lm_head",
+        self.linear_q8(
+            self.weights.output,
+            self.cur_q8.as_ptr(),
+            Some(self.h_trunk_buf.as_f32()),
+            self.logits_d.as_mut_f32(),
+            n_embd,
+            hp.n_vocab,
+            total,
         )?;
         Ok(())
     }
@@ -3565,13 +4693,19 @@ impl NemochonkEngine {
 
         for il in 0..hp.n_layer {
             let l = &self.weights.layers[il];
+            let need_cur_f32 = matches!(l.mixer, MixerWeights::Mqa { .. });
             ck(
                 unsafe {
-                    (self.tkn.hc_read_norm)(
+                    (self.tkn.hc_read_norm_q8)(
                         self.streams.as_f32(),
                         l.hc_attn_read.as_f32(),
                         l.attn_norm.as_f32(),
-                        self.cur.as_mut_f32(),
+                        if need_cur_f32 {
+                            self.cur.as_mut_f32()
+                        } else {
+                            ptr::null_mut()
+                        },
+                        self.cur_q8.as_mut_ptr(),
                         b as c_int,
                         hc as c_int,
                         n_embd as c_int,
@@ -3579,16 +4713,17 @@ impl NemochonkEngine {
                         s,
                     )
                 },
-                "tkn_hc_read_norm batch attn",
+                "tkn_hc_read_norm_q8 batch attn",
             )?;
             if let FfnWeights::Moe(ref moe) = l.ffn {
                 ck(
                     unsafe {
-                        (self.tkn.hc_read_norm)(
+                        (self.tkn.hc_read_norm_q8)(
                             self.streams.as_f32(),
                             moe.hc_moe_read.as_f32(),
                             moe.pre_exp_norm.as_f32(),
                             self.shortcut.as_mut_f32(),
+                            self.shortcut_q8.as_mut_ptr(),
                             b as c_int,
                             hc as c_int,
                             n_embd as c_int,
@@ -3596,7 +4731,7 @@ impl NemochonkEngine {
                             s,
                         )
                     },
-                    "tkn_hc_read_norm batch moe_shortcut",
+                    "tkn_hc_read_norm_q8 batch moe_shortcut",
                 )?;
             }
 
@@ -3615,49 +4750,55 @@ impl NemochonkEngine {
                     dt_b,
                     ssm_norm,
                 } => {
-                    self.linear(
+                    self.linear_q8(
                         wq,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.q_raw.as_mut_f32(),
                         n_embd,
                         c_q,
                         b,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wk,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.k_raw.as_mut_f32(),
                         n_embd,
                         c_k,
                         b,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wv,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.v_raw.as_mut_f32(),
                         n_embd,
                         c_v,
                         b,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         alpha,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.alpha_raw.as_mut_f32(),
                         n_embd,
                         h,
                         b,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         beta,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.beta_raw.as_mut_f32(),
                         n_embd,
                         r * h,
                         b,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wg,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        None,
                         self.gate_raw.as_mut_f32(),
                         n_embd,
                         hp.ssm_d_inner,
@@ -3716,11 +4857,11 @@ impl NemochonkEngine {
                     )?;
                     ck(
                         unsafe {
-                            (self.tkn.gdp_gate_norm)(
+                            (self.tkn.gdp_gate_norm_q8)(
                                 self.gdp_out.as_f32(),
                                 self.gate_raw.as_f32(),
                                 ssm_norm.as_f32(),
-                                self.gdp_normed.as_mut_f32(),
+                                self.act_q8.as_mut_ptr(),
                                 b as c_int,
                                 h as c_int,
                                 d_v as c_int,
@@ -3728,11 +4869,12 @@ impl NemochonkEngine {
                                 s,
                             )
                         },
-                        "tkn_gdp_gate_norm batch",
+                        "tkn_gdp_gate_norm_q8 batch",
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wo,
-                        self.gdp_normed.as_f32(),
+                        self.act_q8.as_ptr(),
+                        None,
                         self.upd.as_mut_f32(),
                         hp.ssm_d_inner,
                         n_embd,
@@ -3752,33 +4894,37 @@ impl NemochonkEngine {
                     idx_k,
                     idx_proj,
                 } => {
-                    self.linear(
+                    self.linear_q8(
                         wq,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.mqa_q.as_mut_f32(),
                         n_embd,
                         q_dim,
                         b,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wk,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.mqa_k.as_mut_f32(),
                         n_embd,
                         hp.head_dim,
                         b,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         wv,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.mqa_v.as_mut_f32(),
                         n_embd,
                         hp.head_dim,
                         b,
                     )?;
-                    self.linear(
+                    self.linear_q8(
                         idx_k,
-                        self.cur.as_f32(),
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
                         self.idx_k_buf.as_mut_f32(),
                         n_embd,
                         hp.idx_dim,
@@ -3946,23 +5092,7 @@ impl NemochonkEngine {
                 }
             }
 
-            ck(
-                unsafe {
-                    (self.tkn.hc_write)(
-                        self.streams.as_mut_f32(),
-                        l.hc_attn_mix.as_f32(),
-                        l.hc_attn_write.as_f32(),
-                        self.upd.as_f32(),
-                        b as c_int,
-                        hc as c_int,
-                        n_embd as c_int,
-                        s,
-                    )
-                },
-                "tkn_hc_write batch attn",
-            )?;
-
-            self.run_ffn_block(il, b)?;
+            self.finish_attn_and_run_ffn(il, b)?;
         }
 
         let pos_before: Vec<usize> = slots.iter().map(|&si| self.sessions[si].pos).collect();
@@ -3975,15 +5105,16 @@ impl NemochonkEngine {
         let h_dst = if self.mtp.is_some() {
             self.h_trunk_buf.as_mut_f32()
         } else {
-            self.cur.as_mut_f32()
+            ptr::null_mut()
         };
         ck(
             unsafe {
-                (self.tkn.hc_read_norm)(
+                (self.tkn.hc_read_norm_q8)(
                     self.streams.as_f32(),
                     self.weights.hc_head_read.as_f32(),
                     self.weights.output_norm.as_f32(),
                     h_dst,
+                    self.cur_q8.as_mut_ptr(),
                     b as c_int,
                     hc as c_int,
                     n_embd as c_int,
@@ -3991,7 +5122,7 @@ impl NemochonkEngine {
                     s,
                 )
             },
-            "tkn_hc_read_norm batch head",
+            "tkn_hc_read_norm_q8 batch head",
         )?;
 
         if self.mtp.is_some() {
@@ -4030,23 +5161,26 @@ impl NemochonkEngine {
             self.run_mtp_segments(&segs, None, None, self.mtp_h_in.as_f32(), false)?;
         }
 
-        ck(
-            unsafe {
-                (self.tkn.linear)(
-                    ptr::null_mut(),
-                    self.weights.output.qtype as c_int,
-                    self.weights.output.ptr,
-                    h_dst as *const f32,
-                    self.logits_d.as_mut_f32(),
-                    n_embd as c_int,
-                    hp.n_vocab as c_int,
-                    b as c_int,
-                    ptr::null_mut(),
-                    s,
-                )
-            },
-            "tkn_linear batch lm_head",
-        )?;
+        if self.mtp.is_some() {
+            self.linear(
+                self.weights.output,
+                self.h_trunk_buf.as_f32(),
+                self.logits_d.as_mut_f32(),
+                n_embd,
+                hp.n_vocab,
+                b,
+            )?;
+        } else {
+            self.linear_q8(
+                self.weights.output,
+                self.cur_q8.as_ptr(),
+                None,
+                self.logits_d.as_mut_f32(),
+                n_embd,
+                hp.n_vocab,
+                b,
+            )?;
+        }
         Ok(())
     }
 

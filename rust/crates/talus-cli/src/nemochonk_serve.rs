@@ -47,6 +47,10 @@ struct NemochonkCli {
     kv_idle_evict_s: u64,
     mtp_gguf: Option<PathBuf>,
     mtp_depth: usize,
+    mtp_draft_vocab: usize,
+    mtp_draft_vocab_en: bool,
+    spec_min_p: f32,
+    no_warmup: bool,
     batch_mtp: bool,
     vision: bool,
     mmproj: Option<PathBuf>,
@@ -69,6 +73,10 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut kv_idle_evict_s: u64 = 0;
     let mut mtp_gguf: Option<PathBuf> = None;
     let mut mtp_depth: Option<usize> = None;
+    let mut mtp_draft_vocab: usize = 49152;
+    let mut mtp_draft_vocab_en: bool = true;
+    let mut spec_min_p: f32 = 0.45;
+    let mut no_warmup = false;
     let mut batch_mtp = false;
     let mut no_mtp = false;
     let mut vision = false;
@@ -153,7 +161,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                     if v.ends_with(".gguf") {
                         mtp_gguf = Some(PathBuf::from(v));
                     } else if let Ok(n) = v.trim().parse::<usize>() {
-                        mtp_depth = Some(n.clamp(0, 3));
+                        mtp_depth = Some(n.clamp(0, 7));
                     }
                 } else {
                     mtp_depth = Some(3);
@@ -165,7 +173,37 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                     .trim()
                     .parse::<usize>()
                     .map_err(|_| format!("talus-nemochonk: invalid integer for {a}: {v}"))?;
-                mtp_depth = Some(n.clamp(0, 3));
+                mtp_depth = Some(n.clamp(0, 7));
+            }
+            "--mtp-draft-vocab" => {
+                let v = next(&mut i, a)?;
+                if v.eq_ignore_ascii_case("full") || v == "0" {
+                    mtp_draft_vocab = 0;
+                    mtp_draft_vocab_en = false;
+                } else if v.eq_ignore_ascii_case("en") {
+                    mtp_draft_vocab = 49152;
+                    mtp_draft_vocab_en = true;
+                } else if let Some(rest) = v.strip_prefix("en:").or_else(|| v.strip_prefix("EN:")) {
+                    mtp_draft_vocab = rest
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("talus-nemochonk: invalid {a}: {v}"))?;
+                    mtp_draft_vocab_en = true;
+                } else {
+                    mtp_draft_vocab = v
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("talus-nemochonk: invalid {a}: {v}"))?;
+                    mtp_draft_vocab_en = false;
+                }
+            }
+            "--spec-min-p" => {
+                let v = next(&mut i, a)?;
+                spec_min_p = v
+                    .trim()
+                    .parse::<f32>()
+                    .map_err(|_| format!("talus-nemochonk: invalid float for {a}: {v}"))?
+                    .clamp(0.0, 1.0);
             }
             "--batch-mtp" => {
                 batch_mtp = true;
@@ -213,7 +251,10 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                     }
                 }
             }
-            "--greedy" | "--no-graph" | "--no-warmup" => {}
+            "--greedy" | "--no-graph" => {}
+            "--no-warmup" => {
+                no_warmup = true;
+            }
             _ if serve && a.starts_with("--") => {
                 if i + 1 < argv.len() && !argv[i + 1].starts_with("--") {
                     let val = &argv[i + 1];
@@ -235,7 +276,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mtp_depth = if no_mtp || mtp_gguf.is_none() {
         0
     } else {
-        mtp_depth.unwrap_or(3).clamp(0, 3)
+        mtp_depth.unwrap_or(3).clamp(0, 7)
     };
     if mmproj.is_none() {
         if let Ok(p) = std::env::var("TALUS_VISION_MM") {
@@ -255,6 +296,10 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         kv_idle_evict_s,
         mtp_gguf,
         mtp_depth,
+        mtp_draft_vocab,
+        mtp_draft_vocab_en,
+        spec_min_p,
+        no_warmup,
         batch_mtp,
         vision,
         mmproj,
@@ -1844,6 +1889,9 @@ pub fn run(argv: &[String]) -> i32 {
         kv_grow,
         kv_idle_evict_s: cfg.kv_idle_evict_s,
         mtp_gguf: cfg.mtp_gguf.clone(),
+        mtp_draft_vocab: cfg.mtp_draft_vocab,
+        mtp_draft_vocab_en: cfg.mtp_draft_vocab_en,
+        spec_min_p: cfg.spec_min_p,
         kernels_lib: None,
     };
     let mut eng = match NemochonkEngine::load(Path::new(&cfg.model), &opt) {
@@ -1922,6 +1970,11 @@ pub fn run(argv: &[String]) -> i32 {
     };
 
     if cfg.serve {
+        if !cfg.no_warmup {
+            if let Err(e) = eng.warmup_graphs(cfg.mtp_depth) {
+                eprintln!("talus-nemochonk: graph warmup skipped: {e}");
+            }
+        }
         serve_batched(
             &mut eng,
             vision,

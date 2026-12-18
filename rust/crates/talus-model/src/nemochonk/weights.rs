@@ -11,7 +11,7 @@ use std::path::Path;
 use talus_core_api::{CoreError, Result};
 use talus_gguf::{GgufModel, GgufValue, TensorEntry, TensorLocation};
 
-use super::ffi::{ckh, DevBuf};
+use super::ffi::{ckh, DevBuf, TKN_QTYPE_Q8_0_PACKED};
 
 pub const ARCH_NAME: &str = "nemochonk";
 
@@ -541,6 +541,115 @@ pub fn validate_trunk_gguf(path: &Path) -> Result<(NemochonkHparams, usize)> {
     Ok((hp, total))
 }
 
+/// Streams tensor `e` from `file` into device memory `dst`, losslessly repacking 2D `Q8_0`
+/// matmul weights in place into `[qs_plane (n_out * n_in) | d_plane (n_out * nb * 2)]`
+/// (`TKN_QTYPE_Q8_0_PACKED`, 0 extra VRAM) when `allow_q8_pack` is true.
+/// Returns the final `qtype` stored at `dst`.
+pub(crate) fn upload_tensor_maybe_pack_q8_0(
+    file: &File,
+    start_pos: u64,
+    name: &str,
+    e: &TensorEntry,
+    dst: *mut u8,
+    stage: &mut [u8],
+    qs_buf: &mut Vec<u8>,
+    d_buf: &mut Vec<u8>,
+    allow_q8_pack: bool,
+) -> Result<u32> {
+    let bytes = e.byte_size as usize;
+    let raw_qtype = e.qtype as u32;
+    let pack_q8 = allow_q8_pack
+        && raw_qtype == 8
+        && e.n_dims == 2
+        && e.dims[0] >= 32
+        && (e.dims[0] % 32) == 0
+        && e.dims[1] > 0;
+
+    if pack_q8 {
+        let n_in = e.dims[0] as usize;
+        let n_out = e.dims[1] as usize;
+        let nb = n_in / 32;
+        let row_bytes = nb * 34;
+        if row_bytes * n_out == bytes && row_bytes <= stage.len() {
+            let qs_base = dst;
+            let d_base = unsafe { dst.add(n_out * n_in) };
+            let max_rows = (stage.len() / row_bytes).max(1);
+            let mut r0 = 0usize;
+            while r0 < n_out {
+                let nr = (n_out - r0).min(max_rows);
+                let chunk_bytes = nr * row_bytes;
+                let fpos = start_pos + (r0 * row_bytes) as u64;
+                file.read_exact_at(&mut stage[..chunk_bytes], fpos)
+                    .map_err(|err| CoreError::InvalidArgument {
+                        reason: format!("nemochonk: pread {name}: {err}"),
+                    })?;
+                qs_buf.clear();
+                qs_buf.resize(nr * n_in, 0);
+                d_buf.clear();
+                d_buf.resize(nr * nb * 2, 0);
+                for r in 0..nr {
+                    let src_row = &stage[r * row_bytes..(r + 1) * row_bytes];
+                    let dst_qs_row = &mut qs_buf[r * n_in..(r + 1) * n_in];
+                    let dst_d_row = &mut d_buf[r * nb * 2..(r + 1) * nb * 2];
+                    for ib in 0..nb {
+                        let blk = &src_row[ib * 34..(ib + 1) * 34];
+                        dst_d_row[ib * 2..ib * 2 + 2].copy_from_slice(&blk[0..2]);
+                        dst_qs_row[ib * 32..ib * 32 + 32].copy_from_slice(&blk[2..34]);
+                    }
+                }
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpy(
+                            qs_base.add(r0 * n_in) as *mut c_void,
+                            qs_buf.as_ptr() as *const c_void,
+                            nr * n_in,
+                            hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                        )
+                    },
+                    "hipMemcpy H2D q8p qs",
+                )?;
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpy(
+                            d_base.add(r0 * nb * 2) as *mut c_void,
+                            d_buf.as_ptr() as *const c_void,
+                            nr * nb * 2,
+                            hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                        )
+                    },
+                    "hipMemcpy H2D q8p d",
+                )?;
+                r0 += nr;
+            }
+            return Ok(TKN_QTYPE_Q8_0_PACKED);
+        }
+    }
+
+    let mut file_pos = start_pos;
+    let mut copied = 0usize;
+    while copied < bytes {
+        let n = (bytes - copied).min(stage.len());
+        file.read_exact_at(&mut stage[..n], file_pos)
+            .map_err(|err| CoreError::InvalidArgument {
+                reason: format!("nemochonk: pread {name}: {err}"),
+            })?;
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpy(
+                    dst.add(copied) as *mut c_void,
+                    stage.as_ptr() as *const c_void,
+                    n,
+                    hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                )
+            },
+            "hipMemcpy H2D weight",
+        )?;
+        file_pos += n as u64;
+        copied += n;
+    }
+    Ok(raw_qtype)
+}
+
 fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
@@ -646,6 +755,8 @@ impl NemochonkWeights {
 
         const CHUNK: usize = 64 * 1024 * 1024;
         let mut stage = vec![0u8; CHUNK];
+        let mut qs_buf: Vec<u8> = Vec::new();
+        let mut d_buf: Vec<u8> = Vec::new();
         let mut map: HashMap<String, DevTensor> = HashMap::with_capacity(entries.len());
         let mut arenas: Vec<DevBuf> = Vec::with_capacity(slab_plan.len());
 
@@ -660,28 +771,17 @@ impl NemochonkWeights {
                 let dst = unsafe { base_ptr.add(cur_off) };
                 let file = &files[loc.shard_idx];
                 let start_pos = data_offsets[loc.shard_idx] + loc.offset;
-                let mut file_pos = start_pos;
-                let mut copied = 0usize;
-                while copied < bytes {
-                    let n = (bytes - copied).min(CHUNK);
-                    file.read_exact_at(&mut stage[..n], file_pos)
-                        .map_err(|err| CoreError::InvalidArgument {
-                            reason: format!("nemochonk: pread {name}: {err}"),
-                        })?;
-                    ckh(
-                        unsafe {
-                            hip_sys::hipMemcpy(
-                                dst.add(copied) as *mut c_void,
-                                stage.as_ptr() as *const c_void,
-                                n,
-                                hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
-                            )
-                        },
-                        "hipMemcpy H2D weight",
-                    )?;
-                    file_pos += n as u64;
-                    copied += n;
-                }
+                let qtype = upload_tensor_maybe_pack_q8_0(
+                    file,
+                    start_pos,
+                    name,
+                    e,
+                    dst,
+                    &mut stage,
+                    &mut qs_buf,
+                    &mut d_buf,
+                    false,
+                )?;
                 // Drop page cache behind tensor reads so host RAM doesn't double-count the 50 GiB file.
                 #[cfg(target_os = "linux")]
                 unsafe {
@@ -700,7 +800,7 @@ impl NemochonkWeights {
                     name.clone(),
                     DevTensor {
                         ptr: dst as *const c_void,
-                        qtype: e.qtype as u32,
+                        qtype,
                         bytes,
                     },
                 );

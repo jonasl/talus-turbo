@@ -7,14 +7,13 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use talus_core_api::{CoreError, Result};
 use talus_gguf::{GgufModel, TensorEntry, TensorLocation};
 
-use super::ffi::{ckh, DevBuf};
+use super::ffi::DevBuf;
 use super::weights::{DevTensor, NemochonkHparams};
 
 const ALIGN: usize = 4096;
@@ -188,6 +187,8 @@ impl NemochonkMtpWeights {
 
         const CHUNK: usize = 64 * 1024 * 1024;
         let mut stage = vec![0u8; CHUNK];
+        let mut qs_buf: Vec<u8> = Vec::new();
+        let mut d_buf: Vec<u8> = Vec::new();
         let mut map: HashMap<String, DevTensor> = HashMap::with_capacity(entries.len());
         let mut cur_off = 0usize;
 
@@ -197,28 +198,17 @@ impl NemochonkMtpWeights {
             let dst = unsafe { base_ptr.add(cur_off) };
             let file = &files[loc.shard_idx];
             let start_pos = data_offsets[loc.shard_idx] + loc.offset;
-            let mut file_pos = start_pos;
-            let mut copied = 0usize;
-            while copied < bytes {
-                let n = (bytes - copied).min(CHUNK);
-                file.read_exact_at(&mut stage[..n], file_pos)
-                    .map_err(|err| CoreError::InvalidArgument {
-                        reason: format!("nemochonk mtp: pread {name}: {err}"),
-                    })?;
-                ckh(
-                    unsafe {
-                        hip_sys::hipMemcpy(
-                            dst.add(copied) as *mut c_void,
-                            stage.as_ptr() as *const c_void,
-                            n,
-                            hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
-                        )
-                    },
-                    "hipMemcpy H2D mtp",
-                )?;
-                file_pos += n as u64;
-                copied += n;
-            }
+            let qtype = super::weights::upload_tensor_maybe_pack_q8_0(
+                file,
+                start_pos,
+                name,
+                e,
+                dst,
+                &mut stage,
+                &mut qs_buf,
+                &mut d_buf,
+                false,
+            )?;
             #[cfg(target_os = "linux")]
             unsafe {
                 unsafe extern "C" {
@@ -236,7 +226,7 @@ impl NemochonkMtpWeights {
                 name.clone(),
                 DevTensor {
                     ptr: dst as *const c_void,
-                    qtype: e.qtype as u32,
+                    qtype,
                     bytes,
                 },
             );
