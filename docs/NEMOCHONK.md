@@ -31,27 +31,35 @@ experts, an external 1-layer MoE Multi-Token Prediction (MTP) drafter, and a
 The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
 
 - **Shared kernel library**: Built standalone as
-  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v10, declared in
+  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v11, declared in
   `include/talus_nemochonk_kernels.h`) via
   `BUILD=build-nemochonk STRATA_GEOMETRY=nemochonk BUILD_Q4LITE=0 ./build.sh`
   and dynamically loaded (`dlopen`/`dlsym`) by `talus-model::nemochonk::ffi`.
 - **Kernel sources (`src/nemochonk/`)**:
   - `nemochonk_kernels.cu`: Wide-Residual HC fusions (`tkn_hc_read_norm_q8`,
     `tkn_hc_write_read_norm_q8`), `Q8_0`/`Q4_0`/`Q5_0`/`Q6_0` Wave32 `sudot4`
-    decode/verify, `hipBLASLt` BF16 prefill (`T >= 64`), on-the-fly GPU
-    requantizer (`tkn_requant_q8_0`), sigmoid router, fused MoE combine +
+    decode/verify, `hipBLASLt` BF16 prefill (`T >= 64`) with shared `cur_bf16`
+    activations (`tkn_dequant_q8_1_to_bf16`, `tkn_linear_bf16_x`), on-the-fly
+    GPU requantizer (`tkn_requant_q8_0`), sigmoid router, fused MoE combine +
     RMSNorm + `Q8_1`, and 2-stage split-16 GPU top-128 logits extraction
     (`tkn_topk_logits_rows`).
   - `nemochonk_mxfp4.cu`: Routed `MXFP4` grouped expert kernels — `sudot4`
-    decode/verify (`tkn_mxfp4_up_relu2_q8`, `tkn_mxfp4_ids_matvec_q8`) and
-    `moe_w16`-style Wave32 BF16 WMMA prefill (`T >= 32`).
+    decode/verify (`tkn_mxfp4_up_relu2_q8`, `tkn_mxfp4_ids_matvec_q8`),
+    `moe_w16`-style 32-token Wave32 BF16 WMMA prefill (`T >= 32`), and
+    64-token single-pass Wave32 BF16 WMMA prefill (`T >= 1536`, keeping
+    `up` at `16 KiB` LDS / `down` at `26.2 KiB` LDS so `chunk = 2048` reads
+    expert weights once).
   - `nemochonk_gdp.cu`: Causal depthwise `conv1d + SiLU`, register-resident
     `128x64` GDP decode/batch/snapshot kernels, fused Mamba2 gate + RMSNorm +
-    `Q8_1`, and Chunked WY + Wave32 FP16 WMMA GDP prefill (`T >= 32`).
+    `Q8_1`, and Chunked WY + Wave32 FP16 WMMA GDP prefill (`T >= 32`, with
+    coalesced `float4`/`float2` loads and LDS-staged `uint4` stores in
+    `k_gdp_wy_prep`).
   - `nemochonk_attn.cu`: FP16 KV/indexer store (direct and graph-safe `pos_d`),
-    Split-K FlashDecoding (`T <= 16`), Wave32 FP16 WMMA NoPE MQA FlashAttention
-    for both dense causal and sparse DSA prefill (`T >= 16`), tiled FP16 WMMA
-    DSA Lightning Indexer scoring (`k_idx_scores_wmma`), and 4-pass LDS radix
+    Split-K FlashDecoding (`T <= 16`) for both dense and sparse DSA `pos_d`
+    HIP graphs (`tkn_idx_scores_posd`, `tkn_idx_topk_posd`,
+    `tkn_mqa_attn_sparse_posd`), Wave32 FP16 WMMA NoPE MQA FlashAttention for
+    both dense causal and sparse DSA prefill (`T >= 16`), tiled FP16 WMMA DSA
+    Lightning Indexer scoring (`k_idx_scores_wmma`), and 4-pass LDS radix
     top-K selection (`k_idx_topk`).
   - `nemochonk_vision.cu`: Native Pixtral 30-layer ViT encoder running on BF16
     `hipBLASLt` with in-process image decoding and resizing.
@@ -87,22 +95,34 @@ disk:
 ### 3.2 Prefill Acceleration (GPU WMMA + XDNA 2 NPU Overlap)
 
 - **BF16 `hipBLASLt` trunk & vision GEMMs (`T >= 64`)**: Dequantizes `Q8_0`,
-  `Q4_0`, `Q5_0`, `Q6_0`, and `Q8_1` inputs to BF16 and dispatches tuned
+  `Q4_0`, `Q5_0`, `Q6_0` weights to BF16 and dispatches tuned
   `HIP_R_16BF -> HIP_R_16BF` (`HIPBLAS_COMPUTE_32F`) GEMMs via
-  `nemochonk_lt.hpp`.
-- **Wave32 BF16 WMMA grouped `MXFP4` routed MoE (`T >= 32`)**: `256` rows/CTA
-  (`32` rows/wave across 8 waves), pure-VALU bit-exact e2m1 nibble decode
-  (`0xC8643210u`, zero LDS LUT bank conflicts), split `lo`/`hi` half decoding
-  to keep VGPRs spill-free, direct 5-word aligned L1 loads on `up` with fused
-  `relu_clamp_sqr` + `Q8_1` output, and coalesced 68-byte LDS staging on `down`.
+  `nemochonk_lt.hpp`, converting `cur_q8` once per layer into a shared
+  `cur_bf16` activation buffer (`tkn_dequant_q8_1_to_bf16` +
+  `tkn_linear_bf16_x`) reused across sibling GDP (`wq`/`wk`/`wv`/`wg`), MQA
+  (`wq`/`wk`/`wv`/`idx_k`), and MoE (`latent_down`/`up_shexp`) projections.
+- **Wave32 BF16 WMMA grouped `MXFP4` routed MoE (`T >= 32`, default `--prefill 2048`)**:
+  `256` rows/CTA (`32` rows/wave across 8 waves), pure-VALU bit-exact e2m1
+  nibble decode (`0xC8643210u`, zero LDS LUT bank conflicts), split `lo`/`hi`
+  half decoding to keep VGPRs spill-free, direct 5-word aligned L1 loads on
+  `up` with fused `relu_clamp_sqr` + `Q8_1` output, coalesced 68-byte LDS
+  staging on `down`, and a dedicated 64-token single-pass tile (`T >= 1536`)
+  that amortizes all `512` routed experts in one pass at `--prefill 2048`.
+- **Trailing-window MTP prefill (`--mtp-window 2048`)**: On long prompts
+  exceeding `--mtp-window` tokens (`0` = full), early prefill chunks skip the
+  `blk.40` 512-expert MTP catch-up pass while keeping `pending_h`,
+  `mtp_vision_cursor`, and per-session `mtp_kv_start` synchronized so MTP KV
+  starts cleanly at relative position `0` for the final window (with zero
+  effect on trunk outputs).
 - **Chunked WY + Wave32 FP16 WMMA GDP prefill (`T >= 32`)**: Groups `r = 3`
   Householder updates into `C = 16`-token (`L = 48` micro-step) chunks. Phase 1
-  (`k_gdp_wy_prep`) runs all `(T / 16) * H` chunks in parallel, performing
-  warp-level L2 normalization, WMMA Gram matrices, and 3-block `16x16`
-  in-LDS unit lower-triangular inversion `(I + A)^{-1}` followed by WMMA solves
-  for `W` and `U`. Phase 2 (`k_gdp_wy_scan`) keeps the FP32 state `S[64][128]`
-  resident in registers across chunks and updates outputs and state via FP16
-  WMMA (`T % 16` tails fall back to `k_gdp_step_128x64`).
+  (`k_gdp_wy_prep`) runs all `(T / 16) * H` chunks in parallel using coalesced
+  `float4`/`float2` loads, warp-level L2 normalization, WMMA Gram matrices,
+  3-block `16x16` in-LDS unit lower-triangular inversion `(I + A)^{-1}`, and
+  LDS-staged coalesced `uint4` writes for `P_intra`, `W`, and `U`. Phase 2
+  (`k_gdp_wy_scan`) keeps the FP32 state `S[64][128]` resident in registers
+  across chunks and updates outputs and state via FP16 WMMA (`T % 16` tails
+  fall back to `k_gdp_step_128x64`).
 - **Wave32 FP16 WMMA NoPE MQA FlashAttention & DSA Indexer (`T >= 16`)**:
   `k_mqa_attn_d256_wmma` maps all 16 Q heads of a token directly onto one
   `16x16` WMMA row tile, sharing each 32-key KV tile across all 16 heads for
@@ -132,20 +152,27 @@ disk:
 
 ### 3.3 Decode, Speculative Execution & Serving
 
-- **HIP Graph Capture (`B = 1..8`)**: Captures solo `T = 1`, verify windows
-  `W = 2..16`, batched decode `B = 2..8`, and single-step MTP drafting
-  (including `argmax`/`argmax_prob`) into `graph_cache` using indirect
-  device-resident `pos_d` KV/attention kernels and event-synchronized
-  `sh_stream` shared-expert overlap.
-- **Multi-Tier Speculative Decoding**:
+- **HIP Graph Capture (`B = 1..8`, Dense & Sparse DSA)**: Captures solo `T = 1`,
+  verify windows `W = 2..16` (all widths pre-warmed at boot), batched decode
+  `B = 2..8`, and single-step MTP drafting (including `argmax`/`argmax_prob`)
+  into `graph_cache` across both dense (`pos < 2048`) and sparse DSA
+  (`pos >= 2048`, keyed by `sparse_mask`) regimes using indirect
+  device-resident `pos_d` KV/indexer/attention kernels, realloc-free pre-sized
+  scratch (`chunk <= 4096`), and event-synchronized `sh_stream` shared-expert
+  overlap.
+- **Multi-Tier Speculative Decoding & Chaining**:
   1. Long-span `CopyProposer` (`talus_spec`, up to `W = 16` / 15 drafts) for
      code edits and repeated spans.
-  2. Short n-gram `SuffixDrafter` gated by `DraftPolicy` acceptance tracking.
+  2. `SuffixDrafter` (`min_match = 3`, `max_match = 64`, `64K` token table,
+     using real `last_match()`) gated by an online-calibrated
+     `NemochonkSpecPolicy` tracking measured MTP and per-width verify latency.
   3. Graphed 1-layer MoE MTP (`--mtp-gguf`, `--spec 3`, `--batch-mtp`) with
-     confidence early-stop (`--spec-min-p 0.45`), compact English/code/special
-     draft head (`--mtp-draft-vocab en:49152`), and bit-exact per-token GDP
-     conv+SSM state snapshots (`tkn_gdp_*_snaps`) for rollback on rejected
-     drafts.
+     zero-cost `CopyProposer`/`SuffixDrafter` chaining after MTP drafts (up to
+     `W = 16`), confidence early-stop (`--spec-min-p 0.45`), compact
+     English/code/special draft head (`--mtp-draft-vocab en:49152`),
+     concurrency cap `TALUS_BATCH_MTP_MAX_B` (default `2`, automatically
+     skipping `blk.40` MTP catch-up on `B >= 3` `decode_batch` steps), and
+     bit-exact per-token GDP conv+SSM state snapshots (`tkn_gdp_*_snaps`).
 - **GPU Top-128 Sampling & Speculative Verification (`temperature > 0`)**:
   `tkn_topk_logits_rows` extracts exact sorted top-128 `(id, logit)` pairs plus
   exact full-vocab `(max, sum_exp)` in a 2-stage split-16 kernel, eliminating
@@ -155,8 +182,10 @@ disk:
   distributions require it).
 - **Continuous Batching, Caching & Persistence**:
   - Chunk-interleaved `BPREFILL` + `BSHARE` + `BSTOP` (`INFO slot_prefill=1
-    slot_prefill_vision=1`) so incoming long prompts interleave with active
-    batch decode slots.
+    slot_prefill_vision=1`) with immediate zero-tail / short-tail (`<= 32` tok)
+    slot admission (bypassing `decode_debt_ms` stagger), unconditional GDP
+    snapshotting on `BPREFILL` completion and `BSTOP`, KV pre-grow before
+    decode, and `draft_accepted`/`draft_offered` reporting on `BDONE`.
   - Lazy growing shared KV pool (`--kv-pool-tokens`, `--kv-grow`,
     `--kv-idle-evict`) with live `POOL` and `MEM` (`VmRSS` + `amdgpu` GTT / KFD
     VRAM `fp_mib`, `conv_cache`) reporting for `talus-server` and `talus-tui`.
@@ -165,8 +194,9 @@ disk:
     LRU conversation cache (`TALUS_CONV_CACHE_MIB`, default `1024 MiB`),
     `PIN`/`UNPIN`, and atomic binary disk `SAVE`/`RESTORE` (`NCHK0001`).
   - Constrained decoding (`json_schema=` via `GrammarCtx`, `INFO
-    grammar=json_schema`), `logit_bias=`, `PING`/`WARMUP`, and immediate `STOP`
-    cancellation.
+    grammar=json_schema`), `logit_bias=`, `PING`/`WARMUP`, immediate `STOP`
+    cancellation, `enable_thinking=false` `[THINK][/THINK]` prompt prefill, and
+    dialect-aware `think_repair` using configured `think_close` (`[/THINK]`).
 
 ## 4. Building & Running
 
@@ -191,8 +221,9 @@ MLIR_AIE_VENV=/path/to/mlir-aie ./tools/npu/build_nemochonk_xclbin.sh
 
 Configure `talus-server` with `nemochonk` args (`--serve`, `--model`,
 `--mtp-gguf`, `--spec 3`, `--spec-min-p 0.45`, `--mtp-draft-vocab en:49152`,
-`--trunk-quant ffn`, `--npu`, `--batch-mtp`, `--prefill 1024`,
-`--max-context 131072`, `--batch 8`, `--kv-pool-tokens 262144`, `--kv-grow`,
+`--trunk-quant ffn`, `--npu`, `--batch-mtp`, `--prefill 2048`,
+`--mtp-window 2048`, `--max-context 131072`, `--batch 8`,
+`--kv-pool-tokens 262144`, `--kv-grow`, `parallel_solo: false`,
 `think_open: "[THINK]"`, `think_close: "[/THINK]"`, `think_repair: true`,
 `tool_call_recovery_tight: true`, and `"vision": {"native": true, "family":
 "nemochonk", "mmproj": "..."}`), setting `TALUS_KERNELS_LIB` to
