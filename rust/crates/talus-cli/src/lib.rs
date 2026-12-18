@@ -16,6 +16,7 @@
 mod disk_tier;
 pub mod glm_serve;
 pub mod grammar;
+pub mod nemochonk_serve;
 use core::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -3807,7 +3808,7 @@ where
             return 0;
         }
         if arg == "--families" {
-            println!("qwen4exp qwen35 qwen35moe laguna mimo2 glm4moe glm5-next");
+            println!("qwen4exp qwen35 qwen35moe laguna mimo2 glm4moe glm5-next nemochonk");
             return 0;
         }
     }
@@ -3815,14 +3816,18 @@ where
     if talus_model::qwen4exp::is_qwen4exp_invocation(&argv) {
         return talus_model::qwen4exp::run_qwen4exp_cli(&argv);
     }
-    // GLM-5.3-Flash : dispatched on the GGUF architecture before the Qwen/Laguna/MiMo parser
+    // GLM-5.3-Flash and NemoChonk: dispatched on GGUF architecture before the Qwen/Laguna/MiMo parser
     if let Some(m) = argv
         .iter()
         .position(|a| a == "--model" || a == "--native" || a == "-m")
         .and_then(|i| argv.get(i + 1))
     {
-        if talus_model::glm::is_glm_gguf(std::path::Path::new(m)) {
+        let mp = std::path::Path::new(m);
+        if talus_model::glm::is_glm_gguf(mp) {
             return glm_serve::run(&argv);
+        }
+        if talus_model::nemochonk::is_nemochonk_gguf(mp) {
+            return nemochonk_serve::run(&argv);
         }
     }
     match parse_cli_args(argv) {

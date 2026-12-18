@@ -1,0 +1,548 @@
+//! NemoChonk FFI: `dlopen`/`dlsym` loader for `libtalus_kernels_nemochonk.so` (`include/talus_nemochonk_kernels.h`)
+//! and safe HIP device buffer helpers via `hip-sys`.
+
+#![allow(non_snake_case, clippy::too_many_arguments, clippy::missing_safety_doc)]
+
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+pub use hip_sys::{hipError_t, hipStream_t, hipSuccess};
+use talus_core_api::{CoreError, Result};
+
+pub const TKN_ABI_VERSION: c_int = 3;
+pub const KERNELS_LIB_NEMOCHONK: &str = "libtalus_kernels_nemochonk.so";
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlerror() -> *const c_char;
+}
+const RTLD_NOW: c_int = 2;
+
+fn dl_err() -> String {
+    // SAFETY: dlerror returns a thread-local static string or NULL.
+    unsafe {
+        let p = dlerror();
+        if p.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    }
+}
+
+pub fn kerr(msg: impl Into<String>) -> CoreError {
+    CoreError::KernelError {
+        code: -1,
+        message: msg.into(),
+    }
+}
+
+pub fn hip_err_str(rc: c_int) -> String {
+    // SAFETY: hipGetErrorString returns a static string.
+    unsafe {
+        let p = hip_sys::hipGetErrorString(hipError_t(rc));
+        if p.is_null() {
+            format!("hip error {rc}")
+        } else {
+            format!("{} ({rc})", CStr::from_ptr(p).to_string_lossy())
+        }
+    }
+}
+
+#[inline]
+pub fn ck(rc: c_int, what: &str) -> Result<()> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CoreError::KernelError {
+            code: rc,
+            message: format!("{what}: {}", hip_err_str(rc)),
+        })
+    }
+}
+
+#[inline]
+pub fn ckh(e: hipError_t, what: &str) -> Result<()> {
+    ck(e.0, what)
+}
+
+type S = *mut c_void;
+
+/// NemoChonk kernel entry points (`include/talus_nemochonk_kernels.h`).
+#[derive(Clone, Copy)]
+pub struct Tkn {
+    pub abi_version: unsafe extern "C" fn() -> c_int,
+    pub blas_create: unsafe extern "C" fn(*mut *mut c_void) -> c_int,
+    pub blas_destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
+    pub hc_repeat: unsafe extern "C" fn(*const f32, *mut f32, c_int, c_int, c_int, S) -> c_int,
+    pub hc_read_norm: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
+    pub hc_write: unsafe extern "C" fn(
+        *mut f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        c_int,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub rms_norm:
+        unsafe extern "C" fn(*const f32, *const f32, *mut f32, c_int, c_int, f32, S) -> c_int,
+    pub layer_norm: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
+    pub relu_clamp_sqr: unsafe extern "C" fn(*const f32, *mut f32, c_int, f32, S) -> c_int,
+    pub add: unsafe extern "C" fn(*mut f32, *const f32, c_int, S) -> c_int,
+    pub concat_norm2: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
+    pub embed:
+        unsafe extern "C" fn(c_int, *const c_void, *const i32, *mut f32, c_int, c_int, S) -> c_int,
+    pub argmax_rows: unsafe extern "C" fn(*const f32, c_int, c_int, c_int, *mut i32, S) -> c_int,
+    pub f32_matvec:
+        unsafe extern "C" fn(*const f32, *const f32, *mut f32, c_int, c_int, c_int, S) -> c_int,
+    pub linear: unsafe extern "C" fn(
+        *mut c_void,
+        c_int,
+        *const c_void,
+        *const f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        *mut c_void,
+        S,
+    ) -> c_int,
+    pub dequant_mxfp4_f32: unsafe extern "C" fn(*const c_void, *mut f32, c_int, c_int, S) -> c_int,
+    pub dequant_mxfp4_f16:
+        unsafe extern "C" fn(*const c_void, *mut c_void, c_int, c_int, S) -> c_int,
+    pub mxfp4_ids_matvec: unsafe extern "C" fn(
+        *const c_void,
+        usize,
+        *const i32,
+        c_int,
+        c_int,
+        *const f32,
+        c_int,
+        *mut f32,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub router: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *mut i32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub moe_combine:
+        unsafe extern "C" fn(*const f32, *const f32, *mut f32, c_int, c_int, c_int, S) -> c_int,
+    pub gdp_conv_silu: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub gdp_step: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        f32,
+        S,
+    ) -> c_int,
+    pub gdp_gate_norm: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
+    pub gdp_conv_silu_batch: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const *mut f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub gdp_step_batch: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const *mut f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        f32,
+        S,
+    ) -> c_int,
+    pub gdp_conv_silu_snaps: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub gdp_step_snaps: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        f32,
+        S,
+    ) -> c_int,
+    pub kv_store_f16: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *mut c_void,
+        *mut c_void,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub idx_store_f16: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        f32,
+        *mut c_void,
+        c_int,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub idx_scores: unsafe extern "C" fn(
+        *const f32,
+        *const c_void,
+        *const f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
+    pub idx_topk:
+        unsafe extern "C" fn(*const f32, *mut i32, c_int, c_int, c_int, c_int, S) -> c_int,
+    pub mqa_attn: unsafe extern "C" fn(
+        *const f32,
+        *const c_void,
+        *const c_void,
+        *const i32,
+        c_int,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
+}
+
+unsafe impl Send for Tkn {}
+unsafe impl Sync for Tkn {}
+
+/// Candidate search paths for `libtalus_kernels_nemochonk.so`.
+pub fn candidate_lib_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(p) = std::env::var("TALUS_KERNELS_LIB") {
+        if !p.is_empty() {
+            out.push(PathBuf::from(p));
+        }
+    }
+    if let Ok(d) = std::env::var("TALUS_KERNELS_PREBUILT") {
+        if !d.is_empty() {
+            out.push(PathBuf::from(d).join(KERNELS_LIB_NEMOCHONK));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join(KERNELS_LIB_NEMOCHONK));
+            // Development layout: rust/target/{release,debug}/talus-cli -> build-nemochonk/
+            if let Some(root) = dir
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+            {
+                out.push(root.join("build-nemochonk").join(KERNELS_LIB_NEMOCHONK));
+            }
+        }
+    }
+    out.push(PathBuf::from("build-nemochonk").join(KERNELS_LIB_NEMOCHONK));
+    out.push(PathBuf::from(KERNELS_LIB_NEMOCHONK));
+    out
+}
+
+fn load_sym<T: Copy>(h: *mut c_void, name: &str) -> Result<T> {
+    let cname = CString::new(name).map_err(|_| kerr(format!("invalid symbol name {name}")))?;
+    // SAFETY: handle was returned by dlopen; caller matches signature to talus_nemochonk_kernels.h.
+    let p = unsafe { dlsym(h, cname.as_ptr()) };
+    if p.is_null() {
+        return Err(kerr(format!("missing symbol {name}: {}", dl_err())));
+    }
+    Ok(unsafe { std::mem::transmute_copy(&p) })
+}
+
+impl Tkn {
+    /// Loads `libtalus_kernels_nemochonk.so` from an explicit path or standard discovery locations.
+    pub fn load(explicit: Option<&Path>) -> Result<(Self, PathBuf)> {
+        let mut paths = Vec::new();
+        if let Some(p) = explicit {
+            paths.push(p.to_path_buf());
+        } else {
+            paths = candidate_lib_paths();
+        }
+        let mut last_err = String::new();
+        for p in paths {
+            let cs = match CString::new(p.to_string_lossy().as_bytes()) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            // SAFETY: dlopen with NUL-terminated path.
+            let h = unsafe { dlopen(cs.as_ptr(), RTLD_NOW) };
+            if h.is_null() {
+                last_err = format!("{}: {}", p.display(), dl_err());
+                continue;
+            }
+            let tkn = Self {
+                abi_version: load_sym(h, "tkn_abi_version")?,
+                blas_create: load_sym(h, "tkn_blas_create")?,
+                blas_destroy: load_sym(h, "tkn_blas_destroy")?,
+                hc_repeat: load_sym(h, "tkn_hc_repeat")?,
+                hc_read_norm: load_sym(h, "tkn_hc_read_norm")?,
+                hc_write: load_sym(h, "tkn_hc_write")?,
+                rms_norm: load_sym(h, "tkn_rms_norm")?,
+                layer_norm: load_sym(h, "tkn_layer_norm")?,
+                relu_clamp_sqr: load_sym(h, "tkn_relu_clamp_sqr")?,
+                add: load_sym(h, "tkn_add")?,
+                concat_norm2: load_sym(h, "tkn_concat_norm2")?,
+                embed: load_sym(h, "tkn_embed")?,
+                argmax_rows: load_sym(h, "tkn_argmax_rows")?,
+                f32_matvec: load_sym(h, "tkn_f32_matvec")?,
+                linear: load_sym(h, "tkn_linear")?,
+                dequant_mxfp4_f32: load_sym(h, "tkn_dequant_mxfp4_f32")?,
+                dequant_mxfp4_f16: load_sym(h, "tkn_dequant_mxfp4_f16")?,
+                mxfp4_ids_matvec: load_sym(h, "tkn_mxfp4_ids_matvec")?,
+                router: load_sym(h, "tkn_router")?,
+                moe_combine: load_sym(h, "tkn_moe_combine")?,
+                gdp_conv_silu: load_sym(h, "tkn_gdp_conv_silu")?,
+                gdp_step: load_sym(h, "tkn_gdp_step")?,
+                gdp_gate_norm: load_sym(h, "tkn_gdp_gate_norm")?,
+                gdp_conv_silu_batch: load_sym(h, "tkn_gdp_conv_silu_batch")?,
+                gdp_step_batch: load_sym(h, "tkn_gdp_step_batch")?,
+                gdp_conv_silu_snaps: load_sym(h, "tkn_gdp_conv_silu_snaps")?,
+                gdp_step_snaps: load_sym(h, "tkn_gdp_step_snaps")?,
+                kv_store_f16: load_sym(h, "tkn_kv_store_f16")?,
+                idx_store_f16: load_sym(h, "tkn_idx_store_f16")?,
+                idx_scores: load_sym(h, "tkn_idx_scores")?,
+                idx_topk: load_sym(h, "tkn_idx_topk")?,
+                mqa_attn: load_sym(h, "tkn_mqa_attn")?,
+            };
+            let v = unsafe { (tkn.abi_version)() };
+            if v != TKN_ABI_VERSION {
+                return Err(kerr(format!(
+                    "{}: ABI version {v} != expected {TKN_ABI_VERSION}",
+                    p.display()
+                )));
+            }
+            return Ok((tkn, p));
+        }
+        Err(kerr(format!(
+            "cannot load {KERNELS_LIB_NEMOCHONK} ({last_err})"
+        )))
+    }
+}
+
+/// RAII device allocation via `hipMalloc` / `hipFree`.
+pub struct DevBuf {
+    ptr: *mut c_void,
+    bytes: usize,
+}
+
+unsafe impl Send for DevBuf {}
+unsafe impl Sync for DevBuf {}
+
+impl DevBuf {
+    pub fn empty() -> Self {
+        Self {
+            ptr: ptr::null_mut(),
+            bytes: 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ptr.is_null() || self.bytes == 0
+    }
+
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let mut p: *mut c_void = ptr::null_mut();
+        let sz = bytes.max(1);
+        // SAFETY: hipMalloc allocates device memory.
+        ckh(unsafe { hip_sys::hipMalloc(&mut p, sz) }, "hipMalloc")?;
+        Ok(Self { ptr: p, bytes })
+    }
+
+    pub fn alloc_zeroed(bytes: usize) -> Result<Self> {
+        let buf = Self::alloc(bytes)?;
+        if bytes > 0 {
+            ckh(
+                unsafe { hip_sys::hipMemset(buf.ptr, 0, bytes) },
+                "hipMemset",
+            )?;
+        }
+        Ok(buf)
+    }
+
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ptr
+    }
+
+    pub fn as_mut_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    pub fn as_f32(&self) -> *const f32 {
+        self.ptr as *const f32
+    }
+
+    pub fn as_mut_f32(&self) -> *mut f32 {
+        self.ptr as *mut f32
+    }
+
+    pub fn as_i32(&self) -> *const i32 {
+        self.ptr as *const i32
+    }
+
+    pub fn as_mut_i32(&self) -> *mut i32 {
+        self.ptr as *mut i32
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for DevBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: pointer was returned by hipMalloc.
+            unsafe {
+                let _ = hip_sys::hipFree(self.ptr);
+            }
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_paths_include_build_nemochonk() {
+        let paths = candidate_lib_paths();
+        assert!(paths
+            .iter()
+            .any(|p| p.ends_with("build-nemochonk/libtalus_kernels_nemochonk.so")));
+    }
+}
