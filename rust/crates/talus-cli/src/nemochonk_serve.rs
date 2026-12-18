@@ -509,9 +509,10 @@ fn emit_mem_only(eng: &NemochonkEngine, out: &mut (impl Write + ?Sized)) {
     let mf = probe_mem_figures();
     emit!(
         out,
-        "MEM weights={} mtp={} conv_cache=0 fp_mib={} file_bytes={} gtt_mib={} anon_mib={}",
+        "MEM weights={} mtp={} conv_cache={} fp_mib={} file_bytes={} gtt_mib={} anon_mib={}",
         eng.weights_bytes(),
         eng.mtp_bytes(),
+        eng.conv_cache_bytes(),
         mf.fp_mib,
         mf.file_kib.saturating_mul(1024),
         mf.gtt_kib >> 10,
@@ -2207,7 +2208,50 @@ fn serve_batched(
                 }
             }
             "BYIELD" => {}
+            "PIN" => {
+                let n = eng.pin_session(solo_session);
+                emit!(out, "PINNED {n}");
+            }
+            "UNPIN" => {
+                eng.unpin_all();
+                emit!(out, "UNPINNED");
+            }
+            "SAVE" => {
+                let path_s = trimmed.strip_prefix("SAVE").unwrap_or("").trim();
+                if path_s.is_empty() {
+                    emit!(out, "ERR SAVE: missing path");
+                } else {
+                    let t0 = Instant::now();
+                    match eng.save_session_to_file(solo_session, Path::new(path_s)) {
+                        Ok((n_tok, bytes)) => {
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            emit!(out, "SAVED {n_tok} {bytes} {ms:.1}");
+                        }
+                        Err(e) => emit!(out, "ERR SAVE: {e}"),
+                    }
+                }
+            }
+            "RESTORE" => {
+                let path_s = trimmed.strip_prefix("RESTORE").unwrap_or("").trim();
+                if path_s.is_empty() {
+                    emit!(out, "ERR RESTORE: missing path");
+                } else {
+                    let t0 = Instant::now();
+                    match eng.restore_session_from_file(solo_session, Path::new(path_s)) {
+                        Ok((n_tok, bytes)) => {
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            emit_mem_report(eng, n_slots, solo_session, &mut out);
+                            let _ = eng.take_mem_dirty();
+                            last_pool_n = eng.total_pos();
+                            last_pool_t = Instant::now();
+                            emit!(out, "RESTORED {n_tok} {bytes} {ms:.1}");
+                        }
+                        Err(e) => emit!(out, "ERR RESTORE: {e}"),
+                    }
+                }
+            }
             "CLEAR" | "RESET" => {
+                let cleared_toks = eng.total_pos();
                 for s in 0..n_slots {
                     if let Some(rt) = slots[s].take() {
                         let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
@@ -2229,11 +2273,13 @@ fn serve_batched(
                     }
                 }
                 let _ = eng.reset_session(solo_session);
+                eng.unpin_all();
+                let _ = eng.clear_conv_cache();
                 emit_mem_report(eng, n_slots, solo_session, &mut out);
                 let _ = eng.take_mem_dirty();
                 last_pool_n = eng.total_pos();
                 last_pool_t = Instant::now();
-                emit!(out, "CLEAR");
+                emit!(out, "CLEARED {cleared_toks}");
             }
             "BPREFILL" => {
                 let Some(slot_str) = parts.next() else {

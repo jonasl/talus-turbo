@@ -437,12 +437,36 @@ struct GdpSnapshot {
     pending_h: Option<Vec<u8>>,
 }
 
+/// Complete parked conversation image (GDP states + MQA K/V/idx + optional MTP K/V/idx + pending_h)
+/// stored in host RAM for instant LRU resume or atomic disk `SAVE`/`RESTORE`.
+struct ParkedConversation {
+    tokens: Vec<i32>,
+    img_keys: Vec<String>,
+    gdp_payload: Vec<u8>,
+    mqa_kv: Vec<u8>,
+    mtp_kv: Option<Vec<u8>>,
+    pending_h: Option<Vec<u8>>,
+    pinned: bool,
+    last_used: u64,
+}
+
+impl ParkedConversation {
+    fn bytes(&self) -> usize {
+        self.tokens.len() * 4
+            + self.gdp_payload.len()
+            + self.mqa_kv.len()
+            + self.mtp_kv.as_ref().map_or(0, Vec::len)
+            + self.pending_h.as_ref().map_or(0, Vec::len)
+    }
+}
+
 struct SessionState {
     pos: usize,
     cap_rows: usize,
     cap_limit: usize,
     initial_rows: usize,
     lazy: bool,
+    pinned: bool,
     gdp: Vec<GdpLayerState>,
     mqa: Vec<MqaLayerState>,
     /// Per-session 1-layer MTP KV cache + pending trunk hidden state (present when MTP is loaded).
@@ -694,6 +718,11 @@ pub struct NemochonkEngine {
 
     // Optional XDNA2 NPU prefill accelerator (shexp + GDP wg overlap)
     npu: Option<NpuPrefillState>,
+
+    // Parked LRU conversation cache in host RAM (default 1024 MiB, TALUS_CONV_CACHE_MIB)
+    conv_cache: Vec<ParkedConversation>,
+    conv_cache_budget_bytes: usize,
+    conv_cache_clock: u64,
 }
 
 unsafe impl Send for NemochonkEngine {}
@@ -883,6 +912,7 @@ impl NemochonkEngine {
                     cap_limit,
                     initial_rows,
                     lazy: true,
+                    pinned: false,
                     gdp: Vec::new(),
                     mqa: Vec::new(),
                     mtp_kv: None,
@@ -911,6 +941,7 @@ impl NemochonkEngine {
                     cap_limit,
                     initial_rows,
                     lazy: false,
+                    pinned: false,
                     gdp,
                     mqa,
                     mtp_kv,
@@ -1204,6 +1235,13 @@ impl NemochonkEngine {
             vision_cursor: 0,
             mtp_vision_cursor: 0,
             npu,
+            conv_cache: Vec::new(),
+            conv_cache_budget_bytes: std::env::var("TALUS_CONV_CACHE_MIB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1024)
+                .saturating_mul(1024 * 1024),
+            conv_cache_clock: 0,
         })
     }
 
@@ -1537,6 +1575,37 @@ impl NemochonkEngine {
         self.sessions.iter().map(|s| s.pos).sum()
     }
 
+    pub fn conv_cache_bytes(&self) -> usize {
+        self.conv_cache.iter().map(ParkedConversation::bytes).sum()
+    }
+
+    pub fn pin_session(&mut self, session: usize) -> usize {
+        if let Some(sess) = self.sessions.get_mut(session) {
+            sess.pinned = true;
+            sess.pos
+        } else {
+            0
+        }
+    }
+
+    pub fn unpin_all(&mut self) {
+        for sess in &mut self.sessions {
+            sess.pinned = false;
+        }
+        for p in &mut self.conv_cache {
+            p.pinned = false;
+        }
+    }
+
+    pub fn clear_conv_cache(&mut self) -> usize {
+        let n = self.conv_cache.len();
+        self.conv_cache.clear();
+        if n > 0 {
+            self.mem_dirty = true;
+        }
+        n
+    }
+
     pub fn take_mem_dirty(&mut self) -> bool {
         let d = self.mem_dirty;
         self.mem_dirty = false;
@@ -1660,6 +1729,9 @@ impl NemochonkEngine {
     }
 
     pub fn free_session(&mut self, session: usize) -> bool {
+        if self.sessions[session].pinned {
+            return false;
+        }
         self.invalidate_session_graphs(session);
         let sess = &mut self.sessions[session];
         if sess.lazy {
@@ -2075,6 +2147,44 @@ impl NemochonkEngine {
             }
         }
 
+        // 3. Parked host-RAM LRU conversation cache search (if no live session matched better).
+        let mut best_parked: Option<(usize, usize)> = None; // (park_idx, reuse_len)
+        for (p_idx, p) in self.conv_cache.iter().enumerate() {
+            let n = p.tokens.len();
+            if n == 0 || n > prompt.len() {
+                continue;
+            }
+            if n == prompt.len() && p.pending_h.is_none() {
+                continue;
+            }
+            if prompt[..n] == p.tokens[..] && imgs_match(n, &p.img_keys) {
+                if best_parked.is_none_or(|(_, b_len)| n > b_len) {
+                    best_parked = Some((p_idx, n));
+                }
+            }
+        }
+        let best_live_len = best.map_or(0, |(_, _, n)| n);
+        if let Some((_p_idx, p_len)) = best_parked {
+            if p_len > best_live_len {
+                // Park outgoing live session first if worthwhile so we don't lose its conversation
+                let _ = self.park_session_if_worthwhile(session);
+                // Re-find `p_idx` or take the parked item cleanly (park may have evicted unpinned entries)
+                if let Some(pos_idx) = self
+                    .conv_cache
+                    .iter()
+                    .position(|p| p.tokens.len() == p_len && prompt[..p_len] == p.tokens[..])
+                {
+                    self.conv_cache_clock = self.conv_cache_clock.wrapping_add(1);
+                    self.conv_cache[pos_idx].last_used = self.conv_cache_clock;
+                    let parked = self.conv_cache.remove(pos_idx);
+                    self.restore_parked_into_session(session, &parked, img_keys)?;
+                    self.conv_cache.push(parked);
+                    self.mem_dirty = true;
+                    return Ok(p_len);
+                }
+            }
+        }
+
         if let Some((src_session, idx, reuse)) = best {
             if src_session != session {
                 // Ensure dst KV has room for `reuse` rows and D2D-copy MQA + MTP KV rows 0..reuse!
@@ -2244,9 +2354,485 @@ impl NemochonkEngine {
             return Ok(reuse);
         }
 
+        // Park outgoing session before resetting so another conversation can resume it later from RAM!
+        let _ = self.park_session_if_worthwhile(session);
         self.reset_session(session)?;
         self.sessions[session].live_img_keys = img_keys.to_vec();
         Ok(0)
+    }
+
+    /// Captures a complete host-RAM `ParkedConversation` image of `session` (GDP + MQA KV + MTP KV + pending_h).
+    fn capture_parked_session(&self, session: usize) -> Result<Option<ParkedConversation>> {
+        let sess = &self.sessions[session];
+        if sess.lazy || sess.pos == 0 || sess.live_tokens.len() != sess.pos {
+            return Ok(None);
+        }
+        if sess.live_tokens.last() == Some(&IMG_TOK) {
+            return Ok(None);
+        }
+        let pos = sess.pos;
+        let hp = &self.weights.hp;
+        let kv_bytes = pos * hp.head_dim * 2;
+        let idx_bytes = pos * hp.idx_dim * 2;
+
+        let gdp_total: usize = sess
+            .gdp
+            .iter()
+            .map(|g| g.conv_state.bytes() + g.ssm_state.bytes())
+            .sum();
+        let mut gdp_payload = vec![0u8; gdp_total];
+        let mut off = 0usize;
+        for g in &sess.gdp {
+            let cb = g.conv_state.bytes();
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        gdp_payload[off..off + cb].as_mut_ptr() as *mut c_void,
+                        g.conv_state.as_ptr(),
+                        cb,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                        self.stream,
+                    )
+                },
+                "park conv D2H",
+            )?;
+            off += cb;
+            let sb = g.ssm_state.bytes();
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        gdp_payload[off..off + sb].as_mut_ptr() as *mut c_void,
+                        g.ssm_state.as_ptr(),
+                        sb,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                        self.stream,
+                    )
+                },
+                "park ssm D2H",
+            )?;
+            off += sb;
+        }
+
+        let per_mqa = kv_bytes * 2 + idx_bytes;
+        let mut mqa_kv = vec![0u8; self.n_mqa * per_mqa];
+        let mut moff = 0usize;
+        for m in &sess.mqa {
+            for (ptr, len) in [
+                (m.k_cache.as_ptr(), kv_bytes),
+                (m.v_cache.as_ptr(), kv_bytes),
+                (m.k_idx_cache.as_ptr(), idx_bytes),
+            ] {
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            mqa_kv[moff..moff + len].as_mut_ptr() as *mut c_void,
+                            ptr,
+                            len,
+                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                            self.stream,
+                        )
+                    },
+                    "park mqa D2H",
+                )?;
+                moff += len;
+            }
+        }
+
+        let mtp_kv = if let Some(ref m) = sess.mtp_kv {
+            let mut buf = vec![0u8; per_mqa];
+            let mut boff = 0usize;
+            for (ptr, len) in [
+                (m.k_cache.as_ptr(), kv_bytes),
+                (m.v_cache.as_ptr(), kv_bytes),
+                (m.k_idx_cache.as_ptr(), idx_bytes),
+            ] {
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            buf[boff..boff + len].as_mut_ptr() as *mut c_void,
+                            ptr,
+                            len,
+                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                            self.stream,
+                        )
+                    },
+                    "park mtp D2H",
+                )?;
+                boff += len;
+            }
+            Some(buf)
+        } else {
+            None
+        };
+
+        let pending_h = if !sess.mtp_pending_h.is_empty() {
+            let pb = sess.mtp_pending_h.bytes();
+            let mut buf = vec![0u8; pb];
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        buf.as_mut_ptr() as *mut c_void,
+                        sess.mtp_pending_h.as_ptr(),
+                        pb,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                        self.stream,
+                    )
+                },
+                "park pending_h D2H",
+            )?;
+            Some(buf)
+        } else {
+            None
+        };
+
+        ckh(
+            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+            "park sync",
+        )?;
+
+        let n_imgs = count_img_spans(&sess.live_tokens);
+        Ok(Some(ParkedConversation {
+            tokens: sess.live_tokens.clone(),
+            img_keys: sess.live_img_keys.iter().take(n_imgs).cloned().collect(),
+            gdp_payload,
+            mqa_kv,
+            mtp_kv,
+            pending_h,
+            pinned: sess.pinned,
+            last_used: self.conv_cache_clock,
+        }))
+    }
+
+    fn restore_parked_into_session(
+        &mut self,
+        session: usize,
+        parked: &ParkedConversation,
+        next_img_keys: &[String],
+    ) -> Result<()> {
+        let pos = parked.tokens.len();
+        self.ensure_session(session)?;
+        self.ensure_kv_capacity(session, pos)?;
+        let hp = &self.weights.hp;
+        let kv_bytes = pos * hp.head_dim * 2;
+        let idx_bytes = pos * hp.idx_dim * 2;
+
+        let mut off = 0usize;
+        for l in 0..self.n_gdp {
+            let cb = self.sessions[session].gdp[l].conv_state.bytes();
+            let sb = self.sessions[session].gdp[l].ssm_state.bytes();
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        self.sessions[session].gdp[l].conv_state.as_mut_ptr(),
+                        parked.gdp_payload[off..off + cb].as_ptr() as *const c_void,
+                        cb,
+                        hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                        self.stream,
+                    )
+                },
+                "unpark conv H2D",
+            )?;
+            off += cb;
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        self.sessions[session].gdp[l].ssm_state.as_mut_ptr(),
+                        parked.gdp_payload[off..off + sb].as_ptr() as *const c_void,
+                        sb,
+                        hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                        self.stream,
+                    )
+                },
+                "unpark ssm H2D",
+            )?;
+            off += sb;
+        }
+
+        let mut moff = 0usize;
+        for l in 0..self.n_mqa {
+            for (dst, len) in [
+                (self.sessions[session].mqa[l].k_cache.as_mut_ptr(), kv_bytes),
+                (self.sessions[session].mqa[l].v_cache.as_mut_ptr(), kv_bytes),
+                (
+                    self.sessions[session].mqa[l].k_idx_cache.as_mut_ptr(),
+                    idx_bytes,
+                ),
+            ] {
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            dst,
+                            parked.mqa_kv[moff..moff + len].as_ptr() as *const c_void,
+                            len,
+                            hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                            self.stream,
+                        )
+                    },
+                    "unpark mqa H2D",
+                )?;
+                moff += len;
+            }
+        }
+
+        if let (Some(ref dst_m), Some(ref buf)) = (&self.sessions[session].mtp_kv, &parked.mtp_kv) {
+            let mut boff = 0usize;
+            for (dst, len) in [
+                (dst_m.k_cache.as_mut_ptr(), kv_bytes),
+                (dst_m.v_cache.as_mut_ptr(), kv_bytes),
+                (dst_m.k_idx_cache.as_mut_ptr(), idx_bytes),
+            ] {
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            dst,
+                            buf[boff..boff + len].as_ptr() as *const c_void,
+                            len,
+                            hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                            self.stream,
+                        )
+                    },
+                    "unpark mtp H2D",
+                )?;
+                boff += len;
+            }
+        }
+        if let Some(ref ph) = parked.pending_h {
+            if !self.sessions[session].mtp_pending_h.is_empty() {
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            self.sessions[session].mtp_pending_h.as_mut_ptr(),
+                            ph.as_ptr() as *const c_void,
+                            ph.len(),
+                            hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                            self.stream,
+                        )
+                    },
+                    "unpark pending_h H2D",
+                )?;
+            }
+        }
+        ckh(
+            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+            "unpark sync",
+        )?;
+
+        let sess = &mut self.sessions[session];
+        sess.pos = pos;
+        sess.live_tokens.clear();
+        sess.live_tokens.extend_from_slice(&parked.tokens);
+        sess.live_img_keys = if next_img_keys.is_empty() {
+            parked.img_keys.clone()
+        } else {
+            next_img_keys.to_vec()
+        };
+        sess.snapshots.clear();
+        Ok(())
+    }
+
+    fn park_session_if_worthwhile(&mut self, session: usize) -> Result<()> {
+        if self.conv_cache_budget_bytes == 0 || self.sessions[session].pos < 256 {
+            return Ok(());
+        }
+        let Some(mut parked) = self.capture_parked_session(session)? else {
+            return Ok(());
+        };
+        let incoming = parked.bytes();
+        if incoming > self.conv_cache_budget_bytes {
+            return Ok(());
+        }
+        self.conv_cache_clock = self.conv_cache_clock.wrapping_add(1);
+        parked.last_used = self.conv_cache_clock;
+        // Replace duplicate or superseded prefix
+        self.conv_cache
+            .retain(|p| !(p.tokens == parked.tokens && p.img_keys == parked.img_keys));
+        while self.conv_cache_bytes().saturating_add(incoming) > self.conv_cache_budget_bytes {
+            let victim = self
+                .conv_cache
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !p.pinned)
+                .min_by_key(|(_, p)| p.last_used)
+                .map(|(i, _)| i);
+            match victim {
+                Some(i) => {
+                    self.conv_cache.remove(i);
+                }
+                None => return Ok(()),
+            }
+        }
+        self.conv_cache.push(parked);
+        self.mem_dirty = true;
+        Ok(())
+    }
+
+    /// Atomically saves `session`'s full GDP + MQA/MTP KV state to `path`, returning `(n_tokens, bytes)`.
+    pub fn save_session_to_file(&self, session: usize, path: &Path) -> Result<(usize, usize)> {
+        use std::io::Write;
+        const MAGIC: &[u8; 8] = b"NCHK0001";
+        let Some(parked) = self.capture_parked_session(session)? else {
+            return Err(CoreError::InvalidArgument {
+                reason: "session is empty (nothing to SAVE)".into(),
+            });
+        };
+        let hp = &self.weights.hp;
+        let tmp_path = path.with_extension("nchk.tmp");
+        let mut f = std::fs::File::create(&tmp_path).map_err(|e| CoreError::InvalidArgument {
+            reason: format!("SAVE create {}: {e}", tmp_path.display()),
+        })?;
+        let mut written = 0usize;
+        let mut put = |bytes: &[u8]| -> Result<()> {
+            f.write_all(bytes).map_err(|e| CoreError::InvalidArgument {
+                reason: format!("SAVE write {}: {e}", tmp_path.display()),
+            })?;
+            written += bytes.len();
+            Ok(())
+        };
+        put(MAGIC)?;
+        for v in [
+            hp.n_layer as u64,
+            self.n_gdp as u64,
+            self.n_mqa as u64,
+            hp.head_dim as u64,
+            hp.idx_dim as u64,
+            hp.n_embd as u64,
+            u64::from(self.mtp.is_some()),
+        ] {
+            put(&v.to_le_bytes())?;
+        }
+        put(&(parked.tokens.len() as u64).to_le_bytes())?;
+        for &tok in &parked.tokens {
+            put(&tok.to_le_bytes())?;
+        }
+        put(&(parked.img_keys.len() as u64).to_le_bytes())?;
+        for k in &parked.img_keys {
+            let kb = k.as_bytes();
+            put(&(kb.len() as u64).to_le_bytes())?;
+            put(kb)?;
+        }
+        put(&(parked.gdp_payload.len() as u64).to_le_bytes())?;
+        put(&parked.gdp_payload)?;
+        put(&(parked.mqa_kv.len() as u64).to_le_bytes())?;
+        put(&parked.mqa_kv)?;
+        let mtp_slice = parked.mtp_kv.as_deref().unwrap_or(&[]);
+        put(&(mtp_slice.len() as u64).to_le_bytes())?;
+        put(mtp_slice)?;
+        let ph_slice = parked.pending_h.as_deref().unwrap_or(&[]);
+        put(&(ph_slice.len() as u64).to_le_bytes())?;
+        put(ph_slice)?;
+        drop(f);
+        std::fs::rename(&tmp_path, path).map_err(|e| CoreError::InvalidArgument {
+            reason: format!("SAVE rename {}: {e}", path.display()),
+        })?;
+        Ok((parked.tokens.len(), written))
+    }
+
+    /// Restores a saved `NCHK0001` session file from `path` into `session`, returning `(n_tokens, bytes)`.
+    pub fn restore_session_from_file(
+        &mut self,
+        session: usize,
+        path: &Path,
+    ) -> Result<(usize, usize)> {
+        use std::io::Read;
+        const MAGIC: &[u8; 8] = b"NCHK0001";
+        let mut f = std::fs::File::open(path).map_err(|e| CoreError::InvalidArgument {
+            reason: format!("RESTORE open {}: {e}", path.display()),
+        })?;
+        let mut raw = Vec::new();
+        f.read_to_end(&mut raw)
+            .map_err(|e| CoreError::InvalidArgument {
+                reason: format!("RESTORE read {}: {e}", path.display()),
+            })?;
+        let total_bytes = raw.len();
+        let mut cur = 0usize;
+        let take = |cur: &mut usize, n: usize| -> Result<&[u8]> {
+            if *cur + n > raw.len() {
+                return Err(CoreError::InvalidArgument {
+                    reason: "RESTORE truncated session file".into(),
+                });
+            }
+            let s = &raw[*cur..*cur + n];
+            *cur += n;
+            Ok(s)
+        };
+        let take_u64 = |cur: &mut usize| -> Result<u64> {
+            let b = take(cur, 8)?;
+            Ok(u64::from_le_bytes(b.try_into().unwrap()))
+        };
+        if take(&mut cur, 8)? != MAGIC {
+            return Err(CoreError::InvalidArgument {
+                reason: "RESTORE bad session magic".into(),
+            });
+        }
+        let hp = &self.weights.hp;
+        let hdr = [
+            take_u64(&mut cur)?,
+            take_u64(&mut cur)?,
+            take_u64(&mut cur)?,
+            take_u64(&mut cur)?,
+            take_u64(&mut cur)?,
+            take_u64(&mut cur)?,
+            take_u64(&mut cur)?,
+        ];
+        if hdr[0] != hp.n_layer as u64
+            || hdr[1] != self.n_gdp as u64
+            || hdr[2] != self.n_mqa as u64
+            || hdr[3] != hp.head_dim as u64
+            || hdr[4] != hp.idx_dim as u64
+            || hdr[5] != hp.n_embd as u64
+        {
+            return Err(CoreError::InvalidArgument {
+                reason: "RESTORE geometry mismatch".into(),
+            });
+        }
+        let n_tokens = take_u64(&mut cur)? as usize;
+        if n_tokens == 0 || n_tokens > self.sessions[session].cap_limit {
+            return Err(CoreError::InvalidArgument {
+                reason: format!("RESTORE invalid token count {n_tokens}"),
+            });
+        }
+        let mut tokens = Vec::with_capacity(n_tokens);
+        for _ in 0..n_tokens {
+            let b = take(&mut cur, 4)?;
+            tokens.push(i32::from_le_bytes(b.try_into().unwrap()));
+        }
+        let n_imgs = take_u64(&mut cur)? as usize;
+        let mut img_keys = Vec::with_capacity(n_imgs);
+        for _ in 0..n_imgs {
+            let len = take_u64(&mut cur)? as usize;
+            let kb = take(&mut cur, len)?;
+            img_keys.push(String::from_utf8_lossy(kb).into_owned());
+        }
+        let gdp_len = take_u64(&mut cur)? as usize;
+        let gdp_payload = take(&mut cur, gdp_len)?.to_vec();
+        let mqa_len = take_u64(&mut cur)? as usize;
+        let mqa_kv = take(&mut cur, mqa_len)?.to_vec();
+        let mtp_len = take_u64(&mut cur)? as usize;
+        let mtp_kv = if mtp_len > 0 {
+            Some(take(&mut cur, mtp_len)?.to_vec())
+        } else {
+            None
+        };
+        let ph_len = take_u64(&mut cur)? as usize;
+        let pending_h = if ph_len > 0 {
+            Some(take(&mut cur, ph_len)?.to_vec())
+        } else {
+            None
+        };
+
+        let parked = ParkedConversation {
+            tokens,
+            img_keys,
+            gdp_payload,
+            mqa_kv,
+            mtp_kv,
+            pending_h,
+            pinned: false,
+            last_used: 0,
+        };
+        self.restore_parked_into_session(session, &parked, &[])?;
+        self.mem_dirty = true;
+        Ok((n_tokens, total_bytes))
     }
 
     #[inline]
