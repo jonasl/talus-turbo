@@ -1299,6 +1299,41 @@ int main() {
         hipEvent_t e0, e1;
         CHECK_HIP(hipEventCreate(&e0));
         CHECK_HIP(hipEventCreate(&e1));
+        // Cold-DRAM Q8_0 & Q4_0 decode/verify bandwidth (n_out=131072, n_in=3072 -> 428 MiB Q8_0 / 226 MiB Q4_0)
+        {
+            const int n_in = 3072, n_out = 131072;
+            const size_t n_blks = size_t(n_out) * (n_in / 32);
+            DevVec<uint8_t> dw_q8(n_blks * 34), dw_q4(n_blks * 18);
+            CHECK_HIP(hipMemset(dw_q8.ptr, 0x22, dw_q8.n));
+            CHECK_HIP(hipMemset(dw_q4.ptr, 0x22, dw_q4.n));
+            DevVec<uint8_t> dx_q8(16 * (n_in / 32) * 36);
+            DevVec<float> dy(size_t(16) * n_out);
+            CHECK_HIP(hipMemset(dx_q8.ptr, 0x11, dx_q8.n));
+            for (int Tb : {1, 4, 8, 16}) {
+                for (int i = 0; i < 2; ++i)
+                    CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q8_0, dw_q8.ptr, n_out, dx_q8.ptr, dy.ptr, n_in, n_out, Tb, stream));
+                CHECK_HIP(hipEventRecord(e0, stream));
+                for (int i = 0; i < 6; ++i)
+                    CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q8_0, dw_q8.ptr, n_out, dx_q8.ptr, dy.ptr, n_in, n_out, Tb, stream));
+                CHECK_HIP(hipEventRecord(e1, stream));
+                CHECK_HIP(hipEventSynchronize(e1));
+                float ms8 = 0.0f;
+                CHECK_HIP(hipEventElapsedTime(&ms8, e0, e1));
+                ms8 /= 6.0f;
+                for (int i = 0; i < 2; ++i)
+                    CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q4_0, dw_q4.ptr, n_out, dx_q8.ptr, dy.ptr, n_in, n_out, Tb, stream));
+                CHECK_HIP(hipEventRecord(e0, stream));
+                for (int i = 0; i < 6; ++i)
+                    CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q4_0, dw_q4.ptr, n_out, dx_q8.ptr, dy.ptr, n_in, n_out, Tb, stream));
+                CHECK_HIP(hipEventRecord(e1, stream));
+                CHECK_HIP(hipEventSynchronize(e1));
+                float ms4 = 0.0f;
+                CHECK_HIP(hipEventElapsedTime(&ms4, e0, e1));
+                ms4 /= 6.0f;
+                std::printf("[BENCH] linear_q8 cold (T=%d, 131Kx3072): Q8_0=%.3f ms (%.1f GB/s) Q4_0=%.3f ms (%.1f GB/s)\n",
+                            Tb, ms8, double(dw_q8.n) / (ms8 * 1e6), ms4, double(dw_q4.n) / (ms4 * 1e6));
+            }
+        }
         for (int Tb : {1024, 2048}) {
             const int H = 24, DK = 128, DV = 64, R = 3;
             DevVec<float> dq(size_t(Tb) * H * DK), dk(size_t(Tb) * R * H * DK), dv(size_t(Tb) * R * H * DV);
@@ -1333,7 +1368,7 @@ int main() {
             DevVec<uint8_t> d_dn(size_t(n_exp) * dn_exp_bytes);
             CHECK_HIP(hipMemset(d_up.ptr, 0x33, d_up.n));
             CHECK_HIP(hipMemset(d_dn.ptr, 0x33, d_dn.n));
-            for (int Tb : {1024, 2048}) {
+            for (int Tb : {1, 4, 1024, 2048}) {
                 std::vector<int32_t> h_ids(size_t(Tb) * k);
                 std::uniform_int_distribution<int32_t> edist(0, n_exp - 1);
                 for (auto& v : h_ids) v = edist(rng);
@@ -1343,27 +1378,28 @@ int main() {
                 DevVec<uint8_t> dmid_q8(size_t(Tb) * k * (d_ff / 32) * 36);
                 DevVec<float> dy(size_t(Tb) * k * d_lat);
                 CHECK_HIP(hipMemset(dx_q8.ptr, 0, dx_q8.n));
+                const int reps = (Tb <= 16) ? 20 : 4;
                 for (int i = 0; i < 2; ++i) {
                     CHECK_TKN(tkn_mxfp4_up_relu2_q8(d_up.ptr, up_exp_bytes, d_ids.ptr, Tb, k, dx_q8.ptr, 0, dmid_q8.ptr, d_lat, d_ff, 16.0f, stream));
                     CHECK_TKN(tkn_mxfp4_ids_matvec_q8(d_dn.ptr, dn_exp_bytes, d_ids.ptr, Tb, k, dmid_q8.ptr, 1, dy.ptr, d_ff, d_lat, stream));
                 }
                 CHECK_HIP(hipEventRecord(e0, stream));
-                for (int i = 0; i < 4; ++i)
+                for (int i = 0; i < reps; ++i)
                     CHECK_TKN(tkn_mxfp4_up_relu2_q8(d_up.ptr, up_exp_bytes, d_ids.ptr, Tb, k, dx_q8.ptr, 0, dmid_q8.ptr, d_lat, d_ff, 16.0f, stream));
                 CHECK_HIP(hipEventRecord(e1, stream));
                 CHECK_HIP(hipEventSynchronize(e1));
                 float ms_up = 0.0f;
                 CHECK_HIP(hipEventElapsedTime(&ms_up, e0, e1));
                 CHECK_HIP(hipEventRecord(e0, stream));
-                for (int i = 0; i < 4; ++i)
+                for (int i = 0; i < reps; ++i)
                     CHECK_TKN(tkn_mxfp4_ids_matvec_q8(d_dn.ptr, dn_exp_bytes, d_ids.ptr, Tb, k, dmid_q8.ptr, 1, dy.ptr, d_ff, d_lat, stream));
                 CHECK_HIP(hipEventRecord(e1, stream));
                 CHECK_HIP(hipEventSynchronize(e1));
                 float ms_dn = 0.0f;
                 CHECK_HIP(hipEventElapsedTime(&ms_dn, e0, e1));
-                const float tot = (ms_up + ms_dn) / 4.0f;
-                std::printf("[BENCH] mxfp4 512x10 (T=%d): up=%.2f ms dn=%.2f ms tot=%.2f ms/L (28L=%.1f ms, %.1f ms/1K)\n",
-                            Tb, ms_up / 4.0f, ms_dn / 4.0f, tot, tot * 28.0f, tot * 28.0f * (1024.0f / Tb));
+                const float tot = (ms_up + ms_dn) / float(reps);
+                std::printf("[BENCH] mxfp4 512x10 (T=%d): up=%.3f ms dn=%.3f ms tot=%.3f ms/L (28L=%.1f ms)\n",
+                            Tb, ms_up / float(reps), ms_dn / float(reps), tot, tot * 28.0f);
             }
         }
         CHECK_HIP(hipEventDestroy(e0));

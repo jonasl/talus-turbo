@@ -1485,10 +1485,19 @@ __global__ void k_f16_matvec_t(const __half* __restrict__ W, const float* __rest
     int _t0 = 0;                                                                \
     while (_t0 < (T)) {                                                         \
         const int _rem = (T) - _t0;                                             \
-        if (_rem >= 8) {                                                        \
+        if (_rem >= 16) {                                                       \
+            KERNEL<16><<<_blocks, 128, 0, (STREAM)>>>((W), (X), (Y), (NIN), (NOUT), _t0, (T)); \
+            _t0 += 16;                                                          \
+        } else if (_rem >= 9) {                                                 \
+            KERNEL<16><<<_blocks, 128, 0, (STREAM)>>>((W), (X), (Y), (NIN), (NOUT), _t0, (T)); \
+            _t0 = (T);                                                          \
+        } else if (_rem >= 8) {                                                 \
             KERNEL<8><<<_blocks, 128, 0, (STREAM)>>>((W), (X), (Y), (NIN), (NOUT), _t0, (T)); \
             _t0 += 8;                                                           \
-        } else if (_rem >= 4) {                                                 \
+        } else if (_rem >= 5) {                                                 \
+            KERNEL<8><<<_blocks, 128, 0, (STREAM)>>>((W), (X), (Y), (NIN), (NOUT), _t0, (T)); \
+            _t0 = (T);                                                          \
+        } else if (_rem == 4) {                                                 \
             KERNEL<4><<<_blocks, 128, 0, (STREAM)>>>((W), (X), (Y), (NIN), (NOUT), _t0, (T)); \
             _t0 += 4;                                                           \
         } else if (_rem == 3) {                                                 \
@@ -2244,7 +2253,7 @@ int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, f
                 }
             }
         }
-        if (T >= 8 && n_out >= 64) {
+        if (T >= 32 && n_out >= 64) {
             const dim3 grid((n_out + 63) / 64, (T + 15) / 16, 1);
             k_q8_0_q8_1_wmma<<<grid, 128, 0, S(stream)>>>(
                 static_cast<const block_q8_0*>(W), xq, y, n_in, n_out, T);

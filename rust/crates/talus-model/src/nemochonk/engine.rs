@@ -1396,10 +1396,12 @@ impl NemochonkEngine {
             for w in 2..=MAX_VERIFY_ROWS {
                 self.launch_or_capture_batch_graph(&[0], &[&dummy[..w]], &[0], 1)?;
             }
-            // Also pre-capture B=1 MTP single-step draft graphs (both prob-gated and argmax-only)
+            // Also pre-capture B=1 MTP single-step ping-pong draft graphs (even & odd steps, prob & argmax)
             let draft_vocab = self.mtp_draft_vocab_len();
-            self.launch_or_capture_mtp_step_graph(&[0], &[1], &[0], draft_vocab, true)?;
-            self.launch_or_capture_mtp_step_graph(&[0], &[1], &[0], draft_vocab, false)?;
+            self.launch_or_capture_mtp_step_graph(&[0], &[1], &[0], draft_vocab, true, false)?;
+            self.launch_or_capture_mtp_step_graph(&[0], &[1], &[0], draft_vocab, false, false)?;
+            self.launch_or_capture_mtp_step_graph(&[0], &[1], &[0], draft_vocab, true, true)?;
+            self.launch_or_capture_mtp_step_graph(&[0], &[1], &[0], draft_vocab, false, true)?;
         } else {
             self.launch_or_capture_batch_graph(&[0], &[&dummy[..1]], &[0], 0)?;
         }
@@ -3626,6 +3628,7 @@ impl NemochonkEngine {
             tokens_opt,
             mtp_vcur,
             h_in_ptr,
+            self.mtp_h_out.as_mut_f32(),
             compute_logits,
             None,
             0,
@@ -3633,8 +3636,9 @@ impl NemochonkEngine {
     }
 
     /// Runs the 1-layer MTP block on a packed set of `(session_idx, mtp_pos0, len)` segments
-    /// (total `T = sum(len)` rows), reading `tokens[0..T]` (already in `self.tok_d`) and `h_in_ptr` (`[T][n_embd]`).
-    /// When `pos_d_base` is `Some(p)`, uses graph-capturable `*_posd` KV/attention kernels with `p.add(seg_idx)`.
+    /// (total `T = sum(len)` rows), reading `tokens[0..T]` (already in `self.tok_d`) and `h_in_ptr` (`[T][n_embd]`),
+    /// writing normalized output hidden states to `h_out_ptr`.
+    /// When `pos_d_base` is `Some(p)`, uses graph-capturable `*_posd`/`*_view` KV/attention kernels.
     #[allow(clippy::too_many_arguments)]
     fn run_mtp_segments_ex(
         &self,
@@ -3642,6 +3646,7 @@ impl NemochonkEngine {
         tokens_opt: Option<&[i32]>,
         mtp_vcur: Option<&mut usize>,
         h_in_ptr: *const f32,
+        h_out_ptr: *mut f32,
         compute_logits: bool,
         pos_d_base: Option<*const i32>,
         sparse_mask: u8,
@@ -4273,7 +4278,7 @@ impl NemochonkEngine {
                     (self.tkn.rms_norm_q8)(
                         self.mtp_res_buf.as_f32(),
                         mtp.shared_head_norm.as_f32(),
-                        self.mtp_h_out.as_mut_f32(),
+                        h_out_ptr,
                         self.cur_q8.as_mut_ptr(),
                         t as c_int,
                         n_embd as c_int,
@@ -4327,7 +4332,7 @@ impl NemochonkEngine {
             } else {
                 self.linear(
                     self.weights.output,
-                    self.mtp_h_out.as_f32(),
+                    h_out_ptr as *const f32,
                     self.logits_d.as_mut_f32(),
                     n_embd,
                     hp.n_vocab,
@@ -4340,7 +4345,7 @@ impl NemochonkEngine {
                     (self.tkn.rms_norm)(
                         self.mtp_res_buf.as_f32(),
                         mtp.shared_head_norm.as_f32(),
-                        self.mtp_h_out.as_mut_f32(),
+                        h_out_ptr,
                         t as c_int,
                         n_embd as c_int,
                         hp.rms_eps,
@@ -6315,22 +6320,8 @@ impl NemochonkEngine {
                 .collect();
             let can_graph = self.use_graphs;
             let want_prob = min_p > 0.0 && step + 1 < depth;
-
-            // On step > 0, copy previous mtp_h_out -> mtp_h_in before MTP step overwrites mtp_h_out
-            if step > 0 {
-                ckh(
-                    unsafe {
-                        hip_sys::hipMemcpyAsync(
-                            self.mtp_h_in.as_mut_ptr(),
-                            self.mtp_h_out.as_ptr(),
-                            b * row_bytes,
-                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
-                            self.stream,
-                        )
-                    },
-                    "mtp draft chain h",
-                )?;
-            }
+            // Ping-pong mtp_h_in <-> mtp_h_out across steps (zero inter-step D2D copies!).
+            let swap_io = (step & 1) == 1;
 
             if can_graph {
                 self.launch_or_capture_mtp_step_graph(
@@ -6339,6 +6330,7 @@ impl NemochonkEngine {
                     &positions,
                     draft_vocab,
                     want_prob,
+                    swap_io,
                 )?;
                 let mut next_ids = vec![0i32; b];
                 ckh(
@@ -6402,7 +6394,12 @@ impl NemochonkEngine {
                     .zip(positions.iter())
                     .map(|(&si, &p)| (si, p, 1))
                     .collect();
-                self.run_mtp_segments(&segs, None, None, self.mtp_h_in.as_f32(), true)?;
+                let (h_in_p, h_out_p) = if swap_io {
+                    (self.mtp_h_out.as_f32(), self.mtp_h_in.as_mut_f32())
+                } else {
+                    (self.mtp_h_in.as_f32(), self.mtp_h_out.as_mut_f32())
+                };
+                self.run_mtp_segments_ex(&segs, None, None, h_in_p, h_out_p, true, None, 0)?;
                 if want_prob {
                     let (mut next_ids, probs) = self.greedy_argmax_prob_batch(b, draft_vocab)?;
                     if has_en_map {
@@ -6443,6 +6440,7 @@ impl NemochonkEngine {
         positions: &[usize],
         draft_vocab: usize,
         want_prob: bool,
+        swap_io: bool,
     ) -> Result<()> {
         let b = slots.len();
         let idx_topk = self.weights.hp.idx_topk;
@@ -6458,7 +6456,12 @@ impl NemochonkEngine {
                 sparse_mask |= 1u8 << bi;
             }
         }
-        let kind: u8 = if want_prob { 3 } else { 4 };
+        let kind: u8 = match (want_prob, swap_io) {
+            (true, false) => 3,
+            (false, false) => 4,
+            (true, true) => 5,
+            (false, true) => 6,
+        };
         let key = GraphKey::new(kind, sparse_mask, slots, &caps[..b], &wlens[..b]);
 
         if b == 1 {
@@ -6520,12 +6523,18 @@ impl NemochonkEngine {
             "hipStreamBeginCapture mtp",
         )?;
         let segs: Vec<(usize, usize, usize)> = slots.iter().map(|&si| (si, 0, 1)).collect();
+        let (h_in_p, h_out_p) = if swap_io {
+            (self.mtp_h_out.as_f32(), self.mtp_h_in.as_mut_f32())
+        } else {
+            (self.mtp_h_in.as_f32(), self.mtp_h_out.as_mut_f32())
+        };
         let body_res = self
             .run_mtp_segments_ex(
                 &segs,
                 None,
                 None,
-                self.mtp_h_in.as_f32(),
+                h_in_p,
+                h_out_p,
                 true,
                 Some(self.pos_d.as_i32()),
                 sparse_mask,
