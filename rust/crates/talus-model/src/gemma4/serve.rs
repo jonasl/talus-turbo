@@ -426,12 +426,12 @@ fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut impl Write) {
         anon_kib / 1024,
         file_kib * 1024
     );
-    // cells/free/main in the pool's row unit; `mib=` is what the KV bucket
-    // reads live — the primary (slot-0) share; the lazy/evictable sessions ride
-    // the MEM line's `slots=` figure (qwen4's slots-bucket analog, so the two
-    // buckets partition KV without double-counting).  The shared parser needs
-    // the `main` figure (the current session's global-pool rows) before the
-    // slot list.
+    // The gauge ledger (qwen4's cells/free/main/slots shape) comes from
+    // `kv_pool_figures`: per-allocated-session capacity in token rows, lazy
+    // stubs contributing nothing.  `mib=` is what the KV footprint bucket reads
+    // live — the primary (slot-0) share; the lazy/evictable sessions ride the
+    // MEM line's `slots=` figure, so the two buckets partition KV without
+    // double-counting.
     let kv_mib = engine.kv_primary_bytes() as u64 / 1048576;
     if std::env::var_os("TALUS_GEMMA4_MEMDEBUG").is_some() {
         eprintln!(
@@ -441,11 +441,23 @@ fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut impl Write) {
             engine.kv_bytes()
         );
     }
+    let (cells, free, main, slots) = engine.kv_pool_figures();
+    let slots_s = if slots.is_empty() {
+        "-".to_string()
+    } else {
+        slots
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     emit!(
         out,
-        "POOL {} 0 {} - mib={}",
-        engine.n_seen(),
-        engine.kv_main_rows(),
+        "POOL {} {} {} {} mib={}",
+        cells,
+        free,
+        main,
+        slots_s,
         kv_mib
     );
 }
@@ -1810,11 +1822,20 @@ pub fn serve_batched(
     let input = Arc::new(InputQueue::new());
     input.attach();
 
+    let mut pool_n = usize::MAX; // force a first gauge refresh
+    let mut pool_t = std::time::Instant::now() - std::time::Duration::from_secs(1);
     loop {
         // A KV pool that grew during the previous request re-prices the
-        // footprint's KV bucket (the boot INFO snapshot is stale by then).
-        if engine.take_mem_dirty() {
+        // footprint's KV bucket (the boot INFO snapshot is stale by then); a
+        // moved committed-token count refreshes the TUI's gauge ledger too —
+        // throttled to 200 ms so decode doesn't load the wire per token.
+        let n_now = engine.n_seen_total();
+        if engine.take_mem_dirty()
+            || (n_now != pool_n && pool_t.elapsed() >= std::time::Duration::from_millis(200))
+        {
             emit_mem_report(engine, &mut out);
+            pool_n = n_now;
+            pool_t = std::time::Instant::now();
         }
         // One command per iteration when slots are decoding (fairness: every
         // active slot advances one step between commands); block only when

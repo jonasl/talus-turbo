@@ -1200,16 +1200,44 @@ impl Gemma4Engine {
         self.sessions[self.cur].n_seen
     }
 
-    /// P38: the current session's global-layer pool rows — the `main` figure of
-    /// the wire POOL line (the shared parser requires cells/free/main/slots).
-    pub fn kv_main_rows(&self) -> usize {
-        self.sessions[self.cur]
-            .pools
-            .iter()
-            .enumerate()
-            .find(|(il, _)| self.model.meta.is_full[*il])
-            .map(|(_, p)| p.rows)
-            .unwrap_or(0)
+    /// P38: total committed tokens across all sessions — the serve loop's
+    /// freshness tripwire for the TUI's gauge ledger.
+    pub fn n_seen_total(&self) -> usize {
+        self.sessions.iter().map(|s| s.n_seen).sum()
+    }
+
+    /// P38: the POOL line's gauge ledger, in token-row units — qwen4's
+    /// cells/free/main/slots shape translated to isolated pools: each allocated
+    /// session contributes its global-layer rows as capacity and `min(n_seen,
+    /// cap)` as held (lazy stubs contribute nothing — residency-faithful);
+    /// slot 0's share is `main`, every other lane rides `slots` (the TUI's
+    /// bracket sums them).  Returns (cells, free, main, slots).
+    pub fn kv_pool_figures(&self) -> (u64, u64, u64, Vec<u64>) {
+        let mut cells = 0u64;
+        let mut used_total = 0u64;
+        let mut main = 0u64;
+        let mut slots = Vec::new();
+        for (s, sess) in self.sessions.iter().enumerate() {
+            if sess.lazy {
+                continue;
+            }
+            let cap = sess
+                .pools
+                .iter()
+                .enumerate()
+                .find(|(il, _)| self.model.meta.is_full[*il])
+                .map(|(_, p)| p.rows as u64)
+                .unwrap_or(0);
+            let used = (sess.n_seen as u64).min(cap);
+            cells += cap;
+            used_total += used;
+            if s == 0 {
+                main = used;
+            } else {
+                slots.push(used);
+            }
+        }
+        (cells, cells.saturating_sub(used_total), main, slots)
     }
 
     /// P25: allocates another conversation session and returns its index.

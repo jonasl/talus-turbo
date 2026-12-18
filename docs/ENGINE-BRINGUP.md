@@ -4219,3 +4219,18 @@ Measured after clean restart (REF :8085 / QAT :8086): boot footprint 28.3 /
 the pre-P38 binary the TUI comparison ran against); single requests allocate and
 answer on both; idle eviction verified earlier at a 5 s window (all sessions
 freed once, re-request reprefills).  CI green.
+
+**P38 follow-up — the TUI's KV gauge line for gemma4.**  qwen4 renders a pool
+utilization bar (`X of Y KV entries allocated [slots: … · main: …]`); gemma4 drew
+nothing: the TUI filters pools with `cells == 0`, and gemma4's POOL line carried
+`cells = n_seen, free = 0` — a meaningless ledger.  The POOL line now emits the
+qwen4 shape translated to isolated pools (`kv_pool_figures`): each *allocated*
+session contributes its global-layer rows as capacity and `min(n_seen, cap)` as
+held; lazy stubs contribute nothing until admitted (residency-faithful — the bar
+grows as slots join); slot 0's share is `main`, other lanes ride `slots`.  Held
+counts refresh through a Σn_seen tripwire on the serve loop, throttled to 200 ms
+so decode doesn't load the wire per token.  Verified: idle :8086 `cells=2048
+free=2048`; after a 134-token request on :8085 `cells=4096 free=3962 slots=[134]`
+— exact match to the usage count.  Units differ from qwen4 by architecture
+(token-rows of f32+mirror pools vs int8 entries of one shared pool); the gauge
+shape and freshness now match.
