@@ -1040,10 +1040,9 @@ fn serve_batched(
                             }
                         };
 
-                        let wlen = 1 + d_batch;
                         let windows_owned: Vec<Vec<i32>> = (0..b)
                             .map(|bi| {
-                                let mut w = Vec::with_capacity(wlen);
+                                let mut w = Vec::with_capacity(1 + drafts_vec[bi].len());
                                 w.push(seeds[bi]);
                                 w.extend_from_slice(&drafts_vec[bi]);
                                 w
@@ -1051,6 +1050,7 @@ fn serve_batched(
                             .collect();
                         let windows_ref: Vec<&[i32]> =
                             windows_owned.iter().map(Vec::as_slice).collect();
+                        let total_rows: usize = windows_owned.iter().map(Vec::len).sum();
 
                         if let Err(e) = eng.verify_windows_batch(&actives, &windows_ref) {
                             eprintln!("talus-nemochonk: verify_windows_batch failed: {e}");
@@ -1072,13 +1072,14 @@ fn serve_batched(
                         let mut outcomes: Vec<Result<(usize, i32), String>> = Vec::with_capacity(b);
 
                         if all_greedy {
-                            match eng.greedy_argmax_batch(b * wlen) {
+                            match eng.greedy_argmax_batch(total_rows) {
                                 Ok(argmaxes) => {
+                                    let mut base = 0usize;
                                     for (bi, &s) in actives.iter().enumerate() {
                                         let rt = slots[s].as_mut().unwrap();
-                                        let base = bi * wlen;
+                                        let d_bi = drafts_vec[bi].len();
                                         let mut acc = 0usize;
-                                        while acc < d_batch
+                                        while acc < d_bi
                                             && argmaxes[base + acc] == drafts_vec[bi][acc]
                                         {
                                             rt.hist.push(drafts_vec[bi][acc]);
@@ -1088,6 +1089,7 @@ fn serve_batched(
                                         rt.hist.push(bonus);
                                         k_commits[bi] = acc + 1;
                                         outcomes.push(Ok((acc, bonus)));
+                                        base += 1 + d_bi;
                                     }
                                 }
                                 Err(e) => {
@@ -1097,13 +1099,16 @@ fn serve_batched(
                             }
                         } else {
                             let nv = v_len as i32;
+                            let mut base = 0usize;
                             for (bi, &s) in actives.iter().enumerate() {
                                 let rt = slots[s].as_mut().unwrap();
-                                match eng.host_logits_range(bi * wlen, wlen) {
+                                let d_bi = drafts_vec[bi].len();
+                                let wlen_bi = 1 + d_bi;
+                                match eng.host_logits_range(base, wlen_bi) {
                                     Ok(logits) => {
                                         if !rt.needs_logits || rt.samp.is_greedy() {
                                             let mut acc = 0usize;
-                                            while acc < d_batch {
+                                            while acc < d_bi {
                                                 let row = &logits[acc * v_len..(acc + 1) * v_len];
                                                 let top = talus_spec::sampling::greedy_argmax(row);
                                                 if top == drafts_vec[bi][acc] {
@@ -1130,7 +1135,7 @@ fn serve_batched(
                                                 logits,
                                                 nv,
                                                 &drafts_vec[bi],
-                                                d_batch,
+                                                d_bi,
                                                 &rt.samp,
                                                 &mut rt.hist,
                                                 &mut rt.rng,
@@ -1143,6 +1148,7 @@ fn serve_batched(
                                     }
                                     Err(e) => outcomes.push(Err(e.to_string())),
                                 }
+                                base += wlen_bi;
                             }
                         }
 
@@ -1175,7 +1181,7 @@ fn serve_batched(
                                     }
                                     Ok((n_acc, bonus)) => {
                                         let (n_acc, bonus) = (*n_acc, *bonus);
-                                        rt.offered += d_batch;
+                                        rt.offered += drafts_vec[bi].len();
                                         rt.accepted += n_acc;
                                         for &tok in drafts_vec[bi][..n_acc]
                                             .iter()
