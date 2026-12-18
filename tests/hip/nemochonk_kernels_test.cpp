@@ -888,6 +888,73 @@ static void test_mqa_and_dsa(std::mt19937& rng, hipStream_t stream) {
     if (md_s > 1e-4f) std::exit(1);
 }
 
+static void test_topk_logits_rows(std::mt19937& rng, hipStream_t stream) {
+    const int rows = 4;
+    const int n = 131072;
+    const int k = 128;
+    const float temp = 0.7f;
+    const float inv_t = 1.0f / temp;
+    std::uniform_real_distribution<float> dist(-8.0f, 8.0f);
+    std::vector<float> hx(size_t(rows) * n);
+    for (auto& v : hx) v = dist(rng);
+    // Row 1: adversarial — cluster 140 high values inside split 7, plus exact ties at threshold!
+    for (int i = 0; i < 140; ++i) hx[size_t(1) * n + 57344 + i] = 15.0f + (i < 50 ? 2.0f : 0.0f);
+    // Row 2: negative logits + exact ties spread across splits
+    for (int i = 0; i < n; ++i) hx[size_t(2) * n + i] = -20.0f - (i % 17) * 0.5f;
+
+    DevVec<float> dx(hx.size()), d_vals(size_t(rows) * k), d_max(rows), d_sum(rows);
+    DevVec<int32_t> d_ids(size_t(rows) * k);
+    dx.upload(hx);
+
+    CHECK_TKN(tkn_topk_logits_rows(dx.ptr, n, rows, n, k, inv_t,
+                                   d_ids.ptr, d_vals.ptr, d_max.ptr, d_sum.ptr, stream));
+    CHECK_HIP(hipStreamSynchronize(stream));
+
+    std::vector<int32_t> g_ids(size_t(rows) * k);
+    std::vector<float> g_vals(size_t(rows) * k), g_max(rows), g_sum(rows);
+    d_ids.download(g_ids);
+    d_vals.download(g_vals);
+    d_max.download(g_max);
+    d_sum.download(g_sum);
+
+    for (int r = 0; r < rows; ++r) {
+        std::vector<std::pair<float, int32_t>> ref(n);
+        float rmax = -INFINITY;
+        for (int i = 0; i < n; ++i) {
+            const float v = hx[size_t(r) * n + i];
+            ref[i] = {v, i};
+            if (v > rmax) rmax = v;
+        }
+        double rsum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            rsum += std::exp(double(hx[size_t(r) * n + i] - rmax) * double(inv_t));
+        }
+        std::partial_sort(ref.begin(), ref.begin() + k, ref.end(),
+                          [](const auto& a, const auto& b) {
+                              return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                          });
+        if (g_max[r] != rmax) {
+            std::fprintf(stderr, "topk row %d max mismatch: gpu=%f ref=%f\n", r, g_max[r], rmax);
+            std::exit(1);
+        }
+        const double z_err = std::fabs(double(g_sum[r]) - rsum) / std::max(1e-6, rsum);
+        if (z_err > 1e-4) {
+            std::fprintf(stderr, "topk row %d sum_exp rel_err=%g (gpu=%f ref=%f)\n", r, z_err, g_sum[r], rsum);
+            std::exit(1);
+        }
+        for (int j = 0; j < k; ++j) {
+            const int32_t gi = g_ids[size_t(r) * k + j];
+            const float gv = g_vals[size_t(r) * k + j];
+            if (gi != ref[j].second || gv != ref[j].first) {
+                std::fprintf(stderr, "topk row %d pos %d mismatch: gpu=(%d,%f) ref=(%d,%f)\n",
+                             r, j, gi, gv, ref[j].second, ref[j].first);
+                std::exit(1);
+            }
+        }
+    }
+    std::printf("[PASS] tkn_topk_logits_rows (4x131072, k=128, adversarial cluster & ties): exact match\n");
+}
+
 int main() {
     if (tkn_abi_version() != TKN_ABI_VERSION) {
         std::fprintf(stderr, "ABI version mismatch\n");
@@ -904,6 +971,7 @@ int main() {
     test_mxfp4_and_router(rng, stream);
     test_gdp_pipeline(rng, stream);
     test_mqa_and_dsa(rng, stream);
+    test_topk_logits_rows(rng, stream);
 
     // Optional real-mmproj Pixtral smoke check (runs when local GGUF + llama.cpp test-1.jpeg exist)
     const char* mm_path = "/home/jlo/hf/loom-fun/NemoChonk-Nano-95B-A7B-Preview-GGUF/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf";

@@ -653,9 +653,12 @@ __global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_posd(
 extern "C" {
 
 int tkn_mxfp4_prepare_internal(int max_pairs);
+int tkn_kernels_graph_prepare(int max_rows);
 
 int tkn_graph_prepare(int max_pairs, int max_mqa_rows) {
     int rc = tkn_mxfp4_prepare_internal(max_pairs);
+    if (rc != 0) return rc;
+    rc = tkn_kernels_graph_prepare(32);
     if (rc != 0) return rc;
     if (!g_mqa_split.ensure(static_cast<size_t>(max_mqa_rows > 0 ? max_mqa_rows : 512))) {
         return static_cast<int>(hipErrorOutOfMemory);

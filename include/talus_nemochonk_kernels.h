@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 9
+#define TKN_ABI_VERSION 10
 
 /* GGML tensor type IDs supported by libtalus_kernels_nemochonk.so */
 #define TKN_QTYPE_F32          0
@@ -85,6 +85,15 @@ int tkn_argmax_rows(const float* x, int n, int rows, int ld, int32_t* out_idx, v
  * Writes out_idx[r] and out_prob[r] = exp(max_v - max_v) / sum_j exp(x[r][j] - max_v). */
 int tkn_argmax_prob_rows(const float* x, int n, int rows, int ld,
                          int32_t* out_idx, float* out_prob, void* stream);
+
+/* Exact GPU top-K (1 <= k <= 128) + full-vocab (max_v, sum_exp) per row for fast temperature/top-p/min-p
+ * sampling and speculative rejection without transferring full vocab logits D2H.
+ * Outputs are descending by logit (ties broken by ascending token id).
+ * out_max[r] = max_j x[r][j], out_sum_exp[r] = sum_j exp((x[r][j] - out_max[r]) * inv_temp). */
+int tkn_topk_logits_rows(const float* x, int n, int rows, int ld,
+                         int k, float inv_temp,
+                         int32_t* out_ids, float* out_vals,
+                         float* out_max, float* out_sum_exp, void* stream);
 
 /* ---- Pre-quantized Q8_1 (36 bytes / 32 elements) + Fused HC/Norm/Act (STRATA_QFUSE) ---- */
 

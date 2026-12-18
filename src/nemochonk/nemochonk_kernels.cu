@@ -1627,9 +1627,390 @@ __global__ void k_gather_rows(const uint8_t* __restrict__ src, const int32_t* __
     }
 }
 
+__device__ __forceinline__ float block_max(float v, float* sh) {
+    const int lane = threadIdx.x & 31;
+    const int w = threadIdx.x >> 5;
+    const int nw = (blockDim.x + 31) >> 5;
+    v = warp_max(v);
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    float r = (threadIdx.x < nw) ? sh[threadIdx.x] : -INFINITY;
+    if (w == 0) r = warp_max(r);
+    if (threadIdx.x == 0) sh[0] = r;
+    __syncthreads();
+    r = sh[0];
+    __syncthreads();
+    return r;
+}
+
+// ---- Exact 2-stage split-16 GPU top-K (k <= 128) + exact full-vocab (max, sum_exp) ----
+
+constexpr int TOPK_SPLITS = 16;
+constexpr int TOPK_MAX_K  = 128;
+
+__device__ __forceinline__ uint32_t tkn_float_to_sortable(float f) {
+    if (isnan(f)) return 0u;
+    uint32_t u = __float_as_uint(f);
+    uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+struct TopkScratch {
+    int32_t* part_ids  = nullptr;
+    float*   part_vals = nullptr;
+    float*   part_max  = nullptr;
+    float*   part_sum  = nullptr;
+    int      cap_rows  = 0;
+
+    bool ensure(int rows) {
+        if (rows <= cap_rows && part_ids != nullptr) return true;
+        const int alloc_rows = (rows > 32) ? rows : 32;
+        if (part_ids)  (void)hipFree(part_ids);
+        if (part_vals) (void)hipFree(part_vals);
+        if (part_max)  (void)hipFree(part_max);
+        if (part_sum)  (void)hipFree(part_sum);
+        part_ids = nullptr; part_vals = nullptr; part_max = nullptr; part_sum = nullptr;
+        cap_rows = 0;
+        const size_t n_cand = static_cast<size_t>(alloc_rows) * TOPK_SPLITS * TOPK_MAX_K;
+        const size_t n_sp   = static_cast<size_t>(alloc_rows) * TOPK_SPLITS;
+        if (hipMalloc(&part_ids,  n_cand * sizeof(int32_t)) != hipSuccess ||
+            hipMalloc(&part_vals, n_cand * sizeof(float))   != hipSuccess ||
+            hipMalloc(&part_max,  n_sp   * sizeof(float))   != hipSuccess ||
+            hipMalloc(&part_sum,  n_sp   * sizeof(float))   != hipSuccess) {
+            return false;
+        }
+        cap_rows = alloc_rows;
+        return true;
+    }
+};
+
+static TopkScratch g_topk_scratch;
+
+__global__ void __launch_bounds__(256) k_topk_split_p1(
+    const float* __restrict__ x, int n, int ld, int k, float inv_temp,
+    int32_t* __restrict__ part_ids, float* __restrict__ part_vals,
+    float* __restrict__ part_max, float* __restrict__ part_sum) {
+    __shared__ uint32_t hist[256];
+    __shared__ float    sh_f[32];
+    __shared__ int      w_cnt[8];
+    __shared__ uint32_t s_prefix, s_mask;
+    __shared__ int      s_rem, s_gt_cnt;
+
+    const int sp  = blockIdx.x;
+    const int r   = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int w   = tid >> 5;
+    const int ln  = tid & 31;
+
+    const int chunk = (n + TOPK_SPLITS - 1) / TOPK_SPLITS;
+    const int beg   = sp * chunk;
+    const int end   = min(beg + chunk, n);
+    const int cnt   = max(0, end - beg);
+    const int k_loc = min(k, cnt);
+
+    const float* row = x + static_cast<size_t>(r) * ld;
+    const size_t out_base = (static_cast<size_t>(r) * TOPK_SPLITS + sp) * k;
+    int32_t* o_ids  = part_ids  + out_base;
+    float*   o_vals = part_vals + out_base;
+
+    float m_loc = -INFINITY;
+    for (int i = beg + tid; i < end; i += 256) {
+        const float v = row[i];
+        if (!isnan(v) && v > m_loc) m_loc = v;
+    }
+    m_loc = block_max(m_loc, sh_f);
+
+    float z_loc = 0.0f;
+    if (inv_temp > 0.0f && m_loc > -INFINITY) {
+        for (int i = beg + tid; i < end; i += 256) {
+            const float v = row[i];
+            if (!isnan(v)) z_loc += expf((v - m_loc) * inv_temp);
+        }
+        z_loc = block_sum(z_loc, sh_f);
+    }
+    if (tid == 0) {
+        part_max[static_cast<size_t>(r) * TOPK_SPLITS + sp] = m_loc;
+        part_sum[static_cast<size_t>(r) * TOPK_SPLITS + sp] = z_loc;
+    }
+
+    if (cnt <= k) {
+        for (int i = tid; i < k; i += 256) {
+            if (i < cnt) {
+                const float v = row[beg + i];
+                o_ids[i]  = beg + i;
+                o_vals[i] = isnan(v) ? -INFINITY : v;
+            } else {
+                o_ids[i]  = -1;
+                o_vals[i] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_mask   = 0u;
+        s_rem    = k_loc;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        hist[tid] = 0u;
+        __syncthreads();
+        const uint32_t pref = s_prefix;
+        const uint32_t mask = s_mask;
+        for (int i = beg + tid; i < end; i += 256) {
+            const uint32_t key = tkn_float_to_sortable(row[i]);
+            if ((key & mask) == pref) {
+                atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int rem = s_rem;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const int c = static_cast<int>(hist[b]);
+                if (c >= rem) {
+                    chosen = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= c;
+            }
+            s_prefix |= (chosen << shift);
+            s_mask   |= (0xFFu << shift);
+            s_rem     = rem;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    const int need_eq = s_rem;
+    if (tid == 0) s_gt_cnt = 0;
+    __syncthreads();
+
+    for (int i = beg + tid; i < end; i += 256) {
+        const float v = row[i];
+        const uint32_t key = tkn_float_to_sortable(v);
+        if (key > thresh) {
+            const int pos = atomicAdd(&s_gt_cnt, 1);
+            if (pos < k_loc) {
+                o_ids[pos]  = i;
+                o_vals[pos] = isnan(v) ? -INFINITY : v;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int base_eq = s_gt_cnt;
+    int cur_eq = 0;
+    const uint64_t lane_mask = (1ULL << ln) - 1ULL;
+    for (int base = beg; base < end && cur_eq < need_eq; base += 256) {
+        const int idx = base + tid;
+        const bool match = (idx < end) && (tkn_float_to_sortable(row[idx]) == thresh);
+        const uint64_t bm = __ballot(match);
+        const int wc = __popcll(bm);
+        const int wo = __popcll(bm & lane_mask);
+        if (ln == 0) w_cnt[w] = wc;
+        __syncthreads();
+        int bo = 0;
+        for (int j = 0; j < w; ++j) bo += w_cnt[j];
+        int tot = 0;
+        for (int j = 0; j < 8; ++j) tot += w_cnt[j];
+        if (match) {
+            const int eq_pos = cur_eq + bo + wo;
+            if (eq_pos < need_eq && (base_eq + eq_pos) < k_loc) {
+                const float v = row[idx];
+                o_ids[base_eq + eq_pos]  = idx;
+                o_vals[base_eq + eq_pos] = isnan(v) ? -INFINITY : v;
+            }
+        }
+        cur_eq += tot;
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ bool tkn_cand_better(float va, int32_t ia, float vb, int32_t ib) {
+    if (va != vb) return va > vb;
+    return static_cast<uint32_t>(ia) < static_cast<uint32_t>(ib);
+}
+
+__global__ void __launch_bounds__(256) k_topk_split_p2(
+    const int32_t* __restrict__ part_ids, const float* __restrict__ part_vals,
+    const float* __restrict__ part_max, const float* __restrict__ part_sum,
+    int k, float inv_temp,
+    int32_t* __restrict__ out_ids, float* __restrict__ out_vals,
+    float* __restrict__ out_max, float* __restrict__ out_sum_exp) {
+    __shared__ int32_t  s_ids[TOPK_SPLITS * TOPK_MAX_K];
+    __shared__ float    s_vals[TOPK_SPLITS * TOPK_MAX_K];
+    __shared__ int32_t  sel_ids[TOPK_MAX_K];
+    __shared__ float    sel_vals[TOPK_MAX_K];
+    __shared__ uint32_t hist[256];
+    __shared__ int      w_cnt[8];
+    __shared__ uint32_t s_prefix, s_mask;
+    __shared__ int      s_rem, s_gt_cnt;
+
+    const int r   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int w   = tid >> 5;
+    const int ln  = tid & 31;
+
+    if (tid == 0) {
+        const float* pm = part_max + static_cast<size_t>(r) * TOPK_SPLITS;
+        const float* ps = part_sum + static_cast<size_t>(r) * TOPK_SPLITS;
+        float m_glob = -INFINITY;
+        for (int sp = 0; sp < TOPK_SPLITS; ++sp) {
+            if (pm[sp] > m_glob) m_glob = pm[sp];
+        }
+        float z_glob = 0.0f;
+        if (inv_temp > 0.0f && m_glob > -INFINITY) {
+            for (int sp = 0; sp < TOPK_SPLITS; ++sp) {
+                if (ps[sp] > 0.0f) {
+                    z_glob += ps[sp] * expf((pm[sp] - m_glob) * inv_temp);
+                }
+            }
+        } else {
+            z_glob = 1.0f;
+        }
+        if (out_max)     out_max[r]     = m_glob;
+        if (out_sum_exp) out_sum_exp[r] = z_glob;
+    }
+
+    const int M = TOPK_SPLITS * k;
+    const size_t in_base = static_cast<size_t>(r) * M;
+    for (int i = tid; i < M; i += 256) {
+        s_ids[i]  = part_ids[in_base + i];
+        s_vals[i] = part_vals[in_base + i];
+    }
+    if (tid < TOPK_MAX_K) {
+        sel_ids[tid]  = -1;
+        sel_vals[tid] = -INFINITY;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_mask   = 0u;
+        s_rem    = k;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        hist[tid] = 0u;
+        __syncthreads();
+        const uint32_t pref = s_prefix;
+        const uint32_t mask = s_mask;
+        for (int i = tid; i < M; i += 256) {
+            const uint32_t key = (s_ids[i] >= 0) ? tkn_float_to_sortable(s_vals[i]) : 0u;
+            if ((key & mask) == pref) {
+                atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int rem = s_rem;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const int c = static_cast<int>(hist[b]);
+                if (c >= rem) {
+                    chosen = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= c;
+            }
+            s_prefix |= (chosen << shift);
+            s_mask   |= (0xFFu << shift);
+            s_rem     = rem;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    const int need_eq = s_rem;
+    if (tid == 0) s_gt_cnt = 0;
+    __syncthreads();
+
+    for (int i = tid; i < M; i += 256) {
+        const int32_t id = s_ids[i];
+        const uint32_t key = (id >= 0) ? tkn_float_to_sortable(s_vals[i]) : 0u;
+        if (key > thresh) {
+            const int pos = atomicAdd(&s_gt_cnt, 1);
+            if (pos < k) {
+                sel_ids[pos]  = id;
+                sel_vals[pos] = s_vals[i];
+            }
+        }
+    }
+    __syncthreads();
+
+    const int base_eq = s_gt_cnt;
+    int cur_eq = 0;
+    const uint64_t lane_mask = (1ULL << ln) - 1ULL;
+    for (int base = 0; base < M && cur_eq < need_eq; base += 256) {
+        const int idx = base + tid;
+        const bool match = (idx < M) && (s_ids[idx] >= 0) && (tkn_float_to_sortable(s_vals[idx]) == thresh);
+        const uint64_t bm = __ballot(match);
+        const int wc = __popcll(bm);
+        const int wo = __popcll(bm & lane_mask);
+        if (ln == 0) w_cnt[w] = wc;
+        __syncthreads();
+        int bo = 0;
+        for (int j = 0; j < w; ++j) bo += w_cnt[j];
+        int tot = 0;
+        for (int j = 0; j < 8; ++j) tot += w_cnt[j];
+        if (match) {
+            const int eq_pos = cur_eq + bo + wo;
+            if (eq_pos < need_eq && (base_eq + eq_pos) < k) {
+                sel_ids[base_eq + eq_pos]  = s_ids[idx];
+                sel_vals[base_eq + eq_pos] = s_vals[idx];
+            }
+        }
+        cur_eq += tot;
+        __syncthreads();
+    }
+
+    for (int sz = 2; sz <= TOPK_MAX_K; sz <<= 1) {
+        for (int stride = sz >> 1; stride > 0; stride >>= 1) {
+            if (tid < TOPK_MAX_K) {
+                const int ixj = tid ^ stride;
+                if (ixj > tid) {
+                    const bool asc = ((tid & sz) != 0);
+                    const float   va = sel_vals[tid], vb = sel_vals[ixj];
+                    const int32_t ia = sel_ids[tid],  ib = sel_ids[ixj];
+                    const bool swap_it = asc ? tkn_cand_better(va, ia, vb, ib)
+                                             : tkn_cand_better(vb, ib, va, ia);
+                    if (swap_it) {
+                        sel_vals[tid] = vb; sel_ids[tid] = ib;
+                        sel_vals[ixj] = va; sel_ids[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < k) {
+        out_ids[static_cast<size_t>(r) * k + tid]  = sel_ids[tid];
+        out_vals[static_cast<size_t>(r) * k + tid] = sel_vals[tid];
+    }
+}
+
 }  // namespace
 
 extern "C" {
+
+int tkn_kernels_graph_prepare(int max_rows) {
+    if (g_q8_scratch.ensure(static_cast<size_t>(max_rows) * 1024) == nullptr) {
+        return static_cast<int>(hipErrorMemoryAllocation);
+    }
+    if (!g_topk_scratch.ensure(max_rows)) {
+        return static_cast<int>(hipErrorMemoryAllocation);
+    }
+    return 0;
+}
 
 int tkn_abi_version(void) { return TKN_ABI_VERSION; }
 
@@ -1798,6 +2179,27 @@ int tkn_argmax_prob_rows(const float* x, int n, int rows, int ld,
     return last();
 }
 
+int tkn_topk_logits_rows(const float* x, int n, int rows, int ld,
+                         int k, float inv_temp,
+                         int32_t* out_ids, float* out_vals,
+                         float* out_max, float* out_sum_exp, void* stream) {
+    if (rows <= 0 || n <= 0) return 0;
+    if (k <= 0 || k > TOPK_MAX_K || ld < n) return static_cast<int>(hipErrorInvalidValue);
+    if (!g_topk_scratch.ensure(rows)) return static_cast<int>(hipErrorMemoryAllocation);
+    dim3 g1(TOPK_SPLITS, rows);
+    k_topk_split_p1<<<g1, 256, 0, S(stream)>>>(
+        x, n, ld, k, inv_temp,
+        g_topk_scratch.part_ids, g_topk_scratch.part_vals,
+        g_topk_scratch.part_max, g_topk_scratch.part_sum);
+    int rc = last();
+    if (rc != 0) return rc;
+    k_topk_split_p2<<<rows, 256, 0, S(stream)>>>(
+        g_topk_scratch.part_ids, g_topk_scratch.part_vals,
+        g_topk_scratch.part_max, g_topk_scratch.part_sum,
+        k, inv_temp, out_ids, out_vals, out_max, out_sum_exp);
+    return last();
+}
+
 int tkn_f32_matvec(const float* W, const float* x, float* y, int n_in, int n_out, int T, void* stream) {
     if (T <= 0 || n_in <= 0 || n_out <= 0) return 0;
     LAUNCH_MATVEC(k_f32_matvec_t, W, x, y, n_in, n_out, T, S(stream));
@@ -1947,7 +2349,7 @@ int tkn_linear(void* blas_handle, int qtype, const void* W, const float* x, floa
         }
     }
 
-    if (T > 8 && blas_handle != nullptr && scratch_f16 != nullptr &&
+    if (T > 16 && blas_handle != nullptr && scratch_f16 != nullptr &&
         (qtype == TKN_QTYPE_BF16 || qtype == TKN_QTYPE_F32 || qtype == TKN_QTYPE_F16)) {
         const int64_t w_elems = static_cast<int64_t>(n_out) * n_in;
         const int64_t x_elems = static_cast<int64_t>(T) * n_in;
