@@ -10,10 +10,9 @@
 //!   (`--mtp-gguf`, `--spec N`, `--batch-mtp`) for both greedy and sampled requests with
 //!   bit-exact GDP recurrent state rollback on rejected drafts.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,13 +20,16 @@ use talus_model::nemochonk::{
     NemochonkEngine, NemochonkOptions, NemochonkVision, TrunkQuant, IMG_END_TOK, IMG_TOK,
     MAX_BATCH_SLOTS, MAX_VERIFY_ROWS,
 };
+use talus_model::qwen4exp::spec::parse_logit_bias;
 use talus_sched::{
     parse_gen_line, write_done_line, write_pp_line, write_resume_line, write_token_line,
     CancelToken, DoneStats, GenCommand,
 };
 use talus_spec::sampling::{decide_sampled, sample_from_logits, Mt19937_64, SampCfg};
 use talus_spec::service::SuffixDrafter;
+use talus_text::json_grammar::Matcher;
 
+use crate::grammar::{self, GrammarCtx};
 use crate::parse_ids_arg;
 
 macro_rules! emit {
@@ -369,48 +371,161 @@ fn samp_from_cmd(cmd: &GenCommand) -> SampCfg {
     }
 }
 
-fn proc_mem_kib() -> (u64, u64, u64) {
-    let raw = match std::fs::read_to_string("/proc/self/status") {
-        Ok(s) => s,
-        Err(_) => return (0, 0, 0),
+#[derive(Default, Clone, Copy)]
+struct MemFigures {
+    fp_mib: u64,
+    file_kib: u64,
+    gtt_kib: u64,
+    anon_kib: u64,
+}
+
+fn parse_drm_size_kib(val: &str) -> u64 {
+    let mut parts = val.split_whitespace();
+    let Some(num_s) = parts.next() else {
+        return 0;
     };
-    let mut anon = 0u64;
-    let mut file = 0u64;
-    let mut rss = 0u64;
-    for line in raw.lines() {
+    let Ok(v) = num_s.parse::<u64>() else {
+        return 0;
+    };
+    match parts.next() {
+        None | Some("B") => v / 1024,
+        Some("KiB") | Some("kB") => v,
+        Some("MiB") => v.saturating_mul(1024),
+        Some("GiB") => v.saturating_mul(1024 * 1024),
+        _ => 0,
+    }
+}
+
+/// Probes live process memory figures (VmRSS, RssFile, RssAnon, and amdgpu GTT/KFD VRAM),
+/// matching `src/program/generate.cpp::probe_mem_figures`.
+fn probe_mem_figures() -> MemFigures {
+    let mut rss_kib = 0u64;
+    let mut file_kib = 0u64;
+    let mut anon_kib = 0u64;
+    if let Ok(raw) = std::fs::read_to_string("/proc/self/status") {
         let parse_kb = |s: &str| -> u64 {
             s.split_whitespace()
                 .nth(1)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0)
         };
-        if line.starts_with("RssAnon:") {
-            anon = parse_kb(line);
-        } else if line.starts_with("RssFile:") {
-            file = parse_kb(line);
-        } else if line.starts_with("VmRSS:") {
-            rss = parse_kb(line);
+        for line in raw.lines() {
+            if line.starts_with("VmRSS:") {
+                rss_kib = parse_kb(line);
+            } else if line.starts_with("RssFile:") {
+                file_kib = parse_kb(line);
+            } else if line.starts_with("RssAnon:") {
+                anon_kib = parse_kb(line);
+            }
         }
     }
-    (anon, file, rss)
+
+    let mut gtt_by_client: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut anon_gtt_kib = 0u64;
+    if let Ok(rd) = std::fs::read_dir("/proc/self/fdinfo") {
+        for ent in rd.flatten() {
+            let Ok(text) = std::fs::read_to_string(ent.path()) else {
+                continue;
+            };
+            let mut is_amdgpu = false;
+            let mut cid: Option<u64> = None;
+            let mut res_kib: Option<u64> = None;
+            let mut mem_kib = 0u64;
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("drm-driver:") {
+                    is_amdgpu = rest.trim() == "amdgpu";
+                    if !is_amdgpu {
+                        break;
+                    }
+                } else if let Some(rest) = line.strip_prefix("drm-client-id:") {
+                    cid = rest.trim().parse::<u64>().ok();
+                } else if let Some(rest) = line.strip_prefix("drm-resident-gtt:") {
+                    res_kib = Some(parse_drm_size_kib(rest));
+                } else if let Some(rest) = line.strip_prefix("drm-memory-gtt:") {
+                    mem_kib = parse_drm_size_kib(rest);
+                }
+            }
+            if is_amdgpu {
+                let gtt = res_kib.unwrap_or(mem_kib);
+                if let Some(id) = cid {
+                    let e = gtt_by_client.entry(id).or_insert(0);
+                    if gtt > *e {
+                        *e = gtt;
+                    }
+                } else {
+                    anon_gtt_kib = anon_gtt_kib.saturating_add(gtt);
+                }
+            }
+        }
+    }
+    let mut gtt_kib = anon_gtt_kib;
+    for v in gtt_by_client.values() {
+        gtt_kib = gtt_kib.saturating_add(*v);
+    }
+    if gtt_kib == 0 {
+        let pid = std::process::id();
+        if let Ok(nd) = std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes") {
+            for ent in nd.flatten() {
+                let base = ent.path();
+                let is_apu = std::fs::read_to_string(base.join("properties"))
+                    .ok()
+                    .is_some_and(|p| {
+                        p.lines().any(|l| {
+                            l.strip_prefix("local_mem_size ")
+                                .and_then(|v| v.trim().parse::<u64>().ok())
+                                == Some(0)
+                        })
+                    });
+                if !is_apu {
+                    continue;
+                }
+                let gpu_id = std::fs::read_to_string(base.join("gpu_id"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                if gpu_id == 0 {
+                    continue;
+                }
+                let vp = format!("/sys/class/kfd/kfd/proc/{pid}/vram_{gpu_id}");
+                if let Ok(s) = std::fs::read_to_string(vp) {
+                    if let Ok(b) = s.trim().parse::<u64>() {
+                        gtt_kib = gtt_kib.saturating_add(b >> 10);
+                    }
+                }
+            }
+        }
+    }
+
+    MemFigures {
+        fp_mib: rss_kib.saturating_add(gtt_kib) >> 10,
+        file_kib,
+        gtt_kib,
+        anon_kib,
+    }
 }
 
-fn emit_mem_report(eng: &NemochonkEngine, vision: Option<&NemochonkVision>, out: &mut impl Write) {
-    let (anon_kib, file_kib, rss_kib) = proc_mem_kib();
-    let vis_bytes = vision.map(|v| v.weight_bytes).unwrap_or(0);
+fn emit_mem_only(eng: &NemochonkEngine, out: &mut (impl Write + ?Sized)) {
+    let mf = probe_mem_figures();
     emit!(
         out,
-        "MEM weights={} mtp={} packed=0 scratch={} slots={} gtt_mib={} anon_mib={} file_bytes={}",
-        eng.weights_bytes() + vis_bytes,
+        "MEM weights={} mtp={} conv_cache=0 fp_mib={} file_bytes={} gtt_mib={} anon_mib={}",
+        eng.weights_bytes(),
         eng.mtp_bytes(),
-        eng.scratch_bytes(),
-        eng.kv_slots_bytes(),
-        rss_kib / 1024,
-        anon_kib / 1024,
-        file_kib * 1024
+        mf.fp_mib,
+        mf.file_kib.saturating_mul(1024),
+        mf.gtt_kib >> 10,
+        mf.anon_kib >> 10
     );
-    let kv_mib = eng.kv_primary_bytes() as u64 / 1_048_576;
-    let (cells, free, main, slots) = eng.kv_pool_figures();
+}
+
+fn emit_pool_only(
+    eng: &NemochonkEngine,
+    n_slots: usize,
+    solo_session: usize,
+    out: &mut (impl Write + ?Sized),
+) {
+    let kv_mib = eng.kv_bytes() as u64 / 1_048_576;
+    let (cells, free, main, slots) = eng.kv_pool_figures(n_slots, solo_session);
     let slots_s = if slots.is_empty() {
         "-".to_string()
     } else {
@@ -421,6 +536,52 @@ fn emit_mem_report(eng: &NemochonkEngine, vision: Option<&NemochonkVision>, out:
             .join(",")
     };
     emit!(out, "POOL {cells} {free} {main} {slots_s} mib={kv_mib}");
+}
+
+fn emit_mem_report(
+    eng: &NemochonkEngine,
+    n_slots: usize,
+    solo_session: usize,
+    out: &mut (impl Write + ?Sized),
+) {
+    emit_mem_only(eng, out);
+    emit_pool_only(eng, n_slots, solo_session, out);
+}
+
+/// Applies additive logit biases into `scratch` (cloning `logits` if needed) and selects a token
+/// under optional `grammar` and `samp` settings.
+fn pick_token_from_logits(
+    logits: &[f32],
+    samp: &SampCfg,
+    greedy: bool,
+    hist: &[i32],
+    rng: &mut Mt19937_64,
+    logit_bias: Option<&[f32]>,
+    grammar: Option<&Matcher>,
+    scratch: &mut Vec<f32>,
+) -> Option<i32> {
+    let biased: &[f32] = if let Some(bias) = logit_bias {
+        scratch.clear();
+        scratch.extend(
+            logits
+                .iter()
+                .zip(bias.iter())
+                .map(|(&l, &b)| if b != 0.0 { l + b } else { l }),
+        );
+        scratch.as_slice()
+    } else {
+        logits
+    };
+    if let Some(m) = grammar {
+        let mut g_scratch = Vec::new();
+        grammar::pick(m, biased, greedy, &mut g_scratch, |x| {
+            sample_from_logits(x, samp, hist, rng)
+        })
+    } else if greedy {
+        Some(talus_spec::sampling::greedy_argmax(biased))
+    } else {
+        Some(sample_from_logits(biased, samp, hist, rng))
+    }
 }
 
 /// Strips `GENI`/`BGENI` vision tokens (`img_keys=`, `img_bytes=`, `img_px=`, `vid_*=`, `@raw`)
@@ -516,7 +677,10 @@ fn admit_vision_frame(
 #[allow(clippy::too_many_arguments)]
 fn run_solo_gen(
     eng: &mut NemochonkEngine,
+    model_path: &Path,
+    grammar_ctx: &mut Option<GrammarCtx>,
     eos_ids: &[i32],
+    n_slots: usize,
     session: usize,
     mtp_depth: usize,
     cmd: &GenCommand,
@@ -525,6 +689,41 @@ fn run_solo_gen(
 ) -> io::Result<()> {
     let ids = &cmd.prompt_ids;
     let max_ctx = eng.session_cap_limit(session);
+    let n_vocab = eng.hp().n_vocab;
+
+    // Validate optional logit_bias & json_schema before spending prefill compute.
+    let logit_bias: Option<Vec<f32>> = match cmd.logit_bias.as_deref() {
+        Some(spec) if !spec.is_empty() => match parse_logit_bias(spec, n_vocab) {
+            Ok(v) if !v.is_empty() => Some(v),
+            Ok(_) => None,
+            Err(e) => {
+                writeln!(out, "ERR logit_bias: {e}")?;
+                return out.flush();
+            }
+        },
+        _ => None,
+    };
+    let mut matcher: Option<Matcher> = if let Some(ref schema) = cmd.json_schema {
+        if grammar_ctx.is_none() {
+            match GrammarCtx::load(model_path, n_vocab, eos_ids) {
+                Ok(ctx) => *grammar_ctx = Some(ctx),
+                Err(e) => {
+                    writeln!(out, "ERR {e}")?;
+                    return out.flush();
+                }
+            }
+        }
+        match grammar_ctx.as_mut().unwrap().matcher(schema) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                writeln!(out, "ERR json_schema: {e}")?;
+                return out.flush();
+            }
+        }
+    } else {
+        None
+    };
+
     if ids.is_empty() || ids.len() >= max_ctx || cmd.max_new <= 0 {
         let done = DoneStats {
             produced: 0,
@@ -544,10 +743,15 @@ fn run_solo_gen(
         return write_done_line(out, &done);
     }
 
+    let prev_spec_min_p = cmd.spec_min_p.map(|v| eng.set_spec_min_p(v));
+
     eng.activate(session);
     let reuse = match eng.prepare_prefix(session, ids, cmd.use_cache) {
         Ok(r) => r,
         Err(e) => {
+            if let Some(prev) = prev_spec_min_p {
+                eng.set_spec_min_p(prev);
+            }
             writeln!(out, "ERR {e}")?;
             return out.flush();
         }
@@ -558,31 +762,49 @@ fn run_solo_gen(
 
     let tail = &ids[reuse..];
     let t_pp = Instant::now();
+    let mut last_mem_emit = Instant::now() - Duration::from_secs(1);
     let mut pp_io_err: Option<io::Error> = None;
     let prefill_res = if tail.is_empty() {
         eng.logits_from_pending_h(session).map(|()| true)
     } else {
-        eng.prefill(tail, |done, total| {
+        eng.prefill_with_engine(tail, |e, done, total| {
             let ms = t_pp.elapsed().as_secs_f64() * 1000.0;
-            if let Err(e) = write_pp_line(out, done as i64, total as i64, ms) {
-                pp_io_err = Some(e);
+            if let Err(err) = write_pp_line(out, done as i64, total as i64, ms) {
+                pp_io_err = Some(err);
                 return false;
+            }
+            if e.take_mem_dirty() || last_mem_emit.elapsed() >= Duration::from_millis(200) {
+                emit_mem_report(e, n_slots, session, out);
+                last_mem_emit = Instant::now();
             }
             !cancel.is_cancelled()
         })
     };
     if let Some(e) = pp_io_err {
+        if let Some(prev) = prev_spec_min_p {
+            eng.set_spec_min_p(prev);
+        }
         return Err(e);
     }
     let completed = match prefill_res {
         Ok(c) => c,
         Err(e) => {
+            if let Some(prev) = prev_spec_min_p {
+                eng.set_spec_min_p(prev);
+            }
             writeln!(out, "ERR {e}")?;
             return out.flush();
         }
     };
     let prompt_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
+    emit_mem_report(eng, n_slots, session, out);
+    let _ = eng.take_mem_dirty();
+    last_mem_emit = Instant::now();
+
     if !completed || cancel.is_cancelled() {
+        if let Some(prev) = prev_spec_min_p {
+            eng.set_spec_min_p(prev);
+        }
         let done = DoneStats {
             produced: 0,
             prompt_tokens: ids.len(),
@@ -603,9 +825,11 @@ fn run_solo_gen(
 
     let samp = samp_from_cmd(cmd);
     let greedy = !cmd.needs_logits() || samp.is_greedy();
+    let needs_host_logits = !greedy || logit_bias.is_some() || matcher.is_some();
     let mut rng = Mt19937_64::new(cmd.seed);
     let mut hist: Vec<i32> = ids.clone();
-    let n_vocab = eng.hp().n_vocab as i32;
+    let mut scratch: Vec<f32> = Vec::new();
+    let n_vocab_i32 = n_vocab as i32;
 
     let t_dec = Instant::now();
     let max_new = cmd.max_new.max(0) as usize;
@@ -614,20 +838,53 @@ fn run_solo_gen(
     let mut offered_total = 0i64;
     let finish;
 
-    let mut nx = match if greedy {
-        eng.greedy_argmax()
+    let first_tok = if !needs_host_logits {
+        eng.greedy_argmax().map(Some)
     } else {
-        eng.host_logits()
-            .map(|l| sample_from_logits(l, &samp, &hist, &mut rng))
-    } {
-        Ok(t) => t,
+        eng.host_logits().map(|l| {
+            pick_token_from_logits(
+                l,
+                &samp,
+                greedy,
+                &hist,
+                &mut rng,
+                logit_bias.as_deref(),
+                matcher.as_ref(),
+                &mut scratch,
+            )
+        })
+    };
+    let mut nx = match first_tok {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            if let Some(prev) = prev_spec_min_p {
+                eng.set_spec_min_p(prev);
+            }
+            let done = DoneStats {
+                produced: 0,
+                prompt_tokens: ids.len(),
+                prompt_ms,
+                decode_ms: 0.0,
+                finish: "stop",
+                accepted: 0,
+                offered: 0,
+                reuse,
+                fresh: tail.len() as i64,
+            };
+            return write_done_line(out, &done);
+        }
         Err(e) => {
+            if let Some(prev) = prev_spec_min_p {
+                eng.set_spec_min_p(prev);
+            }
             writeln!(out, "ERR {e}")?;
             return out.flush();
         }
     };
 
-    let use_mtp = eng.has_mtp() && mtp_depth > 0;
+    // Constrained decoding (`json_schema`) and `logit_bias` decode one token per step without drafting
+    // so the grammar/bias masks govern every target distribution cleanly.
+    let use_mtp = eng.has_mtp() && mtp_depth > 0 && matcher.is_none() && logit_bias.is_none();
 
     if use_mtp {
         // Hybrid SuffixDrafter + MTP: zero-cost prompt/history n-gram matches up to spec=7 on edits/code,
@@ -651,6 +908,10 @@ fn run_solo_gen(
                     finish = "cancel";
                     break;
                 }
+                if eng.take_mem_dirty() || last_mem_emit.elapsed() >= Duration::from_millis(200) {
+                    emit_mem_report(eng, n_slots, session, out);
+                    last_mem_emit = Instant::now();
+                }
                 let room_ctx = max_ctx.saturating_sub(eng.session_pos(session) + 1);
                 let room_gen = max_new.saturating_sub(produced);
                 let d_max_room = room_ctx.min(room_gen.saturating_sub(1));
@@ -658,6 +919,9 @@ fn run_solo_gen(
                 if d == 0 {
                     // Only 1 token left to emit — plain single step
                     if let Err(e) = eng.step(seed) {
+                        if let Some(prev) = prev_spec_min_p {
+                            eng.set_spec_min_p(prev);
+                        }
                         writeln!(out, "ERR {e}")?;
                         return out.flush();
                     }
@@ -669,6 +933,9 @@ fn run_solo_gen(
                     } {
                         Ok(t) => t,
                         Err(e) => {
+                            if let Some(prev) = prev_spec_min_p {
+                                eng.set_spec_min_p(prev);
+                            }
                             writeln!(out, "ERR {e}")?;
                             return out.flush();
                         }
@@ -693,6 +960,9 @@ fn run_solo_gen(
                     match eng.mtp_draft_batch(&[session], &[seed], d) {
                         Ok(mut v) => (v.remove(0), true),
                         Err(e) => {
+                            if let Some(prev) = prev_spec_min_p {
+                                eng.set_spec_min_p(prev);
+                            }
                             writeln!(out, "ERR {e}")?;
                             return out.flush();
                         }
@@ -703,6 +973,9 @@ fn run_solo_gen(
                 window.extend_from_slice(&drafts);
 
                 if let Err(e) = eng.verify_windows_batch(&[session], &[&window]) {
+                    if let Some(prev) = prev_spec_min_p {
+                        eng.set_spec_min_p(prev);
+                    }
                     writeln!(out, "ERR {e}")?;
                     return out.flush();
                 }
@@ -711,6 +984,9 @@ fn run_solo_gen(
                     let argmaxes = match eng.greedy_argmax_batch(window.len()) {
                         Ok(v) => v,
                         Err(e) => {
+                            if let Some(prev) = prev_spec_min_p {
+                                eng.set_spec_min_p(prev);
+                            }
                             writeln!(out, "ERR {e}")?;
                             return out.flush();
                         }
@@ -727,6 +1003,9 @@ fn run_solo_gen(
                     let logits = match eng.host_logits_range(0, window.len()) {
                         Ok(l) => l,
                         Err(e) => {
+                            if let Some(prev) = prev_spec_min_p {
+                                eng.set_spec_min_p(prev);
+                            }
                             writeln!(out, "ERR {e}")?;
                             return out.flush();
                         }
@@ -734,7 +1013,7 @@ fn run_solo_gen(
                     let mut acc = 0usize;
                     let b_tok = decide_sampled(
                         logits,
-                        n_vocab,
+                        n_vocab_i32,
                         &drafts,
                         drafts.len(),
                         &samp,
@@ -753,6 +1032,9 @@ fn run_solo_gen(
                 if let Err(e) =
                     eng.commit_verify_batch_ex(&[session], &[&window], &[k_commit], mtp_pos0_ready)
                 {
+                    if let Some(prev) = prev_spec_min_p {
+                        eng.set_spec_min_p(prev);
+                    }
                     writeln!(out, "ERR {e}")?;
                     return out.flush();
                 }
@@ -784,6 +1066,9 @@ fn run_solo_gen(
             write_token_line(out, nx)?;
             produced += 1;
             hist.push(nx);
+            if let Some(ref mut m) = matcher {
+                m.advance(nx as u32);
+            }
 
             if !cmd.ignore_eos && eos_ids.contains(&nx) {
                 finish = "stop";
@@ -801,18 +1086,43 @@ fn run_solo_gen(
                 finish = "length";
                 break;
             }
+            if eng.take_mem_dirty() || last_mem_emit.elapsed() >= Duration::from_millis(200) {
+                emit_mem_report(eng, n_slots, session, out);
+                last_mem_emit = Instant::now();
+            }
             if let Err(e) = eng.step(nx) {
+                if let Some(prev) = prev_spec_min_p {
+                    eng.set_spec_min_p(prev);
+                }
                 writeln!(out, "ERR {e}")?;
                 return out.flush();
             }
-            nx = match if greedy {
-                eng.greedy_argmax()
+            let next_res = if !needs_host_logits {
+                eng.greedy_argmax().map(Some)
             } else {
-                eng.host_logits()
-                    .map(|l| sample_from_logits(l, &samp, &hist, &mut rng))
-            } {
-                Ok(t) => t,
+                eng.host_logits().map(|l| {
+                    pick_token_from_logits(
+                        l,
+                        &samp,
+                        greedy,
+                        &hist,
+                        &mut rng,
+                        logit_bias.as_deref(),
+                        matcher.as_ref(),
+                        &mut scratch,
+                    )
+                })
+            };
+            nx = match next_res {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    finish = "stop";
+                    break;
+                }
                 Err(e) => {
+                    if let Some(prev) = prev_spec_min_p {
+                        eng.set_spec_min_p(prev);
+                    }
                     writeln!(out, "ERR {e}")?;
                     return out.flush();
                 }
@@ -820,9 +1130,14 @@ fn run_solo_gen(
         }
     }
 
+    if let Some(prev) = prev_spec_min_p {
+        eng.set_spec_min_p(prev);
+    }
     if cmd.use_cache && finish != "cancel" {
         let _ = eng.save_gdp_snapshot(session);
     }
+    emit_mem_report(eng, n_slots, session, out);
+    let _ = eng.take_mem_dirty();
 
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     let fresh = tail.len();
@@ -873,7 +1188,7 @@ enum WaitLine {
 struct InputQueue {
     mu: Mutex<QueueState>,
     cv: Condvar,
-    stop: AtomicBool,
+    cancel: CancelToken,
 }
 
 struct QueueState {
@@ -889,8 +1204,12 @@ impl InputQueue {
                 eof: false,
             }),
             cv: Condvar::new(),
-            stop: AtomicBool::new(false),
+            cancel: CancelToken::new(),
         }
+    }
+
+    fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
     }
 
     fn attach(self: &Arc<Self>) {
@@ -909,7 +1228,7 @@ impl InputQueue {
                         }
                         let trimmed = String::from_utf8_lossy(&buf).into_owned();
                         if trimmed == "STOP" {
-                            bg.stop.store(true, Ordering::SeqCst);
+                            bg.cancel.cancel();
                             continue;
                         }
                         let frame = match talus_model::qwen4exp::vision::read_frame(
@@ -977,6 +1296,8 @@ struct BatchSlot {
     last_tok: i32,
     samp: SampCfg,
     needs_logits: bool,
+    logit_bias: Option<Vec<f32>>,
+    matcher: Option<Matcher>,
     rng: Mt19937_64,
     ignore_eos: bool,
     use_cache: bool,
@@ -988,8 +1309,10 @@ struct BatchSlot {
     t_dec: Instant,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_batched(
     eng: &mut NemochonkEngine,
+    model_path: &Path,
     mut vision: Option<NemochonkVision>,
     eos_ids: &[i32],
     n_slots: usize,
@@ -1004,25 +1327,31 @@ fn serve_batched(
     let kv_bytes = eng.kv_bytes();
     let kv_mib = kv_bytes / (1024 * 1024);
     let evict_s = eng.opts().kv_idle_evict_s;
+    let boot_mf = probe_mem_figures();
+    let mut grammar_ctx: Option<GrammarCtx> = None;
+    let mut scratch: Vec<f32> = Vec::new();
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
     if n_slots > 1 {
         emit!(
             out,
-            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} batch_slots={n_slots} slot_cache=1 load_s={load_s:.2}"
+            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} batch_slots={n_slots} slot_cache=1 grammar=json_schema load_s={load_s:.2}",
+            boot_mf.fp_mib
         );
     } else {
         emit!(
             out,
-            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} load_s={load_s:.2}"
+            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} grammar=json_schema load_s={load_s:.2}",
+            boot_mf.fp_mib
         );
     }
-    emit!(out, "READY {ctx} stop");
     if let Some(ref v) = vision {
         emit!(out, "{}", v.vrow_line());
     }
-    emit_mem_report(eng, vision.as_ref(), &mut out);
+    emit_mem_only(eng, &mut out);
+    emit!(out, "READY {ctx} stop");
+    emit_pool_only(eng, n_slots, solo_session, &mut out);
     let _ = eng.take_mem_dirty();
 
     let input = Arc::new(InputQueue::new());
@@ -1038,7 +1367,7 @@ fn serve_batched(
         if eng.take_mem_dirty()
             || (now_n != last_pool_n && last_pool_t.elapsed() >= Duration::from_millis(200))
         {
-            emit_mem_report(eng, vision.as_ref(), &mut out);
+            emit_mem_report(eng, n_slots, solo_session, &mut out);
             last_pool_n = now_n;
             last_pool_t = Instant::now();
         }
@@ -1064,7 +1393,15 @@ fn serve_batched(
                     // Determine whether packed --batch-mtp can run on this active set
                     let b = actives.len();
                     let d_cap = (MAX_VERIFY_ROWS / b).saturating_sub(1);
-                    let d_batch = if eng.has_mtp() && mtp_depth > 0 && (batch_mtp || b == 1) {
+                    let any_constrained = actives.iter().any(|&s| {
+                        let rt = slots[s].as_ref().unwrap();
+                        rt.matcher.is_some() || rt.logit_bias.is_some()
+                    });
+                    let d_batch = if eng.has_mtp()
+                        && mtp_depth > 0
+                        && !any_constrained
+                        && (batch_mtp || b == 1)
+                    {
                         let min_room = actives
                             .iter()
                             .map(|&s| {
@@ -1339,12 +1676,14 @@ fn serve_batched(
 
                     let all_greedy = actives.iter().all(|&s| {
                         let rt = slots[s].as_ref().unwrap();
-                        !rt.needs_logits || rt.samp.is_greedy()
+                        (!rt.needs_logits || rt.samp.is_greedy())
+                            && rt.logit_bias.is_none()
+                            && rt.matcher.is_none()
                     });
 
-                    let next_toks: Vec<Result<i32, String>> = if all_greedy {
+                    let next_toks: Vec<Result<Option<i32>, String>> = if all_greedy {
                         match eng.greedy_argmax_batch(actives.len()) {
-                            Ok(v) => v.into_iter().map(Ok).collect(),
+                            Ok(v) => v.into_iter().map(|t| Ok(Some(t))).collect(),
                             Err(e) => {
                                 let msg = e.to_string();
                                 vec![Err(msg); actives.len()]
@@ -1358,16 +1697,17 @@ fn serve_batched(
                                 let rt = slots[s].as_mut().unwrap();
                                 match eng.host_logits_row(bi) {
                                     Ok(logits) => {
-                                        if !rt.needs_logits || rt.samp.is_greedy() {
-                                            Ok(talus_spec::sampling::greedy_argmax(logits))
-                                        } else {
-                                            Ok(sample_from_logits(
-                                                logits,
-                                                &rt.samp,
-                                                &rt.hist,
-                                                &mut rt.rng,
-                                            ))
-                                        }
+                                        let greedy = !rt.needs_logits || rt.samp.is_greedy();
+                                        Ok(pick_token_from_logits(
+                                            logits,
+                                            &rt.samp,
+                                            greedy,
+                                            &rt.hist,
+                                            &mut rt.rng,
+                                            rt.logit_bias.as_deref(),
+                                            rt.matcher.as_ref(),
+                                            &mut scratch,
+                                        ))
                                     }
                                     Err(e) => Err(e.to_string()),
                                 }
@@ -1388,13 +1728,19 @@ fn serve_batched(
                                     eprintln!("talus-nemochonk: slot {s} sample error: {e}");
                                     finished = Some("error");
                                 }
-                                Ok(tok) => {
+                                Ok(None) => {
+                                    finished = Some("stop");
+                                }
+                                Ok(Some(tok)) => {
                                     let tok = *tok;
                                     emit!(out, "BT {s} {tok}");
                                     rt.emitted += 1;
                                     rt.last_tok = tok;
                                     rt.hist.push(tok);
                                     rt.suffix.append(tok);
+                                    if let Some(ref mut m) = rt.matcher {
+                                        m.advance(tok as u32);
+                                    }
                                     if !rt.ignore_eos && eos_ids.contains(&tok) {
                                         finished = Some("stop");
                                     } else if rt.emitted >= rt.max_new
@@ -1467,6 +1813,14 @@ fn serve_batched(
         let cmd_word = parts.next().unwrap_or("");
         match cmd_word {
             "QUIT" => return 0,
+            "PING" => emit!(out, "PONG"),
+            "WARMUP" => {
+                if let Err(e) = eng.warmup_graphs(mtp_depth) {
+                    emit!(out, "ERR WARMUP: {e}");
+                } else {
+                    emit!(out, "WARMED");
+                }
+            }
             "VGEOM" => match vision.as_ref() {
                 Some(v) => emit!(out, "{}", v.vgeom_line()),
                 None => emit!(out, "ERR VGEOM: this engine has no vision tower"),
@@ -1493,10 +1847,14 @@ fn serve_batched(
                     }
                 }
                 let _ = eng.reset_session(solo_session);
+                emit_mem_report(eng, n_slots, solo_session, &mut out);
+                let _ = eng.take_mem_dirty();
+                last_pool_n = eng.total_pos();
+                last_pool_t = Instant::now();
                 emit!(out, "CLEAR");
             }
             "GEN" | "GENI" => {
-                input.stop.store(false, Ordering::SeqCst);
+                input.cancel_token().reset();
                 let is_img = cmd_word == "GENI";
                 let rest: Vec<&str> = parts.collect();
                 let (gen_str, img_keys, img_bytes) = if is_img {
@@ -1532,18 +1890,22 @@ fn serve_batched(
                     }
                 }
                 last_active[solo_session] = Instant::now();
-                let cancel = CancelToken::new();
                 let _ = run_solo_gen(
                     eng,
+                    model_path,
+                    &mut grammar_ctx,
                     eos_ids,
+                    n_slots,
                     solo_session,
                     mtp_depth,
                     &gen_cmd,
-                    &cancel,
+                    input.cancel_token(),
                     &mut out,
                 );
                 eng.clear_vision_rows();
                 last_active[solo_session] = Instant::now();
+                last_pool_n = eng.total_pos();
+                last_pool_t = Instant::now();
             }
             "BGEN" | "BGENI" => {
                 let is_img = cmd_word == "BGENI";
@@ -1581,6 +1943,38 @@ fn serve_batched(
                     continue;
                 }
 
+                let logit_bias: Option<Vec<f32>> = match gen_cmd.logit_bias.as_deref() {
+                    Some(spec) if !spec.is_empty() => match parse_logit_bias(spec, v_len) {
+                        Ok(v) if !v.is_empty() => Some(v),
+                        Ok(_) => None,
+                        Err(e) => {
+                            emit!(out, "ERR BGEN: logit_bias: {e}");
+                            continue;
+                        }
+                    },
+                    _ => None,
+                };
+                let mut matcher: Option<Matcher> = if let Some(ref schema) = gen_cmd.json_schema {
+                    if grammar_ctx.is_none() {
+                        match GrammarCtx::load(model_path, v_len, eos_ids) {
+                            Ok(ctx) => grammar_ctx = Some(ctx),
+                            Err(e) => {
+                                emit!(out, "ERR BGEN: {e}");
+                                continue;
+                            }
+                        }
+                    }
+                    match grammar_ctx.as_mut().unwrap().matcher(schema) {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            emit!(out, "ERR BGEN: json_schema: {e}");
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 if is_img {
                     match admit_vision_frame(
                         eng,
@@ -1604,7 +1998,7 @@ fn serve_batched(
                     }
                 }
 
-                input.stop.store(false, Ordering::SeqCst);
+                input.cancel_token().reset();
                 last_active[slot] = Instant::now();
                 eng.activate(slot);
                 let reuse = match eng.prepare_prefix(slot, &gen_cmd.prompt_ids, gen_cmd.use_cache) {
@@ -1621,14 +2015,24 @@ fn serve_batched(
                 let prefill_ok = if tail.is_empty() {
                     eng.logits_from_pending_h(slot).map(|()| true)
                 } else {
-                    eng.prefill(tail, |done, total| {
+                    eng.prefill_with_engine(tail, |e, done, total| {
                         let ms = t_pp.elapsed().as_secs_f64() * 1000.0;
                         let _ = write_pp_line(&mut out, done as i64, total as i64, ms);
-                        !input.stop.load(Ordering::SeqCst)
+                        if e.take_mem_dirty() || last_pool_t.elapsed() >= Duration::from_millis(200)
+                        {
+                            emit_mem_report(e, n_slots, solo_session, &mut out);
+                            last_pool_n = e.total_pos();
+                            last_pool_t = Instant::now();
+                        }
+                        !input.cancel_token().is_cancelled()
                     })
                 };
                 eng.clear_vision_rows();
                 let prompt_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
+                emit_mem_report(eng, n_slots, solo_session, &mut out);
+                let _ = eng.take_mem_dirty();
+                last_pool_n = eng.total_pos();
+                last_pool_t = Instant::now();
 
                 match prefill_ok {
                     Err(e) => {
@@ -1651,14 +2055,30 @@ fn serve_batched(
                 let mut rng = Mt19937_64::new(gen_cmd.seed);
                 let mut hist = gen_cmd.prompt_ids.clone();
                 let needs_logits = gen_cmd.needs_logits();
-                let first_res = if !needs_logits || samp.is_greedy() {
-                    eng.greedy_argmax()
+                let greedy = !needs_logits || samp.is_greedy();
+                let first_res = if greedy && logit_bias.is_none() && matcher.is_none() {
+                    eng.greedy_argmax().map(Some)
                 } else {
-                    eng.host_logits()
-                        .map(|l| sample_from_logits(l, &samp, &hist, &mut rng))
+                    eng.host_logits().map(|l| {
+                        pick_token_from_logits(
+                            l,
+                            &samp,
+                            greedy,
+                            &hist,
+                            &mut rng,
+                            logit_bias.as_deref(),
+                            matcher.as_ref(),
+                            &mut scratch,
+                        )
+                    })
                 };
                 let first_tok = match first_res {
-                    Ok(t) => t,
+                    Ok(Some(t)) => t,
+                    Ok(None) => {
+                        emit!(out, "DONE 0 {plen} {prompt_ms:.1} 0.0 stop 0 0 {reuse}");
+                        emit!(out, "BADM {slot} 0");
+                        continue;
+                    }
                     Err(e) => {
                         emit!(out, "ERR BGEN: sample failed: {e}");
                         continue;
@@ -1674,6 +2094,9 @@ fn serve_batched(
 
                 emit!(out, "T {first_tok}");
                 hist.push(first_tok);
+                if let Some(ref mut m) = matcher {
+                    m.advance(first_tok as u32);
+                }
                 let hit_eos = !gen_cmd.ignore_eos && eos_ids.contains(&first_tok);
                 if hit_eos || max_new <= 1 || eng.session_pos(slot) + 1 >= slot_cap {
                     let fin = if hit_eos { "stop" } else { "length" };
@@ -1692,6 +2115,8 @@ fn serve_batched(
                     last_tok: first_tok,
                     samp,
                     needs_logits,
+                    logit_bias,
+                    matcher,
                     rng,
                     ignore_eos: gen_cmd.ignore_eos,
                     use_cache: gen_cmd.use_cache,
@@ -2094,6 +2519,7 @@ pub fn run(argv: &[String]) -> i32 {
         }
         serve_batched(
             &mut eng,
+            &cfg.model,
             vision,
             &eos_ids,
             cfg.batch,

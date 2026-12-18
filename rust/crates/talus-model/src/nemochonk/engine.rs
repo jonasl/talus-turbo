@@ -1494,25 +1494,42 @@ impl NemochonkEngine {
         d
     }
 
-    pub fn kv_pool_figures(&self) -> (u64, u64, u64, Vec<u64>) {
-        let mut cells = 0u64;
-        let mut used_total = 0u64;
-        let mut main = 0u64;
-        let mut slots = Vec::new();
-        for (idx, sess) in self.sessions.iter().enumerate() {
-            if sess.lazy {
-                continue;
-            }
-            let cap = sess.cap_rows as u64;
-            let used = (sess.pos as u64).min(cap);
-            cells += cap;
-            used_total += used;
-            if idx == 0 {
-                main = used;
-            } else {
-                slots.push(used);
-            }
-        }
+    pub fn set_spec_min_p(&mut self, v: f32) -> f32 {
+        let prev = self.opts.spec_min_p;
+        self.opts.spec_min_p = v.clamp(0.0, 1.0);
+        prev
+    }
+
+    pub fn kv_pool_figures(
+        &self,
+        n_slots: usize,
+        solo_session: usize,
+    ) -> (u64, u64, u64, Vec<u64>) {
+        let cells: u64 = if self.opts.kv_pool_tokens > 0 {
+            self.opts.kv_pool_tokens as u64
+        } else {
+            self.sessions.iter().map(|s| s.cap_limit as u64).sum()
+        };
+        let main = self
+            .sessions
+            .get(solo_session)
+            .filter(|s| !s.lazy)
+            .map(|s| (s.pos as u64).min(s.cap_rows as u64))
+            .unwrap_or(0);
+        let slots: Vec<u64> = if n_slots > 1 {
+            (0..n_slots)
+                .map(|idx| {
+                    self.sessions
+                        .get(idx)
+                        .filter(|s| !s.lazy)
+                        .map(|s| (s.pos as u64).min(s.cap_rows as u64))
+                        .unwrap_or(0)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let used_total = main.saturating_add(slots.iter().sum::<u64>());
         (cells, cells.saturating_sub(used_total), main, slots)
     }
 
@@ -6337,9 +6354,9 @@ impl NemochonkEngine {
         Ok(())
     }
 
-    pub fn prefill<F>(&mut self, tokens: &[i32], mut on_chunk: F) -> Result<bool>
+    pub fn prefill_with_engine<F>(&mut self, tokens: &[i32], mut on_chunk: F) -> Result<bool>
     where
-        F: FnMut(usize, usize) -> bool,
+        F: FnMut(&mut Self, usize, usize) -> bool,
     {
         if tokens.is_empty() {
             return Ok(true);
@@ -6363,11 +6380,18 @@ impl NemochonkEngine {
                 next_ladder =
                     ((self.sessions[sess].pos / SNAP_LADDER_TOKENS) + 1) * SNAP_LADDER_TOKENS;
             }
-            if !on_chunk(off, total) {
+            if !on_chunk(self, off, total) {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    pub fn prefill<F>(&mut self, tokens: &[i32], mut on_chunk: F) -> Result<bool>
+    where
+        F: FnMut(usize, usize) -> bool,
+    {
+        self.prefill_with_engine(tokens, |_, done, total| on_chunk(done, total))
     }
 
     pub fn step(&mut self, token: i32) -> Result<()> {

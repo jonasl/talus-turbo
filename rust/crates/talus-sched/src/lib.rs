@@ -334,6 +334,10 @@ pub struct GenCommand {
     pub logprobs: Option<usize>,
     /// E6: compact JSON Schema to constrain the output to (GEN key `json_schema=`, %-encoded); `None` = off.
     pub json_schema: Option<String>,
+    /// Per-token additive logit biases (`logit_bias=id:bias,...`); `None` = off.
+    pub logit_bias: Option<String>,
+    /// Optional per-request override for speculative draft confidence cutoff (`spec_min_p=`).
+    pub spec_min_p: Option<f32>,
 }
 
 impl Default for GenCommand {
@@ -354,6 +358,8 @@ impl Default for GenCommand {
             prompt_ids: Vec::new(),
             logprobs: None,
             json_schema: None,
+            logit_bias: None,
+            spec_min_p: None,
         }
     }
 }
@@ -550,6 +556,8 @@ pub fn parse_gen_line(line: &str) -> Result<GenCommand, String> {
                     Some(parse_c_i32(v).clamp(0, talus_spec::logprobs::MAX_TOP_K as i32) as usize)
             }
             "json_schema" => cmd.json_schema = Some(gen_value_decode(v)),
+            "logit_bias" => cmd.logit_bias = Some(gen_value_decode(v)),
+            "spec_min_p" => cmd.spec_min_p = Some(parse_c_f32(v).clamp(0.0, 1.0)),
             _ => {}
         }
     }
