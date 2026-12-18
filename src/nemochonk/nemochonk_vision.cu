@@ -35,9 +35,18 @@
 #include "talus_nemochonk_kernels.h"
 #include "nemochonk_lt.hpp"
 
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+#define TKN_VIS_GFX11 1
+#else
+#define TKN_VIS_GFX11 0
+#endif
+
 namespace {
 
 constexpr int WS = 32;
+typedef __bf16 vit_bf16x16 __attribute__((ext_vector_type(16)));
+typedef float vit_f32x8 __attribute__((ext_vector_type(8)));
 
 static void set_err(char* buf, size_t cap, const std::string& msg) {
     if (!buf || cap == 0) return;
@@ -114,6 +123,325 @@ __global__ void __launch_bounds__(256) k_vit_rms_norm_bf16(
     for (int i = threadIdx.x; i < cols; i += blockDim.x) {
         yr[i] = f32_to_bf16_rn(xr[i] * inv * w[i]);
     }
+}
+
+// Fused 2D Pixtral RoPE (Q & K) + pre-tiled V transpose from packed QKV [N][3 * D] BF16:
+// - qh, kh: [H][N][HD] BF16
+// - vh_t (when v_tiled): [H][n_kblk][HD][64] BF16 (pre-transposed into 64-key tiles so FlashAttn
+//   loads V with 4 coalesced uint4 global loads + 4 bank-conflict-free uint4 LDS stores!).
+// Launch grid: (H, n_kblk * 64, 1) when v_tiled else (H, N, 1).
+__global__ void __launch_bounds__(64) k_pixtral_rope_qkv_bf16_to_hnd(
+    const uint16_t* __restrict__ qkv,
+    uint16_t* __restrict__ qh, uint16_t* __restrict__ kh, uint16_t* __restrict__ vh,
+    int n_patches, int nx, int n_heads, int d_head, float theta, int v_tiled) {
+    const int p = blockIdx.y;
+    const int h = blockIdx.x;
+    const int pair = threadIdx.x;
+    const int half_pairs = d_head / 4;
+    const int n_kblk = (n_patches + 63) >> 6;
+    if (h >= n_heads || pair >= d_head / 2) return;
+    if (!v_tiled && p >= n_patches) return;
+    if (v_tiled && p >= n_kblk * 64) return;
+
+    const int i0 = 2 * pair;
+    if (p >= n_patches) {
+        // Zero-pad tail V tile rows so FlashAttn needs no bounds check on V loads
+        const int blk = p >> 6;
+        const int j = p & 63;
+        const size_t base_v = (static_cast<size_t>(h) * n_kblk + blk) * d_head * 64;
+        vh[base_v + static_cast<size_t>(i0)     * 64 + j] = 0;
+        vh[base_v + static_cast<size_t>(i0 + 1) * 64 + j] = 0;
+        return;
+    }
+
+    const int pos_h = p / nx;
+    const int pos_w = p - pos_h * nx;
+    float angle;
+    if (pair < half_pairs) {
+        angle = static_cast<float>(pos_h) * powf(theta, -static_cast<float>(4 * pair) / static_cast<float>(d_head));
+    } else {
+        const int j = pair - half_pairs;
+        angle = static_cast<float>(pos_w) * powf(theta, -static_cast<float>(4 * j + 2) / static_cast<float>(d_head));
+    }
+    float s, c;
+    __sincosf(angle, &s, &c);
+
+    const int D = n_heads * d_head;
+    const size_t base_p = static_cast<size_t>(p) * 3 * D + static_cast<size_t>(h) * d_head;
+    const size_t dst_off = (static_cast<size_t>(h) * n_patches + p) * d_head;
+
+    const uint16_t* sq = qkv + base_p;
+    const uint16_t* sk = sq + D;
+    const uint16_t* sv = sk + D;
+
+    const float q0 = bf16_to_f32_u(sq[i0]);
+    const float q1 = bf16_to_f32_u(sq[i0 + 1]);
+    qh[dst_off + i0]     = f32_to_bf16_rn(q0 * c - q1 * s);
+    qh[dst_off + i0 + 1] = f32_to_bf16_rn(q0 * s + q1 * c);
+
+    const float k0 = bf16_to_f32_u(sk[i0]);
+    const float k1 = bf16_to_f32_u(sk[i0 + 1]);
+    kh[dst_off + i0]     = f32_to_bf16_rn(k0 * c - k1 * s);
+    kh[dst_off + i0 + 1] = f32_to_bf16_rn(k0 * s + k1 * c);
+
+    if (v_tiled) {
+        const int blk = p >> 6;
+        const int j = p & 63;
+        const size_t base_v = (static_cast<size_t>(h) * n_kblk + blk) * d_head * 64;
+        vh[base_v + static_cast<size_t>(i0)     * 64 + j] = sv[i0];
+        vh[base_v + static_cast<size_t>(i0 + 1) * 64 + j] = sv[i0 + 1];
+    } else {
+        vh[dst_off + i0]     = sv[i0];
+        vh[dst_off + i0 + 1] = sv[i0 + 1];
+    }
+}
+
+// Standalone [N][H][HD] BF16 -> pre-tiled [H][n_kblk][HD][64] BF16 transpose (non-fused fallback).
+__global__ void k_nhd_bf16_to_vtiled_bf16(const uint16_t* __restrict__ src, uint16_t* __restrict__ dst,
+                                          int N, int H, int HD) {
+    const int p = blockIdx.y;
+    const int h = blockIdx.x;
+    const int n_kblk = (N + 63) >> 6;
+    if (p >= n_kblk * 64 || h >= H) return;
+    const int blk = p >> 6;
+    const int j = p & 63;
+    const size_t base_v = (static_cast<size_t>(h) * n_kblk + blk) * HD * 64;
+    if (p < N) {
+        const uint16_t* s = src + (static_cast<size_t>(p) * H + h) * HD;
+        for (int i = threadIdx.x; i < HD; i += blockDim.x) {
+            dst[base_v + static_cast<size_t>(i) * 64 + j] = s[i];
+        }
+    } else {
+        for (int i = threadIdx.x; i < HD; i += blockDim.x) {
+            dst[base_v + static_cast<size_t>(i) * 64 + j] = 0;
+        }
+    }
+}
+
+// Wave32 BF16 WMMA FlashAttention for Pixtral ViT (HD = 128, non-causal, online softmax in registers/LDS).
+// Register-resident Q[16, 128] + BM = 128 (8 waves/CTA) + BN = 64 + separate s_k / s_vt (only 2 barriers/64 keys!)
+// + 16-byte aligned ds_read_b128 LDS loads. Eliminates O(N^2) global traffic & writes [N][H][128] directly!
+// Grid: (ceil(N / 128), H, 1). Block: 256 threads = 8 waves.
+__global__ void __launch_bounds__(256) k_vit_flash_attn_bf16_wmma(
+    const uint16_t* __restrict__ qh,
+    const uint16_t* __restrict__ kh,
+    const uint16_t* __restrict__ vh,
+    uint16_t* __restrict__ out_nhd,
+    int N, int H, float scale_log2e) {
+#if TKN_VIS_GFX11
+    constexpr int BM = 128;
+    constexpr int BN = 64;
+    constexpr int HD = 128;
+    constexpr int K_STR = 136;   // 128 + 8 pad (272 B, 16-byte aligned)
+    constexpr int VT_STR = 72;   //  64 + 8 pad (144 B, 16-byte aligned)
+    constexpr int P_STR = 72;    //  64 + 8 pad (144 B, 16-byte aligned)
+
+    __shared__ __attribute__((aligned(16))) __bf16 s_k[BN][K_STR];    // 17.0 KiB
+    __shared__ __attribute__((aligned(16))) __bf16 s_vt[HD][VT_STR];  // 18.0 KiB
+    __shared__ __attribute__((aligned(16))) __bf16 s_p[8][16][P_STR]; // 18.0 KiB
+
+    const int h = blockIdx.y;
+    const int q_base = blockIdx.x * BM;
+    const int tid = threadIdx.x;
+    const int wv = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+
+    const size_t head_off = static_cast<size_t>(h) * N * HD;
+    const uint16_t* q_head = qh + head_off;
+    const uint16_t* k_head = kh + head_off;
+    const int n_kblk = (N + BN - 1) >> 6;
+    const uint16_t* vt_head = vh + static_cast<size_t>(h) * n_kblk * HD * BN;
+
+    auto load_bf16x16_u4 = [](const void* ptr) -> vit_bf16x16 {
+        vit_bf16x16 res;
+        const uint4* p = reinterpret_cast<const uint4*>(ptr);
+        uint4 dst[2];
+        dst[0] = p[0];
+        dst[1] = p[1];
+        std::memcpy(&res, dst, sizeof(res));
+        return res;
+    };
+
+    // 1. Load Q[q_base + wv*16 + l16][0..128] directly into registers (ZERO LDS traffic for Q!)
+    const int q_wv_row = wv * 16;
+    const int q_my_row = q_base + q_wv_row + l16;
+    vit_bf16x16 q_reg[8];
+    if (q_my_row < N) {
+        const uint16_t* qp = q_head + static_cast<size_t>(q_my_row) * HD;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            q_reg[d] = load_bf16x16_u4(qp + d * 16);
+        }
+    } else {
+        const uint4 z[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            std::memcpy(&q_reg[d], z, sizeof(q_reg[d]));
+        }
+    }
+
+    // Persistent per-wave output accumulators O[16][128] (8 tiles of 16x16) and online softmax state
+    vit_f32x8 o_acc[8];
+    float m_row[8];
+    float l_row[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        o_acc[m] = {0, 0, 0, 0, 0, 0, 0, 0};
+        m_row[m] = -INFINITY;
+        l_row[m] = 0.0f;
+    }
+
+    for (int k0 = 0; k0 < N; k0 += BN) {
+        // 2. Load K[k0..k0+64][0..128] and pre-tiled V^T[blk][0..128][0..64] via coalesced uint4!
+        const uint16_t* vt_blk = vt_head + static_cast<size_t>(k0 >> 6) * (HD * BN);
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int idx = it * 256 + tid;
+            const int j = idx >> 4;
+            const int d8 = (idx & 15) * 8;
+            const int kr = k0 + j;
+            uint4 kv = make_uint4(0, 0, 0, 0);
+            if (kr < N) {
+                kv = *reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(kr) * HD + d8);
+            }
+            *reinterpret_cast<uint4*>(&s_k[j][d8]) = kv;
+
+            const int dr = idx >> 3;       // 0..127
+            const int j8 = (idx & 7) * 8;  // 0, 8, ..., 56
+            *reinterpret_cast<uint4*>(&s_vt[dr][j8]) =
+                *reinterpret_cast<const uint4*>(vt_blk + static_cast<size_t>(dr) * BN + j8);
+        }
+        __syncthreads();
+
+        // 3. Q[16, 128] @ K[64, 128]^T -> sc0..sc3 (4x reuse of q_reg!)
+        vit_f32x8 sc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        vit_f32x8 sc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        vit_f32x8 sc2 = {0, 0, 0, 0, 0, 0, 0, 0};
+        vit_f32x8 sc3 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            const int d16 = d * 16;
+            const vit_bf16x16 A = q_reg[d];
+            const vit_bf16x16 B0 = load_bf16x16_u4(&s_k[     l16][d16]);
+            const vit_bf16x16 B1 = load_bf16x16_u4(&s_k[16 + l16][d16]);
+            const vit_bf16x16 B2 = load_bf16x16_u4(&s_k[32 + l16][d16]);
+            const vit_bf16x16 B3 = load_bf16x16_u4(&s_k[48 + l16][d16]);
+            sc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(A, B0, sc0);
+            sc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(A, B1, sc1);
+            sc2 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(A, B2, sc2);
+            sc3 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(A, B3, sc3);
+        }
+
+        // 4. Per-wave online softmax over 64 keys (ZERO cross-wave sync needed!)
+        const bool v0 = (k0 +      l16 < N);
+        const bool v1 = (k0 + 16 + l16 < N);
+        const bool v2 = (k0 + 32 + l16 < N);
+        const bool v3 = (k0 + 48 + l16 < N);
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const float s0 = v0 ? (sc0[kk] * scale_log2e) : -INFINITY;
+            const float s1 = v1 ? (sc1[kk] * scale_log2e) : -INFINITY;
+            const float s2 = v2 ? (sc2[kk] * scale_log2e) : -INFINITY;
+            const float s3 = v3 ? (sc3[kk] * scale_log2e) : -INFINITY;
+            float mv = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
+            mv = fmaxf(mv, __shfl_xor(mv, 8, WS));
+            mv = fmaxf(mv, __shfl_xor(mv, 4, WS));
+            mv = fmaxf(mv, __shfl_xor(mv, 2, WS));
+            mv = fmaxf(mv, __shfl_xor(mv, 1, WS));
+
+            const float m_old = m_row[kk];
+            const float m_new = fmaxf(m_old, mv);
+            const float exp_old = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
+            const float p0 = v0 ? exp2f(s0 - m_new) : 0.0f;
+            const float p1 = v1 ? exp2f(s1 - m_new) : 0.0f;
+            const float p2 = v2 ? exp2f(s2 - m_new) : 0.0f;
+            const float p3 = v3 ? exp2f(s3 - m_new) : 0.0f;
+            float lv = (p0 + p1) + (p2 + p3);
+            lv += __shfl_xor(lv, 8, WS);
+            lv += __shfl_xor(lv, 4, WS);
+            lv += __shfl_xor(lv, 2, WS);
+            lv += __shfl_xor(lv, 1, WS);
+
+            m_row[kk] = m_new;
+            l_row[kk] = l_row[kk] * exp_old + lv;
+
+            const int r_loc = 2 * kk + hi;
+            s_p[wv][r_loc][     l16] = __builtin_bit_cast(__bf16, f32_to_bf16_rn(p0));
+            s_p[wv][r_loc][16 + l16] = __builtin_bit_cast(__bf16, f32_to_bf16_rn(p1));
+            s_p[wv][r_loc][32 + l16] = __builtin_bit_cast(__bf16, f32_to_bf16_rn(p2));
+            s_p[wv][r_loc][48 + l16] = __builtin_bit_cast(__bf16, f32_to_bf16_rn(p3));
+
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                o_acc[m][kk] *= exp_old;
+            }
+        }
+        // Wave-local LDS fence so s_p[wv] stores are visible to same wave's loads below
+        __builtin_amdgcn_s_waitcnt(0x0f70);
+
+        // 5. O[16, 128] += P[16, 64] @ V[64, 128] via BF16 WMMA!
+        for (int jb = 0; jb < 4; ++jb) {
+            const vit_bf16x16 Pj = load_bf16x16_u4(&s_p[wv][l16][jb * 16]);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const vit_bf16x16 Vj = load_bf16x16_u4(&s_vt[m * 16 + l16][jb * 16]);
+                o_acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(Pj, Vj, o_acc[m]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 6. Normalize and store directly to [N][H][128] BF16
+    float inv_l[8];
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        inv_l[kk] = (l_row[kk] > 0.0f) ? (1.0f / l_row[kk]) : 0.0f;
+    }
+    const size_t nhd_row_stride = static_cast<size_t>(H) * HD;
+    const size_t h_col_off = static_cast<size_t>(h) * HD;
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        const int qr = q_base + q_wv_row + 2 * kk + hi;
+        if (qr < N) {
+            uint16_t* dst = out_nhd + static_cast<size_t>(qr) * nhd_row_stride + h_col_off;
+            const float inv = inv_l[kk];
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                dst[m * 16 + l16] = f32_to_bf16_rn(o_acc[m][kk] * inv);
+            }
+        }
+    }
+#else
+    (void)qh; (void)kh; (void)vh; (void)out_nhd; (void)N; (void)H; (void)scale_log2e;
+#endif
+}
+
+// Vectorized uint4 SwiGLU on interleaved [N][2 * FF] BF16 (gate | up) -> [N][FF] BF16.
+__global__ void __launch_bounds__(256) k_swiglu_interleaved_bf16(
+    const uint16_t* __restrict__ gateup, uint16_t* __restrict__ out, int N, int FF) {
+    const int64_t idx8 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int ff8 = FF >> 3;
+    const int64_t total8 = static_cast<int64_t>(N) * ff8;
+    if (idx8 >= total8) return;
+    const int p = static_cast<int>(idx8 / ff8);
+    const int c8 = static_cast<int>(idx8 - static_cast<int64_t>(p) * ff8) * 8;
+    const uint16_t* row = gateup + static_cast<size_t>(p) * (2 * FF);
+    const uint4 gv = *reinterpret_cast<const uint4*>(row + c8);
+    const uint4 uv = *reinterpret_cast<const uint4*>(row + FF + c8);
+    uint16_t gb[8], ub[8], ob[8];
+    std::memcpy(gb, &gv, 16);
+    std::memcpy(ub, &uv, 16);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float g = bf16_to_f32_u(gb[i]);
+        const float u = bf16_to_f32_u(ub[i]);
+        ob[i] = f32_to_bf16_rn((g / (1.0f + expf(-g))) * u);
+    }
+    uint4 ov;
+    std::memcpy(&ov, ob, 16);
+    *reinterpret_cast<uint4*>(out + static_cast<size_t>(p) * FF + c8) = ov;
 }
 
 // Fused 2D Pixtral RoPE + [N][H][HD] BF16 -> [H][N][HD] BF16 transpose (zero FP32 Q/K roundtrip!).
@@ -619,6 +947,8 @@ struct PixtralLayer {
     const uint16_t* wgate = nullptr;
     const uint16_t* wup = nullptr;
     const uint16_t* wdown = nullptr;
+    bool qkv_fused = false;
+    bool gateup_fused = false;
 };
 
 struct PixtralScratch {
@@ -631,37 +961,31 @@ struct PixtralScratch {
     float* d_cur = nullptr;
     uint16_t* d_bf16 = nullptr;
     uint16_t* d_ybf16 = nullptr;
-    uint16_t* d_q_bf = nullptr;
-    uint16_t* d_k_bf = nullptr;
-    uint16_t* d_v_bf = nullptr;
-    uint16_t* d_gate_bf = nullptr;
-    uint16_t* d_up_bf = nullptr;
+    uint16_t* d_wide_bf = nullptr;   // shared [n_patches, max(3*D, 2*FF)] for fused QKV and gate+up
     uint16_t* d_qh = nullptr;
     uint16_t* d_kh = nullptr;
     uint16_t* d_vh = nullptr;
-    uint16_t* d_oh = nullptr;
-    uint16_t* d_scores = nullptr;
-    uint16_t* d_prob = nullptr;
+    uint16_t* d_oh = nullptr;        // only allocated if flash attention disabled/fallback
+    uint16_t* d_scores = nullptr;    // only allocated if flash attention disabled/fallback
+    uint16_t* d_prob = nullptr;      // only allocated if flash attention disabled/fallback
     float* d_unfold = nullptr;
     float* d_merged = nullptr;
     float* d_proj1 = nullptr;
     float* d_proj2 = nullptr;
     float* d_out = nullptr;
-    uint16_t* d_w_bf16 = nullptr;  // 24 MiB reusable weight dequant buffer when q8_weights == true
+    uint16_t* d_w_bf16 = nullptr;    // reusable weight dequant buffer when q8_weights == true
 
     void release() {
         for (void** pp : {
                 reinterpret_cast<void**>(&d_patches), reinterpret_cast<void**>(&d_cur),
                 reinterpret_cast<void**>(&d_bf16), reinterpret_cast<void**>(&d_ybf16),
-                reinterpret_cast<void**>(&d_q_bf), reinterpret_cast<void**>(&d_k_bf),
-                reinterpret_cast<void**>(&d_v_bf), reinterpret_cast<void**>(&d_gate_bf),
-                reinterpret_cast<void**>(&d_up_bf), reinterpret_cast<void**>(&d_qh),
-                reinterpret_cast<void**>(&d_kh), reinterpret_cast<void**>(&d_vh),
-                reinterpret_cast<void**>(&d_oh), reinterpret_cast<void**>(&d_scores),
-                reinterpret_cast<void**>(&d_prob), reinterpret_cast<void**>(&d_unfold),
-                reinterpret_cast<void**>(&d_merged), reinterpret_cast<void**>(&d_proj1),
-                reinterpret_cast<void**>(&d_proj2), reinterpret_cast<void**>(&d_out),
-                reinterpret_cast<void**>(&d_w_bf16)}) {
+                reinterpret_cast<void**>(&d_wide_bf),
+                reinterpret_cast<void**>(&d_qh), reinterpret_cast<void**>(&d_kh),
+                reinterpret_cast<void**>(&d_vh), reinterpret_cast<void**>(&d_oh),
+                reinterpret_cast<void**>(&d_scores), reinterpret_cast<void**>(&d_prob),
+                reinterpret_cast<void**>(&d_unfold), reinterpret_cast<void**>(&d_merged),
+                reinterpret_cast<void**>(&d_proj1), reinterpret_cast<void**>(&d_proj2),
+                reinterpret_cast<void**>(&d_out), reinterpret_cast<void**>(&d_w_bf16)}) {
             if (*pp) {
                 (void)hipFree(*pp);
                 *pp = nullptr;
@@ -674,11 +998,12 @@ struct PixtralScratch {
     ~PixtralScratch() { release(); }
 
     bool ensure(int n_patches, int n_merged, int n_out, int patch_dim,
-                int D, int FF, int H, int TD, int BQ, bool need_w_dequant) {
-        const size_t sc_elems = static_cast<size_t>(H) * BQ * n_patches;
+                int D, int FF, int H, int TD, int BQ, bool need_w_dequant, bool need_fallback_attn) {
+        const size_t sc_elems = need_fallback_attn ? (static_cast<size_t>(H) * BQ * n_patches) : 0;
         if (n_patches <= cap_patches && n_merged <= cap_merged && n_out <= cap_out
             && sc_elems <= cap_scores_elems && d_cur != nullptr
-            && (!need_w_dequant || d_w_bf16 != nullptr)) {
+            && (!need_w_dequant || d_w_bf16 != nullptr)
+            && (!need_fallback_attn || (d_oh != nullptr && d_scores != nullptr && d_prob != nullptr))) {
             return true;
         }
         release();
@@ -691,31 +1016,32 @@ struct PixtralScratch {
         const size_t nm = static_cast<size_t>(n_merged);
         const size_t no = static_cast<size_t>(n_out);
         const size_t max_w = static_cast<size_t>(std::max(FF, TD));
+        const size_t wide_cols = static_cast<size_t>(std::max(3 * D, 2 * FF));
         d_patches = static_cast<float*>(alloc(np * patch_dim * 4));
         d_cur     = static_cast<float*>(alloc(np * D * 4));
         d_bf16    = static_cast<uint16_t*>(alloc(np * max_w * 2));
         d_ybf16   = static_cast<uint16_t*>(alloc(np * max_w * 2));
-        d_q_bf    = static_cast<uint16_t*>(alloc(np * D * 2));
-        d_k_bf    = static_cast<uint16_t*>(alloc(np * D * 2));
-        d_v_bf    = static_cast<uint16_t*>(alloc(np * D * 2));
-        d_gate_bf = static_cast<uint16_t*>(alloc(np * FF * 2));
-        d_up_bf   = static_cast<uint16_t*>(alloc(np * FF * 2));
+        d_wide_bf = static_cast<uint16_t*>(alloc(np * wide_cols * 2));
+        const size_t np_pad64 = static_cast<size_t>((n_patches + 63) & ~63);
         d_qh      = static_cast<uint16_t*>(alloc(np * D * 2));
         d_kh      = static_cast<uint16_t*>(alloc(np * D * 2));
-        d_vh      = static_cast<uint16_t*>(alloc(np * D * 2));
-        d_oh      = static_cast<uint16_t*>(alloc(np * D * 2));
-        d_scores  = static_cast<uint16_t*>(alloc(sc_elems * 2));
-        d_prob    = static_cast<uint16_t*>(alloc(sc_elems * 2));
+        d_vh      = static_cast<uint16_t*>(alloc(np_pad64 * D * 2));
+        if (need_fallback_attn) {
+            d_oh     = static_cast<uint16_t*>(alloc(np * D * 2));
+            d_scores = static_cast<uint16_t*>(alloc(sc_elems * 2));
+            d_prob   = static_cast<uint16_t*>(alloc(sc_elems * 2));
+        }
         d_unfold  = static_cast<float*>(alloc(nm * 4 * D * 4));
         d_merged  = static_cast<float*>(alloc(nm * D * 4));
         d_proj1   = static_cast<float*>(alloc(nm * TD * 4));
         d_proj2   = static_cast<float*>(alloc(nm * TD * 4));
         d_out     = static_cast<float*>(alloc(no * TD * 4));
         if (need_w_dequant) {
-            d_w_bf16 = static_cast<uint16_t*>(alloc(static_cast<size_t>(FF) * D * 2));
+            d_w_bf16 = static_cast<uint16_t*>(alloc(static_cast<size_t>(std::max(3 * D, 2 * FF)) * D * 2));
         }
-        if (!d_patches || !d_cur || !d_bf16 || !d_ybf16 || !d_q_bf || !d_k_bf || !d_v_bf
-            || !d_gate_bf || !d_up_bf || !d_qh || !d_kh || !d_vh || !d_oh || !d_scores || !d_prob
+        if (!d_patches || !d_cur || !d_bf16 || !d_ybf16 || !d_wide_bf
+            || !d_qh || !d_kh || !d_vh
+            || (need_fallback_attn && (!d_oh || !d_scores || !d_prob))
             || !d_unfold || !d_merged || !d_proj1 || !d_proj2 || !d_out
             || (need_w_dequant && !d_w_bf16)) {
             release();
@@ -1039,6 +1365,12 @@ int tkn_vision_load(const char* mmproj_path, void** out_ctx, char* err_buf, size
     ctx->mm_2            = static_cast<const uint16_t*>(ptrs["mm.2.weight"]);
     ctx->img_break       = static_cast<const float*>(ptrs["v.token_embd.img_break"]);
     ctx->layers.resize(meta.n_layers);
+    const size_t qkv_unit_bytes = want_q8
+        ? (static_cast<size_t>(meta.v_dim) * meta.v_dim / 32 * sizeof(vit_block_q8_0))
+        : (static_cast<size_t>(meta.v_dim) * meta.v_dim * 2);
+    const size_t ff_unit_bytes = want_q8
+        ? (static_cast<size_t>(meta.v_ff) * meta.v_dim / 32 * sizeof(vit_block_q8_0))
+        : (static_cast<size_t>(meta.v_ff) * meta.v_dim * 2);
     for (int i = 0; i < meta.n_layers; ++i) {
         std::string p = "v.blk." + std::to_string(i) + ".";
         auto& l = ctx->layers[i];
@@ -1051,6 +1383,13 @@ int tkn_vision_load(const char* mmproj_path, void** out_ctx, char* err_buf, size
         l.wgate = static_cast<const uint16_t*>(ptrs[p + "ffn_gate.weight"]);
         l.wup   = static_cast<const uint16_t*>(ptrs[p + "ffn_up.weight"]);
         l.wdown = static_cast<const uint16_t*>(ptrs[p + "ffn_down.weight"]);
+        const auto* pq = reinterpret_cast<const uint8_t*>(l.wq);
+        const auto* pk = reinterpret_cast<const uint8_t*>(l.wk);
+        const auto* pv = reinterpret_cast<const uint8_t*>(l.wv);
+        l.qkv_fused = (pk == pq + qkv_unit_bytes) && (pv == pk + qkv_unit_bytes);
+        const auto* pg = reinterpret_cast<const uint8_t*>(l.wgate);
+        const auto* pu = reinterpret_cast<const uint8_t*>(l.wup);
+        l.gateup_fused = (pu == pg + ff_unit_bytes) && ((meta.v_ff % 8) == 0);
     }
 
     *out_ctx = ctx;
@@ -1159,8 +1498,13 @@ int tkn_vision_encode(void* vctx, const uint8_t* img_bytes, size_t img_len,
     const int TD = ctx->meta.proj_dim;   // 3072
     const float eps = ctx->meta.eps;
     const int BQ = (n_patches > 4096) ? 256 : 512;
+    const bool use_flash = []() {
+        const char* e = std::getenv("TALUS_VISION_FLASH");
+        return !(e && e[0] == '0');
+    }() && (HD == 128);
 
-    if (!ctx->scratch.ensure(n_patches, n_merged, n_out, patch_dim, D, FF, H, TD, BQ, ctx->q8_weights)) {
+    if (!ctx->scratch.ensure(n_patches, n_merged, n_out, patch_dim, D, FF, H, TD, BQ,
+                             ctx->q8_weights, !use_flash)) {
         set_err(err_buf, err_cap, "HIP scratch OOM during Pixtral vision encode");
         return -1;
     }
@@ -1172,52 +1516,81 @@ int tkn_vision_encode(void* vctx, const uint8_t* img_bytes, size_t img_len,
     if (ok) ok = gemm_f32(ctx->blas, st, ctx->patch_embd, sc.d_patches, sc.d_cur, patch_dim, D, n_patches);
     if (ok) ok = tkn_rms_norm(sc.d_cur, ctx->pre_ln, sc.d_cur, n_patches, D, eps, st) == 0;
 
-    // 30 Pixtral ViT blocks — 100% BF16-native intermediates (zero F32<->BF16 roundtrips!)
+    // 30 Pixtral ViT blocks — 100% BF16-native intermediates + fused QKV/gate+up + Wave32 WMMA FlashAttention!
     const float attn_scale = 1.0f / std::sqrt(float(HD));
+    const float attn_scale_log2e = attn_scale * 1.4426950408889634f;
     const dim3 rope_grid(H, n_patches, 1);
+    const dim3 rope_vt_grid(H, (n_patches + 63) & ~63, 1);
+    const dim3 flash_grid((n_patches + 127) / 128, H, 1);
     const int64_t norm_elems = static_cast<int64_t>(n_patches) * D;
     const int64_t norm_n2 = (norm_elems + 1) / 2;
     const int64_t ff_elems = static_cast<int64_t>(n_patches) * FF;
+    const int64_t ff_elems8 = ff_elems >> 3;
     const long long stride_qkv = static_cast<long long>(n_patches) * HD;
     const bool q8w = ctx->q8_weights;
     for (int il = 0; ok && il < ctx->meta.n_layers; ++il) {
         const auto& l = ctx->layers[il];
         k_vit_rms_norm_bf16<<<n_patches, 256, 0, st>>>(sc.d_cur, l.ln1, sc.d_bf16, D, eps);
         ok = hipGetLastError() == hipSuccess;
-        if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wq, q8w, sc.d_w_bf16, sc.d_bf16, sc.d_q_bf, D, D, n_patches);
-        if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wk, q8w, sc.d_w_bf16, sc.d_bf16, sc.d_k_bf, D, D, n_patches);
-        if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wv, q8w, sc.d_w_bf16, sc.d_bf16, sc.d_v_bf, D, D, n_patches);
-        if (ok) {
-            k_pixtral_rope_2d_bf16_to_hnd<<<rope_grid, HD / 2, 0, st>>>(
-                sc.d_q_bf, sc.d_qh, n_patches, nx, H, HD, ctx->meta.rope_theta);
-            k_pixtral_rope_2d_bf16_to_hnd<<<rope_grid, HD / 2, 0, st>>>(
-                sc.d_k_bf, sc.d_kh, n_patches, nx, H, HD, ctx->meta.rope_theta);
-            k_nhd_bf16_to_hnd_bf16<<<rope_grid, HD, 0, st>>>(sc.d_v_bf, sc.d_vh, n_patches, H, HD);
-            ok = hipGetLastError() == hipSuccess;
-        }
-        for (int q0 = 0; ok && q0 < n_patches; q0 += BQ) {
-            const int bq = std::min(BQ, n_patches - q0);
-            const long long stride_sp = static_cast<long long>(bq) * n_patches;
-            if (!tkn_lt::gemm_bf16_bf16_acc32_vision(
-                    ctx->blas, st, true, false, n_patches, bq, HD,
-                    attn_scale, sc.d_kh, HD, stride_qkv,
-                    sc.d_qh + static_cast<size_t>(q0) * HD, HD, stride_qkv,
-                    0.0f, sc.d_scores, n_patches, stride_sp, H)) {
-                ok = false; break;
+        if (l.qkv_fused) {
+            if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wq, q8w, sc.d_w_bf16, sc.d_bf16, sc.d_wide_bf, D, 3 * D, n_patches);
+            if (ok) {
+                k_pixtral_rope_qkv_bf16_to_hnd<<<use_flash ? rope_vt_grid : rope_grid, HD / 2, 0, st>>>(
+                    sc.d_wide_bf, sc.d_qh, sc.d_kh, sc.d_vh, n_patches, nx, H, HD,
+                    ctx->meta.rope_theta, use_flash ? 1 : 0);
+                ok = hipGetLastError() == hipSuccess;
             }
-            k_softmax_bf16_to_bf16<<<H * bq, 256, 0, st>>>(sc.d_scores, sc.d_prob, n_patches);
-            if (hipGetLastError() != hipSuccess) { ok = false; break; }
-            if (!tkn_lt::gemm_bf16_bf16_acc32_vision(
-                    ctx->blas, st, false, false, HD, bq, n_patches,
-                    1.0f, sc.d_vh, HD, stride_qkv,
-                    sc.d_prob, n_patches, stride_sp,
-                    0.0f, sc.d_oh + static_cast<size_t>(q0) * HD, HD, stride_qkv, H)) {
-                ok = false; break;
+        } else {
+            uint16_t* d_q = sc.d_wide_bf;
+            uint16_t* d_k = d_q + static_cast<size_t>(n_patches) * D;
+            uint16_t* d_v = d_k + static_cast<size_t>(n_patches) * D;
+            if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wq, q8w, sc.d_w_bf16, sc.d_bf16, d_q, D, D, n_patches);
+            if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wk, q8w, sc.d_w_bf16, sc.d_bf16, d_k, D, D, n_patches);
+            if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wv, q8w, sc.d_w_bf16, sc.d_bf16, d_v, D, D, n_patches);
+            if (ok) {
+                k_pixtral_rope_2d_bf16_to_hnd<<<rope_grid, HD / 2, 0, st>>>(
+                    d_q, sc.d_qh, n_patches, nx, H, HD, ctx->meta.rope_theta);
+                k_pixtral_rope_2d_bf16_to_hnd<<<rope_grid, HD / 2, 0, st>>>(
+                    d_k, sc.d_kh, n_patches, nx, H, HD, ctx->meta.rope_theta);
+                if (use_flash) {
+                    k_nhd_bf16_to_vtiled_bf16<<<rope_vt_grid, HD, 0, st>>>(d_v, sc.d_vh, n_patches, H, HD);
+                } else {
+                    k_nhd_bf16_to_hnd_bf16<<<rope_grid, HD, 0, st>>>(d_v, sc.d_vh, n_patches, H, HD);
+                }
+                ok = hipGetLastError() == hipSuccess;
             }
         }
         if (ok) {
-            k_hnd_to_nhd_bf16<<<rope_grid, HD, 0, st>>>(sc.d_oh, sc.d_bf16, n_patches, H, HD);
-            ok = hipGetLastError() == hipSuccess;
+            if (use_flash) {
+                k_vit_flash_attn_bf16_wmma<<<flash_grid, 256, 0, st>>>(
+                    sc.d_qh, sc.d_kh, sc.d_vh, sc.d_bf16, n_patches, H, attn_scale_log2e);
+                ok = hipGetLastError() == hipSuccess;
+            } else {
+                for (int q0 = 0; ok && q0 < n_patches; q0 += BQ) {
+                    const int bq = std::min(BQ, n_patches - q0);
+                    const long long stride_sp = static_cast<long long>(bq) * n_patches;
+                    if (!tkn_lt::gemm_bf16_bf16_acc32_vision(
+                            ctx->blas, st, true, false, n_patches, bq, HD,
+                            attn_scale, sc.d_kh, HD, stride_qkv,
+                            sc.d_qh + static_cast<size_t>(q0) * HD, HD, stride_qkv,
+                            0.0f, sc.d_scores, n_patches, stride_sp, H)) {
+                        ok = false; break;
+                    }
+                    k_softmax_bf16_to_bf16<<<H * bq, 256, 0, st>>>(sc.d_scores, sc.d_prob, n_patches);
+                    if (hipGetLastError() != hipSuccess) { ok = false; break; }
+                    if (!tkn_lt::gemm_bf16_bf16_acc32_vision(
+                            ctx->blas, st, false, false, HD, bq, n_patches,
+                            1.0f, sc.d_vh, HD, stride_qkv,
+                            sc.d_prob, n_patches, stride_sp,
+                            0.0f, sc.d_oh + static_cast<size_t>(q0) * HD, HD, stride_qkv, H)) {
+                        ok = false; break;
+                    }
+                }
+                if (ok) {
+                    k_hnd_to_nhd_bf16<<<rope_grid, HD, 0, st>>>(sc.d_oh, sc.d_bf16, n_patches, H, HD);
+                    ok = hipGetLastError() == hipSuccess;
+                }
+            }
         }
         if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wo, q8w, sc.d_w_bf16, sc.d_bf16, sc.d_ybf16, D, D, n_patches);
         if (ok) {
@@ -1229,11 +1602,22 @@ int tkn_vision_encode(void* vctx, const uint8_t* img_bytes, size_t img_len,
             k_vit_rms_norm_bf16<<<n_patches, 256, 0, st>>>(sc.d_cur, l.ln2, sc.d_bf16, D, eps);
             ok = hipGetLastError() == hipSuccess;
         }
-        if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wgate, q8w, sc.d_w_bf16, sc.d_bf16, sc.d_gate_bf, D, FF, n_patches);
-        if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wup, q8w, sc.d_w_bf16, sc.d_bf16, sc.d_up_bf, D, FF, n_patches);
-        if (ok) {
-            k_swiglu_bf16<<<(ff_elems + 255) / 256, 256, 0, st>>>(sc.d_gate_bf, sc.d_up_bf, sc.d_bf16, ff_elems);
-            ok = hipGetLastError() == hipSuccess;
+        if (l.gateup_fused) {
+            if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wgate, q8w, sc.d_w_bf16, sc.d_bf16, sc.d_wide_bf, D, 2 * FF, n_patches);
+            if (ok) {
+                k_swiglu_interleaved_bf16<<<(ff_elems8 + 255) / 256, 256, 0, st>>>(
+                    sc.d_wide_bf, sc.d_bf16, n_patches, FF);
+                ok = hipGetLastError() == hipSuccess;
+            }
+        } else {
+            uint16_t* d_gate = sc.d_wide_bf;
+            uint16_t* d_up = d_gate + static_cast<size_t>(n_patches) * FF;
+            if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wgate, q8w, sc.d_w_bf16, sc.d_bf16, d_gate, D, FF, n_patches);
+            if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wup, q8w, sc.d_w_bf16, sc.d_bf16, d_up, D, FF, n_patches);
+            if (ok) {
+                k_swiglu_bf16<<<(ff_elems + 255) / 256, 256, 0, st>>>(d_gate, d_up, sc.d_bf16, ff_elems);
+                ok = hipGetLastError() == hipSuccess;
+            }
         }
         if (ok) ok = gemm_bf16_raw(ctx->blas, st, l.wdown, q8w, sc.d_w_bf16, sc.d_bf16, sc.d_ybf16, FF, D, n_patches);
         if (ok) {
