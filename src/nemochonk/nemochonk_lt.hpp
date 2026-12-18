@@ -178,6 +178,11 @@ inline LtRunner& runner() {
     return inst;
 }
 
+inline LtRunner& runner_vision() {
+    static LtRunner inst;
+    return inst;
+}
+
 #endif  // TKN_HAVE_HIPBLASLT
 
 inline bool gemm_f16_f16_acc32(hipblasHandle_t fallback_blas, hipStream_t stream,
@@ -219,21 +224,24 @@ inline bool gemm_f16_f16_acc32(hipblasHandle_t fallback_blas, hipStream_t stream
     return st == HIPBLAS_STATUS_SUCCESS;
 }
 
-inline bool gemm_bf16_bf16_acc32(hipblasHandle_t fallback_blas, hipStream_t stream,
-                                 bool ta, bool tb, int m, int n, int k,
-                                 float alpha,
-                                 const void* A, int lda, long long sa,
-                                 const void* B, int ldb, long long sb,
-                                 float beta,
-                                 void* C, int ldc, long long sc,
-                                 int batch = 1) {
+inline bool gemm_bf16_bf16_acc32_on(LtRunner* custom_lt, hipblasHandle_t fallback_blas, hipStream_t stream,
+                                    bool ta, bool tb, int m, int n, int k,
+                                    float alpha,
+                                    const void* A, int lda, long long sa,
+                                    const void* B, int ldb, long long sb,
+                                    float beta,
+                                    void* C, int ldc, long long sc,
+                                    int batch = 1) {
 #if defined(TKN_HAVE_HIPBLASLT) && TKN_HAVE_HIPBLASLT
-    if (runner().gemm(ta, tb, m, n, k, alpha,
-                      A, HIP_R_16BF, lda, sa,
-                      B, HIP_R_16BF, ldb, sb,
-                      beta, C, HIP_R_16BF, ldc, sc, batch, stream)) {
+    LtRunner& r = custom_lt ? *custom_lt : runner();
+    if (r.gemm(ta, tb, m, n, k, alpha,
+               A, HIP_R_16BF, lda, sa,
+               B, HIP_R_16BF, ldb, sb,
+               beta, C, HIP_R_16BF, ldc, sc, batch, stream)) {
         return true;
     }
+#else
+    (void)custom_lt;
 #endif
     if (!fallback_blas) return false;
     hipblasSetStream(fallback_blas, stream);
@@ -256,6 +264,35 @@ inline bool gemm_bf16_bf16_acc32(hipblasHandle_t fallback_blas, hipStream_t stre
             HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
     }
     return st == HIPBLAS_STATUS_SUCCESS;
+}
+
+inline bool gemm_bf16_bf16_acc32(hipblasHandle_t fallback_blas, hipStream_t stream,
+                                 bool ta, bool tb, int m, int n, int k,
+                                 float alpha,
+                                 const void* A, int lda, long long sa,
+                                 const void* B, int ldb, long long sb,
+                                 float beta,
+                                 void* C, int ldc, long long sc,
+                                 int batch = 1) {
+    return gemm_bf16_bf16_acc32_on(nullptr, fallback_blas, stream, ta, tb, m, n, k,
+                                   alpha, A, lda, sa, B, ldb, sb, beta, C, ldc, sc, batch);
+}
+
+inline bool gemm_bf16_bf16_acc32_vision(hipblasHandle_t fallback_blas, hipStream_t stream,
+                                        bool ta, bool tb, int m, int n, int k,
+                                        float alpha,
+                                        const void* A, int lda, long long sa,
+                                        const void* B, int ldb, long long sb,
+                                        float beta,
+                                        void* C, int ldc, long long sc,
+                                        int batch = 1) {
+#if defined(TKN_HAVE_HIPBLASLT) && TKN_HAVE_HIPBLASLT
+    return gemm_bf16_bf16_acc32_on(&runner_vision(), fallback_blas, stream, ta, tb, m, n, k,
+                                   alpha, A, lda, sa, B, ldb, sb, beta, C, ldc, sc, batch);
+#else
+    return gemm_bf16_bf16_acc32_on(nullptr, fallback_blas, stream, ta, tb, m, n, k,
+                                   alpha, A, lda, sa, B, ldb, sb, beta, C, ldc, sc, batch);
+#endif
 }
 
 }  // namespace tkn_lt

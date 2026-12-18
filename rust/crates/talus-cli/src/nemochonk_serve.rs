@@ -1749,11 +1749,177 @@ struct PendingPrefill {
     cancelled: bool,
 }
 
+/// Staged `BPREFILL` request whose Pixtral vision frames are encoding asynchronously on `VisionWorker`.
+struct PendingVisionPrefill {
+    prompt_ids: Vec<i32>,
+    img_key_list: Vec<String>,
+    samp: SampCfg,
+    needs_logits: bool,
+    logit_bias: Option<Vec<f32>>,
+    matcher: Option<Matcher>,
+    rng: Mt19937_64,
+    ignore_eos: bool,
+    use_cache: bool,
+    max_new: usize,
+    t_req: Instant,
+    cancelled: bool,
+}
+
+type VisionEncodeResult = Result<(Vec<f32>, f64, f64, String), String>;
+
+struct VisionJob {
+    slot: Option<usize>,
+    img_keys: Option<String>,
+    img_bytes: Option<String>,
+    frame: Option<Vec<u8>>,
+    prompt_ids: Vec<i32>,
+    reply: Option<Arc<(Mutex<Option<VisionEncodeResult>>, Condvar)>>,
+}
+
+struct VisionDone {
+    slot: usize,
+    res: VisionEncodeResult,
+}
+
+struct VisionQueueState {
+    jobs: VecDeque<VisionJob>,
+    done: VecDeque<VisionDone>,
+    shutdown: bool,
+}
+
+/// Dedicated background Pixtral vision worker thread owning `NemochonkVision` (which runs on its
+/// own low-priority non-blocking HIP stream + isolated `hipBLASLt` runner so `vision batch x4`
+/// overlaps ViT encoding with LLM prefill and decode without stalling the main loop).
+struct VisionWorker {
+    vgeom_line: String,
+    state: Arc<(Mutex<VisionQueueState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VisionWorker {
+    fn spawn(mut vis: NemochonkVision) -> Self {
+        let vgeom_line = vis.vgeom_line();
+        let state = Arc::new((
+            Mutex::new(VisionQueueState {
+                jobs: VecDeque::new(),
+                done: VecDeque::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let st_bg = Arc::clone(&state);
+        let thread = std::thread::Builder::new()
+            .name("talus-nemochonk-vision".to_string())
+            .spawn(move || {
+                let (mu, cv) = &*st_bg;
+                loop {
+                    let job = {
+                        let mut g = mu.lock().unwrap();
+                        while g.jobs.is_empty() && !g.shutdown {
+                            g = cv.wait(g).unwrap();
+                        }
+                        if g.shutdown && g.jobs.is_empty() {
+                            break;
+                        }
+                        g.jobs.pop_front()
+                    };
+                    let Some(job) = job else { continue };
+                    let res = encode_vision_frame_rows(
+                        Some(&mut vis),
+                        job.img_keys.as_deref(),
+                        job.img_bytes.as_deref(),
+                        job.frame.as_deref(),
+                        &job.prompt_ids,
+                    )
+                    .map(|(rows, prep, tower)| (rows, prep, tower, vis.vrow_line()));
+                    if let Some(reply) = job.reply {
+                        let (rmu, rcv) = &*reply;
+                        *rmu.lock().unwrap() = Some(res);
+                        rcv.notify_one();
+                    } else if let Some(slot) = job.slot {
+                        mu.lock().unwrap().done.push_back(VisionDone { slot, res });
+                    }
+                }
+            })
+            .expect("spawn talus-nemochonk-vision worker");
+        Self {
+            vgeom_line,
+            state,
+            thread: Some(thread),
+        }
+    }
+
+    fn submit_async(
+        &self,
+        slot: usize,
+        img_keys: Option<String>,
+        img_bytes: Option<String>,
+        frame: Option<Vec<u8>>,
+        prompt_ids: Vec<i32>,
+    ) {
+        let (mu, cv) = &*self.state;
+        mu.lock().unwrap().jobs.push_back(VisionJob {
+            slot: Some(slot),
+            img_keys,
+            img_bytes,
+            frame,
+            prompt_ids,
+            reply: None,
+        });
+        cv.notify_one();
+    }
+
+    fn try_take_done(&self) -> Option<VisionDone> {
+        self.state.0.lock().unwrap().done.pop_front()
+    }
+
+    fn encode_sync(
+        &self,
+        img_keys: Option<String>,
+        img_bytes: Option<String>,
+        frame: Option<Vec<u8>>,
+        prompt_ids: Vec<i32>,
+    ) -> VisionEncodeResult {
+        let reply = Arc::new((Mutex::new(None), Condvar::new()));
+        {
+            let (mu, cv) = &*self.state;
+            mu.lock().unwrap().jobs.push_back(VisionJob {
+                slot: None,
+                img_keys,
+                img_bytes,
+                frame,
+                prompt_ids,
+                reply: Some(Arc::clone(&reply)),
+            });
+            cv.notify_one();
+        }
+        let (rmu, rcv) = &*reply;
+        let mut g = rmu.lock().unwrap();
+        while g.is_none() {
+            g = rcv.wait(g).unwrap();
+        }
+        g.take().unwrap()
+    }
+}
+
+impl Drop for VisionWorker {
+    fn drop(&mut self) {
+        {
+            let (mu, cv) = &*self.state;
+            mu.lock().unwrap().shutdown = true;
+            cv.notify_all();
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_batched(
     eng: &mut NemochonkEngine,
     model_path: &Path,
-    mut vision: Option<NemochonkVision>,
+    vision: Option<NemochonkVision>,
     eos_ids: &[i32],
     n_slots: usize,
     mtp_depth: usize,
@@ -1772,10 +1938,13 @@ fn serve_batched(
     let mut scratch: Vec<f32> = Vec::new();
     let batch_mtp_max_b = batch_mtp_max_b_from_env();
 
+    let boot_vrow = vision.as_ref().map(|v| v.vrow_line());
+    let vision_worker = vision.map(VisionWorker::spawn);
+
     let stdout = io::stdout();
     let mut out = stdout.lock();
     if n_slots > 1 {
-        let vis_pf = if vision.is_some() { 1 } else { 0 };
+        let vis_pf = if vision_worker.is_some() { 1 } else { 0 };
         emit!(
             out,
             "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} batch_slots={n_slots} slot_cache=1 slot_prefill=1 slot_prefill_vision={vis_pf} grammar=json_schema load_s={load_s:.2}",
@@ -1788,8 +1957,8 @@ fn serve_batched(
             boot_mf.fp_mib
         );
     }
-    if let Some(ref v) = vision {
-        emit!(out, "{}", v.vrow_line());
+    if let Some(ref vr) = boot_vrow {
+        emit!(out, "{vr}");
     }
     emit_mem_only(eng, &mut out);
     emit!(out, "READY {ctx} stop");
@@ -1801,6 +1970,8 @@ fn serve_batched(
 
     let mut slots: Vec<Option<BatchSlot>> = (0..n_slots).map(|_| None).collect();
     let mut prefills: Vec<Option<PendingPrefill>> = (0..n_slots).map(|_| None).collect();
+    let mut pending_vision: Vec<Option<PendingVisionPrefill>> =
+        (0..n_slots).map(|_| None).collect();
     let mut decode_share: f64 = 0.5;
     let mut decode_debt_ms: f64 = 0.0;
     let mut pf_rr: usize = 0;
@@ -1809,6 +1980,70 @@ fn serve_batched(
     let mut last_pool_t = Instant::now() - Duration::from_secs(1);
 
     loop {
+        // Drain completed background Pixtral vision jobs before scheduling prefill/decode!
+        if let Some(ref vw) = vision_worker {
+            while let Some(done) = vw.try_take_done() {
+                let Some(pv) = pending_vision[done.slot].take() else {
+                    continue;
+                };
+                if pv.cancelled {
+                    let ms = pv.t_req.elapsed().as_secs_f64() * 1000.0;
+                    emit!(
+                        out,
+                        "BPDONE {} {} {ms:.1} 0.0 cancel 0",
+                        done.slot,
+                        pv.prompt_ids.len()
+                    );
+                    emit!(out, "BPADMIT {} 0", done.slot);
+                    continue;
+                }
+                match done.res {
+                    Err(e) => {
+                        emit!(out, "BPERR {} vision: {e}", done.slot);
+                    }
+                    Ok((rows, prep, tower, vrow_line)) => {
+                        emit!(out, "{vrow_line}");
+                        emit!(out, "VMS {} {:.1} {:.1}", done.slot, prep + tower, prep);
+                        last_active[done.slot] = Instant::now();
+                        let reuse = match eng.prepare_prefix_with_imgs(
+                            done.slot,
+                            &pv.prompt_ids,
+                            &pv.img_key_list,
+                            pv.use_cache,
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                emit!(out, "BPERR {} {e}", done.slot);
+                                continue;
+                            }
+                        };
+                        let vision_row_off = pv.prompt_ids[..reuse]
+                            .iter()
+                            .filter(|&&id| id == IMG_TOK)
+                            .count();
+                        emit!(out, "BPRESUME {} {reuse}", done.slot);
+                        prefills[done.slot] = Some(PendingPrefill {
+                            prompt_ids: pv.prompt_ids,
+                            reuse,
+                            tail_off: 0,
+                            samp: pv.samp,
+                            needs_logits: pv.needs_logits,
+                            logit_bias: pv.logit_bias,
+                            matcher: pv.matcher,
+                            rng: pv.rng,
+                            ignore_eos: pv.ignore_eos,
+                            use_cache: pv.use_cache,
+                            max_new: pv.max_new,
+                            t_pp: Instant::now(),
+                            vision_rows: Some(rows),
+                            vision_row_off,
+                            cancelled: false,
+                        });
+                    }
+                }
+            }
+        }
+
         let now_n = eng.total_pos();
         if eng.take_mem_dirty()
             || (now_n != last_pool_n && last_pool_t.elapsed() >= Duration::from_millis(200))
@@ -1820,6 +2055,7 @@ fn serve_batched(
 
         let has_decode = slots.iter().any(|s| s.is_some());
         let has_prefill = prefills.iter().any(|p| p.is_some());
+        let has_vision = pending_vision.iter().any(|p| p.is_some());
 
         let line = if has_decode || has_prefill {
             match input.try_next_line() {
@@ -2569,6 +2805,12 @@ fn serve_batched(
                     continue;
                 }
             }
+        } else if has_vision {
+            match input.next_line_timed(Duration::from_millis(2)) {
+                WaitLine::Line(l) => Some(l),
+                WaitLine::Eof => return 0,
+                WaitLine::Timeout => None,
+            }
         } else if evict_s > 0 {
             match input.next_line_timed(Duration::from_secs(1)) {
                 WaitLine::Line(l) => Some(l),
@@ -2577,6 +2819,7 @@ fn serve_batched(
                     for s in 0..n_slots {
                         if slots[s].is_none()
                             && prefills[s].is_none()
+                            && pending_vision[s].is_none()
                             && last_active[s].elapsed().as_secs() >= evict_s
                             && eng.free_session(s)
                         {
@@ -2618,8 +2861,8 @@ fn serve_batched(
                     emit!(out, "WARMED");
                 }
             }
-            "VGEOM" => match vision.as_ref() {
-                Some(v) => emit!(out, "{}", v.vgeom_line()),
+            "VGEOM" => match vision_worker.as_ref() {
+                Some(v) => emit!(out, "{}", v.vgeom_line),
                 None => emit!(out, "ERR VGEOM: this engine has no vision tower"),
             },
             "BSTOP" => {
@@ -2632,6 +2875,9 @@ fn serve_batched(
                 }
                 if let Some(pf) = prefills.get_mut(s).and_then(|o| o.as_mut()) {
                     pf.cancelled = true;
+                }
+                if let Some(pv) = pending_vision.get_mut(s).and_then(|o| o.as_mut()) {
+                    pv.cancelled = true;
                 }
             }
             "BSHARE" => {
@@ -2726,7 +2972,10 @@ fn serve_batched(
                     emit!(out, "BPERR {slot} slot {slot} out of range");
                     continue;
                 }
-                if slots[slot].is_some() || prefills[slot].is_some() {
+                if slots[slot].is_some()
+                    || prefills[slot].is_some()
+                    || pending_vision[slot].is_some()
+                {
                     emit!(out, "BPERR {slot} slot {slot} is busy");
                     continue;
                 }
@@ -2779,29 +3028,33 @@ fn serve_batched(
                 };
 
                 let img_key_list = parse_img_key_list(img_keys.as_deref());
-                let vision_rows = if is_img {
-                    match encode_vision_frame_rows(
-                        vision.as_mut(),
-                        img_keys.as_deref(),
-                        img_bytes.as_deref(),
-                        frame.as_deref(),
-                        &gen_cmd.prompt_ids,
-                    ) {
-                        Ok((rows, prep, tower)) => {
-                            if let Some(ref v) = vision {
-                                emit!(out, "{}", v.vrow_line());
-                            }
-                            emit!(out, "VMS {slot} {:.1} {:.1}", prep + tower, prep);
-                            Some(rows)
-                        }
-                        Err(e) => {
-                            emit!(out, "BPERR {slot} vision: {e}");
-                            continue;
-                        }
-                    }
-                } else {
-                    None
-                };
+                let samp = samp_from_cmd(&gen_cmd);
+                let rng = Mt19937_64::new(gen_cmd.seed);
+                let needs_logits = gen_cmd.needs_logits();
+                let max_new = gen_cmd.max_new.max(0) as usize;
+                if is_img {
+                    let Some(ref vw) = vision_worker else {
+                        emit!(out, "BPERR {slot} vision: vision tower not loaded");
+                        continue;
+                    };
+                    let prompt_ids_bg = gen_cmd.prompt_ids.clone();
+                    pending_vision[slot] = Some(PendingVisionPrefill {
+                        prompt_ids: gen_cmd.prompt_ids,
+                        img_key_list,
+                        samp,
+                        needs_logits,
+                        logit_bias,
+                        matcher,
+                        rng,
+                        ignore_eos: gen_cmd.ignore_eos,
+                        use_cache: gen_cmd.use_cache,
+                        max_new,
+                        t_req: Instant::now(),
+                        cancelled: false,
+                    });
+                    vw.submit_async(slot, img_keys, img_bytes, frame, prompt_ids_bg);
+                    continue;
+                }
 
                 last_active[slot] = Instant::now();
                 let reuse = match eng.prepare_prefix_with_imgs(
@@ -2816,15 +3069,7 @@ fn serve_batched(
                         continue;
                     }
                 };
-                let vision_row_off = gen_cmd.prompt_ids[..reuse]
-                    .iter()
-                    .filter(|&&id| id == IMG_TOK)
-                    .count();
                 emit!(out, "BPRESUME {slot} {reuse}");
-                let samp = samp_from_cmd(&gen_cmd);
-                let rng = Mt19937_64::new(gen_cmd.seed);
-                let needs_logits = gen_cmd.needs_logits();
-                let max_new = gen_cmd.max_new.max(0) as usize;
                 prefills[slot] = Some(PendingPrefill {
                     prompt_ids: gen_cmd.prompt_ids,
                     reuse,
@@ -2838,8 +3083,8 @@ fn serve_batched(
                     use_cache: gen_cmd.use_cache,
                     max_new,
                     t_pp: Instant::now(),
-                    vision_rows,
-                    vision_row_off,
+                    vision_rows: None,
+                    vision_row_off: 0,
                     cancelled: false,
                 });
             }
@@ -2858,17 +3103,13 @@ fn serve_batched(
                 };
                 let img_key_list = parse_img_key_list(img_keys.as_deref());
                 let vision_rows = if is_img {
-                    match encode_vision_frame_rows(
-                        vision.as_mut(),
-                        img_keys.as_deref(),
-                        img_bytes.as_deref(),
-                        frame.as_deref(),
-                        &gen_cmd.prompt_ids,
-                    ) {
-                        Ok((rows, prep, tower)) => {
-                            if let Some(ref v) = vision {
-                                emit!(out, "{}", v.vrow_line());
-                            }
+                    let Some(ref vw) = vision_worker else {
+                        emit!(out, "ERR vision: vision tower not loaded");
+                        continue;
+                    };
+                    match vw.encode_sync(img_keys, img_bytes, frame, gen_cmd.prompt_ids.clone()) {
+                        Ok((rows, prep, tower, vrow_line)) => {
+                            emit!(out, "{vrow_line}");
                             emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
                             Some(rows)
                         }
@@ -2914,7 +3155,10 @@ fn serve_batched(
                     emit!(out, "ERR BGEN: slot {slot} out of range");
                     continue;
                 }
-                if slots[slot].is_some() || prefills[slot].is_some() {
+                if slots[slot].is_some()
+                    || prefills[slot].is_some()
+                    || pending_vision[slot].is_some()
+                {
                     emit!(out, "ERR BGEN: slot {slot} busy");
                     continue;
                 }
@@ -2970,17 +3214,13 @@ fn serve_batched(
 
                 let img_key_list = parse_img_key_list(img_keys.as_deref());
                 let vision_rows = if is_img {
-                    match encode_vision_frame_rows(
-                        vision.as_mut(),
-                        img_keys.as_deref(),
-                        img_bytes.as_deref(),
-                        frame.as_deref(),
-                        &gen_cmd.prompt_ids,
-                    ) {
-                        Ok((rows, prep, tower)) => {
-                            if let Some(ref v) = vision {
-                                emit!(out, "{}", v.vrow_line());
-                            }
+                    let Some(ref vw) = vision_worker else {
+                        emit!(out, "ERR vision: vision tower not loaded");
+                        continue;
+                    };
+                    match vw.encode_sync(img_keys, img_bytes, frame, gen_cmd.prompt_ids.clone()) {
+                        Ok((rows, prep, tower, vrow_line)) => {
+                            emit!(out, "{vrow_line}");
                             emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
                             Some(rows)
                         }
