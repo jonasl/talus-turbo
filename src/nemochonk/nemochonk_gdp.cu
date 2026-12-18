@@ -522,16 +522,17 @@ __global__ void k_gdp_step_128x64_batch(const float* __restrict__ q_mixed,
 }
 
 // Verify-window conv1d + SiLU saving post-token conv_state after every token t in 0..T-1.
-__global__ void k_gdp_conv_silu_snaps(const float* __restrict__ q_raw,
-                                      const float* __restrict__ k_raw,
-                                      const float* __restrict__ v_raw,
-                                      float* __restrict__ conv_state,
-                                      float* __restrict__ conv_snaps,
-                                      const float* __restrict__ conv_w,
-                                      float* __restrict__ q_out,
-                                      float* __restrict__ k_out,
-                                      float* __restrict__ v_out,
-                                      int T, int c_q, int c_k, int c_v) {
+__device__ __forceinline__ void d_gdp_conv_silu_snaps(
+    const float* __restrict__ q_raw,
+    const float* __restrict__ k_raw,
+    const float* __restrict__ v_raw,
+    float* __restrict__ conv_state,
+    float* __restrict__ conv_snaps,
+    const float* __restrict__ conv_w,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    float* __restrict__ v_out,
+    int T, int c_q, int c_k, int c_v) {
     const int C = c_q + c_k + c_v;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -579,19 +580,47 @@ __global__ void k_gdp_conv_silu_snaps(const float* __restrict__ q_raw,
     st[2] = h2;
 }
 
+__global__ void k_gdp_conv_silu_snaps(const float* __restrict__ q_raw,
+                                      const float* __restrict__ k_raw,
+                                      const float* __restrict__ v_raw,
+                                      float* __restrict__ conv_state,
+                                      float* __restrict__ conv_snaps,
+                                      const float* __restrict__ conv_w,
+                                      float* __restrict__ q_out,
+                                      float* __restrict__ k_out,
+                                      float* __restrict__ v_out,
+                                      int T, int c_q, int c_k, int c_v) {
+    d_gdp_conv_silu_snaps(q_raw, k_raw, v_raw, conv_state, conv_snaps, conv_w, q_out, k_out, v_out, T, c_q, c_k, c_v);
+}
+
+__global__ void k_gdp_conv_silu_snaps_view(const float* __restrict__ q_raw,
+                                           const float* __restrict__ k_raw,
+                                           const float* __restrict__ v_raw,
+                                           const tkn_slot_view_t* __restrict__ view,
+                                           int layer_idx,
+                                           float* __restrict__ conv_snaps,
+                                           const float* __restrict__ conv_w,
+                                           float* __restrict__ q_out,
+                                           float* __restrict__ k_out,
+                                           float* __restrict__ v_out,
+                                           int T, int c_q, int c_k, int c_v) {
+    d_gdp_conv_silu_snaps(q_raw, k_raw, v_raw, view->gdp_conv[layer_idx], conv_snaps, conv_w, q_out, k_out, v_out, T, c_q, c_k, c_v);
+}
+
 // Verify-window GDP step saving post-token ssm_state after every token t in 0..T-1.
-__global__ void k_gdp_step_128x64_snaps(const float* __restrict__ q_mixed,
-                                        const float* __restrict__ k_mixed,
-                                        const float* __restrict__ v_mixed,
-                                        const float* __restrict__ alpha_raw,
-                                        const float* __restrict__ beta_raw,
-                                        const float* __restrict__ ssm_a,
-                                        const float* __restrict__ dt_b,
-                                        float* __restrict__ state,
-                                        float* __restrict__ ssm_snaps,
-                                        float* __restrict__ out,
-                                        int T, int H, int r,
-                                        float l2_eps, float decay_min) {
+__device__ __forceinline__ void d_gdp_step_128x64_snaps(
+    const float* __restrict__ q_mixed,
+    const float* __restrict__ k_mixed,
+    const float* __restrict__ v_mixed,
+    const float* __restrict__ alpha_raw,
+    const float* __restrict__ beta_raw,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ dt_b,
+    float* __restrict__ state,
+    float* __restrict__ ssm_snaps,
+    float* __restrict__ out,
+    int T, int H, int r,
+    float l2_eps, float decay_min) {
     constexpr int DK = 128;
     constexpr int DV = 64;
     constexpr int ROWS_PER_WARP = DV / 8;
@@ -719,6 +748,39 @@ __global__ void k_gdp_step_128x64_snaps(const float* __restrict__ q_mixed,
         row[lane + 64] = s_reg[rloc][2];
         row[lane + 96] = s_reg[rloc][3];
     }
+}
+
+__global__ void k_gdp_step_128x64_snaps(const float* __restrict__ q_mixed,
+                                        const float* __restrict__ k_mixed,
+                                        const float* __restrict__ v_mixed,
+                                        const float* __restrict__ alpha_raw,
+                                        const float* __restrict__ beta_raw,
+                                        const float* __restrict__ ssm_a,
+                                        const float* __restrict__ dt_b,
+                                        float* __restrict__ state,
+                                        float* __restrict__ ssm_snaps,
+                                        float* __restrict__ out,
+                                        int T, int H, int r,
+                                        float l2_eps, float decay_min) {
+    d_gdp_step_128x64_snaps(q_mixed, k_mixed, v_mixed, alpha_raw, beta_raw, ssm_a, dt_b,
+                            state, ssm_snaps, out, T, H, r, l2_eps, decay_min);
+}
+
+__global__ void k_gdp_step_128x64_snaps_view(const float* __restrict__ q_mixed,
+                                             const float* __restrict__ k_mixed,
+                                             const float* __restrict__ v_mixed,
+                                             const float* __restrict__ alpha_raw,
+                                             const float* __restrict__ beta_raw,
+                                             const float* __restrict__ ssm_a,
+                                             const float* __restrict__ dt_b,
+                                             const tkn_slot_view_t* __restrict__ view,
+                                             int layer_idx,
+                                             float* __restrict__ ssm_snaps,
+                                             float* __restrict__ out,
+                                             int T, int H, int r,
+                                             float l2_eps, float decay_min) {
+    d_gdp_step_128x64_snaps(q_mixed, k_mixed, v_mixed, alpha_raw, beta_raw, ssm_a, dt_b,
+                            view->gdp_ssm[layer_idx], ssm_snaps, out, T, H, r, l2_eps, decay_min);
 }
 
 // ---- Chunked WY + Wave32 FP16 WMMA GDP Prefill (d_k=128, d_v=64, r=3, chunk C=16 -> L=48) ----
@@ -1420,6 +1482,38 @@ int tkn_gdp_step_snaps(const float* q_mixed, const float* k_mixed, const float* 
     k_gdp_step_128x64_snaps<<<H, 256, 0, S(stream)>>>(
         q_mixed, k_mixed, v_mixed, alpha_raw, beta_raw, ssm_a, dt_b,
         state, ssm_snaps, out, T, H, r, l2_eps, decay_min);
+    return last();
+}
+
+int tkn_gdp_conv_silu_snaps_view(const float* q_raw, const float* k_raw, const float* v_raw,
+                                 const tkn_slot_view_t* view, int layer_idx,
+                                 float* conv_snaps, const float* conv_w,
+                                 float* q_out, float* k_out, float* v_out,
+                                 int T, int c_q, int c_k, int c_v, void* stream) {
+    if (T <= 0) return 0;
+    const int C = c_q + c_k + c_v;
+    if (C <= 0 || !view || layer_idx < 0 || layer_idx >= TKN_MAX_GDP_LAYERS) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_gdp_conv_silu_snaps_view<<<(C + 255) / 256, 256, 0, S(stream)>>>(
+        q_raw, k_raw, v_raw, view, layer_idx, conv_snaps, conv_w, q_out, k_out, v_out, T, c_q, c_k, c_v);
+    return last();
+}
+
+int tkn_gdp_step_snaps_view(const float* q_mixed, const float* k_mixed, const float* v_mixed,
+                            const float* alpha_raw, const float* beta_raw,
+                            const float* ssm_a, const float* dt_b,
+                            const tkn_slot_view_t* view, int layer_idx,
+                            float* ssm_snaps, float* out,
+                            int T, int H, int d_k, int d_v, int r,
+                            float l2_eps, float decay_min, void* stream) {
+    if (T <= 0 || H <= 0) return 0;
+    if (!view || layer_idx < 0 || layer_idx >= TKN_MAX_GDP_LAYERS || d_k != 128 || d_v != 64 || r <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_gdp_step_128x64_snaps_view<<<H, 256, 0, S(stream)>>>(
+        q_mixed, k_mixed, v_mixed, alpha_raw, beta_raw, ssm_a, dt_b,
+        view, layer_idx, ssm_snaps, out, T, H, r, l2_eps, decay_min);
     return last();
 }
 

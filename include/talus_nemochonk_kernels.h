@@ -18,7 +18,22 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 11
+#define TKN_ABI_VERSION 12
+
+#define TKN_MAX_GDP_LAYERS 64
+#define TKN_MAX_MQA_LAYERS 16
+
+/* Device-resident slot pointer view updated via one <1.5 KiB async H2D copy before B=1
+ * hipGraphLaunch so a single set of captured B=1 graphs serves every slot and KV capacity. */
+typedef struct tkn_slot_view {
+    float* gdp_conv[TKN_MAX_GDP_LAYERS];
+    float* gdp_ssm[TKN_MAX_GDP_LAYERS];
+    void*  mqa_k[TKN_MAX_MQA_LAYERS];
+    void*  mqa_v[TKN_MAX_MQA_LAYERS];
+    void*  mqa_k_idx[TKN_MAX_MQA_LAYERS];
+    int32_t pos;
+    int32_t ld_scores;
+} tkn_slot_view_t;
 
 /* GGML tensor type IDs supported by libtalus_kernels_nemochonk.so */
 #define TKN_QTYPE_F32          0
@@ -329,6 +344,46 @@ int tkn_idx_topk_posd(const float* scores, int32_t* topk_idx,
 int tkn_mqa_attn_sparse_posd(const float* q, const void* k_cache_f16, const void* v_cache_f16,
                              const int32_t* topk_idx, int top_k,
                              float* out, const int32_t* pos_d, int T, int n_heads, int n_kv_heads,
+                             int head_dim, float scale, void* stream);
+
+/* Slot-independent B=1 HIP graph variants reading session state pointers + (pos, ld_scores)
+ * from a device-resident tkn_slot_view_t (zero recapture across slots 0..7 or KV growth!). */
+int tkn_gdp_conv_silu_snaps_view(const float* q_raw, const float* k_raw, const float* v_raw,
+                                 const tkn_slot_view_t* view, int layer_idx,
+                                 float* conv_snaps, const float* conv_w,
+                                 float* q_out, float* k_out, float* v_out,
+                                 int T, int c_q, int c_k, int c_v, void* stream);
+
+int tkn_gdp_step_snaps_view(const float* q_mixed, const float* k_mixed, const float* v_mixed,
+                            const float* alpha_raw, const float* beta_raw,
+                            const float* ssm_a, const float* dt_b,
+                            const tkn_slot_view_t* view, int layer_idx,
+                            float* ssm_snaps, float* out,
+                            int T, int H, int d_k, int d_v, int r,
+                            float l2_eps, float decay_min, void* stream);
+
+int tkn_kv_store_f16_view(const float* k, const float* v,
+                          const tkn_slot_view_t* view, int layer_idx,
+                          int T, int n_kv_heads, int head_dim, void* stream);
+
+int tkn_idx_store_f16_view(const float* ik, const float* ln_w, const float* ln_b, float ln_eps,
+                           const tkn_slot_view_t* view, int layer_idx,
+                           int T, int idx_dim, void* stream);
+
+int tkn_mqa_attn_view(const float* q, const tkn_slot_view_t* view, int layer_idx,
+                      float* out, int T, int n_heads, int n_kv_heads,
+                      int head_dim, float scale, void* stream);
+
+int tkn_idx_scores_view(const float* q_idx, const tkn_slot_view_t* view, int layer_idx,
+                        const float* w_idx, float* scores, int T,
+                        int idx_heads, int idx_dim, float w_scale, void* stream);
+
+int tkn_idx_topk_view(const float* scores, int32_t* topk_idx,
+                      const tkn_slot_view_t* view, int T, int top_k, void* stream);
+
+int tkn_mqa_attn_sparse_view(const float* q, const tkn_slot_view_t* view, int layer_idx,
+                             const int32_t* topk_idx, int top_k,
+                             float* out, int T, int n_heads, int n_kv_heads,
                              int head_dim, float scale, void* stream);
 
 /* ---- Pixtral native vision tower (mmproj-NemoChonk-*-BF16.gguf) ---- */

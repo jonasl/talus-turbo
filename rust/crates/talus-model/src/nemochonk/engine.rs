@@ -15,7 +15,8 @@ use talus_spec::sampling::{decide_sampled, sample_from_logits, Mt19937_64, SampC
 
 use super::ffi::{
     block32_bytes, ck, ckh, hipStream_t, is_q8_1_weight_qtype, DevBuf, Tkn, TknNpuStats,
-    TKN_QTYPE_Q4_0, TKN_QTYPE_Q5_0, TKN_QTYPE_Q6_0, TKN_QTYPE_Q8_0,
+    TknSlotView, TKN_MAX_GDP_LAYERS, TKN_MAX_MQA_LAYERS, TKN_QTYPE_Q4_0, TKN_QTYPE_Q5_0,
+    TKN_QTYPE_Q6_0, TKN_QTYPE_Q8_0,
 };
 use super::mtp::{validate_mtp_gguf, NemochonkMtpWeights};
 use super::vision::IMG_TOK;
@@ -542,8 +543,12 @@ impl GraphKey {
         let mut c = [0usize; MAX_BATCH_SLOTS];
         let mut w = [0usize; MAX_BATCH_SLOTS];
         let b = slots.len();
-        s[..b].copy_from_slice(slots);
-        c[..b].copy_from_slice(caps);
+        // B=1 graphs use indirect TknSlotView pointers so ONE captured graph serves every
+        // slot 0..7 and every KV capacity (zero per-slot recapture and zero invalidation on KV grow).
+        if b > 1 {
+            s[..b].copy_from_slice(slots);
+            c[..b].copy_from_slice(caps);
+        }
         w[..b].copy_from_slice(wlens);
         Self {
             b,
@@ -556,7 +561,7 @@ impl GraphKey {
     }
 
     fn references_session(&self, session: usize) -> bool {
-        self.slots[..self.b].contains(&session)
+        self.b > 1 && self.slots[..self.b].contains(&session)
     }
 }
 
@@ -719,8 +724,10 @@ pub struct NemochonkEngine {
     ev_sh_done: hip_sys::hipEvent_t,
     use_sh_stream: bool,
 
-    // HIP graph capture cache (covers solo T=1, solo/batched verify B=1..8, and batched decode B=2..8)
+    // HIP graph capture cache (B=1 uses slot-independent TknSlotView; B=2..8 uses per-slot pos_d)
     pos_d: DevBuf,
+    slot_view_d: DevBuf,
+    mtp_slot_view_d: DevBuf,
     use_graphs: bool,
     graph_cache: HashMap<GraphKey, hip_sys::hipGraphExec_t>,
 
@@ -1084,6 +1091,8 @@ impl NemochonkEngine {
         let topk_max_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
         let topk_sum_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
         let pos_d = DevBuf::alloc(MAX_BATCH_SLOTS * 4)?;
+        let slot_view_d = DevBuf::alloc(std::mem::size_of::<TknSlotView>())?;
+        let mtp_slot_view_d = DevBuf::alloc(std::mem::size_of::<TknSlotView>())?;
 
         // Optionally build compact English/code/special MTP draft head directly from GGUF tokenizer
         let (draft_output_d, draft_to_target) = if has_mtp
@@ -1250,6 +1259,8 @@ impl NemochonkEngine {
             ev_sh_done,
             use_sh_stream,
             pos_d,
+            slot_view_d,
+            mtp_slot_view_d,
             use_graphs,
             graph_cache: HashMap::new(),
             vision_rows_d: DevBuf::empty(),
@@ -3565,6 +3576,43 @@ impl NemochonkEngine {
         }
     }
 
+    fn upload_slot_view(&self, session: usize, pos: usize, dst: &DevBuf) -> Result<()> {
+        let sess = &self.sessions[session];
+        let mut view = TknSlotView {
+            pos: pos as i32,
+            ld_scores: sess.cap_rows.min(self.slot_cap) as i32,
+            ..Default::default()
+        };
+        for (l, gs) in sess.gdp.iter().enumerate().take(TKN_MAX_GDP_LAYERS) {
+            view.gdp_conv[l] = gs.conv_state.as_mut_f32();
+            view.gdp_ssm[l] = gs.ssm_state.as_mut_f32();
+        }
+        for (l, ms) in sess.mqa.iter().enumerate().take(TKN_MAX_MQA_LAYERS) {
+            view.mqa_k[l] = ms.k_cache.as_mut_ptr();
+            view.mqa_v[l] = ms.v_cache.as_mut_ptr();
+            view.mqa_k_idx[l] = ms.k_idx_cache.as_mut_ptr();
+        }
+        if let Some(ref mtp_m) = sess.mtp_kv {
+            if self.n_mqa < TKN_MAX_MQA_LAYERS {
+                view.mqa_k[self.n_mqa] = mtp_m.k_cache.as_mut_ptr();
+                view.mqa_v[self.n_mqa] = mtp_m.v_cache.as_mut_ptr();
+                view.mqa_k_idx[self.n_mqa] = mtp_m.k_idx_cache.as_mut_ptr();
+            }
+        }
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    dst.as_mut_ptr(),
+                    &view as *const TknSlotView as *const c_void,
+                    std::mem::size_of::<TknSlotView>(),
+                    hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync slot_view",
+        )
+    }
+
     fn run_mtp_segments(
         &self,
         segments: &[(usize, usize, usize)], // (session_idx, pos0, count)
@@ -3776,6 +3824,112 @@ impl NemochonkEngine {
                 .as_ref()
                 .expect("mtp_kv allocated when mtp loaded");
             if let Some(pd_base) = pos_d_base {
+                if segments.len() == 1 && self.n_mqa < TKN_MAX_MQA_LAYERS {
+                    let view_ptr = self.mtp_slot_view_d.as_ptr() as *const TknSlotView;
+                    let mtp_l = self.n_mqa as c_int;
+                    ck(
+                        unsafe {
+                            (self.tkn.kv_store_f16_view)(
+                                self.mqa_k.as_f32(),
+                                self.mqa_v.as_f32(),
+                                view_ptr,
+                                mtp_l,
+                                cnt as c_int,
+                                1,
+                                hp.head_dim as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_kv_store_f16_view mtp",
+                    )?;
+                    ck(
+                        unsafe {
+                            (self.tkn.idx_store_f16_view)(
+                                self.idx_k_buf.as_f32(),
+                                mtp.idx_k_norm.as_f32(),
+                                mtp.idx_k_norm_b.as_f32(),
+                                hp.norm_eps,
+                                view_ptr,
+                                mtp_l,
+                                cnt as c_int,
+                                hp.idx_dim as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_idx_store_f16_view mtp",
+                    )?;
+                    if (sparse_mask & 1u8) != 0 {
+                        ck(
+                            unsafe {
+                                (self.tkn.idx_scores_view)(
+                                    self.idx_q_buf.as_f32(),
+                                    view_ptr,
+                                    mtp_l,
+                                    self.idx_w_buf.as_f32(),
+                                    self.idx_scores.as_mut_f32(),
+                                    cnt as c_int,
+                                    hp.idx_heads as c_int,
+                                    hp.idx_dim as c_int,
+                                    w_scale,
+                                    s,
+                                )
+                            },
+                            "tkn_idx_scores_view mtp",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.idx_topk_view)(
+                                    self.idx_scores.as_f32(),
+                                    self.idx_topk.as_mut_i32(),
+                                    view_ptr,
+                                    cnt as c_int,
+                                    hp.idx_topk as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_idx_topk_view mtp",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.mqa_attn_sparse_view)(
+                                    self.mqa_q.as_f32(),
+                                    view_ptr,
+                                    mtp_l,
+                                    self.idx_topk.as_i32(),
+                                    hp.idx_topk as c_int,
+                                    self.mqa_out.as_mut_f32(),
+                                    cnt as c_int,
+                                    hp.n_head as c_int,
+                                    1,
+                                    hp.head_dim as c_int,
+                                    attn_scale,
+                                    s,
+                                )
+                            },
+                            "tkn_mqa_attn_sparse_view mtp",
+                        )?;
+                    } else {
+                        ck(
+                            unsafe {
+                                (self.tkn.mqa_attn_view)(
+                                    self.mqa_q.as_f32(),
+                                    view_ptr,
+                                    mtp_l,
+                                    self.mqa_out.as_mut_f32(),
+                                    cnt as c_int,
+                                    hp.n_head as c_int,
+                                    1,
+                                    hp.head_dim as c_int,
+                                    attn_scale,
+                                    s,
+                                )
+                            },
+                            "tkn_mqa_attn_view mtp",
+                        )?;
+                    }
+                    row_off += cnt;
+                    continue;
+                }
                 let pd = unsafe { pd_base.add(seg_idx) };
                 ck(
                     unsafe {
@@ -4372,7 +4526,57 @@ impl NemochonkEngine {
                         t,
                     )?;
 
-                    if verify_snaps {
+                    if verify_snaps && b == 1 {
+                        let view_ptr = self.slot_view_d.as_ptr() as *const TknSlotView;
+                        ck(
+                            unsafe {
+                                (self.tkn.gdp_conv_silu_snaps_view)(
+                                    self.q_raw.as_f32(),
+                                    self.k_raw.as_f32(),
+                                    self.v_raw.as_f32(),
+                                    view_ptr,
+                                    st_idx as c_int,
+                                    self.verify_conv_snaps[st_idx].as_mut_f32(),
+                                    conv1d.as_f32(),
+                                    self.q_mix.as_mut_f32(),
+                                    self.k_mix.as_mut_f32(),
+                                    self.v_mix.as_mut_f32(),
+                                    wlens[0] as c_int,
+                                    c_q as c_int,
+                                    c_k as c_int,
+                                    c_v as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_gdp_conv_silu_snaps_view graph",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.gdp_step_snaps_view)(
+                                    self.q_mix.as_f32(),
+                                    self.k_mix.as_f32(),
+                                    self.v_mix.as_f32(),
+                                    self.alpha_raw.as_f32(),
+                                    self.beta_raw.as_f32(),
+                                    ssm_a.as_f32(),
+                                    dt_b.as_f32(),
+                                    view_ptr,
+                                    st_idx as c_int,
+                                    self.verify_ssm_snaps[st_idx].as_mut_f32(),
+                                    self.gdp_out.as_mut_f32(),
+                                    wlens[0] as c_int,
+                                    h as c_int,
+                                    d_k as c_int,
+                                    d_v as c_int,
+                                    r as c_int,
+                                    1e-6f32,
+                                    hp.ssm_decay_min,
+                                    s,
+                                )
+                            },
+                            "tkn_gdp_step_snaps_view graph",
+                        )?;
+                    } else if verify_snaps {
                         let mut row_off = 0usize;
                         for (bi, &si) in slots.iter().enumerate() {
                             let wlen = wlens[bi];
@@ -4430,30 +4634,36 @@ impl NemochonkEngine {
                             row_off += wlen;
                         }
                     } else if b == 1 {
-                        let gs = &self.sessions[slots[0]].gdp[st_idx];
+                        let view_ptr = self.slot_view_d.as_ptr() as *const TknSlotView;
+                        let conv_ptrs = unsafe {
+                            std::ptr::addr_of!((*view_ptr).gdp_conv[st_idx]) as *const *mut f32
+                        };
+                        let ssm_ptrs = unsafe {
+                            std::ptr::addr_of!((*view_ptr).gdp_ssm[st_idx]) as *const *mut f32
+                        };
                         ck(
                             unsafe {
-                                (self.tkn.gdp_conv_silu)(
+                                (self.tkn.gdp_conv_silu_batch)(
                                     self.q_raw.as_f32(),
                                     self.k_raw.as_f32(),
                                     self.v_raw.as_f32(),
-                                    gs.conv_state.as_mut_f32(),
+                                    conv_ptrs,
                                     conv1d.as_f32(),
                                     self.q_mix.as_mut_f32(),
                                     self.k_mix.as_mut_f32(),
                                     self.v_mix.as_mut_f32(),
-                                    t as c_int,
+                                    1,
                                     c_q as c_int,
                                     c_k as c_int,
                                     c_v as c_int,
                                     s,
                                 )
                             },
-                            "tkn_gdp_conv_silu graph",
+                            "tkn_gdp_conv_silu_batch view graph",
                         )?;
                         ck(
                             unsafe {
-                                (self.tkn.gdp_step)(
+                                (self.tkn.gdp_step_batch)(
                                     self.q_mix.as_f32(),
                                     self.k_mix.as_f32(),
                                     self.v_mix.as_f32(),
@@ -4461,9 +4671,9 @@ impl NemochonkEngine {
                                     self.beta_raw.as_f32(),
                                     ssm_a.as_f32(),
                                     dt_b.as_f32(),
-                                    gs.ssm_state.as_mut_f32(),
+                                    ssm_ptrs,
                                     self.gdp_out.as_mut_f32(),
-                                    t as c_int,
+                                    1,
                                     h as c_int,
                                     d_k as c_int,
                                     d_v as c_int,
@@ -4473,7 +4683,7 @@ impl NemochonkEngine {
                                     s,
                                 )
                             },
-                            "tkn_gdp_step graph",
+                            "tkn_gdp_step_batch view graph",
                         )?;
                     } else {
                         let conv_ptrs = unsafe {
@@ -4649,89 +4859,80 @@ impl NemochonkEngine {
                             t,
                         )?;
                     }
-                    let mut row_off = 0usize;
-                    for (bi, &si) in slots.iter().enumerate() {
-                        let wlen = wlens[bi];
-                        let ms = &self.sessions[si].mqa[st_idx];
-                        let pos_ptr = unsafe { self.pos_d.as_i32().add(bi) };
+                    if b == 1 {
+                        let view_ptr = self.slot_view_d.as_ptr() as *const TknSlotView;
+                        let wlen = wlens[0];
                         ck(
                             unsafe {
-                                (self.tkn.kv_store_f16_posd)(
-                                    self.mqa_k.as_f32().add(row_off * hp.head_dim),
-                                    self.mqa_v.as_f32().add(row_off * hp.head_dim),
-                                    ms.k_cache.as_mut_ptr(),
-                                    ms.v_cache.as_mut_ptr(),
-                                    pos_ptr,
+                                (self.tkn.kv_store_f16_view)(
+                                    self.mqa_k.as_f32(),
+                                    self.mqa_v.as_f32(),
+                                    view_ptr,
+                                    st_idx as c_int,
                                     wlen as c_int,
                                     1,
                                     hp.head_dim as c_int,
                                     s,
                                 )
                             },
-                            "tkn_kv_store_f16_posd",
+                            "tkn_kv_store_f16_view",
                         )?;
                         ck(
                             unsafe {
-                                (self.tkn.idx_store_f16_posd)(
-                                    self.idx_k_buf.as_f32().add(row_off * hp.idx_dim),
+                                (self.tkn.idx_store_f16_view)(
+                                    self.idx_k_buf.as_f32(),
                                     idx_k_norm.as_f32(),
                                     idx_k_norm_b.as_f32(),
                                     hp.norm_eps,
-                                    ms.k_idx_cache.as_mut_ptr(),
-                                    pos_ptr,
+                                    view_ptr,
+                                    st_idx as c_int,
                                     wlen as c_int,
                                     hp.idx_dim as c_int,
                                     s,
                                 )
                             },
-                            "tkn_idx_store_f16_posd",
+                            "tkn_idx_store_f16_view",
                         )?;
-                        if (sparse_mask & (1u8 << bi)) != 0 {
-                            let ld_scores = self.sessions[si].cap_rows.min(self.slot_cap);
+                        if (sparse_mask & 1u8) != 0 {
                             ck(
                                 unsafe {
-                                    (self.tkn.idx_scores_posd)(
-                                        self.idx_q_buf
-                                            .as_f32()
-                                            .add(row_off * hp.idx_heads * hp.idx_dim),
-                                        ms.k_idx_cache.as_ptr(),
-                                        self.idx_w_buf.as_f32().add(row_off * hp.idx_heads),
+                                    (self.tkn.idx_scores_view)(
+                                        self.idx_q_buf.as_f32(),
+                                        view_ptr,
+                                        st_idx as c_int,
+                                        self.idx_w_buf.as_f32(),
                                         self.idx_scores.as_mut_f32(),
-                                        pos_ptr,
                                         wlen as c_int,
-                                        ld_scores as c_int,
                                         hp.idx_heads as c_int,
                                         hp.idx_dim as c_int,
                                         w_scale,
                                         s,
                                     )
                                 },
-                                "tkn_idx_scores_posd",
+                                "tkn_idx_scores_view",
                             )?;
                             ck(
                                 unsafe {
-                                    (self.tkn.idx_topk_posd)(
+                                    (self.tkn.idx_topk_view)(
                                         self.idx_scores.as_f32(),
                                         self.idx_topk.as_mut_i32(),
-                                        pos_ptr,
+                                        view_ptr,
                                         wlen as c_int,
-                                        ld_scores as c_int,
                                         hp.idx_topk as c_int,
                                         s,
                                     )
                                 },
-                                "tkn_idx_topk_posd",
+                                "tkn_idx_topk_view",
                             )?;
                             ck(
                                 unsafe {
-                                    (self.tkn.mqa_attn_sparse_posd)(
-                                        self.mqa_q.as_f32().add(row_off * q_dim),
-                                        ms.k_cache.as_ptr(),
-                                        ms.v_cache.as_ptr(),
+                                    (self.tkn.mqa_attn_sparse_view)(
+                                        self.mqa_q.as_f32(),
+                                        view_ptr,
+                                        st_idx as c_int,
                                         self.idx_topk.as_i32(),
                                         hp.idx_topk as c_int,
-                                        self.mqa_out.as_mut_f32().add(row_off * q_dim),
-                                        pos_ptr,
+                                        self.mqa_out.as_mut_f32(),
                                         wlen as c_int,
                                         hp.n_head as c_int,
                                         1,
@@ -4740,17 +4941,16 @@ impl NemochonkEngine {
                                         s,
                                     )
                                 },
-                                "tkn_mqa_attn_sparse_posd",
+                                "tkn_mqa_attn_sparse_view",
                             )?;
                         } else {
                             ck(
                                 unsafe {
-                                    (self.tkn.mqa_attn_posd)(
-                                        self.mqa_q.as_f32().add(row_off * q_dim),
-                                        ms.k_cache.as_ptr(),
-                                        ms.v_cache.as_ptr(),
-                                        self.mqa_out.as_mut_f32().add(row_off * q_dim),
-                                        pos_ptr,
+                                    (self.tkn.mqa_attn_view)(
+                                        self.mqa_q.as_f32(),
+                                        view_ptr,
+                                        st_idx as c_int,
+                                        self.mqa_out.as_mut_f32(),
                                         wlen as c_int,
                                         hp.n_head as c_int,
                                         1,
@@ -4759,10 +4959,125 @@ impl NemochonkEngine {
                                         s,
                                     )
                                 },
-                                "tkn_mqa_attn_posd",
+                                "tkn_mqa_attn_view",
                             )?;
                         }
-                        row_off += wlen;
+                    } else {
+                        let mut row_off = 0usize;
+                        for (bi, &si) in slots.iter().enumerate() {
+                            let wlen = wlens[bi];
+                            let ms = &self.sessions[si].mqa[st_idx];
+                            let pos_ptr = unsafe { self.pos_d.as_i32().add(bi) };
+                            ck(
+                                unsafe {
+                                    (self.tkn.kv_store_f16_posd)(
+                                        self.mqa_k.as_f32().add(row_off * hp.head_dim),
+                                        self.mqa_v.as_f32().add(row_off * hp.head_dim),
+                                        ms.k_cache.as_mut_ptr(),
+                                        ms.v_cache.as_mut_ptr(),
+                                        pos_ptr,
+                                        wlen as c_int,
+                                        1,
+                                        hp.head_dim as c_int,
+                                        s,
+                                    )
+                                },
+                                "tkn_kv_store_f16_posd",
+                            )?;
+                            ck(
+                                unsafe {
+                                    (self.tkn.idx_store_f16_posd)(
+                                        self.idx_k_buf.as_f32().add(row_off * hp.idx_dim),
+                                        idx_k_norm.as_f32(),
+                                        idx_k_norm_b.as_f32(),
+                                        hp.norm_eps,
+                                        ms.k_idx_cache.as_mut_ptr(),
+                                        pos_ptr,
+                                        wlen as c_int,
+                                        hp.idx_dim as c_int,
+                                        s,
+                                    )
+                                },
+                                "tkn_idx_store_f16_posd",
+                            )?;
+                            if (sparse_mask & (1u8 << bi)) != 0 {
+                                let ld_scores = self.sessions[si].cap_rows.min(self.slot_cap);
+                                ck(
+                                    unsafe {
+                                        (self.tkn.idx_scores_posd)(
+                                            self.idx_q_buf
+                                                .as_f32()
+                                                .add(row_off * hp.idx_heads * hp.idx_dim),
+                                            ms.k_idx_cache.as_ptr(),
+                                            self.idx_w_buf.as_f32().add(row_off * hp.idx_heads),
+                                            self.idx_scores.as_mut_f32(),
+                                            pos_ptr,
+                                            wlen as c_int,
+                                            ld_scores as c_int,
+                                            hp.idx_heads as c_int,
+                                            hp.idx_dim as c_int,
+                                            w_scale,
+                                            s,
+                                        )
+                                    },
+                                    "tkn_idx_scores_posd",
+                                )?;
+                                ck(
+                                    unsafe {
+                                        (self.tkn.idx_topk_posd)(
+                                            self.idx_scores.as_f32(),
+                                            self.idx_topk.as_mut_i32(),
+                                            pos_ptr,
+                                            wlen as c_int,
+                                            ld_scores as c_int,
+                                            hp.idx_topk as c_int,
+                                            s,
+                                        )
+                                    },
+                                    "tkn_idx_topk_posd",
+                                )?;
+                                ck(
+                                    unsafe {
+                                        (self.tkn.mqa_attn_sparse_posd)(
+                                            self.mqa_q.as_f32().add(row_off * q_dim),
+                                            ms.k_cache.as_ptr(),
+                                            ms.v_cache.as_ptr(),
+                                            self.idx_topk.as_i32(),
+                                            hp.idx_topk as c_int,
+                                            self.mqa_out.as_mut_f32().add(row_off * q_dim),
+                                            pos_ptr,
+                                            wlen as c_int,
+                                            hp.n_head as c_int,
+                                            1,
+                                            hp.head_dim as c_int,
+                                            attn_scale,
+                                            s,
+                                        )
+                                    },
+                                    "tkn_mqa_attn_sparse_posd",
+                                )?;
+                            } else {
+                                ck(
+                                    unsafe {
+                                        (self.tkn.mqa_attn_posd)(
+                                            self.mqa_q.as_f32().add(row_off * q_dim),
+                                            ms.k_cache.as_ptr(),
+                                            ms.v_cache.as_ptr(),
+                                            self.mqa_out.as_mut_f32().add(row_off * q_dim),
+                                            pos_ptr,
+                                            wlen as c_int,
+                                            hp.n_head as c_int,
+                                            1,
+                                            hp.head_dim as c_int,
+                                            attn_scale,
+                                            s,
+                                        )
+                                    },
+                                    "tkn_mqa_attn_posd",
+                                )?;
+                            }
+                            row_off += wlen;
+                        }
                     }
                     ck(
                         unsafe {
@@ -4854,6 +5169,11 @@ impl NemochonkEngine {
         }
         let key = GraphKey::new(kind, sparse_mask, slots, &caps[..b], &wlens[..b]);
 
+        // For B=1 graphs, upload the indirect TknSlotView (~1.4 KiB) so ONE captured graph
+        // serves every slot and every KV capacity with zero recapture!
+        if b == 1 {
+            self.upload_slot_view(slots[0], positions[0], &self.slot_view_d)?;
+        }
         // For decode_batch (kind == 2, b > 1), upload GDP pointer tables before launch
         if kind == 2 && b > 1 && self.n_gdp > 0 {
             let mut conv_ptrs_h: Vec<*mut f32> = Vec::with_capacity(self.n_gdp * b);
@@ -6141,6 +6461,9 @@ impl NemochonkEngine {
         let kind: u8 = if want_prob { 3 } else { 4 };
         let key = GraphKey::new(kind, sparse_mask, slots, &caps[..b], &wlens[..b]);
 
+        if b == 1 {
+            self.upload_slot_view(slots[0], positions[0], &self.mtp_slot_view_d)?;
+        }
         ckh(
             unsafe {
                 hip_sys::hipMemcpyAsync(
@@ -7109,7 +7432,7 @@ impl NemochonkEngine {
                 if self.mtp.is_some() {
                     let n_embd = self.weights.hp.n_embd;
                     let row_bytes = n_embd * 4;
-                    if b <= 2 {
+                    if b == 1 {
                         for (bi, &si) in slots.iter().enumerate() {
                             ckh(
                                 unsafe {
@@ -7698,7 +8021,7 @@ impl NemochonkEngine {
 
         if self.mtp.is_some() {
             let row_bytes = n_embd * 4;
-            if b <= 2 {
+            if b == 1 {
                 for (bi, &si) in slots.iter().enumerate() {
                     ckh(
                         unsafe {
@@ -7792,8 +8115,26 @@ impl NemochonkEngine {
         let mut next_ladder =
             ((self.sessions[sess].pos / SNAP_LADDER_TOKENS) + 1) * SNAP_LADDER_TOKENS;
         let mtp_window = self.opts.mtp_window;
+        // If a long prompt ends with `[/INST][THINK][/THINK]` ([4, 34, 35], `enable_thinking=false`),
+        // split before the last 2 tokens and snapshot right at `[/INST]` so follow-up turns
+        // (`c_warm`) reuse 100% of the prompt prefix instead of falling back to the 2K ladder.
+        let pre_think_split = if total >= 512
+            && tokens.len() >= 3
+            && tokens[total - 3] == 4
+            && tokens[total - 2] == 34
+            && tokens[total - 1] == 35
+        {
+            Some(total - 2)
+        } else {
+            None
+        };
         while off < total {
-            let n = (total - off).min(self.max_chunk);
+            let mut n = (total - off).min(self.max_chunk);
+            if let Some(split_at) = pre_think_split {
+                if off < split_at && off + n > split_at {
+                    n = split_at - off;
+                }
+            }
             let remaining_after = total - (off + n);
             let is_last = remaining_after == 0;
             let skip_mtp = !is_last && mtp_window > 0 && remaining_after >= mtp_window;
@@ -7803,7 +8144,9 @@ impl NemochonkEngine {
                 "hipStreamSynchronize prefill",
             )?;
             off += n;
-            if !is_last && self.sessions[sess].pos >= next_ladder {
+            if pre_think_split == Some(off) {
+                let _ = self.save_gdp_snapshot(sess);
+            } else if !is_last && self.sessions[sess].pos >= next_ladder {
                 let _ = self.save_gdp_snapshot(sess);
                 next_ladder =
                     ((self.sessions[sess].pos / SNAP_LADDER_TOKENS) + 1) * SNAP_LADDER_TOKENS;

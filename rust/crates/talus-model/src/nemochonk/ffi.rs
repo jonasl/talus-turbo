@@ -10,7 +10,35 @@ use std::ptr;
 pub use hip_sys::{hipError_t, hipStream_t, hipSuccess};
 use talus_core_api::{CoreError, Result};
 
-pub const TKN_ABI_VERSION: c_int = 11;
+pub const TKN_ABI_VERSION: c_int = 12;
+pub const TKN_MAX_GDP_LAYERS: usize = 64;
+pub const TKN_MAX_MQA_LAYERS: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TknSlotView {
+    pub gdp_conv: [*mut f32; TKN_MAX_GDP_LAYERS],
+    pub gdp_ssm: [*mut f32; TKN_MAX_GDP_LAYERS],
+    pub mqa_k: [*mut c_void; TKN_MAX_MQA_LAYERS],
+    pub mqa_v: [*mut c_void; TKN_MAX_MQA_LAYERS],
+    pub mqa_k_idx: [*mut c_void; TKN_MAX_MQA_LAYERS],
+    pub pos: i32,
+    pub ld_scores: i32,
+}
+
+impl Default for TknSlotView {
+    fn default() -> Self {
+        Self {
+            gdp_conv: [ptr::null_mut(); TKN_MAX_GDP_LAYERS],
+            gdp_ssm: [ptr::null_mut(); TKN_MAX_GDP_LAYERS],
+            mqa_k: [ptr::null_mut(); TKN_MAX_MQA_LAYERS],
+            mqa_v: [ptr::null_mut(); TKN_MAX_MQA_LAYERS],
+            mqa_k_idx: [ptr::null_mut(); TKN_MAX_MQA_LAYERS],
+            pos: 0,
+            ld_scores: 0,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -584,6 +612,105 @@ pub struct Tkn {
         f32,
         S,
     ) -> c_int,
+    pub gdp_conv_silu_snaps_view: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const TknSlotView,
+        c_int,
+        *mut f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub gdp_step_snaps_view: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const TknSlotView,
+        c_int,
+        *mut f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        f32,
+        S,
+    ) -> c_int,
+    pub kv_store_f16_view: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const TknSlotView,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub idx_store_f16_view: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        f32,
+        *const TknSlotView,
+        c_int,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub mqa_attn_view: unsafe extern "C" fn(
+        *const f32,
+        *const TknSlotView,
+        c_int,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
+    pub idx_scores_view: unsafe extern "C" fn(
+        *const f32,
+        *const TknSlotView,
+        c_int,
+        *const f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
+    pub idx_topk_view:
+        unsafe extern "C" fn(*const f32, *mut i32, *const TknSlotView, c_int, c_int, S) -> c_int,
+    pub mqa_attn_sparse_view: unsafe extern "C" fn(
+        *const f32,
+        *const TknSlotView,
+        c_int,
+        *const i32,
+        c_int,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
     pub vision_load:
         unsafe extern "C" fn(*const c_char, *mut *mut c_void, *mut c_char, usize) -> c_int,
     pub vision_destroy: unsafe extern "C" fn(*mut c_void),
@@ -807,6 +934,14 @@ impl Tkn {
                 idx_scores_posd: load_sym(h, "tkn_idx_scores_posd")?,
                 idx_topk_posd: load_sym(h, "tkn_idx_topk_posd")?,
                 mqa_attn_sparse_posd: load_sym(h, "tkn_mqa_attn_sparse_posd")?,
+                gdp_conv_silu_snaps_view: load_sym(h, "tkn_gdp_conv_silu_snaps_view")?,
+                gdp_step_snaps_view: load_sym(h, "tkn_gdp_step_snaps_view")?,
+                kv_store_f16_view: load_sym(h, "tkn_kv_store_f16_view")?,
+                idx_store_f16_view: load_sym(h, "tkn_idx_store_f16_view")?,
+                mqa_attn_view: load_sym(h, "tkn_mqa_attn_view")?,
+                idx_scores_view: load_sym(h, "tkn_idx_scores_view")?,
+                idx_topk_view: load_sym(h, "tkn_idx_topk_view")?,
+                mqa_attn_sparse_view: load_sym(h, "tkn_mqa_attn_sparse_view")?,
                 vision_load: load_sym(h, "tkn_vision_load")?,
                 vision_destroy: load_sym(h, "tkn_vision_destroy")?,
                 vision_mem_bytes: load_sym(h, "tkn_vision_mem_bytes")?,

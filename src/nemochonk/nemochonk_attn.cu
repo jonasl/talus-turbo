@@ -1220,6 +1220,363 @@ __global__ void __launch_bounds__(128) k_mqa_attn_d256_wmma(
 #endif
 }
 
+// ---- Slot-independent tkn_slot_view_t shims for B=1 HIP graph capture across all slots & KV sizes ----
+__global__ void k_kv_store_f16_view(const float* __restrict__ k, const float* __restrict__ v,
+                                    const tkn_slot_view_t* __restrict__ view, int layer_idx,
+                                    int T, int stride) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = T * stride;
+    if (idx >= total) return;
+    const int pos0 = view->pos;
+    auto* k_cache = static_cast<__half*>(view->mqa_k[layer_idx]);
+    auto* v_cache = static_cast<__half*>(view->mqa_v[layer_idx]);
+    const int t = idx / stride;
+    const int i = idx - t * stride;
+    const size_t dst_off = static_cast<size_t>(pos0 + t) * stride + i;
+    k_cache[dst_off] = __float2half(k[idx]);
+    v_cache[dst_off] = __float2half(v[idx]);
+}
+
+__global__ void k_idx_store_f16_view(const float* __restrict__ ik,
+                                     const float* __restrict__ ln_w,
+                                     const float* __restrict__ ln_b,
+                                     float ln_eps,
+                                     const tkn_slot_view_t* __restrict__ view, int layer_idx,
+                                     int idx_dim) {
+    __shared__ float sh[32];
+    const int t = blockIdx.x;
+    const int pos0 = view->pos;
+    auto* k_idx_cache = static_cast<__half*>(view->mqa_k_idx[layer_idx]);
+    const float* x = ik + static_cast<size_t>(t) * idx_dim;
+    __half* dst = k_idx_cache + static_cast<size_t>(pos0 + t) * idx_dim;
+
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < idx_dim; i += blockDim.x) sum += x[i];
+    const float mean = block_sum(sum, sh) / static_cast<float>(idx_dim);
+
+    float var = 0.0f;
+    for (int i = threadIdx.x; i < idx_dim; i += blockDim.x) {
+        const float d = x[i] - mean;
+        var += d * d;
+    }
+    const float inv = rsqrtf(block_sum(var, sh) / static_cast<float>(idx_dim) + ln_eps);
+    for (int i = threadIdx.x; i < idx_dim; i += blockDim.x) {
+        float v = (x[i] - mean) * inv;
+        if (ln_w) v *= ln_w[i];
+        if (ln_b) v += ln_b[i];
+        dst[i] = __float2half(v);
+    }
+}
+
+__global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_view(
+    const float* __restrict__ q,
+    const tkn_slot_view_t* __restrict__ view, int layer_idx,
+    float* __restrict__ part_o,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    int n_heads, int n_kv_heads, float scale) {
+    constexpr int HD = 256;
+    const int wv = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = blockIdx.x * 4 + wv;
+    const int t = blockIdx.y;
+    const int sp = blockIdx.z;
+    if (h >= n_heads) return;
+
+    const int pos0 = view->pos;
+    const auto* k_h2 = static_cast<const __half2*>(view->mqa_k[layer_idx]);
+    const auto* v_h2 = static_cast<const __half2*>(view->mqa_v[layer_idx]);
+    const int kv_h = h / (n_heads / n_kv_heads);
+    const float* q_row = q + (static_cast<size_t>(t) * n_heads + h) * HD;
+    float q_reg[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d0 = (i * 32 + lane) * 2;
+        q_reg[2 * i + 0] = q_row[d0 + 0] * scale;
+        q_reg[2 * i + 1] = q_row[d0 + 1] * scale;
+    }
+
+    const int n_steps = pos0 + t + 1;
+    const int chunk = (n_steps + MQA_SPLIT_K - 1) / MQA_SPLIT_K;
+    const int s_beg = sp * chunk;
+    const int s_end = min(s_beg + chunk, n_steps);
+    const size_t kv_row_stride = static_cast<size_t>(n_kv_heads) * (HD / 2);
+
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    float o_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int ik = s_beg; ik < s_end; ++ik) {
+        const size_t kv_off = static_cast<size_t>(ik) * kv_row_stride + static_cast<size_t>(kv_h) * (HD / 2);
+        const __half2* kr = k_h2 + kv_off;
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 kf = __half22float2(kr[i * 32 + lane]);
+            dot = fmaf(q_reg[2 * i + 0], kf.x, fmaf(q_reg[2 * i + 1], kf.y, dot));
+        }
+        dot = warp_sum(dot);
+
+        const float m_new = fmaxf(m_max, dot);
+        const float exp_old = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+        const float exp_cur = expf(dot - m_new);
+        l_sum = l_sum * exp_old + exp_cur;
+
+        const __half2* vr = v_h2 + kv_off;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 vf = __half22float2(vr[i * 32 + lane]);
+            o_acc[2 * i + 0] = fmaf(exp_cur, vf.x, o_acc[2 * i + 0] * exp_old);
+            o_acc[2 * i + 1] = fmaf(exp_cur, vf.y, o_acc[2 * i + 1] * exp_old);
+        }
+        m_max = m_new;
+    }
+
+    const size_t row_id = static_cast<size_t>(t) * n_heads + h;
+    const size_t slot = row_id * MQA_SPLIT_K + sp;
+    if (lane == 0) {
+        part_m[slot] = m_max;
+        part_l[slot] = l_sum;
+    }
+    float* po = part_o + slot * HD;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d0 = (i * 32 + lane) * 2;
+        po[d0 + 0] = o_acc[2 * i + 0];
+        po[d0 + 1] = o_acc[2 * i + 1];
+    }
+}
+
+__global__ void __launch_bounds__(128) k_idx_scores_view_4x128(
+    const float* __restrict__ q_idx,
+    const tkn_slot_view_t* __restrict__ view, int layer_idx,
+    const float* __restrict__ w_idx,
+    float* __restrict__ scores, int T, float w_scale) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int t = blockIdx.y;
+    const int pos0 = view->pos;
+    const int ld_scores = view->ld_scores;
+    const auto* k_idx_cache = static_cast<const __half*>(view->mqa_k_idx[layer_idx]);
+    const int n_kv = pos0 + T;
+    const int max_pos = pos0 + t;
+
+    const float* q_tok = q_idx + static_cast<size_t>(t) * 4 * 128;
+    const float* w_tok = w_idx + static_cast<size_t>(t) * 4;
+    float qr[4][4];
+    float wr[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float* qh = q_tok + h * 128;
+        qr[h][0] = qh[lane];
+        qr[h][1] = qh[lane + 32];
+        qr[h][2] = qh[lane + 64];
+        qr[h][3] = qh[lane + 96];
+        wr[h] = w_tok[h] * w_scale;
+    }
+
+    const int stride_ik = gridDim.x * 4;
+    float* sc_row = scores + static_cast<size_t>(t) * ld_scores;
+    for (int ik = blockIdx.x * 4 + warp; ik < n_kv; ik += stride_ik) {
+        if (ik > max_pos) {
+            if (lane == 0) sc_row[ik] = -INFINITY;
+            continue;
+        }
+        const __half* k_row = k_idx_cache + static_cast<size_t>(ik) * 128;
+        const float k0 = __half2float(k_row[lane]);
+        const float k1 = __half2float(k_row[lane + 32]);
+        const float k2 = __half2float(k_row[lane + 64]);
+        const float k3 = __half2float(k_row[lane + 96]);
+        float total = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float dot = fmaf(qr[h][0], k0, fmaf(qr[h][1], k1, fmaf(qr[h][2], k2, qr[h][3] * k3)));
+            dot = warp_sum(dot);
+            if (lane == 0) total += fmaxf(dot, 0.0f) * wr[h];
+        }
+        if (lane == 0) sc_row[ik] = total;
+    }
+}
+
+__global__ void k_idx_topk_view(const float* __restrict__ scores,
+                                int32_t* __restrict__ topk_idx,
+                                const tkn_slot_view_t* __restrict__ view, int top_k) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int s_rem;
+    __shared__ int s_gt_cnt;
+    __shared__ int s_eq_cnt;
+
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int pos0 = view->pos;
+    const int ld_scores = view->ld_scores;
+    const int n_valid = min(pos0 + t + 1, ld_scores);
+    const float* sc = scores + static_cast<size_t>(t) * ld_scores;
+    int32_t* out = topk_idx + static_cast<size_t>(t) * top_k;
+
+    if (n_valid <= top_k) {
+        for (int i = tid; i < top_k; i += blockDim.x) {
+            out[i] = (i < n_valid) ? i : -1;
+        }
+        return;
+    }
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_mask = 0u;
+        s_rem = top_k;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        hist[tid] = 0u;
+        __syncthreads();
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t mask = s_mask;
+        for (int ik = tid; ik < n_valid; ik += blockDim.x) {
+            const uint32_t key = float_to_sortable(sc[ik]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = s_rem;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const int cnt = static_cast<int>(hist[b]);
+                if (cnt >= rem) {
+                    chosen = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= cnt;
+            }
+            s_prefix |= (chosen << shift);
+            s_mask |= (0xFFu << shift);
+            s_rem = rem;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    const int need_eq = s_rem;
+
+    if (tid == 0) {
+        s_gt_cnt = 0;
+        s_eq_cnt = 0;
+    }
+    __syncthreads();
+
+    for (int ik = tid; ik < n_valid; ik += blockDim.x) {
+        const uint32_t key = float_to_sortable(sc[ik]);
+        if (key > thresh) {
+            const int pos = atomicAdd(&s_gt_cnt, 1);
+            if (pos < top_k) out[pos] = ik;
+        }
+    }
+    __syncthreads();
+
+    const int base_eq = s_gt_cnt;
+    for (int ik = tid; ik < n_valid; ik += blockDim.x) {
+        const uint32_t key = float_to_sortable(sc[ik]);
+        if (key == thresh) {
+            const int eq_pos = atomicAdd(&s_eq_cnt, 1);
+            if (eq_pos < need_eq && (base_eq + eq_pos) < top_k) {
+                out[base_eq + eq_pos] = ik;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_sparse_view(
+    const float* __restrict__ q,
+    const tkn_slot_view_t* __restrict__ view, int layer_idx,
+    const int32_t* __restrict__ topk_idx, int top_k,
+    float* __restrict__ part_o,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    int n_heads, int n_kv_heads, float scale) {
+    constexpr int HD = 256;
+    const int wv = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = blockIdx.x * 4 + wv;
+    const int t = blockIdx.y;
+    const int sp = blockIdx.z;
+    if (h >= n_heads) return;
+
+    const int max_pos = view->pos + t;
+    const auto* k_h2 = static_cast<const __half2*>(view->mqa_k[layer_idx]);
+    const auto* v_h2 = static_cast<const __half2*>(view->mqa_v[layer_idx]);
+    const int kv_h = h / (n_heads / n_kv_heads);
+    const float* q_row = q + (static_cast<size_t>(t) * n_heads + h) * HD;
+    float q_reg[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d0 = (i * 32 + lane) * 2;
+        q_reg[2 * i + 0] = q_row[d0 + 0] * scale;
+        q_reg[2 * i + 1] = q_row[d0 + 1] * scale;
+    }
+
+    const int chunk = (top_k + MQA_SPLIT_K - 1) / MQA_SPLIT_K;
+    const int s_beg = sp * chunk;
+    const int s_end = min(s_beg + chunk, top_k);
+
+    const int32_t* idx_row = topk_idx + static_cast<size_t>(t) * top_k;
+    const size_t kv_row_stride = static_cast<size_t>(n_kv_heads) * (HD / 2);
+
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    float o_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int step = s_beg; step < s_end; ++step) {
+        const int ik = idx_row[step];
+        if (ik < 0 || ik > max_pos) continue;
+
+        const size_t kv_off = static_cast<size_t>(ik) * kv_row_stride + static_cast<size_t>(kv_h) * (HD / 2);
+        const __half2* kr = k_h2 + kv_off;
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 kf = __half22float2(kr[i * 32 + lane]);
+            dot = fmaf(q_reg[2 * i + 0], kf.x, fmaf(q_reg[2 * i + 1], kf.y, dot));
+        }
+        dot = warp_sum(dot);
+
+        const float m_new = fmaxf(m_max, dot);
+        const float exp_old = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+        const float exp_cur = expf(dot - m_new);
+        l_sum = l_sum * exp_old + exp_cur;
+
+        const __half2* vr = v_h2 + kv_off;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 vf = __half22float2(vr[i * 32 + lane]);
+            o_acc[2 * i + 0] = fmaf(exp_cur, vf.x, o_acc[2 * i + 0] * exp_old);
+            o_acc[2 * i + 1] = fmaf(exp_cur, vf.y, o_acc[2 * i + 1] * exp_old);
+        }
+        m_max = m_new;
+    }
+
+    const size_t row_id = static_cast<size_t>(t) * n_heads + h;
+    const size_t slot = row_id * MQA_SPLIT_K + sp;
+    if (lane == 0) {
+        part_m[slot] = m_max;
+        part_l[slot] = l_sum;
+    }
+    float* po = part_o + slot * HD;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d0 = (i * 32 + lane) * 2;
+        po[d0 + 0] = o_acc[2 * i + 0];
+        po[d0 + 1] = o_acc[2 * i + 1];
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -1316,6 +1673,95 @@ int tkn_mqa_attn_sparse_posd(const float* q, const void* k_cache_f16, const void
         q, static_cast<const __half*>(k_cache_f16), static_cast<const __half*>(v_cache_f16),
         topk_idx, top_k, g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l,
         pos_d, n_heads, n_kv_heads, scale);
+    const dim3 grid2(n_heads, T, 1);
+    k_mqa_attn_d256_split_p2<<<grid2, 256, 0, S(stream)>>>(
+        g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l, out, n_heads);
+    return last();
+}
+
+int tkn_kv_store_f16_view(const float* k, const float* v,
+                          const tkn_slot_view_t* view, int layer_idx,
+                          int T, int n_kv_heads, int head_dim, void* stream) {
+    if (T <= 0 || n_kv_heads <= 0 || head_dim <= 0) return 0;
+    if (!view || layer_idx < 0 || layer_idx >= TKN_MAX_MQA_LAYERS) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const int stride = n_kv_heads * head_dim;
+    const int total = T * stride;
+    k_kv_store_f16_view<<<(total + 255) / 256, 256, 0, S(stream)>>>(
+        k, v, view, layer_idx, T, stride);
+    return last();
+}
+
+int tkn_idx_store_f16_view(const float* ik, const float* ln_w, const float* ln_b, float ln_eps,
+                           const tkn_slot_view_t* view, int layer_idx,
+                           int T, int idx_dim, void* stream) {
+    if (T <= 0 || idx_dim <= 0) return 0;
+    if (!view || layer_idx < 0 || layer_idx >= TKN_MAX_MQA_LAYERS) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_idx_store_f16_view<<<T, 128, 0, S(stream)>>>(
+        ik, ln_w, ln_b, ln_eps, view, layer_idx, idx_dim);
+    return last();
+}
+
+int tkn_mqa_attn_view(const float* q, const tkn_slot_view_t* view, int layer_idx,
+                      float* out, int T, int n_heads, int n_kv_heads,
+                      int head_dim, float scale, void* stream) {
+    if (T <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim != 256
+        || !view || layer_idx < 0 || layer_idx >= TKN_MAX_MQA_LAYERS) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    if (!g_mqa_split.ensure(static_cast<size_t>(T) * n_heads)) {
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
+    const dim3 grid1((n_heads + 3) / 4, T, MQA_SPLIT_K);
+    k_mqa_attn_d256_split_p1_view<<<grid1, 128, 0, S(stream)>>>(
+        q, view, layer_idx, g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l,
+        n_heads, n_kv_heads, scale);
+    const dim3 grid2(n_heads, T, 1);
+    k_mqa_attn_d256_split_p2<<<grid2, 256, 0, S(stream)>>>(
+        g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l, out, n_heads);
+    return last();
+}
+
+int tkn_idx_scores_view(const float* q_idx, const tkn_slot_view_t* view, int layer_idx,
+                        const float* w_idx, float* scores, int T,
+                        int idx_heads, int idx_dim, float w_scale, void* stream) {
+    if (T <= 0 || idx_heads <= 0 || idx_dim <= 0) return 0;
+    if (!view || layer_idx < 0 || layer_idx >= TKN_MAX_MQA_LAYERS || idx_heads != 4 || idx_dim != 128) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const dim3 grid(160, T, 1);
+    k_idx_scores_view_4x128<<<grid, 128, 0, S(stream)>>>(
+        q_idx, view, layer_idx, w_idx, scores, T, w_scale);
+    return last();
+}
+
+int tkn_idx_topk_view(const float* scores, int32_t* topk_idx,
+                      const tkn_slot_view_t* view, int T, int top_k, void* stream) {
+    if (T <= 0 || top_k <= 0) return 0;
+    if (!view) return static_cast<int>(hipErrorInvalidValue);
+    k_idx_topk_view<<<T, 256, 0, S(stream)>>>(scores, topk_idx, view, top_k);
+    return last();
+}
+
+int tkn_mqa_attn_sparse_view(const float* q, const tkn_slot_view_t* view, int layer_idx,
+                             const int32_t* topk_idx, int top_k,
+                             float* out, int T, int n_heads, int n_kv_heads,
+                             int head_dim, float scale, void* stream) {
+    if (T <= 0 || top_k <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim != 256
+        || !view || layer_idx < 0 || layer_idx >= TKN_MAX_MQA_LAYERS) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    if (!g_mqa_split.ensure(static_cast<size_t>(T) * n_heads)) {
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
+    const dim3 grid1((n_heads + 3) / 4, T, MQA_SPLIT_K);
+    k_mqa_attn_d256_split_p1_sparse_view<<<grid1, 128, 0, S(stream)>>>(
+        q, view, layer_idx, topk_idx, top_k,
+        g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l,
+        n_heads, n_kv_heads, scale);
     const dim3 grid2(n_heads, T, 1);
     k_mqa_attn_d256_split_p2<<<grid2, 256, 0, S(stream)>>>(
         g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l, out, n_heads);

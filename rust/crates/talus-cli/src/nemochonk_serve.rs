@@ -1033,7 +1033,7 @@ fn batch_mtp_max_b_from_env() -> usize {
     std::env::var("TALUS_BATCH_MTP_MAX_B")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(2)
+        .unwrap_or(1)
         .max(1)
 }
 
@@ -1898,7 +1898,31 @@ fn serve_batched(
                                 .map(|()| true)
                                 .map_err(|e| e.to_string())
                         } else {
-                            let step_n = (tail_len - pf.tail_off).min(chunk);
+                            let eff_chunk = if actives.is_empty() {
+                                chunk
+                            } else {
+                                chunk.min(1024)
+                            };
+                            let mut step_n = (tail_len - pf.tail_off).min(eff_chunk);
+                            // If a long prompt ends with `[/INST][THINK][/THINK]` ([4, 34, 35],
+                            // `enable_thinking=false`), stop right at `[/INST]` (tail_len - 2)
+                            // to snapshot for multi-turn warm cache hits (`c_warm`), then admit the
+                            // remaining 2 tokens immediately via `fast_pf_slot`.
+                            let pre_think_split = if tail_len >= 512
+                                && plen >= 3
+                                && pf.prompt_ids[plen - 3] == 4
+                                && pf.prompt_ids[plen - 2] == 34
+                                && pf.prompt_ids[plen - 1] == 35
+                            {
+                                Some(tail_len - 2)
+                            } else {
+                                None
+                            };
+                            if let Some(split_at) = pre_think_split {
+                                if pf.tail_off < split_at && pf.tail_off + step_n > split_at {
+                                    step_n = split_at - pf.tail_off;
+                                }
+                            }
                             let beg = pf.reuse + pf.tail_off;
                             let end = beg + step_n;
                             let is_last = pf.tail_off + step_n == tail_len;
@@ -1932,6 +1956,9 @@ fn serve_batched(
                             if r.is_ok() {
                                 pf.vision_row_off += n_img_in_chunk;
                                 pf.tail_off += step_n;
+                                if pre_think_split == Some(pf.tail_off) {
+                                    let _ = eng.save_gdp_snapshot(pick_s);
+                                }
                                 let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
                                 let tps = if ms > 0.0 {
                                     (pf.tail_off as f64) * 1000.0 / ms
@@ -1955,7 +1982,9 @@ fn serve_batched(
                         let chunk_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
                         if !is_fast_admit && !actives.is_empty() && decode_share > 0.0 {
                             let ratio = (decode_share / (1.0 - decode_share).max(0.01)).min(10.0);
-                            decode_debt_ms = (chunk_ms * ratio).max(1.0);
+                            // Cap decode_debt_ms so waiting batch prefills (e.g. vision x4) join
+                            // active decode promptly instead of stalling while early slots drain.
+                            decode_debt_ms = (chunk_ms * ratio).clamp(1.0, 450.0);
                         }
                         last_active[pick_s] = Instant::now();
 
