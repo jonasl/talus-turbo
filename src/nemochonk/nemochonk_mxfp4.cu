@@ -123,7 +123,8 @@ struct Mxfp4Scratch {
             }
         }
         if (need_pairs > pairs_cap || !grp_pairs) {
-            const size_t alloc = (need_pairs > 8192) ? need_pairs : 8192;
+            // Pre-size >= 65536 pairs (256 KiB, covers T=4096 x k=10) so HIP graphs never see a realloc!
+            const size_t alloc = (need_pairs > 65536) ? need_pairs : 65536;
             if (grp_pairs) (void)hipFree(grp_pairs);
             grp_pairs = nullptr; pairs_cap = 0;
             if (hipMalloc(&grp_pairs, alloc * sizeof(int32_t)) != hipSuccess) return false;

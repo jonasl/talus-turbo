@@ -148,7 +148,8 @@ struct ActQ8Scratch {
 
     block_q8_1* ensure(size_t need_blocks) {
         if (need_blocks <= cap_blocks && ptr != nullptr) return ptr;
-        const size_t alloc_blocks = (need_blocks > 131072) ? need_blocks : 131072;
+        // Pre-size >= 524288 blocks (18 MiB, covers T=4096 x 4096) so HIP graphs never see a realloc!
+        const size_t alloc_blocks = (need_blocks > 524288) ? need_blocks : 524288;
         if (ptr) (void)hipFree(ptr);
         ptr = nullptr;
         cap_blocks = 0;

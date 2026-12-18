@@ -3734,9 +3734,22 @@ impl NemochonkEngine {
                 },
                 "tkn_layer_norm mtp idx_q",
             )?;
-            self.linear(
+            ck(
+                unsafe {
+                    (self.tkn.quantize_q8_1)(
+                        self.upd.as_f32(),
+                        self.act_q8.as_mut_ptr(),
+                        t as c_int,
+                        n_embd as c_int,
+                        s,
+                    )
+                },
+                "tkn_quantize_q8_1 mtp idx_q",
+            )?;
+            self.linear_q8(
                 mtp.idx_q_b,
-                self.upd.as_f32(),
+                self.act_q8.as_ptr(),
+                Some(self.upd.as_f32()),
                 self.idx_q_buf.as_mut_f32(),
                 n_embd,
                 hp.idx_heads * hp.idx_dim,
@@ -4605,9 +4618,22 @@ impl NemochonkEngine {
                             },
                             "tkn_layer_norm graph idx_q",
                         )?;
-                        self.linear(
+                        ck(
+                            unsafe {
+                                (self.tkn.quantize_q8_1)(
+                                    self.upd.as_f32(),
+                                    self.act_q8.as_mut_ptr(),
+                                    t as c_int,
+                                    n_embd as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_quantize_q8_1 graph idx_q",
+                        )?;
+                        self.linear_q8(
                             idx_q_b,
-                            self.upd.as_f32(),
+                            self.act_q8.as_ptr(),
+                            Some(self.upd.as_f32()),
                             self.idx_q_buf.as_mut_f32(),
                             n_embd,
                             hp.idx_heads * hp.idx_dim,
@@ -4902,7 +4928,7 @@ impl NemochonkEngine {
         ck(
             unsafe {
                 (self.tkn.graph_prepare)(
-                    (MAX_VERIFY_ROWS * hp.n_expert_used) as c_int,
+                    (self.max_chunk.max(MAX_VERIFY_ROWS) * hp.n_expert_used) as c_int,
                     (MAX_VERIFY_ROWS * hp.n_head) as c_int,
                 )
             },
@@ -6151,7 +6177,7 @@ impl NemochonkEngine {
         ck(
             unsafe {
                 (self.tkn.graph_prepare)(
-                    (MAX_VERIFY_ROWS * hp.n_expert_used) as c_int,
+                    (self.max_chunk.max(MAX_VERIFY_ROWS) * hp.n_expert_used) as c_int,
                     (MAX_VERIFY_ROWS * hp.n_head) as c_int,
                 )
             },

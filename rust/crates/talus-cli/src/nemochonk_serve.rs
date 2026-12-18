@@ -1828,8 +1828,19 @@ fn serve_batched(
                     for s in 0..n_slots {
                         if slots[s].as_ref().is_some_and(|rt| rt.cancelled) {
                             let rt = slots[s].take().unwrap();
+                            let _ = eng.save_gdp_snapshot(s);
                             let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                            emit!(out, "BDONE {s} {} cancel {ms:.1}", rt.emitted);
+                            if rt.offered > 0 {
+                                emit!(
+                                    out,
+                                    "BDONE {s} {} cancel {ms:.1} {} {}",
+                                    rt.emitted,
+                                    rt.accepted,
+                                    rt.offered
+                                );
+                            } else {
+                                emit!(out, "BDONE {s} {} cancel {ms:.1}", rt.emitted);
+                            }
                         }
                         if prefills[s].as_ref().is_some_and(|pf| pf.cancelled) {
                             let pf = prefills[s].take().unwrap();
@@ -1957,7 +1968,9 @@ fn serve_batched(
                             }
                             Ok(true) => {
                                 let prompt_ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
-                                if pf.use_cache && tail_len > 0 {
+                                // Always snapshot at prefill completion (even if use_cache==false)
+                                // so a slot->solo pull-back handover reuses 100% of this slot's KV.
+                                if tail_len > 0 {
                                     let _ = eng.save_gdp_snapshot(pick_s);
                                 }
                                 let greedy = !pf.needs_logits || pf.samp.is_greedy();
