@@ -18,8 +18,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use talus_model::nemochonk::{
-    NemochonkEngine, NemochonkOptions, NemochonkVision, IMG_END_TOK, IMG_TOK, MAX_BATCH_SLOTS,
-    MAX_VERIFY_ROWS,
+    NemochonkEngine, NemochonkOptions, NemochonkVision, TrunkQuant, IMG_END_TOK, IMG_TOK,
+    MAX_BATCH_SLOTS, MAX_VERIFY_ROWS,
 };
 use talus_sched::{
     parse_gen_line, write_done_line, write_pp_line, write_resume_line, write_token_line,
@@ -51,6 +51,7 @@ struct NemochonkCli {
     mtp_draft_vocab: usize,
     mtp_draft_vocab_en: bool,
     spec_min_p: f32,
+    trunk_quant: TrunkQuant,
     no_warmup: bool,
     batch_mtp: bool,
     vision: bool,
@@ -77,6 +78,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut mtp_draft_vocab: usize = 49152;
     let mut mtp_draft_vocab_en: bool = true;
     let mut spec_min_p: f32 = 0.45;
+    let mut trunk_quant = TrunkQuant::Off;
     let mut no_warmup = false;
     let mut batch_mtp = false;
     let mut no_mtp = false;
@@ -206,6 +208,12 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                     .map_err(|_| format!("talus-nemochonk: invalid float for {a}: {v}"))?
                     .clamp(0.0, 1.0);
             }
+            "--trunk-quant" => {
+                let v = next(&mut i, a)?;
+                trunk_quant = TrunkQuant::parse(&v).ok_or_else(|| {
+                    format!("talus-nemochonk: invalid {a} {v:?} (expected off|ffn|balanced|fast)")
+                })?;
+            }
             "--batch-mtp" => {
                 batch_mtp = true;
             }
@@ -300,6 +308,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         mtp_draft_vocab,
         mtp_draft_vocab_en,
         spec_min_p,
+        trunk_quant,
         no_warmup,
         batch_mtp,
         vision,
@@ -1957,6 +1966,7 @@ pub fn run(argv: &[String]) -> i32 {
         mtp_draft_vocab: cfg.mtp_draft_vocab,
         mtp_draft_vocab_en: cfg.mtp_draft_vocab_en,
         spec_min_p: cfg.spec_min_p,
+        trunk_quant: cfg.trunk_quant,
         kernels_lib: None,
     };
     let mut eng = match NemochonkEngine::load(Path::new(&cfg.model), &opt) {

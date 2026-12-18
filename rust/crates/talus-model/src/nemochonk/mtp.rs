@@ -187,8 +187,6 @@ impl NemochonkMtpWeights {
 
         const CHUNK: usize = 64 * 1024 * 1024;
         let mut stage = vec![0u8; CHUNK];
-        let mut qs_buf: Vec<u8> = Vec::new();
-        let mut d_buf: Vec<u8> = Vec::new();
         let mut map: HashMap<String, DevTensor> = HashMap::with_capacity(entries.len());
         let mut cur_off = 0usize;
 
@@ -198,16 +196,15 @@ impl NemochonkMtpWeights {
             let dst = unsafe { base_ptr.add(cur_off) };
             let file = &files[loc.shard_idx];
             let start_pos = data_offsets[loc.shard_idx] + loc.offset;
-            let qtype = super::weights::upload_tensor_maybe_pack_q8_0(
+            let (qtype, final_bytes) = super::weights::upload_tensor_maybe_requant(
                 file,
                 start_pos,
                 name,
                 e,
+                e.qtype as u32,
                 dst,
                 &mut stage,
-                &mut qs_buf,
-                &mut d_buf,
-                false,
+                None,
             )?;
             #[cfg(target_os = "linux")]
             unsafe {
@@ -227,10 +224,10 @@ impl NemochonkMtpWeights {
                 DevTensor {
                     ptr: dst as *const c_void,
                     qtype,
-                    bytes,
+                    bytes: final_bytes,
                 },
             );
-            cur_off += bytes;
+            cur_off += final_bytes;
         }
 
         let bget = |s: &str| -> DevTensor {

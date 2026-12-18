@@ -2,7 +2,7 @@
 //! and one-pass pread -> device weight loading.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
@@ -11,7 +11,113 @@ use std::path::Path;
 use talus_core_api::{CoreError, Result};
 use talus_gguf::{GgufModel, GgufValue, TensorEntry, TensorLocation};
 
-use super::ffi::{ckh, DevBuf, TKN_QTYPE_Q8_0_PACKED};
+use super::ffi::{
+    block32_bytes, ck, ckh, hipStream_t, DevBuf, Tkn, TKN_QTYPE_Q4_0, TKN_QTYPE_Q5_0,
+    TKN_QTYPE_Q6_0, TKN_QTYPE_Q8_0,
+};
+
+/// Dynamic load-time GPU requantization policy for `Q8_0` dense trunk tensors (`--trunk-quant`).
+/// Native `MXFP4` routed experts, `F32` norms/routers/HC-mix/conv1d, `token_embd.weight`,
+/// `ssm_alpha`, `ssm_beta`, and `indexer.*` are NEVER requantized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrunkQuant {
+    /// Leave all `Q8_0` trunk tensors untouched (lossless reference, default).
+    #[default]
+    Off,
+    /// Requantize only low-sensitivity MLPs (`ffn_up/down`, `shexp`, `latent_*`) to `Q4_0`.
+    Ffn,
+    /// Sensitivity-tiered mix: MLPs -> `Q4_0`, GDP/MQA mixers -> `Q5_0`, `output.weight` -> `Q6_0`.
+    Balanced,
+    /// Maximum bandwidth: MLPs & GDP/MQA mixers -> `Q4_0`, `output.weight` -> `Q6_0`.
+    Fast,
+}
+
+impl TrunkQuant {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "q8" | "q8_0" => Some(Self::Off),
+            "ffn" | "mlp" => Some(Self::Ffn),
+            "balanced" | "bal" | "q5" | "auto" => Some(Self::Balanced),
+            "fast" | "aggressive" | "q4" => Some(Self::Fast),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Ffn => "ffn",
+            Self::Balanced => "balanced",
+            Self::Fast => "fast",
+        }
+    }
+
+    /// Returns the target `qtype` for tensor `name` given its GGUF `TensorEntry`.
+    pub fn target_qtype(self, name: &str, e: &TensorEntry) -> u32 {
+        let raw = e.qtype as u32;
+        if self == Self::Off
+            || raw != TKN_QTYPE_Q8_0
+            || e.n_dims < 2
+            || e.dims[0] < 32
+            || (e.dims[0] % 32) != 0
+            || e.dims[1] == 0
+            || e.dims[2] != 1
+            || e.dims[3] != 1
+        {
+            return raw;
+        }
+        // Always preserve embedding lookup & tiny sensitive control/indexer projections at Q8_0
+        if name == "token_embd.weight"
+            || name.contains("ssm_alpha")
+            || name.contains("ssm_beta")
+            || name.contains("indexer.")
+        {
+            return raw;
+        }
+        if name == "output.weight" {
+            return match self {
+                Self::Balanced | Self::Fast => TKN_QTYPE_Q6_0,
+                Self::Off | Self::Ffn => raw,
+            };
+        }
+        let is_mlp = name.ends_with(".ffn_up.weight")
+            || name.ends_with(".ffn_down.weight")
+            || name.ends_with(".ffn_up_shexp.weight")
+            || name.ends_with(".ffn_down_shexp.weight")
+            || name.ends_with(".ffn_latent_down.weight")
+            || name.ends_with(".ffn_latent_up.weight");
+        if is_mlp {
+            return TKN_QTYPE_Q4_0;
+        }
+        let is_mixer = name.ends_with(".attn_q.weight")
+            || name.ends_with(".attn_k.weight")
+            || name.ends_with(".attn_v.weight")
+            || name.ends_with(".attn_output.weight")
+            || name.ends_with(".attn_gate.weight")
+            || name.ends_with(".nextn.eh_proj.weight");
+        if is_mixer {
+            return match self {
+                Self::Balanced => TKN_QTYPE_Q5_0,
+                Self::Fast => TKN_QTYPE_Q4_0,
+                Self::Off | Self::Ffn => raw,
+            };
+        }
+        raw
+    }
+
+    /// Final GPU byte size of tensor `e` after applying `self.target_qtype(name, e)`.
+    pub fn target_bytes(self, name: &str, e: &TensorEntry) -> (u32, usize) {
+        let raw = e.qtype as u32;
+        let qt = self.target_qtype(name, e);
+        if qt == raw {
+            return (raw, e.byte_size as usize);
+        }
+        let n_in = e.dims[0] as usize;
+        let n_out = e.dims[1] as usize;
+        let blk_b = block32_bytes(qt).expect("requant target block bytes");
+        (qt, n_out * (n_in / 32) * blk_b)
+    }
+}
 
 pub const ARCH_NAME: &str = "nemochonk";
 
@@ -541,94 +647,83 @@ pub fn validate_trunk_gguf(path: &Path) -> Result<(NemochonkHparams, usize)> {
     Ok((hp, total))
 }
 
-/// Streams tensor `e` from `file` into device memory `dst`, losslessly repacking 2D `Q8_0`
-/// matmul weights in place into `[qs_plane (n_out * n_in) | d_plane (n_out * nb * 2)]`
-/// (`TKN_QTYPE_Q8_0_PACKED`, 0 extra VRAM) when `allow_q8_pack` is true.
-/// Returns the final `qtype` stored at `dst`.
-pub(crate) fn upload_tensor_maybe_pack_q8_0(
+/// Streams tensor `e` from `file` into device memory `dst`, optionally running on-the-fly GPU
+/// requantization (`Q8_0 -> Q4_0 / Q5_0 / Q6_0`) when `target_qtype != e.qtype`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_tensor_maybe_requant(
     file: &File,
     start_pos: u64,
     name: &str,
     e: &TensorEntry,
+    target_qtype: u32,
     dst: *mut u8,
     stage: &mut [u8],
-    qs_buf: &mut Vec<u8>,
-    d_buf: &mut Vec<u8>,
-    allow_q8_pack: bool,
-) -> Result<u32> {
-    let bytes = e.byte_size as usize;
+    req_stage_d: Option<(&DevBuf, &Tkn, hipStream_t)>,
+) -> Result<(u32, usize)> {
+    let raw_bytes = e.byte_size as usize;
     let raw_qtype = e.qtype as u32;
-    let pack_q8 = allow_q8_pack
-        && raw_qtype == 8
-        && e.n_dims == 2
-        && e.dims[0] >= 32
-        && (e.dims[0] % 32) == 0
-        && e.dims[1] > 0;
 
-    if pack_q8 {
+    if target_qtype != raw_qtype && raw_qtype == TKN_QTYPE_Q8_0 {
+        let (dev_stage, tkn, stream) = req_stage_d.ok_or_else(|| CoreError::InvalidArgument {
+            reason: format!("nemochonk: missing GPU requant staging buffer for {name}"),
+        })?;
         let n_in = e.dims[0] as usize;
         let n_out = e.dims[1] as usize;
         let nb = n_in / 32;
-        let row_bytes = nb * 34;
-        if row_bytes * n_out == bytes && row_bytes <= stage.len() {
-            let qs_base = dst;
-            let d_base = unsafe { dst.add(n_out * n_in) };
-            let max_rows = (stage.len() / row_bytes).max(1);
-            let mut r0 = 0usize;
-            while r0 < n_out {
-                let nr = (n_out - r0).min(max_rows);
-                let chunk_bytes = nr * row_bytes;
-                let fpos = start_pos + (r0 * row_bytes) as u64;
-                file.read_exact_at(&mut stage[..chunk_bytes], fpos)
-                    .map_err(|err| CoreError::InvalidArgument {
-                        reason: format!("nemochonk: pread {name}: {err}"),
-                    })?;
-                qs_buf.clear();
-                qs_buf.resize(nr * n_in, 0);
-                d_buf.clear();
-                d_buf.resize(nr * nb * 2, 0);
-                for r in 0..nr {
-                    let src_row = &stage[r * row_bytes..(r + 1) * row_bytes];
-                    let dst_qs_row = &mut qs_buf[r * n_in..(r + 1) * n_in];
-                    let dst_d_row = &mut d_buf[r * nb * 2..(r + 1) * nb * 2];
-                    for ib in 0..nb {
-                        let blk = &src_row[ib * 34..(ib + 1) * 34];
-                        dst_d_row[ib * 2..ib * 2 + 2].copy_from_slice(&blk[0..2]);
-                        dst_qs_row[ib * 32..ib * 32 + 32].copy_from_slice(&blk[2..34]);
-                    }
-                }
-                ckh(
-                    unsafe {
-                        hip_sys::hipMemcpy(
-                            qs_base.add(r0 * n_in) as *mut c_void,
-                            qs_buf.as_ptr() as *const c_void,
-                            nr * n_in,
-                            hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
-                        )
-                    },
-                    "hipMemcpy H2D q8p qs",
-                )?;
-                ckh(
-                    unsafe {
-                        hip_sys::hipMemcpy(
-                            d_base.add(r0 * nb * 2) as *mut c_void,
-                            d_buf.as_ptr() as *const c_void,
-                            nr * nb * 2,
-                            hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
-                        )
-                    },
-                    "hipMemcpy H2D q8p d",
-                )?;
-                r0 += nr;
-            }
-            return Ok(TKN_QTYPE_Q8_0_PACKED);
+        let src_row_bytes = nb * 34;
+        let dst_blk_bytes =
+            block32_bytes(target_qtype).ok_or_else(|| CoreError::InvalidArgument {
+                reason: format!("nemochonk: unsupported requant target qtype {target_qtype}"),
+            })?;
+        let dst_row_bytes = nb * dst_blk_bytes;
+        let max_rows = (stage.len().min(dev_stage.bytes()) / src_row_bytes).max(1);
+        let mut r0 = 0usize;
+        while r0 < n_out {
+            let nr = (n_out - r0).min(max_rows);
+            let chunk_bytes = nr * src_row_bytes;
+            let fpos = start_pos + (r0 * src_row_bytes) as u64;
+            file.read_exact_at(&mut stage[..chunk_bytes], fpos)
+                .map_err(|err| CoreError::InvalidArgument {
+                    reason: format!("nemochonk: pread {name}: {err}"),
+                })?;
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        dev_stage.as_mut_ptr(),
+                        stage.as_ptr() as *const c_void,
+                        chunk_bytes,
+                        hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                        stream,
+                    )
+                },
+                "hipMemcpyAsync H2D requant stage",
+            )?;
+            ck(
+                unsafe {
+                    (tkn.requant_q8_0)(
+                        dev_stage.as_ptr(),
+                        dst.add(r0 * dst_row_bytes) as *mut c_void,
+                        target_qtype as c_int,
+                        nr as c_int,
+                        n_in as c_int,
+                        stream as *mut c_void,
+                    )
+                },
+                "tkn_requant_q8_0",
+            )?;
+            ckh(
+                unsafe { hip_sys::hipStreamSynchronize(stream) },
+                "hipStreamSynchronize requant",
+            )?;
+            r0 += nr;
         }
+        return Ok((target_qtype, n_out * dst_row_bytes));
     }
 
     let mut file_pos = start_pos;
     let mut copied = 0usize;
-    while copied < bytes {
-        let n = (bytes - copied).min(stage.len());
+    while copied < raw_bytes {
+        let n = (raw_bytes - copied).min(stage.len());
         file.read_exact_at(&mut stage[..n], file_pos)
             .map_err(|err| CoreError::InvalidArgument {
                 reason: format!("nemochonk: pread {name}: {err}"),
@@ -647,7 +742,7 @@ pub(crate) fn upload_tensor_maybe_pack_q8_0(
         file_pos += n as u64;
         copied += n;
     }
-    Ok(raw_qtype)
+    Ok((raw_qtype, raw_bytes))
 }
 
 fn align_up(v: usize, align: usize) -> usize {
@@ -694,20 +789,28 @@ pub fn check_available_memory(weight_bytes: usize, runtime_bytes: usize) -> Resu
 impl NemochonkWeights {
     /// Loads all trunk tensors from `path` into GPU device memory using a single sequential pread pass.
     pub fn load(path: &Path) -> Result<Self> {
-        Self::load_with_runtime_estimate(path, 512 * 1024 * 1024)
+        Self::load_with_runtime_estimate(path, 512 * 1024 * 1024, TrunkQuant::Off, None)
     }
 
     /// Loads all trunk tensors after verifying `MemAvailable` can cover weights + `runtime_bytes` + reserve.
-    pub fn load_with_runtime_estimate(path: &Path, runtime_bytes: usize) -> Result<Self> {
+    /// When `trunk_quant != Off`, requantizes eligible `Q8_0` trunk tensors on GPU during load.
+    pub fn load_with_runtime_estimate(
+        path: &Path,
+        runtime_bytes: usize,
+        trunk_quant: TrunkQuant,
+        requant_ctx: Option<(&Tkn, hipStream_t)>,
+    ) -> Result<Self> {
         let g = GgufModel::open(path)?;
         let hp = NemochonkHparams::from_gguf(&g)?;
         let required = required_trunk_tensors(&hp);
 
-        let mut entries: Vec<(String, TensorEntry, TensorLocation)> =
+        let mut entries: Vec<(String, TensorEntry, TensorLocation, u32, usize)> =
             Vec::with_capacity(required.len());
         const ALIGN: usize = 4096;
         const MAX_SLAB_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB slabs avoid KFD single-BO limits
         let mut total_aligned = 0usize;
+        let mut raw_total_bytes = 0usize;
+        let mut n_requant = 0usize;
         let mut slab_plan: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut cur_slab_size = 0usize;
         let mut cur_slab_indices: Vec<usize> = Vec::new();
@@ -717,7 +820,12 @@ impl NemochonkWeights {
                 .ok_or_else(|| CoreError::InvalidArgument {
                     reason: format!("nemochonk: missing required tensor {name}"),
                 })?;
-            let sz = align_up(e.byte_size as usize, ALIGN);
+            let (target_qt, target_bytes) = trunk_quant.target_bytes(&name, e);
+            if target_qt != e.qtype as u32 {
+                n_requant += 1;
+            }
+            raw_total_bytes += align_up(e.byte_size as usize, ALIGN);
+            let sz = align_up(target_bytes, ALIGN);
             if !cur_slab_indices.is_empty() && cur_slab_size + sz > MAX_SLAB_BYTES {
                 slab_plan.push((cur_slab_size, std::mem::take(&mut cur_slab_indices)));
                 cur_slab_size = 0;
@@ -725,7 +833,7 @@ impl NemochonkWeights {
             cur_slab_indices.push(entries.len());
             cur_slab_size += sz;
             total_aligned += sz;
-            entries.push((name, e.clone(), loc));
+            entries.push((name, e.clone(), loc, target_qt, target_bytes));
         }
         if !cur_slab_indices.is_empty() {
             slab_plan.push((cur_slab_size, cur_slab_indices));
@@ -733,10 +841,11 @@ impl NemochonkWeights {
 
         let avail = check_available_memory(total_aligned, runtime_bytes)?;
         eprintln!(
-            "talus-nemochonk: memory check ok ({:.2} GiB available, loading {:.2} GiB weights in {} slabs)",
+            "talus-nemochonk: memory check ok ({:.2} GiB available, loading {:.2} GiB weights in {} slabs, trunk_quant={})",
             avail as f64 / (1024.0 * 1024.0 * 1024.0),
             total_aligned as f64 / (1024.0 * 1024.0 * 1024.0),
             slab_plan.len(),
+            trunk_quant.as_str(),
         );
 
         // Open shard files once and copy tensor-by-tensor through a 64 MiB host staging buffer.
@@ -755,8 +864,11 @@ impl NemochonkWeights {
 
         const CHUNK: usize = 64 * 1024 * 1024;
         let mut stage = vec![0u8; CHUNK];
-        let mut qs_buf: Vec<u8> = Vec::new();
-        let mut d_buf: Vec<u8> = Vec::new();
+        let req_stage_d = if n_requant > 0 {
+            Some(DevBuf::alloc(CHUNK)?)
+        } else {
+            None
+        };
         let mut map: HashMap<String, DevTensor> = HashMap::with_capacity(entries.len());
         let mut arenas: Vec<DevBuf> = Vec::with_capacity(slab_plan.len());
 
@@ -765,22 +877,18 @@ impl NemochonkWeights {
             let base_ptr = arena.as_mut_ptr() as *mut u8;
             let mut cur_off = 0usize;
             for idx in idxs {
-                let (name, e, loc) = &entries[idx];
+                let (name, e, loc, target_qt, _target_bytes) = &entries[idx];
                 cur_off = align_up(cur_off, ALIGN);
-                let bytes = e.byte_size as usize;
+                let raw_bytes = e.byte_size as usize;
                 let dst = unsafe { base_ptr.add(cur_off) };
                 let file = &files[loc.shard_idx];
                 let start_pos = data_offsets[loc.shard_idx] + loc.offset;
-                let qtype = upload_tensor_maybe_pack_q8_0(
-                    file,
-                    start_pos,
-                    name,
-                    e,
-                    dst,
-                    &mut stage,
-                    &mut qs_buf,
-                    &mut d_buf,
-                    false,
+                let req_arg = req_stage_d
+                    .as_ref()
+                    .zip(requant_ctx)
+                    .map(|(buf, (tkn, s))| (buf, tkn, s));
+                let (qtype, final_bytes) = upload_tensor_maybe_requant(
+                    file, start_pos, name, e, *target_qt, dst, &mut stage, req_arg,
                 )?;
                 // Drop page cache behind tensor reads so host RAM doesn't double-count the 50 GiB file.
                 #[cfg(target_os = "linux")]
@@ -792,7 +900,7 @@ impl NemochonkWeights {
                     let _ = posix_fadvise(
                         file.as_raw_fd(),
                         start_pos as i64,
-                        bytes as i64,
+                        raw_bytes as i64,
                         POSIX_FADV_DONTNEED,
                     );
                 }
@@ -801,12 +909,23 @@ impl NemochonkWeights {
                     DevTensor {
                         ptr: dst as *const c_void,
                         qtype,
-                        bytes,
+                        bytes: final_bytes,
                     },
                 );
-                cur_off += bytes;
+                cur_off += final_bytes;
             }
             arenas.push(arena);
+        }
+        if n_requant > 0 {
+            let saved_gib =
+                raw_total_bytes.saturating_sub(total_aligned) as f64 / (1024.0 * 1024.0 * 1024.0);
+            eprintln!(
+                "talus-nemochonk: dynamic trunk-quant={} requantized {n_requant} Q8_0 tensors ({:.2} -> {:.2} GiB, -{:.2} GiB VRAM)",
+                trunk_quant.as_str(),
+                raw_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                total_aligned as f64 / (1024.0 * 1024.0 * 1024.0),
+                saved_gib,
+            );
         }
 
         let get = |k: &str| -> DevTensor { *map.get(k).expect("validated tensor") };
@@ -921,5 +1040,23 @@ mod tests {
         assert!(!hp.router_bias_on_logits);
         assert_eq!(required_trunk_tensors(&hp).len(), 1048);
         assert!(total_bytes > 50_000_000_000);
+
+        // Verify TrunkQuant::Balanced actually selects 300+ Q8_0 trunk tensors and saves > 1.5 GiB!
+        let g = GgufModel::open(p).unwrap();
+        let mut n_req = 0usize;
+        let mut saved = 0usize;
+        for name in required_trunk_tensors(&hp) {
+            let (e, _) = g.find_tensor(&name).unwrap();
+            let (qt, tb) = TrunkQuant::Balanced.target_bytes(&name, e);
+            if qt != e.qtype as u32 {
+                n_req += 1;
+                saved += (e.byte_size as usize) - tb;
+            }
+        }
+        assert!(
+            n_req > 300,
+            "expected >300 requantized tensors, got {n_req}"
+        );
+        assert!(saved > 1_500_000_000, "expected >1.5 GB saved, got {saved}");
     }
 }

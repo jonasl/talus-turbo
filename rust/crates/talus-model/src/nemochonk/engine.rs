@@ -12,10 +12,11 @@ use std::ptr;
 
 use talus_core_api::{CoreError, Result};
 
-use super::ffi::{ck, ckh, hipStream_t, DevBuf, Tkn, TKN_QTYPE_Q8_0_PACKED};
+use super::ffi::{block32_bytes, ck, ckh, hipStream_t, is_q8_1_weight_qtype, DevBuf, Tkn};
 use super::mtp::{validate_mtp_gguf, NemochonkMtpWeights};
 use super::weights::{
     DevTensor, FfnKind, FfnWeights, MixerKind, MixerWeights, NemochonkHparams, NemochonkWeights,
+    TrunkQuant,
 };
 
 /// Maximum concurrent slots in one packed decode window.
@@ -58,6 +59,8 @@ pub struct NemochonkOptions {
     /// Confidence early-stop threshold (`--spec-min-p`, `0.0` = disabled, default `0.45`).
     /// After draft step `s`, if top-1 softmax prob < `spec_min_p`, stop drafting further steps.
     pub spec_min_p: f32,
+    /// Dynamic load-time GPU requantization for `Q8_0` trunk tensors (`--trunk-quant off|ffn|balanced|fast`).
+    pub trunk_quant: TrunkQuant,
     pub kernels_lib: Option<PathBuf>,
 }
 
@@ -74,6 +77,7 @@ impl Default for NemochonkOptions {
             mtp_draft_vocab: 49152,
             mtp_draft_vocab_en: true,
             spec_min_p: 0.45,
+            trunk_quant: TrunkQuant::Off,
             kernels_lib: None,
         }
     }
@@ -422,7 +426,18 @@ impl NemochonkEngine {
             mtp_probe_bytes,
         );
 
-        let weights = NemochonkWeights::load_with_runtime_estimate(model_path, runtime_est)?;
+        let mut stream: hipStream_t = ptr::null_mut();
+        ckh(
+            unsafe { hip_sys::hipStreamCreate(&mut stream) },
+            "hipStreamCreate",
+        )?;
+
+        let weights = NemochonkWeights::load_with_runtime_estimate(
+            model_path,
+            runtime_est,
+            opt.trunk_quant,
+            Some((&tkn, stream)),
+        )?;
         let hp = weights.hp.clone();
 
         let mtp = if let Some(ref mp) = opt.mtp_gguf {
@@ -439,11 +454,6 @@ impl NemochonkEngine {
         };
         let has_mtp = mtp.is_some();
 
-        let mut stream: hipStream_t = ptr::null_mut();
-        ckh(
-            unsafe { hip_sys::hipStreamCreate(&mut stream) },
-            "hipStreamCreate",
-        )?;
         let mut sh_stream: hipStream_t = ptr::null_mut();
         ckh(
             unsafe { hip_sys::hipStreamCreate(&mut sh_stream) },
@@ -677,7 +687,7 @@ impl NemochonkEngine {
             && opt.mtp_draft_vocab_en
             && opt.mtp_draft_vocab > 0
             && opt.mtp_draft_vocab < hp.n_vocab
-            && weights.output.qtype == 8
+            && block32_bytes(weights.output.qtype).is_some()
             && (n_embd % 32) == 0
         {
             Self::build_en_draft_head(
@@ -887,7 +897,8 @@ impl NemochonkEngine {
             return Ok((DevBuf::empty(), Vec::new()));
         }
         let n_rows = selected.len();
-        let row_bytes = (n_embd / 32) * 34;
+        let blk_bytes = block32_bytes(output_w.qtype).unwrap_or(34);
+        let row_bytes = (n_embd / 32) * blk_bytes;
         let dst = DevBuf::alloc(n_rows * row_bytes)?;
         let ids_d = DevBuf::alloc(n_rows * 4)?;
         ckh(
@@ -1846,7 +1857,7 @@ impl NemochonkEngine {
         n_out: usize,
         t: usize,
     ) -> Result<()> {
-        if (w.qtype == TKN_QTYPE_Q8_0_PACKED || w.qtype == 8) && (n_in % 32) == 0 {
+        if is_q8_1_weight_qtype(w.qtype) && (n_in % 32) == 0 {
             ck(
                 unsafe {
                     (self.tkn.linear_q8)(
@@ -1906,8 +1917,8 @@ impl NemochonkEngine {
         // during prefill (t >= 32), hipBLASLt saturates the GPU and shares g_pf_f16 scratch on self.stream.
         let overlap_sh = self.use_sh_stream
             && t <= 16
-            && (up_shexp.qtype == 8 || up_shexp.qtype == TKN_QTYPE_Q8_0_PACKED)
-            && (down_shexp.qtype == 8 || down_shexp.qtype == TKN_QTYPE_Q8_0_PACKED);
+            && is_q8_1_weight_qtype(up_shexp.qtype)
+            && is_q8_1_weight_qtype(down_shexp.qtype);
         if overlap_sh {
             let sh_s = self.sh_stream as *mut c_void;
             ckh(
@@ -2701,7 +2712,7 @@ impl NemochonkEngine {
                 ck(
                     unsafe {
                         (self.tkn.linear_q8)(
-                            8,
+                            self.weights.output.qtype as c_int,
                             self.draft_output_d.as_ptr(),
                             dv as c_int,
                             self.cur_q8.as_ptr(),
@@ -2714,9 +2725,7 @@ impl NemochonkEngine {
                     },
                     "tkn_linear_q8 mtp draft_head",
                 )?;
-            } else if self.weights.output.qtype == 8
-                || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED
-            {
+            } else if is_q8_1_weight_qtype(self.weights.output.qtype) {
                 let draft_vocab =
                     if self.opts.mtp_draft_vocab > 0 && self.opts.mtp_draft_vocab < hp.n_vocab {
                         self.opts.mtp_draft_vocab
@@ -3436,8 +3445,7 @@ impl NemochonkEngine {
             && self.vision_total_rows == 0
             && pos0 < hp.idx_topk
             && hp.head_dim == 256
-            && (self.weights.output.qtype == 8
-                || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED)
+            && is_q8_1_weight_qtype(self.weights.output.qtype)
         {
             self.launch_or_capture_batch_graph(&[sess_idx], &[tokens], &[pos0], 0)?;
             let sess = &mut self.sessions[sess_idx];
@@ -4088,8 +4096,7 @@ impl NemochonkEngine {
             self.draft_to_target.len()
         } else if self.opts.mtp_draft_vocab > 0
             && self.opts.mtp_draft_vocab < hp.n_vocab
-            && (self.weights.output.qtype == 8
-                || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED)
+            && is_q8_1_weight_qtype(self.weights.output.qtype)
         {
             self.opts.mtp_draft_vocab
         } else {
@@ -4275,11 +4282,7 @@ impl NemochonkEngine {
                 .iter()
                 .enumerate()
                 .all(|(bi, &si)| self.sessions[si].pos + windows[bi].len() <= hp.idx_topk);
-            if all_dense
-                && hp.head_dim == 256
-                && (self.weights.output.qtype == 8
-                    || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED)
-            {
+            if all_dense && hp.head_dim == 256 && is_q8_1_weight_qtype(self.weights.output.qtype) {
                 let positions: Vec<usize> = slots.iter().map(|&si| self.sessions[si].pos).collect();
                 return self.launch_or_capture_batch_graph(slots, windows, &positions, 1);
             }
@@ -5004,11 +5007,7 @@ impl NemochonkEngine {
         if self.use_graphs {
             let hp = &self.weights.hp;
             let all_dense = slots.iter().all(|&si| self.sessions[si].pos < hp.idx_topk);
-            if all_dense
-                && hp.head_dim == 256
-                && (self.weights.output.qtype == 8
-                    || self.weights.output.qtype == TKN_QTYPE_Q8_0_PACKED)
-            {
+            if all_dense && hp.head_dim == 256 && is_q8_1_weight_qtype(self.weights.output.qtype) {
                 let pos_before: Vec<usize> =
                     slots.iter().map(|&si| self.sessions[si].pos).collect();
                 let wins: Vec<&[i32]> = (0..b).map(|bi| &tokens[bi..bi + 1]).collect();

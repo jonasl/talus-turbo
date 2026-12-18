@@ -23,7 +23,7 @@ pub use ffi::{DevBuf, Tkn, KERNELS_LIB_NEMOCHONK, TKN_ABI_VERSION};
 pub use mtp::{validate_mtp_gguf, NemochonkMtpWeights};
 pub use vision::{NemochonkVision, IMG_END_TOK, IMG_TOK};
 pub use weights::{
-    FfnKind, MixerKind, NemochonkHparams, NemochonkLayer, NemochonkWeights, ARCH_NAME,
+    FfnKind, MixerKind, NemochonkHparams, NemochonkLayer, NemochonkWeights, TrunkQuant, ARCH_NAME,
 };
 
 /// Returns `true` if `path` is a GGUF file (or split shard) with `general.architecture == "nemochonk"`.

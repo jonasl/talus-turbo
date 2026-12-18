@@ -10,9 +10,34 @@ use std::ptr;
 pub use hip_sys::{hipError_t, hipStream_t, hipSuccess};
 use talus_core_api::{CoreError, Result};
 
-pub const TKN_ABI_VERSION: c_int = 7;
+pub const TKN_ABI_VERSION: c_int = 8;
+pub const TKN_QTYPE_Q4_0: u32 = 2;
+pub const TKN_QTYPE_Q5_0: u32 = 6;
+pub const TKN_QTYPE_Q8_0: u32 = 8;
+pub const TKN_QTYPE_Q6_0: u32 = 106;
 pub const TKN_QTYPE_Q8_0_PACKED: u32 = 108;
 pub const KERNELS_LIB_NEMOCHONK: &str = "libtalus_kernels_nemochonk.so";
+
+/// Returns true for quantized weight formats supported directly by `tkn_linear_q8`.
+#[inline]
+pub fn is_q8_1_weight_qtype(qtype: u32) -> bool {
+    matches!(
+        qtype,
+        TKN_QTYPE_Q8_0 | TKN_QTYPE_Q8_0_PACKED | TKN_QTYPE_Q4_0 | TKN_QTYPE_Q5_0 | TKN_QTYPE_Q6_0
+    )
+}
+
+/// Byte size of one 32-element quantized block for `Q8_0`/`Q4_0`/`Q5_0`/`Q6_0`.
+#[inline]
+pub fn block32_bytes(qtype: u32) -> Option<usize> {
+    match qtype {
+        TKN_QTYPE_Q8_0 => Some(34),
+        TKN_QTYPE_Q4_0 => Some(18),
+        TKN_QTYPE_Q5_0 => Some(22),
+        TKN_QTYPE_Q6_0 => Some(26),
+        _ => None,
+    }
+}
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
@@ -207,6 +232,8 @@ pub struct Tkn {
     ) -> c_int,
     pub gather_rows:
         unsafe extern "C" fn(*const c_void, *const i32, *mut c_void, c_int, usize, S) -> c_int,
+    pub requant_q8_0:
+        unsafe extern "C" fn(*const c_void, *mut c_void, c_int, c_int, c_int, S) -> c_int,
     pub dequant_mxfp4_f32: unsafe extern "C" fn(*const c_void, *mut f32, c_int, c_int, S) -> c_int,
     pub dequant_mxfp4_f16:
         unsafe extern "C" fn(*const c_void, *mut c_void, c_int, c_int, S) -> c_int,
@@ -608,6 +635,7 @@ impl Tkn {
                 linear: load_sym(h, "tkn_linear")?,
                 linear_q8: load_sym(h, "tkn_linear_q8")?,
                 gather_rows: load_sym(h, "tkn_gather_rows")?,
+                requant_q8_0: load_sym(h, "tkn_requant_q8_0")?,
                 dequant_mxfp4_f32: load_sym(h, "tkn_dequant_mxfp4_f32")?,
                 dequant_mxfp4_f16: load_sym(h, "tkn_dequant_mxfp4_f16")?,
                 mxfp4_ids_matvec: load_sym(h, "tkn_mxfp4_ids_matvec")?,
