@@ -505,6 +505,340 @@ __global__ void __launch_bounds__(256) k_mxfp4_up_relu2_q8_grouped(
     }
 }
 
+using v4i = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+using v8i = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+
+// Half-split MXFP4 decode across Wave32 halves:
+// lanes 0..15 decode bytes [1..8] (w_lo[0..1], w_hi[0..1]),
+// lanes 16..31 decode bytes [9..16] (w_lo[2..3], w_hi[2..3]),
+// then __shfl_xor(..., 16) shares both halves across all 32 lanes (2x fewer byte loads & LUT ops!).
+__device__ __forceinline__ void decode_mxfp4_halfsplit(
+    const uint8_t* b, const int8_t* s_lut, int half, v4i& a0, v4i& a1) {
+    const int base = 1 + half * 8;
+    const uint8_t q0 = b[base + 0], q1 = b[base + 1], q2 = b[base + 2], q3 = b[base + 3];
+    const uint8_t q4 = b[base + 4], q5 = b[base + 5], q6 = b[base + 6], q7 = b[base + 7];
+    const int lo0 = pack4_s8(s_lut[q0 & 0x0F], s_lut[q1 & 0x0F], s_lut[q2 & 0x0F], s_lut[q3 & 0x0F]);
+    const int lo1 = pack4_s8(s_lut[q4 & 0x0F], s_lut[q5 & 0x0F], s_lut[q6 & 0x0F], s_lut[q7 & 0x0F]);
+    const int hi0 = pack4_s8(s_lut[q0 >> 4],   s_lut[q1 >> 4],   s_lut[q2 >> 4],   s_lut[q3 >> 4]);
+    const int hi1 = pack4_s8(s_lut[q4 >> 4],   s_lut[q5 >> 4],   s_lut[q6 >> 4],   s_lut[q7 >> 4]);
+    const int o_lo0 = __shfl_xor(lo0, 16, WS);
+    const int o_lo1 = __shfl_xor(lo1, 16, WS);
+    const int o_hi0 = __shfl_xor(hi0, 16, WS);
+    const int o_hi1 = __shfl_xor(hi1, 16, WS);
+    if (half == 0) {
+        a0[0] = lo0;   a0[1] = lo1;   a0[2] = o_lo0; a0[3] = o_lo1;
+        a1[0] = hi0;   a1[1] = hi1;   a1[2] = o_hi0; a1[3] = o_hi1;
+    } else {
+        a0[0] = o_lo0; a0[1] = o_lo1; a0[2] = lo0;   a0[3] = lo1;
+        a1[0] = o_hi0; a1[1] = o_hi1; a1[2] = hi0;   a1[3] = hi1;
+    }
+}
+
+// Direct Wave32 INT8 WMMA grouped MXFP4 x Q8_1 matmul for prefill (T >= 32, n_out % 64 == 0).
+// Grid: (ceil(n_out / 64), max_active). Block: 128 threads = 4 warps (64 rows x 32 routed tokens/tile!).
+// Uses half-split Wave32 MXFP4 decode + 2x16 token reuse per weight decode + 2 K-blocks per sync.
+__global__ void __launch_bounds__(128) k_mxfp4_grouped_wmma_down(
+    const uint8_t* __restrict__ W, size_t expert_bytes,
+    const int32_t* __restrict__ grp_exp, const int32_t* __restrict__ grp_off,
+    const int32_t* __restrict__ grp_pairs, const int32_t* __restrict__ grp_n_active,
+    int k, const block_q8_1* __restrict__ xq, int x_per_id,
+    float* __restrict__ y, int n_in, int n_out) {
+#if TKN_MX_GFX11
+    const int g_idx = blockIdx.y;
+    if (g_idx >= grp_n_active[0]) return;
+
+    __shared__ int8_t s_lut[16];
+    __shared__ int s_x[2][32][8];
+    __shared__ float s_xd[2][32];
+    __shared__ int s_pid[32];
+    __shared__ int s_xrow[32];
+
+    const int tid = threadIdx.x;
+    if (tid < 16) s_lut[tid] = c_mxfp4_lut[tid];
+    __syncthreads();
+
+    const int wv = tid >> 5;
+    const int lane = tid & 31;
+    const int r16 = lane & 15;
+    const int half = lane >> 4;
+    const int row0 = (blockIdx.x * 4 + wv) * 16;
+    const int row = row0 + r16;
+    const int e = grp_exp[g_idx];
+    const int p_beg = grp_off[g_idx];
+    const int p_end = grp_off[g_idx + 1];
+    const int nb = n_in / QK_MXFP4;
+    const size_t row_bytes = static_cast<size_t>(nb) * MXFP4_BLOCK_BYTES;
+    const uint8_t* exp_base = W + static_cast<size_t>(e) * expert_bytes;
+    const uint8_t* wrow = (row < n_out) ? (exp_base + static_cast<size_t>(row) * row_bytes) : nullptr;
+
+    for (int p0 = p_beg; p0 < p_end; p0 += 32) {
+        const int pn = min(32, p_end - p0);
+        const bool has_t1 = (pn > 16);
+        if (tid < 32) {
+            if (tid < pn) {
+                const int idx = grp_pairs[p0 + tid];
+                s_pid[tid] = idx;
+                s_xrow[tid] = x_per_id ? idx : (idx / k);
+            } else {
+                s_pid[tid] = 0;
+                s_xrow[tid] = 0;
+            }
+        }
+        __syncthreads();
+
+        float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        for (int blk0 = 0; blk0 < nb; blk0 += 2) {
+            const int n_sub = min(2, nb - blk0);
+            // Stage 2 K-blocks x 32 tokens x 8 ints = 512 ints across 128 threads (4 ints/thread)
+            const int sc0 = tid >> 3;        // 0..15
+            const int si = tid & 7;          // 0..7
+#pragma unroll
+            for (int kb = 0; kb < 2; ++kb) {
+                if (kb < n_sub) {
+                    const int blk = blk0 + kb;
+                    if (sc0 < pn) {
+                        const block_q8_1* xb = xq + static_cast<size_t>(s_xrow[sc0]) * nb + blk;
+                        s_x[kb][sc0][si] = reinterpret_cast<const int*>(xb->qs)[si];
+                        if (si == 0) s_xd[kb][sc0] = __low2float(xb->ds);
+                    } else {
+                        s_x[kb][sc0][si] = 0;
+                        if (si == 0) s_xd[kb][sc0] = 0.0f;
+                    }
+                    if (has_t1) {
+                        const int sc1 = sc0 + 16;
+                        if (sc1 < pn) {
+                            const block_q8_1* xb = xq + static_cast<size_t>(s_xrow[sc1]) * nb + blk;
+                            s_x[kb][sc1][si] = reinterpret_cast<const int*>(xb->qs)[si];
+                            if (si == 0) s_xd[kb][sc1] = __low2float(xb->ds);
+                        } else {
+                            s_x[kb][sc1][si] = 0;
+                            if (si == 0) s_xd[kb][sc1] = 0.0f;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int kb = 0; kb < 2; ++kb) {
+                if (kb >= n_sub) break;
+                const int blk = blk0 + kb;
+                v4i a0 = {0, 0, 0, 0}, a1 = {0, 0, 0, 0};
+                float wd = 0.0f;
+                if (wrow != nullptr) {
+                    const uint8_t* b = wrow + static_cast<size_t>(blk) * MXFP4_BLOCK_BYTES;
+                    wd = e8m0_to_fp32_half(b[0]);
+                    decode_mxfp4_halfsplit(b, s_lut, half, a0, a1);
+                }
+                v4i b0 = {s_x[kb][r16][0], s_x[kb][r16][1], s_x[kb][r16][2], s_x[kb][r16][3]};
+                v4i b1 = {s_x[kb][r16][4], s_x[kb][r16][5], s_x[kb][r16][6], s_x[kb][r16][7]};
+                v8i ci0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                ci0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, ci0, false);
+                ci0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, ci0, false);
+
+                v8i ci1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (has_t1) {
+                    v4i c0 = {s_x[kb][16 + r16][0], s_x[kb][16 + r16][1], s_x[kb][16 + r16][2], s_x[kb][16 + r16][3]};
+                    v4i c1 = {s_x[kb][16 + r16][4], s_x[kb][16 + r16][5], s_x[kb][16 + r16][6], s_x[kb][16 + r16][7]};
+                    ci1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, c0, ci1, false);
+                    ci1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, c1, ci1, false);
+                }
+
+                const float xd0 = s_xd[kb][r16];
+                const float xd1 = has_t1 ? s_xd[kb][16 + r16] : 0.0f;
+#pragma unroll
+                for (int kk = 0; kk < 8; ++kk) {
+                    const float wdk = __shfl(wd, 2 * kk + half, WS);
+                    acc0[kk] = fmaf(wdk * xd0, static_cast<float>(ci0[kk]), acc0[kk]);
+                    if (has_t1) {
+                        acc1[kk] = fmaf(wdk * xd1, static_cast<float>(ci1[kk]), acc1[kk]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (r16 < pn) {
+            const size_t col = static_cast<size_t>(s_pid[r16]);
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                const int out_row = row0 + 2 * kk + half;
+                if (out_row < n_out) y[col * n_out + out_row] = acc0[kk];
+            }
+        }
+        if (has_t1 && (16 + r16) < pn) {
+            const size_t col = static_cast<size_t>(s_pid[16 + r16]);
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                const int out_row = row0 + 2 * kk + half;
+                if (out_row < n_out) y[col * n_out + out_row] = acc1[kk];
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)W; (void)expert_bytes; (void)grp_exp; (void)grp_off; (void)grp_pairs;
+    (void)grp_n_active; (void)k; (void)xq; (void)x_per_id; (void)y; (void)n_in; (void)n_out;
+#endif
+}
+
+// Direct Wave32 INT8 WMMA fused MXFP4 up-projection + relu_clamp_sqr + Q8_1 quantization (T >= 32, n_out % 64 == 0).
+// Grid: (n_out / 64, max_active). Block: 128 threads = 4 warps (2 Q8_1 output blocks x 32 routed tokens/tile!).
+__global__ void __launch_bounds__(128) k_mxfp4_grouped_wmma_up_relu2_q8(
+    const uint8_t* __restrict__ W, size_t expert_bytes,
+    const int32_t* __restrict__ grp_exp, const int32_t* __restrict__ grp_off,
+    const int32_t* __restrict__ grp_pairs, const int32_t* __restrict__ grp_n_active,
+    int k, const block_q8_1* __restrict__ xq, int x_per_id,
+    block_q8_1* __restrict__ out_q8, int n_in, int n_out, float relu_limit) {
+#if TKN_MX_GFX11
+    const int g_idx = blockIdx.y;
+    if (g_idx >= grp_n_active[0]) return;
+
+    __shared__ int8_t s_lut[16];
+    __shared__ int s_x[2][32][8];
+    __shared__ float s_xd[2][32];
+    __shared__ int s_pid[32];
+    __shared__ int s_xrow[32];
+    __shared__ float s_out[2][32][32];
+
+    const int tid = threadIdx.x;
+    if (tid < 16) s_lut[tid] = c_mxfp4_lut[tid];
+    __syncthreads();
+
+    const int wv = tid >> 5;
+    const int lane = tid & 31;
+    const int r16 = lane & 15;
+    const int half = lane >> 4;
+    const int ob0 = blockIdx.x * 2;
+    const int row0 = (blockIdx.x * 4 + wv) * 16;
+    const int row = row0 + r16;
+    const int e = grp_exp[g_idx];
+    const int p_beg = grp_off[g_idx];
+    const int p_end = grp_off[g_idx + 1];
+    const int nb = n_in / QK_MXFP4;
+    const int nb_out = n_out >> 5;
+    const size_t row_bytes = static_cast<size_t>(nb) * MXFP4_BLOCK_BYTES;
+    const uint8_t* wrow = W + static_cast<size_t>(e) * expert_bytes + static_cast<size_t>(row) * row_bytes;
+
+    for (int p0 = p_beg; p0 < p_end; p0 += 32) {
+        const int pn = min(32, p_end - p0);
+        const bool has_t1 = (pn > 16);
+        if (tid < 32) {
+            if (tid < pn) {
+                const int idx = grp_pairs[p0 + tid];
+                s_pid[tid] = idx;
+                s_xrow[tid] = x_per_id ? idx : (idx / k);
+            } else {
+                s_pid[tid] = 0;
+                s_xrow[tid] = 0;
+            }
+        }
+        __syncthreads();
+
+        float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        for (int blk0 = 0; blk0 < nb; blk0 += 2) {
+            const int n_sub = min(2, nb - blk0);
+            const int sc0 = tid >> 3;
+            const int si = tid & 7;
+#pragma unroll
+            for (int kb = 0; kb < 2; ++kb) {
+                if (kb < n_sub) {
+                    const int blk = blk0 + kb;
+                    if (sc0 < pn) {
+                        const block_q8_1* xb = xq + static_cast<size_t>(s_xrow[sc0]) * nb + blk;
+                        s_x[kb][sc0][si] = reinterpret_cast<const int*>(xb->qs)[si];
+                        if (si == 0) s_xd[kb][sc0] = __low2float(xb->ds);
+                    } else {
+                        s_x[kb][sc0][si] = 0;
+                        if (si == 0) s_xd[kb][sc0] = 0.0f;
+                    }
+                    if (has_t1) {
+                        const int sc1 = sc0 + 16;
+                        if (sc1 < pn) {
+                            const block_q8_1* xb = xq + static_cast<size_t>(s_xrow[sc1]) * nb + blk;
+                            s_x[kb][sc1][si] = reinterpret_cast<const int*>(xb->qs)[si];
+                            if (si == 0) s_xd[kb][sc1] = __low2float(xb->ds);
+                        } else {
+                            s_x[kb][sc1][si] = 0;
+                            if (si == 0) s_xd[kb][sc1] = 0.0f;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int kb = 0; kb < 2; ++kb) {
+                if (kb >= n_sub) break;
+                const int blk = blk0 + kb;
+                const uint8_t* b = wrow + static_cast<size_t>(blk) * MXFP4_BLOCK_BYTES;
+                const float wd = e8m0_to_fp32_half(b[0]);
+                v4i a0, a1;
+                decode_mxfp4_halfsplit(b, s_lut, half, a0, a1);
+
+                v4i b0 = {s_x[kb][r16][0], s_x[kb][r16][1], s_x[kb][r16][2], s_x[kb][r16][3]};
+                v4i b1 = {s_x[kb][r16][4], s_x[kb][r16][5], s_x[kb][r16][6], s_x[kb][r16][7]};
+                v8i ci0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                ci0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, ci0, false);
+                ci0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, ci0, false);
+
+                v8i ci1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (has_t1) {
+                    v4i c0 = {s_x[kb][16 + r16][0], s_x[kb][16 + r16][1], s_x[kb][16 + r16][2], s_x[kb][16 + r16][3]};
+                    v4i c1 = {s_x[kb][16 + r16][4], s_x[kb][16 + r16][5], s_x[kb][16 + r16][6], s_x[kb][16 + r16][7]};
+                    ci1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, c0, ci1, false);
+                    ci1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, c1, ci1, false);
+                }
+
+                const float xd0 = s_xd[kb][r16];
+                const float xd1 = has_t1 ? s_xd[kb][16 + r16] : 0.0f;
+#pragma unroll
+                for (int kk = 0; kk < 8; ++kk) {
+                    const float wdk = __shfl(wd, 2 * kk + half, WS);
+                    acc0[kk] = fmaf(wdk * xd0, static_cast<float>(ci0[kk]), acc0[kk]);
+                    if (has_t1) {
+                        acc1[kk] = fmaf(wdk * xd1, static_cast<float>(ci1[kk]), acc1[kk]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        const int sub = wv >> 1;
+        const int rbase = (wv & 1) * 16;
+        if (r16 < pn) {
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                s_out[sub][r16][rbase + 2 * kk + half] = relu_clamp_sqr_f(acc0[kk], relu_limit);
+            }
+        }
+        if (has_t1 && (16 + r16) < pn) {
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                s_out[sub][16 + r16][rbase + 2 * kk + half] = relu_clamp_sqr_f(acc1[kk], relu_limit);
+            }
+        }
+        __syncthreads();
+
+        for (int idx_q = wv; idx_q < 2 * pn; idx_q += 4) {
+            const int s_i = idx_q & 1;
+            const int c_i = idx_q >> 1;
+            warp_write_q8_1(s_out[s_i][c_i][lane],
+                            out_q8 + static_cast<size_t>(s_pid[c_i]) * nb_out + ob0 + s_i, lane);
+        }
+        __syncthreads();
+    }
+#else
+    (void)W; (void)expert_bytes; (void)grp_exp; (void)grp_off; (void)grp_pairs;
+    (void)grp_n_active; (void)k; (void)xq; (void)x_per_id; (void)out_q8;
+    (void)n_in; (void)n_out; (void)relu_limit;
+#endif
+}
+
 }  // namespace
 
 extern "C" {
@@ -555,6 +889,17 @@ int tkn_mxfp4_ids_matvec_q8(const void* W, size_t expert_bytes, const int32_t* i
         ids, n_pairs, g_mx_scratch.grp_exp, g_mx_scratch.grp_off,
         g_mx_scratch.grp_pairs, g_mx_scratch.grp_n_active);
     const int max_y = (n_pairs < MAX_EXPERTS) ? n_pairs : MAX_EXPERTS;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (T >= 32 && (n_out % 64) == 0) {
+        const dim3 grid(n_out / 64, max_y, 1);
+        k_mxfp4_grouped_wmma_down<<<grid, 128, 0, S(stream)>>>(
+            static_cast<const uint8_t*>(W), expert_bytes,
+            g_mx_scratch.grp_exp, g_mx_scratch.grp_off,
+            g_mx_scratch.grp_pairs, g_mx_scratch.grp_n_active,
+            k, xq, x_per_id, y, n_in, n_out);
+        return last();
+    }
+#endif
     const dim3 grid((n_out + 3) / 4, max_y, 1);
     k_mxfp4_grouped_sudot4<<<grid, 128, 0, S(stream)>>>(
         static_cast<const uint8_t*>(W), expert_bytes,
@@ -604,6 +949,17 @@ int tkn_mxfp4_up_relu2_q8(const void* W, size_t expert_bytes, const int32_t* ids
         ids, n_pairs, g_mx_scratch.grp_exp, g_mx_scratch.grp_off,
         g_mx_scratch.grp_pairs, g_mx_scratch.grp_n_active);
     const int max_y = (n_pairs < MAX_EXPERTS) ? n_pairs : MAX_EXPERTS;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (T >= 32 && (n_out % 64) == 0) {
+        const dim3 grid(n_out / 64, max_y, 1);
+        k_mxfp4_grouped_wmma_up_relu2_q8<<<grid, 128, 0, S(stream)>>>(
+            static_cast<const uint8_t*>(W), expert_bytes,
+            g_mx_scratch.grp_exp, g_mx_scratch.grp_off,
+            g_mx_scratch.grp_pairs, g_mx_scratch.grp_n_active,
+            k, xq, x_per_id, yq, n_in, n_out, relu_limit);
+        return last();
+    }
+#endif
     const dim3 grid(n_out / 32, max_y, 1);
     k_mxfp4_up_relu2_q8_grouped<<<grid, 256, 0, S(stream)>>>(
         static_cast<const uint8_t*>(W), expert_bytes,

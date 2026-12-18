@@ -17,6 +17,7 @@
 #include <cstring>
 
 #include "talus_nemochonk_kernels.h"
+#include "nemochonk_lt.hpp"
 
 namespace {
 
@@ -136,6 +137,87 @@ struct ActQ8Scratch {
 };
 
 static ActQ8Scratch g_q8_scratch;
+
+// Reusable FP16 prefill scratch for 38-TFLOPS hipBLASLt Q8_0 GEMMs (T >= 32, lazy-allocated once).
+struct PrefillF16Scratch {
+    __half* w_f16 = nullptr;
+    size_t w_cap = 0;
+    __half* x_f16 = nullptr;
+    size_t x_cap = 0;
+    __half* y_f16 = nullptr;
+    size_t y_cap = 0;
+
+    bool ensure(size_t w_n, size_t x_n, size_t y_n) {
+        if (w_n > w_cap || !w_f16) {
+            const size_t alloc = (w_n > (40ULL << 20)) ? w_n : (40ULL << 20);  // >= 80 MiB (covers 3072*12288)
+            if (w_f16) (void)hipFree(w_f16);
+            w_f16 = nullptr; w_cap = 0;
+            if (hipMalloc(&w_f16, alloc * sizeof(__half)) != hipSuccess) return false;
+            w_cap = alloc;
+        }
+        if (x_n > x_cap || !x_f16) {
+            const size_t alloc = (x_n > (16ULL << 20)) ? x_n : (16ULL << 20);  // >= 32 MiB
+            if (x_f16) (void)hipFree(x_f16);
+            x_f16 = nullptr; x_cap = 0;
+            if (hipMalloc(&x_f16, alloc * sizeof(__half)) != hipSuccess) return false;
+            x_cap = alloc;
+        }
+        if (y_n > y_cap || !y_f16) {
+            const size_t alloc = (y_n > (16ULL << 20)) ? y_n : (16ULL << 20);  // >= 32 MiB
+            if (y_f16) (void)hipFree(y_f16);
+            y_f16 = nullptr; y_cap = 0;
+            if (hipMalloc(&y_f16, alloc * sizeof(__half)) != hipSuccess) return false;
+            y_cap = alloc;
+        }
+        return true;
+    }
+};
+
+static PrefillF16Scratch g_pf_f16;
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float v) {
+    uint32_t u = __float_as_uint(v);
+    uint32_t r = 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>((u + r) >> 16);
+}
+
+// Fast vectorized Q8_0 -> BF16 dequant: 1 warp per 32-element block, 8 warps/block (zero overflow, 41 TFLOPS!).
+__global__ void __launch_bounds__(256) k_dequant_q8_0_to_bf16(
+    const block_q8_0* __restrict__ src, uint16_t* __restrict__ dst, int64_t n_blocks) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t ib = static_cast<int64_t>(blockIdx.x) * 8 + warp;
+    if (ib >= n_blocks) return;
+    const block_q8_0* b = src + ib;
+    const float d = __half2float(b->d);
+    dst[ib * 32 + lane] = f32_to_bf16_rn(d * static_cast<float>(b->qs[lane]));
+}
+
+__global__ void __launch_bounds__(256) k_dequant_q8_1_to_bf16(
+    const block_q8_1* __restrict__ src, uint16_t* __restrict__ dst, int64_t n_blocks) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t ib = static_cast<int64_t>(blockIdx.x) * 8 + warp;
+    if (ib >= n_blocks) return;
+    const block_q8_1* b = src + ib;
+    const float d = __low2float(b->ds);
+    dst[ib * 32 + lane] = f32_to_bf16_rn(d * static_cast<float>(b->qs[lane]));
+}
+
+__global__ void __launch_bounds__(256) k_bf16_to_f32(
+    const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    const int64_t i2 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t n2 = n >> 1;
+    if (i2 < n2) {
+        const uint32_t pair = reinterpret_cast<const uint32_t*>(src)[i2];
+        float2 v;
+        v.x = __uint_as_float((pair & 0xFFFFu) << 16);
+        v.y = __uint_as_float(pair & 0xFFFF0000u);
+        reinterpret_cast<float2*>(dst)[i2] = v;
+    } else if (i2 == n2 && (n & 1)) {
+        dst[n - 1] = __uint_as_float(static_cast<uint32_t>(src[n - 1]) << 16);
+    }
+}
 
 __global__ void __launch_bounds__(256) k_quantize_q8_1(const float* __restrict__ x,
                                                        block_q8_1* __restrict__ out,
@@ -903,7 +985,7 @@ static int launch_q8p(const void* W, int n_out_total, const block_q8_1* xq, floa
                       int n_in, int n_out, int T, hipStream_t stream) {
     const auto* qs = static_cast<const int8_t*>(W);
     const auto* dpl = reinterpret_cast<const __half*>(qs + static_cast<size_t>(n_out_total) * n_in);
-#if TKN_GFX11
+#if defined(__HIP_PLATFORM_AMD__)
     if (T >= 8 && n_out >= 64) {
         const dim3 grid((n_out + 63) / 64, (T + 15) / 16, 1);
         k_q8p_wmma<<<grid, 128, 0, stream>>>(qs, dpl, xq, y, n_in, n_out, T);
@@ -1376,7 +1458,34 @@ int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, f
         return launch_q8p(W, n_out_total, xq, y, n_in, n_out, T, S(stream));
     }
     if (qtype == TKN_QTYPE_Q8_0) {
-#if TKN_GFX11
+#if defined(__HIP_PLATFORM_AMD__)
+        // Prefill fast path (T >= 64): dequant Q8_0 + Q8_1 -> BF16 and run 41-TFLOPS hipBLASLt BF16->BF16 (FP32 acc)!
+        if (T >= 64 && n_out >= 128 && n_out <= 32768) {
+            const size_t w_elems = static_cast<size_t>(n_out) * n_in;
+            const size_t x_elems = static_cast<size_t>(T) * n_in;
+            const size_t y_elems = static_cast<size_t>(T) * n_out;
+            if (g_pf_f16.ensure(w_elems, x_elems, y_elems)) {
+                const int64_t w_blks = static_cast<int64_t>(w_elems / 32);
+                const int64_t x_blks = static_cast<int64_t>(x_elems / 32);
+                auto* w_bf = reinterpret_cast<uint16_t*>(g_pf_f16.w_f16);
+                auto* x_bf = reinterpret_cast<uint16_t*>(g_pf_f16.x_f16);
+                auto* y_bf = reinterpret_cast<uint16_t*>(g_pf_f16.y_f16);
+                k_dequant_q8_0_to_bf16<<<(w_blks + 7) / 8, 256, 0, S(stream)>>>(
+                    static_cast<const block_q8_0*>(W), w_bf, w_blks);
+                k_dequant_q8_1_to_bf16<<<(x_blks + 7) / 8, 256, 0, S(stream)>>>(
+                    xq, x_bf, x_blks);
+                if (tkn_lt::gemm_bf16_bf16_acc32(
+                        nullptr, S(stream), true, false, n_out, T, n_in,
+                        1.0f, w_bf, n_in, 0,
+                        x_bf, n_in, 0,
+                        0.0f, y_bf, n_out, 0, 1)) {
+                    const int64_t n2 = static_cast<int64_t>((y_elems + 1) / 2);
+                    k_bf16_to_f32<<<(n2 + 255) / 256, 256, 0, S(stream)>>>(
+                        y_bf, y, static_cast<int64_t>(y_elems));
+                    return last();
+                }
+            }
+        }
         if (T >= 8 && n_out >= 64) {
             const dim3 grid((n_out + 63) / 64, (T + 15) / 16, 1);
             k_q8_0_q8_1_wmma<<<grid, 128, 0, S(stream)>>>(

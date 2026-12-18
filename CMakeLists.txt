@@ -36,6 +36,7 @@ if(TALUS_BUILD_NEMOCHONK)
   enable_language(HIP)
   find_package(hip REQUIRED)
   find_package(hipblas REQUIRED)
+  find_package(hipblaslt QUIET)
   set(_nemochonk_sources
     src/nemochonk/nemochonk_kernels.cu
     src/nemochonk/nemochonk_mxfp4.cu
@@ -48,8 +49,13 @@ if(TALUS_BUILD_NEMOCHONK)
   target_include_directories(talus_kernels_nemochonk
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk
   )
   target_link_libraries(talus_kernels_nemochonk PUBLIC hip::host roc::hipblas)
+  if(TARGET roc::hipblaslt)
+    target_link_libraries(talus_kernels_nemochonk PUBLIC roc::hipblaslt)
+    target_compile_definitions(talus_kernels_nemochonk PRIVATE TKN_HAVE_HIPBLASLT=1)
+  endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/nemochonk_kernels_test.cpp")
     add_executable(nemochonk_kernels_test tests/hip/nemochonk_kernels_test.cpp)
     set_source_files_properties(tests/hip/nemochonk_kernels_test.cpp PROPERTIES LANGUAGE HIP)
