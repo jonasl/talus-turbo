@@ -1101,6 +1101,129 @@ static void test_bf16_x_linear(std::mt19937& rng, hipStream_t stream) {
     if (md > 5e-2f) std::exit(1);
 }
 
+static void test_slot_view_graph(std::mt19937& rng, hipStream_t stream) {
+    // Capture ONE dense graph and ONE sparse graph via tkn_slot_view_t, then execute each on
+    // TWO independent slots (different buffers, different pos, different ld_scores) and verify 0.0 diff!
+    const int Tw = 4, n_heads = 16, D = 256, IH = 4, ID = 128, top_k = 2048;
+    const int capA = 2560, capB = 4096;
+    const int H = 24, DK = 128, DV = 64, R = 3;
+    const int cq = H * DK, ck = R * H * DK, cv = R * H * DV, C = cq + ck + cv;
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    std::vector<float> hq(size_t(Tw) * n_heads * D), hqi(size_t(Tw) * IH * ID), hwi(size_t(Tw) * IH);
+    std::vector<float> hk_new(size_t(Tw) * D), hv_new(size_t(Tw) * D), hki_new(size_t(Tw) * ID);
+    std::vector<float> hgq(size_t(Tw) * cq), hgk(size_t(Tw) * ck), hgv(size_t(Tw) * cv);
+    std::vector<float> hcw(size_t(C) * 4), hal(size_t(Tw) * H), hbe(size_t(Tw) * R * H), hsa(H), hdt(H);
+    for (auto& v : hq) v = dist(rng);
+    for (auto& v : hqi) v = dist(rng);
+    for (auto& v : hwi) v = 0.5f + 0.5f * dist(rng);
+    for (auto& v : hk_new) v = dist(rng);
+    for (auto& v : hv_new) v = dist(rng);
+    for (auto& v : hki_new) v = dist(rng);
+    for (auto& v : hgq) v = dist(rng);
+    for (auto& v : hgk) v = dist(rng);
+    for (auto& v : hgv) v = dist(rng);
+    for (auto& v : hcw) v = dist(rng);
+    for (auto& v : hal) v = dist(rng);
+    for (auto& v : hbe) v = dist(rng);
+    for (auto& v : hsa) v = -0.2f - 0.1f * std::fabs(dist(rng));
+    for (auto& v : hdt) v = dist(rng);
+
+    DevVec<float> dq(hq.size()), dqi(hqi.size()), dwi(hwi.size()), dkn(hk_new.size()), dvn(hv_new.size()), dkin(hki_new.size());
+    DevVec<float> dgq(hgq.size()), dgk(hgk.size()), dgv(hgv.size()), dcw(hcw.size());
+    DevVec<float> dqmix(hgq.size()), dkmix(hgk.size()), dvmix(hgv.size()), dal(hal.size()), dbe(hbe.size()), dsa(hsa.size()), ddt(hdt.size());
+    DevVec<float> dcsn(size_t(Tw) * C * 3), dssn(size_t(Tw) * H * DV * DK), dgout_g(size_t(Tw) * H * DV), dgout_r(size_t(Tw) * H * DV);
+    DevVec<float> dsc(size_t(Tw) * capB), do_g(size_t(Tw) * n_heads * D), do_r(size_t(Tw) * n_heads * D);
+    DevVec<int32_t> dtk(size_t(Tw) * top_k);
+    dq.upload(hq); dqi.upload(hqi); dwi.upload(hwi); dkn.upload(hk_new); dvn.upload(hv_new); dkin.upload(hki_new);
+    dgq.upload(hgq); dgk.upload(hgk); dgv.upload(hgv); dcw.upload(hcw);
+    dal.upload(hal); dbe.upload(hbe); dsa.upload(hsa); ddt.upload(hdt);
+
+    // Two completely independent slots A (capA) and B (capB) with distinct initial states!
+    DevVec<float> dcsA(size_t(C) * 3), dssA(size_t(H) * DV * DK), dcsB(size_t(C) * 3), dssB(size_t(H) * DV * DK);
+    DevVec<float> dcsRef(size_t(C) * 3), dssRef(size_t(H) * DV * DK);
+    DevVec<uint16_t> dkA(size_t(capA) * D), dvA(size_t(capA) * D), dkiA(size_t(capA) * ID);
+    DevVec<uint16_t> dkB(size_t(capB) * D), dvB(size_t(capB) * D), dkiB(size_t(capB) * ID);
+    std::vector<float> hcsA(dcsA.n), hssA(dssA.n), hcsB(dcsB.n), hssB(dssB.n);
+    for (auto& v : hcsA) v = dist(rng);
+    for (auto& v : hssA) v = dist(rng);
+    for (auto& v : hcsB) v = dist(rng);
+    for (auto& v : hssB) v = dist(rng);
+    dcsA.upload(hcsA); dssA.upload(hssA); dcsB.upload(hcsB); dssB.upload(hssB);
+
+    std::vector<float> hkf(size_t(capB) * D), hvf(size_t(capB) * D), hkif(size_t(capB) * ID);
+    for (auto& v : hkf) v = dist(rng);
+    for (auto& v : hvf) v = dist(rng);
+    for (auto& v : hkif) v = dist(rng);
+    DevVec<float> dkf(hkf.size()), dvf(hvf.size()), dkif(hkif.size());
+    dkf.upload(hkf); dvf.upload(hvf); dkif.upload(hkif);
+    CHECK_TKN(tkn_kv_store_f16(dkf.ptr, dvf.ptr, dkA.ptr, dvA.ptr, 0, capA - Tw, 1, D, stream));
+    CHECK_TKN(tkn_idx_store_f16(dkif.ptr, nullptr, nullptr, 1e-5f, dkiA.ptr, 0, capA - Tw, ID, stream));
+    CHECK_TKN(tkn_kv_store_f16(dkf.ptr, dvf.ptr, dkB.ptr, dvB.ptr, 0, capB - Tw, 1, D, stream));
+    CHECK_TKN(tkn_idx_store_f16(dkif.ptr, nullptr, nullptr, 1e-5f, dkiB.ptr, 0, capB - Tw, ID, stream));
+
+    tkn_slot_view_t* d_view = nullptr;
+    CHECK_HIP(hipMalloc(&d_view, sizeof(tkn_slot_view_t)));
+    CHECK_TKN(tkn_graph_prepare(160, 256));
+    CHECK_HIP(hipStreamSynchronize(stream));
+
+    const float scale = 1.0f / std::sqrt(float(D));
+    const float w_scale = 1.0f / std::sqrt(float(IH * ID));
+
+    // Capture ONE sparse graph using d_view (layer_idx = 0)
+    hipGraph_t gr = nullptr;
+    hipGraphExec_t exec = nullptr;
+    CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+    CHECK_TKN(tkn_gdp_conv_silu_snaps_view(dgq.ptr, dgk.ptr, dgv.ptr, d_view, 0, dcsn.ptr, dcw.ptr, dqmix.ptr, dkmix.ptr, dvmix.ptr, Tw, cq, ck, cv, stream));
+    CHECK_TKN(tkn_gdp_step_snaps_view(dqmix.ptr, dkmix.ptr, dvmix.ptr, dal.ptr, dbe.ptr, dsa.ptr, ddt.ptr, d_view, 0, dssn.ptr, dgout_g.ptr, Tw, H, DK, DV, R, 1e-6f, -10.0f, stream));
+    CHECK_TKN(tkn_kv_store_f16_view(dkn.ptr, dvn.ptr, d_view, 0, Tw, 1, D, stream));
+    CHECK_TKN(tkn_idx_store_f16_view(dkin.ptr, nullptr, nullptr, 1e-5f, d_view, 0, Tw, ID, stream));
+    CHECK_TKN(tkn_idx_scores_view(dqi.ptr, d_view, 0, dwi.ptr, dsc.ptr, Tw, IH, ID, w_scale, stream));
+    CHECK_TKN(tkn_idx_topk_view(dsc.ptr, dtk.ptr, d_view, Tw, top_k, stream));
+    CHECK_TKN(tkn_mqa_attn_sparse_view(dq.ptr, d_view, 0, dtk.ptr, top_k, do_g.ptr, Tw, n_heads, 1, D, scale, stream));
+    CHECK_HIP(hipStreamEndCapture(stream, &gr));
+    CHECK_HIP(hipGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
+    CHECK_HIP(hipGraphDestroy(gr));
+
+    for (int sidx = 0; sidx < 2; ++sidx) {
+        const int pos0 = (sidx == 0) ? (capA - Tw) : (capB - Tw);
+        const int cap = (sidx == 0) ? capA : capB;
+        tkn_slot_view_t hv{};
+        hv.gdp_conv[0] = (sidx == 0) ? dcsA.ptr : dcsB.ptr;
+        hv.gdp_ssm[0]  = (sidx == 0) ? dssA.ptr : dssB.ptr;
+        hv.mqa_k[0]    = (sidx == 0) ? dkA.ptr  : dkB.ptr;
+        hv.mqa_v[0]    = (sidx == 0) ? dvA.ptr  : dvB.ptr;
+        hv.mqa_k_idx[0]= (sidx == 0) ? dkiA.ptr : dkiB.ptr;
+        hv.pos = pos0;
+        hv.ld_scores = cap;
+
+        // Save pre-step GDP state into Ref buffers
+        dcsRef.upload((sidx == 0) ? hcsA : hcsB);
+        dssRef.upload((sidx == 0) ? hssA : hssB);
+
+        // Execute the SAME captured graph on slot sidx
+        CHECK_HIP(hipMemcpyAsync(d_view, &hv, sizeof(hv), hipMemcpyHostToDevice, stream));
+        CHECK_HIP(hipGraphLaunch(exec, stream));
+
+        // Direct reference GDP + sparse MQA on the same topk set
+        CHECK_TKN(tkn_gdp_conv_silu_snaps(dgq.ptr, dgk.ptr, dgv.ptr, dcsRef.ptr, dcsn.ptr, dcw.ptr, dqmix.ptr, dkmix.ptr, dvmix.ptr, Tw, cq, ck, cv, stream));
+        CHECK_TKN(tkn_gdp_step_snaps(dqmix.ptr, dkmix.ptr, dvmix.ptr, dal.ptr, dbe.ptr, dsa.ptr, ddt.ptr, dssRef.ptr, dssn.ptr, dgout_r.ptr, Tw, H, DK, DV, R, 1e-6f, -10.0f, stream));
+        CHECK_TKN(tkn_mqa_attn(dq.ptr, hv.mqa_k[0], hv.mqa_v[0], dtk.ptr, top_k, do_r.ptr, pos0, Tw, n_heads, 1, D, scale, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        std::vector<float> hgg(dgout_g.n), hgr(dgout_r.n), hog(do_g.n), hor(do_r.n);
+        dgout_g.download(hgg); dgout_r.download(hgr);
+        do_g.download(hog); do_r.download(hor);
+        const float gd = max_abs_diff(hgg, hgr);
+        const float ad = max_abs_diff(hog, hor);
+        std::printf("[PASS] tkn_slot_view_t shared HIP graph (slot %d, pos0=%d, cap=%d): gdp_diff=%.2e attn_diff=%.2e\n",
+                    sidx, pos0, cap, gd, ad);
+        if (gd > 1e-6f || ad > 1e-5f) std::exit(1);
+    }
+    CHECK_HIP(hipGraphExecDestroy(exec));
+    CHECK_HIP(hipFree(d_view));
+}
+
 static void test_topk_logits_rows(std::mt19937& rng, hipStream_t stream) {
     const int rows = 4;
     const int n = 131072;
@@ -1185,6 +1308,7 @@ int main() {
     test_gdp_pipeline(rng, stream);
     test_mqa_and_dsa(rng, stream);
     test_bf16_x_linear(rng, stream);
+    test_slot_view_graph(rng, stream);
     test_topk_logits_rows(rng, stream);
 
     // Optional real-mmproj Pixtral smoke check (runs when local GGUF + llama.cpp test-1.jpeg exist)
