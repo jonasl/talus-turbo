@@ -514,7 +514,28 @@ impl ChatTemplate {
             serde_json::to_value(&filtered).unwrap_or(Value::Array(Vec::new())),
         );
         if let Some(t) = tools {
-            ctx.insert("tools".to_string(), Value::Array(t.to_vec()));
+            let tools_val = if self.nemochonk_dialect {
+                // NemoChonk's Mistral 5 chat template expects OpenAI-wrapped
+                // `{"type":"function","function":{"name",...}}` items (chat:48-49), whereas
+                // `talus-server`'s `clean_tools()` normalizes tools to flat objects.
+                Value::Array(
+                    t.iter()
+                        .map(|tool| {
+                            if tool.get("function").is_some() {
+                                tool.clone()
+                            } else {
+                                let mut m = Map::new();
+                                m.insert("type".to_string(), Value::String("function".to_string()));
+                                m.insert("function".to_string(), tool.clone());
+                                Value::Object(m)
+                            }
+                        })
+                        .collect(),
+                )
+            } else {
+                Value::Array(t.to_vec())
+            };
+            ctx.insert("tools".to_string(), tools_val);
         }
         ctx.insert(
             "add_generation_prompt".to_string(),
@@ -1912,5 +1933,94 @@ mod fuel_tests {
             let ids = tok.encode(&out, true);
             assert_eq!(tok.decode(&ids, false), out);
         }
+    }
+
+    #[test]
+    fn nemochonk_template_wraps_flat_tools_and_multi_turn_calls() {
+        let gguf = Path::new(
+            "/home/jlo/hf/loom-fun/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf",
+        );
+        if !gguf.is_file() {
+            return;
+        }
+        let tok = crate::Tokenizer::from_gguf(gguf).unwrap();
+        let src = tok
+            .chat_template
+            .as_deref()
+            .expect("nemochonk chat_template");
+        let tpl = ChatTemplate::from_str(src).unwrap();
+        assert!(tpl.nemochonk_dialect);
+
+        // Flat tools as emitted by `talus-server::frontend::clean_tools()` must wrap into
+        // `{"type":"function","function":...}` without triggering `undefined value (in chat:49)`.
+        let flat_tools = vec![
+            serde_json::json!({
+                "name": "read",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "grep",
+                    "description": "Search files",
+                    "parameters": {"type": "object"}
+                }
+            }),
+        ];
+        let msgs = vec![
+            serde_json::json!({"role": "system", "content": "You are an engineer."}),
+            serde_json::json!({"role": "user", "content": "Check Cargo.toml"}),
+            serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": "Let me read it.",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "name": "read",
+                    "arguments": {"path": "Cargo.toml"},
+                    "function": {"name": "read", "arguments": {"path": "Cargo.toml"}}
+                }]
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "[package]\nname = \"talus\""
+            }),
+            serde_json::json!({"role": "user", "content": "Now summarize."}),
+        ];
+        let mut kw = Map::new();
+        kw.insert("bos_token".into(), Value::String("<s>".into()));
+        kw.insert("eos_token".into(), Value::String("</s>".into()));
+        kw.insert("reasoning_effort".into(), Value::String("high".into()));
+
+        let rendered = tpl
+            .render(&msgs, Some(&flat_tools), true, Some(&kw))
+            .unwrap();
+        assert!(
+            rendered.contains("[AVAILABLE_TOOLS]["),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("\"name\": \"read\"") || rendered.contains("\"name\":\"read\""),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("\"name\": \"grep\"") || rendered.contains("\"name\":\"grep\""),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("[TOOL_CALLS]read[ARGS]{\"path\": \"Cargo.toml\"}")
+                || rendered.contains("[TOOL_CALLS]read[ARGS]{\"path\":\"Cargo.toml\"}"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("[TOOL_RESULTS][package]\nname = \"talus\"[/TOOL_RESULTS]"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("[MODEL_SETTINGS]") && rendered.contains("reasoning_effort"),
+            "rendered={rendered}"
+        );
     }
 }

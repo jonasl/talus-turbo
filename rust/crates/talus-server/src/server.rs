@@ -7,7 +7,7 @@ use crate::engine::{
     StdioSubprocessEngine, CTX_SLACK,
 };
 use crate::frontend::{
-    anthropic_to_messages_with_dialect, forced_call, openai_to_messages_with_dialect,
+    anthropic_to_messages_with_dialect, forced_call_with_dialect, openai_to_messages_with_dialect,
     render_chat_prompt, tool_choice_of, unmark_think_literals, Event, EventKind, OutputParser,
     ParserState, TemplateDialect,
 };
@@ -5351,19 +5351,24 @@ fn handle_openai_chat(
     if choice_mode == "none" {
         tools = None;
     }
-    let force = match forced_call(req.get("tool_choice"), tools.as_deref()) {
-        Ok(v) => v,
-        Err(e) => {
-            return send_post_error(
-                stream,
-                "/v1/chat/completions",
-                400,
-                &e,
-                Some("tool_choice"),
-                None,
-            );
-        }
-    };
+    let is_nemochonk = state
+        .chat_template
+        .as_ref()
+        .is_some_and(|t| t.nemochonk_dialect);
+    let force =
+        match forced_call_with_dialect(req.get("tool_choice"), tools.as_deref(), is_nemochonk) {
+            Ok(v) => v,
+            Err(e) => {
+                return send_post_error(
+                    stream,
+                    "/v1/chat/completions",
+                    400,
+                    &e,
+                    Some("tool_choice"),
+                    None,
+                );
+            }
+        };
     let max_tokens_spec = if let Some(v) = req.get("max_completion_tokens").filter(|v| !v.is_null())
     {
         match v.as_i64() {
@@ -6042,12 +6047,17 @@ fn handle_anthropic_messages(
     if choice_mode == "none" {
         tools = None;
     }
-    let force = match forced_call(req.get("tool_choice"), tools.as_deref()) {
-        Ok(v) => v,
-        Err(e) => {
-            return send_post_error(stream, "/v1/messages", 400, &e, Some("tool_choice"), None);
-        }
-    };
+    let is_nemochonk = state
+        .chat_template
+        .as_ref()
+        .is_some_and(|t| t.nemochonk_dialect);
+    let force =
+        match forced_call_with_dialect(req.get("tool_choice"), tools.as_deref(), is_nemochonk) {
+            Ok(v) => v,
+            Err(e) => {
+                return send_post_error(stream, "/v1/messages", 400, &e, Some("tool_choice"), None);
+            }
+        };
     let raw_max = req.get_i64("max_tokens").unwrap_or(0);
     let prep = match prepare_chat(
         &messages,

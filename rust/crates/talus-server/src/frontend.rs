@@ -8,6 +8,8 @@ pub const THINK_OPEN: &str = "<think>";
 pub const THINK_CLOSE: &str = concat!("</", "think>");
 pub const TOOL_OPEN: &str = "<tool_call>";
 pub const TOOL_CLOSE: &str = "</tool_call>";
+pub const MISTRAL_TOOL_OPEN: &str = "[TOOL_CALLS]";
+pub const MISTRAL_ARGS_SEP: &str = "[ARGS]";
 pub const FUNC_OPEN: &str = concat!("<function", "=");
 pub const FUNC_CLOSE: &str = "</function>";
 pub const ARG_KEY_OPEN: &str = "<arg_key>";
@@ -630,6 +632,15 @@ pub fn forced_call(
     choice: Option<&JsonValue>,
     tools: Option<&[JsonValue]>,
 ) -> Result<Option<String>, String> {
+    forced_call_with_dialect(choice, tools, false)
+}
+
+/// Dialect-aware forced tool call opening (`nemochonk` uses `[TOOL_CALLS]name[ARGS]`).
+pub fn forced_call_with_dialect(
+    choice: Option<&JsonValue>,
+    tools: Option<&[JsonValue]>,
+    nemochonk: bool,
+) -> Result<Option<String>, String> {
     let (mode, name) = tool_choice_of(choice)?;
     match mode {
         "auto" | "none" => Ok(None),
@@ -639,7 +650,13 @@ pub fn forced_call(
             })?;
             if list.len() == 1 {
                 let n = list[0].get_str("name").unwrap_or("");
-                Ok(Some(format!("{TOOL_OPEN}\n{FUNC_OPEN}{n}>\n")))
+                if nemochonk {
+                    Ok(Some(format!("{MISTRAL_TOOL_OPEN}{n}{MISTRAL_ARGS_SEP}")))
+                } else {
+                    Ok(Some(format!("{TOOL_OPEN}\n{FUNC_OPEN}{n}>\n")))
+                }
+            } else if nemochonk {
+                Ok(Some(MISTRAL_TOOL_OPEN.to_string()))
             } else {
                 Ok(Some(format!("{TOOL_OPEN}\n{FUNC_OPEN}")))
             }
@@ -653,7 +670,13 @@ pub fn forced_call(
             {
                 return Err(format!("tool_choice names unknown tool {target:?}"));
             }
-            Ok(Some(format!("{TOOL_OPEN}\n{FUNC_OPEN}{target}>\n")))
+            if nemochonk {
+                Ok(Some(format!(
+                    "{MISTRAL_TOOL_OPEN}{target}{MISTRAL_ARGS_SEP}"
+                )))
+            } else {
+                Ok(Some(format!("{TOOL_OPEN}\n{FUNC_OPEN}{target}>\n")))
+            }
         }
         _ => Ok(None),
     }
@@ -2199,6 +2222,115 @@ enum CallKind {
     Xml,
     Bare,
     Dsml(DsmlOpen),
+    Mistral,
+}
+
+enum MistralScan {
+    Incomplete,
+    Complete(usize),
+    Invalid(usize),
+}
+
+/// Scan the buffer right after `[TOOL_CALLS]` for `<name>[ARGS]{...}` (or zero-arg `<name>[ARGS]`
+/// immediately followed by another `[TOOL_CALLS]`).
+fn scan_mistral_call(buf: &str) -> MistralScan {
+    let Some(sep) = buf.find(MISTRAL_ARGS_SEP) else {
+        if let Some(nl) = buf.find('\n') {
+            return MistralScan::Invalid(nl + 1);
+        }
+        if let Some(next_tc) = buf.find(MISTRAL_TOOL_OPEN) {
+            return MistralScan::Invalid(next_tc);
+        }
+        return MistralScan::Incomplete;
+    };
+    let name = buf[..sep].trim();
+    if name.is_empty() || name.contains('\n') || name.contains(MISTRAL_TOOL_OPEN) {
+        return MistralScan::Invalid(sep + MISTRAL_ARGS_SEP.len());
+    }
+    let after_sep = sep + MISTRAL_ARGS_SEP.len();
+    let rest = &buf[after_sep..];
+    let ws_len = rest.len() - rest.trim_start().len();
+    let val_start = after_sep + ws_len;
+    if val_start >= buf.len() {
+        return MistralScan::Incomplete;
+    }
+    let val = &buf[val_start..];
+    if val.starts_with('{') {
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        for (rel, b) in val.bytes().enumerate() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return MistralScan::Complete(val_start + rel + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return MistralScan::Incomplete;
+    }
+    if val.starts_with(MISTRAL_TOOL_OPEN) {
+        return MistralScan::Complete(val_start);
+    }
+    if partial_suffix_len(val, &[MISTRAL_TOOL_OPEN]) == val.len() {
+        return MistralScan::Incomplete;
+    }
+    MistralScan::Invalid(val_start)
+}
+
+/// Parse `<name>[ARGS]{...}` (the body right after `[TOOL_CALLS]`) into a [`ToolCall`].
+fn parse_mistral_call(
+    raw: &str,
+    schemas: Option<&[JsonValue]>,
+    strict: bool,
+    allow_empty_args: bool,
+) -> Option<ToolCall> {
+    let sep = raw.find(MISTRAL_ARGS_SEP)?;
+    let name = raw[..sep].trim();
+    if !is_valid_tool_ident(name) {
+        return None;
+    }
+    if strict {
+        if let Some(ts) = schemas {
+            if !ts.iter().any(|t| t.get_str("name") == Some(name)) {
+                return None;
+            }
+        }
+    }
+    let args_str = raw[sep + MISTRAL_ARGS_SEP.len()..].trim();
+    let arguments = if args_str.is_empty() {
+        if allow_empty_args {
+            JsonValue::empty_obj()
+        } else {
+            return None;
+        }
+    } else {
+        let obj = JsonValue::parse(args_str).ok()?;
+        if !obj.is_object() {
+            return None;
+        }
+        obj
+    };
+    Some(ToolCall {
+        id: format!("call_{}", next_hex_id(24)),
+        name: name.to_string(),
+        arguments,
+    })
 }
 
 fn is_dsml_pipe(c: char) -> bool {
@@ -3250,6 +3382,26 @@ impl OutputParser {
         None
     }
 
+    /// Where a Mistral `[TOOL_CALLS]` opens a call. Respects code spans when `respect_code` is true.
+    fn mistral_opener(&self, respect_code: bool) -> Option<usize> {
+        if !respect_code {
+            return self.buf.find(MISTRAL_TOOL_OPEN);
+        }
+        let mut code = self.code;
+        let mut from = 0;
+        let mut seen = 0;
+        while let Some(i) = self.buf[from..].find(MISTRAL_TOOL_OPEN) {
+            let pos = from + i;
+            code.push(&self.buf[seen..pos]);
+            seen = pos;
+            if !code.in_code() {
+                return Some(pos);
+            }
+            from = pos + MISTRAL_TOOL_OPEN.len();
+        }
+        None
+    }
+
     /// Where a `<tool_call>` opens a call from inside the thinking region. A backticked
     /// example or fenced snippet never opens one: the opener's own code-span state is tested,
     /// not the emission position, since thinking prose typically precedes the opener within
@@ -3337,6 +3489,15 @@ impl OutputParser {
             }
             ParserState::ReasoningCall => {
                 match &self.call_kind {
+                    CallKind::Mistral => {
+                        let raw_call = std::mem::take(&mut self.buf);
+                        self.scan = CallScan::default();
+                        self.call_kind = CallKind::Xml;
+                        let text = format!("{MISTRAL_TOOL_OPEN}{raw_call}");
+                        if !text.is_empty() {
+                            out.push(Event::reasoning(text));
+                        }
+                    }
                     CallKind::Dsml(dsml) => {
                         let dsml = dsml.clone();
                         let mut dummy = 0usize;
@@ -3503,39 +3664,60 @@ impl OutputParser {
                         let tc_hit = self
                             .thinking_opener()
                             .filter(|&p| think_pos.is_none_or(|th| p < th));
+                        let mistral_hit = self
+                            .mistral_opener(true)
+                            .filter(|&p| think_pos.is_none_or(|th| p < th));
                         let dsml_hit = if self.recover {
                             self.dsml_opener_with_code(false)
                                 .filter(|(p, _, _)| think_pos.is_none_or(|th| *p < th))
                         } else {
                             None
                         };
-                        let use_dsml = match (tc_hit, dsml_hit.as_ref()) {
-                            (Some(a), Some((b, _, _))) => *b < a,
-                            (None, Some(_)) => true,
-                            _ => false,
-                        };
-                        if use_dsml {
-                            if let Some((pos, end, open)) = dsml_hit {
+                        let earliest = [
+                            tc_hit.map(|p| (p, 0u8)),
+                            dsml_hit.as_ref().map(|(p, _, _)| (*p, 1u8)),
+                            mistral_hit.map(|p| (p, 2u8)),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .min_by_key(|&(p, _)| p);
+                        match earliest {
+                            Some((_, 1)) => {
+                                if let Some((pos, end, open)) = dsml_hit {
+                                    let text = self.buf[..pos].to_string();
+                                    self.buf.drain(..end);
+                                    self.scan = CallScan::default();
+                                    self.call_kind = CallKind::Dsml(open);
+                                    self.state = ParserState::ReasoningCall;
+                                    if !text.is_empty() {
+                                        out.push(self.sent_reasoning(text));
+                                    }
+                                    continue;
+                                }
+                            }
+                            Some((pos, 2)) => {
                                 let text = self.buf[..pos].to_string();
-                                self.buf.drain(..end);
+                                self.buf.drain(..pos + MISTRAL_TOOL_OPEN.len());
                                 self.scan = CallScan::default();
-                                self.call_kind = CallKind::Dsml(open);
+                                self.call_kind = CallKind::Mistral;
                                 self.state = ParserState::ReasoningCall;
                                 if !text.is_empty() {
                                     out.push(self.sent_reasoning(text));
                                 }
                                 continue;
                             }
-                        } else if let Some(pos) = tc_hit {
-                            let text = self.buf[..pos].to_string();
-                            self.buf.drain(..pos + TOOL_OPEN.len());
-                            self.scan = CallScan::default();
-                            self.call_kind = CallKind::Xml;
-                            self.state = ParserState::ReasoningCall;
-                            if !text.is_empty() {
-                                out.push(self.sent_reasoning(text));
+                            Some((pos, 0)) => {
+                                let text = self.buf[..pos].to_string();
+                                self.buf.drain(..pos + TOOL_OPEN.len());
+                                self.scan = CallScan::default();
+                                self.call_kind = CallKind::Xml;
+                                self.state = ParserState::ReasoningCall;
+                                if !text.is_empty() {
+                                    out.push(self.sent_reasoning(text));
+                                }
+                                continue;
                             }
-                            continue;
+                            _ => {}
                         }
                     }
                     if let Some(pos) = think_pos {
@@ -3580,6 +3762,7 @@ impl OutputParser {
                     };
                     if self.has_tools && self.reasoning_rescue {
                         hold_tags.push(TOOL_OPEN);
+                        hold_tags.push(MISTRAL_TOOL_OPEN);
                     }
                     let mut hold = partial_suffix_len(&self.buf, &hold_tags);
                     if self.has_tools && self.reasoning_rescue && self.recover {
@@ -3603,7 +3786,22 @@ impl OutputParser {
                         self.lead = false;
                     }
                     if self.await_open {
-                        if let Some(pos) = self.buf.find(self.think_open.as_str()) {
+                        let think_pos = self.buf.find(self.think_open.as_str());
+                        let tool_pos = if self.has_tools {
+                            self.mistral_opener(self.tight)
+                                .into_iter()
+                                .chain(self.wrapped_opener())
+                                .min()
+                        } else {
+                            None
+                        };
+                        if let Some(tp) = tool_pos {
+                            if think_pos.is_none_or(|hp| tp < hp) {
+                                self.await_open = false;
+                                continue;
+                            }
+                        }
+                        if let Some(pos) = think_pos {
                             if pos > 0 {
                                 let head = self.buf[..pos].to_string();
                                 out.push(self.sent_content(head));
@@ -3613,7 +3811,12 @@ impl OutputParser {
                             self.state = ParserState::Reasoning;
                             continue;
                         }
-                        let hold = partial_suffix_len(&self.buf, &[self.think_open.as_str()]);
+                        let mut tags = vec![self.think_open.as_str()];
+                        if self.has_tools {
+                            tags.push(MISTRAL_TOOL_OPEN);
+                            tags.push(TOOL_OPEN);
+                        }
+                        let hold = partial_suffix_len(&self.buf, &tags);
                         let emit_len = self.buf.len().saturating_sub(hold);
                         if emit_len > 0 && self.buf.is_char_boundary(emit_len) {
                             let text = self.buf[..emit_len].to_string();
@@ -3622,9 +3825,14 @@ impl OutputParser {
                         }
                         break;
                     }
-                    // Check for <tool_call>, DSML (< | | | DSML | | | tool_calls>), or (when recover is true) bare <function=
+                    // Check for <tool_call>, [TOOL_CALLS], DSML (< | | | DSML | | | tool_calls>), or (when recover is true) bare <function=
                     let tc_pos = if self.has_tools {
                         self.wrapped_opener()
+                    } else {
+                        None
+                    };
+                    let mistral_pos = if self.has_tools {
+                        self.mistral_opener(self.tight)
                     } else {
                         None
                     };
@@ -3644,37 +3852,56 @@ impl OutputParser {
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     };
-                    let use_dsml = match (best_xml, dsml_hit.as_ref()) {
-                        (Some(a), Some((b, _, _))) => *b < a,
-                        (None, Some(_)) => true,
-                        _ => false,
-                    };
-                    if use_dsml {
-                        if let Some((pos, end, open)) = dsml_hit {
+                    let earliest = [
+                        best_xml.map(|p| (p, 0u8)),
+                        dsml_hit.as_ref().map(|(p, _, _)| (*p, 1u8)),
+                        mistral_pos.map(|p| (p, 2u8)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|&(p, _)| p);
+                    match earliest {
+                        Some((_, 1)) => {
+                            if let Some((pos, end, open)) = dsml_hit {
+                                if pos > 0 {
+                                    let before = self.buf[..pos].to_string();
+                                    let ev = self.sent_content(before);
+                                    out.push(ev);
+                                }
+                                self.buf.drain(..end);
+                                self.call_kind = CallKind::Dsml(open);
+                                self.scan = CallScan::default();
+                                self.state = ParserState::Call;
+                                continue;
+                            }
+                        }
+                        Some((pos, 2)) => {
                             if pos > 0 {
                                 let before = self.buf[..pos].to_string();
                                 let ev = self.sent_content(before);
                                 out.push(ev);
                             }
-                            self.buf.drain(..end);
-                            self.call_kind = CallKind::Dsml(open);
+                            self.buf.drain(..pos + MISTRAL_TOOL_OPEN.len());
+                            self.call_kind = CallKind::Mistral;
                             self.scan = CallScan::default();
                             self.state = ParserState::Call;
                             continue;
                         }
-                    } else if let Some(pos) = best_xml {
-                        if pos > 0 {
-                            let before = self.buf[..pos].to_string();
-                            let ev = self.sent_content(before);
-                            out.push(ev);
+                        Some((pos, 0)) => {
+                            if pos > 0 {
+                                let before = self.buf[..pos].to_string();
+                                let ev = self.sent_content(before);
+                                out.push(ev);
+                            }
+                            let is_tc = self.buf[pos..].starts_with(TOOL_OPEN);
+                            let skip = if is_tc { TOOL_OPEN.len() } else { 0 };
+                            self.buf.drain(..pos + skip);
+                            self.call_kind = if is_tc { CallKind::Xml } else { CallKind::Bare };
+                            self.scan = CallScan::default();
+                            self.state = ParserState::Call;
+                            continue;
                         }
-                        let is_tc = self.buf[pos..].starts_with(TOOL_OPEN);
-                        let skip = if is_tc { TOOL_OPEN.len() } else { 0 };
-                        self.buf.drain(..pos + skip);
-                        self.call_kind = if is_tc { CallKind::Xml } else { CallKind::Bare };
-                        self.scan = CallScan::default();
-                        self.state = ParserState::Call;
-                        continue;
+                        _ => {}
                     }
                     if let Some(pos) = bare_wait {
                         // `<function=` whose name has not arrived yet: hold it, emit what comes before
@@ -3685,7 +3912,7 @@ impl OutputParser {
                         }
                         break;
                     }
-                    let mut guards = vec![TOOL_OPEN];
+                    let mut guards = vec![TOOL_OPEN, MISTRAL_TOOL_OPEN];
                     if self.recover {
                         guards.push(FUNC_OPEN);
                         guards.push(INVOKE_OPEN);
@@ -3717,6 +3944,74 @@ impl OutputParser {
                     } else {
                         ParserState::Content
                     };
+                    if matches!(self.call_kind, CallKind::Mistral) {
+                        if in_thinking && !self.token_aware {
+                            if let Some(th) = self.buf.find(self.think_close.as_str()) {
+                                let args_before = self.buf[..th].contains(MISTRAL_ARGS_SEP);
+                                if !args_before {
+                                    let raw_call = self.buf[..th].to_string();
+                                    self.buf.drain(..th + self.think_close.len());
+                                    let text = format!("{MISTRAL_TOOL_OPEN}{raw_call}");
+                                    if !text.is_empty() {
+                                        out.push(Event::reasoning(text));
+                                    }
+                                    self.scan = CallScan::default();
+                                    self.call_kind = CallKind::Xml;
+                                    self.code = CodeSpans::default();
+                                    self.lead = true;
+                                    self.state = ParserState::Content;
+                                    continue;
+                                }
+                            }
+                        }
+                        match scan_mistral_call(&self.buf) {
+                            MistralScan::Complete(end_pos) => {
+                                let raw_call = self.buf[..end_pos].to_string();
+                                self.buf.drain(..end_pos);
+                                if let Some(call) = parse_mistral_call(
+                                    &raw_call,
+                                    self.tools.as_deref(),
+                                    self.strict,
+                                    true,
+                                ) {
+                                    out.extend(rescued_call_events(call));
+                                    if in_thinking {
+                                        self.code.push("\n");
+                                    } else {
+                                        self.call_ended();
+                                    }
+                                } else {
+                                    let text = format!("{MISTRAL_TOOL_OPEN}{raw_call}");
+                                    if in_thinking {
+                                        out.push(self.sent_reasoning(text));
+                                    } else {
+                                        let ev = self.sent_content(text);
+                                        out.push(ev);
+                                    }
+                                }
+                                self.scan = CallScan::default();
+                                self.call_kind = CallKind::Xml;
+                                self.state = back;
+                                continue;
+                            }
+                            MistralScan::Invalid(end_pos) => {
+                                let raw_call = self.buf[..end_pos].to_string();
+                                self.buf.drain(..end_pos);
+                                let text = format!("{MISTRAL_TOOL_OPEN}{raw_call}");
+                                if in_thinking {
+                                    out.push(self.sent_reasoning(text));
+                                } else {
+                                    let ev = self.sent_content(text);
+                                    out.push(ev);
+                                }
+                                self.scan = CallScan::default();
+                                self.call_kind = CallKind::Xml;
+                                self.state = back;
+                                continue;
+                            }
+                            MistralScan::Incomplete => break,
+                        }
+                    }
                     if let CallKind::Dsml(dsml) = self.call_kind.clone() {
                         let dsml_close = find_dsml_close_resuming(
                             &self.buf,
@@ -3951,6 +4246,21 @@ impl OutputParser {
                             return out;
                         }
                     }
+                    if let Some(mc_pos) = leftover.find(MISTRAL_TOOL_OPEN) {
+                        let before = &leftover[..mc_pos];
+                        let after = &leftover[mc_pos + MISTRAL_TOOL_OPEN.len()..];
+                        if let Some(call) =
+                            parse_mistral_call(after, self.tools.as_deref(), self.strict, true)
+                        {
+                            if !before.is_empty() {
+                                out.push(Event::reasoning(before));
+                            }
+                            out.extend(rescued_call_events(call));
+                            self.rescued += 1;
+                            self.recovered_from_reasoning = true;
+                            return out;
+                        }
+                    }
                     if self.recover {
                         if let Some(hit) = find_next_dsml_tag(&leftover, 0).filter(|t| {
                             !t.is_close
@@ -4000,6 +4310,20 @@ impl OutputParser {
                 out.push(Event::content(leftover));
             }
             ParserState::Call | ParserState::ReasoningCall => match call_kind {
+                CallKind::Mistral => {
+                    if let Some(call) =
+                        parse_mistral_call(&leftover, self.tools.as_deref(), self.strict, rescuable)
+                    {
+                        out.extend(rescued_call_events(call));
+                    } else {
+                        let text = format!("{MISTRAL_TOOL_OPEN}{leftover}");
+                        if matches!(self.state, ParserState::ReasoningCall) {
+                            out.push(Event::reasoning(text));
+                        } else {
+                            out.push(Event::content(text));
+                        }
+                    }
+                }
                 CallKind::Dsml(dsml) => {
                     let calls = parse_dsml_tool_calls(
                         &leftover,
@@ -5689,6 +6013,90 @@ mod thinking_call_tests {
             .map(|e| e.text.as_str())
             .collect();
         assert_eq!(content, ignored);
+    }
+
+    #[test]
+    fn mistral_tool_calls_stream_and_parallel_parse() {
+        let tools = JsonValue::parse(
+            r#"[
+                {"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}},
+                {"name":"grep","parameters":{"type":"object","properties":{"pattern":{"type":"string"}}}}
+            ]"#,
+        )
+        .unwrap();
+        let schemas = tools.as_array().unwrap().to_vec();
+
+        // Thinking followed by two back-to-back NemoChonk/Mistral tool calls, including nested
+        // braces/strings inside JSON arguments, tested across full-chunk and 1-byte streaming.
+        let sample = r#"[THINK]Inspecting files.[/THINK][TOOL_CALLS]read[ARGS]{"path":"src/main.rs","note":"{brace}"}[TOOL_CALLS]grep[ARGS]{"pattern":"[TOOL_CALLS]"}"#;
+        for step in [sample.len(), 7, 1] {
+            let mut p = OutputParser::new(true, Some(schemas.clone()), true, true, true)
+                .with_think_dialect("[THINK]".into(), "[/THINK]".into(), true)
+                .with_tight_recovery(true);
+            let mut evs = Vec::new();
+            let mut i = 0;
+            while i < sample.len() {
+                let mut e = (i + step).min(sample.len());
+                while !sample.is_char_boundary(e) {
+                    e += 1;
+                }
+                evs.extend(p.feed(&sample[i..e]));
+                i = e;
+            }
+            evs.extend(p.finish());
+            let reasoning: String = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::Reasoning)
+                .map(|e| e.text.as_str())
+                .collect();
+            let content: String = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::Content)
+                .map(|e| e.text.as_str())
+                .collect();
+            let calls: Vec<&ToolCall> = evs
+                .iter()
+                .filter(|e| e.kind == EventKind::ToolCall)
+                .map(|e| e.call.as_ref().unwrap())
+                .collect();
+            assert_eq!(reasoning, "Inspecting files.", "step={step}");
+            assert!(content.is_empty(), "step={step} content={content:?}");
+            assert_eq!(calls.len(), 2, "step={step} calls={calls:?}");
+            assert_eq!(calls[0].name, "read");
+            assert_eq!(calls[0].arguments.get_str("path"), Some("src/main.rs"));
+            assert_eq!(calls[0].arguments.get_str("note"), Some("{brace}"));
+            assert_eq!(calls[1].name, "grep");
+            assert_eq!(calls[1].arguments.get_str("pattern"), Some("[TOOL_CALLS]"));
+        }
+
+        // Direct [TOOL_CALLS] without a preceding [THINK] block when thinking_tagged=true.
+        let direct = r#"[TOOL_CALLS]read[ARGS]{"path":"Cargo.toml"}"#;
+        let mut p = OutputParser::new(true, Some(schemas.clone()), true, true, true)
+            .with_think_dialect("[THINK]".into(), "[/THINK]".into(), true)
+            .with_tight_recovery(true);
+        let mut evs = p.feed(direct);
+        evs.extend(p.finish());
+        let calls: Vec<&ToolCall> = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::ToolCall)
+            .map(|e| e.call.as_ref().unwrap())
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments.get_str("path"), Some("Cargo.toml"));
+
+        // Forced tool_choice in nemochonk dialect emits [TOOL_CALLS] prefix.
+        let req_choice = JsonValue::from("required");
+        assert_eq!(
+            forced_call_with_dialect(Some(&req_choice), Some(&schemas), true).unwrap(),
+            Some("[TOOL_CALLS]".to_string())
+        );
+        let fn_choice =
+            JsonValue::parse(r#"{"type":"function","function":{"name":"read"}}"#).unwrap();
+        assert_eq!(
+            forced_call_with_dialect(Some(&fn_choice), Some(&schemas), true).unwrap(),
+            Some("[TOOL_CALLS]read[ARGS]".to_string())
+        );
     }
 }
 
