@@ -54,6 +54,7 @@ struct NemochonkCli {
     mtp_draft_vocab: usize,
     mtp_draft_vocab_en: bool,
     spec_min_p: f32,
+    mtp_window: usize,
     trunk_quant: TrunkQuant,
     npu_dir: Option<PathBuf>,
     no_warmup: bool,
@@ -72,7 +73,7 @@ struct NemochonkCli {
 fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut model: Option<PathBuf> = None;
     let mut max_context: usize = 32768;
-    let mut max_chunk: usize = 1024;
+    let mut max_chunk: usize = 2048;
     let mut batch: usize = 1;
     let mut kv_pool_tokens: usize = 0;
     let mut kv_grow: Option<bool> = None;
@@ -82,6 +83,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut mtp_draft_vocab: usize = 49152;
     let mut mtp_draft_vocab_en: bool = true;
     let mut spec_min_p: f32 = 0.45;
+    let mut mtp_window: usize = 2048;
     let mut trunk_quant = TrunkQuant::Off;
     let mut npu_dir: Option<PathBuf> = None;
     let mut no_warmup = false;
@@ -275,6 +277,13 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
             "--no-warmup" => {
                 no_warmup = true;
             }
+            "--mtp-window" => {
+                let v = next(&mut i, a)?;
+                mtp_window = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("talus-nemochonk: invalid integer for {a}: {v}"))?;
+            }
             _ if serve && a.starts_with("--") => {
                 if i + 1 < argv.len() && !argv[i + 1].starts_with("--") {
                     let val = &argv[i + 1];
@@ -319,6 +328,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         mtp_draft_vocab,
         mtp_draft_vocab_en,
         spec_min_p,
+        mtp_window,
         trunk_quant,
         npu_dir,
         no_warmup,
@@ -728,8 +738,7 @@ impl NemochonkSpecPolicy {
     #[inline]
     fn lookup_q(&self, match_len: i32) -> f64 {
         let b = Self::bucket(match_len);
-        (self.ok[b] + Self::PRIOR_N * Self::PRIOR_Q[b])
-            / (self.ok[b] + self.bad[b] + Self::PRIOR_N)
+        (self.ok[b] + Self::PRIOR_N * Self::PRIOR_Q[b]) / (self.ok[b] + self.bad[b] + Self::PRIOR_N)
     }
 
     #[inline]
@@ -799,7 +808,14 @@ impl NemochonkSpecPolicy {
         self.mtp_tps = self.mtp_toks / self.mtp_ms.max(1.0);
     }
 
-    fn observe_lookup(&mut self, w: usize, proposed: usize, accepted: usize, match_len: i32, round_ms: f64) {
+    fn observe_lookup(
+        &mut self,
+        w: usize,
+        proposed: usize,
+        accepted: usize,
+        match_len: i32,
+        round_ms: f64,
+    ) {
         if (1..=MAX_VERIFY_ROWS).contains(&w) {
             let ms = round_ms.clamp(5.0, 2000.0);
             self.verify_ms[w] = 0.85 * self.verify_ms[w] + 0.15 * ms;
@@ -825,9 +841,19 @@ impl NemochonkSpecPolicy {
 enum DraftOrigin {
     MtpOnly,
     CopyBypass(CopyMatch),
-    SuffixBypass { match_len: i32 },
-    MtpChainCopy { mtp_len: usize, m: CopyMatch, chain_len: usize },
-    MtpChainSuffix { mtp_len: usize, match_len: i32, chain_len: usize },
+    SuffixBypass {
+        match_len: i32,
+    },
+    MtpChainCopy {
+        mtp_len: usize,
+        m: CopyMatch,
+        chain_len: usize,
+    },
+    MtpChainSuffix {
+        mtp_len: usize,
+        match_len: i32,
+        chain_len: usize,
+    },
 }
 
 /// Proposes zero-cost drafts using `CopyProposer` (long spans up to `MAX_VERIFY_ROWS - 1 = 15`)
@@ -878,7 +904,10 @@ fn propose_zero_cost_drafts(
                 }
             }
             if take >= 2 {
-                return Some((sbuf[..take].to_vec(), DraftOrigin::SuffixBypass { match_len: mlen }));
+                return Some((
+                    sbuf[..take].to_vec(),
+                    DraftOrigin::SuffixBypass { match_len: mlen },
+                ));
             }
         }
     }
@@ -1881,8 +1910,11 @@ fn serve_batched(
                             } else {
                                 Ok(())
                             };
+                            let remaining_after = tail_len.saturating_sub(pf.tail_off + step_n);
+                            let mtp_win = eng.opts().mtp_window;
+                            let skip_mtp = !is_last && mtp_win > 0 && remaining_after >= mtp_win;
                             let r = vis_res.and_then(|()| {
-                                eng.prefill_one_chunk(pick_s, chunk_toks, is_last)
+                                eng.prefill_one_chunk_ex(pick_s, chunk_toks, is_last, skip_mtp)
                                     .map_err(|e| e.to_string())
                             });
                             eng.clear_vision_rows();
@@ -1997,7 +2029,7 @@ fn serve_batched(
                                                 let pre_need = (eng.session_pos(pick_s)
                                                     + pf.max_new.min(4096)
                                                     + 16)
-                                                .min(slot_cap);
+                                                    .min(slot_cap);
                                                 let _ = eng.ensure_kv_capacity(pick_s, pre_need);
                                                 let mut suffix = SuffixDrafter::new(3, 64, 65536);
                                                 suffix.append_slice(&hist);
@@ -3384,6 +3416,7 @@ pub fn run(argv: &[String]) -> i32 {
         mtp_draft_vocab: cfg.mtp_draft_vocab,
         mtp_draft_vocab_en: cfg.mtp_draft_vocab_en,
         spec_min_p: cfg.spec_min_p,
+        mtp_window: cfg.mtp_window,
         trunk_quant: cfg.trunk_quant,
         npu_dir: cfg.npu_dir.clone(),
         kernels_lib: None,

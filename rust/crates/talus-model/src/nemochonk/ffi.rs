@@ -10,7 +10,7 @@ use std::ptr;
 pub use hip_sys::{hipError_t, hipStream_t, hipSuccess};
 use talus_core_api::{CoreError, Result};
 
-pub const TKN_ABI_VERSION: c_int = 10;
+pub const TKN_ABI_VERSION: c_int = 11;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -244,6 +244,19 @@ pub struct Tkn {
         S,
     ) -> c_int,
     pub linear_q8: unsafe extern "C" fn(
+        c_int,
+        *const c_void,
+        c_int,
+        *const c_void,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        S,
+    ) -> c_int,
+    pub dequant_q8_1_to_bf16:
+        unsafe extern "C" fn(*const c_void, *mut c_void, c_int, c_int, S) -> c_int,
+    pub linear_bf16_x: unsafe extern "C" fn(
         c_int,
         *const c_void,
         c_int,
@@ -541,6 +554,36 @@ pub struct Tkn {
         f32,
         S,
     ) -> c_int,
+    pub idx_scores_posd: unsafe extern "C" fn(
+        *const f32,
+        *const c_void,
+        *const f32,
+        *mut f32,
+        *const i32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
+    pub idx_topk_posd:
+        unsafe extern "C" fn(*const f32, *mut i32, *const i32, c_int, c_int, c_int, S) -> c_int,
+    pub mqa_attn_sparse_posd: unsafe extern "C" fn(
+        *const f32,
+        *const c_void,
+        *const c_void,
+        *const i32,
+        c_int,
+        *mut f32,
+        *const i32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
     pub vision_load:
         unsafe extern "C" fn(*const c_char, *mut *mut c_void, *mut c_char, usize) -> c_int,
     pub vision_destroy: unsafe extern "C" fn(*mut c_void),
@@ -732,6 +775,8 @@ impl Tkn {
                 f32_matvec: load_sym(h, "tkn_f32_matvec")?,
                 linear: load_sym(h, "tkn_linear")?,
                 linear_q8: load_sym(h, "tkn_linear_q8")?,
+                dequant_q8_1_to_bf16: load_sym(h, "tkn_dequant_q8_1_to_bf16")?,
+                linear_bf16_x: load_sym(h, "tkn_linear_bf16_x")?,
                 gather_rows: load_sym(h, "tkn_gather_rows")?,
                 requant_q8_0: load_sym(h, "tkn_requant_q8_0")?,
                 dequant_mxfp4_f32: load_sym(h, "tkn_dequant_mxfp4_f32")?,
@@ -759,6 +804,9 @@ impl Tkn {
                 kv_store_f16_posd: load_sym(h, "tkn_kv_store_f16_posd")?,
                 idx_store_f16_posd: load_sym(h, "tkn_idx_store_f16_posd")?,
                 mqa_attn_posd: load_sym(h, "tkn_mqa_attn_posd")?,
+                idx_scores_posd: load_sym(h, "tkn_idx_scores_posd")?,
+                idx_topk_posd: load_sym(h, "tkn_idx_topk_posd")?,
+                mqa_attn_sparse_posd: load_sym(h, "tkn_mqa_attn_sparse_posd")?,
                 vision_load: load_sym(h, "tkn_vision_load")?,
                 vision_destroy: load_sym(h, "tkn_vision_destroy")?,
                 vision_mem_bytes: load_sym(h, "tkn_vision_mem_bytes")?,
