@@ -69,10 +69,14 @@ The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
     dedicated BF16 `hipBLASLt` runner (`runner_vision()`) and low-priority
     non-blocking HIP stream with persistent `PixtralScratch` (zero per-image
     `hipMalloc`/`hipFree`), BF16-native zero-roundtrip kernels
-    (`k_vit_rms_norm_bf16`, `k_pixtral_rope_2d_bf16_to_hnd`,
-    `k_nhd_bf16_to_hnd_bf16`, `k_swiglu_bf16`, `k_add_bf16_to_f32`), optional
-    load-time `BF16 -> Q8_0` ViT requantization (`TALUS_VISION_Q8=1`), and
-    in-process image decoding and resizing.
+    (`k_vit_rms_norm_bf16`, `k_pixtral_rope_qkv_bf16_to_hnd`,
+    `k_swiglu_interleaved_bf16`, `k_add_bf16_to_f32`), contiguous fused
+    `QKV` (`[3*D, D]`) and `gate+up` (`[2*FF, D]`) GEMMs, Wave32 BF16 WMMA
+    FlashAttention (`k_vit_flash_attn_bf16_wmma`, `BM=128`, `BN=64`, `HD=128`,
+    register-resident `Q`, pre-tiled `V^T`, `exp2f` online softmax, direct
+    `[N][H][128]` output eliminating materialized `scores`/`prob` buffers),
+    optional load-time `BF16 -> Q8_0` ViT requantization (`TALUS_VISION_Q8=1`),
+    and in-process image decoding and resizing.
   - `nemochonk_npu.cu`: XDNA 2 (`aie2p`) hybrid prefill bridge reusing
     `src/npu/npu_gemm.cpp` (`dlopen` on `libxrt_coreutil.so.2`, zero build-time
     XRT dependency) and `src/npu/npu_stage.cu`.
@@ -203,12 +207,16 @@ disk:
     slot_prefill_vision=1`) overlaps Pixtral ViT encoding with LLM prefill and
     decode without blocking active decoders; optional `TALUS_VISION_Q8=1`
     requantizes ViT weights from BF16 to `Q8_0` at load time to save VRAM.
-  - Chunk-interleaved `BPREFILL` + `BSHARE` + `BSTOP` with bounded interleave
-    chunks (`<= 1024`), capped `decode_debt_ms`, immediate zero-tail /
-    short-tail (`<= 32` tok) slot admission, pre-suffix `[/INST][THINK][/THINK]`
-    snapshot splitting for warm multi-turn prefix reuse, unconditional GDP
-    snapshotting on `BPREFILL` completion and `BSTOP`, KV pre-grow before
-    decode, and `draft_accepted`/`draft_offered` reporting on `BDONE`.
+  - Chunk-interleaved `BPREFILL` + `BSHARE` + `BSTOP` with
+    Shortest-Remaining-Tokens-First (SJF) scheduling, single-shot completion
+    for medium/single-image tails (`<= 1536` tok) and bounded interleave chunks
+    (`<= 1024`) for longer prompts, adaptive `decode_debt_ms` capping so
+    queued vision/batch slots join active decode promptly, immediate zero-tail
+    / short-tail (`<= 32` tok) slot admission, pre-suffix
+    `[/INST][THINK][/THINK]` snapshot splitting (`tail >= 2048`) for warm
+    multi-turn prefix reuse, unconditional GDP snapshotting on `BPREFILL`
+    completion and `BSTOP`, KV pre-grow before decode, and
+    `draft_accepted`/`draft_offered` reporting on `BDONE`.
   - Lazy growing shared KV pool (`--kv-pool-tokens`, `--kv-grow`,
     `--kv-idle-evict`) with live `POOL` and `MEM` (`VmRSS` + `amdgpu` GTT / KFD
     VRAM `fp_mib`, `conv_cache`) reporting for `talus-server` and `talus-tui`.
