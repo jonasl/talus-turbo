@@ -17,6 +17,7 @@ use super::ffi::{
     block32_bytes, ck, ckh, hipStream_t, is_q8_1_weight_qtype, DevBuf, Tkn, TknNpuStats,
 };
 use super::mtp::{validate_mtp_gguf, NemochonkMtpWeights};
+use super::vision::IMG_TOK;
 use super::weights::{
     DevTensor, FfnKind, FfnWeights, MixerKind, MixerWeights, NemochonkHparams, NemochonkWeights,
     TrunkQuant,
@@ -32,10 +33,10 @@ pub const MAX_VERIFY_ROWS: usize = 16;
 pub const INITIAL_KV_ROWS: usize = 2048;
 
 /// Maximum host-RAM GDP recurrent state snapshots retained per session (~30.2 MiB each).
-const MAX_SNAPS_PER_SESSION: usize = 4;
+const MAX_SNAPS_PER_SESSION: usize = 16;
 
 /// Periodic snapshot spacing during long prefills (tokens).
-pub const SNAP_LADDER_TOKENS: usize = 4096;
+pub const SNAP_LADDER_TOKENS: usize = 2048;
 
 /// Engine creation options.
 #[derive(Debug, Clone)]
@@ -405,9 +406,33 @@ struct MqaLayerState {
     k_idx_cache: DevBuf,
 }
 
+/// Counts contiguous `[IMG]` runs inside `tokens` (each run = 1 image).
+fn count_img_spans(tokens: &[i32]) -> usize {
+    let mut n = 0usize;
+    let mut in_run = false;
+    for &t in tokens {
+        if t == IMG_TOK {
+            if !in_run {
+                n += 1;
+                in_run = true;
+            }
+        } else {
+            in_run = false;
+        }
+    }
+    n
+}
+
+/// Returns true if cutting `prompt` at `n` would split the middle of a contiguous `[IMG]` run.
+#[inline]
+fn splits_img_span(prompt: &[i32], n: usize) -> bool {
+    n > 0 && n < prompt.len() && prompt[n - 1] == IMG_TOK && prompt[n] == IMG_TOK
+}
+
 /// Host-RAM snapshot of all 32 GDP layers' recurrent states (plus MTP `pending_h` when MTP is loaded).
 struct GdpSnapshot {
     tokens: Vec<i32>,
+    img_keys: Vec<String>,
     payload: Vec<u8>,
     pending_h: Option<Vec<u8>>,
 }
@@ -425,6 +450,8 @@ struct SessionState {
     mtp_pending_h: DevBuf,
     /// Exact token sequence whose KV rows `0..live_tokens.len()` and GDP state at `pos` are live.
     live_tokens: Vec<i32>,
+    /// Ordered image content keys whose `[IMG]` spans appear inside `live_tokens`.
+    live_img_keys: Vec<String>,
     /// Saved GDP snapshots whose prefixes match MQA KV rows `0..snap.tokens.len()`.
     snapshots: Vec<GdpSnapshot>,
 }
@@ -861,6 +888,7 @@ impl NemochonkEngine {
                     mtp_kv: None,
                     mtp_pending_h: DevBuf::empty(),
                     live_tokens: Vec::new(),
+                    live_img_keys: Vec::new(),
                     snapshots: Vec::new(),
                 });
             } else {
@@ -888,6 +916,7 @@ impl NemochonkEngine {
                     mtp_kv,
                     mtp_pending_h,
                     live_tokens: Vec::new(),
+                    live_img_keys: Vec::new(),
                     snapshots: Vec::new(),
                 });
             }
@@ -1609,6 +1638,7 @@ impl NemochonkEngine {
         sess.pos = 0;
         sess.lazy = false;
         sess.live_tokens.clear();
+        sess.live_img_keys.clear();
         sess.snapshots.clear();
         self.mem_dirty = true;
         Ok(())
@@ -1643,6 +1673,7 @@ impl NemochonkEngine {
         sess.pos = 0;
         sess.lazy = true;
         sess.live_tokens.clear();
+        sess.live_img_keys.clear();
         sess.snapshots.clear();
         self.mem_dirty = true;
         true
@@ -1813,6 +1844,7 @@ impl NemochonkEngine {
         }
         sess.pos = 0;
         sess.live_tokens.clear();
+        sess.live_img_keys.clear();
         sess.snapshots.clear();
         Ok(())
     }
@@ -1894,8 +1926,20 @@ impl NemochonkEngine {
         )?;
 
         let sess = &mut self.sessions[session];
+        // Never snapshot mid-image span (would leave partial image rows in a snapshot)
+        if sess.live_tokens.last() == Some(&IMG_TOK) {
+            return Ok(());
+        }
+        let n_imgs = count_img_spans(&sess.live_tokens);
+        let snap_imgs = sess
+            .live_img_keys
+            .iter()
+            .take(n_imgs)
+            .cloned()
+            .collect::<Vec<_>>();
         let snap = GdpSnapshot {
             tokens: sess.live_tokens.clone(),
+            img_keys: snap_imgs,
             payload,
             pending_h,
         };
@@ -1950,28 +1994,50 @@ impl NemochonkEngine {
         prompt: &[i32],
         use_cache: bool,
     ) -> Result<usize> {
+        self.prepare_prefix_with_imgs(session, prompt, &[], use_cache)
+    }
+
+    pub fn prepare_prefix_with_imgs(
+        &mut self,
+        session: usize,
+        prompt: &[i32],
+        img_keys: &[String],
+        use_cache: bool,
+    ) -> Result<usize> {
         self.ensure_session(session)?;
         if !use_cache || prompt.len() <= 1 {
             self.reset_session(session)?;
+            self.sessions[session].live_img_keys = img_keys.to_vec();
             return Ok(0);
         }
+
+        // Helper: check that the first `n` tokens of `prompt` match `cand_img_keys` for every image span in `prompt[..n]`.
+        let imgs_match = |n: usize, cand_imgs: &[String]| -> bool {
+            if splits_img_span(prompt, n) {
+                return false;
+            }
+            let k = count_img_spans(&prompt[..n]);
+            cand_imgs.len() >= k && img_keys.len() >= k && cand_imgs[..k] == img_keys[..k]
+        };
 
         // 1. Fast path: `session` itself is ALREADY live at an exact prefix (or exact full match!)
         {
             let sess = &self.sessions[session];
+            let n = sess.live_tokens.len();
             if !sess.live_tokens.is_empty()
-                && sess.live_tokens.len() == sess.pos
-                && (sess.live_tokens.len() < prompt.len()
-                    || (sess.live_tokens.len() == prompt.len() && self.mtp.is_some()))
+                && n == sess.pos
+                && (n < prompt.len() || (n == prompt.len() && self.mtp.is_some()))
                 && prompt.starts_with(&sess.live_tokens)
+                && imgs_match(n, &sess.live_img_keys)
             {
-                return Ok(sess.pos);
+                let pos = sess.pos;
+                self.sessions[session].live_img_keys = img_keys.to_vec();
+                return Ok(pos);
             }
         }
 
         // 2. Cross-slot snapshot search: inspect `session` AND all other live/cached sessions for
-        //    the longest saved snapshot whose tokens & MQA KV rows match `prompt` (including exact
-        //    full-prompt hits `n == prompt.len()` when `pending_h` is available!).
+        //    the longest saved snapshot whose tokens, image keys & MQA KV rows match `prompt`.
         let mut best: Option<(usize, usize, usize)> = None; // (src_session, snap_idx, reuse_len)
         for (src_idx, sess) in self.sessions.iter().enumerate() {
             if sess.lazy || sess.pos == 0 || sess.live_tokens.is_empty() {
@@ -1994,7 +2060,7 @@ impl NemochonkEngine {
                 if n == prompt.len() && snap.pending_h.is_none() {
                     continue;
                 }
-                if prompt[..n] != snap.tokens[..] {
+                if prompt[..n] != snap.tokens[..] || !imgs_match(n, &snap.img_keys) {
                     continue;
                 }
                 let better = match best {
@@ -2169,6 +2235,7 @@ impl NemochonkEngine {
             sess.pos = reuse;
             sess.live_tokens.clear();
             sess.live_tokens.extend_from_slice(&prompt[..reuse]);
+            sess.live_img_keys = img_keys.to_vec();
             if src_session == session {
                 sess.snapshots.retain(|s| s.tokens.len() <= reuse);
             } else {
@@ -2178,6 +2245,7 @@ impl NemochonkEngine {
         }
 
         self.reset_session(session)?;
+        self.sessions[session].live_img_keys = img_keys.to_vec();
         Ok(0)
     }
 

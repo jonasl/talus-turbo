@@ -672,20 +672,6 @@ fn encode_vision_frame_rows(
     Ok((all_rows, prep_ms, tower_ms))
 }
 
-fn admit_vision_frame(
-    eng: &mut NemochonkEngine,
-    vision: Option<&mut NemochonkVision>,
-    img_keys: Option<&str>,
-    img_bytes: Option<&str>,
-    frame: Option<&[u8]>,
-    prompt_ids: &[i32],
-) -> Result<(f64, f64), String> {
-    let (all_rows, prep_ms, tower_ms) =
-        encode_vision_frame_rows(vision, img_keys, img_bytes, frame, prompt_ids)?;
-    eng.set_vision_rows(&all_rows).map_err(|e| e.to_string())?;
-    Ok((prep_ms, tower_ms))
-}
-
 /// Proposes zero-cost drafts using `CopyProposer` (long spans up to `max_copy`) or `SuffixDrafter`
 /// gated by `DraftPolicy`, returning `Some((drafts, copy_match, suf_match_len))` if lookup wins.
 fn propose_zero_cost_drafts(
@@ -735,6 +721,17 @@ fn propose_zero_cost_drafts(
     None
 }
 
+fn parse_img_key_list(img_keys: Option<&str>) -> Vec<String> {
+    img_keys
+        .map(|s| {
+            s.split(',')
+                .filter(|k| !k.is_empty())
+                .map(|k| k.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_solo_gen(
     eng: &mut NemochonkEngine,
@@ -745,6 +742,8 @@ fn run_solo_gen(
     session: usize,
     mtp_depth: usize,
     cmd: &GenCommand,
+    img_keys: &[String],
+    vision_rows: Option<&[f32]>,
     cancel: &CancelToken,
     out: &mut dyn Write,
 ) -> io::Result<()> {
@@ -807,7 +806,7 @@ fn run_solo_gen(
     let prev_spec_min_p = cmd.spec_min_p.map(|v| eng.set_spec_min_p(v));
 
     eng.activate(session);
-    let reuse = match eng.prepare_prefix(session, ids, cmd.use_cache) {
+    let reuse = match eng.prepare_prefix_with_imgs(session, ids, img_keys, cmd.use_cache) {
         Ok(r) => r,
         Err(e) => {
             if let Some(prev) = prev_spec_min_p {
@@ -817,6 +816,22 @@ fn run_solo_gen(
             return out.flush();
         }
     };
+    if let Some(rows) = vision_rows {
+        let skip_rows = ids[..reuse].iter().filter(|&&id| id == IMG_TOK).count();
+        let n_embd = eng.hp().n_embd;
+        let off = skip_rows * n_embd;
+        if off < rows.len() {
+            if let Err(e) = eng.set_vision_rows(&rows[off..]) {
+                if let Some(prev) = prev_spec_min_p {
+                    eng.set_spec_min_p(prev);
+                }
+                writeln!(out, "ERR vision: {e}")?;
+                return out.flush();
+            }
+        } else {
+            eng.clear_vision_rows();
+        }
+    }
     if reuse > 0 {
         write_resume_line(out, reuse)?;
     }
@@ -2240,7 +2255,7 @@ fn serve_batched(
                 let rest: Vec<&str> = parts.collect();
                 let (synthetic_gen, img_keys, img_bytes) = strip_vision_tokens(&rest);
                 let is_img = img_keys.is_some() || img_bytes.is_some() || frame.is_some();
-                let Ok(mut gen_cmd) = parse_gen_line(&synthetic_gen) else {
+                let Ok(gen_cmd) = parse_gen_line(&synthetic_gen) else {
                     emit!(out, "BPERR {slot} malformed command");
                     continue;
                 };
@@ -2285,6 +2300,7 @@ fn serve_batched(
                     None
                 };
 
+                let img_key_list = parse_img_key_list(img_keys.as_deref());
                 let vision_rows = if is_img {
                     match encode_vision_frame_rows(
                         vision.as_mut(),
@@ -2298,7 +2314,6 @@ fn serve_batched(
                                 emit!(out, "{}", v.vrow_line());
                             }
                             emit!(out, "VMS {slot} {:.1} {:.1}", prep + tower, prep);
-                            gen_cmd.use_cache = false;
                             Some(rows)
                         }
                         Err(e) => {
@@ -2311,13 +2326,22 @@ fn serve_batched(
                 };
 
                 last_active[slot] = Instant::now();
-                let reuse = match eng.prepare_prefix(slot, &gen_cmd.prompt_ids, gen_cmd.use_cache) {
+                let reuse = match eng.prepare_prefix_with_imgs(
+                    slot,
+                    &gen_cmd.prompt_ids,
+                    &img_key_list,
+                    gen_cmd.use_cache,
+                ) {
                     Ok(r) => r,
                     Err(e) => {
                         emit!(out, "BPERR {slot} {e}");
                         continue;
                     }
                 };
+                let vision_row_off = gen_cmd.prompt_ids[..reuse]
+                    .iter()
+                    .filter(|&&id| id == IMG_TOK)
+                    .count();
                 emit!(out, "BPRESUME {slot} {reuse}");
                 let samp = samp_from_cmd(&gen_cmd);
                 let rng = Mt19937_64::new(gen_cmd.seed);
@@ -2337,7 +2361,7 @@ fn serve_batched(
                     max_new,
                     t_pp: Instant::now(),
                     vision_rows,
-                    vision_row_off: 0,
+                    vision_row_off,
                     cancelled: false,
                 });
             }
@@ -2350,33 +2374,34 @@ fn serve_batched(
                 } else {
                     (trimmed.to_string(), None, None)
                 };
-                let Ok(mut gen_cmd) = parse_gen_line(&gen_str) else {
+                let Ok(gen_cmd) = parse_gen_line(&gen_str) else {
                     emit!(out, "ERR bad {cmd_word} line");
                     continue;
                 };
-                if is_img {
-                    match admit_vision_frame(
-                        eng,
+                let img_key_list = parse_img_key_list(img_keys.as_deref());
+                let vision_rows = if is_img {
+                    match encode_vision_frame_rows(
                         vision.as_mut(),
                         img_keys.as_deref(),
                         img_bytes.as_deref(),
                         frame.as_deref(),
                         &gen_cmd.prompt_ids,
                     ) {
-                        Ok((prep, tower)) => {
+                        Ok((rows, prep, tower)) => {
                             if let Some(ref v) = vision {
                                 emit!(out, "{}", v.vrow_line());
                             }
                             emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
-                            // Keep multimodal prompts fresh (don't reuse text-only snapshots across images)
-                            gen_cmd.use_cache = false;
+                            Some(rows)
                         }
                         Err(e) => {
                             emit!(out, "ERR vision: {e}");
                             continue;
                         }
                     }
-                }
+                } else {
+                    None
+                };
                 last_active[solo_session] = Instant::now();
                 let _ = run_solo_gen(
                     eng,
@@ -2387,6 +2412,8 @@ fn serve_batched(
                     solo_session,
                     mtp_depth,
                     &gen_cmd,
+                    &img_key_list,
+                    vision_rows.as_deref(),
                     input.cancel_token(),
                     &mut out,
                 );
@@ -2419,7 +2446,7 @@ fn serve_batched(
                 } else {
                     (format!("GEN {}", rest.join(" ")), None, None)
                 };
-                let Ok(mut gen_cmd) = parse_gen_line(&synthetic_gen) else {
+                let Ok(gen_cmd) = parse_gen_line(&synthetic_gen) else {
                     emit!(out, "ERR BGEN: malformed command");
                     continue;
                 };
@@ -2463,33 +2490,40 @@ fn serve_batched(
                     None
                 };
 
-                if is_img {
-                    match admit_vision_frame(
-                        eng,
+                let img_key_list = parse_img_key_list(img_keys.as_deref());
+                let vision_rows = if is_img {
+                    match encode_vision_frame_rows(
                         vision.as_mut(),
                         img_keys.as_deref(),
                         img_bytes.as_deref(),
                         frame.as_deref(),
                         &gen_cmd.prompt_ids,
                     ) {
-                        Ok((prep, tower)) => {
+                        Ok((rows, prep, tower)) => {
                             if let Some(ref v) = vision {
                                 emit!(out, "{}", v.vrow_line());
                             }
                             emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
-                            gen_cmd.use_cache = false;
+                            Some(rows)
                         }
                         Err(e) => {
                             emit!(out, "ERR vision: {e}");
                             continue;
                         }
                     }
-                }
+                } else {
+                    None
+                };
 
                 input.cancel_token().reset();
                 last_active[slot] = Instant::now();
                 eng.activate(slot);
-                let reuse = match eng.prepare_prefix(slot, &gen_cmd.prompt_ids, gen_cmd.use_cache) {
+                let reuse = match eng.prepare_prefix_with_imgs(
+                    slot,
+                    &gen_cmd.prompt_ids,
+                    &img_key_list,
+                    gen_cmd.use_cache,
+                ) {
                     Ok(r) => r,
                     Err(e) => {
                         eng.clear_vision_rows();
@@ -2497,6 +2531,21 @@ fn serve_batched(
                         continue;
                     }
                 };
+                if let Some(ref rows) = vision_rows {
+                    let skip_rows = gen_cmd.prompt_ids[..reuse]
+                        .iter()
+                        .filter(|&&id| id == IMG_TOK)
+                        .count();
+                    let off = skip_rows * eng.hp().n_embd;
+                    if off < rows.len() {
+                        if let Err(e) = eng.set_vision_rows(&rows[off..]) {
+                            emit!(out, "ERR vision: {e}");
+                            continue;
+                        }
+                    } else {
+                        eng.clear_vision_rows();
+                    }
+                }
                 let tail = &gen_cmd.prompt_ids[reuse..];
 
                 let t_pp = Instant::now();
