@@ -18,14 +18,18 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 7
+#define TKN_ABI_VERSION 8
 
 /* GGML tensor type IDs supported by libtalus_kernels_nemochonk.so */
 #define TKN_QTYPE_F32          0
 #define TKN_QTYPE_F16          1
+#define TKN_QTYPE_Q4_0         2
+#define TKN_QTYPE_Q5_0         6
 #define TKN_QTYPE_Q8_0         8
 #define TKN_QTYPE_BF16         30
 #define TKN_QTYPE_MXFP4        39
+/* 32-element 6-bit symmetric block (26 bytes/32 elems = 6.50 bpw, full FP16 scale per 32 elems) */
+#define TKN_QTYPE_Q6_0         106
 /* Lossless in-place packed Q8_0 layout: [qs_plane (n_out * n_in int8) | d_plane (n_out * (n_in/32) __half)] */
 #define TKN_QTYPE_Q8_0_PACKED  108
 
@@ -128,6 +132,10 @@ int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, f
 /* Gather n_rows arbitrary rows of row_bytes each from src -> dst on GPU (for compact MTP draft vocab head). */
 int tkn_gather_rows(const void* src, const int32_t* row_ids, void* dst,
                     int n_rows, size_t row_bytes, void* stream);
+
+/* On-the-fly GPU requantization from Q8_0 [n_rows][n_in] -> Q4_0 / Q5_0 / Q6_0 (n_in % 32 == 0). */
+int tkn_requant_q8_0(const void* src_q8_0, void* dst, int dst_qtype,
+                     int n_rows, int n_in, void* stream);
 
 /* ---- MXFP4 kernels (routed experts) ---- */
 

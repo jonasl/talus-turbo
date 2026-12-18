@@ -343,11 +343,12 @@ __global__ void k_gdp_gate_norm_q8(const float* __restrict__ out,
     const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     int q = __float2int_rn(val * inv_d);
     q = max(-127, min(127, q));
+    const float s = d * warp_sum(static_cast<float>(q));
 
     const int nb_per_head = d_v >> 5;
     block_q8_1* dst = out_q8 + (static_cast<size_t>(t) * H + h) * nb_per_head + w;
     dst->qs[lane] = static_cast<int8_t>(q);
-    if (lane == 0) dst->ds = __floats2half2_rn(d, 0.0f);
+    if (lane == 0) dst->ds = __floats2half2_rn(d, s);
 }
 
 // Multi-slot batched conv1d + SiLU (1 token per slot across B independent slots).

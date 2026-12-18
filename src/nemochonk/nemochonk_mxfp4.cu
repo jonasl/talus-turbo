@@ -93,8 +93,9 @@ __device__ __forceinline__ void warp_write_q8_1(float v, block_q8_1* dst, int la
     const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     int q = __float2int_rn(v * inv_d);
     q = max(-127, min(127, q));
+    const float s = d * warp_sum(static_cast<float>(q));
     dst->qs[lane] = static_cast<int8_t>(q);
-    if (lane == 0) dst->ds = __floats2half2_rn(d, 0.0f);
+    if (lane == 0) dst->ds = __floats2half2_rn(d, s);
 }
 
 struct Mxfp4Scratch {

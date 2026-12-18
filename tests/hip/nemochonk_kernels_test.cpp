@@ -277,6 +277,47 @@ static void test_q8_linear_and_embed(std::mt19937& rng, hipStream_t stream, void
         }
     }
 
+    // Verify on-the-fly GPU requantization Q8_0 -> Q4_0 / Q5_0 / Q6_0 + sudot4 (T=1, 4) + BF16 hipBLASLt (T=64)
+    {
+        struct QCase { const char* name; int qtype; size_t blk_bytes; float max_rel_err; };
+        QCase cases[] = {
+            {"Q4_0", TKN_QTYPE_Q4_0, 18, 0.08f},
+            {"Q5_0", TKN_QTYPE_Q5_0, 22, 0.04f},
+            {"Q6_0", TKN_QTYPE_Q6_0, 26, 0.02f},
+        };
+        for (auto qc : cases) {
+            DevVec<uint8_t> dWq(size_t(n_out) * nb * qc.blk_bytes);
+            CHECK_TKN(tkn_requant_q8_0(dW.ptr, dWq.ptr, qc.qtype, n_out, n_in, stream));
+            for (int T : {1, 4, 64}) {
+                std::vector<float> x(T * n_in), ref_f(T * n_out, 0.0f), got(T * n_out);
+                for (auto& v : x) v = fdist(rng);
+                for (int t = 0; t < T; ++t) {
+                    for (int r = 0; r < n_out; ++r) {
+                        double acc = 0.0;
+                        for (int i = 0; i < n_in; ++i) acc += double(W_f32[r * n_in + i]) * double(x[t * n_in + i]);
+                        ref_f[t * n_out + r] = float(acc);
+                    }
+                }
+                DevVec<float> dx(x.size()), dy(got.size());
+                DevVec<uint8_t> dxq(size_t(T) * nb * 36);
+                dx.upload(x);
+                CHECK_TKN(tkn_quantize_q8_1(dx.ptr, dxq.ptr, T, n_in, stream));
+                CHECK_TKN(tkn_linear_q8(qc.qtype, dWq.ptr, n_out, dxq.ptr, dy.ptr, n_in, n_out, T, stream));
+                CHECK_HIP(hipStreamSynchronize(stream));
+                dy.download(got);
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < got.size(); ++i) {
+                    double d = double(got[i]) - double(ref_f[i]);
+                    num += d * d;
+                    den += double(ref_f[i]) * double(ref_f[i]);
+                }
+                const float rel_rmse = float(std::sqrt(num / std::max(den, 1e-12)));
+                std::printf("[PASS] requant+linear %s (T=%-2d): rel_rmse=%.4f\n", qc.name, T, rel_rmse);
+                if (!std::isfinite(rel_rmse) || rel_rmse > qc.max_rel_err) std::exit(1);
+            }
+        }
+    }
+
     // Verify tkn_argmax_prob_rows
     {
         std::vector<float> lg = {-1.0f, 2.0f, 0.5f, 2.0f, -3.0f, 1.0f, 4.0f, 0.0f};
