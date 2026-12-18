@@ -56,6 +56,10 @@ __device__ __forceinline__ float warp_max(float v) {
 typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8 __attribute__((ext_vector_type(8)));
 
+__device__ __forceinline__ _Float16 hf_sat_f16(float v) {
+    return static_cast<_Float16>(isnan(v) ? v : fminf(fmaxf(v, -65504.0f), 65504.0f));
+}
+
 struct block_q8_1 {
     __half2 ds;
     int8_t qs[32];
@@ -1004,7 +1008,7 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
                 v = fmaf(-s_A[b0 + r][b0 + j], mcol[j], v);
             }
             mcol[r] = v;
-            s_Minv[b0 + r][b0 + col] = static_cast<_Float16>(v);
+            s_Minv[b0 + r][b0 + col] = hf_sat_f16(v);
         }
     }
     // Meanwhile scale s_k in-place: K_scaled[i][d] = beta[i] * exp(G[i/3]) * K[i][d]
@@ -1034,7 +1038,7 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, acc);
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk) {
-            s_q[2 * kk + hi][wv * 16 + l16] = static_cast<_Float16>(acc[kk]);
+            s_q[2 * kk + hi][wv * 16 + l16] = hf_sat_f16(acc[kk]);
         }
     }
     __syncthreads();
@@ -1051,7 +1055,7 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, acc);
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk) {
-            s_Minv[bi + 2 * kk + hi][bj + l16] = static_cast<_Float16>(-acc[kk]);
+            s_Minv[bi + 2 * kk + hi][bj + l16] = hf_sat_f16(-acc[kk]);
         }
     }
     __syncthreads();
@@ -1069,7 +1073,7 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk) {
             const int r = 2 * kk + hi;
-            s_q[r][32 + l16] = static_cast<_Float16>(static_cast<float>(s_q[r][32 + l16]) + acc[kk]);
+            s_q[r][32 + l16] = hf_sat_f16(static_cast<float>(s_q[r][32 + l16]) + acc[kk]);
         }
     }
     __syncthreads();
@@ -1082,7 +1086,7 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, acc);
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk) {
-            s_Minv[32 + 2 * kk + hi][l16] = static_cast<_Float16>(-acc[kk]);
+            s_Minv[32 + 2 * kk + hi][l16] = hf_sat_f16(-acc[kk]);
         }
     }
     __syncthreads();
@@ -1103,7 +1107,7 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
             }
 #pragma unroll
             for (int kk = 0; kk < 8; ++kk) {
-                s_q[2 * kk + hi][d_col] = static_cast<_Float16>(acc[kk]);
+                s_q[2 * kk + hi][d_col] = hf_sat_f16(acc[kk]);
             }
         }
         __syncthreads();
@@ -1124,8 +1128,8 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prep(
         const float* vs = v_mixed + (static_cast<size_t>(t0 + tc) * 3 * H + static_cast<size_t>(u) * H + h) * DV;
         const float b = s_beta[i];
         const float2 vv = reinterpret_cast<const float2*>(vs)[lane];
-        s_k[i][lane * 2 + 0] = static_cast<_Float16>(b * vv.x);
-        s_k[i][lane * 2 + 1] = static_cast<_Float16>(b * vv.y);
+        s_k[i][lane * 2 + 0] = hf_sat_f16(b * vv.x);
+        s_k[i][lane * 2 + 1] = hf_sat_f16(b * vv.y);
     }
     __syncthreads();
 
@@ -1221,7 +1225,7 @@ __global__ void __launch_bounds__(256) k_gdp_wy_scan(
 #pragma unroll
             for (int kk = 0; kk < 8; ++kk) {
                 const int j = wr * 16 + 2 * kk + hi;
-                s_S[j][d] = static_cast<_Float16>(s_reg[m][kk]);
+                s_S[j][d] = hf_sat_f16(s_reg[m][kk]);
             }
         }
         for (int idx = tid; idx < WY_L * (DK / 8); idx += 256) {
@@ -1262,7 +1266,7 @@ __global__ void __launch_bounds__(256) k_gdp_wy_scan(
             for (int kk = 0; kk < 8; ++kk) {
                 const int i = ib + 2 * kk + hi;
                 const float u_val = static_cast<float>(s_U[i][j]);
-                s_Dt[j][i] = static_cast<_Float16>(u_val - acc[kk]);
+                s_Dt[j][i] = hf_sat_f16(u_val - acc[kk]);
             }
         }
         // Waves 4..7 compute O_inter = Q_inter[16][128] @ S[64][128]^T (4 tiles -> 2 tiles/wave balanced!)

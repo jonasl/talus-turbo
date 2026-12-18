@@ -8214,6 +8214,12 @@ impl NemochonkEngine {
             unsafe { hip_sys::hipStreamSynchronize(self.stream) },
             "hipStreamSynchronize argmax",
         )?;
+        if toks.iter().any(|&t| t < 0) {
+            return Err(CoreError::KernelError {
+                code: -99,
+                message: "nonfinite logits".to_string(),
+            });
+        }
         Ok(toks)
     }
 
@@ -8503,6 +8509,12 @@ impl NemochonkEngine {
         }
         if !samp.has_penalties(hist) && samp.temp > 0.0 {
             let (ids, vals, maxes, sums) = self.gpu_topk128_rows(row, 1, 1.0 / samp.temp)?;
+            if !maxes[0].is_finite() || !sums[0].is_finite() || sums[0] <= 0.0 {
+                return Err(CoreError::KernelError {
+                    code: -99,
+                    message: "nonfinite logits".to_string(),
+                });
+            }
             let mut c_ids = Vec::with_capacity(128);
             let mut c_p = Vec::with_capacity(128);
             if Self::dist_from_topk128(&ids, &vals, maxes[0], sums[0], samp, &mut c_ids, &mut c_p) {
@@ -8510,6 +8522,12 @@ impl NemochonkEngine {
             }
         }
         let logits = self.host_logits_row(row)?;
+        if !logits.iter().any(|v| v.is_finite()) || logits.iter().any(|v| v.is_nan()) {
+            return Err(CoreError::KernelError {
+                code: -99,
+                message: "nonfinite logits".to_string(),
+            });
+        }
         Ok(sample_from_logits(logits, samp, hist, rng))
     }
 
@@ -8529,6 +8547,14 @@ impl NemochonkEngine {
         let wlen = nd + 1;
         if !samp.has_penalties(hist) && samp.temp > 0.0 {
             let (ids, vals, maxes, sums) = self.gpu_topk128_rows(row0, wlen, 1.0 / samp.temp)?;
+            if maxes.iter().any(|v| !v.is_finite())
+                || sums.iter().any(|v| !v.is_finite() || *v <= 0.0)
+            {
+                return Err(CoreError::KernelError {
+                    code: -99,
+                    message: "nonfinite logits".to_string(),
+                });
+            }
             // Pre-build all rows' sparse distributions; if any spills past top-128, fall back cleanly
             // BEFORE consuming any RNG draws so host fallback stays exact!
             let mut row_ids: Vec<Vec<i32>> = Vec::with_capacity(wlen);
@@ -8602,6 +8628,12 @@ impl NemochonkEngine {
         }
         let n_vocab = self.weights.hp.n_vocab as i32;
         let logits = self.host_logits_range(row0, wlen)?;
+        if logits.iter().any(|v| v.is_nan()) {
+            return Err(CoreError::KernelError {
+                code: -99,
+                message: "nonfinite logits".to_string(),
+            });
+        }
         let mut acc = 0usize;
         let b_tok = decide_sampled(logits, n_vocab, drafts, nd, samp, hist, rng, &mut acc, None);
         Ok((acc, b_tok))

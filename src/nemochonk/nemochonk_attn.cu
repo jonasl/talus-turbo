@@ -72,6 +72,14 @@ __device__ __forceinline__ uint32_t float_to_sortable(float f) {
 }
 
 // Append K and V (F32) into F16 caches at rows [pos0 .. pos0 + T - 1]
+__device__ __forceinline__ float hf_sat(float v) {
+    return isnan(v) ? v : fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
+__device__ __forceinline__ _Float16 hf_sat_f16(float v) {
+    return static_cast<_Float16>(hf_sat(v));
+}
+
 __global__ void k_kv_store_f16(const float* __restrict__ k, const float* __restrict__ v,
                                __half* __restrict__ k_cache, __half* __restrict__ v_cache,
                                int pos0, int T, int stride) {
@@ -81,8 +89,8 @@ __global__ void k_kv_store_f16(const float* __restrict__ k, const float* __restr
     const int t = idx / stride;
     const int i = idx - t * stride;
     const size_t dst_off = static_cast<size_t>(pos0 + t) * stride + i;
-    k_cache[dst_off] = __float2half(k[idx]);
-    v_cache[dst_off] = __float2half(v[idx]);
+    k_cache[dst_off] = __float2half(hf_sat(k[idx]));
+    v_cache[dst_off] = __float2half(hf_sat(v[idx]));
 }
 
 // LayerNorm(ik, ln_w, ln_b, eps) -> store as F16 into k_idx_cache[pos0 + t]
@@ -111,7 +119,7 @@ __global__ void k_idx_store_f16(const float* __restrict__ ik,
         float v = (x[i] - mean) * inv;
         if (ln_w) v *= ln_w[i];
         if (ln_b) v += ln_b[i];
-        dst[i] = __float2half(v);
+        dst[i] = __float2half(hf_sat(v));
     }
 }
 
@@ -542,8 +550,8 @@ __global__ void k_kv_store_f16_posd(const float* __restrict__ k, const float* __
     const int t = idx / stride;
     const int i = idx - t * stride;
     const size_t dst_off = static_cast<size_t>(pos0 + t) * stride + i;
-    k_cache[dst_off] = __float2half(k[idx]);
-    v_cache[dst_off] = __float2half(v[idx]);
+    k_cache[dst_off] = __float2half(hf_sat(k[idx]));
+    v_cache[dst_off] = __float2half(hf_sat(v[idx]));
 }
 
 __global__ void k_idx_store_f16_posd(const float* __restrict__ ik,
@@ -572,7 +580,7 @@ __global__ void k_idx_store_f16_posd(const float* __restrict__ ik,
         float v = (x[i] - mean) * inv;
         if (ln_w) v *= ln_w[i];
         if (ln_b) v += ln_b[i];
-        dst[i] = __float2half(v);
+        dst[i] = __float2half(hf_sat(v));
     }
 }
 
@@ -983,8 +991,8 @@ __global__ void __launch_bounds__(128) k_idx_scores_wmma(
             const int c2 = (idx % (D / 2)) * 2;
             if (r < tn) {
                 const float* qp = q_idx + (static_cast<size_t>(t0 + r) * 4 + h) * D + c2;
-                s_q[r][c2 + 0] = static_cast<_Float16>(qp[0]);
-                s_q[r][c2 + 1] = static_cast<_Float16>(qp[1]);
+                s_q[r][c2 + 0] = hf_sat_f16(qp[0]);
+                s_q[r][c2 + 1] = hf_sat_f16(qp[1]);
             } else {
                 s_q[r][c2 + 0] = static_cast<_Float16>(0.0f);
                 s_q[r][c2 + 1] = static_cast<_Float16>(0.0f);
@@ -1063,8 +1071,8 @@ __global__ void __launch_bounds__(128) k_mqa_attn_d256_wmma(
     for (int idx = tid; idx < 16 * (HD / 2); idx += 128) {
         const int h = idx / (HD / 2);
         const int d2 = (idx % (HD / 2)) * 2;
-        s_q[h][d2 + 0] = static_cast<_Float16>(q_tok[h * HD + d2 + 0] * scale);
-        s_q[h][d2 + 1] = static_cast<_Float16>(q_tok[h * HD + d2 + 1] * scale);
+        s_q[h][d2 + 0] = hf_sat_f16(q_tok[h * HD + d2 + 0] * scale);
+        s_q[h][d2 + 1] = hf_sat_f16(q_tok[h * HD + d2 + 1] * scale);
     }
     if (tid < 16) {
         s_m[tid] = -INFINITY;
@@ -1233,8 +1241,8 @@ __global__ void k_kv_store_f16_view(const float* __restrict__ k, const float* __
     const int t = idx / stride;
     const int i = idx - t * stride;
     const size_t dst_off = static_cast<size_t>(pos0 + t) * stride + i;
-    k_cache[dst_off] = __float2half(k[idx]);
-    v_cache[dst_off] = __float2half(v[idx]);
+    k_cache[dst_off] = __float2half(hf_sat(k[idx]));
+    v_cache[dst_off] = __float2half(hf_sat(v[idx]));
 }
 
 __global__ void k_idx_store_f16_view(const float* __restrict__ ik,
@@ -1264,7 +1272,7 @@ __global__ void k_idx_store_f16_view(const float* __restrict__ ik,
         float v = (x[i] - mean) * inv;
         if (ln_w) v *= ln_w[i];
         if (ln_b) v += ln_b[i];
-        dst[i] = __float2half(v);
+        dst[i] = __float2half(hf_sat(v));
     }
 }
 

@@ -2293,7 +2293,8 @@ fn scan_mistral_call(buf: &str) -> MistralScan {
     MistralScan::Invalid(val_start)
 }
 
-/// Parse `<name>[ARGS]{...}` (the body right after `[TOOL_CALLS]`) into a [`ToolCall`].
+/// Parse `<name>[ARGS]{...}` (or `<name>[CALL_ID]<id>[ARGS]{...}`, the body right after
+/// `[TOOL_CALLS]`) into a [`ToolCall`].
 fn parse_mistral_call(
     raw: &str,
     schemas: Option<&[JsonValue]>,
@@ -2301,7 +2302,15 @@ fn parse_mistral_call(
     allow_empty_args: bool,
 ) -> Option<ToolCall> {
     let sep = raw.find(MISTRAL_ARGS_SEP)?;
-    let name = raw[..sep].trim();
+    let head = raw[..sep].trim();
+    let (name, explicit_id) = match head.find("[CALL_ID]") {
+        Some(pos) => {
+            let n = head[..pos].trim();
+            let cid = head[pos + "[CALL_ID]".len()..].trim();
+            (n, (!cid.is_empty()).then(|| cid.to_string()))
+        }
+        None => (head, None),
+    };
     if !is_valid_tool_ident(name) {
         return None;
     }
@@ -2327,7 +2336,7 @@ fn parse_mistral_call(
         obj
     };
     Some(ToolCall {
-        id: format!("call_{}", next_hex_id(24)),
+        id: explicit_id.unwrap_or_else(|| format!("call_{}", next_hex_id(24))),
         name: name.to_string(),
         arguments,
     })

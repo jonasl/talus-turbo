@@ -126,6 +126,11 @@ struct block_q8_1 {
 };
 static_assert(sizeof(block_q8_1) == 36, "q8_1 size");
 
+// Saturate finite floats to FP16 range (preserving NaN) so massive activations never overflow to +-inf.
+__device__ __forceinline__ float hf_sat(float v) {
+    return isnan(v) ? v : fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
 // Write one 32-element block_q8_1 from a warp holding 1 element per lane (v).
 // Stores (d, s = d * sum(q)) in ds so Q4_0 / Q5_0 / Q6_0 offset dots are exact!
 __device__ __forceinline__ void warp_write_q8_1(float v, block_q8_1* dst, int lane) {
@@ -137,7 +142,7 @@ __device__ __forceinline__ void warp_write_q8_1(float v, block_q8_1* dst, int la
     const float s = d * warp_sum(static_cast<float>(q));
     dst->qs[lane] = static_cast<int8_t>(q);
     if (lane == 0) {
-        dst->ds = __floats2half2_rn(d, s);
+        dst->ds = __floats2half2_rn(hf_sat(d), hf_sat(s));
     }
 }
 
@@ -829,7 +834,7 @@ __global__ void k_argmax_rows(const float* __restrict__ x, int n, int ld, int32_
                 bi = oi;
             }
         }
-        if (lane == 0) out_idx[r] = bi;
+        if (lane == 0) out_idx[r] = isfinite(bv) ? bi : -1;
     }
 }
 

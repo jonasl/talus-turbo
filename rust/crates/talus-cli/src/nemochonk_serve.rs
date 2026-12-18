@@ -2260,34 +2260,53 @@ fn serve_batched(
                             }
                             Ok(true) => {
                                 let prompt_ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
-                                // Always snapshot at prefill completion (even if use_cache==false)
-                                // so a slot->solo pull-back handover reuses 100% of this slot's KV.
-                                if tail_len > 0 {
-                                    let _ = eng.save_gdp_snapshot(pick_s);
-                                }
                                 let greedy = !pf.needs_logits || pf.samp.is_greedy();
                                 let first_res = if pf.logit_bias.is_none() && pf.matcher.is_none() {
                                     eng.sample_row_gpu(0, &pf.samp, &pf.prompt_ids, &mut pf.rng)
                                         .map(Some)
                                 } else {
-                                    eng.host_logits().map(|l| {
-                                        pick_token_from_logits(
-                                            l,
-                                            &pf.samp,
-                                            greedy,
-                                            &pf.prompt_ids,
-                                            &mut pf.rng,
-                                            pf.logit_bias.as_deref(),
-                                            pf.matcher.as_ref(),
-                                            &mut scratch,
-                                        )
+                                    eng.host_logits().and_then(|l| {
+                                        if l.iter().any(|v| v.is_nan()) {
+                                            Err(talus_core_api::CoreError::KernelError {
+                                                code: -99,
+                                                message: "nonfinite logits".to_string(),
+                                            })
+                                        } else {
+                                            Ok(pick_token_from_logits(
+                                                l,
+                                                &pf.samp,
+                                                greedy,
+                                                &pf.prompt_ids,
+                                                &mut pf.rng,
+                                                pf.logit_bias.as_deref(),
+                                                pf.matcher.as_ref(),
+                                                &mut scratch,
+                                            ))
+                                        }
                                     })
                                 };
                                 match first_res {
                                     Err(e) => {
-                                        emit!(out, "BPERR {pick_s} sample failed: {e}");
+                                        let msg = e.to_string();
+                                        if msg.contains("nonfinite") {
+                                            eprintln!(
+                                                "talus-nemochonk: slot {pick_s} nonfinite logits after prefill; flushing poisoned state"
+                                            );
+                                            let _ = eng.reset_session(pick_s);
+                                            emit!(
+                                                out,
+                                                "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 nonfinite {}",
+                                                pf.reuse
+                                            );
+                                            emit!(out, "BPADMIT {pick_s} 0");
+                                        } else {
+                                            emit!(out, "BPERR {pick_s} sample failed: {msg}");
+                                        }
                                     }
                                     Ok(None) => {
+                                        if tail_len > 0 {
+                                            let _ = eng.save_gdp_snapshot(pick_s);
+                                        }
                                         emit!(
                                             out,
                                             "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 stop {}",
@@ -2296,6 +2315,11 @@ fn serve_batched(
                                         emit!(out, "BPADMIT {pick_s} 0");
                                     }
                                     Ok(Some(first_tok)) => {
+                                        // Only snapshot AFTER finite logits are confirmed so poisoned
+                                        // NaN states are never cached into future turns.
+                                        if tail_len > 0 {
+                                            let _ = eng.save_gdp_snapshot(pick_s);
+                                        }
                                         if pf.max_new == 0 {
                                             emit!(
                                                 out,
@@ -2618,7 +2642,11 @@ fn serve_batched(
                                 match &outcomes[bi] {
                                     Err(e) => {
                                         eprintln!("talus-nemochonk: slot {s} mtp error: {e}");
-                                        finished = Some("error");
+                                        finished = Some(if e.contains("nonfinite") {
+                                            "nonfinite"
+                                        } else {
+                                            "error"
+                                        });
                                     }
                                     Ok((n_acc, bonus)) => {
                                         let (n_acc, bonus) = (*n_acc, *bonus);
@@ -2663,12 +2691,15 @@ fn serve_batched(
                                 }
                                 emitted_now = rt.emitted;
                                 dec_ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                save_snap = rt.use_cache && finished.is_some_and(|f| f != "error");
+                                save_snap = rt.use_cache
+                                    && finished.is_some_and(|f| f != "error" && f != "nonfinite");
                                 acc_tot = rt.accepted;
                                 off_tot = rt.offered;
                             }
                             if let Some(fin) = finished {
-                                if save_snap {
+                                if fin == "nonfinite" {
+                                    let _ = eng.reset_session(s);
+                                } else if save_snap {
                                     let _ = eng.save_gdp_snapshot(s);
                                 }
                                 slots[s] = None;
@@ -2773,7 +2804,11 @@ fn serve_batched(
                             match &next_toks[bi] {
                                 Err(e) => {
                                     eprintln!("talus-nemochonk: slot {s} sample error: {e}");
-                                    finished = Some("error");
+                                    finished = Some(if e.contains("nonfinite") {
+                                        "nonfinite"
+                                    } else {
+                                        "error"
+                                    });
                                 }
                                 Ok(None) => {
                                     finished = Some("stop");
@@ -2802,12 +2837,15 @@ fn serve_batched(
                             }
                             emitted_now = rt.emitted;
                             dec_ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                            save_snap = rt.use_cache && finished.is_some_and(|f| f != "error");
+                            save_snap = rt.use_cache
+                                && finished.is_some_and(|f| f != "error" && f != "nonfinite");
                             acc_tot = rt.accepted;
                             off_tot = rt.offered;
                         }
                         if let Some(fin) = finished {
-                            if save_snap {
+                            if fin == "nonfinite" {
+                                let _ = eng.reset_session(s);
+                            } else if save_snap {
                                 let _ = eng.save_gdp_snapshot(s);
                             }
                             slots[s] = None;
