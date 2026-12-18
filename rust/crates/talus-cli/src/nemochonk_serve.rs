@@ -52,6 +52,7 @@ struct NemochonkCli {
     mtp_draft_vocab_en: bool,
     spec_min_p: f32,
     trunk_quant: TrunkQuant,
+    npu_dir: Option<PathBuf>,
     no_warmup: bool,
     batch_mtp: bool,
     vision: bool,
@@ -79,6 +80,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut mtp_draft_vocab_en: bool = true;
     let mut spec_min_p: f32 = 0.45;
     let mut trunk_quant = TrunkQuant::Off;
+    let mut npu_dir: Option<PathBuf> = None;
     let mut no_warmup = false;
     let mut batch_mtp = false;
     let mut no_mtp = false;
@@ -214,6 +216,12 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                     format!("talus-nemochonk: invalid {a} {v:?} (expected off|ffn|balanced|fast)")
                 })?;
             }
+            "--npu" => {
+                npu_dir = Some(discover_npu_dir());
+            }
+            "--npu-dir" => {
+                npu_dir = Some(PathBuf::from(next(&mut i, a)?));
+            }
             "--batch-mtp" => {
                 batch_mtp = true;
             }
@@ -309,6 +317,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         mtp_draft_vocab_en,
         spec_min_p,
         trunk_quant,
+        npu_dir,
         no_warmup,
         batch_mtp,
         vision,
@@ -321,6 +330,28 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         eos_ids,
         reasoning_effort,
     })
+}
+
+fn discover_npu_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("TALUS_NPU_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            let cand = root.join("tools").join("npu");
+            if cand.join("talus_npu_nemochonk_aie2p.xclbin").is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from("tools/npu")
 }
 
 fn samp_from_cmd(cmd: &GenCommand) -> SampCfg {
@@ -1937,6 +1968,16 @@ fn run_oneshot(
         dec_ms,
         dec_tps,
     );
+    if let Some(st) = eng.npu_stats() {
+        eprintln!(
+            "talus-nemochonk-npu: submits={} slices={} waits={} host_wait={:.1} ms npu_wait={:.1} ms",
+            st.submits,
+            st.slices_run,
+            st.waits,
+            st.host_wait_us_total / 1000.0,
+            st.npu_wait_us_total / 1000.0,
+        );
+    }
     0
 }
 
@@ -1967,6 +2008,7 @@ pub fn run(argv: &[String]) -> i32 {
         mtp_draft_vocab_en: cfg.mtp_draft_vocab_en,
         spec_min_p: cfg.spec_min_p,
         trunk_quant: cfg.trunk_quant,
+        npu_dir: cfg.npu_dir.clone(),
         kernels_lib: None,
     };
     let mut eng = match NemochonkEngine::load(Path::new(&cfg.model), &opt) {

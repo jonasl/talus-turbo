@@ -10,7 +10,18 @@ use std::ptr;
 pub use hip_sys::{hipError_t, hipStream_t, hipSuccess};
 use talus_core_api::{CoreError, Result};
 
-pub const TKN_ABI_VERSION: c_int = 8;
+pub const TKN_ABI_VERSION: c_int = 9;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TknNpuStats {
+    pub submits: u64,
+    pub waits: u64,
+    pub slices_run: u64,
+    pub encode_us_total: f64,
+    pub npu_wait_us_total: f64,
+    pub host_wait_us_total: f64,
+}
 pub const TKN_QTYPE_Q4_0: u32 = 2;
 pub const TKN_QTYPE_Q5_0: u32 = 6;
 pub const TKN_QTYPE_Q8_0: u32 = 8;
@@ -543,6 +554,79 @@ pub struct Tkn {
         *mut c_char,
         usize,
     ) -> c_int,
+    pub npu_create:
+        unsafe extern "C" fn(*const c_char, *mut *mut c_void, *mut c_char, usize) -> c_int,
+    pub npu_destroy: unsafe extern "C" fn(*mut c_void),
+    pub npu_healthy: unsafe extern "C" fn(*const c_void) -> c_int,
+    pub npu_has_shape: unsafe extern "C" fn(*const c_void, c_int, c_int, c_int) -> c_int,
+    pub npu_get_stats: unsafe extern "C" fn(*const c_void, *mut TknNpuStats),
+    pub npu_encode_weight_slices: unsafe extern "C" fn(
+        *mut c_void,
+        c_int,
+        *const c_void,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        *mut i32,
+        c_int,
+        *mut c_int,
+        S,
+    ) -> c_int,
+    pub npu_alloc_a: unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut i32) -> c_int,
+    pub npu_alloc_c: unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut i32) -> c_int,
+    pub npu_submit_f32: unsafe extern "C" fn(
+        *mut c_void,
+        *const f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        i32,
+        *const i32,
+        *const i32,
+        c_int,
+        S,
+    ) -> c_int,
+    pub npu_submit_reuse_a: unsafe extern "C" fn(
+        *mut c_void,
+        c_int,
+        c_int,
+        c_int,
+        i32,
+        *const i32,
+        *const i32,
+        c_int,
+        S,
+    ) -> c_int,
+    pub npu_wait: unsafe extern "C" fn(*mut c_void, S) -> c_int,
+    pub npu_decode_slices_f32: unsafe extern "C" fn(
+        *mut c_void,
+        *const i32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        *mut f32,
+        c_int,
+        S,
+    ) -> c_int,
+    pub npu_chain_relu2_submit: unsafe extern "C" fn(
+        *mut c_void,
+        *const i32,
+        c_int,
+        f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        i32,
+        *const i32,
+        *const i32,
+        c_int,
+        S,
+    ) -> c_int,
 }
 
 unsafe impl Send for Tkn {}
@@ -667,6 +751,19 @@ impl Tkn {
                 vision_geom: load_sym(h, "tkn_vision_geom")?,
                 vision_predict_rows: load_sym(h, "tkn_vision_predict_rows")?,
                 vision_encode: load_sym(h, "tkn_vision_encode")?,
+                npu_create: load_sym(h, "tkn_npu_create")?,
+                npu_destroy: load_sym(h, "tkn_npu_destroy")?,
+                npu_healthy: load_sym(h, "tkn_npu_healthy")?,
+                npu_has_shape: load_sym(h, "tkn_npu_has_shape")?,
+                npu_get_stats: load_sym(h, "tkn_npu_get_stats")?,
+                npu_encode_weight_slices: load_sym(h, "tkn_npu_encode_weight_slices")?,
+                npu_alloc_a: load_sym(h, "tkn_npu_alloc_a")?,
+                npu_alloc_c: load_sym(h, "tkn_npu_alloc_c")?,
+                npu_submit_f32: load_sym(h, "tkn_npu_submit_f32")?,
+                npu_submit_reuse_a: load_sym(h, "tkn_npu_submit_reuse_a")?,
+                npu_wait: load_sym(h, "tkn_npu_wait")?,
+                npu_decode_slices_f32: load_sym(h, "tkn_npu_decode_slices_f32")?,
+                npu_chain_relu2_submit: load_sym(h, "tkn_npu_chain_relu2_submit")?,
             };
             let v = unsafe { (tkn.abi_version)() };
             if v != TKN_ABI_VERSION {
