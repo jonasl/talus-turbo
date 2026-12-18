@@ -139,6 +139,8 @@ impl TemplateKwargs {
                 "xhigh" | "max" | "maximum" => "max".to_string(),
                 _ => "high".to_string(),
             });
+        } else if out.enable_thinking == Some(false) {
+            out.reasoning_effort = Some("low".to_string());
         }
         out
     }

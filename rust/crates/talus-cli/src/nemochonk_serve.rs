@@ -26,7 +26,7 @@ use talus_sched::{
     CancelToken, DoneStats, GenCommand,
 };
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
-use talus_spec::service::{DraftPolicy, SuffixDrafter};
+use talus_spec::service::SuffixDrafter;
 use talus_spec::{copy_cfg_from_env, copy_enabled, CopyMatch, CopyProposer};
 use talus_text::json_grammar::Matcher;
 
@@ -673,53 +673,339 @@ fn encode_vision_frame_rows(
     Ok((all_rows, prep_ms, tower_ms))
 }
 
-/// Proposes zero-cost drafts using `CopyProposer` (long spans up to `max_copy`) or `SuffixDrafter`
-/// gated by `DraftPolicy`, returning `Some((drafts, copy_match, suf_match_len))` if lookup wins.
+/// Online-calibrated speculative draft policy tuned for NemoChonk's 512-expert verify curve
+/// (where zero-cost lookup bypass skips 3 sequential MoE MTP passes, and chaining after MTP pays
+/// only incremental verify row cost).
+#[derive(Debug, Clone)]
+struct NemochonkSpecPolicy {
+    mtp_tps: f64,
+    mtp_ms: f64,
+    mtp_toks: f64,
+    verify_ms: [f64; MAX_VERIFY_ROWS + 1],
+    ok: [f64; 4],
+    bad: [f64; 4],
+    cok: [f64; 4],
+    cbad: [f64; 4],
+}
+
+impl NemochonkSpecPolicy {
+    const PRIOR_Q: [f64; 4] = [0.76, 0.89, 0.95, 0.97];
+    const PRIOR_CQ: [f64; 4] = [0.65, 0.82, 0.92, 0.96];
+    const PRIOR_N: f64 = 4.0;
+    const DECAY: f64 = 0.97;
+
+    fn new() -> Self {
+        let mut verify_ms = [0.0f64; MAX_VERIFY_ROWS + 1];
+        for (w, slot) in verify_ms.iter_mut().enumerate().skip(1) {
+            // Empirical gfx1151 verify latency without MTP (~34 ms @ W=1, ~2.2 ms/extra row)
+            *slot = 34.0 + 2.2 * (w - 1) as f64;
+        }
+        Self {
+            mtp_tps: 2.3 / 60.0,
+            mtp_ms: 60.0,
+            mtp_toks: 2.3,
+            verify_ms,
+            ok: [0.0; 4],
+            bad: [0.0; 4],
+            cok: [0.0; 4],
+            cbad: [0.0; 4],
+        }
+    }
+
+    #[inline]
+    fn bucket(match_len: i32) -> usize {
+        if match_len < 6 {
+            0
+        } else if match_len < 12 {
+            1
+        } else if match_len < 24 {
+            2
+        } else {
+            3
+        }
+    }
+
+    #[inline]
+    fn lookup_q(&self, match_len: i32) -> f64 {
+        let b = Self::bucket(match_len);
+        (self.ok[b] + Self::PRIOR_N * Self::PRIOR_Q[b])
+            / (self.ok[b] + self.bad[b] + Self::PRIOR_N)
+    }
+
+    #[inline]
+    fn chain_q(&self, match_len: i32) -> f64 {
+        let b = Self::bucket(match_len);
+        (self.cok[b] + Self::PRIOR_N * Self::PRIOR_CQ[b])
+            / (self.cok[b] + self.cbad[b] + Self::PRIOR_N)
+    }
+
+    fn choose_suffix(&self, k_avail: usize, match_len: i32, sampled: bool) -> usize {
+        let min_m = if sampled { 8 } else { 4 };
+        if k_avail < 2 || match_len < min_m {
+            return 0;
+        }
+        let max_k = k_avail.min(MAX_VERIFY_ROWS - 1);
+        let q = self.lookup_q(match_len).clamp(0.0, 0.995);
+        let mut e = 1.0;
+        let mut qi = 1.0;
+        let mut best_tps = self.mtp_tps * 1.03;
+        let mut best_k = 0usize;
+        for k in 1..=max_k {
+            qi *= q;
+            e += qi;
+            if k >= 2 {
+                let tps = e / self.verify_ms[k + 1].max(1.0);
+                if tps > best_tps {
+                    best_tps = tps;
+                    best_k = k;
+                }
+            }
+        }
+        best_k
+    }
+
+    fn choose_chain(&self, w_mtp: usize, k_avail: usize, match_len: i32, sampled: bool) -> usize {
+        let min_m = if sampled { 6 } else { 4 };
+        let max_k = k_avail.min(MAX_VERIFY_ROWS.saturating_sub(w_mtp));
+        if max_k == 0 || match_len < min_m || w_mtp >= MAX_VERIFY_ROWS {
+            return 0;
+        }
+        let p_reach = if sampled { 0.45 } else { 0.72 };
+        let q = self.chain_q(match_len).clamp(0.0, 0.995);
+        let base_ms = self.mtp_ms.max(10.0);
+        let base_tps = self.mtp_toks / base_ms;
+        let mut best_tps = base_tps * 1.02;
+        let mut best_k = 0usize;
+        let mut gain = 0.0;
+        let mut qi = 1.0;
+        for k in 1..=max_k {
+            qi *= q;
+            gain += qi;
+            let extra_ms = (self.verify_ms[w_mtp + k] - self.verify_ms[w_mtp]).max(0.5);
+            let tps = (self.mtp_toks + p_reach * gain) / (base_ms + extra_ms);
+            if tps > best_tps {
+                best_tps = tps;
+                best_k = k;
+            }
+        }
+        best_k
+    }
+
+    fn observe_mtp(&mut self, accepted: usize, round_ms: f64) {
+        let toks = (accepted + 1) as f64;
+        let ms = round_ms.clamp(5.0, 2000.0);
+        self.mtp_toks = 0.92 * self.mtp_toks + 0.08 * toks;
+        self.mtp_ms = 0.92 * self.mtp_ms + 0.08 * ms;
+        self.mtp_tps = self.mtp_toks / self.mtp_ms.max(1.0);
+    }
+
+    fn observe_lookup(&mut self, w: usize, proposed: usize, accepted: usize, match_len: i32, round_ms: f64) {
+        if (1..=MAX_VERIFY_ROWS).contains(&w) {
+            let ms = round_ms.clamp(5.0, 2000.0);
+            self.verify_ms[w] = 0.85 * self.verify_ms[w] + 0.15 * ms;
+        }
+        if match_len > 0 && proposed > 0 {
+            let b = Self::bucket(match_len);
+            self.ok[b] = Self::DECAY * self.ok[b] + accepted as f64;
+            self.bad[b] = Self::DECAY * self.bad[b] + if accepted < proposed { 1.0 } else { 0.0 };
+        }
+    }
+
+    fn observe_chain(&mut self, proposed: usize, accepted: usize, match_len: i32) {
+        if match_len > 0 && proposed > 0 {
+            let b = Self::bucket(match_len);
+            self.cok[b] = Self::DECAY * self.cok[b] + accepted as f64;
+            self.cbad[b] = Self::DECAY * self.cbad[b] + if accepted < proposed { 1.0 } else { 0.0 };
+        }
+    }
+}
+
+/// Metadata tracking how a round's drafts were produced so observations update the right proposer.
+#[derive(Debug, Clone, Copy)]
+enum DraftOrigin {
+    MtpOnly,
+    CopyBypass(CopyMatch),
+    SuffixBypass { match_len: i32 },
+    MtpChainCopy { mtp_len: usize, m: CopyMatch, chain_len: usize },
+    MtpChainSuffix { mtp_len: usize, match_len: i32, chain_len: usize },
+}
+
+/// Proposes zero-cost drafts using `CopyProposer` (long spans up to `MAX_VERIFY_ROWS - 1 = 15`)
+/// or `SuffixDrafter` (`min_match = 3`, `max_match = 64`) gated by `NemochonkSpecPolicy`.
 fn propose_zero_cost_drafts(
     copy: Option<&CopyProposer>,
     suffix: &mut SuffixDrafter,
-    policy: &DraftPolicy,
-    mtp_depth: usize,
+    policy: &NemochonkSpecPolicy,
     max_room: usize,
     sampled: bool,
     eos_ids: &[i32],
-) -> Option<(Vec<i32>, Option<CopyMatch>, i32)> {
+) -> Option<(Vec<i32>, DraftOrigin)> {
     if max_room < 2 {
         return None;
     }
-    // 1. Long-span CopyProposer (up to MAX_VERIFY_ROWS - 1 = 15 tokens!)
+    let cap = (MAX_VERIFY_ROWS - 1).min(max_room);
+    // 1. Long-span CopyProposer (up to 15 draft tokens; require_resume on sampled requests).
     if let Some(cp) = copy {
-        let cap = (MAX_VERIFY_ROWS - 1).min(max_room);
         let mut cbuf = Vec::with_capacity(cap);
         if let Some(m) = cp.propose(
             &[],
             cap,
             sampled,
-            false,
+            sampled,
             |t| eos_ids.contains(&t),
             &mut cbuf,
         ) {
-            let best_k = cp.choose_len(&m, cbuf.len(), 0.08, 0.05);
+            let best_k = cp.choose_len(&m, cbuf.len(), 0.07, 0.03);
             if best_k >= 2 {
                 cbuf.truncate(best_k);
-                return Some((cbuf, Some(m), 0));
+                return Some((cbuf, DraftOrigin::CopyBypass(m)));
             }
         }
     }
-    // 2. Short n-gram SuffixDrafter gated by DraftPolicy
-    let s_lim = 7.min(max_room);
-    let mut sbuf = [0i32; 7];
-    let n_suf = suffix.propose(s_lim as i32, &mut sbuf) as usize;
+    // 2. SuffixDrafter using REAL `suffix.last_match()` and calibrated NemoChonk verify costs.
+    let mut sbuf = [0i32; MAX_VERIFY_ROWS];
+    let n_suf = suffix.propose(cap as i32, &mut sbuf[..cap]) as usize;
+    let mlen = suffix.last_match();
     if n_suf >= 2 {
-        let pick = policy.choose((mtp_depth + 1) as i32, n_suf as i32, n_suf as i32);
-        if pick.lookup && pick.t >= 2 {
-            let k = ((pick.t - 1) as usize).min(n_suf);
-            if k >= 2 {
-                return Some((sbuf[..k].to_vec(), None, n_suf as i32));
+        let best_k = policy.choose_suffix(n_suf, mlen, sampled);
+        if best_k >= 2 {
+            // Stop at EOS if present in suffix continuation
+            let mut take = best_k;
+            for (i, &t) in sbuf[..best_k].iter().enumerate() {
+                if eos_ids.contains(&t) {
+                    take = i + 1;
+                    break;
+                }
+            }
+            if take >= 2 {
+                return Some((sbuf[..take].to_vec(), DraftOrigin::SuffixBypass { match_len: mlen }));
             }
         }
     }
     None
+}
+
+/// Attempts to extend an MTP draft vector with a zero-cost `CopyProposer` or `SuffixDrafter` chain
+/// up to `cap_total` total drafts (`<= MAX_VERIFY_ROWS - 1`).
+fn try_chain_after_mtp(
+    drafts: &mut Vec<i32>,
+    copy: Option<&CopyProposer>,
+    suffix: &mut SuffixDrafter,
+    policy: &NemochonkSpecPolicy,
+    cap_total: usize,
+    sampled: bool,
+    eos_ids: &[i32],
+) -> DraftOrigin {
+    let mtp_len = drafts.len();
+    let cap_rem = cap_total.min(MAX_VERIFY_ROWS - 1).saturating_sub(mtp_len);
+    if cap_rem == 0 || mtp_len == 0 || drafts.iter().any(|t| eos_ids.contains(t)) {
+        return DraftOrigin::MtpOnly;
+    }
+    // 1. Try CopyProposer chain first (establishes resume anchor after a short edit!)
+    if let Some(cp) = copy {
+        let mut cbuf = Vec::with_capacity(cap_rem);
+        if let Some(m) = cp.propose(
+            drafts,
+            cap_rem,
+            sampled,
+            false,
+            |t| eos_ids.contains(&t),
+            &mut cbuf,
+        ) {
+            let best_k = cp.choose_len(&m, cbuf.len(), 0.06, 0.03);
+            if best_k > 0 {
+                drafts.extend_from_slice(&cbuf[..best_k]);
+                return DraftOrigin::MtpChainCopy {
+                    mtp_len,
+                    m,
+                    chain_len: best_k,
+                };
+            }
+        }
+    }
+    // 2. Try SuffixDrafter chain (`min_match = 4` greedy / `6` sampled)
+    let mut cbuf = [0i32; MAX_VERIFY_ROWS];
+    let min_m = if sampled { 6 } else { 4 };
+    let (cn, mlen) = suffix.propose_chain(
+        drafts,
+        mtp_len as i32,
+        cap_rem as i32,
+        min_m,
+        &mut cbuf[..cap_rem],
+    );
+    if cn > 0 {
+        let best_k = policy.choose_chain(1 + mtp_len, cn as usize, mlen, sampled);
+        if best_k > 0 {
+            let mut take = best_k;
+            for (i, &t) in cbuf[..best_k].iter().enumerate() {
+                if eos_ids.contains(&t) {
+                    take = i + 1;
+                    break;
+                }
+            }
+            if take > 0 {
+                drafts.extend_from_slice(&cbuf[..take]);
+                return DraftOrigin::MtpChainSuffix {
+                    mtp_len,
+                    match_len: mlen,
+                    chain_len: take,
+                };
+            }
+        }
+    }
+    DraftOrigin::MtpOnly
+}
+
+fn observe_draft_origin(
+    origin: DraftOrigin,
+    copy: &mut Option<CopyProposer>,
+    policy: &mut NemochonkSpecPolicy,
+    draft_len: usize,
+    n_acc: usize,
+    round_ms: f64,
+) {
+    match origin {
+        DraftOrigin::MtpOnly => {
+            policy.observe_mtp(n_acc, round_ms);
+        }
+        DraftOrigin::CopyBypass(cm) => {
+            policy.observe_lookup(1 + draft_len, 0, 0, 0, round_ms);
+            if let Some(ref mut cp) = copy {
+                cp.observe(&cm, draft_len, n_acc, false);
+            }
+        }
+        DraftOrigin::SuffixBypass { match_len } => {
+            policy.observe_lookup(1 + draft_len, draft_len, n_acc, match_len, round_ms);
+        }
+        DraftOrigin::MtpChainCopy {
+            mtp_len,
+            m,
+            chain_len,
+        } => {
+            if n_acc >= mtp_len {
+                if let Some(ref mut cp) = copy {
+                    cp.observe(&m, chain_len, n_acc - mtp_len, true);
+                }
+            }
+        }
+        DraftOrigin::MtpChainSuffix {
+            mtp_len,
+            match_len,
+            chain_len,
+        } => {
+            if n_acc >= mtp_len {
+                policy.observe_chain(chain_len, n_acc - mtp_len, match_len);
+            }
+        }
+    }
+}
+
+fn batch_mtp_max_b_from_env() -> usize {
+    std::env::var("TALUS_BATCH_MTP_MAX_B")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(2)
+        .max(1)
 }
 
 fn parse_img_key_list(img_keys: Option<&str>) -> Vec<String> {
@@ -958,13 +1244,18 @@ fn run_solo_gen(
         }
     };
 
+    // Pre-grow KV capacity for the upcoming decode pass so KV never reallocates mid-generation.
+    let pre_need = (eng.session_pos(session) + max_new.min(4096) + 16).min(max_ctx);
+    let _ = eng.ensure_kv_capacity(session, pre_need);
+
     // Constrained decoding (`json_schema`) and `logit_bias` decode one token per step without drafting
     // so the grammar/bias masks govern every target distribution cleanly.
     let use_mtp = eng.has_mtp() && mtp_depth > 0 && matcher.is_none() && logit_bias.is_none();
 
     if use_mtp {
-        // Hybrid CopyProposer (up to 15 tok) + SuffixDrafter + DraftPolicy + graphed 1-layer MTP.
-        let mut suffix = SuffixDrafter::new(5, 32, 32768);
+        // Hybrid CopyProposer (up to 15 tok) + SuffixDrafter (min_match=3, max_match=64) +
+        // online-calibrated NemochonkSpecPolicy + MTP-with-chaining.
+        let mut suffix = SuffixDrafter::new(3, 64, 65536);
         suffix.append_slice(ids);
         let mut copy = copy_enabled().then(|| {
             let mut c = CopyProposer::new(copy_cfg_from_env());
@@ -972,7 +1263,7 @@ fn run_solo_gen(
             c.begin_request();
             c
         });
-        let mut policy = DraftPolicy::new(8, 0.05);
+        let mut policy = NemochonkSpecPolicy::new();
 
         // Emit the first (prefill-sampled) token; it becomes the seed for round 0.
         write_token_line(out, nx)?;
@@ -1033,20 +1324,31 @@ fn run_solo_gen(
                 }
 
                 let t_round = Instant::now();
-                let (drafts, mtp_pos0_ready, copy_match, suf_mlen) = if let Some((dr, cm, ml)) =
+                let (drafts, mtp_pos0_ready, draft_origin) = if let Some((dr, orig)) =
                     propose_zero_cost_drafts(
                         copy.as_ref(),
                         &mut suffix,
                         &policy,
-                        d,
                         d_max_room,
                         !greedy,
                         eos_ids,
                     ) {
-                    (dr, false, cm, ml)
+                    (dr, false, orig)
                 } else {
                     match eng.mtp_draft_batch(&[session], &[seed], d) {
-                        Ok(mut v) => (v.remove(0), true, None, 0),
+                        Ok(mut v) => {
+                            let mut dr = v.remove(0);
+                            let orig = try_chain_after_mtp(
+                                &mut dr,
+                                copy.as_ref(),
+                                &mut suffix,
+                                &policy,
+                                d_max_room,
+                                !greedy,
+                                eos_ids,
+                            );
+                            (dr, true, orig)
+                        }
                         Err(e) => {
                             if let Some(prev) = prev_spec_min_p {
                                 eng.set_spec_min_p(prev);
@@ -1101,19 +1403,14 @@ fn run_solo_gen(
                 };
 
                 let round_ms = t_round.elapsed().as_secs_f64() * 1000.0;
-                if let Some(ref cm) = copy_match {
-                    if let Some(ref mut cp) = copy {
-                        cp.observe(cm, drafts.len(), n_acc, false);
-                    }
-                } else {
-                    policy.observe(
-                        !mtp_pos0_ready,
-                        window.len() as i32,
-                        n_acc as i32,
-                        suf_mlen,
-                        round_ms,
-                    );
-                }
+                observe_draft_origin(
+                    draft_origin,
+                    &mut copy,
+                    &mut policy,
+                    drafts.len(),
+                    n_acc,
+                    round_ms,
+                );
 
                 offered_total += drafts.len() as i64;
                 accepted_total += n_acc as i64;
@@ -1387,7 +1684,7 @@ struct BatchSlot {
     hist: Vec<i32>,
     suffix: SuffixDrafter,
     copy: Option<CopyProposer>,
-    policy: DraftPolicy,
+    policy: NemochonkSpecPolicy,
     last_tok: i32,
     samp: SampCfg,
     needs_logits: bool,
@@ -1444,6 +1741,7 @@ fn serve_batched(
     let boot_mf = probe_mem_figures();
     let mut grammar_ctx: Option<GrammarCtx> = None;
     let mut scratch: Vec<f32> = Vec::new();
+    let batch_mtp_max_b = batch_mtp_max_b_from_env();
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -1522,13 +1820,33 @@ fn serve_batched(
                     let pf_actives: Vec<usize> =
                         (0..n_slots).filter(|&s| prefills[s].is_some()).collect();
 
-                    // Interleave BPREFILL chunks with active decode steps according to `decode_share`!
-                    let run_prefill_now = !pf_actives.is_empty()
-                        && (actives.is_empty() || (decode_share < 0.99 && decode_debt_ms <= 0.0));
+                    // Priority 1: immediately admit zero-tail (fully cached) or tiny-tail (<= 32 tok)
+                    // BPREFILL slots without paying `decode_debt_ms` stagger between them.
+                    let fast_pf_slot = pf_actives.iter().copied().find(|&s| {
+                        prefills[s].as_ref().is_some_and(|pf| {
+                            let rem = pf
+                                .prompt_ids
+                                .len()
+                                .saturating_sub(pf.reuse)
+                                .saturating_sub(pf.tail_off);
+                            rem <= 32
+                        })
+                    });
+
+                    // Interleave larger BPREFILL chunks with active decode steps according to `decode_share`.
+                    let run_prefill_now = fast_pf_slot.is_some()
+                        || (!pf_actives.is_empty()
+                            && (actives.is_empty()
+                                || (decode_share < 0.99 && decode_debt_ms <= 0.0)));
 
                     if run_prefill_now {
-                        let pick_s = pf_actives[pf_rr % pf_actives.len()];
-                        pf_rr = pf_rr.wrapping_add(1);
+                        let (pick_s, is_fast_admit) = if let Some(s) = fast_pf_slot {
+                            (s, true)
+                        } else {
+                            let s = pf_actives[pf_rr % pf_actives.len()];
+                            pf_rr = pf_rr.wrapping_add(1);
+                            (s, false)
+                        };
                         let mut pf = prefills[pick_s].take().unwrap();
                         let t_chunk = Instant::now();
                         let plen = pf.prompt_ids.len();
@@ -1592,7 +1910,7 @@ fn serve_batched(
                         };
 
                         let chunk_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
-                        if !actives.is_empty() && decode_share > 0.0 {
+                        if !is_fast_admit && !actives.is_empty() && decode_share > 0.0 {
                             let ratio = (decode_share / (1.0 - decode_share).max(0.01)).min(10.0);
                             decode_debt_ms = (chunk_ms * ratio).max(1.0);
                         }
@@ -1676,7 +1994,12 @@ fn serve_batched(
                                                     pf.reuse
                                                 );
                                                 emit!(out, "BPADMIT {pick_s} 1");
-                                                let mut suffix = SuffixDrafter::new(5, 32, 32768);
+                                                let pre_need = (eng.session_pos(pick_s)
+                                                    + pf.max_new.min(4096)
+                                                    + 16)
+                                                .min(slot_cap);
+                                                let _ = eng.ensure_kv_capacity(pick_s, pre_need);
+                                                let mut suffix = SuffixDrafter::new(3, 64, 65536);
                                                 suffix.append_slice(&hist);
                                                 let copy = copy_enabled().then(|| {
                                                     let mut c =
@@ -1690,7 +2013,7 @@ fn serve_batched(
                                                     hist,
                                                     suffix,
                                                     copy,
-                                                    policy: DraftPolicy::new(8, 0.05),
+                                                    policy: NemochonkSpecPolicy::new(),
                                                     last_tok: first_tok,
                                                     samp: pf.samp,
                                                     needs_logits: pf.needs_logits,
@@ -1731,7 +2054,7 @@ fn serve_batched(
                     let d_batch = if eng.has_mtp()
                         && mtp_depth > 0
                         && !any_constrained
-                        && (batch_mtp || b == 1)
+                        && (b == 1 || (batch_mtp && b <= batch_mtp_max_b))
                     {
                         let min_room = actives
                             .iter()
@@ -1751,35 +2074,39 @@ fn serve_batched(
                     };
 
                     if d_batch > 0 {
-                        // Hybrid batch drafting: CopyProposer (up to 15 tok when b==1) + SuffixDrafter + DraftPolicy + graphed MTP
+                        // Hybrid batch drafting: CopyProposer (up to 15 tok when b==1) + SuffixDrafter +
+                        // NemochonkSpecPolicy + graphed MTP with Copy/Suffix chaining.
                         let seeds: Vec<i32> = actives
                             .iter()
                             .map(|&s| slots[s].as_ref().unwrap().last_tok)
                             .collect();
+                        let slot_lims: Vec<usize> = actives
+                            .iter()
+                            .map(|&s| {
+                                let rt = slots[s].as_ref().unwrap();
+                                let room_ctx = eng
+                                    .session_cap_limit(s)
+                                    .saturating_sub(eng.session_pos(s) + 1);
+                                let room_gen = rt.max_new.saturating_sub(rt.emitted);
+                                d_cap.min(room_ctx).min(room_gen.saturating_sub(1))
+                            })
+                            .collect();
                         let mut lookup_all_ok = true;
                         let mut lookup_drafts: Vec<Vec<i32>> = Vec::with_capacity(b);
-                        let mut lookup_cm: Vec<Option<CopyMatch>> = Vec::with_capacity(b);
-                        let mut lookup_ml: Vec<i32> = Vec::with_capacity(b);
-                        for &s in &actives {
+                        let mut draft_origins: Vec<DraftOrigin> = Vec::with_capacity(b);
+                        for (bi, &s) in actives.iter().enumerate() {
                             let rt = slots[s].as_mut().unwrap();
-                            let room_ctx = eng
-                                .session_cap_limit(s)
-                                .saturating_sub(eng.session_pos(s) + 1);
-                            let room_gen = rt.max_new.saturating_sub(rt.emitted);
-                            let lim = d_cap.min(room_ctx).min(room_gen.saturating_sub(1));
                             let sampled = rt.needs_logits && !rt.samp.is_greedy();
-                            if let Some((dr, cm, ml)) = propose_zero_cost_drafts(
+                            if let Some((dr, orig)) = propose_zero_cost_drafts(
                                 rt.copy.as_ref(),
                                 &mut rt.suffix,
                                 &rt.policy,
-                                d_batch,
-                                lim,
+                                slot_lims[bi],
                                 sampled,
                                 eos_ids,
                             ) {
                                 lookup_drafts.push(dr);
-                                lookup_cm.push(cm);
-                                lookup_ml.push(ml);
+                                draft_origins.push(orig);
                             } else {
                                 lookup_all_ok = false;
                                 break;
@@ -1790,10 +2117,25 @@ fn serve_batched(
                         {
                             (lookup_drafts, false)
                         } else {
-                            lookup_cm.clear();
-                            lookup_ml.clear();
+                            draft_origins.clear();
                             match eng.mtp_draft_batch(&actives, &seeds, d_batch) {
-                                Ok(v) => (v, true),
+                                Ok(mut v) => {
+                                    for (bi, &s) in actives.iter().enumerate() {
+                                        let rt = slots[s].as_mut().unwrap();
+                                        let sampled = rt.needs_logits && !rt.samp.is_greedy();
+                                        let orig = try_chain_after_mtp(
+                                            &mut v[bi],
+                                            rt.copy.as_ref(),
+                                            &mut rt.suffix,
+                                            &rt.policy,
+                                            slot_lims[bi],
+                                            sampled,
+                                            eos_ids,
+                                        );
+                                        draft_origins.push(orig);
+                                    }
+                                    (v, true)
+                                }
                                 Err(e) => {
                                     eprintln!("talus-nemochonk: mtp_draft_batch failed: {e}");
                                     for &s in &actives {
@@ -1943,20 +2285,18 @@ fn serve_batched(
                                     }
                                     Ok((n_acc, bonus)) => {
                                         let (n_acc, bonus) = (*n_acc, *bonus);
-                                        if let Some(Some(ref cm)) = lookup_cm.get(bi) {
-                                            if let Some(ref mut cp) = rt.copy {
-                                                cp.observe(cm, drafts_vec[bi].len(), n_acc, false);
-                                            }
-                                        } else {
-                                            let ml = lookup_ml.get(bi).copied().unwrap_or(0);
-                                            rt.policy.observe(
-                                                !mtp_pos0_ready,
-                                                (1 + drafts_vec[bi].len()) as i32,
-                                                n_acc as i32,
-                                                ml,
-                                                round_ms,
-                                            );
-                                        }
+                                        let orig = draft_origins
+                                            .get(bi)
+                                            .copied()
+                                            .unwrap_or(DraftOrigin::MtpOnly);
+                                        observe_draft_origin(
+                                            orig,
+                                            &mut rt.copy,
+                                            &mut rt.policy,
+                                            drafts_vec[bi].len(),
+                                            n_acc,
+                                            round_ms,
+                                        );
                                         rt.offered += drafts_vec[bi].len();
                                         rt.accepted += n_acc;
                                         for &tok in drafts_vec[bi][..n_acc]
@@ -1995,7 +2335,14 @@ fn serve_batched(
                                     let _ = eng.save_gdp_snapshot(s);
                                 }
                                 slots[s] = None;
-                                emit!(out, "BDONE {s} {emitted_now} {fin} {dec_ms:.1}");
+                                if off_tot > 0 {
+                                    emit!(
+                                        out,
+                                        "BDONE {s} {emitted_now} {fin} {dec_ms:.1} {acc_tot} {off_tot}"
+                                    );
+                                } else {
+                                    emit!(out, "BDONE {s} {emitted_now} {fin} {dec_ms:.1}");
+                                }
                                 let tps = if dec_ms > 0.0 {
                                     (emitted_now as f64) * 1000.0 / dec_ms
                                 } else {
@@ -2082,6 +2429,8 @@ fn serve_batched(
                         let emitted_now;
                         let dec_ms;
                         let save_snap;
+                        let acc_tot;
+                        let off_tot;
                         {
                             let rt = slots[s].as_mut().unwrap();
                             match &next_toks[bi] {
@@ -2117,13 +2466,22 @@ fn serve_batched(
                             emitted_now = rt.emitted;
                             dec_ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
                             save_snap = rt.use_cache && finished.is_some_and(|f| f != "error");
+                            acc_tot = rt.accepted;
+                            off_tot = rt.offered;
                         }
                         if let Some(fin) = finished {
                             if save_snap {
                                 let _ = eng.save_gdp_snapshot(s);
                             }
                             slots[s] = None;
-                            emit!(out, "BDONE {s} {emitted_now} {fin} {dec_ms:.1}");
+                            if off_tot > 0 {
+                                emit!(
+                                    out,
+                                    "BDONE {s} {emitted_now} {fin} {dec_ms:.1} {acc_tot} {off_tot}"
+                                );
+                            } else {
+                                emit!(out, "BDONE {s} {emitted_now} {fin} {dec_ms:.1}");
+                            }
                             let tps = if dec_ms > 0.0 {
                                 (emitted_now as f64) * 1000.0 / dec_ms
                             } else {
@@ -2690,7 +3048,9 @@ fn serve_batched(
 
                 emit!(out, "DONE 1 {plen} {prompt_ms:.1} 0.0 length 0 0 {reuse}");
                 emit!(out, "BADM {slot} 1");
-                let mut suffix = SuffixDrafter::new(5, 32, 32768);
+                let pre_need = (eng.session_pos(slot) + max_new.min(4096) + 16).min(slot_cap);
+                let _ = eng.ensure_kv_capacity(slot, pre_need);
+                let mut suffix = SuffixDrafter::new(3, 64, 65536);
                 suffix.append_slice(&hist);
                 let copy = copy_enabled().then(|| {
                     let mut c = CopyProposer::new(copy_cfg_from_env());
@@ -2703,7 +3063,7 @@ fn serve_batched(
                     hist,
                     suffix,
                     copy,
-                    policy: DraftPolicy::new(8, 0.05),
+                    policy: NemochonkSpecPolicy::new(),
                     last_tok: first_tok,
                     samp,
                     needs_logits,

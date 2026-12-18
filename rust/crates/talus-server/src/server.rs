@@ -4280,6 +4280,13 @@ fn render_and_encode_ids(
             (r, false)
         };
         let thinking = effective_kw.thinking_enabled();
+        if tpl.nemochonk_dialect && effective_kw.add_generation_prompt && !thinking {
+            // NemoChonk's chat template only accepts `reasoning_effort` (low/high/max) and has no
+            // `enable_thinking=false` branch; prefill an empty `[THINK][/THINK]` block right after
+            // `[/INST]` so the model enters answer mode immediately without emitting thinking tags.
+            rendered.push_str(&state.config.think_open);
+            rendered.push_str(&state.config.think_close);
+        }
         if let Some(f) = force {
             if !thinking {
                 rendered.push_str(f);
@@ -4404,7 +4411,7 @@ const MAX_LITERAL_SWAPS: usize = 64;
 /// thinking immediately falls back to `#1814`'s forced `REASONING_CLOSE`.
 const MAX_MARKER_WRITES: usize = 1;
 
-fn reasoning_ends_with_closing_tag(events: &[Event]) -> bool {
+fn reasoning_ends_with_closing_tag(events: &[Event], think_close: &str) -> bool {
     let mut tail = String::new();
     for ev in events.iter().rev() {
         if ev.kind == EventKind::Reasoning {
@@ -4421,9 +4428,10 @@ fn reasoning_ends_with_closing_tag(events: &[Event]) -> bool {
         "</function>",
         concat!("</paramet", "er>"),
         crate::frontend::THINK_CLOSE,
+        think_close,
     ]
     .iter()
-    .any(|tag| trimmed.ends_with(tag))
+    .any(|tag| !tag.is_empty() && trimmed.ends_with(tag))
         || crate::frontend::ends_with_dsml_close(trimmed)
 }
 
@@ -4500,7 +4508,13 @@ fn run_chat_generation<F>(
 where
     F: FnMut(&Event) -> bool,
 {
-    let think_end_id = state.tokenizer.think_end_id_for(&state.config.think_close);
+    let think_close = state.config.think_close.as_str();
+    let reasoning_close_str = if think_close == crate::tokenizer::THINK_CLOSE {
+        REASONING_CLOSE.to_string()
+    } else {
+        format!("\n{think_close}\n\n")
+    };
+    let think_end_id = state.tokenizer.think_end_id_for(think_close);
     let mut parser = OutputParser::new(
         prep.thinking,
         prep.tools.clone(),
@@ -4648,7 +4662,7 @@ where
                         let sep = state.tokenizer.encode("\n\n", true);
                         all_gen_tokens.extend_from_slice(&sep);
                     } else {
-                        let close_ids = state.tokenizer.encode(REASONING_CLOSE, true);
+                        let close_ids = state.tokenizer.encode(&reasoning_close_str, true);
                         all_gen_tokens.extend_from_slice(&close_ids);
                     }
                 }
@@ -4705,7 +4719,7 @@ where
                             && (matches!(parser.state, ParserState::Content)
                                 || should_swap_reasoning)
                         {
-                            let plain = state.tokenizer.encode_plain(crate::tokenizer::THINK_CLOSE);
+                            let plain = state.tokenizer.encode_plain(think_close);
                             if !plain.is_empty()
                                 && !plain.contains(&tok_id)
                                 && prep.max_new.saturating_sub(all_gen_tokens.len()) > plain.len()
@@ -4826,7 +4840,7 @@ where
         timings.video_extract_ms = prep.vision.as_ref().and_then(|v| v.video_extract_ms);
 
         if let Some(plain) = swap_tail.take() {
-            let evs = parser.feed(crate::tokenizer::THINK_CLOSE);
+            let evs = parser.feed(think_close);
             if !emit_filtered(
                 evs,
                 &mut stop_matcher,
@@ -4838,7 +4852,7 @@ where
             }
             if !client_aborted && stopped_by_word.is_none() {
                 eprintln!(
-                    "talus: replaced special </think> inside code/content with plain text ({guard_swaps} of {MAX_LITERAL_SWAPS}, think_repair)"
+                    "talus: replaced special {think_close} inside code/content with plain text ({guard_swaps} of {MAX_LITERAL_SWAPS}, think_repair)"
                 );
                 carry = Some(Carry::SwapThinkClose { tail: plain });
                 continue;
@@ -4948,7 +4962,7 @@ where
                 && marker_writes < MAX_MARKER_WRITES
                 && matches!(parser.state, ParserState::Reasoning)
                 && (parser.in_fence() || parser.in_line_code())
-                && !reasoning_ends_with_closing_tag(&all_events)
+                && !reasoning_ends_with_closing_tag(&all_events, think_close)
             {
                 if let Some(id) = timings.stop_token_id {
                     let marker_text = state.tokenizer.decode(&[id]);
@@ -4969,7 +4983,7 @@ where
                 }
             }
             if !wrote_back && continuations < MAX_THINKING_CONTINUATIONS {
-                let extra_len = state.tokenizer.encode(REASONING_CLOSE, true).len();
+                let extra_len = state.tokenizer.encode(&reasoning_close_str, true).len();
                 if prep.max_new.saturating_sub(all_gen_tokens.len()) > extra_len {
                     continuations += 1;
                     carry = Some(Carry::Forced);
@@ -5011,7 +5025,7 @@ where
                                 evs.extend(parser.feed("\n\n"));
                                 evs
                             } else {
-                                parser.feed(REASONING_CLOSE)
+                                parser.feed(&reasoning_close_str)
                             };
                             for ev in close_evs {
                                 if !on_event(&ev) {
