@@ -777,6 +777,40 @@ static void test_gdp_pipeline(std::mt19937& rng, hipStream_t stream) {
     std::printf("[PASS] gdp_snaps (W=%d) vs sequential T=1: max_diff cs=%.2e state=%.2e\n",
                 W, max_snap_cs, max_snap_st);
     if (max_snap_cs > 1e-6f || max_snap_st > 1e-6f) std::exit(1);
+
+    // Chunked WY WMMA prefill (T=50 = 3x16 WY + 2 tail) vs 50 sequential T=1 steps
+    {
+        const int Twy = 50;
+        std::vector<float> hq(Twy * H * DK), hk(Twy * R * H * DK), hv(Twy * R * H * DV);
+        std::vector<float> ha(Twy * H), hb(Twy * R * H);
+        for (auto& v : hq) v = dist(rng);
+        for (auto& v : hk) v = dist(rng);
+        for (auto& v : hv) v = dist(rng);
+        for (auto& v : ha) v = dist(rng);
+        for (auto& v : hb) v = dist(rng);
+        DevVec<float> dq_w(hq.size()), dk_w(hk.size()), dv_w(hv.size()), da_w(ha.size()), db_w(hb.size());
+        DevVec<float> dst_wy(H * DV * DK), dst_ref(H * DV * DK), do_wy(Twy * H * DV), do_ref(Twy * H * DV);
+        dq_w.upload(hq); dk_w.upload(hk); dv_w.upload(hv); da_w.upload(ha); db_w.upload(hb);
+        dst_wy.upload(state); dst_ref.upload(state);
+        CHECK_TKN(tkn_gdp_step(dq_w.ptr, dk_w.ptr, dv_w.ptr, da_w.ptr, db_w.ptr, da.ptr, ddtb.ptr,
+                               dst_wy.ptr, do_wy.ptr, Twy, H, DK, DV, R, 1e-6f, -10.0f, stream));
+        for (int t = 0; t < Twy; ++t) {
+            CHECK_TKN(tkn_gdp_step(dq_w.ptr + t * H * DK, dk_w.ptr + t * R * H * DK, dv_w.ptr + t * R * H * DV,
+                                   da_w.ptr + t * H, db_w.ptr + t * R * H, da.ptr, ddtb.ptr,
+                                   dst_ref.ptr, do_ref.ptr + t * H * DV, 1, H, DK, DV, R, 1e-6f, -10.0f, stream));
+        }
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<float> ow(do_wy.n), oref(do_ref.n), sw(dst_wy.n), sref(dst_ref.n);
+        do_wy.download(ow); do_ref.download(oref); dst_wy.download(sw); dst_ref.download(sref);
+        double se_o = 0, sr_o = 0, se_s = 0, sr_s = 0;
+        for (size_t i = 0; i < ow.size(); ++i) { double d = ow[i] - oref[i]; se_o += d*d; sr_o += double(oref[i])*oref[i]; }
+        for (size_t i = 0; i < sw.size(); ++i) { double d = sw[i] - sref[i]; se_s += d*d; sr_s += double(sref[i])*sref[i]; }
+        const double ro_e = std::sqrt(se_o / std::max(1e-12, sr_o));
+        const double rs_e = std::sqrt(se_s / std::max(1e-12, sr_s));
+        std::printf("[PASS] gdp_wy_wmma (T=%d) vs sequential T=1: out rel_rmse=%.5f state rel_rmse=%.5f\n",
+                    Twy, ro_e, rs_e);
+        if (ro_e > 5e-3 || rs_e > 5e-3) std::exit(1);
+    }
 }
 
 static void test_mqa_and_dsa(std::mt19937& rng, hipStream_t stream) {
@@ -886,6 +920,39 @@ static void test_mqa_and_dsa(std::mt19937& rng, hipStream_t stream) {
     std::printf("[PASS] mqa + dsa lightning indexer (n_kv=%d, top_k=%d): sparse max_abs_diff = %.2e\n",
                 n_kv, top_k, md_s);
     if (md_s > 1e-4f) std::exit(1);
+
+    // WMMA MQA + WMMA DSA indexer (T=32 >= 16) vs scalar T=1 parity
+    {
+        const int Tw = 32;
+        const int pos_w = n_kv - Tw;
+        const float attn_scale = 1.0f / std::sqrt(float(D));
+        std::vector<float> qw(Tw * n_heads * D), qiw(Tw * idx_heads * idx_dim), wiw(Tw * idx_heads);
+        for (auto& v : qw) v = dist(rng);
+        for (auto& v : qiw) v = dist(rng);
+        for (auto& v : wiw) v = 0.5f + std::fabs(dist(rng));
+        DevVec<float> dqw(qw.size()), dqiw(qiw.size()), dwiw(wiw.size());
+        DevVec<float> dscw(size_t(Tw) * n_kv), dow(Tw * n_heads * D);
+        DevVec<int32_t> dtw(Tw * top_k);
+        dqw.upload(qw); dqiw.upload(qiw); dwiw.upload(wiw);
+        CHECK_TKN(tkn_idx_scores(dqiw.ptr, dkic.ptr, dwiw.ptr, dscw.ptr, pos_w, Tw, idx_heads, idx_dim, w_scale, stream));
+        CHECK_TKN(tkn_idx_topk(dscw.ptr, dtw.ptr, pos_w, Tw, n_kv, top_k, stream));
+        CHECK_TKN(tkn_mqa_attn(dqw.ptr, dkc.ptr, dvc.ptr, dtw.ptr, top_k, dow.ptr, pos_w, Tw, n_heads, n_kv_heads, D, attn_scale, stream));
+        const int tt = 19;
+        DevVec<float> dsc1(n_kv), do1(n_heads * D);
+        DevVec<int32_t> dt1(top_k);
+        CHECK_TKN(tkn_idx_scores(dqiw.ptr + tt * idx_heads * idx_dim, dkic.ptr, dwiw.ptr + tt * idx_heads,
+                                 dsc1.ptr, pos_w + tt, 1, idx_heads, idx_dim, w_scale, stream));
+        CHECK_TKN(tkn_idx_topk(dsc1.ptr, dt1.ptr, pos_w + tt, 1, n_kv, top_k, stream));
+        CHECK_TKN(tkn_mqa_attn(dqw.ptr + tt * n_heads * D, dkc.ptr, dvc.ptr, dt1.ptr, top_k,
+                               do1.ptr, pos_w + tt, 1, n_heads, n_kv_heads, D, attn_scale, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<float> ho_w(n_heads * D), ho_1(n_heads * D);
+        CHECK_HIP(hipMemcpy(ho_w.data(), dow.ptr + tt * n_heads * D, ho_w.size() * 4, hipMemcpyDeviceToHost));
+        do1.download(ho_1);
+        const float md = max_abs_diff(ho_w, ho_1);
+        std::printf("[PASS] mqa + dsa WMMA (T=%d, n_kv=%d) vs scalar T=1: max_abs_diff = %.2e\n", Tw, n_kv, md);
+        if (md > 3e-3f) std::exit(1);
+    }
 }
 
 static void test_topk_logits_rows(std::mt19937& rng, hipStream_t stream) {

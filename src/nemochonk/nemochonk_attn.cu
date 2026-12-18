@@ -39,6 +39,15 @@ __device__ __forceinline__ float warp_sum(float v) {
 #endif
 }
 
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, WS));
+    return v;
+}
+
+typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
+typedef float f32x8 __attribute__((ext_vector_type(8)));
+
 __device__ __forceinline__ float block_sum(float v, float* sh) {
     const int lane = threadIdx.x & 31;
     const int w = threadIdx.x >> 5;
@@ -648,6 +657,297 @@ __global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_posd(
     }
 }
 
+// ---- Wave32 FP16 WMMA DSA Lightning Indexer Scores (idx_heads == 4, idx_dim == 128, T >= 16) ----
+// Grid: (ceil(n_kv / 64), ceil(T / 16)). Block: 128 threads (4 waves; each wave owns 16 keys).
+// Shares K tile across all 16 query tokens (16x lower memory traffic) and computes 4-head dots via WMMA!
+__global__ void __launch_bounds__(128) k_idx_scores_wmma(
+    const float* __restrict__ q_idx,
+    const __half* __restrict__ k_idx_cache,
+    const float* __restrict__ w_idx,
+    float* __restrict__ scores,
+    int pos0, int T, int n_kv, float w_scale) {
+#if TKN_ATTN_GFX11
+    constexpr int D = 128;
+    constexpr int KS = 136;  // padded stride to eliminate LDS bank conflicts
+    __shared__ __attribute__((aligned(16))) _Float16 s_k[64][KS];
+    __shared__ __attribute__((aligned(16))) _Float16 s_q[16][KS];
+    __shared__ float s_w[16][4];
+
+    const int tid = threadIdx.x;
+    const int wv = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int k0 = blockIdx.x * 64;
+    const int t0 = blockIdx.y * 16;
+    const int tn = min(16, T - t0);
+    const int kn = min(64, n_kv - k0);
+
+    // Load 64 K rows [64][128] FP16 into LDS (64 * 128 / 128 = 64 halfs/thread = 8 uint4 loads)
+    for (int idx = tid; idx < 64 * (D / 8); idx += 128) {
+        const int r = idx / (D / 8);
+        const int c8 = (idx % (D / 8)) * 8;
+        if (r < kn) {
+            const uint4 v = *reinterpret_cast<const uint4*>(
+                k_idx_cache + static_cast<size_t>(k0 + r) * D + c8);
+            *reinterpret_cast<uint4*>(&s_k[r][c8]) = v;
+        } else {
+            *reinterpret_cast<uint4*>(&s_k[r][c8]) = make_uint4(0, 0, 0, 0);
+        }
+    }
+    if (tid < 64) {
+        const int r = tid >> 2;
+        const int h = tid & 3;
+        s_w[r][h] = (r < tn) ? (w_idx[static_cast<size_t>(t0 + r) * 4 + h] * w_scale) : 0.0f;
+    }
+    __syncthreads();
+
+    f32x8 total = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int h = 0; h < 4; ++h) {
+        // Cooperatively cast q_idx[t0..t0+15][h][0..127] -> s_q[16][128] FP16
+        for (int idx = tid; idx < 16 * (D / 2); idx += 128) {
+            const int r = idx / (D / 2);
+            const int c2 = (idx % (D / 2)) * 2;
+            if (r < tn) {
+                const float* qp = q_idx + (static_cast<size_t>(t0 + r) * 4 + h) * D + c2;
+                s_q[r][c2 + 0] = static_cast<_Float16>(qp[0]);
+                s_q[r][c2 + 1] = static_cast<_Float16>(qp[1]);
+            } else {
+                s_q[r][c2 + 0] = static_cast<_Float16>(0.0f);
+                s_q[r][c2 + 1] = static_cast<_Float16>(0.0f);
+            }
+        }
+        __syncthreads();
+
+        f32x8 dot = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int d = 0; d < D; d += 16) {
+            const f16x16 A = *reinterpret_cast<const f16x16*>(&s_q[l16][d]);
+            const f16x16 B = *reinterpret_cast<const f16x16*>(&s_k[wv * 16 + l16][d]);
+            dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, dot);
+        }
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const int r = 2 * kk + hi;
+            total[kk] += fmaxf(dot[kk], 0.0f) * s_w[r][h];
+        }
+        __syncthreads();
+    }
+
+    const int ik = k0 + wv * 16 + l16;
+    if (ik < n_kv) {
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const int r = 2 * kk + hi;
+            const int t = t0 + r;
+            if (t < T) {
+                const int max_pos = pos0 + t;
+                scores[static_cast<size_t>(t) * n_kv + ik] = (ik <= max_pos) ? total[kk] : -INFINITY;
+            }
+        }
+    }
+#else
+    (void)q_idx; (void)k_idx_cache; (void)w_idx; (void)scores;
+    (void)pos0; (void)T; (void)n_kv; (void)w_scale;
+#endif
+}
+
+// ---- Wave32 FP16 WMMA NoPE MQA FlashAttention (16Q : 1KV, head_dim = 256, dense & sparse DSA!) ----
+// Grid: (T). Block: 128 threads (4 waves).
+// All 16 Q heads of token `t` share ONE load of each 32-key KV tile (16x lower KV bandwidth!)
+// and run 100% FP16 WMMA on both Q@K^T and P@V with Wave32 DPP online softmax!
+__global__ void __launch_bounds__(128) k_mqa_attn_d256_wmma(
+    const float* __restrict__ q,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    const int32_t* __restrict__ topk_idx,
+    int top_k,
+    float* __restrict__ out,
+    int pos0, int n_kv_heads, float scale) {
+#if TKN_ATTN_GFX11
+    constexpr int HD = 256;
+    constexpr int HS = 264;  // padded stride for bank-conflict-free LDS reads
+    constexpr int BK = 32;
+    __shared__ __attribute__((aligned(16))) _Float16 s_q[16][HS];
+    __shared__ __attribute__((aligned(16))) _Float16 s_kv[BK][HS];
+    __shared__ float s_part[2][16][BK];     // 2 D-halves of Q@K^T partial sums -> 4 KiB
+    __shared__ __attribute__((aligned(16))) _Float16 s_p[16][BK];
+    __shared__ int32_t s_ik[BK];
+    __shared__ float s_m[16];
+    __shared__ float s_l[16];
+    __shared__ float s_rescale[16];
+
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wv = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int max_pos = pos0 + t;
+
+    // 1. Load Q[t][0..15][0..255] * scale -> s_q[16][256] FP16
+    const float* q_tok = q + static_cast<size_t>(t) * 16 * HD;
+    for (int idx = tid; idx < 16 * (HD / 2); idx += 128) {
+        const int h = idx / (HD / 2);
+        const int d2 = (idx % (HD / 2)) * 2;
+        s_q[h][d2 + 0] = static_cast<_Float16>(q_tok[h * HD + d2 + 0] * scale);
+        s_q[h][d2 + 1] = static_cast<_Float16>(q_tok[h * HD + d2 + 1] * scale);
+    }
+    if (tid < 16) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+        s_rescale[tid] = 1.0f;
+    }
+    __syncthreads();
+
+    const int n_steps = (topk_idx != nullptr) ? top_k : (max_pos + 1);
+    const int32_t* idx_row = topk_idx ? (topk_idx + static_cast<size_t>(t) * top_k) : nullptr;
+    const size_t kv_stride = static_cast<size_t>(n_kv_heads) * HD;
+
+    // Persistent output accumulators: each wave wv owns 64 output dims (4 x 16-dim tiles)
+    f32x8 o_acc[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        o_acc[m] = {0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    for (int step0 = 0; step0 < n_steps; step0 += BK) {
+        const int kn = min(BK, n_steps - step0);
+        if (tid < BK) {
+            int32_t ik = -1;
+            if (tid < kn) {
+                const int32_t cand = idx_row ? idx_row[step0 + tid] : (step0 + tid);
+                if (cand >= 0 && cand <= max_pos) ik = cand;
+            }
+            s_ik[tid] = ik;
+        }
+        __syncthreads();
+
+        // 2. Load 32 K rows into s_kv[32][256] (coalesced uint4 loads)
+        for (int idx = tid; idx < BK * (HD / 8); idx += 128) {
+            const int j = idx / (HD / 8);
+            const int d8 = (idx % (HD / 8)) * 8;
+            const int32_t ik = s_ik[j];
+            if (ik >= 0) {
+                const uint4 v = *reinterpret_cast<const uint4*>(
+                    k_cache + static_cast<size_t>(ik) * kv_stride + d8);
+                *reinterpret_cast<uint4*>(&s_kv[j][d8]) = v;
+            } else {
+                *reinterpret_cast<uint4*>(&s_kv[j][d8]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        // 3. Q[16, 256] @ K[32, 256]^T via FP16 WMMA:
+        //    waves 0,1 compute K[0..15] (d=0..127 and d=128..255);
+        //    waves 2,3 compute K[16..31] (d=0..127 and d=128..255).
+        const int k_blk = (wv >> 1) * 16;
+        const int d_half = wv & 1;
+        const int d_beg = d_half * 128;
+        f32x8 sc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int d = 0; d < 128; d += 16) {
+            const f16x16 A = *reinterpret_cast<const f16x16*>(&s_q[l16][d_beg + d]);
+            const f16x16 B = *reinterpret_cast<const f16x16*>(&s_kv[k_blk + l16][d_beg + d]);
+            sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, sc);
+        }
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const int h = 2 * kk + hi;
+            s_part[d_half][h][k_blk + l16] = sc[kk];
+        }
+        __syncthreads();
+
+        // 4. Online softmax over [16 heads][32 keys]: each wave processes 4 heads, lane 0..31 = keys 0..31!
+        const bool key_valid = (s_ik[lane] >= 0);
+#pragma unroll
+        for (int hr = 0; hr < 4; ++hr) {
+            const int h = wv * 4 + hr;
+            const float score = key_valid ? (s_part[0][h][lane] + s_part[1][h][lane]) : -INFINITY;
+            const float m_tile = warp_max(score);
+            const float m_old = s_m[h];
+            const float m_new = fmaxf(m_old, m_tile);
+            const float exp_old = (m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_old - m_new);
+            const float p = (key_valid && m_new > -INFINITY) ? expf(score - m_new) : 0.0f;
+            const float l_tile = warp_sum(p);
+            s_p[h][lane] = static_cast<_Float16>(p);
+            if (lane == 0) {
+                s_m[h] = m_new;
+                s_l[h] = s_l[h] * exp_old + l_tile;
+                s_rescale[h] = exp_old;
+            }
+        }
+        __syncthreads();
+
+        // 5. Load 32 V rows into s_kv[32][256] (reusing s_kv!)
+        for (int idx = tid; idx < BK * (HD / 8); idx += 128) {
+            const int j = idx / (HD / 8);
+            const int d8 = (idx % (HD / 8)) * 8;
+            const int32_t ik = s_ik[j];
+            if (ik >= 0) {
+                const uint4 v = *reinterpret_cast<const uint4*>(
+                    v_cache + static_cast<size_t>(ik) * kv_stride + d8);
+                *reinterpret_cast<uint4*>(&s_kv[j][d8]) = v;
+            } else {
+                *reinterpret_cast<uint4*>(&s_kv[j][d8]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        // 6. Rescale o_acc and accumulate P[16, 32] @ V[32, 256] via FP16 WMMA!
+        float resc[8];
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) resc[kk] = s_rescale[2 * kk + hi];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                o_acc[m][kk] *= resc[kk];
+            }
+        }
+        const int d_base = wv * 64;
+#pragma unroll
+        for (int jb = 0; jb < 2; ++jb) {
+            const f16x16 A = *reinterpret_cast<const f16x16*>(&s_p[l16][jb * 16]);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int d_col = d_base + m * 16 + l16;
+                f16x16 B;
+#pragma unroll
+                for (int jj = 0; jj < 16; ++jj) {
+                    B[jj] = s_kv[jb * 16 + jj][d_col];
+                }
+                o_acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, o_acc[m]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 7. Normalize by s_l[h] and store out[t][0..15][0..255]
+    float inv_l[8];
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        const float l = s_l[2 * kk + hi];
+        inv_l[kk] = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    }
+    const int d_base = wv * 64;
+    float* o_tok = out + static_cast<size_t>(t) * 16 * HD;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int d_col = d_base + m * 16 + l16;
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const int h = 2 * kk + hi;
+            o_tok[h * HD + d_col] = o_acc[m][kk] * inv_l[kk];
+        }
+    }
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)topk_idx; (void)top_k;
+    (void)out; (void)pos0; (void)n_kv_heads; (void)scale;
+#endif
+}
+
 }  // namespace
 
 extern "C" {
@@ -728,6 +1028,15 @@ int tkn_idx_scores(const float* q_idx, const void* k_idx_cache_f16, const float*
     if (T <= 0 || idx_heads <= 0 || idx_dim <= 0) return 0;
     const int n_kv = pos0 + T;
     if (n_kv <= 0) return 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (T >= 16 && idx_heads == 4 && idx_dim == 128) {
+        const dim3 grid((n_kv + 63) / 64, (T + 15) / 16, 1);
+        k_idx_scores_wmma<<<grid, 128, 0, S(stream)>>>(
+            q_idx, static_cast<const __half*>(k_idx_cache_f16), w_idx, scores,
+            pos0, T, n_kv, w_scale);
+        return last();
+    }
+#endif
     const dim3 grid((n_kv + 3) / 4, T, 1);
     k_idx_scores<<<grid, 128, 0, S(stream)>>>(
         q_idx, static_cast<const __half*>(k_idx_cache_f16), w_idx, scores,
@@ -751,6 +1060,14 @@ int tkn_mqa_attn(const float* q, const void* k_cache_f16, const void* v_cache_f1
     }
     if (head_dim == 256) {
         const int n_steps = (topk_idx != nullptr) ? top_k : (pos0 + T);
+#if defined(__HIP_PLATFORM_AMD__)
+        if (T >= 16 && n_heads == 16 && n_kv_heads == 1) {
+            k_mqa_attn_d256_wmma<<<T, 128, 0, S(stream)>>>(
+                q, static_cast<const __half*>(k_cache_f16), static_cast<const __half*>(v_cache_f16),
+                topk_idx, top_k, out, pos0, n_kv_heads, scale);
+            return last();
+        }
+#endif
         if (T <= 16 && n_steps >= 128 && g_mqa_split.ensure(static_cast<size_t>(T) * n_heads)) {
             const dim3 grid1((n_heads + 3) / 4, T, MQA_SPLIT_K);
             k_mqa_attn_d256_split_p1<<<grid1, 128, 0, S(stream)>>>(
