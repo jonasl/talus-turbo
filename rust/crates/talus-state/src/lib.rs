@@ -9,11 +9,22 @@
 //! - Per-layer [`Q36LayerStateView`] and [`Q36PromptCache`]
 //! - Persistent disk tier ([`disk::DiskCache`]) and its Qwen3.5/3.6 adapter ([`q36_disk`])
 
+pub mod async_park;
+pub mod conv_cache;
 pub mod disk;
 pub mod pcache;
 pub mod prefix_cache;
 pub mod q36_cache;
 pub mod q36_disk;
+pub mod session_file;
+
+pub use async_park::AsyncParkWorker;
+pub use conv_cache::{AdmitOutcome, ConvCacheConfig, ConversationCache, ParkedEntry, PrefixMatch};
+pub use session_file::{
+    fnv64, format_restored_line, format_saved_line, format_serr_line, read_session_container,
+    write_session_container, Fnv64, SessionError, SessionHeader, SessionStatus, SESSION_END,
+    SESSION_HEADER_BYTES, SESSION_MAGIC, SESSION_TRAILER_BYTES, SESSION_VERSION,
+};
 
 pub use pcache::{
     find_message_boundary, find_msg_cut, hip_memcpy_2d_async, kv_bytes, kv_copy, state_bytes,

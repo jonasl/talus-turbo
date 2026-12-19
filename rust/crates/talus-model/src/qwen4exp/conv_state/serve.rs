@@ -1006,16 +1006,7 @@ impl ConvServe {
                 path,
                 why
             );
-            let one: String = why
-                .chars()
-                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-                .collect();
-            out_line(&format!(
-                "SERR {} {} {}",
-                kind.name(),
-                published as i32,
-                one
-            ));
+            out_line(&talus_state::format_serr_line(kind, published, why));
         };
         let api = self.api;
         let mut moving = |done: u64, total: u64| {

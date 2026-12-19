@@ -26,35 +26,7 @@ pub const BLOCK: usize = 16 << 20;
 // errors
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Why a session file operation failed (`SessionError`): the server maps it to an HTTP status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum SessionError {
-    #[default]
-    None,
-    Invalid,
-    Storage,
-    Memory,
-    Io,
-}
-
-impl SessionError {
-    pub fn name(self) -> &'static str {
-        match self {
-            SessionError::None => "none",
-            SessionError::Invalid => "invalid",
-            SessionError::Storage => "storage",
-            SessionError::Memory => "memory",
-            SessionError::Io => "io",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SessionStatus {
-    pub error: SessionError,
-    pub published: bool,
-    pub dir_flush_unsupported: bool,
-}
+pub use talus_state::session_file::{SessionError, SessionStatus};
 
 const ENOENT: i32 = 2;
 const ENOMEM: i32 = 12;
