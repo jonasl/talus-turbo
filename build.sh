@@ -18,7 +18,7 @@ if [ -z "${BUILD:-}" ] && [ -z "${STRATA_GEOMETRY:-}" ] && { [ "${BUILD_Q4LITE:-
   TOTAL_JOBS=${JOBS:-12}
   J_EACH=$(( (TOTAL_JOBS + N_BUILD - 1) / N_BUILD ))
   [ "$J_EACH" -lt 1 ] && J_EACH=1
-  DESC="flash_next (build/, -j$J_EACH)"
+  DESC="shared (build/, -j$J_EACH)"
   [ "${BUILD_Q4LITE:-1}" != 0 ] && DESC="$DESC + q4_lite (build-q4lite/, -j$J_EACH)"
   [ "${BUILD_NEMOCHONK:-1}" != 0 ] && DESC="$DESC + nemochonk (build-nemochonk/, -j$J_EACH)"
   echo "build.sh: parallel build: $DESC"
@@ -28,7 +28,7 @@ if [ -z "${BUILD:-}" ] && [ -z "${STRATA_GEOMETRY:-}" ] && { [ "${BUILD_Q4LITE:-
   trap 'kill ${PID_FN:-} ${PID_Q4:-} ${PID_NC:-} 2>/dev/null || true' INT TERM
   ( set -eo pipefail
     BUILD=build STRATA_GEOMETRY=flash_next BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
-      | sed -u 's/^/[flash_next] /'
+      | sed -u 's/^/[shared]     /'
   ) &
   PID_FN=$!
   if [ "${BUILD_Q4LITE:-1}" != 0 ]; then
@@ -55,7 +55,7 @@ if [ -z "${BUILD:-}" ] && [ -z "${STRATA_GEOMETRY:-}" ] && { [ "${BUILD_Q4LITE:-
     [ "$RC" = 0 ] && RC=$RC_Q4
     [ "$RC" = 0 ] && RC=$RC_NC
     echo "build.sh: FAILED rc=$RC" > build/build-repo.result
-    echo "build.sh: parallel build FAILED (flash_next=$RC_FN, q4_lite=$RC_Q4, nemochonk=$RC_NC)" >&2
+    echo "build.sh: parallel build FAILED (shared=$RC_FN, q4_lite=$RC_Q4, nemochonk=$RC_NC)" >&2
     exit "$RC"
   fi
   echo "build.sh: OK" > build/build-repo.result
