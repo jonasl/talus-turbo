@@ -835,6 +835,8 @@ fn run_gen_leg(
         // against the target), so the next iteration consumes it instead
         // of sampling stale logits.
         let mut pending: Option<i32> = None;
+        let mut pool_n = engine.n_seen_total();
+        let mut pool_t = std::time::Instant::now();
         while gen < max_new {
             if stop.swap(false, Ordering::SeqCst) {
                 finish = "cancel";
@@ -855,6 +857,14 @@ fn run_gen_leg(
             cached.push(next);
             gen += 1;
             emit!(out, "T {next}");
+            let n_now = engine.n_seen_total();
+            if engine.take_mem_dirty()
+                || (n_now != pool_n && pool_t.elapsed() >= std::time::Duration::from_millis(200))
+            {
+                emit_mem_report(engine, out);
+                pool_n = n_now;
+                pool_t = std::time::Instant::now();
+            }
             if gen >= max_new {
                 break;
             }
@@ -983,6 +993,14 @@ fn run_gen_leg(
                 cached.push(drafts[i]);
                 gen += 1;
                 emit!(out, "T {}", drafts[i]);
+            }
+            let n_now = engine.n_seen_total();
+            if engine.take_mem_dirty()
+                || (n_now != pool_n && pool_t.elapsed() >= std::time::Duration::from_millis(200))
+            {
+                emit_mem_report(engine, out);
+                pool_n = n_now;
+                pool_t = std::time::Instant::now();
             }
             let _t2 = std::time::Instant::now();
             engine.mtp_commit(acc)?;
@@ -1783,7 +1801,14 @@ pub fn serve_batched(
     let cap = engine.meta().logit_softcap;
     let ctx = engine.opts().max_ctx;
     let chunk = engine.opts().chunk;
-    let (slot_ctx, slot_ring) = slot_geometry(ctx);
+    let (mut slot_ctx, slot_ring) = slot_geometry(ctx);
+    let growth_cap = engine.opts().kv_growth_cap;
+    if growth_cap >= 1024 && slot_ctx > growth_cap {
+        eprintln!(
+            "gemma4: clamping slot_ctx {slot_ctx} -> {growth_cap} to match per-session --kv-pool-tokens cap"
+        );
+        slot_ctx = growth_cap;
+    }
     // Sessions 1..n_slots back the server's slot ids; the last one is the
     // dedicated solo session (full geometry — logprob legs keep solo ctx).
     for _ in 1..n_slots {
@@ -1848,6 +1873,40 @@ pub fn serve_batched(
 
     let mut pool_n = usize::MAX; // force a first gauge refresh
     let mut pool_t = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let mut evict_t = std::time::Instant::now();
+    let evict_idle = |engine: &mut Gemma4Engine,
+                      out: &mut io::StdoutLock<'_>,
+                      pool_ctl: &mut talus_mem::kv_pool::SessionPoolController,
+                      slots: &[Option<BatchSlot>],
+                      stashed: &mut [Option<Vec<i32>>],
+                      solo_cached: &mut Vec<i32>,
+                      now: std::time::Instant| {
+        for s in 0..n_slots {
+            if slots[s].is_none() && pool_ctl.is_due_for_evict(s, now) {
+                if let Some(ref toks) = stashed[s] {
+                    let _ = engine.park_session_if_worthwhile(s, toks);
+                }
+                if engine.free_session(s) {
+                    pool_ctl.mark_freed(s);
+                    stashed[s] = None;
+                    // The server's prefix mirror for this slot is stale
+                    // with the rows (same contract qwen4's evict honours).
+                    emit!(out, "BEVICT {s}");
+                    eprintln!("gemma4: idle eviction session {s}");
+                }
+            }
+        }
+        if pool_ctl.is_due_for_evict(solo_session, now) {
+            if !solo_cached.is_empty() {
+                let _ = engine.park_session_if_worthwhile(solo_session, solo_cached);
+            }
+            if engine.free_session(solo_session) {
+                pool_ctl.mark_freed(solo_session);
+                solo_cached.clear();
+                eprintln!("gemma4: idle eviction solo session");
+            }
+        }
+    };
     loop {
         // A KV pool that grew during the previous request re-prices the
         // footprint's KV bucket (the boot INFO snapshot is stale by then); a
@@ -1927,6 +1986,19 @@ pub fn serve_batched(
                     for &s in &actives {
                         pool_ctl.touch(s);
                     }
+                    if evict_s > 0 && evict_t.elapsed() >= std::time::Duration::from_secs(1) {
+                        let now = std::time::Instant::now();
+                        evict_t = now;
+                        evict_idle(
+                            engine,
+                            &mut out,
+                            &mut pool_ctl,
+                            &slots,
+                            &mut stashed,
+                            &mut solo_cached,
+                            now,
+                        );
+                    }
                     continue;
                 }
             }
@@ -1938,31 +2010,16 @@ pub fn serve_batched(
                 WaitLine::Eof => return Ok(()), // stdin closed: the server is gone
                 WaitLine::Timeout => {
                     let now = std::time::Instant::now();
-                    for s in 0..n_slots {
-                        if slots[s].is_none() && pool_ctl.is_due_for_evict(s, now) {
-                            if let Some(ref toks) = stashed[s] {
-                                let _ = engine.park_session_if_worthwhile(s, toks);
-                            }
-                            if engine.free_session(s) {
-                                pool_ctl.mark_freed(s);
-                                stashed[s] = None;
-                                // The server's prefix mirror for this slot is stale
-                                // with the rows (same contract qwen4's evict honours).
-                                emit!(out, "BEVICT {s}");
-                                eprintln!("gemma4: idle eviction session {s}");
-                            }
-                        }
-                    }
-                    if pool_ctl.is_due_for_evict(solo_session, now) {
-                        if !solo_cached.is_empty() {
-                            let _ = engine.park_session_if_worthwhile(solo_session, &solo_cached);
-                        }
-                        if engine.free_session(solo_session) {
-                            pool_ctl.mark_freed(solo_session);
-                            solo_cached.clear();
-                            eprintln!("gemma4: idle eviction solo session");
-                        }
-                    }
+                    evict_t = now;
+                    evict_idle(
+                        engine,
+                        &mut out,
+                        &mut pool_ctl,
+                        &slots,
+                        &mut stashed,
+                        &mut solo_cached,
+                        now,
+                    );
                     None
                 }
             }

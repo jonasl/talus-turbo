@@ -69,6 +69,10 @@ pub struct CliConfig {
     pub mtp: i32,
     /// Path to an external MTP GGUF (`--mtp <FILE.gguf>` or `--mtp-gguf <PATH>`).
     pub mtp_gguf: Option<String>,
+    /// Path to a vision projector / mmproj GGUF (`--mmproj <PATH>`).
+    pub mmproj: Option<String>,
+    /// Explicit `--vision` flag enabling image request support.
+    pub vision: bool,
     /// Whether MTP uses the main model's output head (`--mtp-main-head`).
     pub mtp_main_head: bool,
     /// Path to a draft vocabulary subset GGUF (`--spec-draft-vocab` / `--draft-vocab <PATH>`).
@@ -238,6 +242,8 @@ impl Default for CliConfig {
             no_warmup: false,
             mtp: 0,
             mtp_gguf: None,
+            mmproj: None,
+            vision: false,
             mtp_main_head: false,
             draft_vocab: None,
             dflash_gguf: None,
@@ -513,6 +519,14 @@ where
             "--mtp-gguf" => {
                 let v = next_val(&mut i, a)?;
                 cfg.mtp_gguf = Some(v);
+            }
+            "--mmproj" => {
+                let v = next_val(&mut i, a)?;
+                cfg.mmproj = Some(v);
+                cfg.vision = true;
+            }
+            "--vision" => {
+                cfg.vision = true;
             }
             "--no-mtp" => {
                 cfg.no_mtp = true;
@@ -2310,6 +2324,17 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
     }
     if cfg.chunk > 0 {
         opts.chunk = cfg.chunk as usize;
+    }
+    if let Some(p) = cfg.mmproj.as_deref() {
+        opts.mmproj_path = Some(std::path::PathBuf::from(p));
+    } else if cfg.vision
+        && std::env::var_os("TALUS_VISION_MM")
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        eprintln!(
+            "talus-gemma4: WARN: --vision passed without --mmproj or TALUS_VISION_MM; running text-only"
+        );
     }
     if let Some(p) = cfg.mtp_gguf.as_deref() {
         opts.mtp_path = Some(std::path::PathBuf::from(p));
@@ -4527,5 +4552,25 @@ mod tests {
             .expect("parse --slots");
         assert_eq!(cfg.batch, 6);
         assert!(cfg.batch_explicit);
+    }
+
+    #[test]
+    fn mmproj_and_vision_flags_parse() {
+        let cfg = parse_cli_args([
+            "talus-cli",
+            "--serve",
+            "--model",
+            "m.gguf",
+            "--mmproj",
+            "mmproj.gguf",
+        ])
+        .expect("parse --mmproj");
+        assert_eq!(cfg.mmproj.as_deref(), Some("mmproj.gguf"));
+        assert!(cfg.vision);
+
+        let cfg2 = parse_cli_args(["talus-cli", "--serve", "--model", "m.gguf", "--vision"])
+            .expect("parse --vision");
+        assert_eq!(cfg2.mmproj, None);
+        assert!(cfg2.vision);
     }
 }

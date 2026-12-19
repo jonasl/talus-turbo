@@ -1752,6 +1752,7 @@ fn serve_batched(
     );
     let mut last_pool_n = usize::MAX;
     let mut last_pool_t = Instant::now() - Duration::from_secs(1);
+    let mut last_evict_t = Instant::now();
 
     loop {
         // Drain completed background Pixtral vision jobs before scheduling prefill/decode!
@@ -1835,6 +1836,28 @@ fn serve_batched(
             emit_mem_report(eng, n_slots, solo_session, &mut out);
             last_pool_n = now_n;
             last_pool_t = Instant::now();
+        }
+
+        // Per-session idle eviction while sibling slots remain active (or when vision is pending).
+        if evict_s > 0 && last_evict_t.elapsed() >= Duration::from_secs(1) {
+            let now = Instant::now();
+            last_evict_t = now;
+            for s in 0..n_slots {
+                if slots[s].is_none()
+                    && prefills[s].is_none()
+                    && pending_vision[s].is_none()
+                    && pool_ctl.is_due_for_evict(s, now)
+                    && eng.free_session(s)
+                {
+                    pool_ctl.mark_freed(s);
+                    emit!(out, "BEVICT {s}");
+                    eprintln!("talus-nemochonk: idle eviction slot {s}");
+                }
+            }
+            if pool_ctl.is_due_for_evict(solo_session, now) && eng.free_session(solo_session) {
+                pool_ctl.mark_freed(solo_session);
+                eprintln!("talus-nemochonk: idle eviction solo session");
+            }
         }
 
         let has_decode = slots.iter().any(|s| s.is_some());
