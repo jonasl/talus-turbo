@@ -9285,14 +9285,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             strata::core::ConversationCache& cache;
             strata::core::KvPool& pool;
             int64_t min_free_mib = 0;
-            std::mutex mu;
-            std::condition_variable cv_work, cv_done;
-            std::thread th;
             void* rust_worker = nullptr;
             const tk_async_park_hooks_t* rust_hooks = nullptr;
-            bool started = false;
-            bool stop = false;
-            bool busy = false;
             bool active = false;
             bool ok = false;
             size_t tokens = 0;
@@ -9317,14 +9311,6 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     rust_hooks->destroy(rust_worker);
                     rust_worker = nullptr;
                     rust_hooks = nullptr;
-                }
-                if (started) {
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        stop = true;
-                    }
-                    cv_work.notify_one();
-                    if (th.joinable()) th.join();
                 }
                 if (gdn_stage_dev != nullptr) {
                     (void) cudaFree(gdn_stage_dev);
@@ -9357,31 +9343,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
 
             void ensure_worker() {
-                if (rust_worker != nullptr || started) return;
+                if (rust_worker != nullptr) return;
                 if (const auto* h = tk_async_park_get_hooks()) {
                     rust_hooks = h;
                     rust_worker = h->create();
                     if (h->ensure_started != nullptr) h->ensure_started(rust_worker);
-                    return;
                 }
-                started = true;
-                th = std::thread([this]() {
-                    (void) cudaSetDevice(0);
-                    strata::core::conversation_copy_prewarm();
-                    for (;;) {
-                        {
-                            std::unique_lock<std::mutex> lk(mu);
-                            cv_work.wait(lk, [&] { return stop || busy; });
-                            if (stop) return;
-                        }
-                        run_job();
-                        {
-                            std::lock_guard<std::mutex> lk(mu);
-                            busy = false;
-                        }
-                        cv_done.notify_one();
-                    }
-                });
             }
 
             void ensure_gdn_stage(size_t bytes) {
@@ -9403,9 +9370,6 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 if (!active) return;
                 if (rust_worker != nullptr && rust_hooks != nullptr) {
                     rust_hooks->flush(rust_worker);
-                } else {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv_done.wait(lk, [&] { return !busy; });
                 }
                 active = false;
                 pool.return_chunks(chunks);
@@ -9458,11 +9422,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     rust_hooks->submit(rust_worker, &BgParker::rust_job_trampoline, this);
                     return;
                 }
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    busy = true;
-                }
-                cv_work.notify_one();
+                // Unregistered standalone C++ path: run synchronously instead of duplicating a worker thread.
+                run_job();
             }
         } bg_park(conversations, kv_pool, o.conversation_cache_min_free_mib);
         if (conversations.enabled() && kv_pool.active() && kv_pool.vram() && stages.empty()) {

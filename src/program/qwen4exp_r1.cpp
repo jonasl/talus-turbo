@@ -103,8 +103,6 @@ extern "C" const tk_qwen4exp_r1_rust_hooks_t* tk_qwen4exp_r1_rust_hooks(void) {
 namespace qwen4exp_r1 {
 
 const tk_qwen4exp_r1_rust_hooks_t* hooks() {
-    const char* v = std::getenv("TALUS_FN_R1");
-    if (v != nullptr && v[0] == '0') return nullptr;
     const tk_qwen4exp_r1_rust_hooks_t* h = g_hooks.load(std::memory_order_acquire);
     if (h == nullptr || h->struct_size < sizeof(tk_qwen4exp_r1_rust_hooks_t)) return nullptr;
     return h;

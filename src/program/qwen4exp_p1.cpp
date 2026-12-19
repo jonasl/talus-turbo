@@ -23,11 +23,7 @@
 namespace {
 std::atomic<const tk_qwen4exp_p1_rust_hooks_t*> g_hooks{nullptr};
 
-bool p1_disabled() {
-    const char* v = std::getenv("TALUS_FN_P1");
-    return v != nullptr && v[0] == '0';
-}
-
+// Legacy TALUS_FN_P1=0 fallback retired; Rust hooks always apply when registered.
 struct SkipList {
     std::vector<const char*> ptrs;
     explicit SkipList(const std::set<std::string>* skip) {
@@ -139,7 +135,6 @@ extern "C" const tk_qwen4exp_p1_rust_hooks_t* tk_qwen4exp_p1_rust_hooks(void) {
 namespace qwen4exp_p1 {
 
 const tk_qwen4exp_p1_rust_hooks_t* hooks() {
-    if (p1_disabled()) return nullptr;
     return g_hooks.load(std::memory_order_acquire);
 }
 

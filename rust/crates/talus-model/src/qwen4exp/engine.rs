@@ -4750,6 +4750,25 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
     };
 
     let cpp_engine = use_cpp_engine(argv);
+    if cpp_engine {
+        eprintln!(
+            "talus-qwen4exp: WARN: legacy C++ path (--cpp-engine / TALUS_FN_RUST=0) is deprecated and slated for removal"
+        );
+    }
+    for (var, val) in [
+        ("TALUS_FN_P2", "0"),
+        ("TALUS_FN_P3", "0"),
+        ("TALUS_FN_P4", "0"),
+        ("TALUS_FN_P5", "0"),
+        ("TALUS_FN_R2", "0"),
+        ("TALUS_FN_R2V", "0"),
+        ("TALUS_FN_CONV_CPP", "1"),
+        ("TALUS_P4_CPP", "1"),
+    ] {
+        if std::env::var(var).ok().as_deref() == Some(val) {
+            eprintln!("talus-qwen4exp: WARN: {var}={val} is deprecated and slated for removal");
+        }
+    }
     if !cpp_engine && crate::qwen4exp::kv_chunks_hook::install_kv_chunks_hooks(kernels.raw_handle())
     {
         eprintln!("talus-qwen4exp: KvChunkMap policy backed by Rust talus_mem::kv_pool");
