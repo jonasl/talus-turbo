@@ -28,6 +28,9 @@ use hip_sys::{
 };
 pub use talus_core_api::{ArchTraits, CoreError, DeviceId, GpuArch, StreamHandle, WmmaLayout};
 
+pub mod dev_buf;
+pub use dev_buf::DevBuf;
+
 /// Crate identifier.
 pub const CRATE_NAME: &str = "talus-hip";
 

@@ -977,86 +977,8 @@ impl Tkn {
     }
 }
 
-/// RAII device allocation via `hipMalloc` / `hipFree`.
-pub struct DevBuf {
-    ptr: *mut c_void,
-    bytes: usize,
-}
-
-unsafe impl Send for DevBuf {}
-unsafe impl Sync for DevBuf {}
-
-impl DevBuf {
-    pub fn empty() -> Self {
-        Self {
-            ptr: ptr::null_mut(),
-            bytes: 0,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ptr.is_null() || self.bytes == 0
-    }
-
-    pub fn alloc(bytes: usize) -> Result<Self> {
-        let mut p: *mut c_void = ptr::null_mut();
-        let sz = bytes.max(1);
-        // SAFETY: hipMalloc allocates device memory.
-        ckh(unsafe { hip_sys::hipMalloc(&mut p, sz) }, "hipMalloc")?;
-        Ok(Self { ptr: p, bytes })
-    }
-
-    pub fn alloc_zeroed(bytes: usize) -> Result<Self> {
-        let buf = Self::alloc(bytes)?;
-        if bytes > 0 {
-            ckh(
-                unsafe { hip_sys::hipMemset(buf.ptr, 0, bytes) },
-                "hipMemset",
-            )?;
-        }
-        Ok(buf)
-    }
-
-    pub fn as_ptr(&self) -> *const c_void {
-        self.ptr
-    }
-
-    pub fn as_mut_ptr(&self) -> *mut c_void {
-        self.ptr
-    }
-
-    pub fn as_f32(&self) -> *const f32 {
-        self.ptr as *const f32
-    }
-
-    pub fn as_mut_f32(&self) -> *mut f32 {
-        self.ptr as *mut f32
-    }
-
-    pub fn as_i32(&self) -> *const i32 {
-        self.ptr as *const i32
-    }
-
-    pub fn as_mut_i32(&self) -> *mut i32 {
-        self.ptr as *mut i32
-    }
-
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-}
-
-impl Drop for DevBuf {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: pointer was returned by hipMalloc.
-            unsafe {
-                let _ = hip_sys::hipFree(self.ptr);
-            }
-            self.ptr = ptr::null_mut();
-        }
-    }
-}
+/// Re-exported untyped RAII device buffer from [`talus_hip`].
+pub use talus_hip::DevBuf;
 
 #[cfg(test)]
 mod tests {

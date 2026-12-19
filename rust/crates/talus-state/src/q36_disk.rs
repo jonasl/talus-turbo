@@ -16,8 +16,6 @@ use crate::q36_cache::{
     d2h, h2d, q36_kv_bytes, q36_kv_layered_begin, q36_kv_piece_load, q36_kv_piece_save,
     q36_kv_pieces, q36_state_bytes, Q36LayerStateView, Q36PromptCache,
 };
-use core::ffi::c_void;
-use hip_sys::{hipFree, hipMalloc};
 
 /// Adapter format (bumped when the meta layout or the meaning of a section changes).
 pub const FORMAT: u64 = 1;
@@ -353,25 +351,16 @@ pub fn load_import_streamed(
     Ok((any, l.bytes, l.ms))
 }
 
-/// Device staging buffer freed on drop.
-struct DevBuf(*mut u8);
+/// Device staging buffer backed by the shared [`talus_hip::DevBuf`].
+struct DevBuf(talus_hip::DevBuf);
 
 impl DevBuf {
     fn new(bytes: usize) -> Option<Self> {
-        let mut raw: *mut c_void = std::ptr::null_mut();
-        // SAFETY: plain allocation; freed in Drop.
-        unsafe { hipMalloc(&mut raw, bytes.max(1)) }
-            .is_success()
-            .then(|| Self(raw.cast()))
+        talus_hip::DevBuf::try_alloc(bytes).map(Self)
     }
-}
 
-impl Drop for DevBuf {
-    fn drop(&mut self) {
-        // SAFETY: allocated by hipMalloc above.
-        unsafe {
-            let _ = hipFree(self.0.cast());
-        }
+    fn as_mut_u8(&self) -> *mut u8 {
+        self.0.as_mut_u8()
     }
 }
 
@@ -480,7 +469,7 @@ pub fn export_streamed_live(
             let pos = off as usize + done;
             let i = starts.partition_point(|&st| st <= pos) - 1;
             if cur != i {
-                q36_kv_piece_save(&pieces[i].0, staging.0, n);
+                q36_kv_piece_save(&pieces[i].0, staging.as_mut_u8(), n);
                 cur = i;
             }
             let within = pos - starts[i];
@@ -488,7 +477,7 @@ pub fn export_streamed_live(
             // SAFETY: `within + take` stays inside piece i, which fits the staging buffer.
             if !d2h(
                 &mut buf[done..done + take],
-                unsafe { staging.0.add(within) },
+                unsafe { staging.as_mut_u8().add(within) },
                 eng.st,
             ) {
                 return false;
@@ -547,7 +536,7 @@ pub fn load_direct(
                 let take = (pieces[i].1 - within).min(b.len() - done);
                 // SAFETY: inside piece i, which fits the staging buffer.
                 if !h2d(
-                    unsafe { staging.0.add(within) },
+                    unsafe { staging.as_mut_u8().add(within) },
                     &b[done..done + take],
                     eng_ref.st,
                 ) {
@@ -556,7 +545,7 @@ pub fn load_direct(
                 }
                 done += take;
                 if within + take == pieces[i].1 {
-                    q36_kv_piece_load(eng_ref, &pieces[i].0, staging.0, n);
+                    q36_kv_piece_load(eng_ref, &pieces[i].0, staging.as_mut_u8(), n);
                     start += pieces[i].1 as u64;
                     i += 1;
                 }
