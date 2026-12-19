@@ -182,17 +182,6 @@ fn by_i32_mut(v: &mut [i32]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) }
 }
 
-fn hip_alloc(nbytes: usize) -> Result<*mut c_void> {
-    let mut p: *mut c_void = std::ptr::null_mut();
-    let e = unsafe { hip_sys::hipMalloc(&mut p, nbytes.max(64)) };
-    if e != hip_sys::hipSuccess {
-        return Err(CoreError::HipError {
-            code: e.0,
-            message: format!("hipMalloc({nbytes})"),
-        });
-    }
-    Ok(p)
-}
 fn hip_h2d(dst: *mut c_void, src: &[u8]) -> Result<()> {
     let e = unsafe {
         hip_sys::hipMemcpy(
@@ -299,8 +288,9 @@ pub(crate) fn q8_1_bytes(n_in: usize, ncols: usize) -> usize {
     n_in.div_ceil(32) * 36 * ncols.max(1)
 }
 
-/// Device buffer with RAII free.
+/// Device buffer backed by the shared [`talus_hip::DevBuf`] RAII owner.
 pub struct DevBuf {
+    inner: talus_hip::DevBuf,
     pub dev: *mut c_void,
     pub nbytes: usize,
 }
@@ -308,10 +298,9 @@ pub struct DevBuf {
 impl DevBuf {
     #[inline]
     pub fn alloc(nbytes: usize) -> Result<Self> {
-        Ok(Self {
-            dev: hip_alloc(nbytes)?,
-            nbytes,
-        })
+        let inner = talus_hip::DevBuf::alloc(nbytes)?;
+        let dev = inner.as_mut_ptr();
+        Ok(Self { inner, dev, nbytes })
     }
 
     /// Unallocated stub for the lazy session pools (`--kv-grow`): zero bytes,
@@ -319,29 +308,20 @@ impl DevBuf {
     #[inline]
     fn empty() -> Self {
         Self {
+            inner: talus_hip::DevBuf::empty(),
             dev: std::ptr::null_mut(),
             nbytes: 0,
         }
     }
     #[inline]
     pub fn off(&self, elems: usize) -> *mut c_void {
-        unsafe { (self.dev as *mut f32).add(elems) as *mut c_void }
+        // SAFETY: callers offset within the allocated float buffer.
+        unsafe { self.inner.offset_f32(elems) }
     }
     #[inline]
     pub fn f32s(&self) -> &[f32] {
-        f32s(self.dev as *const c_void, self.nbytes / 4)
-    }
-}
-
-// SAFETY: single-owner device allocation.
-unsafe impl Send for DevBuf {}
-unsafe impl Sync for DevBuf {}
-
-impl Drop for DevBuf {
-    fn drop(&mut self) {
-        if !self.dev.is_null() {
-            unsafe { hip_sys::hipFree(self.dev) };
-        }
+        // SAFETY: Gemma 4 runs on unified memory; no concurrent GPU writes at read points.
+        unsafe { self.inner.as_f32_slice() }
     }
 }
 
@@ -370,6 +350,31 @@ struct KvPools {
     next: usize,
     /// Logical tokens ever stored (uncapped; ring-valid count = `min(rows, .)`).
     stored: usize,
+}
+
+/// Opaque host-RAM parked KV snapshot for one Gemma 4 session (all layers' K/V pools + ring cursors).
+#[derive(Clone, Debug)]
+struct Gemma4ParkedLayer {
+    rows: usize,
+    next: usize,
+    stored: usize,
+    k_bytes: Vec<u8>,
+    v_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct Gemma4ParkedPayload {
+    n_seen: usize,
+    layers: Vec<Gemma4ParkedLayer>,
+}
+
+impl Gemma4ParkedPayload {
+    fn payload_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| l.k_bytes.len().saturating_add(l.v_bytes.len()))
+            .sum()
+    }
 }
 
 /// P25: one conversation's KV state.  The engine keeps N of these (slot 0 =
@@ -708,6 +713,8 @@ pub struct Gemma4Engine {
     mtp: Option<Gemma4Mtp>,
     /// Set when a KV pool grew since the last MEM/POOL report.
     mem_dirty: bool,
+    /// Shared host-RAM LRU conversation parking cache (`talus-state`).
+    conv_cache: talus_state::ConversationCache<Gemma4ParkedPayload>,
     /// Drafter scratch + verify-window capture buffers.
     msc: Option<MtpScratch>,
     /// Set around the verify forward: capture per-row post-norm hidden rows,
@@ -1003,6 +1010,23 @@ impl Gemma4Engine {
             mmq_ok: mmq_fits,
             mtp: None,
             mem_dirty: false,
+            conv_cache: talus_state::ConversationCache::new(talus_state::ConvCacheConfig {
+                max_bytes: std::env::var("TALUS_CONV_CACHE_MIB")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .saturating_mul(1024 * 1024),
+                max_slots: std::env::var("TALUS_CONV_CACHE_SLOTS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(4),
+                min_tokens: 256,
+                min_free_bytes: std::env::var("TALUS_CONV_CACHE_MIN_FREE_MIB")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(2560)
+                    .saturating_mul(1024 * 1024),
+            }),
             msc: None,
             capture_all: false,
             mtp_verify_base: 0,
@@ -1400,6 +1424,276 @@ impl Gemma4Engine {
     #[inline]
     pub fn session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// Total host-RAM bytes held by parked conversations (`talus-state`).
+    #[inline]
+    pub fn conv_cache_bytes(&self) -> usize {
+        self.conv_cache.bytes()
+    }
+
+    /// Clears all parked conversations and returns the number dropped.
+    pub fn clear_conv_cache(&mut self) -> usize {
+        let n = self.conv_cache.len();
+        if self.conv_cache.clear() > 0 {
+            self.mem_dirty = true;
+        }
+        n
+    }
+
+    fn session_fingerprints(&self) -> (u64, u64) {
+        let m = &self.model.meta;
+        let model_tag = format!("gemma4:{}:{}:{}", m.n_layer, m.n_embd, m.n_vocab);
+        let cfg_tag = format!("ctx={}:ring={}", self.opts.max_ctx, ring_cap());
+        (
+            talus_state::fnv64(model_tag.as_bytes()),
+            talus_state::fnv64(cfg_tag.as_bytes()),
+        )
+    }
+
+    fn capture_parked_session(
+        &self,
+        s: usize,
+        tokens: &[i32],
+    ) -> Result<Option<talus_state::ParkedEntry<Gemma4ParkedPayload>>> {
+        let sess = &self.sessions[s];
+        if sess.lazy || sess.n_seen == 0 || tokens.len() != sess.n_seen {
+            return Ok(None);
+        }
+        let mut layers = Vec::with_capacity(sess.pools.len());
+        for (il, p) in sess.pools.iter().enumerate() {
+            let rb = self.model.meta.n_head_kv(il) * self.model.meta.head_dim(il) * 4;
+            let live_rows = p.stored.min(p.rows);
+            let bytes = live_rows * rb;
+            let mut k_bytes = vec![0u8; bytes];
+            let mut v_bytes = vec![0u8; bytes];
+            if bytes > 0 {
+                hip_d2h(&mut k_bytes, p.k.dev)?;
+                if let Some(ref v) = p.v {
+                    hip_d2h(&mut v_bytes, v.dev)?;
+                }
+            }
+            layers.push(Gemma4ParkedLayer {
+                rows: live_rows,
+                next: p.next,
+                stored: p.stored,
+                k_bytes,
+                v_bytes,
+            });
+        }
+        let payload = Gemma4ParkedPayload {
+            n_seen: sess.n_seen,
+            layers,
+        };
+        let payload_bytes = payload.payload_bytes();
+        Ok(Some(talus_state::ParkedEntry {
+            tokens: tokens.to_vec(),
+            img_keys: Vec::new(),
+            payload,
+            payload_bytes,
+            pinned: false,
+            last_used: 0,
+        }))
+    }
+
+    fn restore_parked_into_session(
+        &mut self,
+        s: usize,
+        entry: &talus_state::ParkedEntry<Gemma4ParkedPayload>,
+    ) -> Result<()> {
+        let p = &entry.payload;
+        if p.layers.len() != self.sessions[s].pools.len() {
+            return Err(talus_core_api::CoreError::InvalidArgument {
+                reason: "parked layer count mismatch".into(),
+            });
+        }
+        self.ensure_session(s)?;
+        for (il, saved) in p.layers.iter().enumerate() {
+            let rb = self.model.meta.n_head_kv(il) * self.model.meta.head_dim(il) * 4;
+            let pool = &mut self.sessions[s].pools[il];
+            if saved.rows > pool.rows {
+                if saved.rows > pool.grow_max {
+                    return Err(talus_core_api::CoreError::InvalidArgument {
+                        reason: format!(
+                            "KV pool full: parked layer {il} needs {} rows > max {}",
+                            saved.rows, pool.grow_max
+                        ),
+                    });
+                }
+                let mut new_rows = pool.rows.max(1);
+                while new_rows < saved.rows {
+                    new_rows = (new_rows * 2).min(pool.grow_max);
+                }
+                pool.k = DevBuf::alloc(new_rows * rb)?;
+                pool.v = Some(DevBuf::alloc(new_rows * rb)?);
+                pool.k16 = DevBuf::alloc(new_rows * rb / 2)?;
+                pool.v16 = DevBuf::alloc(new_rows * rb / 2)?;
+                pool.rows = new_rows;
+            }
+            if !saved.k_bytes.is_empty() {
+                hip_h2d(pool.k.dev, &saved.k_bytes)?;
+            }
+            if let Some(ref v) = pool.v {
+                if !saved.v_bytes.is_empty() {
+                    hip_h2d(v.dev, &saved.v_bytes)?;
+                }
+            }
+            pool.next = saved.next % pool.rows.max(1);
+            pool.stored = saved.stored;
+            pool.mirror_upto = 0;
+        }
+        self.sessions[s].n_seen = p.n_seen;
+        self.mem_dirty = true;
+        Ok(())
+    }
+
+    /// Parks session `s` into the shared host-RAM LRU cache when enabled and RAM headroom permits.
+    pub fn park_session_if_worthwhile(&mut self, s: usize, tokens: &[i32]) -> Result<bool> {
+        if !self.conv_cache.enabled() || tokens.len() < self.conv_cache.config().min_tokens {
+            return Ok(false);
+        }
+        let Some(entry) = self.capture_parked_session(s, tokens)? else {
+            return Ok(false);
+        };
+        if !self
+            .conv_cache
+            .eligible(entry.tokens.len(), entry.total_bytes())
+        {
+            return Ok(false);
+        }
+        let avail =
+            talus_mem::probe::sample_host_memory(&talus_mem::probe::MemoryProbePaths::default(), 0)
+                .map(|r| r.available as u64);
+        let outcome = self.conv_cache.insert_with_admission(entry, avail, false);
+        let inserted = matches!(outcome, talus_state::AdmitOutcome::Inserted { .. });
+        if inserted {
+            self.mem_dirty = true;
+        }
+        Ok(inserted)
+    }
+
+    /// Restores the longest matching parked conversation into session `s`, returning its token log.
+    pub fn try_restore_parked_prefix(
+        &mut self,
+        s: usize,
+        prompt: &[i32],
+    ) -> Result<Option<Vec<i32>>> {
+        let Some(m) = self.conv_cache.find_best_prefix(prompt, None, |_| true) else {
+            return Ok(None);
+        };
+        if m.matched_tokens >= prompt.len() {
+            return Ok(None);
+        }
+        let Some(entry) = self.conv_cache.take(m.index) else {
+            return Ok(None);
+        };
+        let tokens = entry.tokens.clone();
+        self.restore_parked_into_session(s, &entry)?;
+        let _ = self.conv_cache.insert_with_admission(entry, None, true);
+        Ok(Some(tokens))
+    }
+
+    /// Atomically saves session `s` to `path` in the unified `STRSESS\x01` container format.
+    pub fn save_session_to_file(
+        &self,
+        s: usize,
+        tokens: &[i32],
+        path: &std::path::Path,
+    ) -> Result<(usize, usize)> {
+        let Some(entry) = self.capture_parked_session(s, tokens)? else {
+            return Err(talus_core_api::CoreError::InvalidArgument {
+                reason: "session is empty (nothing to SAVE)".into(),
+            });
+        };
+        let p = &entry.payload;
+        let mut raw = Vec::with_capacity(entry.total_bytes() + 64);
+        let push_u64 = |b: &mut Vec<u8>, v: u64| b.extend_from_slice(&v.to_le_bytes());
+        push_u64(&mut raw, entry.tokens.len() as u64);
+        for &tok in &entry.tokens {
+            raw.extend_from_slice(&tok.to_le_bytes());
+        }
+        push_u64(&mut raw, p.n_seen as u64);
+        push_u64(&mut raw, p.layers.len() as u64);
+        for l in &p.layers {
+            push_u64(&mut raw, l.rows as u64);
+            push_u64(&mut raw, l.next as u64);
+            push_u64(&mut raw, l.stored as u64);
+            push_u64(&mut raw, l.k_bytes.len() as u64);
+            raw.extend_from_slice(&l.k_bytes);
+            push_u64(&mut raw, l.v_bytes.len() as u64);
+            raw.extend_from_slice(&l.v_bytes);
+        }
+        let (model_fp, cfg_fp) = self.session_fingerprints();
+        let (written, _status) = talus_state::write_session_container(path, model_fp, cfg_fp, &raw)
+            .map_err(|(_st, msg)| talus_core_api::CoreError::InvalidArgument {
+                reason: format!("SAVE {msg}"),
+            })?;
+        Ok((entry.tokens.len(), written as usize))
+    }
+
+    /// Restores a unified `STRSESS\x01` session file from `path` into session `s`.
+    pub fn restore_session_from_file(
+        &mut self,
+        s: usize,
+        path: &std::path::Path,
+    ) -> Result<(Vec<i32>, usize)> {
+        let (model_fp, cfg_fp) = self.session_fingerprints();
+        let (raw, total_bytes) = talus_state::read_session_container(path, model_fp, cfg_fp)
+            .map_err(|(_e, msg)| talus_core_api::CoreError::InvalidArgument {
+                reason: format!("RESTORE {msg}"),
+            })?;
+        let mut cur = 0usize;
+        let take = |cur: &mut usize, n: usize| -> Result<&[u8]> {
+            if *cur + n > raw.len() {
+                return Err(talus_core_api::CoreError::InvalidArgument {
+                    reason: "RESTORE truncated session payload".into(),
+                });
+            }
+            let sl = &raw[*cur..*cur + n];
+            *cur += n;
+            Ok(sl)
+        };
+        let take_u64 = |cur: &mut usize| -> Result<u64> {
+            let b = take(cur, 8)?;
+            Ok(u64::from_le_bytes(b.try_into().unwrap()))
+        };
+        let n_tok = take_u64(&mut cur)? as usize;
+        let mut tokens = Vec::with_capacity(n_tok);
+        for _ in 0..n_tok {
+            let b = take(&mut cur, 4)?;
+            tokens.push(i32::from_le_bytes(b.try_into().unwrap()));
+        }
+        let n_seen = take_u64(&mut cur)? as usize;
+        let n_layers = take_u64(&mut cur)? as usize;
+        let mut layers = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            let rows = take_u64(&mut cur)? as usize;
+            let next = take_u64(&mut cur)? as usize;
+            let stored = take_u64(&mut cur)? as usize;
+            let k_len = take_u64(&mut cur)? as usize;
+            let k_bytes = take(&mut cur, k_len)?.to_vec();
+            let v_len = take_u64(&mut cur)? as usize;
+            let v_bytes = take(&mut cur, v_len)?.to_vec();
+            layers.push(Gemma4ParkedLayer {
+                rows,
+                next,
+                stored,
+                k_bytes,
+                v_bytes,
+            });
+        }
+        let payload = Gemma4ParkedPayload { n_seen, layers };
+        let payload_bytes = payload.payload_bytes();
+        let entry = talus_state::ParkedEntry {
+            tokens: tokens.clone(),
+            img_keys: Vec::new(),
+            payload,
+            payload_bytes,
+            pinned: false,
+            last_used: 0,
+        };
+        self.restore_parked_into_session(s, &entry)?;
+        Ok((tokens, total_bytes as usize))
     }
 
     /// Invalidates all KV state.

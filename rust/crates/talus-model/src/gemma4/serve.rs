@@ -8,12 +8,12 @@
 //! session.  Tokenization and chat templating stay server-side; picture rows
 //! (`GENI`) and tower geometry (`VGEOM`) arrive with the vision mmproj.
 
-use std::collections::VecDeque;
-use std::io::{self, BufRead as _, Write};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 use talus_core_api::Result;
+use talus_sched::{write_mem_line, write_pool_line, InputQueue, WaitLine};
 use talus_spec::adraft::DraftLen;
 use talus_spec::pause::AdaptivePausePolicy;
 use talus_spec::sampling::{greedy_argmax, make_dist, sample_from_logits, Mt19937_64, SampCfg};
@@ -28,125 +28,6 @@ macro_rules! emit {
         let _ = writeln!($out, $($t),*);
         let _ = $out.flush();
     }};
-}
-
-/// Input queue of the laguna pattern: one background stdin thread feeds the
-/// command loop; `STOP` flips a flag the generator polls between steps.
-/// P27: entries carry the binary frame (the GENI `@raw` picture bytes) that
-/// immediately followed each line — read raw here so no byte of a frame is ever
-/// taken for a line (a `STOP` inside the pixels stays data, prod's rule).
-struct InputQueue {
-    mu: Mutex<QueueState>,
-    cv: Condvar,
-    stop: AtomicBool,
-}
-
-struct QueueState {
-    lines: VecDeque<(String, Option<Vec<u8>>)>,
-    eof: bool,
-}
-
-impl InputQueue {
-    fn new() -> Self {
-        Self {
-            mu: Mutex::new(QueueState {
-                lines: VecDeque::new(),
-                eof: false,
-            }),
-            cv: Condvar::new(),
-            stop: AtomicBool::new(false),
-        }
-    }
-
-    /// Spawns the reader thread; `STOP` lines become the cancel flag.
-    fn attach(self: &Arc<Self>) {
-        let bg = Arc::clone(self);
-        std::thread::spawn(move || {
-            let stdin = io::stdin();
-            let mut reader = stdin.lock();
-            let mut buf: Vec<u8> = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
-                            buf.pop();
-                        }
-                        let line = String::from_utf8_lossy(&buf).into_owned();
-                        if line == "STOP" {
-                            bg.stop.store(true, Ordering::SeqCst);
-                            continue;
-                        }
-                        // P27: a GENI/BGENI pixel-form line is followed at once by
-                        // exactly `frame_len` raw bytes (prod's read_frame).
-                        let frame = match crate::qwen4exp::vision::read_frame(&line, &mut reader) {
-                            Ok(f) => f.filter(|v| !v.is_empty()),
-                            Err(()) => {
-                                // EOF inside a frame: the end of input.
-                                bg.mu.lock().unwrap().eof = true;
-                                bg.cv.notify_all();
-                                break;
-                            }
-                        };
-                        let mut guard = bg.mu.lock().unwrap();
-                        guard.lines.push_back((line, frame));
-                        bg.cv.notify_one();
-                    }
-                    Err(_) => break,
-                }
-            }
-            bg.mu.lock().unwrap().eof = true;
-            bg.cv.notify_all();
-        });
-    }
-
-    fn next_line(&self) -> Option<(String, Option<Vec<u8>>)> {
-        let mut guard = self.mu.lock().unwrap();
-        loop {
-            if let Some(line) = guard.lines.pop_front() {
-                return Some(line);
-            }
-            if guard.eof {
-                return None;
-            }
-            guard = self.cv.wait(guard).unwrap();
-        }
-    }
-
-    /// P25: non-blocking pop for the batched serve loop — `None` when no line
-    /// is queued yet (the loop then steps decode windows / blocks in
-    /// [`InputQueue::next_line`]).
-    fn try_next_line(&self) -> Option<(String, Option<Vec<u8>>)> {
-        let mut guard = self.mu.lock().unwrap();
-        guard.lines.pop_front()
-    }
-
-    /// P38: blocking pop with a timeout for the idle loop's eviction sweep —
-    /// distinguishes an expired wait from stream EOF.
-    fn next_line_timed(&self, timeout: std::time::Duration) -> WaitLine {
-        let mut guard = self.mu.lock().unwrap();
-        loop {
-            if let Some(line) = guard.lines.pop_front() {
-                return WaitLine::Line(line);
-            }
-            if guard.eof {
-                return WaitLine::Eof;
-            }
-            let (g, status) = self.cv.wait_timeout(guard, timeout).unwrap();
-            guard = g;
-            if status.timed_out() {
-                return WaitLine::Timeout;
-            }
-        }
-    }
-}
-
-/// P38: [`InputQueue::next_line_timed`] outcome.
-enum WaitLine {
-    Line((String, Option<Vec<u8>>)),
-    Eof,
-    Timeout,
 }
 
 /// Sampling defaults per the release recipe (temp 1.0, top-p 0.95, top-k 64);
@@ -403,19 +284,8 @@ impl ThinkTracker {
 /// (VmRSS — on this UMA part every device allocation is resident host memory,
 /// so RSS is the honest GTT-side ceiling).  All zeros when unreadable.
 fn proc_mem_kib() -> (u64, u64, u64) {
-    let (mut anon, mut file, mut rss) = (0u64, 0u64, 0u64);
-    if let Ok(t) = std::fs::read_to_string("/proc/self/status") {
-        for line in t.lines() {
-            let mut parts = line.split_whitespace();
-            match parts.next() {
-                Some("RssAnon:") => anon = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0),
-                Some("RssFile:") => file = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0),
-                Some("VmRSS:") => rss = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0),
-                _ => {}
-            }
-        }
-    }
-    (anon, file, rss)
+    let mf = talus_mem::probe::probe_mem_figures();
+    (mf.anon_kib, mf.file_kib, mf.rss_kib)
 }
 
 /// `MEM k=v ...` + `POOL ... mib=`: the footprint buckets the server's status
@@ -428,17 +298,18 @@ fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut impl Write) {
         // reporting them as file-resident too would double-count.
         file_kib = 0;
     }
-    emit!(
+    let _ = write_mem_line(
         out,
-        "MEM weights={} mtp={} packed={} scratch={} slots={} gtt_mib={} anon_mib={} file_bytes={}",
-        f.weights,
-        f.mtp,
-        f.packed,
-        f.scratch,
-        engine.kv_slots_bytes(),
-        rss_kib / 1024,
-        anon_kib / 1024,
-        file_kib * 1024
+        &[
+            ("weights", f.weights as u64),
+            ("mtp", f.mtp as u64),
+            ("packed", f.packed as u64),
+            ("scratch", f.scratch as u64),
+            ("slots", engine.kv_slots_bytes() as u64),
+            ("gtt_mib", rss_kib / 1024),
+            ("anon_mib", anon_kib / 1024),
+            ("file_bytes", file_kib * 1024),
+        ],
     );
     // The gauge ledger (qwen4's cells/free/main/slots shape) comes from
     // `kv_pool_figures`: per-allocated-session global-layer row capacity, lazy
@@ -457,24 +328,7 @@ fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut impl Write) {
         );
     }
     let (cells, free, main, slots) = engine.kv_pool_figures();
-    let slots_s = if slots.is_empty() {
-        "-".to_string()
-    } else {
-        slots
-            .iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    emit!(
-        out,
-        "POOL {} {} {} {} mib={}",
-        cells,
-        free,
-        main,
-        slots_s,
-        kv_mib
-    );
+    let _ = write_pool_line(out, cells, free, main, &slots, kv_mib);
 }
 
 pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
@@ -505,7 +359,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
     }
 
     let input = Arc::new(InputQueue::new());
-    input.attach();
+    input.attach_stdin();
 
     while let Some((line, frame)) = input.next_line() {
         let trimmed = line.trim().to_owned();
@@ -522,8 +376,87 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             "QUIT" => break,
             "CLEAR" | "RESET" => {
                 engine.reset();
+                engine.clear_conv_cache();
                 cached.clear();
                 emit!(out, "CLEAR");
+                continue;
+            }
+            "SAVE" => {
+                let path_s = trimmed.strip_prefix("SAVE").unwrap_or("").trim();
+                if path_s.is_empty() {
+                    emit!(
+                        out,
+                        "{}",
+                        talus_state::format_serr_line(
+                            talus_state::SessionError::Invalid,
+                            false,
+                            "missing path"
+                        )
+                    );
+                } else {
+                    let t0 = std::time::Instant::now();
+                    let cur_s = engine.cur_session();
+                    match engine.save_session_to_file(cur_s, &cached, std::path::Path::new(path_s))
+                    {
+                        Ok((n_tok, bytes)) => {
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            emit!(
+                                out,
+                                "{}",
+                                talus_state::format_saved_line(n_tok, bytes as u64, ms)
+                            );
+                        }
+                        Err(e) => emit!(
+                            out,
+                            "{}",
+                            talus_state::format_serr_line(
+                                talus_state::SessionError::Io,
+                                false,
+                                &e.to_string()
+                            )
+                        ),
+                    }
+                }
+                continue;
+            }
+            "RESTORE" => {
+                let path_s = trimmed.strip_prefix("RESTORE").unwrap_or("").trim();
+                if path_s.is_empty() {
+                    emit!(
+                        out,
+                        "{}",
+                        talus_state::format_serr_line(
+                            talus_state::SessionError::Invalid,
+                            false,
+                            "missing path"
+                        )
+                    );
+                } else {
+                    let t0 = std::time::Instant::now();
+                    let cur_s = engine.cur_session();
+                    match engine.restore_session_from_file(cur_s, std::path::Path::new(path_s)) {
+                        Ok((toks, bytes)) => {
+                            let n_tok = toks.len();
+                            cached = toks;
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            emit_mem_report(engine, &mut out);
+                            emit!(
+                                out,
+                                "{}",
+                                talus_state::format_restored_line(n_tok, bytes as u64, ms)
+                            );
+                        }
+                        Err(e) => emit!(
+                            out,
+                            "{}",
+                            talus_state::format_serr_line(
+                                talus_state::SessionError::Invalid,
+                                false,
+                                &e.to_string()
+                            )
+                        ),
+                    }
+                }
                 continue;
             }
             // P27: geometry handshake for the server's own predictor — align
@@ -621,7 +554,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
         let r = run_gen_leg(
             engine,
             &mut out,
-            &input.stop,
+            input.cancel_token().as_atomic(),
             eos_ids,
             cap,
             v_len,
@@ -1905,7 +1838,7 @@ pub fn serve_batched(
     emit_mem_report(engine, &mut out);
 
     let input = Arc::new(InputQueue::new());
-    input.attach();
+    input.attach_stdin();
 
     let mut pool_n = usize::MAX; // force a first gauge refresh
     let mut pool_t = std::time::Instant::now() - std::time::Duration::from_secs(1);
@@ -1999,22 +1932,27 @@ pub fn serve_batched(
                 WaitLine::Eof => return Ok(()), // stdin closed: the server is gone
                 WaitLine::Timeout => {
                     for s in 0..n_slots {
-                        if slots[s].is_none()
-                            && last_active[s].elapsed().as_secs() >= evict_s
-                            && engine.free_session(s)
-                        {
-                            stashed[s] = None;
-                            // The server's prefix mirror for this slot is stale
-                            // with the rows (same contract qwen4's evict honours).
-                            emit!(out, "BEVICT {s}");
-                            eprintln!("gemma4: idle eviction session {s}");
+                        if slots[s].is_none() && last_active[s].elapsed().as_secs() >= evict_s {
+                            if let Some(ref toks) = stashed[s] {
+                                let _ = engine.park_session_if_worthwhile(s, toks);
+                            }
+                            if engine.free_session(s) {
+                                stashed[s] = None;
+                                // The server's prefix mirror for this slot is stale
+                                // with the rows (same contract qwen4's evict honours).
+                                emit!(out, "BEVICT {s}");
+                                eprintln!("gemma4: idle eviction session {s}");
+                            }
                         }
                     }
-                    if last_active[solo_session].elapsed().as_secs() >= evict_s
-                        && engine.free_session(solo_session)
-                    {
-                        solo_cached.clear();
-                        eprintln!("gemma4: idle eviction solo session");
+                    if last_active[solo_session].elapsed().as_secs() >= evict_s {
+                        if !solo_cached.is_empty() {
+                            let _ = engine.park_session_if_worthwhile(solo_session, &solo_cached);
+                        }
+                        if engine.free_session(solo_session) {
+                            solo_cached.clear();
+                            eprintln!("gemma4: idle eviction solo session");
+                        }
                     }
                     None
                 }
@@ -2062,7 +2000,90 @@ pub fn serve_batched(
                 for x in stashed.iter_mut() {
                     *x = None;
                 }
+                engine.clear_conv_cache();
                 emit!(out, "CLEAR");
+                continue;
+            }
+            "SAVE" => {
+                let path_s = trimmed.strip_prefix("SAVE").unwrap_or("").trim();
+                if path_s.is_empty() {
+                    emit!(
+                        out,
+                        "{}",
+                        talus_state::format_serr_line(
+                            talus_state::SessionError::Invalid,
+                            false,
+                            "missing path"
+                        )
+                    );
+                } else {
+                    let t0 = std::time::Instant::now();
+                    match engine.save_session_to_file(
+                        solo_session,
+                        &solo_cached,
+                        std::path::Path::new(path_s),
+                    ) {
+                        Ok((n_tok, bytes)) => {
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            emit!(
+                                out,
+                                "{}",
+                                talus_state::format_saved_line(n_tok, bytes as u64, ms)
+                            );
+                        }
+                        Err(e) => emit!(
+                            out,
+                            "{}",
+                            talus_state::format_serr_line(
+                                talus_state::SessionError::Io,
+                                false,
+                                &e.to_string()
+                            )
+                        ),
+                    }
+                }
+                continue;
+            }
+            "RESTORE" => {
+                let path_s = trimmed.strip_prefix("RESTORE").unwrap_or("").trim();
+                if path_s.is_empty() {
+                    emit!(
+                        out,
+                        "{}",
+                        talus_state::format_serr_line(
+                            talus_state::SessionError::Invalid,
+                            false,
+                            "missing path"
+                        )
+                    );
+                } else {
+                    let t0 = std::time::Instant::now();
+                    match engine
+                        .restore_session_from_file(solo_session, std::path::Path::new(path_s))
+                    {
+                        Ok((toks, bytes)) => {
+                            let n_tok = toks.len();
+                            solo_cached = toks;
+                            last_active[solo_session] = std::time::Instant::now();
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            emit_mem_report(engine, &mut out);
+                            emit!(
+                                out,
+                                "{}",
+                                talus_state::format_restored_line(n_tok, bytes as u64, ms)
+                            );
+                        }
+                        Err(e) => emit!(
+                            out,
+                            "{}",
+                            talus_state::format_serr_line(
+                                talus_state::SessionError::Invalid,
+                                false,
+                                &e.to_string()
+                            )
+                        ),
+                    }
+                }
                 continue;
             }
             "BGEN" | "BGENI" | "GEN" | "GENI" => {}
@@ -2191,12 +2212,19 @@ pub fn serve_batched(
             // admission prefill below writes into it.
             engine.ensure_session(slot)?;
             last_active[slot] = std::time::Instant::now();
+            let seeded_ids = match stashed[slot].take() {
+                Some(v) if !v.is_empty() => v,
+                _ => engine
+                    .try_restore_parked_prefix(slot, &prompt)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
+            };
             let mut rt = BatchSlot {
                 session: slot,
                 // P28: the finished leg's log (if this slot served one and the
-                // KV was never touched since) seeds the admission's prefix
-                // rollback — see `retire`/`admit_batch_slot`.
-                ids: stashed[slot].take().unwrap_or_default(),
+                // KV was never touched since), else a restored parked conversation.
+                ids: seeded_ids,
                 samp: std::mem::take(&mut samp),
                 think: ThinkTracker::new(think_budget),
                 max_new,
@@ -2216,7 +2244,7 @@ pub fn serve_batched(
                 &mut rt,
                 &prompt,
                 max_new,
-                &input.stop,
+                input.cancel_token().as_atomic(),
                 eos_ids,
                 cap,
                 &mut rng,
@@ -2237,7 +2265,7 @@ pub fn serve_batched(
         let r = run_gen_leg(
             engine,
             &mut out,
-            &input.stop,
+            input.cancel_token().as_atomic(),
             eos_ids,
             cap,
             v_len,

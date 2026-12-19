@@ -445,27 +445,23 @@ struct GdpSnapshot {
     mtp_kv_start: usize,
 }
 
-/// Complete parked conversation image (GDP states + MQA K/V/idx + optional MTP K/V/idx + pending_h)
-/// stored in host RAM for instant LRU resume or atomic disk `SAVE`/`RESTORE`.
-struct ParkedConversation {
-    tokens: Vec<i32>,
-    img_keys: Vec<String>,
+/// Complete parked conversation payload (GDP states + MQA K/V/idx + optional MTP K/V/idx + pending_h)
+/// managed by [`talus_state::ConversationCache`] for LRU resume or atomic `SAVE`/`RESTORE`.
+struct ParkedPayload {
     gdp_payload: Vec<u8>,
     mqa_kv: Vec<u8>,
     mtp_kv: Option<Vec<u8>>,
     mtp_kv_start: usize,
     pending_h: Option<Vec<u8>>,
-    pinned: bool,
-    last_used: u64,
 }
 
-impl ParkedConversation {
-    fn bytes(&self) -> usize {
-        self.tokens.len() * 4
-            + self.gdp_payload.len()
-            + self.mqa_kv.len()
-            + self.mtp_kv.as_ref().map_or(0, Vec::len)
-            + self.pending_h.as_ref().map_or(0, Vec::len)
+impl ParkedPayload {
+    fn payload_bytes(&self) -> usize {
+        self.gdp_payload
+            .len()
+            .saturating_add(self.mqa_kv.len())
+            .saturating_add(self.mtp_kv.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.pending_h.as_ref().map_or(0, Vec::len))
     }
 }
 
@@ -517,15 +513,7 @@ impl SessionState {
 }
 
 /// Computes each session's KV row ceiling from `max_ctx`, `kv_pool_tokens`, and `n_sessions`.
-/// When `kv_grow` is enabled, any single session may grow up to `min(max_ctx, kv_pool_tokens)`
-/// dynamically sharing the pool instead of being statically divided by `n_sessions`.
-pub fn per_session_kv_cap(max_ctx: usize, kv_pool_tokens: usize, n_sessions: usize) -> usize {
-    if kv_pool_tokens == 0 {
-        return max_ctx;
-    }
-    let n = n_sessions.max(1);
-    (kv_pool_tokens / n).clamp(1024.min(max_ctx), max_ctx)
-}
+pub use talus_mem::kv_pool::per_session_kv_cap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GraphKey {
@@ -727,10 +715,8 @@ pub struct NemochonkEngine {
     // Optional XDNA2 NPU prefill accelerator (shexp + GDP wg overlap)
     npu: Option<NpuPrefillState>,
 
-    // Parked LRU conversation cache in host RAM (default 1024 MiB, TALUS_CONV_CACHE_MIB)
-    conv_cache: Vec<ParkedConversation>,
-    conv_cache_budget_bytes: usize,
-    conv_cache_clock: u64,
+    // Shared parked LRU conversation cache in host RAM (talus-state)
+    conv_cache: talus_state::ConversationCache<ParkedPayload>,
 }
 
 unsafe impl Send for NemochonkEngine {}
@@ -1256,13 +1242,23 @@ impl NemochonkEngine {
             vision_cursor: 0,
             mtp_vision_cursor: 0,
             npu,
-            conv_cache: Vec::new(),
-            conv_cache_budget_bytes: std::env::var("TALUS_CONV_CACHE_MIB")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(1024)
-                .saturating_mul(1024 * 1024),
-            conv_cache_clock: 0,
+            conv_cache: talus_state::ConversationCache::new(talus_state::ConvCacheConfig {
+                max_bytes: std::env::var("TALUS_CONV_CACHE_MIB")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1024)
+                    .saturating_mul(1024 * 1024),
+                max_slots: std::env::var("TALUS_CONV_CACHE_SLOTS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(8),
+                min_tokens: 256,
+                min_free_bytes: std::env::var("TALUS_CONV_CACHE_MIN_FREE_MIB")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(2560)
+                    .saturating_mul(1024 * 1024),
+            }),
         })
     }
 
@@ -1595,7 +1591,7 @@ impl NemochonkEngine {
     }
 
     pub fn conv_cache_bytes(&self) -> usize {
-        self.conv_cache.iter().map(ParkedConversation::bytes).sum()
+        self.conv_cache.bytes()
     }
 
     pub fn pin_session(&mut self, session: usize) -> usize {
@@ -1611,15 +1607,20 @@ impl NemochonkEngine {
         for sess in &mut self.sessions {
             sess.pinned = false;
         }
-        for p in &mut self.conv_cache {
-            p.pinned = false;
+        let pairs: Vec<(Vec<i32>, Vec<String>)> = self
+            .conv_cache
+            .entries()
+            .iter()
+            .map(|e| (e.tokens.clone(), e.img_keys.clone()))
+            .collect();
+        for (toks, imgs) in pairs {
+            self.conv_cache.set_pinned(&toks, &imgs, false);
         }
     }
 
     pub fn clear_conv_cache(&mut self) -> usize {
         let n = self.conv_cache.len();
-        self.conv_cache.clear();
-        if n > 0 {
+        if self.conv_cache.clear() > 0 {
             self.mem_dirty = true;
         }
         n
@@ -2169,39 +2170,31 @@ impl NemochonkEngine {
         }
 
         // 3. Parked host-RAM LRU conversation cache search (if no live session matched better).
-        let mut best_parked: Option<(usize, usize)> = None; // (park_idx, reuse_len)
-        for (p_idx, p) in self.conv_cache.iter().enumerate() {
-            let n = p.tokens.len();
-            if n == 0 || n > prompt.len() {
-                continue;
-            }
-            if n == prompt.len() && p.pending_h.is_none() {
-                continue;
-            }
-            if prompt[..n] == p.tokens[..] && imgs_match(n, &p.img_keys) {
-                if best_parked.is_none_or(|(_, b_len)| n > b_len) {
-                    best_parked = Some((p_idx, n));
-                }
-            }
-        }
+        let best_parked = self
+            .conv_cache
+            .find_best_prefix(prompt, Some(img_keys), |n| !splits_img_span(prompt, n))
+            .filter(|m| {
+                let entry = &self.conv_cache.entries()[m.index];
+                !(m.matched_tokens == prompt.len() && entry.payload.pending_h.is_none())
+            });
         let best_live_len = best.map_or(0, |(_, _, n)| n);
-        if let Some((_p_idx, p_len)) = best_parked {
-            if p_len > best_live_len {
-                // Park outgoing live session first if worthwhile so we don't lose its conversation
+        if let Some(m) = best_parked {
+            if m.matched_tokens > best_live_len {
+                let p_len = m.matched_tokens;
+                // Park outgoing live session first if worthwhile so we don't lose its conversation.
                 let _ = self.park_session_if_worthwhile(session);
-                // Re-find `p_idx` or take the parked item cleanly (park may have evicted unpinned entries)
-                if let Some(pos_idx) = self
+                // Re-find after potential eviction triggered by parking the outgoing session.
+                if let Some(re) = self
                     .conv_cache
-                    .iter()
-                    .position(|p| p.tokens.len() == p_len && prompt[..p_len] == p.tokens[..])
+                    .find_best_prefix(prompt, Some(img_keys), |n| !splits_img_span(prompt, n))
+                    .filter(|cand| cand.matched_tokens == p_len)
                 {
-                    self.conv_cache_clock = self.conv_cache_clock.wrapping_add(1);
-                    self.conv_cache[pos_idx].last_used = self.conv_cache_clock;
-                    let parked = self.conv_cache.remove(pos_idx);
-                    self.restore_parked_into_session(session, &parked, img_keys)?;
-                    self.conv_cache.push(parked);
-                    self.mem_dirty = true;
-                    return Ok(p_len);
+                    if let Some(entry) = self.conv_cache.take(re.index) {
+                        self.restore_parked_into_session(session, &entry, img_keys)?;
+                        let _ = self.conv_cache.insert_with_admission(entry, None, true);
+                        self.mem_dirty = true;
+                        return Ok(p_len);
+                    }
                 }
             }
         }
@@ -2387,8 +2380,11 @@ impl NemochonkEngine {
         Ok(0)
     }
 
-    /// Captures a complete host-RAM `ParkedConversation` image of `session` (GDP + MQA KV + MTP KV + pending_h).
-    fn capture_parked_session(&self, session: usize) -> Result<Option<ParkedConversation>> {
+    /// Captures a complete host-RAM `ParkedEntry<ParkedPayload>` image of `session`.
+    fn capture_parked_session(
+        &self,
+        session: usize,
+    ) -> Result<Option<talus_state::ParkedEntry<ParkedPayload>>> {
         let sess = &self.sessions[session];
         if sess.lazy || sess.pos == 0 || sess.live_tokens.len() != sess.pos {
             return Ok(None);
@@ -2523,25 +2519,31 @@ impl NemochonkEngine {
         )?;
 
         let n_imgs = count_img_spans(&sess.live_tokens);
-        Ok(Some(ParkedConversation {
-            tokens: sess.live_tokens.clone(),
-            img_keys: sess.live_img_keys.iter().take(n_imgs).cloned().collect(),
+        let payload = ParkedPayload {
             gdp_payload,
             mqa_kv,
             mtp_kv,
             mtp_kv_start: sess.mtp_kv_start,
             pending_h,
+        };
+        let payload_bytes = payload.payload_bytes();
+        Ok(Some(talus_state::ParkedEntry {
+            tokens: sess.live_tokens.clone(),
+            img_keys: sess.live_img_keys.iter().take(n_imgs).cloned().collect(),
+            payload,
+            payload_bytes,
             pinned: sess.pinned,
-            last_used: self.conv_cache_clock,
+            last_used: 0,
         }))
     }
 
     fn restore_parked_into_session(
         &mut self,
         session: usize,
-        parked: &ParkedConversation,
+        parked: &talus_state::ParkedEntry<ParkedPayload>,
         next_img_keys: &[String],
     ) -> Result<()> {
+        let p = &parked.payload;
         let pos = parked.tokens.len();
         self.ensure_session(session)?;
         self.ensure_kv_capacity(session, pos)?;
@@ -2557,7 +2559,7 @@ impl NemochonkEngine {
                 unsafe {
                     hip_sys::hipMemcpyAsync(
                         self.sessions[session].gdp[l].conv_state.as_mut_ptr(),
-                        parked.gdp_payload[off..off + cb].as_ptr() as *const c_void,
+                        p.gdp_payload[off..off + cb].as_ptr() as *const c_void,
                         cb,
                         hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
                         self.stream,
@@ -2570,7 +2572,7 @@ impl NemochonkEngine {
                 unsafe {
                     hip_sys::hipMemcpyAsync(
                         self.sessions[session].gdp[l].ssm_state.as_mut_ptr(),
-                        parked.gdp_payload[off..off + sb].as_ptr() as *const c_void,
+                        p.gdp_payload[off..off + sb].as_ptr() as *const c_void,
                         sb,
                         hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
                         self.stream,
@@ -2595,7 +2597,7 @@ impl NemochonkEngine {
                     unsafe {
                         hip_sys::hipMemcpyAsync(
                             dst,
-                            parked.mqa_kv[moff..moff + len].as_ptr() as *const c_void,
+                            p.mqa_kv[moff..moff + len].as_ptr() as *const c_void,
                             len,
                             hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
                             self.stream,
@@ -2607,10 +2609,10 @@ impl NemochonkEngine {
             }
         }
 
-        let mtp_rows = pos.saturating_sub(parked.mtp_kv_start);
+        let mtp_rows = pos.saturating_sub(p.mtp_kv_start);
         let mtp_kv_bytes = mtp_rows * hp.head_dim * 2;
         let mtp_idx_bytes = mtp_rows * hp.idx_dim * 2;
-        if let (Some(ref dst_m), Some(ref buf)) = (&self.sessions[session].mtp_kv, &parked.mtp_kv) {
+        if let (Some(ref dst_m), Some(ref buf)) = (&self.sessions[session].mtp_kv, &p.mtp_kv) {
             if mtp_rows > 0 && buf.len() == 2 * mtp_kv_bytes + mtp_idx_bytes {
                 let mut boff = 0usize;
                 for (dst, len) in [
@@ -2634,7 +2636,7 @@ impl NemochonkEngine {
                 }
             }
         }
-        if let Some(ref ph) = parked.pending_h {
+        if let Some(ref ph) = p.pending_h {
             if !self.sessions[session].mtp_pending_h.is_empty() {
                 ckh(
                     unsafe {
@@ -2657,7 +2659,7 @@ impl NemochonkEngine {
 
         let sess = &mut self.sessions[session];
         sess.pos = pos;
-        sess.mtp_kv_start = parked.mtp_kv_start.min(pos);
+        sess.mtp_kv_start = p.mtp_kv_start.min(pos);
         sess.live_tokens.clear();
         sess.live_tokens.extend_from_slice(&parked.tokens);
         sess.live_img_keys = if next_img_keys.is_empty() {
@@ -2669,125 +2671,98 @@ impl NemochonkEngine {
         Ok(())
     }
 
+    fn session_fingerprints(&self) -> (u64, u64) {
+        let hp = &self.weights.hp;
+        let model_tag = format!(
+            "nemochonk:{}:{}:{}:{}:{}:{}",
+            hp.n_layer, self.n_gdp, self.n_mqa, hp.head_dim, hp.idx_dim, hp.n_embd
+        );
+        let cfg_tag = format!("mtp={}", u8::from(self.mtp.is_some()));
+        (
+            talus_state::fnv64(model_tag.as_bytes()),
+            talus_state::fnv64(cfg_tag.as_bytes()),
+        )
+    }
+
     fn park_session_if_worthwhile(&mut self, session: usize) -> Result<()> {
-        if self.conv_cache_budget_bytes == 0 || self.sessions[session].pos < 256 {
+        if !self.conv_cache.enabled()
+            || self.sessions[session].pos < self.conv_cache.config().min_tokens
+        {
             return Ok(());
         }
-        let Some(mut parked) = self.capture_parked_session(session)? else {
+        let Some(parked) = self.capture_parked_session(session)? else {
             return Ok(());
         };
-        let incoming = parked.bytes();
-        if incoming > self.conv_cache_budget_bytes {
+        if !self
+            .conv_cache
+            .eligible(parked.tokens.len(), parked.total_bytes())
+        {
             return Ok(());
         }
-        self.conv_cache_clock = self.conv_cache_clock.wrapping_add(1);
-        parked.last_used = self.conv_cache_clock;
-        // Replace duplicate or superseded prefix
-        self.conv_cache
-            .retain(|p| !(p.tokens == parked.tokens && p.img_keys == parked.img_keys));
-        while self.conv_cache_bytes().saturating_add(incoming) > self.conv_cache_budget_bytes {
-            let victim = self
-                .conv_cache
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| !p.pinned)
-                .min_by_key(|(_, p)| p.last_used)
-                .map(|(i, _)| i);
-            match victim {
-                Some(i) => {
-                    self.conv_cache.remove(i);
-                }
-                None => return Ok(()),
-            }
+        let avail =
+            talus_mem::probe::sample_host_memory(&talus_mem::probe::MemoryProbePaths::default(), 0)
+                .map(|r| r.available as u64);
+        let outcome = self.conv_cache.insert_with_admission(parked, avail, false);
+        if matches!(outcome, talus_state::AdmitOutcome::Inserted { .. }) {
+            self.mem_dirty = true;
         }
-        self.conv_cache.push(parked);
-        self.mem_dirty = true;
         Ok(())
     }
 
-    /// Atomically saves `session`'s full GDP + MQA/MTP KV state to `path`, returning `(n_tokens, bytes)`.
+    /// Atomically saves `session`'s full GDP + MQA/MTP KV state to `path` using the unified
+    /// checksummed `STRSESS\x01` container (`talus_state::session_file`).
     pub fn save_session_to_file(&self, session: usize, path: &Path) -> Result<(usize, usize)> {
-        use std::io::Write;
-        const MAGIC: &[u8; 8] = b"NCHK0001";
         let Some(parked) = self.capture_parked_session(session)? else {
             return Err(CoreError::InvalidArgument {
                 reason: "session is empty (nothing to SAVE)".into(),
             });
         };
-        let hp = &self.weights.hp;
-        let tmp_path = path.with_extension("nchk.tmp");
-        let mut f = std::fs::File::create(&tmp_path).map_err(|e| CoreError::InvalidArgument {
-            reason: format!("SAVE create {}: {e}", tmp_path.display()),
-        })?;
-        let mut written = 0usize;
-        let mut put = |bytes: &[u8]| -> Result<()> {
-            f.write_all(bytes).map_err(|e| CoreError::InvalidArgument {
-                reason: format!("SAVE write {}: {e}", tmp_path.display()),
-            })?;
-            written += bytes.len();
-            Ok(())
-        };
-        put(MAGIC)?;
-        for v in [
-            hp.n_layer as u64,
-            self.n_gdp as u64,
-            self.n_mqa as u64,
-            hp.head_dim as u64,
-            hp.idx_dim as u64,
-            hp.n_embd as u64,
-            u64::from(self.mtp.is_some()),
-        ] {
-            put(&v.to_le_bytes())?;
-        }
-        put(&(parked.tokens.len() as u64).to_le_bytes())?;
+        let p = &parked.payload;
+        let mut raw = Vec::with_capacity(parked.total_bytes() + 64);
+        let push_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+        push_u64(&mut raw, parked.tokens.len() as u64);
         for &tok in &parked.tokens {
-            put(&tok.to_le_bytes())?;
+            raw.extend_from_slice(&tok.to_le_bytes());
         }
-        put(&(parked.img_keys.len() as u64).to_le_bytes())?;
+        push_u64(&mut raw, parked.img_keys.len() as u64);
         for k in &parked.img_keys {
-            let kb = k.as_bytes();
-            put(&(kb.len() as u64).to_le_bytes())?;
-            put(kb)?;
+            push_u64(&mut raw, k.len() as u64);
+            raw.extend_from_slice(k.as_bytes());
         }
-        put(&(parked.gdp_payload.len() as u64).to_le_bytes())?;
-        put(&parked.gdp_payload)?;
-        put(&(parked.mqa_kv.len() as u64).to_le_bytes())?;
-        put(&parked.mqa_kv)?;
-        let mtp_slice = parked.mtp_kv.as_deref().unwrap_or(&[]);
-        put(&(mtp_slice.len() as u64).to_le_bytes())?;
-        put(mtp_slice)?;
-        let ph_slice = parked.pending_h.as_deref().unwrap_or(&[]);
-        put(&(ph_slice.len() as u64).to_le_bytes())?;
-        put(ph_slice)?;
-        drop(f);
-        std::fs::rename(&tmp_path, path).map_err(|e| CoreError::InvalidArgument {
-            reason: format!("SAVE rename {}: {e}", path.display()),
-        })?;
-        Ok((parked.tokens.len(), written))
+        push_u64(&mut raw, p.gdp_payload.len() as u64);
+        raw.extend_from_slice(&p.gdp_payload);
+        push_u64(&mut raw, p.mqa_kv.len() as u64);
+        raw.extend_from_slice(&p.mqa_kv);
+        let mtp_slice = p.mtp_kv.as_deref().unwrap_or(&[]);
+        push_u64(&mut raw, mtp_slice.len() as u64);
+        raw.extend_from_slice(mtp_slice);
+        let ph_slice = p.pending_h.as_deref().unwrap_or(&[]);
+        push_u64(&mut raw, ph_slice.len() as u64);
+        raw.extend_from_slice(ph_slice);
+        let (model_fp, cfg_fp) = self.session_fingerprints();
+        let (written, _status) = talus_state::write_session_container(path, model_fp, cfg_fp, &raw)
+            .map_err(|(_st, msg)| CoreError::InvalidArgument {
+                reason: format!("SAVE {msg}"),
+            })?;
+        Ok((parked.tokens.len(), written as usize))
     }
 
-    /// Restores a saved `NCHK0001` session file from `path` into `session`, returning `(n_tokens, bytes)`.
+    /// Restores a saved unified `STRSESS\x01` session file from `path` into `session`.
     pub fn restore_session_from_file(
         &mut self,
         session: usize,
         path: &Path,
     ) -> Result<(usize, usize)> {
-        use std::io::Read;
-        const MAGIC: &[u8; 8] = b"NCHK0001";
-        let mut f = std::fs::File::open(path).map_err(|e| CoreError::InvalidArgument {
-            reason: format!("RESTORE open {}: {e}", path.display()),
-        })?;
-        let mut raw = Vec::new();
-        f.read_to_end(&mut raw)
-            .map_err(|e| CoreError::InvalidArgument {
-                reason: format!("RESTORE read {}: {e}", path.display()),
+        let (model_fp, cfg_fp) = self.session_fingerprints();
+        let (raw, total_bytes) = talus_state::read_session_container(path, model_fp, cfg_fp)
+            .map_err(|(_err, msg)| CoreError::InvalidArgument {
+                reason: format!("RESTORE {msg}"),
             })?;
-        let total_bytes = raw.len();
         let mut cur = 0usize;
         let take = |cur: &mut usize, n: usize| -> Result<&[u8]> {
             if *cur + n > raw.len() {
                 return Err(CoreError::InvalidArgument {
-                    reason: "RESTORE truncated session file".into(),
+                    reason: "RESTORE truncated session payload".into(),
                 });
             }
             let s = &raw[*cur..*cur + n];
@@ -2798,32 +2773,6 @@ impl NemochonkEngine {
             let b = take(cur, 8)?;
             Ok(u64::from_le_bytes(b.try_into().unwrap()))
         };
-        if take(&mut cur, 8)? != MAGIC {
-            return Err(CoreError::InvalidArgument {
-                reason: "RESTORE bad session magic".into(),
-            });
-        }
-        let hp = &self.weights.hp;
-        let hdr = [
-            take_u64(&mut cur)?,
-            take_u64(&mut cur)?,
-            take_u64(&mut cur)?,
-            take_u64(&mut cur)?,
-            take_u64(&mut cur)?,
-            take_u64(&mut cur)?,
-            take_u64(&mut cur)?,
-        ];
-        if hdr[0] != hp.n_layer as u64
-            || hdr[1] != self.n_gdp as u64
-            || hdr[2] != self.n_mqa as u64
-            || hdr[3] != hp.head_dim as u64
-            || hdr[4] != hp.idx_dim as u64
-            || hdr[5] != hp.n_embd as u64
-        {
-            return Err(CoreError::InvalidArgument {
-                reason: "RESTORE geometry mismatch".into(),
-            });
-        }
         let n_tokens = take_u64(&mut cur)? as usize;
         if n_tokens == 0 || n_tokens > self.sessions[session].cap_limit {
             return Err(CoreError::InvalidArgument {
@@ -2858,27 +2807,32 @@ impl NemochonkEngine {
         } else {
             None
         };
-
+        let hp = &self.weights.hp;
         let mtp_row_bytes = (hp.head_dim * 2 * 2 + hp.idx_dim * 2).max(1);
         let mtp_rows_saved = if mtp_len > 0 && mtp_len % mtp_row_bytes == 0 {
             (mtp_len / mtp_row_bytes).min(n_tokens)
         } else {
             0
         };
-        let parked = ParkedConversation {
-            tokens,
-            img_keys,
+        let payload = ParkedPayload {
             gdp_payload,
             mqa_kv,
             mtp_kv,
             mtp_kv_start: n_tokens.saturating_sub(mtp_rows_saved),
             pending_h,
+        };
+        let payload_bytes = payload.payload_bytes();
+        let parked = talus_state::ParkedEntry {
+            tokens,
+            img_keys,
+            payload,
+            payload_bytes,
             pinned: false,
             last_used: 0,
         };
         self.restore_parked_into_session(session, &parked, &[])?;
         self.mem_dirty = true;
-        Ok((n_tokens, total_bytes))
+        Ok((n_tokens, total_bytes as usize))
     }
 
     #[inline]

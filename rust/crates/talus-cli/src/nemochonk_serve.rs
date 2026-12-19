@@ -10,20 +10,21 @@
 //!   (`--mtp-gguf`, `--spec N`, `--batch-mtp`) for both greedy and sampled requests with
 //!   bit-exact GDP recurrent state rollback on rejected drafts.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, BufRead, Write};
+use std::collections::VecDeque;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use talus_mem::probe::probe_mem_figures;
 use talus_model::nemochonk::{
     NemochonkEngine, NemochonkOptions, NemochonkVision, TrunkQuant, IMG_END_TOK, IMG_TOK,
     MAX_BATCH_SLOTS, MAX_VERIFY_ROWS,
 };
 use talus_model::qwen4exp::spec::parse_logit_bias;
 use talus_sched::{
-    parse_gen_line, write_done_line, write_pp_line, write_resume_line, write_token_line,
-    CancelToken, DoneStats, GenCommand,
+    parse_gen_line, write_done_line, write_mem_line, write_pool_line, write_pp_line,
+    write_resume_line, write_token_line, CancelToken, DoneStats, GenCommand, InputQueue, WaitLine,
 };
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
 use talus_spec::service::SuffixDrafter;
@@ -382,151 +383,19 @@ fn samp_from_cmd(cmd: &GenCommand) -> SampCfg {
     }
 }
 
-#[derive(Default, Clone, Copy)]
-struct MemFigures {
-    fp_mib: u64,
-    file_kib: u64,
-    gtt_kib: u64,
-    anon_kib: u64,
-}
-
-fn parse_drm_size_kib(val: &str) -> u64 {
-    let mut parts = val.split_whitespace();
-    let Some(num_s) = parts.next() else {
-        return 0;
-    };
-    let Ok(v) = num_s.parse::<u64>() else {
-        return 0;
-    };
-    match parts.next() {
-        None | Some("B") => v / 1024,
-        Some("KiB") | Some("kB") => v,
-        Some("MiB") => v.saturating_mul(1024),
-        Some("GiB") => v.saturating_mul(1024 * 1024),
-        _ => 0,
-    }
-}
-
-/// Probes live process memory figures (VmRSS, RssFile, RssAnon, and amdgpu GTT/KFD VRAM),
-/// matching `src/program/generate.cpp::probe_mem_figures`.
-fn probe_mem_figures() -> MemFigures {
-    let mut rss_kib = 0u64;
-    let mut file_kib = 0u64;
-    let mut anon_kib = 0u64;
-    if let Ok(raw) = std::fs::read_to_string("/proc/self/status") {
-        let parse_kb = |s: &str| -> u64 {
-            s.split_whitespace()
-                .nth(1)
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0)
-        };
-        for line in raw.lines() {
-            if line.starts_with("VmRSS:") {
-                rss_kib = parse_kb(line);
-            } else if line.starts_with("RssFile:") {
-                file_kib = parse_kb(line);
-            } else if line.starts_with("RssAnon:") {
-                anon_kib = parse_kb(line);
-            }
-        }
-    }
-
-    let mut gtt_by_client: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut anon_gtt_kib = 0u64;
-    if let Ok(rd) = std::fs::read_dir("/proc/self/fdinfo") {
-        for ent in rd.flatten() {
-            let Ok(text) = std::fs::read_to_string(ent.path()) else {
-                continue;
-            };
-            let mut is_amdgpu = false;
-            let mut cid: Option<u64> = None;
-            let mut res_kib: Option<u64> = None;
-            let mut mem_kib = 0u64;
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("drm-driver:") {
-                    is_amdgpu = rest.trim() == "amdgpu";
-                    if !is_amdgpu {
-                        break;
-                    }
-                } else if let Some(rest) = line.strip_prefix("drm-client-id:") {
-                    cid = rest.trim().parse::<u64>().ok();
-                } else if let Some(rest) = line.strip_prefix("drm-resident-gtt:") {
-                    res_kib = Some(parse_drm_size_kib(rest));
-                } else if let Some(rest) = line.strip_prefix("drm-memory-gtt:") {
-                    mem_kib = parse_drm_size_kib(rest);
-                }
-            }
-            if is_amdgpu {
-                let gtt = res_kib.unwrap_or(mem_kib);
-                if let Some(id) = cid {
-                    let e = gtt_by_client.entry(id).or_insert(0);
-                    if gtt > *e {
-                        *e = gtt;
-                    }
-                } else {
-                    anon_gtt_kib = anon_gtt_kib.saturating_add(gtt);
-                }
-            }
-        }
-    }
-    let mut gtt_kib = anon_gtt_kib;
-    for v in gtt_by_client.values() {
-        gtt_kib = gtt_kib.saturating_add(*v);
-    }
-    if gtt_kib == 0 {
-        let pid = std::process::id();
-        if let Ok(nd) = std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes") {
-            for ent in nd.flatten() {
-                let base = ent.path();
-                let is_apu = std::fs::read_to_string(base.join("properties"))
-                    .ok()
-                    .is_some_and(|p| {
-                        p.lines().any(|l| {
-                            l.strip_prefix("local_mem_size ")
-                                .and_then(|v| v.trim().parse::<u64>().ok())
-                                == Some(0)
-                        })
-                    });
-                if !is_apu {
-                    continue;
-                }
-                let gpu_id = std::fs::read_to_string(base.join("gpu_id"))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or(0);
-                if gpu_id == 0 {
-                    continue;
-                }
-                let vp = format!("/sys/class/kfd/kfd/proc/{pid}/vram_{gpu_id}");
-                if let Ok(s) = std::fs::read_to_string(vp) {
-                    if let Ok(b) = s.trim().parse::<u64>() {
-                        gtt_kib = gtt_kib.saturating_add(b >> 10);
-                    }
-                }
-            }
-        }
-    }
-
-    MemFigures {
-        fp_mib: rss_kib.saturating_add(gtt_kib) >> 10,
-        file_kib,
-        gtt_kib,
-        anon_kib,
-    }
-}
-
 fn emit_mem_only(eng: &NemochonkEngine, out: &mut (impl Write + ?Sized)) {
     let mf = probe_mem_figures();
-    emit!(
+    let _ = write_mem_line(
         out,
-        "MEM weights={} mtp={} conv_cache={} fp_mib={} file_bytes={} gtt_mib={} anon_mib={}",
-        eng.weights_bytes(),
-        eng.mtp_bytes(),
-        eng.conv_cache_bytes(),
-        mf.fp_mib,
-        mf.file_kib.saturating_mul(1024),
-        mf.gtt_kib >> 10,
-        mf.anon_kib >> 10
+        &[
+            ("weights", eng.weights_bytes() as u64),
+            ("mtp", eng.mtp_bytes() as u64),
+            ("conv_cache", eng.conv_cache_bytes() as u64),
+            ("fp_mib", mf.fp_mib),
+            ("file_bytes", mf.file_kib.saturating_mul(1024)),
+            ("gtt_mib", mf.gtt_kib >> 10),
+            ("anon_mib", mf.anon_kib >> 10),
+        ],
     );
 }
 
@@ -538,16 +407,7 @@ fn emit_pool_only(
 ) {
     let kv_mib = eng.kv_bytes() as u64 / 1_048_576;
     let (cells, free, main, slots) = eng.kv_pool_figures(n_slots, solo_session);
-    let slots_s = if slots.is_empty() {
-        "-".to_string()
-    } else {
-        slots
-            .iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    emit!(out, "POOL {cells} {free} {main} {slots_s} mib={kv_mib}");
+    let _ = write_pool_line(out, cells, free, main, &slots, kv_mib);
 }
 
 fn emit_mem_report(
@@ -1613,117 +1473,6 @@ fn run_solo_gen(
 // Multi-slot batched serve loop (`--batch N`, N = 2..=8, with `--batch-mtp`)
 // ============================================================================
 
-enum WaitLine {
-    Line((String, Option<Vec<u8>>)),
-    Timeout,
-    Eof,
-}
-
-struct InputQueue {
-    mu: Mutex<QueueState>,
-    cv: Condvar,
-    cancel: CancelToken,
-}
-
-struct QueueState {
-    lines: VecDeque<(String, Option<Vec<u8>>)>,
-    eof: bool,
-}
-
-impl InputQueue {
-    fn new() -> Self {
-        Self {
-            mu: Mutex::new(QueueState {
-                lines: VecDeque::new(),
-                eof: false,
-            }),
-            cv: Condvar::new(),
-            cancel: CancelToken::new(),
-        }
-    }
-
-    fn cancel_token(&self) -> &CancelToken {
-        &self.cancel
-    }
-
-    fn attach(self: &Arc<Self>) {
-        let bg = Arc::clone(self);
-        std::thread::spawn(move || {
-            let stdin = io::stdin();
-            let mut reader = stdin.lock();
-            let mut buf: Vec<u8> = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
-                            buf.pop();
-                        }
-                        let trimmed = String::from_utf8_lossy(&buf).into_owned();
-                        if trimmed == "STOP" {
-                            bg.cancel.cancel();
-                            continue;
-                        }
-                        let frame = match talus_model::qwen4exp::vision::read_frame(
-                            &trimmed,
-                            &mut reader,
-                        ) {
-                            Ok(f) => f.filter(|v| !v.is_empty()),
-                            Err(()) => {
-                                bg.mu.lock().unwrap().eof = true;
-                                bg.cv.notify_all();
-                                break;
-                            }
-                        };
-                        let mut g = bg.mu.lock().unwrap();
-                        g.lines.push_back((trimmed, frame));
-                        bg.cv.notify_one();
-                    }
-                    Err(_) => break,
-                }
-            }
-            bg.mu.lock().unwrap().eof = true;
-            bg.cv.notify_all();
-        });
-    }
-
-    fn next_line(&self) -> Option<(String, Option<Vec<u8>>)> {
-        let mut g = self.mu.lock().unwrap();
-        loop {
-            if let Some(l) = g.lines.pop_front() {
-                return Some(l);
-            }
-            if g.eof {
-                return None;
-            }
-            g = self.cv.wait(g).unwrap();
-        }
-    }
-
-    fn next_line_timed(&self, dur: Duration) -> WaitLine {
-        let mut g = self.mu.lock().unwrap();
-        if let Some(l) = g.lines.pop_front() {
-            return WaitLine::Line(l);
-        }
-        if g.eof {
-            return WaitLine::Eof;
-        }
-        let (mut g, _) = self.cv.wait_timeout(g, dur).unwrap();
-        if let Some(l) = g.lines.pop_front() {
-            WaitLine::Line(l)
-        } else if g.eof {
-            WaitLine::Eof
-        } else {
-            WaitLine::Timeout
-        }
-    }
-
-    fn try_next_line(&self) -> Option<(String, Option<Vec<u8>>)> {
-        self.mu.lock().unwrap().lines.pop_front()
-    }
-}
-
 struct BatchSlot {
     hist: Vec<i32>,
     suffix: SuffixDrafter,
@@ -2144,7 +1893,7 @@ fn serve_batched(
     let _ = eng.take_mem_dirty();
 
     let input = Arc::new(InputQueue::new());
-    input.attach();
+    input.attach_stdin();
 
     let mut slots: Vec<Option<BatchSlot>> = (0..n_slots).map(|_| None).collect();
     let mut prefills: Vec<Option<PendingPrefill>> = (0..n_slots).map(|_| None).collect();
@@ -3206,22 +2955,50 @@ fn serve_batched(
             "SAVE" => {
                 let path_s = trimmed.strip_prefix("SAVE").unwrap_or("").trim();
                 if path_s.is_empty() {
-                    emit!(out, "ERR SAVE: missing path");
+                    emit!(
+                        out,
+                        "{}",
+                        talus_state::format_serr_line(
+                            talus_state::SessionError::Invalid,
+                            false,
+                            "missing path"
+                        )
+                    );
                 } else {
                     let t0 = Instant::now();
                     match eng.save_session_to_file(solo_session, Path::new(path_s)) {
                         Ok((n_tok, bytes)) => {
                             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            emit!(out, "SAVED {n_tok} {bytes} {ms:.1}");
+                            emit!(
+                                out,
+                                "{}",
+                                talus_state::format_saved_line(n_tok, bytes as u64, ms)
+                            );
                         }
-                        Err(e) => emit!(out, "ERR SAVE: {e}"),
+                        Err(e) => emit!(
+                            out,
+                            "{}",
+                            talus_state::format_serr_line(
+                                talus_state::SessionError::Io,
+                                false,
+                                &e.to_string()
+                            )
+                        ),
                     }
                 }
             }
             "RESTORE" => {
                 let path_s = trimmed.strip_prefix("RESTORE").unwrap_or("").trim();
                 if path_s.is_empty() {
-                    emit!(out, "ERR RESTORE: missing path");
+                    emit!(
+                        out,
+                        "{}",
+                        talus_state::format_serr_line(
+                            talus_state::SessionError::Invalid,
+                            false,
+                            "missing path"
+                        )
+                    );
                 } else {
                     let t0 = Instant::now();
                     match eng.restore_session_from_file(solo_session, Path::new(path_s)) {
@@ -3231,9 +3008,21 @@ fn serve_batched(
                             let _ = eng.take_mem_dirty();
                             last_pool_n = eng.total_pos();
                             last_pool_t = Instant::now();
-                            emit!(out, "RESTORED {n_tok} {bytes} {ms:.1}");
+                            emit!(
+                                out,
+                                "{}",
+                                talus_state::format_restored_line(n_tok, bytes as u64, ms)
+                            );
                         }
-                        Err(e) => emit!(out, "ERR RESTORE: {e}"),
+                        Err(e) => emit!(
+                            out,
+                            "{}",
+                            talus_state::format_serr_line(
+                                talus_state::SessionError::Invalid,
+                                false,
+                                &e.to_string()
+                            )
+                        ),
                     }
                 }
             }
