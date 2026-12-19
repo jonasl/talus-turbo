@@ -686,11 +686,11 @@ __global__ void __launch_bounds__(128) k_idx_scores_posd_4x128(
     float wr[4];
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
-        const float* qh = q_tok + h * 128;
-        qr[h][0] = qh[lane];
-        qr[h][1] = qh[lane + 32];
-        qr[h][2] = qh[lane + 64];
-        qr[h][3] = qh[lane + 96];
+        const float4 qv = reinterpret_cast<const float4*>(q_tok + h * 128)[lane];
+        qr[h][0] = qv.x;
+        qr[h][1] = qv.y;
+        qr[h][2] = qv.z;
+        qr[h][3] = qv.w;
         wr[h] = w_tok[h] * w_scale;
     }
 
@@ -702,10 +702,58 @@ __global__ void __launch_bounds__(128) k_idx_scores_posd_4x128(
             continue;
         }
         const __half* k_row = k_idx_cache + static_cast<size_t>(ik) * 128;
-        const float k0 = __half2float(k_row[lane]);
-        const float k1 = __half2float(k_row[lane + 32]);
-        const float k2 = __half2float(k_row[lane + 64]);
-        const float k3 = __half2float(k_row[lane + 96]);
+        const uint2 kv = reinterpret_cast<const uint2*>(k_row)[lane];
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&kv.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&kv.y));
+        const float k0 = f0.x, k1 = f0.y, k2 = f1.x, k3 = f1.y;
+        float total = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float dot = fmaf(qr[h][0], k0, fmaf(qr[h][1], k1, fmaf(qr[h][2], k2, qr[h][3] * k3)));
+            dot = warp_sum(dot);
+            if (lane == 0) total += fmaxf(dot, 0.0f) * wr[h];
+        }
+        if (lane == 0) sc_row[ik] = total;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_idx_scores_host_4x128(
+    const float* __restrict__ q_idx,
+    const __half* __restrict__ k_idx_cache,
+    const float* __restrict__ w_idx,
+    float* __restrict__ scores,
+    int pos0, int T, int n_kv, float w_scale) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int t = blockIdx.y;
+    const int max_pos = pos0 + t;
+
+    const float* q_tok = q_idx + static_cast<size_t>(t) * 4 * 128;
+    const float* w_tok = w_idx + static_cast<size_t>(t) * 4;
+    float qr[4][4];
+    float wr[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float4 qv = reinterpret_cast<const float4*>(q_tok + h * 128)[lane];
+        qr[h][0] = qv.x;
+        qr[h][1] = qv.y;
+        qr[h][2] = qv.z;
+        qr[h][3] = qv.w;
+        wr[h] = w_tok[h] * w_scale;
+    }
+
+    const int stride_ik = gridDim.x * 4;
+    float* sc_row = scores + static_cast<size_t>(t) * n_kv;
+    for (int ik = blockIdx.x * 4 + warp; ik < n_kv; ik += stride_ik) {
+        if (ik > max_pos) {
+            if (lane == 0) sc_row[ik] = -INFINITY;
+            continue;
+        }
+        const __half* k_row = k_idx_cache + static_cast<size_t>(ik) * 128;
+        const uint2 kv = reinterpret_cast<const uint2*>(k_row)[lane];
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&kv.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&kv.y));
+        const float k0 = f0.x, k1 = f0.y, k2 = f1.x, k3 = f1.y;
         float total = 0.0f;
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
@@ -1375,11 +1423,11 @@ __global__ void __launch_bounds__(128) k_idx_scores_view_4x128(
     float wr[4];
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
-        const float* qh = q_tok + h * 128;
-        qr[h][0] = qh[lane];
-        qr[h][1] = qh[lane + 32];
-        qr[h][2] = qh[lane + 64];
-        qr[h][3] = qh[lane + 96];
+        const float4 qv = reinterpret_cast<const float4*>(q_tok + h * 128)[lane];
+        qr[h][0] = qv.x;
+        qr[h][1] = qv.y;
+        qr[h][2] = qv.z;
+        qr[h][3] = qv.w;
         wr[h] = w_tok[h] * w_scale;
     }
 
@@ -1391,10 +1439,10 @@ __global__ void __launch_bounds__(128) k_idx_scores_view_4x128(
             continue;
         }
         const __half* k_row = k_idx_cache + static_cast<size_t>(ik) * 128;
-        const float k0 = __half2float(k_row[lane]);
-        const float k1 = __half2float(k_row[lane + 32]);
-        const float k2 = __half2float(k_row[lane + 64]);
-        const float k3 = __half2float(k_row[lane + 96]);
+        const uint2 kv = reinterpret_cast<const uint2*>(k_row)[lane];
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&kv.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&kv.y));
+        const float k0 = f0.x, k1 = f0.y, k2 = f1.x, k3 = f1.y;
         float total = 0.0f;
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
@@ -1585,6 +1633,661 @@ __global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_sparse_view(
     }
 }
 
+// Pre-allocated scratch for 32-CTA parallel split-K top-K (graph-capturable, zero malloc in capture).
+constexpr int TOPK_SPLIT_G = 32;
+constexpr int TOPK_BINS = 2048;       // 11-bit MSB histogram (sign + 8-bit exp + top 2 mantissa bits)
+constexpr int TOPK_MAX_CAND = 8192;   // per-row candidate buffer for ties in cutoff bin
+
+struct TopkSplitMeta {
+    uint32_t b_cut;
+    int32_t gt_total;
+    int32_t need_eq;
+    int32_t gt_cnt;
+    int32_t cand_cnt;
+    int32_t n_valid;
+};
+
+struct TopkSplitScratch {
+    uint32_t* part_hist = nullptr;  // [cap_rows][TOPK_SPLIT_G][TOPK_BINS]
+    TopkSplitMeta* meta = nullptr;  // [cap_rows]
+    int32_t* cand_idx = nullptr;    // [cap_rows][TOPK_MAX_CAND]
+    uint32_t* cand_key = nullptr;   // [cap_rows][TOPK_MAX_CAND]
+    int cap_rows = 0;
+
+    bool ensure(int rows) {
+        if (rows <= cap_rows && part_hist != nullptr) return true;
+        const int nr = (rows > 16) ? rows : 16;
+        if (part_hist) (void)hipFree(part_hist);
+        if (meta) (void)hipFree(meta);
+        if (cand_idx) (void)hipFree(cand_idx);
+        if (cand_key) (void)hipFree(cand_key);
+        part_hist = nullptr; meta = nullptr; cand_idx = nullptr; cand_key = nullptr; cap_rows = 0;
+        if (hipMalloc(&part_hist, static_cast<size_t>(nr) * TOPK_SPLIT_G * TOPK_BINS * sizeof(uint32_t)) != hipSuccess ||
+            hipMalloc(&meta,      static_cast<size_t>(nr) * sizeof(TopkSplitMeta)) != hipSuccess ||
+            hipMalloc(&cand_idx,  static_cast<size_t>(nr) * TOPK_MAX_CAND * sizeof(int32_t)) != hipSuccess ||
+            hipMalloc(&cand_key,  static_cast<size_t>(nr) * TOPK_MAX_CAND * sizeof(uint32_t)) != hipSuccess) {
+            return false;
+        }
+        cap_rows = nr;
+        return true;
+    }
+};
+
+static TopkSplitScratch g_topk_split;
+
+// MODE: 0 = host pos0, 1 = device pos_d, 2 = device tkn_slot_view_t
+template <int MODE>
+__device__ __forceinline__ void topk_load_bounds(
+    int pos0_host, const int32_t* pos_d, int ld_in, const tkn_slot_view_t* view, int t,
+    int& n_valid, int& ld_scores) {
+    const int pos0 = (MODE == 2) ? view->pos : ((MODE == 1) ? pos_d[0] : pos0_host);
+    ld_scores = (MODE == 2) ? view->ld_scores : ld_in;
+    n_valid = min(pos0 + t + 1, ld_scores);
+}
+
+// Pass 1: 32 CTAs/row scan scores[t][0..n_valid) once -> 2048-bin 11-bit histograms.
+template <int MODE>
+__global__ void __launch_bounds__(256) k_topk_split_hist(
+    const float* __restrict__ scores,
+    int pos0_host, const int32_t* __restrict__ pos_d, int ld_in,
+    const tkn_slot_view_t* __restrict__ view,
+    int top_k, uint32_t* __restrict__ part_hist) {
+    __shared__ uint32_t hist[TOPK_BINS];
+    const int g = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    int n_valid = 0, ld_scores = 0;
+    topk_load_bounds<MODE>(pos0_host, pos_d, ld_in, view, t, n_valid, ld_scores);
+    if (n_valid <= top_k) return;
+
+#pragma unroll
+    for (int b = tid; b < TOPK_BINS; b += 256) hist[b] = 0u;
+    __syncthreads();
+
+    const int chunk = (n_valid + TOPK_SPLIT_G - 1) / TOPK_SPLIT_G;
+    const int beg = g * chunk;
+    const int end = min(beg + chunk, n_valid);
+    const float* sc = scores + static_cast<size_t>(t) * ld_scores;
+    for (int ik = beg + tid; ik < end; ik += 256) {
+        const uint32_t key = float_to_sortable(sc[ik]);
+        atomicAdd(&hist[key >> 21], 1u);
+    }
+    __syncthreads();
+
+    uint32_t* dst = part_hist + (static_cast<size_t>(t) * TOPK_SPLIT_G + g) * TOPK_BINS;
+#pragma unroll
+    for (int b = tid; b < TOPK_BINS; b += 256) dst[b] = hist[b];
+}
+
+// Pass 2: 1 CTA/row reduces 32 partial histograms -> exact 11-bit cutoff bin b_cut.
+template <int MODE>
+__global__ void __launch_bounds__(256) k_topk_split_find(
+    int pos0_host, const int32_t* __restrict__ pos_d, int ld_in,
+    const tkn_slot_view_t* __restrict__ view,
+    int top_k, const uint32_t* __restrict__ part_hist,
+    TopkSplitMeta* __restrict__ meta_arr) {
+    __shared__ uint32_t tot[TOPK_BINS];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    int n_valid = 0, ld_scores = 0;
+    topk_load_bounds<MODE>(pos0_host, pos_d, ld_in, view, t, n_valid, ld_scores);
+    if (n_valid <= top_k) {
+        if (tid == 0) {
+            meta_arr[t] = {0u, 0, 0, 0, 0, n_valid};
+        }
+        return;
+    }
+
+    const uint32_t* base = part_hist + static_cast<size_t>(t) * TOPK_SPLIT_G * TOPK_BINS;
+    for (int b = tid; b < TOPK_BINS; b += 256) {
+        uint32_t s = 0u;
+#pragma unroll
+        for (int g = 0; g < TOPK_SPLIT_G; ++g) {
+            s += base[g * TOPK_BINS + b];
+        }
+        tot[b] = s;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int rem = top_k;
+        int gt_tot = 0;
+        uint32_t b_cut = 0u;
+        for (int b = TOPK_BINS - 1; b >= 0; --b) {
+            const int cnt = static_cast<int>(tot[b]);
+            if (cnt >= rem) {
+                b_cut = static_cast<uint32_t>(b);
+                break;
+            }
+            gt_tot += cnt;
+            rem -= cnt;
+        }
+        meta_arr[t] = {b_cut, gt_tot, rem, 0, 0, n_valid};
+    }
+}
+
+// Pass 3: 32 CTAs/row emit all bin > b_cut directly to topk_idx, and collect bin == b_cut candidates.
+template <int MODE>
+__global__ void __launch_bounds__(256) k_topk_split_gather(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ topk_idx,
+    int pos0_host, const int32_t* __restrict__ pos_d, int ld_in,
+    const tkn_slot_view_t* __restrict__ view,
+    int top_k,
+    TopkSplitMeta* __restrict__ meta_arr,
+    int32_t* __restrict__ cand_idx_all,
+    uint32_t* __restrict__ cand_key_all) {
+    const int g = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    int n_valid = 0, ld_scores = 0;
+    topk_load_bounds<MODE>(pos0_host, pos_d, ld_in, view, t, n_valid, ld_scores);
+    int32_t* out = topk_idx + static_cast<size_t>(t) * top_k;
+    if (n_valid <= top_k) {
+        if (g == 0) {
+            for (int i = tid; i < top_k; i += 256) {
+                out[i] = (i < n_valid) ? i : -1;
+            }
+        }
+        return;
+    }
+
+    TopkSplitMeta& m = meta_arr[t];
+    const uint32_t b_cut = m.b_cut;
+    const int chunk = (n_valid + TOPK_SPLIT_G - 1) / TOPK_SPLIT_G;
+    const int beg = g * chunk;
+    const int end = min(beg + chunk, n_valid);
+    const float* sc = scores + static_cast<size_t>(t) * ld_scores;
+    int32_t* c_idx = cand_idx_all + static_cast<size_t>(t) * TOPK_MAX_CAND;
+    uint32_t* c_key = cand_key_all + static_cast<size_t>(t) * TOPK_MAX_CAND;
+
+    for (int ik = beg + tid; ik < end; ik += 256) {
+        const uint32_t key = float_to_sortable(sc[ik]);
+        const uint32_t bin = key >> 21;
+        if (bin > b_cut) {
+            const int pos = atomicAdd(&m.gt_cnt, 1);
+            if (pos < top_k) out[pos] = ik;
+        } else if (bin == b_cut) {
+            const int pos = atomicAdd(&m.cand_cnt, 1);
+            if (pos < TOPK_MAX_CAND) {
+                c_idx[pos] = ik;
+                c_key[pos] = key;
+            }
+        }
+    }
+}
+
+// Pass 4: 1 CTA/row resolves exact remaining need_eq items inside b_cut (fast on small cand list,
+// exact full-scan fallback if cand_cnt > TOPK_MAX_CAND).
+template <int MODE>
+__global__ void __launch_bounds__(256) k_topk_split_finish(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ topk_idx,
+    int pos0_host, const int32_t* __restrict__ pos_d, int ld_in,
+    const tkn_slot_view_t* __restrict__ view,
+    int top_k,
+    const TopkSplitMeta* __restrict__ meta_arr,
+    const int32_t* __restrict__ cand_idx_all,
+    const uint32_t* __restrict__ cand_key_all) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int s_rem;
+    __shared__ int s_gt_cnt;
+    __shared__ int s_eq_cnt;
+
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const TopkSplitMeta m = meta_arr[t];
+    if (m.n_valid <= top_k || m.need_eq <= 0) return;
+
+    int32_t* out = topk_idx + static_cast<size_t>(t) * top_k;
+    const int base_out = m.gt_total;
+    const int need = m.need_eq;
+
+    if (m.cand_cnt <= TOPK_MAX_CAND) {
+        const int nc = m.cand_cnt;
+        const int32_t* c_idx = cand_idx_all + static_cast<size_t>(t) * TOPK_MAX_CAND;
+        const uint32_t* c_key = cand_key_all + static_cast<size_t>(t) * TOPK_MAX_CAND;
+
+        if (tid == 0) {
+            s_prefix = m.b_cut << 21;
+            s_mask = 0xFFE00000u;
+            s_rem = need;
+        }
+        __syncthreads();
+
+        const int shifts[3] = {13, 5, 0};
+        const uint32_t bmasks[3] = {0xFFu, 0xFFu, 0x1Fu};
+        for (int pass = 0; pass < 3; ++pass) {
+            const int sh = shifts[pass];
+            const uint32_t bm = bmasks[pass];
+            hist[tid] = 0u;
+            __syncthreads();
+            const uint32_t prefix = s_prefix;
+            const uint32_t mask = s_mask;
+            for (int i = tid; i < nc; i += 256) {
+                const uint32_t key = c_key[i];
+                if ((key & mask) == prefix) {
+                    atomicAdd(&hist[(key >> sh) & bm], 1u);
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int rem = s_rem;
+                uint32_t chosen = 0u;
+                for (int b = static_cast<int>(bm); b >= 0; --b) {
+                    const int cnt = static_cast<int>(hist[b]);
+                    if (cnt >= rem) {
+                        chosen = static_cast<uint32_t>(b);
+                        break;
+                    }
+                    rem -= cnt;
+                }
+                s_prefix |= (chosen << sh);
+                s_mask |= (bm << sh);
+                s_rem = rem;
+            }
+            __syncthreads();
+        }
+        const uint32_t thresh = s_prefix;
+        const int need_eq = s_rem;
+        if (tid == 0) { s_gt_cnt = 0; s_eq_cnt = 0; }
+        __syncthreads();
+        for (int i = tid; i < nc; i += 256) {
+            if (c_key[i] > thresh) {
+                const int p = atomicAdd(&s_gt_cnt, 1);
+                if (base_out + p < top_k) out[base_out + p] = c_idx[i];
+            }
+        }
+        __syncthreads();
+        const int eq_base = base_out + s_gt_cnt;
+        for (int i = tid; i < nc; i += 256) {
+            if (c_key[i] == thresh) {
+                const int p = atomicAdd(&s_eq_cnt, 1);
+                if (p < need_eq && eq_base + p < top_k) out[eq_base + p] = c_idx[i];
+            }
+        }
+        return;
+    }
+
+    // Rare exact fallback when > TOPK_MAX_CAND elements fall in b_cut (e.g. massive tie flood).
+    int n_valid = 0, ld_scores = 0;
+    topk_load_bounds<MODE>(pos0_host, pos_d, ld_in, view, t, n_valid, ld_scores);
+    const float* sc = scores + static_cast<size_t>(t) * ld_scores;
+    if (tid == 0) {
+        s_prefix = m.b_cut << 21;
+        s_mask = 0xFFE00000u;
+        s_rem = need;
+    }
+    __syncthreads();
+    const int shifts[3] = {13, 5, 0};
+    const uint32_t bmasks[3] = {0xFFu, 0xFFu, 0x1Fu};
+    for (int pass = 0; pass < 3; ++pass) {
+        const int sh = shifts[pass];
+        const uint32_t bm = bmasks[pass];
+        hist[tid] = 0u;
+        __syncthreads();
+        const uint32_t prefix = s_prefix;
+        const uint32_t mask = s_mask;
+        for (int ik = tid; ik < n_valid; ik += 256) {
+            const uint32_t key = float_to_sortable(sc[ik]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&hist[(key >> sh) & bm], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int rem = s_rem;
+            uint32_t chosen = 0u;
+            for (int b = static_cast<int>(bm); b >= 0; --b) {
+                const int cnt = static_cast<int>(hist[b]);
+                if (cnt >= rem) {
+                    chosen = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= cnt;
+            }
+            s_prefix |= (chosen << sh);
+            s_mask |= (bm << sh);
+            s_rem = rem;
+        }
+        __syncthreads();
+    }
+    const uint32_t thresh = s_prefix;
+    const int need_eq = s_rem;
+    if (tid == 0) { s_gt_cnt = 0; s_eq_cnt = 0; }
+    __syncthreads();
+    const uint32_t b_cut = m.b_cut;
+    for (int ik = tid; ik < n_valid; ik += 256) {
+        const uint32_t key = float_to_sortable(sc[ik]);
+        if ((key >> 21) == b_cut && key > thresh) {
+            const int p = atomicAdd(&s_gt_cnt, 1);
+            if (base_out + p < top_k) out[base_out + p] = ik;
+        }
+    }
+    __syncthreads();
+    const int eq_base = base_out + s_gt_cnt;
+    for (int ik = tid; ik < n_valid; ik += 256) {
+        const uint32_t key = float_to_sortable(sc[ik]);
+        if (key == thresh) {
+            const int p = atomicAdd(&s_eq_cnt, 1);
+            if (p < need_eq && eq_base + p < top_k) out[eq_base + p] = ik;
+        }
+    }
+}
+
+// 2-pass 11-bit LDS histogram top-K for prefill (T > 16, n_kv >= 8192):
+// cuts DRAM passes over scores[t][0..n_valid) from 5 down to 2 (20 KiB LDS -> 3 CTAs/WGP).
+constexpr int TOPK_LDS_CAND = 1536;
+__global__ void __launch_bounds__(256) k_idx_topk_11bit(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ topk_idx,
+    int pos0, int n_kv, int top_k) {
+    __shared__ uint32_t hist[TOPK_BINS];       // 8 KiB
+    __shared__ int32_t  s_cidx[TOPK_LDS_CAND]; // 6 KiB
+    __shared__ uint32_t s_ckey[TOPK_LDS_CAND]; // 6 KiB
+    __shared__ uint32_t s_bcut;
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int s_gt_tot;
+    __shared__ int s_need;
+    __shared__ int s_gt_cnt;
+    __shared__ int s_cand_cnt;
+    __shared__ int s_eq_cnt;
+
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int n_valid = min(pos0 + t + 1, n_kv);
+    const float* sc = scores + static_cast<size_t>(t) * n_kv;
+    int32_t* out = topk_idx + static_cast<size_t>(t) * top_k;
+
+    if (n_valid <= top_k) {
+        for (int i = tid; i < top_k; i += 256) {
+            out[i] = (i < n_valid) ? i : -1;
+        }
+        return;
+    }
+
+    // Pass 1 (1st DRAM read): 11-bit MSB histogram.
+#pragma unroll
+    for (int b = tid; b < TOPK_BINS; b += 256) hist[b] = 0u;
+    __syncthreads();
+    for (int ik = tid; ik < n_valid; ik += 256) {
+        const uint32_t key = float_to_sortable(sc[ik]);
+        atomicAdd(&hist[key >> 21], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int rem = top_k;
+        int gt_tot = 0;
+        uint32_t b_cut = 0u;
+        for (int b = TOPK_BINS - 1; b >= 0; --b) {
+            const int cnt = static_cast<int>(hist[b]);
+            if (cnt >= rem) {
+                b_cut = static_cast<uint32_t>(b);
+                break;
+            }
+            gt_tot += cnt;
+            rem -= cnt;
+        }
+        s_bcut = b_cut;
+        s_gt_tot = gt_tot;
+        s_need = rem;
+        s_gt_cnt = 0;
+        s_cand_cnt = 0;
+    }
+    __syncthreads();
+
+    // Pass 2 (2nd DRAM read): emit bin > b_cut directly, collect bin == b_cut into LDS.
+    const uint32_t b_cut = s_bcut;
+    for (int ik = tid; ik < n_valid; ik += 256) {
+        const uint32_t key = float_to_sortable(sc[ik]);
+        const uint32_t bin = key >> 21;
+        if (bin > b_cut) {
+            const int p = atomicAdd(&s_gt_cnt, 1);
+            if (p < top_k) out[p] = ik;
+        } else if (bin == b_cut) {
+            const int p = atomicAdd(&s_cand_cnt, 1);
+            if (p < TOPK_LDS_CAND) {
+                s_cidx[p] = ik;
+                s_ckey[p] = key;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int base_out = s_gt_tot;
+    const int need = s_need;
+    if (need <= 0) return;
+
+    if (tid == 0) {
+        s_prefix = b_cut << 21;
+        s_mask = 0xFFE00000u;
+        s_need = need;
+    }
+    __syncthreads();
+
+    const int nc = s_cand_cnt;
+    const int shifts[3] = {13, 5, 0};
+    const uint32_t bmasks[3] = {0xFFu, 0xFFu, 0x1Fu};
+    if (nc <= TOPK_LDS_CAND) {
+        // Pure LDS tie resolution (zero DRAM reads!).
+        for (int pass = 0; pass < 3; ++pass) {
+            const int sh = shifts[pass];
+            const uint32_t bm = bmasks[pass];
+            hist[tid] = 0u;
+            __syncthreads();
+            const uint32_t prefix = s_prefix;
+            const uint32_t mask = s_mask;
+            for (int i = tid; i < nc; i += 256) {
+                const uint32_t key = s_ckey[i];
+                if ((key & mask) == prefix) {
+                    atomicAdd(&hist[(key >> sh) & bm], 1u);
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int rem = s_need;
+                uint32_t chosen = 0u;
+                for (int b = static_cast<int>(bm); b >= 0; --b) {
+                    const int cnt = static_cast<int>(hist[b]);
+                    if (cnt >= rem) {
+                        chosen = static_cast<uint32_t>(b);
+                        break;
+                    }
+                    rem -= cnt;
+                }
+                s_prefix |= (chosen << sh);
+                s_mask |= (bm << sh);
+                s_need = rem;
+            }
+            __syncthreads();
+        }
+        const uint32_t thresh = s_prefix;
+        const int need_eq = s_need;
+        if (tid == 0) { s_gt_cnt = 0; s_eq_cnt = 0; }
+        __syncthreads();
+        for (int i = tid; i < nc; i += 256) {
+            if (s_ckey[i] > thresh) {
+                const int p = atomicAdd(&s_gt_cnt, 1);
+                if (base_out + p < top_k) out[base_out + p] = s_cidx[i];
+            }
+        }
+        __syncthreads();
+        const int eq_base = base_out + s_gt_cnt;
+        for (int i = tid; i < nc; i += 256) {
+            if (s_ckey[i] == thresh) {
+                const int p = atomicAdd(&s_eq_cnt, 1);
+                if (p < need_eq && eq_base + p < top_k) out[eq_base + p] = s_cidx[i];
+            }
+        }
+        return;
+    }
+
+    // Rare exact fallback when > TOPK_LDS_CAND elements fall in b_cut.
+    for (int pass = 0; pass < 3; ++pass) {
+        const int sh = shifts[pass];
+        const uint32_t bm = bmasks[pass];
+        hist[tid] = 0u;
+        __syncthreads();
+        const uint32_t prefix = s_prefix;
+        const uint32_t mask = s_mask;
+        for (int ik = tid; ik < n_valid; ik += 256) {
+            const uint32_t key = float_to_sortable(sc[ik]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&hist[(key >> sh) & bm], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int rem = s_need;
+            uint32_t chosen = 0u;
+            for (int b = static_cast<int>(bm); b >= 0; --b) {
+                const int cnt = static_cast<int>(hist[b]);
+                if (cnt >= rem) {
+                    chosen = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= cnt;
+            }
+            s_prefix |= (chosen << sh);
+            s_mask |= (bm << sh);
+            s_need = rem;
+        }
+        __syncthreads();
+    }
+    const uint32_t thresh = s_prefix;
+    const int need_eq = s_need;
+    if (tid == 0) { s_gt_cnt = 0; s_eq_cnt = 0; }
+    __syncthreads();
+    for (int ik = tid; ik < n_valid; ik += 256) {
+        const uint32_t key = float_to_sortable(sc[ik]);
+        if ((key >> 21) == b_cut && key > thresh) {
+            const int p = atomicAdd(&s_gt_cnt, 1);
+            if (base_out + p < top_k) out[base_out + p] = ik;
+        }
+    }
+    __syncthreads();
+    const int eq_base = base_out + s_gt_cnt;
+    for (int ik = tid; ik < n_valid; ik += 256) {
+        const uint32_t key = float_to_sortable(sc[ik]);
+        if (key == thresh) {
+            const int p = atomicAdd(&s_eq_cnt, 1);
+            if (p < need_eq && eq_base + p < top_k) out[eq_base + p] = ik;
+        }
+    }
+}
+
+// 64-query x 64-key Wave32 FP16 WMMA DSA Lightning Indexer Scores (4x less k_idx_cache traffic!).
+// Grid: (ceil(n_kv / 64), ceil(T / 64)). Block: 256 threads (8 waves = 4 Q-tiles x 2 K-halves).
+__global__ void __launch_bounds__(256) k_idx_scores_wmma_q64(
+    const float* __restrict__ q_idx,
+    const __half* __restrict__ k_idx_cache,
+    const float* __restrict__ w_idx,
+    float* __restrict__ scores,
+    int pos0, int T, int n_kv, float w_scale) {
+#if TKN_ATTN_GFX11
+    constexpr int D = 128;
+    constexpr int KS = 136;
+    __shared__ __attribute__((aligned(16))) _Float16 s_k[64][KS];   // 17.0 KiB
+    __shared__ __attribute__((aligned(16))) _Float16 s_q[64][KS];   // 17.0 KiB
+    __shared__ float s_w[64][4];                                    //  1.0 KiB
+
+    const int tid = threadIdx.x;
+    const int wv = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int q_wv = wv >> 1;  // 0..3 -> 16 Q rows each
+    const int k_wv = wv & 1;   // 0..1 -> 32 K cols each (2 tiles of 16)
+    const int k0 = blockIdx.x * 64;
+    const int t0 = blockIdx.y * 64;
+    const int tn = min(64, T - t0);
+    const int kn = min(64, n_kv - k0);
+
+    // Load 64 K rows [64][128] FP16 once for all 64 queries (4x DRAM reuse vs q16!)
+    for (int idx = tid; idx < 64 * (D / 8); idx += 256) {
+        const int r = idx / (D / 8);
+        const int c8 = (idx % (D / 8)) * 8;
+        if (r < kn) {
+            const uint4 v = *reinterpret_cast<const uint4*>(
+                k_idx_cache + static_cast<size_t>(k0 + r) * D + c8);
+            *reinterpret_cast<uint4*>(&s_k[r][c8]) = v;
+        } else {
+            *reinterpret_cast<uint4*>(&s_k[r][c8]) = make_uint4(0, 0, 0, 0);
+        }
+    }
+    if (tid < 256) {
+        const int r = tid >> 2;
+        const int h = tid & 3;
+        s_w[r][h] = (r < tn) ? (w_idx[static_cast<size_t>(t0 + r) * 4 + h] * w_scale) : 0.0f;
+    }
+    __syncthreads();
+
+    f32x8 tot0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    f32x8 tot1 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int h = 0; h < 4; ++h) {
+        for (int idx = tid; idx < 64 * (D / 2); idx += 256) {
+            const int r = idx / (D / 2);
+            const int c2 = (idx % (D / 2)) * 2;
+            if (r < tn) {
+                const float* qp = q_idx + (static_cast<size_t>(t0 + r) * 4 + h) * D + c2;
+                s_q[r][c2 + 0] = hf_sat_f16(qp[0]);
+                s_q[r][c2 + 1] = hf_sat_f16(qp[1]);
+            } else {
+                s_q[r][c2 + 0] = static_cast<_Float16>(0.0f);
+                s_q[r][c2 + 1] = static_cast<_Float16>(0.0f);
+            }
+        }
+        __syncthreads();
+
+        f32x8 dot0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        f32x8 dot1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        const int qr_base = q_wv * 16;
+        const int kr_base = k_wv * 32;
+#pragma unroll
+        for (int d = 0; d < D; d += 16) {
+            const f16x16 A  = *reinterpret_cast<const f16x16*>(&s_q[qr_base + l16][d]);
+            const f16x16 B0 = *reinterpret_cast<const f16x16*>(&s_k[kr_base + l16][d]);
+            const f16x16 B1 = *reinterpret_cast<const f16x16*>(&s_k[kr_base + 16 + l16][d]);
+            dot0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B0, dot0);
+            dot1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B1, dot1);
+        }
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const float w = s_w[qr_base + 2 * kk + hi][h];
+            tot0[kk] += fmaxf(dot0[kk], 0.0f) * w;
+            tot1[kk] += fmaxf(dot1[kk], 0.0f) * w;
+        }
+        __syncthreads();
+    }
+
+    const int qr_base = q_wv * 16;
+    const int ik0 = k0 + k_wv * 32 + l16;
+    const int ik1 = ik0 + 16;
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        const int r = qr_base + 2 * kk + hi;
+        const int t = t0 + r;
+        if (t < T) {
+            const int max_pos = pos0 + t;
+            float* row = scores + static_cast<size_t>(t) * n_kv;
+            if (ik0 < n_kv) row[ik0] = (ik0 <= max_pos) ? tot0[kk] : -INFINITY;
+            if (ik1 < n_kv) row[ik1] = (ik1 <= max_pos) ? tot1[kk] : -INFINITY;
+        }
+    }
+#else
+    (void)q_idx; (void)k_idx_cache; (void)w_idx; (void)scores;
+    (void)pos0; (void)T; (void)n_kv; (void)w_scale;
+#endif
+}
+
 }  // namespace
 
 extern "C" {
@@ -1598,6 +2301,9 @@ int tkn_graph_prepare(int max_pairs, int max_mqa_rows) {
     rc = tkn_kernels_graph_prepare(32);
     if (rc != 0) return rc;
     if (!g_mqa_split.ensure(static_cast<size_t>(max_mqa_rows > 0 ? max_mqa_rows : 512))) {
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
+    if (!g_topk_split.ensure(16)) {
         return static_cast<int>(hipErrorOutOfMemory);
     }
     return 0;
@@ -1662,6 +2368,20 @@ int tkn_idx_scores_posd(const float* q_idx, const void* k_idx_cache_f16, const f
 int tkn_idx_topk_posd(const float* scores, int32_t* topk_idx,
                       const int32_t* pos_d, int T, int ld_scores, int top_k, void* stream) {
     if (T <= 0 || ld_scores <= 0 || top_k <= 0) return 0;
+    if (T <= 16 && ld_scores >= 8192 && g_topk_split.ensure(T)) {
+        const dim3 grid_g(TOPK_SPLIT_G, T, 1);
+        k_topk_split_hist<1><<<grid_g, 256, 0, S(stream)>>>(
+            scores, 0, pos_d, ld_scores, nullptr, top_k, g_topk_split.part_hist);
+        k_topk_split_find<1><<<T, 256, 0, S(stream)>>>(
+            0, pos_d, ld_scores, nullptr, top_k, g_topk_split.part_hist, g_topk_split.meta);
+        k_topk_split_gather<1><<<grid_g, 256, 0, S(stream)>>>(
+            scores, topk_idx, 0, pos_d, ld_scores, nullptr, top_k,
+            g_topk_split.meta, g_topk_split.cand_idx, g_topk_split.cand_key);
+        k_topk_split_finish<1><<<T, 256, 0, S(stream)>>>(
+            scores, topk_idx, 0, pos_d, ld_scores, nullptr, top_k,
+            g_topk_split.meta, g_topk_split.cand_idx, g_topk_split.cand_key);
+        return last();
+    }
     k_idx_topk_posd<<<T, 256, 0, S(stream)>>>(scores, topk_idx, pos_d, ld_scores, top_k);
     return last();
 }
@@ -1750,6 +2470,20 @@ int tkn_idx_topk_view(const float* scores, int32_t* topk_idx,
                       const tkn_slot_view_t* view, int T, int top_k, void* stream) {
     if (T <= 0 || top_k <= 0) return 0;
     if (!view) return static_cast<int>(hipErrorInvalidValue);
+    if (T <= 16 && g_topk_split.ensure(T)) {
+        const dim3 grid_g(TOPK_SPLIT_G, T, 1);
+        k_topk_split_hist<2><<<grid_g, 256, 0, S(stream)>>>(
+            scores, 0, nullptr, 0, view, top_k, g_topk_split.part_hist);
+        k_topk_split_find<2><<<T, 256, 0, S(stream)>>>(
+            0, nullptr, 0, view, top_k, g_topk_split.part_hist, g_topk_split.meta);
+        k_topk_split_gather<2><<<grid_g, 256, 0, S(stream)>>>(
+            scores, topk_idx, 0, nullptr, 0, view, top_k,
+            g_topk_split.meta, g_topk_split.cand_idx, g_topk_split.cand_key);
+        k_topk_split_finish<2><<<T, 256, 0, S(stream)>>>(
+            scores, topk_idx, 0, nullptr, 0, view, top_k,
+            g_topk_split.meta, g_topk_split.cand_idx, g_topk_split.cand_key);
+        return last();
+    }
     k_idx_topk_view<<<T, 256, 0, S(stream)>>>(scores, topk_idx, view, top_k);
     return last();
 }
@@ -1801,6 +2535,13 @@ int tkn_idx_scores(const float* q_idx, const void* k_idx_cache_f16, const float*
     const int n_kv = pos0 + T;
     if (n_kv <= 0) return 0;
 #if defined(__HIP_PLATFORM_AMD__)
+    if (T >= 64 && idx_heads == 4 && idx_dim == 128) {
+        const dim3 grid((n_kv + 63) / 64, (T + 63) / 64, 1);
+        k_idx_scores_wmma_q64<<<grid, 256, 0, S(stream)>>>(
+            q_idx, static_cast<const __half*>(k_idx_cache_f16), w_idx, scores,
+            pos0, T, n_kv, w_scale);
+        return last();
+    }
     if (T >= 16 && idx_heads == 4 && idx_dim == 128) {
         const dim3 grid((n_kv + 63) / 64, (T + 15) / 16, 1);
         k_idx_scores_wmma<<<grid, 128, 0, S(stream)>>>(
@@ -1809,6 +2550,14 @@ int tkn_idx_scores(const float* q_idx, const void* k_idx_cache_f16, const float*
         return last();
     }
 #endif
+    if (idx_heads == 4 && idx_dim == 128) {
+        const int g_blocks = (n_kv <= 640) ? ((n_kv + 3) / 4) : 160;
+        const dim3 grid(g_blocks, T, 1);
+        k_idx_scores_host_4x128<<<grid, 128, 0, S(stream)>>>(
+            q_idx, static_cast<const __half*>(k_idx_cache_f16), w_idx, scores,
+            pos0, T, n_kv, w_scale);
+        return last();
+    }
     const dim3 grid((n_kv + 3) / 4, T, 1);
     k_idx_scores<<<grid, 128, 0, S(stream)>>>(
         q_idx, static_cast<const __half*>(k_idx_cache_f16), w_idx, scores,
@@ -1819,6 +2568,24 @@ int tkn_idx_scores(const float* q_idx, const void* k_idx_cache_f16, const float*
 int tkn_idx_topk(const float* scores, int32_t* topk_idx,
                  int pos0, int T, int n_kv, int top_k, void* stream) {
     if (T <= 0 || n_kv <= 0 || top_k <= 0) return 0;
+    if (T <= 16 && n_kv >= 8192 && g_topk_split.ensure(T)) {
+        const dim3 grid_g(TOPK_SPLIT_G, T, 1);
+        k_topk_split_hist<0><<<grid_g, 256, 0, S(stream)>>>(
+            scores, pos0, nullptr, n_kv, nullptr, top_k, g_topk_split.part_hist);
+        k_topk_split_find<0><<<T, 256, 0, S(stream)>>>(
+            pos0, nullptr, n_kv, nullptr, top_k, g_topk_split.part_hist, g_topk_split.meta);
+        k_topk_split_gather<0><<<grid_g, 256, 0, S(stream)>>>(
+            scores, topk_idx, pos0, nullptr, n_kv, nullptr, top_k,
+            g_topk_split.meta, g_topk_split.cand_idx, g_topk_split.cand_key);
+        k_topk_split_finish<0><<<T, 256, 0, S(stream)>>>(
+            scores, topk_idx, pos0, nullptr, n_kv, nullptr, top_k,
+            g_topk_split.meta, g_topk_split.cand_idx, g_topk_split.cand_key);
+        return last();
+    }
+    if (n_kv >= 8192) {
+        k_idx_topk_11bit<<<T, 256, 0, S(stream)>>>(scores, topk_idx, pos0, n_kv, top_k);
+        return last();
+    }
     k_idx_topk<<<T, 256, 0, S(stream)>>>(scores, topk_idx, pos0, n_kv, top_k);
     return last();
 }

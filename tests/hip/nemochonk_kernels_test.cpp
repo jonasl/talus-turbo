@@ -921,42 +921,53 @@ static void test_mqa_and_dsa(std::mt19937& rng, hipStream_t stream) {
                 n_kv, top_k, md_s);
     if (md_s > 1e-4f) std::exit(1);
 
-    // WMMA MQA + WMMA DSA indexer (T=32 >= 16) vs scalar T=1 parity
+    // WMMA MQA + WMMA DSA indexer (T=64 >= 64, exercising k_idx_scores_wmma_q64 + k_idx_topk_11bit
+    // vs scalar/host T=1 k_idx_scores_host_4x128 + k_topk_split_*<0> parity at n_kv=9000 >= 8192)
     {
-        const int Tw = 32;
-        const int pos_w = n_kv - Tw;
+        const int Tw = 64;
+        const int n_kv_big = 9000;
+        const int pos_w = n_kv_big - Tw;
         const float attn_scale = 1.0f / std::sqrt(float(D));
+        std::vector<float> k_big(size_t(n_kv_big) * D), v_big(size_t(n_kv_big) * D), ki_big(size_t(n_kv_big) * idx_dim);
+        for (auto& v : k_big) v = dist(rng);
+        for (auto& v : v_big) v = dist(rng);
+        for (auto& v : ki_big) v = dist(rng);
+        DevVec<float> dkbf(k_big.size()), dvbf(v_big.size()), dkibf(ki_big.size());
+        DevVec<uint16_t> dkbc(k_big.size()), dvbc(v_big.size()), dkibc(ki_big.size());
+        dkbf.upload(k_big); dvbf.upload(v_big); dkibf.upload(ki_big);
+        CHECK_TKN(tkn_kv_store_f16(dkbf.ptr, dvbf.ptr, dkbc.ptr, dvbc.ptr, 0, n_kv_big, n_kv_heads, D, stream));
+        CHECK_TKN(tkn_idx_store_f16(dkibf.ptr, nullptr, nullptr, 1e-5f, dkibc.ptr, 0, n_kv_big, idx_dim, stream));
         std::vector<float> qw(Tw * n_heads * D), qiw(Tw * idx_heads * idx_dim), wiw(Tw * idx_heads);
         for (auto& v : qw) v = dist(rng);
         for (auto& v : qiw) v = dist(rng);
         for (auto& v : wiw) v = 0.5f + std::fabs(dist(rng));
         DevVec<float> dqw(qw.size()), dqiw(qiw.size()), dwiw(wiw.size());
-        DevVec<float> dscw(size_t(Tw) * n_kv), dow(Tw * n_heads * D);
+        DevVec<float> dscw(size_t(Tw) * n_kv_big), dow(Tw * n_heads * D);
         DevVec<int32_t> dtw(Tw * top_k);
         dqw.upload(qw); dqiw.upload(qiw); dwiw.upload(wiw);
-        CHECK_TKN(tkn_idx_scores(dqiw.ptr, dkic.ptr, dwiw.ptr, dscw.ptr, pos_w, Tw, idx_heads, idx_dim, w_scale, stream));
-        CHECK_TKN(tkn_idx_topk(dscw.ptr, dtw.ptr, pos_w, Tw, n_kv, top_k, stream));
-        CHECK_TKN(tkn_mqa_attn(dqw.ptr, dkc.ptr, dvc.ptr, dtw.ptr, top_k, dow.ptr, pos_w, Tw, n_heads, n_kv_heads, D, attn_scale, stream));
-        const int tt = 19;
-        DevVec<float> dsc1(n_kv), do1(n_heads * D);
+        CHECK_TKN(tkn_idx_scores(dqiw.ptr, dkibc.ptr, dwiw.ptr, dscw.ptr, pos_w, Tw, idx_heads, idx_dim, w_scale, stream));
+        CHECK_TKN(tkn_idx_topk(dscw.ptr, dtw.ptr, pos_w, Tw, n_kv_big, top_k, stream));
+        CHECK_TKN(tkn_mqa_attn(dqw.ptr, dkbc.ptr, dvbc.ptr, dtw.ptr, top_k, dow.ptr, pos_w, Tw, n_heads, n_kv_heads, D, attn_scale, stream));
+        const int tt = 47;
+        DevVec<float> dsc1(n_kv_big), do1(n_heads * D);
         DevVec<int32_t> dt1(top_k);
-        CHECK_TKN(tkn_idx_scores(dqiw.ptr + tt * idx_heads * idx_dim, dkic.ptr, dwiw.ptr + tt * idx_heads,
+        CHECK_TKN(tkn_idx_scores(dqiw.ptr + tt * idx_heads * idx_dim, dkibc.ptr, dwiw.ptr + tt * idx_heads,
                                  dsc1.ptr, pos_w + tt, 1, idx_heads, idx_dim, w_scale, stream));
-        CHECK_TKN(tkn_idx_topk(dsc1.ptr, dt1.ptr, pos_w + tt, 1, n_kv, top_k, stream));
-        CHECK_TKN(tkn_mqa_attn(dqw.ptr + tt * n_heads * D, dkc.ptr, dvc.ptr, dt1.ptr, top_k,
+        CHECK_TKN(tkn_idx_topk(dsc1.ptr, dt1.ptr, pos_w + tt, 1, pos_w + tt + 1, top_k, stream));
+        CHECK_TKN(tkn_mqa_attn(dqw.ptr + tt * n_heads * D, dkbc.ptr, dvbc.ptr, dt1.ptr, top_k,
                                do1.ptr, pos_w + tt, 1, n_heads, n_kv_heads, D, attn_scale, stream));
         CHECK_HIP(hipStreamSynchronize(stream));
         std::vector<float> ho_w(n_heads * D), ho_1(n_heads * D);
         CHECK_HIP(hipMemcpy(ho_w.data(), dow.ptr + tt * n_heads * D, ho_w.size() * 4, hipMemcpyDeviceToHost));
         do1.download(ho_1);
         const float md = max_abs_diff(ho_w, ho_1);
-        std::printf("[PASS] mqa + dsa WMMA (T=%d, n_kv=%d) vs scalar T=1: max_abs_diff = %.2e\n", Tw, n_kv, md);
+        std::printf("[PASS] mqa + dsa WMMA q64 + 11-bit topk (T=%d, n_kv=%d) vs T=1 split-K: max_abs_diff = %.2e\n", Tw, n_kv_big, md);
         if (md > 3e-3f) std::exit(1);
     }
     // 6. Verify sparse DSA pos_d kernels inside an actual HIP graph launch across pos0 = 2048, 3072, 4000!
     {
         const int Tw = 4;
-        const int cap = 4096;
+        const int cap = 16384;
         const int top_k = 2048;
         const int n_heads = 16;
         const int D = 256;
@@ -997,7 +1008,7 @@ static void test_mqa_and_dsa(std::mt19937& rng, hipStream_t stream) {
         CHECK_HIP(hipGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
         CHECK_HIP(hipGraphDestroy(gr));
 
-        for (int pos0 : {2048, 3072, 4000}) {
+        for (int pos0 : {2048, 8192, 16000}) {
             CHECK_HIP(hipMemcpyAsync(dpos.ptr, &pos0, 4, hipMemcpyHostToDevice, stream));
             CHECK_HIP(hipGraphLaunch(exec, stream));
             CHECK_TKN(tkn_idx_scores(dqi.ptr, dkic.ptr, dwi.ptr, dsc_ref.ptr, pos0, Tw, IH, ID, w_scale, stream));

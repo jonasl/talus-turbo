@@ -66,8 +66,13 @@ The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
     (`tkn_idx_scores_view`, `tkn_idx_topk_view`, `tkn_mqa_attn_dense_view`,
     `tkn_mqa_attn_sparse_view` plus `pos_d` variants), Wave32 FP16 WMMA NoPE MQA
     FlashAttention for both dense causal and sparse DSA prefill (`T >= 16`),
-    tiled FP16 WMMA DSA Lightning Indexer scoring (`k_idx_scores_wmma`), and
-    4-pass LDS radix top-K selection (`k_idx_topk`).
+    64-query tiled FP16 WMMA DSA Lightning Indexer scoring
+    (`k_idx_scores_wmma_q64` for `T >= 64`, `k_idx_scores_wmma` for `16 <= T < 64`,
+    and vectorized persistent `k_idx_scores_{host,posd,view}_4x128` for decode),
+    32-CTA parallel split-K 11-bit radix top-K (`k_topk_split_*` for deep-context
+    `T <= 16` batch/graph decode), 2-pass 11-bit LDS histogram top-K
+    (`k_idx_topk_11bit` for deep-context prefill), and 4-pass LDS radix top-K
+    selection (`k_idx_topk`).
   - `nemochonk_vision.cu`: Native Pixtral 30-layer ViT encoder running on a
     dedicated BF16 `hipBLASLt` runner (`runner_vision()`) and low-priority
     non-blocking HIP stream with persistent `PixtralScratch` (zero per-image
@@ -145,9 +150,12 @@ disk:
   `k_mqa_attn_d256_wmma` maps all 16 Q heads of a token directly onto one
   `16x16` WMMA row tile, sharing each 32-key KV tile across all 16 heads for
   both dense causal and sparse DSA (`topk_idx`) attention with Wave32 DPP
-  online softmax. `k_idx_scores_wmma` tiles 16 queries by 64 keys per CTA so
-  all 16 queries share one LDS load of `k_idx_cache` and evaluate all 4 indexer
-  heads via FP16 WMMA.
+  online softmax. `k_idx_scores_wmma_q64` (`T >= 64`, falling back to 16-query
+  `k_idx_scores_wmma` for `16 <= T < 64`) tiles 64 queries by 64 keys per CTA so
+  all 64 queries share one LDS load of `k_idx_cache` and evaluate all 4 indexer
+  heads via FP16 WMMA; deep-context top-K (`n_kv >= 8192`) uses 32-CTA parallel
+  split-K 11-bit radix selection (`k_topk_split_*`) for `T <= 16` decode/batch
+  and 2-pass 11-bit LDS histogram selection (`k_idx_topk_11bit`) for prefill.
 - **Opt-in XDNA 2 NPU Hybrid Prefill (`--npu`, `TALUS_NPU_DIR`)**:
   Uses a dedicated 8-CU xclbin (`tools/npu/talus_npu_nemochonk_aie2p.xclbin`,
   built by `tools/npu/build_nemochonk_xclbin.sh` for `K in {3072, 4096}`,
@@ -212,14 +220,16 @@ disk:
     requantizes ViT weights from BF16 to `Q8_0` at load time to save VRAM.
   - Chunk-interleaved `BPREFILL` + `BSHARE` + `BSTOP` with
     Shortest-Remaining-Tokens-First (SJF) scheduling, single-shot completion
-    for medium/single-image tails (`<= 1536` tok) and bounded interleave chunks
-    (`<= 1024`) for longer prompts, adaptive `decode_debt_ms` capping so
-    queued vision/batch slots join active decode promptly, immediate zero-tail
-    / short-tail (`<= 32` tok) slot admission, pre-suffix
-    `[/INST][THINK][/THINK]` snapshot splitting (`tail >= 2048`) for warm
-    multi-turn prefix reuse, unconditional GDP snapshotting on `BPREFILL`
-    completion and `BSTOP`, KV pre-grow before decode, and
-    `draft_accepted`/`draft_offered` reporting on `BDONE`.
+    for medium/single-image tails (`<= 1536` tok), bounded interleave chunks
+    (`<= 1024`, or `<= 512` at deep context `>= 16K`) for longer prompts,
+    adaptive `decode_debt_ms` capping (tight for short/vision burst admission,
+    wider for long background prefills so active decoders retain their
+    configured `decode_share`), immediate zero-tail / short-tail (`<= 32` tok)
+    slot admission, pre-suffix `[/INST][THINK][/THINK]` snapshot splitting
+    (`tail >= 2048`) for warm multi-turn prefix reuse, unconditional GDP
+    snapshotting after finite logits are confirmed (with `nonfinite` slot
+    reset/retry), KV pre-grow before decode, and `draft_accepted`/`draft_offered`
+    reporting on `BDONE`.
   - Lazy growing shared KV pool (`--kv-pool-tokens`, `--kv-grow`,
     `--kv-idle-evict`) with live `POOL` and `MEM` (`VmRSS` + `amdgpu` GTT / KFD
     VRAM `fp_mib`, `conv_cache`) reporting for `talus-server` and `talus-tui`.

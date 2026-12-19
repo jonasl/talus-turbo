@@ -2151,10 +2151,13 @@ fn serve_batched(
                         } else {
                             let rem_now = tail_len.saturating_sub(pf.tail_off);
                             // Avoid splitting single-image / medium prompts (<= 1536 tok) into two
-                            // chunks with a decode-debt pause in between; only cap to 1024 when
-                            // genuinely long prompts (> 1536 tok) interleave with active decoders.
+                            // chunks with a decode-debt pause in between; cap to 512 at deep context
+                            // (>= 16K) or 1024 otherwise when interleaving with active decoders so
+                            // long background prefills don't freeze decode ITL for multiple seconds.
                             let eff_chunk = if actives.is_empty() || rem_now <= chunk.min(1536) {
                                 chunk
+                            } else if pf.reuse + pf.tail_off >= 16384 {
+                                chunk.min(512)
                             } else {
                                 chunk.min(1024)
                             };
@@ -2237,12 +2240,17 @@ fn serve_batched(
                         let chunk_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
                         if !is_fast_admit && !actives.is_empty() && decode_share > 0.0 {
                             let ratio = (decode_share / (1.0 - decode_share).max(0.01)).min(10.0);
-                            // Cap decode_debt_ms tightly when more slots are waiting to join a small
-                            // active batch (e.g. vision batch x4) so all slots reach B=4 decode
-                            // together instead of letting slot 0 finish solo while others wait.
+                            // For short/medium admission (e.g. vision batch x4, <= 1536 tok left),
+                            // cap decode_debt_ms tightly so waiting slots join B=4 decode quickly;
+                            // for long background prefills (> 1536 tok left), allow debt up to
+                            // 1200 ms so active decoders actually receive their configured decode_share
+                            // instead of getting starved down to ~18% GPU duty cycle.
+                            let rem_after = tail_len.saturating_sub(pf.tail_off);
                             let more_waiting =
                                 pf_actives.len() > 1 || has_vision || matches!(step_res, Ok(false));
-                            let debt_cap = if more_waiting && actives.len() < 4 {
+                            let debt_cap = if matches!(step_res, Ok(false)) && rem_after > 1536 {
+                                1200.0
+                            } else if more_waiting && actives.len() < 4 {
                                 150.0
                             } else {
                                 450.0
