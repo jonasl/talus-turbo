@@ -48,27 +48,29 @@ Target boundary:
 4. **C++ deletion gate (completed in Phase 4):** Once `qwen4exp` `batch > 0` binds directly to Rust `KvChunkMap` + thin `talus-hip` VMM ops, delete `src/core/kv_chunks.cpp` and `src/core/kv_pool.cpp`.
 
 ### Phase 4 — Unified Rust Multi-Slot Scheduler & Retire `generate.cpp`
-1. **Completed:** Extracted `PrefillSchedMode`, `PrefillCand`, `prefill_sched_from_env`, `select_prefill_slot` (Fair/SJF/RR, fast-track, aging, KV-growth guard), `SlotCommand` / `parse_slot_command`, and `BatchedEngineBackend` into `talus-sched::batch`.
+1. **Completed:** Extracted `PrefillSchedMode`, `PrefillCand`, `prefill_sched_from_env`, `select_prefill_slot` (Fair/SJF/RR, fast-track, aging, KV-growth guard), `SlotCommand` / `parse_slot_command`, `BatchedEngineBackend`, `PoolReportTimer`, and `IdleEvictTimer` into `talus-sched::batch`.
 2. **Completed:** Migrated `nemochonk::serve`, `gemma4::serve`, and `qwen4exp::engine` (`batch > 0` command dispatch, immediate `BSTOP <slot>` interception via `talus_sched::parse_bstop_slot`, and `talus_sched::select_prefill_slot` in `step_slot_prefill`) onto shared `talus-sched` primitives; moved `grammar.rs` into `talus-model::grammar`; wired `SessionPoolController` active-loop per-session idle eviction into `nemochonk::serve` and `gemma4::serve`.
 3. **Completed:** Moved `nemochonk_serve.rs` into `talus-model::nemochonk::serve` (thin shim left in `talus-cli/src/nemochonk_serve.rs`, matching `gemma4`, `mimo`, and `laguna`).
 4. **Completed:** End-to-end mid-prefill cancellation (`PeerDisconnectGuard` in `talus-server`, immediate `BSTOP`/`STOP` checks in `admit`/`admit_prefill`, and lock-free `BSTOP <slot>` interception in `InputQueue` + `qwen4exp::StdinReader`).
-5. **Completed benchmark gate (pre-C++-deletion):** All three unified engines beat their pre-unification baselines (`unify_qwen4` 20/33 rows, `unify_nemochonk` 26–27/33 rows, `unify_gemma4` 23–28/33 rows).
-6. **Remaining (gated on full C++ `bs[]`/`kv_pool`/`bg_park` rewrite + GPU parity run):**
-   - Port remaining C++ `bs[]`, `kv_pool`, `qsa_snaps`, and `bg_park` device state owners (`src/program/generate.cpp:15043-15300`, `23020-23144`) onto pure Rust `BatchedEngineBackend`, `talus-state`, and `talus-mem::kv_pool::KvChunkMap`.
-   - Delete `src/core/conversation_*.cpp`, `src/core/kv_pool.cpp`, `src/core/kv_chunks.cpp`, and `bg_park`.
+5. **Completed (live Rust hooks into `qwen4exp` `batch > 0`):** `KvChunkMap` (`talus_mem::kv_pool`), `sample_host_memory` (`conv_state::memory`), and `BgParker` (`talus_state::AsyncParkWorker`, C++ duplicate thread removed).
+6. **Completed benchmark gate (pre-merge `unify`):** Verified live on `gfx1151` across `qwen4`, `gemma4`, and `nemochonk` with zero errors/crashes (see `docs/RESULTS.md` / `bench/results/unify_*`).
+7. **Remaining (tracked in [CPP_REMOVAL_PLAN.md](CPP_REMOVAL_PLAN.md)):** Cut 2A–3C covering `conversation_{file,state,snapshot}.cpp`, `kv_pool.cpp`, C++ weight/cache loaders, `verify.cpp`, `mtp.cpp`, `expert_source.cpp`, `layer.cpp`, `session.cpp`, `qwen4exp_p*.cpp`, and `generate.cpp`.
 
 ### Phase 5 — Kernel Plugin Split, Shared Vision/Spec & C++ Fallback Deletion
 1. **Completed plugin splits (all built in parallel by default `./build.sh`):**
-   - `build-common/libtalus_common.so` (**50M**): truly shared leaf primitives (`native_mmvq`, `native_bf16`, `dequant_bf16`, `iq_kernels`, `rdna_mmvq`, `talus_rowpad`), zero external `strata::` deps.
-   - `build/libtalus_kernels.so` (**57M**, down from 121M): shared runtime + Flash-Next / `qwen35` / `laguna` / `mimo` / `strata_mmq` / `strata_prefill`.
-   - `build/libtalus_glm.so` (**12M**): standalone GLM-5.3-Flash plugin (auto-loaded by `glm/ffi.rs` with fallback).
-   - `build/libtalus_gemma4.so` (**2.9M**): standalone `gufo-gemma4` + `gemma4v` plugin (auto-loaded by `talus-kernels-sys` with fallback).
-   - `build-q4lite/libtalus_kernels_q4lite.so` (**57M**, down from 122M): links `libtalus_common.so`; excludes unused `laguna`, `glm`, `gufo-gemma4`, and `gemma4v`.
-   - `build-nemochonk/libtalus_kernels_nemochonk.so` (**1.6M**): standalone NemoChonk plugin.
-2. **Partially completed:** Shared `GENI`/`BGENI`/`BPREFILL` token stripping, `parse_img_key_list`, and `@raw` frame slicing moved to `talus-sched::framing`. Remaining: unify `VisionWorker`/`VisionRowCache` once `MappedRows` and `NemochonkVision` share a backend trait.
-3. **Completed:** Extracted online-calibrated `HybridSpecPolicy` into `talus-spec::spec_policy`, sparse-dist speculative round helpers (`softcap_inplace`, `sparse_dist_from_logits`, `decide_spec_round_timed`) into `talus-spec::ssamp`, and grammar/mask plumbing into `talus-model::grammar`.
+   - `build-common/libtalus_common.so`: truly shared leaf primitives (`native_mmvq`, `native_bf16`, `dequant_bf16`, `iq_kernels`, `rdna_mmvq`, `talus_rowpad`), zero external `strata::` deps.
+   - `build/libtalus_kernels.so`: shared runtime + Flash-Next / `qwen35` / `laguna` / `mimo` / `strata_mmq` / `strata_prefill`.
+   - `build/libtalus_glm.so`: standalone GLM-5.3-Flash plugin (auto-loaded by `glm/ffi.rs` with fallback).
+   - `build/libtalus_gemma4.so`: standalone `gufo-gemma4` + `gemma4v` plugin (auto-loaded by `talus-kernels-sys` with fallback).
+   - `build-q4lite/libtalus_kernels_q4lite.so`: links `libtalus_common.so`; excludes unused `laguna`, `glm`, `gufo-gemma4`, and `gemma4v`.
+   - `build-nemochonk/libtalus_kernels_nemochonk.so`: standalone NemoChonk plugin.
+2. **Completed:** Shared `GENI`/`BGENI`/`BPREFILL` token stripping, `parse_img_key_list`, `@raw` frame slicing (`talus-sched::framing`), and `AsyncVisionWorker<J, R>` (`talus-sched::vision_worker`, adopted by both `nemochonk` and `qwen4exp`).
+3. **Completed:** Extracted online-calibrated `HybridSpecPolicy` into `talus-spec::spec_policy`, sparse-dist speculative round helpers (`softcap_inplace`, `sparse_dist_from_logits`, `decide_spec_round_timed`) into `talus-spec::ssamp`, shared grammar/mask plumbing in `talus-model::grammar`, and shared `STRSESS\x01` constants/error taxonomy/errno mapping in `talus-state::session_file` (reused by `qwen4exp/conv_state/file.rs`).
 4. **Completed (`LayerKind::Gdp`):** Added `LayerKind::Gdp` to `talus-core-api` (`CONTRACT_VERSION = 0`).
-5. **Remaining (gated on C++ `bs[]`/`kv_pool`/`bg_park` rewrite + GPU parity):** Delete remaining C++ fallback flags (`TALUS_FN_P1=0`..`P4=0`, `TALUS_P4_CPP=1`, `TALUS_FN_RUST=0`, `TALUS_FN_R2=0`, `TALUS_FN_R2V=0`), `src/program/generate.cpp`, and `qwen4exp_p*.cpp` bridges.
+5. **Tier 1 C++ fallback cleanup completed:** Removed `BgParker`'s duplicate C++ worker thread, removed `TALUS_FN_P1=0` and `TALUS_FN_R1=0` disable switches, and added deprecation warnings for remaining legacy A/B toggles (`TALUS_FN_RUST=0`, `TALUS_FN_P2..P5=0`, `TALUS_FN_R2=0`, `TALUS_FN_R2V=0`, `TALUS_FN_CONV_CPP=1`, `TALUS_P4_CPP=1`).
+6. **Follow-up plans (ready for next sessions):**
+   - Cross-engine Rust reuse: [RUST_REUSE_PLAN.md](RUST_REUSE_PLAN.md)
+   - Tier 2 & Tier 3 non-kernel C++ removal: [CPP_REMOVAL_PLAN.md](CPP_REMOVAL_PLAN.md)
 
 ## Gemma4 Merge-Readiness Findings (`~/Documents/GEMMA_MERGE_CHONK.md`)
 

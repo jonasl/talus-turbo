@@ -2,7 +2,7 @@
 
 Talus has three layers:
 
-1. **A HIP kernel library**, `libtalus_kernels.so`, built with CMake from `src/` and `include/`. It holds every GPU
+1. **A HIP kernel library**, split into a shared leaf (`build-common/libtalus_common.so`: `native_mmvq`, `native_bf16`, `dequant_bf16`, `iq_kernels`, `rdna_mmvq`, `talus_rowpad`), the shared runtime library (`build/libtalus_kernels.so`), and model plugins (`build/libtalus_glm.so`, `build/libtalus_gemma4.so`, `build-q4lite/libtalus_kernels_q4lite.so`, `build-nemochonk/libtalus_kernels_nemochonk.so`), all built in parallel by `./build.sh`. It holds every GPU
    kernel: quantized matrix-vector products for decode, prompt GEMMs, attention, MoE routing and expert GEMMs, and the
    model-specific fused kernels. Its interface is a C ABI.
 2. **A Rust host**, the Cargo workspace in `rust/`. It loads the weights, plans memory, runs each model's forward
