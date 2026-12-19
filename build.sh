@@ -1,47 +1,68 @@
 #!/bin/bash
-# Build Talus for gfx1151 with a ROCm SDK into build/ and build-q4lite/ in parallel (MMQ K-quants on: Laguna/qwen35 prefill).
+# Build Talus for gfx1151 with a ROCm SDK into build/, build-q4lite/, and build-nemochonk/ in parallel (MMQ K-quants on: Laguna/qwen35 prefill).
 #   ROCM_SDK=<sdk root>   default ~/rocm/install (pinned release SDK: ROCm 10.2.0 / TheRock gfx1151 _rocm_sdk_devel)
-#   BUILD=<dir>           explicit single-geometry build dir (default: parallel flash_next -> build/ + q4_lite -> build-q4lite/)
-#   STRATA_GEOMETRY=<g>   explicit geometry (flash_next | q4_lite)
-#   BUILD_Q4LITE=0        build only flash_next into build/
-#   TARGETS="..."  Q4LITE_TARGETS="talus_kernels"  JOBS=N
+#   BUILD=<dir>           explicit single-geometry build dir (default: parallel flash_next -> build/ + q4_lite -> build-q4lite/ + nemochonk -> build-nemochonk/)
+#   STRATA_GEOMETRY=<g>   explicit geometry (flash_next | q4_lite | nemochonk)
+#   BUILD_Q4LITE=0        skip q4_lite (build-q4lite/)
+#   BUILD_NEMOCHONK=0     skip nemochonk (build-nemochonk/)
+#   TARGETS="..."  Q4LITE_TARGETS="talus_kernels"  NEMOCHONK_TARGETS="talus_kernels_nemochonk nemochonk_kernels_test"  JOBS=N
 set -eo pipefail
 cd "$(dirname "$0")"
 
-# Default invocation (neither BUILD nor STRATA_GEOMETRY explicitly set, BUILD_Q4LITE != 0):
-# run flash_next (build/) and q4_lite (build-q4lite/) in parallel, splitting JOBS across both.
-if [ -z "${BUILD:-}" ] && [ -z "${STRATA_GEOMETRY:-}" ] && [ "${BUILD_Q4LITE:-1}" != 0 ]; then
+# Default invocation (neither BUILD nor STRATA_GEOMETRY explicitly set):
+# run enabled geometries in parallel (flash_next + q4_lite + nemochonk), splitting JOBS across them.
+if [ -z "${BUILD:-}" ] && [ -z "${STRATA_GEOMETRY:-}" ] && { [ "${BUILD_Q4LITE:-1}" != 0 ] || [ "${BUILD_NEMOCHONK:-1}" != 0 ]; }; then
+  N_BUILD=1
+  [ "${BUILD_Q4LITE:-1}" != 0 ] && N_BUILD=$(( N_BUILD + 1 ))
+  [ "${BUILD_NEMOCHONK:-1}" != 0 ] && N_BUILD=$(( N_BUILD + 1 ))
   TOTAL_JOBS=${JOBS:-12}
-  J_FN=$(( (TOTAL_JOBS + 1) / 2 ))
-  J_Q4=$(( TOTAL_JOBS / 2 ))
-  [ "$J_FN" -lt 1 ] && J_FN=1
-  [ "$J_Q4" -lt 1 ] && J_Q4=1
-  echo "build.sh: parallel build: flash_next (build/, -j$J_FN) + q4_lite (build-q4lite/, -j$J_Q4)"
+  J_EACH=$(( (TOTAL_JOBS + N_BUILD - 1) / N_BUILD ))
+  [ "$J_EACH" -lt 1 ] && J_EACH=1
+  DESC="flash_next (build/, -j$J_EACH)"
+  [ "${BUILD_Q4LITE:-1}" != 0 ] && DESC="$DESC + q4_lite (build-q4lite/, -j$J_EACH)"
+  [ "${BUILD_NEMOCHONK:-1}" != 0 ] && DESC="$DESC + nemochonk (build-nemochonk/, -j$J_EACH)"
+  echo "build.sh: parallel build: $DESC"
   PID_FN=""
   PID_Q4=""
-  trap 'kill ${PID_FN:-} ${PID_Q4:-} 2>/dev/null || true' INT TERM
+  PID_NC=""
+  trap 'kill ${PID_FN:-} ${PID_Q4:-} ${PID_NC:-} 2>/dev/null || true' INT TERM
   ( set -eo pipefail
-    BUILD=build STRATA_GEOMETRY=flash_next BUILD_Q4LITE=0 JOBS="$J_FN" ./build.sh "$@" 2>&1 \
+    BUILD=build STRATA_GEOMETRY=flash_next BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
       | sed -u 's/^/[flash_next] /'
   ) &
   PID_FN=$!
-  ( set -eo pipefail
-    BUILD=build-q4lite STRATA_GEOMETRY=q4_lite BUILD_Q4LITE=0 TARGETS="${Q4LITE_TARGETS:-talus_kernels}" JOBS="$J_Q4" ./build.sh "$@" 2>&1 \
-      | sed -u 's/^/[q4_lite]    /'
-  ) &
-  PID_Q4=$!
+  if [ "${BUILD_Q4LITE:-1}" != 0 ]; then
+    ( set -eo pipefail
+      BUILD=build-q4lite STRATA_GEOMETRY=q4_lite BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 TARGETS="${Q4LITE_TARGETS:-talus_kernels}" JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
+        | sed -u 's/^/[q4_lite]    /'
+    ) &
+    PID_Q4=$!
+  fi
+  if [ "${BUILD_NEMOCHONK:-1}" != 0 ]; then
+    ( set -eo pipefail
+      BUILD=build-nemochonk STRATA_GEOMETRY=nemochonk BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 TARGETS="${NEMOCHONK_TARGETS:-talus_kernels_nemochonk nemochonk_kernels_test}" JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
+        | sed -u 's/^/[nemochonk]  /'
+    ) &
+    PID_NC=$!
+  fi
   RC_FN=0; wait "$PID_FN" || RC_FN=$?
-  RC_Q4=0; wait "$PID_Q4" || RC_Q4=$?
+  RC_Q4=0; [ -n "$PID_Q4" ] && { wait "$PID_Q4" || RC_Q4=$?; }
+  RC_NC=0; [ -n "$PID_NC" ] && { wait "$PID_NC" || RC_NC=$?; }
   trap - INT TERM
   mkdir -p build
-  if [ "$RC_FN" != 0 ] || [ "$RC_Q4" != 0 ]; then
-    RC=$RC_FN; [ "$RC" = 0 ] && RC=$RC_Q4
+  if [ "$RC_FN" != 0 ] || [ "$RC_Q4" != 0 ] || [ "$RC_NC" != 0 ]; then
+    RC=$RC_FN
+    [ "$RC" = 0 ] && RC=$RC_Q4
+    [ "$RC" = 0 ] && RC=$RC_NC
     echo "build.sh: FAILED rc=$RC" > build/build-repo.result
-    echo "build.sh: parallel build FAILED (flash_next=$RC_FN, q4_lite=$RC_Q4)" >&2
+    echo "build.sh: parallel build FAILED (flash_next=$RC_FN, q4_lite=$RC_Q4, nemochonk=$RC_NC)" >&2
     exit "$RC"
   fi
   echo "build.sh: OK" > build/build-repo.result
-  echo "build.sh: parallel build OK (build/libtalus_kernels.so + build-q4lite/libtalus_kernels_q4lite.so)"
+  OUT="build/libtalus_kernels.so"
+  [ "${BUILD_Q4LITE:-1}" != 0 ] && OUT="$OUT + build-q4lite/libtalus_kernels_q4lite.so"
+  [ "${BUILD_NEMOCHONK:-1}" != 0 ] && OUT="$OUT + build-nemochonk/libtalus_kernels_nemochonk.so"
+  echo "build.sh: parallel build OK ($OUT)"
   exit 0
 fi
 
