@@ -224,18 +224,23 @@ disk:
     slot_prefill_vision=1`) overlaps Pixtral ViT encoding with LLM prefill and
     decode without blocking active decoders; optional `TALUS_VISION_Q8=1`
     requantizes ViT weights from BF16 to `Q8_0` at load time to save VRAM.
-  - Chunk-interleaved `BPREFILL` + `BSHARE` + `BSTOP` with
-    Shortest-Remaining-Tokens-First (SJF) scheduling, single-shot completion
+  - Chunk-interleaved `BPREFILL` (parsing per-request `decode_share=`) +
+    `BSHARE` + `BSTOP` with reactive fair prefill scheduling
+    (`TALUS_PREFILL_SCHED=fair|sjf|rr`, default `fair`;
+    `TALUS_PREFILL_CONCURRENCY`, default `2`): immediate zero-tail / short-tail
+    (`<= 32` tok) admission, SJF fast-track for interactive/short prompts
+    (`<= 4096` tok), bounded-cohort cyclic round-robin with wait-time aging,
+    shared-prefix bootstrap (`>= 4096` tok before admitting peer slots), lazy
+    cross-slot prefix reuse re-check right before a queued slot's first chunk,
+    and a KV-pool deadlock guard (`free_kv >= cohort_rem + cand_rem + 65536`)
+    preventing concurrent prefills from exhausting the shared KV pool; plus
+    active-compute `pf_ms` reporting on `BPP`/`BPDONE`, single-shot completion
     for medium/single-image tails (`<= 1536` tok), bounded interleave chunks
-    (`<= 1024`, or `<= 512` at deep context `>= 16K`) for longer prompts,
-    adaptive `decode_debt_ms` capping (tight for short/vision burst admission,
-    wider for long background prefills so active decoders retain their
-    configured `decode_share`), immediate zero-tail / short-tail (`<= 32` tok)
-    slot admission, pre-suffix `[/INST][THINK][/THINK]` snapshot splitting
-    (`tail >= 2048`) for warm multi-turn prefix reuse, unconditional GDP
-    snapshotting after finite logits are confirmed (with `nonfinite` slot
-    reset/retry), KV pre-grow before decode, and `draft_accepted`/`draft_offered`
-    reporting on `BDONE`.
+    (`<= 1024`, or `<= 512` at deep context `>= 16K`), adaptive
+    `decode_debt_ms` capping, pre-suffix `[/INST][THINK][/THINK]` snapshot
+    splitting (`tail >= 2048`), unconditional GDP snapshotting after finite
+    logits are confirmed (with `nonfinite` slot reset/retry), KV pre-grow
+    before decode, and `draft_accepted`/`draft_offered` reporting on `BDONE`.
   - Lazy growing shared KV pool (`--kv-pool-tokens`, `--kv-grow`,
     `--kv-idle-evict`) with live `POOL` and `MEM` (`VmRSS` + `amdgpu` GTT / KFD
     VRAM `fp_mib`, `conv_cache`) reporting for `talus-server` and `talus-tui`.

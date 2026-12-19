@@ -596,12 +596,14 @@ fn pick_token_from_logits(
     }
 }
 
-/// Strips `GENI`/`BGENI` vision tokens (`img_keys=`, `img_bytes=`, `img_px=`, `vid_*=`, `@raw`)
+/// Strips `GENI`/`BGENI`/`BPREFILL` vision and scheduling tokens
+/// (`img_keys=`, `img_bytes=`, `img_px=`, `vid_*=`, `decode_share=`, `@raw`)
 /// so `talus_sched::parse_gen_line` parses sampling keys & prompt CSV identically.
-/// Returns `(synthetic_gen_line, img_keys, img_bytes)`.
-fn strip_vision_tokens(tokens: &[&str]) -> (String, Option<String>, Option<String>) {
+/// Returns `(synthetic_gen_line, img_keys, img_bytes, decode_share)`.
+fn strip_vision_tokens(tokens: &[&str]) -> (String, Option<String>, Option<String>, Option<f64>) {
     let mut img_keys: Option<String> = None;
     let mut img_bytes: Option<String> = None;
+    let mut decode_share: Option<f64> = None;
     let mut kept: Vec<&str> = Vec::with_capacity(tokens.len());
     for &tok in tokens {
         if tok == "@raw" {
@@ -617,6 +619,14 @@ fn strip_vision_tokens(tokens: &[&str]) -> (String, Option<String>, Option<Strin
                     img_bytes = Some(v.to_string());
                     continue;
                 }
+                "decode_share" => {
+                    if let Ok(fv) = v.parse::<f64>() {
+                        if fv.is_finite() {
+                            decode_share = Some(fv.clamp(0.0, 1.0));
+                        }
+                    }
+                    continue;
+                }
                 "img_px" | "vid_keys" | "vid_frames" | "vid_pad" => {
                     continue;
                 }
@@ -625,7 +635,12 @@ fn strip_vision_tokens(tokens: &[&str]) -> (String, Option<String>, Option<Strin
         }
         kept.push(tok);
     }
-    (format!("GEN {}", kept.join(" ")), img_keys, img_bytes)
+    (
+        format!("GEN {}", kept.join(" ")),
+        img_keys,
+        img_bytes,
+        decode_share,
+    )
 }
 
 /// Encodes all pictures in a `GENI`/`BGENI`/`BPREFILL` `@raw` frame through `NemochonkVision`, checks
@@ -1733,6 +1748,7 @@ struct BatchSlot {
 /// Chunk-interleaved `BPREFILL` state for a slot so incoming prompts never stall active decoders.
 struct PendingPrefill {
     prompt_ids: Vec<i32>,
+    img_key_list: Vec<String>,
     reuse: usize,
     tail_off: usize,
     samp: SampCfg,
@@ -1744,9 +1760,158 @@ struct PendingPrefill {
     use_cache: bool,
     max_new: usize,
     t_pp: Instant,
+    pf_ms: f64,
     vision_rows: Option<Vec<f32>>,
     vision_row_off: usize,
     cancelled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefillSchedMode {
+    Fair,
+    Sjf,
+    Rr,
+}
+
+fn prefill_sched_from_env() -> (PrefillSchedMode, usize) {
+    let mode = match std::env::var("TALUS_PREFILL_SCHED")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "sjf" => PrefillSchedMode::Sjf,
+        "rr" | "round_robin" | "round-robin" => PrefillSchedMode::Rr,
+        _ => PrefillSchedMode::Fair,
+    };
+    let default_conc = match mode {
+        PrefillSchedMode::Fair => 2,
+        PrefillSchedMode::Sjf => 1,
+        PrefillSchedMode::Rr => 8,
+    };
+    let conc = std::env::var("TALUS_PREFILL_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default_conc)
+        .max(1);
+    (mode, conc)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PrefillCand {
+    slot: usize,
+    rem: usize,
+    done: usize,
+    tail_off: usize,
+    wait_secs: f64,
+}
+
+/// Picks the next `BPREFILL` slot under `mode` (`Fair` default, `Sjf`, or `Rr`), guaranteeing:
+/// 1. Instant admission for `rem <= 32` tok (`is_fast_admit = true`),
+/// 2. Short-prompt fast-track (`rem <= 4096` tok, SJF) in `Fair`/`Sjf` so interactive turns and
+///    warm-cache tails finish immediately without waiting behind 100K+ cold prefills,
+/// 3. For long prefills (`rem > 4096`) in `Fair`/`Rr`: bounded concurrent cohort (`<= max_conc`)
+///    with cyclic round-robin progress, shared-prefix bootstrap (`>= 4096` tok before admitting slot 2),
+///    wait-time aging (`1024 tok/s` credit) to prevent starvation, and a mathematical KV-pool deadlock
+///    guard (`free_kv >= cohort_rem + cand_rem + 65536`) so concurrent prefills never exhaust KV.
+fn select_prefill_slot(
+    cands: &[PrefillCand],
+    mode: PrefillSchedMode,
+    max_conc: usize,
+    last_rr_slot: Option<usize>,
+    kv_pool_tokens: usize,
+    used_kv_tokens: usize,
+) -> Option<(usize, bool)> {
+    if cands.is_empty() {
+        return None;
+    }
+    // Tier 1: instant admission (<= 32 tok remaining)
+    if let Some(c) = cands.iter().find(|c| c.rem <= 32) {
+        return Some((c.slot, true));
+    }
+    // Tier 2: short/interactive fast-track (<= 4096 tok) in Fair and Sjf modes
+    if mode != PrefillSchedMode::Rr {
+        if let Some(c) = cands.iter().filter(|c| c.rem <= 4096).min_by(|a, b| {
+            a.rem
+                .cmp(&b.rem)
+                .then_with(|| b.wait_secs.total_cmp(&a.wait_secs))
+                .then_with(|| a.slot.cmp(&b.slot))
+        }) {
+            return Some((c.slot, false));
+        }
+    }
+    // Tier 3: pure SJF mode
+    if mode == PrefillSchedMode::Sjf {
+        let best = cands.iter().min_by(|a, b| {
+            a.rem
+                .cmp(&b.rem)
+                .then_with(|| b.wait_secs.total_cmp(&a.wait_secs))
+                .then_with(|| a.slot.cmp(&b.slot))
+        })?;
+        return Some((best.slot, false));
+    }
+
+    // Tier 3 (Fair / Rr): bounded active cohort + KV-pool deadlock guard + aged admission + cyclic RR
+    let mut started: Vec<&PrefillCand> = cands.iter().filter(|c| c.tail_off > 0).collect();
+    started.sort_by_key(|c| c.slot);
+    let waiting: Vec<&PrefillCand> = cands.iter().filter(|c| c.tail_off == 0).collect();
+
+    let pick_waiting = |w: &[&PrefillCand]| -> Option<usize> {
+        w.iter()
+            .min_by(|a, b| {
+                let aged_a = a
+                    .rem
+                    .saturating_sub((a.wait_secs.max(0.0) * 1024.0) as usize);
+                let aged_b = b
+                    .rem
+                    .saturating_sub((b.wait_secs.max(0.0) * 1024.0) as usize);
+                aged_a
+                    .cmp(&aged_b)
+                    .then_with(|| b.wait_secs.total_cmp(&a.wait_secs))
+                    .then_with(|| a.slot.cmp(&b.slot))
+            })
+            .map(|c| c.slot)
+    };
+
+    if started.is_empty() {
+        return pick_waiting(&waiting).map(|s| (s, false));
+    }
+
+    let cap = max_conc.max(1);
+    let prefix_bootstrapped = started.iter().any(|c| c.done >= 4096);
+    if started.len() < cap
+        && !waiting.is_empty()
+        && (mode == PrefillSchedMode::Rr || prefix_bootstrapped)
+    {
+        let cohort_rem: usize = started.iter().map(|c| c.rem).sum();
+        let free_kv = kv_pool_tokens.saturating_sub(used_kv_tokens);
+        // Find highest-priority waiting slot that fits safely in remaining KV pool headroom
+        let mut eligible: Vec<&PrefillCand> = waiting
+            .into_iter()
+            .filter(|c| {
+                kv_pool_tokens == 0
+                    || free_kv >= cohort_rem.saturating_add(c.rem).saturating_add(65536)
+            })
+            .collect();
+        if !eligible.is_empty() {
+            eligible.sort_by_key(|c| c.slot);
+            if let Some(s) = pick_waiting(&eligible) {
+                return Some((s, false));
+            }
+        }
+    }
+
+    // Cyclic round-robin across started cohort so every active prefill progresses fairly
+    let next = if let Some(last) = last_rr_slot {
+        started
+            .iter()
+            .find(|c| c.slot > last)
+            .copied()
+            .unwrap_or(started[0])
+    } else {
+        started[0]
+    };
+    Some((next.slot, false))
 }
 
 /// Staged `BPREFILL` request whose Pixtral vision frames are encoding asynchronously on `VisionWorker`.
@@ -1974,7 +2139,8 @@ fn serve_batched(
         (0..n_slots).map(|_| None).collect();
     let mut decode_share: f64 = 0.5;
     let mut decode_debt_ms: f64 = 0.0;
-    let mut pf_rr: usize = 0;
+    let (pf_sched_mode, pf_max_conc) = prefill_sched_from_env();
+    let mut last_pf_rr_slot: Option<usize> = None;
     let mut last_active: Vec<Instant> = (0..=n_slots).map(|_| Instant::now()).collect();
     let mut last_pool_n = usize::MAX;
     let mut last_pool_t = Instant::now() - Duration::from_secs(1);
@@ -2024,6 +2190,7 @@ fn serve_batched(
                         emit!(out, "BPRESUME {} {reuse}", done.slot);
                         prefills[done.slot] = Some(PendingPrefill {
                             prompt_ids: pv.prompt_ids,
+                            img_key_list: pv.img_key_list,
                             reuse,
                             tail_off: 0,
                             samp: pv.samp,
@@ -2035,6 +2202,7 @@ fn serve_batched(
                             use_cache: pv.use_cache,
                             max_new: pv.max_new,
                             t_pp: Instant::now(),
+                            pf_ms: 0.0,
                             vision_rows: Some(rows),
                             vision_row_off,
                             cancelled: false,
@@ -2096,51 +2264,68 @@ fn serve_batched(
                     let pf_actives: Vec<usize> =
                         (0..n_slots).filter(|&s| prefills[s].is_some()).collect();
 
-                    // Priority 1: immediately admit zero-tail (fully cached) or tiny-tail (<= 32 tok)
-                    // BPREFILL slots without paying `decode_debt_ms` stagger between them.
-                    let fast_pf_slot = pf_actives.iter().copied().find(|&s| {
-                        prefills[s].as_ref().is_some_and(|pf| {
-                            let rem = pf
-                                .prompt_ids
-                                .len()
-                                .saturating_sub(pf.reuse)
-                                .saturating_sub(pf.tail_off);
-                            rem <= 32
+                    let pf_cands: Vec<PrefillCand> = pf_actives
+                        .iter()
+                        .map(|&s| {
+                            let pf = prefills[s].as_ref().unwrap();
+                            let done = pf.reuse + pf.tail_off;
+                            let rem = pf.prompt_ids.len().saturating_sub(done);
+                            PrefillCand {
+                                slot: s,
+                                rem,
+                                done,
+                                tail_off: pf.tail_off,
+                                wait_secs: pf.t_pp.elapsed().as_secs_f64(),
+                            }
                         })
-                    });
+                        .collect();
+                    let next_pf = select_prefill_slot(
+                        &pf_cands,
+                        pf_sched_mode,
+                        pf_max_conc,
+                        last_pf_rr_slot,
+                        eng.opts().kv_pool_tokens,
+                        eng.total_pos(),
+                    );
+                    let has_fast_pf = next_pf.is_some_and(|(_, is_fast)| is_fast);
 
                     // Interleave larger BPREFILL chunks with active decode steps according to `decode_share`.
-                    let run_prefill_now = fast_pf_slot.is_some()
-                        || (!pf_actives.is_empty()
+                    let run_prefill_now = has_fast_pf
+                        || (next_pf.is_some()
                             && (actives.is_empty()
                                 || (decode_share < 0.99 && decode_debt_ms <= 0.0)));
 
                     if run_prefill_now {
-                        let (pick_s, is_fast_admit) = if let Some(s) = fast_pf_slot {
-                            (s, true)
-                        } else {
-                            // Shortest-Remaining-Tokens-First (SJF, tie-break oldest t_pp) so
-                            // queued batch prefills (e.g. vision batch x4) finish one by one and
-                            // join active decode promptly instead of stalling all slots in round-robin.
-                            let _ = &mut pf_rr;
-                            let s = pf_actives
-                                .iter()
-                                .copied()
-                                .min_by_key(|&s| {
-                                    let pf = prefills[s].as_ref().unwrap();
-                                    let rem = pf
-                                        .prompt_ids
-                                        .len()
-                                        .saturating_sub(pf.reuse)
-                                        .saturating_sub(pf.tail_off);
-                                    (rem, pf.t_pp)
-                                })
-                                .unwrap();
-                            (s, false)
-                        };
+                        let (pick_s, is_fast_admit) = next_pf.unwrap();
+                        if !is_fast_admit {
+                            last_pf_rr_slot = Some(pick_s);
+                        }
                         let mut pf = prefills[pick_s].take().unwrap();
-                        let t_chunk = Instant::now();
                         let plen = pf.prompt_ids.len();
+                        // Lazy cross-slot prefix reuse: if this queued slot has not started yet
+                        // (`tail_off == 0`), re-check prefix caches right before its first chunk so
+                        // it immediately reuses shared system/repo prefixes populated by peers!
+                        if pf.tail_off == 0 && pf.use_cache && pf.reuse < plen {
+                            if let Ok(new_reuse) = eng.prepare_prefix_with_imgs(
+                                pick_s,
+                                &pf.prompt_ids,
+                                &pf.img_key_list,
+                                true,
+                            ) {
+                                if new_reuse > pf.reuse {
+                                    pf.reuse = new_reuse;
+                                    if pf.vision_rows.is_some() {
+                                        pf.vision_row_off = pf.prompt_ids[..new_reuse]
+                                            .iter()
+                                            .filter(|&&id| id == IMG_TOK)
+                                            .count();
+                                    }
+                                    emit!(out, "BPRESUME {pick_s} {new_reuse}");
+                                    emit!(out, "BPP {pick_s} {new_reuse} {plen} 0.0 0.0");
+                                }
+                            }
+                        }
+                        let t_chunk = Instant::now();
                         let tail_len = plen.saturating_sub(pf.reuse);
                         let n_embd = eng.hp().n_embd;
 
@@ -2217,17 +2402,19 @@ fn serve_batched(
                                 if pre_think_split == Some(pf.tail_off) {
                                     let _ = eng.save_gdp_snapshot(pick_s);
                                 }
-                                let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
-                                let tps = if ms > 0.0 {
-                                    (pf.tail_off as f64) * 1000.0 / ms
+                                let step_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
+                                pf.pf_ms += step_ms;
+                                let tps = if pf.pf_ms > 0.0 {
+                                    (pf.tail_off as f64) * 1000.0 / pf.pf_ms
                                 } else {
                                     0.0
                                 };
                                 emit!(
                                     out,
-                                    "BPP {pick_s} {} {} {ms:.1} {tps:.1}",
+                                    "BPP {pick_s} {} {} {:.1} {tps:.1}",
                                     pf.reuse + pf.tail_off,
-                                    plen
+                                    plen,
+                                    pf.pf_ms
                                 );
                                 emit_mem_report(eng, n_slots, solo_session, &mut out);
                                 let _ = eng.take_mem_dirty();
@@ -2267,7 +2454,11 @@ fn serve_batched(
                                 prefills[pick_s] = Some(pf);
                             }
                             Ok(true) => {
-                                let prompt_ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
+                                let prompt_ms = if pf.pf_ms > 0.0 {
+                                    pf.pf_ms
+                                } else {
+                                    pf.t_pp.elapsed().as_secs_f64() * 1000.0
+                                };
                                 let greedy = !pf.needs_logits || pf.samp.is_greedy();
                                 let first_res = if pf.logit_bias.is_none() && pf.matcher.is_none() {
                                     eng.sample_row_gpu(0, &pf.samp, &pf.prompt_ids, &mut pf.rng)
@@ -3069,7 +3260,11 @@ fn serve_batched(
                     continue;
                 }
                 let rest: Vec<&str> = parts.collect();
-                let (synthetic_gen, img_keys, img_bytes) = strip_vision_tokens(&rest);
+                let (synthetic_gen, img_keys, img_bytes, pf_decode_share) =
+                    strip_vision_tokens(&rest);
+                if let Some(ds) = pf_decode_share {
+                    decode_share = ds;
+                }
                 let is_img = img_keys.is_some() || img_bytes.is_some() || frame.is_some();
                 let Ok(gen_cmd) = parse_gen_line(&synthetic_gen) else {
                     emit!(out, "BPERR {slot} malformed command");
@@ -3161,6 +3356,7 @@ fn serve_batched(
                 emit!(out, "BPRESUME {slot} {reuse}");
                 prefills[slot] = Some(PendingPrefill {
                     prompt_ids: gen_cmd.prompt_ids,
+                    img_key_list,
                     reuse,
                     tail_off: 0,
                     samp,
@@ -3172,6 +3368,7 @@ fn serve_batched(
                     use_cache: gen_cmd.use_cache,
                     max_new,
                     t_pp: Instant::now(),
+                    pf_ms: 0.0,
                     vision_rows: None,
                     vision_row_off: 0,
                     cancelled: false,
@@ -3181,10 +3378,10 @@ fn serve_batched(
                 input.cancel_token().reset();
                 let is_img = cmd_word == "GENI";
                 let rest: Vec<&str> = parts.collect();
-                let (gen_str, img_keys, img_bytes) = if is_img {
+                let (gen_str, img_keys, img_bytes, _) = if is_img {
                     strip_vision_tokens(&rest)
                 } else {
-                    (trimmed.to_string(), None, None)
+                    (trimmed.to_string(), None, None, None)
                 };
                 let Ok(gen_cmd) = parse_gen_line(&gen_str) else {
                     emit!(out, "ERR bad {cmd_word} line");
@@ -3252,10 +3449,10 @@ fn serve_batched(
                     continue;
                 }
                 let rest: Vec<&str> = parts.collect();
-                let (synthetic_gen, img_keys, img_bytes) = if is_img {
+                let (synthetic_gen, img_keys, img_bytes, _) = if is_img {
                     strip_vision_tokens(&rest)
                 } else {
-                    (format!("GEN {}", rest.join(" ")), None, None)
+                    (format!("GEN {}", rest.join(" ")), None, None, None)
                 };
                 let Ok(gen_cmd) = parse_gen_line(&synthetic_gen) else {
                     emit!(out, "ERR BGEN: malformed command");
@@ -3885,5 +4082,165 @@ pub fn run(argv: &[String]) -> i32 {
         )
     } else {
         run_oneshot(&cfg, &mut eng, vision, &eos_ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_vision_tokens_extracts_decode_share() {
+        let toks = [
+            "64",
+            "cache=1",
+            "decode_share=0.200",
+            "img_keys=abc",
+            "@raw",
+            "1,2,3",
+        ];
+        let (gen, ik, ib, ds) = strip_vision_tokens(&toks);
+        assert_eq!(gen, "GEN 64 cache=1 1,2,3");
+        assert_eq!(ik.as_deref(), Some("abc"));
+        assert!(ib.is_none());
+        assert_eq!(ds, Some(0.2));
+    }
+
+    #[test]
+    fn fair_prefill_sched_fast_tracks_short_and_rotates_long_with_kv_guard() {
+        // 1. Short prompt (<=4096) preempts long in-progress prefills immediately.
+        let cands = vec![
+            PrefillCand {
+                slot: 0,
+                rem: 80_000,
+                done: 30_000,
+                tail_off: 30_000,
+                wait_secs: 20.0,
+            },
+            PrefillCand {
+                slot: 3,
+                rem: 1_200,
+                done: 0,
+                tail_off: 0,
+                wait_secs: 0.1,
+            },
+        ];
+        assert_eq!(
+            select_prefill_slot(&cands, PrefillSchedMode::Fair, 2, Some(0), 768_000, 30_000),
+            Some((3, false))
+        );
+
+        // 2. Prefix bootstrap: before slot 0 hits 4096 tok, slot 0 keeps going so shared
+        //    system-prompt checkpoints are saved before slot 1 enters the cohort.
+        let boot = vec![
+            PrefillCand {
+                slot: 0,
+                rem: 108_000,
+                done: 2_048,
+                tail_off: 2_048,
+                wait_secs: 2.0,
+            },
+            PrefillCand {
+                slot: 1,
+                rem: 150_000,
+                done: 0,
+                tail_off: 0,
+                wait_secs: 2.0,
+            },
+        ];
+        assert_eq!(
+            select_prefill_slot(&boot, PrefillSchedMode::Fair, 2, Some(0), 768_000, 2_048),
+            Some((0, false))
+        );
+
+        // 3. Once slot 0 reaches 4096 tok and KV headroom suffices, slot 1 joins the cohort.
+        let admit = vec![
+            PrefillCand {
+                slot: 0,
+                rem: 106_000,
+                done: 4_096,
+                tail_off: 4_096,
+                wait_secs: 4.0,
+            },
+            PrefillCand {
+                slot: 1,
+                rem: 150_000,
+                done: 0,
+                tail_off: 0,
+                wait_secs: 4.0,
+            },
+        ];
+        assert_eq!(
+            select_prefill_slot(&admit, PrefillSchedMode::Fair, 2, Some(0), 768_000, 4_096),
+            Some((1, false))
+        );
+
+        // 4. Active cohort rotates fairly in cyclic RR order (0 -> 1 -> 0).
+        let cohort = vec![
+            PrefillCand {
+                slot: 0,
+                rem: 100_000,
+                done: 10_000,
+                tail_off: 10_000,
+                wait_secs: 10.0,
+            },
+            PrefillCand {
+                slot: 1,
+                rem: 140_000,
+                done: 10_000,
+                tail_off: 10_000,
+                wait_secs: 10.0,
+            },
+            PrefillCand {
+                slot: 2,
+                rem: 160_000,
+                done: 0,
+                tail_off: 0,
+                wait_secs: 10.0,
+            },
+        ];
+        assert_eq!(
+            select_prefill_slot(&cohort, PrefillSchedMode::Fair, 2, Some(0), 768_000, 20_000),
+            Some((1, false))
+        );
+        assert_eq!(
+            select_prefill_slot(&cohort, PrefillSchedMode::Fair, 2, Some(1), 768_000, 20_000),
+            Some((0, false))
+        );
+
+        // 5. KV deadlock guard: refuses to admit a 2nd huge cold slot if cohort + cand + 64K > free_kv.
+        assert_eq!(
+            select_prefill_slot(&admit, PrefillSchedMode::Fair, 2, Some(0), 250_000, 4_096),
+            Some((0, false))
+        );
+
+        // 6. Wait-time aging prevents starvation of older longer waiting slots.
+        let aged = vec![
+            PrefillCand {
+                slot: 0,
+                rem: 80_000,
+                done: 30_000,
+                tail_off: 30_000,
+                wait_secs: 30.0,
+            },
+            PrefillCand {
+                slot: 1,
+                rem: 160_000,
+                done: 0,
+                tail_off: 0,
+                wait_secs: 0.5,
+            },
+            PrefillCand {
+                slot: 2,
+                rem: 190_000,
+                done: 0,
+                tail_off: 0,
+                wait_secs: 60.0, // aged_rem = 190K - 61K = 129K < 159.5K
+            },
+        ];
+        assert_eq!(
+            select_prefill_slot(&aged, PrefillSchedMode::Fair, 2, Some(0), 768_000, 30_000),
+            Some((2, false))
+        );
     }
 }
