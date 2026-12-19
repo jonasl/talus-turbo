@@ -459,51 +459,10 @@ fn pick_token_from_logits(
     }
 }
 
-/// Strips `GENI`/`BGENI`/`BPREFILL` vision and scheduling tokens
-/// (`img_keys=`, `img_bytes=`, `img_px=`, `vid_*=`, `decode_share=`, `@raw`)
-/// so `talus_sched::parse_gen_line` parses sampling keys & prompt CSV identically.
-/// Returns `(synthetic_gen_line, img_keys, img_bytes, decode_share)`.
+/// Adapter over `talus_sched::strip_vision_tokens` keeping existing tuple call sites concise.
 fn strip_vision_tokens(tokens: &[&str]) -> (String, Option<String>, Option<String>, Option<f64>) {
-    let mut img_keys: Option<String> = None;
-    let mut img_bytes: Option<String> = None;
-    let mut decode_share: Option<f64> = None;
-    let mut kept: Vec<&str> = Vec::with_capacity(tokens.len());
-    for &tok in tokens {
-        if tok == "@raw" {
-            continue;
-        }
-        if let Some((k, v)) = tok.split_once('=') {
-            match k {
-                "img_keys" => {
-                    img_keys = Some(v.to_string());
-                    continue;
-                }
-                "img_bytes" => {
-                    img_bytes = Some(v.to_string());
-                    continue;
-                }
-                "decode_share" => {
-                    if let Ok(fv) = v.parse::<f64>() {
-                        if fv.is_finite() {
-                            decode_share = Some(fv.clamp(0.0, 1.0));
-                        }
-                    }
-                    continue;
-                }
-                "img_px" | "vid_keys" | "vid_frames" | "vid_pad" => {
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        kept.push(tok);
-    }
-    (
-        format!("GEN {}", kept.join(" ")),
-        img_keys,
-        img_bytes,
-        decode_share,
-    )
+    let m = talus_sched::strip_vision_tokens(tokens);
+    (m.gen_line, m.img_keys, m.img_bytes, m.decode_share)
 }
 
 /// Encodes all pictures in a `GENI`/`BGENI`/`BPREFILL` `@raw` frame through `NemochonkVision`, checks
@@ -516,35 +475,13 @@ fn encode_vision_frame_rows(
     prompt_ids: &[i32],
 ) -> Result<(Vec<f32>, f64, f64), String> {
     let vis = vision.ok_or_else(|| "this engine has no vision tower loaded".to_string())?;
-    let keys_str = img_keys.ok_or_else(|| "GENI/BGENI missing img_keys".to_string())?;
-    let bytes_str = img_bytes.ok_or_else(|| "GENI/BGENI missing img_bytes".to_string())?;
-    let raw = frame.ok_or_else(|| "GENI/BGENI missing @raw binary frame".to_string())?;
-
-    let keys: Vec<&str> = keys_str.split(',').filter(|s| !s.is_empty()).collect();
-    let lens: Vec<usize> = bytes_str
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<usize>().map_err(|_| format!("bad img_bytes {s}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    if keys.len() != lens.len() || keys.is_empty() {
-        return Err("GENI/BGENI img_keys / img_bytes length mismatch".to_string());
-    }
-    let total_len: usize = lens.iter().sum();
-    if total_len != raw.len() {
-        return Err(format!(
-            "GENI/BGENI frame len {} != sum(img_bytes) {total_len}",
-            raw.len()
-        ));
-    }
+    let slices = talus_sched::slice_raw_vision_frame(img_keys, img_bytes, frame)?;
 
     let mut all_rows: Vec<f32> = Vec::new();
     let mut total_rows = 0usize;
     let mut prep_ms = 0.0f64;
     let mut tower_ms = 0.0f64;
-    let mut off = 0usize;
-    for (key, &len) in keys.iter().zip(lens.iter()) {
-        let slice = &raw[off..off + len];
-        off += len;
+    for (key, slice) in slices {
         let (rows, n_rows, pm, tm) = vis.encode_cached(key, slice).map_err(|e| e.to_string())?;
         all_rows.extend_from_slice(&rows);
         total_rows += n_rows;
@@ -915,16 +852,7 @@ fn batch_mtp_max_b_from_env() -> usize {
         .max(1)
 }
 
-fn parse_img_key_list(img_keys: Option<&str>) -> Vec<String> {
-    img_keys
-        .map(|s| {
-            s.split(',')
-                .filter(|k| !k.is_empty())
-                .map(|k| k.to_string())
-                .collect()
-        })
-        .unwrap_or_default()
-}
+use talus_sched::parse_img_key_list;
 
 #[allow(clippy::too_many_arguments)]
 fn run_solo_gen(

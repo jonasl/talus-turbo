@@ -124,6 +124,109 @@ pub fn read_frame(line: &str, r: &mut impl Read) -> Result<Option<Vec<u8>>, ()> 
     }
 }
 
+/// Parsed vision/scheduling metadata stripped from a `GENI`/`BGENI`/`BPREFILL` command tail.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VisionLineMeta {
+    pub gen_line: String,
+    pub img_keys: Option<String>,
+    pub img_bytes: Option<String>,
+    pub decode_share: Option<f64>,
+}
+
+/// Strips `GENI`/`BGENI`/`BPREFILL` vision and scheduling tokens
+/// (`img_keys=`, `img_bytes=`, `img_px=`, `vid_*=`, `decode_share=`, `@raw`)
+/// so `parse_gen_line` parses sampling keys & prompt CSV uniformly across engines.
+pub fn strip_vision_tokens(tokens: &[&str]) -> VisionLineMeta {
+    let mut img_keys: Option<String> = None;
+    let mut img_bytes: Option<String> = None;
+    let mut decode_share: Option<f64> = None;
+    let mut kept: Vec<&str> = Vec::with_capacity(tokens.len());
+    for &tok in tokens {
+        if tok == "@raw" {
+            continue;
+        }
+        if let Some((k, v)) = tok.split_once('=') {
+            match k {
+                "img_keys" => {
+                    img_keys = Some(v.to_string());
+                    continue;
+                }
+                "img_bytes" => {
+                    img_bytes = Some(v.to_string());
+                    continue;
+                }
+                "decode_share" => {
+                    if let Ok(fv) = v.parse::<f64>() {
+                        if fv.is_finite() {
+                            decode_share = Some(fv.clamp(0.0, 1.0));
+                        }
+                    }
+                    continue;
+                }
+                "img_px" | "vid_keys" | "vid_frames" | "vid_pad" => {
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        kept.push(tok);
+    }
+    VisionLineMeta {
+        gen_line: format!("GEN {}", kept.join(" ")),
+        img_keys,
+        img_bytes,
+        decode_share,
+    }
+}
+
+/// Splits an optional comma-separated `img_keys` string into non-empty owned keys.
+pub fn parse_img_key_list(img_keys: Option<&str>) -> Vec<String> {
+    img_keys
+        .map(|s| {
+            s.split(',')
+                .filter(|k| !k.is_empty())
+                .map(|k| k.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Validates and slices a `@raw` multi-picture frame into `(key, bytes)` pairs.
+pub fn slice_raw_vision_frame<'a>(
+    img_keys: Option<&'a str>,
+    img_bytes: Option<&str>,
+    frame: Option<&'a [u8]>,
+) -> Result<Vec<(&'a str, &'a [u8])>, String> {
+    let keys_str = img_keys.ok_or_else(|| "GENI/BGENI missing img_keys".to_string())?;
+    let bytes_str = img_bytes.ok_or_else(|| "GENI/BGENI missing img_bytes".to_string())?;
+    let raw = frame.ok_or_else(|| "GENI/BGENI missing @raw binary frame".to_string())?;
+
+    let keys: Vec<&str> = keys_str.split(',').filter(|s| !s.is_empty()).collect();
+    let lens: Vec<usize> = bytes_str
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<usize>().map_err(|_| format!("bad img_bytes {s}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if keys.len() != lens.len() || keys.is_empty() {
+        return Err("GENI/BGENI img_keys / img_bytes length mismatch".to_string());
+    }
+    let total_len: usize = lens.iter().sum();
+    if total_len != raw.len() {
+        return Err(format!(
+            "GENI/BGENI frame len {} != sum(img_bytes) {total_len}",
+            raw.len()
+        ));
+    }
+
+    let mut out = Vec::with_capacity(keys.len());
+    let mut off = 0usize;
+    for (key, len) in keys.into_iter().zip(lens) {
+        out.push((key, &raw[off..off + len]));
+        off += len;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +242,44 @@ mod tests {
         let mut short = Cursor::new(b"ab".as_slice());
         assert!(read_frame("GENI 8 img_px=2x2 @px 1", &mut short).is_err());
         assert_eq!(read_frame("GEN 8 1,2,3", &mut Cursor::new(b"")), Ok(None));
+    }
+
+    #[test]
+    fn strip_and_slice_raw_vision_frame() {
+        let toks = [
+            "48",
+            "img_keys=k1,k2",
+            "img_bytes=3,2",
+            "decode_share=0.5",
+            "img_px=2x2",
+            "@raw",
+            "1,2,3",
+        ];
+        let meta = strip_vision_tokens(&toks);
+        assert_eq!(meta.gen_line, "GEN 48 1,2,3");
+        assert_eq!(meta.img_keys.as_deref(), Some("k1,k2"));
+        assert_eq!(meta.img_bytes.as_deref(), Some("3,2"));
+        assert_eq!(meta.decode_share, Some(0.5));
+        assert_eq!(
+            parse_img_key_list(meta.img_keys.as_deref()),
+            vec!["k1".to_string(), "k2".to_string()]
+        );
+
+        let slices = slice_raw_vision_frame(
+            meta.img_keys.as_deref(),
+            meta.img_bytes.as_deref(),
+            Some(b"abcde"),
+        )
+        .expect("slice ok");
+        assert_eq!(
+            slices,
+            vec![("k1", b"abc".as_slice()), ("k2", b"de".as_slice())]
+        );
+        assert!(slice_raw_vision_frame(
+            meta.img_keys.as_deref(),
+            meta.img_bytes.as_deref(),
+            Some(b"abcd")
+        )
+        .is_err());
     }
 }
