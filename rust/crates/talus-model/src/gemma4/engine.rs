@@ -20,12 +20,15 @@
 //! final normalized row carries the total γ once (`axpy` alias trick:
 //! `y += (γ−1)·y`). The reconstruction is algebraically identical to eager.
 //!
-//! KV: the 25 sliding-window layers keep an exact-window ring (capacity =
-//! window = 1024): attention always scans all *filled* rows and the kernel
-//! derives each row's logical age from the ring offset, masking entries
-//! older than the window (see `tk_gemma4_attn_*`). The 5 global layers store
-//! one full-context pool where V aliases K (unified `attn_k_eq_v`): the pool
-//! row holds the normed, rope'd key, which *is* the value.
+//! KV: the 25 sliding-window layers keep an exact-window ring (window = 1024;
+//! default ring capacity is larger for prefill chunking — see `ring_cap` /
+//! `TALUS_GEMMA4_SLOT_RING`): attention always scans all *filled* rows and the
+//! kernel derives each row's logical age from the ring offset, masking entries
+//! older than the window (see `tk_gemma4_attn_*`). The 5 global layers grow a
+//! separate K and V pool on demand up to `min(max_ctx, kv_growth_cap)` — HF's
+//! `k_eq_v` value is the *weightless-normed, un-roped* raw `k_proj` row, not
+//! the norm+rope'd key, so both K and V are stored. Exceeding a global pool's
+//! row cap returns a `KV pool full` error instead of wrapping.
 //!
 //! `TALUS_GEMMA4_HOST_ATTN=1` swaps in [`Gemma4Engine::host_attn`] — a slow
 //! FP32 oracle with identical ring/window semantics used for bring-up parity.
@@ -125,6 +128,19 @@ fn invalid(reason: impl Into<std::string::String>) -> CoreError {
     CoreError::InvalidArgument {
         reason: reason.into(),
     }
+}
+
+/// Checks whether a global-layer KV pool can hold `add` additional rows
+/// without exceeding `grow_max`.  Returns a `KV pool full`-prefixed error so
+/// `talus-server` maps it directly to `EngineError::PoolFull` (HTTP 503).
+fn check_global_pool_fit(sess: usize, stored: usize, add: usize, grow_max: usize) -> Result<()> {
+    if stored.saturating_add(add) > grow_max {
+        return Err(invalid(format!(
+            "KV pool full: session {sess} needs {} rows (has {stored}/{grow_max}); increase --kv-pool-tokens / --max-context",
+            stored.saturating_add(add)
+        )));
+    }
+    Ok(())
 }
 
 #[inline]
@@ -332,7 +348,8 @@ impl Drop for DevBuf {
 /// Per-layer KV pools (FP32 rows `[rows, n_kv * head_dim]`).
 struct KvPools {
     k: DevBuf,
-    /// `None` on global layers: V ≡ K.
+    /// Real V buffer on all layers (on global layers, HF's `k_eq_v` value is
+    /// the weightless-normed, un-roped raw `k_proj` row, not the rope'd key).
     v: Option<DevBuf>,
     /// Binary16 mirrors of `k`/`v` keeping the same physical layout — the WMMA
     /// prefill attention (P8) reads these; decode stays on the FP32 pools.
@@ -1198,6 +1215,31 @@ impl Gemma4Engine {
     #[inline]
     pub fn n_seen(&self) -> usize {
         self.sessions[self.cur].n_seen
+    }
+
+    /// Active session index.
+    #[inline]
+    pub fn cur_session(&self) -> usize {
+        self.cur
+    }
+
+    /// Committed logical tokens in session `s`.
+    #[inline]
+    pub fn session_n_seen(&self, s: usize) -> usize {
+        self.sessions[s].n_seen
+    }
+
+    /// Maximum global-layer KV rows session `s` may hold without wrapping,
+    /// sourced from the session's recorded geometry (`params.0`) and clamped
+    /// by `opts.kv_growth_cap` when a pool token budget is configured.
+    #[inline]
+    pub fn session_row_cap(&self, s: usize) -> usize {
+        let ctx = self.sessions[s].params.0;
+        if self.opts.kv_growth_cap > 0 {
+            ctx.min(self.opts.kv_growth_cap)
+        } else {
+            ctx
+        }
     }
 
     /// P38: total committed tokens across all sessions — the serve loop's
@@ -2322,14 +2364,31 @@ impl Gemma4Engine {
     }
 
     /// Grows the active session's global-layer KV pools so `add` more rows fit
-    /// without a wrap (`stored + add <= rows`).  Called once per forward with
-    /// that step's row count; doubling keeps the amortised copy cost O(1) and
-    /// the copied prefix is exactly the committed rows, so every kernel-visible
-    /// byte is unchanged (bitwise by construction).  SWA rings never grow.
+    /// without a wrap (`stored + add <= rows`).
     fn ensure_pool_rows(&mut self, add: usize) -> Result<()> {
+        self.ensure_pool_rows_for(self.cur, add)
+    }
+
+    /// Grows session `sess`'s global-layer KV pools so `add` more rows fit
+    /// without a wrap (`stored + add <= rows`).  Doubling keeps the amortised
+    /// copy cost O(1) and the copied prefix is exactly the committed rows, so
+    /// every kernel-visible byte is unchanged (bitwise by construction).  SWA
+    /// rings never grow (and wrap circularly by design); exceeding a global
+    /// layer's `grow_max` returns a `KV pool full` error rather than silently
+    /// corrupting history.
+    fn ensure_pool_rows_for(&mut self, sess: usize, add: usize) -> Result<()> {
         let mut grew = false;
-        for p in self.sessions[self.cur].pools.iter_mut() {
-            if p.stored + add <= p.rows || p.rows >= p.grow_max {
+        let mut grown_rows = 0usize;
+        for (il, p) in self.sessions[sess].pools.iter_mut().enumerate() {
+            let full = self.model.meta.is_full[il];
+            if p.stored + add <= p.rows {
+                continue;
+            }
+            if !full {
+                continue;
+            }
+            check_global_pool_fit(sess, p.stored, add, p.grow_max)?;
+            if p.rows >= p.grow_max {
                 continue;
             }
             let new_rows = p.grow_max.min((p.rows * 2).max(p.stored + add));
@@ -2353,22 +2412,22 @@ impl Gemma4Engine {
             grow_one(&mut p.k16)?;
             grow_one(&mut p.v16)?;
             p.rows = new_rows;
+            grown_rows = new_rows;
             grew = true;
         }
         if grew {
             self.mem_dirty = true;
             eprintln!(
-                "gemma4: KV pool grown to {} rows ({})",
-                self.sessions[self.cur].pools[0].rows,
-                Self::kv_mib(self)
+                "gemma4: session {sess} KV pool grown to {grown_rows} rows ({} MiB)",
+                Self::kv_mib_for(self, sess)
             );
         }
         Ok(())
     }
 
-    /// Nominal KV-pool MiB across the active session's pools.
-    fn kv_mib(engine: &Self) -> usize {
-        engine.sessions[engine.cur]
+    /// Nominal KV-pool MiB across session `sess`'s pools.
+    fn kv_mib_for(engine: &Self, sess: usize) -> usize {
+        engine.sessions[sess]
             .pools
             .iter()
             .map(|p| {
@@ -2883,6 +2942,9 @@ impl Gemma4Engine {
         }
         let meta = self.model.meta.clone();
         let h = meta.n_embd;
+        for &(s, _) in groups {
+            self.ensure_pool_rows_for(s, 1)?;
+        }
         for (b, &(s, _)) in groups.iter().enumerate() {
             self.sc.pos_host[b] = self.sessions[s].n_seen as i32;
         }
@@ -3069,6 +3131,9 @@ impl Gemma4Engine {
         assert!(!chains.is_empty() && total <= cap_rows);
         let meta = self.model.meta.clone();
         let (h, v) = (meta.n_embd, meta.n_vocab);
+        for &(sess, ref chain) in chains {
+            self.ensure_pool_rows_for(sess, chain.len())?;
+        }
         if self.wv_rows.is_none() {
             self.wv_rows = Some(DevBuf::alloc(cap_rows * h * 4)?);
         }
@@ -4533,10 +4598,10 @@ impl Gemma4Engine {
     }
 
     /// Stores `t` KV rows at the layer's write cursor of session `sess`;
-    /// returns `(p0, wrapped)`. Global layers alias V≡K (single pool row).
+    /// returns `(p0, wrapped)`. Global layers store a separate V buffer
+    /// (weightless-normed raw `k_proj` rows, not the rope'd key).
     /// P25b: session-explicit — the batched decode window stores each
-    /// group's rows into its own conversation's pools. — the batched decode
-    /// window stores each group's rows into its own conversation's pools.
+    /// group's rows into its own conversation's pools.
     fn store_kv_at(
         &mut self,
         il: usize,
@@ -6095,5 +6160,29 @@ impl Gemma4Engine {
         hip_h2d(o, by_f32(&out))?;
         unsafe { hip_sys::hipDeviceSynchronize() };
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pool_full_tests {
+    use super::*;
+
+    #[test]
+    fn global_pool_fit_allows_exact_and_rejects_overflow_with_pool_full_prefix() {
+        assert!(check_global_pool_fit(0, 100, 28, 128).is_ok());
+        assert!(check_global_pool_fit(0, 128, 0, 128).is_ok());
+        let err = check_global_pool_fit(2, 120, 16, 128).unwrap_err();
+        match err {
+            CoreError::InvalidArgument { reason } => {
+                assert!(
+                    reason.starts_with("KV pool full"),
+                    "expected POOL_FULL_PREFIX, got: {reason}"
+                );
+                assert!(reason.contains("session 2"));
+                assert!(reason.contains("136"));
+                assert!(reason.contains("120/128"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
     }
 }

@@ -190,6 +190,20 @@ const QTEMP_ENV: &str = "TALUS_GEMMA4_QTEMP";
 /// (warm follow-ups fall back to full re-prefill).
 const PREFIX_CONT_ENV: &str = "TALUS_GEMMA4_PREFIX_CONT";
 
+/// Returns the `KV pool full` message when an engine error carries it directly
+/// (stripping `CoreError::InvalidArgument`'s Display prefix so `talus-server`
+/// matches `POOL_FULL_PREFIX`).
+fn pool_full_reason(e: &talus_core_api::CoreError) -> Option<&str> {
+    match e {
+        talus_core_api::CoreError::InvalidArgument { reason }
+            if reason.starts_with("KV pool full") =>
+        {
+            Some(reason.as_str())
+        }
+        _ => None,
+    }
+}
+
 fn cont_enabled() -> bool {
     !std::env::var_os(PREFIX_CONT_ENV).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
@@ -427,11 +441,12 @@ fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut impl Write) {
         file_kib * 1024
     );
     // The gauge ledger (qwen4's cells/free/main/slots shape) comes from
-    // `kv_pool_figures`: per-allocated-session capacity in token rows, lazy
-    // stubs contributing nothing.  `mib=` is what the KV footprint bucket reads
-    // live — the primary (slot-0) share; the lazy/evictable sessions ride the
-    // MEM line's `slots=` figure, so the two buckets partition KV without
-    // double-counting.
+    // `kv_pool_figures`: per-allocated-session global-layer row capacity, lazy
+    // stubs contributing nothing.  Note unit split: `cells`/`free`/`main`/`slots`
+    // count global-layer token rows, while `mib=` prices live slot-0 KV bytes
+    // across all layers (fixed SWA rings + f16 mirrors + global pools); the
+    // lazy/evictable sessions ride the MEM line's `slots=` figure, so the two
+    // footprint buckets partition KV without double-counting.
     let kv_mib = engine.kv_primary_bytes() as u64 / 1048576;
     if std::env::var_os("TALUS_GEMMA4_MEMDEBUG").is_some() {
         eprintln!(
@@ -688,6 +703,15 @@ fn run_gen_leg(
     chunk: usize,
 ) -> Result<()> {
     let t0 = std::time::Instant::now();
+    let row_cap = engine.session_row_cap(engine.cur_session());
+    if prompt.len() > row_cap {
+        emit!(
+            out,
+            "ERR KV pool full: prompt ({} tokens) exceeds session cap ({row_cap}); increase --kv-pool-tokens or --max-context",
+            prompt.len()
+        );
+        return Ok(());
+    }
     let reuse = prompt
         .iter()
         .zip(cached.iter())
@@ -749,7 +773,11 @@ fn run_gen_leg(
             // column-chunked mmvq in `project` (P3).
             let take = chunk.min(tail.len() - done);
             if let Err(e) = engine.prefill_chunk(&tail[done..done + take]) {
-                emit!(out, "SERR pp {done} {e}");
+                if let Some(reason) = pool_full_reason(&e) {
+                    emit!(out, "ERR {reason}");
+                } else {
+                    emit!(out, "SERR pp {done} {e}");
+                }
                 pp_ok = false;
                 break;
             }
@@ -895,8 +923,15 @@ fn run_gen_leg(
             if gen >= max_new {
                 break;
             }
+            let room = engine
+                .session_row_cap(engine.cur_session())
+                .saturating_sub(engine.n_seen());
+            if room == 0 {
+                finish = "length";
+                break;
+            }
             let d = if spec && !(adapt && pause.is_paused()) {
-                dlen.choose().max(0) as usize
+                (dlen.choose().max(0) as usize).min(room - 1)
             } else {
                 0
             };
@@ -1178,6 +1213,15 @@ fn admit_batch_slot(
     chunk: usize,
 ) -> bool {
     engine.activate(rt.session);
+    let row_cap = engine.session_row_cap(rt.session);
+    if prompt.len() > row_cap {
+        emit!(
+            out,
+            "ERR KV pool full: slot {slot} prompt ({} tokens) exceeds session cap ({row_cap}); increase --kv-pool-tokens or TALUS_GEMMA4_SLOT_CTX",
+            prompt.len()
+        );
+        return false;
+    }
     let t0 = std::time::Instant::now();
     // Per-slot prefix continuation (the solo leg's P22 rule): roll this
     // session back to the longest common prefix with what it already holds
@@ -1210,7 +1254,11 @@ fn admit_batch_slot(
         while done < tail.len() {
             let take = chunk.min(tail.len() - done);
             if let Err(e) = engine.prefill_chunk(&tail[done..done + take]) {
-                emit!(out, "ERR pp {e}");
+                if let Some(reason) = pool_full_reason(&e) {
+                    emit!(out, "ERR {reason}");
+                } else {
+                    emit!(out, "ERR pp {e}");
+                }
                 return false;
             }
             done += take;
@@ -1330,6 +1378,9 @@ fn step_inner(
     if rt.logits.is_none() {
         // The admission token was emitted but not yet decoded: its position's
         // logits come first.
+        if engine.session_n_seen(rt.session) >= engine.session_row_cap(rt.session) {
+            return Ok(Some("length"));
+        }
         let tok = rt.ids[rt.ids.len() - 1];
         let mut l = engine.decode(tok)?;
         serve_softcap(&mut l, cap);
@@ -1356,6 +1407,9 @@ fn step_inner(
         );
     }
     if rt.emitted as i64 >= rt.max_new {
+        return Ok(Some("length"));
+    }
+    if engine.session_n_seen(rt.session) >= engine.session_row_cap(rt.session) {
         return Ok(Some("length"));
     }
     let mut l = engine.decode(next)?;
@@ -1407,6 +1461,24 @@ fn window_pass(
     // token (not yet in KV) when one is pending, else its last committed id.
     // Conditioning `ids.last()` for a mid-MTP slot would re-run a token the
     // verify window already stored and silently drop the correction.
+    let mut live_slots: Vec<usize> = Vec::with_capacity(actives.len());
+    for &s in actives {
+        let sess = slots[s].as_ref().unwrap().session;
+        if engine.session_n_seen(sess) >= engine.session_row_cap(sess) {
+            if let Some(rt) = slots[s].as_mut() {
+                rt.finish = "length";
+                let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+                emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+            }
+            retire(slots, stashed, s);
+        } else {
+            live_slots.push(s);
+        }
+    }
+    let actives = live_slots.as_slice();
+    if actives.is_empty() {
+        return;
+    }
     let mut pend_corr: Vec<Option<i32>> = Vec::with_capacity(actives.len());
     let tokens: Vec<i32> = actives
         .iter()
@@ -1573,6 +1645,13 @@ fn window_pass_mtp(
             retire(slots, stashed, s);
             continue;
         }
+        if engine.session_n_seen(rt.session) >= engine.session_row_cap(rt.session) {
+            rt.finish = "length";
+            let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+            emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+            retire(slots, stashed, s);
+            continue;
+        }
         seeds.push((s, seed));
         live.push(s);
     }
@@ -1582,7 +1661,13 @@ fn window_pass_mtp(
     // 2. Per-slot draft budgets and the packed draft window.
     let budgets: Vec<usize> = live
         .iter()
-        .map(|&s| engine.mtp_budget_for(slots[s].as_ref().unwrap().session))
+        .map(|&s| {
+            let sess = slots[s].as_ref().unwrap().session;
+            let room = engine
+                .session_row_cap(sess)
+                .saturating_sub(engine.session_n_seen(sess) + 1);
+            engine.mtp_budget_for(sess).min(room)
+        })
         .collect();
     // P25b A/B knob: clamp chains shorter than the drafter's full depth —
     // verify rows grow linearly with D while acceptance saturates.

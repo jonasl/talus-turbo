@@ -14,10 +14,11 @@
 //! ```
 //!
 //! Sliding-window layers carry a separate `attn_v` projection; the five global
-//! layers omit it (`attn_k_eq_v`), so their KV cache entry aliases K as both
-//! key and value pool. Norm weights are read as FP32 (the export keeps them
-//! unquantized) and carry the Gemma `+ 1.0` offset baked in: `Gemma4Model::load`
-//! sanity-checks that means stay in the positive `(≈1+w)` band.
+//! layers omit it (`attn_k_eq_v`), so the executor derives V from the
+//! weightless-normed, un-roped raw `k_proj` rows and stores it in a separate V
+//! pool (not aliased to the norm+rope'd K). Norm weights are read as FP32 (the
+//! export keeps them unquantized) and carry the Gemma `+ 1.0` offset baked in:
+//! `Gemma4Model::load` sanity-checks that means stay in the positive `(≈1+w)` band.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;

@@ -2254,6 +2254,10 @@ pub fn kv_flag_warning(engine: &str, cfg: &CliConfig) -> Option<&'static str> {
              KV cells. Its int8 decode/verify copy is TALUS_Q27_KV8 (on by default for the quantized dense 27B since \
              v0.1.3); it speeds up deep decode and adds memory rather than halving the KV cache",
         ),
+        "gemma4" => Some(
+            "talus-gemma4: WARN: --kv int8/q8 is not supported by the Gemma 4 engine and is ignored: \
+             gemma4 keeps FP32 master KV pools with F16 mirrors for prefill attention",
+        ),
         _ => None,
     }
 }
@@ -2263,6 +2267,15 @@ pub fn kv_flag_warning(engine: &str, cfg: &CliConfig) -> Option<&'static str> {
 /// the MTP drafter.  Softcap/sampling knobs ride the GEN line or
 /// `TALUS_GEMMA4_*` env inside the engine.
 pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
+    if let Some(w) = kv_flag_warning("gemma4", cfg) {
+        eprintln!("{w}");
+    }
+    if !cfg.ignored_flags.is_empty() {
+        eprintln!(
+            "talus-gemma4: WARN: ignoring unsupported flags: {}",
+            cfg.ignored_flags.join(" ")
+        );
+    }
     let mut opts = talus_model::gemma4::Gemma4Options::default();
     opts.model_path = std::path::PathBuf::from(
         <std::path::Path as AsRef<std::path::Path>>::as_ref(model_path),
@@ -2271,17 +2284,29 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
         opts.max_ctx = cfg.max_context.max(256) as usize;
     }
     if cfg.kv_pool_tokens > 0 {
-        // The qwen4 meaning, same everywhere: an engine-wide KV token-row
-        // budget.  gemma4's pools are isolated per session, so the CLI splits
-        // the budget by session count (n_slots + solo) into each one's global
-        // growth ceiling — total resident rows stay ≤ the budget.
+        // Gemma 4's KV pools are isolated per session.  Split the budget across
+        // session count (n_slots + solo) as each session's *global-layer* row
+        // growth ceiling; fixed SWA rings (TALUS_GEMMA4_RING / _SLOT_RING) and
+        // F16 mirrors sit outside this row cap.  Sessions exceeding their cap
+        // are rejected with `KV pool full` instead of wrapping.
         let n = cfg.kv_pool_tokens as usize;
         let sessions = if cfg.batch_explicit && cfg.batch >= 2 {
             (cfg.batch as usize) + 1
         } else {
             1
         };
-        opts.kv_growth_cap = (n / sessions).max(1024);
+        let per_session = n / sessions;
+        if per_session < 1024 {
+            eprintln!(
+                "talus-gemma4: WARN: --kv-pool-tokens {n} across {sessions} session(s) gives {per_session} global rows/session (< 1024 floor); clamping to 1024"
+            );
+        } else if cfg.ctx_explicit && per_session < opts.max_ctx {
+            eprintln!(
+                "talus-gemma4: WARN: --kv-pool-tokens {n} across {sessions} session(s) caps each session at {per_session} global rows (< --max-context {}); longer prompts will return KV pool full",
+                opts.max_ctx
+            );
+        }
+        opts.kv_growth_cap = per_session.max(1024);
     }
     opts.kv_grow = cfg.kv_grow;
     if cfg.kv_idle_evict_s > 0 {
@@ -4055,13 +4080,16 @@ mod tests {
         assert!(kv_flag_warning("qwen35", &cfg)
             .unwrap()
             .contains("TALUS_Q27_KV8"));
+        assert!(kv_flag_warning("gemma4", &cfg).unwrap().contains("FP32"));
         assert!(kv_flag_warning("laguna", &cfg).is_none());
         // the default (q8, not passed) and an explicit f16 say nothing
         let cfg = parse_cli_args(["--model", "m.gguf"]).unwrap();
         assert!(!cfg.kv_explicit && cfg.kv_q8);
         assert!(kv_flag_warning("mimo", &cfg).is_none());
+        assert!(kv_flag_warning("gemma4", &cfg).is_none());
         let cfg = parse_cli_args(["--model", "m.gguf", "--kv", "f16"]).unwrap();
         assert!(kv_flag_warning("qwen35", &cfg).is_none());
+        assert!(kv_flag_warning("gemma4", &cfg).is_none());
     }
 
     #[test]
