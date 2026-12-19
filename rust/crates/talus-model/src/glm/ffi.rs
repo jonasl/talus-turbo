@@ -1452,11 +1452,28 @@ impl GlmLib {
         if h.is_null() {
             return Err(dl_err());
         }
+        // Prefer sibling `libtalus_glm.so` plugin when present (falls back to `p` for monolithic builds).
+        let h_glm = p
+            .parent()
+            .map(|d| d.join("libtalus_glm.so"))
+            .filter(|gp| gp.exists())
+            .and_then(|gp| CString::new(gp.to_string_lossy().as_bytes()).ok())
+            .map(|cg| unsafe { dlopen(cg.as_ptr(), RTLD_NOW) })
+            .filter(|ptr| !ptr.is_null())
+            .unwrap_or(h);
+        let lookup = |name: &str| -> *mut c_void {
+            let cn = CString::new(name).unwrap();
+            // SAFETY: handles valid, name NUL-terminated.
+            let f = unsafe { dlsym(h_glm, cn.as_ptr()) };
+            if !f.is_null() || h_glm == h {
+                f
+            } else {
+                unsafe { dlsym(h, cn.as_ptr()) }
+            }
+        };
         macro_rules! sym {
             ($n:literal) => {{
-                let cn = CString::new($n).unwrap();
-                // SAFETY: handle valid, name NUL-terminated.
-                let f = unsafe { dlsym(h, cn.as_ptr()) };
+                let f = lookup($n);
                 if f.is_null() {
                     return Err(format!("missing symbol {}", $n));
                 }
@@ -1469,9 +1486,7 @@ impl GlmLib {
         }
         macro_rules! sym_opt {
             ($n:literal) => {{
-                let cn = CString::new($n).unwrap();
-                // SAFETY: handle valid, name NUL-terminated.
-                let f = unsafe { dlsym(h, cn.as_ptr()) };
+                let f = lookup($n);
                 if f.is_null() {
                     None
                 } else {

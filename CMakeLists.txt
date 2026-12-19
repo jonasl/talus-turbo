@@ -1917,13 +1917,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_source_files_properties(src/prefill/talus_kernels_prefill.cu PROPERTIES LANGUAGE HIP)
     endif()
   endif()
-  # GLM-5.3-Flash port : tuned GLM HIP kernels + GLM host kernels, C ABI include/talus_glm_kernels.h
-  if(NOT STRATA_GEOMETRY STREQUAL "q4_lite" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm_kernels.cu")
-    list(APPEND _talus_kernels_sources src/glm/glm_kernels.cu src/kernels/cuda/glm_spike_kernels.cu)
-    if(STRATA_ENABLE_HIP)
-      set_source_files_properties(src/glm/glm_kernels.cu src/kernels/cuda/glm_spike_kernels.cu PROPERTIES LANGUAGE HIP)
-    endif()
-  endif()
+  # GLM-5.3-Flash port : built as a standalone plugin library (`libtalus_glm.so`) linking `talus_kernels`
+  # (keeps 12+ MB of GLM-specific kernels out of `libtalus_kernels.so`). See `talus_glm` target below.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/program/talus_qwen4exp_kernels.cpp")
     list(APPEND _talus_kernels_sources src/program/talus_qwen4exp_kernels.cpp)
   endif()
@@ -2074,6 +2069,27 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       ${_strata_gpu_blas_target}
       ${_strata_gpu_runtime_target}
     )
+  endif()
+
+  # Standalone GLM-5.3-Flash plugin library (`libtalus_glm.so`), linking `talus_kernels` for
+  # `rowpad_lookup` and `g_w16_ed16`. Keeps ~12 MB of GLM-specific GPU code out of `libtalus_kernels.so`.
+  if(NOT STRATA_GEOMETRY STREQUAL "q4_lite" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm_kernels.cu")
+    set(_talus_glm_sources src/glm/glm_kernels.cu src/kernels/cuda/glm_spike_kernels.cu)
+    if(STRATA_ENABLE_HIP)
+      set_source_files_properties(${_talus_glm_sources} PROPERTIES LANGUAGE HIP)
+    endif()
+    add_library(talus_glm SHARED ${_talus_glm_sources})
+    set_target_properties(talus_glm PROPERTIES
+      BUILD_RPATH "$ORIGIN"
+      INSTALL_RPATH "$ORIGIN"
+    )
+    target_include_directories(talus_glm
+      PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
+    target_link_libraries(talus_glm PUBLIC talus_kernels ${_strata_gpu_runtime_target})
+    if(STRATA_ENABLE_HIP AND _strata_has_gfx11)
+      target_compile_definitions(talus_glm PRIVATE STRATA_WMMA_GFX11=1)
+    endif()
   endif()
 
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/tk_decode_abi_test.cpp")

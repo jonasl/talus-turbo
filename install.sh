@@ -541,6 +541,9 @@ if [ -z "$PREBUILT" ]; then
     run install -m 0755 "$SRC/build/libtalus_common.so" "$BIN/libtalus_common.so"
   fi
   run install -m 0755 "$SRC/build/libtalus_kernels.so" "$BIN/libtalus_kernels.so"
+  if [ -f "$SRC/build/libtalus_glm.so" ]; then
+    run install -m 0755 "$SRC/build/libtalus_glm.so" "$BIN/libtalus_glm.so"
+  fi
   run rm -f "$DATA/MANIFEST.json"   # these programs did not come from a release tarball any more
 fi
 # the hipBLASLt prefill tuning tables next to the kernel library ($BIN/hip, where it finds them without
