@@ -1269,111 +1269,95 @@ struct VisionJobResult {
 }
 
 struct VisionWorker {
-    tx: Option<std::sync::mpsc::Sender<VisionJob>>,
-    rx: std::sync::mpsc::Receiver<VisionJobResult>,
+    inner: talus_sched::AsyncVisionWorker<VisionJob, VisionJobResult>,
     max_rows: i64,
     geom: Option<(i64, i64, i64)>,
-    join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl VisionWorker {
     fn start(mut encoder: Box<dyn crate::qwen4exp::vision::ImageEncoder>) -> Self {
         let max_rows = encoder.max_rows();
         let geom = encoder.geom();
-        let (tx_job, rx_job) = std::sync::mpsc::channel::<VisionJob>();
-        let (tx_res, rx_res) = std::sync::mpsc::channel::<VisionJobResult>();
-        let join = std::thread::Builder::new()
-            .name("talus-vision".to_string())
-            .spawn(move || {
+        let inner = talus_sched::AsyncVisionWorker::spawn(
+            "talus-vision",
+            || {
                 // Ensure this worker thread has an active HIP device context for hipHostMallocMapped.
                 unsafe {
                     let _ = hip_sys::hipSetDevice(0);
                 }
-                while let Ok(job) = rx_job.recv() {
-                    let mut out = Vec::with_capacity(job.items.len());
-                    let mut err_out: Option<String> = None;
-                    let mut prep_ms: Option<f64> = None;
-                    for (idx, item) in job.items {
-                        let res = match item {
-                            VisionWorkItem::Raw {
+            },
+            move |job: VisionJob| {
+                let mut out = Vec::with_capacity(job.items.len());
+                let mut err_out: Option<String> = None;
+                let mut prep_ms: Option<f64> = None;
+                for (idx, item) in job.items {
+                    let res = match item {
+                        VisionWorkItem::Raw {
+                            key,
+                            offset,
+                            len,
+                            predict,
+                        } => {
+                            let raw = crate::qwen4exp::vision::RawImage {
+                                data: &job.frame[offset..offset + len],
                                 key,
-                                offset,
-                                len,
                                 predict,
-                            } => {
-                                let raw = crate::qwen4exp::vision::RawImage {
-                                    data: &job.frame[offset..offset + len],
-                                    key,
-                                    predict,
-                                };
-                                encoder
-                                    .encode_one_raw_mapped(&raw)
-                                    .map(|(n, nx, ny, mr)| (idx, (n, nx, ny, key, mr)))
-                            }
-                            VisionWorkItem::Px { key, offset, w, h } => {
-                                let len = w as usize * h as usize * 3;
-                                let px = crate::qwen4exp::vision::PixelImage {
-                                    w,
-                                    h,
-                                    rgb: &job.frame[offset..offset + len],
-                                    key,
-                                };
-                                encoder
-                                    .encode_one_mapped(&px)
-                                    .map(|(n, nx, ny, mr)| (idx, (n, nx, ny, key, mr)))
-                            }
-                        };
-                        match res {
-                            Ok(entry) => {
-                                out.push(entry);
-                                // The tower's decode+resize part of this encode, apart from its
-                                // matrix products: the split the VMS line carries third.
-                                if let Some(p) = encoder.last_prep_ms() {
-                                    prep_ms = Some(prep_ms.unwrap_or(0.0) + p);
-                                }
-                            }
-                            Err(e) => {
-                                err_out = Some(e);
-                                break;
+                            };
+                            encoder
+                                .encode_one_raw_mapped(&raw)
+                                .map(|(n, nx, ny, mr)| (idx, (n, nx, ny, key, mr)))
+                        }
+                        VisionWorkItem::Px { key, offset, w, h } => {
+                            let len = w as usize * h as usize * 3;
+                            let px = crate::qwen4exp::vision::PixelImage {
+                                w,
+                                h,
+                                rgb: &job.frame[offset..offset + len],
+                                key,
+                            };
+                            encoder
+                                .encode_one_mapped(&px)
+                                .map(|(n, nx, ny, mr)| (idx, (n, nx, ny, key, mr)))
+                        }
+                    };
+                    match res {
+                        Ok(entry) => {
+                            out.push(entry);
+                            if let Some(p) = encoder.last_prep_ms() {
+                                prep_ms = Some(prep_ms.unwrap_or(0.0) + p);
                             }
                         }
-                    }
-                    let encoded = match err_out {
-                        Some(e) => Err(e),
-                        None => Ok(out),
-                    };
-                    if tx_res
-                        .send(VisionJobResult {
-                            slot: job.slot,
-                            encoded,
-                            prep_ms,
-                        })
-                        .is_err()
-                    {
-                        break;
+                        Err(e) => {
+                            err_out = Some(e);
+                            break;
+                        }
                     }
                 }
-            })
-            .expect("spawn talus-vision worker");
+                let encoded = match err_out {
+                    Some(e) => Err(e),
+                    None => Ok(out),
+                };
+                Some(VisionJobResult {
+                    slot: job.slot,
+                    encoded,
+                    prep_ms,
+                })
+            },
+        );
         Self {
-            tx: Some(tx_job),
-            rx: rx_res,
+            inner,
             max_rows,
             geom,
-            join: Some(join),
         }
     }
 
     fn enqueue(&self, job: VisionJob) -> Result<(), String> {
-        self.tx
-            .as_ref()
-            .ok_or_else(|| "vision worker shut down".to_string())?
-            .send(job)
-            .map_err(|_| "vision worker stopped".to_string())
+        self.inner.submit(job);
+        Ok(())
     }
 
     fn try_recv(&self) -> Option<VisionJobResult> {
-        self.rx.try_recv().ok()
+        self.inner.try_recv()
     }
 
     fn run_sync(
@@ -1386,21 +1370,12 @@ impl VisionWorker {
             frame,
             items,
         })?;
-        match self.rx.recv() {
-            Ok(res) => match res.encoded {
+        match self.inner.recv() {
+            Some(res) => match res.encoded {
                 Ok(encs) => Ok((encs, res.prep_ms)),
                 Err(e) => Err(e),
             },
-            Err(_) => Err("vision worker stopped".to_string()),
-        }
-    }
-}
-
-impl Drop for VisionWorker {
-    fn drop(&mut self) {
-        self.tx.take();
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+            None => Err("vision worker stopped".to_string()),
         }
     }
 }

@@ -10,7 +10,6 @@
 //!   (`--mtp-gguf`, `--spec N`, `--batch-mtp`) for both greedy and sampled requests with
 //!   bit-exact GDP recurrent state rollback on rejected drafts.
 
-use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1327,72 +1326,40 @@ struct VisionDone {
     res: VisionEncodeResult,
 }
 
-struct VisionQueueState {
-    jobs: VecDeque<VisionJob>,
-    done: VecDeque<VisionDone>,
-    shutdown: bool,
-}
-
-/// Dedicated background Pixtral vision worker thread owning `NemochonkVision` (which runs on its
-/// own low-priority non-blocking HIP stream + isolated `hipBLASLt` runner so `vision batch x4`
-/// overlaps ViT encoding with LLM prefill and decode without stalling the main loop).
+/// Dedicated background Pixtral vision worker thread owning `NemochonkVision` (backed by
+/// `talus_sched::AsyncVisionWorker` so `vision batch x4` overlaps ViT encoding with LLM
+/// prefill and decode without stalling the main loop).
 struct VisionWorker {
     vgeom_line: String,
-    state: Arc<(Mutex<VisionQueueState>, Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    inner: talus_sched::AsyncVisionWorker<VisionJob, VisionDone>,
 }
 
 impl VisionWorker {
     fn spawn(mut vis: NemochonkVision) -> Self {
         let vgeom_line = vis.vgeom_line();
-        let state = Arc::new((
-            Mutex::new(VisionQueueState {
-                jobs: VecDeque::new(),
-                done: VecDeque::new(),
-                shutdown: false,
-            }),
-            Condvar::new(),
-        ));
-        let st_bg = Arc::clone(&state);
-        let thread = std::thread::Builder::new()
-            .name("talus-nemochonk-vision".to_string())
-            .spawn(move || {
-                let (mu, cv) = &*st_bg;
-                loop {
-                    let job = {
-                        let mut g = mu.lock().unwrap();
-                        while g.jobs.is_empty() && !g.shutdown {
-                            g = cv.wait(g).unwrap();
-                        }
-                        if g.shutdown && g.jobs.is_empty() {
-                            break;
-                        }
-                        g.jobs.pop_front()
-                    };
-                    let Some(job) = job else { continue };
-                    let res = encode_vision_frame_rows(
-                        Some(&mut vis),
-                        job.img_keys.as_deref(),
-                        job.img_bytes.as_deref(),
-                        job.frame.as_deref(),
-                        &job.prompt_ids,
-                    )
-                    .map(|(rows, prep, tower)| (rows, prep, tower, vis.vrow_line()));
-                    if let Some(reply) = job.reply {
-                        let (rmu, rcv) = &*reply;
-                        *rmu.lock().unwrap() = Some(res);
-                        rcv.notify_one();
-                    } else if let Some(slot) = job.slot {
-                        mu.lock().unwrap().done.push_back(VisionDone { slot, res });
-                    }
+        let inner = talus_sched::AsyncVisionWorker::spawn(
+            "talus-nemochonk-vision",
+            || {},
+            move |job: VisionJob| {
+                let res = encode_vision_frame_rows(
+                    Some(&mut vis),
+                    job.img_keys.as_deref(),
+                    job.img_bytes.as_deref(),
+                    job.frame.as_deref(),
+                    &job.prompt_ids,
+                )
+                .map(|(rows, prep, tower)| (rows, prep, tower, vis.vrow_line()));
+                if let Some(reply) = job.reply {
+                    let (rmu, rcv) = &*reply;
+                    *rmu.lock().unwrap() = Some(res);
+                    rcv.notify_one();
+                    None
+                } else {
+                    job.slot.map(|slot| VisionDone { slot, res })
                 }
-            })
-            .expect("spawn talus-nemochonk-vision worker");
-        Self {
-            vgeom_line,
-            state,
-            thread: Some(thread),
-        }
+            },
+        );
+        Self { vgeom_line, inner }
     }
 
     fn submit_async(
@@ -1403,8 +1370,7 @@ impl VisionWorker {
         frame: Option<Vec<u8>>,
         prompt_ids: Vec<i32>,
     ) {
-        let (mu, cv) = &*self.state;
-        mu.lock().unwrap().jobs.push_back(VisionJob {
+        self.inner.submit(VisionJob {
             slot: Some(slot),
             img_keys,
             img_bytes,
@@ -1412,11 +1378,10 @@ impl VisionWorker {
             prompt_ids,
             reply: None,
         });
-        cv.notify_one();
     }
 
     fn try_take_done(&self) -> Option<VisionDone> {
-        self.state.0.lock().unwrap().done.pop_front()
+        self.inner.try_recv()
     }
 
     fn encode_sync(
@@ -1427,37 +1392,20 @@ impl VisionWorker {
         prompt_ids: Vec<i32>,
     ) -> VisionEncodeResult {
         let reply = Arc::new((Mutex::new(None), Condvar::new()));
-        {
-            let (mu, cv) = &*self.state;
-            mu.lock().unwrap().jobs.push_back(VisionJob {
-                slot: None,
-                img_keys,
-                img_bytes,
-                frame,
-                prompt_ids,
-                reply: Some(Arc::clone(&reply)),
-            });
-            cv.notify_one();
-        }
+        self.inner.submit(VisionJob {
+            slot: None,
+            img_keys,
+            img_bytes,
+            frame,
+            prompt_ids,
+            reply: Some(Arc::clone(&reply)),
+        });
         let (rmu, rcv) = &*reply;
         let mut g = rmu.lock().unwrap();
         while g.is_none() {
             g = rcv.wait(g).unwrap();
         }
         g.take().unwrap()
-    }
-}
-
-impl Drop for VisionWorker {
-    fn drop(&mut self) {
-        {
-            let (mu, cv) = &*self.state;
-            mu.lock().unwrap().shutdown = true;
-            cv.notify_all();
-        }
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
-        }
     }
 }
 

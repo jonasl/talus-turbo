@@ -14,6 +14,7 @@ pub mod batch;
 pub mod framing;
 pub mod input_queue;
 pub mod telemetry;
+pub mod vision_worker;
 
 pub use batch::{
     parse_slot_command, prefill_sched_from_env, select_prefill_slot, BatchedEngineBackend,
@@ -25,6 +26,7 @@ pub use framing::{
 };
 pub use input_queue::{parse_bstop_slot, InputQueue, WaitLine, MAX_TRACKED_SLOTS};
 pub use telemetry::{format_pool_slots, write_mem_line, write_pool_line};
+pub use vision_worker::AsyncVisionWorker;
 
 pub const CRATE_NAME: &str = "talus-sched";
 
