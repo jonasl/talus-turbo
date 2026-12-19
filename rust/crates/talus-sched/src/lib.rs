@@ -10,10 +10,15 @@ use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub mod batch;
 pub mod framing;
 pub mod input_queue;
 pub mod telemetry;
 
+pub use batch::{
+    parse_slot_command, prefill_sched_from_env, select_prefill_slot, BatchedEngineBackend,
+    PrefillCand, PrefillSchedMode, SlotCommand,
+};
 pub use framing::{
     frame_len, parse_img_bytes, parse_img_px, read_frame, PixelSpec, MAX_FRAME_BYTES,
 };
