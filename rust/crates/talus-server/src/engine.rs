@@ -2710,12 +2710,19 @@ struct SlotState {
     prompt_tokens: usize,
     gen_tokens: usize,
     prefill_started_at: Option<Instant>,
+    /// Wall-clock anchor when this slot actually began computing fresh prefill tokens
+    /// (excluding time spent waiting at `0` fresh tokens behind peer prefills in the queue).
+    prefill_active_started_at: Option<Instant>,
     /// Tokens the checkpoint brought into the leg rather than streamed
     /// through it, as `BPRESUME`'s census speaks them.  They inflate a
     /// numerator but never cross the window they would be divided by:
     /// a 56%-hit leg reads 2.3x hardware that way, and a 96% one read
     /// the 98,436 t/s the pane watched a whole decode through.
     prefill_resume: usize,
+    /// True once the active leg has reported its own reuse census (`BPRESUME`/`BPDONE`),
+    /// so `slot_live_telemetry` reports the current request's reuse instead of the
+    /// previous completed request's `held.len()`.
+    prefill_resume_seen: bool,
     decode_started_at: Option<Instant>,
     /// The answer rate of this slot's last completed generation (`BDONE`), held
     /// until a fresh stream takes the slot. Rates are never derived from the
@@ -2744,11 +2751,13 @@ impl SlotState {
     /// thousands of t/s, and the subtraction is the engine's own law:
     /// its <tps> print divides (done - resume) for the same reason.
     fn prefill_sample(&self) -> Option<f64> {
-        self.prefill_started_at.and_then(|t| {
-            let elapsed = t.elapsed().as_secs_f64();
-            let fresh = self.gen_tokens.saturating_sub(self.prefill_resume);
-            (elapsed > 0.05 && fresh > 0).then(|| (fresh as f64) / elapsed)
-        })
+        self.prefill_active_started_at
+            .or(self.prefill_started_at)
+            .and_then(|t| {
+                let elapsed = t.elapsed().as_secs_f64();
+                let fresh = self.gen_tokens.saturating_sub(self.prefill_resume);
+                (elapsed > 0.05 && fresh > 0).then(|| (fresh as f64) / elapsed)
+            })
     }
 
     fn is_free(&self) -> bool {
@@ -2969,7 +2978,9 @@ impl EngineBus {
                         prompt_tokens: 0,
                         gen_tokens: 0,
                         prefill_started_at: None,
+                        prefill_active_started_at: None,
                         prefill_resume: 0,
+                        prefill_resume_seen: false,
                         decode_started_at: None,
                         last_decode_tps: None,
                         last_prompt_tps: None,
@@ -3001,9 +3012,12 @@ impl EngineBus {
             st.prefilling = true;
             st.prompt_tokens = prompt_tokens;
             st.gen_tokens = 0;
+            st.prefill_resume = 0;
+            st.prefill_resume_seen = false;
             st.last_decode_tps = None;
             st.last_prompt_tps = None;
             st.prefill_started_at = Some(Instant::now());
+            st.prefill_active_started_at = None;
             st.decode_started_at = None;
         }
     }
@@ -3145,12 +3159,17 @@ impl EngineBus {
                     .as_ref()
                     .and_then(|p| p.slots.get(s))
                     .map(|cells| (*cells).max(0) as usize);
+                let cache_n = if active && (st.prefilling || st.prefill_resume_seen) {
+                    st.prefill_resume
+                } else {
+                    st.held.len()
+                };
                 SlotTelemetry {
                     slot_id: s,
                     is_processing: active,
                     status: status.to_string(),
                     n_prompt_tokens: st.prompt_tokens,
-                    cache_n: st.held.len(),
+                    cache_n,
                     gen_tokens: st.gen_tokens,
                     // The last BDONE's rate bridges only the window where a
                     // stream has committed its answer but the slot is still
@@ -3309,6 +3328,7 @@ impl EngineBus {
                                     .and_then(|x| x.parse::<usize>().ok())
                                 {
                                     st.prefill_resume = resume;
+                                    st.prefill_resume_seen = true;
                                 }
                                 if st.decode_started_at.is_some() {
                                     if st.prefilling {
@@ -3331,6 +3351,8 @@ impl EngineBus {
                                 // one; a mid-flight re-entry re-learns
                                 // the old count from its re-emission.
                                 st.prefill_resume = 0;
+                                st.prefill_resume_seen = false;
+                                st.prefill_active_started_at = None;
                             } else {
                                 st.prefilling = true;
                                 st.decode_started_at = None;
@@ -3347,6 +3369,29 @@ impl EngineBus {
                                     f.get(2).and_then(|x| x.parse::<usize>().ok()),
                                     f.get(3).and_then(|x| x.parse::<usize>().ok()),
                                 ) {
+                                    let fresh = done.saturating_sub(st.prefill_resume);
+                                    if fresh > 0 && st.prefill_active_started_at.is_none() {
+                                        let now = Instant::now();
+                                        let chunk_ms = f
+                                            .get(4)
+                                            .and_then(|x| x.parse::<f64>().ok())
+                                            .filter(|v| v.is_finite() && *v > 0.0)
+                                            .unwrap_or(0.0);
+                                        let anchor = if chunk_ms > 0.0 {
+                                            let chunk_start = now
+                                                .checked_sub(Duration::from_secs_f64(
+                                                    chunk_ms / 1000.0,
+                                                ))
+                                                .unwrap_or(now);
+                                            match st.prefill_started_at {
+                                                Some(s) if s > chunk_start => s,
+                                                _ => chunk_start,
+                                            }
+                                        } else {
+                                            st.prefill_started_at.unwrap_or(now)
+                                        };
+                                        st.prefill_active_started_at = Some(anchor);
+                                    }
                                     st.gen_tokens = done;
                                     st.prompt_tokens = total;
                                     // The engine can speak a stream's
@@ -3420,6 +3465,7 @@ impl EngineBus {
                             // across the gap nothing else clears.
                             st.last_prompt_tps = None;
                             st.prefill_resume = 0;
+                            st.prefill_resume_seen = false;
                             let f: Vec<&str> = line.split_whitespace().collect();
                             let produced =
                                 f.get(2).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
@@ -3428,6 +3474,7 @@ impl EngineBus {
                                 st.last_decode_tps = Some(produced as f64 * 1000.0 / dms);
                             }
                             st.prefill_started_at = None;
+                            st.prefill_active_started_at = None;
                             st.decode_started_at = None;
                         } else if head == "BPDONE" {
                             // BPDONE <slot> <pf_n> <pf_ms> <dec_ms> <finish> <resume> <fresh>:
@@ -3449,10 +3496,15 @@ impl EngineBus {
                             // census divides what actually travelled,
                             // as the host's own <tps> print does.
                             let total = f.get(2).and_then(|x| x.parse::<usize>().ok());
+                            let bpdone_resume = f.get(6).and_then(|x| x.parse::<usize>().ok());
+                            if let Some(resume) = bpdone_resume {
+                                st.prefill_resume = resume;
+                                st.prefill_resume_seen = true;
+                            }
                             let fresh = match (
                                 f.get(7).and_then(|x| x.parse::<usize>().ok()),
                                 total,
-                                f.get(6).and_then(|x| x.parse::<usize>().ok()),
+                                bpdone_resume,
                             ) {
                                 (Some(census), _, _) => Some(census),
                                 (None, Some(n), Some(resume)) => Some(n.saturating_sub(resume)),
@@ -3514,6 +3566,7 @@ impl EngineBus {
                                 st.prompt_tokens = pf_n;
                             }
                             st.prefill_started_at = None;
+                            st.prefill_active_started_at = None;
                             // BPDONE says the prefill produced its first token:
                             // that token is the first of the answer stream, so
                             // arm the decode clock here. Leaving it unset made
@@ -7946,6 +7999,41 @@ mod vrow_tests {
         feeder.push("BPT 0 42");
         assert_eq!(bus.prefilling_count(), 0);
         assert_eq!(bus.slot_live_telemetry()[0].status, "decoding");
+    }
+
+    #[test]
+    fn active_prefill_reports_current_resume_not_stale_held_and_excludes_queue_wait() {
+        use std::time::{Duration, Instant};
+
+        let (bus, feeder) = EngineBus::manual(2);
+        {
+            let mut inner = bus.inner.lock().unwrap();
+            // Simulate a previous long conversation held on slot 0 (224K tokens).
+            inner.slot[0].held = vec![1; 224_735];
+            inner.slot[0].claimed = true;
+        }
+        // New cold 19,483-token prompt arrives on slot 0.
+        bus.mark_slot_active(0, 19_483);
+        feeder.push("BPRESUME 0 0");
+        let tele = bus.slot_live_telemetry();
+        // Must report current request's reuse (0), NOT previous held.len() (224,735),
+        // so the TUI does not falsely show the 🚀 100%-cache-hit icon.
+        assert_eq!(tele[0].cache_n, 0);
+        assert_eq!(tele[0].prompt_tps, None);
+
+        // Simulate waiting 30 minutes in the prefill queue before chunk 1 executes.
+        {
+            let mut inner = bus.inner.lock().unwrap();
+            inner.slot[0].prefill_started_at = Some(Instant::now() - Duration::from_secs(1800));
+        }
+        // Chunk 1 finishes 2,048 fresh tokens in 3,000 ms (682.7 tok/s).
+        feeder.push("BPP 0 2048 19483 3000.0 682.7");
+        let tele = bus.slot_live_telemetry();
+        let rate = tele[0].prompt_tps.expect("live prefill rate after chunk 1");
+        assert!(
+            rate > 500.0 && rate < 800.0,
+            "rate should reflect active compute (~683 t/s), not 30m queue wait (~1 t/s): {rate}"
+        );
     }
 }
 
