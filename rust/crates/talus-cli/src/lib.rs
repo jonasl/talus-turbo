@@ -692,7 +692,7 @@ where
                 let v = next_val(&mut i, a)?;
                 cfg.top = parse_i32_arg(a, &v)?;
             }
-            "--batch" => {
+            "--batch" | "--slots" => {
                 let v = next_val(&mut i, a)?;
                 cfg.batch = parse_i32_arg(a, &v)?;
                 cfg.batch_explicit = true;
@@ -4519,5 +4519,13 @@ mod tests {
                 .expect("attach draft vocab to DFlashDrafterSpec::mimo_v2_flash");
             assert_eq!(drafter.profile.max_draft, 4);
         }
+    }
+
+    #[test]
+    fn slots_flag_aliases_batch_flag() {
+        let cfg = parse_cli_args(["talus-cli", "--serve", "--model", "m.gguf", "--slots", "6"])
+            .expect("parse --slots");
+        assert_eq!(cfg.batch, 6);
+        assert!(cfg.batch_explicit);
     }
 }
