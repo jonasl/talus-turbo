@@ -49,15 +49,16 @@ Target boundary:
 
 ### Phase 4 — Unified Rust Multi-Slot Scheduler & Retire `generate.cpp`
 1. **Completed:** Extracted `PrefillSchedMode`, `PrefillCand`, `prefill_sched_from_env`, `select_prefill_slot` (Fair/SJF/RR, fast-track, aging, KV-growth guard), `SlotCommand` / `parse_slot_command`, and `BatchedEngineBackend` into `talus-sched::batch`.
-2. **Completed:** Migrated `nemochonk_serve.rs`, `gemma4/serve.rs`, and `qwen4exp/engine.rs` (`batch > 0` command dispatch) onto `talus_sched::parse_slot_command`; migrated `nemochonk_serve.rs` off its private copy of `select_prefill_slot`; moved `grammar.rs` into `talus-model::grammar` (re-exported in `talus-cli/src/grammar.rs`); wired `SessionPoolController` idle-eviction tracking into `nemochonk_serve.rs` and `gemma4/serve.rs`.
-3. **Remaining (gated on GPU parity run):**
+2. **Completed:** Migrated `nemochonk_serve.rs`, `gemma4/serve.rs`, and `qwen4exp/engine.rs` (`batch > 0` command dispatch) onto `talus_sched::parse_slot_command`; migrated `nemochonk_serve.rs` off its private copy of `select_prefill_slot`; moved `grammar.rs` into `talus-model::grammar` (re-exported in `talus-cli/src/grammar.rs`); wired `SessionPoolController` idle-eviction tracking (including active-loop per-session sweeps while sibling slots remain active) into `nemochonk_serve.rs` and `gemma4/serve.rs`.
+3. **Completed benchmark gate (pre-C++-deletion):** All three unified engines beat their pre-unification baselines (`unify_qwen4` 20/33 rows, `unify_nemochonk` 27/33 rows, `unify_gemma4` 28/33 rows).
+4. **Remaining (gated on `qwen4exp` `batch > 0` GPU parity run):**
    - Port `qwen4exp` `batch > 0` callbacks (`tk_qwen4exp_serve_batch_active`, `tk_qwen4exp_serve_batch_step`, `tk_qwen4exp_serve_batch_stop`, `tk_qwen4exp_serve_slot_prefill_*`, and `bg_park` in `src/program/generate.cpp:23020-23140`) onto `BatchedEngineBackend`, `talus-state`, and `talus-mem::kv_pool::KvChunkMap`.
    - Move `nemochonk_serve.rs` into `talus-model::nemochonk::serve` once both engines run inside the unified `BatchedEngineBackend` driver loop.
    - Delete `src/core/conversation_*.cpp`, `src/core/kv_pool.cpp`, `src/core/kv_chunks.cpp`, and `bg_park`.
 
 ### Phase 5 — Shared Vision, Spec/Sampling & C++ Fallback Deletion
-1. Extract `VisionWorker`, `VisionRowCache`, and `GENI`/`BGENI` token parsing into a shared module (`qwen4exp`, `nemochonk`, and future `gemma4` tower).
-2. Fold `nemochonk`'s `NemochonkSpecPolicy` and `gemma4`'s `ssamp` helpers into `talus-spec`, and move shared grammar/mask plumbing into `talus-model::grammar`.
+1. **Partially completed:** Shared `GENI`/`BGENI`/`BPREFILL` token stripping, `parse_img_key_list`, and `@raw` frame slicing moved to `talus-sched::framing` (adopted by `nemochonk_serve.rs`). Remaining: unify `VisionWorker`/`VisionRowCache` once `MappedRows` and `NemochonkVision` share a backend trait.
+2. **Partially completed:** Extracted online-calibrated `HybridSpecPolicy` (MTP + lookup bypass + chaining) into `talus-spec::spec_policy` (adopted by `nemochonk_serve.rs`) and shared grammar/mask plumbing in `talus-model::grammar`. Remaining: evaluate folding `gemma4/serve.rs`'s `ssamp_dist`/`ssamp_decide` wrapper into `talus-spec::ssamp`.
 3. Align `talus-core-api` traits (`ModelAdapter`, `PrefixCache`, `DeviceDrafter`, `SpecController`) with the real serving contract.
 4. Gate and delete remaining C++ fallback flags (`TALUS_FN_P1=0`..`P4=0`, `TALUS_P4_CPP=1`, `TALUS_FN_RUST=0`, `TALUS_FN_R2=0`, `TALUS_FN_R2V=0`), `src/program/generate.cpp`, and `qwen4exp_p*.cpp` bridges.
 
@@ -73,14 +74,14 @@ Target boundary:
 
 ### P1 — Robustness, Policy & Integration (mapped to shared Phase 3–5 work)
 5. **Failure-atomic pool growth (`gemma4/engine.rs:ensure_pool_rows_for`):** **FIXED** — validates fit across all global layers, stages all replacement K/V/mirror buffers and D2D copies first, then commits pointers and `rows` together (setting `mem_dirty`). Allocation-failure/cap-boundary GPU tests pending.
-6. **Reconcile effective context and KV-budget semantics:** align `Gemma4Options::max_ctx`, the engine pool floor, `READY`, batched `slot_ctx`, `--kv-pool-tokens` (currently per-session global-layer cap excluding fixed SWA rings and FP16 mirrors), and `--no-kv-grow` (currently lazy allocation only). Enforce prompt + generation against the actual session/slot cap. *(Phase 3/4 — `SessionPoolController`)*
-7. **Fix `POOL` slot mapping and live telemetry (`gemma4::kv_pool_figures`):** **FIXED** (mapping + batched reset) — matches NemoChonk's fixed-slot convention (`slots[0..n_slots]` indexed by slot ID with zero for lazy slots, `main = solo_session`), and batched `CLEAR`/`RESET` now resets every session. Remaining: refresh solo `POOL` on live token progress and validate `/v1/talus/status`, `/slots`, and `talus-tui`.
-8. **Per-session idle eviction:** `gemma4` (and `nemochonk`) currently run the idle-eviction sweep only when no batch slot is active, so one long-running slot blocks evicting idle siblings. Run per-session `SessionPoolController::is_due_for_evict` sweeps when sibling slots are active, or explicitly document global-idle-only semantics. *(Phase 4 — `BatchedEngineBackend::evict_idle`)*
-9. **Align CLI flags with server:** **FIXED (`--slots`)** — `talus-cli` now accepts `--slots` as an alias for `--batch`; aligning direct CLI `--mmproj` / `--vision` remains for Phase 5.
+6. **Reconcile effective context and KV-budget semantics:** **FIXED (`slot_ctx` cap alignment)** — `serve_batched` clamps `slot_ctx` to per-session `kv_growth_cap` (when `>= 1024`), logging when clamped; `--kv-pool-tokens` splits across sessions via `SessionPoolController` / `per_session_kv_cap` and `check_global_pool_fit` rejects overflow with `KV pool full`.
+7. **Fix `POOL` slot mapping and live telemetry (`gemma4::kv_pool_figures`):** **FIXED** — matches NemoChonk's fixed-slot convention (`slots[0..n_slots]` indexed by slot ID with zero for lazy slots, `main = solo_session`), batched `CLEAR`/`RESET` resets every session, and solo `run_gen` refreshes `POOL` live (200 ms throttled). Remaining: validate `/v1/talus/status`, `/slots`, and `talus-tui`.
+8. **Per-session idle eviction:** **FIXED** — both `gemma4/serve.rs` and `nemochonk_serve.rs` now run per-session `SessionPoolController::is_due_for_evict` sweeps on a 1 s cadence even while sibling batch slots remain active.
+9. **Align CLI flags with server:** **FIXED** — `talus-cli` accepts `--slots` as an alias for `--batch`, parses `--mmproj`/`--vision`, and forwards `cfg.mmproj` into `Gemma4Options::mmproj_path` (warning if `--vision` lacks `--mmproj` / `TALUS_VISION_MM`).
 
 ### Additional Gemma4 Cleanup Notes
-- **Global-layer distinct K/V is intentional:** kernels honor non-null V pools; remove/clarify stale `V ≡ K` comments without altering allocation.
-- **Docs to update after code fixes:** `docs/ARCHITECTURE.md` (Gemma4 drafter and native vision status), `docs/MODELS.md` (Gemma4 now supports in-process parking + unified `STRSESS` `SAVE`/`RESTORE`; note `KV pool full` vs decode-at-cap `length`), and `docs/ENGINE-BRINGUP.md` (correct P8 mirror-rewind, P22 ring-safety, and P38 eager/lazy statements).
+- **Global-layer distinct K/V is intentional:** **DONE** — corrected stale `V ≡ K` note in `docs/ENGINE-BRINGUP.md` without altering allocation.
+- **Docs updated:** **DONE** — updated `docs/ARCHITECTURE.md`, `docs/MODELS.md`, and `docs/ENGINE-BRINGUP.md` (P8 mirror-rewind, P22 ring-safety, and P38 fixed-slot `POOL` / live refresh / active-loop eviction).
 
 ## Verification Strategy (Phases 1–3)
 

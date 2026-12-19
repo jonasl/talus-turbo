@@ -192,7 +192,8 @@ outlives its incident, promote it into one of those.
 
 - Geometry: 30 layers, hidden 2816, 16 Q-heads; SWA layers head_dim 256 /
   8 KV / window 1024 (ring capacity == window); global layers (every 6th,
-  5..29) head_dim 512 / 2 KV and **V ≡ K** (normed, rope'd, shared). top-8 of
+  5..29) head_dim 512 / 2 KV with distinct K and V pools (kernels honor
+  non-null V buffers; see `gemma4/engine.rs`). top-8 of
   128 experts, ffn_expert 704, vocab 262144 (token_embd rows authoritative),
   tied head + tanh softcap 30, embedding pre-scale √2816 folded into Q8_0
   deltas (divide logits by it host-side before sampling).
@@ -2694,9 +2695,10 @@ The pools stay FP32 (decode + MTP save/restore read them); the WMMA path gets
 a lazily-synced **binary16 mirror** per layer: `tk_gemma4_kv_mirror` narrows
 logical rows `[mirror_upto, stored)` — normally just the chunk that was stored
 moments earlier — into mirrors with the pool's exact physical layout
-(`gemma4_kv_mirror_sync`, one thread/element). MTP rewind needs no mirror
-work: `stored` only decreases and every committed row was mirrored pre-
-speculation. `reset()` clears `mirror_upto`. Mirror cost ≈ +1.05 GiB device
+(`gemma4_kv_mirror_sync`, one thread/element). **Updated (unify):** `mtp_commit`
+and `mtp_commit_window` now rewind `mirror_upto` to `min(c)` (or `0` when the
+verify window wrapped a pool) so WMMA always resyncs repaired rows instead of
+skipping stale speculative tails. `reset()` clears `mirror_upto`. Mirror cost ≈ +1.05 GiB device
 (5 global × 2 pools × 84 MiB + 25 SWA × 2 × 4 MiB); reported in `kv_bytes`.
 Kill switch `TALUS_GEMMA4_PF_ATTN=0` keeps the f32 kernel (and skips mirror
 syncs entirely).
@@ -3472,12 +3474,14 @@ shutdown, and SDK attach injection fails.
 
 The serve loop's reuse gate re-prefilled the FULL prompt for everything but
 exact repeats, so warm follow-ups ("same conversation + new turn") paid for
-the whole history every request.  New `Gemma4Engine::truncate_to(c)` rolls the
-committed state back to `c` tokens (the MTP verify rewind generalized: pool
-cursors `next = c % rows`, `stored = c`, mirrors re-sync from the earlier of
-their point); rows `[0, c)` are untouched and attention is causal, so the
-result equals a full re-prefill.  Ring-safe because the SWA ring (>= window)
-can never wrap onto a live window row before its slot is rewritten.
+the whole history every request.  `Gemma4Engine::truncate_to(c)` (now
+backed by `try_truncate_to(c)` + `can_truncate_to(c)`) rolls the committed
+state back to `c` tokens (pool cursors `next = c % rows`, `stored = c`,
+`mirror_upto` rewound and cleared on wrapped pools).  **Updated (unify):**
+rollback is only ring-safe while `target - swa_window >= stored - rows`; if any
+SWA ring wrapped past that safe window, `try_truncate_to` resets to `0` and
+returns `false` so `serve.rs` falls back to a clean full re-prefill instead of
+attending to evicted ring rows.
 
 serve.rs now rolls back to the longest common prefix and prefills only the
 tail — covering conversation continuations, repeated prompts (leftover
@@ -4227,9 +4231,12 @@ nothing: the TUI filters pools with `cells == 0`, and gemma4's POOL line carried
 qwen4 shape translated to isolated pools (`kv_pool_figures`): each *allocated*
 session contributes its global-layer rows as capacity and `min(n_seen, cap)` as
 held; lazy stubs contribute nothing until admitted (residency-faithful — the bar
-grows as slots join); slot 0's share is `main`, other lanes ride `slots`.  Held
-counts refresh through a Σn_seen tripwire on the serve loop, throttled to 200 ms
-so decode doesn't load the wire per token.  Verified: idle :8086 `cells=2048
+grows as slots join).  **Updated (unify):** `POOL` follows NemoChonk's fixed-slot
+convention (`slots[0..n_slots]` indexed by actual slot ID with `0` for lazy
+stubs, `main = solo_session`), held counts refresh live in both solo and batched
+modes (throttled to 200 ms), and per-session idle eviction runs even while
+sibling batch slots remain active.  `slot_ctx` is clamped to per-session
+`--kv-pool-tokens` when set (≥ 1024).  Verified: idle :8086 `cells=2048
 free=2048`; after a 134-token request on :8085 `cells=4096 free=3962 slots=[134]`
 — exact match to the usage count.  Units differ from qwen4 by architecture
 (token-rows of f32+mirror pools vs int8 entries of one shared pool); the gauge
