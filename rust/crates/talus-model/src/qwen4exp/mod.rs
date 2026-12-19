@@ -7,6 +7,7 @@ pub mod dflash;
 pub mod engine;
 pub mod ffi;
 pub mod kld_flags;
+pub mod kv_chunks_hook;
 pub mod picture;
 pub mod prefill;
 pub mod skeleton;

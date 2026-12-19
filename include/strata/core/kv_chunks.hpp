@@ -19,9 +19,16 @@ class KvChunkMap {
 public:
     using Lane = int;
 
+    KvChunkMap() = default;
+    ~KvChunkMap();
+    KvChunkMap(const KvChunkMap&) = delete;
+    KvChunkMap& operator=(const KvChunkMap&) = delete;
+    KvChunkMap(KvChunkMap&& other) noexcept;
+    KvChunkMap& operator=(KvChunkMap&& other) noexcept;
+
     /// `n_chunks` usable chunks, all free; the trash chunk is number `n_chunks`. Forgets every lane.
     void init(int64_t n_chunks);
-    bool active() const { return n_chunks_ > 0; }
+    bool active() const { return n_chunks() > 0; }
 
     /// A lane whose table has `logical_chunks` entries, all on the trash chunk, nothing held.
     Lane add_lane(int64_t logical_chunks);
@@ -42,20 +49,21 @@ public:
     /// Returns chunks previously detached via `steal` back to `free_`.
     void give_back(const std::vector<int32_t>& chunks);
 
-    int64_t held(Lane lane) const { return lanes_[(size_t) lane]->held; }
-    int64_t logical(Lane lane) const { return (int64_t) lanes_[(size_t) lane]->table.size(); }
-    const int32_t* table(Lane lane) const { return lanes_[(size_t) lane]->table.data(); }
-    int64_t free_chunks() const { return (int64_t) free_.size(); }
-    int64_t n_chunks() const { return n_chunks_; }
-    int32_t trash() const { return (int32_t) n_chunks_; }
+    int64_t held(Lane lane) const;
+    int64_t logical(Lane lane) const;
+    const int32_t* table(Lane lane) const;
+    int64_t free_chunks() const;
+    int64_t n_chunks() const;
+    int32_t trash() const { return (int32_t) n_chunks(); }
     /// Counts the changes to the tables (the server reports the pool when it changes).
-    uint64_t version() const { return version_; }
+    uint64_t version() const;
 
 private:
     struct LaneData {
         std::vector<int32_t> table;   ///< fixed size: its address is part of the kernels' arguments
         int64_t held = 0;
     };
+    void* rust_ = nullptr;            ///< non-null when backed by Rust `talus_mem::kv_pool::KvChunkMap`
     int64_t n_chunks_ = 0;
     uint64_t version_ = 0;
     std::vector<int32_t> free_;       ///< a stack: the next chunk to hand out is on top (a fresh pool: chunk 0)
