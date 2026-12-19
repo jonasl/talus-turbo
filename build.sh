@@ -157,7 +157,7 @@ if [ "${STALE_CHECK:-1}" != 0 ]; then
 else
   rm -f "$BUILD/src-manifest" "$BUILD/src-manifest.new"   # not checked: the next checked build starts from "unknown"
 fi
-cmake --build "$BUILD" --target ${TARGETS:-talus_kernels talus_glm talus-pf-bench talus-attn-bench hip_laguna_mmvq_check} \
+cmake --build "$BUILD" --target ${TARGETS:-talus_kernels talus_glm talus_gemma4 talus-pf-bench talus-attn-bench hip_laguna_mmvq_check} \
   -j ${JOBS:-12} 2>&1 | { grep -v "^\[" || [ $? -eq 1 ]; }
 
 # Stale-build guard: every requested target's output must be newer than each source file it depends on (the direct
@@ -166,7 +166,7 @@ cmake --build "$BUILD" --target ${TARGETS:-talus_kernels talus_glm talus-pf-benc
 # changed while the build ran (tools/src-manifest.sh verify). STALE_CHECK=0 skips it.
 if [ "${STALE_CHECK:-1}" != 0 ]; then
   SRC=$(pwd -P)
-  for t in ${TARGETS:-talus_kernels talus_glm talus-pf-bench talus-attn-bench hip_laguna_mmvq_check}; do
+  for t in ${TARGETS:-talus_kernels talus_glm talus_gemma4 talus-pf-bench talus-attn-bench hip_laguna_mmvq_check}; do
     q=$(ninja -C "$BUILD" -t query "$t")
     if printf '%s\n' "$q" | sed -n 2p | grep -q 'input: phony'; then out=$(printf '%s\n' "$q" | sed -n 3p | tr -d ' '); else out=$t; fi
     [ -f "$BUILD/$out" ] || { echo "build.sh: STALE CHECK FAILED: $t -> $BUILD/$out does not exist" >&2; exit 1; }

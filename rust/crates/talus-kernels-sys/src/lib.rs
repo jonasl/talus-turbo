@@ -5960,6 +5960,30 @@ impl LibTalusKernels {
                 -1
             }
 
+            // Optional sibling `libtalus_gemma4.so` plugin holding `tk_gufo_*` and `tk_gemma4v_*`.
+            // Falls back to `handle` (`libtalus_kernels.so`) for monolithic builds and `q4_lite`.
+            let g4_handle = path_ref
+                .parent()
+                .map(|d| d.join("libtalus_gemma4.so"))
+                .filter(|gp| gp.exists())
+                .and_then(|gp| CString::new(gp.to_string_lossy().as_bytes()).ok())
+                .map(|cg| dlopen(cg.as_ptr(), RTLD_NOW))
+                .filter(|p| !p.is_null())
+                .unwrap_or(handle);
+            unsafe fn load_g4<T>(
+                g4: *mut c_void,
+                fallback: *mut c_void,
+                name: &'static str,
+            ) -> Result<T, String> {
+                load_sym(g4, name).or_else(|e| {
+                    if g4 != fallback {
+                        load_sym(fallback, name)
+                    } else {
+                        Err(e)
+                    }
+                })
+            }
+
             let load_all = || -> Result<Self, String> {
                 Ok(Self {
                     handle,
@@ -6014,20 +6038,27 @@ impl LibTalusKernels {
                     tk_embed_q8_0: load_sym(handle, "tk_embed_q8_0")?,
                     tk_gather_rows: load_sym(handle, "tk_gather_rows")?,
                     tk_moe_combine_multi: load_sym(handle, "tk_moe_combine_multi")?,
-                    tk_gufo_narrow: load_sym(handle, "tk_gufo_narrow")?,
-                    tk_gufo_route_compact: load_sym(handle, "tk_gufo_route_compact")?,
-                    tk_gufo_build_tiles: load_sym(handle, "tk_gufo_build_tiles")?,
-                    tk_gufo_routed_gemm: load_sym(handle, "tk_gufo_routed_gemm")?,
-                    tk_gufo_dense_gemm: load_sym(handle, "tk_gufo_dense_gemm")?,
-                    tk_gufo_dense_ge_glu: load_sym(handle, "tk_gufo_dense_ge_glu").ok(),
-                    tk_gufo_dense_gemm_f16w: load_sym(handle, "tk_gufo_dense_gemm_f16w").ok(),
-                    tk_gufo_dense_ge_glu_h: load_sym(handle, "tk_gufo_dense_ge_glu_h").ok(),
-                    tk_gufo_moe_finish: load_sym(handle, "tk_gufo_moe_finish").ok(),
-                    tk_gufo_wmma_attn: load_sym(handle, "tk_gufo_wmma_attn").ok(),
+                    tk_gufo_narrow: load_g4(g4_handle, handle, "tk_gufo_narrow")?,
+                    tk_gufo_route_compact: load_g4(g4_handle, handle, "tk_gufo_route_compact")?,
+                    tk_gufo_build_tiles: load_g4(g4_handle, handle, "tk_gufo_build_tiles")?,
+                    tk_gufo_routed_gemm: load_g4(g4_handle, handle, "tk_gufo_routed_gemm")?,
+                    tk_gufo_dense_gemm: load_g4(g4_handle, handle, "tk_gufo_dense_gemm")?,
+                    tk_gufo_dense_ge_glu: load_g4(g4_handle, handle, "tk_gufo_dense_ge_glu").ok(),
+                    tk_gufo_dense_gemm_f16w: load_g4(g4_handle, handle, "tk_gufo_dense_gemm_f16w")
+                        .ok(),
+                    tk_gufo_dense_ge_glu_h: load_g4(g4_handle, handle, "tk_gufo_dense_ge_glu_h")
+                        .ok(),
+                    tk_gufo_moe_finish: load_g4(g4_handle, handle, "tk_gufo_moe_finish").ok(),
+                    tk_gufo_wmma_attn: load_g4(g4_handle, handle, "tk_gufo_wmma_attn").ok(),
                     tk_gemma4_kv_mirror: load_sym(handle, "tk_gemma4_kv_mirror").ok(),
                     tk_gemma4_kv_mirror_kder: load_sym(handle, "tk_gemma4_kv_mirror_kder").ok(),
                     tk_gemma4_qkv_post_store: load_sym(handle, "tk_gemma4_qkv_post_store").ok(),
-                    tk_gufo_wmma_attn_derived: load_sym(handle, "tk_gufo_wmma_attn_derived").ok(),
+                    tk_gufo_wmma_attn_derived: load_g4(
+                        g4_handle,
+                        handle,
+                        "tk_gufo_wmma_attn_derived",
+                    )
+                    .ok(),
                     tk_gemma4_route_topk: load_sym(handle, "tk_gemma4_route_topk").ok(),
                     tk_fill_pos: load_sym(handle, "tk_fill_pos")?,
                     tk_fill_pos_dev: load_sym(handle, "tk_fill_pos_dev")?,
@@ -6089,12 +6120,17 @@ impl LibTalusKernels {
                     )
                     .ok(),
                     tk_gemma4_softcap_rows: load_sym(handle, "tk_gemma4_softcap_rows").ok(),
-                    tk_gemma4v_load: load_sym(handle, "tk_gemma4v_load").ok(),
-                    tk_gemma4v_grid: load_sym(handle, "tk_gemma4v_grid").ok(),
-                    tk_gemma4v_encode: load_sym(handle, "tk_gemma4v_encode").ok(),
-                    tk_gemma4v_last_phase_ms: load_sym(handle, "tk_gemma4v_last_phase_ms").ok(),
-                    tk_gemma4v_resident: load_sym(handle, "tk_gemma4v_resident").ok(),
-                    tk_gemma4v_destroy: load_sym(handle, "tk_gemma4v_destroy").ok(),
+                    tk_gemma4v_load: load_g4(g4_handle, handle, "tk_gemma4v_load").ok(),
+                    tk_gemma4v_grid: load_g4(g4_handle, handle, "tk_gemma4v_grid").ok(),
+                    tk_gemma4v_encode: load_g4(g4_handle, handle, "tk_gemma4v_encode").ok(),
+                    tk_gemma4v_last_phase_ms: load_g4(
+                        g4_handle,
+                        handle,
+                        "tk_gemma4v_last_phase_ms",
+                    )
+                    .ok(),
+                    tk_gemma4v_resident: load_g4(g4_handle, handle, "tk_gemma4v_resident").ok(),
+                    tk_gemma4v_destroy: load_g4(g4_handle, handle, "tk_gemma4v_destroy").ok(),
                     tk_prefill_moe_mmq_iq: load_sym(handle, "tk_prefill_moe_mmq_iq")?,
 
                     tk_q8_1_bytes: load_sym(handle, "tk_q8_1_bytes")?,

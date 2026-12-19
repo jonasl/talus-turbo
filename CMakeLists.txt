@@ -1930,33 +1930,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   list(APPEND _talus_kernels_sources src/program/qwen4exp_p2.cpp)   # qwen4exp-p2: the Rust prompt path's launch wrappers
   list(APPEND _talus_kernels_sources src/program/qwen4exp_p4.cpp)   # qwen4exp-p4
   list(APPEND _talus_kernels_sources src/program/qwen4exp_r2v.cpp)   # qwen4exp-r2v: the Rust Verifier / MTP setup
-  # Vendored gufo-gemma4 binary16 WMMA prefill GEMMs (MIT, see THIRD_PARTY_NOTICES.md):
-  # routed expert products over GGUF K-quants + dense F16 GEMMs for the gemma4 engine.
-  # HIP wave32 only — the amdgcn WMMA intrinsics have no other target.
-  if(STRATA_ENABLE_HIP AND NOT STRATA_GEOMETRY STREQUAL "q4_lite" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/gufo-gemma4/hip/moe_prefill.hip.cpp")
-    list(APPEND _talus_kernels_sources
-      src/kernels/talus_kernels_gufo_pf.cpp
-      third_party/gufo-gemma4/hip/moe.hip.cpp
-      third_party/gufo-gemma4/hip/moe_prefill.hip.cpp
-      third_party/gufo-gemma4/hip/half_gemm.hip.cpp
-      third_party/gufo-gemma4/hip/attention_wmma.hip.cpp)
-    set_source_files_properties(
-      third_party/gufo-gemma4/hip/moe.hip.cpp
-      third_party/gufo-gemma4/hip/moe_prefill.hip.cpp
-      third_party/gufo-gemma4/hip/half_gemm.hip.cpp
-      third_party/gufo-gemma4/hip/attention_wmma.hip.cpp
-      PROPERTIES LANGUAGE HIP)
-  endif()
-  # The gemma4v vision tower behind its own C ABI (tk_gemma4v_*), dlsym'd by the
-  # Rust gemma4 engine from libtalus_kernels.so exactly like prod's tk_vision_*.
-  # gguf_lite/image_prep come along inside strata_vision (whole-archive below).
-  if(STRATA_ENABLE_HIP AND NOT STRATA_GEOMETRY STREQUAL "q4_lite" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vision/gemma4v/gemma4v_gpu.hip.cpp")
-    list(APPEND _talus_kernels_sources
-      src/vision/gemma4v/gemma4v_load.cpp
-      src/vision/gemma4v/tk_gemma4v.cpp
-      src/vision/gemma4v/gemma4v_gpu.hip.cpp)
-    set_source_files_properties(src/vision/gemma4v/gemma4v_gpu.hip.cpp PROPERTIES LANGUAGE HIP)
-  endif()
+  # Vendored gufo-gemma4 binary16 WMMA prefill GEMMs and gemma4v native vision tower are built as
+  # a standalone plugin library (`libtalus_gemma4.so`) below (keeps ~3 MB of Gemma-4-only code out of
+  # `libtalus_kernels.so` and loads automatically from the same directory).
   if(STRATA_ENABLE_HIP)
     set_source_files_properties(
       src/qwen35/q36_kernels.cu
@@ -2090,6 +2066,43 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     if(STRATA_ENABLE_HIP AND _strata_has_gfx11)
       target_compile_definitions(talus_glm PRIVATE STRATA_WMMA_GFX11=1)
     endif()
+  endif()
+
+  # Standalone Gemma 4 plugin library (`libtalus_gemma4.so`): gufo-gemma4 WMMA prefill GEMMs + gemma4v
+  # native vision tower (`tk_gufo_*` + `tk_gemma4v_*`). Links `talus_kernels` for `strata_vision`
+  # image prep helpers and `tk_last_error`.
+  if(STRATA_ENABLE_HIP AND NOT STRATA_GEOMETRY STREQUAL "q4_lite"
+     AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/gufo-gemma4/hip/moe_prefill.hip.cpp")
+    set(_talus_gemma4_sources
+      src/kernels/talus_kernels_gufo_pf.cpp
+      third_party/gufo-gemma4/hip/moe.hip.cpp
+      third_party/gufo-gemma4/hip/moe_prefill.hip.cpp
+      third_party/gufo-gemma4/hip/half_gemm.hip.cpp
+      third_party/gufo-gemma4/hip/attention_wmma.hip.cpp)
+    set_source_files_properties(
+      third_party/gufo-gemma4/hip/moe.hip.cpp
+      third_party/gufo-gemma4/hip/moe_prefill.hip.cpp
+      third_party/gufo-gemma4/hip/half_gemm.hip.cpp
+      third_party/gufo-gemma4/hip/attention_wmma.hip.cpp
+      PROPERTIES LANGUAGE HIP)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vision/gemma4v/gemma4v_gpu.hip.cpp")
+      list(APPEND _talus_gemma4_sources
+        src/vision/gemma4v/gemma4v_load.cpp
+        src/vision/gemma4v/tk_gemma4v.cpp
+        src/vision/gemma4v/gemma4v_gpu.hip.cpp)
+      set_source_files_properties(src/vision/gemma4v/gemma4v_gpu.hip.cpp PROPERTIES LANGUAGE HIP)
+    endif()
+    add_library(talus_gemma4 SHARED ${_talus_gemma4_sources})
+    set_target_properties(talus_gemma4 PROPERTIES
+      BUILD_RPATH "$ORIGIN"
+      INSTALL_RPATH "$ORIGIN"
+    )
+    target_include_directories(talus_gemma4
+      PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+              ${CMAKE_CURRENT_SOURCE_DIR}/third_party/gufo-gemma4
+              ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
+    target_link_libraries(talus_gemma4 PUBLIC talus_kernels ${_strata_gpu_runtime_target})
   endif()
 
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/tk_decode_abi_test.cpp")
