@@ -130,6 +130,17 @@ fn invalid(reason: impl Into<std::string::String>) -> CoreError {
     }
 }
 
+/// Returns `true` when rewinding an SWA ring (`rows` capacity, `swa_window` attention span) from
+/// logical count `stored` back to `target` keeps every row `[target - swa_window, target)` resident.
+fn is_swa_truncate_safe(stored: usize, rows: usize, swa_window: usize, target: usize) -> bool {
+    if stored <= rows {
+        return true;
+    }
+    let oldest_resident = stored - rows;
+    let oldest_needed = target.saturating_sub(swa_window);
+    oldest_needed >= oldest_resident
+}
+
 /// Checks whether a global-layer KV pool can hold `add` additional rows
 /// without exceeding `grow_max`.  Returns a `KV pool full`-prefixed error so
 /// `talus-server` maps it directly to `EngineError::PoolFull` (HTTP 503).
@@ -1277,14 +1288,19 @@ impl Gemma4Engine {
     /// session contributes its global-layer rows as capacity and `min(n_seen,
     /// cap)` as held (lazy stubs contribute nothing — residency-faithful);
     /// slot 0's share is `main`, every other lane rides `slots` (the TUI's
-    /// bracket sums them).  Returns (cells, free, main, slots).
+    /// Fixed-slot KV pool ledger matching NemoChonk's wire convention (GEMMA_MERGE_CHONK P1 #7):
+    /// - Solo serve (`sessions.len() == 1`): `main = session[0]`, `slots = []`.
+    /// - Batched serve (`sessions = [0..n_slots, solo]`): `main = session[solo]`,
+    ///   `slots[0..n_slots]` indexed by actual slot ID with `0` for lazy slots (no compaction).
+    ///
+    /// Returns `(cells, free, main, slots)`.
     pub fn kv_pool_figures(&self) -> (u64, u64, u64, Vec<u64>) {
         let mut cells = 0u64;
         let mut used_total = 0u64;
-        let mut main = 0u64;
-        let mut slots = Vec::new();
-        for (s, sess) in self.sessions.iter().enumerate() {
+        let mut per_sess: Vec<Option<(u64, u64)>> = Vec::with_capacity(self.sessions.len());
+        for sess in &self.sessions {
             if sess.lazy {
+                per_sess.push(None);
                 continue;
             }
             let cap = sess
@@ -1297,12 +1313,22 @@ impl Gemma4Engine {
             let used = (sess.n_seen as u64).min(cap);
             cells += cap;
             used_total += used;
-            if s == 0 {
-                main = used;
-            } else {
-                slots.push(used);
-            }
+            per_sess.push(Some((cap, used)));
         }
+        let (main, slots) = if per_sess.len() <= 1 {
+            (
+                per_sess.first().and_then(|x| *x).map_or(0, |x| x.1),
+                Vec::new(),
+            )
+        } else {
+            let solo_idx = per_sess.len() - 1;
+            let main = per_sess[solo_idx].map_or(0, |x| x.1);
+            let slots = per_sess[..solo_idx]
+                .iter()
+                .map(|x| x.map_or(0, |(_, u)| u))
+                .collect();
+            (main, slots)
+        };
         (cells, cells.saturating_sub(used_total), main, slots)
     }
 
@@ -1707,25 +1733,50 @@ impl Gemma4Engine {
     }
 
     /// Rolls the committed state back to `c` tokens (the MTP verify rewind,
-    /// generalized): pool cursors and logical counts snap to `c`, mirrors
-    /// re-sync from the earlier of their point.  Rows `[0, c)` are untouched;
-    /// later writes overwrite slots `[c % rows, ...)`.  Ring-safe because the
-    /// SWA ring (>= window) can never wrap onto a live window row before its
-    /// slot is rewritten.  `c` must be <= the current committed count.
-    pub fn truncate_to(&mut self, c: usize) {
+    /// Checks whether rewinding the active session to `c` leaves every SWA ring window intact
+    /// (GEMMA_MERGE_CHONK P0 #1). Returns `false` if a wrapped ring already evicted rows that
+    /// attention starting from position `c` would still need.
+    pub fn can_truncate_to(&self, c: usize) -> bool {
+        let swa = self.model.meta.swa_window.max(0) as usize;
+        self.sessions[self.cur]
+            .pools
+            .iter()
+            .enumerate()
+            .all(|(il, p)| {
+                self.model.meta.is_full[il] || is_swa_truncate_safe(p.stored, p.rows, swa, c)
+            })
+    }
+
+    /// Safely rewinds the active session to `c`, returning `true` if rollback kept all SWA ring
+    /// windows intact. If any SWA ring wrapped past the safe window, resets the session to `0`
+    /// and returns `false` so the caller performs a clean full re-prefill instead of attending to
+    /// evicted ring slots.
+    pub fn try_truncate_to(&mut self, c: usize) -> bool {
         assert!(
             c <= self.sessions[self.cur].n_seen,
             "truncate past committed state"
         );
         if c == self.sessions[self.cur].n_seen {
-            return;
+            return true;
         }
-        for p in &mut self.sessions[self.cur].pools.iter_mut() {
+        if !self.can_truncate_to(c) {
+            self.reset();
+            return false;
+        }
+        for p in self.sessions[self.cur].pools.iter_mut() {
+            let was_wrapped = p.stored > p.rows;
             p.next = c % p.rows;
             p.stored = c;
-            p.mirror_upto = p.mirror_upto.min(c);
+            // Invalidate mirror past `c` (and force full resync if this pool had wrapped).
+            p.mirror_upto = if was_wrapped { 0 } else { p.mirror_upto.min(c) };
         }
         self.sessions[self.cur].n_seen = c;
+        true
+    }
+
+    /// Backwards-compatible wrapper over [`Self::try_truncate_to`].
+    pub fn truncate_to(&mut self, c: usize) {
+        let _ = self.try_truncate_to(c);
     }
 
     /// Construction options (chunk size, context window).
@@ -2314,6 +2365,9 @@ impl Gemma4Engine {
                 )));
             }
         }
+        // GEMMA_MERGE_CHONK P0 #2: grow global pools BEFORE saving wrap regions so
+        // `mtp_save_regions` and `mtp_commit` always share identical row geometry.
+        self.ensure_pool_rows_for(self.cur, t)?;
         // TALUS_GEMMA4_SPEC_TIME: verify phase split (save = KV save-area
         // d2d, fwd = the capture forward, d2h = picks + [t x vocab] rows).
         let spec_time = std::env::var_os("TALUS_GEMMA4_SPEC_TIME").is_some();
@@ -2562,11 +2616,13 @@ impl Gemma4Engine {
             off_k += t_all * rb;
             off_v += t_all * rb;
         }
-        // Rewind cursors + logical count to the committed state.
+        // Rewind cursors + logical count + FP16 mirror frontier (GEMMA_MERGE_CHONK P0 #3).
         let c = base + accepted + 1;
         for p in self.sessions[self.cur].pools.iter_mut() {
+            let wrapped = (base % p.rows) + t_all > p.rows;
             p.next = c % p.rows;
             p.stored = c;
+            p.mirror_upto = if wrapped { 0 } else { p.mirror_upto.min(c) };
         }
         self.sessions[self.cur].n_seen = c;
         // Next round's seed hidden: the last committed row.
@@ -2669,16 +2725,13 @@ impl Gemma4Engine {
     /// every kernel-visible byte is unchanged (bitwise by construction).  SWA
     /// rings never grow (and wrap circularly by design); exceeding a global
     /// layer's `grow_max` returns a `KV pool full` error rather than silently
-    /// corrupting history.
+    /// Grows global KV pools failure-atomically (GEMMA_MERGE_CHONK P1 #5):
+    /// validates fit and allocates/copies all replacement buffers before committing
+    /// any pool pointer or metadata, preserving existing state on error.
     fn ensure_pool_rows_for(&mut self, sess: usize, add: usize) -> Result<()> {
-        let mut grew = false;
-        let mut grown_rows = 0usize;
-        for (il, p) in self.sessions[sess].pools.iter_mut().enumerate() {
-            let full = self.model.meta.is_full[il];
-            if p.stored + add <= p.rows {
-                continue;
-            }
-            if !full {
+        let mut plan: Vec<(usize, usize, usize)> = Vec::new();
+        for (il, p) in self.sessions[sess].pools.iter().enumerate() {
+            if !self.model.meta.is_full[il] || p.stored + add <= p.rows {
                 continue;
             }
             check_global_pool_fit(sess, p.stored, add, p.grow_max)?;
@@ -2687,35 +2740,66 @@ impl Gemma4Engine {
             }
             let new_rows = p.grow_max.min((p.rows * 2).max(p.stored + add));
             let copy = p.stored.min(p.rows);
-            let grow_one = |buf: &mut DevBuf| -> Result<()> {
-                let row_bytes = buf.nbytes / p.rows;
+            plan.push((il, new_rows, copy));
+        }
+        if plan.is_empty() {
+            return Ok(());
+        }
+        let alloc_and_copy =
+            |buf: &DevBuf, old_rows: usize, new_rows: usize, copy: usize| -> Result<DevBuf> {
+                let row_bytes = buf.nbytes / old_rows;
                 if row_bytes == 0 {
-                    return Ok(());
+                    return DevBuf::alloc(0);
                 }
                 let fresh = DevBuf::alloc(new_rows * row_bytes)?;
                 if copy > 0 {
                     hip_d2d(fresh.dev, buf.dev, copy * row_bytes)?;
                 }
-                *buf = fresh;
-                Ok(())
+                Ok(fresh)
             };
-            grow_one(&mut p.k)?;
-            if let Some(v) = p.v.as_mut() {
-                grow_one(v)?;
-            }
-            grow_one(&mut p.k16)?;
-            grow_one(&mut p.v16)?;
-            p.rows = new_rows;
-            grown_rows = new_rows;
-            grew = true;
+        struct StagedGrowth {
+            il: usize,
+            new_rows: usize,
+            k: DevBuf,
+            v: Option<DevBuf>,
+            k16: DevBuf,
+            v16: DevBuf,
         }
-        if grew {
-            self.mem_dirty = true;
-            eprintln!(
-                "gemma4: session {sess} KV pool grown to {grown_rows} rows ({} MiB)",
-                Self::kv_mib_for(self, sess)
-            );
+        let mut staged: Vec<StagedGrowth> = Vec::with_capacity(plan.len());
+        for (il, new_rows, copy) in plan {
+            let p = &self.sessions[sess].pools[il];
+            let k = alloc_and_copy(&p.k, p.rows, new_rows, copy)?;
+            let v = match p.v.as_ref() {
+                Some(vb) => Some(alloc_and_copy(vb, p.rows, new_rows, copy)?),
+                None => None,
+            };
+            let k16 = alloc_and_copy(&p.k16, p.rows, new_rows, copy)?;
+            let v16 = alloc_and_copy(&p.v16, p.rows, new_rows, copy)?;
+            staged.push(StagedGrowth {
+                il,
+                new_rows,
+                k,
+                v,
+                k16,
+                v16,
+            });
         }
+        // Commit phase (infallible): swap all buffers & metadata together.
+        let mut grown_rows = 0usize;
+        for g in staged {
+            let p = &mut self.sessions[sess].pools[g.il];
+            p.k = g.k;
+            p.v = g.v;
+            p.k16 = g.k16;
+            p.v16 = g.v16;
+            p.rows = g.new_rows;
+            grown_rows = g.new_rows;
+        }
+        self.mem_dirty = true;
+        eprintln!(
+            "gemma4: session {sess} KV pool grown to {grown_rows} rows ({} MiB)",
+            Self::kv_mib_for(self, sess)
+        );
         Ok(())
     }
 
@@ -3687,11 +3771,13 @@ impl Gemma4Engine {
                     }
                 }
             }
-            // Rewind cursors + logical count to the committed state.
+            // Rewind cursors + logical count + FP16 mirror frontier (GEMMA_MERGE_CHONK P0 #3).
             let c = base + acc + 1;
             for p in self.sessions[sess].pools.iter_mut() {
+                let wrapped = (base % p.rows) + len > p.rows;
                 p.next = c % p.rows;
                 p.stored = c;
+                p.mirror_upto = if wrapped { 0 } else { p.mirror_upto.min(c) };
             }
             self.sessions[sess].n_seen = c;
             // Next round's seed hidden: the last committed row of the chain.
@@ -4522,18 +4608,21 @@ impl Gemma4Engine {
                 self.attn_row_parity(il, t)?;
             }
         } else if self.pf_wmma_attn && (hd == 256 || hd == 512) {
-            debug_assert!(
-                groups.len() == 1 && groups[0] == (self.cur, 0, t),
+            // GEMMA_MERGE_CHONK P0 #4: always read the chain's explicit session (`groups[0].0`),
+            // never `self.cur`, so deep single-slot packed MTP cannot attend to stale session KV.
+            assert!(
+                groups.len() == 1 && groups[0].1 == 0 && groups[0].2 == t,
                 "the WMMA prefill path is single-sequence; windows stay <= K_MMVQ_MAX"
             );
+            let wmma_sess = groups[0].0;
             let (kv_stride, filled) = (
-                self.sessions[self.cur].pools[il].rows,
-                self.sessions[self.cur].pools[il].stored,
+                self.sessions[wmma_sess].pools[il].rows,
+                self.sessions[wmma_sess].pools[il].stored,
             );
             let _ = kv_stride;
             let (kp, vp) = (
-                self.sessions[self.cur].pools[il].k.dev,
-                self.sessions[self.cur].pools[il]
+                self.sessions[wmma_sess].pools[il].k.dev,
+                self.sessions[wmma_sess].pools[il]
                     .v
                     .as_ref()
                     .expect("v pool")
@@ -4545,7 +4634,7 @@ impl Gemma4Engine {
             // reads in FP32. Row 0 of the chunk sits at logical position
             // `filled - t`; SWA layers keep their window over a ring pool.
             let (k16p, v16p, mir0, cnt) = {
-                let p = &self.sessions[self.cur].pools[il];
+                let p = &self.sessions[wmma_sess].pools[il];
                 (
                     p.k16.dev,
                     p.v16.dev,
@@ -4566,7 +4655,7 @@ impl Gemma4Engine {
                 let ring_rows = if full {
                     0
                 } else {
-                    self.sessions[self.cur].pools[il].rows as i32
+                    self.sessions[wmma_sess].pools[il].rows as i32
                 };
                 let t_mir0 = std::time::Instant::now();
                 self.call(|c, s| unsafe {
@@ -4611,7 +4700,7 @@ impl Gemma4Engine {
                     let ring_rows = if full {
                         0
                     } else {
-                        self.sessions[self.cur].pools[il].rows as i32
+                        self.sessions[wmma_sess].pools[il].rows as i32
                     };
                     self.call(|c, s| unsafe {
                         (self
@@ -4632,13 +4721,13 @@ impl Gemma4Engine {
                     })?;
                 }
             }
-            self.sessions[self.cur].pools[il].mirror_upto =
-                self.sessions[self.cur].pools[il].stored;
+            self.sessions[wmma_sess].pools[il].mirror_upto =
+                self.sessions[wmma_sess].pools[il].stored;
             let first_position = (filled - t) as i32;
             let ring = if full {
                 0
             } else {
-                self.sessions[self.cur].pools[il].rows as i32
+                self.sessions[wmma_sess].pools[il].rows as i32
             };
             if derived {
                 // P19: prefill attention over the shrunk rotated-dims K cache;
@@ -6478,5 +6567,19 @@ mod pool_full_tests {
             }
             other => panic!("unexpected error variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn swa_truncate_safety_checks_ring_wrap() {
+        // Before wrap (stored <= rows): every target is safe.
+        assert!(is_swa_truncate_safe(512, 1024, 512, 0));
+        assert!(is_swa_truncate_safe(1024, 1024, 512, 100));
+
+        // After wrap (stored = 1200, rows = 1024 -> oldest resident = 176, swa_window = 512):
+        assert!(is_swa_truncate_safe(1200, 1024, 512, 1000)); // needs 488 >= 176
+        assert!(is_swa_truncate_safe(1200, 1024, 512, 688)); // needs 176 == 176 (exact edge)
+        assert!(!is_swa_truncate_safe(1200, 1024, 512, 687)); // needs 175 < 176 (evicted)
+        assert!(!is_swa_truncate_safe(1200, 1024, 512, 200)); // needs 0 < 176 (evicted)
+        assert!(!is_swa_truncate_safe(1200, 1024, 512, 0)); // needs 0 < 176 (evicted)
     }
 }

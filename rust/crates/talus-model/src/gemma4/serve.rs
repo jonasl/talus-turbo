@@ -690,14 +690,16 @@ fn run_gen_leg(
         } else {
             reuse
         };
-        if cont {
-            engine.truncate_to(start);
+        let start = if cont && engine.try_truncate_to(start) {
             cached.truncate(start);
+            start
         } else {
-            // v1 kill switch: pre-P22 behavior — full reset + re-prefill.
+            // Either kill switch off, or an SWA ring wrapped past the safe rewind window:
+            // fall back to clean full re-prefill rather than reading evicted ring rows.
             engine.reset();
             cached.clear();
-        }
+            0
+        };
         let tail: Vec<i32> = prompt[start..].to_vec();
         let mut done = 0usize;
         while done < tail.len() {
@@ -1175,13 +1177,14 @@ fn admit_batch_slot(
         } else {
             reuse
         };
-        if cont {
-            engine.truncate_to(start);
+        let start = if cont && engine.try_truncate_to(start) {
             rt.ids.truncate(start);
+            start
         } else {
             engine.reset();
             rt.ids.clear();
-        }
+            0
+        };
         let tail = &prompt[start..];
         let mut done = 0usize;
         while done < tail.len() {
@@ -2000,8 +2003,11 @@ pub fn serve_batched(
                         rt.cancelled = true;
                     }
                 }
+                for s in 0..engine.session_count() {
+                    engine.activate(s);
+                    engine.reset();
+                }
                 engine.activate(solo_session);
-                engine.reset();
                 solo_cached.clear();
                 // The KV is gone; every stashed log would lie about it.
                 for x in stashed.iter_mut() {
