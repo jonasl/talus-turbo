@@ -4557,11 +4557,6 @@ where
         true,
     )
     .with_reasoning_rescue(state.config.reasoning_recovery)
-    .with_think_dialect(
-        state.config.think_open.clone(),
-        state.config.think_close.clone(),
-        state.config.thinking_tagged,
-    )
     .with_tight_recovery(state.config.tool_call_recovery_tight)
     .with_think_dialect(
         state.config.think_open.clone(),

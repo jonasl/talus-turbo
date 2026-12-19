@@ -748,13 +748,6 @@ pub fn pixtral_resized_size(
 }
 
 impl VisionEncoder {
-    /// The vision contract family (`""` = qwen/Strata, `"nemochonk"` = Mistral 5 Pixtral).
-    pub fn family(&self) -> &str {
-        &self.cfg.family
-    }
-}
-
-impl VisionEncoder {
     pub fn new(cfg: VisionConfig) -> Result<Self, String> {
         let dir = cfg.cache_dir.clone().unwrap_or_else(|| {
             std::env::temp_dir().join(format!("talus-vision-{}", std::process::id()))
@@ -824,8 +817,8 @@ impl VisionEncoder {
         self.cfg.native
     }
 
-    /// The vision contract family (`""` = qwen/Strata, `"gemma4"` = gemma-4's
-    /// markers + aspect-preserving resize).
+    /// The vision contract family (`""` = qwen/Strata, `"nemochonk"` = Mistral 5 Pixtral,
+    /// `"gemma4"` = gemma-4's markers + aspect-preserving resize).
     pub fn family(&self) -> &str {
         &self.cfg.family
     }
