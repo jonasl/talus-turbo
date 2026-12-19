@@ -400,6 +400,48 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
   # kernels link `strata_artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
   # reference is the whole point - a kernel checked against another copy of itself proves nothing.
+  # Optional shared leaf library (`libtalus_common.so`) holding the heavy, geometry-independent
+  # quant/MMVQ/BF16/dequant primitives (`native_mmvq`, `native_bf16`, `iq_kernels`, `dequant_bf16`,
+  # `rdna_mmvq`, `talus_rowpad`). Build once with `-DTALUS_BUILD_COMMON=ON`, then pass
+  # `-DTALUS_COMMON_LIB=/path/to/libtalus_common.so` to both `flash_next` and `q4_lite` builds.
+  option(TALUS_BUILD_COMMON "Build standalone libtalus_common.so shared kernel library" OFF)
+  set(TALUS_COMMON_LIB "" CACHE FILEPATH "Prebuilt libtalus_common.so to link instead of recompiling common MMVQ/IQ kernels")
+  set(_talus_common_gpu_sources
+    src/kernels/cuda/native_mmvq.cu
+    src/kernels/cuda/native_bf16.cu
+    src/kernels/cuda/dequant_bf16.cu
+    src/kernels/cuda/iq_kernels.cu
+    src/kernels/cuda/rdna_mmvq.cu
+    src/kernels/talus_rowpad.cpp
+  )
+  if(STRATA_ENABLE_HIP AND TALUS_BUILD_COMMON)
+    set_source_files_properties(${_talus_common_gpu_sources} PROPERTIES LANGUAGE HIP)
+    add_library(talus_common SHARED ${_talus_common_gpu_sources})
+    target_include_directories(talus_common
+      PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+    target_link_libraries(talus_common PUBLIC ${_strata_gpu_runtime_target})
+    if(STRATA_HIP_GFX906)
+      target_compile_definitions(talus_common PRIVATE STRATA_HIP_GFX906=1)
+    endif()
+    return()
+  endif()
+  set(_talus_kernels_common_embed
+    src/kernels/cuda/native_mmvq.cu
+    src/kernels/cuda/native_bf16.cu
+    src/kernels/cuda/dequant_bf16.cu
+    src/kernels/cuda/iq_kernels.cu
+    src/kernels/cuda/rdna_mmvq.cu
+  )
+  if(TALUS_COMMON_LIB)
+    if(NOT EXISTS "${TALUS_COMMON_LIB}")
+      message(FATAL_ERROR "TALUS_COMMON_LIB=${TALUS_COMMON_LIB} does not exist")
+    endif()
+    add_library(talus_common SHARED IMPORTED GLOBAL)
+    set_target_properties(talus_common PROPERTIES IMPORTED_LOCATION "${TALUS_COMMON_LIB}")
+    set(_talus_kernels_common_embed "")
+    message(STATUS "talus: linking shared common kernels from ${TALUS_COMMON_LIB}")
+  endif()
   add_library(strata_kernels STATIC src/kernels/cuda/dequant_s2.cu src/kernels/cuda/s2_gemv.cu
                           src/kernels/cuda/s_gemv.cu
                           src/kernels/cuda/s2_gemv_quads.cu
@@ -416,8 +458,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa.cu
                           src/kernels/cuda/elementwise.cu
                           src/kernels/cuda/bf16_gemv.cu
-                          src/kernels/cuda/native_mmvq.cu
-                          src/kernels/cuda/native_bf16.cu
+                          ${_talus_kernels_common_embed}
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu
                           src/kernels/cuda/native_gdn.cu
@@ -443,16 +484,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_prompt_attn.cu
                           src/kernels/cuda/fnp_qsa_tile_attn.cu
                           src/kernels/cuda/fused_gdn.cu
-                          src/kernels/cuda/dequant_bf16.cu
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/verify_kernels.cu
-                          src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/rdna_gr.cu
-                          src/kernels/cuda/rdna_mmvq.cu
                           src/kernels/cuda/mimo_kernels.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(TALUS_COMMON_LIB)
+    target_link_libraries(strata_kernels PUBLIC talus_common)
+  endif()
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
   # perf-review D-1: the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
   # the tests, or alone with -DSTRATA_PARITY_PROMPT_ATTN=ON.  CUDA only: HIP compiles the tensor-core kernel out.
@@ -1853,14 +1894,20 @@ endif()
 
 if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   set(_talus_kernels_sources
-    src/laguna/laguna_kernels.cu
-    src/laguna/talus_kernels_laguna.cpp
-    src/kernels/talus_rowpad.cpp
     src/qwen35/q36_kernels.cu
     src/qwen35/q36_kv8.cu
     src/qwen35/q36_adraft.cu
     src/qwen35/q36_dflash.cu
   )
+  if(NOT TALUS_COMMON_LIB)
+    list(APPEND _talus_kernels_sources src/kernels/talus_rowpad.cpp)
+  endif()
+  if(NOT STRATA_GEOMETRY STREQUAL "q4_lite")
+    list(APPEND _talus_kernels_sources
+      src/laguna/laguna_kernels.cu
+      src/laguna/talus_kernels_laguna.cpp
+    )
+  endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/talus_kernels_decode.cpp")
     list(APPEND _talus_kernels_sources src/kernels/talus_kernels_decode.cpp)
   endif()
@@ -1871,7 +1918,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
   # GLM-5.3-Flash port : tuned GLM HIP kernels + GLM host kernels, C ABI include/talus_glm_kernels.h
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm_kernels.cu")
+  if(NOT STRATA_GEOMETRY STREQUAL "q4_lite" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm_kernels.cu")
     list(APPEND _talus_kernels_sources src/glm/glm_kernels.cu src/kernels/cuda/glm_spike_kernels.cu)
     if(STRATA_ENABLE_HIP)
       set_source_files_properties(src/glm/glm_kernels.cu src/kernels/cuda/glm_spike_kernels.cu PROPERTIES LANGUAGE HIP)
@@ -1891,7 +1938,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # Vendored gufo-gemma4 binary16 WMMA prefill GEMMs (MIT, see THIRD_PARTY_NOTICES.md):
   # routed expert products over GGUF K-quants + dense F16 GEMMs for the gemma4 engine.
   # HIP wave32 only — the amdgcn WMMA intrinsics have no other target.
-  if(STRATA_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/gufo-gemma4/hip/moe_prefill.hip.cpp")
+  if(STRATA_ENABLE_HIP AND NOT STRATA_GEOMETRY STREQUAL "q4_lite" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/gufo-gemma4/hip/moe_prefill.hip.cpp")
     list(APPEND _talus_kernels_sources
       src/kernels/talus_kernels_gufo_pf.cpp
       third_party/gufo-gemma4/hip/moe.hip.cpp
@@ -1908,7 +1955,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # The gemma4v vision tower behind its own C ABI (tk_gemma4v_*), dlsym'd by the
   # Rust gemma4 engine from libtalus_kernels.so exactly like prod's tk_vision_*.
   # gguf_lite/image_prep come along inside strata_vision (whole-archive below).
-  if(STRATA_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vision/gemma4v/gemma4v_gpu.hip.cpp")
+  if(STRATA_ENABLE_HIP AND NOT STRATA_GEOMETRY STREQUAL "q4_lite" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vision/gemma4v/gemma4v_gpu.hip.cpp")
     list(APPEND _talus_kernels_sources
       src/vision/gemma4v/gemma4v_load.cpp
       src/vision/gemma4v/tk_gemma4v.cpp
@@ -1917,17 +1964,28 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
   if(STRATA_ENABLE_HIP)
     set_source_files_properties(
-      src/laguna/laguna_kernels.cu
       src/qwen35/q36_kernels.cu
       src/qwen35/q36_kv8.cu
       src/qwen35/q36_adraft.cu
       src/qwen35/q36_dflash.cu
-      src/kernels/talus_rowpad.cpp
       PROPERTIES LANGUAGE HIP
     )
+    if(NOT TALUS_COMMON_LIB)
+      set_source_files_properties(src/kernels/talus_rowpad.cpp PROPERTIES LANGUAGE HIP)
+    endif()
+    if(NOT STRATA_GEOMETRY STREQUAL "q4_lite")
+      set_source_files_properties(src/laguna/laguna_kernels.cu PROPERTIES LANGUAGE HIP)
+    endif()
   endif()
 
   add_library(talus_kernels SHARED ${_talus_kernels_sources})
+  set_target_properties(talus_kernels PROPERTIES
+    BUILD_RPATH "$ORIGIN"
+    INSTALL_RPATH "$ORIGIN"
+  )
+  if(TALUS_COMMON_LIB)
+    target_link_libraries(talus_kernels PUBLIC talus_common)
+  endif()
   if(STRATA_GEOMETRY STREQUAL "q4_lite")
     set_target_properties(talus_kernels PROPERTIES OUTPUT_NAME "talus_kernels_q4lite")
   elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")

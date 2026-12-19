@@ -18,6 +18,22 @@ if [ -z "${BUILD:-}" ] && [ -z "${STRATA_GEOMETRY:-}" ] && { [ "${BUILD_Q4LITE:-
   TOTAL_JOBS=${JOBS:-12}
   J_EACH=$(( (TOTAL_JOBS + N_BUILD - 1) / N_BUILD ))
   [ "$J_EACH" -lt 1 ] && J_EACH=1
+  # Build truly shared quant/MMVQ/BF16/dequant leaf library once, then link both shared and q4_lite against it.
+  if [ "${BUILD_COMMON:-1}" != 0 ]; then
+    echo "build.sh: building shared common kernel library (build-common/libtalus_common.so, -j$TOTAL_JOBS)"
+    ( set -eo pipefail
+      BUILD=build-common STRATA_GEOMETRY=common BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 TARGETS=talus_common JOBS="$TOTAL_JOBS" ./build.sh "$@" 2>&1 \
+        | sed -u 's/^/[common]     /'
+    )
+    mkdir -p build build-q4lite
+    install -m 0755 build-common/libtalus_common.so build/libtalus_common.so
+    if [ "${BUILD_Q4LITE:-1}" != 0 ]; then
+      install -m 0755 build-common/libtalus_common.so build-q4lite/libtalus_common.so
+    fi
+    COMMON_LIB_ARG="-DTALUS_COMMON_LIB=$(pwd -P)/build-common/libtalus_common.so"
+  else
+    COMMON_LIB_ARG=""
+  fi
   DESC="shared (build/, -j$J_EACH)"
   [ "${BUILD_Q4LITE:-1}" != 0 ] && DESC="$DESC + q4_lite (build-q4lite/, -j$J_EACH)"
   [ "${BUILD_NEMOCHONK:-1}" != 0 ] && DESC="$DESC + nemochonk (build-nemochonk/, -j$J_EACH)"
@@ -27,13 +43,13 @@ if [ -z "${BUILD:-}" ] && [ -z "${STRATA_GEOMETRY:-}" ] && { [ "${BUILD_Q4LITE:-
   PID_NC=""
   trap 'kill ${PID_FN:-} ${PID_Q4:-} ${PID_NC:-} 2>/dev/null || true' INT TERM
   ( set -eo pipefail
-    BUILD=build STRATA_GEOMETRY=flash_next BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
+    BUILD=build STRATA_GEOMETRY=flash_next BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 CMAKE_EXTRA="${CMAKE_EXTRA:-} $COMMON_LIB_ARG" JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
       | sed -u 's/^/[shared]     /'
   ) &
   PID_FN=$!
   if [ "${BUILD_Q4LITE:-1}" != 0 ]; then
     ( set -eo pipefail
-      BUILD=build-q4lite STRATA_GEOMETRY=q4_lite BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 TARGETS="${Q4LITE_TARGETS:-talus_kernels}" JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
+      BUILD=build-q4lite STRATA_GEOMETRY=q4_lite BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 TARGETS="${Q4LITE_TARGETS:-talus_kernels}" CMAKE_EXTRA="${CMAKE_EXTRA:-} $COMMON_LIB_ARG" JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
         | sed -u 's/^/[q4_lite]    /'
     ) &
     PID_Q4=$!
@@ -103,6 +119,16 @@ if [ -f "$BUILD/CMakeCache.txt" ]; then
   fi
 fi
 GEO_FLAG=""
+if [ "${STRATA_GEOMETRY:-}" = "common" ]; then
+  cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DTALUS_BUILD_COMMON=ON \
+    -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DGPU_TARGETS=gfx1151 -DAMDGPU_TARGETS=gfx1151 \
+    -DCMAKE_HIP_COMPILER=$CXX_HIP -DCMAKE_HIP_COMPILER_ROCM_ROOT=$SDK \
+    "-DCMAKE_PREFIX_PATH=$SDK;$SDK/lib/rocm_sysdeps;$SDK/lib/llvm" \
+    "-DCMAKE_HIP_FLAGS=$HIPFLAGS" ${CMAKE_EXTRA:-}
+  cmake --build "$BUILD" --target talus_common -j ${JOBS:-12} 2>&1 | { grep -v "^\[" || [ $? -eq 1 ]; }
+  exit 0
+fi
 if [ "${STRATA_GEOMETRY:-}" = "nemochonk" ]; then
   cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DTALUS_BUILD_NEMOCHONK=ON \

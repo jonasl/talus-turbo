@@ -535,6 +535,11 @@ if [ -z "$PREBUILT" ]; then
   build_tools   # no-op unless a prebuilt release fell back to compiling (glibc too old)
   build_kernels
   build_rust talus-cli talus-server talus-tui talus-setup
+  if [ -f "$SRC/build-common/libtalus_common.so" ]; then
+    run install -m 0755 "$SRC/build-common/libtalus_common.so" "$BIN/libtalus_common.so"
+  elif [ -f "$SRC/build/libtalus_common.so" ]; then
+    run install -m 0755 "$SRC/build/libtalus_common.so" "$BIN/libtalus_common.so"
+  fi
   run install -m 0755 "$SRC/build/libtalus_kernels.so" "$BIN/libtalus_kernels.so"
   run rm -f "$DATA/MANIFEST.json"   # these programs did not come from a release tarball any more
 fi
