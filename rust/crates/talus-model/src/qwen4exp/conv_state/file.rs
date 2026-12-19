@@ -14,11 +14,13 @@ use std::os::unix::io::AsRawFd;
 
 use super::{Checkpoint, ConvBuffer, ConvKv, ImageKey, SavedConversation};
 
-const MAGIC: [u8; 8] = *b"STRSESS\x01";
-const END: [u8; 8] = *b"STRSEND\x01";
-const VERSION: u32 = 1;
-pub const HEADER: u64 = 64;
-pub const TRAILER: u64 = 16;
+use talus_state::session_file::{
+    SESSION_END as END, SESSION_HEADER_BYTES, SESSION_MAGIC as MAGIC, SESSION_TRAILER_BYTES,
+    SESSION_VERSION as VERSION,
+};
+
+pub const HEADER: u64 = SESSION_HEADER_BYTES as u64;
+pub const TRAILER: u64 = SESSION_TRAILER_BYTES as u64;
 const ALIGN: usize = 4096;
 pub const BLOCK: usize = 16 << 20;
 
@@ -29,20 +31,12 @@ pub const BLOCK: usize = 16 << 20;
 pub use talus_state::session_file::{SessionError, SessionStatus};
 
 const ENOENT: i32 = 2;
-const ENOMEM: i32 = 12;
 const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
-const EFBIG: i32 = 27;
-const ENOSPC: i32 = 28;
 const ELOOP: i32 = 40;
-const EDQUOT: i32 = 122;
 
 fn errno_kind(e: i32) -> SessionError {
-    match e {
-        ENOSPC | EDQUOT | EFBIG => SessionError::Storage,
-        ENOMEM => SessionError::Memory,
-        _ => SessionError::Io,
-    }
+    SessionError::from_io_error(&std::io::Error::from_raw_os_error(e))
 }
 
 extern "C" {
