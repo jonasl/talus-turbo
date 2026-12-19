@@ -2295,18 +2295,14 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
         } else {
             1
         };
-        let per_session = n / sessions;
-        if per_session < 1024 {
-            eprintln!(
-                "talus-gemma4: WARN: --kv-pool-tokens {n} across {sessions} session(s) gives {per_session} global rows/session (< 1024 floor); clamping to 1024"
-            );
-        } else if cfg.ctx_explicit && per_session < opts.max_ctx {
-            eprintln!(
-                "talus-gemma4: WARN: --kv-pool-tokens {n} across {sessions} session(s) caps each session at {per_session} global rows (< --max-context {}); longer prompts will return KV pool full",
-                opts.max_ctx
-            );
+        if let Some(w) =
+            talus_mem::kv_pool::kv_pool_cap_warning("talus-gemma4", opts.max_ctx, n, sessions)
+        {
+            if cfg.ctx_explicit || (n / sessions) < talus_mem::kv_pool::MIN_SESSION_KV_FLOOR {
+                eprintln!("{w}");
+            }
         }
-        opts.kv_growth_cap = per_session.max(1024);
+        opts.kv_growth_cap = talus_mem::kv_pool::per_session_kv_cap(opts.max_ctx, n, sessions);
     }
     opts.kv_grow = cfg.kv_grow;
     if cfg.kv_idle_evict_s > 0 {

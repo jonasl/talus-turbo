@@ -864,11 +864,35 @@ fn kfd_apu_vram_kib(pid: u32, kfd_root: &Path) -> u64 {
     total_bytes / 1024
 }
 
-/// Measure this process's host-RAM-backed memory footprint in MiB (`VmRSS` + `amdgpu` GTT),
-/// deduplicated across DRM client handles on Linux. Returns `None` if unavailable or zero.
-pub fn process_footprint_mib() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let rss_kib = parse_proc_status_rss_kib(&status)?;
+/// Live process memory breakdown probed from `/proc/self/status`, `/proc/self/fdinfo`, and KFD.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ProcMemFigures {
+    /// Total footprint (`VmRSS + GTT`) in MiB.
+    pub fp_mib: u64,
+    /// `VmRSS` in KiB.
+    pub rss_kib: u64,
+    /// `RssFile` in KiB (file-backed mapped pages).
+    pub file_kib: u64,
+    /// `RssAnon` in KiB (anonymous heap pages).
+    pub anon_kib: u64,
+    /// Deduplicated `amdgpu` GTT (or KFD APU VRAM fallback) in KiB.
+    pub gtt_kib: u64,
+}
+
+fn parse_proc_status_kib_field(text: &str, field: &str) -> u64 {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn probe_amdgpu_gtt_kib() -> u64 {
     let mut gtt_by_client = std::collections::HashMap::<u64, u64>::new();
     let mut anon_gtt_kib: u64 = 0;
     if let Ok(entries) = std::fs::read_dir("/proc/self/fdinfo") {
@@ -895,6 +919,37 @@ pub fn process_footprint_mib() -> Option<u64> {
     if gtt_kib == 0 {
         gtt_kib = kfd_apu_vram_kib(std::process::id(), Path::new("/sys/class/kfd/kfd"));
     }
+    gtt_kib
+}
+
+/// Probes live process memory figures (`VmRSS`, `RssFile`, `RssAnon`, and `amdgpu` GTT/KFD VRAM).
+///
+/// Shared across `nemochonk`, `gemma4`, and any other engine emitting `MEM ...` telemetry lines.
+pub fn probe_mem_figures() -> ProcMemFigures {
+    let (rss_kib, file_kib, anon_kib) = match std::fs::read_to_string("/proc/self/status") {
+        Ok(status) => (
+            parse_proc_status_rss_kib(&status).unwrap_or(0),
+            parse_proc_status_kib_field(&status, "RssFile:"),
+            parse_proc_status_kib_field(&status, "RssAnon:"),
+        ),
+        Err(_) => (0, 0, 0),
+    };
+    let gtt_kib = probe_amdgpu_gtt_kib();
+    ProcMemFigures {
+        fp_mib: rss_kib.saturating_add(gtt_kib) / 1024,
+        rss_kib,
+        file_kib,
+        anon_kib,
+        gtt_kib,
+    }
+}
+
+/// Measure this process's host-RAM-backed memory footprint in MiB (`VmRSS` + `amdgpu` GTT),
+/// deduplicated across DRM client handles on Linux. Returns `None` if unavailable or zero.
+pub fn process_footprint_mib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let rss_kib = parse_proc_status_rss_kib(&status)?;
+    let gtt_kib = probe_amdgpu_gtt_kib();
     let mib = rss_kib.saturating_add(gtt_kib) / 1024;
     (mib > 0).then_some(mib)
 }

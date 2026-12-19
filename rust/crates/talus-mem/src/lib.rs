@@ -6,6 +6,7 @@ pub mod arena;
 pub mod budget;
 pub mod error;
 pub mod kfd;
+pub mod kv_pool;
 pub mod placement;
 pub mod pressure;
 pub mod probe;
@@ -19,14 +20,18 @@ pub use budget::{
     ReservationId, DEFAULT_FLOOR_BYTES, GIB, KIB, MIB, MIMO_FLOOR_BYTES,
 };
 pub use error::{MemError, Result};
+pub use kv_pool::{
+    kv_pool_cap_warning, per_session_kv_cap, KvChunkMap, LaneId, PoolFigures,
+    SessionPoolController, SessionPoolSlot, MIN_SESSION_KV_FLOOR,
+};
 pub use placement::{
     DeviceId, MemoryModel, Placement, PlacementKind, StrixUnifiedMemory, TensorClass,
     UnifiedMemoryModel, STRIX_UNIFIED_TOTAL_BYTES,
 };
 pub use probe::{
     conversation_mem_available, conversation_memory_admit, meminfo_kb_bytes, parse_meminfo,
-    sample_host_memory, HostMemProbe, HostMemoryReading, LinuxProcMemProbe, MeminfoStats,
-    MemoryProbePaths, MemorySource, MockMemProbe,
+    probe_mem_figures, sample_host_memory, HostMemProbe, HostMemoryReading, LinuxProcMemProbe,
+    MeminfoStats, MemoryProbePaths, MemorySource, MockMemProbe, ProcMemFigures,
 };
 
 /// Crate identifier.
