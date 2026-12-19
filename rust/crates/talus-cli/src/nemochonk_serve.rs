@@ -1802,25 +1802,31 @@ struct PrefillCand {
     slot: usize,
     rem: usize,
     done: usize,
+    reuse: usize,
     tail_off: usize,
+    /// Additional KV rows needed beyond the slot's already-allocated `cap_rows` (`0` if it already fits).
+    kv_growth: usize,
     wait_secs: f64,
 }
 
 /// Picks the next `BPREFILL` slot under `mode` (`Fair` default, `Sjf`, or `Rr`), guaranteeing:
 /// 1. Instant admission for `rem <= 32` tok (`is_fast_admit = true`),
-/// 2. Short-prompt fast-track (`rem <= 4096` tok, SJF) in `Fair`/`Sjf` so interactive turns and
-///    warm-cache tails finish immediately without waiting behind 100K+ cold prefills,
-/// 3. For long prefills (`rem > 4096`) in `Fair`/`Rr`: bounded concurrent cohort (`<= max_conc`)
-///    with cyclic round-robin progress, shared-prefix bootstrap (`>= 4096` tok before admitting slot 2),
-///    wait-time aging (`1024 tok/s` credit) to prevent starvation, and a mathematical KV-pool deadlock
-///    guard (`free_kv >= cohort_rem + cand_rem + 65536`) so concurrent prefills never exhaust KV.
+/// 2. Interactive / warm-continuation fast-track (`rem <= 8192`, or `reuse >= 4096 && rem <= 16384`,
+///    SJF) in `Fair`/`Sjf` so interactive turns and warm multi-turn continuations finish in seconds
+///    instead of stalling behind 150K+ cold prefills,
+/// 3. For long prefills in `Fair`/`Rr`: bounded concurrent cohort (`<= max_conc`) with cyclic
+///    round-robin progress, shared-prefix bootstrap (`>= 4096` tok before admitting slot 2),
+///    wait-time aging (`1024 tok/s` credit) to prevent starvation, and a KV-growth guard that allows
+///    already-allocated slots (`kv_growth == 0`) while requiring headroom
+///    (`free_kv >= cohort_rem + cand_rem + 65536`, against active-slot KV) before growing brand-new
+///    cold KV buffers concurrently.
 fn select_prefill_slot(
     cands: &[PrefillCand],
     mode: PrefillSchedMode,
     max_conc: usize,
     last_rr_slot: Option<usize>,
     kv_pool_tokens: usize,
-    used_kv_tokens: usize,
+    active_used_kv_tokens: usize,
 ) -> Option<(usize, bool)> {
     if cands.is_empty() {
         return None;
@@ -1829,14 +1835,18 @@ fn select_prefill_slot(
     if let Some(c) = cands.iter().find(|c| c.rem <= 32) {
         return Some((c.slot, true));
     }
-    // Tier 2: short/interactive fast-track (<= 4096 tok) in Fair and Sjf modes
+    // Tier 2: interactive / warm-continuation fast-track in Fair and Sjf modes
     if mode != PrefillSchedMode::Rr {
-        if let Some(c) = cands.iter().filter(|c| c.rem <= 4096).min_by(|a, b| {
-            a.rem
-                .cmp(&b.rem)
-                .then_with(|| b.wait_secs.total_cmp(&a.wait_secs))
-                .then_with(|| a.slot.cmp(&b.slot))
-        }) {
+        if let Some(c) = cands
+            .iter()
+            .filter(|c| c.rem <= 8192 || (c.reuse >= 4096 && c.rem <= 16384))
+            .min_by(|a, b| {
+                a.rem
+                    .cmp(&b.rem)
+                    .then_with(|| b.wait_secs.total_cmp(&a.wait_secs))
+                    .then_with(|| a.slot.cmp(&b.slot))
+            })
+        {
             return Some((c.slot, false));
         }
     }
@@ -1851,7 +1861,7 @@ fn select_prefill_slot(
         return Some((best.slot, false));
     }
 
-    // Tier 3 (Fair / Rr): bounded active cohort + KV-pool deadlock guard + aged admission + cyclic RR
+    // Tier 3 (Fair / Rr): bounded active cohort + KV-growth guard + aged admission + cyclic RR
     let mut started: Vec<&PrefillCand> = cands.iter().filter(|c| c.tail_off > 0).collect();
     started.sort_by_key(|c| c.slot);
     let waiting: Vec<&PrefillCand> = cands.iter().filter(|c| c.tail_off == 0).collect();
@@ -1884,12 +1894,15 @@ fn select_prefill_slot(
         && (mode == PrefillSchedMode::Rr || prefix_bootstrapped)
     {
         let cohort_rem: usize = started.iter().map(|c| c.rem).sum();
-        let free_kv = kv_pool_tokens.saturating_sub(used_kv_tokens);
-        // Find highest-priority waiting slot that fits safely in remaining KV pool headroom
+        let free_kv = kv_pool_tokens.saturating_sub(active_used_kv_tokens);
+        // Slots whose KV buffer already accommodates their prompt (`kv_growth == 0`) allocate
+        // zero additional VRAM, so they are always eligible; brand-new cold buffers require
+        // active KV headroom so concurrent cold prefills never blow out the KV pool.
         let mut eligible: Vec<&PrefillCand> = waiting
             .into_iter()
             .filter(|c| {
-                kv_pool_tokens == 0
+                c.kv_growth == 0
+                    || kv_pool_tokens == 0
                     || free_kv >= cohort_rem.saturating_add(c.rem).saturating_add(65536)
             })
             .collect();
@@ -2188,6 +2201,14 @@ fn serve_batched(
                             .filter(|&&id| id == IMG_TOK)
                             .count();
                         emit!(out, "BPRESUME {} {reuse}", done.slot);
+                        if reuse > 0 {
+                            emit!(
+                                out,
+                                "BPP {} {reuse} {} 0.0 0.0",
+                                done.slot,
+                                pv.prompt_ids.len()
+                            );
+                        }
                         prefills[done.slot] = Some(PendingPrefill {
                             prompt_ids: pv.prompt_ids,
                             img_key_list: pv.img_key_list,
@@ -2264,17 +2285,25 @@ fn serve_batched(
                     let pf_actives: Vec<usize> =
                         (0..n_slots).filter(|&s| prefills[s].is_some()).collect();
 
+                    let active_used_kv: usize = (0..n_slots)
+                        .filter(|&s| slots[s].is_some() || prefills[s].is_some())
+                        .map(|s| eng.session_pos(s))
+                        .sum();
                     let pf_cands: Vec<PrefillCand> = pf_actives
                         .iter()
                         .map(|&s| {
                             let pf = prefills[s].as_ref().unwrap();
+                            let plen = pf.prompt_ids.len();
                             let done = pf.reuse + pf.tail_off;
-                            let rem = pf.prompt_ids.len().saturating_sub(done);
+                            let rem = plen.saturating_sub(done);
+                            let kv_growth = plen.saturating_sub(eng.session_cap_rows(s));
                             PrefillCand {
                                 slot: s,
                                 rem,
                                 done,
+                                reuse: pf.reuse,
                                 tail_off: pf.tail_off,
+                                kv_growth,
                                 wait_secs: pf.t_pp.elapsed().as_secs_f64(),
                             }
                         })
@@ -2285,7 +2314,7 @@ fn serve_batched(
                         pf_max_conc,
                         last_pf_rr_slot,
                         eng.opts().kv_pool_tokens,
-                        eng.total_pos(),
+                        active_used_kv,
                     );
                     let has_fast_pf = next_pf.is_some_and(|(_, is_fast)| is_fast);
 
@@ -3354,6 +3383,9 @@ fn serve_batched(
                     }
                 };
                 emit!(out, "BPRESUME {slot} {reuse}");
+                if reuse > 0 {
+                    emit!(out, "BPP {slot} {reuse} {plen} 0.0 0.0");
+                }
                 prefills[slot] = Some(PendingPrefill {
                     prompt_ids: gen_cmd.prompt_ids,
                     img_key_list,
@@ -4108,26 +4140,72 @@ mod tests {
 
     #[test]
     fn fair_prefill_sched_fast_tracks_short_and_rotates_long_with_kv_guard() {
-        // 1. Short prompt (<=4096) preempts long in-progress prefills immediately.
+        // 1. Short prompt (<=8192) or warm continuation (reuse>=4096, rem<=16384) preempts long
+        //    in-progress cold prefills immediately (SJF order).
         let cands = vec![
             PrefillCand {
                 slot: 0,
                 rem: 80_000,
                 done: 30_000,
+                reuse: 0,
                 tail_off: 30_000,
+                kv_growth: 0,
                 wait_secs: 20.0,
             },
             PrefillCand {
-                slot: 3,
-                rem: 1_200,
-                done: 0,
+                slot: 1,
+                rem: 5_777,
+                done: 195_573,
+                reuse: 195_573,
                 tail_off: 0,
-                wait_secs: 0.1,
+                kv_growth: 0,
+                wait_secs: 1.0,
+            },
+            PrefillCand {
+                slot: 4,
+                rem: 4_369,
+                done: 132_837,
+                reuse: 132_837,
+                tail_off: 0,
+                kv_growth: 0,
+                wait_secs: 0.5,
             },
         ];
         assert_eq!(
-            select_prefill_slot(&cands, PrefillSchedMode::Fair, 2, Some(0), 768_000, 30_000),
-            Some((3, false))
+            select_prefill_slot(&cands, PrefillSchedMode::Fair, 2, Some(0), 768_000, 768_000),
+            Some((4, false))
+        );
+        // Warm continuation up to 16K also fast-tracks ahead of 150K cold prefills.
+        let warm_12k = vec![
+            PrefillCand {
+                slot: 6,
+                rem: 96_000,
+                done: 60_000,
+                reuse: 0,
+                tail_off: 60_000,
+                kv_growth: 25_000,
+                wait_secs: 120.0,
+            },
+            PrefillCand {
+                slot: 1,
+                rem: 12_000,
+                done: 180_000,
+                reuse: 180_000,
+                tail_off: 0,
+                kv_growth: 0,
+                wait_secs: 2.0,
+            },
+        ];
+        assert_eq!(
+            select_prefill_slot(
+                &warm_12k,
+                PrefillSchedMode::Fair,
+                2,
+                Some(6),
+                768_000,
+                768_000
+            ),
+            Some((1, false))
         );
 
         // 2. Prefix bootstrap: before slot 0 hits 4096 tok, slot 0 keeps going so shared
@@ -4137,14 +4215,18 @@ mod tests {
                 slot: 0,
                 rem: 108_000,
                 done: 2_048,
+                reuse: 0,
                 tail_off: 2_048,
+                kv_growth: 108_000,
                 wait_secs: 2.0,
             },
             PrefillCand {
                 slot: 1,
                 rem: 150_000,
                 done: 0,
+                reuse: 0,
                 tail_off: 0,
+                kv_growth: 148_000,
                 wait_secs: 2.0,
             },
         ];
@@ -4159,14 +4241,18 @@ mod tests {
                 slot: 0,
                 rem: 106_000,
                 done: 4_096,
+                reuse: 0,
                 tail_off: 4_096,
+                kv_growth: 106_000,
                 wait_secs: 4.0,
             },
             PrefillCand {
                 slot: 1,
                 rem: 150_000,
                 done: 0,
+                reuse: 0,
                 tail_off: 0,
+                kv_growth: 148_000,
                 wait_secs: 4.0,
             },
         ];
@@ -4181,21 +4267,27 @@ mod tests {
                 slot: 0,
                 rem: 100_000,
                 done: 10_000,
+                reuse: 0,
                 tail_off: 10_000,
+                kv_growth: 100_000,
                 wait_secs: 10.0,
             },
             PrefillCand {
                 slot: 1,
                 rem: 140_000,
                 done: 10_000,
+                reuse: 0,
                 tail_off: 10_000,
+                kv_growth: 140_000,
                 wait_secs: 10.0,
             },
             PrefillCand {
                 slot: 2,
                 rem: 160_000,
                 done: 0,
+                reuse: 0,
                 tail_off: 0,
+                kv_growth: 158_000,
                 wait_secs: 10.0,
             },
         ];
@@ -4208,10 +4300,52 @@ mod tests {
             Some((0, false))
         );
 
-        // 5. KV deadlock guard: refuses to admit a 2nd huge cold slot if cohort + cand + 64K > free_kv.
+        // 5. KV growth guard: refuses to admit a 2nd brand-new cold slot (`kv_growth > 0`) when
+        //    cohort + cand + 64K > free_kv, BUT allows a slot whose KV buffer is already allocated
+        //    (`kv_growth == 0`) since it allocates zero extra VRAM.
         assert_eq!(
             select_prefill_slot(&admit, PrefillSchedMode::Fair, 2, Some(0), 250_000, 4_096),
             Some((0, false))
+        );
+        let prealloc = vec![
+            PrefillCand {
+                slot: 6,
+                rem: 96_000,
+                done: 60_000,
+                reuse: 0,
+                tail_off: 60_000,
+                kv_growth: 0,
+                wait_secs: 60.0,
+            },
+            PrefillCand {
+                slot: 2,
+                rem: 19_483,
+                done: 0,
+                reuse: 0,
+                tail_off: 0,
+                kv_growth: 0, // slot 2 already grew to 262K on an earlier turn
+                wait_secs: 5.0,
+            },
+            PrefillCand {
+                slot: 7,
+                rem: 165_000,
+                done: 0,
+                reuse: 0,
+                tail_off: 0,
+                kv_growth: 163_000, // brand-new cold buffer
+                wait_secs: 5.0,
+            },
+        ];
+        assert_eq!(
+            select_prefill_slot(
+                &prealloc,
+                PrefillSchedMode::Fair,
+                2,
+                Some(6),
+                768_000,
+                768_000
+            ),
+            Some((2, false))
         );
 
         // 6. Wait-time aging prevents starvation of older longer waiting slots.
@@ -4220,21 +4354,27 @@ mod tests {
                 slot: 0,
                 rem: 80_000,
                 done: 30_000,
+                reuse: 0,
                 tail_off: 30_000,
+                kv_growth: 0,
                 wait_secs: 30.0,
             },
             PrefillCand {
                 slot: 1,
                 rem: 160_000,
                 done: 0,
+                reuse: 0,
                 tail_off: 0,
+                kv_growth: 158_000,
                 wait_secs: 0.5,
             },
             PrefillCand {
                 slot: 2,
                 rem: 190_000,
                 done: 0,
+                reuse: 0,
                 tail_off: 0,
+                kv_growth: 188_000,
                 wait_secs: 60.0, // aged_rem = 190K - 61K = 129K < 159.5K
             },
         ];

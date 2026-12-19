@@ -1678,6 +1678,15 @@ impl NemochonkEngine {
         self.sessions[session].cap_limit
     }
 
+    pub fn session_cap_rows(&self, session: usize) -> usize {
+        let s = &self.sessions[session];
+        if s.lazy {
+            0
+        } else {
+            s.cap_rows
+        }
+    }
+
     pub fn activate(&mut self, session: usize) {
         debug_assert!(session < self.sessions.len());
         self.active_session = session;
