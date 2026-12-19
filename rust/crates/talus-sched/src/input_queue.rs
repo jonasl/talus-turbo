@@ -1,0 +1,249 @@
+//! Unified frame-aware stdin command queue with immediate `STOP` interception.
+//!
+//! Replaces the duplicated `InputQueue` implementations across `gemma4/serve.rs`,
+//! `nemochonk_serve.rs`, `mimo/serve.rs`, and `laguna/serve.rs`.
+
+use std::collections::VecDeque;
+use std::io::{self, BufRead};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use crate::framing::read_frame;
+use crate::CancelToken;
+
+/// Outcome of [`InputQueue::next_line_timed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitLine {
+    /// A protocol line with optional raw binary frame (for `@px`/`@raw` vision lines).
+    Line((String, Option<Vec<u8>>)),
+    /// The wait duration elapsed with no incoming line.
+    Timeout,
+    /// Input reached EOF and the queue is empty.
+    Eof,
+}
+
+#[derive(Debug, Default)]
+struct QueueState {
+    lines: VecDeque<(String, Option<Vec<u8>>)>,
+    eof: bool,
+}
+
+/// Thread-safe protocol line queue supporting optional binary frames, `STOP` interception,
+/// non-blocking polling (`try_next_line`), and timed waits (`next_line_timed`).
+#[derive(Debug)]
+pub struct InputQueue {
+    mu: Mutex<QueueState>,
+    cv: Condvar,
+    cancel: CancelToken,
+}
+
+impl Default for InputQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputQueue {
+    /// Creates an empty `InputQueue` with a fresh [`CancelToken`].
+    pub fn new() -> Self {
+        Self::with_cancel(CancelToken::new())
+    }
+
+    /// Creates an empty `InputQueue` bound to an existing [`CancelToken`].
+    pub fn with_cancel(cancel: CancelToken) -> Self {
+        Self {
+            mu: Mutex::new(QueueState::default()),
+            cv: Condvar::new(),
+            cancel,
+        }
+    }
+
+    /// Returns the [`CancelToken`] flipped immediately whenever a `"STOP"` line arrives.
+    #[inline]
+    pub fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
+    }
+
+    /// Returns `true` if a `"STOP"` signal is currently active.
+    #[inline]
+    pub fn is_stopped(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Clears the `"STOP"` flag (typically before starting a new solo request).
+    #[inline]
+    pub fn clear_stop(&self) {
+        self.cancel.reset();
+    }
+
+    /// Pushes one already-parsed line + optional binary frame. `"STOP"` flips `cancel` directly.
+    pub fn push_line(&self, line: String, frame: Option<Vec<u8>>) {
+        if line == "STOP" {
+            self.cancel.cancel();
+            return;
+        }
+        let mut g = self.mu.lock().unwrap();
+        g.lines.push_back((line, frame));
+        self.cv.notify_one();
+    }
+
+    /// Marks EOF and wakes all waiting consumers.
+    pub fn mark_eof(&self) {
+        let mut g = self.mu.lock().unwrap();
+        g.eof = true;
+        self.cv.notify_all();
+    }
+
+    /// Spawns a background thread reading lines (and any following `@px`/`@raw` binary frames)
+    /// from process `stdin`. `"STOP"` lines immediately trip [`CancelToken`] without queueing.
+    pub fn attach_stdin(self: &Arc<Self>) {
+        let bg = Arc::clone(self);
+        std::thread::spawn(move || {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            bg.pump_reader(&mut reader);
+        });
+    }
+
+    /// Reads lines and optional binary frames from `reader` until EOF or I/O error.
+    ///
+    /// Separated from [`Self::attach_stdin`] so unit tests and micro-benchmarks can drive
+    /// arbitrary `BufRead` sources without touching process `stdin`.
+    pub fn pump_reader(&self, reader: &mut impl BufRead) {
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
+                        buf.pop();
+                    }
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    if line == "STOP" {
+                        self.cancel.cancel();
+                        continue;
+                    }
+                    let frame = match read_frame(&line, reader) {
+                        Ok(f) => f.filter(|v| !v.is_empty()),
+                        Err(()) => {
+                            self.mark_eof();
+                            return;
+                        }
+                    };
+                    let mut g = self.mu.lock().unwrap();
+                    g.lines.push_back((line, frame));
+                    self.cv.notify_one();
+                }
+                Err(_) => break,
+            }
+        }
+        self.mark_eof();
+    }
+
+    /// Blocks until a line+frame is available or EOF is reached.
+    pub fn next_line(&self) -> Option<(String, Option<Vec<u8>>)> {
+        let mut g = self.mu.lock().unwrap();
+        loop {
+            if let Some(item) = g.lines.pop_front() {
+                return Some(item);
+            }
+            if g.eof {
+                return None;
+            }
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+
+    /// Blocks until a line+frame is available, EOF is reached, or `timeout` elapses.
+    pub fn next_line_timed(&self, timeout: Duration) -> WaitLine {
+        let mut g = self.mu.lock().unwrap();
+        if let Some(item) = g.lines.pop_front() {
+            return WaitLine::Line(item);
+        }
+        if g.eof {
+            return WaitLine::Eof;
+        }
+        let (mut g, _status) = self.cv.wait_timeout(g, timeout).unwrap();
+        if let Some(item) = g.lines.pop_front() {
+            WaitLine::Line(item)
+        } else if g.eof {
+            WaitLine::Eof
+        } else {
+            WaitLine::Timeout
+        }
+    }
+
+    /// Non-blocking pop for active multi-slot decode loops.
+    pub fn try_next_line(&self) -> Option<(String, Option<Vec<u8>>)> {
+        self.mu.lock().unwrap().lines.pop_front()
+    }
+
+    /// Returns the number of queued lines currently buffered.
+    pub fn len(&self) -> usize {
+        self.mu.lock().unwrap().lines.len()
+    }
+
+    /// Returns `true` if no lines are buffered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::Instant;
+
+    #[test]
+    fn stop_intercepted_and_raw_frame_preserved_verbatim() {
+        let q = InputQueue::new();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"GENI 4 img_keys=k1 img_bytes=5 @raw 1,2\n");
+        payload.extend_from_slice(b"STOP\n"); // inside binary frame: must stay data!
+        payload.extend_from_slice(b"STOP\r\n"); // real STOP line
+        payload.extend_from_slice(b"GEN 2 3,4\n");
+
+        q.pump_reader(&mut Cursor::new(payload));
+
+        assert!(q.is_stopped());
+        let (l1, f1) = q.next_line().expect("first line");
+        assert_eq!(l1, "GENI 4 img_keys=k1 img_bytes=5 @raw 1,2");
+        assert_eq!(f1.as_deref(), Some(b"STOP\n".as_slice()));
+
+        let (l2, f2) = q.next_line().expect("second line");
+        assert_eq!(l2, "GEN 2 3,4");
+        assert!(f2.is_none());
+        assert_eq!(q.next_line(), None);
+        assert_eq!(q.next_line_timed(Duration::from_millis(5)), WaitLine::Eof);
+    }
+
+    #[test]
+    fn next_line_timed_returns_timeout_when_empty() {
+        let q = InputQueue::new();
+        assert_eq!(q.try_next_line(), None);
+        assert_eq!(
+            q.next_line_timed(Duration::from_millis(10)),
+            WaitLine::Timeout
+        );
+    }
+
+    #[test]
+    fn bench_input_queue_throughput() {
+        let q = InputQueue::new();
+        let n = 10_000usize;
+        let t0 = Instant::now();
+        for i in 0..n {
+            q.push_line(format!("GEN 8 {i},2,3"), None);
+            let item = q.try_next_line();
+            assert!(item.is_some());
+        }
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "microbench InputQueue push+try_pop: {n} ops in {:.2} ms ({:.0} ops/s)",
+            elapsed.as_secs_f64() * 1000.0,
+            n as f64 / elapsed.as_secs_f64().max(1e-9)
+        );
+    }
+}

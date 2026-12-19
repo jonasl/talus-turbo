@@ -3,12 +3,11 @@
 
 #![allow(non_upper_case_globals)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use talus_core_api::{CoreError, Result};
@@ -711,29 +710,7 @@ impl SpecCost {
     }
 }
 
-struct InputQueue {
-    mu: Mutex<(VecDeque<String>, bool)>,
-    cv: Condvar,
-    stop: AtomicBool,
-}
-
-impl InputQueue {
-    fn new() -> Self {
-        Self {
-            mu: Mutex::new((VecDeque::new(), false)),
-            cv: Condvar::new(),
-            stop: AtomicBool::new(false),
-        }
-    }
-
-    fn next_line(&self) -> Option<String> {
-        let mut guard = self.mu.lock().unwrap();
-        while guard.0.is_empty() && !guard.1 {
-            guard = self.cv.wait(guard).unwrap();
-        }
-        guard.0.pop_front()
-    }
-}
+use talus_sched::InputQueue;
 
 #[inline]
 fn emit(line: &str) {
@@ -906,32 +883,7 @@ pub fn serve_main(
     emit(&format!("READY {ctx} stop"));
 
     let input = Arc::new(InputQueue::new());
-    {
-        let input_bg = Arc::clone(&input);
-        std::thread::spawn(move || {
-            let stdin = io::stdin();
-            for line_res in stdin.lock().lines() {
-                match line_res {
-                    Ok(mut line) => {
-                        if line.ends_with('\r') {
-                            line.pop();
-                        }
-                        if line == "STOP" {
-                            input_bg.stop.store(true, Ordering::SeqCst);
-                            continue;
-                        }
-                        let mut guard = input_bg.mu.lock().unwrap();
-                        guard.0.push_back(line);
-                        input_bg.cv.notify_one();
-                    }
-                    Err(_) => break,
-                }
-            }
-            let mut guard = input_bg.mu.lock().unwrap();
-            guard.1 = true;
-            input_bg.cv.notify_one();
-        });
-    }
+    input.attach_stdin();
 
     let mut cached: Vec<i32> = Vec::new();
     let mut logits = vec![0.0_f32; v_len];
@@ -942,7 +894,7 @@ pub fn serve_main(
             .unwrap_or(42),
     );
 
-    while let Some(line) = input.next_line() {
+    while let Some((line, _frame)) = input.next_line() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1203,7 +1155,7 @@ pub fn serve_main(
         if sp.seed >= 0 {
             rng.seed(sp.seed as u64);
         }
-        input.stop.store(false, Ordering::SeqCst);
+        input.clear_stop();
 
         // Reuse longest common prefix with cached tokens (at least 1 token must be prefilled)
         let tp = Instant::now();
@@ -1541,7 +1493,7 @@ pub fn serve_main(
                     finish = "stop";
                     break;
                 }
-                if input.stop.load(Ordering::SeqCst) {
+                if input.is_stopped() {
                     finish = "cancel";
                     break;
                 }
@@ -1600,7 +1552,7 @@ pub fn serve_main(
                     ended = true;
                     break;
                 }
-                if input.stop.load(Ordering::SeqCst) {
+                if input.is_stopped() {
                     finish = "cancel";
                     ended = true;
                     break;

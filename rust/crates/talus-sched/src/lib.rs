@@ -10,6 +10,16 @@ use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub mod framing;
+pub mod input_queue;
+pub mod telemetry;
+
+pub use framing::{
+    frame_len, parse_img_bytes, parse_img_px, read_frame, PixelSpec, MAX_FRAME_BYTES,
+};
+pub use input_queue::{InputQueue, WaitLine};
+pub use telemetry::{format_pool_slots, write_mem_line, write_pool_line};
+
 pub const CRATE_NAME: &str = "talus-sched";
 
 /// Qwen3.5 EOS token IDs (`<|endoftext|> = 248044`, `<|im_end|> = 248046`).
@@ -157,6 +167,12 @@ impl CancelToken {
     /// Returns a clone of the underlying `Arc<AtomicBool>`.
     pub fn as_arc(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.inner)
+    }
+
+    /// Borrows the underlying `AtomicBool` directly for zero-churn integration.
+    #[inline]
+    pub fn as_atomic(&self) -> &AtomicBool {
+        &self.inner
     }
 
     /// Signals cancellation (`store(true)`).

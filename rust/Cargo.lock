@@ -780,6 +780,7 @@ dependencies = [
  "talus-kernels",
  "talus-kernels-sys",
  "talus-mem",
+ "talus-sched",
  "talus-spec",
  "talus-state",
  "talus-text",
@@ -793,17 +794,7 @@ version = "0.1.9"
 name = "talus-sched"
 version = "0.1.9"
 dependencies = [
- "hip-sys",
- "talus-core-api",
- "talus-gguf",
- "talus-hip",
- "talus-kernels",
- "talus-kernels-sys",
- "talus-mem",
- "talus-model",
  "talus-spec",
- "talus-state",
- "talus-text",
 ]
 
 [[package]]

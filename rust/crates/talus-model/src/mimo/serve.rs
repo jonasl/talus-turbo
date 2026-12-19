@@ -11,11 +11,9 @@
 //!   `TOK <id>` ... `DONE <prefill_ms> <decode_ms> <n_drafted> <n_accepted>`
 //! - `QUIT` -> exit `0`
 
-use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use talus_core_api::{CoreError, Result};
@@ -190,29 +188,7 @@ pub fn serve_loop<R: BufRead, W: Write>(
     Ok(())
 }
 
-struct InputQueue {
-    mu: Mutex<(VecDeque<String>, bool)>,
-    cv: Condvar,
-    stop: AtomicBool,
-}
-
-impl InputQueue {
-    fn new() -> Self {
-        Self {
-            mu: Mutex::new((VecDeque::new(), false)),
-            cv: Condvar::new(),
-            stop: AtomicBool::new(false),
-        }
-    }
-
-    fn next_line(&self) -> Option<String> {
-        let mut guard = self.mu.lock().unwrap();
-        while guard.0.is_empty() && !guard.1 {
-            guard = self.cv.wait(guard).unwrap();
-        }
-        guard.0.pop_front()
-    }
-}
+use talus_sched::InputQueue;
 
 /// the exact-resend logits reuse switch (default on; `0` / `false` / `off` turns it off).
 pub fn resend_logits_on(v: Option<&str>) -> bool {
@@ -246,32 +222,7 @@ pub fn serve_main(engine: &mut MimoEngine) -> Result<()> {
     emit(&format!("READY {ctx} stop"));
 
     let input = Arc::new(InputQueue::new());
-    {
-        let input_bg = Arc::clone(&input);
-        std::thread::spawn(move || {
-            let stdin = io::stdin();
-            for line_res in stdin.lock().lines() {
-                match line_res {
-                    Ok(mut line) => {
-                        if line.ends_with('\r') {
-                            line.pop();
-                        }
-                        if line == "STOP" {
-                            input_bg.stop.store(true, Ordering::SeqCst);
-                            continue;
-                        }
-                        let mut guard = input_bg.mu.lock().unwrap();
-                        guard.0.push_back(line);
-                        input_bg.cv.notify_one();
-                    }
-                    Err(_) => break,
-                }
-            }
-            let mut guard = input_bg.mu.lock().unwrap();
-            guard.1 = true;
-            input_bg.cv.notify_one();
-        });
-    }
+    input.attach_stdin();
 
     // TALUS_MIMO_RESEND_LOGITS=0 restores the n-1 re-read on an exact resend (warm != cold)
     let resend_reuse = resend_logits_on(std::env::var("TALUS_MIMO_RESEND_LOGITS").ok().as_deref());
@@ -283,7 +234,7 @@ pub fn serve_main(engine: &mut MimoEngine) -> Result<()> {
             .unwrap_or(42),
     );
 
-    while let Some(line) = input.next_line() {
+    while let Some((line, _frame)) = input.next_line() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -451,7 +402,7 @@ pub fn serve_main(engine: &mut MimoEngine) -> Result<()> {
         if sp.seed >= 0 {
             rng.seed(sp.seed as u64);
         }
-        input.stop.store(false, Ordering::SeqCst);
+        input.clear_stop();
 
         let tp = Instant::now();
         let mut lcp = 0usize;
@@ -620,7 +571,7 @@ pub fn serve_main(engine: &mut MimoEngine) -> Result<()> {
                 finish = "stop";
                 break;
             }
-            if input.stop.load(Ordering::SeqCst) {
+            if input.is_stopped() {
                 finish = "cancel";
                 break;
             }
@@ -762,7 +713,7 @@ pub fn serve_main(engine: &mut MimoEngine) -> Result<()> {
                                 ended_in_drafts = true;
                                 break;
                             }
-                            if input.stop.load(Ordering::SeqCst) {
+                            if input.is_stopped() {
                                 finish = "cancel";
                                 ended_in_drafts = true;
                                 break;
@@ -840,7 +791,7 @@ pub fn serve_main(engine: &mut MimoEngine) -> Result<()> {
                                     ended_in_drafts = true;
                                     break;
                                 }
-                                if input.stop.load(Ordering::SeqCst) {
+                                if input.is_stopped() {
                                     finish = "cancel";
                                     ended_in_drafts = true;
                                     break;
