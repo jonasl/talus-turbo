@@ -1,0 +1,74 @@
+# Engine Unification Plan (Rust North Star)
+
+This document captures the plan for consolidating duplicated host/policy code across our three primary engines—**Qwen4 (`qwen4exp`, including Flash-Next)**, **NemoChonk (`nemochonk`)**, and **Gemma 4 (`gemma4`)** (and reusing shared pieces in `qwen35`, `laguna`, `mimo`, and `glm` where they fit)—while migrating remaining C++ host/policy paths to Rust and retiring duplicate C++ code.
+
+## North Star Architecture
+
+Every engine except `qwen4exp` already runs its host and policy layer in Rust and only calls C++/HIP kernels. `qwen4exp` is the outlier because its port from the Strata fork ancestor stopped midway and left an **inverted** ownership model (`src/program/generate.cpp` still owns process lifetime and `batch > 0` state, calling back into Rust `p1`–`p5` hooks).
+
+Target boundary:
+- **Rust owns all policy, state, and orchestration:** scheduler, batching, `BPREFILL` interleaving, KV pool allocation/chunking/eviction policy, conversation parking and session files, RAM admission and pressure shedding, speculative decoding/sampling/grammar, vision/NPU job orchestration, CLI, and `MEM`/`POOL`/error wire protocol.
+- **C++/HIP keeps only compute:** `src/kernels/**` (launch-only GPU kernels and minimal thin ABI shims for HIP/VMM/NPU/ViT device ops). No policy decisions, no schedulers, no LRU caches, no file formats, and no duplicate fallback branches.
+
+## Remaining C++ Host/Policy Inventory (`qwen4exp`)
+
+| C++ surface | Status | Rust counterpart |
+|---|---|---|
+| `src/core/conversation_{file,memory,snapshot,state}.cpp` | Duplicate policy: active for `qwen4exp` `batch > 0` and when `TALUS_FN_CONV_CPP=1` / `TALUS_FN_P5=0`. | `talus-state::{conv_cache,session_file,async_park}` + `qwen4exp/conv_state/` (currently only enabled when `info.batch <= 0`). |
+| `src/program/generate.cpp` | Inverted owner: still owns `batch > 0` (`bs[]`, `serve_batch_step`), `bg_park`, `OverlapWorker`, and C++ A/B fallback arms (`TALUS_FN_RUST=0`, `TALUS_FN_P1=0`..`P5=0`). | Partial in `qwen4exp/{engine,weights,prefill,decode,verify_mtp,conv_state}.rs`; `batch > 0` scheduler not ported yet. |
+| `src/core/kv_pool.cpp`, `src/core/kv_chunks.cpp`, `src/core/vmm.cpp` | C++-only paging and VMM pool bookkeeping. | `talus-mem::kv_pool` (`KvChunkMap`, `SessionPoolController`, Phase 3); HIP/VMM thin wrappers remain until `qwen4exp` `batch > 0` switches. |
+| `src/core/verify.cpp`, `src/core/mtp.cpp` | Duplicate fallback behind `TALUS_FN_P4=0` / `TALUS_P4_CPP=1` and non-standard configs. | `qwen4exp/verify_mtp.rs`. |
+| `src/core/expert_source.cpp`, `expert_cache.cpp`, `native_{dense,head}.cpp`, `weights.cpp` | Duplicate fallback behind `TALUS_FN_P1=0` and multi-GPU paths. | `qwen4exp/weights/*.rs`. |
+| `src/core/session.cpp`, `layer.cpp`, `layout.cpp`, `graph.cpp` | Device-state/layout glue tied to C++ `SessionState`. | Shrinks to launch-only descriptors once Rust owns `SessionState` and `KvPool`. |
+| `src/program/qwen4exp_{p1..p5,r1,r2,r2v}.cpp` | Transition bridges between Rust hooks and C++. | Retire once Rust calls launch-only kernel ABIs directly. |
+
+## Phased Plan
+
+### Phase 1 — Shared Rust Foundation & Low-Risk Cleanup
+1. **Dependency layering:** Remove unused `talus-model` dependency from `talus-sched/Cargo.toml` so `talus-model` can depend directly on `talus-sched` without cycles.
+2. **Protocol framing in `talus-sched::framing`:** Move `MAX_FRAME_BYTES`, `parse_img_px`, `parse_img_bytes`, `frame_len`, and `read_frame` out of `qwen4exp/vision.rs` into `talus-sched::framing`, re-exporting from `qwen4exp/vision.rs` for compatibility.
+3. **Unified `InputQueue` in `talus-sched::input_queue`:** Frame-aware, `STOP`-intercepting background stdin queue with `next_line`, `try_next_line`, `next_line_timed`, and `WaitLine`. Replace duplicated `struct InputQueue` definitions in `gemma4/serve.rs`, `nemochonk_serve.rs`, `mimo/serve.rs`, and `laguna/serve.rs`.
+4. **Unified memory probing & telemetry:** Extend `talus-mem::probe` with `ProcMemFigures` / `probe_mem_figures()` (VmRSS, RssFile, RssAnon, amdgpu DRM GTT, KFD APU VRAM). Add `talus-sched::telemetry` (`emit_mem_line`, `emit_pool_line`, `format_pool_slots`). Replace `nemochonk_serve.rs`'s duplicated `/proc` parser and unify `MEM`/`POOL` formatting in `nemochonk_serve.rs` and `gemma4/serve.rs`.
+5. **Consolidate `DevBuf` into `talus-hip::DevBuf`:** Replace duplicated `struct DevBuf` definitions in `gemma4/engine.rs`, `nemochonk/ffi.rs`, and `talus-state/src/q36_disk.rs`.
+
+### Phase 2 — Unified Rust Conversation Parking & Session Files (`talus-state`)
+1. **Shared conversation parking cache (`talus-state::conv_cache`):** LRU cache with byte budget, slot cap, `min_tokens`, pinning, `KvReuse` hook, `mem_dirty` tracking, `Shed` integration with `talus-mem::pressure`, and physical RAM-floor admission policy (`memory_admit` + eviction loop).
+2. **Shared session container format & wire contract (`talus-state::session_file`):** Versioned `STRSESS\x01`-compatible header/trailer framing with FNV-1a hashes, `O_DIRECT` + buffered fallback, atomic temp-file publish, `SessionError`, `SessionStatus`, and unified `SAVED` / `RESTORED` / `SERR <kind> <published> <msg>` protocol line formatters.
+3. **Shared async background parking worker (`talus-state::async_park`):** Condvar-driven worker thread so parking offloads host copy/staging without blocking the serving loop, with `flush` and graceful shutdown on drop.
+4. **Engine migration:**
+   - `nemochonk`: replace ad-hoc `Vec<ParkedConversation>`, `NCHK0001` format, and `ERR SAVE:`/`ERR RESTORE:` lines with `talus-state::conv_cache` + `talus-state::session_file` (adding RAM-floor admission and slot cap, and wiring `talus-mem::pressure::Shed`).
+   - `gemma4`: add real `talus-state::conv_cache` conversation parking and `SAVE`/`RESTORE` support (preserving resident-KV `stashed` continuation as a fast path, while parking evicted conversations so idle eviction no longer forces full reprefill).
+   - `qwen4exp/conv_state`: reuse shared `SessionError`, `SessionStatus`, wire formatting, and RAM-admission primitives from `talus-state` while preserving byte-for-byte `STRSESS\x01` compatibility.
+5. **C++ deletion gate (completed in Phase 4):** Delete `src/core/conversation_{file,memory,snapshot,state}.cpp`, `conversation_{checked,copy}.hpp`, `bg_park` in `generate.cpp`, and `TALUS_FN_CONV_CPP` / `TALUS_FN_P5=0` once `qwen4exp` `batch > 0` runs on `talus-state`.
+
+### Phase 3 — Unified Rust KV Pool Manager & Paging (`talus-mem::kv_pool`)
+1. **Pure-Rust `KvChunkMap`:** Exact port of `src/core/kv_chunks.cpp` (lowest-chunk-first free stack, trash chunk sentinel, `reserve` with atomic failure, `shrink`, `swap`, `steal`, `give_back`, retain/unmap hysteresis, and monotonic `version`).
+2. **Unified `SessionPoolController`:** Shared `per_session_kv_cap`, `kv_growth_cap` planning and warnings, lazy-session state machine (`lazy`, `mark_allocated`, `mark_freed`, `last_active`, `due_for_idle_evict`), and `PoolFigures` / `POOL` reporting.
+3. **Engine migration:** Wire `SessionPoolController` into `nemochonk/engine.rs` and `gemma4/engine.rs` (plus `nemochonk_serve.rs` and `gemma4/serve.rs` idle eviction sweeps).
+4. **C++ deletion gate (completed in Phase 4):** Once `qwen4exp` `batch > 0` binds directly to Rust `KvChunkMap` + thin `talus-hip` VMM ops, delete `src/core/kv_chunks.cpp` and `src/core/kv_pool.cpp`.
+
+### Phase 4 — Unified Rust Multi-Slot Scheduler & Retire `generate.cpp`
+1. Extract `BatchSlot`, `PendingPrefill`, `PrefillSchedMode` / `select_prefill_slot`, `BGEN`/`BPREFILL`/`BSTOP`/`BSHARE`/`BYIELD`/`BEVICT`, idle-eviction sweep, and grammar/logit-bias/logprobs hooks into `talus-sched` behind a `BatchedEngineBackend` trait.
+2. Move `nemochonk` serving module out of `talus-cli` into `talus-model::nemochonk::serve` and move both `nemochonk` and `gemma4` onto the shared loop (giving `gemma4` chunk-interleaved `BPREFILL`, `json_schema`, `logit_bias`, and `logprobs`).
+3. Port `qwen4exp` `batch > 0` onto `BatchedEngineBackend`, `talus-state`, and Rust `KvChunkMap`; flip call ownership so Rust calls launch-only C ABI kernels directly.
+4. Delete `src/core/conversation_*.cpp`, `src/core/kv_pool.cpp`, `src/core/kv_chunks.cpp`, and `bg_park`.
+
+### Phase 5 — Shared Vision, Spec/Sampling & C++ Fallback Deletion
+1. Extract `VisionWorker`, `VisionRowCache`, and `GENI`/`BGENI` token parsing into a shared module (`qwen4exp`, `nemochonk`, and future `gemma4` tower).
+2. Fold `nemochonk`'s `NemochonkSpecPolicy` and `gemma4`'s `ssamp` helpers into `talus-spec`, and move shared grammar/mask plumbing into `talus-model::grammar`.
+3. Align `talus-core-api` traits (`ModelAdapter`, `PrefixCache`, `DeviceDrafter`, `SpecController`) with the real serving contract.
+4. Gate and delete remaining C++ fallback flags (`TALUS_FN_P1=0`..`P4=0`, `TALUS_P4_CPP=1`, `TALUS_FN_RUST=0`, `TALUS_FN_R2=0`, `TALUS_FN_R2V=0`), `src/program/generate.cpp`, and `qwen4exp_p*.cpp` bridges.
+
+## Verification Strategy (Phases 1–3)
+
+Because model test instances cannot be co-hosted in available memory on this box, Phases 1–3 are verified via:
+- CPU unit tests covering framing, `InputQueue` (`STOP` interception, binary frames, timeouts, EOF), `DevBuf` empty/RAII invariants, `ProcMemFigures` parsing, `ConversationCache` (LRU, byte/slot caps, pinning, RAM-floor admission, shedding), `session_file` (round-trip, corruption/hash detection, atomic publish, format strings), `AsyncParkWorker` (ordering, flush, error propagation, drop), `KvChunkMap` (full contract parity with `kv_chunks.cpp`), and `SessionPoolController` (cap math, lazy lifecycle, idle eviction).
+- Targeted CPU micro-benchmarks (implemented as ignored/explicit or timed tests in `talus-state`, `talus-mem`, and `talus-sched`) measuring `KvChunkMap` reserve/shrink/swap/steal/give_back latency, `ConversationCache` LRU churn, `session_file` checksum + write/read throughput, and `InputQueue` push/pop throughput.
+- Workspace gates: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check licenses`, and `python3 tools/check_claims.py check`.
+
+## Deprecation Gates (Before Deleting Any C++ Path in Phases 4–5)
+
+1. Bitwise/numerical parity between C++ and Rust paths on deterministic greedy decode, multi-turn resume, `SAVE`/`RESTORE` cross-compatibility, and `batch > 1` interleaved prefill/decode.
+2. Throughput and latency parity on `gfx1151` (prefill, decode, TTFT, async park stall time).
+3. Memory-safety parity under `MemAvailable` pressure (`insufficient_memory`, `Shed`, `kv_idle_evict`).
+4. Explicit deprecation cycle for any externally referenced `TALUS_FN_*=0` flag, then remove flag and dead C++ together.
