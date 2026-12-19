@@ -12,6 +12,7 @@
 pub mod engine;
 pub mod ffi;
 pub mod mtp;
+pub mod serve;
 pub mod vision;
 pub mod weights;
 
