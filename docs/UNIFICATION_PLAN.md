@@ -50,17 +50,17 @@ Target boundary:
 ### Phase 4 — Unified Rust Multi-Slot Scheduler & Retire `generate.cpp`
 1. **Completed:** Extracted `PrefillSchedMode`, `PrefillCand`, `prefill_sched_from_env`, `select_prefill_slot` (Fair/SJF/RR, fast-track, aging, KV-growth guard), `SlotCommand` / `parse_slot_command`, and `BatchedEngineBackend` into `talus-sched::batch`.
 2. **Completed:** Migrated `nemochonk_serve.rs`, `gemma4/serve.rs`, and `qwen4exp/engine.rs` (`batch > 0` command dispatch) onto `talus_sched::parse_slot_command`; migrated `nemochonk_serve.rs` off its private copy of `select_prefill_slot`; moved `grammar.rs` into `talus-model::grammar` (re-exported in `talus-cli/src/grammar.rs`); wired `SessionPoolController` idle-eviction tracking (including active-loop per-session sweeps while sibling slots remain active) into `nemochonk_serve.rs` and `gemma4/serve.rs`.
-3. **Completed benchmark gate (pre-C++-deletion):** All three unified engines beat their pre-unification baselines (`unify_qwen4` 20/33 rows, `unify_nemochonk` 27/33 rows, `unify_gemma4` 28/33 rows).
-4. **Remaining (gated on `qwen4exp` `batch > 0` GPU parity run):**
-   - Port `qwen4exp` `batch > 0` callbacks (`tk_qwen4exp_serve_batch_active`, `tk_qwen4exp_serve_batch_step`, `tk_qwen4exp_serve_batch_stop`, `tk_qwen4exp_serve_slot_prefill_*`, and `bg_park` in `src/program/generate.cpp:23020-23140`) onto `BatchedEngineBackend`, `talus-state`, and `talus-mem::kv_pool::KvChunkMap`.
-   - Move `nemochonk_serve.rs` into `talus-model::nemochonk::serve` once both engines run inside the unified `BatchedEngineBackend` driver loop.
+3. **Completed:** Moved `nemochonk_serve.rs` into `talus-model::nemochonk::serve` (thin shim left in `talus-cli/src/nemochonk_serve.rs`, matching `gemma4`, `mimo`, and `laguna`).
+4. **Completed benchmark gate (pre-C++-deletion):** All three unified engines beat their pre-unification baselines (`unify_qwen4` 20/33 rows, `unify_nemochonk` 27/33 rows, `unify_gemma4` 28/33 rows).
+5. **Remaining (gated on rebuilding `libtalus_kernels_q4lite.so` + `qwen4exp` `batch > 0` GPU parity run):**
+   - Port `qwen4exp` `batch > 0` callbacks (`tk_qwen4exp_serve_batch_active`, `tk_qwen4exp_serve_batch_step`, `tk_qwen4exp_serve_batch_stop`, `tk_qwen4exp_serve_slot_prefill_*`, and `bg_park` in `src/program/generate.cpp:15043-15300`, `23020-23144`) onto `BatchedEngineBackend`, `talus-state`, and `talus-mem::kv_pool::KvChunkMap`.
    - Delete `src/core/conversation_*.cpp`, `src/core/kv_pool.cpp`, `src/core/kv_chunks.cpp`, and `bg_park`.
 
 ### Phase 5 — Shared Vision, Spec/Sampling & C++ Fallback Deletion
-1. **Partially completed:** Shared `GENI`/`BGENI`/`BPREFILL` token stripping, `parse_img_key_list`, and `@raw` frame slicing moved to `talus-sched::framing` (adopted by `nemochonk_serve.rs`). Remaining: unify `VisionWorker`/`VisionRowCache` once `MappedRows` and `NemochonkVision` share a backend trait.
-2. **Partially completed:** Extracted online-calibrated `HybridSpecPolicy` (MTP + lookup bypass + chaining) into `talus-spec::spec_policy` (adopted by `nemochonk_serve.rs`) and shared grammar/mask plumbing in `talus-model::grammar`. Remaining: evaluate folding `gemma4/serve.rs`'s `ssamp_dist`/`ssamp_decide` wrapper into `talus-spec::ssamp`.
-3. Align `talus-core-api` traits (`ModelAdapter`, `PrefixCache`, `DeviceDrafter`, `SpecController`) with the real serving contract.
-4. Gate and delete remaining C++ fallback flags (`TALUS_FN_P1=0`..`P4=0`, `TALUS_P4_CPP=1`, `TALUS_FN_RUST=0`, `TALUS_FN_R2=0`, `TALUS_FN_R2V=0`), `src/program/generate.cpp`, and `qwen4exp_p*.cpp` bridges.
+1. **Partially completed:** Shared `GENI`/`BGENI`/`BPREFILL` token stripping, `parse_img_key_list`, and `@raw` frame slicing moved to `talus-sched::framing` (adopted by `nemochonk::serve`). Remaining: unify `VisionWorker`/`VisionRowCache` once `MappedRows` and `NemochonkVision` share a backend trait.
+2. **Completed:** Extracted online-calibrated `HybridSpecPolicy` (MTP + lookup bypass + chaining) into `talus-spec::spec_policy` (adopted by `nemochonk::serve`), moved shared sparse-dist speculative round helpers (`softcap_inplace`, `sparse_dist_from_logits`, `decide_spec_round_timed`) into `talus-spec::ssamp` (delegated from `gemma4::serve`), and shared grammar/mask plumbing in `talus-model::grammar`.
+3. **Completed (`LayerKind::Gdp`):** Added `LayerKind::Gdp` (Gated Delta Product) to `talus-core-api` and updated `is_recurrent` / docstrings; trait signatures preserved at `CONTRACT_VERSION = 0`.
+4. **Remaining (gated on `qwen4exp` `batch > 0` port + rebuilt `.so`):** Gate and delete remaining C++ fallback flags (`TALUS_FN_P1=0`..`P4=0`, `TALUS_P4_CPP=1`, `TALUS_FN_RUST=0`, `TALUS_FN_R2=0`, `TALUS_FN_R2V=0`), `src/program/generate.cpp`, and `qwen4exp_p*.cpp` bridges.
 
 ## Gemma4 Merge-Readiness Findings (`~/Documents/GEMMA_MERGE_CHONK.md`)
 
