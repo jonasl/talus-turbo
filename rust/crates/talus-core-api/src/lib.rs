@@ -277,20 +277,22 @@ impl QuantType {
     }
 }
 
-/// Token-mixer kind for a single transformer block (`strata::core::LayerKind` + GLM extensions).
+/// Token-mixer kind for a single transformer block (`strata::core::LayerKind` + GLM/NemoChonk extensions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LayerKind {
     /// Gated DeltaNet linear attention (recurrent state, no KV cache).
     Gdn,
+    /// Gated Delta Product linear recurrence (`nemochonk`).
+    Gdp,
     /// Key-driven / Kimi Delta Attention linear recurrence (GLM-5.3-Flash).
     Kda,
     /// Query-Sparse Attention with pooled indexer selection (`qwen4exp`).
     Qsa,
-    /// Dynamic Sparse Attention with MLA + lightning indexer (`glm5`).
+    /// Dynamic Sparse Attention with MLA + lightning indexer (`glm5`, `nemochonk`).
     Dsa,
-    /// Full causal GQA attention over the entire context (`qwen35`, `laguna`, `mimo2`).
+    /// Full causal GQA attention over the entire context (`qwen35`, `laguna`, `mimo2`, `gemma4`).
     Attn,
-    /// Sliding-window causal GQA attention over the last `sliding_window` tokens (`laguna`, `mimo2`).
+    /// Sliding-window causal GQA attention over the last `sliding_window` tokens (`laguna`, `mimo2`, `gemma4`).
     AttnSwa,
 }
 
@@ -299,6 +301,7 @@ impl LayerKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Gdn => "gdn",
+            Self::Gdp => "gdp",
             Self::Kda => "kda",
             Self::Qsa => "qsa",
             Self::Dsa => "dsa",
@@ -307,9 +310,9 @@ impl LayerKind {
         }
     }
 
-    /// True if this layer maintains recurrent state (`Gdn` or `Kda`).
+    /// True if this layer maintains recurrent state (`Gdn`, `Gdp`, or `Kda`).
     pub const fn is_recurrent(self) -> bool {
-        matches!(self, Self::Gdn | Self::Kda)
+        matches!(self, Self::Gdn | Self::Gdp | Self::Kda)
     }
 
     /// True if this layer maintains a KV cache (`Qsa`, `Dsa`, `Attn`, or `AttnSwa`).

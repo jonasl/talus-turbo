@@ -16,8 +16,8 @@ use talus_core_api::Result;
 use talus_sched::{write_mem_line, write_pool_line, InputQueue, WaitLine};
 use talus_spec::adraft::DraftLen;
 use talus_spec::pause::AdaptivePausePolicy;
-use talus_spec::sampling::{greedy_argmax, make_dist, sample_from_logits, Mt19937_64, SampCfg};
-use talus_spec::ssamp::{self, SparseDist, Verdict};
+use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
+use talus_spec::ssamp::{self, SparseDist};
 
 use crate::gemma4::engine::{Gemma4Engine, Gemma4Options};
 use crate::gemma4::weights::{TOK_CHANNEL_CLOSE, TOK_CHANNEL_OPEN, TOK_THOUGHT};
@@ -90,44 +90,18 @@ fn cont_enabled() -> bool {
 }
 
 /// The sampling distribution over one logits row under the request's full
-/// transforms — the exact code path [`sample_from_logits`] uses (penalties →
-/// top-k → temperature → min-p → top-p), as a sparse dist for
-/// [`ssamp::judge`].  A degenerate collapse becomes the point mass at the
-/// argmax, which is ssamp's exact rule for deterministic drafts.
+/// transforms — delegated to [`ssamp::sparse_dist_from_logits`].
 pub fn ssamp_dist(
     logits: &[f32],
     cfg: &SampCfg,
     recent: &[i32],
     scratch: &mut [f32],
 ) -> SparseDist {
-    let n = logits.len().min(scratch.len());
-    debug_assert!(!scratch.is_empty());
-    make_dist(&logits[..n], n as i32, cfg, recent, &mut scratch[..n]);
-    let mut ids = Vec::new();
-    let mut p = Vec::new();
-    for (i, &v) in scratch[..n].iter().enumerate() {
-        if v > 0.0 {
-            ids.push(i as i32);
-            p.push(v as f64);
-        }
-    }
-    if ids.is_empty() {
-        return SparseDist::one_hot(greedy_argmax(&logits[..n]));
-    }
-    let mut d = SparseDist::from_weights(ids.into_iter().zip(p));
-    d.normalize();
-    d
+    ssamp::sparse_dist_from_logits(logits, cfg, recent, scratch)
 }
 
-/// One exact speculative sampling round's decision — pure, so the statistical
-/// tests drive it without an engine.  `rows` holds the verify window's target
-/// logits (`[d+1 × v_len]`, raw head output); each row is softcapped in place
-/// (with `cap`) just before its distribution is built — the judge stops at the
-/// first rejection, so most rows never pay the cap pass.  `drafts[i]` was drawn
-/// from `qs[i]`; `base_recent` is the penalty history including the round's seed
-/// token.  Returns `(accepted, token)`: the leading drafts that survived the
-/// judge, and the next position's token — the residual draw on a rejection, or
-/// a fresh sample from the final row when every draft was kept.
+/// One exact speculative sampling round's decision — delegated to
+/// [`ssamp::decide_spec_round_timed`].
 pub fn ssamp_decide(
     rows: &mut [f32],
     v_len: usize,
@@ -139,7 +113,7 @@ pub fn ssamp_decide(
     scratch: &mut [f32],
     rng: &mut Mt19937_64,
 ) -> (usize, i32) {
-    let r = ssamp_decide_timed(
+    let r = ssamp::decide_spec_round_timed(
         rows,
         v_len,
         cap,
@@ -154,9 +128,7 @@ pub fn ssamp_decide(
     (r.0, r.1)
 }
 
-/// [`ssamp_decide`] with optional wall-ms accounting of the two per-row host
-/// phases: `cap` (the softcap tanh pass over the full vocab row) and `dist`
-/// (`ssamp_dist`'s make_dist + sparse conversion).  Measured only when
+/// [`ssamp_decide`] with optional wall-ms accounting when
 /// `TALUS_GEMMA4_SPEC_TIME` is set; output is identical either way.
 pub fn ssamp_decide_timed(
     rows: &mut [f32],
@@ -170,49 +142,25 @@ pub fn ssamp_decide_timed(
     rng: &mut Mt19937_64,
     timed: bool,
 ) -> (usize, i32, f64, f64) {
-    let d = drafts.len();
-    debug_assert_eq!(qs.len(), d);
-    debug_assert!(rows.len() >= (d + 1) * v_len && scratch.len() >= v_len);
     let timed = timed && std::env::var_os("TALUS_GEMMA4_SPEC_TIME").is_some();
-    let mut ms_cap = 0f64;
-    let mut ms_dist = 0f64;
-    let mut recent = base_recent.to_vec();
-    let mut acc = 0usize;
-    for i in 0..d {
-        let row = &mut rows[i * v_len..(i + 1) * v_len];
-        let t0 = std::time::Instant::now();
-        serve_softcap(row, cap);
-        if timed {
-            ms_cap += t0.elapsed().as_secs_f64() * 1e3;
-        }
-        let t1 = std::time::Instant::now();
-        let p = ssamp_dist(row, cfg, &recent, scratch);
-        if timed {
-            ms_dist += t1.elapsed().as_secs_f64() * 1e3;
-        }
-        match ssamp::judge(&p, &qs[i], drafts[i], rng) {
-            Verdict::Accept => {
-                acc += 1;
-                recent.push(drafts[i]);
-            }
-            Verdict::Reject(y) => return (acc, y, ms_cap, ms_dist),
-        }
-    }
-    let row = &mut rows[d * v_len..(d + 1) * v_len];
-    serve_softcap(row, cap);
-    let bonus = sample_from_logits(row, cfg, &recent, rng);
-    (acc, bonus, ms_cap, ms_dist)
+    ssamp::decide_spec_round_timed(
+        rows,
+        v_len,
+        cap,
+        drafts,
+        qs,
+        cfg,
+        base_recent,
+        scratch,
+        rng,
+        timed,
+    )
 }
 
 /// Final softcap: `cap·tanh(x/cap)`; no-op when the checkpoint carries none
 /// (monotone, so greedy sampling is unaffected — temperature sampling is not).
 pub fn serve_softcap(logits: &mut [f32], cap: f32) {
-    if cap > 0.0 {
-        let inv = 1.0 / cap;
-        for v in logits.iter_mut() {
-            *v = cap * (*v * inv).tanh();
-        }
-    }
+    ssamp::softcap_inplace(logits, cap);
 }
 
 /// Serves the stdio protocol until `QUIT` or stdin EOF.

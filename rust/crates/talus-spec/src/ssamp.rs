@@ -345,6 +345,94 @@ pub fn chi2_tv(counts: &[u64], expected_p: &[f64]) -> (f64, usize, f64) {
     (chi2, cells.saturating_sub(1), 0.5 * tv)
 }
 
+/// Applies tanh logit softcapping (`cap * tanh(x / cap)`) in place; no-op when `cap <= 0.0`.
+#[inline]
+pub fn softcap_inplace(logits: &mut [f32], cap: f32) {
+    if cap > 0.0 {
+        let inv = 1.0 / cap;
+        for v in logits.iter_mut() {
+            *v = cap * (*v * inv).tanh();
+        }
+    }
+}
+
+/// Builds a normalized [`SparseDist`] over one logits row using the full transform pipeline
+/// (`penalties -> top-k -> temperature -> min-p -> top-p`). Collapses degenerate empty mass to
+/// the argmax point mass so [`judge`] stays exact.
+pub fn sparse_dist_from_logits(
+    logits: &[f32],
+    cfg: &crate::sampling::SampCfg,
+    recent: &[i32],
+    scratch: &mut [f32],
+) -> SparseDist {
+    let n = logits.len().min(scratch.len());
+    debug_assert!(!scratch.is_empty());
+    crate::sampling::make_dist(&logits[..n], n as i32, cfg, recent, &mut scratch[..n]);
+    let mut ids = Vec::new();
+    let mut p = Vec::new();
+    for (i, &v) in scratch[..n].iter().enumerate() {
+        if v > 0.0 {
+            ids.push(i as i32);
+            p.push(v as f64);
+        }
+    }
+    if ids.is_empty() {
+        return SparseDist::one_hot(crate::sampling::greedy_argmax(&logits[..n]));
+    }
+    let mut d = SparseDist::from_weights(ids.into_iter().zip(p));
+    d.normalize();
+    d
+}
+
+/// Judges one exact speculative sampling verify window (`[d + 1, v_len]`) with optional in-place
+/// softcap and per-phase host wall-time accounting (`ms_cap`, `ms_dist`).
+///
+/// Returns `(accepted, next_token, ms_cap, ms_dist)`.
+pub fn decide_spec_round_timed(
+    rows: &mut [f32],
+    v_len: usize,
+    cap: f32,
+    drafts: &[i32],
+    qs: &[SparseDist],
+    cfg: &crate::sampling::SampCfg,
+    base_recent: &[i32],
+    scratch: &mut [f32],
+    rng: &mut crate::sampling::Mt19937_64,
+    timed: bool,
+) -> (usize, i32, f64, f64) {
+    let d = drafts.len();
+    debug_assert_eq!(qs.len(), d);
+    debug_assert!(rows.len() >= (d + 1) * v_len && scratch.len() >= v_len);
+    let mut ms_cap = 0f64;
+    let mut ms_dist = 0f64;
+    let mut recent = base_recent.to_vec();
+    let mut acc = 0usize;
+    for i in 0..d {
+        let row = &mut rows[i * v_len..(i + 1) * v_len];
+        let t0 = timed.then(std::time::Instant::now);
+        softcap_inplace(row, cap);
+        if let Some(t) = t0 {
+            ms_cap += t.elapsed().as_secs_f64() * 1e3;
+        }
+        let t1 = timed.then(std::time::Instant::now);
+        let p = sparse_dist_from_logits(row, cfg, &recent, scratch);
+        if let Some(t) = t1 {
+            ms_dist += t.elapsed().as_secs_f64() * 1e3;
+        }
+        match judge(&p, &qs[i], drafts[i], rng) {
+            Verdict::Accept => {
+                acc += 1;
+                recent.push(drafts[i]);
+            }
+            Verdict::Reject(y) => return (acc, y, ms_cap, ms_dist),
+        }
+    }
+    let row = &mut rows[d * v_len..(d + 1) * v_len];
+    softcap_inplace(row, cap);
+    let bonus = crate::sampling::sample_from_logits(row, cfg, &recent, rng);
+    (acc, bonus, ms_cap, ms_dist)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
