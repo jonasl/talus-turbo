@@ -1,4 +1,5 @@
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/conversation_memory_hooks.h"
 
 #include <algorithm>
 #include <atomic>
@@ -18,6 +19,11 @@
 #endif
 #include <windows.h>
 #endif
+
+namespace {
+std::atomic<const tk_conv_memory_hooks_t*> g_mem_hooks{nullptr};
+tk_conv_memory_hooks_t g_mem_hooks_copy{};
+}  // namespace
 
 namespace strata::core {
 
@@ -278,6 +284,22 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
 }
 
 std::optional<HostMemoryReading> sample_host_memory() {
+    if (const auto* h = g_mem_hooks.load(std::memory_order_acquire)) {
+        tk_host_mem_reading_t raw{};
+        if (h->sample_host_memory(memory_limit_bytes(), &raw) != 0) {
+            HostMemoryReading r{};
+            r.available = raw.available;
+            r.source = raw.source == 1 ? MemorySource::cgroup
+                     : raw.source == 2 ? MemorySource::flag
+                                       : MemorySource::meminfo;
+            r.limit = raw.limit;
+            r.current = raw.current;
+            r.credit = raw.credit;
+            r.mem_available = raw.mem_available;
+            return r;
+        }
+        return {};
+    }
 #if defined(_WIN32)
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof status;
@@ -298,3 +320,12 @@ std::optional<uint64_t> available_host_bytes() {
 }
 
 } // namespace strata::core
+
+extern "C" void tk_conv_memory_register_hooks(const tk_conv_memory_hooks_t* hooks) {
+    if (hooks != nullptr && hooks->sample_host_memory != nullptr) {
+        g_mem_hooks_copy = *hooks;
+        g_mem_hooks.store(&g_mem_hooks_copy, std::memory_order_release);
+    } else {
+        g_mem_hooks.store(nullptr, std::memory_order_release);
+    }
+}
