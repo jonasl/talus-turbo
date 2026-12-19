@@ -28,6 +28,7 @@ pub mod pause;
 pub mod prompt_lookup;
 pub mod sampling;
 pub mod service;
+pub mod spec_policy;
 pub mod ssamp;
 pub mod traits;
 
@@ -68,6 +69,7 @@ pub use service::{
     parse_logit_bias, CrossoverTable, DfCtx, DraftPick, DraftPolicy, DrafterPick, ModelSpecDecl,
     SpecEngineService, SuffixDrafter,
 };
+pub use spec_policy::HybridSpecPolicy;
 pub use traits::{
     Accept, DeviceDrafter, HostDrafter, RoundExecutor, RoundIo, RoundOutcome, RoundPlan,
     RoundStats, SpecController, SpecRoundOutcome,

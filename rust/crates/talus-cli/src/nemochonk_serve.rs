@@ -499,157 +499,8 @@ fn encode_vision_frame_rows(
 }
 
 /// Online-calibrated speculative draft policy tuned for NemoChonk's 512-expert verify curve
-/// (where zero-cost lookup bypass skips 3 sequential MoE MTP passes, and chaining after MTP pays
-/// only incremental verify row cost).
-#[derive(Debug, Clone)]
-struct NemochonkSpecPolicy {
-    mtp_tps: f64,
-    mtp_ms: f64,
-    mtp_toks: f64,
-    verify_ms: [f64; MAX_VERIFY_ROWS + 1],
-    ok: [f64; 4],
-    bad: [f64; 4],
-    cok: [f64; 4],
-    cbad: [f64; 4],
-}
-
-impl NemochonkSpecPolicy {
-    const PRIOR_Q: [f64; 4] = [0.76, 0.89, 0.95, 0.97];
-    const PRIOR_CQ: [f64; 4] = [0.65, 0.82, 0.92, 0.96];
-    const PRIOR_N: f64 = 4.0;
-    const DECAY: f64 = 0.97;
-
-    fn new() -> Self {
-        let mut verify_ms = [0.0f64; MAX_VERIFY_ROWS + 1];
-        for (w, slot) in verify_ms.iter_mut().enumerate().skip(1) {
-            // Empirical gfx1151 verify latency without MTP (~34 ms @ W=1, ~2.2 ms/extra row)
-            *slot = 34.0 + 2.2 * (w - 1) as f64;
-        }
-        Self {
-            mtp_tps: 2.3 / 60.0,
-            mtp_ms: 60.0,
-            mtp_toks: 2.3,
-            verify_ms,
-            ok: [0.0; 4],
-            bad: [0.0; 4],
-            cok: [0.0; 4],
-            cbad: [0.0; 4],
-        }
-    }
-
-    #[inline]
-    fn bucket(match_len: i32) -> usize {
-        if match_len < 6 {
-            0
-        } else if match_len < 12 {
-            1
-        } else if match_len < 24 {
-            2
-        } else {
-            3
-        }
-    }
-
-    #[inline]
-    fn lookup_q(&self, match_len: i32) -> f64 {
-        let b = Self::bucket(match_len);
-        (self.ok[b] + Self::PRIOR_N * Self::PRIOR_Q[b]) / (self.ok[b] + self.bad[b] + Self::PRIOR_N)
-    }
-
-    #[inline]
-    fn chain_q(&self, match_len: i32) -> f64 {
-        let b = Self::bucket(match_len);
-        (self.cok[b] + Self::PRIOR_N * Self::PRIOR_CQ[b])
-            / (self.cok[b] + self.cbad[b] + Self::PRIOR_N)
-    }
-
-    fn choose_suffix(&self, k_avail: usize, match_len: i32, sampled: bool) -> usize {
-        let min_m = if sampled { 8 } else { 4 };
-        if k_avail < 2 || match_len < min_m {
-            return 0;
-        }
-        let max_k = k_avail.min(MAX_VERIFY_ROWS - 1);
-        let q = self.lookup_q(match_len).clamp(0.0, 0.995);
-        let mut e = 1.0;
-        let mut qi = 1.0;
-        let mut best_tps = self.mtp_tps * 1.03;
-        let mut best_k = 0usize;
-        for k in 1..=max_k {
-            qi *= q;
-            e += qi;
-            if k >= 2 {
-                let tps = e / self.verify_ms[k + 1].max(1.0);
-                if tps > best_tps {
-                    best_tps = tps;
-                    best_k = k;
-                }
-            }
-        }
-        best_k
-    }
-
-    fn choose_chain(&self, w_mtp: usize, k_avail: usize, match_len: i32, sampled: bool) -> usize {
-        let min_m = if sampled { 6 } else { 4 };
-        let max_k = k_avail.min(MAX_VERIFY_ROWS.saturating_sub(w_mtp));
-        if max_k == 0 || match_len < min_m || w_mtp >= MAX_VERIFY_ROWS {
-            return 0;
-        }
-        let p_reach = if sampled { 0.45 } else { 0.72 };
-        let q = self.chain_q(match_len).clamp(0.0, 0.995);
-        let base_ms = self.mtp_ms.max(10.0);
-        let base_tps = self.mtp_toks / base_ms;
-        let mut best_tps = base_tps * 1.02;
-        let mut best_k = 0usize;
-        let mut gain = 0.0;
-        let mut qi = 1.0;
-        for k in 1..=max_k {
-            qi *= q;
-            gain += qi;
-            let extra_ms = (self.verify_ms[w_mtp + k] - self.verify_ms[w_mtp]).max(0.5);
-            let tps = (self.mtp_toks + p_reach * gain) / (base_ms + extra_ms);
-            if tps > best_tps {
-                best_tps = tps;
-                best_k = k;
-            }
-        }
-        best_k
-    }
-
-    fn observe_mtp(&mut self, accepted: usize, round_ms: f64) {
-        let toks = (accepted + 1) as f64;
-        let ms = round_ms.clamp(5.0, 2000.0);
-        self.mtp_toks = 0.92 * self.mtp_toks + 0.08 * toks;
-        self.mtp_ms = 0.92 * self.mtp_ms + 0.08 * ms;
-        self.mtp_tps = self.mtp_toks / self.mtp_ms.max(1.0);
-    }
-
-    fn observe_lookup(
-        &mut self,
-        w: usize,
-        proposed: usize,
-        accepted: usize,
-        match_len: i32,
-        round_ms: f64,
-    ) {
-        if (1..=MAX_VERIFY_ROWS).contains(&w) {
-            let ms = round_ms.clamp(5.0, 2000.0);
-            self.verify_ms[w] = 0.85 * self.verify_ms[w] + 0.15 * ms;
-        }
-        if match_len > 0 && proposed > 0 {
-            let b = Self::bucket(match_len);
-            self.ok[b] = Self::DECAY * self.ok[b] + accepted as f64;
-            self.bad[b] = Self::DECAY * self.bad[b] + if accepted < proposed { 1.0 } else { 0.0 };
-        }
-    }
-
-    fn observe_chain(&mut self, proposed: usize, accepted: usize, match_len: i32) {
-        if match_len > 0 && proposed > 0 {
-            let b = Self::bucket(match_len);
-            self.cok[b] = Self::DECAY * self.cok[b] + accepted as f64;
-            self.cbad[b] = Self::DECAY * self.cbad[b] + if accepted < proposed { 1.0 } else { 0.0 };
-        }
-    }
-}
+/// (shared implementation in `talus_spec::HybridSpecPolicy`).
+type NemochonkSpecPolicy = talus_spec::HybridSpecPolicy;
 
 /// Metadata tracking how a round's drafts were produced so observations update the right proposer.
 #[derive(Debug, Clone, Copy)]
@@ -1098,7 +949,7 @@ fn run_solo_gen(
             c.begin_request();
             c
         });
-        let mut policy = NemochonkSpecPolicy::new();
+        let mut policy = NemochonkSpecPolicy::nemochonk_default();
 
         // Emit the first (prefill-sampled) token; it becomes the seed for round 0.
         write_token_line(out, nx)?;
@@ -2148,7 +1999,8 @@ fn serve_batched(
                                                     hist,
                                                     suffix,
                                                     copy,
-                                                    policy: NemochonkSpecPolicy::new(),
+                                                    policy: NemochonkSpecPolicy::nemochonk_default(
+                                                    ),
                                                     last_tok: first_tok,
                                                     samp: pf.samp,
                                                     needs_logits: pf.needs_logits,
@@ -3278,7 +3130,7 @@ fn serve_batched(
                     hist,
                     suffix,
                     copy,
-                    policy: NemochonkSpecPolicy::new(),
+                    policy: NemochonkSpecPolicy::nemochonk_default(),
                     last_tok: first_tok,
                     samp,
                     needs_logits,
