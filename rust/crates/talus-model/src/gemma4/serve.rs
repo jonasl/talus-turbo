@@ -783,8 +783,10 @@ fn run_gen_leg(
         // against the target), so the next iteration consumes it instead
         // of sampling stale logits.
         let mut pending: Option<i32> = None;
-        let mut pool_n = engine.n_seen_total();
-        let mut pool_t = std::time::Instant::now();
+        let mut pool_timer = talus_sched::PoolReportTimer::seeded(
+            engine.n_seen_total(),
+            std::time::Duration::from_millis(200),
+        );
         while gen < max_new {
             if stop.swap(false, Ordering::SeqCst) {
                 finish = "cancel";
@@ -806,12 +808,9 @@ fn run_gen_leg(
             gen += 1;
             emit!(out, "T {next}");
             let n_now = engine.n_seen_total();
-            if engine.take_mem_dirty()
-                || (n_now != pool_n && pool_t.elapsed() >= std::time::Duration::from_millis(200))
-            {
+            if pool_timer.should_emit(engine.take_mem_dirty(), n_now) {
                 emit_mem_report(engine, out);
-                pool_n = n_now;
-                pool_t = std::time::Instant::now();
+                pool_timer.mark_emitted(n_now);
             }
             if gen >= max_new {
                 break;
@@ -943,12 +942,9 @@ fn run_gen_leg(
                 emit!(out, "T {}", drafts[i]);
             }
             let n_now = engine.n_seen_total();
-            if engine.take_mem_dirty()
-                || (n_now != pool_n && pool_t.elapsed() >= std::time::Duration::from_millis(200))
-            {
+            if pool_timer.should_emit(engine.take_mem_dirty(), n_now) {
                 emit_mem_report(engine, out);
-                pool_n = n_now;
-                pool_t = std::time::Instant::now();
+                pool_timer.mark_emitted(n_now);
             }
             let _t2 = std::time::Instant::now();
             engine.mtp_commit(acc)?;
@@ -1820,9 +1816,8 @@ pub fn serve_batched(
     let input = Arc::new(InputQueue::new());
     input.attach_stdin();
 
-    let mut pool_n = usize::MAX; // force a first gauge refresh
-    let mut pool_t = std::time::Instant::now() - std::time::Duration::from_secs(1);
-    let mut evict_t = std::time::Instant::now();
+    let mut pool_timer = talus_sched::PoolReportTimer::default_200ms();
+    let mut evict_timer = talus_sched::IdleEvictTimer::default_1s();
     let evict_idle = |engine: &mut Gemma4Engine,
                       out: &mut io::StdoutLock<'_>,
                       pool_ctl: &mut talus_mem::kv_pool::SessionPoolController,
@@ -1862,12 +1857,9 @@ pub fn serve_batched(
         // moved committed-token count refreshes the TUI's gauge ledger too —
         // throttled to 200 ms so decode doesn't load the wire per token.
         let n_now = engine.n_seen_total();
-        if engine.take_mem_dirty()
-            || (n_now != pool_n && pool_t.elapsed() >= std::time::Duration::from_millis(200))
-        {
+        if pool_timer.should_emit(engine.take_mem_dirty(), n_now) {
             emit_mem_report(engine, &mut out);
-            pool_n = n_now;
-            pool_t = std::time::Instant::now();
+            pool_timer.mark_emitted(n_now);
         }
         // One command per iteration when slots are decoding (fairness: every
         // active slot advances one step between commands); block only when
@@ -1940,9 +1932,7 @@ pub fn serve_batched(
                     for &s in &actives {
                         pool_ctl.touch(s);
                     }
-                    if evict_s > 0 && evict_t.elapsed() >= std::time::Duration::from_secs(1) {
-                        let now = std::time::Instant::now();
-                        evict_t = now;
+                    if let Some(now) = evict_timer.poll(evict_s > 0) {
                         evict_idle(
                             engine,
                             &mut out,
@@ -1964,7 +1954,7 @@ pub fn serve_batched(
                 WaitLine::Eof => return Ok(()), // stdin closed: the server is gone
                 WaitLine::Timeout => {
                     let now = std::time::Instant::now();
-                    evict_t = now;
+                    evict_timer.reset(now);
                     evict_idle(
                         engine,
                         &mut out,

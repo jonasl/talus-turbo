@@ -18,7 +18,7 @@ pub mod vision_worker;
 
 pub use batch::{
     parse_slot_command, prefill_sched_from_env, select_prefill_slot, BatchedEngineBackend,
-    PrefillCand, PrefillSchedMode, SlotCommand,
+    IdleEvictTimer, PoolReportTimer, PrefillCand, PrefillSchedMode, SlotCommand,
 };
 pub use framing::{
     frame_len, parse_img_bytes, parse_img_key_list, parse_img_px, read_frame,

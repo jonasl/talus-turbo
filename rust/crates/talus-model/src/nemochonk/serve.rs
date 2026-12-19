@@ -1475,9 +1475,8 @@ fn serve_batched(
         evict_s,
         &vec![eng.max_context(); n_slots + 1],
     );
-    let mut last_pool_n = usize::MAX;
-    let mut last_pool_t = Instant::now() - Duration::from_secs(1);
-    let mut last_evict_t = Instant::now();
+    let mut pool_timer = talus_sched::PoolReportTimer::default_200ms();
+    let mut evict_timer = talus_sched::IdleEvictTimer::default_1s();
 
     loop {
         // Drain completed background Pixtral vision jobs before scheduling prefill/decode!
@@ -1555,18 +1554,13 @@ fn serve_batched(
         }
 
         let now_n = eng.total_pos();
-        if eng.take_mem_dirty()
-            || (now_n != last_pool_n && last_pool_t.elapsed() >= Duration::from_millis(200))
-        {
+        if pool_timer.should_emit(eng.take_mem_dirty(), now_n) {
             emit_mem_report(eng, n_slots, solo_session, &mut out);
-            last_pool_n = now_n;
-            last_pool_t = Instant::now();
+            pool_timer.mark_emitted(now_n);
         }
 
         // Per-session idle eviction while sibling slots remain active (or when vision is pending).
-        if evict_s > 0 && last_evict_t.elapsed() >= Duration::from_secs(1) {
-            let now = Instant::now();
-            last_evict_t = now;
+        if let Some(now) = evict_timer.poll(evict_s > 0) {
             for s in 0..n_slots {
                 if slots[s].is_none()
                     && prefills[s].is_none()
@@ -1813,8 +1807,7 @@ fn serve_batched(
                                 );
                                 emit_mem_report(eng, n_slots, solo_session, &mut out);
                                 let _ = eng.take_mem_dirty();
-                                last_pool_n = eng.total_pos();
-                                last_pool_t = Instant::now();
+                                pool_timer.mark_emitted(eng.total_pos());
                             }
                             r.map(|()| is_last)
                         };
@@ -2633,8 +2626,7 @@ fn serve_batched(
                             let ms = t0.elapsed().as_secs_f64() * 1000.0;
                             emit_mem_report(eng, n_slots, solo_session, &mut out);
                             let _ = eng.take_mem_dirty();
-                            last_pool_n = eng.total_pos();
-                            last_pool_t = Instant::now();
+                            pool_timer.mark_emitted(eng.total_pos());
                             emit!(
                                 out,
                                 "{}",
@@ -2680,8 +2672,7 @@ fn serve_batched(
                 let _ = eng.clear_conv_cache();
                 emit_mem_report(eng, n_slots, solo_session, &mut out);
                 let _ = eng.take_mem_dirty();
-                last_pool_n = eng.total_pos();
-                last_pool_t = Instant::now();
+                pool_timer.mark_emitted(eng.total_pos());
                 emit!(out, "CLEARED {cleared_toks}");
             }
             SlotCommand::BPrefill(_) => {
@@ -2874,8 +2865,7 @@ fn serve_batched(
                 );
                 eng.clear_vision_rows();
                 pool_ctl.touch(solo_session);
-                last_pool_n = eng.total_pos();
-                last_pool_t = Instant::now();
+                pool_timer.mark_emitted(eng.total_pos());
             }
             SlotCommand::BGen { .. } => {
                 let is_img = cmd_word == "BGENI";
@@ -3009,11 +2999,9 @@ fn serve_batched(
                     eng.prefill_with_engine(tail, |e, done, total| {
                         let ms = t_pp.elapsed().as_secs_f64() * 1000.0;
                         let _ = write_pp_line(&mut out, done as i64, total as i64, ms);
-                        if e.take_mem_dirty() || last_pool_t.elapsed() >= Duration::from_millis(200)
-                        {
+                        if e.take_mem_dirty() || pool_timer.should_emit_interval(false) {
                             emit_mem_report(e, n_slots, solo_session, &mut out);
-                            last_pool_n = e.total_pos();
-                            last_pool_t = Instant::now();
+                            pool_timer.mark_emitted(e.total_pos());
                         }
                         !input.cancel_token().is_cancelled()
                     })
@@ -3022,8 +3010,7 @@ fn serve_batched(
                 let prompt_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
                 emit_mem_report(eng, n_slots, solo_session, &mut out);
                 let _ = eng.take_mem_dirty();
-                last_pool_n = eng.total_pos();
-                last_pool_t = Instant::now();
+                pool_timer.mark_emitted(eng.total_pos());
 
                 match prefill_ok {
                     Err(e) => {

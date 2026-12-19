@@ -5,9 +5,98 @@
 //! wait-time aging, and KV-growth guard) and one multi-slot stdio command parser.
 
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::telemetry::write_pool_line;
+
+/// Throttles live `MEM`/`POOL` wire gauge refreshes (default 200 ms, immediate when `mem_dirty`).
+#[derive(Debug, Clone)]
+pub struct PoolReportTimer {
+    last_tokens: usize,
+    last_emit: Instant,
+    interval: Duration,
+}
+
+impl PoolReportTimer {
+    /// Creates a timer primed to emit on the first check (`force_first = true`).
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            last_tokens: usize::MAX,
+            last_emit: Instant::now() - interval,
+            interval,
+        }
+    }
+
+    /// Standard 200 ms serve-loop telemetry cadence.
+    pub fn default_200ms() -> Self {
+        Self::new(Duration::from_millis(200))
+    }
+
+    /// Creates a timer seeded to the current token count (no immediate emit until state moves).
+    pub fn seeded(current_tokens: usize, interval: Duration) -> Self {
+        Self {
+            last_tokens: current_tokens,
+            last_emit: Instant::now(),
+            interval,
+        }
+    }
+
+    /// True if `dirty` is set or tokens moved and `interval` elapsed.
+    #[inline]
+    pub fn should_emit(&self, dirty: bool, current_tokens: usize) -> bool {
+        dirty || (current_tokens != self.last_tokens && self.last_emit.elapsed() >= self.interval)
+    }
+
+    /// True if `dirty` is set or `interval` elapsed (even if token count did not move).
+    #[inline]
+    pub fn should_emit_interval(&self, dirty: bool) -> bool {
+        dirty || self.last_emit.elapsed() >= self.interval
+    }
+
+    /// Records that a report was just emitted at `current_tokens`.
+    #[inline]
+    pub fn mark_emitted(&mut self, current_tokens: usize) {
+        self.last_tokens = current_tokens;
+        self.last_emit = Instant::now();
+    }
+}
+
+/// Cadence gate for per-session idle KV eviction sweeps (default 1 s).
+#[derive(Debug, Clone)]
+pub struct IdleEvictTimer {
+    last_check: Instant,
+    interval: Duration,
+}
+
+impl IdleEvictTimer {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            last_check: Instant::now(),
+            interval,
+        }
+    }
+
+    /// Standard 1 s idle-eviction check interval.
+    pub fn default_1s() -> Self {
+        Self::new(Duration::from_secs(1))
+    }
+
+    /// Returns `Some(now)` and resets the timer if `enabled` and `interval` has elapsed.
+    #[inline]
+    pub fn poll(&mut self, enabled: bool) -> Option<Instant> {
+        if !enabled || self.last_check.elapsed() < self.interval {
+            return None;
+        }
+        let now = Instant::now();
+        self.last_check = now;
+        Some(now)
+    }
+
+    #[inline]
+    pub fn reset(&mut self, now: Instant) {
+        self.last_check = now;
+    }
+}
 
 // ============================================================================
 // Prefill Scheduling Policy (`Fair` / `Sjf` / `Rr`)
@@ -313,6 +402,23 @@ mod tests {
             SlotCommand::BPrefill("0 32 1,2")
         );
         assert_eq!(parse_slot_command("FOO bar"), SlotCommand::Unknown("FOO"));
+    }
+
+    #[test]
+    fn pool_and_evict_timers_throttle_and_dirty_override() {
+        let mut pt = PoolReportTimer::default_200ms();
+        assert!(pt.should_emit(false, 0));
+        pt.mark_emitted(10);
+        assert!(!pt.should_emit(false, 10));
+        assert!(!pt.should_emit(false, 11)); // within 200 ms
+        assert!(pt.should_emit(true, 10)); // dirty overrides throttle
+
+        let mut et = IdleEvictTimer::new(Duration::from_millis(20));
+        assert!(et.poll(false).is_none());
+        assert!(et.poll(true).is_none());
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(et.poll(true).is_some());
+        assert!(et.poll(true).is_none());
     }
 
     #[test]
