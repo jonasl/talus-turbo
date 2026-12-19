@@ -24,6 +24,7 @@
 
 pub mod gemma4;
 pub mod glm;
+pub mod grammar;
 pub mod laguna;
 pub mod mimo;
 pub mod nemochonk;
