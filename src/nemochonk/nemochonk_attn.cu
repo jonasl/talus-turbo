@@ -1403,6 +1403,74 @@ __global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_view(
     }
 }
 
+// Single-pass k_idx_cache scan for 2 <= T <= 4 verify windows: stages Q[T][4][4][32] in 8 KiB
+// bank-conflict-free LDS so k_idx_cache is read ONCE from DRAM instead of T times (3x-4x less BW!).
+template <bool USE_VIEW>
+__global__ void __launch_bounds__(128) k_idx_scores_4x128_t4(
+    const float* __restrict__ q_idx,
+    const __half* __restrict__ k_idx_cache_in,
+    const float* __restrict__ w_idx,
+    float* __restrict__ scores,
+    const int32_t* __restrict__ pos_d, int ld_in,
+    const tkn_slot_view_t* __restrict__ view, int layer_idx,
+    int T, float w_scale) {
+    __shared__ float s_q[4][4][4][32];  // 8 KiB, zero bank conflicts on lane 0..31
+    __shared__ float s_w[4][4];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int pos0 = USE_VIEW ? view->pos : pos_d[0];
+    const int ld_scores = USE_VIEW ? view->ld_scores : ld_in;
+    const __half* k_idx_cache = USE_VIEW
+        ? static_cast<const __half*>(view->mqa_k_idx[layer_idx])
+        : k_idx_cache_in;
+    const int n_kv = pos0 + T;
+
+    // Cooperatively load Q[0..T][4][128] -> s_q[t][h][0..3][lane] (128 threads = 4 warps = 4 heads!)
+    for (int t = 0; t < T; ++t) {
+        const float4 qv = reinterpret_cast<const float4*>(
+            q_idx + (static_cast<size_t>(t) * 4 + warp) * 128)[lane];
+        s_q[t][warp][0][lane] = qv.x;
+        s_q[t][warp][1][lane] = qv.y;
+        s_q[t][warp][2][lane] = qv.z;
+        s_q[t][warp][3][lane] = qv.w;
+        if (lane == 0) {
+            s_w[t][warp] = w_idx[static_cast<size_t>(t) * 4 + warp] * w_scale;
+        }
+    }
+    __syncthreads();
+
+    const int stride_ik = gridDim.x * 4;
+    for (int ik = blockIdx.x * 4 + warp; ik < n_kv; ik += stride_ik) {
+        const __half* k_row = k_idx_cache + static_cast<size_t>(ik) * 128;
+        const uint2 kv = reinterpret_cast<const uint2*>(k_row)[lane];
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&kv.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&kv.y));
+        const float k0 = f0.x, k1 = f0.y, k2 = f1.x, k3 = f1.y;
+
+        for (int t = 0; t < T; ++t) {
+            float* sc_row = scores + static_cast<size_t>(t) * ld_scores;
+            if (ik > pos0 + t) {
+                if (lane == 0) sc_row[ik] = -INFINITY;
+                continue;
+            }
+            float total = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float dot = fmaf(s_q[t][h][0][lane], k0,
+                            fmaf(s_q[t][h][1][lane], k1,
+                            fmaf(s_q[t][h][2][lane], k2,
+                                 s_q[t][h][3][lane] * k3)));
+                dot = warp_sum(dot);
+                if (lane == 0) total += fmaxf(dot, 0.0f) * s_w[t][h];
+            }
+            if (lane == 0) sc_row[ik] = total;
+        }
+    }
+}
+
 __global__ void __launch_bounds__(128) k_idx_scores_view_4x128(
     const float* __restrict__ q_idx,
     const tkn_slot_view_t* __restrict__ view, int layer_idx,
@@ -2352,6 +2420,12 @@ int tkn_idx_scores_posd(const float* q_idx, const void* k_idx_cache_f16, const f
                         int idx_heads, int idx_dim, float w_scale, void* stream) {
     if (T <= 0 || ld_scores <= 0 || idx_heads <= 0 || idx_dim <= 0) return 0;
     const int g_blocks = (ld_scores <= 640) ? ((ld_scores + 3) / 4) : 160;
+    if (idx_heads == 4 && idx_dim == 128 && T >= 2 && T <= 4) {
+        k_idx_scores_4x128_t4<false><<<g_blocks, 128, 0, S(stream)>>>(
+            q_idx, static_cast<const __half*>(k_idx_cache_f16), w_idx, scores,
+            pos_d, ld_scores, nullptr, 0, T, w_scale);
+        return last();
+    }
     const dim3 grid(g_blocks, T, 1);
     if (idx_heads == 4 && idx_dim == 128) {
         k_idx_scores_posd_4x128<<<grid, 128, 0, S(stream)>>>(
@@ -2459,6 +2533,11 @@ int tkn_idx_scores_view(const float* q_idx, const tkn_slot_view_t* view, int lay
     if (T <= 0 || idx_heads <= 0 || idx_dim <= 0) return 0;
     if (!view || layer_idx < 0 || layer_idx >= TKN_MAX_MQA_LAYERS || idx_heads != 4 || idx_dim != 128) {
         return static_cast<int>(hipErrorInvalidValue);
+    }
+    if (T >= 2 && T <= 4) {
+        k_idx_scores_4x128_t4<true><<<160, 128, 0, S(stream)>>>(
+            q_idx, nullptr, w_idx, scores, nullptr, 0, view, layer_idx, T, w_scale);
+        return last();
     }
     const dim3 grid(160, T, 1);
     k_idx_scores_view_4x128<<<grid, 128, 0, S(stream)>>>(

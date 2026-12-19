@@ -178,32 +178,38 @@ disk:
 
 ### 3.3 Decode, Speculative Execution & Serving
 
-- **Slot-Independent HIP Graph Capture (`B = 1..8`, Dense & Sparse DSA)**:
-  Captures solo `T = 1`, verify windows `W = 2..16` (all widths pre-warmed at
-  boot), batched decode `B = 2..8`, and ping-pong (`mtp_h_in <-> mtp_h_out`)
-  single-step MTP drafting (even/odd steps pre-warmed at boot with zero
-  inter-step D2D copies, including `argmax`/`argmax_prob`) into `graph_cache`
-  across both dense (`pos < 2048`) and sparse DSA (`pos >= 2048`, keyed by
-  `sparse_mask`) regimes. All `B = 1` graphs indirect per-slot GDP/KV/indexer
-  pointers, `pos`, and `ld_scores` through a device `tkn_slot_view_t`
-  descriptor so a single boot-captured graph set serves every batch slot and
+- **Slot-Independent HIP Graph Capture (`B = 1..=8`, Dense & Sparse DSA)**:
+  Captures solo `T = 1`, verify windows (`W = 2..=16` at `B = 1` pre-warmed at
+  boot, uniform windows at `B = 2..=8`), batched decode `B = 2..=8`, and
+  ping-pong (`mtp_h_in <-> mtp_h_out`) single-step MTP drafting (even/odd steps
+  pre-warmed at boot with zero inter-step D2D copies, including
+  `argmax`/`argmax_prob`) into `graph_cache` across both dense (`pos < 2048`)
+  and sparse DSA (`pos >= 2048`, keyed by `sparse_mask`) regimes. All
+  `B = 1..=8` graphs indirect per-slot GDP/KV/indexer pointers, `pos`, and
+  `ld_scores` through an uploaded `tkn_slot_view_t[0..B]` array (plus dynamic
+  GDP pointer tables for `B > 1` `decode_batch`) so a single captured graph per
+  `(B, kind, sparse_mask, wlens)` serves every slot combination `0..7` and
   every `--kv-grow` KV capacity with zero per-slot cold captures or grow
-  invalidations, paired with realloc-free pre-sized scratch (`chunk <= 4096`)
-  and event-synchronized `sh_stream` shared-expert overlap.
+  invalidations, paired with realloc-free pre-sized scratch (`chunk <= 4096`),
+  single-pass `k_idx_scores_4x128_t4` verify indexing (`2 <= T <= 4`), and
+  event-synchronized `sh_stream` shared-expert overlap.
 - **Multi-Tier Speculative Decoding & Chaining**:
   1. Long-span `CopyProposer` (`talus_spec`, up to `W = 16` / 15 drafts) for
-     code edits and repeated spans.
+     code edits and repeated spans (`B = 1`).
   2. `SuffixDrafter` (`min_match = 3`, `max_match = 64`, `64K` token table,
      using real `last_match()`) gated by an online-calibrated
-     `NemochonkSpecPolicy` tracking measured MTP and per-width verify latency.
+     `NemochonkSpecPolicy` tracking measured MTP and per-width verify latency
+     (`B = 1`).
   3. Graphed 1-layer MoE MTP (`--mtp-gguf`, `--spec 3`, `--batch-mtp`) with
-     zero-cost `CopyProposer`/`SuffixDrafter` chaining after MTP drafts (up to
-     `W = 16`), confidence early-stop (`--spec-min-p 0.45`), compact
-     English/code/special draft head (`--mtp-draft-vocab en:49152`),
-     concurrency cap `TALUS_BATCH_MTP_MAX_B` (default `1`, keeping solo
-     requests on full speculative MTP+suffix/copy while skipping `blk.40` MTP
-     catch-up on `B >= 2` `decode_batch` steps), and bit-exact per-token GDP
-     conv+SSM state snapshots (`tkn_gdp_*_snaps_view`).
+     zero-cost `CopyProposer`/`SuffixDrafter` chaining after MTP drafts at
+     `B = 1` (up to `W = 16`), confidence early-stop (`--spec-min-p 0.45`),
+     compact English/code/special draft head (`--mtp-draft-vocab en:49152`),
+     batch concurrency cap `TALUS_BATCH_MTP_MAX_B` (default `4`, scaling draft
+     depth by batch size: `B <= 2` uses up to `d = 3`, `B = 3..4` uses up to
+     `d = 2`, `B >= 5` uses `d = 1` with uniform per-slot window lengths while
+     skipping `blk.40` MTP catch-up on plain `decode_batch` steps above the
+     cap), and bit-exact per-token GDP conv+SSM state snapshots
+     (`tkn_gdp_*_snaps_view`).
 - **GPU Top-128 Sampling & Speculative Verification (`temperature > 0`)**:
   `tkn_topk_logits_rows` extracts exact sorted top-128 `(id, logit)` pairs plus
   exact full-vocab `(max, sum_exp)` in a 2-stage split-16 kernel, eliminating

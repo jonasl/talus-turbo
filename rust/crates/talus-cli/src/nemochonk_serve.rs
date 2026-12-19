@@ -1033,7 +1033,7 @@ fn batch_mtp_max_b_from_env() -> usize {
     std::env::var("TALUS_BATCH_MTP_MAX_B")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(1)
+        .unwrap_or(4)
         .max(1)
 }
 
@@ -2437,14 +2437,22 @@ fn serve_batched(
                             })
                             .min()
                             .unwrap_or(0);
-                        mtp_depth.min(d_cap).min(min_room)
+                        // Scale MTP draft depth by batch size B to stay inside the MXFP4/Q8_0
+                        // bandwidth sweet spot (`B=1..2: d<=3`, `B=3..4: d<=2`, `B>=5: d<=1`).
+                        let b_depth_cap = match b {
+                            1 | 2 => mtp_depth,
+                            3 | 4 => mtp_depth.min(2),
+                            _ => mtp_depth.min(1),
+                        };
+                        b_depth_cap.min(d_cap).min(min_room)
                     } else {
                         0
                     };
 
                     if d_batch > 0 {
-                        // Hybrid batch drafting: CopyProposer (up to 15 tok when b==1) + SuffixDrafter +
-                        // NemochonkSpecPolicy + graphed MTP with Copy/Suffix chaining.
+                        // Hybrid drafting: at B=1 allow full CopyProposer/SuffixDrafter bypass +
+                        // MTP chaining up to W=16; at B>=2 keep uniform per-slot draft lengths
+                        // so slot-independent HIP graphs stay tiny and hot (zero cold captures).
                         let seeds: Vec<i32> = actives
                             .iter()
                             .map(|&s| slots[s].as_ref().unwrap().last_tok)
@@ -2460,25 +2468,27 @@ fn serve_batched(
                                 d_cap.min(room_ctx).min(room_gen.saturating_sub(1))
                             })
                             .collect();
-                        let mut lookup_all_ok = true;
+                        let mut lookup_all_ok = b == 1;
                         let mut lookup_drafts: Vec<Vec<i32>> = Vec::with_capacity(b);
                         let mut draft_origins: Vec<DraftOrigin> = Vec::with_capacity(b);
-                        for (bi, &s) in actives.iter().enumerate() {
-                            let rt = slots[s].as_mut().unwrap();
-                            let sampled = rt.needs_logits && !rt.samp.is_greedy();
-                            if let Some((dr, orig)) = propose_zero_cost_drafts(
-                                rt.copy.as_ref(),
-                                &mut rt.suffix,
-                                &rt.policy,
-                                slot_lims[bi],
-                                sampled,
-                                eos_ids,
-                            ) {
-                                lookup_drafts.push(dr);
-                                draft_origins.push(orig);
-                            } else {
-                                lookup_all_ok = false;
-                                break;
+                        if b == 1 {
+                            for (bi, &s) in actives.iter().enumerate() {
+                                let rt = slots[s].as_mut().unwrap();
+                                let sampled = rt.needs_logits && !rt.samp.is_greedy();
+                                if let Some((dr, orig)) = propose_zero_cost_drafts(
+                                    rt.copy.as_ref(),
+                                    &mut rt.suffix,
+                                    &rt.policy,
+                                    slot_lims[bi],
+                                    sampled,
+                                    eos_ids,
+                                ) {
+                                    lookup_drafts.push(dr);
+                                    draft_origins.push(orig);
+                                } else {
+                                    lookup_all_ok = false;
+                                    break;
+                                }
                             }
                         }
                         let (drafts_vec, mtp_pos0_ready) = if lookup_all_ok
@@ -2489,19 +2499,25 @@ fn serve_batched(
                             draft_origins.clear();
                             match eng.mtp_draft_batch(&actives, &seeds, d_batch) {
                                 Ok(mut v) => {
-                                    for (bi, &s) in actives.iter().enumerate() {
-                                        let rt = slots[s].as_mut().unwrap();
-                                        let sampled = rt.needs_logits && !rt.samp.is_greedy();
-                                        let orig = try_chain_after_mtp(
-                                            &mut v[bi],
-                                            rt.copy.as_ref(),
-                                            &mut rt.suffix,
-                                            &rt.policy,
-                                            slot_lims[bi],
-                                            sampled,
-                                            eos_ids,
-                                        );
-                                        draft_origins.push(orig);
+                                    if b == 1 {
+                                        for (bi, &s) in actives.iter().enumerate() {
+                                            let rt = slots[s].as_mut().unwrap();
+                                            let sampled = rt.needs_logits && !rt.samp.is_greedy();
+                                            let orig = try_chain_after_mtp(
+                                                &mut v[bi],
+                                                rt.copy.as_ref(),
+                                                &mut rt.suffix,
+                                                &rt.policy,
+                                                slot_lims[bi],
+                                                sampled,
+                                                eos_ids,
+                                            );
+                                            draft_origins.push(orig);
+                                        }
+                                    } else {
+                                        for _ in 0..b {
+                                            draft_origins.push(DraftOrigin::MtpOnly);
+                                        }
                                     }
                                     (v, true)
                                 }
