@@ -4786,6 +4786,13 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
             "talus-qwen4exp: conversation memory admission backed by Rust conv_state::memory"
         );
     }
+    if !cpp_engine
+        && crate::qwen4exp::async_park_hook::install_async_park_hooks(kernels.raw_handle())
+    {
+        eprintln!(
+            "talus-qwen4exp: async parking worker backed by Rust talus_state::AsyncParkWorker"
+        );
+    }
     if !cpp_engine {
         eprintln!(
             "talus-qwen4exp: TALUS_FN_RUST=1 active (pure-Rust data plane default unless TALUS_FN_RUST=0, w16={}, tp_moe={})",

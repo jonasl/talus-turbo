@@ -2,7 +2,10 @@
 // state (rust/crates/talus-model/src/qwen4exp/conv_state*). The primitives that need the engine's state (the
 // session layout, the elastic K/V, the drafter) are serve-context lambdas in generate.cpp (`qwen4exp-p5` blocks).
 #include "talus_qwen4exp_kernels.h"
+#include "strata/core/async_park_hooks.h"
 #include "strata/core/progress.hpp"
+
+#include <atomic>
 
 #include <cuda_runtime.h>
 
@@ -11,11 +14,28 @@
 #include <vector>
 
 namespace {
+std::atomic<const tk_async_park_hooks_t*> g_async_park_hooks{nullptr};
+tk_async_park_hooks_t g_async_park_hooks_copy{};
+
 void put_error(char* err, size_t cap, const char* what) {
     if (err == nullptr || cap == 0) return;
     const size_t n = std::min(std::strlen(what), cap - 1);
     std::memcpy(err, what, n);
     err[n] = '\0';
+}
+
+extern "C" void tk_async_park_register_hooks(const tk_async_park_hooks_t* hooks) {
+    if (hooks != nullptr && hooks->create != nullptr && hooks->destroy != nullptr &&
+        hooks->submit != nullptr && hooks->flush != nullptr) {
+        g_async_park_hooks_copy = *hooks;
+        g_async_park_hooks.store(&g_async_park_hooks_copy, std::memory_order_release);
+    } else {
+        g_async_park_hooks.store(nullptr, std::memory_order_release);
+    }
+}
+
+extern "C" const tk_async_park_hooks_t* tk_async_park_get_hooks(void) {
+    return g_async_park_hooks.load(std::memory_order_acquire);
 }
 
 #if defined(STRATA_USE_HIP)

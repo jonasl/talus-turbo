@@ -1,5 +1,6 @@
 //! Flash-Next (`qwen4exp`) Rust host orchestrator module.
 
+pub mod async_park_hook;
 pub mod cli;
 pub mod conv_memory_hook;
 pub mod conv_state;

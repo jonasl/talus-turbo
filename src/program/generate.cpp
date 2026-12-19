@@ -46,6 +46,7 @@ void dflash_copy_session(void* src_mtp, void* dst_mtp);
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/async_park_hooks.h"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
@@ -9287,6 +9288,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::mutex mu;
             std::condition_variable cv_work, cv_done;
             std::thread th;
+            void* rust_worker = nullptr;
+            const tk_async_park_hooks_t* rust_hooks = nullptr;
             bool started = false;
             bool stop = false;
             bool busy = false;
@@ -9310,6 +9313,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 : cache(c), pool(p), min_free_mib(floor_mib) {}
             ~BgParker() {
                 flush(false);
+                if (rust_worker != nullptr && rust_hooks != nullptr) {
+                    rust_hooks->destroy(rust_worker);
+                    rust_worker = nullptr;
+                    rust_hooks = nullptr;
+                }
                 if (started) {
                     {
                         std::lock_guard<std::mutex> lk(mu);
@@ -9325,8 +9333,37 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
             }
 
+            void run_job() {
+                const auto bt0 = Clock::now();
+                try {
+                    ok = strata::core::conversation_snapshot_finish_pool_kv(
+                        image, qsa_snaps, chunks, gdn_stage_floats > 0 ? gdn_stage_dev : nullptr,
+                        gdn_stage_floats, job_geom, job_upto, bg_err);
+                } catch (const std::bad_alloc&) {
+                    ok = false;
+                    bg_err = "allocation failed";
+                } catch (const std::exception& ex) {
+                    ok = false;
+                    bg_err = ex.what();
+                }
+                bg_ms = std::chrono::duration<double, std::milli>(Clock::now() - bt0).count();
+            }
+
+            static void rust_job_trampoline(void* user) {
+                auto* self = static_cast<BgParker*>(user);
+                (void) cudaSetDevice(0);
+                strata::core::conversation_copy_prewarm();
+                self->run_job();
+            }
+
             void ensure_worker() {
-                if (started) return;
+                if (rust_worker != nullptr || started) return;
+                if (const auto* h = tk_async_park_get_hooks()) {
+                    rust_hooks = h;
+                    rust_worker = h->create();
+                    if (h->ensure_started != nullptr) h->ensure_started(rust_worker);
+                    return;
+                }
                 started = true;
                 th = std::thread([this]() {
                     (void) cudaSetDevice(0);
@@ -9337,19 +9374,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             cv_work.wait(lk, [&] { return stop || busy; });
                             if (stop) return;
                         }
-                        const auto bt0 = Clock::now();
-                        try {
-                            ok = strata::core::conversation_snapshot_finish_pool_kv(
-                                image, qsa_snaps, chunks, gdn_stage_floats > 0 ? gdn_stage_dev : nullptr,
-                                gdn_stage_floats, job_geom, job_upto, bg_err);
-                        } catch (const std::bad_alloc&) {
-                            ok = false;
-                            bg_err = "allocation failed";
-                        } catch (const std::exception& ex) {
-                            ok = false;
-                            bg_err = ex.what();
-                        }
-                        bg_ms = std::chrono::duration<double, std::milli>(Clock::now() - bt0).count();
+                        run_job();
                         {
                             std::lock_guard<std::mutex> lk(mu);
                             busy = false;
@@ -9376,7 +9401,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
 
             void flush(bool commit = true) {
                 if (!active) return;
-                {
+                if (rust_worker != nullptr && rust_hooks != nullptr) {
+                    rust_hooks->flush(rust_worker);
+                } else {
                     std::unique_lock<std::mutex> lk(mu);
                     cv_done.wait(lk, [&] { return !busy; });
                 }
@@ -9427,6 +9454,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 ok = false;
                 bg_err.clear();
                 active = true;
+                if (rust_worker != nullptr && rust_hooks != nullptr) {
+                    rust_hooks->submit(rust_worker, &BgParker::rust_job_trampoline, this);
+                    return;
+                }
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     busy = true;
