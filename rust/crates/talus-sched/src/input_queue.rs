@@ -17,7 +17,7 @@ pub const MAX_TRACKED_SLOTS: usize = 64;
 
 /// Parses `"BSTOP <slot>"` when `<slot>` is a valid index `< MAX_TRACKED_SLOTS`.
 #[inline]
-fn parse_bstop_slot(line: &str) -> Option<usize> {
+pub fn parse_bstop_slot(line: &str) -> Option<usize> {
     let rest = line.strip_prefix("BSTOP ")?;
     let tok = rest.trim();
     if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {

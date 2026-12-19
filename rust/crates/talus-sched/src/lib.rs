@@ -23,7 +23,7 @@ pub use framing::{
     frame_len, parse_img_bytes, parse_img_key_list, parse_img_px, read_frame,
     slice_raw_vision_frame, strip_vision_tokens, PixelSpec, VisionLineMeta, MAX_FRAME_BYTES,
 };
-pub use input_queue::{InputQueue, WaitLine};
+pub use input_queue::{parse_bstop_slot, InputQueue, WaitLine, MAX_TRACKED_SLOTS};
 pub use telemetry::{format_pool_slots, write_mem_line, write_pool_line};
 
 pub const CRATE_NAME: &str = "talus-sched";

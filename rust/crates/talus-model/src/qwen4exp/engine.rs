@@ -37,6 +37,7 @@ struct StdinShared {
     queue: Mutex<(VecDeque<(String, Option<Vec<u8>>)>, bool)>,
     cv: Condvar,
     stop: AtomicBool,
+    slot_cancels: [AtomicBool; talus_sched::MAX_TRACKED_SLOTS],
     request_stop_fn: FnRequestStop,
 }
 
@@ -65,6 +66,7 @@ impl StdinReader {
             queue: Mutex::new((VecDeque::new(), false)),
             cv: Condvar::new(),
             stop: AtomicBool::new(false),
+            slot_cancels: std::array::from_fn(|_| AtomicBool::new(false)),
             request_stop_fn,
         });
         let bg_shared = Arc::clone(&shared);
@@ -92,6 +94,10 @@ impl StdinReader {
                                 unsafe {
                                     (bg_shared.request_stop_fn)();
                                 }
+                                continue;
+                            }
+                            if let Some(s) = talus_sched::parse_bstop_slot(&line) {
+                                bg_shared.slot_cancels[s].store(true, Ordering::Release);
                                 continue;
                             }
                             let is_quit =
@@ -222,6 +228,19 @@ impl StdinReader {
             None
         } else {
             Some(None)
+        }
+    }
+
+    fn take_slot_cancel(&self, slot: usize) -> bool {
+        self.shared
+            .as_ref()
+            .and_then(|s| s.slot_cancels.get(slot))
+            .is_some_and(|f| f.swap(false, Ordering::AcqRel))
+    }
+
+    fn clear_slot_cancel(&self, slot: usize) {
+        if let Some(f) = self.shared.as_ref().and_then(|s| s.slot_cancels.get(slot)) {
+            f.store(false, Ordering::Release);
         }
     }
 
@@ -1830,6 +1849,7 @@ impl<'a> BatchRuntime<'a> {
         prep: Option<PreparedVision>,
     ) -> bool {
         let slot = parsed.slot;
+        self.stdin_reader.clear_slot_cancel(slot);
         if let Some(share) = parsed.decode_share {
             (self.k.serve_set_decode_share)(self.ctx, share);
         }
@@ -1983,7 +2003,7 @@ impl<'a> BatchRuntime<'a> {
                 }
                 Err(e) => err_msg = Some(e),
             }
-            if pending.cancelled {
+            if pending.cancelled || self.stdin_reader.take_slot_cancel(slot) {
                 println!("BPERR {slot} cancelled");
                 let _ = std::io::stdout().flush();
                 continue;
@@ -2308,19 +2328,38 @@ impl<'a> BatchRuntime<'a> {
                 return rc >= 0;
             }
         }
-        let mut p_slot: Option<usize> = None;
-        let mut best_rem = i64::MAX;
-        for (b, s_opt) in self.slot_pf.iter().enumerate() {
-            let Some(sl) = s_opt.as_ref() else {
-                continue;
-            };
-            let rem = (sl.ids.len() as i64 - 1 - sl.read_at).max(0);
-            if rem < best_rem {
-                best_rem = rem;
-                p_slot = Some(b);
+        for b in 0..self.slot_pf.len() {
+            if self.slot_pf[b].is_some() && self.stdin_reader.take_slot_cancel(b) {
+                self.cancel_slot_prefill(b, "cancel");
             }
         }
-        let Some(p_slot) = p_slot else {
+        let (prefill_mode, prefill_conc) = if std::env::var_os("TALUS_PREFILL_SCHED").is_some() {
+            talus_sched::prefill_sched_from_env()
+        } else {
+            (talus_sched::PrefillSchedMode::Sjf, 1)
+        };
+        let cands: Vec<talus_sched::PrefillCand> = self
+            .slot_pf
+            .iter()
+            .enumerate()
+            .filter_map(|(b, s_opt)| {
+                let sl = s_opt.as_ref()?;
+                let read = sl.read_at.max(0) as usize;
+                let rem = (sl.ids.len() as i64 - 1 - sl.read_at).max(0) as usize;
+                Some(talus_sched::PrefillCand {
+                    slot: b,
+                    rem,
+                    done: read,
+                    reuse: read,
+                    tail_off: read,
+                    kv_growth: 0,
+                    wait_secs: 0.0,
+                })
+            })
+            .collect();
+        let Some((p_slot, _fast)) =
+            talus_sched::select_prefill_slot(&cands, prefill_mode, prefill_conc, None, 0, 0)
+        else {
             return true;
         };
         let prefill_final_head_env =
@@ -2498,7 +2537,7 @@ impl<'a> BatchRuntime<'a> {
         if self.fatal || rc < 0 || status == -2 {
             return false;
         }
-        if status == 1 {
+        if status == 1 || self.stdin_reader.take_slot_cancel(p_slot) {
             self.cancel_slot_prefill(p_slot, "cancel");
             return true;
         }
@@ -2883,6 +2922,19 @@ unsafe extern "C" fn cb_run_serve_loop(
                         state_sizes: state.rust_engine.piece5_conv_state.state_sizes,
                         fatal: false,
                     };
+                    for b in 0..info.batch.max(0) as usize {
+                        if rt.stdin_reader.take_slot_cancel(b) {
+                            if rt.pending_vision.get(b).is_some_and(|s| s.is_some()) {
+                                if let Some(p) = rt.pending_vision[b].as_mut() {
+                                    p.cancelled = true;
+                                }
+                            } else if rt.slot_pf.get(b).is_some_and(|s| s.is_some()) {
+                                rt.cancel_slot_prefill(b, "cancel");
+                            } else {
+                                (rt.k.serve_batch_stop)(rt.ctx, b as c_int);
+                            }
+                        }
+                    }
                     rt.poll_vision_done();
                     if rt.any_vision_pending() && !batch_active {
                         // Let queued vision encodes finish on an uncontended GPU before
