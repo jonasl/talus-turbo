@@ -61,6 +61,27 @@ Target boundary:
 3. Align `talus-core-api` traits (`ModelAdapter`, `PrefixCache`, `DeviceDrafter`, `SpecController`) with the real serving contract.
 4. Gate and delete remaining C++ fallback flags (`TALUS_FN_P1=0`..`P4=0`, `TALUS_P4_CPP=1`, `TALUS_FN_RUST=0`, `TALUS_FN_R2=0`, `TALUS_FN_R2V=0`), `src/program/generate.cpp`, and `qwen4exp_p*.cpp` bridges.
 
+## Gemma4 Merge-Readiness Findings (`~/Documents/GEMMA_MERGE_CHONK.md`)
+
+`gemma4` is already merged into `main`, so there is no pending merge conflict—however, the review identified concrete P0 correctness and P1 policy/integration gaps that belong directly in this unification plan (so fixes land in shared components once rather than being patched per engine):
+
+### P0 — Gemma4 Correctness Fixes (fix before release sign-off)
+1. **Prefix rollback after SWA ring wrap (`gemma4/engine.rs:truncate_to`):** resetting `next`, `stored`, and `mirror_upto` does not restore evicted ring rows, and `mirror_upto = min(old, c)` does not prove FP32 or FP16 mirror validity. Restore affected rows or fall back to full re-prefill when rollback cannot be proven safe; invalidate/resync affected FP16 mirrors together. Add wrap-then-rewind-vs-cold-prefill regression test.
+2. **Solo MTP save/growth ordering (`gemma4/engine.rs:mtp_verify`):** `mtp_save_regions(t)` runs before `forward` can grow global pools (`ensure_pool_rows(t)`), risking mismatched save/restore geometries. Grow before saving, matching packed verification.
+3. **MTP commit FP16 mirror rollback (`gemma4/engine.rs:mtp_commit` / `mtp_commit_window`):** neither updates `mirror_upto`, so WMMA attention can skip repairing rows after rewinding past a speculative tail. Restore or invalidate/resync mirrors on commit and add deep-MTP + ring-wrap + WMMA rollback tests.
+4. **Deep single-slot packed MTP session selection (`gemma4/engine.rs:attn_layer`):** WMMA prefill branch reads `self.sessions[self.cur]` instead of the explicit chain session, risking cross-session KV reads in release builds when another session was active last. Make every attention path session-explicit (or activate and validate the chain session before entering WMMA).
+
+### P1 — Robustness, Policy & Integration (mapped to shared Phase 3–5 work)
+5. **Failure-atomic pool growth (`gemma4/engine.rs:ensure_pool_rows_for`):** allocate all replacement K/V/mirror buffers first, then commit pointers and metadata together (preserving old state on error and setting `mem_dirty`). Add tests for growth across `forward`/`decode_window`/`mtp_verify_window`, exact-fit, `KV pool full` without silent wrapping, and allocation failure. *(Phase 3/4)*
+6. **Reconcile effective context and KV-budget semantics:** align `Gemma4Options::max_ctx`, the engine pool floor, `READY`, batched `slot_ctx`, `--kv-pool-tokens` (currently per-session global-layer cap excluding fixed SWA rings and FP16 mirrors), and `--no-kv-grow` (currently lazy allocation only). Enforce prompt + generation against the actual session/slot cap. *(Phase 3/4 — `SessionPoolController`)*
+7. **Fix `POOL` slot mapping and live telemetry (`gemma4::kv_pool_figures`):** match NemoChonk's fixed-slot convention (`slots[0..n_slots]` indexed by slot ID with zero for lazy slots, `main = solo_session`), refresh solo `POOL` on live token progress instead of only `mem_dirty`, and reset all batch sessions on batched `CLEAR`/`RESET`. Validate `/v1/talus/status`, `/slots`, and `talus-tui`. *(Phase 4 — `talus-sched::telemetry` + `SessionPoolController`)*
+8. **Per-session idle eviction:** `gemma4` (and `nemochonk`) currently run the idle-eviction sweep only when no batch slot is active, so one long-running slot blocks evicting idle siblings. Run per-session `SessionPoolController::is_due_for_evict` sweeps when sibling slots are active, or explicitly document global-idle-only semantics. *(Phase 4 — `BatchedEngineBackend::evict_idle`)*
+9. **Align CLI flags with server:** accept `--slots` as an alias for `--batch` (or reject loudly) so server/engine mode cannot silently diverge; align `--mmproj` / `--vision` with `TALUS_VISION_MM` / server native config. *(Phase 4/5 — shared CLI)*
+
+### Additional Gemma4 Cleanup Notes
+- **Global-layer distinct K/V is intentional:** kernels honor non-null V pools; remove/clarify stale `V ≡ K` comments without altering allocation.
+- **Docs to update after code fixes:** `docs/ARCHITECTURE.md` (Gemma4 drafter and native vision status), `docs/MODELS.md` (Gemma4 now supports in-process parking + unified `STRSESS` `SAVE`/`RESTORE`; note `KV pool full` vs decode-at-cap `length`), and `docs/ENGINE-BRINGUP.md` (correct P8 mirror-rewind, P22 ring-safety, and P38 eager/lazy statements).
+
 ## Verification Strategy (Phases 1–3)
 
 Because model test instances cannot be co-hosted in available memory on this box, Phases 1–3 are verified via:
