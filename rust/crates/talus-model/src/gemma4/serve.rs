@@ -1108,6 +1108,7 @@ fn admit_batch_slot(
     prompt: &[i32],
     max_new: i64,
     stop: &AtomicBool,
+    input: &InputQueue,
     eos_ids: &[i32],
     cap: f32,
     rng: &mut Mt19937_64,
@@ -1172,7 +1173,7 @@ fn admit_batch_slot(
                 ms,
                 f64::from(done as i32) * 1e3 / ms
             );
-            if stop.swap(false, Ordering::SeqCst) {
+            if stop.swap(false, Ordering::SeqCst) || input.take_slot_cancel(slot) {
                 cancelled = true;
                 break;
             }
@@ -1878,6 +1879,11 @@ pub fn serve_batched(
                     // Cancelled legs first: BSTOP has no ack, the slot frees
                     // at its BDONE.
                     for s in 0..n_slots {
+                        if input.take_slot_cancel(s) {
+                            if let Some(rt) = slots[s].as_mut() {
+                                rt.cancelled = true;
+                            }
+                        }
                         if slots[s].as_ref().is_some_and(|rt| rt.cancelled) {
                             let mut rt = slots[s].take().expect("checked above");
                             step_batch_slot(engine, &mut out, s, &mut rt, eos_ids, cap, &mut rng);
@@ -2257,6 +2263,7 @@ pub fn serve_batched(
                 cancelled: false,
                 t_dec: std::time::Instant::now(),
             };
+            input.clear_slot_cancel(slot);
             let cont = admit_batch_slot(
                 engine,
                 &mut out,
@@ -2265,6 +2272,7 @@ pub fn serve_batched(
                 &prompt,
                 max_new,
                 input.cancel_token().as_atomic(),
+                &input,
                 eos_ids,
                 cap,
                 &mut rng,

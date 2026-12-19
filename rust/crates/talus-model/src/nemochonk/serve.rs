@@ -1538,7 +1538,7 @@ fn serve_batched(
                 let Some(pv) = pending_vision[done.slot].take() else {
                     continue;
                 };
-                if pv.cancelled {
+                if pv.cancelled || input.take_slot_cancel(done.slot) {
                     let ms = pv.t_req.elapsed().as_secs_f64() * 1000.0;
                     emit!(
                         out,
@@ -1646,6 +1646,18 @@ fn serve_batched(
                 Some(l) => Some(l),
                 None => {
                     for s in 0..n_slots {
+                        let slot_cancelled = input.take_slot_cancel(s);
+                        if slot_cancelled {
+                            if let Some(rt) = slots[s].as_mut() {
+                                rt.cancelled = true;
+                            }
+                            if let Some(pf) = prefills[s].as_mut() {
+                                pf.cancelled = true;
+                            }
+                            if let Some(pv) = pending_vision[s].as_mut() {
+                                pv.cancelled = true;
+                            }
+                        }
                         if slots[s].as_ref().is_some_and(|rt| rt.cancelled) {
                             let rt = slots[s].take().unwrap();
                             let _ = eng.save_gdp_snapshot(s);
@@ -1725,6 +1737,17 @@ fn serve_batched(
                             last_pf_rr_slot = Some(pick_s);
                         }
                         let mut pf = prefills[pick_s].take().unwrap();
+                        if pf.cancelled || input.take_slot_cancel(pick_s) {
+                            let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
+                            emit!(
+                                out,
+                                "BPDONE {pick_s} {} {ms:.1} 0.0 cancel {}",
+                                pf.prompt_ids.len(),
+                                pf.reuse
+                            );
+                            emit!(out, "BPADMIT {pick_s} 0");
+                            continue;
+                        }
                         let plen = pf.prompt_ids.len();
                         // Lazy cross-slot prefix reuse: if this queued slot has not started yet
                         // (`tail_off == 0`), re-check prefix caches right before its first chunk so
@@ -1869,6 +1892,18 @@ fn serve_batched(
                             decode_debt_ms = (chunk_ms * ratio).clamp(1.0, debt_cap);
                         }
                         pool_ctl.touch(pick_s);
+
+                        if pf.cancelled || input.take_slot_cancel(pick_s) {
+                            let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
+                            emit!(
+                                out,
+                                "BPDONE {pick_s} {} {ms:.1} 0.0 cancel {}",
+                                pf.prompt_ids.len(),
+                                pf.reuse
+                            );
+                            emit!(out, "BPADMIT {pick_s} 0");
+                            continue;
+                        }
 
                         match step_res {
                             Err(e) => {
@@ -2783,6 +2818,7 @@ fn serve_batched(
                         emit!(out, "BPERR {slot} vision: vision tower not loaded");
                         continue;
                     };
+                    input.clear_slot_cancel(slot);
                     let prompt_ids_bg = gen_cmd.prompt_ids.clone();
                     pending_vision[slot] = Some(PendingVisionPrefill {
                         prompt_ids: gen_cmd.prompt_ids,
@@ -2802,6 +2838,7 @@ fn serve_batched(
                     continue;
                 }
 
+                input.clear_slot_cancel(slot);
                 pool_ctl.touch(slot);
                 let reuse = match eng.prepare_prefix_with_imgs(
                     slot,

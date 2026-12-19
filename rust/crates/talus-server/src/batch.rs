@@ -222,6 +222,10 @@ impl<'a> BatchClient<'a> {
             let mut aborted = false; // on_token false: STOP goes out, the leg is read to its end
             let mut asked = false; // one `BYIELD` per admission, as server.py's `ask` latch
             loop {
+                if (cancel.load(Ordering::Relaxed) || aborted) && !stop_sent {
+                    self.sink.send("STOP", None)?;
+                    stop_sent = true;
+                }
                 match self.bus.recv_ctl(Some(CTL_POLL))? {
                     BusLine::TimedOut => {
                         if (cancel.load(Ordering::Relaxed) || aborted) && !stop_sent {
@@ -336,7 +340,9 @@ impl<'a> BatchClient<'a> {
                                 // Their finally: a continuing slot its engine just agreed to,
                                 // for a request nobody waits for - BSTOP it and let the router
                                 // finish what the lines say.
-                                self.sink.send(&format!("BSTOP {slot}"), None)?;
+                                if !stop_sent {
+                                    self.sink.send(&format!("BSTOP {slot}"), None)?;
+                                }
                                 let mut stream = prompt.to_vec();
                                 stream.extend(leg.admission.iter().copied());
                                 self.bus.begin_release_imgs(
@@ -462,6 +468,14 @@ impl<'a> BatchClient<'a> {
             let mut stop_sent = false;
             let mut aborted = false;
             loop {
+                if (cancel.load(Ordering::Relaxed) || aborted) && !stop_sent {
+                    if let Err(e) = self.sink.send(&format!("BSTOP {slot}"), None) {
+                        self.bus.set_slot_prefilling(slot, false);
+                        self.bus.release_done(slot, Vec::new());
+                        return Err(e);
+                    }
+                    stop_sent = true;
+                }
                 match self.bus.recv_slot_gen(slot, gen, CTL_POLL)? {
                     BusLine::TimedOut => {
                         if (cancel.load(Ordering::Relaxed) || aborted) && !stop_sent {
@@ -551,7 +565,9 @@ impl<'a> BatchClient<'a> {
                             let f: Vec<&str> = rest.split_whitespace().collect();
                             leg.cont = f.get(1).is_some_and(|x| *x == "1");
                             if (cancel.load(Ordering::Relaxed) || aborted) && leg.cont {
-                                self.sink.send(&format!("BSTOP {slot}"), None)?;
+                                if !stop_sent {
+                                    self.sink.send(&format!("BSTOP {slot}"), None)?;
+                                }
                                 let mut stream = prompt.to_vec();
                                 stream.extend(leg.admission.iter().copied());
                                 self.bus.begin_release_imgs(
@@ -2217,6 +2233,52 @@ mod tests {
                         0.5
                     })
                 }),
+                &cancel,
+                &mut |_, _| true,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(leg.finish, "cancel");
+        assert!(!leg.cont);
+        assert!(bus.slots_idle());
+    }
+
+    #[test]
+    fn admit_prefill_sends_bstop_immediately_during_fast_bpp() {
+        let (bus, feeder) = EngineBus::manual(1);
+        let (tx, rx) = mpsc::channel::<String>();
+        let sink = ScriptSink(tx);
+        let client = BatchClient {
+            bus: &bus,
+            sink: &sink,
+            groups: 1,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_feed = cancel.clone();
+        std::thread::spawn(move || {
+            let cmd = rx.recv().unwrap();
+            assert!(cmd.starts_with("BPREFILL 0 "));
+            feeder.push("BPRESUME 0 0");
+            // Cancel immediately, then stream BPP faster than CTL_POLL (500 ms).
+            // BSTOP 0 must still fire immediately on the very next loop iteration.
+            cancel_feed.store(true, Ordering::Relaxed);
+            for i in 1..=20 {
+                feeder.push(format!("BPP 0 {} 20000 50.0 10000.0", i * 500));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let bstop = rx
+                .recv_timeout(Duration::from_millis(200))
+                .expect("BSTOP 0 must be sent without waiting for CTL_POLL timeout");
+            assert_eq!(bstop, "BSTOP 0");
+            feeder.push("BPDONE 0 20000 200.0 0.0 cancel 0 10000");
+            feeder.push("BPADMIT 0 0");
+        });
+        let leg = client
+            .admit_prefill(
+                &|s| format!("BPREFILL {s} 4 1,2,3"),
+                &[1, 2, 3],
+                &mut || Ok(0),
+                None,
                 &cancel,
                 &mut |_, _| true,
                 &mut |_, _| {},

@@ -5,11 +5,27 @@
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::framing::read_frame;
 use crate::CancelToken;
+
+/// Maximum slot ID tracked by [`InputQueue`]'s lock-free `BSTOP <slot>` cancel table.
+pub const MAX_TRACKED_SLOTS: usize = 64;
+
+/// Parses `"BSTOP <slot>"` when `<slot>` is a valid index `< MAX_TRACKED_SLOTS`.
+#[inline]
+fn parse_bstop_slot(line: &str) -> Option<usize> {
+    let rest = line.strip_prefix("BSTOP ")?;
+    let tok = rest.trim();
+    if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let s = tok.parse::<usize>().ok()?;
+    (s < MAX_TRACKED_SLOTS).then_some(s)
+}
 
 /// Outcome of [`InputQueue::next_line_timed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +51,7 @@ pub struct InputQueue {
     mu: Mutex<QueueState>,
     cv: Condvar,
     cancel: CancelToken,
+    slot_cancels: [AtomicBool; MAX_TRACKED_SLOTS],
 }
 
 impl Default for InputQueue {
@@ -55,6 +72,31 @@ impl InputQueue {
             mu: Mutex::new(QueueState::default()),
             cv: Condvar::new(),
             cancel,
+            slot_cancels: std::array::from_fn(|_| AtomicBool::new(false)),
+        }
+    }
+
+    /// Returns `true` if `"BSTOP <slot>"` has been received and not yet cleared/taken.
+    #[inline]
+    pub fn is_slot_cancelled(&self, slot: usize) -> bool {
+        self.slot_cancels
+            .get(slot)
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    /// Atomically returns and clears the pending `"BSTOP <slot>"` flag.
+    #[inline]
+    pub fn take_slot_cancel(&self, slot: usize) -> bool {
+        self.slot_cancels
+            .get(slot)
+            .is_some_and(|f| f.swap(false, Ordering::AcqRel))
+    }
+
+    /// Clears any stale `"BSTOP <slot>"` flag before admitting a new request on `slot`.
+    #[inline]
+    pub fn clear_slot_cancel(&self, slot: usize) {
+        if let Some(f) = self.slot_cancels.get(slot) {
+            f.store(false, Ordering::Release);
         }
     }
 
@@ -76,10 +118,15 @@ impl InputQueue {
         self.cancel.reset();
     }
 
-    /// Pushes one already-parsed line + optional binary frame. `"STOP"` flips `cancel` directly.
+    /// Pushes one already-parsed line + optional binary frame. `"STOP"` and `"BSTOP <slot>"`
+    /// flip their lock-free cancel flags directly without waiting behind queued commands.
     pub fn push_line(&self, line: String, frame: Option<Vec<u8>>) {
         if line == "STOP" {
             self.cancel.cancel();
+            return;
+        }
+        if let Some(s) = parse_bstop_slot(&line) {
+            self.slot_cancels[s].store(true, Ordering::Release);
             return;
         }
         let mut g = self.mu.lock().unwrap();
@@ -122,6 +169,10 @@ impl InputQueue {
                     let line = String::from_utf8_lossy(&buf).into_owned();
                     if line == "STOP" {
                         self.cancel.cancel();
+                        continue;
+                    }
+                    if let Some(s) = parse_bstop_slot(&line) {
+                        self.slot_cancels[s].store(true, Ordering::Release);
                         continue;
                     }
                     let frame = match read_frame(&line, reader) {
@@ -217,6 +268,28 @@ mod tests {
         assert!(f2.is_none());
         assert_eq!(q.next_line(), None);
         assert_eq!(q.next_line_timed(Duration::from_millis(5)), WaitLine::Eof);
+    }
+
+    #[test]
+    fn bstop_intercepted_immediately_and_cleared() {
+        let q = InputQueue::new();
+        let payload = b"BGEN 0 4 1,2\nBSTOP 0\nBSTOP 3\nBGEN 1 4 5,6\nBSTOP 99\n";
+        q.pump_reader(&mut Cursor::new(payload.as_slice()));
+
+        assert!(q.is_slot_cancelled(0));
+        assert!(q.take_slot_cancel(0));
+        assert!(!q.is_slot_cancelled(0));
+
+        assert!(q.is_slot_cancelled(3));
+        q.clear_slot_cancel(3);
+        assert!(!q.is_slot_cancelled(3));
+
+        // BSTOP 0 and BSTOP 3 were intercepted and not queued ahead of/behind BGEN;
+        // out-of-range BSTOP 99 falls through to the queue.
+        assert_eq!(q.next_line().unwrap().0, "BGEN 0 4 1,2");
+        assert_eq!(q.next_line().unwrap().0, "BGEN 1 4 5,6");
+        assert_eq!(q.next_line().unwrap().0, "BSTOP 99");
+        assert_eq!(q.next_line(), None);
     }
 
     #[test]

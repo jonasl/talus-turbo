@@ -34,6 +34,88 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// Polls a cloned `TcpStream` with non-blocking `MSG_PEEK` while an inference request is in
+/// flight (especially during long prefills before the first token write) so client disconnects
+/// flip `cancel` within ~150 ms instead of running the full prefill to completion.
+struct PeerDisconnectGuard {
+    stop_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PeerDisconnectGuard {
+    #[cfg(unix)]
+    fn spawn(stream: &TcpStream, cancel: Arc<AtomicBool>) -> Self {
+        let Ok(sock) = stream.try_clone() else {
+            return Self {
+                stop_tx: None,
+                thread: None,
+            };
+        };
+        let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let thread = thread::spawn(move || loop {
+            match stop_rx.recv_timeout(Duration::from_millis(150)) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if tcp_peer_disconnected(&sock) {
+                        cancel.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            stop_tx: Some(stop_tx),
+            thread: Some(thread),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn spawn(_stream: &TcpStream, _cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            stop_tx: None,
+            thread: None,
+        }
+    }
+}
+
+impl Drop for PeerDisconnectGuard {
+    fn drop(&mut self) {
+        drop(self.stop_tx.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn tcp_peer_disconnected(sock: &TcpStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    const MSG_PEEK: i32 = 0x02;
+    #[cfg(target_os = "linux")]
+    const MSG_DONTWAIT: i32 = 0x40;
+    #[cfg(not(target_os = "linux"))]
+    const MSG_DONTWAIT: i32 = 0x80;
+    extern "C" {
+        fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+    }
+    let mut b = 0u8;
+    let n = unsafe { recv(sock.as_raw_fd(), &mut b, 1, MSG_PEEK | MSG_DONTWAIT) };
+    if n == 0 {
+        return true;
+    }
+    if n < 0 {
+        let kind = std::io::Error::last_os_error().kind();
+        return !matches!(
+            kind,
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        );
+    }
+    false
+}
+
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 /// Default of [`HttpLimits::max_body_in_flight`].
 pub const MAX_BODY_IN_FLIGHT: usize = 128 * 1024 * 1024;
@@ -3439,6 +3521,7 @@ fn handle_llama_completion(
         let mut content = String::new();
         let mut stopped_by_word = false;
 
+        let _disconnect_guard = PeerDisconnectGuard::spawn(stream, cancel.clone());
         let res = state.engine.generate_with_logprobs(
             &gen_req,
             cancel.clone(),
@@ -3531,6 +3614,7 @@ fn handle_llama_completion(
         let mut stopped_by_word = false;
         let mut stream_err = false;
 
+        let _disconnect_guard = PeerDisconnectGuard::spawn(stream, cancel.clone());
         let res = state.engine.generate_with_logprobs(
             &gen_req,
             cancel.clone(),
@@ -3721,6 +3805,7 @@ fn handle_openai_completions(
         let mut text = String::new();
         let mut stopped_by_word = false;
 
+        let _disconnect_guard = PeerDisconnectGuard::spawn(stream, cancel.clone());
         let res = state.engine.generate_with_logprobs(
             &gen_req,
             cancel.clone(),
@@ -3845,6 +3930,7 @@ fn handle_openai_completions(
         let mut stopped_by_word = false;
         let mut stream_err = false;
 
+        let _disconnect_guard = PeerDisconnectGuard::spawn(stream, cancel.clone());
         let res = state.engine.generate_with_logprobs(
             &gen_req,
             cancel.clone(),
@@ -5465,6 +5551,7 @@ fn handle_openai_chat(
     };
 
     if !want_stream {
+        let _disconnect_guard = PeerDisconnectGuard::spawn(stream, cancel.clone());
         let out = match run_chat_generation(&prep, state, cancel, |_ev| true) {
             Ok(o) => o,
             Err(e) => {
@@ -5608,6 +5695,7 @@ fn handle_openai_chat(
         let mut finished_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut stream_err = false;
 
+        let _disconnect_guard = PeerDisconnectGuard::spawn(stream, cancel.clone());
         let out = match run_chat_generation(&prep, state, cancel, |ev| {
             let chunk_opt = match ev.kind {
                 EventKind::Reasoning if !ev.text.is_empty() => Some(make_chunk(
@@ -5871,6 +5959,7 @@ fn handle_responses(
 
     if !want_stream {
         let mut all_sse = asm.start();
+        let _disconnect_guard = PeerDisconnectGuard::spawn(stream, cancel.clone());
         let out = match run_chat_generation(&prep, state, cancel, |ev| {
             all_sse.extend(asm.feed(ev));
             true
@@ -5923,6 +6012,7 @@ fn handle_responses(
             }
         }
 
+        let _disconnect_guard = PeerDisconnectGuard::spawn(stream, cancel.clone());
         let out = match run_chat_generation(&prep, state, cancel, |ev| {
             let items = asm.feed(ev);
             for item in items {
@@ -6132,6 +6222,7 @@ fn handle_anthropic_messages(
         }
     }
 
+    let _disconnect_guard = PeerDisconnectGuard::spawn(stream, cancel.clone());
     let out = match run_chat_generation(&prep, state, cancel, |ev| {
         let mut batch: Vec<(String, JsonValue)> = Vec::new();
         match ev.kind {
@@ -6508,6 +6599,33 @@ mod body_charge_tests {
         assert!(b.reserve(2 * BODY_CHARGED_FROM));
         drop(b);
         assert_eq!(n.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_disconnect_guard_flips_cancel_on_client_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _guard = PeerDisconnectGuard::spawn(&server, cancel.clone());
+
+        // While client stays open, cancel must stay false.
+        thread::sleep(Duration::from_millis(220));
+        assert!(!cancel.load(Ordering::SeqCst));
+
+        // Closing the client must trip cancel promptly (no write needed).
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cancel.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "PeerDisconnectGuard did not flip cancel after client close"
+        );
     }
 }
 
