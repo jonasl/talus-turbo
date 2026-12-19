@@ -1798,8 +1798,11 @@ pub fn serve_batched(
             "gemma4: --kv-grow session KV lazy (slot 0 eager {slot_ctx}/{slot_ring}, rest stubs; solo full geometry); idle eviction {evict_s}s"
         );
     }
-    let mut last_active: Vec<std::time::Instant> =
-        vec![std::time::Instant::now(); engine.session_count()];
+    let mut pool_ctl = talus_mem::kv_pool::SessionPoolController::new(
+        engine.opts().kv_growth_cap * engine.session_count(),
+        evict_s,
+        &vec![slot_ctx; engine.session_count()],
+    );
     let mut slots: Vec<Option<BatchSlot>> = (0..n_slots).map(|_| None).collect();
     // P28: finished slots' committed token logs (see `retire`) — the session KV
     // stays resident, so a re-admission rolls back to the common prefix instead
@@ -1919,7 +1922,7 @@ pub fn serve_batched(
                         }
                     }
                     for &s in &actives {
-                        last_active[s] = std::time::Instant::now();
+                        pool_ctl.touch(s);
                     }
                     continue;
                 }
@@ -1931,12 +1934,14 @@ pub fn serve_batched(
                 WaitLine::Line(l) => Some(l),
                 WaitLine::Eof => return Ok(()), // stdin closed: the server is gone
                 WaitLine::Timeout => {
+                    let now = std::time::Instant::now();
                     for s in 0..n_slots {
-                        if slots[s].is_none() && last_active[s].elapsed().as_secs() >= evict_s {
+                        if slots[s].is_none() && pool_ctl.is_due_for_evict(s, now) {
                             if let Some(ref toks) = stashed[s] {
                                 let _ = engine.park_session_if_worthwhile(s, toks);
                             }
                             if engine.free_session(s) {
+                                pool_ctl.mark_freed(s);
                                 stashed[s] = None;
                                 // The server's prefix mirror for this slot is stale
                                 // with the rows (same contract qwen4's evict honours).
@@ -1945,11 +1950,12 @@ pub fn serve_batched(
                             }
                         }
                     }
-                    if last_active[solo_session].elapsed().as_secs() >= evict_s {
+                    if pool_ctl.is_due_for_evict(solo_session, now) {
                         if !solo_cached.is_empty() {
                             let _ = engine.park_session_if_worthwhile(solo_session, &solo_cached);
                         }
                         if engine.free_session(solo_session) {
+                            pool_ctl.mark_freed(solo_session);
                             solo_cached.clear();
                             eprintln!("gemma4: idle eviction solo session");
                         }
@@ -1973,12 +1979,13 @@ pub fn serve_batched(
         {
             eprintln!("gemma4 batch: raw line: {trimmed}");
         }
+        let slot_cmd = talus_sched::parse_slot_command(&trimmed);
         let mut it = trimmed.split_whitespace();
         let cmd = it.next().unwrap_or("");
-        match cmd {
-            "QUIT" => return Ok(()),
-            "BSTOP" => {
-                let s: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+        match slot_cmd {
+            talus_sched::SlotCommand::Quit => return Ok(()),
+            talus_sched::SlotCommand::BStop(s_opt) => {
+                let s = s_opt.unwrap_or(usize::MAX);
                 if let Some(rt) = slots.get_mut(s).and_then(|o| o.as_mut()) {
                     rt.cancelled = true;
                 }
@@ -1986,8 +1993,8 @@ pub fn serve_batched(
             }
             // Decode-share / give-way hints belong to the interleaved-prefill
             // scheduler (P25b); admission is inline here, so both are moot.
-            "BSHARE" | "BYIELD" => continue,
-            "CLEAR" | "RESET" => {
+            talus_sched::SlotCommand::BShare(_) | talus_sched::SlotCommand::BYield => continue,
+            talus_sched::SlotCommand::Clear | talus_sched::SlotCommand::Reset => {
                 for s in 0..n_slots {
                     if let Some(rt) = slots[s].as_mut() {
                         rt.cancelled = true;
@@ -2004,8 +2011,7 @@ pub fn serve_batched(
                 emit!(out, "CLEAR");
                 continue;
             }
-            "SAVE" => {
-                let path_s = trimmed.strip_prefix("SAVE").unwrap_or("").trim();
+            talus_sched::SlotCommand::Save(path_s) => {
                 if path_s.is_empty() {
                     emit!(
                         out,
@@ -2044,8 +2050,7 @@ pub fn serve_batched(
                 }
                 continue;
             }
-            "RESTORE" => {
-                let path_s = trimmed.strip_prefix("RESTORE").unwrap_or("").trim();
+            talus_sched::SlotCommand::Restore(path_s) => {
                 if path_s.is_empty() {
                     emit!(
                         out,
@@ -2064,7 +2069,7 @@ pub fn serve_batched(
                         Ok((toks, bytes)) => {
                             let n_tok = toks.len();
                             solo_cached = toks;
-                            last_active[solo_session] = std::time::Instant::now();
+                            pool_ctl.touch(solo_session);
                             let ms = t0.elapsed().as_secs_f64() * 1000.0;
                             emit_mem_report(engine, &mut out);
                             emit!(
@@ -2086,10 +2091,10 @@ pub fn serve_batched(
                 }
                 continue;
             }
-            "BGEN" | "BGENI" | "GEN" | "GENI" => {}
+            talus_sched::SlotCommand::BGen { .. } | talus_sched::SlotCommand::Gen { .. } => {}
             // P27: geometry handshake for the server's own predictor — align
             // and the soft-token budget (the v1 tower runs one fixed budget).
-            "VGEOM" => {
+            talus_sched::SlotCommand::VGeom => {
                 match engine.vision() {
                     Some(v) => emit!(
                         out,
@@ -2103,7 +2108,11 @@ pub fn serve_batched(
                 continue;
             }
             other => {
-                emit!(out, "SERR badcmd 0 {other}");
+                let name = match other {
+                    talus_sched::SlotCommand::Unknown(s) => s,
+                    _ => cmd,
+                };
+                emit!(out, "SERR badcmd 0 {name}");
                 continue;
             }
         }
@@ -2211,7 +2220,7 @@ pub fn serve_batched(
             // P38: allocate the slot's KV now (--kv-grow lazy stubs) — the
             // admission prefill below writes into it.
             engine.ensure_session(slot)?;
-            last_active[slot] = std::time::Instant::now();
+            pool_ctl.touch(slot);
             let seeded_ids = match stashed[slot].take() {
                 Some(v) if !v.is_empty() => v,
                 _ => engine
@@ -2261,7 +2270,7 @@ pub fn serve_batched(
         // promoted solo traffic): runs inline, slot decoders pause for it.
         engine.ensure_session(solo_session)?;
         engine.activate(solo_session);
-        last_active[solo_session] = std::time::Instant::now();
+        pool_ctl.touch(solo_session);
         let r = run_gen_leg(
             engine,
             &mut out,

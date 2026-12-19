@@ -358,9 +358,11 @@ impl SessionPoolController {
         }
     }
 
-    /// Marks slot `idx` active right now (prevents idle eviction).
+    /// Marks slot `idx` active and resident right now (prevents idle eviction and clears `lazy`
+    /// after re-admission).
     pub fn touch(&mut self, idx: usize) {
         if let Some(s) = self.slots.get_mut(idx) {
+            s.lazy = false;
             s.last_active = Instant::now();
         }
     }

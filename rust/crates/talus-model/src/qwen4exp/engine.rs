@@ -2930,8 +2930,8 @@ unsafe extern "C" fn cb_run_serve_loop(
         idle_evicted = false;
 
         if info.batch > 0 {
-            if let Some(rest) = line.strip_prefix("BSTOP ") {
-                if let Ok(b) = rest.trim().parse::<usize>() {
+            match talus_sched::parse_slot_command(&line) {
+                talus_sched::SlotCommand::BStop(Some(b)) => {
                     if pending_vision.get(b).is_some_and(|s| s.is_some()) {
                         if let Some(p) = pending_vision[b].as_mut() {
                             p.cancelled = true;
@@ -2957,36 +2957,35 @@ unsafe extern "C" fn cb_run_serve_loop(
                     } else {
                         (k.serve_batch_stop)(ctx, b as c_int);
                     }
+                    continue;
                 }
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("BSHARE ") {
-                let share = rest.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
-                (k.serve_set_decode_share)(ctx, share);
-                continue;
-            }
-            if line.starts_with("BYIELD") {
-                continue;
-            }
-            if line.starts_with("BPREFILL ") {
-                let mut rt = BatchRuntime {
-                    k: &k,
-                    ctx,
-                    info: &info,
-                    stdin_reader: &mut state.stdin_reader,
-                    request_stop_fn: req_stop,
-                    vision_worker: vision_worker.as_ref(),
-                    vision_note: vision_note.as_deref(),
-                    vision_rows: &mut vision_rows,
-                    vinfo,
-                    vision,
-                    slot_pf: &mut slot_pf,
-                    pending_vision: &mut pending_vision,
-                    state_sizes: state.rust_engine.piece5_conv_state.state_sizes,
-                    fatal: false,
-                };
-                rt.start_slot_prefill(&line, frame);
-                continue;
+                talus_sched::SlotCommand::BStop(None) => continue,
+                talus_sched::SlotCommand::BShare(share) => {
+                    (k.serve_set_decode_share)(ctx, share);
+                    continue;
+                }
+                talus_sched::SlotCommand::BYield => continue,
+                talus_sched::SlotCommand::BPrefill(_) => {
+                    let mut rt = BatchRuntime {
+                        k: &k,
+                        ctx,
+                        info: &info,
+                        stdin_reader: &mut state.stdin_reader,
+                        request_stop_fn: req_stop,
+                        vision_worker: vision_worker.as_ref(),
+                        vision_note: vision_note.as_deref(),
+                        vision_rows: &mut vision_rows,
+                        vinfo,
+                        vision,
+                        slot_pf: &mut slot_pf,
+                        pending_vision: &mut pending_vision,
+                        state_sizes: state.rust_engine.piece5_conv_state.state_sizes,
+                        fatal: false,
+                    };
+                    rt.start_slot_prefill(&line, frame);
+                    continue;
+                }
+                _ => {}
             }
             while slot_pf.iter().any(|s| s.is_some()) || pending_vision.iter().any(|s| s.is_some())
             {

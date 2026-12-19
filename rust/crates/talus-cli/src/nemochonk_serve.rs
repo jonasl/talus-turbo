@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use talus_mem::kv_pool::SessionPoolController;
 use talus_mem::probe::probe_mem_figures;
 use talus_model::nemochonk::{
     NemochonkEngine, NemochonkOptions, NemochonkVision, TrunkQuant, IMG_END_TOK, IMG_TOK,
@@ -23,8 +24,10 @@ use talus_model::nemochonk::{
 };
 use talus_model::qwen4exp::spec::parse_logit_bias;
 use talus_sched::{
-    parse_gen_line, write_done_line, write_mem_line, write_pool_line, write_pp_line,
-    write_resume_line, write_token_line, CancelToken, DoneStats, GenCommand, InputQueue, WaitLine,
+    parse_gen_line, parse_slot_command, prefill_sched_from_env, select_prefill_slot,
+    write_done_line, write_mem_line, write_pool_line, write_pp_line, write_resume_line,
+    write_token_line, CancelToken, DoneStats, GenCommand, InputQueue, PrefillCand, SlotCommand,
+    WaitLine,
 };
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
 use talus_spec::service::SuffixDrafter;
@@ -1515,167 +1518,6 @@ struct PendingPrefill {
     cancelled: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrefillSchedMode {
-    Fair,
-    Sjf,
-    Rr,
-}
-
-fn prefill_sched_from_env() -> (PrefillSchedMode, usize) {
-    let mode = match std::env::var("TALUS_PREFILL_SCHED")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "sjf" => PrefillSchedMode::Sjf,
-        "rr" | "round_robin" | "round-robin" => PrefillSchedMode::Rr,
-        _ => PrefillSchedMode::Fair,
-    };
-    let default_conc = match mode {
-        PrefillSchedMode::Fair => 2,
-        PrefillSchedMode::Sjf => 1,
-        PrefillSchedMode::Rr => 8,
-    };
-    let conc = std::env::var("TALUS_PREFILL_CONCURRENCY")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(default_conc)
-        .max(1);
-    (mode, conc)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PrefillCand {
-    slot: usize,
-    rem: usize,
-    done: usize,
-    reuse: usize,
-    tail_off: usize,
-    /// Additional KV rows needed beyond the slot's already-allocated `cap_rows` (`0` if it already fits).
-    kv_growth: usize,
-    wait_secs: f64,
-}
-
-/// Picks the next `BPREFILL` slot under `mode` (`Fair` default, `Sjf`, or `Rr`), guaranteeing:
-/// 1. Instant admission for `rem <= 32` tok (`is_fast_admit = true`),
-/// 2. Interactive / warm-continuation fast-track (`rem <= 8192`, or `reuse >= 4096 && rem <= 16384`,
-///    SJF) in `Fair`/`Sjf` so interactive turns and warm multi-turn continuations finish in seconds
-///    instead of stalling behind 150K+ cold prefills,
-/// 3. For long prefills in `Fair`/`Rr`: bounded concurrent cohort (`<= max_conc`) with cyclic
-///    round-robin progress, shared-prefix bootstrap (`>= 4096` tok before admitting slot 2),
-///    wait-time aging (`1024 tok/s` credit) to prevent starvation, and a KV-growth guard that allows
-///    already-allocated slots (`kv_growth == 0`) while requiring headroom
-///    (`free_kv >= cohort_rem + cand_rem + 65536`, against active-slot KV) before growing brand-new
-///    cold KV buffers concurrently.
-fn select_prefill_slot(
-    cands: &[PrefillCand],
-    mode: PrefillSchedMode,
-    max_conc: usize,
-    last_rr_slot: Option<usize>,
-    kv_pool_tokens: usize,
-    active_used_kv_tokens: usize,
-) -> Option<(usize, bool)> {
-    if cands.is_empty() {
-        return None;
-    }
-    // Tier 1: instant admission (<= 32 tok remaining)
-    if let Some(c) = cands.iter().find(|c| c.rem <= 32) {
-        return Some((c.slot, true));
-    }
-    // Tier 2: interactive / warm-continuation fast-track in Fair and Sjf modes
-    if mode != PrefillSchedMode::Rr {
-        if let Some(c) = cands
-            .iter()
-            .filter(|c| c.rem <= 8192 || (c.reuse >= 4096 && c.rem <= 16384))
-            .min_by(|a, b| {
-                a.rem
-                    .cmp(&b.rem)
-                    .then_with(|| b.wait_secs.total_cmp(&a.wait_secs))
-                    .then_with(|| a.slot.cmp(&b.slot))
-            })
-        {
-            return Some((c.slot, false));
-        }
-    }
-    // Tier 3: pure SJF mode
-    if mode == PrefillSchedMode::Sjf {
-        let best = cands.iter().min_by(|a, b| {
-            a.rem
-                .cmp(&b.rem)
-                .then_with(|| b.wait_secs.total_cmp(&a.wait_secs))
-                .then_with(|| a.slot.cmp(&b.slot))
-        })?;
-        return Some((best.slot, false));
-    }
-
-    // Tier 3 (Fair / Rr): bounded active cohort + KV-growth guard + aged admission + cyclic RR
-    let mut started: Vec<&PrefillCand> = cands.iter().filter(|c| c.tail_off > 0).collect();
-    started.sort_by_key(|c| c.slot);
-    let waiting: Vec<&PrefillCand> = cands.iter().filter(|c| c.tail_off == 0).collect();
-
-    let pick_waiting = |w: &[&PrefillCand]| -> Option<usize> {
-        w.iter()
-            .min_by(|a, b| {
-                let aged_a = a
-                    .rem
-                    .saturating_sub((a.wait_secs.max(0.0) * 1024.0) as usize);
-                let aged_b = b
-                    .rem
-                    .saturating_sub((b.wait_secs.max(0.0) * 1024.0) as usize);
-                aged_a
-                    .cmp(&aged_b)
-                    .then_with(|| b.wait_secs.total_cmp(&a.wait_secs))
-                    .then_with(|| a.slot.cmp(&b.slot))
-            })
-            .map(|c| c.slot)
-    };
-
-    if started.is_empty() {
-        return pick_waiting(&waiting).map(|s| (s, false));
-    }
-
-    let cap = max_conc.max(1);
-    let prefix_bootstrapped = started.iter().any(|c| c.done >= 4096);
-    if started.len() < cap
-        && !waiting.is_empty()
-        && (mode == PrefillSchedMode::Rr || prefix_bootstrapped)
-    {
-        let cohort_rem: usize = started.iter().map(|c| c.rem).sum();
-        let free_kv = kv_pool_tokens.saturating_sub(active_used_kv_tokens);
-        // Slots whose KV buffer already accommodates their prompt (`kv_growth == 0`) allocate
-        // zero additional VRAM, so they are always eligible; brand-new cold buffers require
-        // active KV headroom so concurrent cold prefills never blow out the KV pool.
-        let mut eligible: Vec<&PrefillCand> = waiting
-            .into_iter()
-            .filter(|c| {
-                c.kv_growth == 0
-                    || kv_pool_tokens == 0
-                    || free_kv >= cohort_rem.saturating_add(c.rem).saturating_add(65536)
-            })
-            .collect();
-        if !eligible.is_empty() {
-            eligible.sort_by_key(|c| c.slot);
-            if let Some(s) = pick_waiting(&eligible) {
-                return Some((s, false));
-            }
-        }
-    }
-
-    // Cyclic round-robin across started cohort so every active prefill progresses fairly
-    let next = if let Some(last) = last_rr_slot {
-        started
-            .iter()
-            .find(|c| c.slot > last)
-            .copied()
-            .unwrap_or(started[0])
-    } else {
-        started[0]
-    };
-    Some((next.slot, false))
-}
-
 /// Staged `BPREFILL` request whose Pixtral vision frames are encoding asynchronously on `VisionWorker`.
 struct PendingVisionPrefill {
     prompt_ids: Vec<i32>,
@@ -1903,7 +1745,11 @@ fn serve_batched(
     let mut decode_debt_ms: f64 = 0.0;
     let (pf_sched_mode, pf_max_conc) = prefill_sched_from_env();
     let mut last_pf_rr_slot: Option<usize> = None;
-    let mut last_active: Vec<Instant> = (0..=n_slots).map(|_| Instant::now()).collect();
+    let mut pool_ctl = SessionPoolController::new(
+        eng.opts().kv_pool_tokens,
+        evict_s,
+        &vec![eng.max_context(); n_slots + 1],
+    );
     let mut last_pool_n = usize::MAX;
     let mut last_pool_t = Instant::now() - Duration::from_secs(1);
 
@@ -1932,7 +1778,7 @@ fn serve_batched(
                     Ok((rows, prep, tower, vrow_line)) => {
                         emit!(out, "{vrow_line}");
                         emit!(out, "VMS {} {:.1} {:.1}", done.slot, prep + tower, prep);
-                        last_active[done.slot] = Instant::now();
+                        pool_ctl.touch(done.slot);
                         let reuse = match eng.prepare_prefix_with_imgs(
                             done.slot,
                             &pv.prompt_ids,
@@ -2222,7 +2068,7 @@ fn serve_batched(
                             };
                             decode_debt_ms = (chunk_ms * ratio).clamp(1.0, debt_cap);
                         }
-                        last_active[pick_s] = Instant::now();
+                        pool_ctl.touch(pick_s);
 
                         match step_res {
                             Err(e) => {
@@ -2623,7 +2469,7 @@ fn serve_batched(
                         decode_debt_ms = (decode_debt_ms - round_ms).max(0.0);
 
                         for (bi, &s) in actives.iter().enumerate() {
-                            last_active[s] = Instant::now();
+                            pool_ctl.touch(s);
                             let mut finished: Option<&'static str> = None;
                             let emitted_now;
                             let dec_ms;
@@ -2785,7 +2631,7 @@ fn serve_batched(
                     decode_debt_ms = (decode_debt_ms - step_ms).max(0.0);
 
                     for (bi, &s) in actives.iter().enumerate() {
-                        last_active[s] = Instant::now();
+                        pool_ctl.touch(s);
                         let mut finished: Option<&'static str> = None;
                         let emitted_now;
                         let dec_ms;
@@ -2874,20 +2720,23 @@ fn serve_batched(
                 WaitLine::Line(l) => Some(l),
                 WaitLine::Eof => return 0,
                 WaitLine::Timeout => {
+                    let now = Instant::now();
                     for s in 0..n_slots {
                         if slots[s].is_none()
                             && prefills[s].is_none()
                             && pending_vision[s].is_none()
-                            && last_active[s].elapsed().as_secs() >= evict_s
+                            && pool_ctl.is_due_for_evict(s, now)
                             && eng.free_session(s)
                         {
+                            pool_ctl.mark_freed(s);
                             emit!(out, "BEVICT {s}");
                             eprintln!("talus-nemochonk: idle eviction slot {s}");
                         }
                     }
-                    if last_active[solo_session].elapsed().as_secs() >= evict_s
+                    if pool_ctl.is_due_for_evict(solo_session, now)
                         && eng.free_session(solo_session)
                     {
+                        pool_ctl.mark_freed(solo_session);
                         eprintln!("talus-nemochonk: idle eviction solo session");
                     }
                     None
@@ -2907,27 +2756,25 @@ fn serve_batched(
         if trimmed.is_empty() {
             continue;
         }
+        let slot_cmd = parse_slot_command(trimmed);
         let mut parts = trimmed.split_whitespace();
         let cmd_word = parts.next().unwrap_or("");
-        match cmd_word {
-            "QUIT" => return 0,
-            "PING" => emit!(out, "PONG"),
-            "WARMUP" => {
+        match slot_cmd {
+            SlotCommand::Quit => return 0,
+            SlotCommand::Unknown("PING") => emit!(out, "PONG"),
+            SlotCommand::Unknown("WARMUP") => {
                 if let Err(e) = eng.warmup_graphs(mtp_depth) {
                     emit!(out, "ERR WARMUP: {e}");
                 } else {
                     emit!(out, "WARMED");
                 }
             }
-            "VGEOM" => match vision_worker.as_ref() {
+            SlotCommand::VGeom => match vision_worker.as_ref() {
                 Some(v) => emit!(out, "{}", v.vgeom_line),
                 None => emit!(out, "ERR VGEOM: this engine has no vision tower"),
             },
-            "BSTOP" => {
-                let s = parts
-                    .next()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(usize::MAX);
+            SlotCommand::BStop(s_opt) => {
+                let s = s_opt.unwrap_or(usize::MAX);
                 if let Some(rt) = slots.get_mut(s).and_then(|o| o.as_mut()) {
                     rt.cancelled = true;
                 }
@@ -2938,22 +2785,19 @@ fn serve_batched(
                     pv.cancelled = true;
                 }
             }
-            "BSHARE" => {
-                if let Some(v) = parts.next().and_then(|s| s.parse::<f64>().ok()) {
-                    decode_share = v.clamp(0.0, 1.0);
-                }
+            SlotCommand::BShare(v) => {
+                decode_share = v.clamp(0.0, 1.0);
             }
-            "BYIELD" => {}
-            "PIN" => {
+            SlotCommand::BYield => {}
+            SlotCommand::Pin => {
                 let n = eng.pin_session(solo_session);
                 emit!(out, "PINNED {n}");
             }
-            "UNPIN" => {
+            SlotCommand::Unpin => {
                 eng.unpin_all();
                 emit!(out, "UNPINNED");
             }
-            "SAVE" => {
-                let path_s = trimmed.strip_prefix("SAVE").unwrap_or("").trim();
+            SlotCommand::Save(path_s) => {
                 if path_s.is_empty() {
                     emit!(
                         out,
@@ -2987,8 +2831,7 @@ fn serve_batched(
                     }
                 }
             }
-            "RESTORE" => {
-                let path_s = trimmed.strip_prefix("RESTORE").unwrap_or("").trim();
+            SlotCommand::Restore(path_s) => {
                 if path_s.is_empty() {
                     emit!(
                         out,
@@ -3026,7 +2869,7 @@ fn serve_batched(
                     }
                 }
             }
-            "CLEAR" | "RESET" => {
+            SlotCommand::Clear | SlotCommand::Reset => {
                 let cleared_toks = eng.total_pos();
                 for s in 0..n_slots {
                     if let Some(rt) = slots[s].take() {
@@ -3057,7 +2900,7 @@ fn serve_batched(
                 last_pool_t = Instant::now();
                 emit!(out, "CLEARED {cleared_toks}");
             }
-            "BPREFILL" => {
+            SlotCommand::BPrefill(_) => {
                 let Some(slot_str) = parts.next() else {
                     emit!(out, "ERR BPREFILL: missing slot");
                     continue;
@@ -3158,7 +3001,7 @@ fn serve_batched(
                     continue;
                 }
 
-                last_active[slot] = Instant::now();
+                pool_ctl.touch(slot);
                 let reuse = match eng.prepare_prefix_with_imgs(
                     slot,
                     &gen_cmd.prompt_ids,
@@ -3195,7 +3038,7 @@ fn serve_batched(
                     cancelled: false,
                 });
             }
-            "GEN" | "GENI" => {
+            SlotCommand::Gen { .. } => {
                 input.cancel_token().reset();
                 let is_img = cmd_word == "GENI";
                 let rest: Vec<&str> = parts.collect();
@@ -3228,7 +3071,7 @@ fn serve_batched(
                 } else {
                     None
                 };
-                last_active[solo_session] = Instant::now();
+                pool_ctl.touch(solo_session);
                 let _ = run_solo_gen(
                     eng,
                     model_path,
@@ -3244,11 +3087,11 @@ fn serve_batched(
                     &mut out,
                 );
                 eng.clear_vision_rows();
-                last_active[solo_session] = Instant::now();
+                pool_ctl.touch(solo_session);
                 last_pool_n = eng.total_pos();
                 last_pool_t = Instant::now();
             }
-            "BGEN" | "BGENI" => {
+            SlotCommand::BGen { .. } => {
                 let is_img = cmd_word == "BGENI";
                 let Some(slot_str) = parts.next() else {
                     emit!(out, "ERR BGEN: missing slot");
@@ -3341,7 +3184,7 @@ fn serve_batched(
                 };
 
                 input.cancel_token().reset();
-                last_active[slot] = Instant::now();
+                pool_ctl.touch(slot);
                 eng.activate(slot);
                 let reuse = match eng.prepare_prefix_with_imgs(
                     slot,
@@ -3502,7 +3345,11 @@ fn serve_batched(
                 });
             }
             other => {
-                emit!(out, "ERR unknown command: {other}");
+                let name = match other {
+                    SlotCommand::Unknown(s) => s,
+                    _ => cmd_word,
+                };
+                emit!(out, "ERR unknown command: {name}");
             }
         }
     }
@@ -3909,6 +3756,7 @@ pub fn run(argv: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use talus_sched::PrefillSchedMode;
 
     #[test]
     fn strip_vision_tokens_extracts_decode_share() {

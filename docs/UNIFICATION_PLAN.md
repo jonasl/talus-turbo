@@ -48,10 +48,12 @@ Target boundary:
 4. **C++ deletion gate (completed in Phase 4):** Once `qwen4exp` `batch > 0` binds directly to Rust `KvChunkMap` + thin `talus-hip` VMM ops, delete `src/core/kv_chunks.cpp` and `src/core/kv_pool.cpp`.
 
 ### Phase 4 — Unified Rust Multi-Slot Scheduler & Retire `generate.cpp`
-1. Extract `BatchSlot`, `PendingPrefill`, `PrefillSchedMode` / `select_prefill_slot`, `BGEN`/`BPREFILL`/`BSTOP`/`BSHARE`/`BYIELD`/`BEVICT`, idle-eviction sweep, and grammar/logit-bias/logprobs hooks into `talus-sched` behind a `BatchedEngineBackend` trait.
-2. Move `nemochonk` serving module out of `talus-cli` into `talus-model::nemochonk::serve` and move both `nemochonk` and `gemma4` onto the shared loop (giving `gemma4` chunk-interleaved `BPREFILL`, `json_schema`, `logit_bias`, and `logprobs`).
-3. Port `qwen4exp` `batch > 0` onto `BatchedEngineBackend`, `talus-state`, and Rust `KvChunkMap`; flip call ownership so Rust calls launch-only C ABI kernels directly.
-4. Delete `src/core/conversation_*.cpp`, `src/core/kv_pool.cpp`, `src/core/kv_chunks.cpp`, and `bg_park`.
+1. **Completed:** Extracted `PrefillSchedMode`, `PrefillCand`, `prefill_sched_from_env`, `select_prefill_slot` (Fair/SJF/RR, fast-track, aging, KV-growth guard), `SlotCommand` / `parse_slot_command`, and `BatchedEngineBackend` into `talus-sched::batch`.
+2. **Completed:** Migrated `nemochonk_serve.rs`, `gemma4/serve.rs`, and `qwen4exp/engine.rs` (`batch > 0` command dispatch) onto `talus_sched::parse_slot_command`; migrated `nemochonk_serve.rs` off its private copy of `select_prefill_slot`; moved `grammar.rs` into `talus-model::grammar` (re-exported in `talus-cli/src/grammar.rs`); wired `SessionPoolController` idle-eviction tracking into `nemochonk_serve.rs` and `gemma4/serve.rs`.
+3. **Remaining (gated on GPU parity run):**
+   - Port `qwen4exp` `batch > 0` callbacks (`tk_qwen4exp_serve_batch_active`, `tk_qwen4exp_serve_batch_step`, `tk_qwen4exp_serve_batch_stop`, `tk_qwen4exp_serve_slot_prefill_*`, and `bg_park` in `src/program/generate.cpp:23020-23140`) onto `BatchedEngineBackend`, `talus-state`, and `talus-mem::kv_pool::KvChunkMap`.
+   - Move `nemochonk_serve.rs` into `talus-model::nemochonk::serve` once both engines run inside the unified `BatchedEngineBackend` driver loop.
+   - Delete `src/core/conversation_*.cpp`, `src/core/kv_pool.cpp`, `src/core/kv_chunks.cpp`, and `bg_park`.
 
 ### Phase 5 — Shared Vision, Spec/Sampling & C++ Fallback Deletion
 1. Extract `VisionWorker`, `VisionRowCache`, and `GENI`/`BGENI` token parsing into a shared module (`qwen4exp`, `nemochonk`, and future `gemma4` tower).
