@@ -15078,8 +15078,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                                int64_t* out_resume, int64_t* out_pin_at,
                                                int64_t* out_resumed_checkpoint) -> int {
                 std::lock_guard<std::mutex> lk(batch_mu);
-                if (!rust_slot_prefill_on || slot < 0 || slot >= (int) bs.size() || mn < 1 || n_ids < 1) {
+                if (slot < 0 || slot >= (int) bs.size()) {
                     std::printf("ERR BPREFILL: invalid slot or max_new\n");
+                    std::fflush(stdout);
+                    return 0;
+                }
+                if (!rust_slot_prefill_on || mn < 1 || n_ids < 1) {
+                    std::printf("BPERR %d invalid slot_prefill or max_new\n", slot);
                     std::fflush(stdout);
                     return 0;
                 }
@@ -16655,12 +16660,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             const long slot_l = std::strtol(cmd_line.c_str() + 9, &e1, 10);
             char* e2 = nullptr;
             const long long mn = std::strtoll(e1, &e2, 10);
-            if (!slot_prefill_enabled || slot_l < 0 || slot_l >= (long) bs.size() || mn < 1 || e2 == e1) {
+            if (slot_l < 0 || slot_l >= (long) bs.size()) {
                 std::printf("ERR BPREFILL: invalid slot or max_new\n");
                 std::fflush(stdout);
                 return false;
             }
             const int slot = (int) slot_l;
+            if (!slot_prefill_enabled || mn < 1 || e2 == e1) {
+                std::printf("BPERR %d invalid slot_prefill or max_new\n", slot);
+                std::fflush(stdout);
+                return false;
+            }
             if (bs[(size_t) slot].active || bs[(size_t) slot].prefilling) {
                 std::printf("BPERR %d slot %d is busy\n", slot, slot);
                 std::fflush(stdout);

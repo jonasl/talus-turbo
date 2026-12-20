@@ -338,13 +338,13 @@ pub fn parse_serve_bprefill_line(
     let slot = slot_i as usize;
     let rest2 = rest[sp1..].trim_start_matches(' ');
     let Some(sp2) = rest2.find(' ') else {
-        return Err((None, "ERR BPREFILL: invalid slot or max_new".to_string()));
+        return Err((Some(slot), format!("BPERR {slot} invalid max_new")));
     };
     let max_new = rest2[..sp2]
         .parse::<i64>()
-        .map_err(|_| (None, "ERR BPREFILL: invalid slot or max_new".to_string()))?;
+        .map_err(|_| (Some(slot), format!("BPERR {slot} invalid max_new")))?;
     if max_new < 1 {
-        return Err((None, "ERR BPREFILL: invalid slot or max_new".to_string()));
+        return Err((Some(slot), format!("BPERR {slot} invalid max_new")));
     }
 
     let mut req = ParsedServeGenRequest {
@@ -724,6 +724,10 @@ mod tests {
         assert_eq!(text.gen.ids, vec![10, 20, 30]);
 
         assert!(parse_serve_bprefill_line("BPREFILL 4 16 1,2", 0.0, 0.5, 512, true, 4).is_err());
+        assert_eq!(
+            parse_serve_bprefill_line("BPREFILL 2 0 1,2", 0.0, 0.5, 512, true, 4).err(),
+            Some((Some(2), "BPERR 2 invalid max_new".to_string()))
+        );
         assert_eq!(
             parse_bgen_header("BGEN 1 32 temperature=0 5,6"),
             Some(Ok((1, 32, "GEN 1 temperature=0 5,6".to_string())))

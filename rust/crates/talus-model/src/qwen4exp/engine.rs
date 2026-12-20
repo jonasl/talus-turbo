@@ -2011,11 +2011,6 @@ impl<'a> BatchRuntime<'a> {
 
     unsafe fn start_slot_prefill(&mut self, line: &str, frame: Option<Vec<u8>>) -> bool {
         let n_slots = self.info.batch.max(0) as usize;
-        if self.info.slot_prefill == 0 || n_slots == 0 {
-            println!("ERR BPREFILL: invalid slot or max_new");
-            let _ = std::io::stdout().flush();
-            return false;
-        }
         let parsed = match crate::qwen4exp::cli::parse_serve_bprefill_line(
             line,
             self.info.pcie_frac,
@@ -2032,6 +2027,11 @@ impl<'a> BatchRuntime<'a> {
             }
         };
         let slot = parsed.slot;
+        if self.info.slot_prefill == 0 {
+            println!("BPERR {slot} slot_prefill is disabled");
+            let _ = std::io::stdout().flush();
+            return false;
+        }
         let n = parsed.gen.ids.len() as i64;
         if n + parsed.gen.max_new + 8 > self.info.max_context {
             println!(
