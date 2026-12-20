@@ -4455,7 +4455,8 @@ pub struct StdioSubprocessEngine {
     tok: ByteTokenizer,
     max_context: usize,
     stop_token: Option<u32>,
-    info: HashMap<String, String>,
+    build_version: Option<String>,
+    info: std::sync::RwLock<HashMap<String, String>>,
     pool: Arc<Mutex<Option<KvPoolMetrics>>>,
     /// The engine's side of the `VROW`-line routing: what the vision path holds
     /// in unified memory, surfaced through `/v1/talus/status`.
@@ -5072,7 +5073,8 @@ impl StdioSubprocessEngine {
             tok,
             max_context: ready.max_context,
             stop_token: ready.stop_token,
-            info: ready.info,
+            build_version: ready.info.get("version").cloned(),
+            info: std::sync::RwLock::new(ready.info),
             pool,
             vision,
             mem,
@@ -5359,7 +5361,7 @@ impl StdioSubprocessEngine {
                     )));
                 }
                 let reported_fp = parse_info_footprint_mib(&ready.info);
-                Ok((handle, reported_fp))
+                Ok((handle, reported_fp, ready.info))
             });
             {
                 let after_avail = if started.is_ok() {
@@ -5374,7 +5376,7 @@ impl StdioSubprocessEngine {
                 };
                 let mut c = self.crash.lock().unwrap();
                 c.restarting = false;
-                if let Ok((_, reported_fp)) = &started {
+                if let Ok((_, reported_fp, _)) = &started {
                     c.min_avail_mib = None;
                     c.pressure_wait_last_log = None;
                     if let Some(fp) = *reported_fp {
@@ -5406,7 +5408,8 @@ impl StdioSubprocessEngine {
                     let _ = c.trip_if_over_cap();
                 }
             }
-            let (handle, _) = started?;
+            let (handle, _, ready_info) = started?;
+            *self.info.write().unwrap() = ready_info;
             self.install(slot, handle);
         }
         Ok(slot.as_mut().expect("installed above"))
@@ -5489,14 +5492,16 @@ impl StdioSubprocessEngine {
         self.cwd.as_deref()
     }
 
-    pub fn info(&self) -> &HashMap<String, String> {
-        &self.info
+    pub fn info(&self) -> HashMap<String, String> {
+        self.info.read().unwrap().clone()
     }
 
     /// Batch slots the engine will run (`INFO batch_slots=`, absent when the engine runs one request at a
     /// time): the number of conversations the `BGEN` protocol can hold open at once.
     pub fn batch_slots(&self) -> usize {
         self.info
+            .read()
+            .unwrap()
             .get("batch_slots")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
@@ -5506,6 +5511,8 @@ impl StdioSubprocessEngine {
     /// request can be re-admitted to it without re-prompting.
     pub fn slot_cache(&self) -> bool {
         self.info
+            .read()
+            .unwrap()
             .get("slot_cache")
             .map(|v| v == "1")
             .unwrap_or(false)
@@ -5514,6 +5521,8 @@ impl StdioSubprocessEngine {
     /// Whether the engine accepts `BPREFILL` directly into a batch slot (`INFO slot_prefill=1`).
     pub fn slot_prefill(&self) -> bool {
         self.info
+            .read()
+            .unwrap()
             .get("slot_prefill")
             .map(|v| v == "1")
             .unwrap_or(false)
@@ -5522,6 +5531,8 @@ impl StdioSubprocessEngine {
     /// Whether the engine accepts `BPREFILL` with vision payloads (`INFO slot_prefill_vision=1`).
     pub fn slot_prefill_vision(&self) -> bool {
         self.info
+            .read()
+            .unwrap()
             .get("slot_prefill_vision")
             .map(|v| v == "1")
             .unwrap_or(false)
@@ -5531,6 +5542,8 @@ impl StdioSubprocessEngine {
     /// the slot order that spreads requests across groups, and whether a window spans a slot's group.
     pub fn batch_groups(&self) -> usize {
         self.info
+            .read()
+            .unwrap()
             .get("batch_groups")
             .and_then(|v| v.parse().ok())
             .filter(|g| *g > 0)
@@ -6919,7 +6932,7 @@ impl Engine for StdioSubprocessEngine {
     }
 
     fn build_version(&self) -> Option<&str> {
-        self.info.get("version").map(|s| s.as_str())
+        self.build_version.as_deref()
     }
 
     fn pid(&self) -> Option<u32> {
@@ -7061,11 +7074,13 @@ impl Engine for StdioSubprocessEngine {
     }
 
     fn info_value(&self, key: &str) -> Option<String> {
-        self.info.get(key).cloned()
+        self.info.read().unwrap().get(key).cloned()
     }
 
     fn supports_json_schema(&self) -> bool {
         self.info
+            .read()
+            .unwrap()
             .get("grammar")
             .is_some_and(|v| v.split(',').any(|g| g == "json_schema"))
     }
@@ -7081,11 +7096,21 @@ impl Engine for StdioSubprocessEngine {
     }
 
     fn supports_logprobs(&self) -> bool {
-        self.info.get("logprobs").map(|v| v == "1").unwrap_or(false)
+        self.info
+            .read()
+            .unwrap()
+            .get("logprobs")
+            .map(|v| v == "1")
+            .unwrap_or(false)
     }
 
     fn supports_score(&self) -> bool {
-        self.info.get("score").map(|v| v == "1").unwrap_or(false)
+        self.info
+            .read()
+            .unwrap()
+            .get("score")
+            .map(|v| v == "1")
+            .unwrap_or(false)
     }
 
     fn score(&self, req: &ScoreRequest) -> Result<ScoreResult, EngineError> {
@@ -8195,5 +8220,67 @@ mod crash_recovery_tests {
         .unwrap();
         assert_eq!(super::gfx1151_kfd_compute_queues_in_use(&tmp), None);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stdio_engine_refreshes_info_on_restart() {
+        use super::Engine;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("talus_info_restart_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("restarted");
+        let script = dir.join("fake_engine.sh");
+        let body = format!(
+            "#!/bin/sh\n\
+             if [ ! -f \"{marker}\" ]; then\n\
+               touch \"{marker}\"\n\
+               echo \"INFO batch_slots=2 slot_prefill=1 slot_prefill_vision=1\"\n\
+               echo \"READY 2048 2\"\n\
+               exit 1\n\
+             fi\n\
+             echo \"INFO batch_slots=2 slot_prefill=0 slot_prefill_vision=0\"\n\
+             echo \"READY 2048 2\"\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 QUIT) break ;;\n\
+               esac\n\
+             done\n",
+            marker = marker.display(),
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine = super::StdioSubprocessEngine::spawn(&script, &[], &[], 2048).unwrap();
+        assert!(engine.slot_prefill());
+        assert!(engine.slot_prefill_vision());
+
+        // Wait for the first process to exit and be noticed, then trigger restart.
+        for _ in 0..50 {
+            if engine.health().crashes >= 1 || !engine.is_loaded() {
+                break;
+            }
+            engine.supervise();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Trigger restart via running() -> load().
+        for _ in 0..200 {
+            if engine.load().is_ok() && !engine.slot_prefill() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !engine.slot_prefill(),
+            "slot_prefill must refresh to false after engine restart"
+        );
+        assert!(
+            !engine.slot_prefill_vision(),
+            "slot_prefill_vision must refresh to false after engine restart"
+        );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
