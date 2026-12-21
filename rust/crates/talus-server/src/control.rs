@@ -168,6 +168,23 @@ fn self_rss_anon() -> Option<u64> {
         .and_then(|t| parse_rss_anon(&t))
 }
 
+/// Reconcile the measured process total with the live category buckets. The buckets are
+/// a breakdown, not an independent measurement of the process: memory that no bucket
+/// names (and the server's own RSS) belongs in `other_bytes`.
+fn footprint_accounting(
+    engine_fp: Option<u64>,
+    server_anon: Option<u64>,
+    bucket_sum: u64,
+) -> (Option<u64>, Option<u64>) {
+    let total = engine_fp
+        .map(|e| e.saturating_add(server_anon.unwrap_or(0)))
+        // Older engines may not report `fp_mib`; retain the live bucket sum as a
+        // fallback rather than hiding an otherwise available footprint.
+        .or_else(|| (bucket_sum > 0).then_some(bucket_sum));
+    let other = total.map(|t| t.saturating_sub(bucket_sum));
+    (total, other)
+}
+
 /// The instance's own memory footprint, for the Serving pane's Footprint line: what this
 /// server + engine hold on the host, in bytes. `total_bytes` is the conservative measure -
 /// the engine's self-reported VmRSS+GTT (its `INFO footprint_mib=`, else the MemAvailable
@@ -403,19 +420,17 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
         Some(b) => JsonValue::from(b as i64),
         None => JsonValue::Null,
     };
-    // P38 live-first accounting: the headline is the sum of the named, live-
-    // sourced engine buckets, so the details always add up to it; the measured
-    // load-time figure stays as the `engine_bytes` cross-check instead of a
-    // stale snapshot standing in for live data.  The server's own RSS rides
-    // its own field.
-    let total = Some(sum);
+    // Keep the measured process total as the headline. In particular, a live
+    // bucket sum must not make the instance look smaller than its engine: any
+    // unclassified engine memory remains visible in `other_bytes`.
+    let (total, other) = footprint_accounting(engine_fp, server_anon, sum);
     fields.push(("total_bytes", opt(total)));
     fields.push(("engine_bytes", opt(engine_fp)));
     fields.push(("server_bytes", opt(server_anon)));
     for (k, v) in &buckets {
         fields.push((k, JsonValue::from(*v as i64)));
     }
-    fields.push(("other_bytes", opt(total.map(|t| t.saturating_sub(sum)))));
+    fields.push(("other_bytes", opt(other)));
     JsonValue::obj(fields)
 }
 
@@ -1321,6 +1336,26 @@ mod tests {
         let t = "MemTotal:       131072000 kB\nMemFree:  1 kB\nMemAvailable:   65536000 kB\n";
         assert_eq!(parse_meminfo(t), Some((65536000, 131072000)));
         assert_eq!(parse_meminfo("MemTotal: 5 kB\n"), None);
+    }
+
+    #[test]
+    fn footprint_accounting_keeps_measured_total_and_remainder() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let server = 114 * mib;
+        let buckets = 64 * gib;
+        let (total, other) = footprint_accounting(Some(66 * gib), Some(server), buckets);
+
+        assert_eq!(total, Some(66 * gib + server));
+        assert_eq!(other, Some(2 * gib + server));
+        assert_eq!(buckets + other.unwrap(), total.unwrap());
+
+        // Engines without an fp_mib report still get a useful live fallback.
+        assert_eq!(
+            footprint_accounting(None, None, buckets),
+            (Some(buckets), Some(0))
+        );
+        assert_eq!(footprint_accounting(None, None, 0), (None, None));
     }
 
     #[test]

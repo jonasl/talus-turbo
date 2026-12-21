@@ -40,6 +40,17 @@ pub struct NemochonkVision {
 
 unsafe impl Send for NemochonkVision {}
 
+fn format_vrow(
+    row_bytes: usize,
+    row_cap: usize,
+    entries: usize,
+    hits: u64,
+    tower_bytes: usize,
+    floor_bytes: usize,
+) -> String {
+    format!("VROW {row_bytes} {row_cap} {entries} {hits} {tower_bytes} {floor_bytes}")
+}
+
 impl Drop for NemochonkVision {
     fn drop(&mut self) {
         if !self.ctx.is_null() {
@@ -121,14 +132,18 @@ impl NemochonkVision {
         )
     }
 
-    /// `VROW <bytes> <cap> <entries> <hits>` telemetry line for `talus-server` / `talus-tui`.
+    /// `VROW <row_bytes> <row_cap> <entries> <hits> <tower_bytes> <floor_bytes>`
+    /// telemetry line for `talus-server` / `talus-tui`. The tower's weight arena is
+    /// resident at load, even before the first image; NemoChonk does not install
+    /// the pressure guard, so its floor claim is zero.
     pub fn vrow_line(&self) -> String {
-        format!(
-            "VROW {} {} {} {}",
+        format_vrow(
             self.cache_bytes,
             self.cap_bytes,
             self.cache.len(),
-            self.hits
+            self.hits,
+            self.weight_bytes,
+            0,
         )
     }
 
@@ -204,5 +219,18 @@ impl NemochonkVision {
         }
 
         Ok((arc, n_rows, prep_ms, tower_ms))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_vrow;
+
+    #[test]
+    fn vrow_carries_the_loaded_tower_and_pressure_floor() {
+        assert_eq!(
+            format_vrow(0, 256 * 1024 * 1024, 0, 0, 1_700_000_000, 0),
+            "VROW 0 268435456 0 0 1700000000 0"
+        );
     }
 }
