@@ -1051,6 +1051,200 @@ static void test_mqa_and_dsa(std::mt19937& rng, hipStream_t stream) {
     }
 }
 
+// Naive orthonormal FWHT-256 reference (H/16, self-inverse) for verifying stored rotated rows.
+static void fwht256_ref(const float* x, float* y) {
+    for (int i = 0; i < 256; ++i) {
+        double acc = 0.0;
+        for (int j = 0; j < 256; ++j) {
+            const int par = __builtin_popcount(static_cast<unsigned>(i & j)) & 1;
+            acc += par ? -double(x[j]) : double(x[j]);
+        }
+        y[i] = static_cast<float>(acc / 16.0);
+    }
+}
+
+// Quantized KV formats (TKN_KV_INT8 / Q4_0 / K8V4): store byte-exactness across pos sources,
+// attention parity vs the F16 path, and CPU-side round-trip of stored rows (int8 dequant +
+// Hadamard un-rotation) against the original K/V.
+static void test_kv_quant_formats(std::mt19937& rng, hipStream_t stream) {
+    const int n_heads = 16, D = 256;
+    const int top_k = 2048;
+    const int n_kv = 2500;  // > top_k so sparse DSA is exercised!
+    const int T = 3;
+    const int pos0 = n_kv - T;
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+
+    std::vector<float> k_all(n_kv * D), v_all(n_kv * D), q(T * n_heads * D);
+    for (auto& v : k_all) v = dist(rng);
+    for (auto& v : v_all) v = dist(rng);
+    for (auto& v : q) v = dist(rng);
+
+    DevVec<float> dk(k_all.size()), dv(v_all.size()), dq(q.size());
+    dk.upload(k_all); dv.upload(v_all); dq.upload(q);
+    const float attn_scale = 1.0f / std::sqrt(float(D));
+
+    // Deterministic sparse topk list (last min(n_valid, top_k) positions), identical for all formats.
+    std::vector<int32_t> topk(T * top_k, -1);
+    for (int t = 0; t < T; ++t) {
+        const int n_valid = pos0 + t + 1;
+        const int cnt = std::min(n_valid, top_k);
+        for (int j = 0; j < cnt; ++j) topk[t * top_k + j] = n_valid - cnt + j;
+    }
+    DevVec<int32_t> dtopk(topk.size());
+    dtopk.upload(topk);
+
+    // F16 baseline (dense + sparse) and a device pos_d = [pos0].
+    DevVec<uint16_t> dkc(n_kv * D), dvc(n_kv * D);
+    CHECK_TKN(tkn_kv_store_f16(dk.ptr, dv.ptr, dkc.ptr, dvc.ptr, 0, n_kv, 1, D, stream));
+    DevVec<float> base_d(T * n_heads * D), base_s(T * n_heads * D);
+    CHECK_TKN(tkn_mqa_attn(dq.ptr, dkc.ptr, dvc.ptr, nullptr, 0, base_d.ptr,
+                           pos0, T, n_heads, 1, D, attn_scale, stream));
+    CHECK_TKN(tkn_mqa_attn(dq.ptr, dkc.ptr, dvc.ptr, dtopk.ptr, top_k, base_s.ptr,
+                           pos0, T, n_heads, 1, D, attn_scale, stream));
+
+    std::vector<int32_t> hpos0 = {0}, hpos = {pos0};
+    DevVec<int32_t> dpos0(1), dpos(1);
+    dpos0.upload(hpos0);
+    dpos.upload(hpos);
+
+    tkn_slot_view_t* d_view = nullptr;
+    CHECK_HIP(hipMalloc(&d_view, sizeof(tkn_slot_view_t)));
+
+    struct FmtCase {
+        int fmt;
+        const char* name;
+        int k_rb, v_rb;
+        float tol_attn;
+        float tol_rt;
+        bool k_rot, v_rot;
+    };
+    const FmtCase cases[] = {
+        {TKN_KV_INT8, "int8", 264, 264, 0.002f, 0.01f, false, false},
+        {TKN_KV_Q4_0, "q4_0", 144, 144, 0.02f, 0.15f, true, true},
+        {TKN_KV_K8V4, "k8v4", 264, 144, 0.02f, 0.15f, false, true},
+    };
+
+    for (const auto& c : cases) {
+        DevVec<uint8_t> dkc(size_t(n_kv) * c.k_rb), dvc(size_t(n_kv) * c.v_rb);
+        CHECK_TKN(tkn_kv_store_fmt(dk.ptr, dv.ptr, dkc.ptr, dvc.ptr, 0, n_kv, 1, D, c.fmt, stream));
+
+        // pos_d store must produce byte-identical rows.
+        DevVec<uint8_t> dkc2(dkc.n), dvc2(dvc.n);
+        CHECK_TKN(tkn_kv_store_fmt_posd(dk.ptr, dv.ptr, dkc2.ptr, dvc2.ptr, dpos0.ptr,
+                                        n_kv, 1, D, c.fmt, stream));
+        std::vector<uint8_t> b1(dkc.n), b2(dkc2.n), b3(dvc.n), b4(dvc2.n);
+        dkc.download(b1); dkc2.download(b2); dvc.download(b3); dvc2.download(b4);
+        if (b1 != b2 || b3 != b4) {
+            for (size_t z = 0; z < std::max({b1.size(), b2.size()}); ++z) {
+                if (b1[z] != b2[z]) {
+                    std::fprintf(stderr, "%s: K pos_d store differs at byte %zu (row %zu off %zu): host=%02x posd=%02x\n",
+                                 c.name, z, z / size_t(c.k_rb), z % size_t(c.k_rb), b1[z], b2[z]);
+                    break;
+                }
+            }
+            for (size_t z = 0; z < std::max({b3.size(), b4.size()}); ++z) {
+                if (b3[z] != b4[z]) {
+                    std::fprintf(stderr, "%s: V pos_d store differs at byte %zu (row %zu off %zu): host=%02x posd=%02x\n",
+                                 c.name, z, z / size_t(c.v_rb), z % size_t(c.v_rb), b3[z], b4[z]);
+                    break;
+                }
+            }
+            std::fprintf(stderr, "%s: pos_d store differs from host store\n", c.name);
+            std::exit(1);
+        }
+
+        // Attention: host / pos_d / view variants vs the F16 baseline.
+        DevVec<float> out_hd(T * n_heads * D), out_sd(T * n_heads * D);
+        DevVec<float> out_pd(T * n_heads * D), out_ps(T * n_heads * D);
+        DevVec<float> out_vd(T * n_heads * D), out_vs(T * n_heads * D);
+        CHECK_TKN(tkn_mqa_attn_fmt(dq.ptr, dkc.ptr, dvc.ptr, nullptr, 0, out_hd.ptr,
+                                   pos0, T, n_heads, 1, D, attn_scale, c.fmt, stream));
+        CHECK_TKN(tkn_mqa_attn_fmt(dq.ptr, dkc.ptr, dvc.ptr, dtopk.ptr, top_k, out_sd.ptr,
+                                   pos0, T, n_heads, 1, D, attn_scale, c.fmt, stream));
+        CHECK_TKN(tkn_mqa_attn_fmt_posd(dq.ptr, dkc.ptr, dvc.ptr, out_pd.ptr, dpos.ptr,
+                                        T, n_heads, 1, D, attn_scale, c.fmt, stream));
+        CHECK_TKN(tkn_mqa_attn_sparse_fmt_posd(dq.ptr, dkc.ptr, dvc.ptr, dtopk.ptr, top_k,
+                                               out_ps.ptr, dpos.ptr, T, n_heads, 1, D,
+                                               attn_scale, c.fmt, stream));
+        tkn_slot_view_t hv{};
+        hv.mqa_k[0] = dkc.ptr;
+        hv.mqa_v[0] = dvc.ptr;
+        hv.pos = pos0;
+        CHECK_HIP(hipMemcpy(d_view, &hv, sizeof(hv), hipMemcpyHostToDevice));
+        CHECK_TKN(tkn_mqa_attn_fmt_view(dq.ptr, d_view, 0, out_vd.ptr,
+                                        T, n_heads, 1, D, attn_scale, c.fmt, stream));
+        CHECK_TKN(tkn_mqa_attn_sparse_fmt_view(dq.ptr, d_view, 0, dtopk.ptr, top_k, out_vs.ptr,
+                                               T, n_heads, 1, D, attn_scale, c.fmt, stream));
+        std::vector<float> hd(out_hd.n), sd(out_sd.n), pd(out_pd.n), ps(out_ps.n);
+        std::vector<float> vd(out_vd.n), vs(out_vs.n), bd(base_d.n), bs(base_s.n);
+        out_hd.download(hd); out_sd.download(sd); out_pd.download(pd); out_ps.download(ps);
+        out_vd.download(vd); out_vs.download(vs); base_d.download(bd); base_s.download(bs);
+
+        const float md_hd = max_abs_diff(hd, bd), md_sd = max_abs_diff(sd, bs);
+        const float cross = std::max({max_abs_diff(pd, hd), max_abs_diff(ps, sd),
+                                      max_abs_diff(vd, hd), max_abs_diff(vs, sd)});
+        std::printf("[PASS] kv %s attention vs f16 (n_kv=%d): dense max_abs_diff=%.2e sparse=%.2e posd/view cross=%.2e\n",
+                    c.name, n_kv, md_hd, md_sd, cross);
+        if (md_hd > c.tol_attn || md_sd > c.tol_attn || cross > 1e-6f) std::exit(1);
+
+        // CPU round-trip of stored rows: int8 dequant / Hadamard un-rotation vs the originals.
+        auto check_row = [&](const std::vector<uint8_t>& buf, int row_bytes, bool rotated,
+                             const std::vector<float>& orig, const char* what) {
+            double worst = 0.0;
+            for (int row : {0, n_kv / 2, n_kv - 1}) {
+                const uint8_t* r = buf.data() + size_t(row) * row_bytes;
+                std::vector<float> rec(D);
+                if (!rotated) {
+                    for (int g = 0; g < 4; ++g) {
+                        uint16_t sb;
+                        std::memcpy(&sb, r + 2 * g, sizeof(sb));
+                        const float s = f16_bits_to_f32(sb);
+                        // scale must equal f16(absmax/127) of the ORIGINAL block (qwen4 convention)
+                        float amax = 0.0f;
+                        for (int d = g * 64; d < (g + 1) * 64; ++d) {
+                            amax = std::max(amax, std::fabs(orig[size_t(row) * D + d]));
+                        }
+                        if (f32_to_f16_bits(amax / 127.0f) != sb) {
+                            std::fprintf(stderr, "%s row %d block %d: scale bits mismatch\n", what, row, g);
+                            std::exit(1);
+                        }
+                        for (int d = g * 64; d < (g + 1) * 64; ++d) {
+                            const float code = static_cast<float>(
+                                static_cast<int8_t>(r[8 + d]));
+                            rec[d] = s * code;
+                            worst = std::max(worst, double(std::fabs(rec[d] - orig[size_t(row) * D + d])));
+                        }
+                    }
+                } else {
+                    std::vector<float> rot(D);
+                    for (int b = 0; b < 8; ++b) {
+                        uint16_t db;
+                        std::memcpy(&db, r + 18 * b, sizeof(db));
+                        const float dsc = f16_bits_to_f32(db);
+                        for (int e = 0; e < 32; ++e) {
+                            const uint8_t byte = r[18 * b + 2 + (e & 15)];
+                            const int nib = (e < 16) ? (byte & 0xF) : (byte >> 4);
+                            rot[b * 32 + e] = dsc * static_cast<float>(nib - 8);
+                        }
+                    }
+                    fwht256_ref(rot.data(), rec.data());
+                    for (int d = 0; d < D; ++d) {
+                        worst = std::max(worst, double(std::fabs(rec[d] - orig[size_t(row) * D + d])));
+                    }
+                }
+            }
+            return float(worst);
+        };
+        const float e_k = check_row(b1, c.k_rb, c.k_rot, k_all, c.name);
+        const float e_v = check_row(b3, c.v_rb, c.v_rot, v_all, c.name);
+        std::printf("[PASS] kv %s row round-trip: K max_abs_err=%.2e V max_abs_err=%.2e\n",
+                    c.name, e_k, e_v);
+        if (e_k > c.tol_rt || e_v > c.tol_rt) std::exit(1);
+    }
+
+    CHECK_HIP(hipFree(d_view));
+}
+
 static void test_bf16_x_linear(std::mt19937& rng, hipStream_t stream) {
     const int T = 1024, n_in = 3072, n_out = 4096;
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
@@ -1302,6 +1496,169 @@ static void test_topk_logits_rows(std::mt19937& rng, hipStream_t stream) {
     std::printf("[PASS] tkn_topk_logits_rows (4x131072, k=128, adversarial cluster & ties): exact match\n");
 }
 
+// Graph capture + replay of the quantized-KV view entries (the engine pre-warms this exact
+// path at boot): store+attn captured once, replayed over two slot views; outputs must be
+// bitwise identical to the direct host-pos0 calls.
+static void test_kv_quant_graph(std::mt19937& rng, hipStream_t stream) {
+    const int n_heads = 16, D = 256, T = 3, top_k = 2048, n_kv = 2500;
+    const int pos0 = n_kv - T;
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    std::vector<float> k_all(size_t(n_kv) * D), v_all(size_t(n_kv) * D), q(size_t(T) * n_heads * D);
+    for (auto& x : k_all) x = dist(rng);
+    for (auto& x : v_all) x = dist(rng);
+    for (auto& x : q) x = dist(rng);
+    DevVec<float> dk(k_all.size()), dv(v_all.size()), dq(q.size());
+    dk.upload(k_all);
+    dv.upload(v_all);
+    dq.upload(q);
+    std::vector<int32_t> topk(size_t(T) * top_k, -1);
+    for (int t = 0; t < T; ++t) {
+        const int n_valid = pos0 + t + 1;
+        const int cnt = std::min(n_valid, top_k);
+        for (int j = 0; j < cnt; ++j) topk[size_t(t) * top_k + j] = n_valid - cnt + j;
+    }
+    DevVec<int32_t> dtopk(topk.size());
+    dtopk.upload(topk);
+    const float scale = 1.0f / std::sqrt(float(D));
+
+    tkn_slot_view_t* d_view = nullptr;
+    CHECK_HIP(hipMalloc(&d_view, sizeof(tkn_slot_view_t)));
+    hipGraph_t gr = nullptr;
+    hipGraphExec_t exec = nullptr;
+
+    struct GCase {
+        int fmt;
+        const char* name;
+        int k_rb, v_rb;
+    };
+    const GCase cases[] = {
+        {TKN_KV_INT8, "int8", 264, 264},
+        {TKN_KV_K8V4, "k8v4", 264, 144},
+    };
+    for (const auto& c : cases) {
+        // Direct reference with the SAME partial-store semantics as the graph: only rows
+        // [pos0, pos0+T) are written; everything else stays zero on both sides.
+        DevVec<uint8_t> dka(size_t(n_kv) * c.k_rb), dva(size_t(n_kv) * c.v_rb);
+        CHECK_HIP(hipMemset(dka.ptr, 0, dka.n));
+        CHECK_HIP(hipMemset(dva.ptr, 0, dva.n));
+        CHECK_TKN(tkn_kv_store_fmt(dk.ptr, dv.ptr, dka.ptr, dva.ptr, pos0, T, 1, D, c.fmt, stream));
+        DevVec<float> ref(size_t(T) * n_heads * D);
+        CHECK_TKN(tkn_mqa_attn_fmt(dq.ptr, dka.ptr, dva.ptr, dtopk.ptr, top_k, ref.ptr,
+                                   pos0, T, n_heads, 1, D, scale, c.fmt, stream));
+
+        DevVec<float> dout(size_t(T) * n_heads * D);  // allocate before capture (HIP rejects alloc mid-capture)
+        CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+        CHECK_TKN(tkn_kv_store_fmt_view(dk.ptr, dv.ptr, d_view, 0, T, 1, D, c.fmt, stream));
+        CHECK_TKN(tkn_mqa_attn_sparse_fmt_view(dq.ptr, d_view, 0, dtopk.ptr, top_k, dout.ptr,
+                                               T, n_heads, 1, D, scale, c.fmt, stream));
+        CHECK_HIP(hipStreamEndCapture(stream, &gr));
+        CHECK_HIP(hipGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
+        CHECK_HIP(hipGraphDestroy(gr));
+
+        std::vector<float> r(ref.n);
+        ref.download(r);
+        for (int sidx = 0; sidx < 2; ++sidx) {
+            DevVec<uint8_t> dkc(size_t(n_kv) * c.k_rb), dvc(size_t(n_kv) * c.v_rb);
+            CHECK_HIP(hipMemset(dkc.ptr, 0, dkc.n));
+            CHECK_HIP(hipMemset(dvc.ptr, 0, dvc.n));
+            tkn_slot_view_t hv{};
+            hv.mqa_k[0] = dkc.ptr;
+            hv.mqa_v[0] = dvc.ptr;
+            hv.pos = pos0;
+            CHECK_HIP(hipMemcpy(d_view, &hv, sizeof(hv), hipMemcpyHostToDevice));
+            CHECK_HIP(hipGraphLaunch(exec, stream));
+            // Both slots store the same source rows at the same pos, so the replayed attention
+            // must match the direct host-pos0 reference bitwise.
+            std::vector<float> out(dout.n);
+            dout.download(out);
+            const float md = max_abs_diff(out, r);
+            std::printf("[PASS] kv %s graph capture+replay slot %d vs direct: max_abs_diff=%.2e\n",
+                        c.name, sidx, md);
+            if (md > 1e-6f) std::exit(1);
+        }
+        CHECK_HIP(hipGraphExecDestroy(exec));
+    }
+    CHECK_HIP(hipFree(d_view));
+}
+
+// Opt-in decode-attention microbench (TALUS_KV_BENCH=1): per-format kernel time at decode
+// depth. The box co-hosts production serving, so wall-clock batches are worthless; each launch
+// is timed with HIP events and the min/median over reps filters preemption noise. Compare
+// formats within one run only.
+static void bench_kv_decode_formats(hipStream_t stream) {
+    const int n_heads = 16, D = 256;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    struct BenchFmt {
+        int fmt;
+        const char* name;
+        int k_rb, v_rb;
+    };
+    const BenchFmt cases[] = {
+        {TKN_KV_F16, "fp16", 512, 512},
+        {TKN_KV_INT8, "int8", 264, 264},
+        {TKN_KV_Q4_0, "q4_0", 144, 144},
+        {TKN_KV_K8V4, "k8v4", 264, 144},
+    };
+    for (int n_kv : {4096, 16384}) {
+        std::vector<float> k(size_t(n_kv) * D), v(size_t(n_kv) * D), q(size_t(n_heads) * D);
+        for (auto& x : k) x = dist(rng);
+        for (auto& x : v) x = dist(rng);
+        for (auto& x : q) x = dist(rng);
+        DevVec<float> dk(k.size()), dv(v.size()), dq(q.size());
+        dk.upload(k);
+        dv.upload(v);
+        dq.upload(q);
+        const float scale = 1.0f / std::sqrt(float(D));
+        // Sparse DSA decode reads exactly top_k rows per query (the engine's deep path).
+        const int top_k = 2048;
+        std::vector<int32_t> topk(top_k);
+        for (int j = 0; j < top_k; ++j) topk[j] = n_kv - top_k + j;
+        DevVec<int32_t> dtopk(topk.size());
+        dtopk.upload(topk);
+        std::printf("[bench] decode T=1 n_kv=%d (event-timed min/median over reps)\n", n_kv);
+        const int reps = 5, iters = (n_kv >= 16384) ? 60 : 150;
+        for (const auto& c : cases) {
+            DevVec<uint8_t> dkc(size_t(n_kv) * c.k_rb), dvc(size_t(n_kv) * c.v_rb);
+            CHECK_TKN(tkn_kv_store_fmt(dk.ptr, dv.ptr, dkc.ptr, dvc.ptr, 0, n_kv, 1, D, c.fmt, stream));
+            DevVec<float> out(size_t(n_heads) * D);
+            for (int mode = 0; mode < 2; ++mode) {
+                const int32_t* tk = (mode == 0) ? nullptr : dtopk.ptr;
+                const int tkn = (mode == 0) ? 0 : top_k;
+                const char* mname = (mode == 0) ? "dense" : "sparse";
+                for (int i = 0; i < 20; ++i) {
+                    CHECK_TKN(tkn_mqa_attn_fmt(dq.ptr, dkc.ptr, dvc.ptr, tk, tkn, out.ptr,
+                                               n_kv - 1, 1, n_heads, 1, D, scale, c.fmt, stream));
+                }
+                CHECK_HIP(hipStreamSynchronize(stream));
+                std::vector<hipEvent_t> evs(size_t(iters) * 2);
+                for (auto& e : evs) CHECK_HIP(hipEventCreate(&e));
+                std::vector<float> samples;
+                samples.reserve(size_t(reps) * iters);
+                for (int r = 0; r < reps; ++r) {
+                    for (int i = 0; i < iters; ++i) {
+                        CHECK_HIP(hipEventRecord(evs[size_t(i) * 2], stream));
+                        CHECK_TKN(tkn_mqa_attn_fmt(dq.ptr, dkc.ptr, dvc.ptr, tk, tkn, out.ptr,
+                                                   n_kv - 1, 1, n_heads, 1, D, scale, c.fmt, stream));
+                        CHECK_HIP(hipEventRecord(evs[size_t(i) * 2 + 1], stream));
+                    }
+                    CHECK_HIP(hipStreamSynchronize(stream));
+                    for (int i = 0; i < iters; ++i) {
+                        float ms = 0.0f;
+                        CHECK_HIP(hipEventElapsedTime(&ms, evs[size_t(i) * 2], evs[size_t(i) * 2 + 1]));
+                        samples.push_back(ms);
+                    }
+                }
+                for (auto& e : evs) CHECK_HIP(hipEventDestroy(e));
+                std::sort(samples.begin(), samples.end());
+                const float med = samples[samples.size() / 2];
+                std::printf("[bench]   %-5s %-6s min=%7.3f ms  median=%7.3f ms\n",
+                            c.name, mname, samples.front(), med);
+            }
+        }
+    }
+}
+
 int main() {
     if (tkn_abi_version() != TKN_ABI_VERSION) {
         std::fprintf(stderr, "ABI version mismatch\n");
@@ -1318,6 +1675,9 @@ int main() {
     test_mxfp4_and_router(rng, stream);
     test_gdp_pipeline(rng, stream);
     test_mqa_and_dsa(rng, stream);
+    test_kv_quant_formats(rng, stream);
+    test_kv_quant_graph(rng, stream);
+    if (std::getenv("TALUS_KV_BENCH")) bench_kv_decode_formats(stream);
     test_bf16_x_linear(rng, stream);
     test_slot_view_graph(rng, stream);
     test_topk_logits_rows(rng, stream);

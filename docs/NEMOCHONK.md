@@ -31,7 +31,7 @@ experts, an external 1-layer MoE Multi-Token Prediction (MTP) drafter, and a
 The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
 
 - **Shared kernel library**: Built standalone as
-  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v12, declared in
+  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v13, declared in
   `include/talus_nemochonk_kernels.h`) via
   `BUILD=build-nemochonk STRATA_GEOMETRY=nemochonk BUILD_Q4LITE=0 ./build.sh`
   and dynamically loaded (`dlopen`/`dlsym`) by `talus-model::nemochonk::ffi`.
@@ -60,11 +60,15 @@ The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
     RMSNorm + `Q8_1`, and Chunked WY + Wave32 FP16 WMMA GDP prefill (`T >= 32`,
     with coalesced `float4`/`float2` loads and LDS-staged `uint4` stores in
     `k_gdp_wy_prep`).
-  - `nemochonk_attn.cu`: FP16 KV/indexer store (direct, graph-safe `pos_d`,
-    and slot-independent `_view` variants via `tkn_slot_view_t`), Split-K
-    FlashDecoding (`T <= 16`) for both dense and sparse DSA HIP graphs
-    (`tkn_idx_scores_view`, `tkn_idx_topk_view`, `tkn_mqa_attn_dense_view`,
-    `tkn_mqa_attn_sparse_view` plus `pos_d` variants), Wave32 FP16 WMMA NoPE MQA
+  - `nemochonk_attn.cu`: FP16 and quantized (`int8`/`q4_0`/`k8v4`) KV store
+    and attention (direct, graph-safe `pos_d`, and slot-independent `_view`
+    variants via `tkn_slot_view_t`), Split-K FlashDecoding (`T <= 16`) for both
+    dense and sparse DSA HIP graphs (`tkn_idx_scores_view`, `tkn_idx_topk_view`,
+    `tkn_mqa_attn_dense_view`, `tkn_mqa_attn_sparse_view`, `pos_d` variants, and
+    the 8 format-aware `_fmt` entries backed by `k_kv_store_fmt` and
+    `k_mqa_attn_d256_split_p1_fmt` with a separate `g_mqa_split_prefill` scratch
+    buffer so large prefill `T` never reallocates `g_mqa_split` under captured
+    graphs), Wave32 FP16 WMMA NoPE MQA
     FlashAttention for both dense causal and sparse DSA prefill (`T >= 16`),
     64-query tiled FP16 WMMA DSA Lightning Indexer scoring
     (`k_idx_scores_wmma_q64` for `T >= 64`, `k_idx_scores_wmma` for `16 <= T < 64`,
@@ -247,6 +251,19 @@ disk:
   - Lazy growing shared KV pool (`--kv-pool-tokens`, `--kv-grow`,
     `--kv-idle-evict`) with live `POOL` and `MEM` (`VmRSS` + `amdgpu` GTT / KFD
     VRAM `fp_mib`, `conv_cache`) reporting for `talus-server` and `talus-tui`.
+  - Quantized MQA KV cache formats via `--kv fp16|int8|q4_0|k8v4` (fixed at
+    boot, graph-safe): per-row self-describing layouts (`int8` = 264 B with 4
+    fp16 absmax/127 scales + 256 codes; `q4_0` = 144 B with 8 ggml blocks over
+    orthonormal FWHT-256 rotated rows; `k8v4` = 264 B `int8` K + 144 B rotated
+    `q4_0` V), register-side dequantization in `k_mqa_attn_d256_split_p1_fmt`
+    (Q rotated once up front for rotated-K formats; `o_acc` un-rotated once
+    before `p2`), a separate `g_mqa_split_prefill` scratch buffer so large
+    prefill chunks never invalidate captured graph pointers, and the DSA
+    indexer key cache kept fp16 in every mode. Quantized prefill currently
+    routes through the Split-K kernel rather than FP16 WMMA, trading some
+    prompt throughput for reduced KV footprint. `INFO ... kvfmt=` and the boot
+    line report the active format; `RESTORE` rejects payloads parked under a
+    different `--kv` row layout rather than corrupting the cache.
   - Mid-prompt 2,048-token GDP checkpoint ladder, cross-slot KV+GDP sharing,
     multimodal prefix caching keyed by ordered image hashes, host-RAM parked
     LRU conversation cache (`TALUS_CONV_CACHE_MIB`, default `1024 MiB`),

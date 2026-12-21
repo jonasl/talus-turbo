@@ -290,7 +290,8 @@ struct MqaSplitScratch {
     }
 };
 
-static MqaSplitScratch g_mqa_split;
+static MqaSplitScratch g_mqa_split;          // graph-safe decode/verify scratch (never freed after capture)
+static MqaSplitScratch g_mqa_split_prefill;  // prefill scratch for T > 16 (may grow without invalidating graphs)
 
 // Phase 1: Split-K FlashDecoding for head_dim = 256.
 // Grid: (ceil(n_heads / 4), T, MQA_SPLIT_K). Block: 128 threads = 4 warps (4 Q heads/CTA).
@@ -2356,6 +2357,344 @@ __global__ void __launch_bounds__(256) k_idx_scores_wmma_q64(
 #endif
 }
 
+// ================= Quantized KV formats (TKN_KV_INT8 / TKN_KV_Q4_0 / TKN_KV_K8V4) =================
+// Row layouts per (token, KV head), head_dim == 256, n_kv_heads == 1 (see header):
+//   INT8 : [4 __half scales | 256 int8 codes]                    = 264 B
+//   Q4_0 : [8 x block_q4_0] of Hadamard-rotated values           = 144 B
+// Quantization mirrors qwen4exp byte-for-byte: int8 = fp16 scale absmax/127 per 64,
+// codes = rn(x / sf) with sf read back from the STORED fp16 scale; q4_0 = ggml
+// d = mval/-8 per 32 (mval = largest-|x| value, ties -> larger value in every lane),
+// q = rz(x/d + 8.5), element j / j+16 packed low / high nibble of byte j.
+
+struct tkn_kv_block_q4_0 {
+    __half d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(tkn_kv_block_q4_0) == 18, "q4_0 block size");
+
+constexpr int KV_INT8_ROW_BYTES = 264;  // 4 * 2 + 256
+constexpr int KV_Q4_ROW_BYTES = 144;    // 8 * 18
+
+// Orthonormal FWHT-256 (x 1/16) in the attention lane layout: lane l owns dims {64i + 2l + b}.
+// Dim bit 0 is intra-lane (register pairs), bits 1..5 across lanes (shfl offsets 1..16),
+// bits 6..7 across register groups (steps 2 then 4). Self-inverse: used both to rotate Q
+// into the cache's rotated frame and to un-rotate the output accumulator.
+__device__ __forceinline__ void warp_hadamard256(float* x, int lane) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = x[2 * i], b = x[2 * i + 1];
+        x[2 * i] = a + b;
+        x[2 * i + 1] = a - b;
+    }
+#pragma unroll
+    for (int off = 1; off <= 16; off <<= 1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float val = x[j];
+            const float o = __shfl_xor(val, off, 32);
+            x[j] = ((lane & off) == 0) ? (val + o) : (o - val);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; j += 4) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const float a = x[j + k], b = x[j + k + 2];
+            x[j + k] = a + b;
+            x[j + k + 2] = a - b;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float a = x[k], b = x[k + 4];
+        x[k] = a + b;
+        x[k + 4] = a - b;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) x[j] *= 0.0625f;  // 1/16: orthonormal
+}
+
+// One warp per row; qwen4 lane layout reg[i] = dim 32i + lane so each q4_0 block is one register.
+__device__ __forceinline__ void kv_row_store_int8(const float* __restrict__ src,
+                                                  uint8_t* __restrict__ dst_row, int lane) {
+    float x[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] = hf_sat(src[i * 32 + lane]);
+    auto* scales = reinterpret_cast<__half*>(dst_row);
+    auto* codes = reinterpret_cast<int8_t*>(dst_row + 8);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        float a = fmaxf(fabsf(x[2 * g]), fabsf(x[2 * g + 1]));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, 32));
+        const __half sb = __float2half(a / 127.0f);
+        const float sf = __half2float(sb);
+        if (lane == 0) scales[g] = sb;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            int q = 0;
+            if (sf > 0.0f) {
+                q = __float2int_rn(x[2 * g + s] / sf);
+                q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            }
+            codes[(2 * g + s) * 32 + lane] = static_cast<int8_t>(q);
+        }
+    }
+}
+
+__device__ __forceinline__ void kv_row_store_q4(const float* __restrict__ src,
+                                                uint8_t* __restrict__ dst_row, int lane,
+                                                bool rotate) {
+    float x[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] = hf_sat(src[i * 32 + lane]);
+    if (rotate) {
+        // qwen4-layout FWHT-256: low 5 index bits across lanes, high 3 across registers.
+#pragma unroll
+        for (int h = 1; h < 32; h *= 2) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float val = x[j];
+                const float o = __shfl_xor(val, h, 32);
+                x[j] = ((lane & h) == 0) ? (val + o) : (o - val);
+            }
+        }
+#pragma unroll
+        for (int h = 32; h < 256; h *= 2) {
+            const int step = h / 32;
+#pragma unroll
+            for (int j = 0; j < 8; j += 2 * step) {
+#pragma unroll
+                for (int k = 0; k < step; ++k) {
+                    const float a = x[j + k], b = x[j + k + step];
+                    x[j + k] = a + b;
+                    x[j + k + step] = a - b;
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) x[j] *= 0.0625f;
+    }
+    auto* blocks = reinterpret_cast<tkn_kv_block_q4_0*>(dst_row);
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        const float v = x[b];
+        float amax = fabsf(v), mval = v;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float a = __shfl_xor(amax, o, 32);
+            const float m = __shfl_xor(mval, o, 32);
+            if (a > amax || (a == amax && m > mval)) {
+                amax = a;
+                mval = m;
+            }
+        }
+        const __half db = __float2half(mval / -8.0f);
+        const float d = __half2float(db);  // quantize against the STORED scale
+        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        int q = __float2int_rz(v * id + 8.5f);
+        const uint8_t qc = static_cast<uint8_t>(q < 0 ? 0 : (q > 15 ? 15 : q));
+        const int qhi = __shfl_down(static_cast<int>(qc), 16, 32);
+        if (lane == 0) blocks[b].d = db;
+        if (lane < 16) blocks[b].qs[lane] = static_cast<uint8_t>(qc | (qhi << 4));
+    }
+}
+
+// Quantized KV append: one warp per row (rows [0..T) = K, [T..2T) = V). MODE picks the pos
+// source and cache pointers like the topk kernels (0 = host pos0, 1 = pos_d, 2 = slot view).
+template <int FMT, int MODE>
+__global__ void k_kv_store_fmt(const float* __restrict__ k, const float* __restrict__ v,
+                               void* __restrict__ k_cache_in, void* __restrict__ v_cache_in,
+                               int pos0_host, const int32_t* __restrict__ pos_d,
+                               const tkn_slot_view_t* __restrict__ view, int layer_idx,
+                               int T) {
+    // Per-tensor row bytes are compile-time (FMT is a template arg): K8V4 mixes int8 K with
+    // rotated-q4 V, so the two caches stride differently.
+    constexpr int K_RB = (FMT == TKN_KV_Q4_0) ? KV_Q4_ROW_BYTES : KV_INT8_ROW_BYTES;
+    constexpr int V_RB = (FMT == TKN_KV_INT8) ? KV_INT8_ROW_BYTES : KV_Q4_ROW_BYTES;
+    const int w = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (w >= 2 * T) return;
+    const int lane = threadIdx.x & 31;
+    const int t = (w < T) ? w : (w - T);
+    const bool is_v = w >= T;
+
+    int pos0 = pos0_host;
+    void* k_cache = k_cache_in;
+    void* v_cache = v_cache_in;
+    if (MODE == 1) {
+        pos0 = pos_d[0];
+    } else if (MODE == 2) {
+        pos0 = view->pos;
+        k_cache = view->mqa_k[layer_idx];
+        v_cache = view->mqa_v[layer_idx];
+    }
+
+    const float* src = (is_v ? v : k) + static_cast<size_t>(t) * 256;
+    uint8_t* dst = static_cast<uint8_t*>((is_v ? v_cache : k_cache)) +
+                   (static_cast<size_t>(pos0 + t)) * (is_v ? V_RB : K_RB);
+    constexpr bool K_Q4 = (FMT == TKN_KV_Q4_0);
+    constexpr bool V_Q4 = (FMT == TKN_KV_Q4_0 || FMT == TKN_KV_K8V4);
+    if (is_v ? V_Q4 : K_Q4) kv_row_store_q4(src, dst, lane, true);
+    else kv_row_store_int8(src, dst, lane);
+}
+
+// Format-aware Split-K FlashDecoding p1 (dense topk_idx == NULL or sparse), head_dim = 256.
+// MODE: 0 = host pos0 + direct caches, 1 = device pos_d, 2 = slot view. Quantized K/V rows are
+// dequantized to FP32 in registers before the FMAs (halves DRAM traffic vs F16 at depth).
+// Rotated-K formats rotate Q once up front; rotated-V formats un-rotate o_acc once at the end
+// (both orthonormal Hadamard, exact up to quantization noise; p2's linear combine commutes).
+template <int FMT, int MODE>
+__global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_fmt(
+    const float* __restrict__ q,
+    const void* __restrict__ k_cache_in,
+    const void* __restrict__ v_cache_in,
+    const int32_t* __restrict__ topk_idx,
+    int top_k,
+    float* __restrict__ part_o,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    int pos0_host, const int32_t* __restrict__ pos_d,
+    const tkn_slot_view_t* __restrict__ view, int layer_idx,
+    int n_heads, int n_kv_heads, float scale) {
+    constexpr int HD = 256;
+    constexpr bool K_ROT = (FMT == TKN_KV_Q4_0);              // K stored Hadamard-rotated
+    constexpr bool V_ROT = (FMT == TKN_KV_Q4_0 || FMT == TKN_KV_K8V4);  // V rotated
+    const int wv = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = blockIdx.x * 4 + wv;
+    const int t = blockIdx.y;
+    const int sp = blockIdx.z;
+    if (h >= n_heads) return;
+
+    int pos0 = pos0_host;
+    const uint8_t* k_base = static_cast<const uint8_t*>(k_cache_in);
+    const uint8_t* v_base = static_cast<const uint8_t*>(v_cache_in);
+    if (MODE == 1) {
+        pos0 = pos_d[0];
+    } else if (MODE == 2) {
+        pos0 = view->pos;
+        k_base = static_cast<const uint8_t*>(view->mqa_k[layer_idx]);
+        v_base = static_cast<const uint8_t*>(view->mqa_v[layer_idx]);
+    }
+
+    const int kv_h = h / (n_heads / n_kv_heads);
+    const float* q_row = q + (static_cast<size_t>(t) * n_heads + h) * HD;
+    float q_reg[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d0 = (i * 32 + lane) * 2;
+        q_reg[2 * i + 0] = q_row[d0 + 0] * scale;
+        q_reg[2 * i + 1] = q_row[d0 + 1] * scale;
+    }
+    if (K_ROT) warp_hadamard256(q_reg, lane);
+
+    // Per-lane nibble geometry for ggml q4_0 (element j / j+16 in low / high nibble of byte j):
+    // this lane's dims {64i + 2l, 64i + 2l + 1} live in block 2i + (l >> 4), bytes (2(l&15)) & 15
+    // and its neighbor; both elements share one ushort when (l & 15) < 8 (low nibbles) or >= 8
+    // (high nibbles).
+    const int e0 = 2 * (lane & 15);
+    const int qoff = (e0 < 16) ? e0 : (e0 - 16);
+    const int nsh = (e0 < 16) ? 0 : 4;
+
+    const int n_steps = (topk_idx != nullptr) ? top_k : (pos0 + t + 1);
+    const int chunk = (n_steps + MQA_SPLIT_K - 1) / MQA_SPLIT_K;
+    const int s_beg = sp * chunk;
+    const int s_end = min(s_beg + chunk, n_steps);
+
+    const int32_t* idx_row = topk_idx ? (topk_idx + static_cast<size_t>(t) * top_k) : nullptr;
+    const size_t k_stride = static_cast<size_t>(n_kv_heads) *
+                            ((FMT == TKN_KV_INT8 || FMT == TKN_KV_K8V4) ? KV_INT8_ROW_BYTES
+                                                                        : KV_Q4_ROW_BYTES);
+    const size_t v_stride = static_cast<size_t>(n_kv_heads) *
+                            (V_ROT ? KV_Q4_ROW_BYTES : KV_INT8_ROW_BYTES);
+
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    float o_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int step = s_beg; step < s_end; ++step) {
+        const int ik = idx_row ? idx_row[step] : step;
+        if (ik < 0 || ik > pos0 + t) continue;
+
+        const uint8_t* kr = k_base + static_cast<size_t>(ik) * k_stride +
+                              static_cast<size_t>(kv_h) *
+                                  ((FMT == TKN_KV_INT8 || FMT == TKN_KV_K8V4) ? KV_INT8_ROW_BYTES
+                                                                              : KV_Q4_ROW_BYTES);
+        float dot = 0.0f;
+        if (FMT == TKN_KV_INT8 || FMT == TKN_KV_K8V4) {
+            const __half* ks = reinterpret_cast<const __half*>(kr);
+            const uint8_t* kc = kr + 8;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float s = __half2float(ks[i]);
+                const uint16_t u = *reinterpret_cast<const uint16_t*>(kc + 64 * i + 2 * lane);
+                const float c0 = static_cast<float>(static_cast<int8_t>(u & 0xFF));
+                const float c1 = static_cast<float>(static_cast<int8_t>(u >> 8));
+                dot += s * (q_reg[2 * i + 0] * c0 + q_reg[2 * i + 1] * c1);
+            }
+        } else {
+            const tkn_kv_block_q4_0* kb = reinterpret_cast<const tkn_kv_block_q4_0*>(kr);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int b = 2 * i + (lane >> 4);
+                const float d = __half2float(kb[b].d);
+                const uint16_t u = *reinterpret_cast<const uint16_t*>(kb[b].qs + qoff);
+                const float n0 = static_cast<float>((u >> nsh) & 0xF) - 8.0f;
+                const float n1 = static_cast<float>((u >> (nsh + 8)) & 0xF) - 8.0f;
+                dot += d * (q_reg[2 * i + 0] * n0 + q_reg[2 * i + 1] * n1);
+            }
+        }
+        dot = warp_sum(dot);
+
+        const float m_new = fmaxf(m_max, dot);
+        const float exp_old = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+        const float exp_cur = expf(dot - m_new);
+        l_sum = l_sum * exp_old + exp_cur;
+
+        const uint8_t* vr = v_base + static_cast<size_t>(ik) * v_stride +
+                            static_cast<size_t>(kv_h) * (V_ROT ? KV_Q4_ROW_BYTES
+                                                               : KV_INT8_ROW_BYTES);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float v0, v1;
+            if (FMT == TKN_KV_INT8) {
+                const __half* vs = reinterpret_cast<const __half*>(vr);
+                const uint8_t* vc = vr + 8;
+                const float s = __half2float(vs[i]);
+                const uint16_t u = *reinterpret_cast<const uint16_t*>(vc + 64 * i + 2 * lane);
+                v0 = s * static_cast<float>(static_cast<int8_t>(u & 0xFF));
+                v1 = s * static_cast<float>(static_cast<int8_t>(u >> 8));
+            } else {
+                const tkn_kv_block_q4_0* vb = reinterpret_cast<const tkn_kv_block_q4_0*>(vr);
+                const int b = 2 * i + (lane >> 4);
+                const float d = __half2float(vb[b].d);
+                const uint16_t u = *reinterpret_cast<const uint16_t*>(vb[b].qs + qoff);
+                v0 = d * (static_cast<float>((u >> nsh) & 0xF) - 8.0f);
+                v1 = d * (static_cast<float>((u >> (nsh + 8)) & 0xF) - 8.0f);
+            }
+            o_acc[2 * i + 0] = fmaf(exp_cur, v0, o_acc[2 * i + 0] * exp_old);
+            o_acc[2 * i + 1] = fmaf(exp_cur, v1, o_acc[2 * i + 1] * exp_old);
+        }
+        m_max = m_new;
+    }
+
+    if (V_ROT) warp_hadamard256(o_acc, lane);  // un-rotate: H/16 is its own inverse
+
+    const size_t row_id = static_cast<size_t>(t) * n_heads + h;
+    const size_t slot = row_id * MQA_SPLIT_K + sp;
+    if (lane == 0) {
+        part_m[slot] = m_max;
+        part_l[slot] = l_sum;
+    }
+    float* po = part_o + slot * HD;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d0 = (i * 32 + lane) * 2;
+        po[d0 + 0] = o_acc[2 * i + 0];
+        po[d0 + 1] = o_acc[2 * i + 1];
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -2709,5 +3048,312 @@ int tkn_mqa_attn(const float* q, const void* k_cache_f16, const void* v_cache_f1
         topk_idx, top_k, out, pos0, n_heads, n_kv_heads, head_dim, scale);
     return last();
 }
+
+// ---- Quantized-KV entry points (TKN_KV_*; F16 delegates to the plain entry points) ----
+
+#define TKN_FMT_CHECK()                                                              \
+    if (kv_fmt != TKN_KV_F16 && (head_dim != 256 || n_kv_heads != 1)) {              \
+        return static_cast<int>(hipErrorInvalidValue);                                \
+    }
+
+int tkn_kv_store_fmt(const float* k, const float* v, void* k_cache, void* v_cache,
+                     int pos0, int T, int n_kv_heads, int head_dim, int kv_fmt, void* stream) {
+    if (T <= 0) return 0;
+    TKN_FMT_CHECK();
+    if (kv_fmt == TKN_KV_F16) {
+        return tkn_kv_store_f16(k, v, k_cache, v_cache, pos0, T, n_kv_heads, head_dim, stream);
+    }
+    const dim3 grid((2 * T + 3) / 4);
+    switch (kv_fmt) {
+        case TKN_KV_INT8:
+            k_kv_store_fmt<TKN_KV_INT8, 0><<<grid, 128, 0, S(stream)>>>(
+                k, v, k_cache, v_cache, pos0, nullptr, nullptr, 0, T);
+            break;
+        case TKN_KV_Q4_0:
+            k_kv_store_fmt<TKN_KV_Q4_0, 0><<<grid, 128, 0, S(stream)>>>(
+                k, v, k_cache, v_cache, pos0, nullptr, nullptr, 0, T);
+            break;
+        case TKN_KV_K8V4:
+            k_kv_store_fmt<TKN_KV_K8V4, 0><<<grid, 128, 0, S(stream)>>>(
+                k, v, k_cache, v_cache, pos0, nullptr, nullptr, 0, T);
+            break;
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+    return last();
+}
+
+int tkn_kv_store_fmt_posd(const float* k, const float* v, void* k_cache, void* v_cache,
+                          const int32_t* pos_d, int T, int n_kv_heads, int head_dim,
+                          int kv_fmt, void* stream) {
+    if (T <= 0) return 0;
+    TKN_FMT_CHECK();
+    if (kv_fmt == TKN_KV_F16) {
+        return tkn_kv_store_f16_posd(k, v, k_cache, v_cache, pos_d, T, n_kv_heads, head_dim, stream);
+    }
+    const dim3 grid((2 * T + 3) / 4);
+    switch (kv_fmt) {
+        case TKN_KV_INT8:
+            k_kv_store_fmt<TKN_KV_INT8, 1><<<grid, 128, 0, S(stream)>>>(
+                k, v, k_cache, v_cache, 0, pos_d, nullptr, 0, T);
+            break;
+        case TKN_KV_Q4_0:
+            k_kv_store_fmt<TKN_KV_Q4_0, 1><<<grid, 128, 0, S(stream)>>>(
+                k, v, k_cache, v_cache, 0, pos_d, nullptr, 0, T);
+            break;
+        case TKN_KV_K8V4:
+            k_kv_store_fmt<TKN_KV_K8V4, 1><<<grid, 128, 0, S(stream)>>>(
+                k, v, k_cache, v_cache, 0, pos_d, nullptr, 0, T);
+            break;
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+    return last();
+}
+
+int tkn_kv_store_fmt_view(const float* k, const float* v,
+                          const tkn_slot_view_t* view, int layer_idx,
+                          int T, int n_kv_heads, int head_dim, int kv_fmt, void* stream) {
+    if (T <= 0) return 0;
+    if (!view || layer_idx < 0 || layer_idx >= TKN_MAX_MQA_LAYERS) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    TKN_FMT_CHECK();
+    if (kv_fmt == TKN_KV_F16) {
+        return tkn_kv_store_f16_view(k, v, view, layer_idx, T, n_kv_heads, head_dim, stream);
+    }
+    const dim3 grid((2 * T + 3) / 4);
+    switch (kv_fmt) {
+        case TKN_KV_INT8:
+            k_kv_store_fmt<TKN_KV_INT8, 2><<<grid, 128, 0, S(stream)>>>(
+                k, v, nullptr, nullptr, 0, nullptr, view, layer_idx, T);
+            break;
+        case TKN_KV_Q4_0:
+            k_kv_store_fmt<TKN_KV_Q4_0, 2><<<grid, 128, 0, S(stream)>>>(
+                k, v, nullptr, nullptr, 0, nullptr, view, layer_idx, T);
+            break;
+        case TKN_KV_K8V4:
+            k_kv_store_fmt<TKN_KV_K8V4, 2><<<grid, 128, 0, S(stream)>>>(
+                k, v, nullptr, nullptr, 0, nullptr, view, layer_idx, T);
+            break;
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+    return last();
+}
+
+int tkn_mqa_attn_fmt(const float* q, const void* k_cache, const void* v_cache,
+                     const int32_t* topk_idx, int top_k,
+                     float* out, int pos0, int T, int n_heads, int n_kv_heads,
+                     int head_dim, float scale, int kv_fmt, void* stream) {
+    if (T <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || head_dim > 256) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    TKN_FMT_CHECK();
+    if (kv_fmt == TKN_KV_F16) {
+        return tkn_mqa_attn(q, k_cache, v_cache, topk_idx, top_k, out, pos0, T,
+                            n_heads, n_kv_heads, head_dim, scale, stream);
+    }
+    // Keep graph-captured g_mqa_split pointers immutable: large prefill T uses a separate
+    // scratch buffer so g_mqa_split.ensure() can never hipFree() under pre-captured graphs.
+    MqaSplitScratch& split = (static_cast<size_t>(T) * n_heads <= g_mqa_split.cap_rows &&
+                              g_mqa_split.part_o != nullptr)
+                                 ? g_mqa_split
+                                 : g_mqa_split_prefill;
+    if (!split.ensure(static_cast<size_t>(T) * n_heads)) {
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
+    const dim3 grid1((n_heads + 3) / 4, T, MQA_SPLIT_K);
+    const dim3 grid2(n_heads, T, 1);
+    switch (kv_fmt) {
+        case TKN_KV_INT8:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_INT8, 0><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, topk_idx, top_k, split.part_o, split.part_m,
+                split.part_l, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, scale);
+            break;
+        case TKN_KV_Q4_0:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_Q4_0, 0><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, topk_idx, top_k, split.part_o, split.part_m,
+                split.part_l, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, scale);
+            break;
+        case TKN_KV_K8V4:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_K8V4, 0><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, topk_idx, top_k, split.part_o, split.part_m,
+                split.part_l, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, scale);
+            break;
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_mqa_attn_d256_split_p2<<<grid2, 256, 0, S(stream)>>>(
+        split.part_o, split.part_m, split.part_l, out, n_heads);
+    return last();
+}
+
+int tkn_mqa_attn_fmt_posd(const float* q, const void* k_cache, const void* v_cache,
+                          float* out, const int32_t* pos_d, int T, int n_heads, int n_kv_heads,
+                          int head_dim, float scale, int kv_fmt, void* stream) {
+    if (T <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim != 256) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    TKN_FMT_CHECK();
+    if (kv_fmt == TKN_KV_F16) {
+        return tkn_mqa_attn_posd(q, k_cache, v_cache, out, pos_d, T, n_heads, n_kv_heads,
+                                 head_dim, scale, stream);
+    }
+    if (!g_mqa_split.ensure(static_cast<size_t>(T) * n_heads)) {
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
+    const dim3 grid1((n_heads + 3) / 4, T, MQA_SPLIT_K);
+    const dim3 grid2(n_heads, T, 1);
+    switch (kv_fmt) {
+        case TKN_KV_INT8:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_INT8, 1><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, nullptr, 0, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, pos_d, nullptr, 0, n_heads, n_kv_heads, scale);
+            break;
+        case TKN_KV_Q4_0:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_Q4_0, 1><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, nullptr, 0, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, pos_d, nullptr, 0, n_heads, n_kv_heads, scale);
+            break;
+        case TKN_KV_K8V4:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_K8V4, 1><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, nullptr, 0, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, pos_d, nullptr, 0, n_heads, n_kv_heads, scale);
+            break;
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_mqa_attn_d256_split_p2<<<grid2, 256, 0, S(stream)>>>(
+        g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l, out, n_heads);
+    return last();
+}
+
+int tkn_mqa_attn_sparse_fmt_posd(const float* q, const void* k_cache, const void* v_cache,
+                                 const int32_t* topk_idx, int top_k,
+                                 float* out, const int32_t* pos_d, int T, int n_heads,
+                                 int n_kv_heads, int head_dim, float scale, int kv_fmt,
+                                 void* stream) {
+    if (T <= 0 || top_k <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim != 256) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    TKN_FMT_CHECK();
+    if (kv_fmt == TKN_KV_F16) {
+        return tkn_mqa_attn_sparse_posd(q, k_cache, v_cache, topk_idx, top_k, out, pos_d, T,
+                                        n_heads, n_kv_heads, head_dim, scale, stream);
+    }
+    if (!g_mqa_split.ensure(static_cast<size_t>(T) * n_heads)) {
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
+    const dim3 grid1((n_heads + 3) / 4, T, MQA_SPLIT_K);
+    const dim3 grid2(n_heads, T, 1);
+    switch (kv_fmt) {
+        case TKN_KV_INT8:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_INT8, 1><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, topk_idx, top_k, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, pos_d, nullptr, 0, n_heads, n_kv_heads, scale);
+            break;
+        case TKN_KV_Q4_0:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_Q4_0, 1><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, topk_idx, top_k, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, pos_d, nullptr, 0, n_heads, n_kv_heads, scale);
+            break;
+        case TKN_KV_K8V4:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_K8V4, 1><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, topk_idx, top_k, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, pos_d, nullptr, 0, n_heads, n_kv_heads, scale);
+            break;
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_mqa_attn_d256_split_p2<<<grid2, 256, 0, S(stream)>>>(
+        g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l, out, n_heads);
+    return last();
+}
+
+int tkn_mqa_attn_fmt_view(const float* q, const tkn_slot_view_t* view, int layer_idx,
+                          float* out, int T, int n_heads, int n_kv_heads,
+                          int head_dim, float scale, int kv_fmt, void* stream) {
+    if (T <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim != 256
+        || !view || layer_idx < 0 || layer_idx >= TKN_MAX_MQA_LAYERS) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    TKN_FMT_CHECK();
+    if (kv_fmt == TKN_KV_F16) {
+        return tkn_mqa_attn_view(q, view, layer_idx, out, T, n_heads, n_kv_heads,
+                                 head_dim, scale, stream);
+    }
+    if (!g_mqa_split.ensure(static_cast<size_t>(T) * n_heads)) {
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
+    const dim3 grid1((n_heads + 3) / 4, T, MQA_SPLIT_K);
+    const dim3 grid2(n_heads, T, 1);
+    switch (kv_fmt) {
+        case TKN_KV_INT8:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_INT8, 2><<<grid1, 128, 0, S(stream)>>>(
+                q, nullptr, nullptr, nullptr, 0, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, nullptr, view, layer_idx, n_heads, n_kv_heads, scale);
+            break;
+        case TKN_KV_Q4_0:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_Q4_0, 2><<<grid1, 128, 0, S(stream)>>>(
+                q, nullptr, nullptr, nullptr, 0, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, nullptr, view, layer_idx, n_heads, n_kv_heads, scale);
+            break;
+        case TKN_KV_K8V4:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_K8V4, 2><<<grid1, 128, 0, S(stream)>>>(
+                q, nullptr, nullptr, nullptr, 0, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, nullptr, view, layer_idx, n_heads, n_kv_heads, scale);
+            break;
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_mqa_attn_d256_split_p2<<<grid2, 256, 0, S(stream)>>>(
+        g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l, out, n_heads);
+    return last();
+}
+
+int tkn_mqa_attn_sparse_fmt_view(const float* q, const tkn_slot_view_t* view, int layer_idx,
+                                 const int32_t* topk_idx, int top_k,
+                                 float* out, int T, int n_heads, int n_kv_heads,
+                                 int head_dim, float scale, int kv_fmt, void* stream) {
+    if (T <= 0 || top_k <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim != 256
+        || !view || layer_idx < 0 || layer_idx >= TKN_MAX_MQA_LAYERS) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    TKN_FMT_CHECK();
+    if (kv_fmt == TKN_KV_F16) {
+        return tkn_mqa_attn_sparse_view(q, view, layer_idx, topk_idx, top_k, out, T,
+                                        n_heads, n_kv_heads, head_dim, scale, stream);
+    }
+    if (!g_mqa_split.ensure(static_cast<size_t>(T) * n_heads)) {
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
+    const dim3 grid1((n_heads + 3) / 4, T, MQA_SPLIT_K);
+    const dim3 grid2(n_heads, T, 1);
+    switch (kv_fmt) {
+        case TKN_KV_INT8:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_INT8, 2><<<grid1, 128, 0, S(stream)>>>(
+                q, nullptr, nullptr, topk_idx, top_k, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, nullptr, view, layer_idx, n_heads, n_kv_heads, scale);
+            break;
+        case TKN_KV_Q4_0:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_Q4_0, 2><<<grid1, 128, 0, S(stream)>>>(
+                q, nullptr, nullptr, topk_idx, top_k, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, nullptr, view, layer_idx, n_heads, n_kv_heads, scale);
+            break;
+        case TKN_KV_K8V4:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_K8V4, 2><<<grid1, 128, 0, S(stream)>>>(
+                q, nullptr, nullptr, topk_idx, top_k, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, nullptr, view, layer_idx, n_heads, n_kv_heads, scale);
+            break;
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_mqa_attn_d256_split_p2<<<grid2, 256, 0, S(stream)>>>(
+        g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l, out, n_heads);
+    return last();
+}
+
+#undef TKN_FMT_CHECK
 
 }  // extern "C"

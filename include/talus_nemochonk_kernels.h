@@ -18,10 +18,27 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 12
+#define TKN_ABI_VERSION 13
 
 #define TKN_MAX_GDP_LAYERS 64
 #define TKN_MAX_MQA_LAYERS 16
+
+/* MQA K/V cache storage formats (`--kv`), mirroring qwen4exp's set. The DSA
+ * lightning-indexer key cache stays F16 in every format (top-k selection is
+ * driven by it, exactly as qwen4 keeps its indexer out of `--kv`).
+ * Row layouts are self-describing per row (scales interleaved ahead of codes)
+ * so a single buffer pointer per tensor suffices and tkn_slot_view_t is unchanged:
+ *   TKN_KV_F16  : [head_dim __half]                                  (2 B/elem)
+ *   TKN_KV_INT8 : [(head_dim/64) __half scale | head_dim int8 code]  (symmetric, scale = absmax/127 per 64)
+ *   TKN_KV_Q4_0 : [(head_dim/32) block_q4_0]                         (ggml block: __half d + 16 nibble bytes,
+ *                 elements j / j+16 in low / high nibble; Hadamard-rotated before quantizing)
+ *   TKN_KV_K8V4 : K as TKN_KV_INT8 + V as rotated TKN_KV_Q4_0        (qwen4's hybrid: exact int8 scores, 4-bit V)
+ * Rotated formats store Ĥ·x (normalized 256-point Hadamard); attention rotates Q on the fly and
+ * un-rotates the output once, so scores and values are exact up to quantization noise. */
+#define TKN_KV_F16  0
+#define TKN_KV_INT8 1
+#define TKN_KV_Q4_0 2
+#define TKN_KV_K8V4 3
 
 /* Device-resident slot pointer view updated via one <1.5 KiB async H2D copy before B=1
  * hipGraphLaunch so a single set of captured B=1 graphs serves every slot and KV capacity. */
@@ -385,6 +402,49 @@ int tkn_mqa_attn_sparse_view(const float* q, const tkn_slot_view_t* view, int la
                              const int32_t* topk_idx, int top_k,
                              float* out, int T, int n_heads, int n_kv_heads,
                              int head_dim, float scale, void* stream);
+
+/* ---- Quantized-KV variants of kv_store / mqa_attn (TKN_KV_* above) ----
+ * kv_fmt == TKN_KV_F16 delegates to the plain F16 entry points above (identical behavior).
+ * Quantized formats require head_dim == 256 and n_kv_heads == 1. Row byte counts per
+ * (token, KV head), which the host uses for allocation / grow / copy / park sizing:
+ *   K row: F16 2*hd | INT8 hd + 2*(hd/64) | Q4_0 18*(hd/32) | K8V4 = INT8
+ *   V row: F16 2*hd | INT8 hd + 2*(hd/64) | Q4_0 18*(hd/32) | K8V4 = Q4_0
+ * (head_dim = 256: F16 512, INT8 264, Q4_0/K8V4-V 144.) */
+
+int tkn_kv_store_fmt(const float* k, const float* v, void* k_cache, void* v_cache,
+                     int pos0, int T, int n_kv_heads, int head_dim, int kv_fmt, void* stream);
+
+int tkn_kv_store_fmt_posd(const float* k, const float* v, void* k_cache, void* v_cache,
+                          const int32_t* pos_d, int T, int n_kv_heads, int head_dim,
+                          int kv_fmt, void* stream);
+
+int tkn_kv_store_fmt_view(const float* k, const float* v,
+                          const tkn_slot_view_t* view, int layer_idx,
+                          int T, int n_kv_heads, int head_dim, int kv_fmt, void* stream);
+
+int tkn_mqa_attn_fmt(const float* q, const void* k_cache, const void* v_cache,
+                     const int32_t* topk_idx, int top_k,
+                     float* out, int pos0, int T, int n_heads, int n_kv_heads,
+                     int head_dim, float scale, int kv_fmt, void* stream);
+
+int tkn_mqa_attn_fmt_posd(const float* q, const void* k_cache, const void* v_cache,
+                          float* out, const int32_t* pos_d, int T, int n_heads, int n_kv_heads,
+                          int head_dim, float scale, int kv_fmt, void* stream);
+
+int tkn_mqa_attn_sparse_fmt_posd(const float* q, const void* k_cache, const void* v_cache,
+                                 const int32_t* topk_idx, int top_k,
+                                 float* out, const int32_t* pos_d, int T, int n_heads,
+                                 int n_kv_heads, int head_dim, float scale, int kv_fmt,
+                                 void* stream);
+
+int tkn_mqa_attn_fmt_view(const float* q, const tkn_slot_view_t* view, int layer_idx,
+                          float* out, int T, int n_heads, int n_kv_heads,
+                          int head_dim, float scale, int kv_fmt, void* stream);
+
+int tkn_mqa_attn_sparse_fmt_view(const float* q, const tkn_slot_view_t* view, int layer_idx,
+                                 const int32_t* topk_idx, int top_k,
+                                 float* out, int T, int n_heads, int n_kv_heads,
+                                 int head_dim, float scale, int kv_fmt, void* stream);
 
 /* ---- Pixtral native vision tower (mmproj-NemoChonk-*-BF16.gguf) ---- */
 

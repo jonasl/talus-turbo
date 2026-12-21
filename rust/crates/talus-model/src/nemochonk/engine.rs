@@ -51,6 +51,9 @@ pub struct NemochonkOptions {
     pub kv_pool_tokens: usize,
     /// Hybrid-lazy growing KV pool (`--kv-grow` / `--no-kv-grow`).
     pub kv_grow: bool,
+    /// MQA K/V cache storage format (`--kv fp16|int8|q4_0|k8v4`; TKN_KV_* in
+    /// talus_nemochonk_kernels.h). Fixed at boot; the DSA indexer key cache stays F16.
+    pub kv_format: u32,
     /// Idle session eviction timeout in seconds (`--kv-idle-evict S`; `0` = off).
     pub kv_idle_evict_s: u64,
     /// Optional path to NemoChonk MTP GGUF (`--mtp-gguf PATH`).
@@ -84,6 +87,7 @@ impl Default for NemochonkOptions {
             n_sessions: 1,
             kv_pool_tokens: 0,
             kv_grow: false,
+            kv_format: 0,
             kv_idle_evict_s: 0,
             mtp_gguf: None,
             mtp_draft_vocab: 49152,
@@ -540,6 +544,34 @@ impl GraphKey {
     }
 }
 
+/// Short name of a `--kv` format (TKN_KV_* in talus_nemochonk_kernels.h).
+pub fn kv_format_name(fmt: u32) -> &'static str {
+    match fmt {
+        1 => "int8",
+        2 => "q4_0",
+        3 => "k8v4",
+        _ => "fp16",
+    }
+}
+
+/// KV cache row bytes per (token, KV head) for a `--kv` format (TKN_KV_* in
+/// talus_nemochonk_kernels.h; head_dim = 256 -> fp16 512, int8 264, q4_0/k8v4-V 144).
+/// Mirrored by the kernel-side row writers/readers; keep the two in sync.
+pub fn kv_row_bytes(fmt: u32, is_v: bool, head_dim: usize) -> usize {
+    match fmt {
+        1 => head_dim + 2 * (head_dim / 64), // int8 codes + fp16 absmax/127 scale per 64
+        2 => 18 * (head_dim / 32),           // Hadamard-rotated ggml q4_0 blocks
+        3 => {
+            if is_v {
+                18 * (head_dim / 32)
+            } else {
+                head_dim + 2 * (head_dim / 64)
+            }
+        } // k8v4: int8 K + rotated q4_0 V
+        _ => head_dim * 2,                   // fp16
+    }
+}
+
 /// Estimates initial boot-time device memory (initial sessions + scratch + optional MTP) in bytes.
 pub fn estimate_runtime_bytes(
     hp: &NemochonkHparams,
@@ -548,6 +580,7 @@ pub fn estimate_runtime_bytes(
     n_sessions: usize,
     kv_pool_tokens: usize,
     kv_grow: bool,
+    kv_format: u32,
     mtp_weight_bytes: usize,
 ) -> usize {
     let n_sessions = n_sessions.max(1);
@@ -567,7 +600,11 @@ pub fn estimate_runtime_bytes(
         (n_sessions, slot_cap)
     };
     let per_session_gdp = n_gdp * (conv_c * 3 + h * d_v * d_k) * 4;
-    let per_session_kv = n_mqa * init_rows * (2 * hp.head_dim + hp.idx_dim) * 2;
+    let per_session_kv = n_mqa
+        * init_rows
+        * (kv_row_bytes(kv_format, false, hp.head_dim)
+            + kv_row_bytes(kv_format, true, hp.head_dim)
+            + hp.idx_dim * 2);
     let sessions_bytes = eager_sessions * (per_session_gdp + per_session_kv);
 
     let max_ff = hp
@@ -793,6 +830,7 @@ impl NemochonkEngine {
             n_sessions,
             opt.kv_pool_tokens,
             opt.kv_grow,
+            opt.kv_format,
             mtp_probe_bytes,
         );
 
@@ -926,6 +964,7 @@ impl NemochonkEngine {
                     d_k,
                     initial_rows,
                     hp.head_dim,
+                    opt.kv_format,
                     hp.idx_dim,
                     hp.n_embd,
                     has_mtp,
@@ -1412,6 +1451,7 @@ impl NemochonkEngine {
         d_k: usize,
         kv_rows: usize,
         head_dim: usize,
+        kv_format: u32,
         idx_dim: usize,
         n_embd: usize,
         has_mtp: bool,
@@ -1429,17 +1469,19 @@ impl NemochonkEngine {
             });
         }
         let mut mqa = Vec::with_capacity(n_mqa);
+        let k_rb = kv_row_bytes(kv_format, false, head_dim);
+        let v_rb = kv_row_bytes(kv_format, true, head_dim);
         for _ in 0..n_mqa {
             mqa.push(MqaLayerState {
-                k_cache: DevBuf::alloc_zeroed(kv_rows * head_dim * 2)?,
-                v_cache: DevBuf::alloc_zeroed(kv_rows * head_dim * 2)?,
+                k_cache: DevBuf::alloc_zeroed(kv_rows * k_rb)?,
+                v_cache: DevBuf::alloc_zeroed(kv_rows * v_rb)?,
                 k_idx_cache: DevBuf::alloc_zeroed(kv_rows * idx_dim * 2)?,
             });
         }
         let mtp_kv = if has_mtp {
             Some(MqaLayerState {
-                k_cache: DevBuf::alloc_zeroed(kv_rows * head_dim * 2)?,
-                v_cache: DevBuf::alloc_zeroed(kv_rows * head_dim * 2)?,
+                k_cache: DevBuf::alloc_zeroed(kv_rows * k_rb)?,
+                v_cache: DevBuf::alloc_zeroed(kv_rows * v_rb)?,
                 k_idx_cache: DevBuf::alloc_zeroed(kv_rows * idx_dim * 2)?,
             })
         } else {
@@ -1542,6 +1584,20 @@ impl NemochonkEngine {
 
     pub fn opts(&self) -> &NemochonkOptions {
         &self.opts
+    }
+
+    /// KV cache format as a kernel launch arg (TKN_KV_*; fixed at boot, graph-safe).
+    pub fn kvf(&self) -> c_int {
+        self.opts.kv_format as c_int
+    }
+
+    /// MQA K/V cache row bytes per token for the configured `--kv` format.
+    pub fn k_row_bytes(&self) -> usize {
+        kv_row_bytes(self.opts.kv_format, false, self.weights.hp.head_dim)
+    }
+
+    pub fn v_row_bytes(&self) -> usize {
+        kv_row_bytes(self.opts.kv_format, true, self.weights.hp.head_dim)
     }
 
     pub fn has_mtp(&self) -> bool {
@@ -1723,6 +1779,7 @@ impl NemochonkEngine {
             d_k,
             init_rows,
             hp.head_dim,
+            self.opts.kv_format,
             hp.idx_dim,
             hp.n_embd,
             self.mtp.is_some(),
@@ -1775,12 +1832,13 @@ impl NemochonkEngine {
         old: &MqaLayerState,
         copy_rows: usize,
         new_cap: usize,
-        head_dim: usize,
+        k_rb: usize,
+        v_rb: usize,
         idx_dim: usize,
         stream: hipStream_t,
     ) -> Result<MqaLayerState> {
-        let kc = DevBuf::alloc(new_cap * head_dim * 2)?;
-        let vc = DevBuf::alloc(new_cap * head_dim * 2)?;
+        let kc = DevBuf::alloc(new_cap * k_rb)?;
+        let vc = DevBuf::alloc(new_cap * v_rb)?;
         let ki = DevBuf::alloc(new_cap * idx_dim * 2)?;
         if copy_rows > 0 {
             ckh(
@@ -1788,7 +1846,7 @@ impl NemochonkEngine {
                     hip_sys::hipMemcpyAsync(
                         kc.as_mut_ptr(),
                         old.k_cache.as_ptr(),
-                        copy_rows * head_dim * 2,
+                        copy_rows * k_rb,
                         hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
                         stream,
                     )
@@ -1800,7 +1858,7 @@ impl NemochonkEngine {
                     hip_sys::hipMemcpyAsync(
                         vc.as_mut_ptr(),
                         old.v_cache.as_ptr(),
-                        copy_rows * head_dim * 2,
+                        copy_rows * v_rb,
                         hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
                         stream,
                     )
@@ -1850,6 +1908,8 @@ impl NemochonkEngine {
         new_cap = new_cap.min(cap_limit);
 
         let head_dim = self.weights.hp.head_dim;
+        let k_rb = kv_row_bytes(self.opts.kv_format, false, head_dim);
+        let v_rb = kv_row_bytes(self.opts.kv_format, true, head_dim);
         let idx_dim = self.weights.hp.idx_dim;
         let copy_rows = self.sessions[session].pos.min(cap_rows);
         let mut new_mqa = Vec::with_capacity(self.n_mqa);
@@ -1858,7 +1918,8 @@ impl NemochonkEngine {
                 old,
                 copy_rows,
                 new_cap,
-                head_dim,
+                k_rb,
+                v_rb,
                 idx_dim,
                 self.stream,
             )?);
@@ -1868,7 +1929,8 @@ impl NemochonkEngine {
                 old_mtp,
                 copy_rows,
                 new_cap,
-                head_dim,
+                k_rb,
+                v_rb,
                 idx_dim,
                 self.stream,
             )?)
@@ -2204,7 +2266,8 @@ impl NemochonkEngine {
                 // Ensure dst KV has room for `reuse` rows and D2D-copy MQA + MTP KV rows 0..reuse!
                 self.ensure_kv_capacity(session, reuse)?;
                 let hp = &self.weights.hp;
-                let kv_bytes = reuse * hp.head_dim * 2;
+                let k_bytes = reuse * kv_row_bytes(self.opts.kv_format, false, hp.head_dim);
+                let v_bytes = reuse * kv_row_bytes(self.opts.kv_format, true, hp.head_dim);
                 let idx_bytes = reuse * hp.idx_dim * 2;
                 for l in 0..self.n_mqa {
                     let k_dst = self.sessions[session].mqa[l].k_cache.as_mut_ptr();
@@ -2218,7 +2281,7 @@ impl NemochonkEngine {
                             hip_sys::hipMemcpyAsync(
                                 k_dst,
                                 k_src,
-                                kv_bytes,
+                                k_bytes,
                                 hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
                                 self.stream,
                             )
@@ -2230,7 +2293,7 @@ impl NemochonkEngine {
                             hip_sys::hipMemcpyAsync(
                                 v_dst,
                                 v_src,
-                                kv_bytes,
+                                v_bytes,
                                 hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
                                 self.stream,
                             )
@@ -2265,7 +2328,7 @@ impl NemochonkEngine {
                             hip_sys::hipMemcpyAsync(
                                 k_dst,
                                 k_src,
-                                kv_bytes,
+                                k_bytes,
                                 hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
                                 self.stream,
                             )
@@ -2277,7 +2340,7 @@ impl NemochonkEngine {
                             hip_sys::hipMemcpyAsync(
                                 v_dst,
                                 v_src,
-                                kv_bytes,
+                                v_bytes,
                                 hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
                                 self.stream,
                             )
@@ -2394,7 +2457,8 @@ impl NemochonkEngine {
         }
         let pos = sess.pos;
         let hp = &self.weights.hp;
-        let kv_bytes = pos * hp.head_dim * 2;
+        let k_bytes = pos * kv_row_bytes(self.opts.kv_format, false, hp.head_dim);
+        let v_bytes = pos * kv_row_bytes(self.opts.kv_format, true, hp.head_dim);
         let idx_bytes = pos * hp.idx_dim * 2;
 
         let gdp_total: usize = sess
@@ -2435,13 +2499,13 @@ impl NemochonkEngine {
             off += sb;
         }
 
-        let per_mqa = kv_bytes * 2 + idx_bytes;
+        let per_mqa = k_bytes + v_bytes + idx_bytes;
         let mut mqa_kv = vec![0u8; self.n_mqa * per_mqa];
         let mut moff = 0usize;
         for m in &sess.mqa {
             for (ptr, len) in [
-                (m.k_cache.as_ptr(), kv_bytes),
-                (m.v_cache.as_ptr(), kv_bytes),
+                (m.k_cache.as_ptr(), k_bytes),
+                (m.v_cache.as_ptr(), v_bytes),
                 (m.k_idx_cache.as_ptr(), idx_bytes),
             ] {
                 ckh(
@@ -2461,16 +2525,17 @@ impl NemochonkEngine {
         }
 
         let mtp_rows = pos.saturating_sub(sess.mtp_kv_start);
-        let mtp_kv_bytes = mtp_rows * hp.head_dim * 2;
+        let mtp_k_bytes = mtp_rows * kv_row_bytes(self.opts.kv_format, false, hp.head_dim);
+        let mtp_v_bytes = mtp_rows * kv_row_bytes(self.opts.kv_format, true, hp.head_dim);
         let mtp_idx_bytes = mtp_rows * hp.idx_dim * 2;
-        let mtp_per_mqa = 2 * mtp_kv_bytes + mtp_idx_bytes;
+        let mtp_per_mqa = mtp_k_bytes + mtp_v_bytes + mtp_idx_bytes;
         let mtp_kv = if let Some(ref m) = sess.mtp_kv {
             let mut buf = vec![0u8; mtp_per_mqa];
             let mut boff = 0usize;
             if mtp_rows > 0 {
                 for (ptr, len) in [
-                    (m.k_cache.as_ptr(), mtp_kv_bytes),
-                    (m.v_cache.as_ptr(), mtp_kv_bytes),
+                    (m.k_cache.as_ptr(), mtp_k_bytes),
+                    (m.v_cache.as_ptr(), mtp_v_bytes),
                     (m.k_idx_cache.as_ptr(), mtp_idx_bytes),
                 ] {
                     ckh(
@@ -2548,9 +2613,21 @@ impl NemochonkEngine {
         self.ensure_session(session)?;
         self.ensure_kv_capacity(session, pos)?;
         let hp = &self.weights.hp;
-        let kv_bytes = pos * hp.head_dim * 2;
+        let k_bytes = pos * kv_row_bytes(self.opts.kv_format, false, hp.head_dim);
+        let v_bytes = pos * kv_row_bytes(self.opts.kv_format, true, hp.head_dim);
         let idx_bytes = pos * hp.idx_dim * 2;
-
+        // A payload parked under a different --kv format has a different row layout;
+        // refuse it instead of copying mismatched bytes into the caches.
+        if p.mqa_kv.len() != self.n_mqa * (k_bytes + v_bytes + idx_bytes) {
+            return Err(CoreError::InvalidArgument {
+                reason: format!(
+                    "parked session payload ({} B MQA KV) does not match the --kv {} row layout ({} B); re-prefill instead of restoring across KV formats",
+                    p.mqa_kv.len(),
+                    kv_format_name(self.opts.kv_format),
+                    self.n_mqa * (k_bytes + v_bytes + idx_bytes)
+                ),
+            });
+        }
         let mut off = 0usize;
         for l in 0..self.n_gdp {
             let cb = self.sessions[session].gdp[l].conv_state.bytes();
@@ -2586,8 +2663,8 @@ impl NemochonkEngine {
         let mut moff = 0usize;
         for l in 0..self.n_mqa {
             for (dst, len) in [
-                (self.sessions[session].mqa[l].k_cache.as_mut_ptr(), kv_bytes),
-                (self.sessions[session].mqa[l].v_cache.as_mut_ptr(), kv_bytes),
+                (self.sessions[session].mqa[l].k_cache.as_mut_ptr(), k_bytes),
+                (self.sessions[session].mqa[l].v_cache.as_mut_ptr(), v_bytes),
                 (
                     self.sessions[session].mqa[l].k_idx_cache.as_mut_ptr(),
                     idx_bytes,
@@ -2610,14 +2687,15 @@ impl NemochonkEngine {
         }
 
         let mtp_rows = pos.saturating_sub(p.mtp_kv_start);
-        let mtp_kv_bytes = mtp_rows * hp.head_dim * 2;
+        let mtp_k_bytes = mtp_rows * kv_row_bytes(self.opts.kv_format, false, hp.head_dim);
+        let mtp_v_bytes = mtp_rows * kv_row_bytes(self.opts.kv_format, true, hp.head_dim);
         let mtp_idx_bytes = mtp_rows * hp.idx_dim * 2;
         if let (Some(ref dst_m), Some(ref buf)) = (&self.sessions[session].mtp_kv, &p.mtp_kv) {
-            if mtp_rows > 0 && buf.len() == 2 * mtp_kv_bytes + mtp_idx_bytes {
+            if mtp_rows > 0 && buf.len() == mtp_k_bytes + mtp_v_bytes + mtp_idx_bytes {
                 let mut boff = 0usize;
                 for (dst, len) in [
-                    (dst_m.k_cache.as_mut_ptr(), mtp_kv_bytes),
-                    (dst_m.v_cache.as_mut_ptr(), mtp_kv_bytes),
+                    (dst_m.k_cache.as_mut_ptr(), mtp_k_bytes),
+                    (dst_m.v_cache.as_mut_ptr(), mtp_v_bytes),
                     (dst_m.k_idx_cache.as_mut_ptr(), mtp_idx_bytes),
                 ] {
                     ckh(
@@ -2808,7 +2886,10 @@ impl NemochonkEngine {
             None
         };
         let hp = &self.weights.hp;
-        let mtp_row_bytes = (hp.head_dim * 2 * 2 + hp.idx_dim * 2).max(1);
+        let mtp_row_bytes = (kv_row_bytes(self.opts.kv_format, false, hp.head_dim)
+            + kv_row_bytes(self.opts.kv_format, true, hp.head_dim)
+            + hp.idx_dim * 2)
+            .max(1);
         let mtp_rows_saved = if mtp_len > 0 && mtp_len % mtp_row_bytes == 0 {
             (mtp_len / mtp_row_bytes).min(n_tokens)
         } else {
@@ -3780,7 +3861,7 @@ impl NemochonkEngine {
                     let mtp_l = self.n_mqa as c_int;
                     ck(
                         unsafe {
-                            (self.tkn.kv_store_f16_view)(
+                            (self.tkn.kv_store_fmt_view)(
                                 self.mqa_k.as_f32().add(row_off * hp.head_dim),
                                 self.mqa_v.as_f32().add(row_off * hp.head_dim),
                                 view_ptr,
@@ -3788,6 +3869,7 @@ impl NemochonkEngine {
                                 cnt as c_int,
                                 1,
                                 hp.head_dim as c_int,
+                                self.kvf(),
                                 s,
                             )
                         },
@@ -3844,7 +3926,7 @@ impl NemochonkEngine {
                         )?;
                         ck(
                             unsafe {
-                                (self.tkn.mqa_attn_sparse_view)(
+                                (self.tkn.mqa_attn_sparse_fmt_view)(
                                     self.mqa_q.as_f32().add(row_off * q_dim),
                                     view_ptr,
                                     mtp_l,
@@ -3856,6 +3938,7 @@ impl NemochonkEngine {
                                     1,
                                     hp.head_dim as c_int,
                                     attn_scale,
+                                    self.kvf(),
                                     s,
                                 )
                             },
@@ -3864,7 +3947,7 @@ impl NemochonkEngine {
                     } else {
                         ck(
                             unsafe {
-                                (self.tkn.mqa_attn_view)(
+                                (self.tkn.mqa_attn_fmt_view)(
                                     self.mqa_q.as_f32().add(row_off * q_dim),
                                     view_ptr,
                                     mtp_l,
@@ -3874,6 +3957,7 @@ impl NemochonkEngine {
                                     1,
                                     hp.head_dim as c_int,
                                     attn_scale,
+                                    self.kvf(),
                                     s,
                                 )
                             },
@@ -3886,7 +3970,7 @@ impl NemochonkEngine {
                 let pd = unsafe { pd_base.add(seg_idx) };
                 ck(
                     unsafe {
-                        (self.tkn.kv_store_f16_posd)(
+                        (self.tkn.kv_store_fmt_posd)(
                             self.mqa_k.as_f32().add(row_off * hp.head_dim),
                             self.mqa_v.as_f32().add(row_off * hp.head_dim),
                             ms.k_cache.as_mut_ptr(),
@@ -3895,6 +3979,7 @@ impl NemochonkEngine {
                             cnt as c_int,
                             1,
                             hp.head_dim as c_int,
+                            self.kvf(),
                             s,
                         )
                     },
@@ -3954,7 +4039,7 @@ impl NemochonkEngine {
                     )?;
                     ck(
                         unsafe {
-                            (self.tkn.mqa_attn_sparse_posd)(
+                            (self.tkn.mqa_attn_sparse_fmt_posd)(
                                 self.mqa_q.as_f32().add(row_off * q_dim),
                                 ms.k_cache.as_ptr(),
                                 ms.v_cache.as_ptr(),
@@ -3967,6 +4052,7 @@ impl NemochonkEngine {
                                 1,
                                 hp.head_dim as c_int,
                                 attn_scale,
+                                self.kvf(),
                                 s,
                             )
                         },
@@ -3975,7 +4061,7 @@ impl NemochonkEngine {
                 } else {
                     ck(
                         unsafe {
-                            (self.tkn.mqa_attn_posd)(
+                            (self.tkn.mqa_attn_fmt_posd)(
                                 self.mqa_q.as_f32().add(row_off * q_dim),
                                 ms.k_cache.as_ptr(),
                                 ms.v_cache.as_ptr(),
@@ -3986,6 +4072,7 @@ impl NemochonkEngine {
                                 1,
                                 hp.head_dim as c_int,
                                 attn_scale,
+                                self.kvf(),
                                 s,
                             )
                         },
@@ -3997,7 +4084,7 @@ impl NemochonkEngine {
             }
             ck(
                 unsafe {
-                    (self.tkn.kv_store_f16)(
+                    (self.tkn.kv_store_fmt)(
                         self.mqa_k.as_f32().add(row_off * hp.head_dim),
                         self.mqa_v.as_f32().add(row_off * hp.head_dim),
                         ms.k_cache.as_mut_ptr(),
@@ -4006,6 +4093,7 @@ impl NemochonkEngine {
                         cnt as c_int,
                         1,
                         hp.head_dim as c_int,
+                        self.kvf(),
                         s,
                     )
                 },
@@ -4031,7 +4119,7 @@ impl NemochonkEngine {
             if n_kv <= hp.idx_topk {
                 ck(
                     unsafe {
-                        (self.tkn.mqa_attn)(
+                        (self.tkn.mqa_attn_fmt)(
                             self.mqa_q.as_f32().add(row_off * q_dim),
                             ms.k_cache.as_ptr(),
                             ms.v_cache.as_ptr(),
@@ -4044,6 +4132,7 @@ impl NemochonkEngine {
                             1,
                             hp.head_dim as c_int,
                             attn_scale,
+                            self.kvf(),
                             s,
                         )
                     },
@@ -4092,7 +4181,7 @@ impl NemochonkEngine {
                 }
                 ck(
                     unsafe {
-                        (self.tkn.mqa_attn)(
+                        (self.tkn.mqa_attn_fmt)(
                             self.mqa_q.as_f32().add(row_off * q_dim),
                             ms.k_cache.as_ptr(),
                             ms.v_cache.as_ptr(),
@@ -4105,6 +4194,7 @@ impl NemochonkEngine {
                             1,
                             hp.head_dim as c_int,
                             attn_scale,
+                            self.kvf(),
                             s,
                         )
                     },
@@ -4771,7 +4861,7 @@ impl NemochonkEngine {
                             unsafe { (self.slot_view_d.as_ptr() as *const TknSlotView).add(bi) };
                         ck(
                             unsafe {
-                                (self.tkn.kv_store_f16_view)(
+                                (self.tkn.kv_store_fmt_view)(
                                     self.mqa_k.as_f32().add(row_off * hp.head_dim),
                                     self.mqa_v.as_f32().add(row_off * hp.head_dim),
                                     view_ptr,
@@ -4779,6 +4869,7 @@ impl NemochonkEngine {
                                     wlen as c_int,
                                     1,
                                     hp.head_dim as c_int,
+                                    self.kvf(),
                                     s,
                                 )
                             },
@@ -4835,7 +4926,7 @@ impl NemochonkEngine {
                             )?;
                             ck(
                                 unsafe {
-                                    (self.tkn.mqa_attn_sparse_view)(
+                                    (self.tkn.mqa_attn_sparse_fmt_view)(
                                         self.mqa_q.as_f32().add(row_off * q_dim),
                                         view_ptr,
                                         st_idx as c_int,
@@ -4847,6 +4938,7 @@ impl NemochonkEngine {
                                         1,
                                         hp.head_dim as c_int,
                                         attn_scale,
+                                        self.kvf(),
                                         s,
                                     )
                                 },
@@ -4855,7 +4947,7 @@ impl NemochonkEngine {
                         } else {
                             ck(
                                 unsafe {
-                                    (self.tkn.mqa_attn_view)(
+                                    (self.tkn.mqa_attn_fmt_view)(
                                         self.mqa_q.as_f32().add(row_off * q_dim),
                                         view_ptr,
                                         st_idx as c_int,
@@ -4865,6 +4957,7 @@ impl NemochonkEngine {
                                         1,
                                         hp.head_dim as c_int,
                                         attn_scale,
+                                        self.kvf(),
                                         s,
                                     )
                                 },
@@ -5619,7 +5712,7 @@ impl NemochonkEngine {
                     let ms = &self.sessions[sess_idx].mqa[st_idx];
                     ck(
                         unsafe {
-                            (self.tkn.kv_store_f16)(
+                            (self.tkn.kv_store_fmt)(
                                 self.mqa_k.as_f32(),
                                 self.mqa_v.as_f32(),
                                 ms.k_cache.as_mut_ptr(),
@@ -5628,6 +5721,7 @@ impl NemochonkEngine {
                                 t as c_int,
                                 1,
                                 hp.head_dim as c_int,
+                                self.kvf(),
                                 s,
                             )
                         },
@@ -5701,7 +5795,7 @@ impl NemochonkEngine {
                         }
                         ck(
                             unsafe {
-                                (self.tkn.mqa_attn)(
+                                (self.tkn.mqa_attn_fmt)(
                                     self.mqa_q.as_f32(),
                                     ms.k_cache.as_ptr(),
                                     ms.v_cache.as_ptr(),
@@ -5714,6 +5808,7 @@ impl NemochonkEngine {
                                     1,
                                     hp.head_dim as c_int,
                                     attn_scale,
+                                    self.kvf(),
                                     s,
                                 )
                             },
@@ -5830,7 +5925,7 @@ impl NemochonkEngine {
                         }
                         ck(
                             unsafe {
-                                (self.tkn.mqa_attn)(
+                                (self.tkn.mqa_attn_fmt)(
                                     self.mqa_q.as_f32(),
                                     ms.k_cache.as_ptr(),
                                     ms.v_cache.as_ptr(),
@@ -5843,6 +5938,7 @@ impl NemochonkEngine {
                                     1,
                                     hp.head_dim as c_int,
                                     attn_scale,
+                                    self.kvf(),
                                     s,
                                 )
                             },
@@ -6844,7 +6940,7 @@ impl NemochonkEngine {
                         let pos0 = self.sessions[si].pos;
                         ck(
                             unsafe {
-                                (self.tkn.kv_store_f16)(
+                                (self.tkn.kv_store_fmt)(
                                     self.mqa_k.as_f32().add(row_off * hp.head_dim),
                                     self.mqa_v.as_f32().add(row_off * hp.head_dim),
                                     ms.k_cache.as_mut_ptr(),
@@ -6853,6 +6949,7 @@ impl NemochonkEngine {
                                     wlen as c_int,
                                     1,
                                     hp.head_dim as c_int,
+                                    self.kvf(),
                                     s,
                                 )
                             },
@@ -6878,7 +6975,7 @@ impl NemochonkEngine {
                         if n_kv <= hp.idx_topk {
                             ck(
                                 unsafe {
-                                    (self.tkn.mqa_attn)(
+                                    (self.tkn.mqa_attn_fmt)(
                                         self.mqa_q.as_f32().add(row_off * q_dim),
                                         ms.k_cache.as_ptr(),
                                         ms.v_cache.as_ptr(),
@@ -6891,6 +6988,7 @@ impl NemochonkEngine {
                                         1,
                                         hp.head_dim as c_int,
                                         attn_scale,
+                                        self.kvf(),
                                         s,
                                     )
                                 },
@@ -6932,7 +7030,7 @@ impl NemochonkEngine {
                             )?;
                             ck(
                                 unsafe {
-                                    (self.tkn.mqa_attn)(
+                                    (self.tkn.mqa_attn_fmt)(
                                         self.mqa_q.as_f32().add(row_off * q_dim),
                                         ms.k_cache.as_ptr(),
                                         ms.v_cache.as_ptr(),
@@ -6945,6 +7043,7 @@ impl NemochonkEngine {
                                         1,
                                         hp.head_dim as c_int,
                                         attn_scale,
+                                        self.kvf(),
                                         s,
                                     )
                                 },
@@ -7659,7 +7758,7 @@ impl NemochonkEngine {
                         let pos0 = self.sessions[si].pos;
                         ck(
                             unsafe {
-                                (self.tkn.kv_store_f16)(
+                                (self.tkn.kv_store_fmt)(
                                     self.mqa_k.as_f32().add(bi * hp.head_dim),
                                     self.mqa_v.as_f32().add(bi * hp.head_dim),
                                     ms.k_cache.as_mut_ptr(),
@@ -7668,6 +7767,7 @@ impl NemochonkEngine {
                                     1,
                                     1,
                                     hp.head_dim as c_int,
+                                    self.kvf(),
                                     s,
                                 )
                             },
@@ -7693,7 +7793,7 @@ impl NemochonkEngine {
                         if n_kv <= hp.idx_topk {
                             ck(
                                 unsafe {
-                                    (self.tkn.mqa_attn)(
+                                    (self.tkn.mqa_attn_fmt)(
                                         self.mqa_q.as_f32().add(bi * q_dim),
                                         ms.k_cache.as_ptr(),
                                         ms.v_cache.as_ptr(),
@@ -7706,6 +7806,7 @@ impl NemochonkEngine {
                                         1,
                                         hp.head_dim as c_int,
                                         attn_scale,
+                                        self.kvf(),
                                         s,
                                     )
                                 },
@@ -7745,7 +7846,7 @@ impl NemochonkEngine {
                             )?;
                             ck(
                                 unsafe {
-                                    (self.tkn.mqa_attn)(
+                                    (self.tkn.mqa_attn_fmt)(
                                         self.mqa_q.as_f32().add(bi * q_dim),
                                         ms.k_cache.as_ptr(),
                                         ms.v_cache.as_ptr(),
@@ -7758,6 +7859,7 @@ impl NemochonkEngine {
                                         1,
                                         hp.head_dim as c_int,
                                         attn_scale,
+                                        self.kvf(),
                                         s,
                                     )
                                 },
@@ -8418,5 +8520,33 @@ impl NemochonkEngine {
         let mut acc = 0usize;
         let b_tok = decide_sampled(logits, n_vocab, drafts, nd, samp, hist, rng, &mut acc, None);
         Ok((acc, b_tok))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{kv_format_name, kv_row_bytes};
+
+    #[test]
+    fn kv_row_bytes_matches_kernel_layouts() {
+        // head_dim = 256 (the only geometry the quantized kernels accept). Mirrors
+        // KV_INT8_ROW_BYTES / KV_Q4_ROW_BYTES and the F16 path in nemochonk_attn.cu.
+        assert_eq!(kv_row_bytes(0, false, 256), 512); // fp16 K
+        assert_eq!(kv_row_bytes(0, true, 256), 512); // fp16 V
+        assert_eq!(kv_row_bytes(1, false, 256), 264); // int8: 4 fp16 scales + 256 codes
+        assert_eq!(kv_row_bytes(1, true, 256), 264);
+        assert_eq!(kv_row_bytes(2, false, 256), 144); // q4_0: 8 ggml blocks x 18 B
+        assert_eq!(kv_row_bytes(2, true, 256), 144);
+        assert_eq!(kv_row_bytes(3, false, 256), 264); // k8v4: int8 K
+        assert_eq!(kv_row_bytes(3, true, 256), 144); // k8v4: rotated q4_0 V
+    }
+
+    #[test]
+    fn kv_format_name_round_trips_cli_values() {
+        assert_eq!(kv_format_name(0), "fp16");
+        assert_eq!(kv_format_name(1), "int8");
+        assert_eq!(kv_format_name(2), "q4_0");
+        assert_eq!(kv_format_name(3), "k8v4");
+        assert_eq!(kv_format_name(9), "fp16"); // unknown falls back like the kernels' default arm
     }
 }

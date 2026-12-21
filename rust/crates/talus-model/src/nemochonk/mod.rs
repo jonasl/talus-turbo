@@ -17,8 +17,8 @@ pub mod vision;
 pub mod weights;
 
 pub use engine::{
-    estimate_runtime_bytes, per_session_kv_cap, NemochonkEngine, NemochonkOptions, INITIAL_KV_ROWS,
-    MAX_BATCH_SLOTS, MAX_VERIFY_ROWS,
+    estimate_runtime_bytes, kv_format_name, per_session_kv_cap, NemochonkEngine, NemochonkOptions,
+    INITIAL_KV_ROWS, MAX_BATCH_SLOTS, MAX_VERIFY_ROWS,
 };
 pub use ffi::{DevBuf, Tkn, KERNELS_LIB_NEMOCHONK, TKN_ABI_VERSION};
 pub use mtp::{validate_mtp_gguf, NemochonkMtpWeights};

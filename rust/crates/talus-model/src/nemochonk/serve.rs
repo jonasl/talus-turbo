@@ -49,6 +49,7 @@ struct NemochonkCli {
     batch: usize,
     kv_pool_tokens: usize,
     kv_grow: Option<bool>,
+    kv_format: u32,
     kv_idle_evict_s: u64,
     mtp_gguf: Option<PathBuf>,
     mtp_depth: usize,
@@ -78,6 +79,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut batch: usize = 1;
     let mut kv_pool_tokens: usize = 0;
     let mut kv_grow: Option<bool> = None;
+    let mut kv_format: u32 = 0;
     let mut kv_idle_evict_s: u64 = 0;
     let mut mtp_gguf: Option<PathBuf> = None;
     let mut mtp_depth: Option<usize> = None;
@@ -162,6 +164,20 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                     .trim()
                     .parse::<u64>()
                     .map_err(|_| format!("talus-nemochonk: invalid integer for {a}: {v}"))?;
+            }
+            "--kv" => {
+                let v = next(&mut i, a)?;
+                kv_format = match v.trim() {
+                    "fp16" => 0,
+                    "int8" => 1,
+                    "q4_0" => 2,
+                    "k8v4" => 3,
+                    _ => {
+                        return Err(format!(
+                            "talus-nemochonk: invalid --kv format {v} (fp16|int8|q4_0|k8v4)"
+                        ))
+                    }
+                };
             }
             "--mtp-gguf" => {
                 mtp_gguf = Some(PathBuf::from(next(&mut i, a)?));
@@ -323,6 +339,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         batch,
         kv_pool_tokens,
         kv_grow,
+        kv_format,
         kv_idle_evict_s,
         mtp_gguf,
         mtp_depth,
@@ -1426,6 +1443,7 @@ fn serve_batched(
     let chunk = eng.max_chunk();
     let kv_bytes = eng.kv_bytes();
     let kv_mib = kv_bytes / (1024 * 1024);
+    let kvfmt = super::kv_format_name(eng.opts().kv_format);
     let evict_s = eng.opts().kv_idle_evict_s;
     let boot_mf = probe_mem_figures();
     let mut grammar_ctx: Option<GrammarCtx> = None;
@@ -1441,13 +1459,13 @@ fn serve_batched(
         let vis_pf = if vision_worker.is_some() { 1 } else { 0 };
         emit!(
             out,
-            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} batch_slots={n_slots} slot_cache=1 slot_prefill=1 slot_prefill_vision={vis_pf} grammar=json_schema load_s={load_s:.2}",
+            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kvfmt={kvfmt} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} batch_slots={n_slots} slot_cache=1 slot_prefill=1 slot_prefill_vision={vis_pf} grammar=json_schema load_s={load_s:.2}",
             boot_mf.fp_mib
         );
     } else {
         emit!(
             out,
-            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} grammar=json_schema load_s={load_s:.2}",
+            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kvfmt={kvfmt} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} grammar=json_schema load_s={load_s:.2}",
             boot_mf.fp_mib
         );
     }
@@ -3421,6 +3439,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
         n_sessions,
         kv_pool_tokens: cfg.kv_pool_tokens,
         kv_grow,
+        kv_format: cfg.kv_format,
         kv_idle_evict_s: cfg.kv_idle_evict_s,
         mtp_gguf: cfg.mtp_gguf.clone(),
         mtp_draft_vocab: cfg.mtp_draft_vocab,
@@ -3482,7 +3501,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
     };
 
     eprintln!(
-        "talus-nemochonk: loaded {} ({} layers = {} GDP + {} MQA, ctx={}, slot_cap={}, batch_slots={}, kv_grow={}, evict={}s, boot_kv={:.1} MiB, mtp={} d={} batch_mtp={}, vision={}) in {:.2} s",
+        "talus-nemochonk: loaded {} ({} layers = {} GDP + {} MQA, ctx={}, slot_cap={}, batch_slots={}, kv={}, kv_grow={}, evict={}s, boot_kv={:.1} MiB, mtp={} d={} batch_mtp={}, vision={}) in {:.2} s",
         cfg.model.display(),
         eng.hp().n_layer,
         eng.hp().n_gdp_layers(),
@@ -3490,6 +3509,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
         eng.max_context(),
         eng.session_cap_limit(0),
         cfg.batch,
+        super::kv_format_name(cfg.kv_format),
         kv_grow,
         cfg.kv_idle_evict_s,
         eng.kv_bytes() as f64 / (1024.0 * 1024.0),
