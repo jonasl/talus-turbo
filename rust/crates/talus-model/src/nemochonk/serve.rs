@@ -437,6 +437,43 @@ fn emit_mem_report(
     emit_pool_only(eng, n_slots, solo_session, out);
 }
 
+/// Converts engine errors to the wire text expected by `talus-server`.
+///
+/// `CoreError::InvalidArgument` adds an `invalid argument:` prefix.  Pool-full errors must start
+/// with `KV pool full` on the wire so the server selects its HTTP 503/`kv_pool_full` path.
+fn engine_error_text(e: &talus_core_api::CoreError) -> String {
+    match e {
+        talus_core_api::CoreError::InvalidArgument { reason }
+            if reason.starts_with("KV pool full") =>
+        {
+            reason.clone()
+        }
+        _ => e.to_string(),
+    }
+}
+
+fn bgen_error_message(e: &talus_core_api::CoreError, context: &str) -> String {
+    let msg = engine_error_text(e);
+    if msg.starts_with("KV pool full") {
+        // A hard ERR is intentional: `ERR BGEN:` is retried as a slot refusal by BatchClient.
+        format!("ERR {msg}")
+    } else {
+        format!("ERR BGEN: {context}{msg}")
+    }
+}
+
+fn bp_error_message_from_text(slot: usize, msg: String, context: &str) -> String {
+    if msg.starts_with("KV pool full") {
+        format!("BPERR {slot} {msg}")
+    } else {
+        format!("BPERR {slot} {context}{msg}")
+    }
+}
+
+fn bp_error_message(slot: usize, e: &talus_core_api::CoreError, context: &str) -> String {
+    bp_error_message_from_text(slot, engine_error_text(e), context)
+}
+
 /// Applies additive logit biases into `scratch` (cloning `logits` if needed) and selects a token
 /// under optional `grammar` and `samp` settings.
 fn pick_token_from_logits(
@@ -799,7 +836,7 @@ fn run_solo_gen(
             if let Some(prev) = prev_spec_min_p {
                 eng.set_spec_min_p(prev);
             }
-            writeln!(out, "ERR {e}")?;
+            writeln!(out, "ERR {}", engine_error_text(&e))?;
             return out.flush();
         }
     };
@@ -855,7 +892,7 @@ fn run_solo_gen(
             if let Some(prev) = prev_spec_min_p {
                 eng.set_spec_min_p(prev);
             }
-            writeln!(out, "ERR {e}")?;
+            writeln!(out, "ERR {}", engine_error_text(&e))?;
             return out.flush();
         }
     };
@@ -939,14 +976,26 @@ fn run_solo_gen(
             if let Some(prev) = prev_spec_min_p {
                 eng.set_spec_min_p(prev);
             }
-            writeln!(out, "ERR {e}")?;
+            writeln!(out, "ERR {}", engine_error_text(&e))?;
             return out.flush();
         }
     };
 
-    // Pre-grow KV capacity for the upcoming decode pass so KV never reallocates mid-generation.
-    let pre_need = (eng.session_pos(session) + max_new.min(4096) + 16).min(max_ctx);
-    let _ = eng.ensure_kv_capacity(session, pre_need);
+    // Reserve the upcoming decode capacity before emitting the first token.  If the shared pool
+    // cannot hold it, refuse this request cleanly instead of failing an already-active stream
+    // partway through generation.  A one-token/EOS request needs no decode reservation.
+    let first_hit_eos = !cmd.ignore_eos && eos_ids.contains(&nx);
+    let will_decode = max_new > 1 && !first_hit_eos && eng.session_pos(session) + 1 < max_ctx;
+    if will_decode {
+        let pre_need = (eng.session_pos(session) + max_new.min(4096) + 16).min(max_ctx);
+        if let Err(e) = eng.ensure_kv_capacity(session, pre_need) {
+            if let Some(prev) = prev_spec_min_p {
+                eng.set_spec_min_p(prev);
+            }
+            writeln!(out, "ERR {}", engine_error_text(&e))?;
+            return out.flush();
+        }
+    }
 
     // Constrained decoding (`json_schema`) and `logit_bias` decode one token per step without drafting
     // so the grammar/bias masks govern every target distribution cleanly.
@@ -974,7 +1023,7 @@ fn run_solo_gen(
             cp.push(nx);
         }
 
-        if !cmd.ignore_eos && eos_ids.contains(&nx) {
+        if first_hit_eos {
             finish = "stop";
         } else if produced >= max_new || eng.session_pos(session) + 1 >= max_ctx {
             finish = "length";
@@ -999,7 +1048,7 @@ fn run_solo_gen(
                         if let Some(prev) = prev_spec_min_p {
                             eng.set_spec_min_p(prev);
                         }
-                        writeln!(out, "ERR {e}")?;
+                        writeln!(out, "ERR {}", engine_error_text(&e))?;
                         return out.flush();
                     }
                     let tok = match eng.sample_row_gpu(0, &samp, &hist, &mut rng) {
@@ -1008,7 +1057,7 @@ fn run_solo_gen(
                             if let Some(prev) = prev_spec_min_p {
                                 eng.set_spec_min_p(prev);
                             }
-                            writeln!(out, "ERR {e}")?;
+                            writeln!(out, "ERR {}", engine_error_text(&e))?;
                             return out.flush();
                         }
                     };
@@ -1053,7 +1102,7 @@ fn run_solo_gen(
                             if let Some(prev) = prev_spec_min_p {
                                 eng.set_spec_min_p(prev);
                             }
-                            writeln!(out, "ERR {e}")?;
+                            writeln!(out, "ERR {}", engine_error_text(&e))?;
                             return out.flush();
                         }
                     }
@@ -1066,7 +1115,7 @@ fn run_solo_gen(
                     if let Some(prev) = prev_spec_min_p {
                         eng.set_spec_min_p(prev);
                     }
-                    writeln!(out, "ERR {e}")?;
+                    writeln!(out, "ERR {}", engine_error_text(&e))?;
                     return out.flush();
                 }
 
@@ -1077,7 +1126,7 @@ fn run_solo_gen(
                             if let Some(prev) = prev_spec_min_p {
                                 eng.set_spec_min_p(prev);
                             }
-                            writeln!(out, "ERR {e}")?;
+                            writeln!(out, "ERR {}", engine_error_text(&e))?;
                             return out.flush();
                         }
                     };
@@ -1096,7 +1145,7 @@ fn run_solo_gen(
                             if let Some(prev) = prev_spec_min_p {
                                 eng.set_spec_min_p(prev);
                             }
-                            writeln!(out, "ERR {e}")?;
+                            writeln!(out, "ERR {}", engine_error_text(&e))?;
                             return out.flush();
                         }
                     }
@@ -1122,7 +1171,7 @@ fn run_solo_gen(
                     if let Some(prev) = prev_spec_min_p {
                         eng.set_spec_min_p(prev);
                     }
-                    writeln!(out, "ERR {e}")?;
+                    writeln!(out, "ERR {}", engine_error_text(&e))?;
                     return out.flush();
                 }
 
@@ -1160,7 +1209,7 @@ fn run_solo_gen(
                 m.advance(nx as u32);
             }
 
-            if !cmd.ignore_eos && eos_ids.contains(&nx) {
+            if first_hit_eos {
                 finish = "stop";
                 break;
             }
@@ -1184,7 +1233,7 @@ fn run_solo_gen(
                 if let Some(prev) = prev_spec_min_p {
                     eng.set_spec_min_p(prev);
                 }
-                writeln!(out, "ERR {e}")?;
+                writeln!(out, "ERR {}", engine_error_text(&e))?;
                 return out.flush();
             }
             let next_res = if !needs_host_logits {
@@ -1213,7 +1262,7 @@ fn run_solo_gen(
                     if let Some(prev) = prev_spec_min_p {
                         eng.set_spec_min_p(prev);
                     }
-                    writeln!(out, "ERR {e}")?;
+                    writeln!(out, "ERR {}", engine_error_text(&e))?;
                     return out.flush();
                 }
             };
@@ -1488,11 +1537,11 @@ fn serve_batched(
     let mut decode_debt_ms: f64 = 0.0;
     let (pf_sched_mode, pf_max_conc) = prefill_sched_from_env();
     let mut last_pf_rr_slot: Option<usize> = None;
-    let mut pool_ctl = SessionPoolController::new(
-        eng.opts().kv_pool_tokens,
-        evict_s,
-        &vec![eng.max_context(); n_slots + 1],
-    );
+    let pool_cap_limits = (0..n_slots + 1)
+        .map(|s| eng.session_cap_limit(s))
+        .collect::<Vec<_>>();
+    let mut pool_ctl =
+        SessionPoolController::new(eng.opts().kv_pool_tokens, evict_s, &pool_cap_limits);
     let mut pool_timer = talus_sched::PoolReportTimer::default_200ms();
     let mut evict_timer = talus_sched::IdleEvictTimer::default_1s();
 
@@ -1530,7 +1579,7 @@ fn serve_batched(
                         ) {
                             Ok(r) => r,
                             Err(e) => {
-                                emit!(out, "BPERR {} {e}", done.slot);
+                                emit!(out, "{}", bp_error_message(done.slot, &e, ""));
                                 continue;
                             }
                         };
@@ -1800,7 +1849,7 @@ fn serve_batched(
                             let skip_mtp = !is_last && mtp_win > 0 && remaining_after >= mtp_win;
                             let r = vis_res.and_then(|()| {
                                 eng.prefill_one_chunk_ex(pick_s, chunk_toks, is_last, skip_mtp)
-                                    .map_err(|e| e.to_string())
+                                    .map_err(|e| engine_error_text(&e))
                             });
                             eng.clear_vision_rows();
                             if r.is_ok() {
@@ -1883,7 +1932,11 @@ fn serve_batched(
                                     );
                                     emit!(out, "BPADMIT {pick_s} 0");
                                 } else {
-                                    emit!(out, "BPERR {pick_s} prefill failed: {e}");
+                                    emit!(
+                                        out,
+                                        "{}",
+                                        bp_error_message_from_text(pick_s, e, "prefill failed: ",)
+                                    );
                                 }
                             }
                             Ok(false) => {
@@ -1922,7 +1975,7 @@ fn serve_batched(
                                 };
                                 match first_res {
                                     Err(e) => {
-                                        let msg = e.to_string();
+                                        let msg = engine_error_text(&e);
                                         if msg.contains("nonfinite") {
                                             eprintln!(
                                                 "talus-nemochonk: slot {pick_s} {msg} after prefill; flushing poisoned state"
@@ -1935,7 +1988,15 @@ fn serve_batched(
                                             );
                                             emit!(out, "BPADMIT {pick_s} 0");
                                         } else {
-                                            emit!(out, "BPERR {pick_s} sample failed: {msg}");
+                                            emit!(
+                                                out,
+                                                "{}",
+                                                bp_error_message_from_text(
+                                                    pick_s,
+                                                    msg,
+                                                    "sample failed: ",
+                                                )
+                                            );
                                         }
                                     }
                                     Ok(None) => {
@@ -1963,19 +2024,42 @@ fn serve_batched(
                                             );
                                             emit!(out, "BPADMIT {pick_s} 0");
                                         } else {
-                                            emit!(out, "BPT {pick_s} {first_tok}");
+                                            let slot_cap = eng.session_cap_limit(pick_s);
+                                            let hit_eos =
+                                                !pf.ignore_eos && eos_ids.contains(&first_tok);
+                                            let will_decode = pf.max_new > 1
+                                                && !hit_eos
+                                                && eng.session_pos(pick_s) + 1 < slot_cap;
+                                            if will_decode {
+                                                // Reserve before BPT/BPADMIT, just as for BGEN.
+                                                // A refusal drops this pending prefill without
+                                                // disturbing any already-running decode slot.
+                                                let pre_need = (eng.session_pos(pick_s)
+                                                    + pf.max_new.min(4096)
+                                                    + 16)
+                                                    .min(slot_cap);
+                                                if let Err(e) =
+                                                    eng.ensure_kv_capacity(pick_s, pre_need)
+                                                {
+                                                    emit!(
+                                                        out,
+                                                        "{}",
+                                                        bp_error_message(
+                                                            pick_s,
+                                                            &e,
+                                                            "prefill failed: ",
+                                                        )
+                                                    );
+                                                    continue;
+                                                }
+                                            }
                                             let mut hist = pf.prompt_ids;
                                             hist.push(first_tok);
                                             if let Some(ref mut m) = pf.matcher {
                                                 m.advance(first_tok as u32);
                                             }
-                                            let slot_cap = eng.session_cap_limit(pick_s);
-                                            let hit_eos =
-                                                !pf.ignore_eos && eos_ids.contains(&first_tok);
-                                            if hit_eos
-                                                || pf.max_new <= 1
-                                                || eng.session_pos(pick_s) + 1 >= slot_cap
-                                            {
+                                            emit!(out, "BPT {pick_s} {first_tok}");
+                                            if !will_decode {
                                                 let fin = if hit_eos { "stop" } else { "length" };
                                                 emit!(
                                                     out,
@@ -1990,11 +2074,6 @@ fn serve_batched(
                                                     pf.reuse
                                                 );
                                                 emit!(out, "BPADMIT {pick_s} 1");
-                                                let pre_need = (eng.session_pos(pick_s)
-                                                    + pf.max_new.min(4096)
-                                                    + 16)
-                                                    .min(slot_cap);
-                                                let _ = eng.ensure_kv_capacity(pick_s, pre_need);
                                                 let mut suffix = SuffixDrafter::new(3, 64, 65536);
                                                 suffix.append_slice(&hist);
                                                 let copy = copy_enabled().then(|| {
@@ -2823,7 +2902,7 @@ fn serve_batched(
                 ) {
                     Ok(r) => r,
                     Err(e) => {
-                        emit!(out, "BPERR {slot} {e}");
+                        emit!(out, "{}", bp_error_message(slot, &e, ""));
                         continue;
                     }
                 };
@@ -3007,7 +3086,7 @@ fn serve_batched(
                     Ok(r) => r,
                     Err(e) => {
                         eng.clear_vision_rows();
-                        emit!(out, "ERR BGEN: {e}");
+                        emit!(out, "{}", bgen_error_message(&e, ""));
                         continue;
                     }
                 };
@@ -3050,7 +3129,7 @@ fn serve_batched(
 
                 match prefill_ok {
                     Err(e) => {
-                        emit!(out, "ERR BGEN: prefill failed: {e}");
+                        emit!(out, "{}", bgen_error_message(&e, "prefill failed: "));
                         continue;
                     }
                     Ok(false) => {
@@ -3094,7 +3173,7 @@ fn serve_batched(
                         continue;
                     }
                     Err(e) => {
-                        emit!(out, "ERR BGEN: sample failed: {e}");
+                        emit!(out, "{}", bgen_error_message(&e, "sample failed: "));
                         continue;
                     }
                 };
@@ -3106,13 +3185,24 @@ fn serve_batched(
                     continue;
                 }
 
+                let hit_eos = !gen_cmd.ignore_eos && eos_ids.contains(&first_tok);
+                let will_decode = max_new > 1 && !hit_eos && eng.session_pos(slot) + 1 < slot_cap;
+                if will_decode {
+                    // Reserve before the first token or BADM admission is emitted.  A pool-full
+                    // refusal therefore leaves no partially admitted BGEN request behind.
+                    let pre_need = (eng.session_pos(slot) + max_new.min(4096) + 16).min(slot_cap);
+                    if let Err(e) = eng.ensure_kv_capacity(slot, pre_need) {
+                        emit!(out, "{}", bgen_error_message(&e, ""));
+                        continue;
+                    }
+                }
+
                 emit!(out, "T {first_tok}");
                 hist.push(first_tok);
                 if let Some(ref mut m) = matcher {
                     m.advance(first_tok as u32);
                 }
-                let hit_eos = !gen_cmd.ignore_eos && eos_ids.contains(&first_tok);
-                if hit_eos || max_new <= 1 || eng.session_pos(slot) + 1 >= slot_cap {
+                if !will_decode {
                     let fin = if hit_eos { "stop" } else { "length" };
                     emit!(out, "DONE 1 {plen} {prompt_ms:.1} 0.0 {fin} 0 0 {reuse}");
                     emit!(out, "BADM {slot} 0");
@@ -3121,8 +3211,6 @@ fn serve_batched(
 
                 emit!(out, "DONE 1 {plen} {prompt_ms:.1} 0.0 length 0 0 {reuse}");
                 emit!(out, "BADM {slot} 1");
-                let pre_need = (eng.session_pos(slot) + max_new.min(4096) + 16).min(slot_cap);
-                let _ = eng.ensure_kv_capacity(slot, pre_need);
                 let mut suffix = SuffixDrafter::new(3, 64, 65536);
                 suffix.append_slice(&hist);
                 let copy = copy_enabled().then(|| {
@@ -3585,6 +3673,25 @@ mod tests {
         assert_eq!(ik.as_deref(), Some("abc"));
         assert!(ib.is_none());
         assert_eq!(ds, Some(0.2));
+    }
+
+    #[test]
+    fn pool_full_errors_keep_the_server_wire_prefix() {
+        let err = talus_core_api::CoreError::InvalidArgument {
+            reason: "KV pool full: session 2 needs 128 rows".to_string(),
+        };
+        assert_eq!(
+            engine_error_text(&err),
+            "KV pool full: session 2 needs 128 rows"
+        );
+        assert_eq!(
+            bgen_error_message(&err, "prefill failed: "),
+            "ERR KV pool full: session 2 needs 128 rows"
+        );
+        assert_eq!(
+            bp_error_message(2, &err, "prefill failed: "),
+            "BPERR 2 KV pool full: session 2 needs 128 rows"
+        );
     }
 
     #[test]

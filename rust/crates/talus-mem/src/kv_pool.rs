@@ -10,6 +10,8 @@
 
 use std::time::Instant;
 
+use talus_core_api::CoreError;
+
 // ============================================================================
 // KvChunkMap (port of src/core/kv_chunks.cpp)
 // ============================================================================
@@ -278,6 +280,70 @@ pub fn per_session_kv_cap(max_ctx: usize, kv_pool_tokens: usize, n_sessions: usi
     (kv_pool_tokens / n).clamp(MIN_SESSION_KV_FLOOR.min(max_ctx), max_ctx)
 }
 
+/// Computes eager session capacities whose sum fits a shared KV budget.
+///
+/// The usual per-session ceiling is retained when it already fits.  If the minimum-session
+/// floor makes the sum too large (or rounding does), the budget is divided across sessions with
+/// remainder assigned to the earliest sessions.  Growable engines use a different policy: each
+/// session may have the whole pool as its ceiling, while the allocation check below limits the
+/// sum of resident capacities.
+pub fn shared_session_kv_caps(
+    max_ctx: usize,
+    kv_pool_tokens: usize,
+    n_sessions: usize,
+    kv_grow: bool,
+) -> Vec<usize> {
+    let n = n_sessions.max(1);
+    if kv_pool_tokens == 0 {
+        return vec![max_ctx; n];
+    }
+    if kv_grow {
+        return vec![max_ctx.min(kv_pool_tokens); n];
+    }
+    let mut caps = vec![per_session_kv_cap(max_ctx, kv_pool_tokens, n); n];
+    let total = caps
+        .iter()
+        .fold(0usize, |sum, cap| sum.saturating_add(*cap));
+    if total <= kv_pool_tokens {
+        return caps;
+    }
+    let share = kv_pool_tokens / n;
+    let remainder = kv_pool_tokens % n;
+    for (idx, cap) in caps.iter_mut().enumerate() {
+        *cap = (*cap).min(share + usize::from(idx < remainder));
+    }
+    caps
+}
+
+/// Checks a replacement session allocation against the engine-wide KV row budget.
+///
+/// `allocated_rows` is the sum of all currently resident session capacities, including the
+/// session being replaced; `current_rows` is that session's old capacity and `new_rows` is its
+/// proposed capacity.  The check is deliberately failure-atomic: callers must run it before
+/// allocating or committing replacement buffers.  A zero budget means uncapped, matching
+/// `--kv-pool-tokens 0`.
+pub fn check_shared_kv_pool_fit(
+    session: usize,
+    allocated_rows: usize,
+    current_rows: usize,
+    new_rows: usize,
+    kv_pool_tokens: usize,
+) -> std::result::Result<(), CoreError> {
+    if kv_pool_tokens == 0 {
+        return Ok(());
+    }
+    let other_rows = allocated_rows.saturating_sub(current_rows);
+    let proposed_total = other_rows.saturating_add(new_rows);
+    if proposed_total > kv_pool_tokens {
+        return Err(CoreError::InvalidArgument {
+            reason: format!(
+                "KV pool full: session {session} needs {new_rows} rows ({allocated_rows} rows allocated across the pool, budget {kv_pool_tokens}); increase --kv-pool-tokens or finish/evict idle sessions"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Optional warning when `--kv-pool-tokens` clamps or shrinks per-session context below `max_ctx`.
 pub fn kv_pool_cap_warning(
     engine_tag: &str,
@@ -432,11 +498,15 @@ impl SessionPoolController {
         } else {
             self.slots.iter().map(|s| s.cap_limit as u64).sum()
         };
+        // POOL's per-session ledger describes resident capacity, not merely the number of
+        // tokens written so far.  Keeping allocated rows here is what lets clients distinguish
+        // a full pool from an oversubscribed one; `free` remains a saturating compatibility
+        // figure for older clients.
         let main = self
             .slots
             .get(solo_session)
             .filter(|s| !s.lazy)
-            .map(|s| (s.used_rows as u64).min(s.allocated_rows as u64))
+            .map(|s| s.allocated_rows as u64)
             .unwrap_or(0);
         let slots: Vec<u64> = if n_batch_slots > 1 {
             (0..n_batch_slots)
@@ -444,17 +514,22 @@ impl SessionPoolController {
                     self.slots
                         .get(idx)
                         .filter(|s| !s.lazy)
-                        .map(|s| (s.used_rows as u64).min(s.allocated_rows as u64))
+                        .map(|s| s.allocated_rows as u64)
                         .unwrap_or(0)
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let used_total = main.saturating_add(slots.iter().sum::<u64>());
+        // `free` describes the whole engine pool, not just the subset exposed in `main` and
+        // `slots`.  The latter are a fixed-slot view for clients; all resident sessions still
+        // consume the shared budget.
+        let allocated_total = self.slots.iter().fold(0u64, |sum, s| {
+            sum.saturating_add(if s.lazy { 0 } else { s.allocated_rows as u64 })
+        });
         PoolFigures {
             cells,
-            free: cells.saturating_sub(used_total),
+            free: cells.saturating_sub(allocated_total),
             main,
             slots,
         }
@@ -557,12 +632,62 @@ mod tests {
 
         let pf = ctl.pool_figures(2, 2);
         assert_eq!(pf.cells, 16384);
-        assert_eq!(pf.main, 500);
-        assert_eq!(pf.slots, vec![1500, 0]);
-        assert_eq!(pf.free, 16384 - 2000);
+        assert_eq!(pf.main, 4096);
+        assert_eq!(pf.slots, vec![2048, 0]);
+        assert_eq!(pf.free, 16384 - 6144);
 
         let future = Instant::now() + Duration::from_secs(6);
         assert_eq!(ctl.evictable_in(0..3, future), vec![0, 2]);
+    }
+
+    #[test]
+    fn shared_budget_fit_is_exact_and_failure_atomic() {
+        assert!(shared_session_kv_caps(32768, 0, 4, false)
+            .iter()
+            .all(|&cap| cap == 32768));
+        assert_eq!(
+            shared_session_kv_caps(32768, 16384, 4, false),
+            vec![4096; 4]
+        );
+        // The 1024-row floor must not turn a small shared budget into an oversized eager pool.
+        assert_eq!(shared_session_kv_caps(32768, 1000, 4, false), vec![250; 4]);
+        assert_eq!(
+            shared_session_kv_caps(32768, 4095, 4, false),
+            vec![1024, 1024, 1024, 1023]
+        );
+        assert_eq!(shared_session_kv_caps(32768, 1000, 4, true), vec![1000; 4]);
+
+        // Replacing 100 rows with 128 rows is exact when the other sessions use 28 rows.
+        assert!(check_shared_kv_pool_fit(0, 128, 100, 128, 156).is_ok());
+        let err = check_shared_kv_pool_fit(2, 136, 120, 136, 128).unwrap_err();
+        match err {
+            CoreError::InvalidArgument { reason } => {
+                assert!(reason.starts_with("KV pool full"), "{reason}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(check_shared_kv_pool_fit(2, 1000, 120, 136, 0).is_ok());
+    }
+
+    #[test]
+    fn pool_figures_expose_oversubscription_in_the_session_ledger() {
+        let mut ctl = SessionPoolController::new(100, 0, &[80, 60, 60]);
+        ctl.mark_allocated(0, 80);
+        ctl.mark_allocated(1, 60);
+        ctl.mark_allocated(2, 60);
+        let pf = ctl.pool_figures(2, 2);
+        assert_eq!(pf.cells, 100);
+        assert_eq!(pf.free, 0);
+        assert_eq!(pf.main, 60);
+        assert_eq!(pf.slots, vec![80, 60]);
+        assert!(pf.main + pf.slots.iter().sum::<u64>() > pf.cells);
+
+        // The fixed-slot view can omit resident sessions.  `free` must still account for all
+        // of them rather than only the `main` + `slots` figures exposed to older clients.
+        let hidden = ctl.pool_figures(1, 0);
+        assert_eq!(hidden.main, 80);
+        assert!(hidden.slots.is_empty());
+        assert_eq!(hidden.free, 0);
     }
 
     #[test]

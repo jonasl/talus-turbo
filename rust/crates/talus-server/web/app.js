@@ -628,6 +628,16 @@ function setGauge(fillEl, faceEl, ratio, label, cls) {
   if (fillEl.className !== want) fillEl.className = want;
 }
 
+function kvAllocated(p) {
+  // Resident per-session capacity is the authoritative ledger when present.  The cells/free
+  // calculation remains for older engines and for an empty solo ledger.  Never clamp the value:
+  // an over-budget ledger must remain visible as over-budget.
+  if (p.slots.length > 0 || p.main > 0) {
+    return p.main + p.slots.reduce((sum, n) => sum + n, 0);
+  }
+  return Math.max(0, p.cells - p.free);
+}
+
 function render(s) {
   const st = stateText(s);
   const pill = $("state-pill");
@@ -693,12 +703,13 @@ function render(s) {
   if (s.kv_pool) {
     kvRow.hidden = false;
     const p = s.kv_pool;
-    const allocated = Math.max(0, p.cells - p.free);
-    const ratio = p.cells > 0 ? Math.min(1, allocated / p.cells) : 0;
+    const allocated = kvAllocated(p);
+    const utilization = p.cells > 0 ? allocated / p.cells : 0;
+    const ratio = Math.min(1, utilization);
     const held = p.slots.length ? `slots: ${fmtTokens(p.slots.reduce((a, x) => a + x, 0))}` : null;
     const main = p.main > 0 ? `main: ${fmtTokens(p.main)}` : null;
     const bracket = held && main ? ` [${held} · ${main}]` : held ? ` [${held}]` : main ? ` [${main}]` : "";
-    setGauge($("kv-fill"), $("kv-face"), ratio, `${fmtTokens(allocated)} of ${fmtTokens(p.cells)} KV entries allocated (${(ratio * 100).toFixed(1)}%)${bracket}`, "accent");
+    setGauge($("kv-fill"), $("kv-face"), ratio, `${fmtTokens(allocated)} of ${fmtTokens(p.cells)} KV entries allocated (${(utilization * 100).toFixed(1)}%)${bracket}`, "accent");
   } else {
     kvRow.hidden = true;
   }

@@ -202,7 +202,7 @@ fn print_once(client: &Client) -> i32 {
                     .unwrap_or("balanced")
             );
             if let Some(pool) = &s.kv_pool {
-                let alloc = pool.cells.saturating_sub(pool.free);
+                let alloc = pool.allocated();
                 println!(
                     "kv        {} of {} KV entries allocated",
                     fmt_tokens(alloc),

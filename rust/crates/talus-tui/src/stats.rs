@@ -134,6 +134,23 @@ impl KvPoolSnapshot {
     pub fn held(&self) -> Option<u64> {
         (!self.slots.is_empty()).then(|| self.slots.iter().sum())
     }
+
+    /// Allocated KV rows shown by the gauge.
+    ///
+    /// Newer engines put resident capacity in `main`/`slots`; older engines' `cells - free`
+    /// figure is the compatibility fallback when there is no per-session ledger to read.  Do not
+    /// clamp this value: an oversubscribed ledger is useful precisely because it exceeds `cells`.
+    pub fn allocated(&self) -> u64 {
+        if !self.slots.is_empty() || self.main > 0 {
+            self.main.saturating_add(
+                self.slots
+                    .iter()
+                    .fold(0u64, |sum, &n| sum.saturating_add(n)),
+            )
+        } else {
+            self.cells.saturating_sub(self.free)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -852,6 +869,34 @@ mod tests {
         // eta arrives as the server measured it, unparsed further.
         assert_eq!(s.slots[1].prefill_eta_s, Some(12.5));
         assert_eq!(s.slots[4].name, "Main   ");
+    }
+
+    #[test]
+    fn kv_allocation_uses_the_session_ledger_without_hiding_overage() {
+        let over = KvPoolSnapshot {
+            cells: 100,
+            free: 0,
+            main: 60,
+            slots: vec![80],
+        };
+        assert_eq!(over.allocated(), 140);
+
+        let solo = KvPoolSnapshot {
+            cells: 100,
+            free: 40,
+            main: 60,
+            slots: Vec::new(),
+        };
+        assert_eq!(solo.allocated(), 60);
+
+        // Older engines without a per-session ledger retain the cells/free fallback.
+        let legacy = KvPoolSnapshot {
+            cells: 100,
+            free: 25,
+            main: 0,
+            slots: Vec::new(),
+        };
+        assert_eq!(legacy.allocated(), 75);
     }
 
     /// The 🚀 state: a processing stream whose reuse covers its whole prompt

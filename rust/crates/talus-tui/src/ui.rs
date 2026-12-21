@@ -848,12 +848,15 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             cl,
         );
 
-        let allocated = pool.cells.saturating_sub(pool.free);
-        let ratio = if pool.cells > 0 {
-            (allocated as f64 / pool.cells as f64).min(1.0)
+        let allocated = pool.allocated();
+        let utilization = if pool.cells > 0 {
+            allocated as f64 / pool.cells as f64
         } else {
             0.0
         };
+        // Only the fill is clamped.  The numeric label keeps the real ratio so an
+        // oversubscribed ledger is visible instead of looking exactly full.
+        let ratio = utilization.min(1.0);
         // One clock for the bracket: the pool's own per-slot held cells come
         // from the same ledger `allocated` is read from, while the slot
         // endpoint's `ctx_in_use` is a claim with a prompt-count fallback -
@@ -871,7 +874,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, url: &str) {
             "{} of {} KV entries allocated ({:.1}%){bracket}",
             fmt_tokens(allocated),
             fmt_tokens(pool.cells),
-            ratio * 100.0
+            utilization * 100.0
         );
         f.render_widget(
             Gauge::default()

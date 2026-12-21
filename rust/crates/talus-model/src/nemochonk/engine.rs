@@ -518,6 +518,7 @@ impl SessionState {
 
 /// Computes each session's KV row ceiling from `max_ctx`, `kv_pool_tokens`, and `n_sessions`.
 pub use talus_mem::kv_pool::per_session_kv_cap;
+use talus_mem::kv_pool::{check_shared_kv_pool_fit, shared_session_kv_caps};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GraphKey {
@@ -593,19 +594,27 @@ pub fn estimate_runtime_bytes(
     let r = hp.ssm_householder;
     let conv_c = h * (d_k + r * (d_k + d_v));
 
-    let slot_cap = per_session_kv_cap(max_ctx, kv_pool_tokens, n_sessions);
-    let (eager_sessions, init_rows) = if kv_grow {
-        (1usize, INITIAL_KV_ROWS.min(slot_cap))
-    } else {
-        (n_sessions, slot_cap)
-    };
+    let session_caps = shared_session_kv_caps(max_ctx, kv_pool_tokens, n_sessions, kv_grow);
+    let slot_cap = session_caps.iter().copied().max().unwrap_or(max_ctx);
     let per_session_gdp = n_gdp * (conv_c * 3 + h * d_v * d_k) * 4;
-    let per_session_kv = n_mqa
-        * init_rows
-        * (kv_row_bytes(kv_format, false, hp.head_dim)
-            + kv_row_bytes(kv_format, true, hp.head_dim)
-            + hp.idx_dim * 2);
-    let sessions_bytes = eager_sessions * (per_session_gdp + per_session_kv);
+    let per_session_kv = |rows: usize| {
+        n_mqa
+            * rows
+            * (kv_row_bytes(kv_format, false, hp.head_dim)
+                + kv_row_bytes(kv_format, true, hp.head_dim)
+                + hp.idx_dim * 2)
+    };
+    // Eager sessions can have different ceilings when the shared budget is divided with a
+    // remainder.  Estimate their actual allocations instead of charging every session the largest
+    // ceiling; growable engines still have only session 0 resident at boot.
+    let sessions_bytes = if kv_grow {
+        per_session_gdp + per_session_kv(INITIAL_KV_ROWS.min(slot_cap))
+    } else {
+        session_caps
+            .iter()
+            .map(|&cap| per_session_gdp + per_session_kv(cap))
+            .sum()
+    };
 
     let max_ff = hp
         .ffns
@@ -808,6 +817,23 @@ impl Drop for NemochonkEngine {
     }
 }
 
+/// Applies a sequence of replacement allocations to a simulated shared pool total.
+/// Each tuple is `(session, current_rows, new_rows)`; no engine buffers are touched here.
+fn check_shared_kv_capacity_plan(
+    allocated_rows: usize,
+    replacements: &[(usize, usize, usize)],
+    kv_pool_tokens: usize,
+) -> Result<usize> {
+    let mut allocated = allocated_rows;
+    for &(session, current_rows, new_rows) in replacements {
+        check_shared_kv_pool_fit(session, allocated, current_rows, new_rows, kv_pool_tokens)?;
+        allocated = allocated
+            .saturating_sub(current_rows)
+            .saturating_add(new_rows);
+    }
+    Ok(allocated)
+}
+
 impl NemochonkEngine {
     pub fn load(model_path: &Path, opt: &NemochonkOptions) -> Result<Self> {
         let (tkn, lib_path) = Tkn::load(opt.kernels_lib.as_deref())?;
@@ -918,20 +944,15 @@ impl NemochonkEngine {
         }
 
         // Dynamic KV pool: when --kv-grow is active, any single session can grow up to
-        // min(max_ctx, kv_pool_tokens) (unlocking 32K/131K single-slot prompts!), while total
-        // pool usage across concurrent sessions stays bounded by kv_pool_tokens.
-        let slot_cap = if opt.kv_grow {
-            if opt.kv_pool_tokens > 0 {
-                max_ctx.min(opt.kv_pool_tokens)
-            } else {
-                max_ctx
-            }
-        } else {
-            per_session_kv_cap(max_ctx, opt.kv_pool_tokens, n_sessions)
-        };
+        // min(max_ctx, kv_pool_tokens) (unlocking 32K/131K single-slot prompts!).  The shared
+        // allocation check below bounds the sum of resident capacities.  Eager sessions use
+        // budget-safe ceilings so their boot-time allocations cannot oversubscribe the pool.
+        let session_caps =
+            shared_session_kv_caps(max_ctx, opt.kv_pool_tokens, n_sessions, opt.kv_grow);
+        let slot_cap = session_caps.iter().copied().max().unwrap_or(max_ctx);
         let mut sessions = Vec::with_capacity(n_sessions);
         for s_idx in 0..n_sessions {
-            let cap_limit = slot_cap;
+            let cap_limit = session_caps[s_idx];
             let initial_rows = if opt.kv_grow {
                 INITIAL_KV_ROWS.min(cap_limit)
             } else {
@@ -1697,6 +1718,32 @@ impl NemochonkEngine {
         prev
     }
 
+    fn allocated_kv_rows(&self) -> usize {
+        self.sessions.iter().fold(0usize, |sum, s| {
+            sum.saturating_add(if s.lazy { 0 } else { s.cap_rows })
+        })
+    }
+
+    fn check_shared_kv_capacity(&self, session: usize, new_rows: usize) -> Result<()> {
+        let current_rows = if self.sessions[session].lazy {
+            0
+        } else {
+            self.sessions[session].cap_rows
+        };
+        check_shared_kv_pool_fit(
+            session,
+            self.allocated_kv_rows(),
+            current_rows,
+            new_rows,
+            self.opts.kv_pool_tokens,
+        )
+    }
+
+    /// Returns `(cells, free, main, slots)` in allocated KV-row units.
+    ///
+    /// The per-session values are capacities, not `pos`: a cached session still owns its buffers
+    /// after its request finishes.  If a legacy/oversubscribed engine has more ledger rows than
+    /// `cells`, `free` saturates at zero while the ledger still exposes the real overage.
     pub fn kv_pool_figures(
         &self,
         n_slots: usize,
@@ -1711,7 +1758,7 @@ impl NemochonkEngine {
             .sessions
             .get(solo_session)
             .filter(|s| !s.lazy)
-            .map(|s| (s.pos as u64).min(s.cap_rows as u64))
+            .map(|s| s.cap_rows as u64)
             .unwrap_or(0);
         let slots: Vec<u64> = if n_slots > 1 {
             (0..n_slots)
@@ -1719,15 +1766,15 @@ impl NemochonkEngine {
                     self.sessions
                         .get(idx)
                         .filter(|s| !s.lazy)
-                        .map(|s| (s.pos as u64).min(s.cap_rows as u64))
+                        .map(|s| s.cap_rows as u64)
                         .unwrap_or(0)
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let used_total = main.saturating_add(slots.iter().sum::<u64>());
-        (cells, cells.saturating_sub(used_total), main, slots)
+        let allocated_total = self.allocated_kv_rows() as u64;
+        (cells, cells.saturating_sub(allocated_total), main, slots)
     }
 
     pub fn n_sessions(&self) -> usize {
@@ -1773,6 +1820,9 @@ impl NemochonkEngine {
         let d_k = hp.ssm_d_state;
         let d_v = hp.ssm_d_inner / h;
         let init_rows = self.sessions[session].initial_rows;
+        // A lazy session must not allocate its initial buffers when other sessions already own
+        // the shared budget.  Check before allocating so a refusal leaves the lazy stub intact.
+        self.check_shared_kv_capacity(session, init_rows)?;
         let (gdp, mqa, mtp_kv, mtp_pending_h) = Self::alloc_session_buffers(
             self.n_gdp,
             self.n_mqa,
@@ -1888,27 +1938,59 @@ impl NemochonkEngine {
         })
     }
 
-    pub fn ensure_kv_capacity(&mut self, session: usize, needed_rows: usize) -> Result<()> {
-        self.ensure_session(session)?;
-        let cap_rows = self.sessions[session].cap_rows;
-        let cap_limit = self.sessions[session].cap_limit;
-        if needed_rows <= cap_rows {
-            return Ok(());
+    /// Plans the complete replacement capacity for one session without allocating anything.
+    fn planned_kv_capacity(&self, session: usize, needed_rows: usize) -> Result<usize> {
+        let sess = &self.sessions[session];
+        if !sess.lazy && needed_rows <= sess.cap_rows {
+            return Ok(sess.cap_rows);
         }
-        if needed_rows > cap_limit {
-            return Err(CoreError::KernelError {
-                code: -12,
-                message: format!(
-                    "kv_pool_full: session {session} needs {needed_rows} rows (cap {cap_limit})"
+        if needed_rows > sess.cap_limit {
+            return Err(CoreError::InvalidArgument {
+                reason: format!(
+                    "KV pool full: session {session} needs {needed_rows} rows (cap {}); increase --kv-pool-tokens / --max-context",
+                    sess.cap_limit
                 ),
             });
         }
-        self.invalidate_session_graphs(session);
-        let mut new_cap = cap_rows.max(INITIAL_KV_ROWS);
-        while new_cap < needed_rows {
-            new_cap = new_cap.saturating_mul(2);
+
+        // A lazy session's initial allocation and a doubling growth step use the same plan.  The
+        // caller checks the complete replacement before committing any buffers.
+        let base_rows = if sess.lazy {
+            sess.initial_rows
+        } else {
+            sess.cap_rows
+        };
+        let mut planned_cap = if needed_rows <= base_rows {
+            base_rows
+        } else {
+            let mut cap = base_rows.max(INITIAL_KV_ROWS);
+            while cap < needed_rows {
+                cap = cap.saturating_mul(2);
+            }
+            cap
+        };
+        planned_cap = planned_cap.min(sess.cap_limit);
+        Ok(planned_cap)
+    }
+
+    pub fn ensure_kv_capacity(&mut self, session: usize, needed_rows: usize) -> Result<()> {
+        let (cap_rows, lazy) = {
+            let sess = &self.sessions[session];
+            (sess.cap_rows, sess.lazy)
+        };
+        if !lazy && needed_rows <= cap_rows {
+            return Ok(());
         }
-        new_cap = new_cap.min(cap_limit);
+        let planned_cap = self.planned_kv_capacity(session, needed_rows)?;
+        self.check_shared_kv_capacity(session, planned_cap)?;
+        self.ensure_session(session)?;
+
+        let cap_rows = self.sessions[session].cap_rows;
+        if needed_rows <= cap_rows {
+            return Ok(());
+        }
+        let new_cap = planned_cap;
+        self.invalidate_session_graphs(session);
 
         let head_dim = self.weights.hp.head_dim;
         let k_rb = kv_row_bytes(self.opts.kv_format, false, head_dim);
@@ -1952,6 +2034,36 @@ impl NemochonkEngine {
             "talus-nemochonk: session {session} KV grew {cap_rows} -> {new_cap} rows (total kv {:.1} MiB)",
             self.kv_bytes() as f64 / (1024.0 * 1024.0),
         );
+        Ok(())
+    }
+
+    /// Preflights every session in a packed operation before growing any of them.
+    ///
+    /// The simulation includes earlier requests in the same batch (including duplicate session
+    /// indices), so a later pool-full refusal cannot leave an earlier session partially grown.
+    fn ensure_kv_capacities(&mut self, requests: &[(usize, usize)]) -> Result<()> {
+        let mut planned = HashMap::<usize, usize>::new();
+        let mut replacements = Vec::new();
+        for &(session, needed_rows) in requests {
+            let requested_cap = self.planned_kv_capacity(session, needed_rows)?;
+            let sess = &self.sessions[session];
+            let original_rows = if sess.lazy { 0 } else { sess.cap_rows };
+            let previous_rows = planned.get(&session).copied().unwrap_or(original_rows);
+            let new_rows = previous_rows.max(requested_cap);
+            if new_rows != previous_rows {
+                replacements.push((session, previous_rows, new_rows));
+            }
+            planned.insert(session, new_rows);
+        }
+        check_shared_kv_capacity_plan(
+            self.allocated_kv_rows(),
+            &replacements,
+            self.opts.kv_pool_tokens,
+        )?;
+
+        for &(session, needed_rows) in requests {
+            self.ensure_kv_capacity(session, needed_rows)?;
+        }
         Ok(())
     }
 
@@ -6282,10 +6394,11 @@ impl NemochonkEngine {
                 reason: format!("nemochonk mtp_draft_batch: invalid shape b={b}"),
             });
         }
+        let mut requests = Vec::with_capacity(slots.len());
         for &si in slots {
-            let need = self.sessions[si].pos + depth + 1;
-            self.ensure_kv_capacity(si, need)?;
+            requests.push((si, self.sessions[si].pos + depth + 1));
         }
+        self.ensure_kv_capacities(&requests)?;
 
         let n_embd = self.weights.hp.n_embd;
         let row_bytes = n_embd * 4;
@@ -6695,10 +6808,11 @@ impl NemochonkEngine {
                 reason: format!("nemochonk verify_windows_batch: invalid total={total}"),
             });
         }
+        let mut requests = Vec::with_capacity(slots.len());
         for (bi, &si) in slots.iter().enumerate() {
-            let need = self.sessions[si].pos + windows[bi].len();
-            self.ensure_kv_capacity(si, need)?;
+            requests.push((si, self.sessions[si].pos + windows[bi].len()));
         }
+        self.ensure_kv_capacities(&requests)?;
 
         if self.use_graphs && b <= MAX_BATCH_SLOTS {
             let hp = &self.weights.hp;
@@ -7417,15 +7531,16 @@ impl NemochonkEngine {
                 ),
             });
         }
+        let mut requests = Vec::with_capacity(slots.len());
         for &si in slots {
             if si >= self.sessions.len() {
                 return Err(CoreError::InvalidArgument {
                     reason: format!("nemochonk: slot {si} out of range"),
                 });
             }
-            let next_need = self.sessions[si].pos + 1;
-            self.ensure_kv_capacity(si, next_need)?;
+            requests.push((si, self.sessions[si].pos + 1));
         }
+        self.ensure_kv_capacities(&requests)?;
 
         // Graphed fast path for B = 1..=8 packed decode (both dense AND sparse DSA via pos_d!).
         if self.use_graphs {
@@ -8728,7 +8843,23 @@ impl NemochonkEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{kv_format_name, kv_row_bytes};
+    use super::{check_shared_kv_capacity_plan, kv_format_name, kv_row_bytes};
+
+    #[test]
+    fn shared_batch_plan_checks_every_replacement() {
+        // Session 0 replaces 100 rows with 128, then session 1 adds 64: 128 -> 156 -> 220.
+        let replacements = [(0, 100, 128), (1, 0, 64)];
+        assert_eq!(
+            check_shared_kv_capacity_plan(128, &replacements, 220).unwrap(),
+            220
+        );
+        let err = check_shared_kv_capacity_plan(128, &replacements, 219).unwrap_err();
+        assert!(matches!(
+            err,
+            talus_core_api::CoreError::InvalidArgument { ref reason }
+                if reason.starts_with("KV pool full")
+        ));
+    }
 
     #[test]
     fn kv_row_bytes_matches_kernel_layouts() {
