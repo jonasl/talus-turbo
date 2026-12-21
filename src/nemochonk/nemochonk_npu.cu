@@ -157,14 +157,14 @@ struct TknNpuCtx {
         if (d_bad_info && h_bad_info) return true;
         void* h = nullptr;
         void* d = nullptr;
-        if (hipHostMalloc(&h, 16, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
-            if (hipHostMalloc(&h, 16, hipHostMallocMapped) != hipSuccess) return false;
+        if (hipHostMalloc(&h, 32, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
+            if (hipHostMalloc(&h, 32, hipHostMallocMapped) != hipSuccess) return false;
         }
         if (hipHostGetDevicePointer(&d, h, 0) != hipSuccess) {
             (void)hipHostFree(h);
             return false;
         }
-        std::memset(h, 0, 16);
+        std::memset(h, 0, 32);
         h_bad_info = static_cast<int32_t*>(h);
         d_bad_info = static_cast<int32_t*>(d);
         return true;
@@ -463,7 +463,7 @@ int tkn_npu_decode_slices_f32(
     if (!ctx || !ctx->gemm || !c_ids || !out_f32 || n_slices <= 0) return -1;
     if (!ctx->gemm->Healthy()) return -6;
     int32_t* bad_d = ctx->ensure_bad_info() ? ctx->d_bad_info : nullptr;
-    if (bad_d) std::memset(ctx->h_bad_info, 0, 16);
+    if (bad_d) std::memset(ctx->h_bad_info, 0, 32);
     for (int sl = 0; sl < n_slices; ++sl) {
         const int col0 = sl * N_slice;
         const int valid_cols = std::min(N_slice, n_out - col0);
@@ -478,9 +478,16 @@ int tkn_npu_decode_slices_f32(
     if (bad_d) {
         if (hipStreamSynchronize(S(stream)) != hipSuccess) return -8;
         if (ctx->h_bad_info[0] != 0) {
+            const uint32_t w0 = static_cast<uint32_t>(ctx->h_bad_info[4]);
+            const uint32_t w1 = static_cast<uint32_t>(ctx->h_bad_info[5]);
+            const uint32_t b8 = static_cast<uint32_t>(ctx->h_bad_info[6]);
             std::fprintf(stderr,
-                         "talus-nemochonk-npu: corrupted NPU output (row=%d, col=%d, exp=%d) -> falling back to GPU\n",
-                         ctx->h_bad_info[1], ctx->h_bad_info[2], ctx->h_bad_info[3]);
+                         "talus-nemochonk-npu: corrupted NPU output (row=%d, col=%d, exp=%d, count=%d, T=%d, pad_M=%d, out=%d, bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x) -> falling back to GPU\n",
+                         ctx->h_bad_info[1], ctx->h_bad_info[2], ctx->h_bad_info[3], ctx->h_bad_info[0],
+                         T, pad_M, n_out,
+                         w0 & 0xFFu, (w0 >> 8) & 0xFFu, (w0 >> 16) & 0xFFu, (w0 >> 24) & 0xFFu,
+                         w1 & 0xFFu, (w1 >> 8) & 0xFFu, (w1 >> 16) & 0xFFu, (w1 >> 24) & 0xFFu,
+                         b8 & 0xFFu);
             return -7;
         }
     }
@@ -505,7 +512,7 @@ int tkn_npu_chain_relu2_submit(
 
     // Decode all previous C slices into contiguous F32 [T, K]
     int32_t* bad_d = ctx->ensure_bad_info() ? ctx->d_bad_info : nullptr;
-    if (bad_d) std::memset(ctx->h_bad_info, 0, 16);
+    if (bad_d) std::memset(ctx->h_bad_info, 0, 32);
     for (int sl = 0; sl < n_prev_slices; ++sl) {
         const int col0 = sl * N_slice;
         const int valid_cols = std::min(N_slice, K - col0);
@@ -520,9 +527,16 @@ int tkn_npu_chain_relu2_submit(
     if (bad_d) {
         if (hipStreamSynchronize(S(ready_stream)) != hipSuccess) return -8;
         if (ctx->h_bad_info[0] != 0) {
+            const uint32_t w0 = static_cast<uint32_t>(ctx->h_bad_info[4]);
+            const uint32_t w1 = static_cast<uint32_t>(ctx->h_bad_info[5]);
+            const uint32_t b8 = static_cast<uint32_t>(ctx->h_bad_info[6]);
             std::fprintf(stderr,
-                         "talus-nemochonk-npu: corrupted NPU chain output (row=%d, col=%d, exp=%d) -> falling back to GPU\n",
-                         ctx->h_bad_info[1], ctx->h_bad_info[2], ctx->h_bad_info[3]);
+                         "talus-nemochonk-npu: corrupted NPU chain output (row=%d, col=%d, exp=%d, count=%d, T=%d, pad_M=%d, K=%d, bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x) -> falling back to GPU\n",
+                         ctx->h_bad_info[1], ctx->h_bad_info[2], ctx->h_bad_info[3], ctx->h_bad_info[0],
+                         T, pad_M, K,
+                         w0 & 0xFFu, (w0 >> 8) & 0xFFu, (w0 >> 16) & 0xFFu, (w0 >> 24) & 0xFFu,
+                         w1 & 0xFFu, (w1 >> 8) & 0xFFu, (w1 >> 16) & 0xFFu, (w1 >> 24) & 0xFFu,
+                         b8 & 0xFFu);
             return -7;
         }
     }

@@ -545,10 +545,17 @@ __global__ void NpuDecodeOutputKernel(const std::uint8_t* __restrict__ in, float
 
     const std::uint8_t* p = in + g * 9;
     if (bad_info != nullptr && p[0] >= 240u) {
-        if (atomicCAS(&bad_info[0], 0, 1) == 0) {
+        if (atomicAdd(&bad_info[0], 1) == 0) {
             bad_info[1] = static_cast<std::int32_t>(row);
             bad_info[2] = static_cast<std::int32_t>(col0 + col);
             bad_info[3] = static_cast<std::int32_t>(p[0]);
+            bad_info[4] = static_cast<std::int32_t>(
+                static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+                (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24));
+            bad_info[5] = static_cast<std::int32_t>(
+                static_cast<std::uint32_t>(p[4]) | (static_cast<std::uint32_t>(p[5]) << 8) |
+                (static_cast<std::uint32_t>(p[6]) << 16) | (static_cast<std::uint32_t>(p[7]) << 24));
+            bad_info[6] = static_cast<std::int32_t>(p[8]);
         }
         return;
     }
