@@ -1581,6 +1581,75 @@ static void test_kv_quant_graph(std::mt19937& rng, hipStream_t stream) {
     CHECK_HIP(hipFree(d_view));
 }
 
+// Parity test for k_mqa_attn_d256_wmma_fmt (prefill path, T >= 16) across int8/q4_0/k8v4,
+// both dense and sparse DSA, compared against the FP16 WMMA reference.
+static void test_kv_quant_wmma_prefill(std::mt19937& rng, hipStream_t stream) {
+    const int n_heads = 16, D = 256, T = 32, top_k = 2048, n_kv = 2500;
+    const int pos0 = n_kv - T;
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    std::vector<float> k_all(size_t(n_kv) * D), v_all(size_t(n_kv) * D), q(size_t(T) * n_heads * D);
+    for (auto& x : k_all) x = dist(rng);
+    for (auto& x : v_all) x = dist(rng);
+    for (auto& x : q) x = dist(rng);
+    DevVec<float> dk(k_all.size()), dv(v_all.size()), dq(q.size());
+    dk.upload(k_all);
+    dv.upload(v_all);
+    dq.upload(q);
+
+    std::vector<int32_t> topk(size_t(T) * top_k, -1);
+    for (int t = 0; t < T; ++t) {
+        const int n_valid = pos0 + t + 1;
+        const int cnt = std::min(n_valid, top_k);
+        for (int j = 0; j < cnt; ++j) topk[size_t(t) * top_k + j] = n_valid - cnt + j;
+    }
+    DevVec<int32_t> dtopk(topk.size());
+    dtopk.upload(topk);
+    const float scale = 1.0f / std::sqrt(float(D));
+
+    DevVec<uint8_t> dkf(size_t(n_kv) * D * 2), dvf(size_t(n_kv) * D * 2);
+    CHECK_TKN(tkn_kv_store_f16(dk.ptr, dv.ptr, dkf.ptr, dvf.ptr, 0, n_kv, 1, D, stream));
+    DevVec<float> dref_d(size_t(T) * n_heads * D), dref_s(size_t(T) * n_heads * D);
+    CHECK_TKN(tkn_mqa_attn(dq.ptr, dkf.ptr, dvf.ptr, nullptr, 0, dref_d.ptr,
+                           pos0, T, n_heads, 1, D, scale, stream));
+    CHECK_TKN(tkn_mqa_attn(dq.ptr, dkf.ptr, dvf.ptr, dtopk.ptr, top_k, dref_s.ptr,
+                           pos0, T, n_heads, 1, D, scale, stream));
+    std::vector<float> ref_d(dref_d.n), ref_s(dref_s.n);
+    dref_d.download(ref_d);
+    dref_s.download(ref_s);
+
+    struct WCase {
+        int fmt;
+        const char* name;
+        int k_rb, v_rb;
+        float tol;
+    };
+    const WCase cases[] = {
+        {TKN_KV_INT8, "int8", 264, 264, 0.002f},
+        {TKN_KV_Q4_0, "q4_0", 144, 144, 0.02f},
+        {TKN_KV_K8V4, "k8v4", 264, 144, 0.02f},
+    };
+    for (const auto& c : cases) {
+        DevVec<uint8_t> dkc(size_t(n_kv) * c.k_rb), dvc(size_t(n_kv) * c.v_rb);
+        CHECK_TKN(tkn_kv_store_fmt(dk.ptr, dv.ptr, dkc.ptr, dvc.ptr, 0, n_kv, 1, D, c.fmt, stream));
+        DevVec<float> dout_d(size_t(T) * n_heads * D), dout_s(size_t(T) * n_heads * D);
+        CHECK_TKN(tkn_mqa_attn_fmt(dq.ptr, dkc.ptr, dvc.ptr, nullptr, 0, dout_d.ptr,
+                                   pos0, T, n_heads, 1, D, scale, c.fmt, stream));
+        CHECK_TKN(tkn_mqa_attn_fmt(dq.ptr, dkc.ptr, dvc.ptr, dtopk.ptr, top_k, dout_s.ptr,
+                                   pos0, T, n_heads, 1, D, scale, c.fmt, stream));
+        std::vector<float> out_d(dout_d.n), out_s(dout_s.n);
+        dout_d.download(out_d);
+        dout_s.download(out_s);
+        const float md = max_abs_diff(out_d, ref_d);
+        const float ms = max_abs_diff(out_s, ref_s);
+        std::printf("[PASS] kv %s WMMA prefill (T=%d, n_kv=%d) vs f16: dense max_abs_diff=%.2e sparse=%.2e\n",
+                    c.name, T, n_kv, md, ms);
+        if (md > c.tol || ms > c.tol) {
+            std::printf("[FAIL] kv %s WMMA prefill exceeded tol=%.2e\n", c.name, c.tol);
+            std::exit(1);
+        }
+    }
+}
+
 // Opt-in decode-attention microbench (TALUS_KV_BENCH=1): per-format kernel time at decode
 // depth. The box co-hosts production serving, so wall-clock batches are worthless; each launch
 // is timed with HIP events and the min/median over reps filters preemption noise. Compare
@@ -1677,6 +1746,7 @@ int main() {
     test_mqa_and_dsa(rng, stream);
     test_kv_quant_formats(rng, stream);
     test_kv_quant_graph(rng, stream);
+    test_kv_quant_wmma_prefill(rng, stream);
     if (std::getenv("TALUS_KV_BENCH")) bench_kv_decode_formats(stream);
     test_bf16_x_linear(rng, stream);
     test_slot_view_graph(rng, stream);

@@ -2695,6 +2695,275 @@ __global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_fmt(
     }
 }
 
+// Helper: dequantize 32 K or V rows of a quantized KV cache into s_kv[32][264] FP16.
+// Used by k_mqa_attn_d256_wmma_fmt so all 16 Q heads share one quantized load per tile.
+template <bool IS_Q4>
+__device__ __forceinline__ void load_kv_tile_to_f16_lds(
+    const uint8_t* __restrict__ base, const int32_t* __restrict__ s_ik,
+    _Float16 s_kv[32][264], size_t row_stride, int wv, int lane) {
+    constexpr int BK = 32;
+    for (int j = wv; j < BK; j += 4) {
+        const int32_t ik = s_ik[j];
+        if (ik < 0) {
+#pragma unroll
+            for (int c = lane; c < 32; c += 32) {
+                *reinterpret_cast<uint4*>(&s_kv[j][c * 8]) = make_uint4(0, 0, 0, 0);
+            }
+            continue;
+        }
+        const uint8_t* row = base + static_cast<size_t>(ik) * row_stride;
+        if constexpr (!IS_Q4) {
+            // INT8 row layout: 4 fp16 absmax/127 scales (8 B) + 256 int8 codes (256 B).
+            const __half* sc = reinterpret_cast<const __half*>(row);
+            const uint8_t* cd = row + 8;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float s = __half2float(sc[i]);
+                const uint16_t u = *reinterpret_cast<const uint16_t*>(cd + 64 * i + 2 * lane);
+                const float c0 = static_cast<float>(static_cast<int8_t>(u & 0xFF));
+                const float c1 = static_cast<float>(static_cast<int8_t>(u >> 8));
+                s_kv[j][64 * i + 2 * lane + 0] = hf_sat_f16(s * c0);
+                s_kv[j][64 * i + 2 * lane + 1] = hf_sat_f16(s * c1);
+            }
+        } else {
+            // ggml Q4_0 row layout: 8 blocks x 18 B; element k / k+16 in low / high nibble of qs[k].
+            const tkn_kv_block_q4_0* blk = reinterpret_cast<const tkn_kv_block_q4_0*>(row);
+            const int q_idx = lane & 15;
+            const int nsh = (lane < 16) ? 0 : 4;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const float d = __half2float(blk[b].d);
+                const uint8_t byte = blk[b].qs[q_idx];
+                const float q = static_cast<float>((byte >> nsh) & 0xF) - 8.0f;
+                s_kv[j][b * 32 + lane] = hf_sat_f16(d * q);
+            }
+        }
+    }
+}
+
+// Wave32 FP16 WMMA NoPE MQA FlashAttention for quantized KV caches (int8 | q4_0 | k8v4).
+// Mirrors k_mqa_attn_d256_wmma: all 16 Q heads of token t share ONE dequantized 32-key tile
+// in FP16 LDS, running both Q@K^T and P@V on gfx11 matrix cores with zero part_o scratch!
+template <int FMT>
+__global__ void __launch_bounds__(128) k_mqa_attn_d256_wmma_fmt(
+    const float* __restrict__ q,
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
+    const int32_t* __restrict__ topk_idx,
+    int top_k,
+    float* __restrict__ out,
+    int pos0, int n_kv_heads, float scale) {
+#if TKN_ATTN_GFX11
+    constexpr int HD = 256;
+    constexpr int HS = 264;
+    constexpr int BK = 32;
+    constexpr bool K_Q4 = (FMT == TKN_KV_Q4_0);
+    constexpr bool V_Q4 = (FMT == TKN_KV_Q4_0 || FMT == TKN_KV_K8V4);
+    constexpr int K_RB = K_Q4 ? KV_Q4_ROW_BYTES : KV_INT8_ROW_BYTES;
+    constexpr int V_RB = V_Q4 ? KV_Q4_ROW_BYTES : KV_INT8_ROW_BYTES;
+
+    __shared__ __attribute__((aligned(16))) _Float16 s_q[16][HS];
+    __shared__ __attribute__((aligned(16))) _Float16 s_kv[BK][HS];
+    __shared__ float s_part[2][16][BK];
+    __shared__ __attribute__((aligned(16))) _Float16 s_p[16][BK];
+    __shared__ int32_t s_ik[BK];
+    __shared__ float s_m[16];
+    __shared__ float s_l[16];
+    __shared__ float s_rescale[16];
+
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wv = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int max_pos = pos0 + t;
+
+    // 1. Load Q[t][0..15][0..255] * scale -> s_q[16][256] FP16 (Hadamard-rotate Q for q4_0 K).
+    const float* q_tok = q + static_cast<size_t>(t) * 16 * HD;
+    if constexpr (K_Q4) {
+        for (int h = wv; h < 16; h += 4) {
+            const float* q_row = q_tok + h * HD;
+            float qr[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d0 = (i * 32 + lane) * 2;
+                qr[2 * i + 0] = q_row[d0 + 0] * scale;
+                qr[2 * i + 1] = q_row[d0 + 1] * scale;
+            }
+            warp_hadamard256(qr, lane);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d0 = (i * 32 + lane) * 2;
+                s_q[h][d0 + 0] = hf_sat_f16(qr[2 * i + 0]);
+                s_q[h][d0 + 1] = hf_sat_f16(qr[2 * i + 1]);
+            }
+        }
+    } else {
+        for (int idx = tid; idx < 16 * (HD / 2); idx += 128) {
+            const int h = idx / (HD / 2);
+            const int d2 = (idx % (HD / 2)) * 2;
+            s_q[h][d2 + 0] = hf_sat_f16(q_tok[h * HD + d2 + 0] * scale);
+            s_q[h][d2 + 1] = hf_sat_f16(q_tok[h * HD + d2 + 1] * scale);
+        }
+    }
+    if (tid < 16) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+        s_rescale[tid] = 1.0f;
+    }
+    __syncthreads();
+
+    const int n_steps = (topk_idx != nullptr) ? top_k : (max_pos + 1);
+    const int32_t* idx_row = topk_idx ? (topk_idx + static_cast<size_t>(t) * top_k) : nullptr;
+    const size_t k_stride = static_cast<size_t>(n_kv_heads) * K_RB;
+    const size_t v_stride = static_cast<size_t>(n_kv_heads) * V_RB;
+    const uint8_t* k_base = static_cast<const uint8_t*>(k_cache);
+    const uint8_t* v_base = static_cast<const uint8_t*>(v_cache);
+
+    f32x8 o_acc[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) o_acc[m] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int step0 = 0; step0 < n_steps; step0 += BK) {
+        const int kn = min(BK, n_steps - step0);
+        if (tid < BK) {
+            int32_t ik = -1;
+            if (tid < kn) {
+                const int32_t cand = idx_row ? idx_row[step0 + tid] : (step0 + tid);
+                if (cand >= 0 && cand <= max_pos) ik = cand;
+            }
+            s_ik[tid] = ik;
+        }
+        __syncthreads();
+
+        // 2. Dequantize 32 K rows into s_kv[32][264] FP16.
+        load_kv_tile_to_f16_lds<K_Q4>(k_base, s_ik, s_kv, k_stride, wv, lane);
+        __syncthreads();
+
+        // 3. Q[16, 256] @ K[32, 256]^T via FP16 WMMA.
+        const int k_blk = (wv >> 1) * 16;
+        const int d_half = wv & 1;
+        const int d_beg = d_half * 128;
+        f32x8 sc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int d = 0; d < 128; d += 16) {
+            const f16x16 A = *reinterpret_cast<const f16x16*>(&s_q[l16][d_beg + d]);
+            const f16x16 B = *reinterpret_cast<const f16x16*>(&s_kv[k_blk + l16][d_beg + d]);
+            sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, sc);
+        }
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            s_part[d_half][2 * kk + hi][k_blk + l16] = sc[kk];
+        }
+        __syncthreads();
+
+        // 4. Online softmax over [16 heads][32 keys].
+        const bool key_valid = (s_ik[lane] >= 0);
+#pragma unroll
+        for (int hr = 0; hr < 4; ++hr) {
+            const int h = wv * 4 + hr;
+            const float score = key_valid ? (s_part[0][h][lane] + s_part[1][h][lane]) : -INFINITY;
+            const float m_tile = warp_max(score);
+            const float m_old = s_m[h];
+            const float m_new = fmaxf(m_old, m_tile);
+            const float exp_old = (m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_old - m_new);
+            const float p = (key_valid && m_new > -INFINITY) ? expf(score - m_new) : 0.0f;
+            const float l_tile = warp_sum(p);
+            s_p[h][lane] = static_cast<_Float16>(p);
+            if (lane == 0) {
+                s_m[h] = m_new;
+                s_l[h] = s_l[h] * exp_old + l_tile;
+                s_rescale[h] = exp_old;
+            }
+        }
+        __syncthreads();
+
+        // 5. Dequantize 32 V rows into s_kv[32][264] FP16 (reusing s_kv).
+        load_kv_tile_to_f16_lds<V_Q4>(v_base, s_ik, s_kv, v_stride, wv, lane);
+        __syncthreads();
+
+        // 6. Rescale o_acc and accumulate P[16, 32] @ V[32, 256] via FP16 WMMA.
+        float resc[8];
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) resc[kk] = s_rescale[2 * kk + hi];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) o_acc[m][kk] *= resc[kk];
+        }
+        const int d_base = wv * 64;
+#pragma unroll
+        for (int jb = 0; jb < 2; ++jb) {
+            const f16x16 A = *reinterpret_cast<const f16x16*>(&s_p[l16][jb * 16]);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int d_col = d_base + m * 16 + l16;
+                f16x16 B;
+#pragma unroll
+                for (int jj = 0; jj < 16; ++jj) B[jj] = s_kv[jb * 16 + jj][d_col];
+                o_acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, o_acc[m]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 7. Normalize by s_l[h] and store out[t][0..15][0..255] (un-rotate V for q4_0/k8v4 via FWHT).
+    float inv_l[8];
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        const float l = s_l[2 * kk + hi];
+        inv_l[kk] = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    }
+    const int d_base = wv * 64;
+    float* o_tok = out + static_cast<size_t>(t) * 16 * HD;
+    if constexpr (V_Q4) {
+        // Reuse s_kv (16,896 B) as float s_o[16][256] (16,384 B) for exact FP32 FWHT un-rotation.
+        float* s_o = reinterpret_cast<float*>(&s_kv[0][0]);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int d_col = d_base + m * 16 + l16;
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                s_o[(2 * kk + hi) * HD + d_col] = o_acc[m][kk] * inv_l[kk];
+            }
+        }
+        __syncthreads();
+        for (int h = wv; h < 16; h += 4) {
+            float oreg[8];
+            const float* src_h = s_o + h * HD;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d0 = (i * 32 + lane) * 2;
+                oreg[2 * i + 0] = src_h[d0 + 0];
+                oreg[2 * i + 1] = src_h[d0 + 1];
+            }
+            warp_hadamard256(oreg, lane);
+            float* dst_h = o_tok + h * HD;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d0 = (i * 32 + lane) * 2;
+                dst_h[d0 + 0] = oreg[2 * i + 0];
+                dst_h[d0 + 1] = oreg[2 * i + 1];
+            }
+        }
+    } else {
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int d_col = d_base + m * 16 + l16;
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                const int h = 2 * kk + hi;
+                o_tok[h * HD + d_col] = o_acc[m][kk] * inv_l[kk];
+            }
+        }
+    }
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)topk_idx; (void)top_k;
+    (void)out; (void)pos0; (void)n_kv_heads; (void)scale;
+#endif
+}
+
 }  // namespace
 
 extern "C" {
@@ -3154,6 +3423,26 @@ int tkn_mqa_attn_fmt(const float* q, const void* k_cache, const void* v_cache,
         return tkn_mqa_attn(q, k_cache, v_cache, topk_idx, top_k, out, pos0, T,
                             n_heads, n_kv_heads, head_dim, scale, stream);
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    if (T >= 16 && n_heads == 16 && n_kv_heads == 1 && head_dim == 256) {
+        switch (kv_fmt) {
+            case TKN_KV_INT8:
+                k_mqa_attn_d256_wmma_fmt<TKN_KV_INT8><<<T, 128, 0, S(stream)>>>(
+                    q, k_cache, v_cache, topk_idx, top_k, out, pos0, n_kv_heads, scale);
+                return last();
+            case TKN_KV_Q4_0:
+                k_mqa_attn_d256_wmma_fmt<TKN_KV_Q4_0><<<T, 128, 0, S(stream)>>>(
+                    q, k_cache, v_cache, topk_idx, top_k, out, pos0, n_kv_heads, scale);
+                return last();
+            case TKN_KV_K8V4:
+                k_mqa_attn_d256_wmma_fmt<TKN_KV_K8V4><<<T, 128, 0, S(stream)>>>(
+                    q, k_cache, v_cache, topk_idx, top_k, out, pos0, n_kv_heads, scale);
+                return last();
+            default:
+                return static_cast<int>(hipErrorInvalidValue);
+        }
+    }
+#endif
     // Keep graph-captured g_mqa_split pointers immutable: large prefill T uses a separate
     // scratch buffer so g_mqa_split.ensure() can never hipFree() under pre-captured graphs.
     MqaSplitScratch& split = (static_cast<size_t>(T) * n_heads <= g_mqa_split.cap_rows &&

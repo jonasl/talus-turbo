@@ -65,10 +65,11 @@ The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
     variants via `tkn_slot_view_t`), Split-K FlashDecoding (`T <= 16`) for both
     dense and sparse DSA HIP graphs (`tkn_idx_scores_view`, `tkn_idx_topk_view`,
     `tkn_mqa_attn_dense_view`, `tkn_mqa_attn_sparse_view`, `pos_d` variants, and
-    the 8 format-aware `_fmt` entries backed by `k_kv_store_fmt` and
-    `k_mqa_attn_d256_split_p1_fmt` with a separate `g_mqa_split_prefill` scratch
-    buffer so large prefill `T` never reallocates `g_mqa_split` under captured
-    graphs), Wave32 FP16 WMMA NoPE MQA
+    the 8 format-aware `_fmt` entries backed by `k_kv_store_fmt`,
+    `k_mqa_attn_d256_split_p1_fmt` (with a separate `g_mqa_split_prefill`
+    scratch buffer so `g_mqa_split` pointers baked into captured graphs are
+    never freed), and `k_mqa_attn_d256_wmma_fmt` for `T >= 16` prefill), Wave32
+    FP16 WMMA NoPE MQA
     FlashAttention for both dense causal and sparse DSA prefill (`T >= 16`),
     64-query tiled FP16 WMMA DSA Lightning Indexer scoring
     (`k_idx_scores_wmma_q64` for `T >= 64`, `k_idx_scores_wmma` for `16 <= T < 64`,
@@ -258,12 +259,12 @@ disk:
     `q4_0` V), register-side dequantization in `k_mqa_attn_d256_split_p1_fmt`
     (Q rotated once up front for rotated-K formats; `o_acc` un-rotated once
     before `p2`), a separate `g_mqa_split_prefill` scratch buffer so large
-    prefill chunks never invalidate captured graph pointers, and the DSA
-    indexer key cache kept fp16 in every mode. Quantized prefill currently
-    routes through the Split-K kernel rather than FP16 WMMA, trading some
-    prompt throughput for reduced KV footprint. `INFO ... kvfmt=` and the boot
-    line report the active format; `RESTORE` rejects payloads parked under a
-    different `--kv` row layout rather than corrupting the cache.
+    non-WMMA calls never invalidate captured graph pointers, Wave32 FP16 WMMA
+    prefill (`k_mqa_attn_d256_wmma_fmt` for `T >= 16`, dequantizing each 32-key
+    tile into shared FP16 LDS across all 16 Q heads with zero `part_o` scratch),
+    and the DSA indexer key cache kept fp16 in every mode. `INFO ... kvfmt=`
+    and the boot line report the active format; `RESTORE` rejects payloads
+    parked under a different `--kv` row layout rather than corrupting the cache.
   - Mid-prompt 2,048-token GDP checkpoint ladder, cross-slot KV+GDP sharing,
     multimodal prefix caching keyed by ordered image hashes, host-RAM parked
     LRU conversation cache (`TALUS_CONV_CACHE_MIB`, default `1024 MiB`),
