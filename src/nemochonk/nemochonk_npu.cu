@@ -418,7 +418,9 @@ int tkn_npu_submit_reuse_a(
 int tkn_npu_wait(void* ctx_v, void* consumer_stream) {
     auto* ctx = static_cast<TknNpuCtx*>(ctx_v);
     if (!ctx || !ctx->gemm) return -1;
-    return ctx->gemm->Wait(S(consumer_stream)) ? 0 : -2;
+    // Wait synchronously so NPU timeouts/aborts are observed before skipping GPU fallback.
+    (void)consumer_stream;
+    return ctx->gemm->Wait(nullptr) ? 0 : -2;
 }
 
 int tkn_npu_decode_slices_f32(
@@ -427,6 +429,7 @@ int tkn_npu_decode_slices_f32(
     float* out_f32, int accumulate, void* stream) {
     auto* ctx = static_cast<TknNpuCtx*>(ctx_v);
     if (!ctx || !ctx->gemm || !c_ids || !out_f32 || n_slices <= 0) return -1;
+    if (!ctx->gemm->Healthy()) return -6;
     for (int sl = 0; sl < n_slices; ++sl) {
         const int col0 = sl * N_slice;
         const int valid_cols = std::min(N_slice, n_out - col0);
@@ -448,6 +451,7 @@ int tkn_npu_chain_relu2_submit(
     void* ready_stream) {
     auto* ctx = static_cast<TknNpuCtx*>(ctx_v);
     if (!ctx || !ctx->gemm || !prev_c_ids || !b_ids || !c_ids || n_prev_slices <= 0 || n_slices <= 0) return -1;
+    if (!ctx->gemm->Healthy()) return -6;
     const int kid = ctx->gemm->FindKernel(
         static_cast<uint32_t>(pad_M), static_cast<uint32_t>(K), static_cast<uint32_t>(N_slice));
     if (kid < 0) return -2;
