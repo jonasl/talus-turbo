@@ -243,9 +243,15 @@ int tkn_npu_create(const char* npu_dir, void** out_ctx, char* err_buf, size_t er
                     + std::to_string(cfg.k) + "_" + std::to_string(cfg.n);
     cfg.insts = (dir / ("insts_" + std::to_string(cfg.tokens) + "x"
                         + std::to_string(cfg.k) + "x" + std::to_string(cfg.n) + ".bin")).string();
-    cfg.timeout_ms = 8000;
+    cfg.timeout_ms = 1000;
+    if (const char* t = std::getenv("TALUS_NPU_TIMEOUT_MS")) {
+        cfg.timeout_ms = static_cast<uint32_t>(std::max(1, std::atoi(t)));
+    }
     cfg.isolate = false;
-    cfg.keepalive = true;
+    cfg.keepalive = false;
+    if (const char* ka = std::getenv("TALUS_NPU_KEEPALIVE")) {
+        if (ka[0] == '1') cfg.keepalive = true;
+    }
     cfg.allow_unheld_fclk = true;
     if (const char* v = std::getenv("TALUS_NPU_ISOLATE")) {
         if (v[0] == '1') cfg.isolate = true;

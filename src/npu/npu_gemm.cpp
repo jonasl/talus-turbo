@@ -612,7 +612,8 @@ struct NpuGemm::Impl {
             xrt.run_set_bo(&r, 4, &Buf(heartbeat_b).bo);
             xrt.run_set_bo(&r, 5, &Buf(heartbeat_c).bo);
             xrt.run_start(&r);
-            const int state = xrt.run_wait(&r, run_timeout);
+            const auto probe_timeout = std::min(run_timeout, std::chrono::milliseconds(500));
+            const int state = xrt.run_wait(&r, probe_timeout);
             if (state == kErtCmdStateCompleted) {
                 return true;
             }
@@ -716,10 +717,12 @@ struct NpuGemm::Impl {
 
     bool TryRecover() {
         if (!failed.load(std::memory_order_acquire)) return true;
+        if (max_recoveries == 0) return false;
         const std::uint32_t cf = consecutive_failures.load(std::memory_order_relaxed);
-        if (max_recoveries == 0 || cf > max_recoveries) return false;
-        const std::uint32_t shift = std::min<std::uint32_t>(cf > 0 ? cf - 1 : 0, 4);
-        const std::int64_t backoff_ms = std::min<std::int64_t>(30000, 1000LL << shift);
+        const std::int64_t backoff_ms =
+            (cf > max_recoveries)
+                ? 30000
+                : std::min<std::int64_t>(30000, 1000LL << std::min<std::uint32_t>(cf > 0 ? cf - 1 : 0, 4));
         if (NowMs() - last_failure_ms.load(std::memory_order_relaxed) < backoff_ms) {
             return false;
         }
@@ -727,9 +730,10 @@ struct NpuGemm::Impl {
         if (!rlk.owns_lock()) return false;
         if (!failed.load(std::memory_order_acquire)) return true;
         const std::uint32_t cf2 = consecutive_failures.load(std::memory_order_relaxed);
-        if (cf2 > max_recoveries) return false;
-        const std::uint32_t shift2 = std::min<std::uint32_t>(cf2 > 0 ? cf2 - 1 : 0, 4);
-        const std::int64_t backoff2 = std::min<std::int64_t>(30000, 1000LL << shift2);
+        const std::int64_t backoff2 =
+            (cf2 > max_recoveries)
+                ? 30000
+                : std::min<std::int64_t>(30000, 1000LL << std::min<std::uint32_t>(cf2 > 0 ? cf2 - 1 : 0, 4));
         if (NowMs() - last_failure_ms.load(std::memory_order_relaxed) < backoff2) {
             return false;
         }
@@ -755,6 +759,7 @@ struct NpuGemm::Impl {
             }
             if (ok) {
                 failed.store(false, std::memory_order_release);
+                consecutive_failures.store(0, std::memory_order_relaxed);
                 last_error.clear();
                 last_submit_ms.store(NowMs(), std::memory_order_relaxed);
                 const std::uint32_t rec = total_recoveries.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1243,22 +1248,21 @@ std::unique_ptr<NpuGemm> NpuGemm::Create(const Config& config, std::string* erro
 
     Impl* impl = &i;
     i.worker = std::thread([impl] { impl->WorkerLoop(); });
-    if (config.keepalive) {
-        i.keepalive = std::thread([impl] {
-            std::unique_lock lock(impl->keepalive_mutex);
-            while (!impl->keepalive_stop) {
-                impl->keepalive_wake.wait_for(lock, std::chrono::milliseconds(1000));
-                if (impl->keepalive_stop) break;
-                lock.unlock();
-                if (impl->failed.load(std::memory_order_acquire)) {
-                    (void)impl->TryRecover();
-                } else {
-                    impl->Heartbeat();
-                }
-                lock.lock();
+    const bool do_keepalive = config.keepalive;
+    i.keepalive = std::thread([impl, do_keepalive] {
+        std::unique_lock lock(impl->keepalive_mutex);
+        while (!impl->keepalive_stop) {
+            impl->keepalive_wake.wait_for(lock, std::chrono::milliseconds(1000));
+            if (impl->keepalive_stop) break;
+            lock.unlock();
+            if (impl->failed.load(std::memory_order_acquire)) {
+                (void)impl->TryRecover();
+            } else if (do_keepalive) {
+                impl->Heartbeat();
             }
-        });
-    }
+            lock.lock();
+        }
+    });
     return gemm;
 }
 
