@@ -36,6 +36,10 @@ void LaunchDecodeOutput(const void* src, float* out, std::uint32_t tokens,
                         std::uint32_t valid_tokens, std::uint32_t cols, std::size_t out_pitch,
                         std::uint32_t col0, bool accumulate, std::uint32_t valid_cols,
                         std::uint32_t tile_n, hipStream_t stream);
+void LaunchDecodeOutputChecked(const void* src, float* out, std::uint32_t tokens,
+                               std::uint32_t valid_tokens, std::uint32_t cols, std::size_t out_pitch,
+                               std::uint32_t col0, bool accumulate, std::uint32_t valid_cols,
+                               std::uint32_t tile_n, std::int32_t* bad_info, hipStream_t stream);
 }  // namespace talus::npu
 
 namespace {
@@ -140,10 +144,30 @@ struct TknNpuCtx {
     size_t bf16_scratch_elems{0};
     float* d_f32_scratch{nullptr};
     size_t f32_scratch_elems{0};
+    int32_t* h_bad_info{nullptr};
+    int32_t* d_bad_info{nullptr};
 
     ~TknNpuCtx() {
         if (d_bf16_scratch) (void)hipFree(d_bf16_scratch);
         if (d_f32_scratch) (void)hipFree(d_f32_scratch);
+        if (h_bad_info) (void)hipHostFree(h_bad_info);
+    }
+
+    bool ensure_bad_info() {
+        if (d_bad_info && h_bad_info) return true;
+        void* h = nullptr;
+        void* d = nullptr;
+        if (hipHostMalloc(&h, 16, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
+            if (hipHostMalloc(&h, 16, hipHostMallocMapped) != hipSuccess) return false;
+        }
+        if (hipHostGetDevicePointer(&d, h, 0) != hipSuccess) {
+            (void)hipHostFree(h);
+            return false;
+        }
+        std::memset(h, 0, 16);
+        h_bad_info = static_cast<int32_t*>(h);
+        d_bad_info = static_cast<int32_t*>(d);
+        return true;
     }
 
     bool ensure_bf16(size_t elems) {
@@ -384,6 +408,7 @@ int tkn_npu_submit_f32(
     void* ready_stream) {
     auto* ctx = static_cast<TknNpuCtx*>(ctx_v);
     if (!ctx || !ctx->gemm || !x_f32 || !b_ids || !c_ids || n_slices <= 0) return -1;
+    if (!ctx->gemm->Healthy()) return -6;
     const int kid = ctx->gemm->FindKernel(
         static_cast<uint32_t>(pad_M), static_cast<uint32_t>(K), static_cast<uint32_t>(N_slice));
     if (kid < 0) return -2;
@@ -408,6 +433,7 @@ int tkn_npu_submit_reuse_a(
     void* ready_stream) {
     auto* ctx = static_cast<TknNpuCtx*>(ctx_v);
     if (!ctx || !ctx->gemm || !b_ids || !c_ids || n_slices <= 0) return -1;
+    if (!ctx->gemm->Healthy()) return -6;
     const int kid = ctx->gemm->FindKernel(
         static_cast<uint32_t>(pad_M), static_cast<uint32_t>(K), static_cast<uint32_t>(N_slice));
     if (kid < 0) return -2;
@@ -430,16 +456,27 @@ int tkn_npu_decode_slices_f32(
     auto* ctx = static_cast<TknNpuCtx*>(ctx_v);
     if (!ctx || !ctx->gemm || !c_ids || !out_f32 || n_slices <= 0) return -1;
     if (!ctx->gemm->Healthy()) return -6;
+    int32_t* bad_d = ctx->ensure_bad_info() ? ctx->d_bad_info : nullptr;
+    if (bad_d) std::memset(ctx->h_bad_info, 0, 16);
     for (int sl = 0; sl < n_slices; ++sl) {
         const int col0 = sl * N_slice;
         const int valid_cols = std::min(N_slice, n_out - col0);
         if (valid_cols <= 0) break;
-        talus::npu::LaunchDecodeOutput(
+        talus::npu::LaunchDecodeOutputChecked(
             ctx->gemm->Staged(c_ids[sl]), out_f32,
             static_cast<uint32_t>(pad_M), static_cast<uint32_t>(T),
             static_cast<uint32_t>(N_slice), static_cast<size_t>(n_out),
             static_cast<uint32_t>(col0), accumulate != 0,
-            static_cast<uint32_t>(valid_cols), kTileN, S(stream));
+            static_cast<uint32_t>(valid_cols), kTileN, bad_d, S(stream));
+    }
+    if (bad_d) {
+        if (hipStreamSynchronize(S(stream)) != hipSuccess) return -8;
+        if (ctx->h_bad_info[0] != 0) {
+            std::fprintf(stderr,
+                         "talus-nemochonk-npu: corrupted NPU output (row=%d, col=%d, exp=%d) -> falling back to GPU\n",
+                         ctx->h_bad_info[1], ctx->h_bad_info[2], ctx->h_bad_info[3]);
+            return -7;
+        }
     }
     return 0;
 }
@@ -461,16 +498,27 @@ int tkn_npu_chain_relu2_submit(
     if (!ctx->ensure_bf16(static_cast<size_t>(n_elems))) return -4;
 
     // Decode all previous C slices into contiguous F32 [T, K]
+    int32_t* bad_d = ctx->ensure_bad_info() ? ctx->d_bad_info : nullptr;
+    if (bad_d) std::memset(ctx->h_bad_info, 0, 16);
     for (int sl = 0; sl < n_prev_slices; ++sl) {
         const int col0 = sl * N_slice;
         const int valid_cols = std::min(N_slice, K - col0);
         if (valid_cols <= 0) break;
-        talus::npu::LaunchDecodeOutput(
+        talus::npu::LaunchDecodeOutputChecked(
             ctx->gemm->Staged(prev_c_ids[sl]), ctx->d_f32_scratch,
             static_cast<uint32_t>(pad_M), static_cast<uint32_t>(T),
             static_cast<uint32_t>(N_slice), static_cast<size_t>(K),
             static_cast<uint32_t>(col0), false,
-            static_cast<uint32_t>(valid_cols), kTileN, S(ready_stream));
+            static_cast<uint32_t>(valid_cols), kTileN, bad_d, S(ready_stream));
+    }
+    if (bad_d) {
+        if (hipStreamSynchronize(S(ready_stream)) != hipSuccess) return -8;
+        if (ctx->h_bad_info[0] != 0) {
+            std::fprintf(stderr,
+                         "talus-nemochonk-npu: corrupted NPU chain output (row=%d, col=%d, exp=%d) -> falling back to GPU\n",
+                         ctx->h_bad_info[1], ctx->h_bad_info[2], ctx->h_bad_info[3]);
+            return -7;
+        }
     }
     // Fused relu_clamp_sqr + F32 -> BF16
     k_npu_relu2_f32_to_bf16<<<static_cast<unsigned>((n_elems + 255) / 256), 256, 0, S(ready_stream)>>>(

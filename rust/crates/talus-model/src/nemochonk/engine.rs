@@ -724,6 +724,7 @@ pub struct NemochonkEngine {
     topk_vals_d: DevBuf,
     topk_max_d: DevBuf,
     topk_sum_d: DevBuf,
+    nan_flag_d: DevBuf,
     logits_h: Vec<f32>,
 
     // Optional compact gathered MTP draft head (`--mtp-draft-vocab en:N`, e.g. 49152 rows = 160 MiB)
@@ -1102,6 +1103,7 @@ impl NemochonkEngine {
         let topk_vals_d = DevBuf::alloc(MAX_VERIFY_ROWS * 128 * 4)?;
         let topk_max_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
         let topk_sum_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
+        let nan_flag_d = DevBuf::alloc(8)?;
         // HIP graph capture cache (all B=1..=8 graphs use slot-independent TknSlotView[0..B])
         let pos_d = DevBuf::alloc(MAX_BATCH_SLOTS * 4)?;
         let slot_view_d = DevBuf::alloc(MAX_BATCH_SLOTS * std::mem::size_of::<TknSlotView>())?;
@@ -1264,6 +1266,7 @@ impl NemochonkEngine {
             topk_vals_d,
             topk_max_d,
             topk_sum_d,
+            nan_flag_d,
             logits_h: vec![0.0f32; MAX_VERIFY_ROWS * hp.n_vocab],
             draft_output_d,
             draft_to_target,
@@ -1957,7 +1960,64 @@ impl NemochonkEngine {
     }
 
     pub fn reset_session(&mut self, session: usize) -> Result<()> {
+        if session < self.sessions.len() && self.sessions[session].lazy {
+            let sess = &mut self.sessions[session];
+            sess.pos = 0;
+            sess.mtp_kv_start = 0;
+            sess.live_tokens.clear();
+            sess.live_img_keys.clear();
+            sess.snapshots.clear();
+            return Ok(());
+        }
         self.ensure_session(session)?;
+        if self.opts.kv_grow {
+            let cap_rows = self.sessions[session].cap_rows;
+            let init_rows = INITIAL_KV_ROWS.min(self.sessions[session].cap_limit);
+            if cap_rows > init_rows {
+                self.invalidate_session_graphs(session);
+                let head_dim = self.weights.hp.head_dim;
+                let k_rb = kv_row_bytes(self.opts.kv_format, false, head_dim);
+                let v_rb = kv_row_bytes(self.opts.kv_format, true, head_dim);
+                let idx_dim = self.weights.hp.idx_dim;
+                let mut new_mqa = Vec::with_capacity(self.n_mqa);
+                for old in &self.sessions[session].mqa {
+                    new_mqa.push(Self::grow_mqa_layer(
+                        old,
+                        0,
+                        init_rows,
+                        k_rb,
+                        v_rb,
+                        idx_dim,
+                        self.stream,
+                    )?);
+                }
+                let new_mtp_kv = if let Some(ref old_mtp) = self.sessions[session].mtp_kv {
+                    Some(Self::grow_mqa_layer(
+                        old_mtp,
+                        0,
+                        init_rows,
+                        k_rb,
+                        v_rb,
+                        idx_dim,
+                        self.stream,
+                    )?)
+                } else {
+                    None
+                };
+                ckh(
+                    unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                    "kv shrink sync",
+                )?;
+                self.sessions[session].mqa = new_mqa;
+                self.sessions[session].mtp_kv = new_mtp_kv;
+                self.sessions[session].cap_rows = init_rows;
+                self.mem_dirty = true;
+                eprintln!(
+                    "talus-nemochonk: session {session} KV shrank {cap_rows} -> {init_rows} rows (total kv {:.1} MiB)",
+                    self.kv_bytes() as f64 / (1024.0 * 1024.0),
+                );
+            }
+        }
         let sess = &mut self.sessions[session];
         for st in &sess.gdp {
             ckh(
@@ -3337,6 +3397,9 @@ impl NemochonkEngine {
             n_embd,
             t,
         )?;
+        if let Some(il) = npu_layer_idx {
+            self.check_finite(out_ptr, t * n_embd, 1000 + (il as i32) * 10 + 7)?;
+        }
         if npu_shexp_active {
             if let Some((npu, pad_m, _up_b, _dn_b, _sh_f32)) = npu_shexp {
                 let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
@@ -3350,8 +3413,8 @@ impl NemochonkEngine {
                             t as c_int,
                             1024,
                             n_embd as c_int,
-                            out_ptr,
-                            1, // accumulate directly into out_ptr (skips tkn_add!)
+                            self.shexp_out.as_mut_f32(),
+                            0, // decode to shexp_out first so bad NPU output falls back cleanly
                             s,
                         )
                     }
@@ -3359,7 +3422,24 @@ impl NemochonkEngine {
                     -1
                 };
                 if rc_d == 0 {
-                    return Ok(());
+                    if let Some(il) = npu_layer_idx {
+                        self.check_finite(
+                            self.shexp_out.as_f32(),
+                            t * n_embd,
+                            1000 + (il as i32) * 10 + 4,
+                        )?;
+                    }
+                    return ck(
+                        unsafe {
+                            (self.tkn.add)(
+                                out_ptr,
+                                self.shexp_out.as_f32(),
+                                (t * n_embd) as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_add moe+npu_shexp",
+                    );
                 }
             }
         }
@@ -5199,6 +5279,10 @@ impl NemochonkEngine {
         let sess_idx = self.active_session;
         let pos0 = self.sessions[sess_idx].pos;
         self.ensure_kv_capacity(sess_idx, pos0 + t)?;
+        ckh(
+            unsafe { hip_sys::hipMemsetAsync(self.nan_flag_d.as_mut_ptr(), 0, 8, self.stream) },
+            "hipMemsetAsync nan_flag",
+        )?;
 
         let hp = &self.weights.hp;
         if self.use_graphs
@@ -5269,6 +5353,7 @@ impl NemochonkEngine {
             },
             "tkn_hc_repeat",
         )?;
+        self.check_finite(self.cur.as_f32(), t * n_embd, 1)?;
 
         for il in 0..hp.n_layer {
             let l = &self.weights.layers[il];
@@ -5446,8 +5531,8 @@ impl NemochonkEngine {
                         r * h,
                         t,
                     )?;
+                    let mut ok_wv = false;
                     if npu_wv_active {
-                        let mut ok_wv = false;
                         if let Some((npu, pad_m, _bids)) = npu_wv {
                             let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
                             let rc_d = if rc_w == 0 {
@@ -5469,6 +5554,13 @@ impl NemochonkEngine {
                                 -1
                             };
                             ok_wv = rc_d == 0;
+                            if ok_wv {
+                                self.check_finite(
+                                    self.v_raw.as_f32(),
+                                    t * c_v,
+                                    1000 + (il as i32) * 10 + 1,
+                                )?;
+                            }
                         }
                         if !ok_wv {
                             self.linear_q8(
@@ -5487,7 +5579,7 @@ impl NemochonkEngine {
                     // Reuses already-encoded a_3072 when wv ran on NPU (zero activation re-encode!).
                     let mut npu_wg_active = false;
                     if let Some((npu, pad_m, bids)) = npu_wg {
-                        let rc = if npu_wv_active {
+                        let rc = if ok_wv {
                             unsafe {
                                 (self.tkn.npu_submit_reuse_a)(
                                     npu.ctx,
@@ -5603,6 +5695,13 @@ impl NemochonkEngine {
                                 -1
                             };
                             ok_wg = rc_d == 0;
+                            if ok_wg {
+                                self.check_finite(
+                                    self.gate_raw.as_f32(),
+                                    t * hp.ssm_d_inner,
+                                    1000 + (il as i32) * 10 + 2,
+                                )?;
+                            }
                         }
                         if !ok_wg {
                             self.linear_q8(
@@ -5780,6 +5879,13 @@ impl NemochonkEngine {
                                     -1
                                 };
                                 ok_q = rc_d == 0;
+                                if ok_q {
+                                    self.check_finite(
+                                        self.mqa_q.as_f32(),
+                                        t * q_dim,
+                                        1000 + (il as i32) * 10 + 3,
+                                    )?;
+                                }
                             }
                             if !ok_q {
                                 self.linear_q8(
@@ -5910,6 +6016,13 @@ impl NemochonkEngine {
                                     -1
                                 };
                                 ok_q = rc_d == 0;
+                                if ok_q {
+                                    self.check_finite(
+                                        self.mqa_q.as_f32(),
+                                        t * q_dim,
+                                        1000 + (il as i32) * 10 + 3,
+                                    )?;
+                                }
                             }
                             if !ok_q {
                                 self.linear_q8(
@@ -5969,7 +6082,13 @@ impl NemochonkEngine {
                 }
             }
 
+            self.check_finite(self.upd.as_f32(), t * n_embd, 1000 + (il as i32) * 10 + 5)?;
             self.finish_attn_and_run_ffn(il, t)?;
+            self.check_finite(
+                self.streams.as_f32(),
+                t * hc * n_embd,
+                1000 + (il as i32) * 10 + 6,
+            )?;
         }
 
         let sess = &mut self.sessions[sess_idx];
@@ -6138,6 +6257,9 @@ impl NemochonkEngine {
                 hp.n_vocab,
                 1,
             )?;
+        }
+        if compute_logits {
+            self.check_finite(self.logits_d.as_f32(), hp.n_vocab, 9001)?;
         }
 
         Ok(())
@@ -8117,6 +8239,60 @@ impl NemochonkEngine {
         self.prefill_one_chunk_ex(session, tokens, compute_logits, false)
     }
 
+    fn check_finite(&self, ptr: *const f32, n: usize, tag: i32) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        ck(
+            unsafe {
+                (self.tkn.check_finite_f32)(
+                    ptr,
+                    n as c_int,
+                    self.nan_flag_d.as_mut_i32(),
+                    tag as c_int,
+                    self.stream as *mut c_void,
+                )
+            },
+            "tkn_check_finite_f32",
+        )
+    }
+
+    fn describe_nan_tag(&self, tag: i32) -> String {
+        if tag == 1 {
+            return "embed".to_string();
+        }
+        if tag == 9000 {
+            return "hc_read_norm".to_string();
+        }
+        if tag == 9001 {
+            return "logits".to_string();
+        }
+        if tag >= 1000 {
+            let il = ((tag - 1000) / 10) as usize;
+            let op = (tag - 1000) % 10;
+            let kind = if il < self.weights.layers.len() {
+                match self.weights.layers[il].mixer {
+                    MixerWeights::Gdp { .. } => "gdp",
+                    MixerWeights::Mqa { .. } => "mqa",
+                }
+            } else {
+                "?"
+            };
+            let op_name = match op {
+                1 => "npu_wv",
+                2 => "npu_wg",
+                3 => "npu_mqa_q",
+                4 => "npu_shexp",
+                5 => "mixer",
+                6 => "ffn",
+                7 => "moe_routed",
+                _ => "?",
+            };
+            return format!("L{il}({kind}).{op_name}");
+        }
+        format!("tag_{tag}")
+    }
+
     /// Like `prefill_one_chunk`, with explicit `skip_mtp` for `--mtp-window` early-chunk skipping.
     pub fn prefill_one_chunk_ex(
         &mut self,
@@ -8130,7 +8306,8 @@ impl NemochonkEngine {
         }
         let prev_active = self.active_session;
         self.active_session = session;
-        let prev_bucket = self.sessions[session].pos / SNAP_LADDER_TOKENS;
+        let pos0 = self.sessions[session].pos;
+        let prev_bucket = pos0 / SNAP_LADDER_TOKENS;
         let res = self
             .forward_chunk_ex(tokens, compute_logits, skip_mtp)
             .and_then(|()| {
@@ -8138,6 +8315,32 @@ impl NemochonkEngine {
                     unsafe { hip_sys::hipStreamSynchronize(self.stream) },
                     "hipStreamSynchronize prefill_one_chunk",
                 )
+            })
+            .and_then(|()| {
+                let mut nan_out = [0i32; 2];
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpy(
+                            nan_out.as_mut_ptr() as *mut c_void,
+                            self.nan_flag_d.as_ptr(),
+                            8,
+                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                        )
+                    },
+                    "hipMemcpy nan_flag",
+                )?;
+                if nan_out[0] != 0 {
+                    let stage = self.describe_nan_tag(nan_out[0]);
+                    return Err(CoreError::KernelError {
+                        code: -99,
+                        message: format!(
+                            "nonfinite prefill chunk pos0={pos0} t={} stage={stage} elem={}",
+                            tokens.len(),
+                            nan_out[1]
+                        ),
+                    });
+                }
+                Ok(())
             });
         if res.is_ok() && !compute_logits {
             let cur_bucket = self.sessions[session].pos / SNAP_LADDER_TOKENS;
@@ -8395,7 +8598,7 @@ impl NemochonkEngine {
             if !maxes[0].is_finite() || !sums[0].is_finite() || sums[0] <= 0.0 {
                 return Err(CoreError::KernelError {
                     code: -99,
-                    message: "nonfinite logits".to_string(),
+                    message: format!("nonfinite logits (max={}, sum={})", maxes[0], sums[0]),
                 });
             }
             let mut c_ids = Vec::with_capacity(128);

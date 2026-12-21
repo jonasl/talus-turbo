@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 13
+#define TKN_ABI_VERSION 14
 
 #define TKN_MAX_GDP_LAYERS 64
 #define TKN_MAX_MQA_LAYERS 16
@@ -516,6 +516,10 @@ int tkn_npu_chain_relu2_submit(
     int T, int pad_M, int K, int N_slice,
     int32_t a_id, const int32_t* b_ids, const int32_t* c_ids, int n_slices,
     void* ready_stream);
+
+/* Check F32 array [0..n) for nonfinite values (NaN/Inf).
+ * On first nonfinite element, atomically sets out_tag_elem[0] = tag (if 0) and out_tag_elem[1] = i. */
+int tkn_check_finite_f32(const float* x, int n, int32_t* out_tag_elem, int tag, void* stream);
 
 #ifdef __cplusplus
 }

@@ -1022,7 +1022,13 @@ pub(crate) fn pick_slot_index_with_imgs(
         busy.iter().filter(|x| **x / stride == g).count()
     };
     free.iter()
-        .min_by_key(|(b, held, _, used)| (busy_in(*b), usize::from(!held.is_empty()), *used))
+        .min_by_key(|(b, held, _, used)| {
+            (
+                busy_in(*b),
+                usize::from(!held.is_empty()),
+                if held.is_empty() { *b as u64 } else { *used },
+            )
+        })
         .map(|(b, _, _, _)| *b)
 }
 
@@ -1607,6 +1613,10 @@ mod tests {
         assert_eq!(pick_slot_index(&free, &[], 3, 1, 0, &[7, 7]), Some(2));
         let free = vec![(0usize, h5.as_slice(), 9u64), (1, h9.as_slice(), 3)];
         assert_eq!(pick_slot_index(&free, &[], 2, 1, 0, &[7, 7]), Some(1));
+        // Among empty slots, prefer the lowest slot index (e.g. slot 0 after reset/nonfinite)
+        // instead of waking up an untouched lazy slot.
+        let free = vec![(0usize, empty.as_slice(), 5u64), (1, empty.as_slice(), 0)];
+        assert_eq!(pick_slot_index(&free, &[], 2, 1, 0, &[7, 7]), Some(0));
         assert_eq!(pick_slot_index(&[], &[], 2, 1, 0, &[7, 7]), None);
         // A longer held sequence (previous turn + reply) sharing a >=16-token prefix reuses the
         // same slot so in-slot checkpoints and captured batch HIP graphs stay hot.

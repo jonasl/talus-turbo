@@ -1866,7 +1866,25 @@ fn serve_batched(
 
                         match step_res {
                             Err(e) => {
-                                emit!(out, "BPERR {pick_s} prefill failed: {e}");
+                                if e.contains("nonfinite") {
+                                    let prompt_ms = if pf.pf_ms > 0.0 {
+                                        pf.pf_ms
+                                    } else {
+                                        pf.t_pp.elapsed().as_secs_f64() * 1000.0
+                                    };
+                                    eprintln!(
+                                        "talus-nemochonk: slot {pick_s} {e}; flushing poisoned state"
+                                    );
+                                    let _ = eng.reset_session(pick_s);
+                                    emit!(
+                                        out,
+                                        "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 nonfinite {}",
+                                        pf.reuse
+                                    );
+                                    emit!(out, "BPADMIT {pick_s} 0");
+                                } else {
+                                    emit!(out, "BPERR {pick_s} prefill failed: {e}");
+                                }
                             }
                             Ok(false) => {
                                 prefills[pick_s] = Some(pf);
@@ -1907,7 +1925,7 @@ fn serve_batched(
                                         let msg = e.to_string();
                                         if msg.contains("nonfinite") {
                                             eprintln!(
-                                                "talus-nemochonk: slot {pick_s} nonfinite logits after prefill; flushing poisoned state"
+                                                "talus-nemochonk: slot {pick_s} {msg} after prefill; flushing poisoned state"
                                             );
                                             let _ = eng.reset_session(pick_s);
                                             emit!(

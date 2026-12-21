@@ -10,7 +10,7 @@ use std::ptr;
 pub use hip_sys::{hipError_t, hipStream_t, hipSuccess};
 use talus_core_api::{CoreError, Result};
 
-pub const TKN_ABI_VERSION: c_int = 13;
+pub const TKN_ABI_VERSION: c_int = 14;
 pub const TKN_MAX_GDP_LAYERS: usize = 64;
 pub const TKN_MAX_MQA_LAYERS: usize = 16;
 
@@ -206,6 +206,7 @@ pub struct Tkn {
         *mut f32,
         S,
     ) -> c_int,
+    pub check_finite_f32: unsafe extern "C" fn(*const f32, c_int, *mut i32, c_int, S) -> c_int,
     pub quantize_q8_1: unsafe extern "C" fn(*const f32, *mut c_void, c_int, c_int, S) -> c_int,
     pub hc_read_norm_q8: unsafe extern "C" fn(
         *const f32,
@@ -1003,6 +1004,7 @@ impl Tkn {
                 argmax_rows: load_sym(h, "tkn_argmax_rows")?,
                 argmax_prob_rows: load_sym(h, "tkn_argmax_prob_rows")?,
                 topk_logits_rows: load_sym(h, "tkn_topk_logits_rows")?,
+                check_finite_f32: load_sym(h, "tkn_check_finite_f32")?,
                 quantize_q8_1: load_sym(h, "tkn_quantize_q8_1")?,
                 hc_read_norm_q8: load_sym(h, "tkn_hc_read_norm_q8")?,
                 hc_write_read_norm_q8: load_sym(h, "tkn_hc_write_read_norm_q8")?,

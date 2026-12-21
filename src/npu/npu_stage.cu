@@ -522,7 +522,8 @@ __global__ void NpuDecodeOutputKernel(const std::uint8_t* __restrict__ in, float
                                       std::uint32_t tokens, std::uint32_t valid_tokens, std::uint32_t cols,
                                       std::size_t out_pitch, std::uint32_t col0,
                                       bool accumulate, std::uint32_t valid_cols,
-                                      std::uint32_t tile_rows_c, std::uint32_t tile_n) {
+                                      std::uint32_t tile_rows_c, std::uint32_t tile_n,
+                                      std::int32_t* __restrict__ bad_info) {
     const std::size_t g = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
     if (g >= std::size_t{tokens} * cols / 8) return;
     const std::uint32_t groups_per_tile = tile_rows_c * tile_n / 8;
@@ -543,7 +544,15 @@ __global__ void NpuDecodeOutputKernel(const std::uint8_t* __restrict__ in, float
     if (row >= valid_tokens || (valid_cols != 0 && col >= valid_cols)) return;
 
     const std::uint8_t* p = in + g * 9;
-    const float mult = ldexpf(1.0f, static_cast<int>(p[0]) - 127) / 64.0f;
+    if (bad_info != nullptr && p[0] >= 240u) {
+        if (atomicCAS(&bad_info[0], 0, 1) == 0) {
+            bad_info[1] = static_cast<std::int32_t>(row);
+            bad_info[2] = static_cast<std::int32_t>(col0 + col);
+            bad_info[3] = static_cast<std::int32_t>(p[0]);
+        }
+        return;
+    }
+    const float mult = ldexpf(1.0f, static_cast<int>(p[0]) - 133);
     float* dst = out + row * out_pitch + col0 + col;
     if (((out_pitch | col0) & 3) != 0) {
 #pragma unroll
@@ -598,8 +607,8 @@ __global__ void NpuSwigluKernel(const std::uint8_t* __restrict__ gate_in,
 
     const std::uint8_t* pg = gate_in + g * 9;
     const std::uint8_t* pu = up_in + g * 9;
-    const float mg = ldexpf(1.0f, static_cast<int>(pg[0]) - 127) / 64.0f;
-    const float mu = ldexpf(1.0f, static_cast<int>(pu[0]) - 127) / 64.0f;
+    const float mg = ldexpf(1.0f, static_cast<int>(pg[0]) - 133);
+    const float mu = ldexpf(1.0f, static_cast<int>(pu[0]) - 133);
     __half2 packed[4];
 #pragma unroll
     for (int i = 0; i < 8; i += 2) {
@@ -625,8 +634,8 @@ __global__ void NpuSwigluPackedKernel(const std::uint8_t* __restrict__ packed_in
     const std::size_t gu = CGroupIndex(row, col + valid_cols, cols, tile_rows_c, tile_n);
     const std::uint8_t* pg = packed_in + gg * 9;
     const std::uint8_t* pu = packed_in + gu * 9;
-    const float mg = ldexpf(1.0f, static_cast<int>(pg[0]) - 127) / 64.0f;
-    const float mu = ldexpf(1.0f, static_cast<int>(pu[0]) - 127) / 64.0f;
+    const float mg = ldexpf(1.0f, static_cast<int>(pg[0]) - 133);
+    const float mu = ldexpf(1.0f, static_cast<int>(pu[0]) - 133);
     __half2 packed[4];
 #pragma unroll
     for (int i = 0; i < 8; i += 2) {
@@ -769,10 +778,10 @@ void LaunchEncodeWeightsBF16Pair(const std::uint16_t* wa_bf16, const std::uint16
         cols, valid_cols, k_slice, k_offset, k_valid, k_total, tile_n);
 }
 
-void LaunchDecodeOutput(const void* src, float* out, std::uint32_t tokens,
-                        std::uint32_t valid_tokens, std::uint32_t cols, std::size_t out_pitch,
-                        std::uint32_t col0, bool accumulate, std::uint32_t valid_cols,
-                        std::uint32_t tile_n, hipStream_t stream) {
+void LaunchDecodeOutputChecked(const void* src, float* out, std::uint32_t tokens,
+                               std::uint32_t valid_tokens, std::uint32_t cols, std::size_t out_pitch,
+                               std::uint32_t col0, bool accumulate, std::uint32_t valid_cols,
+                               std::uint32_t tile_n, std::int32_t* bad_info, hipStream_t stream) {
     const std::uint32_t tile_rows_c = std::min<std::uint32_t>(tokens, kNpuTileRowsC);
     const std::uint32_t vt = valid_tokens == 0 ? tokens : std::min(valid_tokens, tokens);
     const std::uint32_t grid_tokens = std::min(tokens, ((vt + tile_rows_c - 1) / tile_rows_c) * tile_rows_c);
@@ -781,7 +790,15 @@ void LaunchDecodeOutput(const void* src, float* out, std::uint32_t tokens,
     hipLaunchKernelGGL(
         NpuDecodeOutputKernel, dim3(blocks), dim3(kThreads), 0, stream,
         static_cast<const std::uint8_t*>(src), out, grid_tokens, vt, cols,
-        out_pitch, col0, accumulate, valid_cols, tile_rows_c, tile_n);
+        out_pitch, col0, accumulate, valid_cols, tile_rows_c, tile_n, bad_info);
+}
+
+void LaunchDecodeOutput(const void* src, float* out, std::uint32_t tokens,
+                        std::uint32_t valid_tokens, std::uint32_t cols, std::size_t out_pitch,
+                        std::uint32_t col0, bool accumulate, std::uint32_t valid_cols,
+                        std::uint32_t tile_n, hipStream_t stream) {
+    LaunchDecodeOutputChecked(src, out, tokens, valid_tokens, cols, out_pitch, col0,
+                              accumulate, valid_cols, tile_n, nullptr, stream);
 }
 
 void LaunchSwiglu(const void* gate_c, const void* up_c, std::uint16_t* out_f16,

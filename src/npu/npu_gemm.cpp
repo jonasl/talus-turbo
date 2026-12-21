@@ -1284,8 +1284,11 @@ hipStream_t NpuGemm::StageStream() const noexcept { return impl_->stage_stream; 
 int NpuGemm::NewBuffer(std::size_t bytes, std::string* error) {
     Impl& i = *impl_;
     void* host = nullptr;
-    const unsigned flags = hipHostMallocMapped | (i.config.isolate ? hipHostMallocNonCoherent : 0u);
-    const hipError_t herr = hipHostMalloc(&host, bytes, flags);
+    const unsigned flags = hipHostMallocMapped | (i.config.isolate ? hipHostMallocNonCoherent : hipHostMallocCoherent);
+    hipError_t herr = hipHostMalloc(&host, bytes, flags);
+    if (herr != hipSuccess && !i.config.isolate) {
+        herr = hipHostMalloc(&host, bytes, hipHostMallocMapped);
+    }
     if (herr != hipSuccess) {
         if (error) {
             *error = std::string("hipHostMalloc(") + std::to_string(bytes) + ") failed: " + hipGetErrorString(herr);

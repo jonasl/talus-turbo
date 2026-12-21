@@ -2043,6 +2043,21 @@ __global__ void __launch_bounds__(256) k_topk_split_p2(
     }
 }
 
+__global__ void __launch_bounds__(256) k_check_finite_f32(
+    const float* __restrict__ x, int n, int32_t* __restrict__ out, int32_t tag) {
+    if (out[0] != 0) return;
+    const int idx0 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int stride = static_cast<int>(gridDim.x) * blockDim.x;
+    for (int i = idx0; i < n; i += stride) {
+        if (!isfinite(x[i])) {
+            if (atomicCAS(&out[0], 0, tag) == 0) {
+                out[1] = i;
+            }
+            return;
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -2534,6 +2549,13 @@ int tkn_moe_combine_norm_q8(const float* expert_out, const float* weights, const
     const size_t smem = static_cast<size_t>(dim) * sizeof(float);
     k_moe_combine_norm_q8<<<T, 256, smem, S(stream)>>>(
         expert_out, weights, norm_w, out_f32, static_cast<block_q8_1*>(out_q8), k, dim, eps);
+    return last();
+}
+
+int tkn_check_finite_f32(const float* x, int n, int32_t* out_tag_elem, int tag, void* stream) {
+    if (n <= 0 || !x || !out_tag_elem) return 0;
+    const int blocks = min((n + 255) / 256, 64);
+    k_check_finite_f32<<<blocks, 256, 0, S(stream)>>>(x, n, out_tag_elem, tag);
     return last();
 }
 
