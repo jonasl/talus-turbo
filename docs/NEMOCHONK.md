@@ -31,7 +31,7 @@ experts, an external 1-layer MoE Multi-Token Prediction (MTP) drafter, and a
 The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
 
 - **Shared kernel library**: Built standalone as
-  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v16, declared in
+  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v17, declared in
   `include/talus_nemochonk_kernels.h`) via
   `BUILD=build-nemochonk STRATA_GEOMETRY=nemochonk BUILD_Q4LITE=0 ./build.sh`
   and dynamically loaded (`dlopen`/`dlsym`) by `talus-model::nemochonk::ffi`.
@@ -138,6 +138,17 @@ disk:
   `0x4B400000` float-bias conversion) directly over native `Q8_0`,
   `Q8_0_PACKED`, `Q4_0`, `Q5_0`, and `Q6_0` weights against `Q8_1` activations
   with zero extra VRAM and bit-exact parity against the `sudot4` reference.
+- **Opt-in Hadamard-rotated W4A4 (`iu4` WMMA) dense trunk prefill
+  (`--prefill-i4` / `TALUS_NEMOCHONK_PF_I4=1`)**: Default off, independent of
+  `--trunk-quant` (override with `--no-prefill-i4`; takes precedence over
+  `--prefill-i8` when both are set). Applies a deterministic 256-point
+  Sylvester Walsh-Hadamard transform on the fly to dense trunk weights
+  (`256`-col groups) and `Q8_1` activations (`64`-col scale groups) into a
+  reusable ~20 MiB scratch buffer and dispatches `k_w4_gemm` (`128x128` Wave32
+  `v_wmma_i32_16x16x16_iu4_w32`) for `T >= 64` (`n_out >= 128`,
+  `n_in % 256 == 0`) across all dense trunk projections (including the 32 GDP
+  mixers). Trades accuracy (quantizing weights and activations to symmetric
+  INT4) for higher prefill matrix-core throughput; decode/verify never use it.
 - **Wave32 BF16 WMMA grouped `MXFP4` routed MoE (`T >= 32`, default `--prefill 2048`)**:
   `256` rows/CTA (`32` rows/wave across 8 waves), pure-VALU bit-exact e2m1
   nibble decode (`0xC8643210u`, zero LDS LUT bank conflicts), split `lo`/`hi`
@@ -330,10 +341,12 @@ Configure `talus-server` with `nemochonk` args (`--serve`, `--model`,
 "nemochonk", "mmproj": "..."}`), setting `TALUS_KERNELS_LIB` to
 `build-nemochonk/libtalus_kernels_nemochonk.so` and `TALUS_NPU_DIR` to
 `tools/npu`. Add `--prefill-i8` (or `TALUS_NEMOCHONK_PF_I8=1`) for
-zero-extra-VRAM W8A8 (`iu8` WMMA) dense trunk prefill and `--mxfp4-i8` (or
+zero-extra-VRAM W8A8 (`iu8` WMMA) dense trunk prefill, `--prefill-i4` (or
+`TALUS_NEMOCHONK_PF_I4=1`) for opt-in Hadamard-rotated W4A4 (`iu4` WMMA) dense
+trunk prefill (trades accuracy for speed), and `--mxfp4-i8` (or
 `TALUS_NEMOCHONK_MXFP4_I8=1`) for exact `iu8` WMMA grouped `MXFP4` routed MoE
-prefill; both flags are independent of `--trunk-quant` and have
-`--no-prefill-i8` / `--no-mxfp4-i8` overrides.
+prefill; all three flags are independent of `--trunk-quant` and have
+`--no-prefill-i8` / `--no-prefill-i4` / `--no-mxfp4-i8` overrides.
 
 ## 5. Potential Future Work: Prefill Quantization (W8A8 vs. Selective W4A4)
 
@@ -348,14 +361,14 @@ in the 40-layer trunk, and `--npu` already overlaps the 28 shared experts):
   Enabling `--prefill-i8` (`TALUS_NEMOCHONK_PF_I8=1`) moves these projections
   onto `v_wmma_i32_16x16x16_iu8_w32` directly from existing weight blocks with
   zero extra VRAM and no offline calibration.
-- **Selective W4A4 (`v_wmma_i32_16x16x16_iu4_w32`) prefill (deferred)**:
-  Running both weights and activations in Hadamard-rotated 4-bit integer format
-  (analogous to Qwen3.8-27B's `.w4i` / `tp_w4i.cu` prompt path) offers a higher
-  theoretical matrix-core rate on `gfx1151` as a prefill-only opt-in tier, at
-  the cost of measurable KL/accuracy degradation. Because NemoChonk has only 4
-  dense FFNs, achieving a large end-to-end prefill speedup with W4A4 requires
-  extending it into the 32 GDP mixers (or pairing it with SmoothQuant/GPTQ
-  calibration and per-layer KL sweeps to avoid quality regressions). Requantizing
-  routed `MXFP4` experts onto a uniform INT4 grid for `iu4` is lower priority
-  because `MXFP4` is already 4-bit on disk and partially LPDDR5X bandwidth-bound
-  at `--prefill 2048`.
+- **Calibrated / selective W4A4 (`v_wmma_i32_16x16x16_iu4_w32`) prefill**:
+  `--prefill-i4` (`TALUS_NEMOCHONK_PF_I4=1`) provides an on-the-fly
+  Hadamard-rotated RTN W4A4 path across all dense trunk projections (including
+  the 32 GDP mixers) for profiling speed vs. accuracy. Potential future work
+  includes per-layer selective gating (e.g., keeping early/sensitive GDP layers
+  on `iu8` while running later layers on `iu4`) and offline SmoothQuant/GPTQ
+  calibration (analogous to Qwen3.8-27B's `.w4i` sidecar recipe) if KL sweeps
+  show RTN W4A4 degrades quality too much on sensitive layers. Requantizing
+  routed `MXFP4` experts onto a uniform INT4 grid for `iu4` remains lower
+  priority because `MXFP4` is already 4-bit on disk and partially LPDDR5X
+  bandwidth-bound at `--prefill 2048`.

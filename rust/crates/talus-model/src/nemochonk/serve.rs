@@ -59,6 +59,7 @@ struct NemochonkCli {
     mtp_window: usize,
     trunk_quant: TrunkQuant,
     prefill_i8: bool,
+    prefill_i4: bool,
     mxfp4_i8: bool,
     npu_dir: Option<PathBuf>,
     no_warmup: bool,
@@ -91,6 +92,9 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut mtp_window: usize = 2048;
     let mut trunk_quant = TrunkQuant::Off;
     let mut prefill_i8 = std::env::var("TALUS_NEMOCHONK_PF_I8")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+    let mut prefill_i4 = std::env::var("TALUS_NEMOCHONK_PF_I4")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
     let mut mxfp4_i8 = std::env::var("TALUS_NEMOCHONK_MXFP4_I8")
@@ -252,6 +256,12 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
             "--no-prefill-i8" => {
                 prefill_i8 = false;
             }
+            "--prefill-i4" => {
+                prefill_i4 = true;
+            }
+            "--no-prefill-i4" => {
+                prefill_i4 = false;
+            }
             "--mxfp4-i8" => {
                 mxfp4_i8 = true;
             }
@@ -369,6 +379,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         mtp_window,
         trunk_quant,
         prefill_i8,
+        prefill_i4,
         mxfp4_i8,
         npu_dir,
         no_warmup,
@@ -3659,6 +3670,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
         mtp_window: cfg.mtp_window,
         trunk_quant: cfg.trunk_quant,
         prefill_i8: cfg.prefill_i8,
+        prefill_i4: cfg.prefill_i4,
         mxfp4_i8: cfg.mxfp4_i8,
         npu_dir: cfg.npu_dir.clone(),
         kernels_lib: None,

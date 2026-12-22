@@ -76,6 +76,8 @@ pub struct NemochonkOptions {
     pub trunk_quant: TrunkQuant,
     /// Opt-in zero-extra-VRAM W8A8 (`iu8` WMMA) dense trunk prefill (`--prefill-i8` or `TALUS_NEMOCHONK_PF_I8=1`).
     pub prefill_i8: bool,
+    /// Opt-in Hadamard-rotated W4A4 (`iu4` WMMA) dense trunk prefill (`--prefill-i4` or `TALUS_NEMOCHONK_PF_I4=1`).
+    pub prefill_i4: bool,
     /// Opt-in exact `iu8` WMMA grouped `MXFP4` routed MoE prefill (`--mxfp4-i8` or `TALUS_NEMOCHONK_MXFP4_I8=1`).
     pub mxfp4_i8: bool,
     /// Optional XDNA2 NPU artifact directory (`--npu [DIR]` or `TALUS_NPU_DIR`) for hybrid GPU+NPU prefill.
@@ -100,6 +102,7 @@ impl Default for NemochonkOptions {
             mtp_window: 2048,
             trunk_quant: TrunkQuant::Off,
             prefill_i8: false,
+            prefill_i4: false,
             mxfp4_i8: false,
             npu_dir: None,
             kernels_lib: None,
@@ -889,9 +892,14 @@ impl NemochonkEngine {
         )?;
         unsafe {
             (tkn.set_prefill_i8)(i32::from(opt.prefill_i8));
+            (tkn.set_prefill_i4)(i32::from(opt.prefill_i4));
             (tkn.set_mxfp4_i8)(i32::from(opt.mxfp4_i8));
         }
-        if opt.prefill_i8 {
+        if opt.prefill_i4 {
+            eprintln!(
+                "talus-nemochonk: prefill_i4=1 (opt-in Hadamard-rotated W4A4 iu4 WMMA dense prefill)"
+            );
+        } else if opt.prefill_i8 {
             eprintln!(
                 "talus-nemochonk: prefill_i8=1 (zero-extra-VRAM W8A8 iu8 WMMA dense prefill)"
             );
@@ -3530,24 +3538,25 @@ impl NemochonkEngine {
         )?;
         // Prefill fast path (t >= 64): dequantize routed_in_q8 once into cur_bf16 so latent_down
         // (and up_shexp when shared_in_q8 == routed_in_q8) skip redundant Q8_1 -> BF16 conversion.
-        // Skipped when prefill_i8 is enabled so dense projections run directly on W8A8 iu8 WMMA.
-        let routed_bf16 = if t >= 64 && !overlap_sh && !self.opts.prefill_i8 {
-            ck(
-                unsafe {
-                    (self.tkn.dequant_q8_1_to_bf16)(
-                        routed_in_q8,
-                        self.cur_bf16.as_mut_ptr(),
-                        t as c_int,
-                        n_embd as c_int,
-                        s,
-                    )
-                },
-                "tkn_dequant_q8_1_to_bf16 moe",
-            )?;
-            Some(self.cur_bf16.as_ptr())
-        } else {
-            None
-        };
+        // Skipped when prefill_i8 or prefill_i4 is enabled so dense projections run on iu8/iu4 WMMA.
+        let routed_bf16 =
+            if t >= 64 && !overlap_sh && !self.opts.prefill_i8 && !self.opts.prefill_i4 {
+                ck(
+                    unsafe {
+                        (self.tkn.dequant_q8_1_to_bf16)(
+                            routed_in_q8,
+                            self.cur_bf16.as_mut_ptr(),
+                            t as c_int,
+                            n_embd as c_int,
+                            s,
+                        )
+                    },
+                    "tkn_dequant_q8_1_to_bf16 moe",
+                )?;
+                Some(self.cur_bf16.as_ptr())
+            } else {
+                None
+            };
         let shared_bf16 = if shared_in_q8 == routed_in_q8 {
             routed_bf16
         } else {
@@ -5698,8 +5707,8 @@ impl NemochonkEngine {
 
             // Prefill fast path (t >= 64): dequantize cur_q8 -> cur_bf16 once per layer so sibling
             // projections (wq/wk/wv/wg or mqa wq/wk/wv/idx_k) share one BF16 activation buffer!
-            // Skipped when prefill_i8 is enabled so dense projections run directly on W8A8 iu8 WMMA.
-            let cur_bf16 = if t >= 64 && !self.opts.prefill_i8 {
+            // Skipped when prefill_i8 or prefill_i4 is enabled so dense projections run on iu8/iu4 WMMA.
+            let cur_bf16 = if t >= 64 && !self.opts.prefill_i8 && !self.opts.prefill_i4 {
                 ck(
                     unsafe {
                         (self.tkn.dequant_q8_1_to_bf16)(

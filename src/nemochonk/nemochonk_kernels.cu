@@ -46,6 +46,22 @@ inline bool prefill_i8_enabled() {
     return v != 0;
 }
 
+// Opt-in Hadamard-rotated W4A4 (iu4 WMMA) dense trunk prefill toggle (-1 = read TALUS_NEMOCHONK_PF_I4 once).
+std::atomic<int> g_prefill_i4{-1};
+
+inline bool prefill_i4_enabled() {
+    int v = g_prefill_i4.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* env = std::getenv("TALUS_NEMOCHONK_PF_I4");
+        v = (env && env[0] != '\0' && std::atoi(env) != 0) ? 1 : 0;
+        int expected = -1;
+        if (!g_prefill_i4.compare_exchange_strong(expected, v, std::memory_order_relaxed)) {
+            v = expected;
+        }
+    }
+    return v != 0;
+}
+
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__)
 #define TKN_GFX11 1
@@ -1622,11 +1638,358 @@ __global__ void __launch_bounds__(256) k_i8_prefill_lds(
 #endif
 }
 
+// ---- Opt-in Hadamard-rotated W4A4 (v_wmma_i32_16x16x16_iu4_w32) Dense Trunk Prefill ----
+// Adapted from Talus src/prefill/tp_w4a4.cu:
+//   - Applies deterministic 256-point Sylvester Walsh-Hadamard transform R v = H(D v) / 16 to both
+//     weights (256-col groups) and Q8_1 activations (64-col scale groups, AG=64) on the fly into
+//     a small reusable scratch buffer (~20 MiB max, zero per-layer weight VRAM overhead).
+//   - Runs 128x128 Wave32 iu4 WMMA GEMM (WM=2, WT=4, 8 waves/CTA).
+using v2i = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+
+struct PfI4Scratch {
+    uint8_t* wq = nullptr; size_t wq_cap = 0;
+    float*   ws = nullptr; size_t ws_cap = 0;
+    uint8_t* xq = nullptr; size_t xq_cap = 0;
+    float*   xs = nullptr; size_t xs_cap = 0;
+
+    bool ensure(size_t wq_n, size_t ws_n, size_t xq_n, size_t xs_n) {
+        if (wq_n > wq_cap) {
+            if (wq) (void)hipFree(wq);
+            wq = nullptr; wq_cap = 0;
+            if (hipMalloc(&wq, wq_n) != hipSuccess) return false;
+            wq_cap = wq_n;
+        }
+        if (ws_n > ws_cap) {
+            if (ws) (void)hipFree(ws);
+            ws = nullptr; ws_cap = 0;
+            if (hipMalloc(&ws, ws_n * sizeof(float)) != hipSuccess) return false;
+            ws_cap = ws_n;
+        }
+        if (xq_n > xq_cap) {
+            if (xq) (void)hipFree(xq);
+            xq = nullptr; xq_cap = 0;
+            if (hipMalloc(&xq, xq_n) != hipSuccess) return false;
+            xq_cap = xq_n;
+        }
+        if (xs_n > xs_cap) {
+            if (xs) (void)hipFree(xs);
+            xs = nullptr; xs_cap = 0;
+            if (hipMalloc(&xs, xs_n * sizeof(float)) != hipSuccess) return false;
+            xs_cap = xs_n;
+        }
+        return true;
+    }
+};
+static PfI4Scratch g_pf_i4;
+
+__device__ __forceinline__ float w4_sign(int col) {
+    uint32_t h = static_cast<uint32_t>(col) * 2654435761u;
+    h ^= h >> 16;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    return (h & 1u) ? 1.0f : -1.0f;
+}
+
+template <int AG>
+__device__ __forceinline__ void w4_hadamard256_quant(
+    float v[8], int c0, int lane, uint8_t* __restrict__ q_out, float* __restrict__ s_out, int s_stride) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) v[e] *= w4_sign(c0 + e);
+#pragma unroll
+    for (int h = 1; h < 8; h <<= 1) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if (!(e & h)) {
+                const float a = v[e], b = v[e + h];
+                v[e] = a + b;
+                v[e + h] = a - b;
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float p = __shfl_xor(v[e], m, WS);
+            v[e] = (lane & m) ? (p - v[e]) : (v[e] + p);
+        }
+    }
+    float amax = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        v[e] *= 0.0625f;
+        amax = fmaxf(amax, fabsf(v[e]));
+    }
+#pragma unroll
+    for (int m = 1; m < AG / 8; m <<= 1) amax = fmaxf(amax, __shfl_xor(amax, m, WS));
+    const float inv = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
+    uint32_t word = 0u;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const int q = static_cast<int>(fminf(fmaxf(rintf(v[e] * inv), -7.0f), 7.0f));
+        word |= static_cast<uint32_t>(q & 0xF) << (4 * e);
+    }
+    *reinterpret_cast<uint32_t*>(q_out + lane * 4) = word;
+    if ((lane % (AG / 8)) == 0) s_out[(lane / (AG / 8)) * s_stride] = amax / 7.0f;
+}
+
+// Grid: (ceil(G / 8), n_out_pad), Block: 256 (8 waves, 1 wave per 256-value weight group).
+template <int QTYPE>
+__global__ void __launch_bounds__(256) k_w4_pack_w(
+    const void* __restrict__ W, int n_out_total,
+    uint8_t* __restrict__ wq, float* __restrict__ ws,
+    int n_in, int n_out) {
+    const int lane = threadIdx.x & 31;
+    const int G = n_in >> 8;
+    const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int r = blockIdx.y;
+    if (g >= G) return;
+
+    const int m_tile = r >> 4;
+    const int r16 = r & 15;
+    const int so = (r16 & 1) * 8 + (r16 >> 1);
+    uint8_t* q_dst = wq + (static_cast<size_t>(m_tile) * G + g) * 2048 + r16 * 128;
+    float* s_dst = ws + (static_cast<size_t>(m_tile) * G + g) * 16 + so;
+
+    if (r >= n_out) {
+        *reinterpret_cast<uint32_t*>(q_dst + lane * 4) = 0u;
+        if (lane == 0) *s_dst = 0.0f;
+        return;
+    }
+
+    const int nb = n_in >> 5;
+    const int blk = g * 8 + (lane >> 2);
+    const int sub = (lane & 3) * 8;
+    const int c0 = g * 256 + lane * 8;
+    float v[8];
+
+    if constexpr (QTYPE == TKN_QTYPE_Q8_0) {
+        const block_q8_0* wb = static_cast<const block_q8_0*>(W) + static_cast<size_t>(r) * nb + blk;
+        const float d = __half2float(wb->d);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) v[e] = d * static_cast<float>(wb->qs[sub + e]);
+    } else if constexpr (QTYPE == TKN_QTYPE_Q8_0_PACKED) {
+        const auto* qs = static_cast<const int8_t*>(W);
+        const auto* dpl = reinterpret_cast<const __half*>(
+            qs + static_cast<size_t>(n_out_total) * n_in);
+        const size_t bidx = static_cast<size_t>(r) * nb + blk;
+        const float d = __half2float(dpl[bidx]);
+        const int8_t* qrow = qs + bidx * 32 + sub;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) v[e] = d * static_cast<float>(qrow[e]);
+    } else if constexpr (QTYPE == TKN_QTYPE_Q4_0) {
+        const block_q4_0* wb = static_cast<const block_q4_0*>(W) + static_cast<size_t>(r) * nb + blk;
+        const float d = __half2float(wb->d);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int j = sub + e;
+            const uint8_t qb = wb->qs[j & 15];
+            const int q = (j < 16) ? static_cast<int>(qb & 0x0Fu) : static_cast<int>(qb >> 4);
+            v[e] = d * static_cast<float>(q - 8);
+        }
+    } else if constexpr (QTYPE == TKN_QTYPE_Q5_0) {
+        const block_q5_0* wb = static_cast<const block_q5_0*>(W) + static_cast<size_t>(r) * nb + blk;
+        const float d = __half2float(wb->d);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int j = sub + e;
+            const uint8_t qb = wb->qs[j & 15];
+            const int lo = (j < 16) ? static_cast<int>(qb & 0x0Fu) : static_cast<int>(qb >> 4);
+            const int hi = (wb->qh[j >> 3] >> (j & 7)) & 1;
+            v[e] = d * static_cast<float>((lo | (hi << 4)) - 16);
+        }
+    } else if constexpr (QTYPE == TKN_QTYPE_Q6_0) {
+        const block_q6_0* wb = static_cast<const block_q6_0*>(W) + static_cast<size_t>(r) * nb + blk;
+        const float d = __half2float(wb->d);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int j = sub + e;
+            const uint8_t qb = wb->ql[j & 15];
+            const int lo = (j < 16) ? static_cast<int>(qb & 0x0Fu) : static_cast<int>(qb >> 4);
+            const int hi = (wb->qh[j >> 2] >> ((j & 3) * 2)) & 3;
+            v[e] = d * static_cast<float>((lo | (hi << 4)) - 32);
+        }
+    }
+
+    w4_hadamard256_quant<256>(v, c0, lane, q_dst, s_dst, 1);
+}
+
+// Grid: (ceil(G / 8), T), Block: 256 (8 waves, 1 wave per 256-value activation group).
+template <int AG>
+__global__ void __launch_bounds__(256) k_w4_pack_x_q8(
+    const block_q8_1* __restrict__ X,
+    uint8_t* __restrict__ xq, float* __restrict__ xs,
+    int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int G = n_in >> 8;
+    const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int t = blockIdx.y;
+    if (g >= G) return;
+
+    const int nb = n_in >> 5;
+    const int blk = g * 8 + (lane >> 2);
+    const int sub = (lane & 3) * 8;
+    const int c0 = g * 256 + lane * 8;
+    const block_q8_1* xb = X + static_cast<size_t>(t) * nb + blk;
+    const float xd = __low2float(xb->ds);
+    float v[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) v[e] = xd * static_cast<float>(xb->qs[sub + e]);
+
+    uint8_t* q_dst = xq + static_cast<size_t>(t) * (n_in >> 1) + g * 128;
+    float* s_dst = xs + static_cast<size_t>(t) * (n_in / AG) + g * (256 / AG);
+    w4_hadamard256_quant<AG>(v, c0, lane, q_dst, s_dst, 1);
+}
+
+// Grid: (ceil(T / 128), ceil(n_out / 128)), Block: 256 = 4 (rows) x 2 (tokens) waves, WM=2 x WT=4 tiles.
+template <int WM, int WT, int AG>
+__global__ void __launch_bounds__(256) k_w4_gemm(
+    const uint8_t* __restrict__ wq, const float* __restrict__ ws,
+    const uint8_t* __restrict__ xq, const float* __restrict__ xs,
+    float* __restrict__ dst, int K, int n_out, int T) {
+#if TKN_GFX11
+    const int G = K >> 8;
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int wn = w & 3;
+    const int wt = w >> 2;
+    const int m0 = blockIdx.y * 8 + wn * WM;
+    const int t0 = blockIdx.x * 128 + wt * (16 * WT);
+
+    float sum[WM][WT][8];
+#pragma unroll
+    for (int a = 0; a < WM; ++a)
+#pragma unroll
+        for (int b = 0; b < WT; ++b)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sum[a][b][i] = 0.0f;
+
+    const uint8_t* xr[WT];
+    const float* xsr[WT];
+#pragma unroll
+    for (int b = 0; b < WT; ++b) {
+        const int t = min(t0 + b * 16 + l16, T - 1);
+        xr[b] = xq + static_cast<size_t>(t) * (K >> 1);
+        xsr[b] = xs + static_cast<size_t>(t) * (K / AG);
+    }
+
+    for (int g = 0; g < G; ++g) {
+        float dwg[WM][8];
+#pragma unroll
+        for (int a = 0; a < WM; ++a) {
+            const float* sp = ws + (static_cast<size_t>(m0 + a) * G + g) * 16 + hi * 8;
+            const float4 s0 = *reinterpret_cast<const float4*>(sp);
+            const float4 s1 = *reinterpret_cast<const float4*>(sp + 4);
+            dwg[a][0] = s0.x; dwg[a][1] = s0.y; dwg[a][2] = s0.z; dwg[a][3] = s0.w;
+            dwg[a][4] = s1.x; dwg[a][5] = s1.y; dwg[a][6] = s1.z; dwg[a][7] = s1.w;
+        }
+        v8i acc[WM][WT];
+#pragma unroll
+        for (int a = 0; a < WM; ++a)
+#pragma unroll
+            for (int b = 0; b < WT; ++b) acc[a][b] = (v8i){0, 0, 0, 0, 0, 0, 0, 0};
+
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            v4i A[WM][2], B[WT][2];
+#pragma unroll
+            for (int a = 0; a < WM; ++a) {
+                const uint8_t* p = wq + (static_cast<size_t>(m0 + a) * G + g) * 2048 + l16 * 128 + c * 32;
+                A[a][0] = *reinterpret_cast<const v4i*>(p);
+                A[a][1] = *reinterpret_cast<const v4i*>(p + 16);
+            }
+#pragma unroll
+            for (int b = 0; b < WT; ++b) {
+                const uint8_t* p = xr[b] + g * 128 + c * 32;
+                B[b][0] = *reinterpret_cast<const v4i*>(p);
+                B[b][1] = *reinterpret_cast<const v4i*>(p + 16);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+#pragma unroll
+                    for (int b = 0; b < WT; ++b) {
+                        const v2i av = {A[a][j >> 1][(j & 1) * 2], A[a][j >> 1][(j & 1) * 2 + 1]};
+                        const v2i bv = {B[b][j >> 1][(j & 1) * 2], B[b][j >> 1][(j & 1) * 2 + 1]};
+                        acc[a][b] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, av, true, bv, acc[a][b], false);
+                    }
+                }
+            }
+            if (AG == 64 || c == 3) {
+                float dx[WT];
+#pragma unroll
+                for (int b = 0; b < WT; ++b) dx[b] = xsr[b][(AG == 64) ? (g * 4 + c) : g];
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+#pragma unroll
+                    for (int b = 0; b < WT; ++b) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            sum[a][b][i] = fmaf(static_cast<float>(acc[a][b][i]), dwg[a][i] * dx[b], sum[a][b][i]);
+                            if (AG == 64) acc[a][b][i] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int b = 0; b < WT; ++b) {
+        const int t = t0 + b * 16 + l16;
+        if (t >= T) continue;
+        float* yrow = dst + static_cast<size_t>(t) * n_out;
+#pragma unroll
+        for (int a = 0; a < WM; ++a) {
+            const int rbase = (m0 + a) * 16;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = rbase + 2 * i + hi;
+                if (row < n_out) yrow[row] = sum[a][b][i];
+            }
+        }
+    }
+#else
+    (void)wq; (void)ws; (void)xq; (void)xs; (void)dst; (void)K; (void)n_out; (void)T;
+#endif
+}
+
+template <int QTYPE>
+static bool launch_prefill_i4(const void* W, int n_out_total, const block_q8_1* xq,
+                              float* y, int n_in, int n_out, int T, hipStream_t stream) {
+    constexpr int AG = 64;
+    const int G = n_in >> 8;
+    const int n_out_pad = ((n_out + 127) / 128) * 128;
+    const size_t wq_bytes = static_cast<size_t>(n_out_pad) * (n_in >> 1);
+    const size_t ws_elems = static_cast<size_t>(n_out_pad) * G;
+    const size_t xq_bytes = static_cast<size_t>(T) * (n_in >> 1);
+    const size_t xs_elems = static_cast<size_t>(T) * (n_in / AG);
+    if (!g_pf_i4.ensure(wq_bytes, ws_elems, xq_bytes, xs_elems)) return false;
+
+    const dim3 g_pw((G + 7) / 8, n_out_pad, 1);
+    k_w4_pack_w<QTYPE><<<g_pw, 256, 0, stream>>>(W, n_out_total, g_pf_i4.wq, g_pf_i4.ws, n_in, n_out);
+    const dim3 g_px((G + 7) / 8, T, 1);
+    k_w4_pack_x_q8<AG><<<g_px, 256, 0, stream>>>(xq, g_pf_i4.xq, g_pf_i4.xs, n_in);
+    const dim3 g_mm((T + 127) / 128, n_out_pad / 128, 1);
+    k_w4_gemm<2, 4, AG><<<g_mm, 256, 0, stream>>>(
+        g_pf_i4.wq, g_pf_i4.ws, g_pf_i4.xq, g_pf_i4.xs, y, n_in, n_out, T);
+    return true;
+}
+
 static int launch_q8p(const void* W, int n_out_total, const block_q8_1* xq, float* y,
                       int n_in, int n_out, int T, hipStream_t stream) {
     const auto* qs = static_cast<const int8_t*>(W);
     const auto* dpl = reinterpret_cast<const __half*>(qs + static_cast<size_t>(n_out_total) * n_in);
 #if defined(__HIP_PLATFORM_AMD__)
+    if (prefill_i4_enabled() && T >= 64 && n_out >= 128 && (n_in % 256) == 0) {
+        if (launch_prefill_i4<TKN_QTYPE_Q8_0_PACKED>(W, n_out_total, xq, y, n_in, n_out, T, stream)) {
+            return last();
+        }
+    }
     if (prefill_i8_enabled() && T >= 64 && n_out >= 128 && (n_in % 64) == 0) {
         const dim3 grid((T + 127) / 128, (n_out + 127) / 128, 1);
         k_i8_prefill_lds<TKN_QTYPE_Q8_0_PACKED><<<grid, 256, 0, stream>>>(
@@ -2368,6 +2731,14 @@ int tkn_get_prefill_i8(void) {
     return prefill_i8_enabled() ? 1 : 0;
 }
 
+void tkn_set_prefill_i4(int enable) {
+    g_prefill_i4.store(enable ? 1 : 0, std::memory_order_relaxed);
+}
+
+int tkn_get_prefill_i4(void) {
+    return prefill_i4_enabled() ? 1 : 0;
+}
+
 int tkn_blas_create(void** out_handle) {
     if (!out_handle) return static_cast<int>(hipErrorInvalidValue);
     hipblasHandle_t h = nullptr;
@@ -2579,6 +2950,12 @@ int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, f
     }
     if (qtype == TKN_QTYPE_Q8_0) {
 #if defined(__HIP_PLATFORM_AMD__)
+        // Opt-in Hadamard-rotated W4A4 (iu4 WMMA) dense prefill (T >= 64, n_in % 256 == 0).
+        if (prefill_i4_enabled() && T >= 64 && n_out >= 128 && (n_in % 256) == 0) {
+            if (launch_prefill_i4<TKN_QTYPE_Q8_0>(W, n_out_total, xq, y, n_in, n_out, T, S(stream))) {
+                return last();
+            }
+        }
         // Opt-in zero-extra-VRAM W8A8 (iu8 WMMA) dense prefill (T >= 64, n_in % 64 == 0).
         if (prefill_i8_enabled() && T >= 64 && n_out >= 128 && (n_in % 64) == 0) {
             const dim3 grid((T + 127) / 128, (n_out + 127) / 128, 1);
@@ -2625,6 +3002,17 @@ int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, f
     }
     if (qtype == TKN_QTYPE_Q4_0 || qtype == TKN_QTYPE_Q5_0 || qtype == TKN_QTYPE_Q6_0) {
 #if defined(__HIP_PLATFORM_AMD__)
+        if (prefill_i4_enabled() && T >= 64 && n_out >= 128 && (n_in % 256) == 0) {
+            bool ok = false;
+            if (qtype == TKN_QTYPE_Q4_0) {
+                ok = launch_prefill_i4<TKN_QTYPE_Q4_0>(W, n_out_total, xq, y, n_in, n_out, T, S(stream));
+            } else if (qtype == TKN_QTYPE_Q5_0) {
+                ok = launch_prefill_i4<TKN_QTYPE_Q5_0>(W, n_out_total, xq, y, n_in, n_out, T, S(stream));
+            } else {
+                ok = launch_prefill_i4<TKN_QTYPE_Q6_0>(W, n_out_total, xq, y, n_in, n_out, T, S(stream));
+            }
+            if (ok) return last();
+        }
         if (prefill_i8_enabled() && T >= 64 && n_out >= 128 && (n_in % 64) == 0) {
             const dim3 grid((T + 127) / 128, (n_out + 127) / 128, 1);
             if (qtype == TKN_QTYPE_Q4_0) {

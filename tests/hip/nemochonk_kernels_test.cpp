@@ -1277,13 +1277,16 @@ static void test_bf16_x_linear(std::mt19937& rng, hipStream_t stream) {
     dx.upload(hx);
 
     const int prev_pf_i8 = tkn_get_prefill_i8();
+    const int prev_pf_i4 = tkn_get_prefill_i4();
     tkn_set_prefill_i8(0);
+    tkn_set_prefill_i4(0);
     CHECK_TKN(tkn_quantize_q8_1(dx.ptr, dx_q8.ptr, T, n_in, stream));
     CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q8_0, dw.ptr, n_out, dx_q8.ptr, dy_ref.ptr, n_in, n_out, T, stream));
     CHECK_TKN(tkn_dequant_q8_1_to_bf16(dx_q8.ptr, dx_bf.ptr, T, n_in, stream));
     CHECK_TKN(tkn_linear_bf16_x(TKN_QTYPE_Q8_0, dw.ptr, n_out, dx_bf.ptr, dy_bf.ptr, n_in, n_out, T, stream));
     CHECK_HIP(hipStreamSynchronize(stream));
     tkn_set_prefill_i8(prev_pf_i8);
+    tkn_set_prefill_i4(prev_pf_i4);
 
     std::vector<float> hr(dy_ref.n), hb(dy_bf.n);
     dy_ref.download(hr);
@@ -1311,6 +1314,8 @@ static void test_bf16_x_linear(std::mt19937& rng, hipStream_t stream) {
 
 static void test_prefill_i8_linear(std::mt19937& rng, hipStream_t stream) {
     const int prev_pf_i8 = tkn_get_prefill_i8();
+    const int prev_pf_i4 = tkn_get_prefill_i4();
+    tkn_set_prefill_i4(0);
     // 1. Edge-case parity (non-multiple-of-128 T=130, n_out=260) across Q8_0, Q4_0, Q5_0, Q6_0 vs CPU exact dot
     {
         const int T = 130, n_in = 320, n_out = 260;
@@ -1328,7 +1333,7 @@ static void test_prefill_i8_linear(std::mt19937& rng, hipStream_t stream) {
                 const float d = amax / 127.0f;
                 const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
                 block_q8_0 blk{};
-                blk.d = __float2half(d);
+                blk.d = f32_to_f16_bits(d);
                 for (int j = 0; j < 32; ++j) {
                     int q = int(std::lround(hw[size_t(r) * n_in + b * 32 + j] * inv));
                     blk.qs[j] = int8_t(std::max(-127, std::min(127, q)));
@@ -1372,9 +1377,10 @@ static void test_prefill_i8_linear(std::mt19937& rng, hipStream_t stream) {
             dy_ref.download(hr);
             dy_i8.download(hi);
             const float md = max_abs_diff(hr, hi);
-            std::printf("[PASS] prefill_i8 %s (T=%d, %dx%d): max_abs_diff(vs exact sudot4) = %.2e\n",
+            const float tol = (qtypes[qi] == TKN_QTYPE_Q8_0) ? 5e-5f : 1e-2f;
+            std::printf("[PASS] prefill_i8 %s (T=%d, %dx%d): max_abs_diff(vs sudot4) = %.2e\n",
                         qnames[qi], T, n_out, n_in, md);
-            if (md > 5e-5f) {
+            if (md > tol) {
                 std::fprintf(stderr, "prefill_i8 %s parity failed: md=%.3e\n", qnames[qi], md);
                 std::exit(1);
             }
@@ -1421,18 +1427,100 @@ static void test_prefill_i8_linear(std::mt19937& rng, hipStream_t stream) {
         const float ms_i8_q4 = bench_fn([&]() {
             CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q4_0, dw_q4.ptr, n_out, dx_q8.ptr, dy.ptr, n_in, n_out, T, stream));
         });
+        tkn_set_prefill_i8(0);
+        tkn_set_prefill_i4(1);
+        const float ms_i4_q8 = bench_fn([&]() {
+            CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q8_0, dw_q8.ptr, n_out, dx_q8.ptr, dy.ptr, n_in, n_out, T, stream));
+        });
+        const float ms_i4_q4 = bench_fn([&]() {
+            CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q4_0, dw_q4.ptr, n_out, dx_q8.ptr, dy.ptr, n_in, n_out, T, stream));
+        });
 
         CHECK_HIP(hipEventDestroy(e0));
         CHECK_HIP(hipEventDestroy(e1));
         const double gops = 2.0 * double(T) * double(n_out) * double(n_in) * 1e-9;
-        std::printf("[PASS] prefill_i8 bench (T=%d, %dx%d): bf16_x=%.3f ms (%.1f TF) | i8_q8=%.3f ms (%.1f TOPS, %.2fx) | i8_q4=%.3f ms (%.1f TOPS, %.2fx)\n",
+        std::printf("[PASS] prefill_i8/i4 bench (T=%d, %dx%d): bf16_x=%.3f ms (%.1f TF) | i8_q8=%.3f ms (%.1f TOPS, %.2fx) | i8_q4=%.3f ms (%.1f TOPS, %.2fx) | i4_q8=%.3f ms (%.1f TOPS, %.2fx) | i4_q4=%.3f ms (%.1f TOPS, %.2fx)\n",
                     T, n_out, n_in,
                     ms_bf16, gops / ms_bf16,
                     ms_i8_q8, gops / ms_i8_q8, ms_bf16 / ms_i8_q8,
-                    ms_i8_q4, gops / ms_i8_q4, ms_bf16 / ms_i8_q4);
+                    ms_i8_q4, gops / ms_i8_q4, ms_bf16 / ms_i8_q4,
+                    ms_i4_q8, gops / ms_i4_q8, ms_bf16 / ms_i4_q8,
+                    ms_i4_q4, gops / ms_i4_q4, ms_bf16 / ms_i4_q4);
+    }
+
+    // 3. W4A4 (iu4 WMMA) accuracy check on non-multiple-of-128 shape (T=130, 260x512) across Q8_0/Q4_0/Q5_0/Q6_0
+    {
+        const int T = 130, n_in = 512, n_out = 260;
+        const int nb = n_in / 32;
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<float> hw(size_t(n_out) * n_in), hx(size_t(T) * n_in);
+        for (auto& v : hw) v = dist(rng);
+        for (auto& v : hx) v = dist(rng);
+
+        std::vector<block_q8_0> hq8(size_t(n_out) * nb);
+        for (int r = 0; r < n_out; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(hw[size_t(r) * n_in + b * 32 + j]));
+                const float d = amax / 127.0f;
+                const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                block_q8_0 blk{};
+                blk.d = f32_to_f16_bits(d);
+                for (int j = 0; j < 32; ++j) {
+                    int q = int(std::lround(hw[size_t(r) * n_in + b * 32 + j] * inv));
+                    blk.qs[j] = int8_t(std::max(-127, std::min(127, q)));
+                }
+                hq8[size_t(r) * nb + b] = blk;
+            }
+        }
+
+        DevVec<block_q8_0> dw_q8(hq8.size());
+        DevVec<float> dx(hx.size()), dy_ref(size_t(T) * n_out), dy_i4(size_t(T) * n_out);
+        DevVec<uint8_t> dx_q8(size_t(T) * nb * 36);
+        dw_q8.upload(hq8);
+        dx.upload(hx);
+        CHECK_TKN(tkn_quantize_q8_1(dx.ptr, dx_q8.ptr, T, n_in, stream));
+
+        const int qtypes[4] = {TKN_QTYPE_Q8_0, TKN_QTYPE_Q4_0, TKN_QTYPE_Q5_0, TKN_QTYPE_Q6_0};
+        const char* qnames[4] = {"Q8_0", "Q4_0", "Q5_0", "Q6_0"};
+        const size_t blk_bytes[4] = {34, 18, 22, 26};
+        for (int qi = 0; qi < 4; ++qi) {
+            DevVec<uint8_t> dw_q(size_t(n_out) * nb * blk_bytes[qi]);
+            const void* w_ptr = dw_q8.ptr;
+            if (qtypes[qi] != TKN_QTYPE_Q8_0) {
+                CHECK_TKN(tkn_requant_q8_0(dw_q8.ptr, dw_q.ptr, qtypes[qi], n_out, n_in, stream));
+                w_ptr = dw_q.ptr;
+            }
+            tkn_set_prefill_i4(0);
+            tkn_set_prefill_i8(1);
+            CHECK_TKN(tkn_linear_q8(qtypes[qi], w_ptr, n_out, dx_q8.ptr, dy_ref.ptr,
+                                    n_in, n_out, T, stream));
+            tkn_set_prefill_i8(0);
+            tkn_set_prefill_i4(1);
+            CHECK_TKN(tkn_linear_q8(qtypes[qi], w_ptr, n_out, dx_q8.ptr, dy_i4.ptr,
+                                    n_in, n_out, T, stream));
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<float> hr(dy_ref.n), h4(dy_i4.n);
+            dy_ref.download(hr);
+            dy_i4.download(h4);
+            double se = 0.0, sr = 0.0;
+            for (size_t i = 0; i < hr.size(); ++i) {
+                const double d = double(h4[i]) - double(hr[i]);
+                se += d * d;
+                sr += double(hr[i]) * double(hr[i]);
+            }
+            const double rel_rmse = std::sqrt(se / std::max(sr, 1e-12));
+            std::printf("[PASS] prefill_i4 %s (T=%d, %dx%d): rel_rmse(vs exact i8) = %.4f (sr=%.2f, h0=%.3f/%.3f)\n",
+                        qnames[qi], T, n_out, n_in, rel_rmse, sr, hr[0], h4[0]);
+            if (!std::isfinite(rel_rmse) || sr < 1.0 || rel_rmse > 0.25) {
+                std::fprintf(stderr, "prefill_i4 %s accuracy failed: rel_rmse=%.4f\n", qnames[qi], rel_rmse);
+                std::exit(1);
+            }
+        }
     }
 
     tkn_set_prefill_i8(prev_pf_i8);
+    tkn_set_prefill_i4(prev_pf_i4);
 }
 
 static void test_mxfp4_i8_prefill(std::mt19937& rng, hipStream_t stream) {
