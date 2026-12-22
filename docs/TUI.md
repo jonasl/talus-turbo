@@ -21,6 +21,20 @@ talus-tui --once                            # print the status once (for scripts
 If the server needs an API key, the TUI reads it from `TALUS_API_KEY`, else `STRATA_API_KEY`, else
 `--api-key-file PATH`, else `~/.config/talus/api-key`.
 
+## Evict idle caches
+
+On the Status screen press `e` (or use **Evict caches** in the web UI's Memory panel). This sends
+`POST /v1/talus/evict` with `{}` and asks the loaded engine to drop idle KV, parked-conversation, and
+vision caches. It does not unload the model or its vision tower, and it does not cancel active requests.
+The endpoint is available without `--control-dir`; as with the other local controls, a remote client
+needs the server's API key.
+
+A successful reply is `200`. If a request is active or a cache is pinned, the server answers `409` and
+leaves the request alone; an engine without on-demand eviction support answers `501`, and an unloaded or
+unavailable engine answers `503`. NemoChonk supports this operation on this branch; other engines remain
+read-only until they implement the same capability. The fake daemon supports the endpoint for trying the
+control without a GPU.
+
 To try the TUI without a GPU, start the fake server, which makes up plausible numbers:
 
 ```
@@ -99,7 +113,7 @@ this model, and the KV and Vision bars when the engine reports them.
 │0     4,623    2,754    505     xxx           xx.x          x.xx s     -       xx%       stop        │
 │0     10,087   0        538     xxx           xx.x          xx.xx s    -       xx%       stop        │
 └─────────────────────────────────────────────────────────────────────────────────────────────────────┘
- 1-4 screens · g refresh · ? keys · q quit (the server keeps running)
+ 1-4 screens · e evict caches · g refresh · ? keys · q quit
 ```
 
 These pictures come from the fake server, with its made-up speeds shown as x.

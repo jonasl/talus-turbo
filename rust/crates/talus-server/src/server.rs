@@ -30,7 +30,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -155,6 +155,10 @@ pub struct ServiceState {
     pub metrics: Mutex<MetricsState>,
     pub shared_defaults: Mutex<JsonValue>,
     pub running_requests: AtomicUsize,
+    /// Read-side guard held by complete HTTP request handlers (including vision preparation);
+    /// cache eviction takes the write side so it cannot race a request or delete a combine file
+    /// while the engine is still consuming it.
+    pub request_gate: RwLock<()>,
     /// Charged against [`HttpLimits::max_body_in_flight`].
     pub body_bytes_in_flight: AtomicUsize,
     pub waiting_requests: AtomicUsize,
@@ -210,6 +214,7 @@ impl ServiceState {
             metrics: Mutex::new(MetricsState::default()),
             shared_defaults: Mutex::new(JsonValue::empty_obj()),
             running_requests: AtomicUsize::new(0),
+            request_gate: RwLock::new(()),
             body_bytes_in_flight: AtomicUsize::new(0),
             waiting_requests: AtomicUsize::new(0),
             active_prompt_tokens: AtomicUsize::new(0),
@@ -2440,6 +2445,16 @@ fn handle_post(
     req: &HttpRequest,
     state: &Arc<ServiceState>,
 ) -> std::io::Result<()> {
+    // Every non-eviction POST holds a read-side quiescence guard through its complete handler.
+    // This covers prompt parsing, vision encoding/combine-file use, generation, and load/unload.
+    // The eviction endpoint takes the write side instead, so an active request makes it answer 409
+    // rather than waiting for or cancelling that request.
+    let _quiescence = if req.path == "/v1/talus/evict" {
+        None
+    } else {
+        Some(state.request_gate.read().unwrap())
+    };
+
     // Foreign browser page protection when no API key is set (matching serve/server.py _foreign_page)
     if state.config.api_key.is_none() {
         if let Some(origin) = req.header("origin") {
@@ -2766,6 +2781,9 @@ fn spawn_idle_unloader(state: Arc<ServiceState>, shutdown: Arc<AtomicBool>) {
         .spawn(move || {
             while !shutdown.load(Ordering::SeqCst) {
                 thread::sleep(tick);
+                // Serialize with eviction as well as HTTP requests. Otherwise the idle unloader
+                // could unload the process while EVICT is flushing its caches.
+                let _quiescence = state.request_gate.read().unwrap();
                 if state.engine.is_loaded()
                     && state.running_requests.load(Ordering::SeqCst) == 0
                     && state.idle_seconds() >= secs as f64

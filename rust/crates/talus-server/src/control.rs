@@ -9,6 +9,7 @@
 //!   engine and re-executes itself with `--config DIR/active.json`. A client can never send raw arguments or
 //!   environment variables. Only from this computer unless the server has an API key.
 
+use crate::engine::EngineError;
 use crate::json::{unix_timestamp_secs, JsonValue};
 use crate::server::ServiceState;
 use std::path::{Path, PathBuf};
@@ -659,6 +660,10 @@ pub fn status_json(state: &ServiceState) -> JsonValue {
                 .to_json(&|k: &str| state.engine.info_value(k)),
         ),
         ("energy", state.energy.to_json()),
+        (
+            "cache_evict",
+            JsonValue::from(state.engine.supports_cache_evict()),
+        ),
     ])
 }
 
@@ -1079,12 +1084,71 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+fn evict_post(state: &ServiceState, peer_is_local: bool) -> PostReply {
+    // Eviction is available without --control-dir. As with the other local control operations,
+    // a remote client needs the server's API key (enforced by the HTTP authentication layer).
+    if !peer_is_local && state.config.api_key.is_none() {
+        return error(
+            403,
+            "cache eviction is accepted only from this computer unless the server has an API key",
+        );
+    }
+    let _quiescence = match state.request_gate.try_write() {
+        Ok(guard) => guard,
+        Err(_) => {
+            return error(
+                409,
+                "cache eviction is busy: wait for active requests to finish",
+            );
+        }
+    };
+    if state.control.restarting.load(Ordering::SeqCst) {
+        return error(409, "a restart is already under way");
+    }
+    // Maintenance is activity too: in particular, do not let the idle unloader tear the engine
+    // down immediately after a successful eviction.
+    state.touch_activity();
+    if !state.engine.is_loaded() {
+        return error(503, "the engine is not loaded; eviction does not load it");
+    }
+    if !state.engine.supports_cache_evict() {
+        return error(501, "this engine does not support on-demand cache eviction");
+    }
+    match state.engine.evict_cache() {
+        Ok(true) => {
+            state.touch_activity();
+            // Only after EVICTED is it safe to delete the server's SVE/combine files. The
+            // write-side guard keeps vision preparation and complete requests out meanwhile.
+            if let Some(vision) = state.vision.as_ref() {
+                vision.clear_cache();
+            }
+            PostReply {
+                code: 200,
+                body: JsonValue::obj(vec![("status", JsonValue::from("evicted"))]),
+                restart: None,
+            }
+        }
+        Ok(false) => error(
+            409,
+            "the engine is busy; active requests were not cancelled",
+        ),
+        Err(EngineError::Unsupported(message)) => error(501, message),
+        Err(EngineError::EngineDied(message) | EngineError::EngineStarting(message)) => {
+            error(503, message)
+        }
+        Err(e) => error(503, e.to_string()),
+    }
+}
+
 pub fn handle_post(
     path: &str,
     body: &JsonValue,
     state: &ServiceState,
     peer_is_local: bool,
 ) -> PostReply {
+    if path == "/v1/talus/evict" {
+        return evict_post(state, peer_is_local);
+    }
     if path != "/v1/talus/apply" {
         return error(404, "not found");
     }

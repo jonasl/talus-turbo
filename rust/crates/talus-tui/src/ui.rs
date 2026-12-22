@@ -78,6 +78,23 @@ pub fn draw(f: &mut Frame, app: &App, server_url: &str) {
             ]));
             dialog(f, "Start a bench run?", text);
         }
+        Modal::ConfirmEvict => {
+            dialog(
+                f,
+                "Evict idle caches?",
+                vec![
+                    Line::from("Drop idle KV, conversation, and vision caches."),
+                    Line::from("The model and vision tower stay loaded; active requests are not cancelled."),
+                    Line::from(""),
+                    Line::from(vec![
+                        Span::styled("[y]", Style::new().fg(GOOD).bold()),
+                        Span::raw(" evict   "),
+                        Span::styled("[n]", Style::new().fg(BAD).bold()),
+                        Span::raw(" cancel"),
+                    ]),
+                ],
+            );
+        }
         Modal::Help => dialog(f, "Keys", help_lines()),
     }
 }
@@ -94,6 +111,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ("d", "Tuning: this option back to our tuned default"),
         ("r", "Tuning: every option back to our tuned defaults"),
         ("a", "Tuning: apply (asks first; restarts the engine)"),
+        ("e", "Status: evict idle caches (asks first)"),
         (
             "s / l / c",
             "Bench: start a smoke run (asks first) / candidate level / cancel",
@@ -177,7 +195,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, url: &str) {
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let hints = match app.screen {
-        Screen::Status => "1-4 screens · g refresh · ? keys · q quit (the server keeps running)",
+        Screen::Status => "1-4 screens · e evict caches · g refresh · ? keys · q quit",
         Screen::Models => "↑↓ move · Enter tune this model · ? keys · q quit",
         Screen::Tuning => "↑↓ move · ←→ change · d default · r reset all · a apply · ? keys",
         Screen::Bench => "s start smoke run · l candidate level · c cancel · ? keys · q quit",

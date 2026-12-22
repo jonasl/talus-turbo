@@ -21,6 +21,10 @@ pub struct FakeState {
     pub port: u16,
     pub api_key: Option<String>,
     pub control: bool,
+    /// Whether the fake engine advertises and serves on-demand cache eviction.
+    pub cache_evict: bool,
+    /// Force the eviction endpoint's busy reply for tests.
+    pub evict_busy: bool,
     /// Model ids without a run config (apply answers 404).
     pub missing: Vec<&'static str>,
     started: Instant,
@@ -37,6 +41,8 @@ pub struct FakeState {
     pub chats: u64,
     /// Applies accepted (tests).
     pub applies: u64,
+    /// Successful cache evictions (tests).
+    pub evictions: u64,
 }
 
 impl FakeState {
@@ -48,6 +54,8 @@ impl FakeState {
             port: 0,
             api_key: None,
             control: true,
+            cache_evict: true,
+            evict_busy: false,
             missing: Vec::new(),
             started: Instant::now(),
             restart_until: None,
@@ -60,6 +68,7 @@ impl FakeState {
             fast_wrong_rate: 0.25,
             chats: 0,
             applies: 0,
+            evictions: 0,
         }
     }
 
@@ -222,7 +231,8 @@ impl FakeState {
         json!({
             "service": "talus", "model": self.model, "preset": self.model,
             "state": if restarting { "restarting" } else if busy { "generating" } else { "idle" },
-            "loaded": !restarting, "running": u64::from(busy && !restarting), "queued": 0,
+            "loaded": !restarting, "cache_evict": self.cache_evict,
+            "running": u64::from(busy && !restarting), "queued": 0,
             "uptime_s": self.started.elapsed().as_secs(),
             "context": {"max": ctx, "in_use": in_use},
             "memory": {"available_gib": avail.round() / 10.0, "total_gib": total},
@@ -271,6 +281,24 @@ impl FakeState {
             .map(|m| json!({"id": m.id, "name": m.name, "available": self.control && !self.missing.contains(&m.id)}))
             .collect();
         json!({"enabled": self.control, "models": models, "active": self.model})
+    }
+
+    fn evict(&mut self) -> (u16, Value) {
+        let busy = self.busy_until.is_some_and(|until| Instant::now() < until);
+        if self.restarting() || self.evict_busy || busy {
+            return (
+                409,
+                json!({"error": {"message": "cache eviction is busy; active requests were not cancelled"}}),
+            );
+        }
+        if !self.cache_evict {
+            return (
+                501,
+                json!({"error": {"message": "this engine does not support on-demand cache eviction"}}),
+            );
+        }
+        self.evictions += 1;
+        (200, json!({"status": "evicted"}))
     }
 
     fn apply(&mut self, body: &Value) -> (u16, Value) {
@@ -393,6 +421,7 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) -> std::io::Resul
             ("GET", "/v1/talus/status") => (200, st.status()),
             ("GET", "/v1/talus/presets") => (200, st.presets()),
             ("POST", "/v1/talus/apply") => st.apply(&body),
+            ("POST", "/v1/talus/evict") => st.evict(),
             ("POST", "/v1/chat/completions") => st.chat(&body),
             ("GET", "/v1/models") => (
                 200,
@@ -496,6 +525,25 @@ mod tests {
         assert_eq!(v["control"]["selection"]["level"], "fast");
         assert_eq!(v["server"]["host"], "0.0.0.0");
         drop(state);
+    }
+
+    #[test]
+    fn fake_daemon_serves_cache_eviction_and_its_error_replies() {
+        let st = FakeState::new("qwen3.8-27b");
+        let (addr, state) = spawn(0, st).unwrap();
+        let c = Client::new(&format!("http://{addr}"), None).unwrap();
+        let (code, v) = c.post("/v1/talus/evict", &json!({})).unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(v["status"], "evicted");
+        assert_eq!(state.lock().unwrap().evictions, 1);
+
+        state.lock().unwrap().evict_busy = true;
+        let (code, _) = c.post("/v1/talus/evict", &json!({})).unwrap();
+        assert_eq!(code, 409);
+        state.lock().unwrap().evict_busy = false;
+        state.lock().unwrap().cache_evict = false;
+        let (code, _) = c.post("/v1/talus/evict", &json!({})).unwrap();
+        assert_eq!(code, 501);
     }
 
     /// The Bench tab's smoke run end to end against the fake daemon: Balanced is applied, then Fast; Fast answers

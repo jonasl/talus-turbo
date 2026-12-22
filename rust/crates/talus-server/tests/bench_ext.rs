@@ -111,7 +111,8 @@ fn status_build_engine_energy() {
             "control",
             "engine",
             "build",
-            "energy"
+            "energy",
+            "cache_evict"
         ]
     );
     assert_eq!(

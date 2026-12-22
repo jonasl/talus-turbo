@@ -689,6 +689,21 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// Whether the engine advertises on-demand, idle-only cache eviction (`INFO cache_evict=1`).
+    fn supports_cache_evict(&self) -> bool {
+        self.info_value("cache_evict").is_some_and(|v| v == "1")
+    }
+
+    /// Evict idle KV/conversation/vision caches without unloading weights.
+    ///
+    /// `Ok(true)` means the engine replied `EVICTED`; `Ok(false)` means `EVICT_BUSY`.
+    /// The default is unsupported, so engines remain read-only unless they opt in explicitly.
+    fn evict_cache(&self) -> Result<bool, EngineError> {
+        Err(EngineError::Unsupported(
+            "this engine does not support on-demand cache eviction".to_string(),
+        ))
+    }
+
     fn load(&self) -> Result<(), EngineError> {
         Ok(())
     }
@@ -880,6 +895,10 @@ pub struct ScriptedMockEngine {
     /// E6 tests: advertise json_schema support, and the last schema a request carried.
     json_schema_ok: AtomicBool,
     last_json_schema: Mutex<Option<String>>,
+    /// On-demand cache eviction test controls.
+    cache_evict: AtomicBool,
+    evict_busy: AtomicBool,
+    evictions: AtomicUsize,
     /// Batch mode (`--batch` on the mock): the engine-side protocol responder, and the bus the
     /// admission/pump machinery reads - the same client code path the real engine uses.
     batch: Mutex<Option<Arc<MockBatch>>>,
@@ -962,6 +981,9 @@ impl ScriptedMockEngine {
             score_on: AtomicBool::new(false),
             json_schema_ok: AtomicBool::new(false),
             last_json_schema: Mutex::new(None),
+            cache_evict: AtomicBool::new(false),
+            evict_busy: AtomicBool::new(false),
+            evictions: AtomicUsize::new(0),
             batch: Mutex::new(None),
             next_error: Mutex::new(None),
             forced_finish: Mutex::new(None),
@@ -982,6 +1004,20 @@ impl ScriptedMockEngine {
 
     pub fn set_json_schema_support(&self, on: bool) {
         self.json_schema_ok.store(on, Ordering::Relaxed);
+    }
+
+    /// Advertise and serve on-demand idle cache eviction in the in-process mock.
+    pub fn set_cache_evict_support(&self, on: bool) {
+        self.cache_evict.store(on, Ordering::Relaxed);
+    }
+
+    /// Force the mock's `EVICT_BUSY` reply for endpoint tests.
+    pub fn set_evict_busy(&self, on: bool) {
+        self.evict_busy.store(on, Ordering::Relaxed);
+    }
+
+    pub fn evictions(&self) -> usize {
+        self.evictions.load(Ordering::Relaxed)
     }
 
     /// The `json_schema` of the last generate request (E6 tests).
@@ -1102,6 +1138,9 @@ impl ScriptedMockEngine {
                 u8::from(self.score_on.load(Ordering::Relaxed))
             )?;
         }
+        if self.cache_evict.load(Ordering::Relaxed) {
+            writeln!(writer, "INFO cache_evict=1")?;
+        }
         writeln!(writer, "READY {ctx} stop")?;
         writer.flush()?;
 
@@ -1117,6 +1156,19 @@ impl ScriptedMockEngine {
             }
             if trimmed == "STOP" {
                 self.cancel();
+                line.clear();
+                continue;
+            }
+            if trimmed == "EVICT" {
+                match self.evict_cache() {
+                    Ok(true) => writeln!(writer, "EVICTED")?,
+                    Ok(false) => writeln!(writer, "EVICT_BUSY")?,
+                    Err(EngineError::Unsupported(message)) => {
+                        writeln!(writer, "EVICT_UNSUPPORTED {message}")?
+                    }
+                    Err(e) => writeln!(writer, "ERR {e}")?,
+                }
+                writer.flush()?;
                 line.clear();
                 continue;
             }
@@ -2318,6 +2370,24 @@ impl Engine for ScriptedMockEngine {
         self.json_schema_ok.load(Ordering::Relaxed)
     }
 
+    fn supports_cache_evict(&self) -> bool {
+        self.cache_evict.load(Ordering::Relaxed)
+    }
+
+    fn evict_cache(&self) -> Result<bool, EngineError> {
+        if !self.supports_cache_evict() {
+            return Err(EngineError::Unsupported(
+                "this engine does not support on-demand cache eviction".to_string(),
+            ));
+        }
+        if self.evict_busy.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        self.state.lock().unwrap().cache_snapshots.clear();
+        self.evictions.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
     fn kv_pool(&self) -> Option<KvPoolMetrics> {
         self.kv_pool_metrics.lock().unwrap().clone()
     }
@@ -3271,6 +3341,19 @@ impl EngineBus {
                 }
             }
             return;
+        }
+        if line.trim() == "EVICTED" {
+            // The engine has discarded every session and parked conversation. Drop the server's
+            // prefix mirrors too, otherwise a later request could resume a prefix the engine no
+            // longer has. EVICT is idle-only, so no live stream owns these fields.
+            let mut inner = self.inner.lock().unwrap();
+            for st in &mut inner.slot {
+                st.held.clear();
+                st.held_imgs = Some(Vec::new());
+                st.held_stream.clear();
+                st.tail.clear();
+                st.releasing_imgs = Some(Vec::new());
+            }
         }
         let mut inner = self.inner.lock().unwrap();
         if inner.nslots > 0 {
@@ -5415,6 +5498,34 @@ impl StdioSubprocessEngine {
         Ok(slot.as_mut().expect("installed above"))
     }
 
+    /// Borrow an already-running process without the implicit start performed by [`Self::running`].
+    /// Cache eviction is maintenance, not a load operation: an unloaded or down engine is an error.
+    fn running_existing<'a>(
+        &self,
+        slot: &'a mut Option<SubprocessHandle>,
+    ) -> Result<&'a mut SubprocessHandle, EngineError> {
+        self.finish_exit_if_dying(slot);
+        self.reap_if_crashed(slot);
+        if slot.is_none() {
+            return Err(EngineError::EngineDied(format!(
+                "{ENGINE_DOWN}: engine is not loaded"
+            )));
+        }
+        let crash = self.crash.lock().unwrap();
+        if crash.down.is_some() || crash.pending_restart {
+            return Err(EngineError::EngineDied(format!(
+                "{ENGINE_DOWN}: {}",
+                crash
+                    .down
+                    .clone()
+                    .or_else(|| crash.last_crash.clone())
+                    .unwrap_or_else(|| "engine is restarting".to_string())
+            )));
+        }
+        drop(crash);
+        Ok(slot.as_mut().expect("checked above"))
+    }
+
     /// The process leader is gone and the rest of the process is being torn down: a killed engine shows this at once,
     /// but can only be waited for when its GPU memory is free, seconds later. Its stdin is already closed.
     fn dying(&self) -> bool {
@@ -7085,6 +7196,74 @@ impl Engine for StdioSubprocessEngine {
             .is_some_and(|v| v.split(',').any(|g| g == "json_schema"))
     }
 
+    fn evict_cache(&self) -> Result<bool, EngineError> {
+        if !self.supports_cache_evict() {
+            return Err(EngineError::Unsupported(
+                "this engine does not advertise cache_evict=1".to_string(),
+            ));
+        }
+        let mut slot = match self.proc.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => self.proc.lock().unwrap(),
+        };
+        // Generation increments `busy` while holding `proc` during admission, then releases the
+        // process lock while decoding. Taking `proc` here therefore closes the admission race:
+        // any already-admitted request is visible, and a new one cannot enter until EVICT ends.
+        // A locked process means another leg is active; refuse rather than waiting for it.
+        if self.busy.load(Ordering::SeqCst) != 0 {
+            return Ok(false);
+        }
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let _busy = BusyGuard(&self.busy);
+        // Unlike generation, EVICT must never start an unloaded engine.
+        let handle = self.running_existing(&mut slot)?;
+        handle.bus.drain_ctl();
+        {
+            let mut stdin = handle.stdin.lock().unwrap();
+            stdin
+                .write_all(b"EVICT\n")
+                .and_then(|_| stdin.flush())
+                .map_err(|e| EngineError::EngineDied(format!("EVICT write failed: {e}")))?;
+        }
+        let result = loop {
+            match handle.bus.recv_ctl(Some(Duration::from_secs(30))) {
+                Ok(BusLine::Line(line)) => {
+                    let trimmed = line.trim();
+                    let word = trimmed.split_whitespace().next().unwrap_or("");
+                    match word {
+                        "EVICTED" => break Ok(true),
+                        "EVICT_BUSY" => break Ok(false),
+                        "EVICT_UNSUPPORTED" => {
+                            break Err(EngineError::Unsupported(
+                                "this engine does not support on-demand cache eviction".to_string(),
+                            ));
+                        }
+                        "ERR" => {
+                            let why = trimmed.strip_prefix("ERR").unwrap_or("").trim();
+                            break Err(EngineError::EngineDied(format!("EVICT failed: {why}")));
+                        }
+                        // MEM/VROW/POOL are routed separately; ignore unrelated control chatter.
+                        _ => {}
+                    }
+                }
+                Ok(BusLine::TimedOut) => {
+                    break Err(EngineError::EngineDied(
+                        "timed out waiting for EVICTED".to_string(),
+                    ));
+                }
+                Ok(BusLine::Ended) => {
+                    break Err(EngineError::EngineDied(
+                        "engine exited during EVICT".to_string(),
+                    ));
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        self.settle_after_error(&mut slot, result.as_ref().err());
+        result
+    }
+
     fn generate(
         &self,
         req: &GenerateRequest,
@@ -7504,6 +7683,29 @@ impl Drop for StdioSubprocessEngine {
 mod engine_bus_tests {
     use super::{EngineBus, EngineError};
     use std::io::BufReader;
+
+    #[test]
+    fn evicted_clears_server_prefix_mirrors() {
+        let (bus, feeder) = EngineBus::manual(1);
+        {
+            let mut inner = bus.inner.lock().unwrap();
+            let st = &mut inner.slot[0];
+            st.held = vec![4, 5, 6];
+            st.held_imgs = Some(vec![11, 12]);
+            st.held_stream = vec![7, 8];
+            st.tail = vec![9];
+            st.releasing_imgs = Some(vec![13]);
+        }
+        feeder.push("EVICTED\n");
+        let inner = bus.inner.lock().unwrap();
+        let st = &inner.slot[0];
+        assert!(st.held.is_empty());
+        assert_eq!(st.held_imgs, Some(Vec::new()));
+        assert!(st.held_stream.is_empty());
+        assert!(st.tail.is_empty());
+        assert_eq!(st.releasing_imgs, Some(Vec::new()));
+        assert_eq!(inner.ctl.front().map(String::as_str), Some("EVICTED\n"));
+    }
 
     #[test]
     fn lines_arrive_in_order_and_eof_repeats() {

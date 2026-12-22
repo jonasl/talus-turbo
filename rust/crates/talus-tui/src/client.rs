@@ -65,21 +65,42 @@ impl Client {
         self.request("POST", path, Some(body.to_string()))
     }
 
+    /// POST with a caller-specific timeout. Cache eviction can legitimately take longer than the
+    /// three-second status/apply timeout while the engine flushes its idle caches.
+    pub fn post_with_timeout(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<(u16, Value), String> {
+        self.request_with_timeout("POST", path, Some(body.to_string()), timeout)
+    }
+
     fn request(
         &self,
         method: &str,
         path: &str,
         body: Option<String>,
     ) -> Result<(u16, Value), String> {
+        self.request_with_timeout(method, path, body, self.timeout)
+    }
+
+    fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<String>,
+        timeout: Duration,
+    ) -> Result<(u16, Value), String> {
         let addr = (self.host.as_str(), self.port)
             .to_socket_addrs()
             .map_err(|e| format!("{}: {e}", self.url()))?
             .next()
             .ok_or_else(|| format!("{}: no address", self.url()))?;
-        let mut s = TcpStream::connect_timeout(&addr, self.timeout)
+        let mut s = TcpStream::connect_timeout(&addr, timeout)
             .map_err(|e| format!("cannot reach {}: {e}", self.url()))?;
-        s.set_read_timeout(Some(self.timeout)).ok();
-        s.set_write_timeout(Some(self.timeout)).ok();
+        s.set_read_timeout(Some(timeout)).ok();
+        s.set_write_timeout(Some(timeout)).ok();
         let body = body.unwrap_or_default();
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: close\r\n",

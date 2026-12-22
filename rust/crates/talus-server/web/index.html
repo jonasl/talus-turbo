@@ -64,6 +64,10 @@
         <div class="gauge"><div class="fill accent" id="vision-fill"></div><span class="face mono" id="vision-face"></span></div>
       </dd></div>
     </dl>
+    <div class="composer-actions memory-actions">
+      <button id="evict-btn" class="ghost" type="button" title="Evict idle KV, conversation, and vision caches without unloading the model">Evict caches</button>
+      <span id="evict-status" class="cap" role="status" aria-live="polite"></span>
+    </div>
   </section>
 
   <section class="panel wide" id="slots-panel">

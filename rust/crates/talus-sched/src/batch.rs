@@ -279,14 +279,23 @@ pub enum SlotCommand<'a> {
     BYield,
     Clear,
     Reset,
+    /// On-demand, idle-only cache eviction. Engines that do not implement it answer
+    /// `EVICT_UNSUPPORTED`; it is deliberately separate from the destructive CLEAR/RESET commands.
+    Evict,
     Pin,
     Unpin,
     Save(&'a str),
     Restore(&'a str),
     VGeom,
     BPrefill(&'a str),
-    BGen { is_img: bool, rest: &'a str },
-    Gen { is_img: bool, rest: &'a str },
+    BGen {
+        is_img: bool,
+        rest: &'a str,
+    },
+    Gen {
+        is_img: bool,
+        rest: &'a str,
+    },
     Score(&'a str),
     Unknown(&'a str),
 }
@@ -312,6 +321,7 @@ pub fn parse_slot_command(line: &str) -> SlotCommand<'_> {
         "BYIELD" => SlotCommand::BYield,
         "CLEAR" => SlotCommand::Clear,
         "RESET" => SlotCommand::Reset,
+        "EVICT" => SlotCommand::Evict,
         "PIN" => SlotCommand::Pin,
         "UNPIN" => SlotCommand::Unpin,
         "SAVE" => SlotCommand::Save(rest.trim()),
@@ -382,6 +392,7 @@ mod tests {
         assert_eq!(parse_slot_command("BSHARE 0.25"), SlotCommand::BShare(0.25));
         assert_eq!(parse_slot_command("BSHARE -1.0"), SlotCommand::BShare(0.0));
         assert_eq!(parse_slot_command("BYIELD 0"), SlotCommand::BYield);
+        assert_eq!(parse_slot_command("EVICT"), SlotCommand::Evict);
         assert_eq!(
             parse_slot_command("SAVE /tmp/a.sess"),
             SlotCommand::Save("/tmp/a.sess")

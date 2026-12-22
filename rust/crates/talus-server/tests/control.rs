@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use talus_server::config::ServerConfig;
-use talus_server::engine::ScriptedMockEngine;
+use talus_server::engine::{Engine, ScriptedMockEngine};
 use talus_server::json::JsonValue;
 use talus_server::server::{ServerHandle, ServiceState, TalusServer};
 use talus_server::tokenizer::ByteTokenizer;
@@ -50,16 +50,23 @@ fn write_preset(dir: &Path, id: &str, args: &[&str]) {
 }
 
 fn start(control_dir: Option<PathBuf>) -> (ServerHandle, mpsc::Receiver<PathBuf>) {
-    let tok = ByteTokenizer::new();
     let engine = ScriptedMockEngine::with_scripts(vec!["Hello there, this is a mock.".to_string()]);
     engine.set_fixed_drafts(Some((12, 9)));
+    start_with_engine(control_dir, Arc::new(engine))
+}
+
+fn start_with_engine(
+    control_dir: Option<PathBuf>,
+    engine: Arc<ScriptedMockEngine>,
+) -> (ServerHandle, mpsc::Receiver<PathBuf>) {
+    let tok = ByteTokenizer::new();
     let cfg = ServerConfig {
         model_name: "qwen3.8-27b".to_string(),
         port: 0,
         control_dir,
         ..Default::default()
     };
-    let state = Arc::new(ServiceState::new(cfg, Arc::new(engine), tok));
+    let state = Arc::new(ServiceState::new(cfg, engine, tok));
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     state.control.set_restart_hook(move |p| {
@@ -113,6 +120,121 @@ fn status_reports_recent_requests() {
         Some(r#"{"model": "qwen3.8-27b"}"#),
     );
     assert_eq!(code, 403, "{body:?}");
+}
+
+#[test]
+fn evict_endpoint_is_independent_of_control_dir_and_reports_busy() {
+    if std::env::var("STRATA_API_KEY").is_ok() {
+        return;
+    }
+
+    // The control directory is not required for this maintenance endpoint. An engine without the
+    // capability still gets the same control in the UI and receives an explicit 501.
+    let (unsupported, _rx) = start(None);
+    let (code, body) = http(unsupported.port(), "POST", "/v1/talus/evict", Some("{}"));
+    assert_eq!(code, 501, "{body:?}");
+
+    let engine = Arc::new(ScriptedMockEngine::default());
+    engine.set_cache_evict_support(true);
+    let (srv, _rx) = start_with_engine(None, Arc::clone(&engine));
+    let (_, status) = http(srv.port(), "GET", "/v1/talus/status", None);
+    assert_eq!(status.get_bool("cache_evict"), Some(true));
+
+    // A complete request holds the read side of the quiescence gate. Eviction refuses rather than
+    // waiting for, or cancelling, that request.
+    let request_guard = srv.state.request_gate.read().unwrap();
+    let (code, _) = http(srv.port(), "POST", "/v1/talus/evict", Some("{}"));
+    assert_eq!(code, 409);
+    drop(request_guard);
+    assert_eq!(engine.evictions(), 0);
+
+    let (code, body) = http(srv.port(), "POST", "/v1/talus/evict", Some("{}"));
+    assert_eq!(code, 200, "{body:?}");
+    assert_eq!(body.get_str("status"), Some("evicted"));
+    assert_eq!(engine.evictions(), 1);
+
+    engine.set_evict_busy(true);
+    let (code, _) = http(srv.port(), "POST", "/v1/talus/evict", Some("{}"));
+    assert_eq!(code, 409);
+    assert_eq!(engine.evictions(), 1, "a busy eviction changes no cache");
+
+    engine.set_evict_busy(false);
+    engine.unload().unwrap();
+    let (code, _) = http(srv.port(), "POST", "/v1/talus/evict", Some("{}"));
+    assert_eq!(code, 503, "eviction never implicitly loads the engine");
+}
+
+#[test]
+fn evict_refuses_an_active_http_request_without_cancelling_it() {
+    if std::env::var("STRATA_API_KEY").is_ok() {
+        return;
+    }
+    let engine = Arc::new(
+        ScriptedMockEngine::with_scripts(vec!["Hello there, this is a mock.".to_string()])
+            .with_delay(Duration::from_secs(1)),
+    );
+    engine.set_cache_evict_support(true);
+    let (srv, _rx) = start_with_engine(None, Arc::clone(&engine));
+    let port = srv.port();
+    let request = std::thread::spawn(move || {
+        http(
+            port,
+            "POST",
+            "/completion",
+            Some(r#"{"prompt":"Hello world","n_predict":2}"#),
+        )
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while srv
+        .state
+        .running_requests
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        srv.state
+            .running_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    );
+    let (code, _) = http(srv.port(), "POST", "/v1/talus/evict", Some("{}"));
+    assert_eq!(code, 409);
+    assert_eq!(engine.evictions(), 0);
+    let (code, _) = request.join().unwrap();
+    assert_eq!(code, 200, "the active request was not cancelled");
+}
+
+#[test]
+fn mock_stdio_evict_replies_cover_success_busy_and_unsupported() {
+    let run = |engine: &ScriptedMockEngine| {
+        let mut output = Vec::new();
+        engine
+            .run_stdio_loop(
+                std::io::BufReader::new(std::io::Cursor::new(b"EVICT\nQUIT\n".to_vec())),
+                &mut output,
+            )
+            .unwrap();
+        String::from_utf8(output).unwrap()
+    };
+
+    let supported = ScriptedMockEngine::default();
+    supported.set_cache_evict_support(true);
+    let text = run(&supported);
+    assert!(text.contains("INFO cache_evict=1"), "{text}");
+    assert!(text.contains("EVICTED"), "{text}");
+    assert_eq!(supported.evictions(), 1);
+
+    let busy = ScriptedMockEngine::default();
+    busy.set_cache_evict_support(true);
+    busy.set_evict_busy(true);
+    assert!(run(&busy).contains("EVICT_BUSY"));
+    assert_eq!(busy.evictions(), 0);
+
+    let unsupported = ScriptedMockEngine::default();
+    assert!(run(&unsupported).contains("EVICT_UNSUPPORTED"));
 }
 
 #[test]

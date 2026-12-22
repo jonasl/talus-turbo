@@ -286,6 +286,7 @@ fn print_once(client: &Client) -> i32 {
 enum Msg {
     Status(Box<Result<Snapshot, String>>),
     Presets(Value),
+    EvictDone(Box<Result<(u16, Value), String>>),
     Bench(talus_bench_core::runner::Event),
     BenchDone(Box<Result<talus_bench_core::runner::RunOutcome, String>>),
 }
@@ -329,6 +330,10 @@ fn run(mut app: App, client: Client) -> std::io::Result<()> {
                 match m {
                     Msg::Status(s) => app.on_status(*s),
                     Msg::Presets(v) => app.on_presets(&v),
+                    Msg::EvictDone(r) => {
+                        app.on_evict_result(*r);
+                        let _ = wake_tx.send(());
+                    }
                     Msg::Bench(e) => app.bench.on_event(e),
                     Msg::BenchDone(r) => {
                         app.bench.on_done(*r);
@@ -364,6 +369,18 @@ fn run(mut app: App, client: Client) -> std::io::Result<()> {
                         client.lock().unwrap().set_api_key(Some(k));
                     }
                     let _ = wake_tx.send(());
+                }
+                Action::Evict => {
+                    let c = client.lock().unwrap().clone();
+                    let evict_tx = bench_tx.clone();
+                    std::thread::spawn(move || {
+                        let res = c.post_with_timeout(
+                            "/v1/talus/evict",
+                            &Value::Object(Default::default()),
+                            Duration::from_secs(35),
+                        );
+                        let _ = evict_tx.send(Msg::EvictDone(Box::new(res)));
+                    });
                 }
                 Action::StartBench(cfg) => {
                     let cancel = app.bench.start();

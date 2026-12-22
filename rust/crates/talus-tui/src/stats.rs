@@ -193,6 +193,8 @@ pub struct Snapshot {
     pub preset: Option<String>,
     pub state: String,
     pub loaded: bool,
+    /// Whether the loaded engine advertises on-demand idle cache eviction.
+    pub cache_evict: bool,
     pub running: u64,
     pub queued: u64,
     pub uptime_s: u64,
@@ -633,6 +635,10 @@ pub fn parse_status(v: &Value) -> Snapshot {
         preset: v.get("preset").and_then(Value::as_str).map(str::to_string),
         state: s(v, "state"),
         loaded: v.get("loaded").and_then(Value::as_bool).unwrap_or(false),
+        cache_evict: v
+            .get("cache_evict")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         running,
         queued: u(v, "queued"),
         uptime_s: u(v, "uptime_s"),

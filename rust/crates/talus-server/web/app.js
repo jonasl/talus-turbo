@@ -32,6 +32,7 @@ let lastSnapshot = null; // most recent parsed status, for views that ask outsid
 let recentStamp = ""; // rebuild the table only when its data changed
 let slotCells = []; // cached DOM of the slot rows, updated in place so bars animate
 let slotShape = ""; // what the cached rows were built for
+const eviction = { busy: false }; // on-demand cache eviction is independent of --control-dir
 
 /* ---------------------------------------------------------------- API key */
 
@@ -84,6 +85,35 @@ async function api(path) {
   if (!res.ok) throw new Error("HTTP " + res.status + " on " + path);
   return res.json();
 }
+
+async function evictCaches() {
+  if (eviction.busy) return;
+  if (!window.confirm("Evict idle KV, conversation, and vision caches? Active requests are not cancelled; the model stays loaded.")) return;
+  eviction.busy = true;
+  $("evict-btn").disabled = true;
+  $("evict-status").textContent = "Evicting…";
+  const headers = { "Content-Type": "application/json", Accept: "application/json" };
+  if (apiKey) headers.Authorization = "Bearer " + apiKey;
+  try {
+    const res = await fetch("/v1/talus/evict", { method: "POST", headers, body: "{}" });
+    let json = null;
+    try { json = await res.json(); } catch (_) {}
+    if (res.status === 401) needKey();
+    if (!res.ok) {
+      const msg = json && json.error && (json.error.message || json.error);
+      throw new Error(typeof msg === "string" ? msg : `HTTP ${res.status}`);
+    }
+    $("evict-status").textContent = "Idle caches evicted; model weights stay loaded.";
+    tick();
+  } catch (e) {
+    $("evict-status").textContent = String((e && e.message) || e);
+  } finally {
+    eviction.busy = false;
+    $("evict-btn").disabled = false;
+  }
+}
+
+$("evict-btn").onclick = evictCaches;
 
 // The TUI's merge (talus-tui main.rs fetch_snapshot): the status payload carries no KV pool, so
 // /metrics supplies it and the live counters; /slots supplies the per-slot telemetry.
@@ -426,6 +456,7 @@ function baseFields(v) {
     preset: typeof v.preset === "string" ? v.preset : null,
     state: str(v, "state"),
     loaded: v.loaded === true,
+    cache_evict: v.cache_evict === true,
     running: u64(v, "running"),
     queued: u64(v, "queued"),
     uptime_s: u64(v, "uptime_s"),
@@ -639,6 +670,7 @@ function kvAllocated(p) {
 }
 
 function render(s) {
+  $("evict-btn").disabled = eviction.busy;
   const st = stateText(s);
   const pill = $("state-pill");
   setText(pill, st.text);

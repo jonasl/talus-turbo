@@ -1688,6 +1688,14 @@ impl NemochonkEngine {
         self.mtp_vision_cursor = 0;
     }
 
+    /// Release the device-side picture-row arena as part of an explicit cache eviction. Normal
+    /// request completion only resets its cursors so the next picture can reuse the allocation.
+    pub fn evict_vision_rows(&mut self) {
+        self.clear_vision_rows();
+        self.vision_rows_d = DevBuf::empty();
+        self.mem_dirty = true;
+    }
+
     fn splice_vision_into_cur(&self, tokens: &[i32], cursor: &mut usize) -> Result<()> {
         if self.vision_total_rows == 0 || *cursor >= self.vision_total_rows {
             return Ok(());
@@ -1829,6 +1837,31 @@ impl NemochonkEngine {
             self.mem_dirty = true;
         }
         n
+    }
+
+    /// Evict all idle KV and parked-conversation caches without unloading model weights.
+    ///
+    /// `None` means a pinned session or parked entry would have to be discarded. The caller
+    /// reports that as `EVICT_BUSY`; no cache is changed in that case. Lazy sessions are already
+    /// evicted and are simply omitted from the returned list of newly freed sessions.
+    pub fn evict_idle_caches(&mut self) -> Option<Vec<usize>> {
+        if self.sessions.iter().any(|s| s.pinned)
+            || self.conv_cache.entries().iter().any(|e| e.pinned)
+        {
+            return None;
+        }
+        let mut freed = Vec::new();
+        for session in 0..self.n_sessions() {
+            if self.sessions[session].lazy {
+                // A lazy session has no device arena, but it can still carry reset metadata after
+                // an unusual restore/error path. Clear that metadata without allocating it.
+                let _ = self.reset_session(session);
+            } else if self.free_session(session) {
+                freed.push(session);
+            }
+        }
+        self.clear_conv_cache();
+        Some(freed)
     }
 
     pub fn take_mem_dirty(&mut self) -> bool {

@@ -147,6 +147,17 @@ impl NemochonkVision {
         )
     }
 
+    /// Drop every cached picture embedding while keeping the loaded vision tower and its weights.
+    ///
+    /// The cache is owned by this object, so callers must serialize this with encoding (the serve
+    /// loop does that by submitting the clear to its `VisionWorker`). Hits are a cumulative
+    /// telemetry counter and are intentionally retained; row bytes and entries drop to zero.
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.order.clear();
+        self.cache_bytes = 0;
+    }
+
     /// Encodes `img_bytes` (or returns cached embeddings for `key`).
     /// Returns `(rows_flat, n_rows, prep_ms, tower_ms)`.
     pub fn encode_cached(

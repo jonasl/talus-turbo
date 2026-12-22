@@ -19,7 +19,7 @@
 //! file (the same-size collision that voided PR #7's vision eval).
 
 use crate::json::JsonValue;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -668,6 +668,9 @@ struct State {
     cache: HashMap<String, Cached>,
     /// LRU: front = most recently used; eviction deletes the `.sve`
     order: VecDeque<String>,
+    /// Request artifacts (temporary `.img` inputs and combine files) are tracked so an on-demand
+    /// eviction can remove them too; they are recreated on the next request.
+    artifacts: HashSet<PathBuf>,
     /// V4 (docs/VIDEO.md): the videos' frames, keyed by the whole-video key —
     /// a multi-turn re-reference of the same video reuses them instead of
     /// re-extracting (the ffmpeg pass is the expensive part; the per-frame
@@ -769,6 +772,7 @@ impl VisionEncoder {
                 live: None,
                 cache: HashMap::new(),
                 order: VecDeque::new(),
+                artifacts: HashSet::new(),
                 videos: HashMap::new(),
                 vorder: VecDeque::new(),
                 vbytes: 0,
@@ -898,6 +902,44 @@ impl VisionEncoder {
         )
     }
 
+    /// Clear picture, combine-file, and whole-video caches without stopping the encoder.
+    ///
+    /// The encoder process (and therefore its loaded weights) and the native tower stay alive.
+    /// Callers must hold the server request quiescence gate: a request may still be consuming a
+    /// combine file after `encode_request` has released the state lock.
+    pub fn clear_cache(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, cached) in st.cache.drain() {
+            if !cached.path.as_os_str().is_empty() {
+                let _ = std::fs::remove_file(cached.path);
+            }
+        }
+        st.order.clear();
+        for path in st.artifacts.drain() {
+            let _ = std::fs::remove_file(path);
+        }
+        st.videos.clear();
+        st.vorder.clear();
+        st.vbytes = 0;
+
+        // Also clean stale files from an earlier process or a failed encode. The cache directory
+        // is dedicated to these two suffixes; unrelated operator files are left alone. The
+        // request quiescence gate makes this safe even for a combine file still in use.
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("sve" | "img")
+                ) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        // `live`, `out_dim`, and `geom` deliberately survive: they describe the loaded encoder
+        // and its geometry, not cached pictures.
+    }
+
     /// Fetch an image's bytes (data URL, `file://`, `http(s)://` via curl, or a plain path) under
     /// this encoder's fetch timeout — the frontend's intake, so a slow image host costs this
     /// request its own time, not the encoder's `ENC` clock.
@@ -932,7 +974,7 @@ impl VisionEncoder {
         for bytes in images {
             pictures.push(self.encode_locked(&mut st, bytes)?);
         }
-        let combine = self.combine_locked(&pictures)?;
+        let combine = self.combine_locked(&mut st, &pictures)?;
         Ok(GeniPayload {
             img_keys: pictures
                 .iter()
@@ -1043,6 +1085,7 @@ impl VisionEncoder {
         }
         let img = self.dir.join(format!("{key}.img"));
         let sve = self.dir.join(format!("{key}.sve"));
+        st.artifacts.insert(img.clone());
         std::fs::write(&img, bytes).map_err(|e| {
             format!(
                 "vision: cannot write the picture file {}: {e}",
@@ -1064,6 +1107,7 @@ impl VisionEncoder {
             };
         }
         let _ = std::fs::remove_file(&img);
+        st.artifacts.remove(&img);
         let (n, nx, ny) = match result {
             Ok(v) => v,
             Err(EncErr::Refused(m) | EncErr::Dead(m)) => return Err(m),
@@ -1177,9 +1221,10 @@ impl VisionEncoder {
     }
 
     /// Concatenate the pictures' SVE records into one file named for their content hash. Written
-    /// only if absent; never deleted (the engine opens it later, after the caller's lock is long
-    /// gone). Callers that must keep parts from being evicted hold the state lock across this.
-    fn combine_locked(&self, pictures: &[Cached]) -> Result<PathBuf, String> {
+    /// only if absent; the engine opens it later, after the caller's lock is long gone. The path is
+    /// tracked so explicit cache eviction can remove it after the request quiescence gate closes.
+    /// Callers that must keep parts from being evicted hold the state lock across this.
+    fn combine_locked(&self, st: &mut State, pictures: &[Cached]) -> Result<PathBuf, String> {
         let mut buf: Vec<u8> = Vec::new();
         for p in pictures {
             let mut f = std::fs::File::open(&p.path).map_err(|e| {
@@ -1203,14 +1248,15 @@ impl VisionEncoder {
                 )
             })?;
         }
+        st.artifacts.insert(path.clone());
         Ok(path)
     }
 
     /// The GENI embeddings argument for a picture list that was already encoded (used by tests
     /// and, later, by the frontend's retry path).
     pub fn combine_of(&self, pictures: &[Cached]) -> Result<PathBuf, String> {
-        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.combine_locked(pictures)
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.combine_locked(&mut guard, pictures)
     }
 }
 
@@ -1402,6 +1448,24 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(third.pictures[0].n, 4);
         assert!(!die_once.exists());
+
+        // Explicit eviction removes both the tracked combine artifact and cached SVE records,
+        // while leaving the loaded encoder process and its reported geometry alive.
+        let combine = payload.combine.clone();
+        let picture = payload.pictures[0].path.clone();
+        let third_picture = third.pictures[0].path.clone();
+        let stale = dir.join("stale.img");
+        let operator_file = dir.join("operator.txt");
+        std::fs::write(&stale, b"stale").unwrap();
+        std::fs::write(&operator_file, b"keep").unwrap();
+        enc.clear_cache();
+        assert!(!combine.exists());
+        assert!(!picture.exists());
+        assert!(!third_picture.exists());
+        assert!(!stale.exists());
+        assert!(operator_file.exists());
+        assert_eq!(enc.cache_stats().0, 0);
+        assert_eq!(enc.out_dim(), Some(2560));
         drop(enc);
         let _ = std::fs::remove_dir_all(&dir);
     }

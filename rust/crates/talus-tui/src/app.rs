@@ -65,6 +65,8 @@ pub enum Modal {
         lines: Vec<String>,
         cfg: Box<talus_bench_core::config::Config>,
     },
+    /// Evict idle caches without unloading the model or cancelling active requests.
+    ConfirmEvict,
     Help,
 }
 
@@ -79,6 +81,8 @@ pub enum Action {
         body: Value,
         new_key: Option<String>,
     },
+    /// POST `{}` to `/v1/talus/evict` on a worker thread.
+    Evict,
     /// Run this talus-bench config on a worker thread; feed its events to `App::bench`.
     StartBench(Box<talus_bench_core::config::Config>),
 }
@@ -105,6 +109,8 @@ pub struct App {
     pub tune_cursor: usize,
     pub modal: Modal,
     pub notice: Option<String>,
+    /// True while the asynchronous eviction POST is in flight.
+    evict_pending: bool,
     pub restarting_since: Option<Instant>,
     /// Restart reported by apply; cleared when the server answers again.
     pub restart_model: Option<String>,
@@ -133,6 +139,7 @@ impl App {
             tune_cursor: 0,
             modal: Modal::None,
             notice: None,
+            evict_pending: false,
             restarting_since: None,
             restart_model: None,
             restart_seen_down: false,
@@ -546,6 +553,45 @@ impl App {
         };
     }
 
+    /// Ask before dropping idle caches. This is deliberately available for engines that do not
+    /// advertise support: the server can answer 501, just as it does for other unsupported controls.
+    pub fn prepare_evict(&mut self) {
+        if self.evict_pending {
+            return;
+        }
+        if self.snapshot.is_none() {
+            self.message(
+                "Not connected",
+                vec!["The server is not answering yet.".into()],
+            );
+            return;
+        }
+        self.modal = Modal::ConfirmEvict;
+    }
+
+    /// The server's reply to an on-demand eviction.
+    pub fn on_evict_result(&mut self, res: Result<(u16, Value), String>) {
+        self.evict_pending = false;
+        self.modal = Modal::None;
+        match res {
+            Ok((200, _)) => {
+                self.notice = Some("Idle caches evicted; model weights stay loaded.".into());
+            }
+            Ok((code, v)) => {
+                self.message(
+                    "Cache eviction not completed",
+                    vec![format!(
+                        "The server said ({code}): {}",
+                        crate::client::error_message(&v)
+                    )],
+                );
+            }
+            Err(e) => {
+                self.message("Cache eviction not completed", vec![e]);
+            }
+        }
+    }
+
     fn message(&mut self, title: &str, lines: Vec<String>) {
         self.modal = Modal::Message {
             title: title.to_string(),
@@ -657,6 +703,24 @@ impl App {
                     }
                 };
             }
+            Modal::ConfirmEvict => {
+                return match k.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        self.evict_pending = true;
+                        self.modal = Modal::None;
+                        self.notice = Some("Evicting idle caches…".into());
+                        Action::Evict
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.modal = Modal::None;
+                        Action::None
+                    }
+                    _ => {
+                        self.modal = Modal::ConfirmEvict;
+                        Action::None
+                    }
+                };
+            }
             Modal::Message { .. } | Modal::Help => return Action::None,
             Modal::None => {}
         }
@@ -675,7 +739,11 @@ impl App {
             KeyCode::BackTab => self.screen = next_screen(self.screen, -1),
             KeyCode::F(5) | KeyCode::Char('g') => return Action::Refresh,
             _ => match self.screen {
-                Screen::Status => {}
+                Screen::Status => {
+                    if k.code == KeyCode::Char('e') {
+                        self.prepare_evict();
+                    }
+                }
                 Screen::Models => self.models_key(k.code),
                 Screen::Tuning => self.tuning_key(k.code),
                 Screen::Bench => self.bench_key(k.code),
@@ -838,6 +906,28 @@ mod tests {
             .iter()
             .position(|r| matches!(r, Row::Opt(o) if o.id == id))
             .unwrap()
+    }
+
+    #[test]
+    fn status_eviction_control_asks_then_returns_the_action() {
+        let mut a = app_on("mimo-v2.6-flash");
+        a.screen = Screen::Status;
+        assert_eq!(a.on_key(key(KeyCode::Char('e'))), Action::None);
+        assert_eq!(a.modal, Modal::ConfirmEvict);
+        assert_eq!(a.on_key(key(KeyCode::Char('n'))), Action::None);
+        assert_eq!(a.modal, Modal::None);
+        assert_eq!(a.on_key(key(KeyCode::Char('e'))), Action::None);
+        assert_eq!(a.on_key(key(KeyCode::Char('y'))), Action::Evict);
+        assert_eq!(a.modal, Modal::None);
+        assert!(a.evict_pending);
+        a.on_evict_result(Ok((200, json!({"status": "evicted"}))));
+        assert!(!a.evict_pending);
+        assert_eq!(a.modal, Modal::None);
+        assert!(a.notice.as_deref().unwrap().contains("weights stay loaded"));
+        a.on_evict_result(Ok((501, json!({"error": {"message": "unsupported"}}))));
+        assert!(
+            matches!(a.modal, Modal::Message { ref title, .. } if title == "Cache eviction not completed")
+        );
     }
 
     #[test]

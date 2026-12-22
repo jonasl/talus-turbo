@@ -1471,6 +1471,7 @@ fn drain_pressure_evictions(
 }
 
 type VisionEncodeResult = Result<(Vec<f32>, f64, f64, String), String>;
+type VisionClearReply = Arc<(Mutex<Option<String>>, Condvar)>;
 
 struct VisionJob {
     slot: Option<usize>,
@@ -1479,6 +1480,8 @@ struct VisionJob {
     frame: Option<Vec<u8>>,
     prompt_ids: Vec<i32>,
     reply: Option<Arc<(Mutex<Option<VisionEncodeResult>>, Condvar)>>,
+    /// A clear job carries no image. Its reply is the post-clear `VROW` telemetry line.
+    clear_reply: Option<VisionClearReply>,
 }
 
 struct VisionDone {
@@ -1500,7 +1503,15 @@ impl VisionWorker {
         let inner = talus_sched::AsyncVisionWorker::spawn(
             "talus-nemochonk-vision",
             || {},
-            move |job: VisionJob| {
+            move |mut job: VisionJob| {
+                if let Some(reply) = job.clear_reply.take() {
+                    // The clear runs on this same FIFO worker thread as encoding, so it cannot
+                    // race a tower encode or discard a picture while another job is using it.
+                    vis.clear_cache();
+                    *reply.0.lock().unwrap() = Some(vis.vrow_line());
+                    reply.1.notify_one();
+                    return None;
+                }
                 let res = encode_vision_frame_rows(
                     Some(&mut vis),
                     job.img_keys.as_deref(),
@@ -1537,6 +1548,7 @@ impl VisionWorker {
             frame,
             prompt_ids,
             reply: None,
+            clear_reply: None,
         });
     }
 
@@ -1559,6 +1571,28 @@ impl VisionWorker {
             frame,
             prompt_ids,
             reply: Some(Arc::clone(&reply)),
+            clear_reply: None,
+        });
+        let (rmu, rcv) = &*reply;
+        let mut g = rmu.lock().unwrap();
+        while g.is_none() {
+            g = rcv.wait(g).unwrap();
+        }
+        g.take().unwrap()
+    }
+
+    /// Clear the engine-side picture-row cache on the vision worker and return its new `VROW`
+    /// line. The loaded tower is not destroyed or reloaded.
+    fn clear_sync(&self) -> String {
+        let reply: VisionClearReply = Arc::new((Mutex::new(None), Condvar::new()));
+        self.inner.submit(VisionJob {
+            slot: None,
+            img_keys: None,
+            img_bytes: None,
+            frame: None,
+            prompt_ids: Vec::new(),
+            reply: None,
+            clear_reply: Some(Arc::clone(&reply)),
         });
         let (rmu, rcv) = &*reply;
         let mut g = rmu.lock().unwrap();
@@ -1602,13 +1636,13 @@ fn serve_batched(
         let vis_pf = if vision_worker.is_some() { 1 } else { 0 };
         emit!(
             out,
-            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kvfmt={kvfmt} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} batch_slots={n_slots} slot_cache=1 slot_prefill=1 slot_prefill_vision={vis_pf} grammar=json_schema load_s={load_s:.2}",
+            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kvfmt={kvfmt} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} batch_slots={n_slots} slot_cache=1 slot_prefill=1 slot_prefill_vision={vis_pf} cache_evict=1 grammar=json_schema load_s={load_s:.2}",
             boot_mf.fp_mib
         );
     } else {
         emit!(
             out,
-            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kvfmt={kvfmt} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} grammar=json_schema load_s={load_s:.2}",
+            "INFO engine=talus model=nemochonk vocab={v_len} chunk={chunk} kvfmt={kvfmt} kv={kv_bytes} kv_pool_mib={kv_mib} footprint_mib={} cache_evict=1 grammar=json_schema load_s={load_s:.2}",
             boot_mf.fp_mib
         );
     }
@@ -2878,6 +2912,43 @@ fn serve_batched(
                         ),
                     }
                 }
+            }
+            SlotCommand::Evict => {
+                // EVICT is a cache-maintenance command, never a cancellation command. In
+                // particular, do not take the CLEAR/RESET path's `take()`/cancel steps here.
+                let busy = slots.iter().any(Option::is_some)
+                    || prefills.iter().any(Option::is_some)
+                    || pending_vision.iter().any(Option::is_some);
+                if busy {
+                    emit!(out, "EVICT_BUSY");
+                    eprintln!("talus-nemochonk: EVICT refused while a request is active");
+                    continue;
+                }
+                let Some(freed) = eng.evict_idle_caches() else {
+                    // Pinned sessions and pinned parked conversations retain their existing
+                    // pin semantics; leave every cache untouched and ask the caller to retry later.
+                    emit!(out, "EVICT_BUSY");
+                    eprintln!("talus-nemochonk: EVICT refused because a cache is pinned");
+                    continue;
+                };
+                for s in 0..eng.n_sessions() {
+                    pool_ctl.mark_freed(s);
+                }
+                for s in freed {
+                    emit!(out, "BEVICT {s}");
+                }
+                if let Some(vw) = vision_worker.as_ref() {
+                    // This submits a FIFO job to the VisionWorker thread; the tower and its
+                    // weights stay loaded while only the picture-row cache is cleared.
+                    let vrow = vw.clear_sync();
+                    emit!(out, "{vrow}");
+                }
+                eng.evict_vision_rows();
+                emit_mem_report(eng, n_slots, solo_session, &mut out);
+                let _ = eng.take_mem_dirty();
+                pool_timer.mark_emitted(eng.total_pos());
+                eprintln!("talus-nemochonk: on-demand cache eviction complete");
+                emit!(out, "EVICTED");
             }
             SlotCommand::Clear | SlotCommand::Reset => {
                 let cleared_toks = eng.total_pos();
