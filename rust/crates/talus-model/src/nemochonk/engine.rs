@@ -518,7 +518,9 @@ impl SessionState {
 
 /// Computes each session's KV row ceiling from `max_ctx`, `kv_pool_tokens`, and `n_sessions`.
 pub use talus_mem::kv_pool::per_session_kv_cap;
-use talus_mem::kv_pool::{check_shared_kv_pool_fit, shared_session_kv_caps};
+use talus_mem::kv_pool::{
+    check_shared_kv_pool_fit, kv_pool_pressure_victims, shared_session_kv_caps,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GraphKey {
@@ -663,6 +665,12 @@ pub struct NemochonkEngine {
     // Per-session persistent states
     sessions: Vec<SessionState>,
     active_session: usize,
+    /// Sessions that must not be released by shared-pool pressure eviction.  The serve loop
+    /// refreshes this set from its active decode/prefill/vision state before every quantum.
+    pressure_protected: Vec<usize>,
+    pressure_eviction_enabled: bool,
+    /// Victims released inside an engine allocation, drained by the serve loop for BEVICT/POOL.
+    pressure_evictions: Vec<usize>,
     layer_to_state_idx: Vec<usize>,
     gdp_conv_ptrs_d: DevBuf,
     gdp_ssm_ptrs_d: DevBuf,
@@ -1231,6 +1239,9 @@ impl NemochonkEngine {
             mem_dirty: true,
             sessions,
             active_session: 0,
+            pressure_protected: Vec::new(),
+            pressure_eviction_enabled: false,
+            pressure_evictions: Vec::new(),
             layer_to_state_idx,
             gdp_conv_ptrs_d,
             gdp_ssm_ptrs_d,
@@ -1724,6 +1735,65 @@ impl NemochonkEngine {
         })
     }
 
+    /// Enables shared-pool pressure eviction and sets the sessions that are currently in use.
+    /// The serve loop calls this before each quantum and before admitting a new slot.  It is
+    /// opt-in so embedders that do not track slot activity retain the old fail-fast behavior.
+    pub fn set_pressure_eviction_protected(&mut self, protected: &[usize]) {
+        self.pressure_protected = protected.to_vec();
+        self.pressure_protected.sort_unstable();
+        self.pressure_protected.dedup();
+        self.pressure_eviction_enabled = true;
+    }
+
+    /// Returns sessions released by pressure eviction since the last call.
+    pub fn take_pressure_evictions(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.pressure_evictions)
+    }
+
+    /// Releases the least-cached idle sessions needed for `projected_rows`, never releasing a
+    /// protected or pinned session.  Candidate order is least live tokens first, then slot index;
+    /// this keeps the policy deterministic without adding another clock to the GPU engine.
+    fn evict_idle_for_pressure(&mut self, extra_protected: &[usize], projected_rows: usize) {
+        if !self.pressure_eviction_enabled || self.opts.kv_pool_tokens == 0 {
+            return;
+        }
+        let mut protected = self.pressure_protected.clone();
+        protected.extend_from_slice(extra_protected);
+        protected.sort_unstable();
+        protected.dedup();
+        let mut candidates: Vec<(usize, usize)> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(idx, sess)| !sess.lazy && !sess.pinned && !protected.contains(idx))
+            .map(|(idx, sess)| (idx, sess.cap_rows))
+            .collect();
+        candidates.sort_by(|a, b| {
+            self.sessions[a.0]
+                .pos
+                .cmp(&self.sessions[b.0].pos)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let victims = kv_pool_pressure_victims(
+            projected_rows,
+            self.opts.kv_pool_tokens,
+            &candidates,
+            &protected,
+        );
+        for victim in victims {
+            let freed_rows = self.sessions[victim].cap_rows;
+            if self.free_session(victim) {
+                self.pressure_evictions.push(victim);
+                eprintln!(
+                    "talus-nemochonk: KV pressure eviction session {victim} ({freed_rows} rows)"
+                );
+                if self.active_session == victim {
+                    self.active_session = protected.first().copied().unwrap_or(0);
+                }
+            }
+        }
+    }
+
     fn check_shared_kv_capacity(&self, session: usize, new_rows: usize) -> Result<()> {
         let current_rows = if self.sessions[session].lazy {
             0
@@ -1737,6 +1807,37 @@ impl NemochonkEngine {
             new_rows,
             self.opts.kv_pool_tokens,
         )
+    }
+
+    /// Checks a replacement allocation, making room from idle sessions before reporting a
+    /// pool-full refusal.  The check remains failure-atomic: no destination buffers are changed
+    /// until the post-eviction budget check succeeds.
+    fn check_shared_kv_capacity_with_eviction(
+        &mut self,
+        session: usize,
+        new_rows: usize,
+    ) -> Result<()> {
+        if let Err(e) = self.check_shared_kv_capacity(session, new_rows) {
+            let pool_full = matches!(
+                &e,
+                CoreError::InvalidArgument { reason } if reason.starts_with("KV pool full")
+            );
+            if !pool_full || !self.pressure_eviction_enabled {
+                return Err(e);
+            }
+            let current_rows = if self.sessions[session].lazy {
+                0
+            } else {
+                self.sessions[session].cap_rows
+            };
+            let projected_rows = self
+                .allocated_kv_rows()
+                .saturating_sub(current_rows)
+                .saturating_add(new_rows);
+            self.evict_idle_for_pressure(&[session], projected_rows);
+            return self.check_shared_kv_capacity(session, new_rows);
+        }
+        Ok(())
     }
 
     /// Returns `(cells, free, main, slots)` in allocated KV-row units.
@@ -1815,14 +1916,14 @@ impl NemochonkEngine {
         if !self.sessions[session].lazy {
             return Ok(());
         }
+        let init_rows = self.sessions[session].initial_rows;
+        // A lazy session must not allocate its initial buffers when other sessions already own
+        // the shared budget.  Check before allocating so a refusal leaves the lazy stub intact.
+        self.check_shared_kv_capacity_with_eviction(session, init_rows)?;
         let hp = &self.weights.hp;
         let h = hp.ssm_n_group;
         let d_k = hp.ssm_d_state;
         let d_v = hp.ssm_d_inner / h;
-        let init_rows = self.sessions[session].initial_rows;
-        // A lazy session must not allocate its initial buffers when other sessions already own
-        // the shared budget.  Check before allocating so a refusal leaves the lazy stub intact.
-        self.check_shared_kv_capacity(session, init_rows)?;
         let (gdp, mqa, mtp_kv, mtp_pending_h) = Self::alloc_session_buffers(
             self.n_gdp,
             self.n_mqa,
@@ -1982,7 +2083,7 @@ impl NemochonkEngine {
             return Ok(());
         }
         let planned_cap = self.planned_kv_capacity(session, needed_rows)?;
-        self.check_shared_kv_capacity(session, planned_cap)?;
+        self.check_shared_kv_capacity_with_eviction(session, planned_cap)?;
         self.ensure_session(session)?;
 
         let cap_rows = self.sessions[session].cap_rows;
@@ -2042,6 +2143,19 @@ impl NemochonkEngine {
     /// The simulation includes earlier requests in the same batch (including duplicate session
     /// indices), so a later pool-full refusal cannot leave an earlier session partially grown.
     fn ensure_kv_capacities(&mut self, requests: &[(usize, usize)]) -> Result<()> {
+        // Every session in a packed operation is protected while the operation is preflighted and
+        // applied.  Otherwise growing one lane could evict another lane in the same batch.
+        let saved_protected = self.pressure_protected.clone();
+        self.pressure_protected
+            .extend(requests.iter().map(|(session, _)| *session));
+        self.pressure_protected.sort_unstable();
+        self.pressure_protected.dedup();
+        let result = self.ensure_kv_capacities_inner(requests);
+        self.pressure_protected = saved_protected;
+        result
+    }
+
+    fn ensure_kv_capacities_inner(&mut self, requests: &[(usize, usize)]) -> Result<()> {
         let mut planned = HashMap::<usize, usize>::new();
         let mut replacements = Vec::new();
         for &(session, needed_rows) in requests {
@@ -2055,11 +2169,31 @@ impl NemochonkEngine {
             }
             planned.insert(session, new_rows);
         }
-        check_shared_kv_capacity_plan(
-            self.allocated_kv_rows(),
-            &replacements,
-            self.opts.kv_pool_tokens,
-        )?;
+        let allocated_rows = self.allocated_kv_rows();
+        if let Err(e) =
+            check_shared_kv_capacity_plan(allocated_rows, &replacements, self.opts.kv_pool_tokens)
+        {
+            let pool_full = matches!(
+                &e,
+                CoreError::InvalidArgument { reason } if reason.starts_with("KV pool full")
+            );
+            if !pool_full || !self.pressure_eviction_enabled {
+                return Err(e);
+            }
+            let mut projected_rows = allocated_rows;
+            for &(_, current_rows, new_rows) in &replacements {
+                projected_rows = projected_rows
+                    .saturating_sub(current_rows)
+                    .saturating_add(new_rows);
+            }
+            let protected: Vec<usize> = requests.iter().map(|(session, _)| *session).collect();
+            self.evict_idle_for_pressure(&protected, projected_rows);
+            check_shared_kv_capacity_plan(
+                self.allocated_kv_rows(),
+                &replacements,
+                self.opts.kv_pool_tokens,
+            )?;
+        }
 
         for &(session, needed_rows) in requests {
             self.ensure_kv_capacity(session, needed_rows)?;
@@ -2436,7 +2570,12 @@ impl NemochonkEngine {
         if let Some((src_session, idx, reuse)) = best {
             if src_session != session {
                 // Ensure dst KV has room for `reuse` rows and D2D-copy MQA + MTP KV rows 0..reuse!
-                self.ensure_kv_capacity(session, reuse)?;
+                // The source is live input to the copy, so pressure eviction must not release it.
+                let saved_protected = self.pressure_protected.clone();
+                self.pressure_protected.push(src_session);
+                let ensure_result = self.ensure_kv_capacity(session, reuse);
+                self.pressure_protected = saved_protected;
+                ensure_result?;
                 let hp = &self.weights.hp;
                 let k_bytes = reuse * kv_row_bytes(self.opts.kv_format, false, hp.head_dim);
                 let v_bytes = reuse * kv_row_bytes(self.opts.kv_format, true, hp.head_dim);

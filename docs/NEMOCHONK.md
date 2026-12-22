@@ -252,6 +252,10 @@ disk:
   - Lazy growing shared KV pool (`--kv-pool-tokens`, `--kv-grow`,
     `--kv-idle-evict`) with live `POOL` and `MEM` (`VmRSS` + `amdgpu` GTT / KFD
     VRAM `fp_mib`, `conv_cache`) reporting for `talus-server` and `talus-tui`.
+    When the shared row budget is full, allocation pressure releases idle, unpinned
+    sessions (least live tokens first) instead of refusing an incoming request;
+    active decode/prefill/vision slots are protected. `--kv-idle-evict` remains the
+    timeout-based sweep.
   - Quantized MQA KV cache formats via `--kv fp16|int8|q4_0|k8v4` (fixed at
     boot, graph-safe): per-row self-describing layouts (`int8` = 264 B with 4
     fp16 absmax/127 scales + 256 codes; `q4_0` = 144 B with 8 ggml blocks over

@@ -344,6 +344,37 @@ pub fn check_shared_kv_pool_fit(
     Ok(())
 }
 
+/// Selects idle sessions to release when a shared KV allocation would exceed its budget.
+///
+/// `projected_rows` is the total after the requested allocation, before any victims are released.
+/// `candidates` is `(session, resident_rows)` in eviction-priority order; protected sessions are
+/// never returned.  The caller rechecks the budget after releasing the returned sessions, so an
+/// insufficient candidate set still produces the original pool-full error rather than a partial
+/// allocation.  Keeping this arithmetic pure makes the pressure policy testable without a GPU.
+pub fn kv_pool_pressure_victims(
+    projected_rows: usize,
+    kv_pool_tokens: usize,
+    candidates: &[(usize, usize)],
+    protected: &[usize],
+) -> Vec<usize> {
+    if kv_pool_tokens == 0 || projected_rows <= kv_pool_tokens {
+        return Vec::new();
+    }
+    let mut projected = projected_rows;
+    let mut victims = Vec::new();
+    for &(session, resident_rows) in candidates {
+        if resident_rows == 0 || protected.contains(&session) {
+            continue;
+        }
+        victims.push(session);
+        projected = projected.saturating_sub(resident_rows);
+        if projected <= kv_pool_tokens {
+            break;
+        }
+    }
+    victims
+}
+
 /// Optional warning when `--kv-pool-tokens` clamps or shrinks per-session context below `max_ctx`.
 pub fn kv_pool_cap_warning(
     engine_tag: &str,
@@ -667,6 +698,29 @@ mod tests {
             other => panic!("unexpected error: {other:?}"),
         }
         assert!(check_shared_kv_pool_fit(2, 1000, 120, 136, 0).is_ok());
+    }
+
+    #[test]
+    fn pressure_victims_release_only_needed_unprotected_rows() {
+        let candidates = [(0, 100), (1, 80), (2, 60)];
+        assert!(kv_pool_pressure_victims(200, 200, &candidates, &[]).is_empty());
+        assert!(kv_pool_pressure_victims(300, 0, &candidates, &[]).is_empty());
+        // Session 0 is protected; sessions 1 and 2 are needed to get below the budget.
+        assert_eq!(
+            kv_pool_pressure_victims(300, 200, &candidates, &[0]),
+            vec![1, 2]
+        );
+        // The first candidate is sufficient when it is eligible.
+        assert_eq!(
+            kv_pool_pressure_victims(250, 200, &candidates, &[1, 2]),
+            vec![0]
+        );
+        // If the candidates cannot cover the request, return all eligible victims; the caller's
+        // post-eviction budget check will still refuse the allocation.
+        assert_eq!(
+            kv_pool_pressure_victims(1000, 200, &candidates, &[0]),
+            vec![1, 2]
+        );
     }
 
     #[test]

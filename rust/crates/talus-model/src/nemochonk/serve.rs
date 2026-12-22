@@ -1376,6 +1376,51 @@ struct PendingVisionPrefill {
     cancelled: bool,
 }
 
+/// Sessions that pressure eviction must leave untouched.  A slot is protected while it has a
+/// decode, prefill, or asynchronous vision job; `extra` covers a request between admission and
+/// insertion into one of those vectors.
+fn pressure_protected_sessions(
+    slots: &[Option<BatchSlot>],
+    prefills: &[Option<PendingPrefill>],
+    pending_vision: &[Option<PendingVisionPrefill>],
+    extra: &[usize],
+) -> Vec<usize> {
+    let mut protected = extra.to_vec();
+    for (s, slot) in slots.iter().enumerate() {
+        if slot.is_some() {
+            protected.push(s);
+        }
+    }
+    for (s, prefill) in prefills.iter().enumerate() {
+        if prefill.is_some() {
+            protected.push(s);
+        }
+    }
+    for (s, pending) in pending_vision.iter().enumerate() {
+        if pending.is_some() {
+            protected.push(s);
+        }
+    }
+    protected.sort_unstable();
+    protected.dedup();
+    protected
+}
+
+/// Mirrors engine-side pressure victims into the serve-loop pool ledger and wire protocol.
+fn drain_pressure_evictions(
+    eng: &mut NemochonkEngine,
+    pool_ctl: &mut SessionPoolController,
+    out: &mut dyn Write,
+) {
+    for s in eng.take_pressure_evictions() {
+        pool_ctl.mark_freed(s);
+        // The server ignores an out-of-range solo index in batched mode, while in solo mode this
+        // clears the corresponding held-prefix mirror just like an explicit idle eviction.
+        let _ = writeln!(out, "BEVICT {s}");
+        let _ = out.flush();
+    }
+}
+
 type VisionEncodeResult = Result<(Vec<f32>, f64, f64, String), String>;
 
 struct VisionJob {
@@ -1537,7 +1582,7 @@ fn serve_batched(
     let mut decode_debt_ms: f64 = 0.0;
     let (pf_sched_mode, pf_max_conc) = prefill_sched_from_env();
     let mut last_pf_rr_slot: Option<usize> = None;
-    let pool_cap_limits = (0..n_slots + 1)
+    let pool_cap_limits = (0..eng.n_sessions())
         .map(|s| eng.session_cap_limit(s))
         .collect::<Vec<_>>();
     let mut pool_ctl =
@@ -1546,6 +1591,10 @@ fn serve_batched(
     let mut evict_timer = talus_sched::IdleEvictTimer::default_1s();
 
     loop {
+        let protected = pressure_protected_sessions(&slots, &prefills, &pending_vision, &[]);
+        eng.set_pressure_eviction_protected(&protected);
+        drain_pressure_evictions(eng, &mut pool_ctl, &mut out);
+
         // Drain completed background Pixtral vision jobs before scheduling prefill/decode!
         if let Some(ref vw) = vision_worker {
             while let Some(done) = vw.try_take_done() {
@@ -1571,6 +1620,13 @@ fn serve_batched(
                         emit!(out, "{vrow_line}");
                         emit!(out, "VMS {} {:.1} {:.1}", done.slot, prep + tower, prep);
                         pool_ctl.touch(done.slot);
+                        let protected = pressure_protected_sessions(
+                            &slots,
+                            &prefills,
+                            &pending_vision,
+                            &[done.slot],
+                        );
+                        eng.set_pressure_eviction_protected(&protected);
                         let reuse = match eng.prepare_prefix_with_imgs(
                             done.slot,
                             &pv.prompt_ids,
@@ -1762,6 +1818,13 @@ fn serve_batched(
                         // (`tail_off == 0`), re-check prefix caches right before its first chunk so
                         // it immediately reuses shared system/repo prefixes populated by peers!
                         if pf.tail_off == 0 && pf.use_cache && pf.reuse < plen {
+                            let protected = pressure_protected_sessions(
+                                &slots,
+                                &prefills,
+                                &pending_vision,
+                                &[pick_s],
+                            );
+                            eng.set_pressure_eviction_protected(&protected);
                             if let Ok(new_reuse) = eng.prepare_prefix_with_imgs(
                                 pick_s,
                                 &pf.prompt_ids,
@@ -1784,6 +1847,13 @@ fn serve_batched(
                         let t_chunk = Instant::now();
                         let tail_len = plen.saturating_sub(pf.reuse);
                         let n_embd = eng.hp().n_embd;
+                        let protected = pressure_protected_sessions(
+                            &slots,
+                            &prefills,
+                            &pending_vision,
+                            &[pick_s],
+                        );
+                        eng.set_pressure_eviction_protected(&protected);
 
                         let step_res: Result<bool, String> = if tail_len == 0 {
                             eng.logits_from_pending_h(pick_s)
@@ -2894,6 +2964,9 @@ fn serve_batched(
 
                 input.clear_slot_cancel(slot);
                 pool_ctl.touch(slot);
+                let protected =
+                    pressure_protected_sessions(&slots, &prefills, &pending_vision, &[slot]);
+                eng.set_pressure_eviction_protected(&protected);
                 let reuse = match eng.prepare_prefix_with_imgs(
                     slot,
                     &gen_cmd.prompt_ids,
@@ -2964,6 +3037,13 @@ fn serve_batched(
                     None
                 };
                 pool_ctl.touch(solo_session);
+                let protected = pressure_protected_sessions(
+                    &slots,
+                    &prefills,
+                    &pending_vision,
+                    &[solo_session],
+                );
+                eng.set_pressure_eviction_protected(&protected);
                 let _ = run_solo_gen(
                     eng,
                     model_path,
@@ -3077,6 +3157,9 @@ fn serve_batched(
                 input.cancel_token().reset();
                 pool_ctl.touch(slot);
                 eng.activate(slot);
+                let protected =
+                    pressure_protected_sessions(&slots, &prefills, &pending_vision, &[slot]);
+                eng.set_pressure_eviction_protected(&protected);
                 let reuse = match eng.prepare_prefix_with_imgs(
                     slot,
                     &gen_cmd.prompt_ids,
