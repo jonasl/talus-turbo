@@ -54,7 +54,8 @@ public:
     hipStream_t StageStream() const noexcept;
 
     bool Submit(hipStream_t ready_stream, int a_id, const int* b_ids, const int* c_ids, int count);
-    bool SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, const int* b_ids, const int* c_ids, int count);
+    bool SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, const int* b_ids, const int* c_ids, int count,
+                      std::uint32_t valid_tokens = 0);
     bool Wait(hipStream_t consumer_stream);
 
     bool Healthy() const noexcept;

@@ -166,6 +166,7 @@ struct Call {
     std::vector<int> b_ids;
     std::vector<int> c_ids;
     std::uint64_t seq{0};
+    std::uint32_t valid_tokens{0};
 };
 
 class CopyPool {
@@ -372,6 +373,7 @@ struct NpuGemm::Impl {
         int a_id{-1};
         int c_id{-1};
         std::uint64_t call_seq{0};
+        std::size_t c_sync_bytes{0};
         bool last_of_call{false};
     };
     std::deque<PendingRun> pending;
@@ -659,7 +661,13 @@ struct NpuGemm::Impl {
     bool ReopenXrtDeviceLocked(std::string* err) {
         try {
             DestroyKernelsAndContext();
-            for (auto& b : buffers) {
+            std::vector<std::vector<std::uint8_t>> saved_private(buffers.size());
+            for (std::size_t id = 0; id < buffers.size(); ++id) {
+                auto& b = buffers[id];
+                if (config.isolate && b.has_bo && b.host == nullptr && b.private_host != nullptr && b.bytes > 0) {
+                    saved_private[id].resize(b.bytes);
+                    copy_pool.Copy(saved_private[id].data(), b.private_host, b.bytes);
+                }
                 if (b.has_bo) {
                     try {
                         xrt.bo_dtor(&b.bo);
@@ -695,11 +703,17 @@ struct NpuGemm::Impl {
                     return false;
                 }
             }
-            for (auto& b : buffers) {
+            for (std::size_t id = 0; id < buffers.size(); ++id) {
+                auto& b = buffers[id];
                 if (config.isolate) {
                     xrt.bo_ctor_sz(&b.bo, &device, b.bytes, kXrtBoHostOnly, static_cast<std::uint32_t>(group_a));
                     b.has_bo = true;
                     b.private_host = xrt.bo_map(&b.bo);
+                    if (!saved_private[id].empty() && b.private_host != nullptr) {
+                        copy_pool.Copy(b.private_host, saved_private[id].data(), b.bytes);
+                        saved_private[id].clear();
+                        saved_private[id].shrink_to_fit();
+                    }
                 } else {
                     xrt.bo_ctor_ptr(&b.bo, &device, b.host, b.bytes, kXrtBoShareUserptr, static_cast<std::uint32_t>(group_a));
                     b.has_bo = true;
@@ -814,7 +828,7 @@ struct NpuGemm::Impl {
         }
         Trace("reap_done", p.c_id, ok);
         if (ok) {
-            CopyFromNpu(p.c_id, ks.c_bytes);
+            CopyFromNpu(p.c_id, p.c_sync_bytes);
         }
         if (p.last_of_call) {
             PublishCompleted(p.call_seq);
@@ -970,10 +984,23 @@ struct NpuGemm::Impl {
                 return;
             }
             KernelSlot& ks = kernels[static_cast<std::size_t>(call.kernel_id)];
+            std::size_t a_sync_bytes = ks.a_bytes;
+            std::size_t c_sync_bytes = ks.c_bytes;
+            if (call.valid_tokens > 0 && call.valid_tokens < ks.tokens) {
+                const std::uint32_t tile_m_a =
+                    (ks.tokens == 64u) ? 16u : (ks.tokens == 128u) ? 32u : (ks.tokens == 256u) ? 64u : 128u;
+                const std::uint32_t active_m_a =
+                    std::min(ks.tokens, ((call.valid_tokens + tile_m_a - 1u) / tile_m_a) * tile_m_a);
+                a_sync_bytes = std::size_t{active_m_a} * ks.k / 8u * kBytesPer8;
+                const std::uint32_t tile_rows_c = std::min<std::uint32_t>(ks.tokens, 512u);
+                const std::uint32_t active_m_c =
+                    std::min(ks.tokens, ((call.valid_tokens + tile_rows_c - 1u) / tile_rows_c) * tile_rows_c);
+                c_sync_bytes = std::size_t{active_m_c} * ks.n / 8u * kBytesPer8;
+            }
             // Skip redundant bo_sync(TO_DEVICE) when reusing an already-synced activation buffer (reuse_a).
             Buffer& a_buf = Buf(call.a_id);
-            if (fresh_a || a_buf.synced_bytes < ks.a_bytes) {
-                CopyToNpu(call.a_id, ks.a_bytes);
+            if (fresh_a || a_buf.synced_bytes < a_sync_bytes) {
+                CopyToNpu(call.a_id, a_sync_bytes);
             }
             for (std::size_t i = 0; i < call.b_ids.size() && !failed.load(std::memory_order_acquire); ++i) {
                 while (pending.size() >= kMaxInFlight) {
@@ -988,7 +1015,7 @@ struct NpuGemm::Impl {
                 xrt.run_set_bo(&r, 5, &Buf(call.c_ids[i]).bo);
                 xrt.run_start(&r);
                 const bool is_last = (i + 1 == call.b_ids.size());
-                pending.push_back(PendingRun{call.kernel_id, ridx, call.a_id, call.c_ids[i], call.seq, is_last});
+                pending.push_back(PendingRun{call.kernel_id, ridx, call.a_id, call.c_ids[i], call.seq, c_sync_bytes, is_last});
                 launch_us += Since(t_launch);
                 stat_slices.fetch_add(1, std::memory_order_relaxed);
             }
@@ -1337,6 +1364,14 @@ void* NpuGemm::Staged(int id) const { return impl_->Buf(id).device; }
 void NpuGemm::FinalizeWeights(int id) {
     const std::lock_guard lock(impl_->mutex);
     impl_->CopyToNpu(id);
+    if (impl_->config.isolate) {
+        Impl::Buffer& b = impl_->Buf(id);
+        if (b.host != nullptr) {
+            (void)hipHostFree(b.host);
+            b.host = nullptr;
+            b.device = nullptr;
+        }
+    }
 }
 
 int NpuGemm::RegisterKernel(
@@ -1375,7 +1410,8 @@ bool NpuGemm::Submit(hipStream_t ready_stream, int a_id, const int* b_ids, const
     return SubmitKernel(0, ready_stream, a_id, b_ids, c_ids, count);
 }
 
-bool NpuGemm::SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, const int* b_ids, const int* c_ids, int count) {
+bool NpuGemm::SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, const int* b_ids, const int* c_ids, int count,
+                           std::uint32_t valid_tokens) {
     if (count <= 0) return true;
     if (impl_->failed.load(std::memory_order_acquire)) return false;
     if (kernel_id < 0 || static_cast<std::size_t>(kernel_id) >= impl_->kernels.size()) return false;
@@ -1388,7 +1424,7 @@ bool NpuGemm::SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, co
             return false;
         }
     }
-    Call call{ev, kernel_id, a_id, {b_ids, b_ids + count}, {c_ids, c_ids + count}, 0};
+    Call call{ev, kernel_id, a_id, {b_ids, b_ids + count}, {c_ids, c_ids + count}, 0, valid_tokens};
     {
         const std::lock_guard lock(impl_->queue_mutex);
         call.seq = ++impl_->enqueued;

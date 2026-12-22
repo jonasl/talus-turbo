@@ -146,6 +146,7 @@ struct TknNpuCtx {
     size_t f32_scratch_elems{0};
     int32_t* h_bad_info{nullptr};
     int32_t* d_bad_info{nullptr};
+    uint32_t last_valid_tokens{0};
 
     ~TknNpuCtx() {
         if (d_bf16_scratch) (void)hipFree(d_bf16_scratch);
@@ -247,14 +248,15 @@ int tkn_npu_create(const char* npu_dir, void** out_ctx, char* err_buf, size_t er
     if (const char* t = std::getenv("TALUS_NPU_TIMEOUT_MS")) {
         cfg.timeout_ms = static_cast<uint32_t>(std::max(1, std::atoi(t)));
     }
-    cfg.isolate = false;
+    cfg.isolate = true;
     cfg.keepalive = false;
     if (const char* ka = std::getenv("TALUS_NPU_KEEPALIVE")) {
         if (ka[0] == '1') cfg.keepalive = true;
     }
     cfg.allow_unheld_fclk = true;
     if (const char* v = std::getenv("TALUS_NPU_ISOLATE")) {
-        if (v[0] == '1') cfg.isolate = true;
+        if (v[0] == '0') cfg.isolate = false;
+        else if (v[0] == '1') cfg.isolate = true;
     }
 
     std::string err;
@@ -429,7 +431,8 @@ int tkn_npu_submit_f32(
         static_cast<uint32_t>(K), 0u, static_cast<uint32_t>(K),
         ctx->gemm->Staged(a_id), S(ready_stream));
 
-    if (!ctx->gemm->SubmitKernel(kid, S(ready_stream), a_id, b_ids, c_ids, n_slices)) return -4;
+    ctx->last_valid_tokens = static_cast<uint32_t>(T);
+    if (!ctx->gemm->SubmitKernel(kid, S(ready_stream), a_id, b_ids, c_ids, n_slices, ctx->last_valid_tokens)) return -4;
     return 0;
 }
 
@@ -443,7 +446,7 @@ int tkn_npu_submit_reuse_a(
     const int kid = ctx->gemm->FindKernel(
         static_cast<uint32_t>(pad_M), static_cast<uint32_t>(K), static_cast<uint32_t>(N_slice));
     if (kid < 0) return -2;
-    if (!ctx->gemm->SubmitKernel(kid, S(ready_stream), a_id, b_ids, c_ids, n_slices)) return -3;
+    if (!ctx->gemm->SubmitKernel(kid, S(ready_stream), a_id, b_ids, c_ids, n_slices, ctx->last_valid_tokens)) return -3;
     return 0;
 }
 
@@ -550,7 +553,8 @@ int tkn_npu_chain_relu2_submit(
         static_cast<uint32_t>(K), 0u, static_cast<uint32_t>(K),
         ctx->gemm->Staged(a_id), S(ready_stream));
 
-    if (!ctx->gemm->SubmitKernel(kid, S(ready_stream), a_id, b_ids, c_ids, n_slices)) return -5;
+    ctx->last_valid_tokens = static_cast<uint32_t>(T);
+    if (!ctx->gemm->SubmitKernel(kid, S(ready_stream), a_id, b_ids, c_ids, n_slices, ctx->last_valid_tokens)) return -5;
     return 0;
 }
 
