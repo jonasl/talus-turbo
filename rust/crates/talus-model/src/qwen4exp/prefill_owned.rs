@@ -512,6 +512,23 @@ impl OwnedPrefill {
         max_t: i32,
         run_head: bool,
     ) -> Result<i32, String> {
+        self.run_chunk_with_pic(rt, slot, tokens, pos0, prompt_len, max_t, run_head, None)
+    }
+
+    /// Like [`Self::run_chunk`], optionally splicing vision embedding rows `(rows, row_of)`
+    /// into `self.emb` before broadcasting to `R`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_chunk_with_pic(
+        &self,
+        rt: &mut StandaloneRuntime,
+        slot: Option<usize>,
+        tokens: &[i32],
+        pos0: i32,
+        prompt_len: i64,
+        max_t: i32,
+        run_head: bool,
+        pic: Option<(&[f32], &[i64])>,
+    ) -> Result<i32, String> {
         let t = tokens.len();
         if t == 0 || t > self.max_chunk {
             return Err(format!(
@@ -626,9 +643,50 @@ impl OwnedPrefill {
             }
         }
 
-        // 3. Embed `tokens` -> `emb` -> broadcast to `R[t, hc, n]`.
+        // 3. Embed `tokens` -> `emb` (splicing vision rows if present) -> broadcast to `R[t, hc, n]`.
         unsafe {
             rt.launch_embed_rows(self.tok_dev.as_ptr(), t64, self.emb.as_mut_ptr())?;
+            if let Some((pic_rows, pic_row_of)) = pic {
+                let n_us = n as usize;
+                let mut i = 0usize;
+                while i < t {
+                    let gpos = (pos0 as usize) + i;
+                    let off = pic_row_of.get(gpos).copied().unwrap_or(-1);
+                    if off < 0 {
+                        i += 1;
+                        continue;
+                    }
+                    let mut run = 1usize;
+                    while i + run < t {
+                        let next_off = pic_row_of
+                            .get((pos0 as usize) + i + run)
+                            .copied()
+                            .unwrap_or(-1);
+                        if next_off == off + (run * n_us) as i64 {
+                            run += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let src_start = off as usize;
+                    let elems = run * n_us;
+                    if src_start + elems <= pic_rows.len() {
+                        let rc = hip_sys::hipMemcpyAsync(
+                            self.emb.as_mut_ptr().add(i * n_us).cast(),
+                            pic_rows.as_ptr().add(src_start).cast(),
+                            elems * 4,
+                            hip_sys::hipMemcpyHostToDevice,
+                            cs.cast(),
+                        );
+                        if rc != hip_sys::hipSuccess {
+                            return Err(format!(
+                                "owned prefill: vision row splice failed ({rc:?})"
+                            ));
+                        }
+                    }
+                    i += run;
+                }
+            }
             (f.gr_broadcast)(self.emb.as_ptr(), self.r_buf.as_mut_ptr(), t64, cs);
         }
 

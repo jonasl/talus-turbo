@@ -303,6 +303,8 @@ pub struct StandaloneRuntime {
     pub p2: Option<P2Ffi>,
     pub p3: Option<Fnp3Fns>,
     pub owned_prefill: Option<super::prefill_owned::OwnedPrefill>,
+    pub vision_encoder: Option<super::vision::NativeEncoder>,
+    pub vision_cache: super::vision::VisionRowCache,
     pub main_lane: StandaloneLaneState,
     pub batch_lanes: Vec<StandaloneLaneState>,
 }
@@ -441,6 +443,8 @@ impl StandaloneRuntime {
             p2: None,
             p3: None,
             owned_prefill: None,
+            vision_encoder: None,
+            vision_cache: super::vision::VisionRowCache::new(512 << 20),
             main_lane: StandaloneLaneState::default(),
             batch_lanes: vec![StandaloneLaneState::default(); n_batch],
         })
@@ -2498,6 +2502,27 @@ impl StandaloneRuntime {
             0
         };
         let lookup_on = i32::from(self.plan.opts.spec > 0 || max_t > 1);
+        if self.plan.opts.vision && self.vision_encoder.is_none() {
+            if let Some(mm) = std::env::var_os("TALUS_VISION_MM") {
+                let max_rows = std::env::var("TALUS_VISION_MAX_ROWS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(16_384);
+                match super::vision::NativeEncoder::open(std::path::Path::new(&mm), max_rows) {
+                    Ok(enc) => {
+                        eprintln!(
+                            "talus-qwen4exp: standalone native vision tower: width {}, {} MiB on device",
+                            super::vision::ImageEncoder::n_embd(&enc),
+                            enc.device_bytes() >> 20,
+                        );
+                        self.vision_encoder = Some(enc);
+                    }
+                    Err(e) => {
+                        eprintln!("talus-qwen4exp: standalone native vision open failed: {e}");
+                    }
+                }
+            }
+        }
         let n_batch = self.objects.batch_sessions.len();
         let batch_kv = if n_batch > 0 {
             // Keep `slot_prefill=0` until DFlash2/MTP drafting is wired for `slot_id.is_some()`.
@@ -2546,8 +2571,15 @@ impl StandaloneRuntime {
             "MEM weights={weights_bytes} expert_cache={cache_bytes} mtp={mtp_bytes} dflash={df_dev} kv={}",
             pool_kv_mib << 20
         );
+        let vis_kv = if self.vision_encoder.is_some() {
+            " vision=1 vision_native=1"
+        } else if self.plan.opts.vision {
+            " vision=1"
+        } else {
+            ""
+        };
         let info_line = format!(
-            "INFO logit_bias=1 context={max_ctx} kv={kv_name} expert_slots={cache_slots} expert_cache_mib={cache_mib} spec={max_t} mtp_max={mtp_max} lookup={lookup_on} vram_free_mib={vram_free_mib} cache_evict=1{batch_kv}{pool_kv} engine=standalone-rust\n{mem_line}"
+            "INFO logit_bias=1 context={max_ctx} kv={kv_name} expert_slots={cache_slots} expert_cache_mib={cache_mib} spec={max_t} mtp_max={mtp_max} lookup={lookup_on} vram_free_mib={vram_free_mib} cache_evict=1{batch_kv}{pool_kv}{vis_kv} engine=standalone-rust\n{mem_line}"
         );
         let ready_body = format!("{max_ctx} stop");
         let startup = ServeStartup {
@@ -3710,6 +3742,8 @@ pub struct OwnedBSlot {
     pub drafts_offered: u64,
     pub drafts_accepted: u64,
     pub exact_pred: Option<i32>,
+    pub pic_rows: Option<Vec<f32>>,
+    pub pic_row_of: Vec<i64>,
 }
 
 impl OwnedBSlot {
@@ -3741,6 +3775,8 @@ impl OwnedBSlot {
             drafts_offered: 0,
             drafts_accepted: 0,
             exact_pred: None,
+            pic_rows: None,
+            pic_row_of: Vec::new(),
         }
     }
 
@@ -3789,6 +3825,8 @@ impl OwnedBSlot {
         self.drafts_offered = 0;
         self.drafts_accepted = 0;
         self.exact_pred = None;
+        self.pic_rows = None;
+        self.pic_row_of.clear();
     }
 
     pub fn clear(&mut self) {
@@ -4033,6 +4071,192 @@ fn parse_logit_bias_text(bias_text: Option<&str>) -> Vec<(i32, f32)> {
     out
 }
 
+impl StandaloneServeAdapter<'_> {
+    fn decode_geni_pictures(
+        &mut self,
+        req: &super::cli::ParsedServeGenRequest,
+        frame: Option<&[u8]>,
+    ) -> Result<Option<(Vec<f32>, Vec<i64>)>, String> {
+        use super::vision::{ImageEncoder, PixelImage, RawImage};
+        use super::vision_req::{build, place, PicRec};
+
+        if !req.geni {
+            return Ok(None);
+        }
+        let n_embd = self.rt.plan.model_cfg.n_embd;
+        let pad_id = 248_056i64;
+        if !req.emb_path.is_empty() && !req.pixels {
+            let p = build(
+                &req.emb_path,
+                &req.ids,
+                pad_id,
+                n_embd,
+                req.ids.len() as i64,
+                &req.img_keys,
+            )?;
+            return Ok(Some((p.rows, p.row_of)));
+        }
+        if !req.pixels {
+            return Ok(None);
+        }
+        let data = frame
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| "GENI: empty image frame".to_string())?;
+        let enc =
+            self.rt.vision_encoder.as_mut().ok_or_else(|| {
+                "GENI: native vision tower not loaded (TALUS_VISION_MM)".to_string()
+            })?;
+        let mut all_rows: Vec<f32> = Vec::new();
+        let mut rec_meta: Vec<(i64, i64, i64, i64)> = Vec::new();
+        if req.raw {
+            let sizes: Vec<usize> = req
+                .img_bytes
+                .as_deref()
+                .unwrap_or("")
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    s.trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("GENI: bad img_bytes entry {s:?}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if sizes.is_empty() {
+                return Err("GENI: @raw requires img_bytes".into());
+            }
+            let preds: Vec<Option<(u32, u32)>> = req
+                .img_px
+                .as_deref()
+                .unwrap_or("")
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let mut it = s.split('x');
+                    match (
+                        it.next().and_then(|v| v.parse().ok()),
+                        it.next().and_then(|v| v.parse().ok()),
+                    ) {
+                        (Some(w), Some(h)) => Some((w, h)),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let mut off = 0usize;
+            for (i, sz) in sizes.iter().enumerate() {
+                if off + sz > data.len() {
+                    return Err("GENI: truncated @raw image frame".into());
+                }
+                let slice = &data[off..off + sz];
+                off += sz;
+                let key = req.img_keys.get(i).copied().unwrap_or(0);
+                let (n, nx, ny, rows) = if key != 0 {
+                    if let Some((n, nx, ny, m)) = self.rt.vision_cache.get(key) {
+                        (n, nx, ny, m.to_vec())
+                    } else {
+                        let im = RawImage {
+                            data: slice,
+                            key,
+                            predict: preds.get(i).copied().flatten(),
+                        };
+                        let (n, nx, ny, r) = enc.encode_one_raw_host(&im)?;
+                        self.rt.vision_cache.put(key, n, nx, ny, &r);
+                        (n, nx, ny, r)
+                    }
+                } else {
+                    let im = RawImage {
+                        data: slice,
+                        key: 0,
+                        predict: preds.get(i).copied().flatten(),
+                    };
+                    enc.encode_one_raw_host(&im)?
+                };
+                let roff = all_rows.len() as i64;
+                all_rows.extend_from_slice(&rows);
+                rec_meta.push((n, nx, ny, roff));
+            }
+        } else {
+            let dims: Vec<(u32, u32)> = req
+                .img_px
+                .as_deref()
+                .unwrap_or("")
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let mut it = s.split('x');
+                    match (
+                        it.next().and_then(|v| v.parse().ok()),
+                        it.next().and_then(|v| v.parse().ok()),
+                    ) {
+                        (Some(w), Some(h)) => Ok((w, h)),
+                        _ => Err(format!("GENI: bad img_px entry {s:?}")),
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if dims.is_empty() {
+                return Err("GENI: @px requires img_px".into());
+            }
+            let mut off = 0usize;
+            for (i, &(w, h)) in dims.iter().enumerate() {
+                let sz = (w as usize) * (h as usize) * 3;
+                if off + sz > data.len() {
+                    return Err("GENI: truncated @px image frame".into());
+                }
+                let slice = &data[off..off + sz];
+                off += sz;
+                let key = req.img_keys.get(i).copied().unwrap_or(0);
+                let (n, nx, ny, rows) = if key != 0 {
+                    if let Some((n, nx, ny, m)) = self.rt.vision_cache.get(key) {
+                        (n, nx, ny, m.to_vec())
+                    } else {
+                        let im = PixelImage {
+                            w,
+                            h,
+                            rgb: slice,
+                            key,
+                        };
+                        let (n, nx, ny, r) = enc.encode_one_host(&im)?;
+                        self.rt.vision_cache.put(key, n, nx, ny, &r);
+                        (n, nx, ny, r)
+                    }
+                } else {
+                    let im = PixelImage {
+                        w,
+                        h,
+                        rgb: slice,
+                        key: 0,
+                    };
+                    enc.encode_one_host(&im)?
+                };
+                let roff = all_rows.len() as i64;
+                all_rows.extend_from_slice(&rows);
+                rec_meta.push((n, nx, ny, roff));
+            }
+        }
+        let recs: Vec<PicRec<'_>> = rec_meta
+            .iter()
+            .map(|&(n, nx, ny, roff)| PicRec {
+                n,
+                nx,
+                ny,
+                off: roff,
+                content: &[],
+            })
+            .collect();
+        let (row_of, _mrope, _keys) = place(
+            &recs,
+            &req.ids,
+            pad_id,
+            n_embd,
+            req.ids.len() as i64,
+            &req.img_keys,
+            req.vid_pad,
+            req.vid_frames,
+            "image encoder",
+        )?;
+        Ok(Some((all_rows, row_of)))
+    }
+}
+
 impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
     fn max_context(&self) -> usize {
         self.rt.plan.opts.max_context.max(0) as usize
@@ -4075,7 +4299,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
         frame: Option<Vec<u8>>,
         out: &mut dyn std::io::Write,
     ) -> std::io::Result<bool> {
-        use super::cli::{parse_bgen_header, parse_serve_bprefill_line, parse_serve_gen_line};
+        use super::cli::{parse_bgen_header, parse_serve_bprefill_line, parse_serve_gen_line_v};
         use talus_sched::batch::SlotCommand;
 
         if self.trace {
@@ -4084,26 +4308,33 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
         match cmd {
             SlotCommand::Quit => return Ok(false),
             SlotCommand::Gen { is_img, rest } => {
-                if is_img || frame.is_some() {
-                    if !self.rt.plan.opts.vision {
-                        Self::emit(out, "ERR vision not enabled (--vision)")?;
-                        return Ok(true);
-                    }
-                    if frame.as_ref().is_none_or(|f| f.is_empty()) {
-                        Self::emit(out, "ERR GENI: empty image frame")?;
-                        return Ok(true);
-                    }
+                if is_img && !self.rt.plan.opts.vision {
+                    Self::emit(out, "ERR vision not enabled (--vision)")?;
+                    return Ok(true);
                 }
                 let line = format!("{} {rest}", if is_img { "GENI" } else { "GEN" });
-                match parse_serve_gen_line(&line, 0.0, 0.0) {
-                    Ok(req) => match self.admit_request(None, req.max_new, &req) {
-                        Ok(reused) => {
-                            if reused > 0 {
-                                Self::emit(out, &format!("REUSE {reused}"))?;
+                match parse_serve_gen_line_v(&line, 0.0, 0.0, self.rt.plan.opts.vision) {
+                    Ok(req) => {
+                        let pic = match self.decode_geni_pictures(&req, frame.as_deref()) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                Self::emit(out, &format!("ERR {e}"))?;
+                                return Ok(true);
                             }
+                        };
+                        match self.admit_request(None, req.max_new, &req) {
+                            Ok(reused) => {
+                                if let Some((rows, row_of)) = pic {
+                                    self.batch.main_slot.pic_rows = Some(rows);
+                                    self.batch.main_slot.pic_row_of = row_of;
+                                }
+                                if reused > 0 {
+                                    Self::emit(out, &format!("REUSE {reused}"))?;
+                                }
+                            }
+                            Err(e) => Self::emit(out, &format!("ERR {e}"))?,
                         }
-                        Err(e) => Self::emit(out, &format!("ERR {e}"))?,
-                    },
+                    }
                     Err(e) => Self::emit(out, &format!("ERR {e}"))?,
                 }
             }
@@ -4111,23 +4342,29 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                 let line = format!("{} {rest}", if is_img { "BGENI" } else { "BGEN" });
                 match parse_bgen_header(&line) {
                     Some(Ok((slot, max_new, inner))) => {
-                        if is_img || frame.is_some() {
-                            if !self.rt.plan.opts.vision {
-                                Self::emit(
-                                    out,
-                                    &format!("BERR {slot} vision not enabled (--vision)"),
-                                )?;
-                                return Ok(true);
-                            }
-                            if frame.as_ref().is_none_or(|f| f.is_empty()) {
-                                Self::emit(out, &format!("BERR {slot} BGENI: empty image frame"))?;
-                                return Ok(true);
-                            }
+                        if is_img && !self.rt.plan.opts.vision {
+                            Self::emit(out, &format!("BERR {slot} vision not enabled (--vision)"))?;
+                            return Ok(true);
                         }
-                        match parse_serve_gen_line(&inner, 0.0, 0.0) {
+                        match parse_serve_gen_line_v(&inner, 0.0, 0.0, self.rt.plan.opts.vision) {
                             Ok(req) => {
-                                if let Err(e) = self.admit_request(Some(slot), max_new, &req) {
-                                    Self::emit(out, &format!("BERR {slot} {e}"))?;
+                                let pic = match self.decode_geni_pictures(&req, frame.as_deref()) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        Self::emit(out, &format!("BERR {slot} {e}"))?;
+                                        return Ok(true);
+                                    }
+                                };
+                                match self.admit_request(Some(slot), max_new, &req) {
+                                    Ok(_) => {
+                                        if let Some((rows, row_of)) = pic {
+                                            if let Some(s) = self.batch.slots.get_mut(slot) {
+                                                s.pic_rows = Some(rows);
+                                                s.pic_row_of = row_of;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => Self::emit(out, &format!("BERR {slot} {e}"))?,
                                 }
                             }
                             Err(e) => Self::emit(out, &format!("BERR {slot} {e}"))?,
@@ -4241,7 +4478,16 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     Self::emit(out, &talus_state::format_serr_line(kind, published, &why))?;
                 }
             },
-            SlotCommand::VGeom | SlotCommand::Score(_) => {
+            SlotCommand::VGeom => {
+                use super::vision::ImageEncoder;
+                match self.rt.vision_encoder.as_ref().and_then(|e| e.geom()) {
+                    Some((align, min_t, max_t)) => {
+                        Self::emit(out, &format!("VGEOM {align} {min_t} {max_t}"))?;
+                    }
+                    None => Self::emit(out, "ERR VGEOM: this engine has no native tower")?,
+                }
+            }
+            SlotCommand::Score(_) => {
                 Self::emit(out, "ERR unsupported")?;
             }
             SlotCommand::Unknown(raw) => match self.rt.handle_serve_control_line(raw) {
@@ -4356,7 +4602,11 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             let step_res = if use_owned_pf {
                 used_owned_pf = true;
                 let pf = self.rt.owned_prefill.take().unwrap();
-                let res = pf.run_chunk(
+                let pic = bslot
+                    .pic_rows
+                    .as_deref()
+                    .map(|r| (r, bslot.pic_row_of.as_slice()));
+                let res = pf.run_chunk_with_pic(
                     self.rt,
                     slot_id,
                     &chunk,
@@ -4364,6 +4614,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     bslot.prompt.len() as i64,
                     max_t,
                     is_last_chunk,
+                    pic,
                 );
                 self.rt.owned_prefill = Some(pf);
                 res
