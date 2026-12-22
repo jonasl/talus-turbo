@@ -2293,6 +2293,155 @@ fn scan_mistral_call(buf: &str) -> MistralScan {
     MistralScan::Invalid(val_start)
 }
 
+/// Truncate a string safely for warning logs so large tool payloads don't flood stderr.
+fn mistral_log_snippet(s: &str, max_chars: usize) -> String {
+    let mut end = s.len();
+    for (idx, (pos, _)) in s.char_indices().enumerate() {
+        if idx == max_chars {
+            end = pos;
+            break;
+        }
+    }
+    if end < s.len() {
+        format!("{}...", &s[..end])
+    } else {
+        s.to_string()
+    }
+}
+
+/// Narrowly repair malformed object keys in Mistral/NemoChonk tool-call JSON:
+/// rewrites `(<ident>):` or bare `<ident>:` in object-key position to `"<ident>":`.
+/// Only called after strict `JsonValue::parse` fails; never modifies string literals
+/// or array elements.
+fn repair_mistral_json_keys(args_str: &str) -> Option<String> {
+    if !(args_str.starts_with('{') && args_str.ends_with('}')) {
+        return None;
+    }
+    let bytes = args_str.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 8);
+    // true = inside JSON object `{...}`, false = inside JSON array `[...]`.
+    let mut stack: Vec<bool> = Vec::new();
+    let mut expect_key = false;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut changed = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if expect_key && stack.last() == Some(&true) {
+            if b.is_ascii_whitespace() {
+                out.push(b);
+                i += 1;
+                continue;
+            }
+            if b == b'(' {
+                let id_start = i + 1;
+                let mut j = id_start;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+                {
+                    j += 1;
+                }
+                if j > id_start && j < bytes.len() && bytes[j] == b')' {
+                    let mut k = j + 1;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b':' {
+                        out.push(b'"');
+                        out.extend_from_slice(&bytes[id_start..j]);
+                        out.push(b'"');
+                        i = j + 1;
+                        expect_key = false;
+                        changed = true;
+                        continue;
+                    }
+                }
+            } else if b.is_ascii_alphabetic() || b == b'_' {
+                let id_start = i;
+                let mut j = id_start;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+                {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b':' {
+                    out.push(b'"');
+                    out.extend_from_slice(&bytes[id_start..j]);
+                    out.push(b'"');
+                    i = j;
+                    expect_key = false;
+                    changed = true;
+                    continue;
+                }
+            } else if b == b'"' {
+                expect_key = false;
+            }
+        }
+
+        match b {
+            b'"' => {
+                in_str = true;
+                out.push(b);
+            }
+            b'{' => {
+                stack.push(true);
+                expect_key = true;
+                out.push(b);
+            }
+            b'}' => {
+                stack.pop();
+                expect_key = false;
+                out.push(b);
+            }
+            b'[' => {
+                stack.push(false);
+                expect_key = false;
+                out.push(b);
+            }
+            b']' => {
+                stack.pop();
+                expect_key = false;
+                out.push(b);
+            }
+            b',' => {
+                if stack.last() == Some(&true) {
+                    expect_key = true;
+                }
+                out.push(b);
+            }
+            _ => {
+                out.push(b);
+            }
+        }
+        i += 1;
+    }
+
+    if changed {
+        String::from_utf8(out).ok()
+    } else {
+        None
+    }
+}
+
 /// Parse `<name>[ARGS]{...}` (or `<name>[CALL_ID]<id>[ARGS]{...}`, the body right after
 /// `[TOOL_CALLS]`) into a [`ToolCall`].
 fn parse_mistral_call(
@@ -2329,7 +2478,21 @@ fn parse_mistral_call(
             return None;
         }
     } else {
-        let obj = JsonValue::parse(args_str).ok()?;
+        let obj = match JsonValue::parse(args_str) {
+            Ok(v) => v,
+            Err(_) => {
+                let repaired = repair_mistral_json_keys(args_str)?;
+                let v = JsonValue::parse(&repaired).ok()?;
+                if !v.is_object() {
+                    return None;
+                }
+                eprintln!(
+                    "[talus-server] warning: repaired malformed Mistral tool-call JSON for `{name}`: {}",
+                    mistral_log_snippet(args_str, 200)
+                );
+                v
+            }
+        };
         if !obj.is_object() {
             return None;
         }
@@ -3990,6 +4153,10 @@ impl OutputParser {
                                         self.call_ended();
                                     }
                                 } else {
+                                    eprintln!(
+                                        "[talus-server] warning: failed to parse Mistral tool call (emitting raw text): {}",
+                                        mistral_log_snippet(&raw_call, 200)
+                                    );
                                     let text = format!("{MISTRAL_TOOL_OPEN}{raw_call}");
                                     if in_thinking {
                                         out.push(self.sent_reasoning(text));
@@ -4325,6 +4492,10 @@ impl OutputParser {
                     {
                         out.extend(rescued_call_events(call));
                     } else {
+                        eprintln!(
+                            "[talus-server] warning: failed to parse trailing Mistral tool call (emitting raw text): {}",
+                            mistral_log_snippet(&leftover, 200)
+                        );
                         let text = format!("{MISTRAL_TOOL_OPEN}{leftover}");
                         if matches!(self.state, ParserState::ReasoningCall) {
                             out.push(Event::reasoning(text));
@@ -6106,6 +6277,76 @@ mod thinking_call_tests {
             forced_call_with_dialect(Some(&fn_choice), Some(&schemas), true).unwrap(),
             Some("[TOOL_CALLS]read[ARGS]".to_string())
         );
+    }
+
+    #[test]
+    fn mistral_tool_call_repairs_malformed_keys() {
+        let tools = JsonValue::parse(r#"[{"name":"read"}]"#).unwrap();
+        let schemas = tools.as_array().unwrap().to_vec();
+
+        // Exact failure from long-context NemoChonk run: parenthesized key `(limit): 280`.
+        let paren_key = r#"[TOOL_CALLS]read[ARGS]{"path": "/home/jlo/src/talus-turbo-unify/rust/crates/talus-model/src/qwen4exp/runtime.rs", "offset": 1, (limit): 280}"#;
+        let mut p = OutputParser::new(true, Some(schemas.clone()), true, true, true)
+            .with_think_dialect("[THINK]".into(), "[/THINK]".into(), true)
+            .with_tight_recovery(true);
+        let mut evs = p.feed(paren_key);
+        evs.extend(p.finish());
+        let calls: Vec<&ToolCall> = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::ToolCall)
+            .map(|e| e.call.as_ref().unwrap())
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(
+            calls[0].arguments.get_str("path"),
+            Some("/home/jlo/src/talus-turbo-unify/rust/crates/talus-model/src/qwen4exp/runtime.rs")
+        );
+        assert_eq!(
+            calls[0].arguments.get("offset").and_then(|v| v.as_f64()),
+            Some(1.0)
+        );
+        assert_eq!(
+            calls[0].arguments.get("limit").and_then(|v| v.as_f64()),
+            Some(280.0)
+        );
+
+        // Bare unquoted key, nested object, array, and literal `(limit):` inside a string value.
+        let nested = r#"[TOOL_CALLS]read[ARGS]{"path": "(limit): kept", "items": [1, 2], opts: {(limit): 5}}"#;
+        let mut p = OutputParser::new(true, Some(schemas.clone()), true, true, true)
+            .with_think_dialect("[THINK]".into(), "[/THINK]".into(), true)
+            .with_tight_recovery(true);
+        let mut evs = p.feed(nested);
+        evs.extend(p.finish());
+        let calls: Vec<&ToolCall> = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::ToolCall)
+            .map(|e| e.call.as_ref().unwrap())
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments.get_str("path"), Some("(limit): kept"));
+        assert_eq!(
+            calls[0]
+                .arguments
+                .get("opts")
+                .and_then(|v| v.get("limit"))
+                .and_then(|v| v.as_f64()),
+            Some(5.0)
+        );
+
+        // Unrepairable JSON still falls back to raw content rather than panicking.
+        let broken = r#"[TOOL_CALLS]read[ARGS]{"path": }"#;
+        let mut p = OutputParser::new(true, Some(schemas), true, true, true)
+            .with_think_dialect("[THINK]".into(), "[/THINK]".into(), true)
+            .with_tight_recovery(true);
+        let mut evs = p.feed(broken);
+        evs.extend(p.finish());
+        let content: String = evs
+            .iter()
+            .filter(|e| e.kind == EventKind::Content)
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(content, broken);
     }
 }
 
