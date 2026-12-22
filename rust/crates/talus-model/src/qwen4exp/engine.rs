@@ -17,15 +17,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use crate::qwen4exp::cli::{
-    classify_serve_line, parse_fn_dump_compare_args, use_cpp_engine, ServeCommandKind,
-};
+use crate::qwen4exp::cli::{classify_serve_line, parse_fn_dump_compare_args, ServeCommandKind};
 use crate::qwen4exp::ffi::P5Kernels; // qwen4exp-p5
 use crate::qwen4exp::ffi::{
     FnRequestStop, Qwen4ExpKernels, TkQwen4ExpGenCtx, TkQwen4ExpGenInfo, TkQwen4ExpReqSampling,
     TkQwen4ExpRustDriver, TkQwen4ExpServeCtx, TkQwen4ExpServeInfo,
 };
-use crate::qwen4exp::kld_flags::{split_rust_only_flags, KldCliOpts}; // qwen4exp-p5
+use crate::qwen4exp::kld_flags::split_rust_only_flags; // qwen4exp-p5
 use crate::qwen4exp::skeleton::{LayerDumpHarness, Qwen4ExpModelConfig, Qwen4ExpRustEngine};
 use crate::qwen4exp::spec::{parse_logit_bias, DraftPolicy, SuffixDrafter};
 use crate::qwen4exp::state::{compute_prompt_cuts, prompt_end_checkpoint};
@@ -583,32 +581,33 @@ pub struct Qwen4ExpDriverState {
     stdin_reader: StdinReader,
     request_stop_fn: FnRequestStop,
     kernels: Qwen4ExpKernels,
-    cpp_engine: bool,
     spec: Option<SpecState>,
+    pub plan: Option<crate::qwen4exp::builder::Q4EnginePlan>,
     pub rust_engine: Qwen4ExpRustEngine,
 }
 
 impl Qwen4ExpDriverState {
-    pub fn new(kernels: Qwen4ExpKernels, cpp_engine: bool) -> Self {
-        let mut rust_engine =
-            Qwen4ExpRustEngine::new(Qwen4ExpModelConfig::default(), Some(kernels));
-        rust_engine.seam.rust_data_plane = !cpp_engine;
-        if !cpp_engine {
-            // qwen4exp-p3 hook: the decode window graphs are recorded by Rust (decode.rs)
-            if let Err(e) = rust_engine.piece3_decode.install_window_recorder() {
-                eprintln!("talus-qwen4exp: qwen4exp-p3 window recorder not installed: {e}");
-            }
-            // qwen4exp-p4 hook: every Verifier::run / commit and MtpDrafter::draft / prefill to the Rust plane
-            if let Err(e) = crate::qwen4exp::verify_mtp::Piece4VerifyMtp::install_plane(&kernels) {
-                eprintln!("talus-qwen4exp: {e}");
-            }
+    pub fn new(kernels: Qwen4ExpKernels) -> Self {
+        Self::new_with_config(kernels, Qwen4ExpModelConfig::default())
+    }
+
+    pub fn new_with_config(kernels: Qwen4ExpKernels, model_cfg: Qwen4ExpModelConfig) -> Self {
+        let mut rust_engine = Qwen4ExpRustEngine::new(model_cfg, Some(kernels));
+        rust_engine.seam.rust_data_plane = true;
+        // qwen4exp-p3 hook: the decode window graphs are recorded by Rust (decode.rs)
+        if let Err(e) = rust_engine.piece3_decode.install_window_recorder() {
+            eprintln!("talus-qwen4exp: qwen4exp-p3 window recorder not installed: {e}");
+        }
+        // qwen4exp-p4 hook: every Verifier::run / commit and MtpDrafter::draft / prefill to the Rust plane
+        if let Err(e) = crate::qwen4exp::verify_mtp::Piece4VerifyMtp::install_plane(&kernels) {
+            eprintln!("talus-qwen4exp: {e}");
         }
         Self {
             stdin_reader: StdinReader::new(kernels.request_stop),
             request_stop_fn: kernels.request_stop,
             kernels,
-            cpp_engine,
             spec: None,
+            plan: None,
             rust_engine,
         }
     }
@@ -626,16 +625,8 @@ impl Qwen4ExpDriverState {
             plan_decode_window: Some(cb_plan_decode_window),
             append_emitted_token: Some(cb_append_emitted_token),
             observe_decode_round: Some(cb_observe_decode_round),
-            run_serve_loop: if self.cpp_engine {
-                None
-            } else {
-                Some(cb_run_serve_loop)
-            },
-            run_generate_loop: if self.cpp_engine {
-                None
-            } else {
-                Some(cb_run_generate_loop)
-            },
+            run_serve_loop: Some(cb_run_serve_loop),
+            run_generate_loop: Some(cb_run_generate_loop),
             take_frame: Some(cb_take_frame),
             push_front_line: Some(cb_push_front_line),
         }
@@ -1040,26 +1031,170 @@ unsafe extern "C" fn cb_observe_decode_round(
     }
 }
 
-struct BusyGuard {
-    set_busy: unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, busy: c_int),
-    ctx: *mut TkQwen4ExpServeCtx,
-}
-
-impl BusyGuard {
-    unsafe fn new(
-        set_busy: unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, busy: c_int),
-        ctx: *mut TkQwen4ExpServeCtx,
-    ) -> Self {
-        set_busy(ctx, 1);
-        Self { set_busy, ctx }
+/// Step 2d mutators: the native forwarders when the ops table is up, the raw exports before it. Both write the
+/// same C++ state, so mixed use mid-run is inert; the helpers keep every call site to one line either way.
+fn serve_set_busy(k: &Qwen4ExpKernels, _ctx: *mut TkQwen4ExpServeCtx, busy: c_int) {
+    if let Some(ops) = crate::qwen4exp::batch::shared_ops(k.raw_handle()) {
+        ops.set_busy_full(busy);
     }
 }
 
-impl Drop for BusyGuard {
+fn serve_set_decode_share(k: &Qwen4ExpKernels, _ctx: *mut TkQwen4ExpServeCtx, share: f64) {
+    if let Some(ops) = crate::qwen4exp::batch::shared_ops(k.raw_handle()) {
+        ops.set_decode_share(share);
+    }
+}
+
+fn serve_get_decode_share(k: &Qwen4ExpKernels, _ctx: *mut TkQwen4ExpServeCtx) -> f64 {
+    crate::qwen4exp::batch::shared_ops(k.raw_handle())
+        .map(|ops| ops.get_decode_share())
+        .unwrap_or(0.0)
+}
+
+fn serve_set_admit(
+    k: &Qwen4ExpKernels,
+    _ctx: *mut TkQwen4ExpServeCtx,
+    slot: c_int,
+    max_new: i64,
+) -> bool {
+    crate::qwen4exp::batch::shared_ops(k.raw_handle())
+        .map(|ops| ops.set_admit_full(slot, max_new))
+        .unwrap_or(false)
+}
+
+/// Step 2k: main-session checkpoint_at natively via ConvServe::checkpoint_at + pin when ConvServe is up,
+/// else the C++ closure.
+#[allow(clippy::too_many_arguments)]
+fn serve_checkpoint_at(
+    _k: &Qwen4ExpKernels,
+    _ctx: *mut TkQwen4ExpServeCtx,
+    conv: Option<&mut crate::qwen4exp::conv_state::serve::ConvServe>,
+    ids: &[i64],
+    pos: i64,
+    as_tail: i32,
+    is_pin: i32,
+    turn_at: i64,
+) -> i32 {
+    let Some(cs) = conv else {
+        println!("ERR saving a conversation checkpoint failed: Rust conversation state absent");
+        let _ = std::io::stdout().flush();
+        return -1;
+    };
+    if let Err(why) = cs.checkpoint_at(ids, pos, as_tail != 0) {
+        println!("ERR saving a conversation checkpoint failed{why}");
+        let _ = std::io::stdout().flush();
+        return -1;
+    }
+    if is_pin != 0 && !cs.pin(pos) {
+        eprintln!("talus serve: pin={pos}: its checkpoint was not kept");
+    }
+    let _ = turn_at;
+    1
+}
+
+/// Step 2j: batch_active under batch_mu via `BatchView`.
+fn serve_batch_active(k: &Qwen4ExpKernels, _ctx: *mut TkQwen4ExpServeCtx) -> bool {
+    let Some(ops) = crate::qwen4exp::batch::shared_ops(k.raw_handle()) else {
+        return false;
+    };
+    let Ok(Some(view)) = (unsafe { crate::qwen4exp::batch::BatchView::open(k.raw_handle()) })
+    else {
+        return false;
+    };
+    let _g = unsafe { crate::qwen4exp::batch::MuGuard::new(ops) };
+    (0..view.n_slots()).any(|i| view.slot_active(i))
+}
+
+/// Step 2j: batch_stop under batch_mu via `BatchView`.
+fn serve_batch_stop(k: &Qwen4ExpKernels, _ctx: *mut TkQwen4ExpServeCtx, slot: c_int) {
+    let Some(ops) = crate::qwen4exp::batch::shared_ops(k.raw_handle()) else {
+        return;
+    };
+    let Ok(Some(view)) = (unsafe { crate::qwen4exp::batch::BatchView::open(k.raw_handle()) })
+    else {
+        return;
+    };
+    if slot >= 0 && (slot as usize) < view.n_slots() {
+        let _g = unsafe { crate::qwen4exp::batch::MuGuard::new(ops) };
+        view.slot_write_bool_at(slot as usize, view.facts().off_stop, true);
+    }
+}
+
+/// Step 2f-B4: the cancel export runs natively (finish.rs under a batch_mu guard) when the forwarders are up,
+/// else the C++ closure - same critical section, same state writes either way.
+fn serve_slot_prefill_cancel(
+    k: &Qwen4ExpKernels,
+    _ctx: *mut TkQwen4ExpServeCtx,
+    slot: c_int,
+    reason: *const std::ffi::c_char,
+    pf_ms: f64,
+    reached: i64,
+    vision_ms: f64,
+    vprep: f64,
+) {
+    let Some(ops) = crate::qwen4exp::batch::shared_ops(k.raw_handle()) else {
+        return;
+    };
+    let Ok(Some(view)) = (unsafe { crate::qwen4exp::batch::BatchView::open(k.raw_handle()) })
+    else {
+        return;
+    };
+    let dev = unsafe { ops.dev() };
+    unsafe {
+        crate::qwen4exp::finish::slot_prefill_cancel(
+            ops, &view, &dev, slot, reason, pf_ms, reached, vision_ms, vprep,
+        );
+    }
+}
+
+/// Step 2f-B2: the finish export runs natively in Rust (`finish::slot_prefill_finish`).
+fn serve_slot_prefill_finish(
+    k: &Qwen4ExpKernels,
+    _ctx: *mut TkQwen4ExpServeCtx,
+    slot: c_int,
+    pf_ms: f64,
+    vision_ms: f64,
+    vision_prep_ms: f64,
+    batch_cfg: Option<crate::qwen4exp::batch::BatchConfig>,
+) -> c_int {
+    let Some(ops) = crate::qwen4exp::batch::shared_ops(k.raw_handle()) else {
+        return -1;
+    };
+    let Ok(Some(view)) = (unsafe { crate::qwen4exp::batch::BatchView::open(k.raw_handle()) })
+    else {
+        return -1;
+    };
+    let dev = unsafe { ops.dev() };
+    let cfg = batch_cfg.unwrap_or_else(|| ops.config());
+    unsafe {
+        crate::qwen4exp::finish::slot_prefill_finish(
+            ops,
+            &view,
+            &dev,
+            &cfg,
+            slot,
+            pf_ms,
+            vision_ms,
+            vision_prep_ms,
+        )
+    }
+}
+
+struct BusyGuard<'a> {
+    k: &'a Qwen4ExpKernels,
+    ctx: *mut TkQwen4ExpServeCtx,
+}
+
+impl<'a> BusyGuard<'a> {
+    unsafe fn new(k: &'a Qwen4ExpKernels, ctx: *mut TkQwen4ExpServeCtx) -> Self {
+        serve_set_busy(k, ctx, 1);
+        Self { k, ctx }
+    }
+}
+
+impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        unsafe {
-            (self.set_busy)(self.ctx, 0);
-        }
+        serve_set_busy(self.k, self.ctx, 0);
     }
 }
 
@@ -1717,6 +1852,7 @@ struct SlotPrefillState {
     /// `serve_slot_prefill_finish` call to the engine's BPDONE tail tokens.
     vision_prep_ms: Option<f64>,
     uploaded: Option<crate::qwen4exp::vision::UploadedPictures>,
+    img_keys: Vec<crate::qwen4exp::conv_state::serve::P5ImgKey>,
 }
 
 struct PendingVisionSlot {
@@ -1794,6 +1930,7 @@ impl talus_mem::pressure::Shed for Qwen4ExpShed<'_> {
 
 struct BatchRuntime<'a> {
     k: &'a Qwen4ExpKernels,
+    conv_serve: Option<&'a mut crate::qwen4exp::conv_state::serve::ConvServe>,
     ctx: *mut TkQwen4ExpServeCtx,
     info: &'a TkQwen4ExpServeInfo,
     stdin_reader: &'a mut StdinReader,
@@ -1806,6 +1943,7 @@ struct BatchRuntime<'a> {
     slot_pf: &'a mut Vec<Option<SlotPrefillState>>,
     pending_vision: &'a mut Vec<Option<PendingVisionSlot>>,
     state_sizes: crate::qwen4exp::ffi::TkQwen4ExpConvStateSizes,
+    batch_cfg: Option<crate::qwen4exp::batch::BatchConfig>,
     fatal: bool,
 }
 
@@ -1826,7 +1964,7 @@ impl<'a> BatchRuntime<'a> {
         let slot = parsed.slot;
         self.stdin_reader.clear_slot_cancel(slot);
         if let Some(share) = parsed.decode_share {
-            (self.k.serve_set_decode_share)(self.ctx, share);
+            serve_set_decode_share(self.k, self.ctx, share);
         }
         let (mrope_ptr, cells, ks, kh) = if let Some(ref p) = prep {
             let (ks, kh): (Vec<i64>, Vec<u64>) = p.keys.iter().map(|x| (x.start, x.hash)).unzip();
@@ -1838,44 +1976,62 @@ impl<'a> BatchRuntime<'a> {
         let mut resume = 0i64;
         let mut pin_at = -1i64;
         let mut resumed_checkpoint = 0i64;
-        let rc = (self.k.serve_slot_prefill_begin)(
-            self.ctx,
-            slot as c_int,
-            parsed.gen.max_new,
-            parsed.gen.ids.as_ptr(),
-            parsed.gen.ids.len(),
-            parsed.gen.req_cvec,
-            parsed.gen.req_ckpt,
-            i32::from(parsed.gen.req_ignore_eos),
-            i32::from(parsed.gen.req_cache),
-            parsed.gen.req_pin,
-            parsed.short_read,
-            parsed.gen.temperature,
-            parsed.gen.top_p,
-            parsed.gen.top_k,
-            parsed.gen.min_p,
-            parsed.gen.penalty_last_n,
-            parsed.gen.penalty_repeat,
-            parsed.gen.penalty_freq,
-            parsed.gen.penalty_present,
-            parsed.gen.seed,
-            mrope_ptr,
-            cells,
-            if ks.is_empty() {
-                std::ptr::null()
-            } else {
-                ks.as_ptr()
-            },
-            if kh.is_empty() {
-                std::ptr::null()
-            } else {
-                kh.as_ptr()
-            },
-            ks.len() as i64,
-            &mut resume,
-            &mut pin_at,
-            &mut resumed_checkpoint,
-        );
+        // Step 2f-B5b: pure-Rust slot_prefill_begin via `begin.rs` (ConvServe is mandatory since Cut 2A).
+        let k = self.k;
+        let rc = match (
+            crate::qwen4exp::batch::shared_ops(k.raw_handle()),
+            unsafe { crate::qwen4exp::batch::BatchView::open(k.raw_handle()) },
+            self.conv_serve.as_deref_mut(),
+        ) {
+            (Some(ops), Ok(Some(view)), Some(conv)) => {
+                let dev = unsafe { ops.dev() };
+                let cfg = self.batch_cfg.unwrap_or_else(|| ops.config());
+                unsafe {
+                    crate::qwen4exp::begin::slot_prefill_begin(
+                        ops,
+                        &view,
+                        &dev,
+                        &cfg,
+                        Some(conv),
+                        slot as c_int,
+                        parsed.gen.max_new,
+                        &parsed.gen.ids,
+                        parsed.gen.req_cvec != 0,
+                        parsed.gen.req_ckpt != 0,
+                        parsed.gen.req_ignore_eos,
+                        parsed.gen.req_cache,
+                        parsed.gen.req_pin,
+                        parsed.short_read,
+                        parsed.gen.temperature,
+                        parsed.gen.top_p,
+                        parsed.gen.top_k,
+                        parsed.gen.min_p,
+                        parsed.gen.penalty_last_n,
+                        parsed.gen.penalty_repeat,
+                        parsed.gen.penalty_freq,
+                        parsed.gen.penalty_present,
+                        parsed.gen.seed,
+                        mrope_ptr,
+                        cells,
+                        if ks.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            ks.as_ptr()
+                        },
+                        if kh.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            kh.as_ptr()
+                        },
+                        ks.len() as i64,
+                        std::ptr::addr_of_mut!(resume),
+                        std::ptr::addr_of_mut!(pin_at),
+                        std::ptr::addr_of_mut!(resumed_checkpoint),
+                    )
+                }
+            }
+            _ => -1,
+        };
         if rc <= 0 {
             return false;
         }
@@ -1887,7 +2043,8 @@ impl<'a> BatchRuntime<'a> {
                     println!("BPERR {slot} {e}");
                     let _ = std::io::stdout().flush();
                     let rsn = CString::new("error").unwrap();
-                    (self.k.serve_slot_prefill_cancel)(
+                    serve_slot_prefill_cancel(
+                        self.k,
                         self.ctx,
                         slot as c_int,
                         rsn.as_ptr(),
@@ -1926,6 +2083,11 @@ impl<'a> BatchRuntime<'a> {
         } else {
             resume + self.info.prompt_cache_every
         };
+        let img_keys = ks
+            .iter()
+            .zip(kh.iter())
+            .map(|(&start, &hash)| crate::qwen4exp::conv_state::serve::P5ImgKey { start, hash })
+            .collect();
         self.slot_pf[slot] = Some(SlotPrefillState {
             ids: parsed.gen.ids,
             cuts: cut_plan.cuts,
@@ -1948,6 +2110,7 @@ impl<'a> BatchRuntime<'a> {
             vision_ms,
             vision_prep_ms,
             uploaded,
+            img_keys,
         });
         true
     }
@@ -2053,7 +2216,7 @@ impl<'a> BatchRuntime<'a> {
         }
         let allow_cpp_evict = !self.any_prefilling()
             && !self.any_vision_pending()
-            && (self.k.serve_batch_active)(self.ctx) == 0;
+            && !serve_batch_active(self.k, self.ctx);
         let mut shed = Qwen4ExpShed {
             vision_rows: self.vision_rows,
             conv_serve: None,
@@ -2105,7 +2268,7 @@ impl<'a> BatchRuntime<'a> {
                         return false;
                     };
                     if let Some(share) = parsed.decode_share {
-                        (self.k.serve_set_decode_share)(self.ctx, share);
+                        serve_set_decode_share(self.k, self.ctx, share);
                     }
                     if let Err(e) = worker.enqueue(VisionJob {
                         slot: Some(slot),
@@ -2159,7 +2322,8 @@ impl<'a> BatchRuntime<'a> {
             return;
         };
         let c_reason = CString::new(reason).unwrap_or_else(|_| CString::new("cancel").unwrap());
-        (self.k.serve_slot_prefill_cancel)(
+        serve_slot_prefill_cancel(
+            self.k,
             self.ctx,
             slot as c_int,
             c_reason.as_ptr(),
@@ -2168,6 +2332,46 @@ impl<'a> BatchRuntime<'a> {
             sl.vision_ms.unwrap_or(-1.0),
             sl.vision_prep_ms.unwrap_or(-1.0),
         );
+    }
+
+    /// Step 2j: checkpoint_slot_at natively via ConvServe::slot_checkpoint under batch_mu when shared_ops +
+    /// conv_serve are up, else the C++ closure.
+    unsafe fn serve_slot_checkpoint_at(
+        &mut self,
+        slot: usize,
+        pos: i64,
+        as_tail: i32,
+        is_pin: i32,
+    ) -> i32 {
+        match (
+            crate::qwen4exp::batch::shared_ops(self.k.raw_handle()),
+            self.conv_serve.as_deref_mut(),
+            self.slot_pf.get(slot).and_then(|s| s.as_ref()),
+        ) {
+            (Some(ops), Some(conv), Some(sl)) => {
+                let saved = {
+                    let _g = crate::qwen4exp::batch::MuGuard::new(ops);
+                    conv.slot_checkpoint(
+                        slot as i32 + 1,
+                        sl.ids.as_ptr(),
+                        sl.ids.len(),
+                        sl.img_keys.as_ptr(),
+                        sl.img_keys.len(),
+                        pos,
+                        as_tail != 0,
+                        is_pin != 0,
+                    )
+                };
+                if saved.is_err() {
+                    println!("BPERR {slot} saving slot checkpoint failed");
+                    let _ = std::io::stdout().flush();
+                    ops.slot_mark_failed(slot as c_int);
+                    return -1;
+                }
+                1
+            }
+            _ => (self.k.serve_slot_checkpoint_at)(self.ctx, slot as c_int, pos, as_tail, is_pin),
+        }
     }
 
     unsafe fn finish_slot_prefill(&mut self, slot: usize) -> bool {
@@ -2189,11 +2393,10 @@ impl<'a> BatchRuntime<'a> {
                 sl.resumed_checkpoint,
             )
         };
-        if end_at > 0
-            && (self.k.serve_slot_checkpoint_at)(self.ctx, slot as c_int, end_at, 0, 0) < 0
-        {
+        if end_at > 0 && self.serve_slot_checkpoint_at(slot, end_at, 0, 0) < 0 {
             let rsn = CString::new("error").unwrap();
-            (self.k.serve_slot_prefill_cancel)(
+            serve_slot_prefill_cancel(
+                self.k,
                 self.ctx,
                 slot as c_int,
                 rsn.as_ptr(),
@@ -2204,12 +2407,14 @@ impl<'a> BatchRuntime<'a> {
             );
             return false;
         }
-        let rc = (self.k.serve_slot_prefill_finish)(
+        let rc = serve_slot_prefill_finish(
+            self.k,
             self.ctx,
             slot as c_int,
             sl.pf_ms,
             sl.vision_ms.unwrap_or(-1.0),
             sl.vision_prep_ms.unwrap_or(-1.0),
+            self.batch_cfg,
         );
         drop(sl);
         rc >= 0
@@ -2292,14 +2497,42 @@ impl<'a> BatchRuntime<'a> {
                 for &s in &batch_slots[..n_batch] {
                     let _ = self.slot_pf[s as usize].take();
                 }
-                let rc = finish_batch(
-                    self.ctx,
-                    batch_slots.as_ptr(),
-                    n_batch as c_int,
-                    batch_pf_ms.as_ptr(),
-                    batch_vms.as_ptr(),
-                    batch_vprep.as_ptr(),
-                );
+                // Step 2f-B3: the Rust transcription when the forwarders are up, else the C++ closure.
+                let fallback = || {
+                    finish_batch(
+                        self.ctx,
+                        batch_slots.as_ptr(),
+                        n_batch as c_int,
+                        batch_pf_ms.as_ptr(),
+                        batch_vms.as_ptr(),
+                        batch_vprep.as_ptr(),
+                    )
+                };
+                let rc = match crate::qwen4exp::batch::shared_ops(self.k.raw_handle()) {
+                    Some(ops) => match unsafe {
+                        crate::qwen4exp::batch::BatchView::open(self.k.raw_handle())
+                    } {
+                        // SAFETY: dev/cfg resolve from the same handle; a pending batch region falls back.
+                        Ok(Some(view)) => {
+                            let dev = unsafe { ops.dev() };
+                            let cfg = self.batch_cfg.unwrap_or_else(|| ops.config());
+                            unsafe {
+                                crate::qwen4exp::finish::slot_prefill_finish_batch(
+                                    ops,
+                                    &view,
+                                    &dev,
+                                    &cfg,
+                                    &batch_slots[..n_batch],
+                                    &batch_pf_ms[..n_batch],
+                                    &batch_vms[..n_batch],
+                                    &batch_vprep[..n_batch],
+                                )
+                            }
+                        }
+                        Err(_) | Ok(None) => fallback(),
+                    },
+                    None => fallback(),
+                };
                 return rc >= 0;
             }
         }
@@ -2353,7 +2586,8 @@ impl<'a> BatchRuntime<'a> {
             let at = sl.read_at;
             let rem_total = pf_n - at;
             let remaining_cuts = &sl.cuts[sl.cut_idx..];
-            let can_store_in_pass = self.k.serve_slot_store_prebuilt_checkpoint.is_some();
+            let can_store_in_pass =
+                self.conv_serve.is_some() || self.k.serve_slot_store_prebuilt_checkpoint.is_some();
             let single_pass_cuts_ok = (remaining_cuts.len() == 1
                 && remaining_cuts[0] == pf_n - 1
                 && sl.turn_at <= at
@@ -2458,29 +2692,105 @@ impl<'a> BatchRuntime<'a> {
         if use_prefill_head {
             crate::qwen4exp::prefill::set_prefill_final_row(true);
         }
-        let rc = (self.k.serve_slot_prefill_step)(
-            self.ctx,
-            p_slot as c_int,
-            at,
-            to,
-            pcie_frac,
-            eff_overlap,
-            cb_slot_on_chunk,
-            rt_ptr.cast(),
-            &mut read_at_out,
-            &mut status,
-        );
+        // Step 2i-b: the Rust transcription runs native when the forwarders and BatchView are up (no ConvServe
+        // needed - the closure never touches conversations), else the C++ closure.
+        let rc = match crate::qwen4exp::batch::shared_ops(self.k.raw_handle()) {
+            Some(ops) => {
+                match unsafe { crate::qwen4exp::batch::BatchView::open(self.k.raw_handle()) } {
+                    Ok(Some(view)) => {
+                        let dev = unsafe { ops.dev() };
+                        let cfg = self.batch_cfg.unwrap_or_else(|| ops.config());
+                        // read_at is dead on the caller side (the success path re-derives sl.read_at = to); kept in
+                        // the tuple for protocol symmetry with the C export.
+                        let (nrc, nst, _nra) = unsafe {
+                            self.slot_prefill_step_native(
+                                ops,
+                                &view,
+                                &dev,
+                                &cfg,
+                                p_slot,
+                                at,
+                                to,
+                                pcie_frac,
+                                eff_overlap,
+                            )
+                        };
+                        status = nst;
+                        nrc
+                    }
+                    _ => (self.k.serve_slot_prefill_step)(
+                        self.ctx,
+                        p_slot as c_int,
+                        at,
+                        to,
+                        pcie_frac,
+                        eff_overlap,
+                        cb_slot_on_chunk,
+                        rt_ptr.cast(),
+                        &mut read_at_out,
+                        &mut status,
+                    ),
+                }
+            }
+            None => (self.k.serve_slot_prefill_step)(
+                self.ctx,
+                p_slot as c_int,
+                at,
+                to,
+                pcie_frac,
+                eff_overlap,
+                cb_slot_on_chunk,
+                rt_ptr.cast(),
+                &mut read_at_out,
+                &mut status,
+            ),
+        };
         if use_prefill_head {
             crate::qwen4exp::prefill::set_prefill_final_row(false);
         }
         drop(_dp_guard);
         if armed_in_pass {
             let mut store_failed = false;
+            let (sl_ids, sl_img_keys) = self.slot_pf[p_slot]
+                .as_ref()
+                .map(|sl| (sl.ids.clone(), sl.img_keys.clone()))
+                .unwrap_or_default();
+            let prompt_cache = self.info.prompt_cache;
+            let conv_opt = self.conv_serve.as_deref_mut();
+            let ctx = self.ctx;
+            let store_cb = self.k.serve_slot_store_prebuilt_checkpoint;
             let consumed = crate::qwen4exp::prefill::consume_in_pass_ckpt(
                 |ck_pos, gdn, ple, tails, dead, bpos| -> i32 {
-                    if let Some(store_fn) = self.k.serve_slot_store_prebuilt_checkpoint {
+                    if let Some(conv) = conv_opt {
+                        if prompt_cache <= 0 || ck_pos < 1 || ck_pos > sl_ids.len() as i64 {
+                            return 1;
+                        }
+                        if conv.store_prebuilt_lane(
+                            p_slot as i32 + 1,
+                            sl_ids.as_ptr(),
+                            sl_ids.len(),
+                            sl_img_keys.as_ptr(),
+                            sl_img_keys.len(),
+                            ck_pos,
+                            false,
+                            gdn.as_ptr(),
+                            gdn.len(),
+                            ple.as_ptr(),
+                            ple.len(),
+                            tails.as_ptr(),
+                            tails.len(),
+                            dead.as_ptr(),
+                            dead.len(),
+                            bpos.as_ptr(),
+                            bpos.len(),
+                        ) {
+                            1
+                        } else {
+                            -1
+                        }
+                    } else if let Some(store_fn) = store_cb {
                         store_fn(
-                            self.ctx,
+                            ctx,
                             p_slot as c_int,
                             ck_pos,
                             0,
@@ -2519,9 +2829,9 @@ impl<'a> BatchRuntime<'a> {
         if status == 2 {
             if !suppress_overlap
                 && self.info.overlap_active == 0
-                && (self.k.serve_get_decode_share)(self.ctx) > 0.0
-                && (self.k.serve_batch_active)(self.ctx) != 0
-                && (self.k.serve_batch_step)(self.ctx) < 0
+                && serve_get_decode_share(self.k, self.ctx) > 0.0
+                && serve_batch_active(self.k, self.ctx)
+                && crate::qwen4exp::batch::drive_step(self.k.raw_handle()) < 0
             {
                 return false;
             }
@@ -2543,13 +2853,7 @@ impl<'a> BatchRuntime<'a> {
             (hit_cut, as_tail, is_pin, sl.read_at >= pf_n - 1)
         };
         if hit_cut
-            && (self.k.serve_slot_checkpoint_at)(
-                self.ctx,
-                p_slot as c_int,
-                to,
-                i32::from(as_tail),
-                i32::from(is_pin),
-            ) < 0
+            && self.serve_slot_checkpoint_at(p_slot, to, i32::from(as_tail), i32::from(is_pin)) < 0
         {
             self.slot_pf[p_slot] = None;
             return true;
@@ -2559,9 +2863,9 @@ impl<'a> BatchRuntime<'a> {
         }
         if !suppress_overlap
             && self.info.overlap_active == 0
-            && (self.k.serve_get_decode_share)(self.ctx) > 0.0
-            && (self.k.serve_batch_active)(self.ctx) != 0
-            && (self.k.serve_batch_step)(self.ctx) < 0
+            && serve_get_decode_share(self.k, self.ctx) > 0.0
+            && serve_batch_active(self.k, self.ctx)
+            && crate::qwen4exp::batch::drive_step(self.k.raw_handle()) < 0
         {
             return false;
         }
@@ -2622,9 +2926,8 @@ unsafe extern "C" fn cb_slot_on_chunk(
     };
 
     if (periodic_ckpt || tail_ckpt)
-        && (rt.k.serve_slot_checkpoint_at)(
-            rt.ctx,
-            slot,
+        && rt.serve_slot_checkpoint_at(
+            slot as usize,
             done,
             i32::from(tail_ckpt && !periodic_ckpt),
             0,
@@ -2649,12 +2952,12 @@ unsafe extern "C" fn cb_slot_on_chunk(
                 } else if rt.slot_pf.get(b).is_some_and(|s| s.is_some()) {
                     rt.cancel_slot_prefill(b, "cancel");
                 } else {
-                    (rt.k.serve_batch_stop)(rt.ctx, b as c_int);
+                    serve_batch_stop(rt.k, rt.ctx, b as c_int);
                 }
             }
         } else if let Some(rest) = in_line.strip_prefix("BSHARE ") {
             let share = rest.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
-            (rt.k.serve_set_decode_share)(rt.ctx, share);
+            serve_set_decode_share(rt.k, rt.ctx, share);
         } else if in_line.starts_with("BPREFILL ") {
             rt.start_slot_prefill(&in_line, in_frame);
         } else {
@@ -2681,17 +2984,17 @@ unsafe extern "C" fn cb_slot_on_chunk(
     }
 
     if rt.info.overlap_active == 0 {
-        let share = (rt.k.serve_get_decode_share)(rt.ctx);
-        if share > 0.0 && (rt.k.serve_batch_active)(rt.ctx) != 0 {
+        let share = serve_get_decode_share(rt.k, rt.ctx);
+        if share > 0.0 && serve_batch_active(rt.k, rt.ctx) {
             let budget_ms = share * chunk_ms;
             let td = Instant::now();
             loop {
-                if (rt.k.serve_batch_step)(rt.ctx) < 0 {
+                if crate::qwen4exp::batch::drive_step(rt.k.raw_handle()) < 0 {
                     rt.fatal = true;
                     write_err("a batch window failed");
                     return -1;
                 }
-                if (rt.k.serve_batch_active)(rt.ctx) == 0
+                if !serve_batch_active(rt.k, rt.ctx)
                     || td.elapsed().as_secs_f64() * 1000.0 >= budget_ms
                 {
                     break;
@@ -2702,14 +3005,443 @@ unsafe extern "C" fn cb_slot_on_chunk(
 
     1
 }
+
+/// Step 2i-b: what the chunk trampoline needs beyond its user pointer. Lives on the native fn's stack -
+/// slot_run_batch calls the trampoline synchronously, so the raw pointers never outlive the call.
+struct SlotTrampCtx {
+    rt: *mut c_void,
+    slot: c_int,
+}
+
+/// The NoHeadSampling guard around the use_slot_win loop (generate.cpp's struct of the same name): head sampling
+/// goes off for the window run and back on unconditionally at the end.
+struct HsGuard<'a> {
+    ops: &'a crate::qwen4exp::batch::BatchOps,
+}
+
+impl Drop for HsGuard<'_> {
+    fn drop(&mut self) {
+        self.ops.ver_head_sampling(true);
+    }
+}
+
+/// Step 2i-b: the chunk trampoline slot_run_batch installs. Mirrors generate.cpp's slot_prefill_step chunk hook
+/// (MTP coupling, final-R capture, ple_prev/progress) and then hands the wire callback straight through - its rc
+/// protocol (1 continue / 0 stopped / 2 preempted / <0 failed with err) is the trampoline contract already.
+/// Deviation: the C++ hook checks the overlap-worker error before this body runs (the shim does it first), so on
+/// that fatal path the last chunk's coupling is skipped - state only, no wire observability.
+unsafe extern "C" fn cb_slot_chunk_tramp(
+    user_data: *mut c_void,
+    r_rows: *const f32,
+    t: i64,
+    p0: i64,
+    ms: c_double,
+    out_err: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    let ctx = &*user_data.cast::<SlotTrampCtx>();
+    // SAFETY: the native fn keeps the BatchRuntime alive across the synchronous slot_run_batch call.
+    let rt = &mut *(ctx.rt.cast::<BatchRuntime<'_>>());
+    let Some(ops) = crate::qwen4exp::batch::shared_ops(rt.k.raw_handle()) else {
+        return -1;
+    };
+    let write_err = |msg: &str| {
+        if !out_err.is_null() && err_cap > 0 {
+            let bytes = msg.as_bytes();
+            let copy = bytes.len().min(err_cap - 1);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_err.cast::<u8>(), copy);
+            *out_err.add(copy) = 0;
+        }
+    };
+    let p_slot = ctx.slot as usize;
+    let Some(sl) = rt.slot_pf[p_slot].as_ref() else {
+        write_err("slot prefill state missing");
+        return -1;
+    };
+    let pf_n = sl.ids.len() as i64;
+    let cfg = rt.batch_cfg.unwrap_or_else(|| ops.config());
+    let batch_mtp = cfg.batch_mtp != 0;
+    let coupled = match ops.slot_coupled(ctx.slot) {
+        Ok(c) => c,
+        Err(e) => {
+            write_err(&e);
+            return -1;
+        }
+    };
+    let t_mtp = t.clamp(0, (pf_n - 1 - p0).max(0));
+    let t_pass = if batch_mtp && !coupled {
+        t.max(0)
+    } else {
+        t_mtp
+    };
+    let mut nxt = vec![0i32; t_pass.max(0) as usize];
+    for i in 0..t_mtp {
+        // The last cell can reach pf_n only when the segment ends at the request end, where the draft hint is moot.
+        nxt[i as usize] = sl.ids.get((p0 + i + 1) as usize).copied().unwrap_or(0) as i32;
+    }
+    if batch_mtp && t_pass > 0 {
+        let mut err = [0u8; 512];
+        // why is captured-and-ignored by the C++ closure too; null keeps the forwarder honest.
+        let mut why: *const c_char = std::ptr::null();
+        let rc = ops.slot_draft_kv(
+            ctx.slot,
+            r_rows,
+            nxt.as_ptr(),
+            t_pass,
+            p0,
+            err.as_mut_ptr().cast(),
+            err.len(),
+            &mut why,
+        );
+        if rc < 0 {
+            // SAFETY: the forwarder NUL-terminated the buffer (or left it zeroed).
+            let msg = std::ffi::CStr::from_ptr(err.as_ptr().cast())
+                .to_string_lossy()
+                .into_owned();
+            write_err(&msg);
+            return -1;
+        }
+        if rc == 0 {
+            if let Err(e) = ops.mtp_prefill(ctx.slot, r_rows, &nxt, t_pass, p0) {
+                write_err(&e);
+                return -1;
+            }
+        }
+    }
+    if p0 + t == pf_n {
+        let dev = ops.dev();
+        if !ops.slot_final_r_capture(ctx.slot, r_rows, dev.r_stride, t - 1) {
+            write_err("slot prefill: final R copy failed");
+            return -1;
+        }
+    }
+    let done = p0 + t;
+    let id_at = |i: i64| -> i32 {
+        if i >= 0 {
+            sl.ids.get(i as usize).copied().unwrap_or(0) as i32
+        } else {
+            -1
+        }
+    };
+    ops.slot_ple_prev(
+        ctx.slot,
+        if done >= 2 { id_at(done - 2) } else { -1 },
+        if done >= 1 { id_at(done - 1) } else { -1 },
+    );
+    ops.slot_progress(ctx.slot, done, done);
+    cb_slot_on_chunk(ctx.rt, ctx.slot, done, ms, out_err, err_cap)
+}
+
+impl<'a> BatchRuntime<'a> {
+    /// Step 2i-b: the native transcription of generate.cpp's slot_prefill_step closure (:17310-17539). Returns
+    /// (rc, status, read_at) with the C++ export's exact protocol so the caller's exit handling is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn slot_prefill_step_native(
+        &mut self,
+        ops: &'static crate::qwen4exp::batch::BatchOps,
+        view: &crate::qwen4exp::batch::BatchView,
+        dev: &crate::qwen4exp::batch::BatchDev,
+        cfg: &crate::qwen4exp::batch::BatchConfig,
+        p_slot: usize,
+        at: i64,
+        to: i64,
+        pcie_frac: f64,
+        eff_overlap: c_int,
+    ) -> (c_int, c_int, i64) {
+        if !view.slot_read_bool_at(p_slot, view.facts().off_prefilling) {
+            return (-1, -1, at);
+        }
+        // The C++ closure's prev_busy exchange + guard store-back (the sp.run branch double-sets inside its own
+        // guard - same final state).
+        let prev_busy = ops.progress_busy(1);
+        let out = self.slot_prefill_step_body(
+            ops,
+            view,
+            dev,
+            cfg,
+            p_slot,
+            at,
+            to,
+            pcie_frac,
+            eff_overlap,
+        );
+        ops.progress_busy(i32::from(prev_busy));
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn slot_prefill_step_body(
+        &mut self,
+        ops: &'static crate::qwen4exp::batch::BatchOps,
+        view: &crate::qwen4exp::batch::BatchView,
+        dev: &crate::qwen4exp::batch::BatchDev,
+        cfg: &crate::qwen4exp::batch::BatchConfig,
+        p_slot: usize,
+        at: i64,
+        to: i64,
+        pcie_frac: f64,
+        eff_overlap: c_int,
+    ) -> (c_int, c_int, i64) {
+        let slot = p_slot as c_int;
+        let rt_raw: *mut BatchRuntime<'_> = self;
+        let rt_ptr: *mut c_void = rt_raw.cast();
+        let (win_cap, has_uploaded) = match self.slot_pf[p_slot].as_ref() {
+            Some(sl) => (sl.req_short_read, sl.uploaded.is_some()),
+            None => return (-1, -1, at),
+        };
+        // Vision mrope preamble (the export no-ops for text-only engines). The BPERR texts differ per branch; the
+        // uploaded flag stands in for C++'s pf_imgs.empty() (begin sets both together).
+        if !ops.slot_mrope_prepare(slot) {
+            let msg = if has_uploaded {
+                format!("BPERR {slot} copying slot mrope to bank 0 failed")
+            } else {
+                format!("BPERR {slot} resetting mrope identity failed")
+            };
+            println!("{msg}");
+            let _ = std::io::stdout().flush();
+            return (0, -1, at);
+        }
+        if ops.cvec_loaded() {
+            ops.cvec_set(view.slot_read_bool_at(p_slot, view.facts().off_pf_want_cvec));
+        }
+        let ids: Vec<i64> = self.slot_pf[p_slot]
+            .as_ref()
+            .map(|sl| sl.ids.clone())
+            .unwrap_or_default();
+        let id_at = |i: i64| -> i32 {
+            if i >= 0 {
+                ids.get(i as usize).copied().unwrap_or(0) as i32
+            } else {
+                -1
+            }
+        };
+        // use_slot_win: no picture cells in the segment, a real span, within the short-read window cap and no
+        // forced re-read. The C++ reads pf_ids[q+t+1] unconditionally (UB on the unreachable pf_n tail); the safe
+        // read with a 0 fallback differs there only.
+        let has_pic = ops.slot_pic_scan(slot, at, to);
+        let use_win = !has_pic
+            && to > at
+            && (to - at) <= win_cap
+            && std::env::var_os("STRATA_CKPT_REREAD").is_none();
+        let t_start = Instant::now();
+        if use_win {
+            let _hs = HsGuard { ops };
+            ops.ver_head_sampling(false);
+            let _ = ops.set_history(std::ptr::null(), 0);
+            ops.apply_pending(false);
+            let pool: crate::qwen4exp::batch::PoolMultiFn = Some(std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void, *const f32, *const i32, i64, i64, *mut f32, i64),
+            >(dev.win_pool_fn));
+            let kvt = cfg.k_verify_max_t_base.max(1) as usize;
+            let mut q = at;
+            let mut ok = true;
+            let mut rerr = String::new();
+            while q < to {
+                let t = (to - q).min(kvt as i64) as usize;
+                let s_arr = vec![slot; t];
+                let mut tok = vec![0i32; t];
+                let mut pos = vec![0i64; t];
+                let mut nxt = vec![0i32; t];
+                let mut outw = vec![0i32; t];
+                for i in 0..t {
+                    tok[i] = ids.get((q + i as i64) as usize).copied().unwrap_or(0) as i32;
+                    pos[i] = q + i as i64;
+                    nxt[i] = ids.get((q + i as i64 + 1) as usize).copied().unwrap_or(0) as i32;
+                }
+                ops.slot_win_reset();
+                let run_rc =
+                    ops.run_slot_rows(&s_arr, &tok, &pos, pool, dev.win_pool_user, &mut outw);
+                let mut werr = [0u8; 512];
+                let failed = ops.slot_win_failed(&mut werr);
+                if run_rc.is_err() || failed {
+                    // C++: the latched drive failure's message wins when present.
+                    rerr = match (run_rc, failed && werr[0] != 0) {
+                        (_, true) => {
+                            // SAFETY: slot_win_failed NUL-terminated the buffer when it set a message.
+                            std::ffi::CStr::from_ptr(werr.as_ptr().cast())
+                                .to_string_lossy()
+                                .into_owned()
+                        }
+                        (Err(e), false) => e,
+                        (Ok(()), false) => "batch window failed".to_string(),
+                    };
+                    ok = false;
+                    break;
+                }
+                if let Err(e) = ops.commit_slots() {
+                    rerr = e;
+                    ok = false;
+                    break;
+                }
+                // NOTE: no coupled check here - the C++ closure prefills unconditionally under batch_mtp.
+                if cfg.batch_mtp != 0 {
+                    if let Err(e) = ops.mtp_prefill(slot, ops.final_r(), &nxt, t as i64, q) {
+                        rerr = e;
+                        ok = false;
+                        break;
+                    }
+                }
+                q += t as i64;
+                ops.slot_progress(slot, q, q);
+                if let Some(slm) = self.slot_pf[p_slot].as_mut() {
+                    slm.reached = q;
+                    slm.read_at = q;
+                }
+            }
+            if ok && ops.wait_commit().is_err() {
+                ok = false;
+                rerr = "commit wait failed".to_string();
+            }
+            let mut stopped = false;
+            let mut preempted = false;
+            if ok {
+                ops.slot_ple_prev(
+                    slot,
+                    if to >= 2 { id_at(to - 2) } else { -1 },
+                    if to >= 1 { id_at(to - 1) } else { -1 },
+                );
+                let ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                let mut cerr = [0u8; 512];
+                let rc =
+                    cb_slot_on_chunk(rt_ptr, slot, to, ms, cerr.as_mut_ptr().cast(), cerr.len());
+                if rc == 0 {
+                    stopped = true;
+                } else if rc == 2 {
+                    preempted = true;
+                } else if rc < 0 {
+                    // SAFETY: cb_slot_on_chunk NUL-terminated err when it wrote one.
+                    ok = false;
+                    rerr = if cerr[0] != 0 {
+                        std::ffi::CStr::from_ptr(cerr.as_ptr().cast())
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        "slot chunk callback failed".to_string()
+                    };
+                }
+            }
+            if stopped {
+                return (
+                    1,
+                    1,
+                    self.slot_pf[p_slot]
+                        .as_ref()
+                        .map(|sl| sl.read_at)
+                        .unwrap_or(at),
+                );
+            }
+            if preempted {
+                return (
+                    1,
+                    2,
+                    self.slot_pf[p_slot]
+                        .as_ref()
+                        .map(|sl| sl.read_at)
+                        .unwrap_or(at),
+                );
+            }
+            if !ok {
+                println!("BPERR {slot} {rerr}");
+                let _ = std::io::stdout().flush();
+                ops.slot_mark_failed(slot);
+                return (0, -1, at);
+            }
+            return (1, 0, to);
+        }
+        // The sp.run branch: session switch + hook shim + overlap worker + yield guard all live in the export;
+        // the trampoline carries this side's per-chunk work.
+        let mut tctx = SlotTrampCtx { rt: rt_ptr, slot };
+        let tramp_user = (&mut tctx) as *mut SlotTrampCtx as *mut c_void;
+        let mut err_buf = [0u8; 512];
+        let mut out_stop: c_int = -1;
+        let rc = ops.slot_run_batch(
+            slot,
+            at,
+            to,
+            eff_overlap,
+            pcie_frac,
+            Some(cb_slot_chunk_tramp),
+            tramp_user,
+            err_buf.as_mut_ptr().cast(),
+            err_buf.len(),
+            &mut out_stop,
+        );
+        if rc == -1 {
+            return (
+                -1,
+                -2,
+                self.slot_pf[p_slot]
+                    .as_ref()
+                    .map(|sl| sl.read_at)
+                    .unwrap_or(at),
+            );
+        }
+        if rc == 0 {
+            // SAFETY: the forwarder NUL-terminated the buffer (or left it zeroed).
+            let msg = std::ffi::CStr::from_ptr(err_buf.as_ptr().cast())
+                .to_string_lossy()
+                .into_owned();
+            println!("BPERR {slot} {msg}");
+            let _ = std::io::stdout().flush();
+            ops.slot_mark_failed(slot);
+            return (0, -1, at);
+        }
+        match out_stop {
+            1 => (
+                1,
+                1,
+                self.slot_pf[p_slot]
+                    .as_ref()
+                    .map(|sl| sl.read_at)
+                    .unwrap_or(at),
+            ),
+            2 => (
+                1,
+                2,
+                self.slot_pf[p_slot]
+                    .as_ref()
+                    .map(|sl| sl.read_at)
+                    .unwrap_or(at),
+            ),
+            _ => (1, 0, to),
+        }
+    }
+}
 unsafe extern "C" fn cb_run_serve_loop(
     user_data: *mut c_void,
     ctx: *mut TkQwen4ExpServeCtx,
 ) -> c_int {
     let state = &mut *user_data.cast::<Qwen4ExpDriverState>();
     let k = state.kernels;
-    let mut info = TkQwen4ExpServeInfo::default();
-    (k.serve_get_info)(ctx, &mut info);
+    let mut cpp_info = TkQwen4ExpServeInfo::default();
+    (k.serve_get_info)(ctx, &mut cpp_info);
+    // Step 3w: Q4EnginePlan owns static ServeInfo assembly; retain only runtime-computed flags
+    // (and probed/clamped values) from C++ until engine construction moves fully into Rust.
+    let info = if let Some(ref plan) = state.plan {
+        let mut i = plan.serve_info_template(
+            cpp_info.use_mtp != 0,
+            cpp_info.slot_prefill != 0,
+            cpp_info.overlap_active != 0,
+        );
+        i.spec = cpp_info.spec;
+        i.mtp_max_t = cpp_info.mtp_max_t;
+        i.pcie_frac = cpp_info.pcie_frac;
+        i.prefill_chunk = cpp_info.prefill_chunk;
+        i
+    } else {
+        cpp_info
+    };
+    let rust_batch_cfg = state.plan.as_ref().and_then(|plan| {
+        crate::qwen4exp::batch::shared_ops(k.raw_handle()).map(|ops| {
+            let c = ops.config();
+            plan.batch_config_template(
+                c.k_verify_max_t_base,
+                c.k_verify_max_t,
+                c.dflash_batch_max_c,
+            )
+        })
+    });
     // S12-v: GENI (--vision) in this loop: optional entries (a library without them keeps refusing GENI here,
     // and generate.cpp only hands --vision engines over with TALUS_FN_RUST_VISION=1)
     let vis = VisionFfi::load();
@@ -2810,16 +3542,11 @@ unsafe extern "C" fn cb_run_serve_loop(
         );
         let _ = std::io::stdout().flush();
     }
-    // ---- qwen4exp-p5: the conversation state (checkpoints, parking, SAVE/RESTORE) is Rust-owned (conv_state.rs)
-    // for single-stream serves (`batch <= 0`). When `batch > 0`, C++ owns the unified `live`/`checks`/`bs[]`/`kv_pool`
-    // state across GEN, BGEN, and BPREFILL.
-    if info.batch <= 0
-        && std::env::var("TALUS_FN_CONV_CPP").ok().as_deref() != Some("1")
-        && std::env::var("TALUS_FN_P5").ok().as_deref() != Some("0")
-    {
-        if let Err(e) = state.rust_engine.piece5_conv_state.attach_serve(ctx) {
-            eprintln!("talus-qwen4exp: conversation state stays in C++: {e}");
-        }
+    // ---- qwen4exp-p5: the conversation state (checkpoints, parking, SAVE/RESTORE, the batch slots' chains)
+    // is Rust-owned (conv_state.rs); mandatory since Cut 2A removed the C++ conversation implementation files.
+    if let Err(e) = state.rust_engine.piece5_conv_state.attach_serve(ctx) {
+        eprintln!("talus-qwen4exp: fatal: failed to attach Rust conversation state: {e}");
+        return 1;
     }
 
     // with copies on, the verify window is 32  ; widen_verify_for_copy) but the suffix drafter / draft policy keep
@@ -2875,7 +3602,7 @@ unsafe extern "C" fn cb_run_serve_loop(
         let req_stop = state.request_stop_fn;
         let any_pf = slot_pf.iter().any(|s| s.is_some());
         let any_vp = pending_vision.iter().any(|s| s.is_some());
-        let batch_active = info.batch > 0 && (k.serve_batch_active)(ctx) != 0;
+        let batch_active = info.batch > 0 && serve_batch_active(&k, ctx);
         let (mut line, frame) = if any_pf || any_vp || batch_active {
             idle_evicted = false;
             match state.stdin_reader.try_next_line_frame(req_stop) {
@@ -2895,6 +3622,8 @@ unsafe extern "C" fn cb_run_serve_loop(
                         slot_pf: &mut slot_pf,
                         pending_vision: &mut pending_vision,
                         state_sizes: state.rust_engine.piece5_conv_state.state_sizes,
+                        batch_cfg: rust_batch_cfg,
+                        conv_serve: state.rust_engine.piece5_conv_state.serve.as_deref_mut(),
                         fatal: false,
                     };
                     for b in 0..info.batch.max(0) as usize {
@@ -2906,7 +3635,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                             } else if rt.slot_pf.get(b).is_some_and(|s| s.is_some()) {
                                 rt.cancel_slot_prefill(b, "cancel");
                             } else {
-                                (rt.k.serve_batch_stop)(rt.ctx, b as c_int);
+                                serve_batch_stop(rt.k, rt.ctx, b as c_int);
                             }
                         }
                     }
@@ -2921,7 +3650,7 @@ unsafe extern "C" fn cb_run_serve_loop(
                             return 1;
                         }
                     } else if batch_active {
-                        if (k.serve_batch_step)(ctx) < 0 {
+                        if crate::qwen4exp::batch::drive_step(k.raw_handle()) < 0 {
                             return 1;
                         }
                     }
@@ -2942,7 +3671,19 @@ unsafe extern "C" fn cb_run_serve_loop(
                         && !idle_evicted
                         && last_active.elapsed().as_secs() >= info.kv_idle_evict_s as u64
                     {
-                        let rc = (k.serve_pre_command)(ctx, std::ptr::null(), 2);
+                        // Step 2h-b: native idle-evict when up, else the C++ closure (is_quit == 2 ignores the line).
+                        let fb = || unsafe { (k.serve_pre_command)(ctx, std::ptr::null(), 2) };
+                        let rc = match crate::qwen4exp::batch::shared_ops(k.raw_handle()) {
+                            Some(ops) => {
+                                match state.rust_engine.piece5_conv_state.serve.as_deref_mut() {
+                                    Some(conv) => unsafe {
+                                        crate::qwen4exp::command::pre_command(ops, conv, "", 2)
+                                    },
+                                    None => fb(),
+                                }
+                            }
+                            None => fb(),
+                        };
                         if rc < 0 {
                             return 1;
                         }
@@ -2978,17 +3719,19 @@ unsafe extern "C" fn cb_run_serve_loop(
                             slot_pf: &mut slot_pf,
                             pending_vision: &mut pending_vision,
                             state_sizes: state.rust_engine.piece5_conv_state.state_sizes,
+                            batch_cfg: rust_batch_cfg,
+                            conv_serve: state.rust_engine.piece5_conv_state.serve.as_deref_mut(),
                             fatal: false,
                         };
                         rt.cancel_slot_prefill(b, "cancel");
                     } else {
-                        (k.serve_batch_stop)(ctx, b as c_int);
+                        serve_batch_stop(&k, ctx, b as c_int);
                     }
                     continue;
                 }
                 talus_sched::SlotCommand::BStop(None) => continue,
                 talus_sched::SlotCommand::BShare(share) => {
-                    (k.serve_set_decode_share)(ctx, share);
+                    serve_set_decode_share(&k, ctx, share);
                     continue;
                 }
                 talus_sched::SlotCommand::BYield => continue,
@@ -3007,6 +3750,8 @@ unsafe extern "C" fn cb_run_serve_loop(
                         slot_pf: &mut slot_pf,
                         pending_vision: &mut pending_vision,
                         state_sizes: state.rust_engine.piece5_conv_state.state_sizes,
+                        batch_cfg: rust_batch_cfg,
+                        conv_serve: state.rust_engine.piece5_conv_state.serve.as_deref_mut(),
                         fatal: false,
                     };
                     rt.start_slot_prefill(&line, frame);
@@ -3030,6 +3775,8 @@ unsafe extern "C" fn cb_run_serve_loop(
                     slot_pf: &mut slot_pf,
                     pending_vision: &mut pending_vision,
                     state_sizes: state.rust_engine.piece5_conv_state.state_sizes,
+                    batch_cfg: rust_batch_cfg,
+                    conv_serve: state.rust_engine.piece5_conv_state.serve.as_deref_mut(),
                     fatal: false,
                 };
                 rt.poll_vision_done();
@@ -3037,8 +3784,8 @@ unsafe extern "C" fn cb_run_serve_loop(
                     if !rt.step_slot_prefill() {
                         return 1;
                     }
-                } else if (k.serve_batch_active)(ctx) != 0 {
-                    if (k.serve_batch_step)(ctx) < 0 {
+                } else if serve_batch_active(&k, ctx) {
+                    if crate::qwen4exp::batch::drive_step(k.raw_handle()) < 0 {
                         return 1;
                     }
                 } else if rt.any_vision_pending() {
@@ -3085,7 +3832,25 @@ unsafe extern "C" fn cb_run_serve_loop(
                 .collect::<Vec<u8>>(),
         )
         .unwrap();
-        let pre_rc = (k.serve_pre_command)(ctx, c_line.as_ptr(), if is_quit { 1 } else { 0 });
+        // Step 2h-b: native pre_command when the forwarders + ConvServe are up, else the C++ closure. The session
+        // branch (SAVE/RESTORE) and the evict clear are Rust-owned; no BatchView is needed here. The shed's borrow
+        // of serve is not yet live at this point in the loop, so the reborrow below is disjoint.
+        let fb =
+            || unsafe { (k.serve_pre_command)(ctx, c_line.as_ptr(), if is_quit { 1 } else { 0 }) };
+        let pre_rc = match crate::qwen4exp::batch::shared_ops(k.raw_handle()) {
+            Some(ops) => match state.rust_engine.piece5_conv_state.serve.as_deref_mut() {
+                Some(conv) => unsafe {
+                    crate::qwen4exp::command::pre_command(
+                        ops,
+                        conv,
+                        &line,
+                        if is_quit { 1 } else { 0 },
+                    )
+                },
+                None => fb(),
+            },
+            None => fb(),
+        };
         if pre_rc < 0 {
             return 1;
         }
@@ -3097,7 +3862,7 @@ unsafe extern "C" fn cb_run_serve_loop(
         }
 
         struct AdmitGuard<'a> {
-            set_admit: crate::qwen4exp::ffi::FnServeSetAdmit,
+            k: &'a Qwen4ExpKernels,
             ctx: *mut TkQwen4ExpServeCtx,
             armed: bool,
             _p: std::marker::PhantomData<&'a ()>,
@@ -3105,18 +3870,18 @@ unsafe extern "C" fn cb_run_serve_loop(
         impl Drop for AdmitGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    unsafe { (self.set_admit)(self.ctx, -1, 0) };
+                    serve_set_admit(self.k, self.ctx, -1, 0);
                 }
             }
         }
         let mut _admit_guard = AdmitGuard {
-            set_admit: k.serve_set_admit,
+            k: &k,
             ctx,
             armed: false,
             _p: std::marker::PhantomData,
         };
         if let Some((slot, max_new)) = bgen_admit {
-            if (k.serve_set_admit)(ctx, slot as c_int, max_new) == 0 {
+            if !serve_set_admit(&k, ctx, slot as c_int, max_new) {
                 println!(
                     "ERR BGEN: no such free slot (--batch {}) or a bad max_new",
                     info.batch
@@ -3127,7 +3892,7 @@ unsafe extern "C" fn cb_run_serve_loop(
             _admit_guard.armed = true;
         }
 
-        let _busy = BusyGuard::new(k.serve_set_busy, ctx);
+        let _busy = BusyGuard::new(&k, ctx);
 
         let parsed = match crate::qwen4exp::cli::parse_serve_gen_line_v(
             &line,
@@ -3340,28 +4105,42 @@ unsafe extern "C" fn cb_run_serve_loop(
         let mut pin_at = -1i64;
         let mut resumed_checkpoint = 0i64;
 
-        let begin_rc = (k.serve_begin_request)(
-            ctx,
-            parsed.ids.as_ptr(),
-            parsed.ids.len(),
-            if parsed.req_cache { 1 } else { 0 },
-            parsed.req_ckpt,
-            parsed.req_pin,
-            parsed.req_cvec,
-            &sampling,
-            if req_bias.is_empty() {
-                std::ptr::null()
-            } else {
-                req_bias.as_ptr()
-            },
-            req_bias.len(),
-            &mut resume,
-            &mut read_from,
-            &mut resumed_from0,
-            &mut reread_to,
-            &mut pin_at,
-            &mut resumed_checkpoint,
-        );
+        // Step 2g-b: pure-Rust begin_request via `request.rs` (ConvServe is mandatory since Cut 2A).
+        let begin_rc = match (
+            crate::qwen4exp::batch::shared_ops(k.raw_handle()),
+            unsafe { crate::qwen4exp::batch::BatchView::open(k.raw_handle()) },
+            state.rust_engine.piece5_conv_state.serve.as_deref_mut(),
+        ) {
+            (Some(ops), Ok(Some(view)), Some(conv)) => {
+                let dev = unsafe { ops.dev() };
+                let cfg = rust_batch_cfg.unwrap_or_else(|| ops.config());
+                unsafe {
+                    crate::qwen4exp::request::begin_request(
+                        ops,
+                        &view,
+                        &dev,
+                        &cfg,
+                        conv,
+                        i64::from(info.batch),
+                        info.prompt_cache_every,
+                        &parsed.ids,
+                        parsed.req_cache,
+                        parsed.req_ckpt != 0,
+                        parsed.req_pin,
+                        parsed.req_cvec != 0,
+                        &sampling,
+                        &req_bias,
+                        std::ptr::addr_of_mut!(resume),
+                        std::ptr::addr_of_mut!(read_from),
+                        std::ptr::addr_of_mut!(resumed_from0),
+                        std::ptr::addr_of_mut!(reread_to),
+                        std::ptr::addr_of_mut!(pin_at),
+                        std::ptr::addr_of_mut!(resumed_checkpoint),
+                    )
+                }
+            }
+            _ => -1,
+        };
         if begin_rc < 0 {
             return 1;
         }
@@ -3451,7 +4230,8 @@ unsafe extern "C" fn cb_run_serve_loop(
                     && (cut_plan.message_at <= at || cut_plan.message_at == cut_plan.turn_at)
                     && pin_at <= at
                     && can_store_in_pass);
-            if let Some(take_fn) = k.serve_take_prefill_head.filter(|_| {
+            let take_ops = crate::qwen4exp::batch::shared_ops(k.raw_handle());
+            if let Some(ops) = take_ops.filter(|_| {
                 prefill_final_head_env
                     && single_pass_cuts_ok
                     && end_ckpt_planned <= 0
@@ -3500,14 +4280,12 @@ unsafe extern "C" fn cb_run_serve_loop(
                     let mut seg_cancel = 0i32;
                     crate::qwen4exp::prefill::set_prefill_final_row(true);
                     crate::qwen4exp::dflash::set_solo_prefill(true);
-                    let seg_rc = (k.serve_prefill_segment)(
-                        ctx,
-                        at,
-                        n_prompt,
-                        0,
-                        &mut seg_nf,
-                        &mut seg_cancel,
-                    );
+                    let seg_rc = match crate::qwen4exp::batch::shared_ops(k.raw_handle()) {
+                        Some(ops) => {
+                            ops.prefill_segment(at, n_prompt, 0, &mut seg_nf, &mut seg_cancel)
+                        }
+                        None => -1,
+                    };
                     crate::qwen4exp::dflash::set_solo_prefill(false);
                     crate::qwen4exp::prefill::set_prefill_final_row(false);
                     if seg_rc < 0 {
@@ -3528,7 +4306,8 @@ unsafe extern "C" fn cb_run_serve_loop(
                     }
                     in_pass_ckpt_pending = armed_in_pass;
                     let mut head_nf = 0i32;
-                    if take_fn(ctx, &mut prefill_head_tok, &mut head_nf) > 0 {
+                    let head_rc = ops.take_prefill_head(&mut prefill_head_tok, &mut head_nf);
+                    if head_rc > 0 {
                         if head_nf != 0 {
                             if in_pass_ckpt_pending {
                                 crate::qwen4exp::prefill::clear_in_pass_ckpt();
@@ -3577,8 +4356,10 @@ unsafe extern "C" fn cb_run_serve_loop(
             let mut seg_nf = 0i32;
             let mut seg_cancel = 0i32;
             crate::qwen4exp::dflash::set_solo_prefill(true);
-            let seg_rc =
-                (k.serve_prefill_segment)(ctx, at, to, use_win, &mut seg_nf, &mut seg_cancel);
+            let seg_rc = match crate::qwen4exp::batch::shared_ops(k.raw_handle()) {
+                Some(ops) => ops.prefill_segment(at, to, use_win, &mut seg_nf, &mut seg_cancel),
+                None => -1,
+            };
             crate::qwen4exp::dflash::set_solo_prefill(false);
             if seg_rc < 0 {
                 return 1;
@@ -3606,7 +4387,17 @@ unsafe extern "C" fn cb_run_serve_loop(
                     0
                 };
                 let is_pin = if to == pin_at { 1 } else { 0 };
-                if (k.serve_checkpoint_at)(ctx, to, as_tail, is_pin, cut_plan.turn_at) < 0 {
+                if serve_checkpoint_at(
+                    &k,
+                    ctx,
+                    state.rust_engine.piece5_conv_state.serve.as_deref_mut(),
+                    &parsed.ids,
+                    to,
+                    as_tail,
+                    is_pin,
+                    cut_plan.turn_at,
+                ) < 0
+                {
                     return 1;
                 }
             }
@@ -3630,13 +4421,40 @@ unsafe extern "C" fn cb_run_serve_loop(
                 info.short_read,
                 resumed_checkpoint,
             );
-            if end_at > 0 && (k.serve_checkpoint_at)(ctx, end_at, 0, 0, cut_plan.turn_at) < 0 {
+            if end_at > 0
+                && serve_checkpoint_at(
+                    &k,
+                    ctx,
+                    state.rust_engine.piece5_conv_state.serve.as_deref_mut(),
+                    &parsed.ids,
+                    end_at,
+                    0,
+                    0,
+                    cut_plan.turn_at,
+                ) < 0
+            {
                 return 1;
             }
         }
 
-        if !exact_solo_hit && (k.serve_prefill_finish)(ctx) < 0 {
-            return 1;
+        if !exact_solo_hit {
+            let pf_rc = match crate::qwen4exp::batch::shared_ops(k.raw_handle()) {
+                Some(ops) => {
+                    let mut err_buf = [0u8; 512];
+                    let rc = ops.prefill_finish_now(&mut err_buf);
+                    if rc < 0 {
+                        let msg =
+                            std::ffi::CStr::from_ptr(err_buf.as_ptr().cast()).to_string_lossy();
+                        println!("ERR {msg}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    rc
+                }
+                None => -1,
+            };
+            if pf_rc < 0 {
+                return 1;
+            }
         }
 
         let prompt_ms = if exact_solo_hit {
@@ -4000,12 +4818,13 @@ unsafe extern "C" fn cb_run_serve_loop(
                 // ---- qwen4exp-p5: STRATA_DUMP_FIRST_LOGITS (kld_flags.rs) ----
                 let n_vocab = info.n_vocab.max(0) as usize;
                 let logit_row = if fused_first { tail_fused as i32 } else { 0 };
-                state
-                    .rust_engine
-                    .piece6_kld_flags
+                let re = &mut state.rust_engine;
+                re.piece6_kld_flags
                     .first_logits
                     .write(true, n_vocab, |row| {
-                        (k.serve_copy_logits)(ctx, logit_row, row.as_mut_ptr()) != 0
+                        re.piece4_verify_mtp
+                            .serve_copy_logits(&k, ctx, logit_row, row)
+                            != 0
                     });
             }
 
@@ -4028,7 +4847,11 @@ unsafe extern "C" fn cb_run_serve_loop(
             if row_hash {
                 let mut row = vec![0f32; info.n_vocab.max(0) as usize];
                 for i in 0..=a {
-                    let ok = (k.serve_copy_logits)(ctx, i, row.as_mut_ptr()) != 0;
+                    let ok = state
+                        .rust_engine
+                        .piece4_verify_mtp
+                        .serve_copy_logits(&k, ctx, i, &mut row)
+                        != 0;
                     let mut h = 0xcbf29ce484222325u64;
                     for v in &row {
                         h = (h ^ u64::from(v.to_bits())).wrapping_mul(0x100000001b3);
@@ -4245,37 +5068,58 @@ unsafe extern "C" fn cb_run_serve_loop(
                 n_prompt - 1 + produced_n
             );
         }
-        let finish_c = CString::new(finish).unwrap();
-        if (k.serve_finish_request)(
-            ctx,
-            if cancelled { 1 } else { 0 },
-            if nf_hit { 1 } else { 0 },
-            parsed.req_ckpt,
-            produced_n,
-            n_prompt,
-            resume,
-            prompt_ms,
-            decode_ms,
-            finish_c.as_ptr(),
-            draft_accepted,
-            draft_offered,
-            sfx_windows,
-            sfx_ok,
-            sfx_drafts,
-            chain_windows,
-            chain_ok,
-            chain_drafts,
-            dec_windows,
-            consumed.as_ptr(),
-            consumed.len(),
-        ) < 0
-        {
+        let finish_rc = match crate::qwen4exp::batch::shared_ops(k.raw_handle()) {
+            Some(ops) => match unsafe { crate::qwen4exp::batch::BatchView::open(k.raw_handle()) } {
+                Ok(Some(view)) => match state.rust_engine.piece5_conv_state.serve.as_deref_mut() {
+                    Some(conv) => {
+                        let cfg = rust_batch_cfg.unwrap_or_else(|| ops.config());
+                        unsafe {
+                            crate::qwen4exp::request::finish_request(
+                                ops,
+                                &view,
+                                &cfg,
+                                conv,
+                                &parsed.ids,
+                                cancelled,
+                                nf_hit,
+                                parsed.req_ckpt != 0,
+                                produced_n,
+                                n_prompt,
+                                resume,
+                                prompt_ms,
+                                decode_ms,
+                                finish,
+                                draft_accepted,
+                                draft_offered,
+                                sfx_windows,
+                                sfx_ok,
+                                sfx_drafts,
+                                chain_windows,
+                                chain_ok,
+                                chain_drafts,
+                                dec_windows,
+                                &consumed,
+                                !cancelled && !nf_hit,
+                                at,
+                                info.lookup_chain,
+                            )
+                        }
+                    }
+                    None => -1,
+                },
+                _ => -1,
+            },
+            None => -1,
+        };
+        if finish_rc < 0 {
             return 1;
         }
         _admit_guard.armed = false;
     }
 
-    (k.serve_on_exit)(ctx);
+    if let Some(ops) = crate::qwen4exp::batch::shared_ops(k.raw_handle()) {
+        ops.save_profile(c"exit");
+    }
     0
 }
 
@@ -4285,8 +5129,14 @@ unsafe extern "C" fn cb_run_generate_loop(
 ) -> c_int {
     let state = &mut *user_data.cast::<Qwen4ExpDriverState>();
     let k = state.kernels;
-    let mut info = TkQwen4ExpGenInfo::default();
-    (k.gen_get_info)(ctx, &mut info);
+    let info = match state.plan.as_ref() {
+        Some(plan) => plan.gen_info_template(),
+        None => {
+            let mut cpp_info = TkQwen4ExpGenInfo::default();
+            (k.gen_get_info)(ctx, &mut cpp_info);
+            cpp_info
+        }
+    };
 
     let prompt_slice: &[i64] = if info.prompt_tokens.is_null() || info.n_prompt == 0 {
         &[]
@@ -4516,12 +5366,11 @@ unsafe extern "C" fn cb_run_generate_loop(
                 first_window = false;
                 // ---- qwen4exp-p5: STRATA_DUMP_FIRST_LOGITS (kld_flags.rs) ----
                 let n_vocab = info.n_vocab.max(0) as usize;
-                state
-                    .rust_engine
-                    .piece6_kld_flags
+                let re = &mut state.rust_engine;
+                re.piece6_kld_flags
                     .first_logits
                     .write(false, n_vocab, |row| {
-                        (k.gen_spec_copy_logits)(ctx, 0, row.as_mut_ptr()) != 0
+                        re.piece4_verify_mtp.gen_copy_logits(&k, ctx, 0, row) != 0
                     });
             }
 
@@ -4687,6 +5536,29 @@ fn native_gguf_arg<S: AsRef<str>>(argv: &[S]) -> Option<String> {
     None
 }
 
+fn handle_early_flag(outcome: &crate::qwen4exp::cli_opts::CliOutcome) -> i32 {
+    use crate::qwen4exp::cli_opts::CliOutcome;
+    match outcome {
+        CliOutcome::Help => {
+            println!("talus-qwen4exp: pure-Rust qwen4exp (Flash-Next / q4_lite) inference engine");
+            println!("Usage: talus --pack <dir> [--native <gguf>...] [--serve | --tokens <ids> --max-new <n>] [options]");
+            0
+        }
+        CliOutcome::Version => {
+            println!(
+                "talus-qwen4exp {} (standalone-rust)",
+                env!("CARGO_PKG_VERSION")
+            );
+            0
+        }
+        CliOutcome::Families => {
+            println!("qwen4exp (flash_next, q4_lite)");
+            0
+        }
+        CliOutcome::Parsed(_) => 0,
+    }
+}
+
 /// Entry point invoked by `talus-cli` when a Flash-Next (`qwen4exp`) model or `--pack` is specified.
 pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
     if let Some((lhs, rhs)) = parse_fn_dump_compare_args(argv) {
@@ -4703,7 +5575,26 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
         }
     }
 
-    if argv.iter().any(|a| a.as_ref() == "--serve") {
+    // Parse CLI / early flags first so `--help`, `--version`, and `--families` succeed without GPU or kernels.
+    let (argv_clean, _kld_opts) = match split_rust_only_flags(argv) {
+        Ok((a, o)) => (widen_verify_for_copy(a), o),
+        Err(e) => {
+            eprintln!("talus-qwen4exp: {e}");
+            return 2;
+        }
+    };
+    let prepared_plan = match crate::qwen4exp::builder::Q4EnginePlan::prepare(&argv_clean) {
+        Ok(crate::qwen4exp::builder::PrepareOutcome::Ready(plan)) => *plan,
+        Ok(crate::qwen4exp::builder::PrepareOutcome::EarlyFlag(flag)) => {
+            return handle_early_flag(&flag);
+        }
+        Err((code, msg)) => {
+            eprintln!("talus-qwen4exp: {msg}");
+            return code;
+        }
+    };
+
+    if argv_clean.iter().any(|a| a == "--serve") {
         let cfg =
             talus_mem::pressure::PressureConfig::from_env(talus_mem::DEFAULT_FLOOR_BYTES as u64);
         if cfg.hard_exit > 0 {
@@ -4724,7 +5615,7 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
     //  1. Load GGUF-sourced PLE hash constants into `weights::ple` (q4_lite uses 10M/head vs Flash-Next's 20M/head).
     //  2. Auto-select `libtalus_kernels_q4lite.so` when the GGUF matches `q4_lite` (2048/512/256/8).
     let mut kernels_lib_name = crate::qwen4exp::ffi::KERNELS_LIB_FLASH_NEXT;
-    if let Some(gguf_path) = native_gguf_arg(argv) {
+    if let Some(gguf_path) = native_gguf_arg(&argv_clean) {
         if let Ok(file) = talus_gguf::GgufFile::open(&gguf_path) {
             if let Some(consts) = crate::qwen4exp::weights::PleHashConsts::from_gguf_file(&file) {
                 crate::qwen4exp::weights::set_ple_hash_consts(consts);
@@ -4741,111 +5632,95 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
         }
     }
 
-    let kernels = match Qwen4ExpKernels::load_for_library(None, kernels_lib_name) {
-        Ok(k) => k,
-        Err(e) => {
-            eprintln!("talus-qwen4exp: {e}");
-            return 1;
-        }
-    };
-
-    let cpp_engine = use_cpp_engine(argv);
-    if cpp_engine {
-        eprintln!(
-            "talus-qwen4exp: WARN: legacy C++ path (--cpp-engine / TALUS_FN_RUST=0) is deprecated and slated for removal"
-        );
+    if let Err(e) = Qwen4ExpKernels::dlopen_global(None, kernels_lib_name) {
+        eprintln!("talus-qwen4exp: {e}");
+        return 1;
     }
-    for (var, val) in [
-        ("TALUS_FN_P2", "0"),
-        ("TALUS_FN_P3", "0"),
-        ("TALUS_FN_P4", "0"),
-        ("TALUS_FN_P5", "0"),
-        ("TALUS_FN_R2", "0"),
-        ("TALUS_FN_R2V", "0"),
-        ("TALUS_FN_CONV_CPP", "1"),
-        ("TALUS_P4_CPP", "1"),
-    ] {
-        if std::env::var(var).ok().as_deref() == Some(val) {
-            eprintln!("talus-qwen4exp: WARN: {var}={val} is deprecated and slated for removal");
-        }
-    }
-    if !cpp_engine && crate::qwen4exp::kv_chunks_hook::install_kv_chunks_hooks(kernels.raw_handle())
-    {
-        eprintln!("talus-qwen4exp: KvChunkMap policy backed by Rust talus_mem::kv_pool");
-    }
-    if !cpp_engine
-        && crate::qwen4exp::conv_memory_hook::install_conv_memory_hooks(kernels.raw_handle())
-    {
-        eprintln!(
-            "talus-qwen4exp: conversation memory admission backed by Rust conv_state::memory"
-        );
-    }
-    if !cpp_engine
-        && crate::qwen4exp::async_park_hook::install_async_park_hooks(kernels.raw_handle())
-    {
-        eprintln!(
-            "talus-qwen4exp: async parking worker backed by Rust talus_state::AsyncParkWorker"
-        );
-    }
-    if !cpp_engine {
-        eprintln!(
-            "talus-qwen4exp: TALUS_FN_RUST=1 active (pure-Rust data plane default unless TALUS_FN_RUST=0, w16={}, tp_moe={})",
-            if std::env::var("STRATA_PF_W16").ok().as_deref() == Some("0") {
-                0
-            } else {
-                1
-            },
-            if std::env::var("TALUS_PF_MOE").ok().as_deref() == Some("0") {
-                0
-            } else {
-                1
-            }
-        );
-    }
-
-    // ---- qwen4exp-p5: Rust-only --logits-out / --kld-in / --kld-top (kld_flags.rs) ----
-    let (argv, kld_opts) = if cpp_engine {
-        (
-            argv.iter()
-                .map(|a| a.as_ref().to_string())
-                .collect::<Vec<_>>(),
-            KldCliOpts::default(),
-        )
-    } else {
-        match split_rust_only_flags(argv) {
-            Ok((a, o)) => (widen_verify_for_copy(a), o),
-            Err(e) => {
-                eprintln!("talus-qwen4exp: {e}");
-                return 2;
-            }
-        }
-    };
-
-    let mut c_strings = Vec::with_capacity(argv.len());
-    for arg in &argv {
-        let s = arg.as_str();
-        let bytes: Vec<u8> = s.as_bytes().iter().copied().filter(|&b| b != 0).collect();
-        c_strings.push(unsafe { CString::from_vec_unchecked(bytes) });
-    }
-    let mut c_ptrs: Vec<*const c_char> = c_strings.iter().map(|cs| cs.as_ptr()).collect();
-    let argc = c_ptrs.len() as c_int;
-    c_ptrs.push(std::ptr::null());
-
-    if let Err(e) = crate::qwen4exp::dflash::configure_from_cli(&argv) {
+    if let Err(e) = crate::qwen4exp::dflash::configure_from_cli(&argv_clean) {
         eprintln!("talus-qwen4exp: {e}");
         return 2;
     }
-
-    let mut driver_state = Qwen4ExpDriverState::new(kernels, cpp_engine);
-    driver_state.rust_engine.piece6_kld_flags.set_opts(kld_opts);
-    let c_driver = driver_state.build_c_driver();
-
-    unsafe { (kernels.run_with_rust_driver)(argc, c_ptrs.as_ptr(), &c_driver) }
+    crate::qwen4exp::conv_memory_hook::set_memory_limit_bytes(prepared_plan.memory_limit_bytes);
+    let mut sizes = crate::qwen4exp::runtime::StandaloneSpecSizes::default();
+    if prepared_plan.opts.expert_cache > 0 {
+        sizes.expert_cache_slots = i64::from(prepared_plan.opts.expert_cache);
+    }
+    let avail = crate::qwen4exp::weights::sys::available_memory_bytes()
+        .map(|(a, _)| a)
+        .unwrap_or(u64::MAX);
+    match crate::qwen4exp::runtime::StandaloneRuntime::boot_checked(
+        talus_core_api::DeviceId(0),
+        prepared_plan,
+        sizes,
+        avail,
+    ) {
+        Ok(mut rt) => {
+            if let Err(e) = rt.bind_stateless_launchers() {
+                eprintln!("talus-qwen4exp: standalone bind launchers failed: {e}");
+                return 1;
+            }
+            if let Err(e) = rt.launch_gpu_noop() {
+                eprintln!("talus-qwen4exp: standalone gpu_noop failed: {e}");
+                return 1;
+            }
+            let total_experts = rt.plan.model_cfg.n_layers * rt.plan.model_cfg.n_expert;
+            let want_all_res = std::env::var("TALUS_FN_STANDALONE_ALL_RES").ok().as_deref()
+                == Some("1")
+                || (std::env::var("TALUS_FN_STANDALONE_ALL_RES").ok().as_deref() != Some("0")
+                    && i64::from(rt.plan.opts.expert_cache) >= total_experts
+                    && total_experts > 0);
+            if want_all_res {
+                match rt.populate_expert_cache_all() {
+                    Ok(filled) => {
+                        eprintln!(
+                            "talus-qwen4exp: standalone populated {filled} expert cache slots"
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "talus-qwen4exp: standalone populate_expert_cache_all failed: {e}"
+                        );
+                        return 1;
+                    }
+                }
+            }
+            if rt.plan.opts.serve {
+                if let Err(e) = rt.serve_stdio(sizes.max_t) {
+                    eprintln!("talus-qwen4exp: standalone serve_stdio failed: {e}");
+                    return 1;
+                }
+                return 0;
+            }
+            match rt.run_cli_generate(sizes.max_t) {
+                Ok(toks) => {
+                    for t in &toks {
+                        println!("{t}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("talus-qwen4exp: generation failed: {e}");
+                    1
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("talus-qwen4exp: standalone boot failed: {e}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]
 mod rd_draft_tests {
     use super::*;
+
+    #[test]
+    fn cli_early_flags_succeed_without_gpu() {
+        assert_eq!(run_qwen4exp_cli(&["talus", "--help"]), 0);
+        assert_eq!(run_qwen4exp_cli(&["talus", "--version"]), 0);
+        assert_eq!(run_qwen4exp_cli(&["talus", "--families"]), 0);
+    }
 
     #[test]
     fn widen_verify_for_copy_takes_the_widest_window() {

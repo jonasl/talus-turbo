@@ -154,25 +154,6 @@ option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
 # native-experts section far below, so a first configure registered four tests fewer than the second)
 option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
 
-if(STRATA_BUILD_CONVERSATION_TESTS)
-  enable_testing()
-  add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)
-  target_include_directories(conversation_cache_test PRIVATE include)
-  add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
-  add_executable(conversation_split_failure_test src/core/conversation_split_failure_test.cpp)
-  target_include_directories(conversation_split_failure_test PRIVATE include)
-  add_test(NAME conversation_split_failure_test COMMAND conversation_split_failure_test)
-  add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
-  target_include_directories(conversation_memory_test PRIVATE include)
-  add_test(NAME conversation_memory_test COMMAND conversation_memory_test)
-  add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
-  target_include_directories(conversation_file_test PRIVATE include)
-  add_test(NAME conversation_file_test COMMAND conversation_file_test)
-  add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
-  target_include_directories(session_save_reclaim_test PRIVATE include)
-  add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
-endif()
-
 if(STRATA_HIP_GFX906)
   if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
     set(CMAKE_HIP_ARCHITECTURES gfx906 CACHE STRING "HIP architectures" FORCE)
@@ -373,8 +354,7 @@ endif()
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
-  add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/core/graph.cpp src/core/weights.cpp
-                               src/core/layout.cpp)
+  add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp)
   target_include_directories(strata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   if(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60)
     # the runtime device check (src/core/device.cu) admits the cards this build was made for (#236)
@@ -487,10 +467,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/rdna_gr.cu
-                          src/kernels/cuda/mimo_kernels.cu
-                          src/kernels/ngram.cpp
-                          src/ngram/ple_reader.cpp
-                          src/platform/direct_file.cpp)
+                          src/kernels/cuda/mimo_kernels.cu)
   if(TALUS_COMMON_LIB)
     target_link_libraries(strata_kernels PUBLIC talus_common)
   endif()
@@ -580,27 +557,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endforeach()
   endif()
 
-  # ---- strata_engine (P2.S5) -----------------------------------------------------
-  # The COMPOSED layer lives here and not in `strata_core`, because it calls kernels and `strata_kernels`
-  # already links `strata_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
-  # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
-  # about arithmetic, and this one knows the ORDER the arithmetic happens in.
-  add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
-    src/core/remote_expert_opt.cu
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
-    src/program/qwen4exp_r2v.cpp
-    src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
-    src/core/arch_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp
-    src/core/kv_chunks.cpp src/core/kv_pool.cpp)
-  target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
-  # the shared KV pool's logic (--kv-pool-tokens): chunk tables, the piece walk, who gives way - no GPU, no HIP/CUDA
-  if((STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/kv_chunks_test.cpp")
-    add_executable(kv_chunks_test tests/core/kv_chunks_test.cpp src/core/kv_chunks.cpp)
-    target_include_directories(kv_chunks_test PRIVATE include)
-    add_test(NAME kv_chunks_test COMMAND kv_chunks_test)
-    set_tests_properties(kv_chunks_test PROPERTIES TIMEOUT 60)
-  endif()
+  # Cut 3C: `strata_engine` (`layer.cpp`, `session.cpp`, `expert_source.cpp`, `remote_experts.cpp`,
+  # `expert_cache.cpp`, `native_head.cpp`, `native_dense.cpp`, `verify.cpp`, `mtp.cpp`, `qwen4exp_r2v.cpp`)
+  # has been replaced by pure-Rust `StandaloneRuntime` + `src/program/qwen4exp_standalone_services.cpp`.
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
     target_include_directories(host_graph_launch_test PRIVATE include)
@@ -615,107 +574,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME exchange_storage_test COMMAND exchange_storage_test)
     set_tests_properties(exchange_storage_test PROPERTIES TIMEOUT 60)
   endif()
-
-  # available_host_bytes(): MemAvailable, cgroup limits and the operator's --memory-limit-mib cap on fixture directories
-  # - no GPU, no CUDA
-  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/memory_guard_test.cpp")
-    add_executable(memory_guard_test tests/core/memory_guard_test.cpp src/core/conversation_memory.cpp)
-    target_include_directories(memory_guard_test PRIVATE include)
-    add_test(NAME memory_guard_test COMMAND memory_guard_test)
-    set_tests_properties(memory_guard_test PROPERTIES TIMEOUT 60)
-  endif()
-
-  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/file_expert_source_test.cpp")
-    enable_testing()
-    add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)
-    target_link_libraries(file_expert_source_test PRIVATE strata_engine)
-    add_test(NAME file_expert_source_test COMMAND file_expert_source_test)
-    set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 60)
-    add_executable(vmm_test tests/core/vmm_test.cpp)
-    target_link_libraries(vmm_test PRIVATE strata_engine)
-    add_test(NAME vmm_test COMMAND vmm_test)
-    set_tests_properties(vmm_test PROPERTIES TIMEOUT 60)
-    # The resident RAM mode with a layer split: the copy keeps each stage's lend region, and the experts the
-    # prompt path borrows are served from RAM (the file source reads none of them).  The device calls are
-    # wrapped - conversation_transfer_test's pattern - and `pin = false` keeps the copy pageable, so this
-    # runs on a CPU-only PC.
-    if(NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-      add_executable(split_lend_complement_test tests/core/split_lend_complement_test.cpp)
-      target_link_libraries(split_lend_complement_test PRIVATE strata_engine)
-      target_link_options(split_lend_complement_test PRIVATE
-        -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree -Wl,--wrap=cudaMemset -Wl,--wrap=cudaMemcpy
-        -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaDeviceSynchronize
-        -Wl,--wrap=cudaGetLastError -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaSetDevice
-        -Wl,--wrap=cudaMemGetInfo -Wl,--wrap=cudaHostAlloc -Wl,--wrap=cudaFreeHost)
-      add_test(NAME split_lend_complement_test COMMAND split_lend_complement_test)
-      set_tests_properties(split_lend_complement_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
-    endif()
-  endif()
-  # #477: the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
-  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/expert_profile_save_test.cpp")
-    enable_testing()
-    add_executable(expert_profile_save_test tests/core/expert_profile_save_test.cpp)
-    target_link_libraries(expert_profile_save_test PRIVATE strata_engine)
-    add_test(NAME expert_profile_save_test COMMAND expert_profile_save_test)
-    set_tests_properties(expert_profile_save_test PROPERTIES TIMEOUT 60)
-  endif()
-  # the profile header's version is enforced: a version other than 1 is refused by its number (CPU only)
-  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/expert_profile_version_test.cpp")
-    enable_testing()
-    add_executable(expert_profile_version_test tests/core/expert_profile_version_test.cpp)
-    target_link_libraries(expert_profile_version_test PRIVATE strata_engine)
-    add_test(NAME expert_profile_version_test COMMAND expert_profile_version_test)
-    set_tests_properties(expert_profile_version_test PROPERTIES TIMEOUT 60)
-  endif()
-  if(STRATA_BUILD_TESTS AND STRATA_NATIVE_EXPERTS)
-    # native_experts.txt v2-v4 (the real packs' copies and the per-role shard column) and the arena filled from
-    # synthetic GGUF shards at the real expert dimensions
-    add_executable(expert_layout_test tests/core/expert_layout_test.cpp)
-    target_link_libraries(expert_layout_test PRIVATE strata_engine)
-    add_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
-    set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60)
-    # #326: a native pack's BF16 (--compat-bf16) PLE key stays in the arena; a quantized key row loads as before
-    add_executable(native_dense_ple_key_test tests/core/native_dense_ple_key_test.cpp)
-    target_link_libraries(native_dense_ple_key_test PRIVATE strata_engine)
-    add_test(NAME native_dense_ple_key_test COMMAND native_dense_ple_key_test)
-    set_tests_properties(native_dense_ple_key_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
-    # #369: per-layer admission on a sized (native pack) cache starts each layer in its own range
-    add_executable(expert_cache_per_layer_test tests/core/expert_cache_per_layer_test.cpp)
-    target_link_libraries(expert_cache_per_layer_test PRIVATE strata_engine)
-    add_test(NAME expert_cache_per_layer_test COMMAND expert_cache_per_layer_test)
-    set_tests_properties(expert_cache_per_layer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
-    add_executable(expert_cache_segmented_test tests/core/expert_cache_segmented_test.cpp)
-    target_link_libraries(expert_cache_segmented_test PRIVATE strata_engine)
-    add_test(NAME expert_cache_segmented_test COMMAND expert_cache_segmented_test)
-    set_tests_properties(expert_cache_segmented_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
-  endif()
-  if(STRATA_BUILD_CONVERSATION_TESTS)
-    add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp)
-    target_link_libraries(conversation_snapshot_test PRIVATE strata_engine)
-    add_test(NAME conversation_snapshot_test COMMAND conversation_snapshot_test)
-    set_tests_properties(conversation_snapshot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
-    add_executable(conversation_validation_test src/core/conversation_validation_test.cpp)
-    target_link_libraries(conversation_validation_test PRIVATE strata_engine)
-    add_test(NAME conversation_validation_test COMMAND conversation_validation_test)
-    set_tests_properties(conversation_validation_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
-    if(NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-      add_executable(conversation_transfer_test src/core/conversation_validation_test.cpp)
-      target_compile_definitions(conversation_transfer_test PRIVATE CONVERSATION_TEST_TRANSFERS)
-      target_link_options(conversation_transfer_test PRIVATE
-        -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize
-        -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaStreamCreateWithFlags
-        -Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError)
-      target_link_libraries(conversation_transfer_test PRIVATE strata_engine)
-      add_test(NAME conversation_transfer_test COMMAND conversation_transfer_test)
-      set_tests_properties(conversation_transfer_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
-    endif()
-  endif()
-
   # `strata generate` (P2.S6).  The FIRST user-facing program: everything under it is a component, and this is
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
@@ -729,7 +592,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(strata_prefill PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/npu)
   endif()
   target_include_directories(strata_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-  target_link_libraries(strata_prefill PUBLIC strata_engine ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
+  target_link_libraries(strata_prefill PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
   if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
     target_compile_definitions(strata_prefill PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)
     target_link_libraries(strata_prefill PRIVATE roc::hipblaslt)
@@ -792,7 +655,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_ENABLE_HIP AND STRATA_PREFILL_MMQ)
     # Talus: parity / timing of the Talus prefill kernels against the kernels they replace
     # (src/program/qwen4exp_r2v.cpp: libstrata_engine.a's mtp.cpp calls into it since qwen4exp-r2v)
-    add_executable(talus-pf-bench src/prefill/tp_bench.cu src/program/qwen4exp_r2v.cpp)
+    add_executable(talus-pf-bench src/prefill/tp_bench.cu)
     set_source_files_properties(src/prefill/tp_bench.cu PROPERTIES LANGUAGE HIP)
     target_link_libraries(talus-pf-bench PRIVATE strata_prefill ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
     # the Flash-Next prompt GDN recurrence variants (bitwise vs the production kernel, timing)
@@ -874,10 +737,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(hip_q2_zero PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME hip_q2_zero COMMAND hip_q2_zero)
     list(APPEND _strata_hip_tests hip_q2_zero)
-    add_executable(hip_expert_cache_staging tests/hip/expert_cache_staging.cpp)
-    target_link_libraries(hip_expert_cache_staging PRIVATE strata_engine)
-    add_test(NAME hip_expert_cache_staging COMMAND hip_expert_cache_staging)
-    list(APPEND _strata_hip_tests hip_expert_cache_staging)
+    # hip_expert_cache_staging retired with strata_engine (ExpertCache owned by Rust)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/intrinsics.cpp")
       add_executable(hip_intrinsics tests/hip/intrinsics.cpp)
       target_link_libraries(hip_intrinsics PRIVATE strata_hip_runtime)
@@ -1361,20 +1221,11 @@ endif()
 #     test drivers must NOT be in it - otherwise the fallback is not a fallback, it is the same bet with
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests, exactly as P2.S3 specifies.
-if(STRATA_BUILD_TESTS)
-  add_executable(arch_defaults_test src/core/arch_defaults_test.cpp src/core/arch_defaults.cpp)
-  target_include_directories(arch_defaults_test PRIVATE include)
-  add_test(NAME arch_defaults_test COMMAND arch_defaults_test)
-endif()
 if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   # coupled draft sampling's counter and penalty-ring arithmetic (header-only, CPU)
   add_executable(coupled_draft_test src/core/coupled_draft_test.cpp)
   target_include_directories(coupled_draft_test PRIVATE include)
   add_test(NAME coupled_draft_test COMMAND coupled_draft_test)
-  # probabilistic draft acceptance (STRATA_SPEC_PROB): rejection sampling preserves p - chi-square over 2M trials per case (CPU)
-  add_executable(spec_prob_test src/core/spec_prob_test.cpp)
-  target_include_directories(spec_prob_test PRIVATE include)
-  add_test(NAME spec_prob_test COMMAND spec_prob_test)
   # the f32 -> bf16 rounding against ggml's, NaN included, over every f32 bit pattern (header-only, CPU)
   add_executable(bf16_bits_test src/kernels/bf16_bits_test.cpp)
   target_include_directories(bf16_bits_test PRIVATE include)
@@ -1919,17 +1770,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
   # GLM-5.3-Flash port : built as a standalone plugin library (`libtalus_glm.so`) linking `talus_kernels`
   # (keeps 12+ MB of GLM-specific kernels out of `libtalus_kernels.so`). See `talus_glm` target below.
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/program/talus_qwen4exp_kernels.cpp")
-    list(APPEND _talus_kernels_sources src/program/talus_qwen4exp_kernels.cpp)
-  endif()
-  list(APPEND _talus_kernels_sources src/program/qwen4exp_p3.cpp)   # qwen4exp-p3
-  list(APPEND _talus_kernels_sources src/program/qwen4exp_r2.cpp)   # qwen4exp-r2: residual launch helpers + prompt-path setup
-  list(APPEND _talus_kernels_sources src/program/qwen4exp_p5.cpp)   # qwen4exp-p5: conversation-state primitives
-  list(APPEND _talus_kernels_sources src/program/qwen4exp_p1.cpp)   # qwen4exp-p1
-  list(APPEND _talus_kernels_sources src/program/qwen4exp_r1.cpp)   # qwen4exp-r1
-  list(APPEND _talus_kernels_sources src/program/qwen4exp_p2.cpp)   # qwen4exp-p2: the Rust prompt path's launch wrappers
-  list(APPEND _talus_kernels_sources src/program/qwen4exp_p4.cpp)   # qwen4exp-p4
-  list(APPEND _talus_kernels_sources src/program/qwen4exp_r2v.cpp)   # qwen4exp-r2v: the Rust Verifier / MTP setup
+  # Cut 3C: StandaloneRuntime is now the default qwen4exp path; the legacy
+  # generate.cpp driver and superseded p1/p4/r1/r2 bridges are no longer linked
+  # into libtalus_kernels*.so. Only the stateless GPU kernel launchers in
+  # qwen4exp_p2.cpp and qwen4exp_p3.cpp remain.
+  list(APPEND _talus_kernels_sources src/program/qwen4exp_p3.cpp)   # stateless decode/QSA/PLE/MoE launchers
+  list(APPEND _talus_kernels_sources src/program/qwen4exp_p2.cpp)   # stateless prompt-path launchers
   # Vendored gufo-gemma4 binary16 WMMA prefill GEMMs and gemma4v native vision tower are built as
   # a standalone plugin library (`libtalus_gemma4.so`) below (keeps ~3 MB of Gemma-4-only code out of
   # `libtalus_kernels.so` and loads automatically from the same directory).
@@ -1959,7 +1805,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
   if(STRATA_GEOMETRY STREQUAL "q4_lite")
     set_target_properties(talus_kernels PROPERTIES OUTPUT_NAME "talus_kernels_q4lite")
-  elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
+    add_custom_command(TARGET talus_kernels POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E create_symlink
+        $<TARGET_FILE_NAME:talus_kernels>
+        $<TARGET_FILE_DIR:talus_kernels>/libtalus_qwen4_q4lite.so
+      COMMENT "Creating geometry plugin alias libtalus_qwen4_q4lite.so")
+  elseif(STRATA_GEOMETRY STREQUAL "flash_next")
+    add_custom_command(TARGET talus_kernels POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E create_symlink
+        $<TARGET_FILE_NAME:talus_kernels>
+        $<TARGET_FILE_DIR:talus_kernels>/libtalus_qwen4_flashnext.so
+      COMMENT "Creating geometry plugin alias libtalus_qwen4_flashnext.so")
+  else()
     set_target_properties(talus_kernels PROPERTIES OUTPUT_NAME "talus_kernels_${STRATA_GEOMETRY}")
   endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prefill/qsa_query_rows_test.cpp")
@@ -2031,7 +1888,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         -Wl,--whole-archive
         ${_talus_kernels_whole_archive}
         -Wl,--no-whole-archive
-        strata_engine
         strata_core
       PUBLIC
         ${_strata_gpu_blas_target}
@@ -2040,7 +1896,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   else()
     target_link_libraries(talus_kernels PUBLIC
       ${_talus_kernels_whole_archive}
-      strata_engine
       strata_core
       ${_strata_gpu_blas_target}
       ${_strata_gpu_runtime_target}

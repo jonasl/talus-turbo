@@ -471,7 +471,7 @@ enforces hard, explicit upper bounds across both active VRAM and parked host
 state:
 
 1. **Fixed-ceiling elastic VRAM pool (`src/core/kv_pool.cpp`,
-   `src/core/kv_chunks.cpp`)**: All active lanes (solo `ss` plus `--batch`
+   `talus-mem::kv_pool`)**: All active lanes (solo `ss` plus `--batch`
    slots) share one `KvPool` bounded by `--kv-pool-tokens` and managed in
    4096-cell chunks (`kChunkShift = 10`) mapped through per-lane GPU
    `page_table` entries (`KvChunkMap`). With `--kv-grow`, `KvPool` reserves

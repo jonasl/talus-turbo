@@ -194,33 +194,6 @@ impl Piece1Weights {
         }
         Ok(())
     }
-
-    /// Borrows `want_chunk_tokens` worth of tail slots from the expert cache for batched prefill.
-    pub unsafe fn borrow_slots_for_prefill(
-        &mut self,
-        kernels: &Qwen4ExpKernels,
-        ctx: *mut TkQwen4ExpServeCtx,
-        want_chunk_tokens: i64,
-    ) -> Result<i32, String> {
-        let mut lent_slots = 0i32;
-        let rc = (kernels.p1_borrow_slots)(ctx, want_chunk_tokens, &mut lent_slots);
-        if rc < 0 {
-            return Err("tk_qwen4exp_p1_borrow_slots failed".to_string());
-        }
-        Ok(lent_slots)
-    }
-
-    /// Refills any expert cache slots lent to prefill and re-uploads `d_res`.
-    pub unsafe fn refill_borrowed_slots(
-        &mut self,
-        kernels: &Qwen4ExpKernels,
-        ctx: *mut TkQwen4ExpServeCtx,
-    ) -> Result<(), String> {
-        if (kernels.p1_refill_slots)(ctx) < 0 {
-            return Err("tk_qwen4exp_p1_refill_slots failed".to_string());
-        }
-        Ok(())
-    }
 }
 
 #[allow(dead_code)]

@@ -294,41 +294,6 @@ pub type FnServePreCommand = unsafe extern "C" fn(
     line: *const c_char,
     is_quit: c_int,
 ) -> c_int;
-pub type FnServeSetBusy = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, busy: c_int);
-pub type FnServeBeginRequest = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    ids: *const i64,
-    n_ids: usize,
-    req_cache: c_int,
-    req_ckpt: c_int,
-    req_pin: i64,
-    req_cvec: c_int,
-    sampling: *const TkQwen4ExpReqSampling,
-    bias: *const c_float,
-    n_bias: usize,
-    out_resume: *mut i64,
-    out_read_from: *mut i64,
-    out_resumed_from0: *mut c_int,
-    out_reread_to: *mut i64,
-    out_pin_at: *mut i64,
-    out_resumed_checkpoint: *mut i64,
-) -> c_int;
-pub type FnServePrefillSegment = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    at: i64,
-    to: i64,
-    use_windows: c_int,
-    out_nf_hit: *mut c_int,
-    out_cancelled: *mut c_int,
-) -> c_int;
-pub type FnServeCheckpointAt = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    pos: i64,
-    as_tail: c_int,
-    is_pin: c_int,
-    turn_at: i64,
-) -> c_int;
-pub type FnServePrefillFinish = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx) -> c_int;
 pub type FnServeVerifyWindow = unsafe extern "C" fn(
     ctx: *mut TkQwen4ExpServeCtx,
     t: c_int,
@@ -388,11 +353,6 @@ pub type FnServeExactEndDraftMtp = unsafe extern "C" fn(
     out_dprob: *mut f32,
     out_n_drafts: *mut c_int,
 ) -> c_int;
-pub type FnServeTakePrefillHead = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    out_tok: *mut i32,
-    out_nf_hit: *mut c_int,
-) -> c_int;
 pub type FnServePrefillDraftMtp = unsafe extern "C" fn(
     ctx: *mut TkQwen4ExpServeCtx,
     n_prompt: i64,
@@ -417,30 +377,6 @@ pub type FnServeStorePrebuiltCheckpoint = unsafe extern "C" fn(
     block_pos: *const u8,
     block_pos_len: usize,
 ) -> c_int;
-pub type FnServeFinishRequest = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    cancelled: c_int,
-    nf_hit: c_int,
-    req_ckpt: c_int,
-    produced_n: i64,
-    n_prompt: i64,
-    resume: i64,
-    prompt_ms: c_double,
-    decode_ms: c_double,
-    finish_reason: *const c_char,
-    draft_accepted: i64,
-    draft_offered: i64,
-    sfx_windows: i64,
-    sfx_ok: i64,
-    sfx_drafts: i64,
-    chain_windows: i64,
-    chain_ok: i64,
-    chain_drafts: i64,
-    dec_windows: i64,
-    consumed: *const i32,
-    n_consumed: usize,
-) -> c_int;
-pub type FnServeOnExit = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx);
 
 pub type FnSlotChunkCb = unsafe extern "C" fn(
     user_data: *mut c_void,
@@ -451,44 +387,6 @@ pub type FnSlotChunkCb = unsafe extern "C" fn(
     err_cap: usize,
 ) -> c_int;
 
-pub type FnServeBatchActive = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx) -> c_int;
-pub type FnServeBatchStep = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx) -> c_int;
-pub type FnServeBatchStop = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, slot: c_int);
-pub type FnServeSetDecodeShare =
-    unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, share: c_double);
-pub type FnServeGetDecodeShare = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx) -> c_double;
-pub type FnServeSetAdmit =
-    unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, slot: c_int, max_new: i64) -> c_int;
-pub type FnServeSlotPrefillBegin = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    slot: c_int,
-    max_new: i64,
-    ids: *const i64,
-    n_ids: usize,
-    req_cvec: c_int,
-    req_ckpt: c_int,
-    req_ignore_eos: c_int,
-    req_cache: c_int,
-    req_pin: i64,
-    req_short_read: i64,
-    temperature: c_float,
-    top_p: c_float,
-    top_k: c_int,
-    min_p: c_float,
-    penalty_last_n: c_int,
-    penalty_repeat: c_float,
-    penalty_freq: c_float,
-    penalty_present: c_float,
-    seed: u64,
-    mrope: *const i32,
-    cells: i64,
-    key_start: *const i64,
-    key_hash: *const u64,
-    n_keys: i64,
-    out_resume: *mut i64,
-    out_pin_at: *mut i64,
-    out_resumed_checkpoint: *mut i64,
-) -> c_int;
 pub type FnServeSlotPrefillStep = unsafe extern "C" fn(
     ctx: *mut TkQwen4ExpServeCtx,
     slot: c_int,
@@ -524,13 +422,6 @@ pub type FnServeSlotStorePrebuiltCheckpoint = unsafe extern "C" fn(
     block_pos: *const u8,
     block_pos_len: usize,
 ) -> c_int;
-pub type FnServeSlotPrefillFinish = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    slot: c_int,
-    pf_ms: c_double,
-    vision_ms: c_double,
-    vision_prep_ms: c_double,
-) -> c_int;
 pub type FnServeSlotPrefillFinishBatch = unsafe extern "C" fn(
     ctx: *mut TkQwen4ExpServeCtx,
     slots: *const c_int,
@@ -539,15 +430,6 @@ pub type FnServeSlotPrefillFinishBatch = unsafe extern "C" fn(
     vision_ms: *const c_double,
     vision_prep_ms: *const c_double,
 ) -> c_int;
-pub type FnServeSlotPrefillCancel = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    slot: c_int,
-    reason: *const c_char,
-    pf_ms: c_double,
-    reached: i64,
-    vision_ms: c_double,
-    vision_prep_ms: c_double,
-);
 
 pub type FnGenGetInfo =
     unsafe extern "C" fn(ctx: *mut TkQwen4ExpGenCtx, out_info: *mut TkQwen4ExpGenInfo);
@@ -642,42 +524,6 @@ pub type FnP1ExpertCacheInfo = unsafe extern "C" fn(
     out_host_res: *mut i32,
     cap_entries: usize,
 ) -> c_int;
-pub type FnP1BorrowSlots = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    want_chunk_tokens: i64,
-    out_lent_slots: *mut i32,
-) -> c_int;
-pub type FnP1RefillSlots = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx) -> c_int;
-
-pub type FnP2PrefillChunk = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    at: i64,
-    to: i64,
-    out_stats: *mut TkQwen4ExpPrefillStats,
-) -> c_int;
-pub type FnP2TpMoeGemm = unsafe extern "C" fn(
-    w: *const c_void,
-    type_: c_int,
-    expert_bytes: usize,
-    n: c_int,
-    k: c_int,
-    n_experts: c_int,
-    xq: *const c_void,
-    bounds: *const i32,
-    ids: *const i32,
-    total_rows: c_int,
-    max_rows: c_int,
-    dst: *mut c_float,
-    ld_dst: c_int,
-    stream: *mut c_void,
-) -> c_int;
-pub type FnP2DraftKv = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    r_rows: *const c_float,
-    next_tokens: *const i32,
-    t_rows: i64,
-    pos0: i64,
-) -> c_int;
 
 pub type FnP3PleStep =
     unsafe extern "C" fn(ctx: *mut TkQwen4ExpGenCtx, token: i32, phase: c_int) -> c_int;
@@ -688,21 +534,9 @@ pub type FnP3RunLayer =
 pub type FnP3RunHead =
     unsafe extern "C" fn(ctx: *mut TkQwen4ExpGenCtx, pos: i64, out_next_token: *mut i32) -> c_int;
 
-pub type FnP4VerifyRun = FnServeVerifyWindow;
-pub type FnP4VerifyCommit = FnServeCommitWindow;
-pub type FnP4MtpDraft = FnServeDraftWindow;
-
 pub type FnP5StateSizes = unsafe extern "C" fn(
     ctx: *mut TkQwen4ExpServeCtx,
     out_sizes: *mut TkQwen4ExpConvStateSizes,
-) -> c_int;
-pub type FnP5SnapshotCapture = FnServeCheckpointAt;
-pub type FnP5SnapshotRestore =
-    unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, target_pos: i64) -> c_int;
-pub type FnP5SessionFileOp = unsafe extern "C" fn(
-    ctx: *mut TkQwen4ExpServeCtx,
-    is_save: c_int,
-    path: *const c_char,
 ) -> c_int;
 
 pub type FnP6KldEval =
@@ -839,9 +673,13 @@ pub fn compiled_geometry() -> TkCompiledGeom {
 }
 
 /// Default kernel library filename for the standard Flash-Next geometry.
-pub const KERNELS_LIB_FLASH_NEXT: &str = "libtalus_kernels.so";
+pub const KERNELS_LIB_FLASH_NEXT: &str = "libtalus_qwen4_flashnext.so";
+/// Legacy alias for the Flash-Next kernel library.
+pub const KERNELS_LIB_FLASH_NEXT_LEGACY: &str = "libtalus_kernels.so";
 /// Sibling kernel library filename for the Qwen4-35B-A3B (`q4_lite`) geometry.
-pub const KERNELS_LIB_Q4_LITE: &str = "libtalus_kernels_q4lite.so";
+pub const KERNELS_LIB_Q4_LITE: &str = "libtalus_qwen4_q4lite.so";
+/// Legacy alias for the `q4_lite` kernel library.
+pub const KERNELS_LIB_Q4_LITE_LEGACY: &str = "libtalus_kernels_q4lite.so";
 
 fn candidate_so_paths(explicit: Option<&Path>, lib_name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -855,41 +693,47 @@ fn candidate_so_paths(explicit: Option<&Path>, lib_name: &str) -> Vec<PathBuf> {
             }
         }
     }
-    let build_sub = if lib_name == KERNELS_LIB_Q4_LITE {
-        "build-q4lite"
+    let is_q4_lite = lib_name == KERNELS_LIB_Q4_LITE || lib_name == KERNELS_LIB_Q4_LITE_LEGACY;
+    let build_sub = if is_q4_lite { "build-q4lite" } else { "build" };
+    let names: &[&str] = if is_q4_lite {
+        &[KERNELS_LIB_Q4_LITE, KERNELS_LIB_Q4_LITE_LEGACY]
+    } else if lib_name == KERNELS_LIB_FLASH_NEXT || lib_name == KERNELS_LIB_FLASH_NEXT_LEGACY {
+        &[KERNELS_LIB_FLASH_NEXT, KERNELS_LIB_FLASH_NEXT_LEGACY]
     } else {
-        "build"
+        std::slice::from_ref(&lib_name)
     };
-    if let Ok(dir) = std::env::var("TALUS_KERNELS_PREBUILT") {
-        if !dir.is_empty() {
-            out.push(Path::new(&dir).join(lib_name));
+    for &name in names {
+        if let Ok(dir) = std::env::var("TALUS_KERNELS_PREBUILT") {
+            if !dir.is_empty() {
+                out.push(Path::new(&dir).join(name));
+            }
         }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            out.push(dir.join(lib_name));
-            if let Some(parent) = dir.parent() {
-                out.push(parent.join(lib_name));
-                if let Some(grand) = parent.parent() {
-                    out.push(grand.join(build_sub).join(lib_name));
-                    if build_sub != "build" {
-                        out.push(grand.join("build").join(lib_name));
-                    }
-                    if let Some(repo) = grand.parent() {
-                        out.push(repo.join(build_sub).join(lib_name));
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                out.push(dir.join(name));
+                if let Some(parent) = dir.parent() {
+                    out.push(parent.join(name));
+                    if let Some(grand) = parent.parent() {
+                        out.push(grand.join(build_sub).join(name));
                         if build_sub != "build" {
-                            out.push(repo.join("build").join(lib_name));
+                            out.push(grand.join("build").join(name));
+                        }
+                        if let Some(repo) = grand.parent() {
+                            out.push(repo.join(build_sub).join(name));
+                            if build_sub != "build" {
+                                out.push(repo.join("build").join(name));
+                            }
                         }
                     }
                 }
             }
         }
+        out.push(PathBuf::from(build_sub).join(name));
+        if build_sub != "build" {
+            out.push(PathBuf::from("build").join(name));
+        }
+        out.push(PathBuf::from(name));
     }
-    out.push(PathBuf::from(build_sub).join(lib_name));
-    if build_sub != "build" {
-        out.push(PathBuf::from("build").join(lib_name));
-    }
-    out.push(PathBuf::from(lib_name));
     out
 }
 
@@ -901,36 +745,19 @@ pub struct Qwen4ExpKernels {
     pub request_stop: FnRequestStop,
     pub serve_get_info: FnServeGetInfo,
     pub serve_pre_command: FnServePreCommand,
-    pub serve_set_busy: FnServeSetBusy,
-    pub serve_begin_request: FnServeBeginRequest,
-    pub serve_prefill_segment: FnServePrefillSegment,
-    pub serve_checkpoint_at: FnServeCheckpointAt,
-    pub serve_prefill_finish: FnServePrefillFinish,
     pub serve_verify_window: FnServeVerifyWindow,
     pub serve_copy_logits: FnServeCopyLogits,
     pub serve_exact_end_save: Option<FnServeExactEndSave>,
     pub serve_exact_end_sample: Option<FnServeExactEndSample>,
     pub serve_exact_end_draft_mtp: Option<FnServeExactEndDraftMtp>,
-    pub serve_take_prefill_head: Option<FnServeTakePrefillHead>,
     pub serve_prefill_draft_mtp: Option<FnServePrefillDraftMtp>,
     pub serve_store_prebuilt_checkpoint: Option<FnServeStorePrebuiltCheckpoint>,
     pub serve_commit_window: FnServeCommitWindow,
     pub serve_draft_window: FnServeDraftWindow,
-    pub serve_finish_request: FnServeFinishRequest,
-    pub serve_on_exit: FnServeOnExit,
-    pub serve_batch_active: FnServeBatchActive,
-    pub serve_batch_step: FnServeBatchStep,
-    pub serve_batch_stop: FnServeBatchStop,
-    pub serve_set_decode_share: FnServeSetDecodeShare,
-    pub serve_get_decode_share: FnServeGetDecodeShare,
-    pub serve_set_admit: FnServeSetAdmit,
-    pub serve_slot_prefill_begin: FnServeSlotPrefillBegin,
     pub serve_slot_prefill_step: FnServeSlotPrefillStep,
     pub serve_slot_checkpoint_at: FnServeSlotCheckpointAt,
     pub serve_slot_store_prebuilt_checkpoint: Option<FnServeSlotStorePrebuiltCheckpoint>,
-    pub serve_slot_prefill_finish: FnServeSlotPrefillFinish,
     pub serve_slot_prefill_finish_batch: Option<FnServeSlotPrefillFinishBatch>,
-    pub serve_slot_prefill_cancel: FnServeSlotPrefillCancel,
     pub gen_get_info: FnGenGetInfo,
     pub gen_prefill_batched: FnGenPrefillBatched,
     pub gen_step_token: FnGenStepToken,
@@ -945,23 +772,7 @@ pub struct Qwen4ExpKernels {
     pub dump_tensor: FnDumpTensor,
     pub p1_query_weights_info: FnP1QueryWeightsInfo,
     pub p1_expert_cache_info: FnP1ExpertCacheInfo,
-    pub p1_borrow_slots: FnP1BorrowSlots,
-    pub p1_refill_slots: FnP1RefillSlots,
-    pub p2_prefill_chunk: FnP2PrefillChunk,
-    pub p2_tp_moe_gemm: FnP2TpMoeGemm,
-    pub p2_draft_kv: FnP2DraftKv,
-    pub p3_ple_step: FnP3PleStep,
-    pub p3_embed_token: FnP3EmbedToken,
-    pub p3_run_layer: FnP3RunLayer,
-    pub p3_run_head: FnP3RunHead,
-    pub p4_verify_run: FnP4VerifyRun,
-    pub p4_verify_commit: FnP4VerifyCommit,
-    pub p4_mtp_draft: FnP4MtpDraft,
     pub p5_state_sizes: FnP5StateSizes,
-    pub p5_snapshot_capture: FnP5SnapshotCapture,
-    pub p5_snapshot_restore: FnP5SnapshotRestore,
-    pub p5_session_file_op: FnP5SessionFileOp,
-    pub p6_kld_eval: FnP6KldEval,
 }
 
 unsafe impl Send for Qwen4ExpKernels {}
@@ -998,6 +809,38 @@ pub unsafe fn load_sym_from<T>(handle: *mut c_void, name: &str) -> Result<T, Str
 // ---- qwen4exp-p4 end ----
 
 impl Qwen4ExpKernels {
+    /// Open `lib_name` with `RTLD_NOW | RTLD_GLOBAL` without requiring legacy `generate.cpp`
+    /// symbols (used by pure-Rust `StandaloneRuntime`).
+    pub fn dlopen_global(explicit: Option<&Path>, lib_name: &str) -> Result<*mut c_void, String> {
+        let candidates = candidate_so_paths(explicit, lib_name);
+        let mut last_err = String::new();
+        for cand in candidates {
+            let Ok(c_path) = CString::new(cand.to_string_lossy().as_bytes()) else {
+                continue;
+            };
+            unsafe {
+                let _ = dlerror();
+                let handle = dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_GLOBAL);
+                if handle.is_null() {
+                    let err_ptr = dlerror();
+                    if !err_ptr.is_null() {
+                        last_err = CStr::from_ptr(err_ptr).to_string_lossy().into_owned();
+                    }
+                    continue;
+                }
+                return Ok(handle);
+            }
+        }
+        Err(format!(
+            "failed to load {lib_name} for qwen4exp: {}",
+            if last_err.is_empty() {
+                "not found"
+            } else {
+                last_err.as_str()
+            }
+        ))
+    }
+
     pub fn load(explicit: Option<&Path>) -> Result<Self, String> {
         Self::load_for_library(explicit, KERNELS_LIB_FLASH_NEXT)
     }
@@ -1026,14 +869,6 @@ impl Qwen4ExpKernels {
                         request_stop: load_sym(handle, "tk_qwen4exp_request_stop")?,
                         serve_get_info: load_sym(handle, "tk_qwen4exp_serve_get_info")?,
                         serve_pre_command: load_sym(handle, "tk_qwen4exp_serve_pre_command")?,
-                        serve_set_busy: load_sym(handle, "tk_qwen4exp_serve_set_busy")?,
-                        serve_begin_request: load_sym(handle, "tk_qwen4exp_serve_begin_request")?,
-                        serve_prefill_segment: load_sym(
-                            handle,
-                            "tk_qwen4exp_serve_prefill_segment",
-                        )?,
-                        serve_checkpoint_at: load_sym(handle, "tk_qwen4exp_serve_checkpoint_at")?,
-                        serve_prefill_finish: load_sym(handle, "tk_qwen4exp_serve_prefill_finish")?,
                         serve_verify_window: load_sym(handle, "tk_qwen4exp_serve_verify_window")?,
                         serve_copy_logits: load_sym(handle, "tk_qwen4exp_serve_copy_logits")?,
                         serve_exact_end_save: load_sym(handle, "tk_qwen4exp_serve_exact_end_save")
@@ -1048,11 +883,6 @@ impl Qwen4ExpKernels {
                             "tk_qwen4exp_serve_exact_end_draft_mtp",
                         )
                         .ok(),
-                        serve_take_prefill_head: load_sym(
-                            handle,
-                            "tk_qwen4exp_serve_take_prefill_head",
-                        )
-                        .ok(),
                         serve_prefill_draft_mtp: load_sym(
                             handle,
                             "tk_qwen4exp_serve_prefill_draft_mtp",
@@ -1065,24 +895,6 @@ impl Qwen4ExpKernels {
                         .ok(),
                         serve_commit_window: load_sym(handle, "tk_qwen4exp_serve_commit_window")?,
                         serve_draft_window: load_sym(handle, "tk_qwen4exp_serve_draft_window")?,
-                        serve_finish_request: load_sym(handle, "tk_qwen4exp_serve_finish_request")?,
-                        serve_on_exit: load_sym(handle, "tk_qwen4exp_serve_on_exit")?,
-                        serve_batch_active: load_sym(handle, "tk_qwen4exp_serve_batch_active")?,
-                        serve_batch_step: load_sym(handle, "tk_qwen4exp_serve_batch_step")?,
-                        serve_batch_stop: load_sym(handle, "tk_qwen4exp_serve_batch_stop")?,
-                        serve_set_decode_share: load_sym(
-                            handle,
-                            "tk_qwen4exp_serve_set_decode_share",
-                        )?,
-                        serve_get_decode_share: load_sym(
-                            handle,
-                            "tk_qwen4exp_serve_get_decode_share",
-                        )?,
-                        serve_set_admit: load_sym(handle, "tk_qwen4exp_serve_set_admit")?,
-                        serve_slot_prefill_begin: load_sym(
-                            handle,
-                            "tk_qwen4exp_serve_slot_prefill_begin",
-                        )?,
                         serve_slot_prefill_step: load_sym(
                             handle,
                             "tk_qwen4exp_serve_slot_prefill_step",
@@ -1096,19 +908,11 @@ impl Qwen4ExpKernels {
                             "tk_qwen4exp_serve_slot_store_prebuilt_checkpoint",
                         )
                         .ok(),
-                        serve_slot_prefill_finish: load_sym(
-                            handle,
-                            "tk_qwen4exp_serve_slot_prefill_finish",
-                        )?,
                         serve_slot_prefill_finish_batch: load_sym(
                             handle,
                             "tk_qwen4exp_serve_slot_prefill_finish_batch",
                         )
                         .ok(),
-                        serve_slot_prefill_cancel: load_sym(
-                            handle,
-                            "tk_qwen4exp_serve_slot_prefill_cancel",
-                        )?,
                         gen_get_info: load_sym(handle, "tk_qwen4exp_gen_get_info")?,
                         gen_prefill_batched: load_sym(handle, "tk_qwen4exp_gen_prefill_batched")?,
                         gen_step_token: load_sym(handle, "tk_qwen4exp_gen_step_token")?,
@@ -1126,23 +930,7 @@ impl Qwen4ExpKernels {
                             "tk_qwen4exp_p1_query_weights_info",
                         )?,
                         p1_expert_cache_info: load_sym(handle, "tk_qwen4exp_p1_expert_cache_info")?,
-                        p1_borrow_slots: load_sym(handle, "tk_qwen4exp_p1_borrow_slots")?,
-                        p1_refill_slots: load_sym(handle, "tk_qwen4exp_p1_refill_slots")?,
-                        p2_prefill_chunk: load_sym(handle, "tk_qwen4exp_p2_prefill_chunk")?,
-                        p2_tp_moe_gemm: load_sym(handle, "tk_qwen4exp_p2_tp_moe_gemm")?,
-                        p2_draft_kv: load_sym(handle, "tk_qwen4exp_p2_draft_kv")?,
-                        p3_ple_step: load_sym(handle, "tk_qwen4exp_p3_ple_step")?,
-                        p3_embed_token: load_sym(handle, "tk_qwen4exp_p3_embed_token")?,
-                        p3_run_layer: load_sym(handle, "tk_qwen4exp_p3_run_layer")?,
-                        p3_run_head: load_sym(handle, "tk_qwen4exp_p3_run_head")?,
-                        p4_verify_run: load_sym(handle, "tk_qwen4exp_p4_verify_run")?,
-                        p4_verify_commit: load_sym(handle, "tk_qwen4exp_p4_verify_commit")?,
-                        p4_mtp_draft: load_sym(handle, "tk_qwen4exp_p4_mtp_draft")?,
                         p5_state_sizes: load_sym(handle, "tk_qwen4exp_p5_state_sizes")?,
-                        p5_snapshot_capture: load_sym(handle, "tk_qwen4exp_p5_snapshot_capture")?,
-                        p5_snapshot_restore: load_sym(handle, "tk_qwen4exp_p5_snapshot_restore")?,
-                        p5_session_file_op: load_sym(handle, "tk_qwen4exp_p5_session_file_op")?,
-                        p6_kld_eval: load_sym(handle, "tk_qwen4exp_p6_kld_eval")?,
                     })
                 })();
                 match res {
@@ -2046,12 +1834,24 @@ macro_rules! p2_ffi_table {
         }
         unsafe impl Send for P2Ffi {}
         unsafe impl Sync for P2Ffi {}
+        unsafe extern "C" fn noop_dump_tensor(
+            _: *const c_char,
+            _: c_int,
+            _: i64,
+            _: *const f32,
+            _: usize,
+            _: c_int,
+            _: *mut c_void,
+        ) -> c_int {
+            0
+        }
         impl P2Ffi {
             /// Resolves every entry from the process's global symbols (the library was dlopen'ed RTLD_GLOBAL).
             pub fn load() -> Result<Self, String> {
                 unsafe {
                     Ok(Self {
-                        dump_tensor: load_sym(RTLD_DEFAULT, "tk_qwen4exp_dump_tensor")?,
+                        dump_tensor: load_sym(RTLD_DEFAULT, "tk_qwen4exp_dump_tensor")
+                            .unwrap_or(noop_dump_tensor),
                         $( $field: load_sym(RTLD_DEFAULT, concat!("tk_qwen4exp_p2_", stringify!($field)))?, )*
                     })
                 }

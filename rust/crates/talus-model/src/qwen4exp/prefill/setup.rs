@@ -5,7 +5,7 @@
 //! stream, the ring events, the mapped grouping table, the identity page table, the GEMM scratch and the carve).
 //!
 //! The C++ statics and `Prefill::init` / `relayout` dispatch here once [`install`] registered the hooks
-//! (`tk_qwen4exp_r2_pf_install`, `TALUS_FN_RUST=1`; `TALUS_FN_R2=0` keeps the C++ code). The C++ object adopts what
+//! (`tk_qwen4exp_r2_pf_install`). The C++ object adopts what
 //! this file laid out (`tk_qwen4exp_r2_pf_adopt_init` / `_adopt_bufs`) and keeps its private host machinery: the
 //! Stager threads, the pinned uploads, the host vectors and the PLE host buffers (`tk_qwen4exp_r2_pf_init_host`).
 //! A layer-split stage, a stage helper or a peer GPU are declined (the C++ init runs).
@@ -14,12 +14,11 @@
 //! the C++ carve on the same (fake) base, field for field; mismatches are printed (`qwen4exp-r2 CHECK`).
 
 use core::ffi::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::{c_atoi, c_atoll, env_first_is, env_str, write_err};
 use crate::qwen4exp::ffi::{
-    compiled_geometry, load_sym_from, TkCompiledGeom, TkP2ExpertFmt, TkP2KvPools, TkP2Layout,
+    compiled_geometry, load_sym_from, TkCompiledGeom, TkP2ExpertFmt, TkP2KvPools,
 };
 
 // Fixed prompt-path constants shared across all qwen4exp geometries; per-geometry dims (n_embd,
@@ -296,8 +295,6 @@ r2_ffi! {
     gemm_rebind = "tk_qwen4exp_r2_pf_gemm_rebind": fn(Vp, *mut u16, i64, Vp, u64);
     adopt_bufs = "tk_qwen4exp_r2_pf_adopt_bufs": fn(Vp, *const TkR2PfBufs) -> c_int;
     state = "tk_qwen4exp_r2_pf_state": fn(Vp, *mut TkR2PfState) -> c_int;
-    cpp_statics = "tk_qwen4exp_r2_pf_cpp_statics": fn(Cvp, Cvp, i64, i32, *mut u64);
-    cpp_carve = "tk_qwen4exp_r2_pf_cpp_carve": fn(Vp, i64, *mut u8, u64, *mut TkP2Layout) -> c_int;
     // qwen4exp-p2's entries (the runtime calls and the layer formats it already exports)
     event_create = "tk_qwen4exp_p2_event_create": fn(*mut Vp, i32) -> c_int;
     stream_sync = "tk_qwen4exp_p2_stream_sync": fn(Vp) -> c_int;
@@ -335,7 +332,6 @@ struct Env {
     mmq_env_on: bool,
     group_copy: bool,
     force_pageable: bool,
-    check: bool,
 }
 
 fn env() -> &'static Env {
@@ -371,7 +367,6 @@ fn env() -> &'static Env {
                 .unwrap_or(true),
             group_copy: env_first_is("STRATA_GROUP_COPY", b'1'),
             force_pageable: env_first_is("STRATA_TEST_PAGEABLE", b'1'),
-            check: env_first_is("TALUS_FN_R2_CHECK", b'1'),
         }
     })
 }
@@ -1304,207 +1299,6 @@ fn fit_error(chunk: i64, o: &Alloc) -> String {
         o.failed_bytes >> 20
     )
 }
-
-// ============================================================================================ the check mode
-
-static CHECKS: AtomicU64 = AtomicU64::new(0);
-static MISMATCHES: AtomicU64 = AtomicU64::new(0);
-
-fn check_statics(g: Cvp, ss: Cvp, chunk: i64, src: bool) {
-    let mut cpp = [0u64; 9];
-    unsafe { (ffi().cpp_statics)(g, ss, chunk, src as i32, cpp.as_mut_ptr()) };
-    let c = CarveCtx {
-        f: facts(),
-        s: session(g, ss),
-        src,
-        f16_io: facts().prompt_f16 != 0,
-    };
-    let f = &c.f;
-    let need = bytes_needed_impl(&c, chunk, false);
-    let rust = [
-        need,
-        bytes_needed_impl(&c, chunk, true),
-        need - ring_slots(f, chunk) as u64 * f.max_blob as u64,
-        ring_slots(f, chunk) as u64,
-        ring_default_slots(f) as u64,
-        ring_max_slots(f) as u64,
-        ring_cap_for(f, chunk) as u64,
-        stream_all_min() as u64,
-        env().ring_bytes_on as u64,
-    ];
-    const NAMES: [&str; 9] = [
-        "bytes_needed",
-        "bytes_needed_owned",
-        "bytes_needed_no_ring",
-        "ring_slots_for",
-        "ring_default_slots",
-        "ring_max_slots",
-        "ring_cap_for",
-        "stream_all_min",
-        "ring_bytes_enabled",
-    ];
-    CHECKS.fetch_add(1, Ordering::Relaxed);
-    for i in 0..9 {
-        if cpp[i] != rust[i] {
-            MISMATCHES.fetch_add(1, Ordering::Relaxed);
-            eprintln!(
-                "qwen4exp-r2 CHECK MISMATCH {} chunk={chunk} src={src}: C++ {} Rust {}",
-                NAMES[i], cpp[i], rust[i]
-            );
-        }
-    }
-}
-
-/// The C++ carve and this file's on the same fake base, field for field (before the real carve is adopted: the C++
-/// carve writes the object's pointers).
-unsafe fn check_carve(prefill: Vp, c: &CarveCtx, chunk: i64) {
-    if env().stage_own {
-        return; // STRATA_KV_STAGE_OWN allocates the staging pool for real: not on a fake base
-    }
-    let fake = 0x7f00_0000_0000usize as *mut u8;
-    let cap = 1u64 << 44;
-    let mut lay: TkP2Layout = std::mem::zeroed();
-    let rc = (ffi().cpp_carve)(prefill, chunk, fake, cap, &mut lay);
-    let mut o = Alloc::region(fake, cap, false, false, 0);
-    let r = carve(c, chunk, &mut o);
-    let b = &r.bufs;
-    let p = |x: *mut u8| x as usize;
-    let mut fields: Vec<(&str, usize, usize)> = vec![
-        ("emb", lay.emb as usize, p(b.emb)),
-        ("R", lay.r as usize, p(b.r)),
-        ("xn", lay.xn as usize, p(b.xn)),
-        ("grs", lay.grs as usize, p(b.grs)),
-        ("xn16", lay.xn16 as usize, p(b.xn16)),
-        ("lo", lay.lo as usize, p(b.lo)),
-        ("lo16", lay.lo16 as usize, p(b.lo16)),
-        ("gated", lay.gated as usize, p(b.gated)),
-        ("inj", lay.inj as usize, p(b.inj)),
-        ("mixed", lay.mixed as usize, p(b.mixed)),
-        ("mixed_bf", lay.mixed_bf as usize, p(b.mixed_bf)),
-        ("mixed_h", lay.mixed_h as usize, p(b.mixed_h)),
-        ("bo", lay.bo as usize, p(b.bo)),
-        ("xn16_lo", lay.xn16_lo as usize, p(b.xn16_lo)),
-        ("lo16_lo", lay.lo16_lo as usize, p(b.lo16_lo)),
-        ("mixed_bf_lo", lay.mixed_bf_lo as usize, p(b.mixed_bf_lo)),
-        ("steps_dev", lay.steps_dev as usize, p(b.steps_dev)),
-        ("region", lay.region as usize, p(b.region)),
-        (
-            "region_bytes",
-            lay.region_bytes as usize,
-            b.region_bytes as usize,
-        ),
-        ("qkv", lay.qkv as usize, p(b.qkv)),
-        ("z", lay.z as usize, p(b.z)),
-        ("ab", lay.ab as usize, p(b.ab)),
-        ("gate", lay.gate as usize, p(b.gate)),
-        ("beta", lay.beta as usize, p(b.beta)),
-        ("hbuf", lay.hbuf as usize, p(b.hbuf)),
-        ("y", lay.y as usize, p(b.y)),
-        ("y_h", lay.y_h as usize, p(b.y_h)),
-        ("Kc", lay.kc as usize, p(b.kc)),
-        ("Vc", lay.vc as usize, p(b.vc)),
-        ("Qf", lay.qf as usize, p(b.qf)),
-        ("q", lay.q as usize, p(b.q)),
-        ("idx_raw", lay.idx_raw as usize, p(b.idx_raw)),
-        ("q_idx", lay.q_idx as usize, p(b.q_idx)),
-        ("attn", lay.attn as usize, p(b.attn)),
-        ("attn_h", lay.attn_h as usize, p(b.attn_h)),
-        ("sel_ids", lay.sel_ids as usize, p(b.sel_ids)),
-        ("sel_scores", lay.sel_scores as usize, p(b.sel_scores)),
-        ("attn_scratch", lay.attn_scratch as usize, p(b.attn_scratch)),
-        ("logits", lay.logits as usize, p(b.logits)),
-        ("w", lay.w as usize, p(b.w)),
-        ("ids", lay.ids as usize, p(b.ids)),
-        ("slot_dev", lay.slot_dev as usize, p(b.slot_dev)),
-        ("src_dev", lay.src_dev as usize, p(b.src_dev)),
-        ("Xs", lay.xs as usize, p(b.xs)),
-        ("GU", lay.gu as usize, p(b.gu)),
-        ("Hh", lay.hh as usize, p(b.hh)),
-        ("Dm", lay.dm as usize, p(b.dm)),
-        ("sgate", lay.sgate as usize, p(b.sgate)),
-        ("sup", lay.sup as usize, p(b.sup)),
-        ("sh_h", lay.sh_h as usize, p(b.sh_h)),
-        ("shared", lay.shared as usize, p(b.shared)),
-        ("sg", lay.sg as usize, p(b.sg)),
-        ("Xq", lay.xq as usize, p(b.xq)),
-        ("H", lay.h as usize, p(b.h)),
-        ("Hq", lay.hq as usize, p(b.hq)),
-        ("Xscale", lay.xscale as usize, p(b.xscale)),
-        ("Hscale", lay.hscale as usize, p(b.hscale)),
-        ("grp_tail", lay.grp_tail as usize, p(b.grp_tail)),
-        ("row_sd", lay.row_sd as usize, p(b.row_sd)),
-        ("dq_gu0", lay.dq_gu[0] as usize, p(b.dq_gu[0])),
-        ("dq_gu1", lay.dq_gu[1] as usize, p(b.dq_gu[1])),
-        ("dq_d0", lay.dq_d[0] as usize, p(b.dq_d[0])),
-        ("dq_d1", lay.dq_d[1] as usize, p(b.dq_d[1])),
-        ("ids_identity", lay.ids_identity as usize, p(b.ids_identity)),
-        ("bounds_dev", lay.bounds_dev as usize, p(b.bounds_dev)),
-        ("grp_gu", lay.grp_gu as usize, p(b.grp_gu)),
-        ("grp_d", lay.grp_d as usize, p(b.grp_d)),
-        ("ple_emb", lay.ple_emb as usize, p(b.ple_emb)),
-        ("ple_norm", lay.ple_norm as usize, p(b.ple_norm)),
-        (
-            "stage.k_pool",
-            lay.stage.k_pool as usize,
-            b.stage.k_pool as usize,
-        ),
-        (
-            "stage.v_pool",
-            lay.stage.v_pool as usize,
-            b.stage.v_pool as usize,
-        ),
-        ("stage.k_q", lay.stage.k_q as usize, b.stage.k_q as usize),
-        ("stage.v_q", lay.stage.v_q as usize, b.stage.v_q as usize),
-        (
-            "stage.k_scale",
-            lay.stage.k_scale as usize,
-            b.stage.k_scale as usize,
-        ),
-        (
-            "stage.v_scale",
-            lay.stage.v_scale as usize,
-            b.stage.v_scale as usize,
-        ),
-        ("stage.k_q4", lay.stage.k_q4 as usize, b.stage.k_q4 as usize),
-        ("stage.v_q4", lay.stage.v_q4 as usize, b.stage.v_q4 as usize),
-        ("T", lay.t as usize, b.t as usize),
-        ("cap", lay.cap as usize, b.cap as usize),
-        ("max_blocks", lay.max_blocks as usize, b.max_blocks as usize),
-        ("ring", lay.ring as usize, b.ring as usize),
-        ("fused_bufs", lay.fused_bufs as usize, b.fused_bufs as usize),
-    ];
-    for (i, &rp) in r.ring_ptrs.iter().enumerate() {
-        let cp = if lay.stage_dev.is_null() {
-            0
-        } else {
-            *lay.stage_dev.add(i) as usize
-        };
-        fields.push(("stage_dev[i]", cp, rp as usize));
-    }
-    let mut bad = 0;
-    for (name, cpp, rust) in &fields {
-        if cpp != rust {
-            bad += 1;
-            if bad <= 20 {
-                eprintln!(
-                    "qwen4exp-r2 CHECK MISMATCH carve T={chunk} {name}: C++ {:#x} Rust {:#x}",
-                    cpp, rust
-                );
-            }
-        }
-    }
-    MISMATCHES.fetch_add(bad, Ordering::Relaxed);
-    CHECKS.fetch_add(1, Ordering::Relaxed);
-    eprintln!(
-        "qwen4exp-r2 check: carve T={chunk} (C++ rc {rc}, used {} MiB): {} fields, {bad} mismatches; statics checked {} \
-         times, {} mismatches in all",
-        o.used >> 20,
-        fields.len(),
-        CHECKS.load(Ordering::Relaxed),
-        MISMATCHES.load(Ordering::Relaxed)
-    );
-}
-
 // ============================================================================================ the hooks
 
 unsafe extern "C" fn h_bytes_needed(
@@ -1515,9 +1309,6 @@ unsafe extern "C" fn h_bytes_needed(
     owned: i32,
     src: i32,
 ) -> u64 {
-    if env().check {
-        check_statics(g, ss, chunk, src != 0);
-    }
     let f = facts();
     let c = CarveCtx {
         f,
@@ -1910,9 +1701,6 @@ unsafe fn init(
         adopt_owned_only(prefill, &mut o);
         return Err(e);
     }
-    if env().check {
-        check_carve(prefill, &c, chunk);
-    }
     if !adopt(prefill, &mut carved, &mut o) {
         return Err("prefill (rust): adopt_bufs".into());
     }
@@ -1978,23 +1766,14 @@ unsafe fn relayout(prefill: Vp, chunk: i64, borrow: Vp, borrow_bytes: u64) -> Re
         adopt_owned_only(prefill, &mut o);
         return Err(e);
     }
-    if env().check {
-        check_carve(prefill, &c, chunk);
-    }
     if !adopt(prefill, carved.as_mut().unwrap(), &mut o) {
         return Err("prefill (rust): adopt_bufs".into());
     }
     Ok(true)
 }
 
-/// Registers the hooks (idempotent). False: `TALUS_FN_R2=0`, or the library has no qwen4exp-r2 entries.
+/// Registers the hooks (idempotent). False: the library has no qwen4exp-r2 entries.
 pub(super) fn install() -> bool {
-    if env_str("TALUS_FN_R2")
-        .map(|v| v.trim() == "0")
-        .unwrap_or(false)
-    {
-        return false;
-    }
     let f = FFI.get_or_init(|| match R2Ffi::load() {
         Ok(f) => Some(f),
         Err(e) => {
@@ -2023,11 +1802,9 @@ pub(super) fn install() -> bool {
     };
     unsafe { (f.install)(&hooks) };
     // (env() is not read here: see Env)
-    let check = env_first_is("TALUS_FN_R2_CHECK", b'1');
-    if env_str("TALUS_FN_P2_SAY").is_some() || check {
+    if env_str("TALUS_FN_P2_SAY").is_some() {
         eprintln!(
-            "talus-qwen4exp: qwen4exp-r2 prompt-path setup installed (sizing, carve, relayout, init){}",
-            if check { "; TALUS_FN_R2_CHECK on" } else { "" }
+            "talus-qwen4exp: qwen4exp-r2 prompt-path setup installed (sizing, carve, relayout, init)"
         );
     }
     true

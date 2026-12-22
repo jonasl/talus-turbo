@@ -14,7 +14,7 @@ use hip_sys::{
     hipDevice_t, hipErrorNotReady, hipErrorSetOnActiveProcess, hipError_t, hipEventBlockingSync,
     hipEventCreateWithFlags, hipEventDefault, hipEventDestroy, hipEventDisableTiming,
     hipEventElapsedTime, hipEventQuery, hipEventRecord, hipEventSynchronize, hipEvent_t, hipFree,
-    hipGetDeviceCount, hipGetDeviceProperties, hipGetLastError, hipGraphDestroy,
+    hipGetDevice, hipGetDeviceCount, hipGetDeviceProperties, hipGetLastError, hipGraphDestroy,
     hipGraphExecDestroy, hipGraphExec_t, hipGraphGetNodes, hipGraphInstantiate, hipGraphLaunch,
     hipGraph_t, hipHostFree, hipHostGetDevicePointer, hipHostMalloc, hipHostMallocMapped, hipInit,
     hipMalloc, hipMemGetInfo, hipMemcpy, hipMemcpyAsync, hipMemcpyDeviceToDevice,
@@ -29,7 +29,11 @@ use hip_sys::{
 pub use talus_core_api::{ArchTraits, CoreError, DeviceId, GpuArch, StreamHandle, WmmaLayout};
 
 pub mod dev_buf;
+pub mod graph;
+pub mod p5;
+pub mod vmm;
 pub use dev_buf::DevBuf;
+pub use graph::{CapturedGraph, GraphRegistry};
 
 /// Crate identifier.
 pub const CRATE_NAME: &str = "talus-hip";
@@ -202,6 +206,26 @@ fn apply_default_device_schedule_flags() -> Result<()> {
         Ok(())
     } else {
         Err(HipError::from_raw(rc, "hipSetDeviceFlags"))
+    }
+}
+
+/// Apply the default blocking-sync (or spin when `TALUS_HIP_SPIN=1` / `STRATA_HIP_SPIN=1`)
+/// schedule flag to every visible HIP device before any allocations or stream work.
+pub fn apply_default_device_schedule_flags_all() {
+    let mut n_dev: c_int = 0;
+    if unsafe { hipGetDeviceCount(&mut n_dev) } != hipSuccess || n_dev <= 0 {
+        let _ = unsafe { hipGetLastError() };
+        return;
+    }
+    let mut prev_dev: hipDevice_t = 0;
+    let have_prev = unsafe { hipGetDevice(&mut prev_dev) } == hipSuccess;
+    for d in 0..n_dev {
+        if unsafe { hipSetDevice(d) } == hipSuccess {
+            let _ = apply_default_device_schedule_flags();
+        }
+    }
+    if have_prev {
+        let _ = unsafe { hipSetDevice(prev_dev) };
     }
 }
 

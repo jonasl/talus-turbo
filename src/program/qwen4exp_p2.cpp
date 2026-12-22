@@ -5,7 +5,6 @@
 // prefill.rs.  Every function here is one kernel launch, one runtime call or one host query, with the arguments
 // translated from the C ABI's flat structs (include/talus_qwen4exp_kernels.h, the qwen4exp-p2 block) to the kernels'
 // C++ ones.  No control flow of the prompt path lives here.
-#include "qwen4exp_r2.hpp"   // qwen4exp-r2: the layer.cpp launch helpers as thin wrappers
 #include "talus_qwen4exp_kernels.h"
 
 #include "wmma_gemm.h"
@@ -20,6 +19,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/fnp_qsa_tile_attn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -98,7 +98,12 @@ inline void qsa_info_of(const sc::QsaState& st, tk_qwen4exp_p2_qsa_info_t* o) {
     o->k_scale = st.k_scale; o->v_scale = st.v_scale; o->k_q4 = st.k_q4; o->v_q4 = st.v_q4;
     o->page_table = st.page_table;
     std::memcpy(&o->host, &st.host, sizeof(o->host));
-    const sk::QsaAttnPools ap = strata::core::qwen4exp_r2::qsa_attn_pools(st);   // qwen4exp-r2
+    sk::QsaAttnPools ap{};
+    ap.page_table = st.page_table;
+    if (st.kv_hybrid) { ap.k_q = st.k_q; ap.k_scale = st.k_scale; ap.v_q4 = st.v_q4; }
+    else if (st.kv_q4) { ap.k_q4 = st.k_q4; ap.v_q4 = st.v_q4; }
+    else if (st.kv_int8) { ap.k_q = st.k_q; ap.v_q = st.v_q; ap.k_scale = st.k_scale; ap.v_scale = st.v_scale; }
+    else { ap.k_pool = st.k_pool; ap.v_pool = st.v_pool; }
     std::memcpy(&o->attn, &ap, sizeof(o->attn));
     o->idx = {st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
 }
@@ -149,66 +154,46 @@ int tk_qwen4exp_p2_peek_error(char* err, size_t err_cap) {
     put_err(err, err_cap, cudaGetErrorString(e));
     return e == cudaSuccess ? 1 : 0;
 }
-void tk_qwen4exp_p2_progress_at(const char* what, int64_t detail, int64_t chunk) { sc::progress_at(what, detail, chunk); }
-void tk_qwen4exp_p2_progress_beat(void) { sc::progress_beat(); }
+void tk_qwen4exp_p2_progress_at(const char*, int64_t, int64_t) {}
+void tk_qwen4exp_p2_progress_beat(void) {}
 void tk_qwen4exp_p2_pin_thread(void) { strata::aux_cpus::pin_current_thread(); }
 
-// ---------------------------------------------------------------- weights, embedding
-int tk_qwen4exp_p2_weight(void* wt, int64_t layer, const char* suffix, tk_qwen4exp_p2_weight_t* out) {
-    *out = tk_qwen4exp_p2_weight_t{};
-    const sc::LayerView v(*(const sc::WeightTable*) wt, layer);
-    const sc::WeightRef* r = v.get(suffix);
-    if (r == nullptr) return 0;
-    out->ref = r;
-    out->data = r->data;
-    out->bf16 = r->kind == sc::WeightKind::Bf16InF32;
-    out->hc_q8 = r->hc_q8 != nullptr;
-    out->native_type = r->native_type;
-    out->native_data = r->native_data;
-    out->ne0 = r->ne0;
-    out->ne1 = r->ne1;
-    return 1;
+// ---------------------------------------------------------------- weights, embedding (owned by Rust StandaloneRuntime)
+int tk_qwen4exp_p2_weight(void*, int64_t, const char*, tk_qwen4exp_p2_weight_t* out) {
+    if (out) *out = tk_qwen4exp_p2_weight_t{};
+    return 0;
 }
-const uint16_t* tk_qwen4exp_p2_hc_bf16_view(const void* wref, void* stream, int32_t slot, int32_t cls) {
-    return sc::NativeDense::hc_bf16_view(*(const sc::WeightRef*) wref, stream, slot, cls);
+const uint16_t* tk_qwen4exp_p2_hc_bf16_view(const void*, void*, int32_t, int32_t) {
+    return nullptr;
 }
-void tk_qwen4exp_p2_hc_bf16_release(void* stream, int32_t slot, int32_t cls) {
-    sc::NativeDense::hc_bf16_release(stream, slot, cls);
+void tk_qwen4exp_p2_hc_bf16_release(void*, int32_t, int32_t) {}
+int tk_qwen4exp_p2_embed_kind(void*, void*, int64_t* out_rows) {
+    if (out_rows) *out_rows = 0;
+    return 0;
 }
-int tk_qwen4exp_p2_embed_kind(void* wt, void* g, int64_t* out_rows) {
-    *out_rows = 0;
-    if (sc::native_embed() != nullptr) return 1;
-    const sc::ModelGeometry& gg = *(const sc::ModelGeometry*) g;
-    const sc::WeightRef* w = ((const sc::WeightTable*) wt)->find("token_embd.weight");
-    if (w == nullptr || w->codebook_iq4nl || w->ne0 != gg.n_embd || w->group_elems <= 0 ||
-        (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8))
-        return 0;
-    *out_rows = w->ne1;
-    return 2;
-}
-void tk_qwen4exp_p2_embed_gather(void* wt, const int32_t* tok_dev, int64_t n, float* out, void* stream) {
-    if (const sc::NativeEmbed* nemb = sc::native_embed()) {
-        nemb->gather_dev(tok_dev, n, out, stream);
-        return;
-    }
-    const sc::WeightRef* w = ((const sc::WeightTable*) wt)->find("token_embd.weight");
-    const auto* codes = (const uint8_t*) w->data;
-    const auto* scales = (const float*) (codes + w->codes_bytes);
-    const auto* offsets = w->has_offset ? (const float*) (codes + w->codes_bytes + w->scales_bytes) : nullptr;
-    sk::embedding_gather_dev(codes, scales, offsets, tok_dev, (int) n, w->ne0, w->code_bits, w->code_bias,
-                             w->group_elems, (uint64_t) (w->ne0 / (8 / w->code_bits)),
-                             (uint64_t) (w->ne0 / w->group_elems), out, stream);
-}
-int tk_qwen4exp_p2_embed_row(void* wt, void* g, int64_t token, float* out, void* stream, char* err, size_t err_cap) {
-    std::string e;
-    if (!strata::core::qwen4exp_r2::embed_row(*(const sc::WeightTable*) wt, *(const sc::ModelGeometry*) g, token, out, stream, e)) {
-        put_err(err, err_cap, e.c_str());
-        return 0;
-    }
-    return 1;
+void tk_qwen4exp_p2_embed_gather(void*, const int32_t*, int64_t, float*, void*) {}
+int tk_qwen4exp_p2_embed_row(void*, void*, int64_t, float*, void*, char* err, size_t err_cap) {
+    put_err(err, err_cap, "qwen4exp_r2 removed (use StandaloneRuntime tk_q36_embed_rows)");
+    return 0;
 }
 
 // ---------------------------------------------------------------- GEMMs
+void* tk_qwen4exp_p2_gemm_create(void* stream, int64_t scratch_elems) {
+    auto* g = new pf::Gemm();
+    std::string err;
+    if (!g->init(stream, scratch_elems, err)) {
+        std::fprintf(stderr, "tk_qwen4exp_p2_gemm_create failed: %s\n", err.c_str());
+        delete g;
+        return nullptr;
+    }
+    return g;
+}
+void tk_qwen4exp_p2_gemm_destroy(void* gemm) {
+    delete static_cast<pf::Gemm*>(gemm);
+}
+void tk_qwen4exp_p2_hc_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t nb, void* stream) {
+    sk::fused_gr_dequant_q8_0(q8, bf16, nb, stream);
+}
 void tk_qwen4exp_p2_gemm_bf16(void* gemm, const uint16_t* x, const uint16_t* w, float* y, int64_t t, int64_t n,
                               int64_t k, int64_t ldy, float beta, int64_t ldx) {
     ((pf::Gemm*) gemm)->bf16(x, w, y, t, n, k, ldy, beta, ldx);
@@ -337,18 +322,9 @@ void tk_qwen4exp_p2_cvec_apply(float* r, int64_t layer, int64_t t, int64_t ld, v
 }
 
 // ---------------------------------------------------------------- PLE
-void tk_qwen4exp_p2_ple_ngram_rows(void* consts, const int32_t* tokens, const int32_t* prev, int32_t n,
-                                   uint32_t* out) {
-    sk::ngram_rows(tokens, prev, n, *(const sk::PleConsts*) consts, out);
-}
-int tk_qwen4exp_p2_ple_gather_batch(void* table, const uint32_t* rows, uint64_t n, float* out, char* err,
-                                    size_t err_cap) {
-    std::string e;
-    if (!((sk::PleTable*) table)->gather_batch(rows, (size_t) n, out, e)) {
-        put_err(err, err_cap, e.c_str());
-        return 0;
-    }
-    return 1;
+int tk_qwen4exp_p2_ple_gather_batch(void*, const uint32_t*, uint64_t, float*, char* err, size_t err_cap) {
+    put_err(err, err_cap, "p2_ple_gather_batch removed (use Rust weights::ple_reader::PleTable)");
+    return 0;
 }
 int tk_qwen4exp_p2_ple_postops_batch(void* weights, float* key, float* hidden, const float* value, float* hist,
                                      float* qn, float* gated, float* gate, int32_t n, void* stream, char* err,
@@ -399,12 +375,10 @@ void tk_qwen4exp_p2_gdn_recurrence(float* state, const float* h, const float* ga
     pf::gdn_recurrence(state, h, gate, beta, z, gamma, eps, y, y16, t, stream, ld16);
 }
 
-// ---------------------------------------------------------------- QSA
-int tk_qwen4exp_p2_qsa_info(void* ss, int64_t ord, tk_qwen4exp_p2_qsa_info_t* out) {
-    const sc::SessionState& s = *(const sc::SessionState*) ss;
-    if (ord < s.qsa_ord0 || ord >= s.qsa_ord0 + s.qsa_alloc) return 0;
-    qsa_info_of(s.qsa_states[ord], out);
-    return 1;
+// ---------------------------------------------------------------- QSA (session state owned by Rust)
+int tk_qwen4exp_p2_qsa_info(void*, int64_t, tk_qwen4exp_p2_qsa_info_t* out) {
+    if (out) *out = tk_qwen4exp_p2_qsa_info_t{};
+    return 0;
 }
 void tk_qwen4exp_p2_rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps,
                              void* stream) {
@@ -526,9 +500,6 @@ void tk_qwen4exp_p2_decode_attn_batch(const float* q, const tk_qwen4exp_p2_attn_
                                       const int32_t* steps, int64_t cap, const tk_qwen4exp_p2_qsa_shapes_t* s,
                                       float* scratch, float* attn, int64_t n_q, void* stream) {
     sk::qsa_decode_attn_batch(q, attn_of(pools), ids, steps, cap, shapes_of(s), scratch, attn, n_q, stream);
-}
-uint64_t tk_qwen4exp_p2_decode_attn_scratch_floats(int64_t cap, const tk_qwen4exp_p2_qsa_shapes_t* s) {
-    return sk::qsa_decode_attn_scratch_floats(cap, shapes_of(s));
 }
 
 // ---------------------------------------------------------------- MoE
@@ -748,47 +719,20 @@ void tk_qwen4exp_p2_blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16
     pf::blob_dequant_f16(blob, gu16, down16, stream);
 }
 
-// ---------------------------------------------------------------- expert source / cache
-int tk_qwen4exp_p2_src_transient(void* src, int64_t l, int64_t e) { return ((sc::ExpertSource*) src)->transient(l, e) ? 1 : 0; }
-int tk_qwen4exp_p2_src_pinned(void* src, int64_t l, int64_t e) { return ((sc::ExpertSource*) src)->pinned(l, e) ? 1 : 0; }
-const uint8_t* tk_qwen4exp_p2_src_blob_stable(void* src, int64_t l, int64_t e) {
-    return ((sc::ExpertSource*) src)->blob_stable(l, e);
-}
-const uint8_t* tk_qwen4exp_p2_cache_device_slot(void* cache, int32_t slot) {
-    return ((const sc::ExpertCache*) cache)->device_slot(slot);
-}
+// ---------------------------------------------------------------- expert source / cache (owned by Rust)
+int tk_qwen4exp_p2_src_transient(void*, int64_t, int64_t) { return 0; }
+int tk_qwen4exp_p2_src_pinned(void*, int64_t, int64_t) { return 0; }
+const uint8_t* tk_qwen4exp_p2_src_blob_stable(void*, int64_t, int64_t) { return nullptr; }
+const uint8_t* tk_qwen4exp_p2_cache_device_slot(void*, int32_t) { return nullptr; }
+const uint8_t* tk_qwen4exp_p2_cache_device_end(void*) { return nullptr; }
 
-const uint8_t* tk_qwen4exp_p2_cache_device_end(void* cache) { return ((const sc::ExpertCache*) cache)->device_end(); }
-
-// ---------------------------------------------------------------- MTP draft layer
-int tk_qwen4exp_p2_mtp_info(void* mtp, tk_qwen4exp_p2_mtp_info_t* out) {
-    *out = tk_qwen4exp_p2_mtp_info_t{};
-    sc::MtpDrafter& d = *(sc::MtpDrafter*) mtp;
-    out->w_ne = d.tensor_f32("pre_fc_norm_embedding.weight");
-    out->w_fe = d.tensor_q8("fc_embedding.weight");
-    out->w_nh = d.tensor_f32("pre_fc_norm_hidden.weight");
-    out->w_fh = d.tensor_q8("fc_hidden.weight");
-    out->w_hn = d.tensor_f32("attn_hyper_connection.hc_norm.weight");
-    out->w_dn = d.tensor_bf16("attn_hyper_connection.input_mix_weight_down.weight");
-    out->w_up = d.tensor_bf16("attn_hyper_connection.input_mix_weight_up.weight");
-    out->w_k = d.tensor_q8("self_attn.k_proj.weight");
-    out->w_v = d.tensor_q8("self_attn.v_proj.weight");
-    out->w_kn = d.tensor_f32("self_attn.k_norm.weight");
-    out->first_needed = d.first_needed();
-    out->device = d.device();
-    out->hnorm_per_stream = d.hnorm_per_stream();
-    qsa_info_of(d.kv_state_rw(), &out->kv);
-    return 1;
+// ---------------------------------------------------------------- MTP draft layer (owned by Rust)
+int tk_qwen4exp_p2_mtp_info(void*, tk_qwen4exp_p2_mtp_info_t* out) {
+    if (out) *out = tk_qwen4exp_p2_mtp_info_t{};
+    return 0;
 }
-int tk_qwen4exp_p2_mtp_idle(void* mtp, char* err, size_t err_cap) {
-    std::string e;
-    if (!((sc::MtpDrafter*) mtp)->idle(e)) {
-        put_err(err, err_cap, e.c_str());
-        return 0;
-    }
-    return 1;
-}
-void tk_qwen4exp_p2_mtp_add_ms_prefill(void* mtp, double ms) { ((sc::MtpDrafter*) mtp)->ms_prefill += ms; }
+int tk_qwen4exp_p2_mtp_idle(void*, char*, size_t) { return 1; }
+void tk_qwen4exp_p2_mtp_add_ms_prefill(void*, double) {}
 void tk_qwen4exp_p2_rms_norm_grouped(const float* x, const float* gamma, float* y, int32_t n, int32_t groups,
                                      int32_t rows, float eps, void* stream) {
     sk::native_qsa_rms_norm_grouped(x, gamma, y, n, groups, rows, eps, stream);

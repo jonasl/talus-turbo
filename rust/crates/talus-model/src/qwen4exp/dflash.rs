@@ -338,8 +338,116 @@ struct DfFfi {
     mtp_embed_buf: FnMtpEmbedBuf,
 }
 
+#[derive(Clone, Copy)]
+pub struct DfStandaloneModel {
+    pub head_w: *const c_void,
+    pub head_ty: c_int,
+    pub n_vocab: i64,
+    pub emb_ty: i32,
+    pub emb_table: *const c_void,
+    pub emb_row_bytes: usize,
+    pub emb_n_embd: i64,
+    pub embed_rows_fn: unsafe extern "C" fn(
+        *mut c_void,
+        i32,
+        *const c_void,
+        usize,
+        *const i32,
+        i64,
+        i64,
+        *mut f32,
+        *mut c_void,
+    ) -> i32,
+}
+
+unsafe impl Send for DfStandaloneModel {}
+unsafe impl Sync for DfStandaloneModel {}
+
+static STANDALONE_MODEL: OnceLock<DfStandaloneModel> = OnceLock::new();
+
+unsafe extern "C" fn standalone_mtp_head_info(
+    _: *mut c_void,
+    out_w: *mut *const c_void,
+    out_ty: *mut c_int,
+    out_n_vocab: *mut i64,
+    out_dv: *mut *const i32,
+) -> c_int {
+    let Some(m) = STANDALONE_MODEL.get() else {
+        return -1;
+    };
+    if m.head_w.is_null() {
+        return -1;
+    }
+    if !out_w.is_null() {
+        *out_w = m.head_w;
+    }
+    if !out_ty.is_null() {
+        *out_ty = m.head_ty;
+    }
+    if !out_n_vocab.is_null() {
+        *out_n_vocab = m.n_vocab;
+    }
+    if !out_dv.is_null() {
+        *out_dv = ptr::null();
+    }
+    0
+}
+
+unsafe extern "C" fn standalone_mtp_full_head_info(
+    _: *mut c_void,
+    out_w: *mut *const c_void,
+    out_ty: *mut c_int,
+    out_n_vocab: *mut i64,
+) -> c_int {
+    let Some(m) = STANDALONE_MODEL.get() else {
+        return -1;
+    };
+    if m.head_w.is_null() {
+        return -1;
+    }
+    if !out_w.is_null() {
+        *out_w = m.head_w;
+    }
+    if !out_ty.is_null() {
+        *out_ty = m.head_ty;
+    }
+    if !out_n_vocab.is_null() {
+        *out_n_vocab = m.n_vocab;
+    }
+    0
+}
+
+unsafe extern "C" fn standalone_mtp_embed_buf(
+    _: *mut c_void,
+    tok_dev: *const i32,
+    n: c_int,
+    out_f32: *mut f32,
+    stream: *mut c_void,
+) -> c_int {
+    let Some(m) = STANDALONE_MODEL.get() else {
+        return -1;
+    };
+    (m.embed_rows_fn)(
+        ptr::null_mut(),
+        m.emb_ty,
+        m.emb_table,
+        m.emb_row_bytes,
+        tok_dev,
+        i64::from(n),
+        m.emb_n_embd,
+        out_f32,
+        stream,
+    )
+}
+
 impl DfFfi {
     unsafe fn load(h: *mut c_void) -> Result<Self, String> {
+        let mtp_head_info =
+            load_sym_from(h, "tk_qwen4exp_p4_mtp_head_info").unwrap_or(standalone_mtp_head_info);
+        let mtp_full_head_info = load_sym_from(h, "tk_qwen4exp_p4_mtp_full_head_info")
+            .unwrap_or(standalone_mtp_full_head_info);
+        let mtp_embed_buf =
+            load_sym_from(h, "tk_qwen4exp_p4_mtp_embed_buf").unwrap_or(standalone_mtp_embed_buf);
         Ok(Self {
             rms_rows: load_sym_from(h, "tk_q36_dflash_rms_rows")?,
             rms_rows_q8: load_sym_from(h, "tk_q36_dflash_rms_rows_q8")?,
@@ -367,9 +475,9 @@ impl DfFfi {
             dequant_q4k_f16: load_sym_from(h, "tk_q36_dflash_dequant_q4k_f16")?,
             dequant_q6k_f16: load_sym_from(h, "tk_q36_dflash_dequant_q6k_f16")?,
             gemm_f16: load_sym_from(h, "tk_q36_dflash_gemm_f16")?,
-            mtp_head_info: load_sym_from(h, "tk_qwen4exp_p4_mtp_head_info")?,
-            mtp_full_head_info: load_sym_from(h, "tk_qwen4exp_p4_mtp_full_head_info")?,
-            mtp_embed_buf: load_sym_from(h, "tk_qwen4exp_p4_mtp_embed_buf")?,
+            mtp_head_info,
+            mtp_full_head_info,
+            mtp_embed_buf,
         })
     }
 }
@@ -719,9 +827,25 @@ impl SessionState {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct DfP3Ops {
+    pub g_mmvq: unsafe extern "C" fn(
+        c_int,
+        *const c_void,
+        *const c_void,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        *mut c_void,
+    ) -> c_int,
+    pub g_quantize_q8_1:
+        unsafe extern "C" fn(*const f32, *mut c_void, c_int, c_int, *mut c_void) -> c_int,
+}
+
 struct Q4DFlash {
     df: DfFfi,
-    p4: P4Ffi,
+    p4: DfP3Ops,
     // Hyperparameters
     d_model: i32,
     d_ff: i32,
@@ -1268,6 +1392,23 @@ unsafe fn upload_bytes(src: &[u8], allocs: &mut AllocLedger) -> Result<*mut u8, 
 
 /// Initialize the global Qwen4 DFlash2 drafter if `--dflash` / `--dflash-gguf` or `TALUS_Q4_DFLASH` is set.
 pub(crate) unsafe fn maybe_init(lib_handle: *mut c_void, p4: P4Ffi) {
+    let ops = DfP3Ops {
+        g_mmvq: p4.g_mmvq,
+        g_quantize_q8_1: p4.g_quantize_q8_1,
+    };
+    maybe_init_with_ops(lib_handle, ops);
+}
+
+/// Initialize the global Qwen4 DFlash2 drafter directly from Rust `Fnp3Fns` stateless launchers
+/// (`RTLD_DEFAULT`) and Rust-owned head/embed pointers, requiring zero C++ `P4Ffi` or `strata_engine`.
+pub unsafe fn maybe_init_standalone(ops: DfP3Ops, model: Option<DfStandaloneModel>) {
+    if let Some(m) = model {
+        let _ = STANDALONE_MODEL.set(m);
+    }
+    maybe_init_with_ops(ptr::null_mut(), ops);
+}
+
+unsafe fn maybe_init_with_ops(lib_handle: *mut c_void, p4: DfP3Ops) {
     let Some(path) = dflash_configured_path() else {
         return;
     };
@@ -1328,7 +1469,7 @@ pub(crate) unsafe fn maybe_init(lib_handle: *mut c_void, p4: P4Ffi) {
     });
 }
 
-unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: P4Ffi) -> Result<Q4DFlash, String> {
+unsafe fn init_inner(path: &str, lib_handle: *mut c_void, p4: DfP3Ops) -> Result<Q4DFlash, String> {
     let df_ffi = DfFfi::load(lib_handle)?;
     let f = GgufFile::open(path).map_err(|e| format!("open {path}: {e}"))?;
     if f.arch() != Some("dflash") {

@@ -20,10 +20,6 @@ double ms_since(const std::chrono::steady_clock::time_point& t0) {
 }
 }  // namespace
 
-namespace strata_vit {
-VitNpuOps g_vit_npu_ops{};
-}  // namespace strata_vit
-
 struct tk_vision {
     strata_vit::Gguf gg;
     strata_vit::VitGeometry geo;

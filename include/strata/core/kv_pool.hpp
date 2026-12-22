@@ -1,37 +1,24 @@
 // include/strata/core/kv_pool.hpp - one shared KV pool for every session (--kv-pool-tokens).
 //
-// Two backends share the same chunk-table bookkeeping (`KvChunkMap`):
+// Since CPP_REMOVAL_PLAN Cut 2B the pool's policy lives in Rust (`talus_mem::kv_vmm::KvVmmPool`, reached through
+// the `tk_kv_vmm_hooks` table in kv_pool_hooks.h): the chunk tables, the HIP VMM map/unmap under `--kv-grow`, the
+// retain-chunk hysteresis and the page-table uploads all run there. What stays here is plumbing only - passing
+// session/device pointers across the ABI and writing the pool's device pointers into each `QsaState` for the
+// launch wrappers (step 3's "minimal C struct of device pointers"; no policy, no mutexes, no free stacks).
 //
-//   1. Host-RAM streaming (`vram == false`, with `--kv-resident`): every QSA layer keeps the authoritative K/V of
-//      its cells in pinned host memory (`KvHostPools`), and each session keeps a small resident VRAM cache resolved
-//      by `kv_stream_resolve`.
-//
-//   2. Pure-VRAM (`vram == true`, without `--kv-resident`): every QSA layer keeps a single shared pool in GPU VRAM,
-//      and each session's `QsaState` points its K/V pool pointers at that shared pool and maps logical pages to
-//      physical pool pages directly through `QsaState::page_table` - zero host copies, zero streaming resolve.
-//      When `grow == true` (`--kv-grow`), the pool reserves virtual addresses via `VmmRange` and maps physical VRAM
-//      chunks on demand as lanes reserve capacity (initially only the trash chunk is mapped), unmapping freed chunks
-//      when lanes shrink or release.
-//
-// A chunk is 1024 blocks (4096 cells). Chunk c of the pool is the same block range in every QSA layer's arrays,
-// so one chunk table per lane (`KvChunkMap`) serves all its layers. Entries the session has not reserved point at
-// a spare TRASH chunk: a write past the reservation lands there instead of in another session's cells, and nothing
-// reads it back.
-//
-// A layer split (one session per stage, each on its own GPU, each with its own QSA layers) shares the same chunk
-// numbers: a LANE is the main session or one batch slot across every stage. Reserving, shrinking and swapping act
-// on the lane, named by any of its sessions.
+// A chunk is 1024 blocks (4096 cells) - the same block range in every QSA layer's arrays, so one chunk table per
+// lane serves all its layers. Entries a session has not reserved point at a spare TRASH chunk: a write past the
+// reservation lands there instead of in another session's cells, and nothing reads it back. A LANE is the main
+// session or one batch slot across every stage of a layer split; reserving, shrinking and swapping act on the
+// lane, named by any of its sessions. When no Rust host registered hooks (the deprecated `TALUS_FN_RUST=0`
+// path), the pool stays inactive and callers keep their per-session K/V.
 #pragma once
 
-#include "strata/core/kv_chunks.hpp"
+#include "strata/core/kv_pool_hooks.h"
+#include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
-#include "strata/core/vmm.hpp"
-
-#include <cuda_runtime.h>
 
 #include <cstdint>
-#include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -53,123 +40,183 @@ public:
     KvPool(const KvPool&) = delete;
     KvPool& operator=(const KvPool&) = delete;
 
-    /// Allocates or reserves the pool for the QSA layers of the stages' reference sessions: `tokens` cells per layer,
-    /// rounded up to whole chunks, plus the trash chunk.
-    ///   vram == false: pinned host memory for `--kv-resident` streaming (`qsa_set_kv_shared_host`).
-    ///   vram == true:  pure GPU/VRAM pool without streaming (`qsa_set_kv_shared_vram`); `grow == true` backs chunks
-    ///                  lazily with `VmmRange` as lanes reserve them instead of allocating all VRAM up front.
+    /// Allocates or reserves the pool for the QSA layers of the stages' reference sessions: `tokens` cells per
+    /// layer, rounded up to whole chunks, plus the trash chunk. Pure-VRAM only since Cut 2B (`vram == false`,
+    /// the `--kv-resident` streaming pool, went with the C++ KvPool); `grow == true` backs chunks lazily with
+    /// HIP VMM as lanes reserve them instead of allocating all VRAM up front.
     bool init(const ModelGeometry& g, const std::vector<StageRef>& stages, int64_t tokens, std::string& error,
-              bool vram = false, bool grow = false);
-    void reset();
+              bool vram = false, bool grow = false) {
+        const tk_kv_vmm_hooks_t* hk = tk_kv_vmm_hooks_get();
+        if (hk == nullptr) {
+            error = "kv pool: no Rust host registered the pool hooks";
+            return false;
+        }
+        reset();
+        h_ = hk->create();
+        const strata::kernels::QsaShapes s = qsa_shapes(g);
+        std::vector<tk_kv_vmm_stage_init_t> si(stages.size());
+        std::vector<std::vector<int32_t>> formats(stages.size());
+        for (size_t i = 0; i < stages.size(); ++i) {
+            const SessionState& ref = *stages[i].ss;
+            formats[i].resize((size_t) ref.qsa_alloc);
+            for (int64_t j = 0; j < ref.qsa_alloc; ++j) {
+                const QsaState& st = ref.qsa_states[(size_t) ref.qsa_ord0 + (size_t) j];
+                formats[i][(size_t) j] = st.kv_mode != 0 ? -1
+                                         : st.kv_hybrid  ? 3
+                                         : st.kv_q4     ? 2
+                                         : st.kv_int8   ? 1
+                                                        : 0;
+            }
+            si[i] = tk_kv_vmm_stage_init_t{stages[i].device, ref.qsa_ord0, ref.qsa_alloc, formats[i].data()};
+        }
+        char err[256] = {};
+        if (!hk->init(h_, s.n_head_kv, s.page_size, s.head_dim, tokens, vram ? 1 : 0, grow ? 1 : 0, si.data(),
+                      (int64_t) stages.size(), err, sizeof err)) {
+            error = err;
+            reset();
+            return false;
+        }
+        return true;
+    }
 
-    bool active() const { return map_.active(); }
-    bool vram() const { return vram_; }
-    bool grow() const { return grow_; }
+    void reset() {
+        const tk_kv_vmm_hooks_t* hk = tk_kv_vmm_hooks_get();
+        if (h_ != nullptr && hk != nullptr) hk->destroy(h_);
+        h_ = nullptr;
+    }
 
-    /// Opens a lane with `ss` as its stage-0 session: binds the session's QSA states to the pool's arrays and the
-    /// lane's mapping (all pointed at the trash chunk initially). Must run before any graph that reads the states is
-    /// captured.
-    bool attach(SessionState& ss, std::string& error);
+    bool active() const { return hooks() != nullptr && h_ != nullptr && hooks()->active(h_) != 0; }
+    /// Pure-VRAM pool: true whenever the Rust pool is up (the streaming backend is gone).
+    bool vram() const { return active(); }
+    bool grow() const { return hooks() != nullptr && h_ != nullptr && hooks()->grow(h_) != 0; }
+
+    /// Opens a lane with `ss` as its stage-0 session: binds the session's QSA states to the pool's arrays and
+    /// the lane's mapping (all pointed at the trash chunk initially). Must run before any graph that reads the
+    /// states is captured.
+    bool attach(SessionState& ss, std::string& error) {
+        const tk_kv_vmm_hooks_t* hk = hooks();
+        if (hk == nullptr || !active()) {
+            error = "kv pool: not initialized, or the session is attached already";
+            return false;
+        }
+        std::vector<tk_kv_vmm_bind_in_t> in((size_t) ss.qsa_alloc);
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+            const QsaState& st = ss.qsa_states[(size_t) ss.qsa_ord0 + (size_t) j];
+            in[(size_t) j] = tk_kv_vmm_bind_in_t{st.kv_mode, st.page_table, st.n_pages};
+        }
+        std::vector<tk_kv_vmm_bind_out_t> out((size_t) ss.qsa_alloc);
+        char err[256] = {};
+        if (!hk->attach(h_, &ss, ss.qsa_ord0, ss.max_cells, in.data(), ss.qsa_alloc, out.data(), err,
+                        sizeof err)) {
+            error = err;
+            return false;
+        }
+        wire(ss, out);
+        return true;
+    }
+
     /// The same for the lane's session on stage `stage` (after its stage-0 session `lane` was attached).
-    bool attach_stage(const SessionState& lane, SessionState& ss, size_t stage, std::string& error);
+    bool attach_stage(const SessionState& lane, SessionState& ss, size_t stage, std::string& error) {
+        const tk_kv_vmm_hooks_t* hk = hooks();
+        if (hk == nullptr || !active()) {
+            error = "kv pool: no such lane, or the session is attached already";
+            return false;
+        }
+        std::vector<tk_kv_vmm_bind_in_t> in((size_t) ss.qsa_alloc);
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+            const QsaState& st = ss.qsa_states[(size_t) ss.qsa_ord0 + (size_t) j];
+            in[(size_t) j] = tk_kv_vmm_bind_in_t{st.kv_mode, st.page_table, st.n_pages};
+        }
+        std::vector<tk_kv_vmm_bind_out_t> out((size_t) ss.qsa_alloc);
+        char err[256] = {};
+        if (!hk->attach_stage(h_, &lane, &ss, ss.qsa_ord0, (int64_t) stage, in.data(), ss.qsa_alloc, out.data(),
+                              err, sizeof err)) {
+            error = err;
+            return false;
+        }
+        wire(ss, out);
+        return true;
+    }
 
     /// Closes the lane `ss` belongs to, giving its chunks back: before its sessions are destroyed.
-    void detach(const SessionState& ss);
+    void detach(const SessionState& ss) {
+        if (active()) hooks()->detach(h_, &ss);
+    }
 
     /// Backs cells [0, cells) of the lane with pool chunks. False, with nothing changed, when free chunks (or
     /// physical VRAM under `--kv-grow`) do not cover it.
-    bool reserve(const SessionState& ss, int64_t cells);
+    bool reserve(const SessionState& ss, int64_t cells) {
+        return active() && hooks()->reserve(h_, &ss, cells) != 0;
+    }
     /// Every chunk of the lane back to the pool.
     void release(const SessionState& ss) { shrink(ss, 0); }
     /// The lane's chunks past the one holding cell `cells - 1` back to the pool.
-    void shrink(const SessionState& ss, int64_t cells);
+    void shrink(const SessionState& ss, int64_t cells) {
+        if (active()) hooks()->shrink(h_, &ss, cells);
+    }
     /// Under `--kv-grow`, unmaps any free chunks retained for warm reuse back to the OS.
-    void flush_retained();
-    /// Exchanges the chunks of two lanes (the same context length): a conversation's K/V changes session without a
-    /// byte copied. In streaming mode (`kv_mode == 1`), callers reset both VRAM residency maps (`kv_stream_reset`).
-    bool swap(const SessionState& a, const SessionState& b);
+    void flush_retained() {
+        if (active()) hooks()->flush_retained(h_);
+    }
+    /// Exchanges the chunks of two lanes (the same context length): a conversation's K/V changes session without
+    /// a byte copied. In streaming mode (`kv_mode == 1`), callers reset both VRAM residency maps.
+    bool swap(const SessionState& a, const SessionState& b) {
+        return active() && hooks()->swap(h_, &a, &b) != 0;
+    }
     /// Detaches all held chunks from `ss` without freeing or unmapping them (e.g. for async background parking).
     /// Caller must later pass the returned chunks to `return_chunks`.
-    std::vector<int32_t> steal_chunks(const SessionState& ss);
-    /// Returns chunks previously detached via `steal_chunks` back to the pool (applying retain/unmap hysteresis).
-    void return_chunks(const std::vector<int32_t>& chunks);
-
-    int64_t reserved_cells(const SessionState& ss) const;
-    int64_t free_cells() const;
-    int64_t total_cells() const { return map_.n_chunks() * chunk_cells(); }
-    int64_t chunk_cells() const { return page_size_ << kChunkShift; }
-    uint64_t pinned_bytes() const { return pinned_bytes_; }
-    uint64_t vram_bytes() const;
-    uint64_t virtual_bytes() const { return virtual_bytes_; }
-    uint64_t unmapped_bytes() const {
-        const uint64_t mapped = vram_bytes();
-        return virtual_bytes_ > mapped ? virtual_bytes_ - mapped : 0;
+    std::vector<int32_t> steal_chunks(const SessionState& ss) {
+        if (!active()) return {};
+        const int64_t cc = hooks()->chunk_cells(h_);
+        const int64_t cap = cc > 0 ? hooks()->total_cells(h_) / cc + 1 : 0;
+        std::vector<int32_t> buf((size_t) cap);
+        const int64_t n = hooks()->steal(h_, &ss, buf.data(), cap);
+        buf.resize((size_t) (n > 0 ? n : 0));
+        return buf;
     }
+    /// Returns chunks previously detached via `steal_chunks` back to the pool (applying retain/unmap hysteresis).
+    void return_chunks(const std::vector<int32_t>& chunks) {
+        if (active() && !chunks.empty()) hooks()->return_chunks(h_, chunks.data(), (int64_t) chunks.size());
+    }
+
+    int64_t reserved_cells(const SessionState& ss) const {
+        return active() ? hooks()->reserved_cells(h_, &ss) : 0;
+    }
+    int64_t free_cells() const { return active() ? hooks()->free_cells(h_) : 0; }
+    int64_t total_cells() const { return active() ? hooks()->total_cells(h_) : 0; }
+    int64_t chunk_cells() const { return active() ? hooks()->chunk_cells(h_) : 0; }
+    uint64_t pinned_bytes() const { return 0; }   ///< the streaming backend is gone; everything is in VRAM
+    uint64_t vram_bytes() const { return active() ? hooks()->vram_bytes(h_) : 0; }
+    uint64_t virtual_bytes() const { return active() ? hooks()->virtual_bytes(h_) : 0; }
+    uint64_t unmapped_bytes() const { return active() ? hooks()->unmapped_bytes(h_) : 0; }
     /// Counts the changes to the chunk tables (the server reports the pool when it changes).
-    uint64_t version() const;
+    uint64_t version() const { return active() ? hooks()->version(h_) : 0; }
 
 private:
-    /// One session of a lane: its copy of the lane's table, on its GPU.
-    struct Part {
-        const SessionState* ss = nullptr;
-        int device = -1;
-        size_t stage = 0;
-        int32_t* dev = nullptr;                 ///< host-pool mode: chunk table in device memory
-        int64_t n_pages = 0;                    ///< vram-pool mode: pages per QSA page_table
-        std::vector<int32_t*> page_tables;      ///< vram-pool mode: each QSA layer's page_table
-    };
-    struct Lane {
-        KvChunkMap::Lane id = 0;
-        std::vector<Part> parts;                ///< by stage
-    };
-    struct VramLayer {
-        uint16_t* k_pool = nullptr;
-        uint16_t* v_pool = nullptr;
-        int8_t* k_q = nullptr;
-        int8_t* v_q = nullptr;
-        uint16_t* k_scale = nullptr;
-        uint16_t* v_scale = nullptr;
-        uint8_t* k_q4 = nullptr;
-        uint8_t* v_q4 = nullptr;
-        void* arena = nullptr;                  ///< eager cudaMalloc (!grow)
-        uint64_t total_bytes = 0;
-        std::unique_ptr<VmmRange> vmm;          ///< elastic VMM range (grow)
-        std::vector<uint64_t> off;              ///< per-array byte offset in `vmm` (VMM-granularity aligned)
-        std::vector<uint64_t> per_chunk;        ///< bytes per KV chunk (1024 pages) of each array
-        std::vector<int32_t> vmm_refs;          ///< per VMM chunk: number of mapped KV chunks overlapping it
-        bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
-    };
-    struct StageLayers {
-        int64_t qsa_ord0 = 0;
-        int device = -1;
-        cudaStream_t copy_stream = nullptr;
-        std::vector<strata::kernels::KvHostPools> layers;   ///< host-pool mode, by QSA ordinal - qsa_ord0
-        std::vector<VramLayer> vram_layers;                 ///< vram-pool mode, by QSA ordinal - qsa_ord0
-    };
+    const tk_kv_vmm_hooks_t* hooks() const { return tk_kv_vmm_hooks_get(); }
 
-    Lane* find(const SessionState& ss);
-    const Lane* find(const SessionState& ss) const;
-    bool upload(const Lane& lane);
-    bool bind(Lane& lane, SessionState& ss, size_t stage, std::string& error);
-    void uploaded_or_die(const Lane& lane);
-    void shrink_locked(Lane& lane, int64_t cells);
-    void flush_retained_locked();
-    bool map_chunk(int64_t c);
-    void unmap_chunk(int64_t c);
+    /// The only policy-free work left in C++: the pool's pointers into each QSA state (step 3's device-pointer
+    /// struct for the launch wrappers).
+    static void wire(SessionState& ss, const std::vector<tk_kv_vmm_bind_out_t>& out) {
+        for (int64_t j = 0; j < ss.qsa_alloc && (size_t) j < out.size(); ++j) {
+            QsaState& st = ss.qsa_states[(size_t) ss.qsa_ord0 + (size_t) j];
+            const tk_kv_vmm_bind_out_t& o = out[(size_t) j];
+            st.k_pool = (uint16_t*) o.k_pool;
+            st.v_pool = (uint16_t*) o.v_pool;
+            st.k_q = (int8_t*) o.k_q;
+            st.v_q = (int8_t*) o.v_q;
+            st.k_scale = (uint16_t*) o.k_scale;
+            st.v_scale = (uint16_t*) o.v_scale;
+            st.k_q4 = (uint8_t*) o.k_q4;
+            st.v_q4 = (uint8_t*) o.v_q4;
+            st.host = strata::kernels::KvHostPools{};
+            st.host.chunk_host = o.chunk_host;
+            st.host.chunk_shift = o.chunk_shift;
+            st.kv_shared_vram = o.kv_shared_vram != 0;
+        }
+    }
 
-    mutable std::mutex mu_;
-    KvChunkMap map_;
-    bool vram_ = false;
-    bool grow_ = false;
-    int64_t page_size_ = 0;
-    int64_t n_chunks_ = 0;
-    int64_t retain_chunks_ = 0;
-    uint64_t pinned_bytes_ = 0;
-    uint64_t virtual_bytes_ = 0;
-    std::vector<uint8_t> chunk_mapped_;
-    std::vector<int32_t> retained_free_;
-    std::vector<StageLayers> stages_;
-    std::vector<std::unique_ptr<Lane>> lanes_;
+    void* h_ = nullptr;   ///< the Rust `KvVmmPool` handle (owned through the hook table)
 };
 
 }  // namespace strata::core

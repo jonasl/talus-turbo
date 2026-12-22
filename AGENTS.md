@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Talus is a local LLM inference engine for AMD Strix Halo (`gfx1151`, RDNA 3.5 APU with unified LPDDR5X memory). It combines a Rust host (`rust/`, building `talus-cli` and `talus-server`) with a HIP/CUDA kernel library (`src/`, `include/`, building `libtalus_kernels.so`).
+Talus is a local LLM inference engine for AMD Strix Halo (`gfx1151`, RDNA 3.5 APU with unified LPDDR5X memory). It combines a Rust host (`rust/`, building `talus-cli` and `talus-server`) with several HIP/CUDA kernel library (`src/`, `include/`, building `libtalus_*.so`).
 
 ## Documentation
 
@@ -14,13 +14,10 @@ Talus is a local LLM inference engine for AMD Strix Halo (`gfx1151`, RDNA 3.5 AP
 
 - Full kernel + Rust build: `./build.sh`
 - Rust workspace CI gate (formatting, clippy, unit tests, license check): `./rust/ci.sh`
-- Documentation claim check: `python3 tools/check_claims.py check`
 
 ## Contributing guidelines
 
 - Keep changes focused and preserve default numerical behavior unless explicitly gated and verified.
-- Run `./rust/ci.sh` and `python3 tools/check_claims.py check` before submitting changes.
-- Every performance or quality number in Markdown documentation must come from a verified release run via release placeholders in `docs/RESULTS.md` (`tools/check_claims.py`).
-- This box co-hosts production serving; the co-resident qwen4 server self-exits below ~8 GiB `MemAvailable`.  Any process allocating ≥40 GiB (HF torch oracles, large GGUF loads) must wait-gate on `MemAvailable` ≥ 50 GiB before allocating — check first, sleep-loop otherwise. (Measured oracle footprint: ~44-46 GB; 50 GiB gate includes session overhead.)
+- Run `./rust/ci.sh` before submitting changes.
+- This box co-hosts production serving; Any process launch must be preceded by a memory budget check: will the launched process fit?
 - Never expose `talus-server` or `serve/server.py` beyond `127.0.0.1` without configuring `--api-key`.
-

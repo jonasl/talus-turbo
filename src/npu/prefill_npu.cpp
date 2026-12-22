@@ -2522,3 +2522,7 @@ const SmallNpuRegistrar g_small_npu_registrar;
 }  // namespace
 
 }  // namespace talus::npu
+
+namespace strata::core {
+SmallNpuOps g_small_npu_ops{};
+}  // namespace strata::core

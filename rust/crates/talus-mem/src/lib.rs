@@ -7,6 +7,7 @@ pub mod budget;
 pub mod error;
 pub mod kfd;
 pub mod kv_pool;
+pub mod kv_vmm;
 pub mod placement;
 pub mod pressure;
 pub mod probe;
@@ -21,9 +22,9 @@ pub use budget::{
 };
 pub use error::{MemError, Result};
 pub use kv_pool::{
-    check_shared_kv_pool_fit, kv_pool_cap_warning, kv_pool_pressure_victims, per_session_kv_cap,
-    shared_session_kv_caps, KvChunkMap, LaneId, PoolFigures, SessionPoolController,
-    SessionPoolSlot, MIN_SESSION_KV_FLOOR,
+    check_shared_kv_pool_fit, kv_pool_cap_warning, kv_pool_eviction_plan,
+    kv_pool_pressure_victims, per_session_kv_cap, shared_session_kv_caps, KvChunkMap, KvHostPools,
+    KvPoolLane, LaneId, PoolFigures, SessionPoolController, SessionPoolSlot, MIN_SESSION_KV_FLOOR,
 };
 pub use placement::{
     DeviceId, MemoryModel, Placement, PlacementKind, StrixUnifiedMemory, TensorClass,

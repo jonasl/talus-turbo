@@ -1,6 +1,6 @@
 //! Pure-Rust KV pool chunk bookkeeping (`KvChunkMap`) and unified session-pool lifecycle controller.
 //!
-//! `KvChunkMap` is an exact Rust port of `src/core/kv_chunks.cpp` (lowest-chunk-first free stack,
+//! `KvChunkMap` is an exact Rust port of the former C++ chunk map (lowest-chunk-first free stack,
 //! trash-chunk sentinel, atomic `reserve`, `shrink`, `swap`, `steal`, `give_back`, and monotonic
 //! `version`) with zero GPU calls.
 //!
@@ -13,7 +13,7 @@ use std::time::Instant;
 use talus_core_api::CoreError;
 
 // ============================================================================
-// KvChunkMap (port of src/core/kv_chunks.cpp)
+// KvChunkMap (Rust port of the former C++ implementation)
 // ============================================================================
 
 /// Logical lane identifier within a [`KvChunkMap`].
@@ -122,7 +122,7 @@ impl KvChunkMap {
     /// Returns `lane`'s tail chunks `[keep..held)` back to the pool.
     ///
     /// Tail order is reversed on push so the lowest freed chunk is handed out next (matching
-    /// `src/core/kv_chunks.cpp`). Returns `true` if the lane table changed.
+    /// The former C++ implementation). Returns `true` if the lane table changed.
     pub fn shrink(&mut self, lane: LaneId, keep: usize) -> bool {
         let trash = self.trash();
         let l = &mut self.lanes[lane];
@@ -258,6 +258,146 @@ impl KvChunkMap {
     pub fn version(&self) -> u64 {
         self.version
     }
+}
+
+// ============================================================================
+// Host-side KV chunk mapping and eviction policy
+// ============================================================================
+
+/// Host view of a session's logical-to-physical KV chunk table.
+///
+/// This is the host half of `KvHostPools` in `include/strata/kernels/kv_stream.hpp`.
+/// The table is borrowed so the mapping can be used without copying or owning GPU
+/// memory. `chunk_shift` is the log2 of the number of logical blocks in a chunk.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvHostPools<'a> {
+    pub chunk_host: Option<&'a [i32]>,
+    pub chunk_shift: u32,
+}
+
+impl<'a> KvHostPools<'a> {
+    pub fn new(chunk_host: Option<&'a [i32]>, chunk_shift: u32) -> Self {
+        Self {
+            chunk_host,
+            chunk_shift,
+        }
+    }
+
+    fn chunk_blocks(&self) -> i64 {
+        // Valid engine configurations use small shifts. Keep malformed values
+        // from causing a Rust shift overflow while preserving the C++ formula.
+        (1u64.checked_shl(self.chunk_shift).unwrap_or(u64::MAX)).min(i64::MAX as u64) as i64
+    }
+
+    /// Maps logical block `b` to the physical block in the shared host arrays.
+    pub fn block_host(&self, b: i64) -> i64 {
+        let Some(table) = self.chunk_host else {
+            return b;
+        };
+        let blocks = self.chunk_blocks();
+        let physical = table[(b >> self.chunk_shift) as usize] as i64;
+        (physical * blocks) | (b & (blocks - 1))
+    }
+
+    /// Number of consecutive logical blocks that remain in the same chunk.
+    pub fn contiguous(&self, b: i64, n: i64) -> i64 {
+        if self.chunk_host.is_none() {
+            return n;
+        }
+        let blocks = self.chunk_blocks();
+        let left = blocks - (b & (blocks - 1));
+        left.min(n)
+    }
+
+    /// Walks byte range `[at, at + n)` in chunk-bounded pieces.
+    ///
+    /// The callback receives `(physical_offset, bytes_already_walked, piece_len)`.
+    /// It returns `false` to stop the walk, matching `KvHostPools::for_each_piece`.
+    pub fn for_each_piece<F>(&self, block_bytes: usize, at: usize, n: usize, mut f: F) -> bool
+    where
+        F: FnMut(usize, usize, usize) -> bool,
+    {
+        if self.chunk_host.is_none() || block_bytes == 0 {
+            return n == 0 || f(at, 0, n);
+        }
+        let mut done = 0usize;
+        while done < n {
+            let pos = at + done;
+            let in_block = pos % block_bytes;
+            let b = (pos / block_bytes) as i64;
+            let Some(room) = (self.contiguous(b, 1i64 << 40) as usize)
+                .checked_mul(block_bytes)
+                .and_then(|room| room.checked_sub(in_block))
+            else {
+                return false;
+            };
+            let len = room.min(n - done);
+            if len == 0 {
+                return false;
+            }
+            let Some(offset) = (self.block_host(b) as usize)
+                .checked_mul(block_bytes)
+                .and_then(|offset| offset.checked_add(in_block))
+            else {
+                return false;
+            };
+            if !f(offset, done, len) {
+                return false;
+            }
+            done += len;
+        }
+        true
+    }
+}
+
+/// One batch slot's contribution to the shared KV pool eviction decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvPoolLane {
+    pub can_give: bool,
+    pub rank: i32,
+    pub used: i64,
+    pub held_cells: i64,
+}
+
+/// Selects victims in rank/age/slot order, or returns `false` without changing
+/// `victims` when the available slots cannot cover `want_cells`.
+pub fn kv_pool_eviction_plan(
+    free_cells: i64,
+    own_cells: i64,
+    want_cells: i64,
+    lanes: &[KvPoolLane],
+    victims: &mut Vec<usize>,
+) -> bool {
+    victims.clear();
+    let mut have = free_cells.saturating_add(own_cells);
+    if have >= want_cells {
+        return true;
+    }
+    let mut order = Vec::new();
+    let mut could = have;
+    for (slot, lane) in lanes.iter().enumerate() {
+        if lane.can_give {
+            order.push(slot);
+            could = could.saturating_add(lane.held_cells);
+        }
+    }
+    if could < want_cells {
+        return false;
+    }
+    // `sort_by` is stable, so equal rank and age retain the lower slot first.
+    order.sort_by(|a, b| {
+        let x = &lanes[*a];
+        let y = &lanes[*b];
+        x.rank.cmp(&y.rank).then_with(|| x.used.cmp(&y.used))
+    });
+    for slot in order {
+        if have >= want_cells {
+            break;
+        }
+        victims.push(slot);
+        have = have.saturating_add(lanes[slot].held_cells);
+    }
+    true
 }
 
 // ============================================================================
@@ -570,6 +710,7 @@ impl SessionPoolController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::time::Duration;
 
     #[test]
@@ -640,6 +781,293 @@ mod tests {
         assert_eq!(flushed.len(), 2);
         assert_eq!(m.retained_chunks(), 0);
         assert_eq!(m.free_chunks(), 4);
+    }
+
+    fn assert_chunk_map_invariants(m: &KvChunkMap, lanes: &[LaneId]) {
+        let mut seen = BTreeSet::new();
+        let mut held = 0usize;
+        for &lane in lanes {
+            held += m.held(lane);
+            for i in 0..m.logical(lane) {
+                let chunk = m.table(lane)[i];
+                if i < m.held(lane) {
+                    assert!(chunk >= 0 && (chunk as usize) < m.n_chunks());
+                    assert!(seen.insert(chunk), "chunk {chunk} is held twice");
+                } else {
+                    assert_eq!(chunk, m.trash());
+                }
+            }
+        }
+        assert_eq!(held + m.free_chunks(), m.n_chunks());
+        assert_eq!(seen.len(), held);
+    }
+
+    #[test]
+    fn kv_chunk_map_full_cpp_contract() {
+        let mut m = KvChunkMap::new();
+        assert!(!m.active());
+        m.init(8);
+        assert!(m.active());
+        assert_eq!(m.free_chunks(), 8);
+        assert_eq!(m.trash(), 8);
+        let a = m.add_lane(4);
+        let b = m.add_lane(4);
+        let c = m.add_lane(6);
+        assert_eq!(m.table(a), &[8, 8, 8, 8]);
+        assert_eq!(m.held(a), 0);
+
+        assert_eq!(m.reserve(a, 3), Ok(true));
+        assert_eq!(m.table(a), &[0, 1, 2, 8]);
+        assert_eq!(m.held(a), 3);
+        assert_eq!(m.free_chunks(), 5);
+        let version = m.version();
+        assert_eq!(m.reserve(a, 2), Ok(false));
+        assert_eq!(m.version(), version);
+        assert_eq!(m.reserve(a, 3), Ok(false));
+
+        assert_eq!(m.reserve(b, 2), Ok(true));
+        assert_eq!(m.table(b), &[3, 4, 8, 8]);
+        let before_c = m.table(c).to_vec();
+        let free_before = m.free_chunks();
+        let version_before = m.version();
+        assert_eq!(m.reserve(c, 6), Err(()));
+        assert_eq!(m.table(c), before_c);
+        assert_eq!(m.held(c), 0);
+        assert_eq!(m.free_chunks(), free_before);
+        assert_eq!(m.version(), version_before);
+        assert_eq!(m.reserve(c, 3), Ok(true));
+        assert_eq!(m.free_chunks(), 0);
+        assert_eq!(m.reserve(b, 3), Err(()));
+
+        let mut n = KvChunkMap::new();
+        n.init(10);
+        let d = n.add_lane(3);
+        assert_eq!(n.reserve(d, 99), Ok(true));
+        assert_eq!(n.held(d), 3);
+        assert_eq!(n.free_chunks(), 7);
+
+        assert!(m.shrink(a, 1));
+        assert_eq!(m.table(a), &[0, 8, 8, 8]);
+        assert_eq!(m.held(a), 1);
+        assert_eq!(m.free_chunks(), 2);
+        assert!(!m.shrink(a, 1));
+        assert!(!m.shrink(a, 5));
+        assert_eq!(m.reserve(b, 4), Ok(true));
+        assert_eq!(m.table(b), &[3, 4, 1, 2]);
+        assert!(m.shrink(b, 0));
+        assert_eq!(m.held(b), 0);
+        assert_eq!(m.table(b), &[8, 8, 8, 8]);
+        assert_eq!(m.free_chunks(), 4);
+        assert_eq!(m.reserve(a, 2), Ok(true));
+        assert_eq!(m.held(a), 2);
+        assert_eq!(m.free_chunks(), 3);
+        assert_eq!(m.table(a)[0], 0);
+        assert!((1..=4).contains(&m.table(a)[1]));
+
+        let a_ptr = m.table(a).as_ptr();
+        let c_ptr = m.table(c).as_ptr();
+        assert!(!m.swap(a, a));
+        assert!(!m.swap(a, c));
+        let e = m.add_lane(4);
+        assert_eq!(m.reserve(e, 1), Ok(true));
+        let ta = m.table(a).to_vec();
+        let te = m.table(e).to_vec();
+        let ha = m.held(a);
+        let he = m.held(e);
+        assert!(m.swap(a, e));
+        assert_eq!(m.table(a), te);
+        assert_eq!(m.table(e), ta);
+        assert_eq!(m.held(a), he);
+        assert_eq!(m.held(e), ha);
+        assert_eq!(m.table(a).as_ptr(), a_ptr);
+        assert_eq!(m.table(c).as_ptr(), c_ptr);
+        assert_chunk_map_invariants(&m, &[a, b, c, e]);
+    }
+
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0
+        }
+    }
+
+    #[test]
+    fn kv_chunk_map_random_walk_invariants() {
+        for round in 0..20u64 {
+            let mut rng = TestRng(1011 + round);
+            let mut m = KvChunkMap::new();
+            m.init((1 + rng.next() % 40) as usize);
+            let n_lanes = 2 + (rng.next() % 5) as usize;
+            let lanes: Vec<LaneId> = (0..n_lanes).map(|_| m.add_lane(8)).collect();
+            for _ in 0..400 {
+                let lane = lanes[(rng.next() as usize) % lanes.len()];
+                match rng.next() % 4 {
+                    0 => {
+                        let free_before = m.free_chunks();
+                        let held_before = m.held(lane);
+                        let need = (rng.next() % 10) as usize;
+                        let want = need.max(held_before).min(8);
+                        let result = m.reserve(lane, need);
+                        assert_eq!(result.is_ok(), want - held_before <= free_before);
+                        if result.is_err() {
+                            assert_eq!(m.held(lane), held_before);
+                            assert_eq!(m.free_chunks(), free_before);
+                        }
+                    }
+                    1 => {
+                        m.shrink(lane, (rng.next() % 9) as usize);
+                    }
+                    2 => {
+                        let other = lanes[(rng.next() as usize) % lanes.len()];
+                        m.swap(lane, other);
+                    }
+                    _ => {
+                        m.shrink(lane, 0);
+                    }
+                }
+                assert_chunk_map_invariants(&m, &lanes);
+            }
+        }
+    }
+
+    #[test]
+    fn kv_host_pool_mapping_matches_cpp() {
+        let table = [5, 2, 7];
+        let h = KvHostPools::new(Some(&table), 2);
+        assert_eq!(h.block_host(0), 20);
+        assert_eq!(h.block_host(3), 23);
+        assert_eq!(h.block_host(4), 8);
+        assert_eq!(h.block_host(6), 10);
+        assert_eq!(h.block_host(11), 31);
+        assert_eq!(h.contiguous(0, 100), 4);
+        assert_eq!(h.contiguous(1, 100), 3);
+        assert_eq!(h.contiguous(3, 100), 1);
+        assert_eq!(h.contiguous(4, 2), 2);
+        assert_eq!(h.contiguous(5, 100), 3);
+        let identity = KvHostPools::default();
+        assert_eq!(identity.block_host(77), 77);
+        assert_eq!(identity.contiguous(3, 9), 9);
+
+        for block_bytes in [1usize, 7, 256, 1056] {
+            let total = 12 * block_bytes;
+            let mut at = 0usize;
+            while at < total {
+                for n in [0, 1, block_bytes, 3 * block_bytes + 1, total - at] {
+                    if at + n > total {
+                        continue;
+                    }
+                    let mut hit = vec![0usize; n];
+                    let mut next_done = 0usize;
+                    let ok = h.for_each_piece(block_bytes, at, n, |off, done, len| {
+                        assert_eq!(done, next_done);
+                        assert!(len > 0);
+                        next_done = done + len;
+                        let first = (at + done) / block_bytes;
+                        let last = (at + done + len - 1) / block_bytes;
+                        assert_eq!(first >> 2, last >> 2);
+                        for i in 0..len {
+                            let p = at + done + i;
+                            let block = p / block_bytes;
+                            let in_block = p % block_bytes;
+                            let physical = ((table[block >> 2] as usize) << 2) | (block & 3);
+                            assert_eq!(off + i, physical * block_bytes + in_block);
+                            hit[done + i] += 1;
+                        }
+                        true
+                    });
+                    assert!(ok);
+                    assert_eq!(next_done, n);
+                    assert!(hit.iter().all(|&count| count == 1));
+
+                    let mut calls = 0;
+                    let ok = h.for_each_piece(block_bytes, at, n, |_, _, _| {
+                        calls += 1;
+                        false
+                    });
+                    assert_eq!(ok, n == 0);
+                    if n > 0 {
+                        assert_eq!(calls, 1);
+                    }
+                }
+                at += 1 + total / 13;
+            }
+        }
+
+        let mut pieces = 0;
+        assert!(identity.for_each_piece(16, 40, 200, |off, done, len| {
+            pieces += 1;
+            off == 40 && done == 0 && len == 200
+        }));
+        assert_eq!(pieces, 1);
+    }
+
+    #[test]
+    fn kv_pool_eviction_plan_matches_cpp() {
+        let mut victims = Vec::new();
+        assert!(kv_pool_eviction_plan(100, 0, 50, &[], &mut victims));
+        assert!(victims.is_empty());
+        assert!(kv_pool_eviction_plan(10, 40, 50, &[], &mut victims));
+        assert!(victims.is_empty());
+        assert!(!kv_pool_eviction_plan(10, 0, 50, &[], &mut victims));
+        assert!(victims.is_empty());
+
+        let lanes = [
+            KvPoolLane {
+                can_give: true,
+                rank: 1,
+                used: 5,
+                held_cells: 10,
+            },
+            KvPoolLane {
+                can_give: true,
+                rank: 0,
+                used: 9,
+                held_cells: 10,
+            },
+            KvPoolLane {
+                can_give: true,
+                rank: 1,
+                used: 2,
+                held_cells: 10,
+            },
+            KvPoolLane {
+                can_give: true,
+                rank: 2,
+                used: 1,
+                held_cells: 10,
+            },
+            KvPoolLane {
+                can_give: false,
+                rank: 0,
+                used: 0,
+                held_cells: 10,
+            },
+            KvPoolLane {
+                can_give: true,
+                rank: 1,
+                used: 2,
+                held_cells: 10,
+            },
+        ];
+        assert!(kv_pool_eviction_plan(0, 0, 25, &lanes, &mut victims));
+        assert_eq!(victims, [1, 2, 5]);
+        assert!(kv_pool_eviction_plan(0, 0, 10, &lanes, &mut victims));
+        assert_eq!(victims, [1]);
+        assert!(kv_pool_eviction_plan(5, 0, 10, &lanes, &mut victims));
+        assert_eq!(victims, [1]);
+        assert!(kv_pool_eviction_plan(0, 0, 50, &lanes, &mut victims));
+        assert_eq!(victims, [1, 2, 5, 0, 3]);
+        assert!(!kv_pool_eviction_plan(0, 0, 51, &lanes, &mut victims));
+        assert!(victims.is_empty());
+        assert!(!kv_pool_eviction_plan(0, 0, 60, &lanes, &mut victims));
+        assert!(victims.is_empty());
+        assert!(kv_pool_eviction_plan(3, 0, 53, &lanes, &mut victims));
+        assert_eq!(victims.len(), 5);
     }
 
     #[test]

@@ -16,7 +16,7 @@ Target boundary:
 |---|---|---|
 | `src/core/conversation_{file,memory,snapshot,state}.cpp` | Duplicate policy: active for `qwen4exp` `batch > 0` and when `TALUS_FN_CONV_CPP=1` / `TALUS_FN_P5=0`. | `talus-state::{conv_cache,session_file,async_park}` + `qwen4exp/conv_state/` (currently only enabled when `info.batch <= 0`). |
 | `src/program/generate.cpp` | Inverted owner: still owns `batch > 0` (`bs[]`, `serve_batch_step`), `bg_park`, `OverlapWorker`, and C++ A/B fallback arms (`TALUS_FN_RUST=0`, `TALUS_FN_P1=0`..`P5=0`). | Partial in `qwen4exp/{engine,weights,prefill,decode,verify_mtp,conv_state}.rs`; `batch > 0` scheduler not ported yet. |
-| `src/core/kv_pool.cpp`, `src/core/kv_chunks.cpp`, `src/core/vmm.cpp` | C++-only paging and VMM pool bookkeeping. | `talus-mem::kv_pool` (`KvChunkMap`, `SessionPoolController`, Phase 3); HIP/VMM thin wrappers remain until `qwen4exp` `batch > 0` switches. |
+| `src/core/kv_pool.cpp`, `src/core/vmm.cpp` | C++-only paging and VMM pool bookkeeping; `kv_chunks.cpp` and its test hook are removed. | `talus-mem::kv_pool` (`KvChunkMap`, `SessionPoolController`, Phase 3); HIP/VMM thin wrappers remain until `qwen4exp` `batch > 0` switches. |
 | `src/core/verify.cpp`, `src/core/mtp.cpp` | Duplicate fallback behind `TALUS_FN_P4=0` / `TALUS_P4_CPP=1` and non-standard configs. | `qwen4exp/verify_mtp.rs`. |
 | `src/core/expert_source.cpp`, `expert_cache.cpp`, `native_{dense,head}.cpp`, `weights.cpp` | Duplicate fallback behind `TALUS_FN_P1=0` and multi-GPU paths. | `qwen4exp/weights/*.rs`. |
 | `src/core/session.cpp`, `layer.cpp`, `layout.cpp`, `graph.cpp` | Device-state/layout glue tied to C++ `SessionState`. | Shrinks to launch-only descriptors once Rust owns `SessionState` and `KvPool`. |
@@ -42,10 +42,10 @@ Target boundary:
 5. **C++ deletion gate (completed in Phase 4):** Delete `src/core/conversation_{file,memory,snapshot,state}.cpp`, `conversation_{checked,copy}.hpp`, `bg_park` in `generate.cpp`, and `TALUS_FN_CONV_CPP` / `TALUS_FN_P5=0` once `qwen4exp` `batch > 0` runs on `talus-state`.
 
 ### Phase 3 — Unified Rust KV Pool Manager & Paging (`talus-mem::kv_pool`)
-1. **Pure-Rust `KvChunkMap`:** Exact port of `src/core/kv_chunks.cpp` (lowest-chunk-first free stack, trash chunk sentinel, `reserve` with atomic failure, `shrink`, `swap`, `steal`, `give_back`, retain/unmap hysteresis, and monotonic `version`).
+1. **Pure-Rust `KvChunkMap`:** Exact port of the former C++ implementation (lowest-chunk-first free stack, trash chunk sentinel, `reserve` with atomic failure, `shrink`, `swap`, `steal`, `give_back`, retain/unmap hysteresis, and monotonic `version`).
 2. **Unified `SessionPoolController`:** Shared `per_session_kv_cap`, `kv_growth_cap` planning and warnings, lazy-session state machine (`lazy`, `mark_allocated`, `mark_freed`, `last_active`, `due_for_idle_evict`), and `PoolFigures` / `POOL` reporting.
 3. **Engine migration:** Wire `SessionPoolController` into `nemochonk/engine.rs` and `gemma4/engine.rs` (plus `nemochonk_serve.rs` and `gemma4/serve.rs` idle eviction sweeps).
-4. **C++ deletion gate (completed in Phase 4):** Once `qwen4exp` `batch > 0` binds directly to Rust `KvChunkMap` + thin `talus-hip` VMM ops, delete `src/core/kv_chunks.cpp` and `src/core/kv_pool.cpp`.
+4. **C++ deletion gate:** `src/core/kv_chunks.cpp` and its standalone test hook are removed; `src/core/kv_pool.cpp` remains until `qwen4exp` `batch > 0` binds directly to Rust `KvChunkMap` + thin `talus-hip` VMM ops.
 
 ### Phase 4 — Unified Rust Multi-Slot Scheduler & Retire `generate.cpp`
 1. **Completed:** Extracted `PrefillSchedMode`, `PrefillCand`, `prefill_sched_from_env`, `select_prefill_slot` (Fair/SJF/RR, fast-track, aging, KV-growth guard), `SlotCommand` / `parse_slot_command`, `BatchedEngineBackend`, `PoolReportTimer`, and `IdleEvictTimer` into `talus-sched::batch`.

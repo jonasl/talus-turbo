@@ -31,6 +31,24 @@ unsafe extern "C" fn fake_res(
     0
 }
 unsafe extern "C" fn fake_prev(_c: *mut TkQwen4ExpServeCtx, _a: i32, _b: i32) {}
+unsafe extern "C" fn fake_layout_slot(
+    _c: *mut TkQwen4ExpServeCtx,
+    _lane: i32,
+    _out: *mut P5Layout,
+) -> i32 {
+    -1
+}
+unsafe extern "C" fn fake_res_slot(
+    _c: *mut TkQwen4ExpServeCtx,
+    _lane: i32,
+    _w: i32,
+    _u: i64,
+    _e: *mut c_char,
+    _n: usize,
+) -> i32 {
+    -1
+}
+unsafe extern "C" fn fake_prev_slot(_c: *mut TkQwen4ExpServeCtx, _lane: i32, _a: i32, _b: i32) {}
 
 /// A small session: 2 GDN layers, 2 QSA layers, int8 K/V, everything in host vectors.
 struct Fake {
@@ -117,6 +135,10 @@ impl Fake {
             sync: fake_sync,
             kv_residency: fake_res,
             set_ple_prev: fake_prev,
+            lane: -1,
+            layout_slot: fake_layout_slot,
+            kv_residency_slot: fake_res_slot,
+            set_ple_prev_slot: fake_prev_slot,
         }
     }
 }

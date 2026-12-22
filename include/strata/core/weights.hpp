@@ -122,19 +122,6 @@ public:
     static bool index_code_bits(const std::string& pack_dir, const std::string& name, int& code_bits,
                                 std::string& err);
 
-    /// Load every tensor in `<pack_dir>/index.txt` into `arena_base`.
-    ///
-    /// `arena_bytes` MUST be at least `pool_bytes`; the loader checks rather than trusting the caller,
-    /// because the failure mode otherwise is a device write past the end of the arena.
-    /// With `skip`, the named tensors are not read: their rows keep their metadata with `data == nullptr` and
-    /// `resident == false`, and the other tensors are packed into the compacted arena `pool_bytes` sized.
-    bool load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
-              const std::set<std::string>* skip = nullptr);
-
-    /// A SKIPPED bf16 tensor's values read back from the pack file (the promoted-f32 and the raw 16-bit forms), for
-    /// the host-side Q8_0 quantizer of STRATA_HC_Q8 (the tensor then has no copy in the arena).
-    bool read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const;
-
     // ---- qwen4exp-p1 begin ----
     /// The table a Rust loader built (qwen4exp::weights, under TALUS_FN_RUST=1): its rows are already in the arena.
     void adopt(const std::string& pack_dir, std::map<std::string, WeightRef>&& table, const LoadReport& report) {

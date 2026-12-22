@@ -75,12 +75,6 @@ pub(super) fn services() -> Option<&'static TkQwen4ExpP1Services> {
     }
 }
 
-pub(super) fn cerr(buf: &[c_char]) -> String {
-    unsafe { CStr::from_ptr(buf.as_ptr()) }
-        .to_string_lossy()
-        .into_owned()
-}
-
 /// `strata::block_geometry` for the types a GGUF of this engine holds: (elements, bytes) per block.
 pub fn block_geometry(t: u32) -> Option<(u64, u64)> {
     Some(match t {
@@ -403,12 +397,14 @@ pub fn native_dense_load(
     let (mut split_count, mut split_tensors) = (0u64, 0u64);
     let mut split_numbers = HashSet::new();
     let mut have_architecture = false;
-    let hc_q8 = unsafe { (svc.hc_q8_requested)() } != 0;
+    let hc_q8 = std::env::var("STRATA_HC_Q8")
+        .ok()
+        .map(|v| v == "1")
+        .unwrap_or(false);
     let q8_inject = std::env::var("STRATA_HC_Q8_INJECT")
         .map(|v| v.starts_with('1'))
         .unwrap_or(false);
     let mut hc_set: HashSet<String> = HashSet::new();
-    let mut ebuf = [0 as c_char; 512];
     for path in shards {
         let g = gguf_open(path).map_err(|e| format!("native dense: {e}"))?;
         let count = gguf_u64(&g, "split.count");
@@ -417,10 +413,10 @@ pub fn native_dense_load(
         if g.get_metadata("general.architecture").is_some()
             && number.map(|n| n == 0).unwrap_or(true)
         {
-            let cp = CString::new(path.as_bytes()).unwrap_or_default();
-            if unsafe { (svc.check_shard_arch)(cp.as_ptr(), ebuf.as_mut_ptr(), ebuf.len()) } != 0 {
-                return Err(cerr(&ebuf));
-            }
+            let arch = g
+                .get_metadata("general.architecture")
+                .and_then(|v| v.as_str());
+            check_gguf_arch_rust(arch, false).map_err(|e| format!("native dense: {e}"))?;
             have_architecture = true;
             if let (Some(c), Some(0), Some(t)) = (count, number, tensors) {
                 if c > 1 {
@@ -664,18 +660,15 @@ pub fn native_dense_load(
             }
         }
         if elems != 0 {
-            let mut bufs = [std::ptr::null_mut::<c_void>(); 4];
-            let rc = unsafe {
-                (svc.hc_scratch_install)(elems, bufs.as_mut_ptr(), ebuf.as_mut_ptr(), ebuf.len())
-            };
-            if rc < 0 {
-                return Err(cerr(&ebuf));
-            }
-            if rc == 0 {
-                for b in bufs {
-                    guard.0.push(b as usize);
-                    nd.weights.push(b as usize);
+            let bytes = (elems as usize).saturating_mul(2);
+            for _ in 0..4 {
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                let rc = unsafe { hip_sys::hipMalloc(&mut ptr, bytes) };
+                if rc != hip_sys::hipSuccess || ptr.is_null() {
+                    return Err("native dense (STRATA_HC_Q8): scratch alloc".into());
                 }
+                guard.0.push(ptr as usize);
+                nd.weights.push(ptr as usize);
             }
         }
     }
@@ -807,30 +800,27 @@ pub struct NativeHeadBuf {
     pub device: i32,
 }
 
+fn check_gguf_arch_rust(arch: Option<&str>, allow_embd: bool) -> Result<(), String> {
+    match arch {
+        Some("qwen4exp" | "qwen4" | "qwen35moe" | "flash_next" | "q4_lite") => Ok(()),
+        Some("strata-embd") if allow_embd => Ok(()),
+        Some(other) => Err(format!(
+            "unsupported GGUF architecture '{other}' for qwen4exp"
+        )),
+        None => Err("GGUF missing general.architecture metadata".to_string()),
+    }
+}
+
 pub(super) fn open_model(
     shards: &[String],
     allow_embd: bool,
 ) -> Result<talus_gguf::GgufModel, String> {
-    let svc = services().ok_or("the kernel services are not loaded")?;
-    let cs: Vec<CString> = shards
-        .iter()
-        .map(|s| CString::new(s.as_bytes()).unwrap_or_default())
-        .collect();
-    let ps: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
-    let mut ebuf = [0 as c_char; 512];
-    if unsafe {
-        (svc.check_model)(
-            ps.as_ptr(),
-            ps.len(),
-            allow_embd as c_int,
-            ebuf.as_mut_ptr(),
-            ebuf.len(),
-        )
-    } != 0
-    {
-        return Err(cerr(&ebuf));
-    }
-    talus_gguf::GgufModel::open_paths(shards.iter()).map_err(|e| e.to_string())
+    let model = talus_gguf::GgufModel::open_paths(shards.iter()).map_err(|e| e.to_string())?;
+    let arch = model
+        .get_metadata("general.architecture")
+        .and_then(|v| v.as_str());
+    check_gguf_arch_rust(arch, allow_embd)?;
+    Ok(model)
 }
 
 /// `NativeHead::load`: `output.weight` from whichever shard holds it, in VRAM with its Q8_1 scratch.

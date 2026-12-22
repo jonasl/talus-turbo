@@ -950,3 +950,195 @@ impl WeightTable {
         self.table.get(name)
     }
 }
+
+/// One layer entry from `<pack>/native_experts.txt` (Step 3j toward removing C++ `expert_layout_load`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeExpertRow {
+    pub layer: usize,
+    pub gu_type: i32,
+    pub d_type: i32,
+    pub offset: u64,
+    pub blob_bytes: u64,
+    pub gate_off: u64,
+    pub up_off: u64,
+    pub down_off: u64,
+    pub shard: Option<String>,
+}
+
+/// Parsed `<pack>/native_experts.txt` layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeExpertsLayout {
+    pub rows: Vec<NativeExpertRow>,
+}
+
+impl NativeExpertsLayout {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut rows = Vec::new();
+        for (idx, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 8 {
+                return Err(format!(
+                    "native_experts.txt line {}: expected >= 8 fields, got {}",
+                    idx + 1,
+                    parts.len()
+                ));
+            }
+            let parse_u64 = |i: usize, what: &str| {
+                parts[i].parse::<u64>().map_err(|_| {
+                    format!(
+                        "native_experts.txt line {}: invalid {what} '{}'",
+                        idx + 1,
+                        parts[i]
+                    )
+                })
+            };
+            let parse_i32 = |i: usize, what: &str| {
+                parts[i].parse::<i32>().map_err(|_| {
+                    format!(
+                        "native_experts.txt line {}: invalid {what} '{}'",
+                        idx + 1,
+                        parts[i]
+                    )
+                })
+            };
+            rows.push(NativeExpertRow {
+                layer: parse_u64(0, "layer")? as usize,
+                gu_type: parse_i32(1, "gu_type")?,
+                d_type: parse_i32(2, "d_type")?,
+                offset: parse_u64(3, "offset")?,
+                blob_bytes: parse_u64(4, "blob_bytes")?,
+                gate_off: parse_u64(5, "gate_off")?,
+                up_off: parse_u64(6, "up_off")?,
+                down_off: parse_u64(7, "down_off")?,
+                shard: parts.get(8).map(|s| s.to_string()),
+            });
+        }
+        if rows.is_empty() {
+            return Err("native_experts.txt has no layer entries".to_string());
+        }
+        Ok(Self { rows })
+    }
+
+    pub fn open(pack_dir: &str) -> Result<Self, String> {
+        let path = std::path::Path::new(pack_dir).join("native_experts.txt");
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse(&text)
+    }
+
+    pub fn max_blob_bytes(&self) -> u64 {
+        self.rows.iter().map(|r| r.blob_bytes).max().unwrap_or(0)
+    }
+
+    pub fn is_nvfp4(&self) -> bool {
+        self.rows.first().is_some_and(|r| r.gu_type == 40)
+    }
+}
+
+impl PackIndex {
+    /// Collect tensor names belonging to layers outside `[lb, le)` for `--trim-stage-weights`
+    /// (mirrors `add_foreign` at `src/program/generate.cpp:3946-3959`). PLE tensors are always
+    /// kept; router tensors (`.ffn_gate_inp.weight`) are kept when `keep_routers` is true.
+    pub fn foreign_layer_names(&self, lb: i64, le: i64, keep_routers: bool) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for row in &self.rows {
+            let n = row.name.as_str();
+            if !n.starts_with("blk.") || n.contains("ple") {
+                continue;
+            }
+            if keep_routers && n.ends_with(".ffn_gate_inp.weight") {
+                continue;
+            }
+            let rest = &n[4..];
+            let digits: &str = rest.split('.').next().unwrap_or("");
+            if let Ok(l) = digits.parse::<i64>() {
+                if l < lb || l >= le {
+                    out.insert(row.name.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Build the initial canonical-arena skip set (`src/program/generate.cpp:3898-3919`) from
+/// optional native-dense served names, `--native-head-gguf`, and native-pack flags.
+pub fn build_arena_skip_set(
+    native_served: HashSet<String>,
+    native_pack: bool,
+    native_head_gguf: bool,
+    keep_canonical: bool,
+) -> HashSet<String> {
+    if keep_canonical {
+        return HashSet::new();
+    }
+    let mut skip = native_served;
+    if native_head_gguf {
+        skip.insert("output.weight".to_string());
+    }
+    if !native_pack {
+        skip.remove("blk.1.ple_key.weight");
+    } else {
+        skip.insert("token_embd.weight".to_string());
+    }
+    skip
+}
+
+#[cfg(test)]
+mod native_experts_tests {
+    use super::*;
+
+    #[test]
+    fn parses_native_experts_v3_lines() {
+        let text = "\
+# strata native experts v3
+0 12 13 0 1900544 931146240 1085360640 745482752
+1 12 13 486539264 1900544 1468103936 1622318336 1282440448 shard-02.gguf
+";
+        let lay = NativeExpertsLayout::parse(text).unwrap();
+        assert_eq!(lay.rows.len(), 2);
+        assert_eq!(lay.rows[0].gu_type, 12);
+        assert_eq!(lay.rows[0].d_type, 13);
+        assert_eq!(lay.rows[0].shard, None);
+        assert_eq!(lay.rows[1].shard.as_deref(), Some("shard-02.gguf"));
+        assert_eq!(lay.max_blob_bytes(), 1900544);
+        assert!(!lay.is_nvfp4());
+    }
+
+    #[test]
+    fn builds_arena_skip_and_foreign_layer_sets() {
+        let idx = PackIndex::parse(
+            "# strata pack index v3\n\
+             # align 64 pool 16384 tensors 4\n\
+             blk.0.attn_norm.weight 0 2 0 4096 0 4096 1024 0 0 0 1 0 0 0 0 0 0 0\n\
+             blk.5.attn_norm.weight 0 2 4096 4096 4096 4096 1024 0 0 0 1 0 0 0 0 0 0 0\n\
+             blk.5.ple_key.weight 0 2 8192 4096 8192 4096 1024 0 0 0 1 0 0 0 0 0 0 0\n\
+             blk.5.ffn_gate_inp.weight 0 2 12288 4096 12288 4096 1024 0 0 0 1 0 0 0 0 0 0 0\n",
+        )
+        .unwrap();
+        let foreign_keep = idx.foreign_layer_names(0, 4, true);
+        assert!(foreign_keep.contains("blk.5.attn_norm.weight"));
+        assert!(!foreign_keep.contains("blk.0.attn_norm.weight"));
+        assert!(!foreign_keep.contains("blk.5.ple_key.weight"));
+        assert!(!foreign_keep.contains("blk.5.ffn_gate_inp.weight"));
+
+        let foreign_drop = idx.foreign_layer_names(0, 4, false);
+        assert!(foreign_drop.contains("blk.5.ffn_gate_inp.weight"));
+
+        let mut served = HashSet::new();
+        served.insert("blk.1.ple_key.weight".to_string());
+        let s_native = build_arena_skip_set(served.clone(), true, true, false);
+        assert!(s_native.contains("token_embd.weight"));
+        assert!(s_native.contains("output.weight"));
+        assert!(s_native.contains("blk.1.ple_key.weight"));
+
+        let s_canon = build_arena_skip_set(served.clone(), false, false, false);
+        assert!(!s_canon.contains("blk.1.ple_key.weight"));
+        assert!(!s_canon.contains("token_embd.weight"));
+        assert!(build_arena_skip_set(served, true, true, true).is_empty());
+    }
+}

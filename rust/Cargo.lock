@@ -765,7 +765,9 @@ version = "0.1.9"
 name = "talus-mem"
 version = "0.1.9"
 dependencies = [
+ "hip-sys",
  "talus-core-api",
+ "talus-hip",
 ]
 
 [[package]]

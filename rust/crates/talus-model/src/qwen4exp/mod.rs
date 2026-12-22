@@ -1,17 +1,26 @@
 //! Flash-Next (`qwen4exp`) Rust host orchestrator module.
 
-pub mod async_park_hook;
+pub mod batch;
+pub mod begin;
+pub mod builder;
 pub mod cli;
+pub mod cli_opts;
+pub mod command;
 pub mod conv_memory_hook;
 pub mod conv_state;
 pub mod decode;
 pub mod dflash;
 pub mod engine;
 pub mod ffi;
+pub mod finish;
 pub mod kld_flags;
-pub mod kv_chunks_hook;
+pub mod kv_pool_hook;
 pub mod picture;
 pub mod prefill;
+pub mod prefill_owned;
+pub mod request;
+pub mod runtime;
+pub mod session;
 pub mod skeleton;
 pub mod spec;
 pub mod state;
@@ -22,8 +31,7 @@ pub mod weights;
 
 pub use cli::{
     classify_serve_line, has_pack_flag, is_qwen4exp_invocation, is_qwen4exp_model,
-    parse_fn_dump_compare_args, parse_i64_list, use_cpp_engine, use_rust_engine, ServeCommandKind,
-    ARCH_NAME,
+    parse_fn_dump_compare_args, parse_i64_list, ServeCommandKind, ARCH_NAME,
 };
 pub use conv_state::{CheckpointMeta, Piece5ConvState};
 pub use decode::Piece3Decode;

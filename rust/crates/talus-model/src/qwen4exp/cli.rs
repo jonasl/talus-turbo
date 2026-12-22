@@ -78,42 +78,6 @@ pub fn parse_i64_list(s: &str) -> Result<Vec<i64>, String> {
     Ok(out)
 }
 
-/// Checks whether the pure-Rust Flash-Next data plane is selected (default unless `TALUS_FN_RUST=0`,
-/// `TALUS_FN_CPP=1`, or `--cpp-engine`). `--batch` / `--slots` do not force the C++ engine here:
-/// the engine's own serve-loop handover (`generate.cpp`) keeps the batch windows on the C++ loop
-/// when asked, and the shared-KV-pool flags (`--kv-resident` / `--kv-pool-tokens`) live in the
-/// serve context's request hooks, which both loops drive (talus#1614).
-pub fn use_rust_engine<S: AsRef<str>>(argv: &[S]) -> bool {
-    if argv.iter().any(|a| a.as_ref() == "--cpp-engine") {
-        return false;
-    }
-    if let Ok(v) = std::env::var("TALUS_FN_CPP") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false") {
-            return false;
-        }
-    }
-    if argv.iter().any(|a| a.as_ref() == "--rust-engine") {
-        return true;
-    }
-    if let Ok(v) = std::env::var("TALUS_FN_RUST") {
-        let trimmed = v.trim();
-        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
-            return false;
-        }
-        if !trimmed.is_empty() {
-            return true;
-        }
-    }
-    true
-}
-
-/// Returns `true` when the C++ Flash-Next data plane is selected (pure-Rust is the default unless `TALUS_FN_RUST=0`,
-/// `TALUS_FN_CPP=1`, or `--cpp-engine`).
-pub fn use_cpp_engine<S: AsRef<str>>(argv: &[S]) -> bool {
-    !use_rust_engine(argv)
-}
-
 /// Parsed `GEN <max_new> [key=val ...] <id,id,...>` request on the `--serve` line protocol.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedServeGenRequest {
@@ -775,22 +739,7 @@ mod tests {
         assert_eq!(parsed.req_pin, 128);
         assert_eq!(parsed.bias_text.as_deref(), Some("10:1.5"));
         assert_eq!(parsed.ids, vec![100, 200, 300]);
-        assert!(use_cpp_engine(&["talus-cli", "--cpp-engine"]));
-        // neither the batch slots nor the shared KV pool force the C++ loop any more: the
-        // engine hands the batch windows to C++ itself (`generate.cpp`'s handover gate), and
-        // the pool lives in the serve-context hooks both loops drive (talus#1614)
-        assert!(use_rust_engine(&["talus-cli", "--batch", "4", "--serve"]));
-        assert!(use_rust_engine(&["talus-cli", "--slots", "4", "--serve"]));
-        assert!(use_rust_engine(&[
-            "talus-cli",
-            "--kv-pool-tokens",
-            "524288",
-            "--serve"
-        ]));
-        assert!(use_rust_engine(&["talus-cli", "--serve"]));
-        assert!(!use_cpp_engine(&["talus-cli", "--serve"]));
-        assert!(use_rust_engine(&["talus-cli", "--rust-engine", "--serve"]));
-        assert!(!use_cpp_engine(&["talus-cli", "--rust-engine", "--serve"]));
+        // CPP_REMOVAL_PLAN Cut 2C: --cpp-engine / TALUS_FN_RUST=0 are gone - the Rust data plane is the only one.
         assert_eq!(
             parse_fn_dump_compare_args(&["talus-cli", "--fn-dump-compare", "/a", "/b"]),
             Some(("/a".to_string(), "/b".to_string()))

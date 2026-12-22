@@ -180,6 +180,21 @@ pub type FnP5KvResidency = unsafe extern "C" fn(
     err_cap: usize,
 ) -> i32;
 pub type FnP5SetPlePrev = unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, a: i32, b: i32);
+/// One batch slot's session layout (`tk_qwen4exp_p5_layout_slot`; -1 = not available).
+pub type FnP5LayoutSlot =
+    unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, lane: i32, out: *mut P5Layout) -> i32;
+/// The slot's K/V residency refill (`tk_qwen4exp_p5_kv_residency_slot`).
+pub type FnP5KvResidencySlot = unsafe extern "C" fn(
+    ctx: *mut TkQwen4ExpServeCtx,
+    lane: i32,
+    which: i32,
+    upto: i64,
+    err: *mut c_char,
+    err_cap: usize,
+) -> i32;
+/// The slot's PLE previous-token pair (`tk_qwen4exp_p5_set_ple_prev_slot`).
+pub type FnP5SetPlePrevSlot =
+    unsafe extern "C" fn(ctx: *mut TkQwen4ExpServeCtx, lane: i32, a: i32, b: i32);
 
 /// The device primitives the conversation code needs (`qwen4exp-p5`); tests substitute host implementations.
 #[derive(Clone, Copy)]
@@ -190,6 +205,13 @@ pub struct P5Device {
     pub sync: FnP5Sync,
     pub kv_residency: FnP5KvResidency,
     pub set_ple_prev: FnP5SetPlePrev,
+    /// The batch slot this view targets (-1 = the main session). With `lane >= 0`, [`P5Device::kv_residency`]
+    /// and [`P5Device::set_ple_prev`] route to the `*_slot` symbols, and [`P5Device::query_layout_lane`]
+    /// reads that slot's sessions (CPP_REMOVAL_PLAN Cut 2A: the batch slots' conversation state).
+    pub lane: i32,
+    pub layout_slot: FnP5LayoutSlot,
+    pub kv_residency_slot: FnP5KvResidencySlot,
+    pub set_ple_prev_slot: FnP5SetPlePrevSlot,
 }
 
 fn err_text(buf: &[u8]) -> String {
@@ -204,6 +226,18 @@ impl P5Device {
             return Err("conversation snapshot: no session layout".to_string());
         }
         Ok(l)
+    }
+    /// One batch slot's sessions' layout (lane 1..=batch).
+    pub fn query_layout_lane(&self, lane: i32) -> Result<P5Layout, String> {
+        let mut l = P5Layout::default();
+        if unsafe { (self.layout_slot)(self.ctx, lane, &mut l) } < 0 {
+            return Err("conversation snapshot: no batch-slot session layout".to_string());
+        }
+        Ok(l)
+    }
+    /// This device view retargeted at one batch slot (lane 1..=batch); `lane < 0` keeps the main session.
+    pub fn for_lane(&self, lane: i32) -> P5Device {
+        P5Device { lane, ..*self }
     }
     /// `conversation_detail::copy_nonblocking` (cudaMemcpyDefault on a non-blocking stream, then synchronized).
     pub fn copy(&self, dst: *mut u8, src: *const u8, n: usize) -> Result<(), String> {
@@ -222,15 +256,31 @@ impl P5Device {
     }
     pub fn kv_residency(&self, which: i32, upto: i64) -> Result<(), String> {
         let mut e = [0u8; 256];
-        if unsafe { (self.kv_residency)(self.ctx, which, upto, e.as_mut_ptr().cast(), e.len()) }
-            != 0
-        {
+        let rc = if self.lane >= 0 {
+            unsafe {
+                (self.kv_residency_slot)(
+                    self.ctx,
+                    self.lane,
+                    which,
+                    upto,
+                    e.as_mut_ptr().cast(),
+                    e.len(),
+                )
+            }
+        } else {
+            unsafe { (self.kv_residency)(self.ctx, which, upto, e.as_mut_ptr().cast(), e.len()) }
+        };
+        if rc != 0 {
             return Err(err_text(&e));
         }
         Ok(())
     }
     pub fn set_ple_prev(&self, a: i32, b: i32) {
-        unsafe { (self.set_ple_prev)(self.ctx, a, b) }
+        if self.lane >= 0 {
+            unsafe { (self.set_ple_prev_slot)(self.ctx, self.lane, a, b) }
+        } else {
+            unsafe { (self.set_ple_prev)(self.ctx, a, b) }
+        }
     }
 }
 
@@ -240,6 +290,7 @@ impl P5Device {
 
 /// `ConversationImageKey` (always empty on the text-only Rust path; kept for the file format).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
 pub struct ImageKey {
     pub start: i64,
     pub hash: u64,
@@ -1926,22 +1977,6 @@ impl Piece5ConvState {
         }
         self.state_sizes = sizes;
         Ok(sizes)
-    }
-
-    /// Records a checkpoint at `pos` through the serve context (routes to [`serve`] once attached).
-    pub unsafe fn checkpoint_at(
-        &mut self,
-        kernels: &Qwen4ExpKernels,
-        ctx: *mut TkQwen4ExpServeCtx,
-        pos: i64,
-        as_tail: bool,
-        is_pin: bool,
-        turn_at: i64,
-    ) -> Result<(), String> {
-        if (kernels.serve_checkpoint_at)(ctx, pos, as_tail as i32, is_pin as i32, turn_at) < 0 {
-            return Err(format!("checkpoint_at failed at pos={pos}"));
-        }
-        Ok(())
     }
 
     /// Hands the `--serve` conversation state to Rust: registers the hooks the C++ serve lambdas call.

@@ -48,9 +48,11 @@ use hip_sys::{
     hipStreamQuery, hipStreamSynchronize, hipStream_t, hipSuccess,
 };
 
+use crate::qwen4exp::batch::BatchOps;
 use crate::qwen4exp::ffi::{load_sym_from, Qwen4ExpKernels, TkQwen4ExpGenCtx, TkQwen4ExpServeCtx};
 
 // ---- qwen4exp-r2v: Verifier::init / set_logit_bias and MtpDrafter::load / bind in Rust (verify_mtp/setup.rs)
+pub mod owned;
 mod setup;
 use crate::qwen4exp::skeleton::Qwen4ExpModelConfig;
 pub use setup::mtp_footprint_bytes;
@@ -3542,6 +3544,10 @@ struct P4Bound {
     ver: RustVerifier,
     mtp: Option<RustMtp>,
     hist_stage: Vec<i32>,
+    /// step 2c: the serve glue's forwarders + whether native hook dispatch is live (serve binds only: the
+    /// primitives address the serve request's state; gen binds keep calling the C++ lambdas).
+    ops: Option<BatchOps>,
+    glue: bool,
 }
 
 /// Piece 4 speculative verifier + MTP drafter state owned by `Qwen4ExpRustEngine`.
@@ -3553,8 +3559,8 @@ pub struct Piece4VerifyMtp {
     pub tokens_committed: u64,
     /// when > 0, `serve_draft` makes at most this many MTP drafts (the next window is a copy).
     pub draft_step_cap: i32,
-    /// `TALUS_P4_CPP=1`: the C++ window bodies under TALUS_FN_RUST=1 (A/B).
-    pub force_cpp: bool,
+    /// Rust-owned HIP graph registry (`talus_hip::graph`, replacing `src/core/graph.cpp`).
+    pub graphs: talus_hip::GraphRegistry,
     bound: Option<P4Bound>,
     bound_ctx: *mut c_void,
     dump_dir: Option<String>,
@@ -3569,7 +3575,7 @@ impl Clone for Piece4VerifyMtp {
             windows_verified: self.windows_verified,
             tokens_committed: self.tokens_committed,
             draft_step_cap: self.draft_step_cap,
-            force_cpp: self.force_cpp,
+            graphs: talus_hip::GraphRegistry::new(std::ptr::null_mut()),
             bound: None,
             bound_ctx: std::ptr::null_mut(),
             dump_dir: self.dump_dir.clone(),
@@ -3582,7 +3588,6 @@ impl std::fmt::Debug for Piece4VerifyMtp {
         f.debug_struct("Piece4VerifyMtp")
             .field("windows_verified", &self.windows_verified)
             .field("tokens_committed", &self.tokens_committed)
-            .field("force_cpp", &self.force_cpp)
             .field("bound", &self.bound.is_some())
             .finish()
     }
@@ -3604,10 +3609,7 @@ impl Piece4VerifyMtp {
             windows_verified: 0,
             tokens_committed: 0,
             draft_step_cap: 0,
-            force_cpp: env_flag("TALUS_P4_CPP")
-                || std::env::var("TALUS_FN_P4")
-                    .map(|v| v.trim() == "0")
-                    .unwrap_or(false),
+            graphs: talus_hip::GraphRegistry::new(std::ptr::null_mut()),
             bound: None,
             bound_ctx: std::ptr::null_mut(),
             dump_dir: std::env::var("TALUS_FN_DUMP")
@@ -3618,9 +3620,6 @@ impl Piece4VerifyMtp {
 
     /// Bind the Rust plane to this loop's hooks (once per ctx); false: the C++ bodies run.
     unsafe fn bind(&mut self, kernels: &Qwen4ExpKernels, ctx: *mut c_void, serve: bool) -> bool {
-        if self.force_cpp {
-            return false;
-        }
         if !self.bound_ctx.is_null() && self.bound_ctx == ctx {
             return self.bound.is_some();
         }
@@ -3671,12 +3670,26 @@ impl Piece4VerifyMtp {
                 ""
             }
         );
+        // step 2c: native p4 hook dispatch when the glue table is filled. The batch region fills during engine
+        // setup, before the first window, so a bind at first use sees it; a not-yet-filled table keeps the
+        // C++ lambdas for this bind's life (the fallback below).
+        let ops = if serve {
+            BatchOps::open(kernels.raw_handle()).ok().flatten()
+        } else {
+            None
+        };
+        let glue = ops.is_some();
+        if glue {
+            eprintln!("talus-qwen4exp: step 2c: native p4 hook dispatch live (the window glue runs in Rust)");
+        }
         self.bound = Some(P4Bound {
             hooks,
             info,
             ver,
             mtp,
             hist_stage: vec![-1; cap],
+            ops,
+            glue,
         });
         true
     }
@@ -3686,7 +3699,104 @@ impl Piece4VerifyMtp {
     }
 
     unsafe fn hook(b: &P4Bound, which: c_int, a: i64, bb: i64) -> c_int {
+        if b.glue {
+            // SAFETY: glue implies ops.
+            if let Some(rc) = Self::hook_glue(b.ops.as_ref().unwrap(), which, a, bb) {
+                return rc;
+            }
+        }
         (b.ver.f.hook)(b.hooks, which, a, bb)
+    }
+
+    /// step 2c: the p4 hook codes whose bodies are transcribed here from generate.cpp's `p4h` lambdas.
+    /// None = a code the serve path does not dispatch (gen-only); the caller falls back to the C++ pointer.
+    unsafe fn hook_glue(ops: &BatchOps, which: c_int, a: i64, bb: i64) -> Option<c_int> {
+        match which {
+            TK_P4_HOOK_PRE_WINDOW => Some(Self::glue_pre_window(ops)),
+            TK_P4_HOOK_ENSURE_KV => Some(Self::glue_ensure_kv(ops, a, bb as i32)),
+            TK_P4_HOOK_WINDOW_STARTED => {
+                ops.tw_mark(0);
+                Some(0)
+            }
+            TK_P4_HOOK_POST_WINDOW => {
+                if ops.aflipped() {
+                    ops.apply_pending(true);
+                }
+                Some(0)
+            }
+            TK_P4_HOOK_COMMIT_BEGIN => {
+                ops.tw_mark(1);
+                let st = ops.drive_stats();
+                let every = ops.config().adapt_every.max(1);
+                if st.usage_empty == 0 && st.ajob_on == 0 && (a + 1) % every == 0 {
+                    ops.adapt_spawn();
+                }
+                Some(0)
+            }
+            TK_P4_HOOK_JOIN_ADAPT => {
+                // The C++ hook timed only an actual join; a no-op join adds ~0 ms here - same stats, one branch fewer.
+                let t0 = Instant::now();
+                let r = ops.adapt_join();
+                ops.rreq_add(1, t0.elapsed().as_secs_f64() * 1e3);
+                Some(if r.is_ok() { 1 } else { -1 })
+            }
+            TK_P4_HOOK_COMMIT_DONE => {
+                ops.commit_done_acc();
+                Some(0)
+            }
+            TK_P4_HOOK_MARK_NONFINITE => {
+                ops.nf_mark();
+                Some(0)
+            }
+            TK_P4_HOOK_DRAFT_DONE => {
+                ops.draft_done_acc(a as i32, bb as i32);
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    /// generate.cpp's `p4h.pre_window`: the adaptive tier pump + its step, over the glue primitives.
+    unsafe fn glue_pre_window(ops: &BatchOps) -> c_int {
+        ops.drive_reset();
+        let taw0 = Instant::now();
+        if ops.adapt_nowait() {
+            ops.apply_pending(false);
+        } else if ops.aov() && ops.pending_count() > 0 && !ops.aflipped() {
+            let (complement, soft) = ops.aov_state();
+            if complement && !soft {
+                ops.apply_pending(true);
+            } else {
+                ops.aov_flip();
+            }
+        } else if ops.pending_count() == 0 || ops.pending_age_bump() >= ops.adapt_lag() {
+            ops.apply_pending(true);
+        }
+        if let Err(e) = ops.adapt_tick() {
+            print_serve_err(&e);
+            return -1;
+        }
+        ops.rreq_add(0, taw0.elapsed().as_secs_f64() * 1e3);
+        1
+    }
+
+    /// generate.cpp's `p4h.ensure_kv`: K/V growth + the serve pool reservation, then the trace mark.
+    unsafe fn glue_ensure_kv(ops: &BatchOps, pos: i64, t: i32) -> c_int {
+        let need = pos + i64::from(t) + 64;
+        let (on, cells) = ops.kvg_state();
+        if on && need > cells && !ops.kvg_grow(need) {
+            print_serve_err("the K/V cannot grow: no VRAM is left");
+            return -1;
+        }
+        if !ops.kv_reserve_serve(pos + i64::from(t)) {
+            print_serve_err(&format!(
+                "KV pool full: the decoding lanes hold all {} cells of --kv-pool-tokens; try again when one finishes",
+                ops.kv_total()
+            ));
+            return -1;
+        }
+        ops.trace_what(c"window", pos, i64::from(t));
+        1
     }
 
     unsafe fn drive_failed(b: &P4Bound) -> Option<String> {
@@ -5452,19 +5562,12 @@ unsafe extern "C" fn cb_mtp_draft_slots_batch(
 
 impl Piece4VerifyMtp {
     /// Hand every C++ `Verifier::run` / `commit` and `MtpDrafter::draft` / `prefill` (prompt windows, the drafter's
-    /// prompt K/V, `draft_first`, the C++ fallbacks) to the Rust plane.  Called once with TALUS_FN_RUST=1
-    /// (engine.rs qwen4exp-p4 hook); TALUS_FN_P4=0 / TALUS_P4_CPP=1 keeps every C++ body.
+    /// prompt K/V, `draft_first`, the C++ fallbacks) to the Rust plane.  Called once at startup (engine.rs qwen4exp-p4
+    /// hook).
     pub fn install_plane(kernels: &Qwen4ExpKernels) -> Result<(), String> {
-        // qwen4exp-r2v: the objects' setup (init / load / bind / logit bias) first; TALUS_FN_R2V=0 keeps the C++ bodies
+        // qwen4exp-r2v: the objects' setup (init / load / bind / logit bias) first
         if let Err(e) = setup::install(kernels) {
             eprintln!("talus-qwen4exp: {e}");
-        }
-        if env_flag("TALUS_P4_CPP")
-            || std::env::var("TALUS_FN_P4")
-                .map(|v| v.trim() == "0")
-                .unwrap_or(false)
-        {
-            return Ok(());
         }
         let f =
             p4_ffi(kernels).ok_or("qwen4exp-p4: the tk_qwen4exp_p4_* table is not available")?;

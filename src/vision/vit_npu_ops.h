@@ -16,6 +16,6 @@ struct VitNpuOps {
     ) = nullptr;
 };
 
-extern VitNpuOps g_vit_npu_ops;
+inline VitNpuOps g_vit_npu_ops{};
 
 }  // namespace strata_vit

@@ -347,6 +347,104 @@ pub enum hipMemcpyKind {
 }
 pub use hipMemcpyKind::*;
 
+/// HIP pointer memory type (`hipMemoryType`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum hipMemoryType {
+    #[default]
+    hipMemoryTypeUnregistered = 0,
+    hipMemoryTypeHost = 1,
+    hipMemoryTypeDevice = 2,
+    hipMemoryTypeManaged = 3,
+    hipMemoryTypeArray = 10,
+}
+pub use hipMemoryType::*;
+
+/// HIP pointer attributes (`hipPointerAttribute_t`, ROCm 6.0 / 7.0 layout).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct hipPointerAttribute_t {
+    pub mem_type: hipMemoryType,
+    pub device: c_int,
+    pub device_pointer: *mut c_void,
+    pub host_pointer: *mut c_void,
+    pub is_managed: c_int,
+    pub allocation_flags: c_uint,
+}
+
+/// HIP memory location type (`hipMemLocationType`; `hipMemLocationTypeNone` shares `Invalid`'s 0 and is omitted).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum hipMemLocationType {
+    #[default]
+    hipMemLocationTypeInvalid = 0,
+    hipMemLocationTypeDevice = 1,
+    hipMemLocationTypeHost = 2,
+    hipMemLocationTypeHostNuma = 3,
+}
+pub use hipMemLocationType::*;
+
+/// HIP VMM allocation type (`hipMemAllocationType`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum hipMemAllocationType {
+    #[default]
+    hipMemAllocationTypeInvalid = 0,
+    hipMemAllocationTypePinned = 1,
+    hipMemAllocationTypeManaged = 2,
+}
+pub use hipMemAllocationType::*;
+
+/// HIP VMM access flags (`hipMemAccessFlags`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum hipMemAccessFlags {
+    #[default]
+    hipMemAccessFlagsProtNone = 0,
+    hipMemAccessFlagsProtRead = 1,
+    hipMemAccessFlagsProtReadWrite = 3,
+}
+pub use hipMemAccessFlags::*;
+
+/// HIP VMM granularity query option (`hipMemAllocationGranularity_flags`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum hipMemAllocationGranularityFlags {
+    #[default]
+    hipMemAllocationGranularityMinimum = 0,
+    hipMemAllocationGranularityRecommended = 1,
+}
+pub use hipMemAllocationGranularityFlags::*;
+
+/// HIP memory location (`hipMemLocation`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct hipMemLocation {
+    pub mem_type: hipMemLocationType,
+    pub id: c_int,
+}
+
+/// HIP VMM allocation property (`hipMemAllocationProp`); the C union of requested handle types is one `c_uint`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct hipMemAllocationProp {
+    pub alloc_type: hipMemAllocationType,
+    pub requested_handle_types: c_uint,
+    pub location: hipMemLocation,
+    pub win32_handle_meta_data: *mut c_void,
+    pub compression_type: u8,
+    pub gpu_direct_rdma_capable: u8,
+    pub usage: u16,
+}
+
+/// HIP VMM access descriptor (`hipMemAccessDesc`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct hipMemAccessDesc {
+    pub location: hipMemLocation,
+    pub flags: hipMemAccessFlags,
+}
+
 /// HIP device attribute query enum (`hipDeviceAttribute_t`, ROCm 6.0 / 7.0).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -667,6 +765,45 @@ pub mod linked_ffi {
             hstPtr: *mut c_void,
             flags: c_uint,
         ) -> hipError_t;
+        pub fn hipPointerGetAttributes(
+            attr: *mut hipPointerAttribute_t,
+            ptr: *const c_void,
+        ) -> hipError_t;
+        // HIP virtual memory management (the elastic K/V pool, --kv-grow)
+        pub fn hipMemCreate(
+            handle: *mut *mut c_void,
+            size: usize,
+            prop: *const hipMemAllocationProp,
+            flags: u64,
+        ) -> hipError_t;
+        pub fn hipMemRelease(handle: *mut c_void) -> hipError_t;
+        pub fn hipMemGetAllocationGranularity(
+            granularity: *mut usize,
+            prop: *const hipMemAllocationProp,
+            option: hipMemAllocationGranularityFlags,
+        ) -> hipError_t;
+        pub fn hipMemAddressReserve(
+            ptr: *mut *mut c_void,
+            size: usize,
+            alignment: usize,
+            addr: *mut c_void,
+            flags: u64,
+        ) -> hipError_t;
+        pub fn hipMemAddressFree(ptr: *mut c_void, size: usize) -> hipError_t;
+        pub fn hipMemMap(
+            ptr: *mut c_void,
+            size: usize,
+            offset: usize,
+            handle: *mut c_void,
+            flags: u64,
+        ) -> hipError_t;
+        pub fn hipMemUnmap(ptr: *mut c_void, size: usize) -> hipError_t;
+        pub fn hipMemSetAccess(
+            ptr: *mut c_void,
+            size: usize,
+            desc: *const hipMemAccessDesc,
+            count: usize,
+        ) -> hipError_t;
 
         pub fn hipStreamCreate(stream: *mut hipStream_t) -> hipError_t;
         pub fn hipStreamCreateWithFlags(stream: *mut hipStream_t, flags: c_uint) -> hipError_t;
@@ -756,6 +893,23 @@ type FnHipHostRegister = unsafe extern "C" fn(*mut c_void, usize, c_uint) -> hip
 type FnHipHostUnregister = unsafe extern "C" fn(*mut c_void) -> hipError_t;
 type FnHipHostGetDevicePointer =
     unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint) -> hipError_t;
+type FnHipPointerGetAttributes =
+    unsafe extern "C" fn(*mut hipPointerAttribute_t, *const c_void) -> hipError_t;
+type FnHipMemCreate =
+    unsafe extern "C" fn(*mut *mut c_void, usize, *const hipMemAllocationProp, u64) -> hipError_t;
+type FnHipMemRelease = unsafe extern "C" fn(*mut c_void) -> hipError_t;
+type FnHipMemGetAllocationGranularity = unsafe extern "C" fn(
+    *mut usize,
+    *const hipMemAllocationProp,
+    hipMemAllocationGranularityFlags,
+) -> hipError_t;
+type FnHipMemAddressReserve =
+    unsafe extern "C" fn(*mut *mut c_void, usize, usize, *mut c_void, u64) -> hipError_t;
+type FnHipMemAddressFree = unsafe extern "C" fn(*mut c_void, usize) -> hipError_t;
+type FnHipMemMap = unsafe extern "C" fn(*mut c_void, usize, usize, *mut c_void, u64) -> hipError_t;
+type FnHipMemUnmap = unsafe extern "C" fn(*mut c_void, usize) -> hipError_t;
+type FnHipMemSetAccess =
+    unsafe extern "C" fn(*mut c_void, usize, *const hipMemAccessDesc, usize) -> hipError_t;
 
 type FnHipStreamCreate = unsafe extern "C" fn(*mut hipStream_t) -> hipError_t;
 type FnHipStreamCreateWithFlags = unsafe extern "C" fn(*mut hipStream_t, c_uint) -> hipError_t;
@@ -819,6 +973,15 @@ pub struct HipDynamicTable {
     pub hipHostRegister: FnHipHostRegister,
     pub hipHostUnregister: FnHipHostUnregister,
     pub hipHostGetDevicePointer: FnHipHostGetDevicePointer,
+    pub hipPointerGetAttributes: FnHipPointerGetAttributes,
+    pub hipMemCreate: FnHipMemCreate,
+    pub hipMemRelease: FnHipMemRelease,
+    pub hipMemGetAllocationGranularity: FnHipMemGetAllocationGranularity,
+    pub hipMemAddressReserve: FnHipMemAddressReserve,
+    pub hipMemAddressFree: FnHipMemAddressFree,
+    pub hipMemMap: FnHipMemMap,
+    pub hipMemUnmap: FnHipMemUnmap,
+    pub hipMemSetAccess: FnHipMemSetAccess,
     pub hipStreamCreate: FnHipStreamCreate,
     pub hipStreamCreateWithFlags: FnHipStreamCreateWithFlags,
     pub hipStreamDestroy: FnHipStreamDestroy,
@@ -972,6 +1135,15 @@ impl HipDynamicTable {
             hipHostRegister: Self::sym(handle, c"hipHostRegister")?,
             hipHostUnregister: Self::sym(handle, c"hipHostUnregister")?,
             hipHostGetDevicePointer: Self::sym(handle, c"hipHostGetDevicePointer")?,
+            hipPointerGetAttributes: Self::sym(handle, c"hipPointerGetAttributes")?,
+            hipMemCreate: Self::sym(handle, c"hipMemCreate")?,
+            hipMemRelease: Self::sym(handle, c"hipMemRelease")?,
+            hipMemGetAllocationGranularity: Self::sym(handle, c"hipMemGetAllocationGranularity")?,
+            hipMemAddressReserve: Self::sym(handle, c"hipMemAddressReserve")?,
+            hipMemAddressFree: Self::sym(handle, c"hipMemAddressFree")?,
+            hipMemMap: Self::sym(handle, c"hipMemMap")?,
+            hipMemUnmap: Self::sym(handle, c"hipMemUnmap")?,
+            hipMemSetAccess: Self::sym(handle, c"hipMemSetAccess")?,
             hipStreamCreate: Self::sym(handle, c"hipStreamCreate")?,
             hipStreamCreateWithFlags: Self::sym(handle, c"hipStreamCreateWithFlags")?,
             hipStreamDestroy: Self::sym(handle, c"hipStreamDestroy")?,
@@ -1877,6 +2049,155 @@ impl HipRuntime {
         }
     }
 
+    pub unsafe fn hipPointerGetAttributes(
+        &self,
+        attr: *mut hipPointerAttribute_t,
+        ptr: *const c_void,
+    ) -> hipError_t {
+        match &self.inner {
+            RuntimeInner::Dynamic(d) => (d.hipPointerGetAttributes)(attr, ptr),
+            // The simulated runtime has no real pointers to classify; callers treat a failure as
+            // "not device memory" and take their plain-copy path, which stays correct.
+            RuntimeInner::Simulated(_) => {
+                if attr.is_null() || ptr.is_null() {
+                    return sim_record_status(hipErrorInvalidValue);
+                }
+                sim_record_status(hipErrorInvalidValue)
+            }
+        }
+    }
+
+    pub unsafe fn hipMemCreate(
+        &self,
+        handle: *mut *mut c_void,
+        size: usize,
+        prop: *const hipMemAllocationProp,
+        flags: u64,
+    ) -> hipError_t {
+        match &self.inner {
+            RuntimeInner::Dynamic(d) => (d.hipMemCreate)(handle, size, prop, flags),
+            // The simulated runtime has no physical backing stores; callers treat any failure as
+            // "VMM unavailable" and stay on their non-elastic path, which stays correct.
+            RuntimeInner::Simulated(_) => {
+                if handle.is_null() || size == 0 || prop.is_null() {
+                    return sim_record_status(hipErrorInvalidValue);
+                }
+                sim_record_status(hipErrorNotSupported)
+            }
+        }
+    }
+
+    pub unsafe fn hipMemRelease(&self, handle: *mut c_void) -> hipError_t {
+        match &self.inner {
+            RuntimeInner::Dynamic(d) => (d.hipMemRelease)(handle),
+            RuntimeInner::Simulated(_) => {
+                if handle.is_null() {
+                    return sim_record_status(hipErrorInvalidValue);
+                }
+                sim_record_status(hipErrorNotSupported)
+            }
+        }
+    }
+
+    pub unsafe fn hipMemGetAllocationGranularity(
+        &self,
+        granularity: *mut usize,
+        prop: *const hipMemAllocationProp,
+        option: hipMemAllocationGranularityFlags,
+    ) -> hipError_t {
+        match &self.inner {
+            RuntimeInner::Dynamic(d) => {
+                (d.hipMemGetAllocationGranularity)(granularity, prop, option)
+            }
+            RuntimeInner::Simulated(_) => {
+                if granularity.is_null() || prop.is_null() {
+                    return sim_record_status(hipErrorInvalidValue);
+                }
+                sim_record_status(hipErrorNotSupported)
+            }
+        }
+    }
+
+    pub unsafe fn hipMemAddressReserve(
+        &self,
+        ptr: *mut *mut c_void,
+        size: usize,
+        alignment: usize,
+        addr: *mut c_void,
+        flags: u64,
+    ) -> hipError_t {
+        match &self.inner {
+            RuntimeInner::Dynamic(d) => (d.hipMemAddressReserve)(ptr, size, alignment, addr, flags),
+            RuntimeInner::Simulated(_) => {
+                if ptr.is_null() || size == 0 {
+                    return sim_record_status(hipErrorInvalidValue);
+                }
+                sim_record_status(hipErrorNotSupported)
+            }
+        }
+    }
+
+    pub unsafe fn hipMemAddressFree(&self, ptr: *mut c_void, size: usize) -> hipError_t {
+        match &self.inner {
+            RuntimeInner::Dynamic(d) => (d.hipMemAddressFree)(ptr, size),
+            RuntimeInner::Simulated(_) => {
+                if ptr.is_null() || size == 0 {
+                    return sim_record_status(hipErrorInvalidValue);
+                }
+                sim_record_status(hipErrorNotSupported)
+            }
+        }
+    }
+
+    pub unsafe fn hipMemMap(
+        &self,
+        ptr: *mut c_void,
+        size: usize,
+        offset: usize,
+        handle: *mut c_void,
+        flags: u64,
+    ) -> hipError_t {
+        match &self.inner {
+            RuntimeInner::Dynamic(d) => (d.hipMemMap)(ptr, size, offset, handle, flags),
+            RuntimeInner::Simulated(_) => {
+                if ptr.is_null() || size == 0 || handle.is_null() {
+                    return sim_record_status(hipErrorInvalidValue);
+                }
+                sim_record_status(hipErrorNotSupported)
+            }
+        }
+    }
+
+    pub unsafe fn hipMemUnmap(&self, ptr: *mut c_void, size: usize) -> hipError_t {
+        match &self.inner {
+            RuntimeInner::Dynamic(d) => (d.hipMemUnmap)(ptr, size),
+            RuntimeInner::Simulated(_) => {
+                if ptr.is_null() || size == 0 {
+                    return sim_record_status(hipErrorInvalidValue);
+                }
+                sim_record_status(hipErrorNotSupported)
+            }
+        }
+    }
+
+    pub unsafe fn hipMemSetAccess(
+        &self,
+        ptr: *mut c_void,
+        size: usize,
+        desc: *const hipMemAccessDesc,
+        count: usize,
+    ) -> hipError_t {
+        match &self.inner {
+            RuntimeInner::Dynamic(d) => (d.hipMemSetAccess)(ptr, size, desc, count),
+            RuntimeInner::Simulated(_) => {
+                if ptr.is_null() || size == 0 || desc.is_null() || count == 0 {
+                    return sim_record_status(hipErrorInvalidValue);
+                }
+                sim_record_status(hipErrorNotSupported)
+            }
+        }
+    }
+
     pub unsafe fn hipHostGetDevicePointer(
         &self,
         dev_ptr: *mut *mut c_void,
@@ -2628,6 +2949,71 @@ pub unsafe extern "C" fn hipHostGetDevicePointer(
     flags: c_uint,
 ) -> hipError_t {
     HipRuntime::global().hipHostGetDevicePointer(devPtr, hstPtr, flags)
+}
+
+pub unsafe extern "C" fn hipPointerGetAttributes(
+    attr: *mut hipPointerAttribute_t,
+    ptr: *const c_void,
+) -> hipError_t {
+    HipRuntime::global().hipPointerGetAttributes(attr, ptr)
+}
+
+pub unsafe extern "C" fn hipMemCreate(
+    handle: *mut *mut c_void,
+    size: usize,
+    prop: *const hipMemAllocationProp,
+    flags: u64,
+) -> hipError_t {
+    HipRuntime::global().hipMemCreate(handle, size, prop, flags)
+}
+
+pub unsafe extern "C" fn hipMemRelease(handle: *mut c_void) -> hipError_t {
+    HipRuntime::global().hipMemRelease(handle)
+}
+
+pub unsafe extern "C" fn hipMemGetAllocationGranularity(
+    granularity: *mut usize,
+    prop: *const hipMemAllocationProp,
+    option: hipMemAllocationGranularityFlags,
+) -> hipError_t {
+    HipRuntime::global().hipMemGetAllocationGranularity(granularity, prop, option)
+}
+
+pub unsafe extern "C" fn hipMemAddressReserve(
+    ptr: *mut *mut c_void,
+    size: usize,
+    alignment: usize,
+    addr: *mut c_void,
+    flags: u64,
+) -> hipError_t {
+    HipRuntime::global().hipMemAddressReserve(ptr, size, alignment, addr, flags)
+}
+
+pub unsafe extern "C" fn hipMemAddressFree(ptr: *mut c_void, size: usize) -> hipError_t {
+    HipRuntime::global().hipMemAddressFree(ptr, size)
+}
+
+pub unsafe extern "C" fn hipMemMap(
+    ptr: *mut c_void,
+    size: usize,
+    offset: usize,
+    handle: *mut c_void,
+    flags: u64,
+) -> hipError_t {
+    HipRuntime::global().hipMemMap(ptr, size, offset, handle, flags)
+}
+
+pub unsafe extern "C" fn hipMemUnmap(ptr: *mut c_void, size: usize) -> hipError_t {
+    HipRuntime::global().hipMemUnmap(ptr, size)
+}
+
+pub unsafe extern "C" fn hipMemSetAccess(
+    ptr: *mut c_void,
+    size: usize,
+    desc: *const hipMemAccessDesc,
+    count: usize,
+) -> hipError_t {
+    HipRuntime::global().hipMemSetAccess(ptr, size, desc, count)
 }
 
 pub unsafe extern "C" fn hipStreamCreate(stream: *mut hipStream_t) -> hipError_t {

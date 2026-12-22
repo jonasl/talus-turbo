@@ -4,7 +4,6 @@
 // which group of rows, which variant of each step, and every buffer offset. Each function here enqueues exactly the
 // kernel(s) Verifier::record_window enqueues at the same point - no control flow beyond picking the one kernel the
 // Rust caller named - so a window recorded from Rust is the same graph as the C++ one, node for node.
-#include "qwen4exp_r2.hpp"   // qwen4exp-r2: the layer.cpp launch helpers as thin wrappers
 #include "talus_qwen4exp_kernels.h"
 
 #include "strata/core/layer.hpp"
@@ -52,88 +51,6 @@
 #include <exception>
 #include <string>
 
-namespace strata::core {
-// verify.cpp's hook (qwen4exp-p3 block): the registered Rust recorder, consulted by Verifier::capture
-using Qwen4expP3Recorder = int (*)(void* user, void* ver, int t, void* stream, char* err, size_t cap);
-extern Qwen4expP3Recorder g_qwen4exp_p3_recorder;
-extern void* g_qwen4exp_p3_user;
-
-/// Friend of Verifier (verify.hpp): reads the recorder's buffers and state, writes `groups_`.
-struct Qwen4expP3Access {
-    static void view(Verifier& v, tk_qwen4exp_p3_window_view_t& o) {
-        using namespace strata::kernels;
-        const ModelGeometry& g = *v.g_;
-        SessionState& ss = *v.ss_;
-        std::memset(&o, 0, sizeof o);
-        o.ver = &v; o.ss = &ss; o.wt = v.wt_; o.g = &g;
-        o.n_embd = g.n_embd; o.hc = g.hc; o.hc_lr = g.hc_lr; o.k = ss.k; o.conv_channels = g.ssm_conv_channels;
-        o.value_dim = g.ssm_value_dim; o.v_heads = g.ssm_v_heads; o.k_heads = g.ssm_k_heads;
-        o.state_size = g.ssm_state_size; o.d_conv = g.ssm_d_conv;
-        o.n_head = g.n_head; o.head_dim = g.head_dim; o.n_head_kv = g.n_head_kv; o.idx_q_heads = g.idx_q_heads;
-        o.idx_key_dim = g.idx_key_dim; o.n_expert = g.n_expert; o.n_ff = g.n_ff; o.n_layers = g.n_layers;
-        o.n_vocab = v.n_vocab_;
-        const QsaShapes s = qsa_shapes(g);
-        o.idx_block = s.idx_block; o.n_rot = s.n_rot; o.step_count = kStepCount; o.step_pos = kStepPos;
-        o.ng_hist = NG_HIST; o.ng_hc_dim = NG_HC_DIM; o.ng_n_embd = NG_N_EMBD;
-        o.max_t = v.max_t_; o.plan_i32 = v.plan_i32_; o.cap = v.cap_; o.max_blocks = v.max_blocks_;
-        o.attn_scratch_floats = v.attn_scratch_floats_; o.lb = v.lb_; o.le = v.le_; o.gdn_ord0 = ss.gdn_ord0;
-        o.n_qsa_layers = g.n_qsa_layers();
-        o.staging_blobs = Verifier::kStagingBlobs; o.pcie_group_rows = Verifier::kPcieGroupRows;
-        o.gdn_floats = (int64_t) ((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                  (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1));
-        o.max_blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
-        o.ple_block_scratch_bytes = (int64_t) ple_block_scratch_bytes();
-        o.eps = 1e-6f;
-        o.batch_rec = v.batch_rec_; o.split = v.split_; o.prof_on = v.prof_on_; o.trace_on = v.trace_m_ != nullptr;
-        o.ar_on = v.ar_on(); o.device_plan = v.device_plan_; o.remote_opt = v.remote_opt_ != nullptr;
-        o.always_publish = v.always_publish_; o.df_branch = v.df_branch_;
-        o.head_loaded = v.head_ != nullptr && v.head_->loaded();
-        o.head_type = o.head_loaded ? v.head_->type() : -1;
-        o.head_weights = o.head_loaded ? v.head_->weights() : nullptr;
-        o.ple_ready = ss.ple.ready(); o.ple_stage = v.ple_stage();
-        o.native_layout = strata::kernels::cpu::expert_layout().native;
-        o.pcie_mode = v.sink_.pcie_mode;
-        o.sh_fork_ready = v.sh_cs_ != nullptr && v.ev_fork_ != nullptr && v.ev_join_ != nullptr;
-        o.ple_key_bf16 = ss.ple.w.key_bf16 != nullptr; o.ple_value_bf16 = ss.ple.w.value_bf16 != nullptr;
-        o.ple_key_native = ss.ple.w.key_native_data != nullptr;
-        o.has_hand_in = v.hand_in_ != nullptr;
-        o.cs = v.cs_; o.sh_cs = v.sh_cs_; o.ev_fork = v.ev_fork_; o.ev_join = v.ev_join_;
-        o.tok = v.tok_; o.step = v.step_; o.pos = v.pos_; o.m_tok = v.m_tok_; o.m_step = v.m_step_; o.m_pos = v.m_pos_;
-        o.ple = v.ple_; o.emb = v.emb_; o.R = v.R_; o.mixed = v.mixed_; o.bo = v.bo_; o.inj = v.inj_; o.inj2 = v.inj2_;
-        o.lo = v.lo_; o.rs = v.rs_; o.xn = v.xn_; o.m_ple = v.m_ple_;
-        o.xq = v.xq_; o.xil = v.xil_; o.sh_xq = v.sh_xq_;
-        o.qkv_L = v.qkv_L_; o.h_L = v.h_L_; o.gate_L = v.gate_L_; o.beta_L = v.beta_L_; o.z = v.z_; o.y = v.y_;
-        o.qfull = v.qfull_; o.qcur = v.qcur_; o.kcur = v.kcur_; o.vcur = v.vcur_; o.idx_raw_L = v.idx_raw_L_;
-        o.qidx = v.qidx_; o.scores = v.scores_; o.attn = v.attn_; o.attn32 = v.attn32_; o.attn_scratch = v.attn_scratch_;
-        o.tail_snap = v.tail_snap_; o.sel = v.sel_;
-        o.logits = v.logits_; o.w = v.w_; o.shared = v.shared_; o.parts = v.parts_; o.hit_out = v.hit_out_;
-        o.ids = v.ids_; o.plan = v.plan_; o.staging = v.staging_; o.hit_xq = v.hit_xq_; o.nat_xq = v.nat_xq_;
-        o.hit_xs = v.hit_xs_; o.hit_scratch = v.hit_scratch_;
-        o.head_mixed = v.head_mixed_; o.head_inj = v.head_inj_; o.head_logits = v.head_logits_; o.sh_bf16 = v.sh_bf16_;
-        o.arg_scratch = v.arg_scratch_; o.one = v.one_;
-        o.sh_gate = v.sh_gate_; o.sh_up = v.sh_up_; o.sh_g = v.sh_g_; o.hist_snap = v.hist_snap_;
-        o.qcnt = v.qcnt_; o.skip = v.skip_; o.slot_off_d = v.slot_off_d_; o.m_plan_err = v.m_plan_err_;
-        o.m_x = v.m_x_; o.m_ids = v.m_ids_; o.m_w = v.m_w_; o.m_seq = v.m_seq_; o.m_flag = v.m_flag_;
-        o.m_flagA = v.m_flagA_; o.m_flagB = v.m_flagB_; o.m_plan = v.m_plan_; o.m_ymiss = v.m_ymiss_;
-        o.m_out = v.m_out_; o.m_nf = v.m_nf_;
-        o.gdn_state = ss.gdn_state; o.ple_hist = ss.ple.hist; o.ple_scratch = ss.ple.scratch;
-        o.d_res = v.hits_.d_res; o.cache_base = v.hits_.cache_base; o.blob = v.hits_.blob;
-        o.ple_key = v.ple_key_; o.ple_val = v.ple_val_;
-        o.ple_w_key_bf16 = ss.ple.w.key_bf16; o.ple_w_value_bf16 = ss.ple.w.value_bf16;
-        o.ple_w_key_native = ss.ple.w.key_native_data; o.ple_w_key_native_type = ss.ple.w.key_native_type;
-        o.mrope_stride = v.mrope_stride_;
-        o.tail_snap_b = v.tail_snap_b_;
-        o.brow = v.batch_rec_ ? v.brow_ : nullptr;
-        o.slots = v.slots_.empty() ? nullptr : (void* const*) v.slots_.data();
-        o.n_slots = (int32_t) v.slots_.size();
-        o.pad_b0 = 0;
-    }
-    static void set_groups(Verifier& v, int t, int g) {
-        if (t >= 0 && t < 9 && !v.batch_rec_) v.groups_[t] = g;
-    }
-};
-}  // namespace strata::core
-
 namespace {
 using namespace strata::core;
 using namespace strata::kernels;
@@ -153,13 +70,8 @@ const ModelGeometry& G(const void* g) { return *(const ModelGeometry*) g; }
 SessionState& SS(void* ss) { return *(SessionState*) ss; }
 const QsaState& QST(void* ss, int64_t qi) { return SS(ss).qsa_states[qi]; }
 
-int recorder_tramp(void* user, void* ver, int t, void* stream, char* err, size_t cap);
 tk_qwen4exp_p3_recorder_fn g_rust_fn = nullptr;
 void* g_rust_user = nullptr;
-
-int recorder_tramp(void* user, void* ver, int t, void* stream, char* err, size_t cap) {
-    return g_rust_fn ? g_rust_fn(user, ver, t, stream, err, cap) : 0;
-}
 
 bool gfx12_device() {
 #if defined(STRATA_USE_HIP)
@@ -191,8 +103,6 @@ extern "C" {
 void tk_qwen4exp_p3_set_window_recorder(tk_qwen4exp_p3_recorder_fn fn, void* user) {
     g_rust_fn = fn;
     g_rust_user = user;
-    strata::core::g_qwen4exp_p3_user = user;
-    strata::core::g_qwen4exp_p3_recorder = fn ? &recorder_tramp : nullptr;
 }
 
 int tk_qwen4exp_p3_last_error(char* buf, size_t cap) {
@@ -212,7 +122,6 @@ uint64_t tk_qwen4exp_p3_runtime_flags(void) {
     if (ple_native_postops_enabled()) f |= 1ull << 6;
     if (gr_native_mmvf_enabled()) f |= 1ull << 7;
     if (argmax_rows_wanted()) f |= 1ull << 8;
-    if (Verifier::nan_guard_on()) f |= 1ull << 9;
     if (pdl_supported()) f |= 1ull << 10;
     if (gfx12_device()) f |= 1ull << 11;
 #if defined(STRATA_USE_HIP)
@@ -225,118 +134,30 @@ uint64_t tk_qwen4exp_p3_runtime_flags(void) {
     return f;
 }
 
-int tk_qwen4exp_p3_window_view(void* ver, tk_qwen4exp_p3_window_view_t* out) {
-    if (ver == nullptr || out == nullptr) return -1;
-    Qwen4expP3Access::view(*(Verifier*) ver, *out);
-    return 0;
+int tk_qwen4exp_p3_window_view(void*, tk_qwen4exp_p3_window_view_t* out) {
+    if (out) std::memset(out, 0, sizeof *out);
+    g_err = "p3_window_view removed (Rust StandaloneRuntime builds TkP3WindowView directly)";
+    return -1;
 }
 
-int tk_qwen4exp_p3_set_groups(void* ver, int t, int g) {
-    if (ver == nullptr) return -1;
-    Qwen4expP3Access::set_groups(*(Verifier*) ver, t, g);
-    return 0;
+int tk_qwen4exp_p3_set_groups(void*, int, int) { return 0; }
+
+int tk_qwen4exp_p3_qsa_view(void*, int64_t, tk_qwen4exp_p3_qsa_view_t* o) {
+    if (o) std::memset(o, 0, sizeof *o);
+    g_err = "p3_qsa_view removed (Rust StandaloneRuntime builds TkP3QsaView directly)";
+    return -1;
 }
 
-int tk_qwen4exp_p3_qsa_view(void* ss, int64_t qi, tk_qwen4exp_p3_qsa_view_t* o) {
-    if (ss == nullptr || o == nullptr) return -1;
-    const QsaState& st = QST(ss, qi);
-    std::memset(o, 0, sizeof *o);
-    o->idx_tail = st.idx_tail; o->idx_dead = st.idx_dead; o->idx_pooled = st.idx_pooled;
-    o->idx_block_pos = st.idx_block_pos; o->cos_tab = st.cos_tab; o->sin_tab = st.sin_tab; o->max_cells = st.max_cells;
-    o->kv_rot = st.kv_rot; o->kv_hybrid = st.kv_hybrid; o->kv_q4 = st.kv_q4; o->kv_int8 = st.kv_int8;
-    return 0;
+int tk_qwen4exp_p3_layer_weights(const void*, int32_t, int32_t, tk_qwen4exp_p3_layer_weights_t* o) {
+    if (o) std::memset(o, 0, sizeof *o);
+    g_err = "p3_layer_weights removed (Rust StandaloneRuntime builds layer weights directly)";
+    return -1;
 }
 
-int tk_qwen4exp_p3_layer_weights(const void* wt_, int32_t layer, int32_t is_qsa, tk_qwen4exp_p3_layer_weights_t* o) {
-    const WeightTable& wt = *(const WeightTable*) wt_;
-    const LayerView v(wt, layer);
-    std::memset(o, 0, sizeof *o);
-    o->is_qsa = is_qsa;
-    std::string missing;
-    auto need = [&](const char* suffix) -> const WeightRef* {
-        const WeightRef* r = v.get(suffix);
-        if (r == nullptr && missing.empty()) missing = v.name(suffix) + " is missing";
-        return r;
-    };
-    auto native = [&](const WeightRef* r, const char* suffix) -> bool {
-        if (r == nullptr) return false;
-        if (r->native_data == nullptr) {
-            if (missing.empty()) missing = "verify: " + v.name(suffix) + " is not served natively (run with --native)";
-            return false;
-        }
-        return true;
-    };
-    const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
-    for (int h = 0; h < 2; ++h) {
-        const WeightRef* n = need((std::string(pfx[h]) + "norm.weight").c_str());
-        const WeightRef* d = need((std::string(pfx[h]) + "down.weight").c_str());
-        const WeightRef* u = need((std::string(pfx[h]) + "up.weight").c_str());
-        const WeightRef* i = need((std::string(pfx[h]) + "inject.weight").c_str());
-        if (!n || !d || !u || !i) { g_err = missing; return -1; }
-        o->hc_norm[h] = (const float*) n->data; o->hc_down[h] = (const uint16_t*) d->data;
-        o->hc_up[h] = (const uint16_t*) u->data; o->hc_inject[h] = (const uint16_t*) i->data;
-        o->hc_q8_down[h] = (const uint8_t*) d->hc_q8; o->hc_q8_up[h] = (const uint8_t*) u->hc_q8;
-        o->hc_q8_inject[h] = (const uint8_t*) i->hc_q8;
-    }
-    if (!is_qsa) {
-        const WeightRef *wqkv = need("attn_qkv.weight"), *wg = need("attn_gate.weight"), *wout = need("ssm_out.weight"),
-                        *wa = need("ssm_alpha.weight"), *wb = need("ssm_beta.weight"), *wc = need("ssm_conv1d.weight"),
-                        *wnm = need("ssm_norm.weight"), *wdt = need("ssm_dt.bias"), *wsa = need("ssm_a");
-        if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) { g_err = missing; return -1; }
-        if (!native(wqkv, "attn_qkv.weight") || !native(wg, "attn_gate.weight") || !native(wout, "ssm_out.weight")) {
-            g_err = missing;
-            return -1;
-        }
-        o->qkv_type = wqkv->native_type; o->qkv = wqkv->native_data;
-        o->gate_type = wg->native_type; o->gate = wg->native_data;
-        o->out_type = wout->native_type; o->out = wout->native_data;
-        o->alpha = (const uint16_t*) wa->data; o->beta = (const uint16_t*) wb->data;
-        o->conv1d = (const float*) wc->data; o->ssm_norm = (const float*) wnm->data;
-        o->dt = (const float*) wdt->data; o->ssm_a = (const float*) wsa->data;
-    } else {
-        const WeightRef *wik = need("indexer.k_proj.weight"), *wq = need("attn_q.weight"), *wk = need("attn_k.weight"),
-                        *wv = need("attn_v.weight"), *wo = need("attn_output.weight"), *wiq = need("indexer.q_proj.weight"),
-                        *wqn = need("attn_q_norm.weight"), *wkn = need("attn_k_norm.weight"),
-                        *wiqn = need("indexer.q_norm.weight"), *wikn = need("indexer.k_norm.weight");
-        if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) { g_err = missing; return -1; }
-        if (!native(wq, "attn_q.weight") || !native(wk, "attn_k.weight") || !native(wv, "attn_v.weight") ||
-            !native(wo, "attn_output.weight")) {
-            g_err = missing;
-            return -1;
-        }
-        o->idx_k = (const uint16_t*) wik->data; o->idx_q = (const uint16_t*) wiq->data;
-        o->q_type = wq->native_type; o->q = wq->native_data; o->k_type = wk->native_type; o->k = wk->native_data;
-        o->v_type = wv->native_type; o->v = wv->native_data; o->o_type = wo->native_type; o->o = wo->native_data;
-        o->q_norm = (const float*) wqn->data; o->k_norm = (const float*) wkn->data;
-        o->iq_norm = (const float*) wiqn->data; o->ik_norm = (const float*) wikn->data;
-    }
-    const WeightRef* wr = v.get("ffn_gate_inp.weight");
-    o->router = wr ? (const uint16_t*) wr->data : nullptr;
-    const WeightRef *wgi = need("ffn_gate_inp_shexp.weight"), *wsg = need("ffn_gate_shexp.weight"),
-                    *wsu = need("ffn_up_shexp.weight"), *wsd = need("ffn_down_shexp.weight");
-    if (!wgi || !wsg || !wsu || !wsd) { g_err = missing; return -1; }
-    if (!native(wsg, "ffn_gate_shexp.weight") || !native(wsu, "ffn_up_shexp.weight") ||
-        !native(wsd, "ffn_down_shexp.weight")) {
-        g_err = missing;
-        return -1;
-    }
-    o->shexp_gate_inp = (const uint16_t*) wgi->data;
-    o->sg_type = wsg->native_type; o->sg = wsg->native_data;
-    o->su_type = wsu->native_type; o->su = wsu->native_data;
-    o->sd_type = wsd->native_type; o->sd = wsd->native_data;
-    return 0;
-}
-
-int tk_qwen4exp_p3_head_weights(const void* wt_, tk_qwen4exp_p3_head_weights_t* o) {
-    const WeightTable& wt = *(const WeightTable*) wt_;
-    std::memset(o, 0, sizeof *o);
-    const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
-                    *hu = wt.find("output_hc_up.weight");
-    if (!hn || !hd || !hu) { g_err = "verify: an output_hc_* weight is missing"; return -1; }
-    o->norm = (const float*) hn->data; o->down = (const uint16_t*) hd->data; o->up = (const uint16_t*) hu->data;
-    o->q8_down = (const uint8_t*) hd->hc_q8; o->q8_up = (const uint8_t*) hu->hc_q8;
-    o->forms_ok = hn->kind == WeightKind::F32 && hd->kind == WeightKind::Bf16InF32 && hu->kind == WeightKind::Bf16InF32;
-    return 0;
+int tk_qwen4exp_p3_head_weights(const void*, tk_qwen4exp_p3_head_weights_t* o) {
+    if (o) std::memset(o, 0, sizeof *o);
+    g_err = "p3_head_weights removed (Rust StandaloneRuntime builds head weights directly)";
+    return -1;
 }
 
 int tk_qwen4exp_p3_pdl_scope(int on) {
@@ -376,29 +197,9 @@ int tk_qwen4exp_p3_copy_from_mapped(float* dst, const float* src, int64_t n, voi
     P3_TRY(copy_from_mapped(dst, src, n, s))
 }
 
-int tk_qwen4exp_p3_embed_rows(const void* wt_, const int32_t* tok, int t, float* emb, void* s) {
-    try {
-        if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
-            ne->gather_dev(tok, t, emb, s);
-            return 0;
-        }
-        const WeightRef* w = ((const WeightTable*) wt_)->find("token_embd.weight");
-        if (w == nullptr || w->codebook_iq4nl || (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8)) {
-            g_err = "verify: token_embd.weight is missing or not an S2/S4/S8 tensor";
-            return -1;
-        }
-        const auto* codes = (const uint8_t*) w->data;
-        const auto* scales = (const float*) (codes + w->codes_bytes);
-        const auto* offsets = w->has_offset ? (const float*) (codes + w->codes_bytes + w->scales_bytes) : nullptr;
-        const uint64_t row_codes = (uint64_t) (w->ne0 / (8 / w->code_bits));
-        const uint64_t row_groups = (uint64_t) (w->ne0 / w->group_elems);
-        embedding_gather_dev(codes, scales, offsets, tok, t, w->ne0, w->code_bits, w->code_bias, w->group_elems,
-                             row_codes, row_groups, emb, s);
-        return 0;
-    } catch (const std::exception& e) {
-        g_err = e.what();
-        return -1;
-    }
+int tk_qwen4exp_p3_embed_rows(const void*, const int32_t*, int, float*, void*) {
+    g_err = "p3_embed_rows removed (use stateless tk_q36_embed_rows)";
+    return -1;
 }
 
 int tk_qwen4exp_p3_broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int t, void* s) {
@@ -703,18 +504,27 @@ int tk_qwen4exp_p3_qsa_block_topk(const void* g, const float* scores, const int3
                                   int64_t cap, int32_t* sel, void* s) {
     P3_TRY(qsa_block_topk(scores, steps, n, max_blocks, cap, qsa_shapes(G(g)), sel, s))
 }
-int tk_qwen4exp_p3_qsa_kv_resolve(const void* g, void* ss, int64_t qi, const int32_t* sel, const int32_t* steps, int64_t n,
-                                  int64_t cap, void* s) {
-    P3_TRY(strata::core::qwen4exp_r2::qsa_kv_resolve(QST(ss, qi), G(g), sel, steps, n, cap, s))   // qwen4exp-r2
+static inline QsaAttnPools inline_qsa_attn_pools(const QsaState& st) {
+    QsaAttnPools pools{};
+    pools.page_table = st.page_table;
+    if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
+    else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
+    else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
+    else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
+    return pools;
+}
+int tk_qwen4exp_p3_qsa_kv_resolve(const void*, void*, int64_t, const int32_t*, const int32_t*, int64_t, int64_t, void*) {
+    g_err = "qwen4exp_r2 removed (use StandaloneRuntime)";
+    return -1;
 }
 int tk_qwen4exp_p3_qsa_attn(const void* g, void* ss, int64_t qi, const float* q, const int32_t* sel, const int32_t* steps,
                             int64_t cap, float* scratch, float* attn, int64_t n, void* s) {
-    const QsaAttnPools pools = strata::core::qwen4exp_r2::qsa_attn_pools(QST(ss, qi));   // qwen4exp-r2
+    const QsaAttnPools pools = inline_qsa_attn_pools(QST(ss, qi));
     P3_TRY(qsa_decode_attn_batch(q, pools, sel, steps, cap, qsa_shapes(G(g)), scratch, attn, n, s))
 }
 int tk_qwen4exp_p3_qsa_attn_shared(const void* g, void* ss, int64_t qi, const float* q, const int32_t* sel,
                                    const int32_t* steps, int64_t cap, float* scratch, float* attn, int64_t n, void* s) {
-    const QsaAttnPools pools = strata::core::qwen4exp_r2::qsa_attn_pools(QST(ss, qi));   // qwen4exp-r2
+    const QsaAttnPools pools = inline_qsa_attn_pools(QST(ss, qi));
     P3_TRY(qsa_decode_attn_shared(q, pools, sel, steps, cap, qsa_shapes(G(g)), scratch, attn, n, s))
 }
 int tk_qwen4exp_p3_qsa_gate(const float* attn, const float* qfull, float* out, int rows, int head_dim, int native,
@@ -729,18 +539,10 @@ int tk_qwen4exp_p3_router_top10_multi(const float* logits, int32_t* ids, float* 
 int tk_qwen4exp_p3_router_topk_multi(const float* logits, int32_t* ids, float* w, int n_expert, int k, int n, void* s) {
     P3_TRY(native_router_topk(logits, ids, w, n_expert, k, n, s))
 }
-int tk_qwen4exp_p3_moe_route_row(const void* wt, const void* g, void* ss, int64_t layer, int64_t k, const float* x,
-                                 float* logits, int32_t* ids, float* w, void* s) {
-    MoEBuffers mb = SS(ss).moe;
-    mb.logits = logits; mb.ids = ids; mb.weights = w;
-    std::string err;
-    try {
-        if (!strata::core::qwen4exp_r2::moe_route(*(const WeightTable*) wt, G(g), layer, k, mb, x, s, err)) { g_err = err; return -1; }   // qwen4exp-r2
-    } catch (const std::exception& e) {
-        g_err = e.what();
-        return -1;
-    }
-    return 0;
+int tk_qwen4exp_p3_moe_route_row(const void*, const void*, void*, int64_t, int64_t, const float*,
+                                 float*, int32_t*, float*, void*) {
+    g_err = "qwen4exp_r2 removed (use StandaloneRuntime)";
+    return -1;
 }
 int tk_qwen4exp_p3_resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res, int n_expert,
                                  const uint8_t* base, const unsigned long long* slot_off, long long blob, int32_t* plan,
@@ -848,39 +650,19 @@ int tk_qwen4exp_p3_moe_combine(int variant, const float* parts, const float* hit
                native_moe_combine_multi_hits_added(parts, hits, dst, count, w, shared, out, n_embd, k, n, s);
            else native_moe_combine_multi(parts, w, shared, out, n_embd, k, n, s))
 }
-int tk_qwen4exp_p3_moe_combine_row(const void* g, void* ss, int64_t layer, int64_t k, const float* w, const float* shared,
-                                   const float* parts, float* out, void* s) {
-    MoEBuffers mb = SS(ss).moe;
-    mb.weights = const_cast<float*>(w);
-    mb.shared = const_cast<float*>(shared);
-    std::string err;
-    try {
-        if (!strata::core::qwen4exp_r2::moe_combine_parts(G(g), layer, k, mb, parts, out, s, err)) { g_err = err; return -1; }   // qwen4exp-r2
-    } catch (const std::exception& e) {
-        g_err = e.what();
-        return -1;
-    }
-    return 0;
+int tk_qwen4exp_p3_moe_combine_row(const void*, void*, int64_t, int64_t, const float*, const float*,
+                                   const float*, float*, void*) {
+    g_err = "qwen4exp_r2 removed (use StandaloneRuntime)";
+    return -1;
 }
 int tk_qwen4exp_p3_cvec_apply(float* R, int64_t layer, int64_t t, int64_t r_ld, const float* bo, int64_t bo_ld,
                               const float* inj, int64_t inj_ld, int write, void* s) {
     P3_TRY(cvec_apply(R, layer, t, r_ld, bo, bo_ld, inj, inj_ld, write != 0, s))
 }
-int tk_qwen4exp_p3_head_mix_row(const void* wt, const void* g, void* ss, float* R, float* mixed, float* logits,
-                                int full_head, void* s) {
-    BlockBuffers bb = SS(ss).block;
-    bb.R = R;
-    bb.mixed = mixed;
-    std::string err;
-    try {
-        const bool ok = full_head ? strata::core::qwen4exp_r2::lm_head(*(const WeightTable*) wt, G(g), bb, logits, s, err)   // qwen4exp-r2
-                                  : strata::core::qwen4exp_r2::lm_head_mix(*(const WeightTable*) wt, G(g), bb, s, err);
-        if (!ok) { g_err = err; return -1; }
-    } catch (const std::exception& e) {
-        g_err = e.what();
-        return -1;
-    }
-    return 0;
+int tk_qwen4exp_p3_head_mix_row(const void*, const void*, void*, float*, float*, float*,
+                                int, void*) {
+    g_err = "qwen4exp_r2 removed (use StandaloneRuntime)";
+    return -1;
 }
 int tk_qwen4exp_p3_argmax_rows(const float* logits, int rows, int n, void* scratch, int32_t* out, void* s) {
     P3_TRY(argmax_rows(logits, rows, n, scratch, out, s))
@@ -895,5 +677,188 @@ int tk_qwen4exp_p3_logits_nonfinite_rows(const float* logits, int rows, int n, u
     P3_TRY(logits_nonfinite_rows(logits, rows, n, flags, s))
 }
 int tk_qwen4exp_p3_gpu_noop(void* s) { P3_TRY(gpu_noop(s)) }
+
+// ---- stateless pointer-only QSA launchers for pure-Rust StandaloneRuntime (zero ModelGeometry/SessionState) ----
+typedef struct tk_qwen4exp_p3_qsa_raw {
+    int64_t n_head, n_head_kv, head_dim, n_rot, idx_q_heads, idx_key_dim, idx_block, idx_top_k;
+    int64_t max_cells, n_pages;
+    int32_t page_size, kv_int8, kv_q4, kv_hybrid, kv_rot, pad0;
+    uint16_t* k_pool;
+    uint16_t* v_pool;
+    int8_t* k_q;
+    int8_t* v_q;
+    uint16_t* k_scale;
+    uint16_t* v_scale;
+    uint8_t* k_q4;
+    uint8_t* v_q4;
+    int32_t* page_table;
+    float* idx_tail;
+    float* idx_dead;
+    float* idx_pooled;
+    int32_t* idx_block_pos;
+} tk_qwen4exp_p3_qsa_raw_t;
+
+static inline QsaShapes raw_qsa_shapes(const tk_qwen4exp_p3_qsa_raw_t* q) {
+    QsaShapes sh{};
+    sh.n_head = q->n_head;
+    sh.n_head_kv = q->n_head_kv;
+    sh.head_dim = q->head_dim;
+    sh.n_rot = q->n_rot;
+    sh.idx_n_head = q->idx_q_heads;
+    sh.idx_dim = q->idx_key_dim;
+    sh.idx_block = q->idx_block;
+    sh.idx_top_k = q->idx_top_k;
+    sh.page_size = q->page_size > 0 ? q->page_size : 1;
+    return sh;
+}
+
+int tk_qwen4exp_p3_kv_append_raw(const tk_qwen4exp_p3_qsa_raw_t* q, const int32_t* step, int step_stride,
+                                 const float* kcur, const float* vcur, int cur_stride, int n, void* s) {
+    if (!q) return -1;
+    const QsaShapes sh = raw_qsa_shapes(q);
+    try {
+        if (q->kv_hybrid) {
+            kv_append_q8_steps(q->k_q, q->k_q, q->k_scale, q->k_scale, q->page_table, step, step_stride, kcur, kcur,
+                               cur_stride, n, sh, s, nullptr);
+            kv_append_q4_steps(q->v_q4, q->v_q4, q->page_table, step, step_stride, n, vcur, vcur, sh, s, nullptr);
+        } else if (q->kv_q4) {
+            kv_append_q4_steps(q->k_q4, q->v_q4, q->page_table, step, step_stride, n, kcur, vcur, sh, s, nullptr);
+        } else if (q->kv_int8) {
+            kv_append_q8_steps(q->k_q, q->v_q, q->k_scale, q->v_scale, q->page_table, step, step_stride, kcur, vcur,
+                               cur_stride, n, sh, s, nullptr);
+        } else {
+            for (int t = 0; t < n; ++t)
+                kv_append_step(q->k_pool, q->v_pool, q->page_table, step + (size_t) t * step_stride,
+                               kcur + (size_t) t * cur_stride, vcur + (size_t) t * cur_stride, sh, s, nullptr);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        g_err = e.what();
+        return -1;
+    }
+}
+
+int tk_qwen4exp_p3_indexer_append_raw(const tk_qwen4exp_p3_qsa_raw_t* q, const float* raw, int64_t raw_stride,
+                                      const int32_t* step, int step_stride, int n, const float* gamma, float eps,
+                                      void* s) {
+    (void) raw_stride;
+    if (!q) return -1;
+    const QsaShapes sh = raw_qsa_shapes(q);
+    const QsaIndexerBuffers ib{q->idx_tail, q->idx_dead, q->idx_pooled, q->idx_block_pos};
+    P3_TRY(native_qsa_indexer_append_steps(raw, step, step_stride, n, 0, gamma, eps, ib, sh, q->max_cells,
+                                           rope_scaling(), s))
+}
+
+int tk_qwen4exp_p3_qsa_block_scores_raw(const tk_qwen4exp_p3_qsa_raw_t* q, const float* qidx, const int32_t* steps,
+                                        int64_t n, int64_t max_blocks, float* scores, void* s) {
+    if (!q) return -1;
+    P3_TRY(qsa_block_scores(q->idx_pooled, q->idx_dead, qidx, steps, n, max_blocks, raw_qsa_shapes(q), scores, s))
+}
+
+int tk_qwen4exp_p3_qsa_block_topk_raw(const tk_qwen4exp_p3_qsa_raw_t* q, const float* scores, const int32_t* steps,
+                                      int64_t n, int64_t max_blocks, int64_t cap, int32_t* sel, void* s) {
+    if (!q) return -1;
+    P3_TRY(qsa_block_topk(scores, steps, n, max_blocks, cap, raw_qsa_shapes(q), sel, s))
+}
+
+int tk_qwen4exp_p3_qsa_attn_raw(const tk_qwen4exp_p3_qsa_raw_t* q, const float* qbuf, const int32_t* sel,
+                                const int32_t* steps, int64_t cap, float* scratch, float* attn, int64_t n, void* s) {
+    if (!q) return -1;
+    QsaAttnPools pools{};
+    pools.k_pool = q->k_pool;
+    pools.v_pool = q->v_pool;
+    pools.k_q = q->k_q;
+    pools.v_q = q->v_q;
+    pools.k_scale = q->k_scale;
+    pools.v_scale = q->v_scale;
+    pools.k_q4 = q->k_q4;
+    pools.v_q4 = q->v_q4;
+    pools.page_table = q->page_table;
+    P3_TRY(qsa_decode_attn_batch(qbuf, pools, sel, steps, cap, raw_qsa_shapes(q), scratch, attn, n, s))
+}
+
+int tk_qwen4exp_p3_expert_grouped_raw(int32_t gu_type, int32_t d_type, int64_t n_embd, int64_t n_ff,
+                                      const unsigned long long* gp, const int32_t* gs, const int32_t* gn,
+                                      const int32_t* dst, const int32_t* tok, int64_t cap,
+                                      const void* x_nat, void* scratch, float* out, int64_t gy, void* s) {
+    try {
+        const NativeExpertLayout L = native_expert_layout(gu_type, d_type, n_embd, n_ff);
+        native_expert_grouped(L, gp, gs, gn, dst, tok, cap, cap, x_nat, scratch, out, s, gy);
+        return 0;
+    } catch (const std::exception& e) {
+        g_err = e.what();
+        return -1;
+    }
+}
+
+typedef struct tk_qwen4exp_p3_ple_weights_raw {
+    const uint8_t* key_codes;
+    const float* key_scales;
+    const uint16_t* value_bf16;
+    const float* norm_key;
+    const float* norm_query;
+    const float* norm_conv;
+    const uint16_t* conv1d_f16;
+    const void* key_native_data;
+    int32_t key_native_type;
+    void* key_native_q8_1;
+    const uint16_t* key_bf16;
+} tk_qwen4exp_p3_ple_weights_raw_t;
+
+int64_t tk_qwen4exp_p3_ple_scratch_bytes_raw(void) {
+    return (int64_t) ple_block_scratch_bytes();
+}
+
+int tk_qwen4exp_p3_ple_block_raw(const tk_qwen4exp_p3_ple_weights_raw_t* w, const float* emb, float* R, float* hist,
+                                 float* normalized, void* scratch, void* s) {
+    if (!w) return -1;
+    PleWeights pw{};
+    pw.key_codes = w->key_codes;
+    pw.key_scales = w->key_scales;
+    pw.value_bf16 = w->value_bf16;
+    pw.norm_key = w->norm_key;
+    pw.norm_query = w->norm_query;
+    pw.norm_conv = w->norm_conv;
+    pw.conv1d_f16 = w->conv1d_f16;
+    pw.key_native_data = w->key_native_data;
+    pw.key_native_type = w->key_native_type;
+    pw.key_native_q8_1 = w->key_native_q8_1;
+    pw.key_bf16 = w->key_bf16;
+    PleOut po{};
+    po.normalized = normalized;
+    po.result = R;
+    P3_TRY(ple_block(emb, R, hist, pw, po, scratch, s))
+}
+
+int tk_qwen4exp_p3_gdn_commit_layers_raw(
+    float* gdn_state, int64_t gdn_floats, int64_t state_floats,
+    const float* qkv_l, int64_t qkv_stride, const float* h_l, int64_t h_stride,
+    const float* gate_l, const float* beta_l, int64_t gb_stride,
+    int conv_channels, int h_k, int h_v, int max_t, int n_layers,
+    const int32_t* n_keep, void* s) {
+    try {
+        const bool ok = gdn_commit_layers(
+            gdn_state, gdn_floats, state_floats, qkv_l, qkv_stride, h_l, h_stride,
+            gate_l, beta_l, gb_stride, conv_channels, h_k, h_v, max_t, n_layers, n_keep, s);
+        return ok ? 0 : -1;
+    } catch (const std::exception& e) {
+        g_err = e.what();
+        return -1;
+    }
+}
+
+void tk_qwen4exp_p3_enable_native_defaults_raw(void) {
+    gr_set_fp32_activations(true);
+    gr_set_native_mmvf(true);
+    ple_set_native_bf16(true);
+    shared_expert_set_native_bf16(true);
+    native_moe_combine_set_enabled(true);
+    native_router_set_enabled(true);
+    native_qsa_set_enabled(true);
+    native_qsa_indexer_set_enabled(true);
+    native_rope_set_enabled(true);
+    ple_set_native_postops(true);
+    fused_gr_check();
+}
 
 }  // extern "C"

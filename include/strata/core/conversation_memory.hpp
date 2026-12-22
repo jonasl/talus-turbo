@@ -1,9 +1,30 @@
 #pragma once
 
 #include <cstdint>
-#include <istream>
 #include <optional>
-#include <string>
+
+// C ABI for the Rust host-memory sampler.  The C++ engine keeps only the
+// conversion between this plain layout and HostMemoryReading; all probing,
+// cgroup accounting, and the operator limit live in talus-model.
+extern "C" {
+typedef struct tk_host_mem_reading {
+    uint64_t available;
+    int32_t source;  // 0 = meminfo, 1 = cgroup, 2 = flag
+    int32_t pad;
+    uint64_t limit;
+    uint64_t current;
+    uint64_t credit;
+    uint64_t mem_available;
+} tk_host_mem_reading_t;
+
+typedef struct tk_conv_memory_hooks {
+    int32_t (*sample_host_memory)(uint64_t explicit_limit, tk_host_mem_reading_t* out);
+    void (*set_memory_limit)(uint64_t bytes);
+    uint64_t (*memory_limit)(void);
+} tk_conv_memory_hooks_t;
+
+void tk_conv_memory_register_hooks(const tk_conv_memory_hooks_t* hooks);
+}
 
 namespace strata::core {
 
@@ -31,7 +52,13 @@ namespace strata::core {
 
 enum class MemorySource { meminfo, cgroup, flag };
 
-const char* memory_source_name(MemorySource source);
+inline const char* memory_source_name(MemorySource source) {
+    switch (source) {
+    case MemorySource::flag: return "flag";
+    case MemorySource::cgroup: return "cgroup";
+    default: return "meminfo";
+    }
+}
 
 /// One sample.  `available` is the smallest term; `source`, `limit` and `current` describe the term that was the
 /// smallest (meminfo: MemTotal and MemTotal - MemAvailable; cgroup: that group's limit and memory.current; flag: the
@@ -45,26 +72,14 @@ struct HostMemoryReading {
     uint64_t mem_available = 0;
 };
 
-/// The files the sampler reads; the defaults are the real ones (tests point them at a fixture directory).
-struct MemoryProbePaths {
-    std::string meminfo = "/proc/meminfo";
-    std::string self_cgroup = "/proc/self/cgroup";
-    std::string cgroup_root = "/sys/fs/cgroup";
-};
-
-/// The operator's cap in bytes for the container/cgroup this engine runs in (0 = none).  Set once at start.
+// The operator's cap in bytes for the container/cgroup this engine runs in (0 = none).  Set once at start.
 void set_memory_limit_bytes(uint64_t bytes);
 uint64_t memory_limit_bytes();
 
-/// Linux: reads `paths`.  `explicit_limit` 0 = no operator cap.  nullopt when the RAM cannot be determined.
-std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& paths, uint64_t explicit_limit);
-
-/// The real files (Windows: GlobalMemoryStatusEx) and the cap set by set_memory_limit_bytes().
+/// The real files and the cap set by set_memory_limit_bytes(), sampled by Rust.
 std::optional<HostMemoryReading> sample_host_memory();
 
 std::optional<uint64_t> available_host_bytes();
-
-std::optional<uint64_t> conversation_mem_available(std::istream& meminfo);
 
 inline bool conversation_memory_admit(std::optional<uint64_t> available,
                                       uint64_t allocation, uint64_t floor) {

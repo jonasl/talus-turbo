@@ -1,6 +1,7 @@
 // include/strata/core/kv_pool_policy.hpp - who gives way when the shared KV pool is full (--kv-pool-tokens).
 //
-// Pure arithmetic on what each lane holds, so the order is tested without a GPU (tests/core/kv_chunks_test.cpp).
+// Pure arithmetic on what each lane holds, so the order is tested without a GPU
+// (rust/crates/talus-mem/src/kv_pool.rs).
 // The server loop (generate.cpp, pool_reserve) fills in one KvPoolLane per batch slot and acts on the answer.
 #pragma once
 

@@ -178,14 +178,11 @@ impl Piece3Decode {
     }
 
     /// Registers the Rust window recorder with the C++ `Verifier::capture` (every decode window graph the engine
-    /// captures from now on is recorded by [`WindowRecorder`]). `TALUS_FN_P3=0` / `TALUS_FN_P3_RECORD=0` keeps the C++ recorder.
+    /// captures from now on is recorded by [`WindowRecorder`]). `TALUS_FN_P3_RECORD=0` keeps the C++ recorder.
     pub fn install_window_recorder(&mut self) -> Result<(), String> {
-        if std::env::var("TALUS_FN_P3")
+        if std::env::var("TALUS_FN_P3_RECORD")
             .map(|v| v.trim() == "0")
             .unwrap_or(false)
-            || std::env::var("TALUS_FN_P3_RECORD")
-                .map(|v| v.trim() == "0")
-                .unwrap_or(false)
         {
             return Ok(());
         }
@@ -315,7 +312,7 @@ pub struct RtFlags {
 }
 
 impl RtFlags {
-    fn from_bits(b: u64) -> Self {
+    pub fn from_bits(b: u64) -> Self {
         let on = |i: u32| (b >> i) & 1 != 0;
         Self {
             native_router: on(0),
@@ -612,6 +609,178 @@ fn pc<T>(p: *const T, n: i64) -> *const T {
     p.wrapping_add(n as usize)
 }
 
+/// Stateless embedding table descriptor used when [`WindowRecorder`] runs without C++ `WeightTable*`.
+#[derive(Clone, Copy, Debug)]
+pub struct StandaloneEmbed {
+    pub ty: i32,
+    pub table: *const c_void,
+    pub row_bytes: usize,
+    pub n_embd: i64,
+    pub embed_rows_fn: unsafe extern "C" fn(
+        *mut c_void,
+        i32,
+        *const c_void,
+        usize,
+        *const i32,
+        i64,
+        i64,
+        *mut f32,
+        *mut c_void,
+    ) -> c_int,
+}
+
+unsafe impl Send for StandaloneEmbed {}
+unsafe impl Sync for StandaloneEmbed {}
+
+/// Mirror of `tk_qwen4exp_p3_qsa_raw_t` (flat POD of `CarvedQsaState` pointers + `QsaShapes`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TkP3QsaRaw {
+    pub n_head: i64,
+    pub n_head_kv: i64,
+    pub head_dim: i64,
+    pub n_rot: i64,
+    pub idx_q_heads: i64,
+    pub idx_key_dim: i64,
+    pub idx_block: i64,
+    pub idx_top_k: i64,
+    pub max_cells: i64,
+    pub n_pages: i64,
+    pub page_size: i32,
+    pub kv_int8: i32,
+    pub kv_q4: i32,
+    pub kv_hybrid: i32,
+    pub kv_rot: i32,
+    pub pad0: i32,
+    pub k_pool: *mut u16,
+    pub v_pool: *mut u16,
+    pub k_q: *mut i8,
+    pub v_q: *mut i8,
+    pub k_scale: *mut u16,
+    pub v_scale: *mut u16,
+    pub k_q4: *mut u8,
+    pub v_q4: *mut u8,
+    pub page_table: *mut i32,
+    pub idx_tail: *mut f32,
+    pub idx_dead: *mut f32,
+    pub idx_pooled: *mut f32,
+    pub idx_block_pos: *mut i32,
+}
+
+unsafe impl Send for TkP3QsaRaw {}
+unsafe impl Sync for TkP3QsaRaw {}
+
+/// Stateless pointer-only QSA launcher table used by [`WindowRecorder`] when running without C++
+/// `ModelGeometry*` or `SessionState*`.
+#[derive(Clone, Debug)]
+pub struct StandaloneQsa {
+    pub layers: Vec<TkP3QsaRaw>,
+    pub kv_append_raw: unsafe extern "C" fn(
+        *const TkP3QsaRaw,
+        *const i32,
+        c_int,
+        *const f32,
+        *const f32,
+        c_int,
+        c_int,
+        *mut c_void,
+    ) -> c_int,
+    pub indexer_append_raw: unsafe extern "C" fn(
+        *const TkP3QsaRaw,
+        *const f32,
+        i64,
+        *const i32,
+        c_int,
+        c_int,
+        *const f32,
+        f32,
+        *mut c_void,
+    ) -> c_int,
+    pub block_scores_raw: unsafe extern "C" fn(
+        *const TkP3QsaRaw,
+        *const f32,
+        *const i32,
+        i64,
+        i64,
+        *mut f32,
+        *mut c_void,
+    ) -> c_int,
+    pub block_topk_raw: unsafe extern "C" fn(
+        *const TkP3QsaRaw,
+        *const f32,
+        *const i32,
+        i64,
+        i64,
+        i64,
+        *mut i32,
+        *mut c_void,
+    ) -> c_int,
+    pub attn_raw: unsafe extern "C" fn(
+        *const TkP3QsaRaw,
+        *const f32,
+        *const i32,
+        *const i32,
+        i64,
+        *mut f32,
+        *mut f32,
+        i64,
+        *mut c_void,
+    ) -> c_int,
+}
+
+unsafe impl Send for StandaloneQsa {}
+unsafe impl Sync for StandaloneQsa {}
+
+/// Stateless pointer-only expert-grouped launcher table used when [`WindowRecorder`] runs
+/// without the C++ `strata::kernels::cpu::expert_layout()` global.
+#[derive(Clone, Debug)]
+pub struct StandaloneExperts {
+    pub layer_types: Vec<(i32, i32)>,
+    pub n_embd: i64,
+    pub n_ff: i64,
+    pub expert_grouped_raw: unsafe extern "C" fn(
+        i32,
+        i32,
+        i64,
+        i64,
+        *const u64,
+        *const i32,
+        *const i32,
+        *const i32,
+        *const i32,
+        i64,
+        *const c_void,
+        *mut c_void,
+        *mut f32,
+        i64,
+        *mut c_void,
+    ) -> c_int,
+}
+
+unsafe impl Send for StandaloneExperts {}
+unsafe impl Sync for StandaloneExperts {}
+
+/// Stateless pointer-only PLE block launcher table used when [`WindowRecorder`] runs
+/// without C++ `SessionState*`.
+#[derive(Clone, Copy, Debug)]
+pub struct StandalonePle {
+    pub weights: super::weights::ple::TkQwen4ExpP1PleWeights,
+    pub scratch: *mut c_void,
+    pub scratch_bytes: i64,
+    pub ple_block_raw: unsafe extern "C" fn(
+        *const super::weights::ple::TkQwen4ExpP1PleWeights,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        *mut c_void,
+        *mut c_void,
+    ) -> c_int,
+}
+
+unsafe impl Send for StandalonePle {}
+unsafe impl Sync for StandalonePle {}
+
 /// Records one `Verifier`'s decode window (T rows) from Rust: the per-layer API Piece 4 builds on.
 pub struct WindowRecorder<'a> {
     f: &'a Fnp3Fns,
@@ -620,6 +789,11 @@ pub struct WindowRecorder<'a> {
     pub env: WindowEnv,
     layers: Vec<TkP3LayerWeights>,
     qsa: Vec<TkP3QsaView>,
+    head_weights_override: Option<TkP3HeadWeights>,
+    standalone_embed: Option<StandaloneEmbed>,
+    standalone_qsa: Option<StandaloneQsa>,
+    standalone_experts: Option<StandaloneExperts>,
+    standalone_ple: Option<StandalonePle>,
     gdn_idx: Vec<i64>,
     qsa_idx: Vec<i64>,
     // per window (set by `begin`)
@@ -685,6 +859,11 @@ impl<'a> WindowRecorder<'a> {
             env,
             layers: Vec::new(),
             qsa,
+            head_weights_override: None,
+            standalone_embed: None,
+            standalone_qsa: None,
+            standalone_experts: None,
+            standalone_ple: None,
             gdn_idx,
             qsa_idx,
             t: 0,
@@ -817,6 +996,50 @@ impl<'a> WindowRecorder<'a> {
         self.record_head()
     }
 
+    /// Binds a `WindowRecorder` directly from Rust-owned views and weight tables (zero C++
+    /// `Verifier`, `SessionState`, or `WeightTable*` calls).
+    pub fn bind_standalone(
+        f: &'a Fnp3Fns,
+        v: TkP3WindowView,
+        layers: Vec<TkP3LayerWeights>,
+        qsa: Vec<TkP3QsaView>,
+        head_weights: TkP3HeadWeights,
+        standalone_embed: Option<StandaloneEmbed>,
+        standalone_qsa: Option<StandaloneQsa>,
+        standalone_experts: Option<StandaloneExperts>,
+        standalone_ple: Option<StandalonePle>,
+        gdn_idx: Vec<i64>,
+        qsa_idx: Vec<i64>,
+        rt: RtFlags,
+        env: WindowEnv,
+    ) -> Self {
+        Self {
+            f,
+            v,
+            rt,
+            env,
+            layers,
+            qsa,
+            head_weights_override: Some(head_weights),
+            standalone_embed,
+            standalone_qsa,
+            standalone_experts,
+            standalone_ple,
+            gdn_idx,
+            qsa_idx,
+            t: 0,
+            groups: 1,
+            tb: [0, 0],
+            te: [0, 0],
+            self_commit: false,
+            ple_on: false,
+            fuse_head_gr: false,
+            sg_gated: [false; 2],
+            cs: std::ptr::null_mut(),
+            npu: None,
+        }
+    }
+
     /// Reads every layer's weight pointers (once per bind).
     pub fn load_weights(&mut self) -> Result<(), String> {
         if !self.layers.is_empty() {
@@ -846,7 +1069,7 @@ impl<'a> WindowRecorder<'a> {
             1
         };
         self.self_commit =
-            t == 1 && v.always_publish == 0 && v.batch_rec == 0 && !e.qfuse && e.one_token_commit;
+            t == 1 && v.always_publish == 0 && v.batch_rec == 0 && e.one_token_commit;
         self.tb = [0, (t + 1) / 2];
         self.te = [if self.groups == 2 { (t + 1) / 2 } else { t }, t];
         self.sg_gated = [false; 2];
@@ -855,7 +1078,9 @@ impl<'a> WindowRecorder<'a> {
             && v.head_loaded != 0
             && unsafe { (self.f.cvec_covers)(v.n_layers - 1) } == 0;
         if v.batch_rec == 0 {
-            ck!(self, (self.f.set_groups)(v.ver, t, self.groups));
+            if !v.ver.is_null() {
+                ck!(self, (self.f.set_groups)(v.ver, t, self.groups));
+            }
         }
         Ok(())
     }
@@ -887,6 +1112,12 @@ impl<'a> WindowRecorder<'a> {
 
     #[inline]
     fn slot_info(&self, ss: *mut c_void, gi: i64) -> Result<(*mut f32, *mut f32), String> {
+        if ss.is_null() {
+            return Ok((
+                self.v.ple_hist,
+                pf(self.v.gdn_state, gi * self.v.gdn_floats),
+            ));
+        }
         let mut ple_hist: *mut f32 = std::ptr::null_mut();
         let mut gdn_state: *mut f32 = std::ptr::null_mut();
         ck!(
@@ -914,7 +1145,26 @@ impl<'a> WindowRecorder<'a> {
                 cs
             )
         );
-        ck!(self, (f.embed_rows)(v.wt, v.tok, t as c_int, v.emb, cs));
+        if let Some(emb) = self.standalone_embed {
+            let rc = unsafe {
+                (emb.embed_rows_fn)(
+                    std::ptr::null_mut(),
+                    emb.ty,
+                    emb.table,
+                    emb.row_bytes,
+                    v.tok,
+                    t,
+                    emb.n_embd,
+                    v.emb,
+                    cs,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("tk_q36_embed_rows failed ({rc})"));
+            }
+        } else {
+            ck!(self, (f.embed_rows)(v.wt, v.tok, t as c_int, v.emb, cs));
+        }
         ck!(
             self,
             (f.broadcast_streams)(v.emb, v.r, v.n_embd, v.hc as c_int, t as c_int, cs)
@@ -1192,7 +1442,7 @@ impl<'a> WindowRecorder<'a> {
         let (nn, hc, hcd) = (v.n_embd, v.hc, v.ng_hc_dim);
         let hs = v.ng_hist * v.ng_hc_dim;
         if grp == 0 {
-            if v.ar_on != 0 {
+            if v.ar_on != 0 && self.standalone_ple.is_none() {
                 ck!(self, (f.wait_flag_ge)(v.m_flag, 1, cs));
             }
             ck!(
@@ -1390,6 +1640,19 @@ impl<'a> WindowRecorder<'a> {
                             self.rt_row(t),
                             hist,
                             normalized,
+                            cs
+                        )
+                    );
+                } else if let Some(sp) = self.standalone_ple.as_ref() {
+                    ck!(
+                        self,
+                        (sp.ple_block_raw)(
+                            &sp.weights,
+                            pf(v.ple, t * nn),
+                            self.rt_row(t),
+                            hist,
+                            normalized,
+                            sp.scratch,
                             cs
                         )
                     );
@@ -2010,6 +2273,35 @@ impl<'a> WindowRecorder<'a> {
                     )
                 );
             }
+        } else if let Some(sq) = self.standalone_qsa.as_ref() {
+            let qr = &sq.layers[qi as usize] as *const TkP3QsaRaw;
+            ck!(
+                self,
+                (sq.kv_append_raw)(
+                    qr,
+                    pf(v.step, tb * sc),
+                    sc as c_int,
+                    pf(v.kcur, tb * nkv * hd),
+                    pf(v.vcur, tb * nkv * hd),
+                    (nkv * hd) as c_int,
+                    n,
+                    cs
+                )
+            );
+            ck!(
+                self,
+                (sq.indexer_append_raw)(
+                    qr,
+                    pf(idx_raw, tb * id),
+                    id,
+                    pf(v.step, tb * sc + sp),
+                    sc as c_int,
+                    n,
+                    w.ik_norm,
+                    v.eps,
+                    cs
+                )
+            );
         } else {
             ck!(
                 self,
@@ -2260,6 +2552,48 @@ impl<'a> WindowRecorder<'a> {
                     );
                 }
             }
+        } else if let Some(sq) = self.standalone_qsa.as_ref() {
+            let qr = &sq.layers[qi as usize] as *const TkP3QsaRaw;
+            let steps = pf(v.step, tb * sc);
+            ck!(
+                self,
+                (sq.block_scores_raw)(
+                    qr,
+                    pf(v.qidx, tb * iq * id),
+                    steps,
+                    n as i64,
+                    mb,
+                    pf(v.scores, tb * mb),
+                    cs
+                )
+            );
+            ck!(
+                self,
+                (sq.block_topk_raw)(
+                    qr,
+                    pf(v.scores, tb * mb),
+                    steps,
+                    n as i64,
+                    mb,
+                    cap,
+                    pf(v.sel, tb * cap),
+                    cs
+                )
+            );
+            ck!(
+                self,
+                (sq.attn_raw)(
+                    qr,
+                    pf(v.qcur, tb * nh * hd),
+                    pf(v.sel, tb * cap),
+                    steps,
+                    cap,
+                    pf(v.attn_scratch, tb * v.attn_scratch_floats),
+                    pf(v.attn, tb * nh * hd),
+                    n as i64,
+                    cs
+                )
+            );
         } else {
             let steps = pf(v.step, tb * sc);
             ck!(
@@ -2449,7 +2783,11 @@ impl<'a> WindowRecorder<'a> {
             && !res_l.is_null()
             && rt.native_router;
         if can_fuse_rp
-            || (e.dec_batch && n > 1 && !w.router.is_null() && rt.native_router && fast_router)
+            || (e.dec_batch
+                && (n > 1 || v.wt.is_null())
+                && !w.router.is_null()
+                && rt.native_router
+                && fast_router)
         {
             if !w_sgi.is_null() {
                 sg_ready = self.bf16_gemv_aux_wide(
@@ -2753,26 +3091,50 @@ impl<'a> WindowRecorder<'a> {
                        gy: i64,
                        dst_buf: *mut f32|
          -> Result<(), String> {
-            ck!(
-                self,
-                (f.expert_grouped)(
-                    l,
-                    v.native_layout,
-                    gp,
-                    gs,
-                    gn,
-                    p_dst,
-                    p_tok,
-                    cap,
-                    pf(v.nat_xq, tb * nb * 36).cast(),
-                    pf(v.hit_xq, tb * nb * 34),
-                    pf(v.hit_xs, tb * nb),
-                    v.hit_scratch,
-                    dst_buf,
-                    gy,
-                    cs
-                )
-            );
+            if let Some(se) = self.standalone_experts.as_ref() {
+                let (gu_t, d_t) = se.layer_types[l as usize];
+                ck!(
+                    self,
+                    (se.expert_grouped_raw)(
+                        gu_t,
+                        d_t,
+                        se.n_embd,
+                        se.n_ff,
+                        gp,
+                        gs,
+                        gn,
+                        p_dst,
+                        p_tok,
+                        cap,
+                        pf(v.nat_xq, tb * nb * 36).cast(),
+                        v.hit_scratch,
+                        dst_buf,
+                        gy,
+                        cs
+                    )
+                );
+            } else {
+                ck!(
+                    self,
+                    (f.expert_grouped)(
+                        l,
+                        v.native_layout,
+                        gp,
+                        gs,
+                        gn,
+                        p_dst,
+                        p_tok,
+                        cap,
+                        pf(v.nat_xq, tb * nb * 36).cast(),
+                        pf(v.hit_xq, tb * nb * 34),
+                        pf(v.hit_xs, tb * nb),
+                        v.hit_scratch,
+                        dst_buf,
+                        gy,
+                        cs
+                    )
+                );
+            }
             Ok(())
         };
         let mut hits_in_combine = false;
@@ -2951,7 +3313,7 @@ impl<'a> WindowRecorder<'a> {
                     cs
                 )
             );
-        } else if e.dec_batch && n > 1 && rt.native_moe_combine {
+        } else if e.dec_batch && (n > 1 || v.g.is_null()) && rt.native_moe_combine {
             ck!(
                 self,
                 (f.moe_combine)(
@@ -3070,8 +3432,13 @@ impl<'a> WindowRecorder<'a> {
         let (f, cs, e, rt) = (self.f, self.cs, self.env, self.rt);
         let t_rows = self.t as i64;
         let nn = v.n_embd;
-        let mut hw: TkP3HeadWeights = unsafe { std::mem::zeroed() };
-        ck!(self, (f.head_weights)(v.wt, &mut hw));
+        let hw = if let Some(over) = self.head_weights_override {
+            over
+        } else {
+            let mut hw: TkP3HeadWeights = unsafe { std::mem::zeroed() };
+            ck!(self, (f.head_weights)(v.wt, &mut hw));
+            hw
+        };
         let head = v.head_loaded != 0;
         let mix_q8 = !hw.q8_down.is_null() && !hw.q8_up.is_null() && head;
         let mut fa = vec![TkP3GrArgs::default(); t_rows as usize];

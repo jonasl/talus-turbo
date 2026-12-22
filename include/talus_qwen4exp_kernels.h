@@ -122,13 +122,11 @@ typedef struct tk_qwen4exp_rust_driver {
     );
 
     // Pure-Rust --serve execution loop hook (invoked once weights, caches, prefill, verifier, and MTP are initialized):
-    // When non-null (default in pure-Rust mode; null under --cpp-engine / TALUS_FN_CPP=1), Rust owns the entire
-    // --serve protocol loop, conversation state orchestration, prefill cut execution, and speculative decode loop.
+    // Rust owns the entire --serve protocol loop, conversation state orchestration, prefill cut execution, and speculative decode loop.
     int (*run_serve_loop)(void* user_data, struct tk_qwen4exp_serve_ctx* ctx);
 
     // Pure-Rust single-request generate execution loop hook (invoked in non-serve mode):
-    // When non-null (default in pure-Rust mode; null under --cpp-engine / TALUS_FN_CPP=1), Rust owns the entire
-    // prefill, token loop, and speculative verify/MTP decode loop.
+    // Rust owns the entire prefill, token loop, and speculative verify/MTP decode loop.
     int (*run_generate_loop)(void* user_data, struct tk_qwen4exp_gen_ctx* ctx);
 
     // The binary frame that followed the line next_line just returned (the `@raw` picture wire form: a GENI line
@@ -248,46 +246,6 @@ int tk_qwen4exp_serve_pre_command(
     const char* line,
     int is_quit
 );
-void tk_qwen4exp_serve_set_busy(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int busy
-);
-int tk_qwen4exp_serve_begin_request(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    const int64_t* ids,
-    size_t n_ids,
-    int req_cache,
-    int req_ckpt,
-    int64_t req_pin,
-    int req_cvec,
-    const tk_qwen4exp_req_sampling_t* sampling,
-    const float* bias,
-    size_t n_bias,
-    int64_t* out_resume,
-    int64_t* out_read_from,
-    int* out_resumed_from0,
-    int64_t* out_reread_to,
-    int64_t* out_pin_at,
-    int64_t* out_resumed_checkpoint
-);
-int tk_qwen4exp_serve_prefill_segment(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int64_t at,
-    int64_t to,
-    int use_windows,
-    int* out_nf_hit,
-    int* out_cancelled
-);
-int tk_qwen4exp_serve_checkpoint_at(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int64_t pos,
-    int as_tail,
-    int is_pin,
-    int64_t turn_at
-);
-int tk_qwen4exp_serve_prefill_finish(
-    tk_qwen4exp_serve_ctx_t* ctx
-);
 int tk_qwen4exp_serve_verify_window(
     tk_qwen4exp_serve_ctx_t* ctx,
     int t,
@@ -326,11 +284,6 @@ int tk_qwen4exp_serve_exact_end_draft_mtp(
     int32_t* out_drafts,
     float* out_dprob,
     int* out_n_drafts
-);
-int tk_qwen4exp_serve_take_prefill_head(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int32_t* out_tok,
-    int* out_nf_hit
 );
 int tk_qwen4exp_serve_prefill_draft_mtp(
     tk_qwen4exp_serve_ctx_t* ctx,
@@ -376,32 +329,6 @@ int tk_qwen4exp_serve_draft_window(
     int32_t* out_drafts,
     float* out_dprob
 );
-int tk_qwen4exp_serve_finish_request(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int cancelled,
-    int nf_hit,
-    int req_ckpt,
-    int64_t produced_n,
-    int64_t n_prompt,
-    int64_t resume,
-    double prompt_ms,
-    double decode_ms,
-    const char* finish_reason,
-    int64_t draft_accepted,
-    int64_t draft_offered,
-    int64_t sfx_windows,
-    int64_t sfx_ok,
-    int64_t sfx_drafts,
-    int64_t chain_windows,
-    int64_t chain_ok,
-    int64_t chain_drafts,
-    int64_t dec_windows,
-    const int32_t* consumed,
-    size_t n_consumed
-);
-void tk_qwen4exp_serve_on_exit(
-    tk_qwen4exp_serve_ctx_t* ctx
-);
 
 typedef int (*tk_qwen4exp_slot_chunk_cb_t)(
     void* user_data,
@@ -412,42 +339,6 @@ typedef int (*tk_qwen4exp_slot_chunk_cb_t)(
     size_t err_cap
 );
 
-int tk_qwen4exp_serve_batch_active(tk_qwen4exp_serve_ctx_t* ctx);
-int tk_qwen4exp_serve_batch_step(tk_qwen4exp_serve_ctx_t* ctx);
-void tk_qwen4exp_serve_batch_stop(tk_qwen4exp_serve_ctx_t* ctx, int slot);
-void tk_qwen4exp_serve_set_decode_share(tk_qwen4exp_serve_ctx_t* ctx, double share);
-double tk_qwen4exp_serve_get_decode_share(tk_qwen4exp_serve_ctx_t* ctx);
-int tk_qwen4exp_serve_set_admit(tk_qwen4exp_serve_ctx_t* ctx, int slot, int64_t max_new);
-int tk_qwen4exp_serve_slot_prefill_begin(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int slot,
-    int64_t max_new,
-    const int64_t* ids,
-    size_t n_ids,
-    int req_cvec,
-    int req_ckpt,
-    int req_ignore_eos,
-    int req_cache,
-    int64_t req_pin,
-    int64_t req_short_read,
-    float temperature,
-    float top_p,
-    int top_k,
-    float min_p,
-    int penalty_last_n,
-    float penalty_repeat,
-    float penalty_freq,
-    float penalty_present,
-    uint64_t seed,
-    const int32_t* mrope,
-    int64_t cells,
-    const int64_t* key_start,
-    const uint64_t* key_hash,
-    int64_t n_keys,
-    int64_t* out_resume,
-    int64_t* out_pin_at,
-    int64_t* out_resumed_checkpoint
-);
 int tk_qwen4exp_serve_slot_prefill_step(
     tk_qwen4exp_serve_ctx_t* ctx,
     int slot,
@@ -483,13 +374,6 @@ int tk_qwen4exp_serve_slot_store_prebuilt_checkpoint(
     const uint8_t* block_pos,
     size_t block_pos_len
 );
-int tk_qwen4exp_serve_slot_prefill_finish(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int slot,
-    double pf_ms,
-    double vision_ms,
-    double vision_prep_ms
-);
 int tk_qwen4exp_serve_slot_prefill_finish_batch(
     tk_qwen4exp_serve_ctx_t* ctx,
     const int* slots,
@@ -497,15 +381,6 @@ int tk_qwen4exp_serve_slot_prefill_finish_batch(
     const double* pf_ms,
     const double* vision_ms,
     const double* vision_prep_ms
-);
-void tk_qwen4exp_serve_slot_prefill_cancel(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int slot,
-    const char* reason,
-    double pf_ms,
-    int64_t reached,
-    double vision_ms,
-    double vision_prep_ms
 );
 
 // Fine-grained C-ABI primitives for the pure-Rust single-request generate loop:
@@ -663,38 +538,8 @@ int tk_qwen4exp_p1_expert_cache_info(
     int32_t* out_host_res,
     size_t cap_entries
 );
-int tk_qwen4exp_p1_borrow_slots(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int64_t want_chunk_tokens,
-    int32_t* out_lent_slots
-);
-int tk_qwen4exp_p1_refill_slots(
-    tk_qwen4exp_serve_ctx_t* ctx
-);
 
 // Piece 2 (`qwen4exp-p2`): Prefill orchestration (`prefill.cpp`), `tp_moe` (W16 default), `draft_kv`.
-int tk_qwen4exp_p2_prefill_chunk(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int64_t at,
-    int64_t to,
-    tk_qwen4exp_prefill_stats_t* out_stats
-);
-int tk_qwen4exp_p2_tp_moe_gemm(
-    const void* w,
-    int type,
-    size_t expert_bytes,
-    int n,
-    int k,
-    int n_experts,
-    const void* xq,
-    const int32_t* bounds,
-    const int32_t* ids,
-    int total_rows,
-    int max_rows,
-    float* dst,
-    int ld_dst,
-    void* stream
-);
 int tk_qwen4exp_p2_draft_kv(
     tk_qwen4exp_serve_ctx_t* ctx,
     const float* r_rows,
@@ -704,59 +549,8 @@ int tk_qwen4exp_p2_draft_kv(
 );
 
 // Piece 3 (`qwen4exp-p3`): Single-token decode layer (QSA, GDN, MoE, dense, PLE, LM head).
-int tk_qwen4exp_p3_ple_step(
-    tk_qwen4exp_gen_ctx_t* ctx,
-    int32_t token,
-    int phase
-);
-int tk_qwen4exp_p3_embed_token(
-    tk_qwen4exp_gen_ctx_t* ctx,
-    int64_t token,
-    int64_t pos
-);
-int tk_qwen4exp_p3_run_layer(
-    tk_qwen4exp_gen_ctx_t* ctx,
-    int32_t layer,
-    int64_t pos
-);
-int tk_qwen4exp_p3_run_head(
-    tk_qwen4exp_gen_ctx_t* ctx,
-    int64_t pos,
-    int32_t* out_next_token
-);
 
 // Piece 4 (`qwen4exp-p4`): Multi-token speculative `Verifier` + `MtpDrafter`.
-int tk_qwen4exp_p4_verify_run(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int t,
-    int t_mtp,
-    int from_sfx,
-    int64_t pos,
-    const int32_t* window,
-    const int32_t* consumed,
-    size_t n_consumed,
-    int32_t* out_tokens
-);
-int tk_qwen4exp_p4_verify_commit(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int keep,
-    int64_t rounds,
-    int first_window,
-    int* out_nf_hit
-);
-int tk_qwen4exp_p4_mtp_draft(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int t,
-    int accepted,
-    int64_t pos,
-    int need_draft,
-    double req_spec_min_p,
-    const int32_t* out_tokens,
-    const int32_t* consumed,
-    size_t n_consumed,
-    int32_t* out_drafts,
-    float* out_dprob
-);
 
 // ---- qwen4exp-p4 begin ----
 // Piece 4 (`qwen4exp-p4`): the Rust host plane of the speculative Verifier and the MTP drafter
@@ -1100,13 +894,6 @@ int tk_qwen4exp_p5_state_sizes(
     tk_qwen4exp_serve_ctx_t* ctx,
     tk_qwen4exp_conv_state_sizes_t* out_sizes
 );
-int tk_qwen4exp_p5_snapshot_capture(
-    tk_qwen4exp_serve_ctx_t* ctx,
-    int64_t pos,
-    int as_tail,
-    int is_pin,
-    int64_t turn_at
-);
 int tk_qwen4exp_p5_snapshot_restore(
     tk_qwen4exp_serve_ctx_t* ctx,
     int64_t target_pos
@@ -1118,10 +905,6 @@ int tk_qwen4exp_p5_session_file_op(
 );
 
 // Piece 6 (`qwen4exp-p6`): `--logits-out` / `--kld-in` teacher-forced KLD (first-token KLD).
-int tk_qwen4exp_p6_kld_eval(
-    tk_qwen4exp_gen_ctx_t* ctx,
-    tk_qwen4exp_kld_report_t* out_report
-);
 
 // ---- qwen4exp-p3 begin ----
 // Piece 3: the per-layer decode window (Verifier::record_window, T rows; T = 1 is plain decode) recorded from Rust
@@ -1365,7 +1148,14 @@ typedef struct tk_qwen4exp_p5_options {
     int32_t session_save_reclaim, trace;
     int64_t max_context;
     int32_t use_mtp, reserved;
+    int32_t batch;   // --batch: the number of decode slots (lane 1..=batch; lane 0 is the main session)
 } tk_qwen4exp_p5_options_t;
+
+// ---- qwen4exp-p5 batch slots: a picture key (ConversationImageKey) for the slot hooks below ----
+typedef struct tk_qwen4exp_p5_img_key {
+    int64_t start;
+    uint64_t hash;
+} tk_qwen4exp_p5_img_key_t;
 
 typedef struct tk_qwen4exp_p5_hooks {
     void* user;
@@ -1382,18 +1172,102 @@ typedef struct tk_qwen4exp_p5_hooks {
     int (*session)(void* user, const char* line);                          // SAVE / RESTORE: 0 answered, -1 stop
     size_t (*check_count)(void* user);
     void (*evict_idle)(void* user);
+    // ---- qwen4exp-p5 batch slots (CPP_REMOVAL_PLAN Cut 2A): the parked conversation cache and the
+    // per-slot checkpoint chains are Rust-owned; lane = slot id (1..=batch), device state is reached
+    // through the lane-parameterized layout/residency/ple_prev primitives. All from the serve thread. ----
+    // capture the slot's running state after pf_ids[0, len) into its chain: 1 = ok, 0 = failed. is_pin: the
+    // checkpoint at len becomes the lane's pinned shared prefix (and only it)
+    int (*slot_checkpoint)(void* user, int lane, const int64_t* pf_ids, size_t n_pf,
+                           const tk_qwen4exp_p5_img_key_t* imgs, size_t n_imgs, int64_t len, int as_tail,
+                           int is_pin);
+    // park the slot's conversation (live ids/imgs/cvec + its chain) into the cache: 1 = parked, 0 = skipped
+    int (*slot_park)(void* user, int lane, const int32_t* ids, size_t n_ids,
+                     const tk_qwen4exp_p5_img_key_t* imgs, size_t n_imgs, int cvec, size_t held);
+    // the cache's best prefix match for a prompt: out_tokens = 0 when nothing matches
+    int (*slot_best)(void* user, const int64_t* ids, size_t n, const tk_qwen4exp_p5_img_key_t* imgs, size_t n_imgs,
+                     int want_cvec, int64_t* out_tokens, size_t* out_index, int* out_live);
+    // take a parked conversation out of the cache (NULL = no such index); the handle is consumed by
+    // slot_restore / slot_putback
+    void* (*slot_take)(void* user, size_t index);
+    int64_t (*slot_handle_tokens)(void* user, void* h);
+    size_t (*slot_handle_bytes)(void* user, void* h);
+    // validate against the lane's sessions and restore it there: 1 = restored, 0 = invalid (discarded),
+    // -1 = the transfer failed after device state changed
+    int (*slot_restore)(void* user, void* h, int lane);
+    void (*slot_putback)(void* user, void* h);                            // re-insert (the KV pool refused)
+    // restore a chain checkpoint of length len from src_lane into dst_lane's sessions (src_lane <= 0: the main
+    // session's chain; dst_lane < 0: main): 1 = ok, 0 = no such checkpoint / failed
+    int (*slot_restore_ckpt)(void* user, int src_lane, int64_t len, int dst_lane);
+    void (*slot_lane_reset)(void* user, int lane);                        // drop the lane's chain
+    size_t (*slot_state_drop)(void* user);                                // #879: cache + every chain; parked count
+    size_t (*slot_parked_bytes)(void* user);
+    int64_t (*slot_longest_tokens)(void* user);
+    // ---- qwen4exp-p5 batch slots, Cut 2A commit 2: the begin_request cascade and the slot admission paths
+    // run in C++ (scheduling + metadata mirrors of ids/imgs/used/pinned), every blob through these hooks.
+    // Lane numbering: bs index b <-> lane b+1; lane 0 (or a negative target) is the main session's chain. ----
+    // the conversation decision of a batch request's begin (no side effects): the main live/checks prefix scan
+    // plus the parked cache vs `slot_tokens` (the C++-scanned best slot source length; 0 = none). out_winner:
+    // 0 = nothing, 1 = the main session, 2 = a parked conversation (out_parked_* describe it), 3 = the slot.
+    // Negative: ERR printed.
+    int (*begin_slot)(void* user, const int64_t* ids, size_t n, int req_cache, int req_ckpt, int64_t req_pin,
+                      int want_cvec, int64_t slot_tokens, int64_t* out_resume, int* out_from_live,
+                      int* out_winner, int64_t* out_parked_tokens, size_t* out_parked_index,
+                      int* out_parked_live, int* out_pin_sibling, int* out_cache_enabled);
+    // winner 2: validate `h` (taken with slot_take) against the main session and restore it there; 1 = restored,
+    // 0 = invalid (discarded; the caller falls back to its scanned resume), -1 = the transfer failed.
+    int (*slot_begin_restore)(void* user, void* h, int from_live);
+    // the begin tail before the K/V block: a cvec switch drops the chains, the chains trim to the request's
+    // prompt prefix at `resume`, and the session stops being reusable until its next finish.
+    void (*slot_begin_pre)(void* user, const int64_t* ids, size_t n, int64_t resume, int want_cvec);
+    // the begin tail after the K/V block: from token 0 the session is zeroed; otherwise the main checkpoint at
+    // `resume` is restored (not `from_live`; STRATA_CKPT_REREAD re-reads instead and sets out_reread_to), then
+    // the draft K/V and the reuse limit follow. -1 = ERR printed, stop.
+    int (*slot_begin_post)(void* user, int64_t resume, int from_live, int64_t* out_reread_to);
+    // park the main session's outgoing conversation into the cache (synchronous): 1 = ok (parked or a logged
+    // skip), -1 = ERR.
+    int (*slot_park_main)(void* user, size_t held);
+    // the main session gives its conversation up (a slot took it, or it is dropped): clear it + the K/V reuse.
+    void (*slot_main_drop)(void* user);
+    // a parked handle's metadata for the caller's mirrors, as i64s: [cvec][n_ids][ids...][n_imgs][imgs (start,
+    // hash) pairs][n_ck] per ck: [len][used][pinned][n_ids][ids...][n_imgs][imgs...]. Returns the count written,
+    // or -needed when cap is too small.
+    int64_t (*slot_handle_meta)(void* user, void* h, int64_t* buf, size_t cap);
+    // a lane's chain (blobs) takes what the caller's mirror now holds, from `src_lane` (<= 0: the main session's
+    // chain): mode 0 = every checkpoint of the source, 1 = the one at length `len`, 2 = the carry - those that
+    // are prefixes of (ref_ids/n_ref, ref_imgs). stamp_len >= 0 re-stamps the checkpoint of that length as most
+    // recently used. The target's log mirror follows the source's (mode 1: the checkpoint's). Target lane <= 0:
+    // the main chain. 1 = ok, 0 = bad lane/index, -1 = no such checkpoint.
+    int (*slot_chain_select)(void* user, int lane, int src_lane, int mode, int64_t len, const int64_t* ref_ids,
+                             size_t n_ref, const tk_qwen4exp_p5_img_key_t* ref_imgs, size_t n_ref_imgs,
+                             int64_t stamp_len);
+    // a lane's chain trims to the request's prompt: keep only the checkpoints that are prefixes of ids[0, resume)
+    // with their image keys matching (the BPREFILL / begin tail rule). Target lane <= 0: the main chain.
+    int (*slot_chain_trim)(void* user, int lane, int64_t resume, const int64_t* ids, size_t n_ids,
+                           const tk_qwen4exp_p5_img_key_t* imgs, size_t n_imgs);
+    // an in-pass checkpoint of a slot (blobs captured by the kernels during prefill; ids/imgs are the slot's
+    // prefill log prefix): same tail/LRU/pin policy as slot_checkpoint. 1 = ok, 0 = failed.
+    int (*slot_store_prebuilt)(void* user, int lane, const int64_t* pf_ids, size_t n_pf,
+                               const tk_qwen4exp_p5_img_key_t* imgs, size_t n_imgs, int64_t pos, int as_tail,
+                               const uint8_t* gdn, size_t gdn_n, const uint8_t* ple, size_t ple_n,
+                               const uint8_t* tails, size_t tails_n, const uint8_t* dead, size_t dead_n,
+                               const uint8_t* bpos, size_t bpos_n);
 } tk_qwen4exp_p5_hooks_t;
 
 int tk_qwen4exp_p5_register_hooks(tk_qwen4exp_serve_ctx_t* ctx, const tk_qwen4exp_p5_hooks_t* hooks);
 int tk_qwen4exp_p5_layout(tk_qwen4exp_serve_ctx_t* ctx, tk_qwen4exp_p5_layout_t* out);
+// the same for one batch slot's sessions (lane 1..=batch; -1 = not available: multi-stage or no such slot)
+int tk_qwen4exp_p5_layout_slot(tk_qwen4exp_serve_ctx_t* ctx, int lane, tk_qwen4exp_p5_layout_t* out);
 int tk_qwen4exp_p5_options(tk_qwen4exp_serve_ctx_t* ctx, tk_qwen4exp_p5_options_t* out);
-// device <-> host copy (cudaMemcpyDefault on a non-blocking stream, synchronized): 0 = ok, else err filled
-int tk_qwen4exp_p5_copy(void* dst, const void* src, size_t n, char* err, size_t err_cap);
-int tk_qwen4exp_p5_sync(char* err, size_t err_cap);
+// device <-> host copy: Rust now (talus-hip::p5, CPP_REMOVAL_PLAN Cut 2A step 4); the progress forwarders
+// are src/core/progress_hooks.cpp's tk_core_progress_{at,allow,beat}
 // after a K/V restore: refill the VRAM slots (streamed) or the draft ring from the restored pools
 // (which = owned QSA ordinal, -1 = the draft layer)
 int tk_qwen4exp_p5_kv_residency(tk_qwen4exp_serve_ctx_t* ctx, int which, int64_t upto, char* err, size_t err_cap);
 void tk_qwen4exp_p5_set_ple_prev(tk_qwen4exp_serve_ctx_t* ctx, int32_t a, int32_t b);
+// the same two for one batch slot's sessions (lane 1..=batch)
+int tk_qwen4exp_p5_kv_residency_slot(tk_qwen4exp_serve_ctx_t* ctx, int lane, int which, int64_t upto, char* err,
+                                     size_t err_cap);
+void tk_qwen4exp_p5_set_ple_prev_slot(tk_qwen4exp_serve_ctx_t* ctx, int lane, int32_t a, int32_t b);
 int tk_qwen4exp_p5_kvg_ensure(tk_qwen4exp_serve_ctx_t* ctx, int64_t cells);              // 1 ok, 0 no VRAM
 int tk_qwen4exp_p5_kvg_trim(tk_qwen4exp_serve_ctx_t* ctx, int64_t cells, int64_t hold);  // 1 ok, 0 failed
 void tk_qwen4exp_p5_session_zero(tk_qwen4exp_serve_ctx_t* ctx);
@@ -1402,9 +1276,6 @@ int tk_qwen4exp_p5_take_nan_flush(tk_qwen4exp_serve_ctx_t* ctx);
 int tk_qwen4exp_p5_wait_commit(tk_qwen4exp_serve_ctx_t* ctx, char* err, size_t err_cap);   // 1 ok, 0 failed
 // the session identity's inputs as text (conv_state/serve.rs parse_session_inputs); returns the length needed
 size_t tk_qwen4exp_p5_session_inputs(tk_qwen4exp_serve_ctx_t* ctx, char* buf, size_t cap);
-void tk_qwen4exp_p5_progress_at(const char* text, int64_t detail);
-void tk_qwen4exp_p5_progress_allow(int64_t seconds);
-void tk_qwen4exp_p5_progress_beat(void);
 // ---- qwen4exp-p5 end ----
 
 // ---- qwen4exp-p1 begin ----
@@ -1938,8 +1809,6 @@ typedef struct tk_qwen4exp_p2_cvec {
 void tk_qwen4exp_p2_cvec_info(int64_t layer, tk_qwen4exp_p2_cvec_t* out);
 void tk_qwen4exp_p2_cvec_apply(float* r, int64_t layer, int64_t t, int64_t ld, void* stream);
 // ---- PLE
-void tk_qwen4exp_p2_ple_ngram_rows(void* consts, const int32_t* tokens, const int32_t* prev, int32_t n,
-                                   uint32_t* out);
 int tk_qwen4exp_p2_ple_gather_batch(void* table, const uint32_t* rows, uint64_t n, float* out, char* err,
                                     size_t err_cap);
 int tk_qwen4exp_p2_ple_postops_batch(void* weights, float* key, float* hidden, const float* value, float* hist,
@@ -2013,7 +1882,6 @@ int tk_qwen4exp_p2_prompt_attn_gated(const float* q, const tk_qwen4exp_p2_attn_p
 void tk_qwen4exp_p2_decode_attn_batch(const float* q, const tk_qwen4exp_p2_attn_pools_t* pools, const int32_t* ids,
                                       const int32_t* steps, int64_t cap, const tk_qwen4exp_p2_qsa_shapes_t* s,
                                       float* scratch, float* attn, int64_t n_q, void* stream);
-uint64_t tk_qwen4exp_p2_decode_attn_scratch_floats(int64_t cap, const tk_qwen4exp_p2_qsa_shapes_t* s);
 // ---- MoE
 void tk_qwen4exp_p2_route(const float* logits, int32_t* ids, float* w, int64_t t, int64_t n_expert, void* stream);
 void tk_qwen4exp_p2_swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
@@ -2340,10 +2208,8 @@ uint64_t tk_qwen4exp_r2_fused_act_bytes(int64_t rows, int64_t cols);
 /// runtime calls: 1 ok
 int tk_qwen4exp_r2_malloc(void** out, uint64_t bytes);
 void tk_qwen4exp_r2_free(void* p);
-int tk_qwen4exp_r2_memset_sync(void* dst, int32_t value, uint64_t bytes);
 int tk_qwen4exp_r2_memcpy_h2d_sync(void* dst, const void* src, uint64_t bytes);
 int tk_qwen4exp_r2_host_alloc_mapped(void** host, void** dev, uint64_t bytes, int32_t portable);
-void tk_qwen4exp_r2_free_host(void* p);
 int tk_qwen4exp_r2_stream_create(void** out);
 int tk_qwen4exp_r2_get_device(int32_t* out);
 void tk_qwen4exp_r2_mem_info(uint64_t* free_b, uint64_t* total_b);
@@ -2401,16 +2267,11 @@ typedef struct tk_qwen4exp_r2_pf_state {
     const void* g; const void* ss;
 } tk_qwen4exp_r2_pf_state_t;
 int tk_qwen4exp_r2_pf_state(void* prefill, tk_qwen4exp_r2_pf_state_t* out);
-/// TALUS_FN_R2_CHECK: the C++ statics with the hooks bypassed: [bytes_needed, owned, no_ring, ring_slots_for,
-/// ring_default, ring_max, ring_cap_for(chunk), stream_all_min, ring_bytes_enabled]; and the C++ carve on a fake base
-void tk_qwen4exp_r2_pf_cpp_statics(const void* g, const void* ss, int64_t chunk, int32_t src, uint64_t out[9]);
-int tk_qwen4exp_r2_pf_cpp_carve(void* prefill, int64_t chunk, uint8_t* fake_base, uint64_t cap,
-                                tk_qwen4exp_p2_layout_t* out);
 // ---- qwen4exp-r2 end ----
 
 // ---- qwen4exp-r2v begin ----
 // qwen4exp-r2 (Piece 4 residuals): Verifier::init, MtpDrafter::load / bind and Verifier::set_logit_bias run in Rust
-// (rust/.../qwen4exp/verify_mtp/setup.rs) when installed (TALUS_FN_RUST=1; TALUS_FN_R2V=0 keeps the C++ bodies).  Rust
+// (rust/.../qwen4exp/verify_mtp/setup.rs) when installed.  Rust
 // makes every allocation, stream and event and lays out the arenas; the C++ objects adopt the result (their destructors
 // free it).  Each hook returns 1 done, 0 declined (the C++ body runs), -1 failed (err).  Impl: src/program/qwen4exp_r2v.cpp.
 typedef struct tk_qwen4exp_r2v_ops {

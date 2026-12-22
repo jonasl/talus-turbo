@@ -28,9 +28,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::qwen4exp::ffi::{
-    P2Ffi, Qwen4ExpKernels, TkP2AttnPools, TkP2Cvec, TkP2ExpertFmt, TkP2KvPools, TkP2Layout,
-    TkP2MtpInfo, TkP2QsaInfo, TkP2StagerJob, TkP2Weight, TkQwen4ExpPrefillStats,
-    TkQwen4ExpServeCtx,
+    P2Ffi, TkP2AttnPools, TkP2Cvec, TkP2ExpertFmt, TkP2KvPools, TkP2Layout, TkP2MtpInfo,
+    TkP2QsaInfo, TkP2StagerJob, TkP2Weight, TkQwen4ExpPrefillStats,
 };
 use crate::qwen4exp::skeleton::Qwen4ExpModelConfig;
 
@@ -83,8 +82,8 @@ impl Piece2Prefill {
             .ok()
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let argv: Vec<String> = std::env::args().collect();
-        let rust_plane = crate::qwen4exp::cli::use_rust_engine(&argv);
+        // CPP_REMOVAL_PLAN Cut 2C: the Rust data plane is the only plane; --cpp-engine / TALUS_FN_RUST=0 are gone.
+        let rust_plane = true;
         let installed = rust_plane && install();
         // qwen4exp-r2: the setup is its own switch (TALUS_FN_R2=0), so TALUS_FN_P2=0 still A/Bs the prompt path alone
         let _ = rust_plane && setup::install();
@@ -97,33 +96,6 @@ impl Piece2Prefill {
             last_stats: TkQwen4ExpPrefillStats::default(),
             installed,
         }
-    }
-
-    /// Runs a prefill segment `[at .. to)` through the serve segment entry (verify windows or batched chunks); the
-    /// batched chunks themselves run in this file's `run_prompt` (installed into the C++ `Prefill::run`).
-    pub unsafe fn run_segment(
-        &mut self,
-        kernels: &Qwen4ExpKernels,
-        ctx: *mut TkQwen4ExpServeCtx,
-        at: i64,
-        to: i64,
-        use_windows: bool,
-    ) -> Result<(bool, bool), String> {
-        let mut nf_hit = 0i32;
-        let mut cancelled = 0i32;
-        let rc = (kernels.serve_prefill_segment)(
-            ctx,
-            at,
-            to,
-            if use_windows { 1 } else { 0 },
-            &mut nf_hit,
-            &mut cancelled,
-        );
-        if rc < 0 {
-            return Err(format!("prefill segment [{at}..{to}) failed (rc={rc})"));
-        }
-        let _ = (kernels.p2_prefill_chunk)(ctx, at, to, &mut self.last_stats);
-        Ok((nf_hit != 0, cancelled != 0))
     }
 }
 
@@ -158,15 +130,9 @@ fn abi_ok(f: &P2Ffi) -> bool {
     true
 }
 
-/// Installs the Rust prompt path into the loaded library (idempotent). False: `TALUS_FN_P2=0`, or the library has
-/// no qwen4exp-p2 entries (an older build) - the C++ path then runs.
+/// Installs the Rust prompt path into the loaded library (idempotent). False: the library has no qwen4exp-p2 entries
+/// (an older build) - the C++ path then runs.
 fn install() -> bool {
-    if env_str("TALUS_FN_P2")
-        .map(|v| v.trim() == "0")
-        .unwrap_or(false)
-    {
-        return false;
-    }
     let f = FFI.get_or_init(|| match P2Ffi::load() {
         Ok(f) if abi_ok(&f) => Some(f),
         Ok(_) => None,

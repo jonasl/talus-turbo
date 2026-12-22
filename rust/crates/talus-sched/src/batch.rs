@@ -5,9 +5,11 @@
 //! wait-time aging, and KV-growth guard) and one multi-slot stdio command parser.
 
 use std::io::Write;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::telemetry::write_pool_line;
+use crate::input_queue::{InputQueue, WaitLine};
+use crate::telemetry::{write_mem_line, write_pool_line};
 
 /// Throttles live `MEM`/`POOL` wire gauge refreshes (default 200 ms, immediate when `mem_dirty`).
 #[derive(Debug, Clone)]
@@ -373,10 +375,132 @@ pub trait BatchedEngineBackend {
     fn step_quantum(&mut self, out: &mut dyn Write) -> std::io::Result<()>;
     /// Runs an idle-eviction sweep (emitting `BEVICT <slot>` for evicted batch slots).
     fn evict_idle(&mut self, now: Instant, out: &mut dyn Write) -> std::io::Result<()>;
+    /// Drains completed background work (e.g. vision jobs) before the loop schedules anything.
+    fn poll_async(&mut self, _out: &mut dyn Write) -> std::io::Result<()> {
+        Ok(())
+    }
+    /// Consumes the backend's "memory report changed" flag; gates the `MEM` refresh inside the cadence.
+    fn take_mem_dirty(&mut self) -> bool {
+        false
+    }
+    /// Total live KV token count, for [`PoolReportTimer`]'s movement detection.
+    fn total_tokens(&self) -> usize {
+        0
+    }
+    /// Whether idle-eviction sweeps run (gates both the sweep and the timed command wait).
+    fn idle_evict_enabled(&self) -> bool {
+        true
+    }
+    /// The loop consumed a `STOP` cancel for slot `s` from the [`InputQueue`]; pass it to the backend.
+    fn note_cancel(&mut self, _slot: usize, _out: &mut dyn Write) -> std::io::Result<()> {
+        Ok(())
+    }
+    /// Emits this engine's `MEM` line; the default carries just the token count.
+    fn emit_mem(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        write_mem_line(out, &[("tokens", self.total_tokens() as u64)])
+    }
     /// Emits a `POOL` gauge line using the standardized wire format.
     fn emit_pool(&self, out: &mut dyn Write) -> std::io::Result<()> {
         let (cells, free, main, slots, kv_mib) = self.pool_report();
         write_pool_line(out, cells, free, main, &slots, kv_mib)
+    }
+}
+
+/// The startup banner lines [`serve_batched_stdio`] emits before it starts serving: the full `INFO` line, an
+/// optional `VROW`, and the `READY` body (the loop writes `"READY {ready}"`). Each engine owns its text; the
+/// emission order matches the hand-rolled loops this replaces (`INFO`, `VROW`, `MEM`, `READY`, `POOL`).
+pub struct ServeStartup<'a> {
+    pub info: &'a str,
+    pub vrow: Option<&'a str>,
+    pub ready: &'a str,
+}
+
+/// Cadence overrides for [`serve_batched_stdio`] (defaults: the 200 ms / 1 s serve-loop standards; tests shrink
+/// them to zero so a deterministic drive exercises the timers).
+#[derive(Debug, Clone, Copy)]
+pub struct LoopTimers {
+    pub pool_interval: Duration,
+    pub evict_interval: Duration,
+}
+
+impl Default for LoopTimers {
+    fn default() -> Self {
+        LoopTimers {
+            pool_interval: Duration::from_millis(200),
+            evict_interval: Duration::from_secs(1),
+        }
+    }
+}
+
+/// The unified multi-slot stdio serve loop (Workstream R1): one driver for every [`BatchedEngineBackend`],
+/// preserving the exact wire protocol the hand-rolled `nemochonk`/`gemma4`/`qwen4exp` loops established.
+///
+/// Each iteration drains async work, refreshes `MEM`/`POOL` on their cadences (the eviction sweep runs even while
+/// sibling slots stay active), forwards consumed `STOP` cancels, waits for the next command under the activity
+/// discipline (poll when busy, 1 s timed wait when idle-evicting, block otherwise), dispatches it, and advances
+/// one decode quantum when no command was pending. Returns on `QUIT` or stdin EOF.
+pub fn serve_batched_stdio<B: BatchedEngineBackend>(
+    backend: &mut B,
+    input: &Arc<InputQueue>,
+    out: &mut dyn Write,
+    startup: &ServeStartup<'_>,
+    timers: LoopTimers,
+) -> std::io::Result<()> {
+    writeln!(out, "{}", startup.info)?;
+    if let Some(v) = startup.vrow {
+        writeln!(out, "{v}")?;
+    }
+    backend.emit_mem(out)?;
+    writeln!(out, "READY {}", startup.ready)?;
+    out.flush()?;
+    backend.emit_pool(out)?;
+
+    let mut pool_timer = PoolReportTimer::new(timers.pool_interval);
+    let mut evict_timer = IdleEvictTimer::new(timers.evict_interval);
+    // Prime like the hand-rolled loops: the startup reports above consumed the boot dirty flag.
+    let _ = backend.take_mem_dirty();
+    pool_timer.mark_emitted(backend.total_tokens());
+
+    loop {
+        backend.poll_async(out)?;
+
+        let dirty = backend.take_mem_dirty();
+        if pool_timer.should_emit(dirty, backend.total_tokens()) {
+            if dirty {
+                backend.emit_mem(out)?;
+            }
+            backend.emit_pool(out)?;
+            pool_timer.mark_emitted(backend.total_tokens());
+        }
+        if let Some(now) = evict_timer.poll(backend.idle_evict_enabled()) {
+            backend.evict_idle(now, out)?;
+        }
+
+        for slot in 0..backend.n_slots() {
+            if input.take_slot_cancel(slot) {
+                backend.note_cancel(slot, out)?;
+            }
+        }
+
+        let line = if backend.has_active_work() {
+            input.try_next_line()
+        } else if backend.idle_evict_enabled() {
+            match input.next_line_timed(Duration::from_secs(1)) {
+                WaitLine::Line(l) => Some(l),
+                WaitLine::Timeout => None,
+                WaitLine::Eof => return Ok(()),
+            }
+        } else {
+            input.next_line()
+        };
+        if let Some((text, frame)) = line {
+            if !backend.handle_command(parse_slot_command(&text), frame, out)? {
+                return Ok(());
+            }
+        }
+        if backend.has_active_work() {
+            backend.step_quantum(out)?;
+        }
     }
 }
 
@@ -553,6 +677,257 @@ mod tests {
             "microbench select_prefill_slot (8 slots): {iters} picks in {:.2} ms ({:.0} picks/s)",
             elapsed.as_secs_f64() * 1000.0,
             iters as f64 / elapsed.as_secs_f64().max(1e-9)
+        );
+    }
+    // ---- Workstream R1: serve_batched_stdio driven by a mock backend -------------------------------
+
+    /// A two-slot backend with chunked prefill (2 quanta per prefill), auto-finish at 3 produced tokens,
+    /// once-per-slot idle eviction, and a mem-dirty flag set by BSHARE. Enough surface to exercise every
+    /// branch of the unified loop without a GPU.
+    struct MockBackend {
+        active: [bool; 2],
+        prefill_ticks: [u32; 2],
+        produced: [u64; 2],
+        evicted: [bool; 2],
+        mem_dirty: bool,
+        decode_share: f64,
+    }
+
+    impl MockBackend {
+        fn new() -> Self {
+            MockBackend {
+                active: [false; 2],
+                prefill_ticks: [0; 2],
+                produced: [0; 2],
+                evicted: [false; 2],
+                mem_dirty: false,
+                decode_share: 0.5,
+            }
+        }
+
+        fn stop_slot(&mut self, s: usize, out: &mut dyn Write) -> std::io::Result<bool> {
+            if self.prefill_ticks[s] > 0 && !self.active[s] {
+                return Ok(true);
+            }
+            let cancelling = self.prefill_ticks[s] > 0;
+            self.active[s] = false;
+            self.prefill_ticks[s] = 0;
+            if cancelling {
+                writeln!(out, "BPDONE {s} {} cancel 0", self.produced[s])?;
+            } else if self.produced[s] > 0 {
+                writeln!(out, "BDONE {s} {} stop", self.produced[s])?;
+            }
+            Ok(true)
+        }
+    }
+
+    impl BatchedEngineBackend for MockBackend {
+        fn max_context(&self) -> usize {
+            1024
+        }
+        fn n_slots(&self) -> usize {
+            2
+        }
+        fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64) {
+            (
+                4096,
+                4096 - self.produced[0] - self.produced[1],
+                0,
+                vec![0; 2],
+                0,
+            )
+        }
+        fn has_active_work(&self) -> bool {
+            self.active[0] || self.active[1]
+        }
+        fn handle_command(
+            &mut self,
+            cmd: SlotCommand<'_>,
+            _frame: Option<Vec<u8>>,
+            out: &mut dyn Write,
+        ) -> std::io::Result<bool> {
+            match cmd {
+                SlotCommand::Quit => Ok(false),
+                SlotCommand::BPrefill(rest) => {
+                    let s: usize = rest.trim().parse().unwrap_or(9);
+                    if s < 2 && !self.active[s] {
+                        self.active[s] = true;
+                        writeln!(out, "BPP {s} 0")?;
+                    }
+                    Ok(true)
+                }
+                SlotCommand::BStop(Some(s)) if s < 2 => self.stop_slot(s, out),
+                SlotCommand::BShare(x) => {
+                    self.decode_share = x;
+                    self.mem_dirty = true;
+                    Ok(true)
+                }
+                _ => Ok(true),
+            }
+        }
+        fn step_quantum(&mut self, out: &mut dyn Write) -> std::io::Result<()> {
+            for s in 0..2 {
+                if !self.active[s] {
+                    continue;
+                }
+                if self.prefill_ticks[s] > 0 && self.prefill_ticks[s] < 2 {
+                    self.prefill_ticks[s] += 1;
+                    if self.prefill_ticks[s] == 2 {
+                        writeln!(out, "BPT {s}")?;
+                    } else {
+                        writeln!(out, "BPP {s} 1")?;
+                    }
+                    continue;
+                }
+                if self.prefill_ticks[s] == 0 {
+                    // just admitted: the first quantum starts the chunked prefill
+                    self.prefill_ticks[s] = 1;
+                    writeln!(out, "BPP {s} 0")?;
+                    continue;
+                }
+                self.produced[s] += 1;
+                if self.produced[s] >= 3 {
+                    self.active[s] = false;
+                    self.prefill_ticks[s] = 0;
+                    writeln!(out, "BDONE {s} 3 length")?;
+                }
+            }
+            Ok(())
+        }
+        fn evict_idle(&mut self, _now: Instant, out: &mut dyn Write) -> std::io::Result<()> {
+            for s in 0..2 {
+                if !self.active[s] && !self.evicted[s] {
+                    self.evicted[s] = true;
+                    writeln!(out, "BEVICT {s}")?;
+                }
+            }
+            Ok(())
+        }
+        fn take_mem_dirty(&mut self) -> bool {
+            std::mem::take(&mut self.mem_dirty)
+        }
+        fn total_tokens(&self) -> usize {
+            (self.produced[0] + self.produced[1]) as usize
+        }
+        fn note_cancel(&mut self, slot: usize, out: &mut dyn Write) -> std::io::Result<()> {
+            self.stop_slot(slot, out).map(|_| ())
+        }
+    }
+
+    fn mock_startup() -> ServeStartup<'static> {
+        ServeStartup {
+            info: "INFO engine=talus model=mock",
+            vrow: Some("VROW rows=0"),
+            ready: "1024 stop",
+        }
+    }
+
+    /// Startup banner order (INFO, VROW, MEM, READY, POOL), BPREFILL admission, BSHARE's mem-dirty refresh,
+    /// and QUIT exiting the loop.
+    #[test]
+    fn serve_batched_stdio_drives_startup_and_commands() {
+        let mut eng = MockBackend::new();
+        let input = Arc::new(InputQueue::new());
+        input.push_line("BPREFILL 1".into(), None);
+        input.push_line("BSHARE 0.25".into(), None);
+        input.push_line("QUIT".into(), None);
+        let mut out: Vec<u8> = Vec::new();
+        serve_batched_stdio(
+            &mut eng,
+            &input,
+            &mut out,
+            &mock_startup(),
+            LoopTimers {
+                pool_interval: Duration::ZERO,
+                evict_interval: Duration::from_secs(3600), // off for this test
+            },
+        )
+        .unwrap();
+        let txt = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = txt.lines().collect();
+        assert_eq!(lines[0], "INFO engine=talus model=mock");
+        assert_eq!(lines[1], "VROW rows=0");
+        assert_eq!(lines[2], "MEM tokens=0");
+        assert_eq!(lines[3], "READY 1024 stop");
+        assert!(lines[4].starts_with("POOL "));
+        assert!(txt.contains("BPP 1"), "prefill admitted: {txt}");
+        assert!((eng.decode_share - 0.25).abs() < 1e-9);
+        // BSHARE set mem_dirty: the cadence refreshed MEM (zero interval) before QUIT ended the loop.
+        assert!(
+            txt.matches("MEM ").count() >= 2,
+            "mem refresh after BSHARE: {txt}"
+        );
+    }
+
+    /// The idle-eviction sweep runs while a sibling slot stays active: BPREFILL admits slot 0, the zero-interval
+    /// sweep evicts the idle slot 1 exactly once, and the admitted slot keeps working.
+    #[test]
+    fn serve_batched_stdio_evicts_idle_sibling_while_active() {
+        let mut eng = MockBackend::new();
+        let input = Arc::new(InputQueue::new());
+        input.push_line("BPREFILL 0".into(), None);
+        input.push_line("QUIT".into(), None);
+        let mut out: Vec<u8> = Vec::new();
+        serve_batched_stdio(
+            &mut eng,
+            &input,
+            &mut out,
+            &mock_startup(),
+            LoopTimers {
+                pool_interval: Duration::ZERO,
+                evict_interval: Duration::ZERO, // sweep every iteration
+            },
+        )
+        .unwrap();
+        let txt = String::from_utf8(out).unwrap();
+        assert!(txt.contains("BPP 0"), "sibling admitted: {txt}");
+        assert_eq!(
+            txt.matches("BEVICT 1").count(),
+            1,
+            "idle sibling evicted once: {txt}"
+        );
+    }
+
+    /// A STOP cancel mid-prefill ends the slot with `BDONE ... cancel` (the loop's cancel check runs before each
+    /// line read, so a pre-queued BSTOP always precedes its request; this drives the backend directly, the way
+    /// the live loop meets a cancel that lands while the slot is mid-prefill).
+    #[test]
+    fn mock_backend_cancel_mid_prefill_reports_bpdone() {
+        let mut eng = MockBackend::new();
+        let mut out: Vec<u8> = Vec::new();
+        eng.handle_command(parse_slot_command("BPREFILL 0"), None, &mut out)
+            .unwrap();
+        eng.step_quantum(&mut out).unwrap(); // first quantum starts the chunked prefill
+        assert!(eng.active[0] && eng.prefill_ticks[0] == 1);
+        eng.note_cancel(0, &mut out).unwrap();
+        let txt = String::from_utf8(out).unwrap();
+        assert!(
+            txt.contains("BPDONE 0"),
+            "mid-prefill cancel reported: {txt}"
+        );
+        assert!(!eng.active[0] && eng.prefill_ticks[0] == 0, "slot stopped");
+    }
+
+    /// stdin EOF with nothing queued ends the loop cleanly (the timed-wait branch's Eof outcome).
+    #[test]
+    fn serve_batched_stdio_eof_exits() {
+        let mut eng = MockBackend::new();
+        let input = Arc::new(InputQueue::new());
+        input.mark_eof();
+        let mut out: Vec<u8> = Vec::new();
+        serve_batched_stdio(
+            &mut eng,
+            &input,
+            &mut out,
+            &mock_startup(),
+            LoopTimers::default(),
+        )
+        .unwrap();
+        let txt = String::from_utf8(out).unwrap();
+        assert!(txt.starts_with("INFO engine=talus model=mock\n"));
+        assert!(
+            txt.contains("READY 1024 stop"),
+            "banner emitted before EOF: {txt}"
         );
     }
 }

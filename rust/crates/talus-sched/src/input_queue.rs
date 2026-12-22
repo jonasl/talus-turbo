@@ -46,12 +46,25 @@ struct QueueState {
 
 /// Thread-safe protocol line queue supporting optional binary frames, `STOP` interception,
 /// non-blocking polling (`try_next_line`), and timed waits (`next_line_timed`).
-#[derive(Debug)]
 pub struct InputQueue {
     mu: Mutex<QueueState>,
     cv: Condvar,
     cancel: CancelToken,
     slot_cancels: [AtomicBool; MAX_TRACKED_SLOTS],
+    /// Runs on the stdin thread whenever a `STOP` line is intercepted, alongside flipping [`Self::cancel_token`].
+    /// qwen4exp's `request_stop_fn` (a C callback into the engine) plugs in here.
+    on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for InputQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputQueue")
+            .field("mu", &self.mu)
+            .field("cancel", &self.cancel)
+            .field("slot_cancels", &self.slot_cancels)
+            .field("on_stop", &self.on_stop.as_ref().map(|_| "<hook>"))
+            .finish()
+    }
 }
 
 impl Default for InputQueue {
@@ -73,6 +86,21 @@ impl InputQueue {
             cv: Condvar::new(),
             cancel,
             slot_cancels: std::array::from_fn(|_| AtomicBool::new(false)),
+            on_stop: None,
+        }
+    }
+
+    /// Installs the callback run (on the stdin thread) when a `STOP` line is intercepted.
+    pub fn with_stop_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_stop = Some(Arc::new(hook));
+        self
+    }
+
+    /// Flips the cancel token and fires the [`Self::with_stop_hook`] callback, if any.
+    fn fire_stop(&self) {
+        self.cancel.cancel();
+        if let Some(h) = &self.on_stop {
+            h();
         }
     }
 
@@ -122,7 +150,7 @@ impl InputQueue {
     /// flip their lock-free cancel flags directly without waiting behind queued commands.
     pub fn push_line(&self, line: String, frame: Option<Vec<u8>>) {
         if line == "STOP" {
-            self.cancel.cancel();
+            self.fire_stop();
             return;
         }
         if let Some(s) = parse_bstop_slot(&line) {
@@ -131,6 +159,13 @@ impl InputQueue {
         }
         let mut g = self.mu.lock().unwrap();
         g.lines.push_back((line, frame));
+        self.cv.notify_one();
+    }
+
+    /// Queues `line` ahead of everything else (the engine re-injects a buffered line after a windowed read).
+    pub fn push_front(&self, line: String, frame: Option<Vec<u8>>) {
+        let mut g = self.mu.lock().unwrap();
+        g.lines.push_front((line, frame));
         self.cv.notify_one();
     }
 
@@ -168,7 +203,7 @@ impl InputQueue {
                     }
                     let line = String::from_utf8_lossy(&buf).into_owned();
                     if line == "STOP" {
-                        self.cancel.cancel();
+                        self.fire_stop();
                         continue;
                     }
                     if let Some(s) = parse_bstop_slot(&line) {
@@ -245,6 +280,7 @@ impl InputQueue {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
     #[test]
@@ -318,5 +354,34 @@ mod tests {
             elapsed.as_secs_f64() * 1000.0,
             n as f64 / elapsed.as_secs_f64().max(1e-9)
         );
+    }
+    /// The stop hook fires on both interception paths (push_line and pump_reader) alongside the token flip.
+    #[test]
+    fn stop_hook_fires_on_both_paths() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h1 = Arc::clone(&hits);
+        let q = InputQueue::new().with_stop_hook(move || {
+            h1.fetch_add(1, Ordering::SeqCst);
+        });
+        q.push_line("STOP".into(), None);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(q.is_stopped());
+
+        let q2 = InputQueue::new().with_stop_hook(|| {});
+        q2.pump_reader(&mut Cursor::new(b"STOP\nBGEN 0 1 x\n".to_vec()));
+        assert!(q2.is_stopped());
+        assert_eq!(q2.next_line().unwrap().0, "BGEN 0 1 x");
+    }
+
+    /// push_front re-injects ahead of queued lines (the windowed-read buffer return path).
+    #[test]
+    fn push_front_orders_ahead() {
+        let q = InputQueue::new();
+        q.push_line("B".into(), None);
+        q.push_front("A".into(), Some(vec![1, 2]));
+        let (line, frame) = q.next_line().unwrap();
+        assert_eq!(line, "A");
+        assert_eq!(frame.unwrap(), vec![1, 2]);
+        assert_eq!(q.next_line().unwrap().0, "B");
     }
 }

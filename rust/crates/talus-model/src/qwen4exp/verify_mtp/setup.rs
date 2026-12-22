@@ -9,9 +9,6 @@
 //! carve (layer.cpp's `qsa_state_*`, called through thin wrappers), the Q4_0 conversions (ggml) and the coupled
 //! sampler's setup.  Declined (the C++ body runs): layer-split stages / pipelined windows (`set_stream`), shared
 //! weights, the opt-in traces (STRATA_VERIFY_TRACE / STRATA_VERIFY_PROFILE), a draft head on another device, gfx906.
-//!
-//! TALUS_FN_R2V=0 keeps every C++ body; TALUS_FN_R2V_CHECK=1 compares each layout against the C++ body's on a
-//! scratch object (qwen4exp_r2v.cpp).
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Read;
@@ -1476,15 +1473,8 @@ unsafe extern "C" fn cb_mtp_bind(
     run_hook(err, cap, "mtp", |f| unsafe { mtp_bind(f, mtp) })
 }
 
-/// Hand Verifier::init / set_logit_bias and MtpDrafter::load / bind to Rust (TALUS_FN_RUST=1; TALUS_FN_R2V=0: off).
+/// Hand Verifier::init / set_logit_bias and MtpDrafter::load / bind to Rust (TALUS_FN_RUST=1).
 pub fn install(kernels: &Qwen4ExpKernels) -> Result<(), String> {
-    if std::env::var("TALUS_FN_R2V")
-        .map(|v| v.starts_with('0'))
-        .unwrap_or(false)
-        || env_flag("TALUS_P4_CPP_SETUP")
-    {
-        return Ok(());
-    }
     let f = R2V_FFI
         .get_or_init(|| unsafe {
             let h = kernels.raw_handle();

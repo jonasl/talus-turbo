@@ -1,11 +1,13 @@
-//! C ABI hook exposing `qwen4exp::conv_state::memory::sample_host_memory` to
-//! `src/core/conversation_memory.cpp` so all host RAM/cgroup/cap admission checks in
-//! `generate.cpp` (`batch > 0`, `BgParker`, `conversation_state.cpp`, `conversation_file.cpp`)
-//! execute in Rust.
+//! C ABI hook exposing `qwen4exp::conv_state::memory::sample_host_memory` to the
+//! remaining C++ engine shim.  Host RAM/cgroup/cap admission checks in `generate.cpp`
+//! (`batch > 0`, `BgParker`, and the legacy conversation paths) execute in Rust.
 
 use std::ffi::{c_char, c_void, CString};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::qwen4exp::conv_state::memory::{sample_host_memory, MemorySource};
+
+static MEMORY_LIMIT_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
@@ -23,6 +25,8 @@ pub struct TkHostMemReading {
 #[derive(Copy, Clone)]
 pub struct TkConvMemoryHooks {
     pub sample_host_memory: unsafe extern "C" fn(u64, *mut TkHostMemReading) -> i32,
+    pub set_memory_limit: unsafe extern "C" fn(u64),
+    pub memory_limit: unsafe extern "C" fn() -> u64,
 }
 
 unsafe extern "C" fn hook_sample_host_memory(
@@ -52,8 +56,24 @@ unsafe extern "C" fn hook_sample_host_memory(
     1
 }
 
+unsafe extern "C" fn hook_set_memory_limit(bytes: u64) {
+    MEMORY_LIMIT_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+unsafe extern "C" fn hook_memory_limit() -> u64 {
+    MEMORY_LIMIT_BYTES.load(Ordering::Relaxed)
+}
+
+/// Set the operator cap before the C++ engine shim is removed.  The shim also calls
+/// this through its hook table, so both startup paths share the same value.
+pub fn set_memory_limit_bytes(bytes: u64) {
+    MEMORY_LIMIT_BYTES.store(bytes, Ordering::Relaxed);
+}
+
 const HOOKS: TkConvMemoryHooks = TkConvMemoryHooks {
     sample_host_memory: hook_sample_host_memory,
+    set_memory_limit: hook_set_memory_limit,
+    memory_limit: hook_memory_limit,
 };
 
 extern "C" {
