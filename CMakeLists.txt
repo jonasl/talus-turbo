@@ -1783,6 +1783,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         set_source_files_properties(src/prefill/talus_kernels_prefill.cu PROPERTIES LANGUAGE HIP)
       endif()
     endif()
+    # DFlash2 drafter kernels are shared across qwen35, qwen4, and mimo; keep them in common
+    # so no engine library depends on another engine's .so.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35/q36_dflash.cu")
+      list(APPEND _talus_common_abi_sources src/qwen35/q36_dflash.cu)
+      if(STRATA_ENABLE_HIP)
+        set_source_files_properties(src/qwen35/q36_dflash.cu PROPERTIES LANGUAGE HIP)
+      endif()
+    endif()
     if(STRATA_ENABLE_HIP)
       set_source_files_properties(src/kernels/talus_rowpad.cpp PROPERTIES LANGUAGE HIP)
     endif()
@@ -1793,7 +1801,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     )
     target_include_directories(talus_kernels_common
       PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
-      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35)
     if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
       target_compile_definitions(talus_kernels_common PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)
       target_link_libraries(talus_kernels_common PRIVATE roc::hipblaslt)
@@ -1921,7 +1929,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/qwen35/q36_kernels.cu
       src/qwen35/q36_kv8.cu
       src/qwen35/q36_adraft.cu
-      src/qwen35/q36_dflash.cu
     )
     if(STRATA_ENABLE_HIP)
       set_source_files_properties(${_qwen35_sources} PROPERTIES LANGUAGE HIP)

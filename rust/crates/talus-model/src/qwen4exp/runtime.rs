@@ -188,6 +188,8 @@ pub struct StandaloneLaneState {
     pub pinned: bool,
     /// In-RAM checkpoint chain for fast warm multi-turn prefix reuse (GDN + PLE + QSA tails/dead/block_pos).
     pub checkpoints: Vec<super::conv_state::Checkpoint>,
+    /// Greedy first output token corresponding to each entry in `checkpoints`, for exact-prompt reuse.
+    pub checkpoint_preds: Vec<Option<i32>>,
 }
 
 impl Default for StandaloneLaneState {
@@ -199,6 +201,7 @@ impl Default for StandaloneLaneState {
             last_active: std::time::Instant::now(),
             pinned: false,
             checkpoints: Vec::new(),
+            checkpoint_preds: Vec::new(),
         }
     }
 }
@@ -211,6 +214,27 @@ impl StandaloneLaneState {
         self.ple_token = -1;
         self.last_active = std::time::Instant::now();
         self.checkpoints.clear();
+        self.checkpoint_preds.clear();
+    }
+
+    /// Find an exact-match checkpoint with a cached greedy first token.
+    pub fn exact_checkpoint_index(&self, prompt: &[i64]) -> Option<(usize, i32)> {
+        for (i, ckpt) in self.checkpoints.iter().enumerate() {
+            if ckpt.ids.len() != prompt.len() || ckpt.ids.is_empty() {
+                continue;
+            }
+            if let Some(Some(pred)) = self.checkpoint_preds.get(i).copied() {
+                if ckpt
+                    .ids
+                    .iter()
+                    .zip(prompt.iter())
+                    .all(|(&a, &b)| i64::from(a) == b)
+                {
+                    return Some((i, pred));
+                }
+            }
+        }
+        None
     }
 
     /// Find the longest in-RAM checkpoint whose `ids` are a strict prefix of `prompt`.
@@ -267,6 +291,10 @@ pub struct StandaloneRuntime {
     pub slot_off_d: Option<DeviceBuf<u64>>,
     pub ple_scratch: Option<DeviceBuf<u8>>,
     pub ple_scratch_bytes: i64,
+    pub qcnt: Option<DeviceBuf<u32>>,
+    pub sh_stream: Option<Stream>,
+    pub ev_fork: Option<talus_hip::Event>,
+    pub ev_join: Option<talus_hip::Event>,
     pub plan_i32: i64,
     pub max_blob: u64,
     pub serve_info: TkQwen4ExpServeInfo,
@@ -378,6 +406,19 @@ impl StandaloneRuntime {
         let batch_cfg = plan.batch_config_template(8, sizes.max_t.max(8), 0);
         let gen_info = plan.gen_info_template();
         let n_batch = objects.batch_sessions.len();
+        let qcnt = {
+            let qn = (plan.model_cfg.n_embd / 32).max(1) as usize;
+            let z = vec![0u32; qn];
+            DeviceBuf::from_slice(device, &z).ok()
+        };
+        let (sh_stream, ev_fork, ev_join) = match (
+            Stream::new(device),
+            talus_hip::Event::disable_timing(device),
+            talus_hip::Event::disable_timing(device),
+        ) {
+            (Ok(s), Ok(f), Ok(j)) => (Some(s), Some(f), Some(j)),
+            _ => (None, None, None),
+        };
         Ok(Self {
             device,
             stream,
@@ -388,6 +429,10 @@ impl StandaloneRuntime {
             slot_off_d,
             ple_scratch: None,
             ple_scratch_bytes: 0,
+            qcnt,
+            sh_stream,
+            ev_fork,
+            ev_join,
             plan_i32: sizes.plan_i32,
             max_blob,
             serve_info,
@@ -1766,6 +1811,16 @@ impl StandaloneRuntime {
     /// Save an in-RAM [`super::conv_state::Checkpoint`] (GDN + PLE + QSA tails/dead/block_pos)
     /// for `slot`'s current `live_ids` so subsequent warm multi-turn requests can resume from it.
     pub fn save_lane_checkpoint(&mut self, slot: Option<usize>) -> Result<(), String> {
+        self.save_lane_checkpoint_with_pred(slot, None)
+    }
+
+    /// Like [`Self::save_lane_checkpoint`], also recording the greedy first output token `pred`
+    /// so repeated exact-prompt greedy requests skip prefill entirely.
+    pub fn save_lane_checkpoint_with_pred(
+        &mut self,
+        slot: Option<usize>,
+        pred: Option<i32>,
+    ) -> Result<(), String> {
         let cap = self.plan.opts.prompt_cache.max(0) as usize;
         if cap == 0 {
             return Ok(());
@@ -1793,12 +1848,86 @@ impl StandaloneRuntime {
             None => &mut self.main_lane,
             Some(idx) => &mut self.batch_lanes[idx],
         };
-        lane.checkpoints.retain(|c| c.ids.len() != ckpt.ids.len());
-        lane.checkpoints.push(ckpt);
-        while lane.checkpoints.len() > cap {
-            lane.checkpoints.remove(0);
+        let ckpt_len = ckpt.ids.len();
+        let mut keep_c = Vec::with_capacity(lane.checkpoints.len() + 1);
+        let mut keep_p = Vec::with_capacity(lane.checkpoints.len() + 1);
+        for (i, c) in lane.checkpoints.drain(..).enumerate() {
+            let p = lane.checkpoint_preds.get(i).copied().flatten();
+            if c.ids.len() != ckpt_len {
+                keep_c.push(c);
+                keep_p.push(p);
+            }
+        }
+        keep_c.push(ckpt);
+        keep_p.push(pred);
+        while keep_c.len() > cap {
+            keep_c.remove(0);
+            keep_p.remove(0);
+        }
+        lane.checkpoints = keep_c;
+        lane.checkpoint_preds = keep_p;
+        if std::env::var("TALUS_CKPT_TRACE").ok().as_deref() == Some("1") {
+            eprintln!(
+                "[ckpt_trace] save slot={slot:?} len={ckpt_len} pred={pred:?} total_ckpts={}",
+                lane.checkpoints.len()
+            );
         }
         Ok(())
+    }
+
+    /// Reuse `slot`'s live prefix, restore an exact-match checkpoint with cached greedy token
+    /// (when `is_greedy` is true), or restore the longest matching prefix checkpoint for `prompt`.
+    pub fn prepare_lane_for_prompt_exact(
+        &mut self,
+        slot: Option<usize>,
+        prompt: &[i64],
+        is_greedy: bool,
+    ) -> Result<(usize, Option<i32>), String> {
+        if is_greedy {
+            let exact = match slot {
+                None => self.main_lane.exact_checkpoint_index(prompt),
+                Some(idx) => self
+                    .batch_lanes
+                    .get(idx)
+                    .ok_or_else(|| format!("standalone: batch slot {idx} out of range"))?
+                    .exact_checkpoint_index(prompt),
+            };
+            if let Some((ci, pred)) = exact {
+                let ckpt = match slot {
+                    None => self.main_lane.checkpoints[ci].clone(),
+                    Some(idx) => self.batch_lanes[idx].checkpoints[ci].clone(),
+                };
+                self.sync_stream()?;
+                let lay = self.build_p5_layout(slot)?;
+                let dev = Self::p5_device_standalone();
+                super::conv_state::checkpoint_restore(&ckpt, &dev, &lay)?;
+                let n = ckpt.ids.len();
+                let ple_prev = [
+                    if n >= 2 { ckpt.ids[n - 2] } else { -1 },
+                    if n >= 1 { ckpt.ids[n - 1] } else { -1 },
+                ];
+                let ple_token = if n >= 1 { ckpt.ids[n - 1] } else { -1 };
+                match slot {
+                    None => {
+                        self.objects.main_session.ple_prev = ple_prev;
+                        self.objects.main_session.ple_token = ple_token;
+                        self.main_lane.live_ids = ckpt.ids;
+                        self.main_lane.ple_prev = ple_prev;
+                        self.main_lane.ple_token = ple_token;
+                    }
+                    Some(idx) => {
+                        self.objects.batch_sessions[idx].ple_prev = ple_prev;
+                        self.objects.batch_sessions[idx].ple_token = ple_token;
+                        self.batch_lanes[idx].live_ids = ckpt.ids;
+                        self.batch_lanes[idx].ple_prev = ple_prev;
+                        self.batch_lanes[idx].ple_token = ple_token;
+                    }
+                }
+                return Ok((n, Some(pred)));
+            }
+        }
+        self.prepare_lane_for_prompt(slot, prompt)
+            .map(|n| (n, None))
     }
 
     /// Reuse `slot`'s live prefix or restore the longest matching in-RAM checkpoint for `prompt`.
@@ -1826,6 +1955,30 @@ impl StandaloneRuntime {
             None => self.main_lane.best_checkpoint_index(prompt),
             Some(idx) => self.batch_lanes[idx].best_checkpoint_index(prompt),
         };
+        if std::env::var("TALUS_CKPT_TRACE").ok().as_deref() == Some("1") && prompt.len() >= 128 {
+            let (live_len, ckpt_lens) = match slot {
+                None => (
+                    self.main_lane.live_ids.len(),
+                    self.main_lane
+                        .checkpoints
+                        .iter()
+                        .map(|c| c.ids.len())
+                        .collect::<Vec<_>>(),
+                ),
+                Some(idx) => (
+                    self.batch_lanes[idx].live_ids.len(),
+                    self.batch_lanes[idx]
+                        .checkpoints
+                        .iter()
+                        .map(|c| c.ids.len())
+                        .collect::<Vec<_>>(),
+                ),
+            };
+            eprintln!(
+                "[ckpt_trace] prepare slot={slot:?} prompt_len={} live_len={live_len} live_reuse={live_reuse:?} ckpt_lens={ckpt_lens:?} hit={ckpt_idx:?}",
+                prompt.len()
+            );
+        }
         if let Some(ci) = ckpt_idx {
             let ckpt = match slot {
                 None => self.main_lane.checkpoints[ci].clone(),
@@ -1860,8 +2013,20 @@ impl StandaloneRuntime {
             return Ok(n);
         }
         match slot {
-            None => self.reset_main_session()?,
-            Some(idx) => self.reset_slot(idx)?,
+            None => {
+                let saved_c = std::mem::take(&mut self.main_lane.checkpoints);
+                let saved_p = std::mem::take(&mut self.main_lane.checkpoint_preds);
+                self.reset_main_session()?;
+                self.main_lane.checkpoints = saved_c;
+                self.main_lane.checkpoint_preds = saved_p;
+            }
+            Some(idx) => {
+                let saved_c = std::mem::take(&mut self.batch_lanes[idx].checkpoints);
+                let saved_p = std::mem::take(&mut self.batch_lanes[idx].checkpoint_preds);
+                self.reset_slot(idx)?;
+                self.batch_lanes[idx].checkpoints = saved_c;
+                self.batch_lanes[idx].checkpoint_preds = saved_p;
+            }
         }
         Ok(0)
     }
@@ -1917,9 +2082,10 @@ impl StandaloneRuntime {
         self.sync_stream()
     }
 
-    /// Read row 0 of `head_logits` from the verifier arena and sample one token with `cfg` + `bias`.
-    fn sample_from_head_logits(
+    /// Read row `row` of `head_logits` from the verifier arena and sample one token with `cfg` + `bias`.
+    fn sample_from_head_logits_row(
         &self,
+        row: usize,
         cfg: &talus_spec::sampling::SampCfg,
         recent: &[i32],
         rng: &mut talus_spec::sampling::Mt19937_64,
@@ -1936,13 +2102,15 @@ impl StandaloneRuntime {
         let rc = unsafe {
             hip_sys::hipMemcpy(
                 logits.as_mut_ptr().cast(),
-                head_logits.cast(),
+                head_logits.add(row * nv).cast(),
                 nv * 4,
                 hip_sys::hipMemcpyDeviceToHost,
             )
         };
         if rc != hip_sys::hipSuccess {
-            return Err(format!("standalone sample: logits D2H failed ({rc:?})"));
+            return Err(format!(
+                "standalone sample: logits D2H row {row} failed ({rc:?})"
+            ));
         }
         for &(tok, b) in bias {
             if tok >= 0 && (tok as usize) < logits.len() {
@@ -1952,6 +2120,17 @@ impl StandaloneRuntime {
         Ok(talus_spec::sampling::sample_from_logits(
             &logits, cfg, recent, rng,
         ))
+    }
+
+    /// Read row 0 of `head_logits` from the verifier arena and sample one token with `cfg` + `bias`.
+    fn sample_from_head_logits(
+        &self,
+        cfg: &talus_spec::sampling::SampCfg,
+        recent: &[i32],
+        rng: &mut talus_spec::sampling::Mt19937_64,
+        bias: &[(i32, f32)],
+    ) -> Result<i32, String> {
+        self.sample_from_head_logits_row(0, cfg, recent, rng, bias)
     }
 
     /// Run a prompt + generation sequence on `slot` (`None` = main session, `Some(i)` = batch slot `i`)
@@ -2319,8 +2498,56 @@ impl StandaloneRuntime {
             0
         };
         let lookup_on = i32::from(self.plan.opts.spec > 0 || max_t > 1);
+        let n_batch = self.objects.batch_sessions.len();
+        let batch_kv = if n_batch > 0 {
+            // Keep `slot_prefill=0` until DFlash2/MTP drafting is wired for `slot_id.is_some()`.
+            // `batch_slots={n_batch}` still runs concurrent `BGEN` requests across all batch slots.
+            format!(" batch_slots={n_batch} slot_prefill=0")
+        } else {
+            String::new()
+        };
+        let (pool_cells, _, _, _, pool_kv_mib) = self.objects.kv_pool.pool_stats(n_batch.max(1));
+        let pool_kv = if self.objects.kv_pool.active() {
+            let pool_mib = self.objects.kv_pool.virtual_bytes() >> 20;
+            format!(" kv_pool_tokens={pool_cells} kv_pool_mib={pool_mib}")
+        } else {
+            String::new()
+        };
+        let cache_bytes = self
+            .objects
+            .expert_cache
+            .as_ref()
+            .map(|c| (c.slots.max(0) as u64).saturating_mul(c.blob.max(0) as u64))
+            .unwrap_or(0);
+        let mtp_bytes = self.mtp_arena_bytes();
+        let (df_dev, _df_host) = super::dflash::dflash_footprint_bytes();
+        let weights_bytes = self
+            .objects
+            .weights
+            .native_dense
+            .as_ref()
+            .map(|d| d.bytes as u64)
+            .unwrap_or(0)
+            + self
+                .objects
+                .weights
+                .native_head
+                .as_ref()
+                .map(|h| h.bytes as u64)
+                .unwrap_or(0)
+            + self
+                .objects
+                .weights
+                .native_embed
+                .as_ref()
+                .map(|e| e.bytes as u64)
+                .unwrap_or(0);
+        let mem_line = format!(
+            "MEM weights={weights_bytes} expert_cache={cache_bytes} mtp={mtp_bytes} dflash={df_dev} kv={}",
+            pool_kv_mib << 20
+        );
         let info_line = format!(
-            "INFO logit_bias=1 context={max_ctx} kv={kv_name} expert_slots={cache_slots} expert_cache_mib={cache_mib} spec={max_t} mtp_max={mtp_max} lookup={lookup_on} vram_free_mib={vram_free_mib} engine=standalone-rust"
+            "INFO logit_bias=1 context={max_ctx} kv={kv_name} expert_slots={cache_slots} expert_cache_mib={cache_mib} spec={max_t} mtp_max={mtp_max} lookup={lookup_on} vram_free_mib={vram_free_mib} cache_evict=1{batch_kv}{pool_kv} engine=standalone-rust\n{mem_line}"
         );
         let ready_body = format!("{max_ctx} stop");
         let startup = ServeStartup {
@@ -2818,6 +3045,19 @@ impl StandaloneRuntime {
         if let Some(so) = self.slot_off_d.as_ref() {
             v.slot_off_d = so.device_ptr() as *mut u64;
         }
+        if let Some(q) = self.qcnt.as_ref() {
+            v.qcnt = q.device_ptr() as *mut u32;
+        }
+        if let (Some(ss), Some(ef), Some(ej)) = (
+            self.sh_stream.as_ref(),
+            self.ev_fork.as_ref(),
+            self.ev_join.as_ref(),
+        ) {
+            v.sh_cs = ss.raw().cast();
+            v.ev_fork = ef.raw().cast();
+            v.ev_join = ej.raw().cast();
+            v.sh_fork_ready = 1;
+        }
         v.n_slots = self.objects.batch_sessions.len() as i32;
         Ok(v)
     }
@@ -2993,6 +3233,17 @@ impl StandaloneRuntime {
         if sym.is_null() {
             return Err("standalone runtime: missing symbol tk_qwen4exp_p3_ple_block_raw".into());
         }
+        let sym_batch = unsafe {
+            dlsym(
+                std::ptr::null_mut(),
+                c"tk_qwen4exp_p3_ple_postops_batch_raw".as_ptr(),
+            )
+        };
+        let ple_postops_batch_raw = if sym_batch.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&sym_batch) })
+        };
         let weights = super::weights::ple::ple_wire(
             &self.objects.weights.table,
             self.objects.weights.native_dense.as_ref(),
@@ -3003,6 +3254,7 @@ impl StandaloneRuntime {
             scratch: ps.device_ptr() as *mut std::ffi::c_void,
             scratch_bytes: self.ple_scratch_bytes,
             ple_block_raw: unsafe { std::mem::transmute_copy(&sym) },
+            ple_postops_batch_raw,
         }))
     }
 
@@ -3457,6 +3709,7 @@ pub struct OwnedBSlot {
     pub reused_tokens: usize,
     pub drafts_offered: u64,
     pub drafts_accepted: u64,
+    pub exact_pred: Option<i32>,
 }
 
 impl OwnedBSlot {
@@ -3487,6 +3740,7 @@ impl OwnedBSlot {
             reused_tokens: 0,
             drafts_offered: 0,
             drafts_accepted: 0,
+            exact_pred: None,
         }
     }
 
@@ -3534,6 +3788,7 @@ impl OwnedBSlot {
         self.reused_tokens = start_pos;
         self.drafts_offered = 0;
         self.drafts_accepted = 0;
+        self.exact_pred = None;
     }
 
     pub fn clear(&mut self) {
@@ -3645,7 +3900,13 @@ impl StandaloneServeAdapter<'_> {
         if req.ids.is_empty() {
             return Err("GEN: prompt must not be empty".into());
         }
-        let start_pos = self.rt.prepare_lane_for_prompt(slot, &req.ids)?;
+        let samp = samp_cfg_from_req(req);
+        let bias = parse_logit_bias_text(req.bias_text.as_deref());
+        let prompt_i32: Vec<i32> = req.ids.iter().map(|&t| t as i32).collect();
+        let is_greedy = samp.is_greedy() && !samp.has_penalties(&prompt_i32) && bias.is_empty();
+        let (start_pos, exact_pred) = self
+            .rt
+            .prepare_lane_for_prompt_exact(slot, &req.ids, is_greedy)?;
         if self.rt.objects.kv_pool.active() {
             let need_cells = (req.ids.len() as i64) + max_new.max(0) + 64;
             let lane_idx = match slot {
@@ -3658,9 +3919,6 @@ impl StandaloneServeAdapter<'_> {
                 ));
             }
         }
-        let prompt_i32: Vec<i32> = req.ids.iter().map(|&t| t as i32).collect();
-        let samp = samp_cfg_from_req(req);
-        let bias = parse_logit_bias_text(req.bias_text.as_deref());
         let bslot = match slot {
             None => &mut self.batch.main_slot,
             Some(idx) => self
@@ -3677,6 +3935,7 @@ impl StandaloneServeAdapter<'_> {
             bias,
             req.req_ignore_eos,
         );
+        bslot.exact_pred = exact_pred;
         bslot.from_bprefill = false;
         Ok(start_pos)
     }
@@ -3888,14 +4147,49 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                     s.from_bprefill = true;
                                 }
                             }
-                            Err(e) => Self::emit(out, &format!("BERR {} {e}", req.slot))?,
+                            Err(e) => Self::emit(out, &format!("BPERR {} {e}", req.slot))?,
                         }
                     }
                     Err((slot, e)) => match slot {
-                        Some(s) => Self::emit(out, &format!("BERR {s} {e}"))?,
+                        Some(s) if !e.starts_with("BPERR ") => {
+                            Self::emit(out, &format!("BPERR {s} {e}"))?
+                        }
+                        Some(_) => Self::emit(out, &e)?,
+                        None if e.starts_with("ERR ") => Self::emit(out, &e)?,
                         None => Self::emit(out, &format!("ERR {e}"))?,
                     },
                 }
+            }
+            SlotCommand::Evict => {
+                // On-demand idle-only cache eviction: never cancel active requests or evict pinned lanes.
+                if self.batch.has_active()
+                    || self.rt.main_lane.pinned
+                    || self.rt.batch_lanes.iter().any(|l| l.pinned)
+                {
+                    Self::emit(out, "EVICT_BUSY")?;
+                    return Ok(true);
+                }
+                let pool_active = self.rt.objects.kv_pool.active();
+                if pool_active && self.rt.objects.kv_pool.lane_held_cells(0) > 0 {
+                    let _ = self.rt.objects.kv_pool.shrink_lane(0, 0);
+                }
+                let _ = self.rt.reset_main_session();
+                let n_batch = self.rt.batch_lanes.len();
+                for idx in 0..n_batch {
+                    let lane_idx = idx + 1;
+                    let held = pool_active && self.rt.objects.kv_pool.lane_held_cells(lane_idx) > 0;
+                    let had_state = held
+                        || !self.rt.batch_lanes[idx].live_ids.is_empty()
+                        || !self.rt.batch_lanes[idx].checkpoints.is_empty();
+                    if held {
+                        let _ = self.rt.objects.kv_pool.shrink_lane(lane_idx, 0);
+                    }
+                    if had_state {
+                        let _ = self.rt.reset_slot(idx);
+                        Self::emit(out, &format!("BEVICT {idx}"))?;
+                    }
+                }
+                Self::emit(out, "EVICTED")?;
             }
             SlotCommand::Clear | SlotCommand::Reset => {
                 self.batch.clear_all();
@@ -3983,6 +4277,62 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
         //  - For remaining prompt >= 16 tokens with `OwnedPrefill` + all experts resident:
         //    batched WMMA/hipBLASLt GEMM prefill (up to 512 tokens per quantum).
         //  - For short prompts (< 16 tokens): 8-token decode window + `gdn_commit_layers`.
+        // Exact-prompt greedy checkpoint hit: skip prefill entirely and emit the cached first token.
+        if !bslot.first_emitted && !bslot.is_prefilling() {
+            if let Some(tok) = bslot.exact_pred.take() {
+                bslot.last_tok = tok;
+                bslot.prefill_done_at = Some(std::time::Instant::now());
+                let prompt_ms = bslot
+                    .prefill_done_at
+                    .unwrap_or_else(std::time::Instant::now)
+                    .saturating_duration_since(bslot.t0)
+                    .as_secs_f64()
+                    * 1000.0;
+                let prompt_total = bslot.prompt.len();
+                let cache_n = bslot.reused_tokens.min(prompt_total);
+                let prompt_new = prompt_total.saturating_sub(cache_n);
+                bslot.produced += 1;
+                bslot.first_emitted = true;
+                bslot.recent.push(tok);
+                bslot.lookup.push(tok);
+                let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
+                let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
+                let cont = i32::from(!finished_now);
+                match slot_id {
+                    None => {
+                        Self::emit(out, &format!("T {tok}"))?;
+                        if finished_now {
+                            Self::emit_done(bslot, reason, out)?;
+                        }
+                    }
+                    Some(s) if bslot.from_bprefill => {
+                        Self::emit(out, &format!("BPT {s} {tok}"))?;
+                        Self::emit(
+                            out,
+                            &format!(
+                                "BPDONE {s} {prompt_total} {prompt_ms:.1} 0.0 {reason} {cache_n}"
+                            ),
+                        )?;
+                        Self::emit(out, &format!("BPADMIT {s} {cont}"))?;
+                    }
+                    Some(s) => {
+                        Self::emit(out, &format!("T {tok}"))?;
+                        Self::emit(
+                            out,
+                            &format!(
+                                "DONE 1 {prompt_total} {prompt_ms:.1} 0.0 {reason} 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
+                            ),
+                        )?;
+                        Self::emit(out, &format!("BADM {s} {cont}"))?;
+                    }
+                }
+                if finished_now {
+                    bslot.clear();
+                    self.rt.touch_lane(slot_id);
+                }
+                return Ok(());
+            }
+        }
         if bslot.is_prefilling() {
             let rem = bslot.prompt.len() - bslot.prompt_pos;
             let use_owned_pf = self.rt.owned_prefill.is_some()
@@ -4086,10 +4436,13 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     if !bslot.is_prefilling() {
                         bslot.prefill_done_at = Some(std::time::Instant::now());
                         // Save an in-RAM checkpoint at the end of non-trivial prompts for warm multi-turn reuse.
-                        if bslot.prompt.len() >= 128
-                            && bslot.prompt.len() > bslot.reused_tokens + 64
+                        if bslot.prompt.len() >= 16 && bslot.prompt.len() > bslot.reused_tokens + 16
                         {
-                            let _ = self.rt.save_lane_checkpoint(slot_id);
+                            if let Err(e) =
+                                self.rt.save_lane_checkpoint_with_pred(slot_id, Some(pred))
+                            {
+                                eprintln!("talus-qwen4exp: save_lane_checkpoint warn: {e}");
+                            }
                         }
                         // Prompt finished: sample first token if non-greedy/biased/penalized.
                         let need_host = !bslot.samp.is_greedy()
@@ -4185,11 +4538,14 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                             bslot.clear();
                             self.rt.touch_lane(slot_id);
                         } else if slot_id.is_none() && super::dflash::is_active() && spec_k > 0 {
-                            let k_want = spec_k
-                                .min((bslot.max_new - bslot.produced).max(0) as usize)
-                                .min(7) as i32;
+                            let df_max = (super::dflash::solo_max_drafts() as usize)
+                                .max(spec_k)
+                                .min((max_t - 1).max(1) as usize)
+                                .min(15);
+                            let k_want =
+                                df_max.min((bslot.max_new - bslot.produced).max(0) as usize) as i32;
                             if k_want > 0 {
-                                let mut df_out = [0i32; 8];
+                                let mut df_out = [0i32; 16];
                                 let min_p = self.rt.plan.opts.spec_min_p as f32;
                                 let cs = self.rt.stream.raw().cast();
                                 match unsafe {
@@ -4235,7 +4591,21 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             || bslot.samp.has_penalties(&bslot.recent)
             || !bslot.bias.is_empty();
         let room = (bslot.max_new - bslot.produced).max(0) as usize;
-        let can_spec = !need_host && spec_k > 0 && room > 1 && has_va && (!run_post || all_res);
+        let can_spec = spec_k > 0 && room > 1 && has_va && (!run_post || all_res);
+        if slot_id.is_none() && super::dflash::is_active() {
+            let tau = if bslot.samp.is_greedy() {
+                0.0
+            } else {
+                bslot.samp.temp.max(0.0)
+            };
+            unsafe {
+                super::dflash::set_sampling(
+                    std::ptr::dangling_mut::<std::ffi::c_void>(),
+                    tau,
+                    bslot.rng.next_u64() as u32,
+                );
+            }
+        }
         let mut draft_buf = [0i32; 16];
         let n_draft = if can_spec {
             let k = spec_k.min(room - 1).min(draft_buf.len());
@@ -4265,13 +4635,60 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     bslot.drafts_offered += n_draft as u64;
                     let mut accepted = 0usize;
                     let mut final_tok = preds[0];
-                    for i in 0..n_draft {
-                        if preds[i] == draft_buf[i] {
-                            accepted += 1;
-                            final_tok = preds[i + 1];
-                        } else {
-                            final_tok = preds[i];
-                            break;
+                    if need_host {
+                        // Exact lossless speculative verification for sampled/penalized/biased requests:
+                        // sample target token from row `i` of `head_logits` and accept `draft_buf[i]` iff equal.
+                        let mut sim_recent = bslot.recent.clone();
+                        let mut sample_err: Option<String> = None;
+                        for i in 0..n_draft {
+                            match self.rt.sample_from_head_logits_row(
+                                i,
+                                &bslot.samp,
+                                &sim_recent,
+                                &mut bslot.rng,
+                                &bslot.bias,
+                            ) {
+                                Ok(target_tok) => {
+                                    if target_tok == draft_buf[i] {
+                                        accepted += 1;
+                                        sim_recent.push(target_tok);
+                                    } else {
+                                        final_tok = target_tok;
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    sample_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if sample_err.is_none() && accepted == n_draft {
+                            match self.rt.sample_from_head_logits_row(
+                                n_draft,
+                                &bslot.samp,
+                                &sim_recent,
+                                &mut bslot.rng,
+                                &bslot.bias,
+                            ) {
+                                Ok(bonus) => final_tok = bonus,
+                                Err(e) => sample_err = Some(e),
+                            }
+                        }
+                        if let Some(e) = sample_err {
+                            Self::emit_err(slot_id, &e, out)?;
+                            bslot.clear();
+                            return Ok(());
+                        }
+                    } else {
+                        for i in 0..n_draft {
+                            if preds[i] == draft_buf[i] {
+                                accepted += 1;
+                                final_tok = preds[i + 1];
+                            } else {
+                                final_tok = preds[i];
+                                break;
+                            }
                         }
                     }
                     bslot.drafts_accepted += accepted as u64;
@@ -4321,11 +4738,14 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         bslot.clear();
                         self.rt.touch_lane(slot_id);
                     } else if slot_id.is_none() && super::dflash::is_active() {
-                        let k_want = spec_k
-                            .min((bslot.max_new - bslot.produced).max(0) as usize)
-                            .min(7) as i32;
+                        let df_max = (super::dflash::solo_max_drafts() as usize)
+                            .max(spec_k)
+                            .min((max_t - 1).max(1) as usize)
+                            .min(15);
+                        let k_want =
+                            df_max.min((bslot.max_new - bslot.produced).max(0) as usize) as i32;
                         if k_want > 0 {
-                            let mut df_out = [0i32; 8];
+                            let mut df_out = [0i32; 16];
                             let min_p = self.rt.plan.opts.spec_min_p as f32;
                             let cs = self.rt.stream.raw().cast();
                             let toks_for_df = [&win[..accepted], &[final_tok]].concat();
@@ -4407,11 +4827,14 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     bslot.clear();
                     self.rt.touch_lane(slot_id);
                 } else if slot_id.is_none() && super::dflash::is_active() && spec_k > 0 {
-                    let k_want = spec_k
-                        .min((bslot.max_new - bslot.produced).max(0) as usize)
-                        .min(7) as i32;
+                    let df_max = (super::dflash::solo_max_drafts() as usize)
+                        .max(spec_k)
+                        .min((max_t - 1).max(1) as usize)
+                        .min(15);
+                    let k_want =
+                        df_max.min((bslot.max_new - bslot.produced).max(0) as usize) as i32;
                     if k_want > 0 {
-                        let mut df_out = [0i32; 8];
+                        let mut df_out = [0i32; 16];
                         let min_p = self.rt.plan.opts.spec_min_p as f32;
                         let cs = self.rt.stream.raw().cast();
                         let one_tok = [next_tok];
@@ -4457,8 +4880,9 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             return Ok(());
         }
         let ttl = std::time::Duration::from_secs(idle_s as u64);
-        // Check main lane (lane 0).
-        if !self.rt.main_lane.pinned
+        // Check main lane (lane 0). Never evict a lane with an active in-flight request.
+        if !self.batch.main_slot.active
+            && !self.rt.main_lane.pinned
             && self.rt.objects.kv_pool.lane_held_cells(0) > 0
             && now.saturating_duration_since(self.rt.main_lane.last_active) >= ttl
         {
@@ -4466,11 +4890,13 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                 let _ = self.rt.reset_main_session();
             }
         }
-        // Check batch slot lanes (lanes 1..=n_batch).
+        // Check batch slot lanes (lanes 1..=n_batch). Never evict an active slot.
         let n_batch = self.rt.batch_lanes.len();
         for idx in 0..n_batch {
             let lane_idx = idx + 1;
-            if !self.rt.batch_lanes[idx].pinned
+            let active = self.batch.slots.get(idx).is_some_and(|s| s.active);
+            if !active
+                && !self.rt.batch_lanes[idx].pinned
                 && self.rt.objects.kv_pool.lane_held_cells(lane_idx) > 0
                 && now.saturating_duration_since(self.rt.batch_lanes[idx].last_active) >= ttl
             {

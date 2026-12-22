@@ -830,6 +830,25 @@ int tk_qwen4exp_p3_ple_block_raw(const tk_qwen4exp_p3_ple_weights_raw_t* w, cons
     P3_TRY(ple_block(emb, R, hist, pw, po, scratch, s))
 }
 
+int tk_qwen4exp_p3_ple_postops_batch_raw(const tk_qwen4exp_p3_ple_weights_raw_t* w, float* key, float* R,
+                                         const float* value, float* hist, float* qn, float* gated, float* gate,
+                                         int32_t n, void* s) {
+    if (!w) return -1;
+    PleWeights pw{};
+    pw.key_codes = w->key_codes;
+    pw.key_scales = w->key_scales;
+    pw.value_bf16 = w->value_bf16;
+    pw.norm_key = w->norm_key;
+    pw.norm_query = w->norm_query;
+    pw.norm_conv = w->norm_conv;
+    pw.conv1d_f16 = w->conv1d_f16;
+    pw.key_native_data = w->key_native_data;
+    pw.key_native_type = w->key_native_type;
+    pw.key_native_q8_1 = w->key_native_q8_1;
+    pw.key_bf16 = w->key_bf16;
+    P3_TRY(native_ple_postops_batch(key, R, value, hist, pw, qn, gated, gate, n, s))
+}
+
 int tk_qwen4exp_p3_gdn_commit_layers_raw(
     float* gdn_state, int64_t gdn_floats, int64_t state_floats,
     const float* qkv_l, int64_t qkv_stride, const float* h_l, int64_t h_stride,

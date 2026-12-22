@@ -12,6 +12,7 @@
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/gemma4_attn.hpp"
 #include "strata/kernels/gemma4_route.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/mimo_kernels.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_gdn.hpp"
@@ -2392,6 +2393,23 @@ tk_status tk_gemma4_softcap_rows(
     strata::kernels::gemma4_softcap_rows(x, n, cap, inv_embd, tk_effective_stream(stream));
     return TK_OK;
     TK_TRY_END(ctx)
+}
+
+tk_status tk_q36_embed_rows(tk_ctx* ctx, int32_t ggml_type, const void* table, size_t row_bytes,
+                            const int32_t* tok_dev, int64_t n_tok, int64_t n_embd, float* out,
+                            tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    strata::kernels::iq_embed_rows(ggml_type, table, row_bytes, tok_dev, n_tok, n_embd, out, stream);
+#if __has_include(<hip/hip_runtime_api.h>)
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        std::string msg = std::string("tk_q36_embed_rows: ") + hipGetErrorString(err);
+        tk_set_error(ctx, msg.c_str());
+        return TK_ERR_HIP;
+    }
+#endif
+    return TK_OK;
+    TK_TRY_END(ctx);
 }
 
 }  // extern "C"

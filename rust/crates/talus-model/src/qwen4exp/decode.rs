@@ -776,6 +776,20 @@ pub struct StandalonePle {
         *mut c_void,
         *mut c_void,
     ) -> c_int,
+    pub ple_postops_batch_raw: Option<
+        unsafe extern "C" fn(
+            *const super::weights::ple::TkQwen4ExpP1PleWeights,
+            *mut f32,
+            *mut f32,
+            *const f32,
+            *mut f32,
+            *mut f32,
+            *mut f32,
+            *mut f32,
+            i32,
+            *mut c_void,
+        ) -> c_int,
+    >,
 }
 
 unsafe impl Send for StandalonePle {}

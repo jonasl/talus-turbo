@@ -448,33 +448,46 @@ impl DfFfi {
             .unwrap_or(standalone_mtp_full_head_info);
         let mtp_embed_buf =
             load_sym_from(h, "tk_qwen4exp_p4_mtp_embed_buf").unwrap_or(standalone_mtp_embed_buf);
+        // In the hybrid kernel .so layout, `tk_q36_dflash_*` lives in `libtalus_kernels_common.so`
+        // (shared by qwen4, qwen35, and mimo) so qwen4 never depends on `libtalus_kernels_qwen35.so`.
+        let df_h = if load_sym_from::<FnRmsRows>(h, "tk_q36_dflash_rms_rows").is_ok() {
+            h
+        } else {
+            let explicit_common = std::env::var_os("TALUS_KERNELS_LIB")
+                .map(std::path::PathBuf::from)
+                .and_then(|p| p.parent().map(|d| d.join("libtalus_kernels_common.so")));
+            super::ffi::Qwen4ExpKernels::dlopen_global(
+                explicit_common.as_deref(),
+                "libtalus_kernels_common.so",
+            )?
+        };
         Ok(Self {
-            rms_rows: load_sym_from(h, "tk_q36_dflash_rms_rows")?,
-            rms_rows_q8: load_sym_from(h, "tk_q36_dflash_rms_rows_q8")?,
-            sum5_rms_q8: load_sym_from(h, "tk_q36_dflash_sum5_rms_q8")?,
-            dyn_conv_q8: load_sym_from(h, "tk_q36_dflash_dyn_conv_q8")?,
-            conv_add_norm_q8: load_sym_from(h, "tk_q36_dflash_conv_add_norm_q8")?,
-            qk_norm_rope: load_sym_from(h, "tk_q36_dflash_qk_norm_rope")?,
-            kv_store_f16: load_sym_from(h, "tk_q36_dflash_kv_store_f16")?,
-            block_attn_f16_q8: load_sym_from(h, "tk_q36_dflash_block_attn_f16_q8")?,
-            attn_scratch_rows: load_sym_from(h, "tk_q36_dflash_attn_scratch_floats_rows")?,
-            swiglu_q8: load_sym_from(h, "tk_q36_dflash_swiglu_q8")?,
-            block_tokens: load_sym_from(h, "tk_q36_dflash_block_tokens")?,
-            set_i32: load_sym_from(h, "tk_q36_dflash_set_i32")?,
-            top16_batched_sub: load_sym_from(h, "tk_q36_dflash_top16_batched_sub")?,
-            quant_head_q2: load_sym_from(h, "tk_q36_dflash_quant_head_q2")?,
-            gemv_q2_head_sub: load_sym_from(h, "tk_q36_dflash_gemv_q2_head_sub")?,
-            gemv_kq_multi: load_sym_from(h, "tk_q36_dflash_gemv_kq_multi")?,
-            pack_q4k_tile16: load_sym_from(h, "tk_q36_dflash_pack_q4k_tile16")?,
-            pack_q6k_tile16: load_sym_from(h, "tk_q36_dflash_pack_q6k_tile16")?,
-            gemv_tiled_multi: load_sym_from(h, "tk_q36_dflash_gemv_tiled_multi")?,
-            quant_taps5_q8: load_sym_from(h, "tk_q36_dflash_quant_taps5_q8")?,
-            inject_kv_scatter_f16: load_sym_from(h, "tk_q36_dflash_inject_kv_scatter_f16")?,
-            select_chain: load_sym_from(h, "tk_q36_dflash_select_chain")?,
-            select_chain_q: load_sym_from(h, "tk_q36_dflash_select_chain_q")?,
-            dequant_q4k_f16: load_sym_from(h, "tk_q36_dflash_dequant_q4k_f16")?,
-            dequant_q6k_f16: load_sym_from(h, "tk_q36_dflash_dequant_q6k_f16")?,
-            gemm_f16: load_sym_from(h, "tk_q36_dflash_gemm_f16")?,
+            rms_rows: load_sym_from(df_h, "tk_q36_dflash_rms_rows")?,
+            rms_rows_q8: load_sym_from(df_h, "tk_q36_dflash_rms_rows_q8")?,
+            sum5_rms_q8: load_sym_from(df_h, "tk_q36_dflash_sum5_rms_q8")?,
+            dyn_conv_q8: load_sym_from(df_h, "tk_q36_dflash_dyn_conv_q8")?,
+            conv_add_norm_q8: load_sym_from(df_h, "tk_q36_dflash_conv_add_norm_q8")?,
+            qk_norm_rope: load_sym_from(df_h, "tk_q36_dflash_qk_norm_rope")?,
+            kv_store_f16: load_sym_from(df_h, "tk_q36_dflash_kv_store_f16")?,
+            block_attn_f16_q8: load_sym_from(df_h, "tk_q36_dflash_block_attn_f16_q8")?,
+            attn_scratch_rows: load_sym_from(df_h, "tk_q36_dflash_attn_scratch_floats_rows")?,
+            swiglu_q8: load_sym_from(df_h, "tk_q36_dflash_swiglu_q8")?,
+            block_tokens: load_sym_from(df_h, "tk_q36_dflash_block_tokens")?,
+            set_i32: load_sym_from(df_h, "tk_q36_dflash_set_i32")?,
+            top16_batched_sub: load_sym_from(df_h, "tk_q36_dflash_top16_batched_sub")?,
+            quant_head_q2: load_sym_from(df_h, "tk_q36_dflash_quant_head_q2")?,
+            gemv_q2_head_sub: load_sym_from(df_h, "tk_q36_dflash_gemv_q2_head_sub")?,
+            gemv_kq_multi: load_sym_from(df_h, "tk_q36_dflash_gemv_kq_multi")?,
+            pack_q4k_tile16: load_sym_from(df_h, "tk_q36_dflash_pack_q4k_tile16")?,
+            pack_q6k_tile16: load_sym_from(df_h, "tk_q36_dflash_pack_q6k_tile16")?,
+            gemv_tiled_multi: load_sym_from(df_h, "tk_q36_dflash_gemv_tiled_multi")?,
+            quant_taps5_q8: load_sym_from(df_h, "tk_q36_dflash_quant_taps5_q8")?,
+            inject_kv_scatter_f16: load_sym_from(df_h, "tk_q36_dflash_inject_kv_scatter_f16")?,
+            select_chain: load_sym_from(df_h, "tk_q36_dflash_select_chain")?,
+            select_chain_q: load_sym_from(df_h, "tk_q36_dflash_select_chain_q")?,
+            dequant_q4k_f16: load_sym_from(df_h, "tk_q36_dflash_dequant_q4k_f16")?,
+            dequant_q6k_f16: load_sym_from(df_h, "tk_q36_dflash_dequant_q6k_f16")?,
+            gemm_f16: load_sym_from(df_h, "tk_q36_dflash_gemm_f16")?,
             mtp_head_info,
             mtp_full_head_info,
             mtp_embed_buf,
