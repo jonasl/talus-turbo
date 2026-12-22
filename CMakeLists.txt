@@ -1741,6 +1741,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     list(APPEND _strata_prefill_geo_sources
       src/prefill/moe_fused.cu
       src/prefill/moe_fused_iq.cu
+      src/prefill/moe_w16.cu
     )
   endif()
   add_library(strata_prefill_geo STATIC ${_strata_prefill_geo_sources})

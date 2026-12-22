@@ -3209,7 +3209,7 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
                                                        const float* __restrict__ R, const float* __restrict__ rs,
                                                        const float* __restrict__ w, float* __restrict__ mixed,
                                                        uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
-                                                       int64_t T) {
+                                                       int64_t T, int64_t ldm16, int64_t ldh) {
     __shared__ __align__(16) uint16_t sB[HC * UM_D][UM_LD];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     // blocks ordered column-tile fastest: the blocks in flight share a token tile, so the epilogue's R reads run
@@ -3250,8 +3250,8 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
         }
         s /= (float) HC;
         if (mixed) mixed[t * N + d] = s;
-        if (mixed16) mixed16[t * N + d] = act16(s);
-        if (mixed_h) mixed_h[t * N + d] = hf(s);
+        if (mixed16) mixed16[t * (ldm16 > 0 ? ldm16 : N) + d] = act16(s);
+        if (mixed_h) mixed_h[t * (ldh > 0 ? ldh : N) + d] = hf(s);
     }
     }
 }
@@ -3774,7 +3774,8 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
     check("gr_mix_r");
 }
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream,
+              int64_t ldm16, int64_t ldh) {
 #if defined(__HIPCC__)
     static const bool gfx11 = [] {
         int dev = 0;
@@ -3788,13 +3789,13 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     static const int ntt = [] { const char* v = std::getenv("STRATA_HC_UPMIX_TT"); return v ? std::atoi(v) : 4; }();
     if (ntt == 4)
         gr_upmix_kernel<4><<<dim3(N / UM_D, (unsigned) ((T + 4 * UM_T - 1) / (4 * UM_T))), 512, 0, (cudaStream_t) stream>>>(
-            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ldm16, ldh);
     else if (ntt == 2)
         gr_upmix_kernel<2><<<dim3(N / UM_D, (unsigned) ((T + 2 * UM_T - 1) / (2 * UM_T))), 512, 0, (cudaStream_t) stream>>>(
-            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ldm16, ldh);
     else
         gr_upmix_kernel<1><<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (cudaStream_t) stream>>>(
-            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, ldm16, ldh);
     check("gr_upmix");
     return true;
 #else
@@ -4320,6 +4321,7 @@ void peer_scatter_add(float* sum, const float* rows, const float* wk, const int3
 // moe_combine4_kernel with the expert rows as FP16 (fused::dm_f16_used(): the w16 down kernels wrote 2,560 halves a
 // row, upstream 6e31946cb): the same fmaf order, the rows widened to FP32 as they load. Half the bytes of the
 // layer's rows, written by the down and read once here. shared and bo must be 16-byte aligned (the float4 views).
+namespace {
 __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
                                      const float* __restrict__ w, const float4* __restrict__ shared,
                                      const float* __restrict__ sg, float4* __restrict__ bo, int64_t T) {
@@ -4348,6 +4350,7 @@ __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int3
     const float4 sh = shared[i];
     bo[i] = make_float4(s.x + sh.x * g, s.y + sh.y * g, s.z + sh.z * g, s.w + sh.w * g);
 }
+}  // namespace
 
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd) {

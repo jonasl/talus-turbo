@@ -317,6 +317,34 @@ impl StandaloneRuntime {
         plan: Q4EnginePlan,
         sizes: StandaloneSpecSizes,
     ) -> Result<Self, String> {
+        // Apply gfx1151/gfx1201 architecture defaults (matching `tk_populate_arch_defaults` in
+        // `include/strata/kernels/tk_internal.hpp`) with unset-only semantics before any kernel
+        // reads its static env switches (e.g. `STRATA_GDN_HEAD=1` enables wmma128 chunked GDN).
+        talus_kernels::knobs::apply(
+            "qwen4exp-gfx1151",
+            &[
+                // Prompt switches
+                ("STRATA_GDN_HEAD", "1"),
+                ("STRATA_GDN_PP", "3"),
+                ("STRATA_GDN_CONVL2", "1"),
+                ("STRATA_GDN_NOY", "1"),
+                ("STRATA_CVEC_FUSE", "1"),
+                ("STRATA_HCD_EXACT", "1"),
+                ("STRATA_PF_PAD", "1"),
+                // Decode switches
+                ("STRATA_Q8_PACKED", "1"),
+                ("STRATA_Q6_PACKED", "1"),
+                ("STRATA_MMVF_ROWS", "1"),
+                ("STRATA_ATTN_LANECELL", "1"),
+                ("STRATA_EXPERT_V2", "1"),
+                ("STRATA_TSUM", "1"),
+                ("STRATA_LFUSE", "1"),
+                ("STRATA_GDN_SPLIT", "1"),
+                ("STRATA_QFUSE", "1"),
+                ("STRATA_PLE_BATCH", "1"),
+                ("STRATA_SH_STREAM", "1"),
+            ],
+        );
         let stream = Stream::new(device).map_err(|e| format!("standalone stream create: {e}"))?;
         let raw_stream = stream.raw().cast();
         let mut objects = plan.build_with_spec_arenas(
@@ -865,6 +893,168 @@ impl StandaloneRuntime {
             self.sync_expert_residency()?;
         }
         Ok(misses)
+    }
+
+    /// Run a true batched multi-slot decode step (1 token per slot, `t = slots.len()`) across
+    /// multiple active batch slots in a single forward pass, reading dense & expert weights ONCE
+    /// for all slots. Returns the `t` greedy argmax token predictions.
+    pub fn forward_batch_slots(
+        &mut self,
+        slots: &[usize],
+        tokens: &[i32],
+        positions: &[i32],
+        max_t: i32,
+        run_post: bool,
+    ) -> Result<Vec<i32>, String> {
+        let t = tokens.len();
+        if t == 0 || t != slots.len() || t != positions.len() || (t as i32) > max_t {
+            return Err(format!(
+                "standalone forward_batch_slots: invalid t={t} max_t={max_t}"
+            ));
+        }
+        let n_embd = self.plan.model_cfg.n_embd.max(1) as usize;
+        let ple_on = self.objects.ple_table.is_some() && self.ple_scratch.is_some();
+        if ple_on {
+            let n_heads = super::weights::ple_reader::PLE_N_HEADS;
+            let mut all_rows = vec![0u32; t * n_heads];
+            for (i, (&s, &tok)) in slots.iter().zip(tokens.iter()).enumerate() {
+                let prev = self.objects.batch_sessions[s].ple_prev;
+                let mut rows = [0u32; super::weights::ple_reader::PLE_N_HEADS];
+                super::weights::ple::ngram_rows_one(tok, prev, &mut rows);
+                all_rows[i * n_heads..(i + 1) * n_heads].copy_from_slice(&rows);
+                let next_prev = [prev[1], tok];
+                self.objects.batch_sessions[s].ple_prev = next_prev;
+                self.objects.batch_sessions[s].ple_token = tok;
+                self.batch_lanes[s].ple_prev = next_prev;
+                self.batch_lanes[s].ple_token = tok;
+            }
+            let ple_host = self.window_io.m_ple.as_mut_slice();
+            self.objects.ple_table.as_ref().unwrap().gather_batch(
+                &all_rows,
+                t,
+                &mut ple_host[..t * n_embd],
+            )?;
+        }
+        let pos_stride = (self.plan.model_cfg.n_head
+            + self.plan.model_cfg.n_head_kv
+            + self.plan.model_cfg.idx_q_heads)
+            .max(1) as usize;
+        let sc = super::session::K_STEP_COUNT;
+        let mt = self.window_io.m_tok.as_mut_slice();
+        let ms = self.window_io.m_step.as_mut_slice();
+        let mp = self.window_io.m_pos.as_mut_slice();
+        for (i, (&tok, &pos)) in tokens.iter().zip(positions.iter()).enumerate() {
+            mt[i] = tok;
+            let n_kv = pos + 1;
+            let n_bid = n_kv / self.plan.model_cfg.idx_block.max(1) as i32;
+            let width = super::session::qsa_selection_width(
+                i64::from(n_kv),
+                self.plan.model_cfg.idx_top_k,
+                self.plan.model_cfg.idx_block,
+            ) as i32;
+            ms[i * sc] = pos;
+            ms[i * sc + 1] = n_kv;
+            ms[i * sc + 2] = n_bid;
+            ms[i * sc + 3] = width;
+            for j in 0..pos_stride {
+                mp[i * pos_stride + j] = pos;
+            }
+        }
+        static BATCH_SYMS: std::sync::OnceLock<Result<(usize, usize, usize), String>> =
+            std::sync::OnceLock::new();
+        let (sym_addr, conv_addr, step_addr) = BATCH_SYMS
+            .get_or_init(|| {
+                extern "C" {
+                    fn dlsym(
+                        handle: *mut std::ffi::c_void,
+                        symbol: *const std::ffi::c_char,
+                    ) -> *mut std::ffi::c_void;
+                }
+                let sym = unsafe {
+                    dlsym(
+                        std::ptr::null_mut(),
+                        c"tk_qwen4exp_p3_kv_append_batch_raw".as_ptr(),
+                    )
+                };
+                if sym.is_null() {
+                    return Err(
+                        "standalone batch: missing tk_qwen4exp_p3_kv_append_batch_raw".into(),
+                    );
+                }
+                let conv_commit_sym = unsafe {
+                    dlsym(
+                        std::ptr::null_mut(),
+                        c"tk_qwen4exp_p3_gdn_conv_l2_batch_slots_commit".as_ptr(),
+                    )
+                };
+                let step_commit_sym = unsafe {
+                    dlsym(
+                        std::ptr::null_mut(),
+                        c"tk_qwen4exp_p3_gdn_step_norm_batch_slots_commit".as_ptr(),
+                    )
+                };
+                if conv_commit_sym.is_null() || step_commit_sym.is_null() {
+                    return Err("standalone batch: missing gdn_*_batch_slots_commit symbols".into());
+                }
+                Ok((
+                    sym as usize,
+                    conv_commit_sym as usize,
+                    step_commit_sym as usize,
+                ))
+            })
+            .clone()?;
+        let sym = sym_addr as *mut std::ffi::c_void;
+        let conv_commit_sym = conv_addr as *mut std::ffi::c_void;
+        let step_commit_sym = step_addr as *mut std::ffi::c_void;
+        let n_batch = self.objects.batch_sessions.len();
+        let mut gdn_states = Vec::with_capacity(n_batch);
+        let mut ple_hists = Vec::with_capacity(n_batch);
+        let mut qsa_list = Vec::with_capacity(n_batch);
+        for s in 0..n_batch {
+            let ss = &self.objects.batch_sessions[s];
+            gdn_states.push(ss.gdn_state);
+            ple_hists.push(ss.ple_hist);
+            qsa_list.push(
+                self.standalone_qsa_for_slot(Some(s))?
+                    .ok_or_else(|| format!("standalone batch: missing qsa for slot {s}"))?,
+            );
+        }
+        let brow_i32: Vec<i32> = slots.iter().map(|&s| s as i32).collect();
+        let p3 = self
+            .p3
+            .ok_or_else(|| "standalone batch: P3 launchers not bound".to_string())?;
+        let mut rec = self.bind_window_recorder_with_p3(&p3, Some(slots[0]), max_t)?;
+        rec.v.batch_rec = 1;
+        rec.v.brow = brow_i32.as_ptr();
+        rec.v.n_slots = n_batch as i32;
+        if run_post {
+            rec.v.ar_on = 1;
+        }
+        rec.set_standalone_batch(super::decode::StandaloneBatchSlots {
+            gdn_states,
+            ple_hists,
+            qsa: qsa_list,
+            kv_append_batch_raw: unsafe { std::mem::transmute_copy(&sym) },
+            gdn_conv_l2_batch_slots_commit: Some(unsafe {
+                std::mem::transmute_copy(&conv_commit_sym)
+            }),
+            gdn_step_norm_batch_slots_commit: Some(unsafe {
+                std::mem::transmute_copy(&step_commit_sym)
+            }),
+        });
+        let cs: *mut std::ffi::c_void = self.stream.raw().cast();
+        let n_layers = self.plan.model_cfg.n_layers;
+        rec.begin(t as i32, cs)?;
+        rec.record_inputs()?;
+        for l in 0..n_layers {
+            rec.record_pre(l, 0)?;
+            if run_post {
+                rec.record_post(l, 0)?;
+            }
+        }
+        rec.record_head()?;
+        self.sync_stream()?;
+        Ok(self.window_io.m_out.as_slice()[..t].to_vec())
     }
 
     /// Run a multi-token (`t = 1..=max_t`) forward pass on `slot` using captured HIP graph replay,
@@ -3735,6 +3925,7 @@ pub struct OwnedBSlot {
     pub rng: talus_spec::sampling::Mt19937_64,
     pub recent: Vec<i32>,
     pub lookup: talus_spec::PromptLookupDrafter,
+    pub copy_proposer: talus_spec::copy::CopyProposer,
     pub pending_drafts: Vec<i32>,
     pub t0: std::time::Instant,
     pub prefill_done_at: Option<std::time::Instant>,
@@ -3768,6 +3959,9 @@ impl OwnedBSlot {
             ),
             recent: Vec::new(),
             lookup: talus_spec::PromptLookupDrafter::new(),
+            copy_proposer: talus_spec::copy::CopyProposer::new(
+                talus_spec::copy::copy_cfg_from_env(),
+            ),
             pending_drafts: Vec::new(),
             t0: std::time::Instant::now(),
             prefill_done_at: None,
@@ -3814,6 +4008,8 @@ impl OwnedBSlot {
         self.recent = prompt.clone();
         self.lookup = talus_spec::PromptLookupDrafter::new();
         self.lookup.reset(&prompt);
+        self.copy_proposer.sync(&prompt);
+        self.copy_proposer.begin_request();
         self.pending_drafts.clear();
         self.prompt = prompt;
         self.samp = samp;
@@ -4500,13 +4696,81 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
     }
 
     fn step_quantum(&mut self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
-        let Some(slot_id) = self.batch.pick_next_active() else {
-            return Ok(());
-        };
         let max_t = self.max_t;
         let run_post = self.rt.can_run_moe();
         let all_res = self.rt.all_experts_resident();
         let has_va = self.rt.objects.verifier_arena.is_some();
+
+        // True batched multi-slot decode: when 2+ batch slots are ready to decode (greedy,
+        // no prefill/stop/main active), step ALL of them in ONE forward pass so weights are
+        // read ONCE for all C slots instead of C separate passes.
+        if all_res && run_post && has_va && !self.batch.main_slot.active {
+            let any_prefilling = self
+                .batch
+                .slots
+                .iter()
+                .any(|s| s.active && (s.is_prefilling() || !s.first_emitted));
+            let mut dec_slots: Vec<usize> = Vec::new();
+            if !any_prefilling {
+                for (idx, s) in self.batch.slots.iter().enumerate() {
+                    if s.active
+                        && !s.is_prefilling()
+                        && !s.stop_requested
+                        && s.first_emitted
+                        && s.exact_pred.is_none()
+                        && s.samp.is_greedy()
+                        && !s.samp.has_penalties(&s.recent)
+                        && s.bias.is_empty()
+                    {
+                        dec_slots.push(idx);
+                    }
+                }
+            }
+            if dec_slots.len() >= 2 && (dec_slots.len() as i32) <= max_t {
+                let toks: Vec<i32> = dec_slots
+                    .iter()
+                    .map(|&idx| self.batch.slots[idx].last_tok)
+                    .collect();
+                let poss: Vec<i32> = dec_slots
+                    .iter()
+                    .map(|&idx| self.batch.slots[idx].pos)
+                    .collect();
+                match self
+                    .rt
+                    .forward_batch_slots(&dec_slots, &toks, &poss, max_t, true)
+                {
+                    Ok(preds) => {
+                        for (i, &idx) in dec_slots.iter().enumerate() {
+                            let in_tok = toks[i];
+                            let next_tok = preds[i];
+                            self.rt.batch_lanes[idx].live_ids.push(in_tok);
+                            let s = &mut self.batch.slots[idx];
+                            s.pos += 1;
+                            s.produced += 1;
+                            s.last_tok = next_tok;
+                            s.recent.push(next_tok);
+                            s.lookup.push(next_tok);
+                            s.copy_proposer.push(next_tok);
+                            Self::emit_tok(Some(idx), next_tok, out)?;
+                            if s.is_eos(next_tok) || s.produced >= s.max_new {
+                                let reason = if s.is_eos(next_tok) { "stop" } else { "length" };
+                                Self::emit_done(s, reason, out)?;
+                                s.clear();
+                                self.rt.touch_lane(Some(idx));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!("talus-qwen4exp: forward_batch_slots warn: {e}; falling back to single-slot");
+                    }
+                }
+            }
+        }
+
+        let Some(slot_id) = self.batch.pick_next_active() else {
+            return Ok(());
+        };
         let spec_k = self.rt.plan.opts.spec.clamp(0, (max_t - 1).max(0)) as usize;
         let bslot = match slot_id {
             None => &mut self.batch.main_slot,
@@ -4541,6 +4805,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                 bslot.first_emitted = true;
                 bslot.recent.push(tok);
                 bslot.lookup.push(tok);
+                bslot.copy_proposer.push(tok);
                 let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
                 let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
                 let cont = i32::from(!finished_now);
@@ -4754,6 +5019,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         bslot.first_emitted = true;
                         bslot.recent.push(tok);
                         bslot.lookup.push(tok);
+                        bslot.copy_proposer.push(tok);
                         let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
                         let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
                         let cont = i32::from(!finished_now);
@@ -4858,10 +5124,45 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             }
         }
         let mut draft_buf = [0i32; 16];
+        let mut active_copy: Option<talus_spec::copy::CopyMatch> = None;
         let n_draft = if can_spec {
             let k = spec_k.min(room - 1).min(draft_buf.len());
-            if !bslot.pending_drafts.is_empty() {
-                let take = bslot.pending_drafts.len().min(k);
+            let copy_k = ((max_t - 1).max(0) as usize)
+                .min(room - 1)
+                .min(draft_buf.len());
+            let sampled = !bslot.samp.is_greedy();
+            let mut copy_vec = Vec::new();
+            let stop_toks = bslot.samp.stop_tokens.clone();
+            let ignore_eos = bslot.ignore_eos;
+            let cm = if copy_k > 0 {
+                bslot.copy_proposer.propose(
+                    &[],
+                    copy_k,
+                    sampled,
+                    sampled,
+                    |t| !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t)),
+                    &mut copy_vec,
+                )
+            } else {
+                None
+            };
+            if let Some(m) = cm {
+                let take = copy_vec.len().min(copy_k);
+                if take >= 4 {
+                    draft_buf[..take].copy_from_slice(&copy_vec[..take]);
+                    bslot.pending_drafts.clear();
+                    active_copy = Some(m);
+                    take
+                } else if !bslot.pending_drafts.is_empty() {
+                    let take = bslot.pending_drafts.len().min(copy_k);
+                    draft_buf[..take].copy_from_slice(&bslot.pending_drafts[..take]);
+                    bslot.pending_drafts.clear();
+                    take
+                } else {
+                    bslot.lookup.draft(k, &mut draft_buf[..k], 3)
+                }
+            } else if !bslot.pending_drafts.is_empty() {
+                let take = bslot.pending_drafts.len().min(copy_k);
                 draft_buf[..take].copy_from_slice(&bslot.pending_drafts[..take]);
                 bslot.pending_drafts.clear();
                 take
@@ -4970,6 +5271,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         bslot.produced += 1;
                         bslot.recent.push(dt);
                         bslot.lookup.push(dt);
+                        bslot.copy_proposer.push(dt);
                         if bslot.is_eos(dt) || bslot.produced >= bslot.max_new {
                             emitted_eos = bslot.is_eos(dt);
                             break;
@@ -4980,15 +5282,22 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         bslot.produced += 1;
                         bslot.recent.push(final_tok);
                         bslot.lookup.push(final_tok);
+                        bslot.copy_proposer.push(final_tok);
                         bslot.last_tok = final_tok;
                         emitted_eos = bslot.is_eos(final_tok);
+                    }
+                    if let Some(m) = active_copy {
+                        bslot.copy_proposer.observe(&m, n_draft, accepted, false);
                     }
                     if emitted_eos || bslot.produced >= bslot.max_new {
                         let reason = if emitted_eos { "stop" } else { "length" };
                         Self::emit_done(bslot, reason, out)?;
                         bslot.clear();
                         self.rt.touch_lane(slot_id);
-                    } else if slot_id.is_none() && super::dflash::is_active() {
+                    } else if slot_id.is_none()
+                        && super::dflash::is_active()
+                        && !(active_copy.is_some() && accepted == n_draft)
+                    {
                         let df_max = (super::dflash::solo_max_drafts() as usize)
                             .max(spec_k)
                             .min((max_t - 1).max(1) as usize)
@@ -5068,6 +5377,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                 bslot.last_tok = next_tok;
                 bslot.recent.push(next_tok);
                 bslot.lookup.push(next_tok);
+                bslot.copy_proposer.push(next_tok);
                 if bslot.is_eos(next_tok) || bslot.produced >= bslot.max_new {
                     let reason = if bslot.is_eos(next_tok) {
                         "stop"

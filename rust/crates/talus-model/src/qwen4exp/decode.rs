@@ -795,6 +795,61 @@ pub struct StandalonePle {
 unsafe impl Send for StandalonePle {}
 unsafe impl Sync for StandalonePle {}
 
+/// Stateless multi-slot device pointers and batched KV-append launcher for pure-Rust
+/// batched decode across multiple `OwnedSession` slots in a single forward pass.
+pub struct StandaloneBatchSlots {
+    pub gdn_states: Vec<*mut f32>,
+    pub ple_hists: Vec<*mut f32>,
+    pub qsa: Vec<StandaloneQsa>,
+    pub kv_append_batch_raw: unsafe extern "C" fn(
+        *const *const TkP3QsaRaw,
+        c_int,
+        *const i32,
+        c_int,
+        *const f32,
+        *const f32,
+        c_int,
+        *mut c_void,
+    ) -> c_int,
+    pub gdn_conv_l2_batch_slots_commit: Option<
+        unsafe extern "C" fn(
+            *const *const f32,
+            *const u8,
+            c_int,
+            *const f32,
+            *const f32,
+            *mut f32,
+            c_int,
+            c_int,
+            f32,
+            *mut c_void,
+        ) -> c_int,
+    >,
+    pub gdn_step_norm_batch_slots_commit: Option<
+        unsafe extern "C" fn(
+            *const *mut f32,
+            *const u8,
+            *const u8,
+            c_int,
+            *const f32,
+            c_int,
+            *const f32,
+            *const f32,
+            *const f32,
+            *const f32,
+            f32,
+            *mut f32,
+            c_int,
+            c_int,
+            *mut c_void,
+            *mut c_void,
+        ) -> c_int,
+    >,
+}
+
+unsafe impl Send for StandaloneBatchSlots {}
+unsafe impl Sync for StandaloneBatchSlots {}
+
 /// Records one `Verifier`'s decode window (T rows) from Rust: the per-layer API Piece 4 builds on.
 pub struct WindowRecorder<'a> {
     f: &'a Fnp3Fns,
@@ -808,6 +863,7 @@ pub struct WindowRecorder<'a> {
     standalone_qsa: Option<StandaloneQsa>,
     standalone_experts: Option<StandaloneExperts>,
     standalone_ple: Option<StandalonePle>,
+    standalone_batch: Option<StandaloneBatchSlots>,
     gdn_idx: Vec<i64>,
     qsa_idx: Vec<i64>,
     // per window (set by `begin`)
@@ -878,6 +934,7 @@ impl<'a> WindowRecorder<'a> {
             standalone_qsa: None,
             standalone_experts: None,
             standalone_ple: None,
+            standalone_batch: None,
             gdn_idx,
             qsa_idx,
             t: 0,
@@ -1039,6 +1096,7 @@ impl<'a> WindowRecorder<'a> {
             standalone_qsa,
             standalone_experts,
             standalone_ple,
+            standalone_batch: None,
             gdn_idx,
             qsa_idx,
             t: 0,
@@ -1122,6 +1180,26 @@ impl<'a> WindowRecorder<'a> {
             debug_assert!(s < self.v.n_slots as usize);
             unsafe { *self.v.slots.add(s) }
         }
+    }
+
+    /// Attach stateless multi-slot descriptors so `batch_rec != 0` runs with zero C++ `Engine*`/`SessionState*`.
+    pub fn set_standalone_batch(&mut self, b: StandaloneBatchSlots) {
+        self.standalone_batch = Some(b);
+    }
+
+    #[inline]
+    fn slot_info_idx(&self, s: usize, gi: i64) -> Result<(*mut f32, *mut f32), String> {
+        if let Some(sb) = self.standalone_batch.as_ref() {
+            if s >= sb.gdn_states.len() || s >= sb.ple_hists.len() {
+                return Err(format!("standalone batch: slot {s} out of range"));
+            }
+            return Ok((
+                sb.ple_hists[s],
+                pf(sb.gdn_states[s], gi * self.v.gdn_floats),
+            ));
+        }
+        let ss = unsafe { *self.v.slots.add(s) };
+        self.slot_info(ss, gi)
     }
 
     #[inline]
@@ -1640,7 +1718,7 @@ impl<'a> WindowRecorder<'a> {
                     );
                 }
                 let hist = if v.batch_rec != 0 {
-                    self.slot_info(self.slot_ss(t), 0)?.0
+                    self.slot_info_idx(self.slot_idx(t), 0)?.0
                 } else {
                     v.ple_hist
                 };
@@ -1807,16 +1885,21 @@ impl<'a> WindowRecorder<'a> {
                 while t < te && self.slot_idx(t) == s0 {
                     t += 1;
                 }
-                let (_, stx) = self.slot_info(self.slot_ss(first), gi)?;
+                let (_, stx) = self.slot_info_idx(s0, gi)?;
                 let cx = pc(stx, conv_off);
                 for k in first..t {
                     hists[(k - tb) as usize] = cx;
                     local_t[(k - tb) as usize] = (k - first) as u8;
                 }
             }
+            let conv_fn = self
+                .standalone_batch
+                .as_ref()
+                .and_then(|sb| sb.gdn_conv_l2_batch_slots_commit)
+                .unwrap_or(f.gdn_conv_l2_batch_slots);
             ck!(
                 self,
-                (f.gdn_conv_l2_batch_slots)(
+                (conv_fn)(
                     hists.as_ptr(),
                     local_t.as_ptr(),
                     n,
@@ -1933,15 +2016,20 @@ impl<'a> WindowRecorder<'a> {
                 while t < te && self.slot_idx(t) == s0 {
                     t += 1;
                 }
-                let (_, stx) = self.slot_info(self.slot_ss(first), gi)?;
+                let (_, stx) = self.slot_info_idx(s0, gi)?;
                 states[n_grp] = stx;
                 firsts[n_grp] = (first - tb) as u8;
                 lens[n_grp] = (t - first) as u8;
                 n_grp += 1;
             }
+            let step_fn = self
+                .standalone_batch
+                .as_ref()
+                .and_then(|sb| sb.gdn_step_norm_batch_slots_commit)
+                .unwrap_or(f.gdn_step_norm_batch_slots);
             ck!(
                 self,
-                (f.gdn_step_norm_batch_slots)(
+                (step_fn)(
                     states.as_ptr(),
                     firsts.as_ptr(),
                     lens.as_ptr(),
@@ -2199,20 +2287,83 @@ impl<'a> WindowRecorder<'a> {
         }
         let ts = (v.idx_block - 1) * id;
         if v.batch_rec != 0 {
-            for t in tb..te {
-                let s0 = self.slot_idx(t);
-                if t == tb || s0 != self.slot_idx(t - 1) {
-                    let mut qv: TkP3QsaView = unsafe { std::mem::zeroed() };
-                    ck!(self, (f.qsa_view)(self.slot_ss(t), qi, &mut qv));
+            if let Some(sb) = self.standalone_batch.as_ref() {
+                let mut q_arr = [std::ptr::null::<TkP3QsaRaw>(); 32];
+                for t in tb..te {
+                    let s0 = self.slot_idx(t);
+                    q_arr[(t - tb) as usize] = &sb.qsa[s0].layers[qi as usize];
+                }
+                let batched_kv = if !e.no_batch_kv && n <= 32 {
+                    unsafe {
+                        (sb.kv_append_batch_raw)(
+                            q_arr.as_ptr(),
+                            n,
+                            pf(v.step, tb * sc),
+                            sc as c_int,
+                            pf(v.kcur, tb * nkv * hd),
+                            pf(v.vcur, tb * nkv * hd),
+                            (nkv * hd) as c_int,
+                            cs,
+                        ) > 0
+                    }
+                } else {
+                    false
+                };
+                if !batched_kv {
+                    for t in tb..te {
+                        let s0 = self.slot_idx(t);
+                        let sq = &sb.qsa[s0];
+                        let qr = &sq.layers[qi as usize] as *const TkP3QsaRaw;
+                        ck!(
+                            self,
+                            (sq.kv_append_raw)(
+                                qr,
+                                pf(v.step, t * sc),
+                                sc as c_int,
+                                pf(v.kcur, t * nkv * hd),
+                                pf(v.vcur, t * nkv * hd),
+                                (nkv * hd) as c_int,
+                                1,
+                                cs
+                            )
+                        );
+                    }
+                }
+                for t in tb..te {
+                    let s0 = self.slot_idx(t);
+                    let sq = &sb.qsa[s0];
+                    let qr = &sq.layers[qi as usize] as *const TkP3QsaRaw;
                     ck!(
                         self,
-                        (f.copy_from_mapped)(
-                            pf(v.tail_snap_b, (s0 as i64 * v.n_qsa_layers + qi) * ts),
-                            qv.idx_tail,
-                            ts,
+                        (sq.indexer_append_raw)(
+                            qr,
+                            pf(idx_raw, t * id),
+                            id,
+                            pf(v.step, t * sc + sp),
+                            sc as c_int,
+                            1,
+                            w.ik_norm,
+                            v.eps,
                             cs
                         )
                     );
+                }
+            } else {
+                for t in tb..te {
+                    let s0 = self.slot_idx(t);
+                    if t == tb || s0 != self.slot_idx(t - 1) {
+                        let mut qv: TkP3QsaView = unsafe { std::mem::zeroed() };
+                        ck!(self, (f.qsa_view)(self.slot_ss(t), qi, &mut qv));
+                        ck!(
+                            self,
+                            (f.copy_from_mapped)(
+                                pf(v.tail_snap_b, (s0 as i64 * v.n_qsa_layers + qi) * ts),
+                                qv.idx_tail,
+                                ts,
+                                cs
+                            )
+                        );
+                    }
                 }
             }
         } else if grp == 0 {
@@ -2222,7 +2373,7 @@ impl<'a> WindowRecorder<'a> {
             );
         }
         let batch_steps = e.dec_batch && !e.no_batch_kv && v.batch_rec == 0;
-        if v.batch_rec != 0 {
+        if v.batch_rec != 0 && self.standalone_batch.is_none() {
             let mut slot_arr = [std::ptr::null_mut::<c_void>(); 32];
             for t in tb..te {
                 slot_arr[(t - tb) as usize] = self.slot_ss(t);
@@ -2477,93 +2628,150 @@ impl<'a> WindowRecorder<'a> {
         }
         let (mb, cap) = (v.max_blocks, v.cap);
         if v.batch_rec != 0 {
-            let mut t = tb;
-            while t < te {
-                let first = t;
-                let s0 = self.slot_idx(first);
-                while t < te && self.slot_idx(t) == s0 {
-                    t += 1;
+            if let Some(sb) = self.standalone_batch.as_ref() {
+                for t in tb..te {
+                    let s0 = self.slot_idx(t);
+                    let sq = &sb.qsa[s0];
+                    let qr = &sq.layers[qi as usize] as *const TkP3QsaRaw;
+                    let steps_t = pf(v.step, t * sc);
+                    ck!(
+                        self,
+                        (sq.block_scores_raw)(
+                            qr,
+                            pf(v.qidx, t * iq * id),
+                            steps_t,
+                            1,
+                            mb,
+                            pf(v.scores, t * mb),
+                            cs
+                        )
+                    );
+                    ck!(
+                        self,
+                        (sq.block_topk_raw)(
+                            qr,
+                            pf(v.scores, t * mb),
+                            steps_t,
+                            1,
+                            mb,
+                            cap,
+                            pf(v.sel, t * cap),
+                            cs
+                        )
+                    );
+                    ck!(
+                        self,
+                        (sq.attn_raw)(
+                            qr,
+                            pf(v.qcur, t * nh * hd),
+                            pf(v.sel, t * cap),
+                            steps_t,
+                            cap,
+                            pf(v.attn_scratch, t * v.attn_scratch_floats),
+                            pf(v.attn, t * nh * hd),
+                            1,
+                            cs
+                        )
+                    );
                 }
-                let gn = t - first;
-                let sx = self.slot_ss(first);
-                let steps_f = pf(v.step, first * sc);
+            } else {
+                let mut t = tb;
+                while t < te {
+                    let first = t;
+                    let s0 = self.slot_idx(first);
+                    while t < te && self.slot_idx(t) == s0 {
+                        t += 1;
+                    }
+                    let gn = t - first;
+                    let sx = self.slot_ss(first);
+                    let steps_f = pf(v.step, first * sc);
+                    ck!(
+                        self,
+                        (f.qsa_block_scores)(
+                            v.g,
+                            sx,
+                            qi,
+                            pf(v.qidx, first * iq * id),
+                            steps_f,
+                            gn,
+                            mb,
+                            pf(v.scores, first * mb),
+                            cs
+                        )
+                    );
+                }
+                // qsa_block_topk is per-row independent of slot pools: run all batch rows in one launch.
                 ck!(
                     self,
-                    (f.qsa_block_scores)(
+                    (f.qsa_block_topk)(
                         v.g,
-                        sx,
-                        qi,
-                        pf(v.qidx, first * iq * id),
-                        steps_f,
-                        gn,
+                        pf(v.scores, tb * mb),
+                        pf(v.step, tb * sc),
+                        n as i64,
                         mb,
-                        pf(v.scores, first * mb),
+                        cap,
+                        pf(v.sel, tb * cap),
                         cs
                     )
                 );
-            }
-            // qsa_block_topk is per-row independent of slot pools: run all batch rows in one launch.
-            ck!(
-                self,
-                (f.qsa_block_topk)(
-                    v.g,
-                    pf(v.scores, tb * mb),
-                    pf(v.step, tb * sc),
-                    n as i64,
-                    mb,
-                    cap,
-                    pf(v.sel, tb * cap),
-                    cs
-                )
-            );
-            let mut t = tb;
-            while t < te {
-                let first = t;
-                let s0 = self.slot_idx(first);
-                while t < te && self.slot_idx(t) == s0 {
-                    t += 1;
-                }
-                let gn = t - first;
-                let sx = self.slot_ss(first);
-                let steps_f = pf(v.step, first * sc);
-                ck!(
-                    self,
-                    (f.qsa_kv_resolve)(v.g, sx, qi, pf(v.sel, first * cap), steps_f, gn, cap, cs)
-                );
-                if e.qsa_shared && gn >= 2 {
+                let mut t = tb;
+                while t < te {
+                    let first = t;
+                    let s0 = self.slot_idx(first);
+                    while t < te && self.slot_idx(t) == s0 {
+                        t += 1;
+                    }
+                    let gn = t - first;
+                    let sx = self.slot_ss(first);
+                    let steps_f = pf(v.step, first * sc);
                     ck!(
                         self,
-                        (f.qsa_attn_shared)(
+                        (f.qsa_kv_resolve)(
                             v.g,
                             sx,
                             qi,
-                            pf(v.qcur, first * nh * hd),
                             pf(v.sel, first * cap),
                             steps_f,
-                            cap,
-                            v.attn_scratch,
-                            pf(v.attn, first * nh * hd),
                             gn,
+                            cap,
                             cs
                         )
                     );
-                } else {
-                    ck!(
-                        self,
-                        (f.qsa_attn)(
-                            v.g,
-                            sx,
-                            qi,
-                            pf(v.qcur, first * nh * hd),
-                            pf(v.sel, first * cap),
-                            steps_f,
-                            cap,
-                            pf(v.attn_scratch, first * v.attn_scratch_floats),
-                            pf(v.attn, first * nh * hd),
-                            gn,
-                            cs
-                        )
-                    );
+                    if e.qsa_shared && gn >= 2 {
+                        ck!(
+                            self,
+                            (f.qsa_attn_shared)(
+                                v.g,
+                                sx,
+                                qi,
+                                pf(v.qcur, first * nh * hd),
+                                pf(v.sel, first * cap),
+                                steps_f,
+                                cap,
+                                v.attn_scratch,
+                                pf(v.attn, first * nh * hd),
+                                gn,
+                                cs
+                            )
+                        );
+                    } else {
+                        ck!(
+                            self,
+                            (f.qsa_attn)(
+                                v.g,
+                                sx,
+                                qi,
+                                pf(v.qcur, first * nh * hd),
+                                pf(v.sel, first * cap),
+                                steps_f,
+                                cap,
+                                pf(v.attn_scratch, first * v.attn_scratch_floats),
+                                pf(v.attn, first * nh * hd),
+                                gn,
+                                cs
+                            )
+                        );
+                    }
                 }
             }
         } else if let Some(sq) = self.standalone_qsa.as_ref() {

@@ -337,7 +337,21 @@ int tk_qwen4exp_p3_gdn_conv_l2_batch_slots(const float* const* hists, const uint
         slots.hist[i] = hists[i];
         slots.local_t[i] = local_t[i];
     }
-    P3_TRY(gdn_conv_l2_batch_slots(slots, qkv, conv_w, h, ch, qk_heads, eps, n_tok, s))
+    P3_TRY(gdn_conv_l2_batch_slots(slots, qkv, conv_w, h, ch, qk_heads, eps, n_tok, s, false))
+}
+int tk_qwen4exp_p3_gdn_conv_l2_batch_slots_commit(const float* const* hists, const uint8_t* local_t, int n_tok,
+                                                  const float* qkv, const float* conv_w, float* h, int ch,
+                                                  int qk_heads, float eps, void* s) {
+    if (n_tok < 1 || n_tok > GdnConvBatchSlots::kMax || hists == nullptr || local_t == nullptr) {
+        g_err = "gdn_conv_l2_batch_slots_commit: invalid arguments";
+        return -1;
+    }
+    GdnConvBatchSlots slots;
+    for (int i = 0; i < n_tok; ++i) {
+        slots.hist[i] = hists[i];
+        slots.local_t[i] = local_t[i];
+    }
+    P3_TRY(gdn_conv_l2_batch_slots(slots, qkv, conv_w, h, ch, qk_heads, eps, n_tok, s, true))
 }
 int tk_qwen4exp_p3_gdn_step_norm_batch_slots(float* const* states, const uint8_t* first, const uint8_t* len, int n_grp,
                                              const float* h, int ch, const float* gate, const float* beta,
@@ -353,7 +367,23 @@ int tk_qwen4exp_p3_gdn_step_norm_batch_slots(float* const* states, const uint8_t
         slots.first[i] = first[i];
         slots.len[i] = len[i];
     }
-    P3_TRY(gdn_step_norm_batch_slots(slots, n_grp, h, ch, gate, beta, z, gamma, eps, y, h_k, h_v, s, xq_out))
+    P3_TRY(gdn_step_norm_batch_slots(slots, n_grp, h, ch, gate, beta, z, gamma, eps, y, h_k, h_v, s, xq_out, false))
+}
+int tk_qwen4exp_p3_gdn_step_norm_batch_slots_commit(float* const* states, const uint8_t* first, const uint8_t* len,
+                                                    int n_grp, const float* h, int ch, const float* gate,
+                                                    const float* beta, const float* z, const float* gamma, float eps,
+                                                    float* y, int h_k, int h_v, void* xq_out, void* s) {
+    if (n_grp < 1 || n_grp > GdnStepBatchSlots::kMax || states == nullptr || first == nullptr || len == nullptr) {
+        g_err = "gdn_step_norm_batch_slots_commit: invalid arguments";
+        return -1;
+    }
+    GdnStepBatchSlots slots;
+    for (int i = 0; i < n_grp; ++i) {
+        slots.state[i] = states[i];
+        slots.first[i] = first[i];
+        slots.len[i] = len[i];
+    }
+    P3_TRY(gdn_step_norm_batch_slots(slots, n_grp, h, ch, gate, beta, z, gamma, eps, y, h_k, h_v, s, xq_out, true))
 }
 int tk_qwen4exp_p3_kv_append_batch_slots(const void* g, void* const* slot_ss, int n_tok, int64_t qi,
                                          const int32_t* step, int step_stride, const float* kcur, const float* vcur,
@@ -732,6 +762,51 @@ int tk_qwen4exp_p3_kv_append_raw(const tk_qwen4exp_p3_qsa_raw_t* q, const int32_
                                kcur + (size_t) t * cur_stride, vcur + (size_t) t * cur_stride, sh, s, nullptr);
         }
         return 0;
+    } catch (const std::exception& e) {
+        g_err = e.what();
+        return -1;
+    }
+}
+
+int tk_qwen4exp_p3_kv_append_batch_raw(const tk_qwen4exp_p3_qsa_raw_t* const* qs, int n_tok,
+                                       const int32_t* step, int step_stride, const float* kcur,
+                                       const float* vcur, int cur_stride, void* s) {
+    if (n_tok < 1 || n_tok > KvQ8BatchSlots::kMax || qs == nullptr || qs[0] == nullptr) return 0;
+    bool all_vram_q8 = true, all_vram_k8v4 = true;
+    KvQ8BatchSlots kslots;
+    KvQ4BatchSlots vslots;
+    for (int i = 0; i < n_tok; ++i) {
+        const auto* q = qs[i];
+        if (!q) return 0;
+        if (!q->kv_int8 || q->kv_hybrid || q->kv_q4) {
+            all_vram_q8 = false;
+        } else {
+            kslots.k_q[i] = q->k_q;
+            kslots.v_q[i] = q->v_q;
+            kslots.k_scale[i] = q->k_scale;
+            kslots.v_scale[i] = q->v_scale;
+            kslots.page_table[i] = q->page_table;
+        }
+        if (!q->kv_hybrid || q->kv_q4 || q->kv_int8) {
+            all_vram_k8v4 = false;
+        } else {
+            kslots.k_q[i] = q->k_q;
+            kslots.k_scale[i] = q->k_scale;
+            kslots.page_table[i] = q->page_table;
+            vslots.v_q4[i] = q->v_q4;
+            vslots.page_table[i] = q->page_table;
+        }
+    }
+    if (!all_vram_q8 && !all_vram_k8v4) return 0;
+    try {
+        const QsaShapes sh = raw_qsa_shapes(qs[0]);
+        if (all_vram_q8) {
+            kv_append_q8_batch_slots(kslots, step, step_stride, kcur, vcur, cur_stride, n_tok, sh, s);
+        } else {
+            kv_append_q8_k_batch_slots(kslots, step, step_stride, kcur, cur_stride, n_tok, sh, s);
+            kv_append_q4_v_batch_slots(vslots, step, step_stride, vcur, cur_stride, n_tok, sh, s);
+        }
+        return 1;
     } catch (const std::exception& e) {
         g_err = e.what();
         return -1;

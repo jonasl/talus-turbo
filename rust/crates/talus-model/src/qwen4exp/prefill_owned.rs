@@ -17,8 +17,8 @@ use super::runtime::StandaloneRuntime;
 use super::session::{qsa_selection_width, K_STEP_COUNT, K_TOPK_MAX_CELLS};
 use super::skeleton::Qwen4ExpModelConfig;
 
-/// Maximum tokens per batched GEMM prefill chunk (`512` balances WMMA utilization and VRAM footprint).
-pub const OWNED_PREFILL_MAX_CHUNK: usize = 2048;
+/// Maximum tokens per batched GEMM prefill chunk (matches `--prefill 8192`).
+pub const OWNED_PREFILL_MAX_CHUNK: usize = 8192;
 /// Minimum remaining prompt tokens to route through batched GEMM prefill instead of decode windows.
 pub const OWNED_PREFILL_MIN_CHUNK: usize = 16;
 
@@ -59,7 +59,35 @@ struct OwnedP2Fns {
         *mut u16,
         *mut u16,
     ),
+    gr_upmix: unsafe extern "C" fn(
+        *const u16,
+        *const u16,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut u16,
+        *mut u16,
+        i64,
+        Vp,
+        i64,
+        i64,
+    ) -> i32,
     gr_write: unsafe extern "C" fn(*mut f32, *const f32, *const f32, i64, i64, Vp),
+    gr_write_norm_rs: unsafe extern "C" fn(
+        *mut f32,
+        *const f32,
+        *const f32,
+        i64,
+        *const f32,
+        f32,
+        *mut f32,
+        *mut u16,
+        i64,
+        Vp,
+        *mut u16,
+        i64,
+    ),
     gdn_gates:
         unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, i64, Vp),
     gdn_conv: unsafe extern "C" fn(*mut f32, *const f32, *const f32, *mut f32, i64, f32, Vp),
@@ -192,6 +220,19 @@ struct OwnedP2Fns {
         i64,
         Vp,
     ) -> c_int,
+    prompt_attn_gated: unsafe extern "C" fn(
+        *const f32,
+        *const TkP2AttnPools,
+        *const i32,
+        *const i32,
+        i64,
+        *const TkP2QsaShapes,
+        *const f32,
+        *mut u16,
+        i64,
+        i64,
+        Vp,
+    ) -> c_int,
     gate_attn: unsafe extern "C" fn(*const f32, *const f32, *mut u16, i64, Vp, i64),
     route: unsafe extern "C" fn(*const f32, *mut i32, *mut f32, i64, i64, Vp),
     swiglu_pair: unsafe extern "C" fn(*const f32, *const f32, *mut u16, i64, Vp),
@@ -281,7 +322,9 @@ impl OwnedP2Fns {
             gr_norm_rs: load_p2_sym("tk_qwen4exp_p2_gr_norm_rs")?,
             gr_silu: load_p2_sym("tk_qwen4exp_p2_gr_silu")?,
             gr_mix_r: load_p2_sym("tk_qwen4exp_p2_gr_mix_r")?,
+            gr_upmix: load_p2_sym("tk_qwen4exp_p2_gr_upmix_ld2")?,
             gr_write: load_p2_sym("tk_qwen4exp_p2_gr_write")?,
+            gr_write_norm_rs: load_p2_sym("tk_qwen4exp_p2_gr_write_norm_rs")?,
             gdn_gates: load_p2_sym("tk_qwen4exp_p2_gdn_gates")?,
             gdn_conv: load_p2_sym("tk_qwen4exp_p2_gdn_conv")?,
             gdn_recurrence: load_p2_sym("tk_qwen4exp_p2_gdn_recurrence")?,
@@ -295,6 +338,7 @@ impl OwnedP2Fns {
             block_topk: load_p2_sym("tk_qwen4exp_p2_block_topk")?,
             fnp_tile_attn: load_p2_sym("tk_qwen4exp_p2_fnp_tile_attn")?,
             prompt_attn_batch: load_p2_sym("tk_qwen4exp_p2_prompt_attn_batch")?,
+            prompt_attn_gated: load_p2_sym("tk_qwen4exp_p2_prompt_attn_gated")?,
             gate_attn: load_p2_sym("tk_qwen4exp_p2_gate_attn")?,
             route: load_p2_sym("tk_qwen4exp_p2_route")?,
             swiglu_pair: load_p2_sym("tk_qwen4exp_p2_swiglu_pair")?,
@@ -437,14 +481,14 @@ impl OwnedPrefill {
             ple_emb: DeviceBuf::alloc(device, t * n).map_err(|e| mk("ple_emb", e))?,
             r_buf: DeviceBuf::alloc(device, t * hc * n).map_err(|e| mk("r_buf", e))?,
             rs_buf: DeviceBuf::alloc(device, t * hc).map_err(|e| mk("rs_buf", e))?,
-            xn16: DeviceBuf::alloc(device, t * hc * n).map_err(|e| mk("xn16", e))?,
+            xn16: DeviceBuf::alloc(device, t * (hc * n + 64)).map_err(|e| mk("xn16", e))?,
             lo_buf: DeviceBuf::alloc(device, t * hc_lr).map_err(|e| mk("lo_buf", e))?,
             lo16: DeviceBuf::alloc(device, t * hc_lr).map_err(|e| mk("lo16", e))?,
             gated: DeviceBuf::alloc(device, t * hc * n).map_err(|e| mk("gated", e))?,
             inj: DeviceBuf::alloc(device, t * hc).map_err(|e| mk("inj", e))?,
             mixed: DeviceBuf::alloc(device, t * n).map_err(|e| mk("mixed", e))?,
-            mixed16: DeviceBuf::alloc(device, t * n).map_err(|e| mk("mixed16", e))?,
-            mixed_h: DeviceBuf::alloc(device, t * n).map_err(|e| mk("mixed_h", e))?,
+            mixed16: DeviceBuf::alloc(device, t * (n + 64)).map_err(|e| mk("mixed16", e))?,
+            mixed_h: DeviceBuf::alloc(device, t * (n + 64)).map_err(|e| mk("mixed_h", e))?,
             bo: DeviceBuf::alloc(device, t * n).map_err(|e| mk("bo", e))?,
             hc_bf16_tmp: DeviceBuf::alloc(device, hc_tmp_elems)
                 .map_err(|e| mk("hc_bf16_tmp", e))?,
@@ -455,7 +499,7 @@ impl OwnedPrefill {
             gate_buf: DeviceBuf::alloc(device, t * hv).map_err(|e| mk("gate_buf", e))?,
             beta_buf: DeviceBuf::alloc(device, t * hv).map_err(|e| mk("beta_buf", e))?,
             y_buf: DeviceBuf::alloc(device, t * zv).map_err(|e| mk("y_buf", e))?,
-            y16: DeviceBuf::alloc(device, t * zv).map_err(|e| mk("y16", e))?,
+            y16: DeviceBuf::alloc(device, t * (zv + 64)).map_err(|e| mk("y16", e))?,
             q_full: DeviceBuf::alloc(device, t * nh * 2 * hd).map_err(|e| mk("q_full", e))?,
             q_buf: DeviceBuf::alloc(device, t * nh * hd).map_err(|e| mk("q_buf", e))?,
             k_buf: DeviceBuf::alloc(device, t * nkv * hd).map_err(|e| mk("k_buf", e))?,
@@ -465,7 +509,7 @@ impl OwnedPrefill {
             scores: DeviceBuf::alloc(device, t * max_blocks).map_err(|e| mk("scores", e))?,
             sel_ids: DeviceBuf::alloc(device, t * cap).map_err(|e| mk("sel_ids", e))?,
             attn: DeviceBuf::alloc(device, t * nh * hd).map_err(|e| mk("attn", e))?,
-            attn16: DeviceBuf::alloc(device, t * nh * hd).map_err(|e| mk("attn16", e))?,
+            attn16: DeviceBuf::alloc(device, t * (nh * hd + 64)).map_err(|e| mk("attn16", e))?,
             logits: DeviceBuf::alloc(device, t * ne).map_err(|e| mk("logits", e))?,
             ids_dev: DeviceBuf::alloc(device, t * k).map_err(|e| mk("ids_dev", e))?,
             route_w: DeviceBuf::alloc(device, t * k).map_err(|e| mk("route_w", e))?,
@@ -734,6 +778,9 @@ impl OwnedPrefill {
         let ss_qsa = ss.qsa_states.clone();
         let dflash_active = slot.is_none() && super::dflash::is_active();
 
+        let ldx_hc = hc * n + 64;
+        let ldx_zv = zv + 64;
+        let ldx_n = n + 64;
         let mut blob_ptrs: Vec<*const u8> = vec![ptr::null(); max_batch as usize];
         let prof = std::env::var("TALUS_PF_PROF").ok().as_deref() == Some("1");
         let sync_t = || -> std::time::Instant {
@@ -859,24 +906,26 @@ impl OwnedPrefill {
                 }
 
                 let th0 = sync_t();
-                // --- Attention/Mixer HC Read ---
-                (f.gr_norm_rs)(
-                    self.r_buf.as_ptr(),
-                    w.hc_norm[0],
-                    eps,
-                    self.rs_buf.as_mut_ptr(),
-                    self.xn16.as_mut_ptr(),
-                    t64,
-                    cs,
-                    ptr::null_mut(),
-                    0,
-                );
+                // --- Attention/Mixer HC Read --- (fused into previous layer's MoE HC write except at l=0 or after PLE at l=1)
+                if l == 0 || (l == 1 && ple_on) {
+                    (f.gr_norm_rs)(
+                        self.r_buf.as_ptr(),
+                        w.hc_norm[0],
+                        eps,
+                        self.rs_buf.as_mut_ptr(),
+                        self.xn16.as_mut_ptr(),
+                        t64,
+                        cs,
+                        ptr::null_mut(),
+                        ldx_hc,
+                    );
+                }
                 let fused0 = t64 >= 16
                     && !w.hc_down[0].is_null()
                     && !w.hc_inject[0].is_null()
                     && (f.pf_hcdown_bf16)(
                         self.xn16.as_ptr(),
-                        hc * n,
+                        ldx_hc,
                         w.hc_down[0],
                         w.hc_inject[0],
                         hc_lr,
@@ -899,7 +948,7 @@ impl OwnedPrefill {
                         hc * n,
                         0,
                         0.0,
-                        0,
+                        ldx_hc,
                     );
                     let wi0 = self.hc_bf16_ptr(w.hc_inject[0], w.hc_q8_inject[0], hc * hc * n, cs);
                     (f.gemm_bf16)(
@@ -912,7 +961,7 @@ impl OwnedPrefill {
                         hc * n,
                         0,
                         0.0,
-                        0,
+                        ldx_hc,
                     );
                 }
                 (f.gr_silu)(
@@ -922,31 +971,49 @@ impl OwnedPrefill {
                     cs,
                     ptr::null_mut(),
                 );
-                let wu0 = self.hc_bf16_ptr(w.hc_up[0], w.hc_q8_up[0], hc * n * hc_lr, cs);
-                (f.gemm_bf16)(
-                    self.gemm,
-                    self.lo16.as_ptr(),
-                    wu0,
-                    self.gated.as_mut_ptr(),
-                    t64,
-                    hc * n,
-                    hc_lr,
-                    0,
-                    0.0,
-                    0,
-                );
-                (f.gr_mix_r)(
-                    self.r_buf.as_ptr(),
-                    self.rs_buf.as_ptr(),
-                    w.hc_norm[0],
-                    self.gated.as_ptr(),
-                    self.mixed.as_mut_ptr(),
-                    self.mixed16.as_mut_ptr(),
-                    t64,
-                    cs,
-                    self.mixed_h.as_mut_ptr(),
-                    ptr::null_mut(),
-                );
+                let upmixed0 = !w.hc_up[0].is_null()
+                    && (f.gr_upmix)(
+                        self.lo16.as_ptr(),
+                        w.hc_up[0],
+                        self.r_buf.as_ptr(),
+                        self.rs_buf.as_ptr(),
+                        w.hc_norm[0],
+                        self.mixed.as_mut_ptr(),
+                        self.mixed16.as_mut_ptr(),
+                        self.mixed_h.as_mut_ptr(),
+                        t64,
+                        cs,
+                        ldx_n,
+                        ldx_n,
+                    ) != 0;
+                let ldx_m0 = if upmixed0 { ldx_n } else { 0 };
+                if !upmixed0 {
+                    let wu0 = self.hc_bf16_ptr(w.hc_up[0], w.hc_q8_up[0], hc * n * hc_lr, cs);
+                    (f.gemm_bf16)(
+                        self.gemm,
+                        self.lo16.as_ptr(),
+                        wu0,
+                        self.gated.as_mut_ptr(),
+                        t64,
+                        hc * n,
+                        hc_lr,
+                        0,
+                        0.0,
+                        0,
+                    );
+                    (f.gr_mix_r)(
+                        self.r_buf.as_ptr(),
+                        self.rs_buf.as_ptr(),
+                        w.hc_norm[0],
+                        self.gated.as_ptr(),
+                        self.mixed.as_mut_ptr(),
+                        self.mixed16.as_mut_ptr(),
+                        t64,
+                        cs,
+                        self.mixed_h.as_mut_ptr(),
+                        ptr::null_mut(),
+                    );
+                }
 
                 // DFlash2 target-layer feature tap during prefill.
                 if dflash_active && super::dflash::is_tap_layer(l as i64) {
@@ -973,7 +1040,7 @@ impl OwnedPrefill {
                         n,
                         0,
                         0.0,
-                        0,
+                        ldx_m0,
                     );
                     (f.gemm_native)(
                         self.gemm,
@@ -986,7 +1053,7 @@ impl OwnedPrefill {
                         n,
                         0,
                         0.0,
-                        0,
+                        ldx_m0,
                     );
                     (f.gemm_bf16)(
                         self.gemm,
@@ -998,7 +1065,7 @@ impl OwnedPrefill {
                         n,
                         2 * hv,
                         0.0,
-                        0,
+                        ldx_m0,
                     );
                     (f.gemm_bf16)(
                         self.gemm,
@@ -1010,7 +1077,7 @@ impl OwnedPrefill {
                         n,
                         2 * hv,
                         0.0,
-                        0,
+                        ldx_m0,
                     );
                     (f.gdn_gates)(
                         self.ab_buf.as_ptr(),
@@ -1042,7 +1109,7 @@ impl OwnedPrefill {
                         self.y16.as_mut_ptr(),
                         t64,
                         cs,
-                        0,
+                        ldx_zv,
                     );
                     (f.gemm_native)(
                         self.gemm,
@@ -1055,7 +1122,7 @@ impl OwnedPrefill {
                         zv,
                         0,
                         0.0,
-                        0,
+                        ldx_zv,
                     );
                 } else {
                     let qi = qsa_idx[l] as usize;
@@ -1071,7 +1138,7 @@ impl OwnedPrefill {
                         n,
                         0,
                         0.0,
-                        0,
+                        ldx_m0,
                     );
                     (f.gemm_native)(
                         self.gemm,
@@ -1084,7 +1151,7 @@ impl OwnedPrefill {
                         n,
                         0,
                         0.0,
-                        0,
+                        ldx_m0,
                     );
                     (f.gemm_native)(
                         self.gemm,
@@ -1097,7 +1164,7 @@ impl OwnedPrefill {
                         n,
                         0,
                         0.0,
-                        0,
+                        ldx_m0,
                     );
                     (f.gemm_bf16)(
                         self.gemm,
@@ -1109,7 +1176,7 @@ impl OwnedPrefill {
                         n,
                         0,
                         0.0,
-                        0,
+                        ldx_m0,
                     );
                     (f.gemm_bf16)(
                         self.gemm,
@@ -1121,7 +1188,7 @@ impl OwnedPrefill {
                         n,
                         0,
                         0.0,
-                        0,
+                        ldx_m0,
                     );
                     (f.rms_rope_rows)(
                         self.q_full.as_ptr(),
@@ -1308,18 +1375,24 @@ impl OwnedPrefill {
                         },
                         page_table: st.page_table,
                     };
-                    if (f.fnp_tile_attn)(
-                        self.q_buf.as_ptr(),
-                        &pools,
-                        self.sel_ids.as_ptr(),
-                        self.steps_dev.as_ptr(),
-                        cap,
-                        &qsa_shapes,
-                        self.attn.as_mut_ptr(),
-                        t64,
-                        cs,
-                    ) == 0
-                        && (f.prompt_attn_batch)(
+                    let ld_a = nh * hd + 64;
+                    let gated_ok = !st.kv_rot
+                        && !st.kv_hybrid
+                        && (f.prompt_attn_gated)(
+                            self.q_buf.as_ptr(),
+                            &pools,
+                            self.sel_ids.as_ptr(),
+                            self.steps_dev.as_ptr(),
+                            cap,
+                            &qsa_shapes,
+                            self.q_full.as_ptr(),
+                            self.attn16.as_mut_ptr(),
+                            ld_a,
+                            t64,
+                            cs,
+                        ) != 0;
+                    if !gated_ok {
+                        if (f.fnp_tile_attn)(
                             self.q_buf.as_ptr(),
                             &pools,
                             self.sel_ids.as_ptr(),
@@ -1330,20 +1403,34 @@ impl OwnedPrefill {
                             t64,
                             cs,
                         ) == 0
-                    {
-                        return Err(format!("owned prefill: prompt attention layer {l} failed"));
+                            && (f.prompt_attn_batch)(
+                                self.q_buf.as_ptr(),
+                                &pools,
+                                self.sel_ids.as_ptr(),
+                                self.steps_dev.as_ptr(),
+                                cap,
+                                &qsa_shapes,
+                                self.attn.as_mut_ptr(),
+                                t64,
+                                cs,
+                            ) == 0
+                        {
+                            return Err(format!(
+                                "owned prefill: prompt attention layer {l} failed"
+                            ));
+                        }
+                        if st.kv_rot {
+                            (f.fwht256)(self.attn.as_mut_ptr(), t64 * nh, cs);
+                        }
+                        (f.gate_attn)(
+                            self.attn.as_ptr(),
+                            self.q_full.as_ptr(),
+                            self.attn16.as_mut_ptr(),
+                            t64,
+                            cs,
+                            ld_a,
+                        );
                     }
-                    if st.kv_rot {
-                        (f.fwht256)(self.attn.as_mut_ptr(), t64 * nh, cs);
-                    }
-                    (f.gate_attn)(
-                        self.attn.as_ptr(),
-                        self.q_full.as_ptr(),
-                        self.attn16.as_mut_ptr(),
-                        t64,
-                        cs,
-                        0,
-                    );
                     (f.gemm_native)(
                         self.gemm,
                         self.attn16.as_ptr(),
@@ -1355,21 +1442,11 @@ impl OwnedPrefill {
                         nh * hd,
                         0,
                         0.0,
-                        0,
+                        ld_a,
                     );
                 }
 
-                // --- Attention HC Write ---
-                (f.gr_write)(
-                    self.r_buf.as_mut_ptr(),
-                    self.bo.as_ptr(),
-                    self.inj.as_ptr(),
-                    hc,
-                    t64,
-                    cs,
-                );
-
-                // --- MoE HC Read ---
+                // --- Fused Attention HC Write + MoE HC Read Norm ---
                 if prof {
                     let dt = sync_t().duration_since(tm0).as_secs_f64() * 1000.0;
                     if qsa_idx[l] < 0 {
@@ -1379,8 +1456,11 @@ impl OwnedPrefill {
                     }
                 }
                 let tmhc0 = sync_t();
-                (f.gr_norm_rs)(
-                    self.r_buf.as_ptr(),
+                (f.gr_write_norm_rs)(
+                    self.r_buf.as_mut_ptr(),
+                    self.bo.as_ptr(),
+                    self.inj.as_ptr(),
+                    hc,
                     w.hc_norm[1],
                     eps,
                     self.rs_buf.as_mut_ptr(),
@@ -1388,14 +1468,14 @@ impl OwnedPrefill {
                     t64,
                     cs,
                     ptr::null_mut(),
-                    0,
+                    ldx_hc,
                 );
                 let fused1 = t64 >= 16
                     && !w.hc_down[1].is_null()
                     && !w.hc_inject[1].is_null()
                     && (f.pf_hcdown_bf16)(
                         self.xn16.as_ptr(),
-                        hc * n,
+                        ldx_hc,
                         w.hc_down[1],
                         w.hc_inject[1],
                         hc_lr,
@@ -1418,7 +1498,7 @@ impl OwnedPrefill {
                         hc * n,
                         0,
                         0.0,
-                        0,
+                        ldx_hc,
                     );
                     let wi1 = self.hc_bf16_ptr(w.hc_inject[1], w.hc_q8_inject[1], hc * hc * n, cs);
                     (f.gemm_bf16)(
@@ -1431,7 +1511,7 @@ impl OwnedPrefill {
                         hc * n,
                         0,
                         0.0,
-                        0,
+                        ldx_hc,
                     );
                 }
                 (f.gr_silu)(
@@ -1441,31 +1521,49 @@ impl OwnedPrefill {
                     cs,
                     ptr::null_mut(),
                 );
-                let wu1 = self.hc_bf16_ptr(w.hc_up[1], w.hc_q8_up[1], hc * n * hc_lr, cs);
-                (f.gemm_bf16)(
-                    self.gemm,
-                    self.lo16.as_ptr(),
-                    wu1,
-                    self.gated.as_mut_ptr(),
-                    t64,
-                    hc * n,
-                    hc_lr,
-                    0,
-                    0.0,
-                    0,
-                );
-                (f.gr_mix_r)(
-                    self.r_buf.as_ptr(),
-                    self.rs_buf.as_ptr(),
-                    w.hc_norm[1],
-                    self.gated.as_ptr(),
-                    self.mixed.as_mut_ptr(),
-                    self.mixed16.as_mut_ptr(),
-                    t64,
-                    cs,
-                    self.mixed_h.as_mut_ptr(),
-                    ptr::null_mut(),
-                );
+                let upmixed1 = !w.hc_up[1].is_null()
+                    && (f.gr_upmix)(
+                        self.lo16.as_ptr(),
+                        w.hc_up[1],
+                        self.r_buf.as_ptr(),
+                        self.rs_buf.as_ptr(),
+                        w.hc_norm[1],
+                        self.mixed.as_mut_ptr(),
+                        self.mixed16.as_mut_ptr(),
+                        self.mixed_h.as_mut_ptr(),
+                        t64,
+                        cs,
+                        ldx_n,
+                        ldx_n,
+                    ) != 0;
+                let ldx_m1 = if upmixed1 { ldx_n } else { 0 };
+                if !upmixed1 {
+                    let wu1 = self.hc_bf16_ptr(w.hc_up[1], w.hc_q8_up[1], hc * n * hc_lr, cs);
+                    (f.gemm_bf16)(
+                        self.gemm,
+                        self.lo16.as_ptr(),
+                        wu1,
+                        self.gated.as_mut_ptr(),
+                        t64,
+                        hc * n,
+                        hc_lr,
+                        0,
+                        0.0,
+                        0,
+                    );
+                    (f.gr_mix_r)(
+                        self.r_buf.as_ptr(),
+                        self.rs_buf.as_ptr(),
+                        w.hc_norm[1],
+                        self.gated.as_ptr(),
+                        self.mixed.as_mut_ptr(),
+                        self.mixed16.as_mut_ptr(),
+                        t64,
+                        cs,
+                        self.mixed_h.as_mut_ptr(),
+                        ptr::null_mut(),
+                    );
+                }
 
                 // --- MoE Router + Shared Expert + Fused Routed Experts ---
                 (f.gemm_bf16)(
@@ -1478,7 +1576,7 @@ impl OwnedPrefill {
                     n,
                     0,
                     0.0,
-                    0,
+                    ldx_m1,
                 );
                 (f.route)(
                     self.logits.as_ptr(),
@@ -1500,7 +1598,7 @@ impl OwnedPrefill {
                     n,
                     0,
                     0.0,
-                    0,
+                    ldx_m1,
                 );
                 (f.gemm_native)(
                     self.gemm,
@@ -1513,7 +1611,7 @@ impl OwnedPrefill {
                     n,
                     0,
                     0.0,
-                    0,
+                    ldx_m1,
                 );
                 (f.swiglu_pair)(
                     self.sh_g.as_ptr(),
@@ -1545,7 +1643,7 @@ impl OwnedPrefill {
                     n,
                     0,
                     0.0,
-                    0,
+                    ldx_m1,
                 );
 
                 // Fused routed experts (all resident in `cache.base`)
@@ -1657,15 +1755,33 @@ impl OwnedPrefill {
                     );
                 }
 
-                // --- MoE HC Write ---
-                (f.gr_write)(
-                    self.r_buf.as_mut_ptr(),
-                    self.bo.as_ptr(),
-                    self.inj.as_ptr(),
-                    hc,
-                    t64,
-                    cs,
-                );
+                // --- MoE HC Write (fused with next layer's Attention HC read norm when no PLE follows) ---
+                let fuse_next = l + 1 < layers.len() && !(l == 0 && ple_on);
+                if fuse_next {
+                    (f.gr_write_norm_rs)(
+                        self.r_buf.as_mut_ptr(),
+                        self.bo.as_ptr(),
+                        self.inj.as_ptr(),
+                        hc,
+                        layers[l + 1].hc_norm[0],
+                        eps,
+                        self.rs_buf.as_mut_ptr(),
+                        self.xn16.as_mut_ptr(),
+                        t64,
+                        cs,
+                        ptr::null_mut(),
+                        ldx_hc,
+                    );
+                } else {
+                    (f.gr_write)(
+                        self.r_buf.as_mut_ptr(),
+                        self.bo.as_ptr(),
+                        self.inj.as_ptr(),
+                        hc,
+                        t64,
+                        cs,
+                    );
+                }
                 if prof {
                     let dt = sync_t().duration_since(tmfe0).as_secs_f64() * 1000.0;
                     t_moe += dt;
@@ -1731,7 +1847,7 @@ impl OwnedPrefill {
         rt.sync_stream()?;
         if prof {
             let tot = sync_t().duration_since(t_all).as_secs_f64() * 1000.0;
-            eprintln!("[pf_prof] t={t} pos0={pos0} total={tot:.1}ms ({:.0} tok/s) ple={t_ple:.1}ms hc={t_hc:.1}ms mix+moe={t_moe:.1}ms df={t_df:.1}ms", (t as f64) * 1000.0 / tot.max(0.001));
+            eprintln!("[pf_prof] t={t} pos0={pos0} total={tot:.1}ms ({:.0} tok/s) ple={t_ple:.1}ms hc={t_hc:.1}ms gdn={t_gdn:.1}ms qsa={t_qsa:.1}ms moe={t_moe:.1}ms df={t_df:.1}ms", (t as f64) * 1000.0 / tot.max(0.001));
         }
         Ok(0)
     }

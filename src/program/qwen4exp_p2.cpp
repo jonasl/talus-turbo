@@ -234,6 +234,11 @@ int tk_qwen4exp_p2_gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const fl
                             void* stream) {
     return pf::gr_upmix(lo16, w_up, r, rs, w, mixed, mixed16, mixed_h, t, stream) ? 1 : 0;
 }
+int tk_qwen4exp_p2_gr_upmix_ld2(const uint16_t* lo16, const uint16_t* w_up, const float* r, const float* rs,
+                                const float* w, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t t,
+                                void* stream, int64_t ldm16, int64_t ldh) {
+    return pf::gr_upmix(lo16, w_up, r, rs, w, mixed, mixed16, mixed_h, t, stream, ldm16, ldh) ? 1 : 0;
+}
 void tk_qwen4exp_p2_gr_silu(const float* lo, uint16_t* lo16, int64_t t, void* stream, uint16_t* lo16_lo) {
     pf::gr_silu(lo, lo16, t, stream, lo16_lo);
 }

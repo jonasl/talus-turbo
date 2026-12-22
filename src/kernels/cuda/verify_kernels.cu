@@ -78,12 +78,12 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_batch_slots_kernel(GdnConvBatch
                                                                     const float* __restrict__ qkv,
                                                                     const float* __restrict__ w,
                                                                     float* __restrict__ h, int C, int qk_heads,
-                                                                    float eps) {
+                                                                    float eps, bool commit) {
     const int row = (int) blockIdx.y;
     const int lt = (int) slots.local_t[row];
     const int group_base = row - lt;
     gdn_conv_l2_body((int) blockIdx.x, lt, const_cast<float*>(slots.hist[row]), qkv + (size_t) group_base * C, w,
-                     h + (size_t) group_base * C, C, qk_heads, eps, 0, false);
+                     h + (size_t) group_base * C, C, qk_heads, eps, 0, commit);
 }
 
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
@@ -383,7 +383,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
 }
 
-template <bool Q>
+template <bool Q, bool COMMIT = false>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_batch_slots_kernel(GdnStepBatchSlots slots,
                                                                            const float* __restrict__ hbuf, int C,
                                                                            const float* __restrict__ gate,
@@ -463,6 +463,10 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_batch_slots_kernel(GdnSt
             y[(size_t) t * value_dim + head * S + col] = yv;
             if constexpr (Q) gdn_q8_1_store(xq, (size_t) t * value_dim + head * S + col, yv);
         }
+    }
+    if constexpr (COMMIT) {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
     }
 }
 
@@ -1133,13 +1137,13 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
 }
 
 void gdn_conv_l2_batch_slots(const GdnConvBatchSlots& slots, const float* qkv, const float* conv_w, float* h,
-                             int channels, int qk_heads, float eps, int n_tok, void* stream) {
+                             int channels, int qk_heads, float eps, int n_tok, void* stream, bool commit) {
     if (!qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > GdnConvBatchSlots::kMax) {
         std::fprintf(stderr, "gdn_conv_l2_batch_slots: invalid arguments\n");
         std::exit(1);
     }
     gdn_conv_l2_batch_slots_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
-        slots, qkv, conv_w, h, channels, qk_heads, eps);
+        slots, qkv, conv_w, h, channels, qk_heads, eps, commit);
     check("gdn_conv_l2_batch_slots");
 }
 
@@ -1302,7 +1306,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 
 void gdn_step_norm_batch_slots(const GdnStepBatchSlots& slots, int n_groups, const float* h, int conv_channels,
                                const float* gate, const float* beta, const float* z, const float* gamma, float eps,
-                               float* y, int h_k, int h_v, void* stream, void* xq_out) {
+                               float* y, int h_k, int h_v, void* stream, void* xq_out, bool commit) {
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
     if (n_groups < 1 || n_groups > GdnStepBatchSlots::kMax || !h || !gate || !beta || !z || !gamma || !y ||
         h_k <= 0 || h_v % h_k) {
@@ -1310,11 +1314,19 @@ void gdn_step_norm_batch_slots(const GdnStepBatchSlots& slots, int n_groups, con
         std::exit(1);
     }
     const dim3 g1((unsigned) h_v, (unsigned) n_groups), b1(S, RG);
-    if (xq) {
-        gdn_step_norm_batch_slots_kernel<true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+    if (commit) {
+        if (xq) {
+            gdn_step_norm_batch_slots_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                slots, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, xq);
+        } else {
+            gdn_step_norm_batch_slots_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                slots, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr);
+        }
+    } else if (xq) {
+        gdn_step_norm_batch_slots_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
             slots, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, xq);
     } else {
-        gdn_step_norm_batch_slots_kernel<false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+        gdn_step_norm_batch_slots_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
             slots, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr);
     }
     check("gdn_step_norm_batch_slots");
