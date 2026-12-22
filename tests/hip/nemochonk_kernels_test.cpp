@@ -1435,6 +1435,112 @@ static void test_prefill_i8_linear(std::mt19937& rng, hipStream_t stream) {
     tkn_set_prefill_i8(prev_pf_i8);
 }
 
+static void test_mxfp4_i8_prefill(std::mt19937& rng, hipStream_t stream) {
+    const int prev_mx = tkn_get_mxfp4_i8();
+    const int E = 16, k = 2, n_in = 256, n_out = 256;
+    const size_t expert_bytes = size_t(n_out) * (n_in / 32) * 17;
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_int_distribution<int> exp_dist(0, E - 1);
+    std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+
+    std::vector<uint8_t> hw(size_t(E) * expert_bytes);
+    for (int e = 0; e < E; ++e) {
+        for (int r = 0; r < n_out; ++r) {
+            for (int b = 0; b < n_in / 32; ++b) {
+                uint8_t* blk = hw.data() + size_t(e) * expert_bytes + (size_t(r) * (n_in / 32) + b) * 17;
+                blk[0] = uint8_t(125 + (byte_dist(rng) & 3));
+                for (int j = 1; j < 17; ++j) blk[j] = uint8_t(byte_dist(rng));
+            }
+        }
+    }
+    DevVec<uint8_t> dw(hw.size());
+    dw.upload(hw);
+
+    // Test both MT=32 (T=48) and MT=64 (T=1600) for both down and up_relu2_q8 vs exact T=1/sudot4 reference.
+    for (int T : {48, 1600}) {
+        const int n_pairs = T * k;
+        std::vector<int32_t> hids(n_pairs);
+        for (int i = 0; i < n_pairs; ++i) hids[i] = exp_dist(rng);
+        std::vector<float> hx(size_t(T) * n_in);
+        for (auto& v : hx) v = fdist(rng);
+
+        DevVec<int32_t> dids(n_pairs);
+        DevVec<float> dx(hx.size()), dy_bf(size_t(n_pairs) * n_out), dy_i8(size_t(n_pairs) * n_out);
+        DevVec<uint8_t> dx_q8(size_t(T) * (n_in / 32) * 36);
+        DevVec<uint8_t> dy_up_bf(size_t(n_pairs) * (n_out / 32) * 36);
+        DevVec<uint8_t> dy_up_i8(size_t(n_pairs) * (n_out / 32) * 36);
+        dids.upload(hids);
+        dx.upload(hx);
+        CHECK_TKN(tkn_quantize_q8_1(dx.ptr, dx_q8.ptr, T, n_in, stream));
+
+        // Compare i8 vs BF16 WMMA down & up_relu2_q8, plus exact sudot4 T=16 chunked reference for down!
+        tkn_set_mxfp4_i8(0);
+        CHECK_TKN(tkn_mxfp4_ids_matvec_q8(dw.ptr, expert_bytes, dids.ptr, T, k, dx_q8.ptr, 0,
+                                          dy_bf.ptr, n_in, n_out, stream));
+        CHECK_TKN(tkn_mxfp4_up_relu2_q8(dw.ptr, expert_bytes, dids.ptr, T, k, dx_q8.ptr, 0,
+                                        dy_up_bf.ptr, n_in, n_out, 16.0f, stream));
+
+        tkn_set_mxfp4_i8(1);
+        CHECK_TKN(tkn_mxfp4_ids_matvec_q8(dw.ptr, expert_bytes, dids.ptr, T, k, dx_q8.ptr, 0,
+                                          dy_i8.ptr, n_in, n_out, stream));
+        CHECK_TKN(tkn_mxfp4_up_relu2_q8(dw.ptr, expert_bytes, dids.ptr, T, k, dx_q8.ptr, 0,
+                                        dy_up_i8.ptr, n_in, n_out, 16.0f, stream));
+
+        // Exact reference for down: run T=16 chunks (below T>=32 WMMA threshold -> sudot4)
+        DevVec<float> dy_ref(size_t(n_pairs) * n_out);
+        for (int t0 = 0; t0 < T; t0 += 16) {
+            const int tc = std::min(16, T - t0);
+            CHECK_TKN(tkn_mxfp4_ids_matvec_q8(dw.ptr, expert_bytes, dids.ptr + t0 * k, tc, k,
+                                              dx_q8.ptr + size_t(t0) * (n_in / 32) * 36, 0,
+                                              dy_ref.ptr + size_t(t0 * k) * n_out, n_in, n_out, stream));
+        }
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        std::vector<float> hr(dy_ref.n), hi(dy_i8.n), hb(dy_bf.n);
+        dy_ref.download(hr);
+        dy_i8.download(hi);
+        dy_bf.download(hb);
+        const float md_i8 = max_abs_diff(hr, hi);
+        const float md_bf = max_abs_diff(hr, hb);
+
+        // Quick timing comparison for down at T=1600
+        if (T == 1600) {
+            hipEvent_t e0, e1;
+            CHECK_HIP(hipEventCreate(&e0));
+            CHECK_HIP(hipEventCreate(&e1));
+            auto bench = [&](int mode) -> float {
+                tkn_set_mxfp4_i8(mode);
+                for (int i = 0; i < 3; ++i)
+                    CHECK_TKN(tkn_mxfp4_ids_matvec_q8(dw.ptr, expert_bytes, dids.ptr, T, k, dx_q8.ptr, 0,
+                                                      dy_i8.ptr, n_in, n_out, stream));
+                CHECK_HIP(hipEventRecord(e0, stream));
+                for (int i = 0; i < 10; ++i)
+                    CHECK_TKN(tkn_mxfp4_ids_matvec_q8(dw.ptr, expert_bytes, dids.ptr, T, k, dx_q8.ptr, 0,
+                                                      dy_i8.ptr, n_in, n_out, stream));
+                CHECK_HIP(hipEventRecord(e1, stream));
+                CHECK_HIP(hipEventSynchronize(e1));
+                float ms = 0.0f;
+                CHECK_HIP(hipEventElapsedTime(&ms, e0, e1));
+                return ms / 10.0f;
+            };
+            const float ms_bf = bench(0);
+            const float ms_i8 = bench(1);
+            CHECK_HIP(hipEventDestroy(e0));
+            CHECK_HIP(hipEventDestroy(e1));
+            std::printf("[PASS] mxfp4_i8 prefill (T=%d): down max_abs_diff(i8 vs exact)=%.2e (bf16=%.2e) | bf16=%.3f ms vs i8=%.3f ms (%.2fx)\n",
+                        T, md_i8, md_bf, ms_bf, ms_i8, ms_bf / ms_i8);
+        } else {
+            std::printf("[PASS] mxfp4_i8 prefill (T=%d): down max_abs_diff(i8 vs exact)=%.2e (bf16=%.2e)\n",
+                        T, md_i8, md_bf);
+        }
+        if (md_i8 > 1e-4f) {
+            std::fprintf(stderr, "mxfp4_i8 down parity failed at T=%d: md=%.3e\n", T, md_i8);
+            std::exit(1);
+        }
+    }
+    tkn_set_mxfp4_i8(prev_mx);
+}
+
 static void test_slot_view_graph(std::mt19937& rng, hipStream_t stream) {
     // Capture ONE dense graph and ONE sparse graph via tkn_slot_view_t, then execute each on
     // TWO independent slots (different buffers, different pos, different ld_scores) and verify 0.0 diff!
@@ -1879,6 +1985,7 @@ int main() {
     if (std::getenv("TALUS_KV_BENCH")) bench_kv_decode_formats(stream);
     test_bf16_x_linear(rng, stream);
     test_prefill_i8_linear(rng, stream);
+    test_mxfp4_i8_prefill(rng, stream);
     test_slot_view_graph(rng, stream);
     test_topk_logits_rows(rng, stream);
 

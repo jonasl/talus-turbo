@@ -76,6 +76,8 @@ pub struct NemochonkOptions {
     pub trunk_quant: TrunkQuant,
     /// Opt-in zero-extra-VRAM W8A8 (`iu8` WMMA) dense trunk prefill (`--prefill-i8` or `TALUS_NEMOCHONK_PF_I8=1`).
     pub prefill_i8: bool,
+    /// Opt-in exact `iu8` WMMA grouped `MXFP4` routed MoE prefill (`--mxfp4-i8` or `TALUS_NEMOCHONK_MXFP4_I8=1`).
+    pub mxfp4_i8: bool,
     /// Optional XDNA2 NPU artifact directory (`--npu [DIR]` or `TALUS_NPU_DIR`) for hybrid GPU+NPU prefill.
     pub npu_dir: Option<PathBuf>,
     pub kernels_lib: Option<PathBuf>,
@@ -98,6 +100,7 @@ impl Default for NemochonkOptions {
             mtp_window: 2048,
             trunk_quant: TrunkQuant::Off,
             prefill_i8: false,
+            mxfp4_i8: false,
             npu_dir: None,
             kernels_lib: None,
         }
@@ -886,10 +889,16 @@ impl NemochonkEngine {
         )?;
         unsafe {
             (tkn.set_prefill_i8)(i32::from(opt.prefill_i8));
+            (tkn.set_mxfp4_i8)(i32::from(opt.mxfp4_i8));
         }
         if opt.prefill_i8 {
             eprintln!(
                 "talus-nemochonk: prefill_i8=1 (zero-extra-VRAM W8A8 iu8 WMMA dense prefill)"
+            );
+        }
+        if opt.mxfp4_i8 {
+            eprintln!(
+                "talus-nemochonk: mxfp4_i8=1 (exact iu8 WMMA grouped MXFP4 routed MoE prefill)"
             );
         }
         let hp = weights.hp.clone();

@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 15
+#define TKN_ABI_VERSION 16
 
 #define TKN_MAX_GDP_LAYERS 64
 #define TKN_MAX_MQA_LAYERS 16
@@ -190,6 +190,11 @@ int tkn_gather_rows(const void* src, const int32_t* row_ids, void* dst,
 /* On-the-fly GPU requantization from Q8_0 [n_rows][n_in] -> Q4_0 / Q5_0 / Q6_0 (n_in % 32 == 0). */
 int tkn_requant_q8_0(const void* src_q8_0, void* dst, int dst_qtype,
                      int n_rows, int n_in, void* stream);
+
+/* Enable/disable exact iu8 WMMA for grouped MXFP4 routed MoE prefill (T >= 32).
+ * Defaults to TALUS_NEMOCHONK_MXFP4_I8 env var (0 = off, 1 = on); runtime setter overrides it. */
+void tkn_set_mxfp4_i8(int enable);
+int tkn_get_mxfp4_i8(void);
 
 /* ---- MXFP4 kernels (routed experts) ---- */
 

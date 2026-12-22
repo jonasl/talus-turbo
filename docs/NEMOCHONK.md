@@ -31,7 +31,7 @@ experts, an external 1-layer MoE Multi-Token Prediction (MTP) drafter, and a
 The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
 
 - **Shared kernel library**: Built standalone as
-  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v15, declared in
+  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v16, declared in
   `include/talus_nemochonk_kernels.h`) via
   `BUILD=build-nemochonk STRATA_GEOMETRY=nemochonk BUILD_Q4LITE=0 ./build.sh`
   and dynamically loaded (`dlopen`/`dlsym`) by `talus-model::nemochonk::ffi`.
@@ -145,6 +145,15 @@ disk:
   `up` with fused `relu_clamp_sqr` + `Q8_1` output, coalesced 68-byte LDS
   staging on `down`, and a dedicated 64-token single-pass tile (`T >= 1536`)
   that amortizes all `512` routed experts in one pass at `--prefill 2048`.
+- **Opt-in exact `iu8` WMMA grouped `MXFP4` routed MoE prefill
+  (`--mxfp4-i8` / `TALUS_NEMOCHONK_MXFP4_I8=1`)**: Independent of
+  `--trunk-quant` and `--prefill-i8` (override with `--no-mxfp4-i8`). Maps
+  `MXFP4` e2m1*2 nibbles directly to exact signed integers in `{-12..+12}` and
+  multiplies against `Q8_1` activations on `v_wmma_i32_16x16x16_iu8_w32`
+  (`k_mxfp4_grouped_i8_up_relu2_q8<32|64>` and `k_mxfp4_grouped_i8_down<32|64>`),
+  eliminating BF16 weight/activation conversion, halving `s_x` LDS usage (so
+  all 4 K-blocks fit in one sync on the 64-token tile), and achieving exact
+  `MXFP4 x Q8_1` parity with zero extra VRAM.
 - **Trailing-window MTP prefill (`--mtp-window 2048`)**: On long prompts
   exceeding `--mtp-window` tokens (`0` = full), early prefill chunks skip the
   `blk.40` 512-expert MTP catch-up pass while keeping `pending_h`,
@@ -320,9 +329,11 @@ Configure `talus-server` with `nemochonk` args (`--serve`, `--model`,
 `tool_call_recovery_tight: true`, and `"vision": {"native": true, "family":
 "nemochonk", "mmproj": "..."}`), setting `TALUS_KERNELS_LIB` to
 `build-nemochonk/libtalus_kernels_nemochonk.so` and `TALUS_NPU_DIR` to
-`tools/npu`. Add `--prefill-i8` (or `TALUS_NEMOCHONK_PF_I8=1`) to enable
-zero-extra-VRAM W8A8 (`iu8` WMMA) dense trunk prefill independently of
-`--trunk-quant`.
+`tools/npu`. Add `--prefill-i8` (or `TALUS_NEMOCHONK_PF_I8=1`) for
+zero-extra-VRAM W8A8 (`iu8` WMMA) dense trunk prefill and `--mxfp4-i8` (or
+`TALUS_NEMOCHONK_MXFP4_I8=1`) for exact `iu8` WMMA grouped `MXFP4` routed MoE
+prefill; both flags are independent of `--trunk-quant` and have
+`--no-prefill-i8` / `--no-mxfp4-i8` overrides.
 
 ## 5. Potential Future Work: Prefill Quantization (W8A8 vs. Selective W4A4)
 
