@@ -535,18 +535,11 @@ if [ -z "$PREBUILT" ]; then
   build_tools   # no-op unless a prebuilt release fell back to compiling (glibc too old)
   build_kernels
   build_rust talus-cli talus-server talus-tui talus-setup
-  if [ -f "$SRC/build-common/libtalus_common.so" ]; then
-    run install -m 0755 "$SRC/build-common/libtalus_common.so" "$BIN/libtalus_common.so"
-  elif [ -f "$SRC/build/libtalus_common.so" ]; then
-    run install -m 0755 "$SRC/build/libtalus_common.so" "$BIN/libtalus_common.so"
-  fi
-  run install -m 0755 "$SRC/build/libtalus_kernels.so" "$BIN/libtalus_kernels.so"
-  if [ -f "$SRC/build/libtalus_glm.so" ]; then
-    run install -m 0755 "$SRC/build/libtalus_glm.so" "$BIN/libtalus_glm.so"
-  fi
-  if [ -f "$SRC/build/libtalus_gemma4.so" ]; then
-    run install -m 0755 "$SRC/build/libtalus_gemma4.so" "$BIN/libtalus_gemma4.so"
-  fi
+  for _kso in "$SRC"/build/libtalus_kernels_*.so "$SRC"/build-q4lite/libtalus_kernels_*.so "$SRC"/build-nemochonk/libtalus_kernels_*.so; do
+    if [ -f "$_kso" ]; then
+      run install -m 0755 "$_kso" "$BIN/$(basename "$_kso")"
+    fi
+  done
   run rm -f "$DATA/MANIFEST.json"   # these programs did not come from a release tarball any more
 fi
 # the hipBLASLt prefill tuning tables next to the kernel library ($BIN/hip, where it finds them without

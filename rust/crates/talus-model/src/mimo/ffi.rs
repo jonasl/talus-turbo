@@ -12,10 +12,17 @@
 //!   `tk_kv_store_f16`, `tk_kv_store_q8`, `tk_swiglu`, `tk_add_inplace`, `tk_mmvq`, `tk_argmax`.
 
 pub use crate::laguna::ffi::{
-    load_talus_kernels, tk_build_rope_table, HipGraph, HipGraphExec, HipRuntime, RopeScalingParams,
-    TkContext, HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL, TK_ROPE_SCALING_LINEAR, TK_ROPE_SCALING_NONE,
+    tk_build_rope_table, HipGraph, HipGraphExec, HipRuntime, RopeScalingParams, TkContext,
+    HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL, TK_ROPE_SCALING_LINEAR, TK_ROPE_SCALING_NONE,
     TK_ROPE_SCALING_YARN,
 };
+
+/// Resolve and load `libtalus_kernels_common.so` (MiMo uses base common kernels directly).
+pub fn load_talus_kernels(
+    explicit_path: Option<&std::path::Path>,
+) -> Result<(LibTalusKernels, *mut c_void)> {
+    crate::laguna::ffi::load_talus_kernels_for_engine("common", explicit_path)
+}
 pub use talus_kernels_sys::{
     tk_config, tk_ctx, tk_moe_mmq_product, tk_qtype, tk_status, tk_stream, LibTalusKernels,
     TK_ERR_HIP, TK_ERR_INVALID_ARG, TK_ERR_OUT_OF_MEMORY, TK_ERR_UNSUPPORTED, TK_OK, TK_QTYPE_BF16,

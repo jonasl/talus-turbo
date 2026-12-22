@@ -5,55 +5,33 @@
 #   STRATA_GEOMETRY=<g>   explicit geometry (flash_next | q4_lite | nemochonk)
 #   BUILD_Q4LITE=0        skip q4_lite (build-q4lite/)
 #   BUILD_NEMOCHONK=0     skip nemochonk (build-nemochonk/)
-#   TARGETS="..."  Q4LITE_TARGETS="talus_kernels"  NEMOCHONK_TARGETS="talus_kernels_nemochonk nemochonk_kernels_test"  JOBS=N
+#   TARGETS="..."  Q4LITE_TARGETS="talus_kernels_qwen4_q4lite"  NEMOCHONK_TARGETS="talus_kernels_nemochonk nemochonk_kernels_test"  JOBS=N
 set -eo pipefail
 cd "$(dirname "$0")"
 
 # Default invocation (neither BUILD nor STRATA_GEOMETRY explicitly set):
-# run enabled geometries in parallel (flash_next + q4_lite + nemochonk), splitting JOBS across them.
+# 1. Build `build/` (base `libtalus_kernels_common.so`, shared `libtalus_kernels_qwen4.so`,
+#    `libtalus_kernels_qwen4_flashnext.so`, and thin per-engine `.so`s) in parallel with `build-nemochonk/`.
+# 2. Build thin `build-q4lite/libtalus_kernels_qwen4_q4lite.so` linking `build/libtalus_kernels_{common,qwen4}.so`
+#    and place it in `build/` alongside them so `$ORIGIN` resolves cleanly with zero duplicate copies.
 if [ -z "${BUILD:-}" ] && [ -z "${STRATA_GEOMETRY:-}" ] && { [ "${BUILD_Q4LITE:-1}" != 0 ] || [ "${BUILD_NEMOCHONK:-1}" != 0 ]; }; then
   N_BUILD=1
-  [ "${BUILD_Q4LITE:-1}" != 0 ] && N_BUILD=$(( N_BUILD + 1 ))
   [ "${BUILD_NEMOCHONK:-1}" != 0 ] && N_BUILD=$(( N_BUILD + 1 ))
   TOTAL_JOBS=${JOBS:-12}
   J_EACH=$(( (TOTAL_JOBS + N_BUILD - 1) / N_BUILD ))
   [ "$J_EACH" -lt 1 ] && J_EACH=1
-  # Build truly shared quant/MMVQ/BF16/dequant leaf library once, then link both shared and q4_lite against it.
-  if [ "${BUILD_COMMON:-1}" != 0 ]; then
-    echo "build.sh: building shared common kernel library (build-common/libtalus_common.so, -j$TOTAL_JOBS)"
-    ( set -eo pipefail
-      BUILD=build-common STRATA_GEOMETRY=common BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 TARGETS=talus_common JOBS="$TOTAL_JOBS" ./build.sh "$@" 2>&1 \
-        | sed -u 's/^/[common]     /'
-    )
-    mkdir -p build build-q4lite
-    install -m 0755 build-common/libtalus_common.so build/libtalus_common.so
-    if [ "${BUILD_Q4LITE:-1}" != 0 ]; then
-      install -m 0755 build-common/libtalus_common.so build-q4lite/libtalus_common.so
-    fi
-    COMMON_LIB_ARG="-DTALUS_COMMON_LIB=$(pwd -P)/build-common/libtalus_common.so"
-  else
-    COMMON_LIB_ARG=""
-  fi
-  DESC="shared (build/, -j$J_EACH)"
-  [ "${BUILD_Q4LITE:-1}" != 0 ] && DESC="$DESC + q4_lite (build-q4lite/, -j$J_EACH)"
+  DESC="engines (build/, -j$J_EACH)"
   [ "${BUILD_NEMOCHONK:-1}" != 0 ] && DESC="$DESC + nemochonk (build-nemochonk/, -j$J_EACH)"
-  echo "build.sh: parallel build: $DESC"
+  [ "${BUILD_Q4LITE:-1}" != 0 ] && DESC="$DESC -> q4_lite (build-q4lite/, -j$TOTAL_JOBS)"
+  echo "build.sh: hybrid build: $DESC"
   PID_FN=""
-  PID_Q4=""
   PID_NC=""
-  trap 'kill ${PID_FN:-} ${PID_Q4:-} ${PID_NC:-} 2>/dev/null || true' INT TERM
+  trap 'kill ${PID_FN:-} ${PID_NC:-} 2>/dev/null || true' INT TERM
   ( set -eo pipefail
-    BUILD=build STRATA_GEOMETRY=flash_next BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 CMAKE_EXTRA="${CMAKE_EXTRA:-} $COMMON_LIB_ARG" JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
-      | sed -u 's/^/[shared]     /'
+    BUILD=build STRATA_GEOMETRY=flash_next BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 CMAKE_EXTRA="${CMAKE_EXTRA:-} -DTALUS_COMMON_LIB= -DTALUS_QWEN4_LIB=" JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
+      | sed -u 's/^/[engines]    /'
   ) &
   PID_FN=$!
-  if [ "${BUILD_Q4LITE:-1}" != 0 ]; then
-    ( set -eo pipefail
-      BUILD=build-q4lite STRATA_GEOMETRY=q4_lite BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 TARGETS="${Q4LITE_TARGETS:-talus_kernels}" CMAKE_EXTRA="${CMAKE_EXTRA:-} $COMMON_LIB_ARG" JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
-        | sed -u 's/^/[q4_lite]    /'
-    ) &
-    PID_Q4=$!
-  fi
   if [ "${BUILD_NEMOCHONK:-1}" != 0 ]; then
     ( set -eo pipefail
       BUILD=build-nemochonk STRATA_GEOMETRY=nemochonk BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 TARGETS="${NEMOCHONK_TARGETS:-talus_kernels_nemochonk nemochonk_kernels_test}" JOBS="$J_EACH" ./build.sh "$@" 2>&1 \
@@ -62,23 +40,33 @@ if [ -z "${BUILD:-}" ] && [ -z "${STRATA_GEOMETRY:-}" ] && { [ "${BUILD_Q4LITE:-
     PID_NC=$!
   fi
   RC_FN=0; wait "$PID_FN" || RC_FN=$?
-  RC_Q4=0; [ -n "$PID_Q4" ] && { wait "$PID_Q4" || RC_Q4=$?; }
   RC_NC=0; [ -n "$PID_NC" ] && { wait "$PID_NC" || RC_NC=$?; }
   trap - INT TERM
+  RC_Q4=0
+  if [ "$RC_FN" = 0 ] && [ "${BUILD_Q4LITE:-1}" != 0 ]; then
+    ROOT_P=$(pwd -P)
+    Q4_EXTRA="-DTALUS_COMMON_LIB=$ROOT_P/build/libtalus_kernels_common.so -DTALUS_QWEN4_LIB=$ROOT_P/build/libtalus_kernels_qwen4.so"
+    ( set -eo pipefail
+      BUILD=build-q4lite STRATA_GEOMETRY=q4_lite BUILD_Q4LITE=0 BUILD_NEMOCHONK=0 TARGETS="${Q4LITE_TARGETS:-talus_kernels_qwen4_q4lite}" CMAKE_EXTRA="${CMAKE_EXTRA:-} $Q4_EXTRA" JOBS="$TOTAL_JOBS" ./build.sh "$@" 2>&1 \
+        | sed -u 's/^/[q4_lite]    /'
+    ) || RC_Q4=$?
+    if [ "$RC_Q4" = 0 ] && [ -f build-q4lite/libtalus_kernels_qwen4_q4lite.so ]; then
+      install -m 0755 build-q4lite/libtalus_kernels_qwen4_q4lite.so build/libtalus_kernels_qwen4_q4lite.so
+    fi
+  fi
   mkdir -p build
   if [ "$RC_FN" != 0 ] || [ "$RC_Q4" != 0 ] || [ "$RC_NC" != 0 ]; then
     RC=$RC_FN
     [ "$RC" = 0 ] && RC=$RC_Q4
     [ "$RC" = 0 ] && RC=$RC_NC
     echo "build.sh: FAILED rc=$RC" > build/build-repo.result
-    echo "build.sh: parallel build FAILED (shared=$RC_FN, q4_lite=$RC_Q4, nemochonk=$RC_NC)" >&2
+    echo "build.sh: hybrid build FAILED (engines=$RC_FN, q4_lite=$RC_Q4, nemochonk=$RC_NC)" >&2
     exit "$RC"
   fi
   echo "build.sh: OK" > build/build-repo.result
-  OUT="build/libtalus_kernels.so"
-  [ "${BUILD_Q4LITE:-1}" != 0 ] && OUT="$OUT + build-q4lite/libtalus_kernels_q4lite.so"
+  OUT="build/libtalus_kernels_{common,qwen4,qwen4_flashnext,qwen4_q4lite,qwen35,laguna,glm,gemma4}.so"
   [ "${BUILD_NEMOCHONK:-1}" != 0 ] && OUT="$OUT + build-nemochonk/libtalus_kernels_nemochonk.so"
-  echo "build.sh: parallel build OK ($OUT)"
+  echo "build.sh: hybrid build OK ($OUT)"
   exit 0
 fi
 
@@ -119,16 +107,6 @@ if [ -f "$BUILD/CMakeCache.txt" ]; then
   fi
 fi
 GEO_FLAG=""
-if [ "${STRATA_GEOMETRY:-}" = "common" ]; then
-  cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DTALUS_BUILD_COMMON=ON \
-    -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DGPU_TARGETS=gfx1151 -DAMDGPU_TARGETS=gfx1151 \
-    -DCMAKE_HIP_COMPILER=$CXX_HIP -DCMAKE_HIP_COMPILER_ROCM_ROOT=$SDK \
-    "-DCMAKE_PREFIX_PATH=$SDK;$SDK/lib/rocm_sysdeps;$SDK/lib/llvm" \
-    "-DCMAKE_HIP_FLAGS=$HIPFLAGS" ${CMAKE_EXTRA:-}
-  cmake --build "$BUILD" --target talus_common -j ${JOBS:-12} 2>&1 | { grep -v "^\[" || [ $? -eq 1 ]; }
-  exit 0
-fi
 if [ "${STRATA_GEOMETRY:-}" = "nemochonk" ]; then
   cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DTALUS_BUILD_NEMOCHONK=ON \
@@ -157,16 +135,20 @@ if [ "${STALE_CHECK:-1}" != 0 ]; then
 else
   rm -f "$BUILD/src-manifest" "$BUILD/src-manifest.new"   # not checked: the next checked build starts from "unknown"
 fi
-cmake --build "$BUILD" --target ${TARGETS:-talus_kernels talus_glm talus_gemma4 talus-pf-bench talus-attn-bench hip_laguna_mmvq_check} \
+DEFAULT_TARGETS="talus_kernels_common talus_kernels_qwen4 talus_kernels_qwen4_flashnext talus_kernels_qwen35 talus_kernels_laguna talus_kernels_glm talus_kernels_gemma4 talus-pf-bench talus-attn-bench hip_laguna_mmvq_check"
+if [ "${STRATA_GEOMETRY:-}" = "q4_lite" ]; then
+  DEFAULT_TARGETS="talus_kernels_qwen4_q4lite"
+fi
+cmake --build "$BUILD" --target ${TARGETS:-$DEFAULT_TARGETS} \
   -j ${JOBS:-12} 2>&1 | { grep -v "^\[" || [ $? -eq 1 ]; }
 
 # Stale-build guard: every requested target's output must be newer than each source file it depends on (the direct
 # inputs ninja knows plus the headers in its objects' depfiles). Catches a build that "succeeded" while leaving an old
-# libtalus_kernels.so behind (e.g. the target was not built, or a failure got swallowed), and a source whose content
+# libtalus_kernels_*.so behind (e.g. the target was not built, or a failure got swallowed), and a source whose content
 # changed while the build ran (tools/src-manifest.sh verify). STALE_CHECK=0 skips it.
 if [ "${STALE_CHECK:-1}" != 0 ]; then
   SRC=$(pwd -P)
-  for t in ${TARGETS:-talus_kernels talus_glm talus_gemma4 talus-pf-bench talus-attn-bench hip_laguna_mmvq_check}; do
+  for t in ${TARGETS:-$DEFAULT_TARGETS}; do
     q=$(ninja -C "$BUILD" -t query "$t")
     if printf '%s\n' "$q" | sed -n 2p | grep -q 'input: phony'; then out=$(printf '%s\n' "$q" | sed -n 3p | tr -d ' '); else out=$t; fi
     [ -f "$BUILD/$out" ] || { echo "build.sh: STALE CHECK FAILED: $t -> $BUILD/$out does not exist" >&2; exit 1; }

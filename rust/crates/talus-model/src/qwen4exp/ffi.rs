@@ -672,12 +672,12 @@ pub fn compiled_geometry() -> TkCompiledGeom {
     }
 }
 
-/// Default kernel library filename for the standard Flash-Next geometry.
-pub const KERNELS_LIB_FLASH_NEXT: &str = "libtalus_qwen4_flashnext.so";
+/// Standalone specialization library filename for the Flash-Next (`qwen4`) geometry.
+pub const KERNELS_LIB_FLASH_NEXT: &str = "libtalus_kernels_qwen4_flashnext.so";
 /// Legacy alias for the Flash-Next kernel library.
 pub const KERNELS_LIB_FLASH_NEXT_LEGACY: &str = "libtalus_kernels.so";
-/// Sibling kernel library filename for the Qwen4-35B-A3B (`q4_lite`) geometry.
-pub const KERNELS_LIB_Q4_LITE: &str = "libtalus_qwen4_q4lite.so";
+/// Standalone specialization library filename for the Qwen4-35B-A3B (`q4_lite`) geometry.
+pub const KERNELS_LIB_Q4_LITE: &str = "libtalus_kernels_qwen4_q4lite.so";
 /// Legacy alias for the `q4_lite` kernel library.
 pub const KERNELS_LIB_Q4_LITE_LEGACY: &str = "libtalus_kernels_q4lite.so";
 
@@ -714,24 +714,24 @@ fn candidate_so_paths(explicit: Option<&Path>, lib_name: &str) -> Vec<PathBuf> {
                 if let Some(parent) = dir.parent() {
                     out.push(parent.join(name));
                     if let Some(grand) = parent.parent() {
-                        out.push(grand.join(build_sub).join(name));
                         if build_sub != "build" {
                             out.push(grand.join("build").join(name));
                         }
+                        out.push(grand.join(build_sub).join(name));
                         if let Some(repo) = grand.parent() {
-                            out.push(repo.join(build_sub).join(name));
                             if build_sub != "build" {
                                 out.push(repo.join("build").join(name));
                             }
+                            out.push(repo.join(build_sub).join(name));
                         }
                     }
                 }
             }
         }
-        out.push(PathBuf::from(build_sub).join(name));
         if build_sub != "build" {
             out.push(PathBuf::from("build").join(name));
         }
+        out.push(PathBuf::from(build_sub).join(name));
         out.push(PathBuf::from(name));
     }
     out

@@ -771,7 +771,8 @@ impl Gemma4Engine {
         if ring != RING_DEFAULT {
             eprintln!("gemma4: SWA ring / chunk cap set to {ring} (TALUS_GEMMA4_RING; window stays the model's)");
         }
-        let kb = Arc::new(FfiKernelBackend::open_default(
+        let kb = Arc::new(FfiKernelBackend::open_for_engine(
+            "gemma4",
             opts.device,
             Option::<&FfiConfig>::None,
             talus_core_api::StreamHandle::null(talus_core_api::DeviceId(opts.device as u32)),

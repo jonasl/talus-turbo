@@ -528,31 +528,43 @@ impl Drop for HipRuntime {
     }
 }
 
-/// Resolve and load `libtalus_kernels.so` from `TALUS_KERNELS_LIB` or standard build paths.
-pub fn load_talus_kernels(explicit_path: Option<&Path>) -> Result<(LibTalusKernels, *mut c_void)> {
+/// Resolve and load the standalone `libtalus_kernels_<engine>.so` (falling back to legacy
+/// `libtalus_kernels.so`) from `TALUS_KERNELS_LIB` or standard build paths.
+pub fn load_talus_kernels_for_engine(
+    engine: &str,
+    explicit_path: Option<&Path>,
+) -> Result<(LibTalusKernels, *mut c_void)> {
     let mut candidates = Vec::new();
     if let Some(p) = explicit_path {
         candidates.push(p.to_path_buf());
     }
     if let Ok(env_p) = std::env::var("TALUS_KERNELS_LIB") {
-        candidates.push(std::path::PathBuf::from(env_p));
-    }
-    if let Ok(env_p) = std::env::var("TALUS_KERNELS_PREBUILT") {
-        candidates.push(std::path::PathBuf::from(env_p));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("libtalus_kernels.so"));
-            if let Some(parent) = dir.parent() {
-                candidates.push(parent.join("libtalus_kernels.so"));
-                candidates.push(parent.join("build/libtalus_kernels.so"));
-            }
+        if !env_p.is_empty() {
+            candidates.push(std::path::PathBuf::from(env_p));
         }
     }
-    candidates.push(std::path::PathBuf::from("build/libtalus_kernels.so"));
-    candidates.push(std::path::PathBuf::from("../build/libtalus_kernels.so"));
-    candidates.push(std::path::PathBuf::from("../../build/libtalus_kernels.so"));
-    candidates.push(std::path::PathBuf::from("libtalus_kernels.so"));
+    let engine_so = format!("libtalus_kernels_{engine}.so");
+    for name in [engine_so.as_str(), "libtalus_kernels.so"] {
+        if let Ok(env_p) = std::env::var("TALUS_KERNELS_PREBUILT") {
+            if !env_p.is_empty() {
+                let p = std::path::PathBuf::from(&env_p);
+                candidates.push(if p.is_dir() { p.join(name) } else { p });
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join(name));
+                if let Some(parent) = dir.parent() {
+                    candidates.push(parent.join(name));
+                    candidates.push(parent.join("build").join(name));
+                }
+            }
+        }
+        candidates.push(std::path::PathBuf::from(format!("build/{name}")));
+        candidates.push(std::path::PathBuf::from(format!("../build/{name}")));
+        candidates.push(std::path::PathBuf::from(format!("../../build/{name}")));
+        candidates.push(std::path::PathBuf::from(name));
+    }
 
     let mut chosen = None;
     for cand in &candidates {
@@ -566,12 +578,17 @@ pub fn load_talus_kernels(explicit_path: Option<&Path>) -> Result<(LibTalusKerne
         None => Err(CoreError::KernelError {
             code: -1,
             message: format!(
-                "failed to dlopen libtalus_kernels.so (tried {:?}): {}",
+                "failed to dlopen {engine_so} (tried {:?}): {}",
                 candidates,
                 last_dlerror()
             ),
         }),
     }
+}
+
+/// Resolve and load `libtalus_kernels_laguna.so` from `TALUS_KERNELS_LIB` or standard build paths.
+pub fn load_talus_kernels(explicit_path: Option<&Path>) -> Result<(LibTalusKernels, *mut c_void)> {
+    load_talus_kernels_for_engine("laguna", explicit_path)
 }
 
 /// Helper wrapper for `f32_to_f16_bulk` (`tk_q36_to_f16` in Contract v0).

@@ -341,6 +341,19 @@ impl FfiKernelBackend {
         Self::new(lib, device_id, config, stream)
     }
 
+    /// Load the standalone kernel library for `engine` (`libtalus_kernels_<engine>.so`) and
+    /// create a `tk_ctx` on `device_id`.
+    #[cfg(unix)]
+    pub fn open_for_engine(
+        engine: &str,
+        device_id: i32,
+        config: Option<&FfiConfig>,
+        stream: StreamHandle,
+    ) -> Result<Self> {
+        let lib = Arc::new(LibTalusKernels::load_for_engine(engine).map_err(io_err)?);
+        Self::new(lib, device_id, config, stream)
+    }
+
     /// Load `libtalus_kernels.so` from `TALUS_KERNELS_LIB`, `TALUS_KERNELS_PREBUILT`, or the
     /// default dynamic linker search path and create a `tk_ctx` on `device_id`.
     #[cfg(unix)]

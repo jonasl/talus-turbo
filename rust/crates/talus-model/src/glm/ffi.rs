@@ -1413,12 +1413,26 @@ pub fn kernel_lib_candidates() -> Vec<PathBuf> {
             v.push(PathBuf::from(p));
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            v.push(d.join("libtalus_kernels.so"));
+    for name in ["libtalus_kernels_glm.so", "libtalus_kernels.so"] {
+        if let Ok(dir) = std::env::var("TALUS_KERNELS_PREBUILT") {
+            if !dir.is_empty() {
+                v.push(PathBuf::from(dir).join(name));
+            }
         }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(d) = exe.parent() {
+                v.push(d.join(name));
+                if let Some(p) = d.parent() {
+                    v.push(p.join(name));
+                    v.push(p.join("build").join(name));
+                }
+            }
+        }
+        v.push(PathBuf::from(format!("build/{name}")));
+        v.push(PathBuf::from(format!("../build/{name}")));
+        v.push(PathBuf::from(format!("../../build/{name}")));
+        v.push(PathBuf::from(name));
     }
-    v.push(PathBuf::from("libtalus_kernels.so"));
     v
 }
 

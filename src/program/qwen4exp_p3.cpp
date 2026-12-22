@@ -862,3 +862,50 @@ void tk_qwen4exp_p3_enable_native_defaults_raw(void) {
 }
 
 }  // extern "C"
+
+#include "talus_qwen4exp_kernels.h"
+#include "strata/kernels/iq_kernels.hpp"
+
+namespace {
+int tk_p1_mmvq_supported(int t) { return strata::kernels::native_mmvq_supported(t) ? 1 : 0; }
+uint64_t tk_p1_mmvq_weight_bytes(int t, int n_in, int n_out) {
+    try { return (uint64_t) strata::kernels::native_mmvq_weight_bytes(t, n_in, n_out); } catch (...) { return 0; }
+}
+uint64_t tk_p1_q8_1_bytes(int n_in, int ncols) { return (uint64_t) strata::kernels::native_q8_1_bytes(n_in, ncols); }
+int tk_p1_noop_check_model(const char* const*, size_t, int, char*, size_t) { return 0; }
+int tk_p1_noop_check_shard(const char*, char*, size_t) { return 0; }
+int tk_p1_q8_packed_enabled() { return strata::kernels::native_q8_0_packed_enabled() ? 1 : 0; }
+int tk_p1_q8_packed_eligible(int n_in, int n_out) { return strata::kernels::native_q8_0_packed_eligible(n_in, n_out) ? 1 : 0; }
+void tk_p1_q8_pack_host(const void* src, void* dst, int n_in, int n_out) {
+    strata::kernels::native_q8_0_pack_host(src, dst, n_in, n_out);
+}
+void tk_p1_q8_packed_register(const void* w, const void* packed, int n_in, int n_out) {
+    strata::kernels::native_q8_0_packed_register(w, packed, n_in, n_out);
+}
+int tk_p1_noop_hc_q8_requested() { return 0; }
+void tk_p1_fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t nb, void* stream) {
+    strata::kernels::fused_gr_quantize_q8_0(bf16, out, nb, stream);
+}
+int tk_p1_noop_hc_scratch_install(uint64_t, void**, char*, size_t) { return 1; }
+int tk_p1_embed_type_supported(int t) { return strata::kernels::embed_type_supported(t) ? 1 : 0; }
+uint64_t tk_p1_iq_row_bytes(int t, int64_t n) { return (uint64_t) strata::kernels::iq_row_bytes(t, n); }
+int tk_p1_q6_packed_enabled() { return strata::kernels::native_q6_k_packed_enabled() ? 1 : 0; }
+int tk_p1_q6_pack(const void* w, int n_in, int n_out, const char* what) {
+    return strata::kernels::native_q6_k_pack(w, n_in, n_out, what) ? 1 : 0;
+}
+void tk_p1_note_packed_bytes(uint64_t bytes) {
+    strata::kernels::g_packed_overhead_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+void tk_p1_note_hc_q8_bytes(uint64_t bytes) {
+    strata::kernels::g_hc_q8_overhead_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+const tk_qwen4exp_p1_services_t g_tk_p1_services = {
+    tk_p1_mmvq_supported, tk_p1_mmvq_weight_bytes, tk_p1_q8_1_bytes, tk_p1_noop_check_model, tk_p1_noop_check_shard,
+    tk_p1_q8_packed_enabled, tk_p1_q8_packed_eligible, tk_p1_q8_pack_host, tk_p1_q8_packed_register,
+    tk_p1_noop_hc_q8_requested, tk_p1_fused_gr_quantize_q8_0, tk_p1_noop_hc_scratch_install,
+    tk_p1_embed_type_supported, tk_p1_iq_row_bytes, tk_p1_q6_packed_enabled, tk_p1_q6_pack,
+    tk_p1_note_packed_bytes, tk_p1_note_hc_q8_bytes,
+};
+}  // namespace
+
+extern "C" const tk_qwen4exp_p1_services_t* tk_qwen4exp_p1_services(void) { return &g_tk_p1_services; }

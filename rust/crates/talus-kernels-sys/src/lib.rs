@@ -2984,7 +2984,11 @@ extern "C" {
     fn dlerror() -> *const c_char;
 }
 
-/// Dynamically loaded function table for `libtalus_kernels.so` (Contract v0).
+#[cfg(unix)]
+static LAST_LOADED_KERNEL_LIB: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+/// Dynamically loaded function table for `libtalus_kernels_<engine>.so` (Contract v0).
 ///
 /// Allows `talus-kernels` to resolve all 75 entry points at runtime via `dlopen`/`dlsym`
 /// (or at build time when feature `link-kernels` is enabled) without requiring
@@ -5984,6 +5988,9 @@ impl LibTalusKernels {
                 })
             }
 
+            if let Ok(mut guard) = LAST_LOADED_KERNEL_LIB.lock() {
+                *guard = Some(path_ref.to_path_buf());
+            }
             let load_all = || -> Result<Self, String> {
                 Ok(Self {
                     handle,
@@ -6280,8 +6287,75 @@ impl LibTalusKernels {
         }
     }
 
-    /// Resolve `libtalus_kernels.so` from `TALUS_KERNELS_LIB`, `TALUS_KERNELS_PREBUILT`, or the
-    /// default dynamic linker search path.
+    /// Resolve the standalone kernel library for a specific engine (`libtalus_kernels_<engine>.so`),
+    /// falling back to `TALUS_KERNELS_LIB` override or legacy `libtalus_kernels.so`.
+    #[cfg(unix)]
+    pub fn load_for_engine(engine: &str) -> Result<Self, String> {
+        if let Ok(path) = std::env::var("TALUS_KERNELS_LIB") {
+            if !path.is_empty() {
+                return Self::load(path);
+            }
+        }
+        let engine_so = format!("libtalus_kernels_{engine}.so");
+        let names: Vec<&str> = if engine == "common" {
+            vec!["libtalus_kernels_common.so", "libtalus_kernels.so"]
+        } else {
+            vec![
+                engine_so.as_str(),
+                "libtalus_kernels_common.so",
+                "libtalus_kernels.so",
+            ]
+        };
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        for name in names {
+            if let Ok(dir) = std::env::var("TALUS_KERNELS_PREBUILT") {
+                if !dir.is_empty() {
+                    let candidate = Path::new(&dir).join(name);
+                    if candidate.exists() {
+                        candidates.push(candidate);
+                    }
+                }
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(parent) = exe.parent() {
+                    for candidate in [parent.join(name), parent.join("build").join(name)] {
+                        if candidate.exists() {
+                            candidates.push(candidate);
+                        }
+                    }
+                    if let Some(gp) = parent.parent() {
+                        for candidate in [gp.join(name), gp.join("build").join(name)] {
+                            if candidate.exists() {
+                                candidates.push(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            for rel in [
+                format!("build/{name}"),
+                format!("../build/{name}"),
+                format!("../../build/{name}"),
+            ] {
+                let candidate = std::path::PathBuf::from(rel);
+                if candidate.exists() {
+                    candidates.push(candidate);
+                }
+            }
+            candidates.push(std::path::PathBuf::from(name));
+        }
+        let mut last_err = format!("failed to locate {engine_so}");
+        for candidate in candidates {
+            match Self::load(&candidate) {
+                Ok(lib) => return Ok(lib),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Resolve `libtalus_kernels.so` (or the active engine's already-loaded `libtalus_kernels_<engine>.so`)
+    /// from `TALUS_KERNELS_LIB`, `TALUS_KERNELS_PREBUILT`, or the default dynamic linker search path.
     #[cfg(unix)]
     pub fn load_default() -> Result<Self, String> {
         if let Ok(path) = std::env::var("TALUS_KERNELS_LIB") {
@@ -6289,23 +6363,14 @@ impl LibTalusKernels {
                 return Self::load(path);
             }
         }
-        if let Ok(dir) = std::env::var("TALUS_KERNELS_PREBUILT") {
-            if !dir.is_empty() {
-                let candidate = Path::new(&dir).join("libtalus_kernels.so");
-                if candidate.exists() {
-                    return Self::load(candidate);
+        if let Ok(guard) = LAST_LOADED_KERNEL_LIB.lock() {
+            if let Some(ref prev) = *guard {
+                if let Ok(lib) = Self::load(prev) {
+                    return Ok(lib);
                 }
             }
         }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                let candidate = parent.join("libtalus_kernels.so");
-                if candidate.exists() {
-                    return Self::load(candidate);
-                }
-            }
-        }
-        Self::load("libtalus_kernels.so")
+        Self::load_for_engine("common")
     }
 
     /// Construct a [`LibTalusKernels`] table backed by build-time linked symbols.

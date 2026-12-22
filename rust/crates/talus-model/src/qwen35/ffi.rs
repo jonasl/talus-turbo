@@ -366,25 +366,43 @@ fn load_kernels_once() -> &'static std::result::Result<LoadedKernels, String> {
                 candidate_paths.push(p);
             }
         }
-        for var in ["TALUS_KERNELS_PREBUILT", "TALUS_KERNELS_BUILD_DIR"] {
-            if let Ok(dir) = std::env::var(var) {
-                if !dir.is_empty() {
-                    let so = Path::new(&dir).join("libtalus_kernels.so");
-                    if so.exists() {
-                        candidate_paths.push(so.to_string_lossy().into_owned());
+        for name in ["libtalus_kernels_qwen35.so", "libtalus_kernels.so"] {
+            for var in ["TALUS_KERNELS_PREBUILT", "TALUS_KERNELS_BUILD_DIR"] {
+                if let Ok(dir) = std::env::var(var) {
+                    if !dir.is_empty() {
+                        let so = Path::new(&dir).join(name);
+                        if so.exists() {
+                            candidate_paths.push(so.to_string_lossy().into_owned());
+                        }
                     }
                 }
             }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let so = dir.join("libtalus_kernels.so");
-                if so.exists() {
-                    candidate_paths.push(so.to_string_lossy().into_owned());
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let so = dir.join(name);
+                    if so.exists() {
+                        candidate_paths.push(so.to_string_lossy().into_owned());
+                    }
+                    if let Some(parent) = dir.parent() {
+                        for cand in [parent.join(name), parent.join("build").join(name)] {
+                            if cand.exists() {
+                                candidate_paths.push(cand.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
                 }
             }
+            for rel in [
+                format!("build/{name}"),
+                format!("../build/{name}"),
+                format!("../../build/{name}"),
+            ] {
+                if Path::new(&rel).exists() {
+                    candidate_paths.push(rel);
+                }
+            }
+            candidate_paths.push(name.to_string());
         }
-        candidate_paths.push("libtalus_kernels.so".to_string());
 
         let mut last_err = String::from("no candidate paths tried");
         let mut loaded_lib: Option<(Arc<LibTalusKernels>, String)> = None;

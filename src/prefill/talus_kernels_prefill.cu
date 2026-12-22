@@ -2211,6 +2211,12 @@ extern "C" tk_status tk_q36_prefill_init_scratch(
     }
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+extern "C" __attribute__((weak)) tk_status tk_q36_to_f16(tk_ctx*, const float*, void*, int64_t, tk_stream) TK_NOEXCEPT;
+extern "C" __attribute__((weak)) tk_status tk_q36_attn_softmax16(tk_ctx*, int32_t, const float*, void*, int32_t, int32_t, int32_t, int32_t, float, tk_stream) TK_NOEXCEPT;
+extern "C" __attribute__((weak)) tk_status tk_q36_gate_mul(tk_ctx*, float*, const float*, int64_t, tk_stream) TK_NOEXCEPT;
+#endif
+
 extern "C" tk_status tk_q36_attn_blas_prefill(
     tk_ctx* ctx,
     const float* q,
@@ -2264,6 +2270,10 @@ extern "C" tk_status tk_q36_attn_blas_prefill(
         const float zero = 0.0f;
         const float sc = 1.0f / std::sqrt(static_cast<float>(HD));
 
+        if (!tk_q36_to_f16 || !tk_q36_attn_softmax16 || !tk_q36_gate_mul) {
+            record_error(ctx, "tk_q36_attn_blas_prefill: qwen35 kernels not linked in this library");
+            return TK_ERR_UNSUPPORTED;
+        }
         st = tk_q36_to_f16(ctx, q, q16, static_cast<int64_t>(T) * H * HD, stream);
         if (st != TK_OK) return st;
 
