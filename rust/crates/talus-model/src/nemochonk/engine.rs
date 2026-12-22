@@ -40,6 +40,88 @@ const MAX_SNAPS_PER_SESSION: usize = 16;
 /// Periodic snapshot spacing during long prefills (tokens).
 pub const SNAP_LADDER_TOKENS: usize = 2048;
 
+/// Selective per-role / per-layer scope for opt-in Hadamard-rotated W4A4 (`iu4` WMMA) prefill
+/// (`--prefill-i4` / `--prefill-i4-scope` / `TALUS_NEMOCHONK_PF_I4_SCOPE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefillI4Scope {
+    /// Disabled (default).
+    #[default]
+    Off,
+    /// MLPs only: dense FFNs, MoE shared experts, and MoE latent projections (0 mixers touched).
+    Ffn,
+    /// Safe default when `--prefill-i4` is enabled: all MLPs + late GDP mixers (`layer >= start_layer`),
+    /// keeping early GDP mixers (`0..start_layer`) and all 8 MQA attention mixers on exact `iu8` / BF16.
+    FfnAndLateGdp { start_layer: usize },
+    /// All MLPs + all 32 GDP mixers (still keeps all 8 MQA attention mixers on `iu8` / BF16).
+    Gdp,
+    /// All dense trunk projections (all MLPs + all 32 GDP + all 8 MQA mixers).
+    All,
+}
+
+impl PrefillI4Scope {
+    pub const DEFAULT_LATE_START: usize = 20;
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let low = s.trim().to_ascii_lowercase();
+        match low.as_str() {
+            "off" | "none" | "0" | "false" => Some(Self::Off),
+            "ffn" | "mlp" => Some(Self::Ffn),
+            "safe" | "late" | "1" | "true" | "on" => Some(Self::FfnAndLateGdp {
+                start_layer: Self::DEFAULT_LATE_START,
+            }),
+            "gdp" => Some(Self::Gdp),
+            "all" => Some(Self::All),
+            _ => {
+                if let Some(rest) = low
+                    .strip_prefix("ffn+gdp:")
+                    .or_else(|| low.strip_prefix("late:"))
+                    .or_else(|| low.strip_prefix("gdp:"))
+                {
+                    rest.parse::<usize>()
+                        .ok()
+                        .map(|start_layer| Self::FfnAndLateGdp { start_layer })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn describe(self) -> String {
+        match self {
+            Self::Off => "off".to_string(),
+            Self::Ffn => "ffn".to_string(),
+            Self::FfnAndLateGdp { start_layer } => format!("ffn+gdp:{start_layer}"),
+            Self::Gdp => "gdp".to_string(),
+            Self::All => "all".to_string(),
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    #[inline]
+    pub fn use_mlp(self) -> bool {
+        self != Self::Off
+    }
+
+    #[inline]
+    pub fn use_gdp(self, layer: usize) -> bool {
+        match self {
+            Self::Off | Self::Ffn => false,
+            Self::FfnAndLateGdp { start_layer } => layer >= start_layer,
+            Self::Gdp | Self::All => true,
+        }
+    }
+
+    #[inline]
+    pub fn use_mqa(self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
 /// Engine creation options.
 #[derive(Debug, Clone)]
 pub struct NemochonkOptions {
@@ -76,8 +158,9 @@ pub struct NemochonkOptions {
     pub trunk_quant: TrunkQuant,
     /// Opt-in zero-extra-VRAM W8A8 (`iu8` WMMA) dense trunk prefill (`--prefill-i8` or `TALUS_NEMOCHONK_PF_I8=1`).
     pub prefill_i8: bool,
-    /// Opt-in Hadamard-rotated W4A4 (`iu4` WMMA) dense trunk prefill (`--prefill-i4` or `TALUS_NEMOCHONK_PF_I4=1`).
-    pub prefill_i4: bool,
+    /// Opt-in Hadamard-rotated W4A4 (`iu4` WMMA) dense trunk prefill scope
+    /// (`--prefill-i4`, `--prefill-i4-scope`, `TALUS_NEMOCHONK_PF_I4`, `TALUS_NEMOCHONK_PF_I4_SCOPE`).
+    pub prefill_i4_scope: PrefillI4Scope,
     /// Opt-in exact `iu8` WMMA grouped `MXFP4` routed MoE prefill (`--mxfp4-i8` or `TALUS_NEMOCHONK_MXFP4_I8=1`).
     pub mxfp4_i8: bool,
     /// Optional XDNA2 NPU artifact directory (`--npu [DIR]` or `TALUS_NPU_DIR`) for hybrid GPU+NPU prefill.
@@ -102,7 +185,7 @@ impl Default for NemochonkOptions {
             mtp_window: 2048,
             trunk_quant: TrunkQuant::Off,
             prefill_i8: false,
-            prefill_i4: false,
+            prefill_i4_scope: PrefillI4Scope::Off,
             mxfp4_i8: false,
             npu_dir: None,
             kernels_lib: None,
@@ -892,12 +975,15 @@ impl NemochonkEngine {
         )?;
         unsafe {
             (tkn.set_prefill_i8)(i32::from(opt.prefill_i8));
-            (tkn.set_prefill_i4)(i32::from(opt.prefill_i4));
+            // Per-call tkn_linear_q8_i4 controls selective W4A4 routing; keep global toggle off.
+            (tkn.set_prefill_i4)(0);
             (tkn.set_mxfp4_i8)(i32::from(opt.mxfp4_i8));
         }
-        if opt.prefill_i4 {
+        if opt.prefill_i4_scope.is_enabled() {
             eprintln!(
-                "talus-nemochonk: prefill_i4=1 (opt-in Hadamard-rotated W4A4 iu4 WMMA dense prefill)"
+                "talus-nemochonk: prefill_i4={} (Hadamard-rotated W4A4 iu4 WMMA, WG=64+MSE-clip; fallback={})",
+                opt.prefill_i4_scope.describe(),
+                if opt.prefill_i8 { "iu8" } else { "bf16" },
             );
         } else if opt.prefill_i8 {
             eprintln!(
@@ -3368,6 +3454,45 @@ impl NemochonkEngine {
         self.linear_q8(w, x_q8, x_f32_fallback, y, n_in, n_out, t)
     }
 
+    /// Dispatches a dense trunk projection through Hadamard-rotated W4A4 (`iu4` WMMA) when
+    /// `allow_i4` is true and the prefill shape qualifies (`t >= 64, n_out >= 128, n_in % 256 == 0`),
+    /// otherwise falling back to `linear_bf16_or_q8` (`iu8` WMMA when `--prefill-i8`, else BF16).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn linear_prefill_role(
+        &self,
+        w: DevTensor,
+        x_bf16: Option<*const c_void>,
+        x_q8: *const c_void,
+        x_f32_fallback: Option<*const f32>,
+        y: *mut f32,
+        n_in: usize,
+        n_out: usize,
+        t: usize,
+        allow_i4: bool,
+    ) -> Result<()> {
+        if allow_i4 && t >= 64 && n_out >= 128 && (n_in % 256) == 0 && is_q8_1_weight_qtype(w.qtype)
+        {
+            let rc = unsafe {
+                (self.tkn.linear_q8_i4)(
+                    w.qtype as c_int,
+                    w.ptr,
+                    n_out as c_int,
+                    x_q8,
+                    y,
+                    n_in as c_int,
+                    n_out as c_int,
+                    t as c_int,
+                    self.stream as *mut c_void,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+        self.linear_bf16_or_q8(w, x_bf16, x_q8, x_f32_fallback, y, n_in, n_out, t)
+    }
+
     /// Runs the latent MoE + shared expert block (shared between trunk MoE layers and the MTP block).
     /// Reads `shared_in_q8` (pre-quantized `cur_q8`), `routed_in_f32` (for F32 router), and
     /// `routed_in_q8` (for `latent_down`), writing `shared_out + routed_out` to `out_ptr`.
@@ -3538,31 +3663,31 @@ impl NemochonkEngine {
         )?;
         // Prefill fast path (t >= 64): dequantize routed_in_q8 once into cur_bf16 so latent_down
         // (and up_shexp when shared_in_q8 == routed_in_q8) skip redundant Q8_1 -> BF16 conversion.
-        // Skipped when prefill_i8 or prefill_i4 is enabled so dense projections run on iu8/iu4 WMMA.
-        let routed_bf16 =
-            if t >= 64 && !overlap_sh && !self.opts.prefill_i8 && !self.opts.prefill_i4 {
-                ck(
-                    unsafe {
-                        (self.tkn.dequant_q8_1_to_bf16)(
-                            routed_in_q8,
-                            self.cur_bf16.as_mut_ptr(),
-                            t as c_int,
-                            n_embd as c_int,
-                            s,
-                        )
-                    },
-                    "tkn_dequant_q8_1_to_bf16 moe",
-                )?;
-                Some(self.cur_bf16.as_ptr())
-            } else {
-                None
-            };
+        // Skipped when prefill_i8 is enabled or MLPs run on prefill_i4.
+        let use_mlp_i4 = self.opts.prefill_i4_scope.use_mlp();
+        let routed_bf16 = if t >= 64 && !overlap_sh && !self.opts.prefill_i8 && !use_mlp_i4 {
+            ck(
+                unsafe {
+                    (self.tkn.dequant_q8_1_to_bf16)(
+                        routed_in_q8,
+                        self.cur_bf16.as_mut_ptr(),
+                        t as c_int,
+                        n_embd as c_int,
+                        s,
+                    )
+                },
+                "tkn_dequant_q8_1_to_bf16 moe",
+            )?;
+            Some(self.cur_bf16.as_ptr())
+        } else {
+            None
+        };
         let shared_bf16 = if shared_in_q8 == routed_in_q8 {
             routed_bf16
         } else {
             None
         };
-        self.linear_bf16_or_q8(
+        self.linear_prefill_role(
             latent_down,
             routed_bf16,
             routed_in_q8,
@@ -3571,6 +3696,7 @@ impl NemochonkEngine {
             n_embd,
             d_lat,
             t,
+            use_mlp_i4,
         )?;
         ck(
             unsafe {
@@ -3669,14 +3795,16 @@ impl NemochonkEngine {
             },
             "tkn_moe_combine_norm_q8",
         )?;
-        self.linear_q8(
+        self.linear_prefill_role(
             latent_up,
+            None,
             self.act_q8.as_ptr(),
             None,
             out_ptr,
             d_lat,
             n_embd,
             t,
+            use_mlp_i4,
         )?;
         if let Some(il) = npu_layer_idx {
             self.check_finite(out_ptr, t * n_embd, 1000 + (il as i32) * 10 + 7)?;
@@ -3730,7 +3858,7 @@ impl NemochonkEngine {
                 "hipStreamWaitEvent sh_done",
             )?;
         } else {
-            self.linear_bf16_or_q8(
+            self.linear_prefill_role(
                 up_shexp,
                 shared_bf16,
                 shared_in_q8,
@@ -3739,6 +3867,7 @@ impl NemochonkEngine {
                 n_embd,
                 n_ff_exp,
                 t,
+                use_mlp_i4,
             )?;
             ck(
                 unsafe {
@@ -3753,14 +3882,16 @@ impl NemochonkEngine {
                 },
                 "tkn_relu_clamp_sqr_q8 shexp",
             )?;
-            self.linear_q8(
+            self.linear_prefill_role(
                 down_shexp,
+                None,
                 self.shexp_q8.as_ptr(),
                 None,
                 self.shexp_out.as_mut_f32(),
                 n_ff_exp,
                 n_embd,
                 t,
+                use_mlp_i4,
             )?;
         }
         ck(
@@ -3826,14 +3957,17 @@ impl NemochonkEngine {
                     },
                     "tkn_hc_write_read_norm_q8 dense",
                 )?;
-                self.linear_q8(
+                let use_mlp_i4 = self.opts.prefill_i4_scope.use_mlp();
+                self.linear_prefill_role(
                     up,
+                    None,
                     self.cur_q8.as_ptr(),
                     None,
                     self.dense_mid.as_mut_f32(),
                     n_embd,
                     n_ff,
                     t,
+                    use_mlp_i4,
                 )?;
                 ck(
                     unsafe {
@@ -3848,14 +3982,16 @@ impl NemochonkEngine {
                     },
                     "tkn_relu_clamp_sqr_q8 dense",
                 )?;
-                self.linear_q8(
+                self.linear_prefill_role(
                     down,
+                    None,
                     self.act_q8.as_ptr(),
                     None,
                     self.upd.as_mut_f32(),
                     n_ff,
                     n_embd,
                     t,
+                    use_mlp_i4,
                 )?;
                 ck(
                     unsafe {
@@ -5707,8 +5843,12 @@ impl NemochonkEngine {
 
             // Prefill fast path (t >= 64): dequantize cur_q8 -> cur_bf16 once per layer so sibling
             // projections (wq/wk/wv/wg or mqa wq/wk/wv/idx_k) share one BF16 activation buffer!
-            // Skipped when prefill_i8 or prefill_i4 is enabled so dense projections run on iu8/iu4 WMMA.
-            let cur_bf16 = if t >= 64 && !self.opts.prefill_i8 && !self.opts.prefill_i4 {
+            // Skipped when prefill_i8 is enabled or this layer's mixer runs on prefill_i4.
+            let layer_mixer_i4 = match l.mixer {
+                MixerWeights::Gdp { .. } => self.opts.prefill_i4_scope.use_gdp(il),
+                MixerWeights::Mqa { .. } => self.opts.prefill_i4_scope.use_mqa(),
+            };
+            let cur_bf16 = if t >= 64 && !self.opts.prefill_i8 && !layer_mixer_i4 {
                 ck(
                     unsafe {
                         (self.tkn.dequant_q8_1_to_bf16)(
@@ -5763,7 +5903,7 @@ impl NemochonkEngine {
                             npu_wv_active = true;
                         }
                     }
-                    self.linear_bf16_or_q8(
+                    self.linear_prefill_role(
                         wq,
                         cur_bf16,
                         self.cur_q8.as_ptr(),
@@ -5772,8 +5912,9 @@ impl NemochonkEngine {
                         n_embd,
                         c_q,
                         t,
+                        layer_mixer_i4,
                     )?;
-                    self.linear_bf16_or_q8(
+                    self.linear_prefill_role(
                         wk,
                         cur_bf16,
                         self.cur_q8.as_ptr(),
@@ -5782,9 +5923,10 @@ impl NemochonkEngine {
                         n_embd,
                         c_k,
                         t,
+                        layer_mixer_i4,
                     )?;
                     if !npu_wv_active {
-                        self.linear_bf16_or_q8(
+                        self.linear_prefill_role(
                             wv,
                             cur_bf16,
                             self.cur_q8.as_ptr(),
@@ -5793,6 +5935,7 @@ impl NemochonkEngine {
                             n_embd,
                             c_v,
                             t,
+                            layer_mixer_i4,
                         )?;
                     }
                     self.linear_q8(
@@ -5897,7 +6040,7 @@ impl NemochonkEngine {
                         }
                     }
                     if !npu_wg_active {
-                        self.linear_bf16_or_q8(
+                        self.linear_prefill_role(
                             wg,
                             cur_bf16,
                             self.cur_q8.as_ptr(),
@@ -5906,6 +6049,7 @@ impl NemochonkEngine {
                             n_embd,
                             hp.ssm_d_inner,
                             t,
+                            layer_mixer_i4,
                         )?;
                     }
 
@@ -6013,14 +6157,16 @@ impl NemochonkEngine {
                         },
                         "tkn_gdp_gate_norm_q8",
                     )?;
-                    self.linear_q8(
+                    self.linear_prefill_role(
                         wo,
+                        None,
                         self.act_q8.as_ptr(),
                         None,
                         self.upd.as_mut_f32(),
                         hp.ssm_d_inner,
                         n_embd,
                         t,
+                        layer_mixer_i4,
                     )?;
                 }
                 MixerWeights::Mqa {
@@ -6058,7 +6204,7 @@ impl NemochonkEngine {
                         }
                     }
                     if !npu_mqa_q_active {
-                        self.linear_bf16_or_q8(
+                        self.linear_prefill_role(
                             wq,
                             cur_bf16,
                             self.cur_q8.as_ptr(),
@@ -6067,9 +6213,10 @@ impl NemochonkEngine {
                             n_embd,
                             q_dim,
                             t,
+                            layer_mixer_i4,
                         )?;
                     }
-                    self.linear_bf16_or_q8(
+                    self.linear_prefill_role(
                         wk,
                         cur_bf16,
                         self.cur_q8.as_ptr(),
@@ -6078,8 +6225,9 @@ impl NemochonkEngine {
                         n_embd,
                         hp.head_dim,
                         t,
+                        layer_mixer_i4,
                     )?;
-                    self.linear_bf16_or_q8(
+                    self.linear_prefill_role(
                         wv,
                         cur_bf16,
                         self.cur_q8.as_ptr(),
@@ -6088,6 +6236,7 @@ impl NemochonkEngine {
                         n_embd,
                         hp.head_dim,
                         t,
+                        layer_mixer_i4,
                     )?;
 
                     let ms = &self.sessions[sess_idx].mqa[st_idx];
@@ -6352,14 +6501,16 @@ impl NemochonkEngine {
                         },
                         "tkn_quantize_q8_1 mqa_out",
                     )?;
-                    self.linear_q8(
+                    self.linear_prefill_role(
                         wo,
+                        None,
                         self.act_q8.as_ptr(),
                         Some(self.mqa_out.as_f32()),
                         self.upd.as_mut_f32(),
                         q_dim,
                         n_embd,
                         t,
+                        layer_mixer_i4,
                     )?;
                 }
             }

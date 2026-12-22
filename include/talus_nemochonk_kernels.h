@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 17
+#define TKN_ABI_VERSION 18
 
 #define TKN_MAX_GDP_LAYERS 64
 #define TKN_MAX_MQA_LAYERS 16
@@ -187,6 +187,11 @@ int tkn_get_prefill_i8(void);
  * Defaults to TALUS_NEMOCHONK_PF_I4 env var (0 = off, 1 = on); runtime setter overrides it. */
 void tkn_set_prefill_i4(int enable);
 int tkn_get_prefill_i4(void);
+
+/* Explicit per-call Hadamard-rotated W4A4 (iu4 WMMA) prefill linear (T >= 64, n_out >= 128, n_in % 256 == 0).
+ * Used by selective per-role / per-layer W4A4 gating; returns non-zero if shape/qtype is unsupported. */
+int tkn_linear_q8_i4(int qtype, const void* W, int n_out_total, const void* x_q8, float* y,
+                     int n_in, int n_out, int T, void* stream);
 
 /* Gather n_rows arbitrary rows of row_bytes each from src -> dst on GPU (for compact MTP draft vocab head). */
 int tkn_gather_rows(const void* src, const int32_t* row_ids, void* dst,

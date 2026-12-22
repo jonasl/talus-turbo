@@ -31,7 +31,7 @@ experts, an external 1-layer MoE Multi-Token Prediction (MTP) drafter, and a
 The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
 
 - **Shared kernel library**: Built standalone as
-  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v17, declared in
+  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v18, declared in
   `include/talus_nemochonk_kernels.h`) via
   `BUILD=build-nemochonk STRATA_GEOMETRY=nemochonk BUILD_Q4LITE=0 ./build.sh`
   and dynamically loaded (`dlopen`/`dlsym`) by `talus-model::nemochonk::ffi`.
@@ -139,16 +139,19 @@ disk:
   `Q8_0_PACKED`, `Q4_0`, `Q5_0`, and `Q6_0` weights against `Q8_1` activations
   with zero extra VRAM and bit-exact parity against the `sudot4` reference.
 - **Opt-in Hadamard-rotated W4A4 (`iu4` WMMA) dense trunk prefill
-  (`--prefill-i4` / `TALUS_NEMOCHONK_PF_I4=1`)**: Default off, independent of
-  `--trunk-quant` (override with `--no-prefill-i4`; takes precedence over
-  `--prefill-i8` when both are set). Applies a deterministic 256-point
-  Sylvester Walsh-Hadamard transform on the fly to dense trunk weights
-  (`256`-col groups) and `Q8_1` activations (`64`-col scale groups) into a
+  (`--prefill-i4`, `--prefill-i4-scope off|ffn|safe|ffn+gdp:<N>|gdp|all`,
+  `TALUS_NEMOCHONK_PF_I4`, `TALUS_NEMOCHONK_PF_I4_SCOPE`)**: Default off,
+  independent of `--trunk-quant` and `--prefill-i8` (override with
+  `--no-prefill-i4`). Applies a deterministic 256-point Sylvester
+  Walsh-Hadamard transform with `64`-element scale groups (`WG=64`, `AG=64`)
+  and best-of-4 MSE clip search (`{1.0, 0.9, 0.8, 0.7}`) on the fly into a
   reusable ~20 MiB scratch buffer and dispatches `k_w4_gemm` (`128x128` Wave32
-  `v_wmma_i32_16x16x16_iu4_w32`) for `T >= 64` (`n_out >= 128`,
-  `n_in % 256 == 0`) across all dense trunk projections (including the 32 GDP
-  mixers). Trades accuracy (quantizing weights and activations to symmetric
-  INT4) for higher prefill matrix-core throughput; decode/verify never use it.
+  `v_wmma_i32_16x16x16_iu4_w32`) via `tkn_linear_q8_i4` for `T >= 64`
+  (`n_out >= 128`, `n_in % 256 == 0`). Bare `--prefill-i4` defaults to `safe`
+  (`ffn+gdp:20`), running MLPs and late-half GDP mixers (`layer >= 20`) on
+  `iu4` while keeping early GDP mixers (`0..19`) and all 8 MQA attention mixers
+  on exact `iu8` (when `--prefill-i8` is set) or BF16 to protect exact
+  token/string copying. Decode/verify never use it.
 - **Wave32 BF16 WMMA grouped `MXFP4` routed MoE (`T >= 32`, default `--prefill 2048`)**:
   `256` rows/CTA (`32` rows/wave across 8 waves), pure-VALU bit-exact e2m1
   nibble decode (`0xC8643210u`, zero LDS LUT bank conflicts), split `lo`/`hi`
@@ -342,8 +345,9 @@ Configure `talus-server` with `nemochonk` args (`--serve`, `--model`,
 `build-nemochonk/libtalus_kernels_nemochonk.so` and `TALUS_NPU_DIR` to
 `tools/npu`. Add `--prefill-i8` (or `TALUS_NEMOCHONK_PF_I8=1`) for
 zero-extra-VRAM W8A8 (`iu8` WMMA) dense trunk prefill, `--prefill-i4` (or
-`TALUS_NEMOCHONK_PF_I4=1`) for opt-in Hadamard-rotated W4A4 (`iu4` WMMA) dense
-trunk prefill (trades accuracy for speed), and `--mxfp4-i8` (or
+`--prefill-i4-scope ffn|safe|ffn+gdp:<N>|gdp|all`, env `TALUS_NEMOCHONK_PF_I4`
+/ `TALUS_NEMOCHONK_PF_I4_SCOPE`) for opt-in selective Hadamard-rotated W4A4
+(`iu4` WMMA) dense trunk prefill, and `--mxfp4-i8` (or
 `TALUS_NEMOCHONK_MXFP4_I8=1`) for exact `iu8` WMMA grouped `MXFP4` routed MoE
 prefill; all three flags are independent of `--trunk-quant` and have
 `--no-prefill-i8` / `--no-prefill-i4` / `--no-mxfp4-i8` overrides.

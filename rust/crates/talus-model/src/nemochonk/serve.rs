@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use crate::grammar::{self, GrammarCtx};
 use crate::nemochonk::{
-    NemochonkEngine, NemochonkOptions, NemochonkVision, TrunkQuant, IMG_END_TOK, IMG_TOK,
-    MAX_BATCH_SLOTS, MAX_VERIFY_ROWS,
+    NemochonkEngine, NemochonkOptions, NemochonkVision, PrefillI4Scope, TrunkQuant, IMG_END_TOK,
+    IMG_TOK, MAX_BATCH_SLOTS, MAX_VERIFY_ROWS,
 };
 use crate::qwen4exp::spec::parse_logit_bias;
 use talus_mem::kv_pool::SessionPoolController;
@@ -59,7 +59,7 @@ struct NemochonkCli {
     mtp_window: usize,
     trunk_quant: TrunkQuant,
     prefill_i8: bool,
-    prefill_i4: bool,
+    prefill_i4_scope: PrefillI4Scope,
     mxfp4_i8: bool,
     npu_dir: Option<PathBuf>,
     no_warmup: bool,
@@ -94,9 +94,13 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut prefill_i8 = std::env::var("TALUS_NEMOCHONK_PF_I8")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
-    let mut prefill_i4 = std::env::var("TALUS_NEMOCHONK_PF_I4")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+    let mut prefill_i4_scope = if let Ok(v) = std::env::var("TALUS_NEMOCHONK_PF_I4_SCOPE") {
+        PrefillI4Scope::parse(&v).unwrap_or(PrefillI4Scope::Off)
+    } else if let Ok(v) = std::env::var("TALUS_NEMOCHONK_PF_I4") {
+        PrefillI4Scope::parse(&v).unwrap_or(PrefillI4Scope::Off)
+    } else {
+        PrefillI4Scope::Off
+    };
     let mut mxfp4_i8 = std::env::var("TALUS_NEMOCHONK_MXFP4_I8")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
@@ -257,10 +261,22 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                 prefill_i8 = false;
             }
             "--prefill-i4" => {
-                prefill_i4 = true;
+                if !prefill_i4_scope.is_enabled() {
+                    prefill_i4_scope = PrefillI4Scope::FfnAndLateGdp {
+                        start_layer: PrefillI4Scope::DEFAULT_LATE_START,
+                    };
+                }
+            }
+            "--prefill-i4-scope" => {
+                let v = next(&mut i, a)?;
+                prefill_i4_scope = PrefillI4Scope::parse(&v).ok_or_else(|| {
+                    format!(
+                        "talus-nemochonk: invalid {a} {v:?} (expected off|ffn|safe|ffn+gdp:<N>|gdp|all)"
+                    )
+                })?;
             }
             "--no-prefill-i4" => {
-                prefill_i4 = false;
+                prefill_i4_scope = PrefillI4Scope::Off;
             }
             "--mxfp4-i8" => {
                 mxfp4_i8 = true;
@@ -379,7 +395,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         mtp_window,
         trunk_quant,
         prefill_i8,
-        prefill_i4,
+        prefill_i4_scope,
         mxfp4_i8,
         npu_dir,
         no_warmup,
@@ -3670,7 +3686,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
         mtp_window: cfg.mtp_window,
         trunk_quant: cfg.trunk_quant,
         prefill_i8: cfg.prefill_i8,
-        prefill_i4: cfg.prefill_i4,
+        prefill_i4_scope: cfg.prefill_i4_scope,
         mxfp4_i8: cfg.mxfp4_i8,
         npu_dir: cfg.npu_dir.clone(),
         kernels_lib: None,
