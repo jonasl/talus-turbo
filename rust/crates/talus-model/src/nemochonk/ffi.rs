@@ -10,7 +10,7 @@ use std::ptr;
 pub use hip_sys::{hipError_t, hipStream_t, hipSuccess};
 use talus_core_api::{CoreError, Result};
 
-pub const TKN_ABI_VERSION: c_int = 14;
+pub const TKN_ABI_VERSION: c_int = 15;
 pub const TKN_MAX_GDP_LAYERS: usize = 64;
 pub const TKN_MAX_MQA_LAYERS: usize = 16;
 
@@ -300,6 +300,8 @@ pub struct Tkn {
         unsafe extern "C" fn(*const c_void, *const i32, *mut c_void, c_int, usize, S) -> c_int,
     pub requant_q8_0:
         unsafe extern "C" fn(*const c_void, *mut c_void, c_int, c_int, c_int, S) -> c_int,
+    pub set_prefill_i8: unsafe extern "C" fn(c_int),
+    pub get_prefill_i8: unsafe extern "C" fn() -> c_int,
     pub dequant_mxfp4_f32: unsafe extern "C" fn(*const c_void, *mut f32, c_int, c_int, S) -> c_int,
     pub dequant_mxfp4_f16:
         unsafe extern "C" fn(*const c_void, *mut c_void, c_int, c_int, S) -> c_int,
@@ -1018,6 +1020,8 @@ impl Tkn {
                 linear_bf16_x: load_sym(h, "tkn_linear_bf16_x")?,
                 gather_rows: load_sym(h, "tkn_gather_rows")?,
                 requant_q8_0: load_sym(h, "tkn_requant_q8_0")?,
+                set_prefill_i8: load_sym(h, "tkn_set_prefill_i8")?,
+                get_prefill_i8: load_sym(h, "tkn_get_prefill_i8")?,
                 dequant_mxfp4_f32: load_sym(h, "tkn_dequant_mxfp4_f32")?,
                 dequant_mxfp4_f16: load_sym(h, "tkn_dequant_mxfp4_f16")?,
                 mxfp4_ids_matvec: load_sym(h, "tkn_mxfp4_ids_matvec")?,

@@ -31,7 +31,7 @@ experts, an external 1-layer MoE Multi-Token Prediction (MTP) drafter, and a
 The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
 
 - **Shared kernel library**: Built standalone as
-  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v13, declared in
+  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v15, declared in
   `include/talus_nemochonk_kernels.h`) via
   `BUILD=build-nemochonk STRATA_GEOMETRY=nemochonk BUILD_Q4LITE=0 ./build.sh`
   and dynamically loaded (`dlopen`/`dlsym`) by `talus-model::nemochonk::ffi`.
@@ -129,6 +129,15 @@ disk:
   `cur_bf16` activation buffer (`tkn_dequant_q8_1_to_bf16` +
   `tkn_linear_bf16_x`) reused across sibling GDP (`wq`/`wk`/`wv`/`wg`), MQA
   (`wq`/`wk`/`wv`/`idx_k`), and MoE (`latent_down`/`up_shexp`) projections.
+- **Opt-in zero-extra-VRAM W8A8 (`iu8` WMMA) dense trunk prefill
+  (`--prefill-i8` / `TALUS_NEMOCHONK_PF_I8=1`)**: Independent of
+  `--trunk-quant` (override with `--no-prefill-i8`). Bypasses BF16 activation
+  dequantization and `hipBLASLt` for `T >= 64` (`n_out >= 128`,
+  `n_in % 64 == 0`), dispatching `k_i8_prefill_lds` (`128x128` Wave32
+  `v_wmma_i32_16x16x16_iu8_w32`, double-buffered 36 KiB LDS, VOPD-pairable
+  `0x4B400000` float-bias conversion) directly over native `Q8_0`,
+  `Q8_0_PACKED`, `Q4_0`, `Q5_0`, and `Q6_0` weights against `Q8_1` activations
+  with zero extra VRAM and bit-exact parity against the `sudot4` reference.
 - **Wave32 BF16 WMMA grouped `MXFP4` routed MoE (`T >= 32`, default `--prefill 2048`)**:
   `256` rows/CTA (`32` rows/wave across 8 waves), pure-VALU bit-exact e2m1
   nibble decode (`0xC8643210u`, zero LDS LUT bank conflicts), split `lo`/`hi`
@@ -311,4 +320,31 @@ Configure `talus-server` with `nemochonk` args (`--serve`, `--model`,
 `tool_call_recovery_tight: true`, and `"vision": {"native": true, "family":
 "nemochonk", "mmproj": "..."}`), setting `TALUS_KERNELS_LIB` to
 `build-nemochonk/libtalus_kernels_nemochonk.so` and `TALUS_NPU_DIR` to
-`tools/npu`.
+`tools/npu`. Add `--prefill-i8` (or `TALUS_NEMOCHONK_PF_I8=1`) to enable
+zero-extra-VRAM W8A8 (`iu8` WMMA) dense trunk prefill independently of
+`--trunk-quant`.
+
+## 5. Potential Future Work: Prefill Quantization (W8A8 vs. Selective W4A4)
+
+NemoChonk's linear prefill compute is dominated by the 32 GDP mixers and 28
+routed `MXFP4` MoE layers rather than dense FFNs (only 4 dense FFN layers exist
+in the 40-layer trunk, and `--npu` already overlaps the 28 shared experts):
+
+- **Dense trunk projections** (`32` GDP mixers, `8` MQA mixers, `4` dense FFNs,
+  `28` shared experts, `28` latent projections): Storage requantization via
+  `--trunk-quant` primarily improves decode/verify bandwidth and VRAM because
+  the default `hipBLASLt` prefill path dequantizes every trunk format to BF16.
+  Enabling `--prefill-i8` (`TALUS_NEMOCHONK_PF_I8=1`) moves these projections
+  onto `v_wmma_i32_16x16x16_iu8_w32` directly from existing weight blocks with
+  zero extra VRAM and no offline calibration.
+- **Selective W4A4 (`v_wmma_i32_16x16x16_iu4_w32`) prefill (deferred)**:
+  Running both weights and activations in Hadamard-rotated 4-bit integer format
+  (analogous to Qwen3.8-27B's `.w4i` / `tp_w4i.cu` prompt path) offers a higher
+  theoretical matrix-core rate on `gfx1151` as a prefill-only opt-in tier, at
+  the cost of measurable KL/accuracy degradation. Because NemoChonk has only 4
+  dense FFNs, achieving a large end-to-end prefill speedup with W4A4 requires
+  extending it into the 32 GDP mixers (or pairing it with SmoothQuant/GPTQ
+  calibration and per-layer KL sweeps to avoid quality regressions). Requantizing
+  routed `MXFP4` experts onto a uniform INT4 grid for `iu4` is lower priority
+  because `MXFP4` is already 4-bit on disk and partially LPDDR5X bandwidth-bound
+  at `--prefill 2048`.

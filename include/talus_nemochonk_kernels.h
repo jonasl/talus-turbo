@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 14
+#define TKN_ABI_VERSION 15
 
 #define TKN_MAX_GDP_LAYERS 64
 #define TKN_MAX_MQA_LAYERS 16
@@ -177,6 +177,11 @@ int tkn_dequant_q8_1_to_bf16(const void* x_q8, void* x_bf16, int T, int n_in, vo
  * Falls back to error if qtype/shape is unsupported on BF16 hipBLASLt path. */
 int tkn_linear_bf16_x(int qtype, const void* W, int n_out_total, const void* x_bf16, float* y,
                       int n_in, int n_out, int T, void* stream);
+
+/* Enable/disable zero-extra-VRAM W8A8 (iu8 WMMA) dense trunk prefill in tkn_linear_q8 (T >= 64).
+ * Defaults to TALUS_NEMOCHONK_PF_I8 env var (0 = off, 1 = on); runtime setter overrides it. */
+void tkn_set_prefill_i8(int enable);
+int tkn_get_prefill_i8(void);
 
 /* Gather n_rows arbitrary rows of row_bytes each from src -> dst on GPU (for compact MTP draft vocab head). */
 int tkn_gather_rows(const void* src, const int32_t* row_ids, void* dst,

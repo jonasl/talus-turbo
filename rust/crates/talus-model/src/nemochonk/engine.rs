@@ -74,6 +74,8 @@ pub struct NemochonkOptions {
     pub mtp_window: usize,
     /// Dynamic load-time GPU requantization for `Q8_0` trunk tensors (`--trunk-quant off|ffn|balanced|fast`).
     pub trunk_quant: TrunkQuant,
+    /// Opt-in zero-extra-VRAM W8A8 (`iu8` WMMA) dense trunk prefill (`--prefill-i8` or `TALUS_NEMOCHONK_PF_I8=1`).
+    pub prefill_i8: bool,
     /// Optional XDNA2 NPU artifact directory (`--npu [DIR]` or `TALUS_NPU_DIR`) for hybrid GPU+NPU prefill.
     pub npu_dir: Option<PathBuf>,
     pub kernels_lib: Option<PathBuf>,
@@ -95,6 +97,7 @@ impl Default for NemochonkOptions {
             spec_min_p: 0.45,
             mtp_window: 2048,
             trunk_quant: TrunkQuant::Off,
+            prefill_i8: false,
             npu_dir: None,
             kernels_lib: None,
         }
@@ -881,6 +884,14 @@ impl NemochonkEngine {
             opt.trunk_quant,
             Some((&tkn, stream)),
         )?;
+        unsafe {
+            (tkn.set_prefill_i8)(i32::from(opt.prefill_i8));
+        }
+        if opt.prefill_i8 {
+            eprintln!(
+                "talus-nemochonk: prefill_i8=1 (zero-extra-VRAM W8A8 iu8 WMMA dense prefill)"
+            );
+        }
         let hp = weights.hp.clone();
 
         let mtp = if let Some(ref mp) = opt.mtp_gguf {
@@ -3510,7 +3521,8 @@ impl NemochonkEngine {
         )?;
         // Prefill fast path (t >= 64): dequantize routed_in_q8 once into cur_bf16 so latent_down
         // (and up_shexp when shared_in_q8 == routed_in_q8) skip redundant Q8_1 -> BF16 conversion.
-        let routed_bf16 = if t >= 64 && !overlap_sh {
+        // Skipped when prefill_i8 is enabled so dense projections run directly on W8A8 iu8 WMMA.
+        let routed_bf16 = if t >= 64 && !overlap_sh && !self.opts.prefill_i8 {
             ck(
                 unsafe {
                     (self.tkn.dequant_q8_1_to_bf16)(
@@ -5677,7 +5689,8 @@ impl NemochonkEngine {
 
             // Prefill fast path (t >= 64): dequantize cur_q8 -> cur_bf16 once per layer so sibling
             // projections (wq/wk/wv/wg or mqa wq/wk/wv/idx_k) share one BF16 activation buffer!
-            let cur_bf16 = if t >= 64 {
+            // Skipped when prefill_i8 is enabled so dense projections run directly on W8A8 iu8 WMMA.
+            let cur_bf16 = if t >= 64 && !self.opts.prefill_i8 {
                 ck(
                     unsafe {
                         (self.tkn.dequant_q8_1_to_bf16)(

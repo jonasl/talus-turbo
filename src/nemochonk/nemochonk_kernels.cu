@@ -11,9 +11,11 @@
 #include <hip/hip_fp16.h>
 #include <hipblas/hipblas.h>
 
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "talus_nemochonk_kernels.h"
@@ -27,6 +29,22 @@ constexpr int Q8P_PERSIST_MAX_IN = 4096;
 
 inline int last() { return static_cast<int>(hipGetLastError()); }
 inline hipStream_t S(void* s) { return reinterpret_cast<hipStream_t>(s); }
+
+// Zero-extra-VRAM W8A8 (iu8 WMMA) dense trunk prefill toggle (-1 = read TALUS_NEMOCHONK_PF_I8 once).
+std::atomic<int> g_prefill_i8{-1};
+
+inline bool prefill_i8_enabled() {
+    int v = g_prefill_i8.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* env = std::getenv("TALUS_NEMOCHONK_PF_I8");
+        v = (env && env[0] != '\0' && std::atoi(env) != 0) ? 1 : 0;
+        int expected = -1;
+        if (!g_prefill_i8.compare_exchange_strong(expected, v, std::memory_order_relaxed)) {
+            v = expected;
+        }
+    }
+    return v != 0;
+}
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__)
@@ -1342,11 +1360,279 @@ __global__ void __launch_bounds__(128) k_q8_0_q8_1_wmma(
 #endif
 }
 
+// ---- Zero-extra-VRAM 128x128 Wave32 INT8 WMMA Prefill GEMM (Q8_0/Q8_0_PACKED/Q4_0/Q5_0/Q6_0 x Q8_1) ----
+// Adapted from Talus src/prefill/tp_i8gemm.cu (k_i8gemm_lds Variant 7):
+//   - 256 threads = 8 waves = 4 (rows) x 2 (tokens); each wave owns WM=2 x WT=4 = 8 16x16 tiles (128x128/CTA)
+//   - Double-buffered 36 KiB LDS (64 K-cols = 2 blocks of 32 per stage); global loads overlapped with WMMAs
+//   - Accumulates int32 dots onto 0x4B400000 (1.5 * 2^23) for exact VOPD-pairable FP32 conversion
+//   - Reads native GGUF/requantized weight blocks directly with ZERO extra VRAM!
+template <int QTYPE>
+__global__ void __launch_bounds__(256) k_i8_prefill_lds(
+    const void* __restrict__ W,
+    int n_out_total,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ y,
+    int n_in, int n_out, int T) {
+#if TKN_GFX11
+    constexpr int WM = 2, WT = 4;
+    struct I8Stage {
+        int8_t a[8][2][16][32];  // 8 KiB: [row_tile][kk][row][32 int8]
+        float  as[8][2][16];     // 1 KiB: [row_tile][kk][rows 0,2,..,14 then 1,3,..,15]
+        int8_t b[2][128][32];    // 8 KiB: [kk][token][32 int8]
+        float  bs[2][128];       // 1 KiB: [kk][token]
+    };
+    __shared__ __attribute__((aligned(16))) I8Stage st[2];  // 36 KiB total
+
+    const int nb = n_in >> 5;
+    const int ns = nb >> 1;  // n_in % 64 == 0
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int wn = w & 3;
+    const int wt = w >> 2;
+    const int mb0 = blockIdx.y * 8;
+    const int tb0 = blockIdx.x * 128;
+
+    const int a_mt = tid >> 5;             // 0..7
+    const int a_r = (tid & 31) >> 1;       // 0..15
+    const int a_kb = tid & 1;              // 0..1
+    const int a_so = (a_r & 1) * 8 + (a_r >> 1);
+    const int gr = (mb0 + a_mt) * 16 + a_r;
+
+    const int b_t = tid >> 1;              // 0..127
+    const int b_kb = tid & 1;              // 0..1
+    const int gt = min(tb0 + b_t, T - 1);
+
+    v4i ra[2], rb[2];
+    float ras, rbs;
+
+    auto gload = [&](int s) {
+        const int kb = 2 * s + a_kb;
+        if (gr < n_out) {
+            if constexpr (QTYPE == TKN_QTYPE_Q8_0) {
+                // 2 consecutive block_q8_0 = 68 bytes = 17 aligned uint32 (nb is even -> 4B aligned).
+                const uint32_t* p32 = reinterpret_cast<const uint32_t*>(
+                    static_cast<const block_q8_0*>(W) + static_cast<size_t>(gr) * nb + 2 * s);
+                if (a_kb == 0) {
+                    const uint32_t u0 = p32[0];
+                    const uint32_t u1 = p32[1];
+                    const uint32_t u2 = p32[2];
+                    const uint32_t u3 = p32[3];
+                    const uint32_t u4 = p32[4];
+                    const uint32_t u5 = p32[5];
+                    const uint32_t u6 = p32[6];
+                    const uint32_t u7 = p32[7];
+                    const uint32_t u8 = p32[8];
+                    ras = __half2float(__ushort_as_half(static_cast<uint16_t>(u0 & 0xFFFFu)));
+                    ra[0] = (v4i){
+                        static_cast<int>((u0 >> 16) | (u1 << 16)),
+                        static_cast<int>((u1 >> 16) | (u2 << 16)),
+                        static_cast<int>((u2 >> 16) | (u3 << 16)),
+                        static_cast<int>((u3 >> 16) | (u4 << 16)),
+                    };
+                    ra[1] = (v4i){
+                        static_cast<int>((u4 >> 16) | (u5 << 16)),
+                        static_cast<int>((u5 >> 16) | (u6 << 16)),
+                        static_cast<int>((u6 >> 16) | (u7 << 16)),
+                        static_cast<int>((u7 >> 16) | (u8 << 16)),
+                    };
+                } else {
+                    const uint32_t u8 = p32[8];
+                    ras = __half2float(__ushort_as_half(static_cast<uint16_t>(u8 >> 16)));
+                    ra[0] = (v4i){
+                        static_cast<int>(p32[9]),  static_cast<int>(p32[10]),
+                        static_cast<int>(p32[11]), static_cast<int>(p32[12]),
+                    };
+                    ra[1] = (v4i){
+                        static_cast<int>(p32[13]), static_cast<int>(p32[14]),
+                        static_cast<int>(p32[15]), static_cast<int>(p32[16]),
+                    };
+                }
+            } else if constexpr (QTYPE == TKN_QTYPE_Q8_0_PACKED) {
+                const auto* qs = static_cast<const int8_t*>(W);
+                const auto* dpl = reinterpret_cast<const __half*>(
+                    qs + static_cast<size_t>(n_out_total) * n_in);
+                const size_t bidx = static_cast<size_t>(gr) * nb + kb;
+                ras = __half2float(dpl[bidx]);
+                const v4i* p = reinterpret_cast<const v4i*>(qs + bidx * 32);
+                ra[0] = p[0];
+                ra[1] = p[1];
+            } else if constexpr (QTYPE == TKN_QTYPE_Q4_0) {
+                const block_q4_0* wb = static_cast<const block_q4_0*>(W) + static_cast<size_t>(gr) * nb + kb;
+                ras = __half2float(wb->d);
+                const auto* q16 = reinterpret_cast<const uint16_t*>(wb->qs);
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t v = static_cast<uint32_t>(q16[2 * g])
+                                     | (static_cast<uint32_t>(q16[2 * g + 1]) << 16);
+                    // Carry-free bytewise (nibble - 8) into signed int8: (x + 0x78) ^ 0x80.
+                    ra[0][g] = static_cast<int>(((v & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                    ra[1][g] = static_cast<int>((((v >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                }
+            } else if constexpr (QTYPE == TKN_QTYPE_Q5_0) {
+                const block_q5_0* wb = static_cast<const block_q5_0*>(W) + static_cast<size_t>(gr) * nb + kb;
+                ras = __half2float(wb->d);
+                const uint32_t qh = static_cast<uint32_t>(wb->qh[0])
+                                  | (static_cast<uint32_t>(wb->qh[1]) << 8)
+                                  | (static_cast<uint32_t>(wb->qh[2]) << 16)
+                                  | (static_cast<uint32_t>(wb->qh[3]) << 24);
+                const auto* q16 = reinterpret_cast<const uint16_t*>(wb->qs);
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t v = static_cast<uint32_t>(q16[2 * g])
+                                     | (static_cast<uint32_t>(q16[2 * g + 1]) << 16);
+                    const uint32_t h_lo = ((qh >> (4 * g + 0)) & 1u) << 4
+                                        | (((qh >> (4 * g + 1)) & 1u) << 12)
+                                        | (((qh >> (4 * g + 2)) & 1u) << 20)
+                                        | (((qh >> (4 * g + 3)) & 1u) << 28);
+                    const uint32_t h_hi = ((qh >> (16 + 4 * g + 0)) & 1u) << 4
+                                        | (((qh >> (16 + 4 * g + 1)) & 1u) << 12)
+                                        | (((qh >> (16 + 4 * g + 2)) & 1u) << 20)
+                                        | (((qh >> (16 + 4 * g + 3)) & 1u) << 28);
+                    ra[0][g] = static_cast<int>((((v & 0x0F0F0F0Fu) | h_lo) + 0x70707070u) ^ 0x80808080u);
+                    ra[1][g] = static_cast<int>(((((v >> 4) & 0x0F0F0F0Fu) | h_hi) + 0x70707070u) ^ 0x80808080u);
+                }
+            } else if constexpr (QTYPE == TKN_QTYPE_Q6_0) {
+                const block_q6_0* wb = static_cast<const block_q6_0*>(W) + static_cast<size_t>(gr) * nb + kb;
+                ras = __half2float(wb->d);
+                const auto* q16 = reinterpret_cast<const uint16_t*>(wb->ql);
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t v = static_cast<uint32_t>(q16[2 * g])
+                                     | (static_cast<uint32_t>(q16[2 * g + 1]) << 16);
+                    const uint32_t h0 = wb->qh[g];
+                    const uint32_t h1 = wb->qh[4 + g];
+                    const uint32_t h_lo = ((h0 & 0x03u) << 4)
+                                        | (((h0 >> 2) & 0x03u) << 12)
+                                        | (((h0 >> 4) & 0x03u) << 20)
+                                        | (((h0 >> 6) & 0x03u) << 28);
+                    const uint32_t h_hi = ((h1 & 0x03u) << 4)
+                                        | (((h1 >> 2) & 0x03u) << 12)
+                                        | (((h1 >> 4) & 0x03u) << 20)
+                                        | (((h1 >> 6) & 0x03u) << 28);
+                    ra[0][g] = static_cast<int>((((v & 0x0F0F0F0Fu) | h_lo) + 0x60606060u) ^ 0x80808080u);
+                    ra[1][g] = static_cast<int>(((((v >> 4) & 0x0F0F0F0Fu) | h_hi) + 0x60606060u) ^ 0x80808080u);
+                }
+            }
+        } else {
+            ras = 0.0f;
+            ra[0] = (v4i){0, 0, 0, 0};
+            ra[1] = (v4i){0, 0, 0, 0};
+        }
+
+        const int kbb = 2 * s + b_kb;
+        const block_q8_1* xb = X + static_cast<size_t>(gt) * nb + kbb;
+        rbs = __low2float(xb->ds);
+        const int* xqs = reinterpret_cast<const int*>(xb->qs);
+        rb[0] = (v4i){xqs[0], xqs[1], xqs[2], xqs[3]};
+        rb[1] = (v4i){xqs[4], xqs[5], xqs[6], xqs[7]};
+    };
+
+    auto lstore = [&](I8Stage& S) {
+        *reinterpret_cast<v4i*>(&S.a[a_mt][a_kb][a_r][0])  = ra[0];
+        *reinterpret_cast<v4i*>(&S.a[a_mt][a_kb][a_r][16]) = ra[1];
+        S.as[a_mt][a_kb][a_so] = ras;
+        *reinterpret_cast<v4i*>(&S.b[b_kb][b_t][0])  = rb[0];
+        *reinterpret_cast<v4i*>(&S.b[b_kb][b_t][16]) = rb[1];
+        S.bs[b_kb][b_t] = rbs;
+    };
+
+    float sum[WM][WT][8];
+#pragma unroll
+    for (int a = 0; a < WM; ++a)
+#pragma unroll
+        for (int b = 0; b < WT; ++b)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sum[a][b][i] = 0.0f;
+
+    gload(0);
+    lstore(st[0]);
+    __syncthreads();
+
+#pragma unroll 1
+    for (int s = 0; s < ns; ++s) {
+        const bool next = (s + 1) < ns;
+        if (next) gload(s + 1);
+        const I8Stage& S = st[s & 1];
+#pragma unroll 1
+        for (int kk = 0; kk < 2; ++kk) {
+            v4i B[WT][2];
+            float dx[WT];
+#pragma unroll
+            for (int b = 0; b < WT; ++b) {
+                const int t = wt * 64 + b * 16 + l16;
+                B[b][0] = *reinterpret_cast<const v4i*>(&S.b[kk][t][0]);
+                B[b][1] = *reinterpret_cast<const v4i*>(&S.b[kk][t][16]);
+                dx[b] = S.bs[kk][t];
+            }
+#pragma unroll
+            for (int a = 0; a < WM; ++a) {
+                const int mt = wn * WM + a;
+                const v4i A0 = *reinterpret_cast<const v4i*>(&S.a[mt][kk][l16][0]);
+                const v4i A1 = *reinterpret_cast<const v4i*>(&S.a[mt][kk][l16][16]);
+                const float4 s0 = *reinterpret_cast<const float4*>(&S.as[mt][kk][hi * 8]);
+                const float4 s1 = *reinterpret_cast<const float4*>(&S.as[mt][kk][hi * 8 + 4]);
+                const float dw[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+
+                constexpr int kB = 0x4B400000;
+                constexpr float kM = 12582912.0f;
+                v8i c[WT];
+#pragma unroll
+                for (int b = 0; b < WT; ++b) {
+                    c[b] = (v8i){kB, kB, kB, kB, kB, kB, kB, kB};
+                    c[b] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A0, true, B[b][0], c[b], false);
+                    c[b] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A1, true, B[b][1], c[b], false);
+                }
+                float f[WT][8];
+#pragma unroll
+                for (int b = 0; b < WT; ++b)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        f[b][i] = (__int_as_float(c[b][i]) - kM) * dw[i];
+#pragma unroll
+                for (int b = 0; b < WT; ++b)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        sum[a][b][i] = __builtin_fmaf(f[b][i], dx[b], sum[a][b][i]);
+            }
+        }
+        if (next) lstore(st[(s + 1) & 1]);
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int b = 0; b < WT; ++b) {
+        const int t = tb0 + wt * 64 + b * 16 + l16;
+        if (t >= T) continue;
+        float* yrow = y + static_cast<size_t>(t) * n_out;
+#pragma unroll
+        for (int a = 0; a < WM; ++a) {
+            const int rbase = (mb0 + wn * WM + a) * 16;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = rbase + 2 * i + hi;
+                if (row < n_out) yrow[row] = sum[a][b][i];
+            }
+        }
+    }
+#else
+    (void)W; (void)n_out_total; (void)X; (void)y; (void)n_in; (void)n_out; (void)T;
+#endif
+}
+
 static int launch_q8p(const void* W, int n_out_total, const block_q8_1* xq, float* y,
                       int n_in, int n_out, int T, hipStream_t stream) {
     const auto* qs = static_cast<const int8_t*>(W);
     const auto* dpl = reinterpret_cast<const __half*>(qs + static_cast<size_t>(n_out_total) * n_in);
 #if defined(__HIP_PLATFORM_AMD__)
+    if (prefill_i8_enabled() && T >= 64 && n_out >= 128 && (n_in % 64) == 0) {
+        const dim3 grid((T + 127) / 128, (n_out + 127) / 128, 1);
+        k_i8_prefill_lds<TKN_QTYPE_Q8_0_PACKED><<<grid, 256, 0, stream>>>(
+            W, n_out_total, xq, y, n_in, n_out, T);
+        return last();
+    }
     if (T >= 8 && n_out >= 64) {
         const dim3 grid((n_out + 63) / 64, (T + 15) / 16, 1);
         k_q8p_wmma<<<grid, 128, 0, stream>>>(qs, dpl, xq, y, n_in, n_out, T);
@@ -2074,6 +2360,14 @@ int tkn_kernels_graph_prepare(int max_rows) {
 
 int tkn_abi_version(void) { return TKN_ABI_VERSION; }
 
+void tkn_set_prefill_i8(int enable) {
+    g_prefill_i8.store(enable ? 1 : 0, std::memory_order_relaxed);
+}
+
+int tkn_get_prefill_i8(void) {
+    return prefill_i8_enabled() ? 1 : 0;
+}
+
 int tkn_blas_create(void** out_handle) {
     if (!out_handle) return static_cast<int>(hipErrorInvalidValue);
     hipblasHandle_t h = nullptr;
@@ -2285,6 +2579,13 @@ int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, f
     }
     if (qtype == TKN_QTYPE_Q8_0) {
 #if defined(__HIP_PLATFORM_AMD__)
+        // Opt-in zero-extra-VRAM W8A8 (iu8 WMMA) dense prefill (T >= 64, n_in % 64 == 0).
+        if (prefill_i8_enabled() && T >= 64 && n_out >= 128 && (n_in % 64) == 0) {
+            const dim3 grid((T + 127) / 128, (n_out + 127) / 128, 1);
+            k_i8_prefill_lds<TKN_QTYPE_Q8_0><<<grid, 256, 0, S(stream)>>>(
+                W, n_out_total, xq, y, n_in, n_out, T);
+            return last();
+        }
         // Prefill fast path (T >= 64): dequant Q8_0 + Q8_1 -> BF16 and run 41-TFLOPS hipBLASLt BF16->BF16 (FP32 acc)!
         if (T >= 64 && n_out >= 128 && n_out <= 32768) {
             const size_t w_elems = static_cast<size_t>(n_out) * n_in;
@@ -2324,6 +2625,20 @@ int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, f
     }
     if (qtype == TKN_QTYPE_Q4_0 || qtype == TKN_QTYPE_Q5_0 || qtype == TKN_QTYPE_Q6_0) {
 #if defined(__HIP_PLATFORM_AMD__)
+        if (prefill_i8_enabled() && T >= 64 && n_out >= 128 && (n_in % 64) == 0) {
+            const dim3 grid((T + 127) / 128, (n_out + 127) / 128, 1);
+            if (qtype == TKN_QTYPE_Q4_0) {
+                k_i8_prefill_lds<TKN_QTYPE_Q4_0><<<grid, 256, 0, S(stream)>>>(
+                    W, n_out_total, xq, y, n_in, n_out, T);
+            } else if (qtype == TKN_QTYPE_Q5_0) {
+                k_i8_prefill_lds<TKN_QTYPE_Q5_0><<<grid, 256, 0, S(stream)>>>(
+                    W, n_out_total, xq, y, n_in, n_out, T);
+            } else {
+                k_i8_prefill_lds<TKN_QTYPE_Q6_0><<<grid, 256, 0, S(stream)>>>(
+                    W, n_out_total, xq, y, n_in, n_out, T);
+            }
+            return last();
+        }
         if (T >= 64 && n_out >= 128 && n_out <= 32768) {
             const size_t w_elems = static_cast<size_t>(n_out) * n_in;
             const size_t x_elems = static_cast<size_t>(T) * n_in;

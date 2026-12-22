@@ -58,6 +58,7 @@ struct NemochonkCli {
     spec_min_p: f32,
     mtp_window: usize,
     trunk_quant: TrunkQuant,
+    prefill_i8: bool,
     npu_dir: Option<PathBuf>,
     no_warmup: bool,
     batch_mtp: bool,
@@ -88,6 +89,9 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut spec_min_p: f32 = 0.45;
     let mut mtp_window: usize = 2048;
     let mut trunk_quant = TrunkQuant::Off;
+    let mut prefill_i8 = std::env::var("TALUS_NEMOCHONK_PF_I8")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
     let mut npu_dir: Option<PathBuf> = None;
     let mut no_warmup = false;
     let mut batch_mtp = false;
@@ -238,6 +242,12 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                     format!("talus-nemochonk: invalid {a} {v:?} (expected off|ffn|balanced|fast)")
                 })?;
             }
+            "--prefill-i8" => {
+                prefill_i8 = true;
+            }
+            "--no-prefill-i8" => {
+                prefill_i8 = false;
+            }
             "--npu" => {
                 npu_dir = Some(discover_npu_dir());
             }
@@ -348,6 +358,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         spec_min_p,
         mtp_window,
         trunk_quant,
+        prefill_i8,
         npu_dir,
         no_warmup,
         batch_mtp,
@@ -3636,6 +3647,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
         spec_min_p: cfg.spec_min_p,
         mtp_window: cfg.mtp_window,
         trunk_quant: cfg.trunk_quant,
+        prefill_i8: cfg.prefill_i8,
         npu_dir: cfg.npu_dir.clone(),
         kernels_lib: None,
     };
