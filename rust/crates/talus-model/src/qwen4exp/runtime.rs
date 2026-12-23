@@ -4342,12 +4342,7 @@ impl StandaloneRuntime {
             .as_ref()
             .map(|c| c.slots)
             .unwrap_or(0);
-        let cache_mib = self
-            .objects
-            .expert_cache
-            .as_ref()
-            .map(|c| (c.slots.max(0) as u64).saturating_mul(c.blob.max(0) as u64) >> 20)
-            .unwrap_or(0);
+        let cache_mib = self.expert_cache_device_bytes() >> 20;
         let vram_free_mib = super::weights::sys::available_memory_bytes()
             .map(|(a, _)| a >> 20)
             .unwrap_or(0);
@@ -4376,6 +4371,12 @@ impl StandaloneRuntime {
                             super::vision::ImageEncoder::n_embd(&enc),
                             enc.device_bytes() >> 20,
                         );
+                        // The tower's residency is a load-time fact: record it on the row
+                        // cache so `VROW` goes on the wire from boot (and stays live on
+                        // every row event), the way the C++ loop's did - without it the
+                        // server's Vision row has no face, counters or tower clause.
+                        self.vision_cache
+                            .set_residency(enc.device_bytes(), enc.floor_claim());
                         self.vision_encoder = Some(enc);
                     }
                     Err(e) => {
@@ -4391,46 +4392,16 @@ impl StandaloneRuntime {
         } else {
             String::new()
         };
-        let (pool_cells, _, _, _, pool_kv_mib) = self.objects.kv_pool.pool_stats(n_batch.max(1));
+        let (pool_cells, _, _, _, _) = self.objects.kv_pool.pool_stats(n_batch.max(1));
         let pool_kv = if self.objects.kv_pool.active() {
             let pool_mib = self.objects.kv_pool.virtual_bytes() >> 20;
             format!(" kv_pool_tokens={pool_cells} kv_pool_mib={pool_mib}")
         } else {
             String::new()
         };
-        let cache_bytes = self
-            .objects
-            .expert_cache
-            .as_ref()
-            .map(|c| (c.slots.max(0) as u64).saturating_mul(c.blob.max(0) as u64))
-            .unwrap_or(0);
-        let mtp_bytes = self.mtp_arena_bytes();
-        let (df_dev, _df_host) = super::dflash::dflash_footprint_bytes();
-        let weights_bytes = self
-            .objects
-            .weights
-            .native_dense
-            .as_ref()
-            .map(|d| d.bytes as u64)
-            .unwrap_or(0)
-            + self
-                .objects
-                .weights
-                .native_head
-                .as_ref()
-                .map(|h| h.bytes as u64)
-                .unwrap_or(0)
-            + self
-                .objects
-                .weights
-                .native_embed
-                .as_ref()
-                .map(|e| e.bytes as u64)
-                .unwrap_or(0);
-        let mem_line = format!(
-            "MEM weights={weights_bytes} expert_cache={cache_bytes} mtp={mtp_bytes} dflash={df_dev} kv={}",
-            pool_kv_mib << 20
-        );
+        // The full bucket line (weights incl. the pack arena, expert tier, MTP, DFlash,
+        // per-lane sessions, live process figures): see [`Self::mem_report_line`].
+        let mem_line = self.mem_report_line();
         let vis_kv = if self.vision_encoder.is_some() {
             " vision=1 vision_native=1"
         } else if self.plan.opts.vision {
@@ -4439,7 +4410,11 @@ impl StandaloneRuntime {
             ""
         };
         let info_line = format!(
-            "INFO logit_bias=1 context={max_ctx} kv={kv_name} expert_slots={cache_slots} expert_cache_mib={cache_mib} spec={max_t} mtp_max={mtp_max} lookup={lookup_on} vram_free_mib={vram_free_mib} cache_evict=1{batch_kv}{pool_kv}{vis_kv} engine=standalone-rust\n{mem_line}"
+            "INFO logit_bias=1 context={max_ctx} kv={kv_name} expert_slots={cache_slots} expert_cache_mib={cache_mib} spec={max_t} mtp_max={mtp_max} lookup={lookup_on} vram_free_mib={vram_free_mib} cache_evict=1 verify_mib={}{}{}{} engine=standalone-rust\n{mem_line}",
+            self.verifier_arena_bytes() >> 20,
+            batch_kv,
+            pool_kv,
+            vis_kv,
         );
         let ready_body = format!("{max_ctx} stop");
         let startup = ServeStartup {
@@ -5524,6 +5499,68 @@ impl StandaloneRuntime {
         self.objects.total_owned_vram_bytes()
     }
 
+    /// The VRAM expert tier's device bytes: the arena's high-water mark, or the
+    /// uniform `slots * blob` sizing when no offset table was built.
+    fn expert_cache_device_bytes(&self) -> u64 {
+        self.objects
+            .expert_cache
+            .as_ref()
+            .map(|c| {
+                c.off
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| (c.slots.max(0) as u64).saturating_mul(c.blob.max(0) as u64))
+            })
+            .unwrap_or(0)
+    }
+
+    /// The engine's `MEM` line for the server's footprint buckets: the full category
+    /// breakdown of the host memory this process holds.  The device-side buckets are
+    /// load-time facts (the weight arena plus the native GGUF shards, the expert tier,
+    /// the MTP and verifier arenas, the DFlash ledgers, the batch lanes' session
+    /// machinery); KV rides the live `POOL` lines.  `fp_mib`, `file_bytes`, `gtt_mib`
+    /// and `anon_mib` are the live process figures the server re-reads on every report,
+    /// so the footprint headline tracks growth under load instead of freezing at the
+    /// startup snapshot - the same wire shape `nemochonk` and `gemma4` emit.
+    pub fn mem_report_line(&self) -> String {
+        let w = &self.objects.weights;
+        // The pack arena is the dense weight body itself; the native GGUF shards are
+        // extra buffers loaded beside it (the tensors they serve are skipped from the
+        // arena, so the two never double-count).
+        let weights_bytes = w.arena.byte_len() as u64
+            + w.native_dense.as_ref().map_or(0, |d| d.bytes as u64)
+            + w.native_head.as_ref().map_or(0, |h| h.bytes as u64)
+            + w.native_embed.as_ref().map_or(0, |e| e.bytes as u64);
+        let (df_dev, df_host) = super::dflash::dflash_footprint_bytes();
+        let (_, _, _, _, pool_kv_mib) = self
+            .objects
+            .kv_pool
+            .pool_stats(self.objects.batch_sessions.len().max(1));
+        // The batch lanes' per-session decode machinery (GDN/QSA state, PLE history):
+        // scales with --batch, priced on its own line like the C++ engine's
+        // `slot_session_mib`.  The KV pool's physical chunks are not in here - they
+        // ride `POOL`.
+        let slot_session: u64 = self
+            .objects
+            .batch_sessions
+            .iter()
+            .map(|s| s.used_bytes)
+            .sum();
+        let mf = talus_mem::probe::probe_mem_figures();
+        mem_line_text(&MemLineFigures {
+            weights: weights_bytes,
+            expert_cache: self.expert_cache_device_bytes(),
+            mtp: self.mtp_arena_bytes(),
+            dflash: df_dev.saturating_add(df_host),
+            kv: pool_kv_mib << 20,
+            slots: slot_session,
+            fp_mib: mf.fp_mib,
+            file_bytes: mf.file_kib * 1024,
+            gtt_mib: mf.gtt_kib >> 10,
+            anon_mib: mf.anon_kib >> 10,
+        })
+    }
+
     /// Human-readable summary of the Rust-owned runtime allocations.
     pub fn summary(&self) -> String {
         let sess_mib = self.objects.total_session_bytes() >> 20;
@@ -5556,6 +5593,42 @@ impl StandaloneRuntime {
             self.objects.batch_sessions.len(),
         )
     }
+}
+
+/// The measured figures behind [`StandaloneRuntime::mem_report_line`], split out so the
+/// wire format is testable without a GPU.  Bytes throughout except the `*_mib` figures,
+/// which carry the MiB units the server's status endpoint reads them in.
+struct MemLineFigures {
+    weights: u64,
+    expert_cache: u64,
+    mtp: u64,
+    dflash: u64,
+    kv: u64,
+    slots: u64,
+    fp_mib: u64,
+    file_bytes: u64,
+    gtt_mib: u64,
+    anon_mib: u64,
+}
+
+/// Formats the engine's `MEM` footprint line from [`MemLineFigures`]. The key set and
+/// units are the contract with `talus-server`'s status endpoint (`footprint_json`):
+/// bucket keys it prices by name, `fp_mib`/`gtt_mib`/`anon_mib` in MiB, `file_bytes`
+/// and the rest in bytes.
+fn mem_line_text(f: &MemLineFigures) -> String {
+    format!(
+        "MEM weights={} expert_cache={} mtp={} dflash={} kv={} slots={} fp_mib={} file_bytes={} gtt_mib={} anon_mib={}",
+        f.weights,
+        f.expert_cache,
+        f.mtp,
+        f.dflash,
+        f.kv,
+        f.slots,
+        f.fp_mib,
+        f.file_bytes,
+        f.gtt_mib,
+        f.anon_mib,
+    )
 }
 
 /// Compute `(gdn_idx, qsa_idx)` ordinal maps for a [`super::skeleton::Qwen4ExpModelConfig`].
@@ -6436,6 +6509,15 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
 
     fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64) {
         self.rt.objects.kv_pool.pool_stats(self.n_slots())
+    }
+
+    /// The full bucket line at the loop's cadence - not just the token count - so the
+    /// live process figures (`fp_mib`, `file_bytes`, `gtt_mib`, `anon_mib`) keep track
+    /// of the engine under load and the footprint headline never freezes at boot.  The
+    /// server merges partial `MEM` lines, so re-sending the static buckets is cheap and
+    /// keeps one report authoritative.
+    fn emit_mem(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        writeln!(out, "{}", self.rt.mem_report_line())
     }
 
     fn total_tokens(&self) -> usize {
@@ -8293,6 +8375,48 @@ mod tests {
         assert_eq!(qsa.len(), cfg.n_layers as usize);
         assert_eq!(gdn.iter().filter(|&&i| i >= 0).count(), 30);
         assert_eq!(qsa.iter().filter(|&&i| i >= 0).count(), 10);
+    }
+
+    #[test]
+    fn mem_line_carries_every_bucket_the_server_prices() {
+        // The key set and units are the contract with talus-server's footprint_json:
+        // every bucket it names from the MEM line must ride here, `*_mib` in MiB and
+        // the rest in bytes.  A key drifting away silently sinks that category into
+        // `other` - exactly the accounting loss the C++ -> Rust port introduced.
+        let line = mem_line_text(&MemLineFigures {
+            weights: 16 << 30,
+            expert_cache: 2 << 30,
+            mtp: 3 << 20,
+            dflash: 5 << 20,
+            kv: 7 << 20,
+            slots: 11 << 20,
+            fp_mib: 40_000,
+            file_bytes: 13 << 20,
+            gtt_mib: 17 << 10,
+            anon_mib: 19 << 10,
+        });
+        let mut keys = line
+            .strip_prefix("MEM ")
+            .expect("a MEM line")
+            .split_whitespace()
+            .map(|kv| kv.split_once('=').expect("k=v"))
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                ("anon_mib", "19456"),
+                ("dflash", "5242880"),
+                ("expert_cache", "2147483648"),
+                ("file_bytes", "13631488"),
+                ("fp_mib", "40000"),
+                ("gtt_mib", "17408"),
+                ("kv", "7340032"),
+                ("mtp", "3145728"),
+                ("slots", "11534336"),
+                ("weights", "17179869184"),
+            ]
+        );
     }
 
     #[test]
