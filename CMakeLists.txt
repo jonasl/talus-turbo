@@ -248,9 +248,16 @@ target_compile_options(strata_warnings INTERFACE
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wall>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wextra>
+  # Silence the hipError_t / [[nodiscard]] warning torrent from ROCm's hip_runtime_api.h (-Wunused-result for a bare
+  # call like cudaEventDestroy((cudaEvent_t)ev), -Wunused-value for `if (...) cudaDeviceSynchronize();`): the tree
+  # ignores these return values by design, so they are noise here. Both flags only exist on clang/gcc.
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wno-unused-result>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wno-unused-value>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/W4>
   $<$<COMPILE_LANGUAGE:HIP>:-Wall>
-  $<$<COMPILE_LANGUAGE:HIP>:-Wextra>)
+  $<$<COMPILE_LANGUAGE:HIP>:-Wextra>
+  $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-result>
+  $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-value>)
 if(STRATA_WERROR)
   target_compile_options(strata_warnings INTERFACE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/WX>
