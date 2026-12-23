@@ -622,6 +622,98 @@ pub fn draw_dist_sparse(idx: &[i32], p: &[f64], tot: f64, rng: &mut Mt19937_64) 
 /// (`target_logits` of shape `(n_draft + 1) * n_vocab`), using optional draft proposal
 /// probabilities `q_draft` (`q_draft(step, token_id)` if stochastic drafter, or `None` /
 /// `<= 0.0` for deterministic point-mass drafter `q(draft) = 1`).
+/// Outcome of a single speculative verification row under [`decide_sparse_row`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecRowDecision {
+    /// Draft token was accepted; caller should advance to the next draft row.
+    Accept,
+    /// Draft token was rejected; caller must emit the returned residual token and end the round.
+    Reject(i32),
+}
+
+/// Exact single-row speculative rejection sampling over a sparse target distribution `(idx, p)`.
+///
+/// Works identically for GPU top-K sparse distributions and full host `make_dist_sparse` rows:
+/// - `q_at == None` (point-mass / greedy draft `q(draft) = 1`): accept with `p(draft)`, else draw
+///   from `norm(p \ {draft})`.
+/// - `q_at == Some(qf)` (stochastic draft drawn from proposal `q`): accept with
+///   `min(1, p(draft) / q(draft))`, else draw from `norm(max(0, p - q))` across every token in
+///   `idx` (falling back to unmodified `p` in the measure-zero `p <= q` case).
+///
+/// `p` may be mutated in place on rejection.
+pub fn decide_sparse_row(
+    idx: &[i32],
+    p: &mut [f64],
+    draft_tok: i32,
+    q_at: Option<&dyn Fn(i32) -> f64>,
+    rng: &mut Mt19937_64,
+) -> SpecRowDecision {
+    debug_assert_eq!(idx.len(), p.len());
+    if idx.is_empty() {
+        return SpecRowDecision::Reject(0);
+    }
+    if idx.len() == 1 {
+        return if idx[0] == draft_tok {
+            SpecRowDecision::Accept
+        } else {
+            SpecRowDecision::Reject(idx[0])
+        };
+    }
+
+    let mut p_d = 0.0f64;
+    let mut pos_d: Option<usize> = None;
+    for (k, &id) in idx.iter().enumerate() {
+        if id == draft_tok {
+            p_d = p[k];
+            pos_d = Some(k);
+            break;
+        }
+    }
+
+    if let Some(qf) = q_at {
+        let q_d = qf(draft_tok);
+        if q_d > 0.0 && (p_d >= q_d || rng.uniform_01() * q_d < p_d) {
+            return SpecRowDecision::Accept;
+        }
+        // Compute exact residual max(0, p(x) - q(x)) across the entire sparse support of p.
+        let mut tot = 0.0f64;
+        for (k, &id) in idx.iter().enumerate() {
+            tot += (p[k] - qf(id)).max(0.0);
+        }
+        if tot > 0.0 {
+            for (k, &id) in idx.iter().enumerate() {
+                p[k] = (p[k] - qf(id)).max(0.0);
+            }
+            return SpecRowDecision::Reject(draw_dist_sparse(idx, p, tot, rng));
+        }
+        // Measure-zero fallback when p(x) <= q(x) everywhere on idx: draw from original p.
+        let p_tot: f64 = p.iter().sum();
+        let sampled = if p_tot > 0.0 {
+            draw_dist_sparse(idx, p, p_tot, rng)
+        } else {
+            idx[0]
+        };
+        return SpecRowDecision::Reject(sampled);
+    }
+
+    // Deterministic / point-mass draft (q(draft) = 1, q(other) = 0):
+    // Accept with probability p(draft); on reject, sample from p \ {draft}.
+    if p_d > 0.0 && rng.uniform_01() < p_d {
+        return SpecRowDecision::Accept;
+    }
+    if let Some(k) = pos_d {
+        p[k] = 0.0;
+    }
+    let tot: f64 = p.iter().sum();
+    let sampled = if tot > 0.0 {
+        draw_dist_sparse(idx, p, tot, rng)
+    } else {
+        idx[0]
+    };
+    SpecRowDecision::Reject(sampled)
+}
+
+/// Speculative verification over `n_draft` draft tokens using target logits.
 ///
 /// Appends accepted tokens to `recent`, sets `*accepted_out` to the number of accepted
 /// draft tokens (`0..=n_draft`), and returns the resampled or bonus token ID (also appended
@@ -655,68 +747,17 @@ pub fn decide_sampled(
 
         make_dist_sparse(row, n_vocab, cfg, recent, &mut idx, &mut p);
 
-        if idx.len() == 1 {
-            if idx[0] == draft_tok {
+        let q_row = q_draft.map(|f| move |tok: i32| f(i, tok));
+        let q_ref: Option<&dyn Fn(i32) -> f64> = q_row.as_ref().map(|f| f as &dyn Fn(i32) -> f64);
+        match decide_sparse_row(&idx, &mut p, draft_tok, q_ref, rng) {
+            SpecRowDecision::Accept => {
                 *accepted_out += 1;
                 recent.push(draft_tok);
-                continue;
             }
-            let sampled = idx[0];
-            recent.push(sampled);
-            return sampled;
-        }
-
-        let mut p_d = 0.0f64;
-        let mut pos_d: Option<usize> = None;
-        for (k, &id) in idx.iter().enumerate() {
-            if id == draft_tok {
-                p_d = p[k];
-                pos_d = Some(k);
-                break;
+            SpecRowDecision::Reject(sampled) => {
+                recent.push(sampled);
+                return sampled;
             }
-        }
-
-        let q_d = q_draft.map_or(0.0, |f| f(i, draft_tok));
-
-        if q_d > 0.0 {
-            // Stochastic draft with proposal probability q_d: accept with min(1, p_d / q_d).
-            if p_d >= q_d || rng.uniform_01() < (p_d / q_d) {
-                *accepted_out += 1;
-                recent.push(draft_tok);
-                continue;
-            }
-            // Residual distribution max(0, p - q), where for top-16 chain sampling only the
-            // drafted token's marginal q_d is known at rejection time.
-            if let Some(k) = pos_d {
-                p[k] = (p_d - q_d).max(0.0);
-            }
-            let tot: f64 = p.iter().sum();
-            let sampled = if tot > 0.0 {
-                draw_dist_sparse(&idx, &p, tot, rng)
-            } else {
-                idx[0]
-            };
-            recent.push(sampled);
-            return sampled;
-        } else {
-            // Deterministic / point-mass draft (q(draft) = 1, q(other) = 0):
-            // Accept with probability p(draft); on reject, sample from p \ {draft}.
-            if p_d > 0.0 && rng.uniform_01() < p_d {
-                *accepted_out += 1;
-                recent.push(draft_tok);
-                continue;
-            }
-            if let Some(k) = pos_d {
-                p[k] = 0.0;
-            }
-            let tot = (1.0 - p_d).max(0.0);
-            let sampled = if tot > 0.0 {
-                draw_dist_sparse(&idx, &p, tot, rng)
-            } else {
-                idx[0]
-            };
-            recent.push(sampled);
-            return sampled;
         }
     }
 
@@ -953,4 +994,116 @@ pub fn sample_selftest() -> bool {
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decide_sampled_with_full_q_matches_target_distribution() {
+        // Target distribution p over 6 tokens, mismatched proposal distribution q over a subset
+        // plus one out-of-support token (id 5), verifying exact invariance P(output = v) == p(v).
+        let target_logits = [2.4f32, 2.0, 1.5, 0.9, 0.2, -50.0];
+        let q_probs = [0.18f64, 0.34, 0.26, 0.07, 0.05, 0.10];
+        let cfg = SampCfg {
+            temp: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.01,
+            ..SampCfg::default()
+        };
+
+        let mut idx = Vec::new();
+        let mut target_p_sparse = Vec::new();
+        make_dist_sparse(&target_logits, 6, &cfg, &[], &mut idx, &mut target_p_sparse);
+        let mut target_p = [0.0f64; 6];
+        for (&id, &pr) in idx.iter().zip(target_p_sparse.iter()) {
+            target_p[id as usize] = pr;
+        }
+
+        let mut two_rows = [0.0f32; 12];
+        two_rows[..6].copy_from_slice(&target_logits);
+        two_rows[6..].copy_from_slice(&target_logits);
+
+        let q_cdf: Vec<f64> = q_probs
+            .iter()
+            .scan(0.0, |acc, &x| {
+                *acc += x;
+                Some(*acc)
+            })
+            .collect();
+
+        let n_trials = 200_000usize;
+        let mut counts = [0usize; 6];
+        let mut accepted_total = 0usize;
+        let mut rng = Mt19937_64::new(0x5EED_CAFE);
+        let q_fn = |_step: usize, tok: i32| -> f64 {
+            if (0..6).contains(&tok) {
+                q_probs[tok as usize]
+            } else {
+                0.0
+            }
+        };
+
+        for _ in 0..n_trials {
+            let u = rng.uniform_01();
+            let draft_tok = q_cdf.iter().position(|&c| u < c).unwrap_or(5) as i32;
+            let mut recent = Vec::new();
+            let mut acc = 0usize;
+            let _ = decide_sampled(
+                &two_rows,
+                6,
+                &[draft_tok],
+                1,
+                &cfg,
+                &mut recent,
+                &mut rng,
+                &mut acc,
+                Some(&q_fn),
+            );
+            accepted_total += acc;
+            counts[recent[0] as usize] += 1;
+        }
+
+        // Theoretical acceptance rate = sum_v min(p(v), q(v)).
+        let expected_acc: f64 = (0..6).map(|v| target_p[v].min(q_probs[v])).sum();
+        let empirical_acc = accepted_total as f64 / n_trials as f64;
+        assert!(
+            (empirical_acc - expected_acc).abs() < 0.005,
+            "acceptance mismatch: empirical={empirical_acc:.4} expected={expected_acc:.4}"
+        );
+
+        // Pearson chi-squared across in-support bins (df = 4, crit(1e-6) = 33.38).
+        let mut chi2 = 0.0f64;
+        for v in 0..6 {
+            let emp = counts[v] as f64;
+            let exp = target_p[v] * n_trials as f64;
+            if exp == 0.0 {
+                assert_eq!(counts[v], 0, "out-of-support token {v} emitted");
+            } else {
+                chi2 += (emp - exp).powi(2) / exp;
+            }
+        }
+        assert!(
+            chi2 < 33.38,
+            "chi2={chi2:.2} too high (counts={counts:?}, target_p={target_p:?})"
+        );
+    }
+
+    #[test]
+    fn decide_sparse_row_p_le_q_fallback_stays_valid() {
+        let idx = [10i32, 20];
+        let p = [0.6f64, 0.4];
+        // Proposal q dominates p everywhere (impossible for normalized q, but tests numerical edge).
+        let qf = |tok: i32| if tok == 10 { 0.7 } else { 0.5 };
+        let mut rng = Mt19937_64::new(99);
+        for _ in 0..32 {
+            let mut p_copy = p;
+            match decide_sparse_row(&idx, &mut p_copy, 10, Some(&qf), &mut rng) {
+                SpecRowDecision::Accept => {}
+                SpecRowDecision::Reject(tok) => assert!(tok == 10 || tok == 20),
+            }
+        }
+    }
 }

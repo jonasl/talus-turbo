@@ -113,8 +113,179 @@ impl DFlashMeta {
     }
 }
 
+/// Optional compact vocabulary shortlist for fast `q2_head` drafting.
+///
+/// Scores `[0..prefix_rows)` plus optional trailing special tokens
+/// `[n_vocab - tail_rows .. n_vocab)` in `gemv_q2_head_sub` / `top32_batched_sub`
+/// with zero extra VRAM (reads directly from the existing `q2_head` weight table).
+/// Per-slot automatic fallback (`DFlashEngine::observe_tokens`) transparently switches
+/// any slot that encounters an out-of-shortlist token back to the full vocabulary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DFlashShortlist {
+    /// Leading vocabulary rows `[0..prefix_rows)` (multiple of 16; `0` disables shortlist).
+    pub prefix_rows: i32,
+    /// Optional trailing special-token rows `[n_vocab - tail_rows .. n_vocab)` (multiple of 16).
+    pub tail_rows: i32,
+}
+
+impl DFlashShortlist {
+    /// Parse `TALUS_DFLASH_SHORTLIST` (integer `prefix_rows`, `0` disables) over defaults.
+    pub fn from_env(default_prefix: i32, default_tail: i32, n_vocab: i32) -> Self {
+        let prefix = match std::env::var("TALUS_DFLASH_SHORTLIST") {
+            Ok(v) => v.trim().parse::<i32>().unwrap_or(default_prefix),
+            Err(_) => default_prefix,
+        };
+        Self {
+            prefix_rows: prefix,
+            tail_rows: default_tail,
+        }
+        .sanitized(n_vocab)
+    }
+
+    /// Align bounds to 16-row `q2_head` blocks and disable if ineffective for `n_vocab`.
+    pub fn sanitized(self, n_vocab: i32) -> Self {
+        if self.prefix_rows <= 0 || n_vocab <= 0 {
+            return Self::default();
+        }
+        let prefix = (self.prefix_rows & !15).min(n_vocab);
+        let mut tail = if self.tail_rows > 0 {
+            (self.tail_rows + 15) & !15
+        } else {
+            0
+        };
+        if tail > 0 && (n_vocab & 15) != 0 {
+            // Tail block delta must be a multiple of 16 rows for `k_gemv_q2_head_wmma`.
+            tail = 0;
+        }
+        if prefix <= 0 || prefix + tail >= n_vocab {
+            return Self::default();
+        }
+        Self {
+            prefix_rows: prefix,
+            tail_rows: tail,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(self, n_vocab: i32) -> bool {
+        let s = self.sanitized(n_vocab);
+        s.prefix_rows > 0 && s.prefix_rows + s.tail_rows < n_vocab
+    }
+
+    /// Returns `(nv_eff, prefix_arg, tail_delta)` for `gemv_q2_head_sub` / `top*_batched_sub`.
+    #[inline]
+    pub fn kernel_params(self, n_vocab: i32) -> (i32, i32, i32) {
+        let s = self.sanitized(n_vocab);
+        if s.prefix_rows <= 0 {
+            return (n_vocab, 0, 0);
+        }
+        let nv_eff = s.prefix_rows + s.tail_rows;
+        if s.tail_rows > 0 {
+            (nv_eff, s.prefix_rows, n_vocab - nv_eff)
+        } else {
+            (nv_eff, 0, 0)
+        }
+    }
+
+    /// True if token `tok` is covered by the shortlist `[0..prefix_rows) U [n_vocab - tail_rows..n_vocab)`.
+    #[inline]
+    pub fn contains(self, tok: i32, n_vocab: i32) -> bool {
+        if tok < 0 || tok >= n_vocab {
+            return true;
+        }
+        if self.prefix_rows <= 0 {
+            return true;
+        }
+        tok < self.prefix_rows || (self.tail_rows > 0 && tok >= n_vocab - self.tail_rows)
+    }
+}
+
+/// Build a generic ASCII + special-token shortlist map (`Vec<i32>`) from any GGUF tokenizer.
+///
+/// Works across arbitrary vocabulary layouts (including Tekken/Mistral tokenizers like NemoChonk
+/// where English/code BPE tokens are interleaved with non-ASCII scripts across the entire vocab):
+/// includes all special/control/byte tokens (`token_type != 1` or single-byte tokens) plus
+/// pure-ASCII BPE pieces (printable ASCII + GPT-2/Tekken space/newline/tab markers `Ġ`/`Ċ`/`ĉ`/`č`
+/// and SentencePiece `▁`) in merge-rank order, capped to `max_tokens` (aligned to 64).
+///
+/// Honors `TALUS_DFLASH_SHORTLIST` (`0` disables; integer overrides `default_max`).
+pub fn build_ascii_shortlist_from_gguf(gguf_path: &Path, default_max: usize) -> Option<Vec<i32>> {
+    let max_tokens: usize = match std::env::var("TALUS_DFLASH_SHORTLIST") {
+        Ok(v) => v.trim().parse::<usize>().unwrap_or(default_max),
+        Err(_) => default_max,
+    };
+    if max_tokens < 64 {
+        return None;
+    }
+    let f = GgufFile::open(gguf_path).ok()?;
+    let Some(GgufValue::Array(toks)) = f.metadata().get("tokenizer.ggml.tokens") else {
+        return None;
+    };
+    let nv = toks.len();
+    if nv <= max_tokens {
+        return None;
+    }
+    let tok_types: Option<&[GgufValue]> = match f.metadata().get("tokenizer.ggml.token_type") {
+        Some(GgufValue::Array(a)) if a.len() == nv => Some(a.as_slice()),
+        _ => None,
+    };
+    let is_ascii_piece = |s: &str| -> bool {
+        if s.is_empty() {
+            return true;
+        }
+        s.chars().all(|ch| {
+            let o = ch as u32;
+            o < 128 || matches!(o, 0x0120 | 0x010A | 0x0109 | 0x010D | 0x2581)
+        })
+    };
+
+    // Pass 1: always include every special/control/byte token (`token_type != 1`), regardless of ID.
+    let mut selected = vec![false; nv];
+    let mut ids: Vec<i32> = Vec::with_capacity(max_tokens.min(nv));
+    if let Some(tt) = tok_types {
+        for (i, v) in tt.iter().enumerate() {
+            let t = match v {
+                GgufValue::I32(x) => *x,
+                GgufValue::U32(x) => *x as i32,
+                GgufValue::I64(x) => *x as i32,
+                GgufValue::U64(x) => *x as i32,
+                GgufValue::U8(x) => *x as i32,
+                _ => 1,
+            };
+            if t != 1 {
+                selected[i] = true;
+                ids.push(i as i32);
+            }
+        }
+    }
+    // Pass 2: fill remaining budget in vocabulary merge-rank order with single-byte and pure-ASCII pieces.
+    for (i, v) in toks.iter().enumerate() {
+        if ids.len() >= max_tokens {
+            break;
+        }
+        if selected[i] {
+            continue;
+        }
+        let keep = match v {
+            GgufValue::String(s) => is_ascii_piece(s) || (s.chars().count() == 1 && (i < 2048)),
+            _ => false,
+        };
+        if keep {
+            selected[i] = true;
+            ids.push(i as i32);
+        }
+    }
+    let aligned = ids.len() & !63;
+    if aligned < 64 || aligned >= nv {
+        return None;
+    }
+    ids.truncate(aligned);
+    ids.sort_unstable();
+    Some(ids)
+}
+
 /// Engine-agnostic description of the target model's device embedding table and LM head.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DFlashTargetHead {
     pub embed_ptr: *const c_void,
     /// GGML type ID of `embed_ptr` (`8` = Q8_0, `14` = Q6_K, `12` = Q4_K, `2` = Q4_0, `30` = BF16, `1` = F16, `0` = F32).
@@ -124,13 +295,103 @@ pub struct DFlashTargetHead {
     /// GGML type ID of `lm_head_ptr` (`8` = Q8_0, `14` = Q6_K, `12` = Q4_K, `2` = Q4_0).
     pub lm_head_qtype: i32,
     pub n_vocab: i32,
+    /// Optional contiguous prefix+tail shortlist bounds for `q2_head` (zero extra VRAM).
+    pub shortlist: DFlashShortlist,
+    /// Optional arbitrary token-ID shortlist map (aligned to 64, e.g. from [`build_ascii_shortlist_from_gguf`]).
+    /// When provided, takes precedence over `shortlist` and packs a compact mapped `q2_head_short`.
+    pub shortlist_map: Option<Vec<i32>>,
 }
 
 /// Draft output returned by `DFlashEngine::draft_solo`.
-#[derive(Debug, Clone)]
+///
+/// When drafted with `tau > 0.0`, `cand` and `q` hold the full top-`topk` candidate IDs and
+/// normalized proposal probabilities per draft step (`step * topk + c`), enabling exact
+/// speculative rejection sampling via [`Self::q_prob`] / [`talus_spec::decide_sparse_row`].
+#[derive(Debug, Clone, Default)]
 pub struct DFlashDraftOut {
     pub tokens: Vec<i32>,
     pub scores: Vec<f32>,
+    /// Row-major `[tokens.len(), topk]` candidate token IDs (empty when `tau == 0.0`).
+    pub cand: Vec<i32>,
+    /// Row-major `[tokens.len(), topk]` proposal probabilities `q_i(cand[i, c])` (empty when `tau == 0.0`).
+    pub q: Vec<f32>,
+    pub topk: usize,
+    pub stochastic: bool,
+}
+
+impl DFlashDraftOut {
+    /// Proposal probability `q_step(tok)` for exact speculative rejection sampling.
+    ///
+    /// Sums across duplicate candidate entries if present and returns `0.0` outside the
+    /// top-`topk` support (matching `qwen35::DFlash::q_host`).
+    #[inline]
+    pub fn q_prob(&self, step: usize, tok: i32) -> f64 {
+        if !self.stochastic || self.topk == 0 {
+            return 0.0;
+        }
+        let off = step * self.topk;
+        if off + self.topk > self.cand.len() || off + self.topk > self.q.len() {
+            return 0.0;
+        }
+        let mut sum = 0.0f64;
+        for c in 0..self.topk {
+            if self.cand[off + c] == tok {
+                sum += self.q[off + c] as f64;
+            }
+        }
+        sum
+    }
+
+    /// True if full proposal distributions `q_i` are populated (stochastic `tau > 0.0` draft).
+    #[inline]
+    pub fn has_q(&self) -> bool {
+        self.stochastic && self.topk > 0 && !self.q.is_empty()
+    }
+
+    /// Truncates the drafted chain and parallel candidate/`q` rows to at most `n` tokens.
+    pub fn truncate(&mut self, n: usize) {
+        self.tokens.truncate(n);
+        self.scores.truncate(n);
+        if self.topk > 0 && !self.cand.is_empty() {
+            self.cand.truncate(n * self.topk);
+            self.q.truncate(n * self.topk);
+        }
+    }
+
+    /// Reusable EV-optimal verify-width selector maximizing `E[tokens] / (t_base_ms + dt_ms * k)`.
+    ///
+    /// `score_exp` adjusts per-step acceptance calibration from `score[i] = max_j q_i(j)`:
+    /// use `1.0` for greedy (`tau == 0.0`) and `< 1.0` (e.g. `0.5`) for stochastic `q_i` drafts
+    /// where `sum_j min(p_j, q_j) >= max_j q_j`.
+    pub fn select_ev_optimal(&self, t_base_ms: f32, dt_ms: f32, score_exp: f32) -> usize {
+        if self.tokens.is_empty() {
+            return 0;
+        }
+        let map_p = |sc: f32| -> f32 {
+            let p = sc.clamp(0.0, 1.0);
+            if (score_exp - 1.0).abs() < 1e-4 {
+                p
+            } else {
+                p.powf(score_exp)
+            }
+        };
+        let mut best_k = 1usize;
+        let mut best_tps =
+            (1.0f32 + map_p(self.scores.first().copied().unwrap_or(0.0))) / (t_base_ms + dt_ms);
+        let mut cum_p = 1.0f32;
+        let mut exp_tok = 1.0f32;
+        for (i, &sc) in self.scores.iter().enumerate() {
+            cum_p *= map_p(sc);
+            exp_tok += cum_p;
+            let k = i + 1;
+            let tps = exp_tok / (t_base_ms + dt_ms * (k as f32));
+            if tps > best_tps {
+                best_tps = tps;
+                best_k = k;
+            }
+        }
+        best_k
+    }
 }
 
 fn meta_i64(f: &GgufFile, k: &str, def: i64) -> i64 {
@@ -186,6 +447,26 @@ fn meta_i64_array(f: &GgufFile, k: &str) -> Vec<i64> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Compute the proposal sampling temperature `tau` for DFlash2 given the target request's
+/// sampling temperature.
+///
+/// Honors `TALUS_DFLASH_TAU_SCALE` (default `1.0` for causal drafters, `0.0` greedy 1-hot for
+/// non-causal block-diffusion drafters where the target distribution is sharper than the
+/// drafter's `q_i`). Speculative rejection sampling via [`talus_spec::decide_sparse_row`] is
+/// mathematically exact for any `tau >= 0`.
+pub fn effective_draft_tau(target_temp: f32, causal: bool) -> f32 {
+    if target_temp <= 0.0 {
+        return 0.0;
+    }
+    let default_scale = if causal { 1.0f32 } else { 0.0f32 };
+    let scale = std::env::var("TALUS_DFLASH_TAU_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(default_scale)
+        .max(0.0);
+    target_temp * scale
 }
 
 /// Parse `--dflash` / `--dflash-gguf` and `--drafter auto|mtp|dflash` from CLI arguments
@@ -592,6 +873,16 @@ type FnQuantHeadQ2 = unsafe extern "C" fn(
     i32,
     *mut c_void,
 ) -> i32;
+type FnQuantHeadQ2Map = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_void,
+    i32,
+    *const i32,
+    *mut c_void,
+    i32,
+    i32,
+    *mut c_void,
+) -> i32;
 type FnGemvQ2HeadSub = unsafe extern "C" fn(
     *mut c_void,
     *const c_void,
@@ -680,6 +971,7 @@ struct DfCommonFfi {
     dequant_q6k_f16: FnDequantF16,
     gemm_f16: FnGemmF16,
     quant_head_q2: FnQuantHeadQ2,
+    quant_head_q2_map: FnQuantHeadQ2Map,
     gemv_q2_head_sub: FnGemvQ2HeadSub,
     top16_batched_sub: FnTopKBatchedSub,
     top32_batched_sub: FnTopKBatchedSub,
@@ -714,6 +1006,7 @@ impl DfCommonFfi {
             dequant_q6k_f16: load_sym(h, "tk_q36_dflash_dequant_q6k_f16")?,
             gemm_f16: load_sym(h, "tk_q36_dflash_gemm_f16")?,
             quant_head_q2: load_sym(h, "tk_q36_dflash_quant_head_q2")?,
+            quant_head_q2_map: load_sym(h, "tk_q36_dflash_quant_head_q2_map")?,
             gemv_q2_head_sub: load_sym(h, "tk_q36_dflash_gemv_q2_head_sub")?,
             top16_batched_sub: load_sym(h, "tk_q36_dflash_top16_batched_sub")?,
             top32_batched_sub: load_sym(h, "tk_q36_dflash_top32_batched_sub")?,
@@ -840,24 +1133,30 @@ struct DfSlot {
     k_ring: [*mut u16; DFLASH_LAYERS],
     v_ring: [*mut u16; DFLASH_LAYERS],
     pos: usize,
+    use_shortlist: bool,
+    seen_toks: usize,
+    miss_toks: usize,
     draft_graph_b8: hipGraphExec_t,
     draft_graph_b16: hipGraphExec_t,
+    draft_graph_b8_short: hipGraphExec_t,
+    draft_graph_b16_short: hipGraphExec_t,
     graph_stream: hipStream_t,
 }
 
 impl DfSlot {
     fn destroy_graphs(&mut self) {
-        if !self.draft_graph_b8.is_null() {
-            unsafe {
-                let _ = hipGraphExecDestroy(self.draft_graph_b8);
+        for g in [
+            &mut self.draft_graph_b8,
+            &mut self.draft_graph_b16,
+            &mut self.draft_graph_b8_short,
+            &mut self.draft_graph_b16_short,
+        ] {
+            if !g.is_null() {
+                unsafe {
+                    let _ = hipGraphExecDestroy(*g);
+                }
+                *g = ptr::null_mut();
             }
-            self.draft_graph_b8 = ptr::null_mut();
-        }
-        if !self.draft_graph_b16.is_null() {
-            unsafe {
-                let _ = hipGraphExecDestroy(self.draft_graph_b16);
-            }
-            self.draft_graph_b16 = ptr::null_mut();
         }
         self.graph_stream = ptr::null_mut();
     }
@@ -883,6 +1182,10 @@ pub struct DFlashEngine {
     trans_succ: *mut u8,
     layers: [DfLayer; DFLASH_LAYERS],
     q2_head: *mut u8,
+    q2_head_short: *mut u8,
+    shortlist_map_d: *mut i32,
+    shortlist_map_nv: i32,
+    shortlist_bits: Vec<u64>,
 
     // Tap buffers (fixed device addresses for HIP graph capture)
     pf_tap: [*mut f32; DFLASH_TAPS],
@@ -932,6 +1235,9 @@ pub struct DFlashEngine {
     ctr_d: *mut u32,
     draft_tok_h: *mut i32,
     draft_score_h: *mut f32,
+    cand_h: *mut i32,
+    draft_q_h: *mut f32,
+    shortlist: DFlashShortlist,
 
     slots: Vec<DfSlot>,
     weight_bytes: u64,
@@ -1342,6 +1648,54 @@ impl DFlashEngine {
             ptr::null_mut()
         };
 
+        // Build optional compacted mapped Q2 shortlist head (for tokenizers where frequent/ASCII
+        // tokens are interleaved across the vocabulary, e.g. Tekken/NemoChonk).
+        let mut q2_head_short: *mut u8 = ptr::null_mut();
+        let mut shortlist_map_d: *mut i32 = ptr::null_mut();
+        let mut shortlist_map_nv: i32 = 0;
+        let mut shortlist_bits: Vec<u64> = Vec::new();
+        if !q2_head.is_null() {
+            if let Some(ref map_ids) = target.shortlist_map {
+                let m_nv = (map_ids.len() & !63) as i32;
+                if m_nv >= 64 && m_nv < nv {
+                    let bytes = (m_nv as usize) * 4;
+                    let raw_bytes =
+                        unsafe { std::slice::from_raw_parts(map_ids.as_ptr().cast::<u8>(), bytes) };
+                    shortlist_map_d = w_allocs.upload_bytes(raw_bytes, stream)?.cast::<i32>();
+                    let nb16 = ((m_nv as usize) + 15) >> 4;
+                    let nblk = eu >> 8;
+                    let dst = w_allocs.alloc_dev(nb16 * nblk * (16 * 84))?;
+                    let rc = unsafe {
+                        (ffi.quant_head_q2_map)(
+                            ptr::null_mut(),
+                            target.lm_head_ptr,
+                            target.lm_head_qtype,
+                            shortlist_map_d as *const i32,
+                            dst.cast::<c_void>(),
+                            e,
+                            m_nv,
+                            st,
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(CoreError::KernelError {
+                            code: rc,
+                            message: format!("dflash: quant_head_q2_map failed ({rc})"),
+                        });
+                    }
+                    q2_head_short = dst;
+                    shortlist_map_nv = m_nv;
+                    shortlist_bits = vec![0u64; ((nv as usize) + 63) / 64];
+                    for &id in &map_ids[..m_nv as usize] {
+                        if id >= 0 && id < nv {
+                            let u = id as usize;
+                            shortlist_bits[u >> 6] |= 1u64 << (u & 63);
+                        }
+                    }
+                }
+            }
+        }
+
         // Compute KV ring capacity (power-of-two >= sliding_window + 64)
         let base_win = meta.sliding_window.max(2048) as usize;
         let ring_len = (base_win + 64).next_power_of_two() as i32;
@@ -1434,6 +1788,14 @@ impl DFlashEngine {
         let ctr_d = rt_allocs.alloc_dev(4)?.cast::<u32>();
         let draft_tok_h = rt_allocs.alloc_host(max_b * 4)?.cast::<i32>();
         let draft_score_h = rt_allocs.alloc_host(max_b * 4)?.cast::<f32>();
+        let cand_h = rt_allocs.alloc_host(max_b * topk * 4)?.cast::<i32>();
+        let draft_q_h = rt_allocs.alloc_host(max_b * topk * 4)?.cast::<f32>();
+        let shortlist = if !q2_head.is_null() && q2_head_short.is_null() {
+            target.shortlist.sanitized(nv)
+        } else {
+            DFlashShortlist::default()
+        };
+        let sl_active = !q2_head_short.is_null() || shortlist.is_active(nv);
 
         // Allocate per-slot FP16 KV rings
         let ring_bytes = (ring_len as usize) * (kv_w as usize) * 2;
@@ -1450,8 +1812,13 @@ impl DFlashEngine {
                 k_ring,
                 v_ring,
                 pos: 0,
+                use_shortlist: sl_active,
+                seen_toks: 0,
+                miss_toks: 0,
                 draft_graph_b8: ptr::null_mut(),
                 draft_graph_b16: ptr::null_mut(),
+                draft_graph_b8_short: ptr::null_mut(),
+                draft_graph_b16_short: ptr::null_mut(),
                 graph_stream: ptr::null_mut(),
             });
         }
@@ -1471,8 +1838,18 @@ impl DFlashEngine {
 
         let weight_bytes = w_allocs.total_dev_bytes();
         let kv_scratch_bytes = rt_allocs.total_dev_bytes() + pf_allocs.total_dev_bytes();
+        let sl_desc = if !q2_head_short.is_null() {
+            format!("shortlist=map({shortlist_map_nv}/{nv})")
+        } else if shortlist.is_active(nv) {
+            format!(
+                "shortlist={}+{}",
+                shortlist.prefix_rows, shortlist.tail_rows
+            )
+        } else {
+            format!("shortlist=off(nv={nv})")
+        };
         eprintln!(
-            "talus-dflash: loaded {} via {} ({}L d={} ff={} H={}:{} B={} conv_k={} topk={} causal={} no_rope={:?} taps={:?} ring={} slots={}, {:.1} MiB weights + {:.1} MiB kv/scratch)",
+            "talus-dflash: loaded {} via {} ({}L d={} ff={} H={}:{} B={} conv_k={} topk={} causal={} no_rope={:?} taps={:?} ring={} slots={} {}, {:.1} MiB weights + {:.1} MiB kv/scratch)",
             path.display(),
             lib_path.display(),
             meta.block_count,
@@ -1488,6 +1865,7 @@ impl DFlashEngine {
             meta.target_layers,
             ring_len,
             n_slots,
+            sl_desc,
             weight_bytes as f64 / (1024.0 * 1024.0),
             kv_scratch_bytes as f64 / (1024.0 * 1024.0),
         );
@@ -1509,6 +1887,10 @@ impl DFlashEngine {
             trans_succ,
             layers,
             q2_head,
+            q2_head_short,
+            shortlist_map_d,
+            shortlist_map_nv,
+            shortlist_bits,
             pf_tap,
             ver_tap,
             pf_x_f16,
@@ -1552,6 +1934,9 @@ impl DFlashEngine {
             ctr_d,
             draft_tok_h,
             draft_score_h,
+            cand_h,
+            draft_q_h,
+            shortlist,
             slots,
             weight_bytes,
             kv_scratch_bytes,
@@ -1635,10 +2020,63 @@ impl DFlashEngine {
         Ok(())
     }
 
+    #[inline]
+    fn shortlist_enabled(&self) -> bool {
+        !self.q2_head_short.is_null() || self.shortlist.is_active(self.target.n_vocab)
+    }
+
+    #[inline]
+    fn shortlist_contains(&self, tok: i32) -> bool {
+        let nv = self.target.n_vocab;
+        if tok < 0 || tok >= nv {
+            return true;
+        }
+        if !self.shortlist_bits.is_empty() {
+            let u = tok as usize;
+            return ((self.shortlist_bits[u >> 6] >> (u & 63)) & 1) != 0;
+        }
+        self.shortlist.contains(tok, nv)
+    }
+
     pub fn reset_slot(&mut self, slot: usize) {
+        let sl_active = self.shortlist_enabled();
         if let Some(s) = self.slots.get_mut(slot) {
             s.pos = 0;
+            s.use_shortlist = sl_active;
+            s.seen_toks = 0;
+            s.miss_toks = 0;
         }
+    }
+
+    /// Observe prompt or generated tokens on `slot` for automatic shortlist fallback:
+    /// if a slot's out-of-shortlist rate exceeds 5% (with at least 4 misses, e.g. CJK/Cyrillic/
+    /// Arabic/multilingual turns), switches `slot` cleanly to the full vocabulary `q2_head` graph
+    /// while ignoring isolated rare English/technical words.
+    pub fn observe_tokens(&mut self, slot: usize, toks: &[i32]) {
+        if !self.shortlist_enabled() || slot >= self.slots.len() || !self.slots[slot].use_shortlist
+        {
+            return;
+        }
+        let mut misses = 0usize;
+        for &t in toks {
+            if !self.shortlist_contains(t) {
+                misses += 1;
+            }
+        }
+        let s = &mut self.slots[slot];
+        s.seen_toks += toks.len();
+        s.miss_toks += misses;
+        if s.miss_toks >= 4 && s.miss_toks * 20 > s.seen_toks {
+            s.use_shortlist = false;
+        }
+    }
+
+    #[inline]
+    pub fn slot_uses_shortlist(&self, slot: usize) -> bool {
+        self.slots
+            .get(slot)
+            .map(|s| s.use_shortlist)
+            .unwrap_or(false)
     }
 
     pub fn slot_pos(&self, slot: usize) -> usize {
@@ -1666,6 +2104,9 @@ impl DFlashEngine {
         let ring_bytes = (self.ring_len as usize) * kv_w * 2;
         let src_k = self.slots[src].k_ring;
         let src_v = self.slots[src].v_ring;
+        let src_short = self.slots[src].use_shortlist;
+        let src_seen = self.slots[src].seen_toks;
+        let src_miss = self.slots[src].miss_toks;
         let dst_k = self.slots[dst].k_ring;
         let dst_v = self.slots[dst].v_ring;
         for l in 0..DFLASH_LAYERS {
@@ -1693,6 +2134,9 @@ impl DFlashEngine {
             }
         }
         self.slots[dst].pos = upto_pos;
+        self.slots[dst].use_shortlist = src_short;
+        self.slots[dst].seen_toks = src_seen;
+        self.slots[dst].miss_toks = src_miss;
         Ok(())
     }
 
@@ -2025,7 +2469,13 @@ impl DFlashEngine {
         Ok(())
     }
 
-    unsafe fn record_draft_solo(&self, slot: usize, b: i32, stream: hipStream_t) -> Result<()> {
+    unsafe fn record_draft_solo(
+        &self,
+        slot: usize,
+        b: i32,
+        use_short: bool,
+        stream: hipStream_t,
+    ) -> Result<()> {
         let st = stream.cast::<c_void>();
         let b1 = b - 1;
         let e = self.meta.d_model;
@@ -2296,18 +2746,33 @@ impl DFlashEngine {
             st,
         );
         // LM head logits on rows [1..b-1]
-        let nv = self.target.n_vocab;
-        if !self.q2_head.is_null() {
+        let full_nv = self.target.n_vocab;
+        let (q2_ptr, nv, map_ptr, prefix_rows, tail_delta) =
+            if use_short && !self.q2_head_short.is_null() {
+                (
+                    self.q2_head_short,
+                    self.shortlist_map_nv,
+                    self.shortlist_map_d as *const i32,
+                    0,
+                    0,
+                )
+            } else if use_short && !self.q2_head.is_null() && self.shortlist.is_active(full_nv) {
+                let (nv_eff, p_rows, t_delta) = self.shortlist.kernel_params(full_nv);
+                (self.q2_head, nv_eff, ptr::null(), p_rows, t_delta)
+            } else {
+                (self.q2_head, full_nv, ptr::null(), 0, 0)
+            };
+        if !q2_ptr.is_null() {
             let _ = (self.ffi.gemv_q2_head_sub)(
                 self.tk_ctx,
-                self.q2_head.cast::<c_void>(),
+                q2_ptr.cast::<c_void>(),
                 self.h_x_q8.cast::<c_void>(),
                 self.logits,
                 e,
                 nv,
                 b1,
-                0,
-                0,
+                prefix_rows,
+                tail_delta,
                 st,
             );
         } else {
@@ -2318,13 +2783,13 @@ impl DFlashEngine {
                 self.h_x_q8.cast::<c_void>(),
                 self.logits,
                 e,
-                nv,
+                full_nv,
                 b1,
                 st,
             );
         }
 
-        let exact_head = if !self.q2_head.is_null() && matches!(self.target.lm_head_qtype, 8 | 14) {
+        let exact_head = if !q2_ptr.is_null() && matches!(self.target.lm_head_qtype, 8 | 14) {
             self.target.lm_head_ptr
         } else {
             ptr::null()
@@ -2336,7 +2801,7 @@ impl DFlashEngine {
                 nv,
                 1,
                 b1,
-                ptr::null(),
+                map_ptr,
                 exact_head,
                 self.target.lm_head_qtype,
                 self.h_x_q8.cast::<c_void>(),
@@ -2345,8 +2810,8 @@ impl DFlashEngine {
                 self.unary_d,
                 self.tk_scratch_v,
                 self.tk_scratch_i,
-                0,
-                0,
+                prefix_rows,
+                tail_delta,
                 st,
             );
             let _ = (self.ffi.select_chain32_q)(
@@ -2373,7 +2838,7 @@ impl DFlashEngine {
                 nv,
                 1,
                 b1,
-                ptr::null(),
+                map_ptr,
                 exact_head,
                 self.target.lm_head_qtype,
                 self.h_x_q8.cast::<c_void>(),
@@ -2382,8 +2847,8 @@ impl DFlashEngine {
                 self.unary_d,
                 self.tk_scratch_v,
                 self.tk_scratch_i,
-                0,
-                0,
+                prefix_rows,
+                tail_delta,
                 st,
             );
             let _ = (self.ffi.select_chain16_q)(
@@ -2408,7 +2873,8 @@ impl DFlashEngine {
     }
 
     /// Draft up to `max_drafts` tokens for `slot` starting from `anchor` at KV position `pos`.
-    /// Uses a captured HIP graph per `(slot, block_size)` for minimal launch overhead.
+    /// Uses a captured HIP graph per `(slot, block_size, shortlist)` for minimal launch overhead.
+    #[allow(clippy::too_many_arguments)]
     pub fn draft_solo(
         &mut self,
         slot: usize,
@@ -2421,11 +2887,9 @@ impl DFlashEngine {
         stream: hipStream_t,
     ) -> Result<DFlashDraftOut> {
         if slot >= self.slots.len() || max_drafts == 0 {
-            return Ok(DFlashDraftOut {
-                tokens: Vec::new(),
-                scores: Vec::new(),
-            });
+            return Ok(DFlashDraftOut::default());
         }
+        self.observe_tokens(slot, &[anchor]);
         // Non-causal (bidirectional) block-diffusion drafters trained at B=16 must always run at B=16;
         // causal drafters can shrink to B=8 when max_drafts < 8.
         let b = if !self.meta.causal || (max_drafts >= 8 && self.meta.block_size >= 16) {
@@ -2436,6 +2900,8 @@ impl DFlashEngine {
         let b1 = (b - 1) as usize;
         let out_n = max_drafts.min(b1);
         let pos_i32 = pos as i32;
+        let topk = self.meta.selector_top_k as usize;
+        let stochastic = tau > 0.0;
 
         unsafe {
             let _ = hipMemcpyAsync(
@@ -2475,14 +2941,16 @@ impl DFlashEngine {
             );
 
             let use_b16 = b == 16;
+            let use_short = self.slots[slot].use_shortlist && !self.q2_head.is_null();
             if self.slots[slot].graph_stream != stream {
                 self.slots[slot].destroy_graphs();
                 self.slots[slot].graph_stream = stream;
             }
-            let existing = if use_b16 {
-                self.slots[slot].draft_graph_b16
-            } else {
-                self.slots[slot].draft_graph_b8
+            let existing = match (use_b16, use_short) {
+                (true, true) => self.slots[slot].draft_graph_b16_short,
+                (true, false) => self.slots[slot].draft_graph_b16,
+                (false, true) => self.slots[slot].draft_graph_b8_short,
+                (false, false) => self.slots[slot].draft_graph_b8,
             };
             if !existing.is_null() {
                 let rc = hipGraphLaunch(existing, stream);
@@ -2494,14 +2962,14 @@ impl DFlashEngine {
                 }
             } else {
                 // Warm up eagerly once, then capture into per-slot graph
-                self.record_draft_solo(slot, b, stream)?;
+                self.record_draft_solo(slot, b, use_short, stream)?;
                 let _ = hipStreamSynchronize(stream);
                 if hipStreamBeginCapture(
                     stream,
                     hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
                 ) == hipSuccess
                 {
-                    let rec = self.record_draft_solo(slot, b, stream);
+                    let rec = self.record_draft_solo(slot, b, use_short, stream);
                     let mut g: hipGraph_t = ptr::null_mut();
                     let ce = hipStreamEndCapture(stream, &mut g);
                     if rec.is_ok() && ce == hipSuccess && !g.is_null() {
@@ -2510,10 +2978,11 @@ impl DFlashEngine {
                             hipGraphInstantiate(&mut exec, g, ptr::null_mut(), ptr::null_mut(), 0);
                         let _ = hipGraphDestroy(g);
                         if ie == hipSuccess && !exec.is_null() {
-                            if use_b16 {
-                                self.slots[slot].draft_graph_b16 = exec;
-                            } else {
-                                self.slots[slot].draft_graph_b8 = exec;
+                            match (use_b16, use_short) {
+                                (true, true) => self.slots[slot].draft_graph_b16_short = exec,
+                                (true, false) => self.slots[slot].draft_graph_b16 = exec,
+                                (false, true) => self.slots[slot].draft_graph_b8_short = exec,
+                                (false, false) => self.slots[slot].draft_graph_b8 = exec,
                             }
                         }
                     } else if !g.is_null() {
@@ -2525,17 +2994,34 @@ impl DFlashEngine {
             let _ = hipMemcpyAsync(
                 self.draft_tok_h.cast::<c_void>(),
                 self.draft_tok_d.cast::<c_void>(),
-                b1 * 4,
+                out_n * 4,
                 hipMemcpyDeviceToHost,
                 stream,
             );
             let _ = hipMemcpyAsync(
                 self.draft_score_h.cast::<c_void>(),
                 self.draft_score_d.cast::<c_void>(),
-                b1 * 4,
+                out_n * 4,
                 hipMemcpyDeviceToHost,
                 stream,
             );
+            if stochastic {
+                // `cand_d` rows 1..=out_n correspond to draft steps 0..out_n (`draft_q_d` rows 0..out_n).
+                let _ = hipMemcpyAsync(
+                    self.cand_h.cast::<c_void>(),
+                    self.cand_d.add(topk).cast::<c_void>(),
+                    out_n * topk * 4,
+                    hipMemcpyDeviceToHost,
+                    stream,
+                );
+                let _ = hipMemcpyAsync(
+                    self.draft_q_h.cast::<c_void>(),
+                    self.draft_q_d.cast::<c_void>(),
+                    out_n * topk * 4,
+                    hipMemcpyDeviceToHost,
+                    stream,
+                );
+            }
             let rc = hipStreamSynchronize(stream);
             if rc != hipSuccess {
                 return Err(CoreError::KernelError {
@@ -2550,6 +3036,39 @@ impl DFlashEngine {
                 tokens.push(*self.draft_tok_h.add(i));
                 scores.push(*self.draft_score_h.add(i));
             }
+            let (cand, q) = if stochastic {
+                let n = out_n * topk;
+                let mut cv = Vec::with_capacity(n);
+                let mut qv = Vec::with_capacity(n);
+                for i in 0..n {
+                    cv.push(*self.cand_h.add(i));
+                    qv.push(*self.draft_q_h.add(i));
+                }
+                // Recover temperature-invariant (tau=1.0) top-1 confidence for EV-optimal stopping:
+                // since q_j(tau) ∝ exp(sc_j / tau), q_j(tau)^tau ∝ exp(sc_j).
+                if (tau - 1.0).abs() > 1e-3 {
+                    for step in 0..out_n {
+                        let row = &qv[step * topk..(step + 1) * topk];
+                        let mut mx = 0.0f32;
+                        let mut sum = 0.0f32;
+                        for &p in row {
+                            if p > 0.0 {
+                                let w = p.powf(tau);
+                                if w > mx {
+                                    mx = w;
+                                }
+                                sum += w;
+                            }
+                        }
+                        if sum > 0.0 {
+                            scores[step] = mx / sum;
+                        }
+                    }
+                }
+                (cv, qv)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             if std::env::var("TALUS_DFLASH_DEBUG").as_deref() == Ok("1") {
                 let preview: Vec<String> = tokens
                     .iter()
@@ -2558,12 +3077,19 @@ impl DFlashEngine {
                     .map(|(t, s)| format!("{t}({s:.2})"))
                     .collect();
                 eprintln!(
-                    "talus-dflash-dbg: slot={slot} pos={pos} anchor={anchor} b={b} drafts=[{}]",
+                    "talus-dflash-dbg: slot={slot} pos={pos} anchor={anchor} b={b} short={use_short} tau={tau:.2} drafts=[{}]",
                     preview.join(" ")
                 );
             }
             let _ = hipMemsetAsync;
-            Ok(DFlashDraftOut { tokens, scores })
+            Ok(DFlashDraftOut {
+                tokens,
+                scores,
+                cand,
+                q,
+                topk,
+                stochastic,
+            })
         }
     }
 }
@@ -2639,5 +3165,58 @@ mod tests {
             assert_eq!(meta.no_rope_mask, 0);
             assert!(meta.causal);
         }
+    }
+
+    #[test]
+    fn dflash_shortlist_params_and_membership() {
+        // Prefix-only shortlist (NemoChonk: special tokens in [0..999], nv=262144)
+        let sl = DFlashShortlist {
+            prefix_rows: 65536,
+            tail_rows: 0,
+        };
+        assert!(sl.is_active(262144));
+        assert_eq!(sl.kernel_params(262144), (65536, 0, 0));
+        assert!(sl.contains(0, 262144));
+        assert!(sl.contains(999, 262144));
+        assert!(sl.contains(65535, 262144));
+        assert!(!sl.contains(65536, 262144));
+
+        // Prefix + tail shortlist (Qwen3.5: special tokens at tail, nv=248320)
+        let qsl = DFlashShortlist {
+            prefix_rows: 49152,
+            tail_rows: 276,
+        }
+        .sanitized(248320);
+        assert_eq!(qsl.prefix_rows, 49152);
+        assert_eq!(qsl.tail_rows, 288);
+        assert_eq!(qsl.kernel_params(248320), (49440, 49152, 248320 - 49440));
+        assert!(qsl.contains(49151, 248320));
+        assert!(!qsl.contains(49152, 248320));
+        assert!(!qsl.contains(248320 - 289, 248320));
+        assert!(qsl.contains(248320 - 288, 248320));
+        assert!(qsl.contains(248319, 248320));
+    }
+
+    #[test]
+    fn dflash_draft_out_q_prob_and_truncate() {
+        let mut out = DFlashDraftOut {
+            tokens: vec![10, 20, 30],
+            scores: vec![0.9, 0.8, 0.1],
+            cand: vec![10, 11, 10, 12, 20, 21, 22, 23, 30, 31, 32, 33],
+            q: vec![
+                0.5, 0.2, 0.1, 0.2, 0.7, 0.1, 0.1, 0.1, 0.25, 0.25, 0.25, 0.25,
+            ],
+            topk: 4,
+            stochastic: true,
+        };
+        assert!((out.q_prob(0, 10) - 0.6).abs() < 1e-6);
+        assert!((out.q_prob(0, 12) - 0.2).abs() < 1e-6);
+        assert_eq!(out.q_prob(0, 999), 0.0);
+        assert!((out.q_prob(1, 20) - 0.7).abs() < 1e-6);
+        out.truncate(2);
+        assert_eq!(out.tokens, vec![10, 20]);
+        assert_eq!(out.cand.len(), 8);
+        assert_eq!(out.q.len(), 8);
+        assert_eq!(out.q_prob(2, 30), 0.0);
     }
 }

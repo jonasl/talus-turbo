@@ -1158,6 +1158,7 @@ fn run_solo_gen(
                 }
 
                 let t_round = Instant::now();
+                let mut df_draft_out: Option<crate::dflash::DFlashDraftOut> = None;
                 let (drafts, mtp_pos0_ready, draft_origin) = if let Some((dr, orig)) =
                     propose_zero_cost_drafts(
                         copy.as_ref(),
@@ -1170,11 +1171,21 @@ fn run_solo_gen(
                     (dr, false, orig)
                 } else if eng.dflash_ready_for_slot(session) {
                     let df_cap = d_max_room.min(MAX_VERIFY_ROWS - 1);
-                    // decide_sampled_gpu uses exact 1-hot draft acceptance (accept prob = p_target(draft)),
-                    // so greedy argmax drafts (tau = 0.0) maximize acceptance for both greedy and sampled runs!
+                    let tau = if !greedy && samp.temp > 0.0 {
+                        crate::dflash::effective_draft_tau(samp.temp, eng.dflash_is_causal())
+                    } else {
+                        0.0
+                    };
+                    let df_seed = if tau > 0.0 { rng.next_u64() as u32 } else { 0 };
                     let ctr = produced as u32;
-                    match eng.dflash_draft_solo(session, seed, df_cap, 0.0, 0, ctr) {
-                        Ok(dr) => (dr, false, DraftOrigin::MtpOnly),
+                    match eng.dflash_draft_solo(session, seed, df_cap, tau, df_seed, ctr) {
+                        Ok(out) => {
+                            let toks = out.tokens.clone();
+                            if out.has_q() {
+                                df_draft_out = Some(out);
+                            }
+                            (toks, false, DraftOrigin::MtpOnly)
+                        }
                         Err(e) => {
                             if let Some(prev) = prev_spec_min_p {
                                 eng.set_spec_min_p(prev);
@@ -1241,7 +1252,14 @@ fn run_solo_gen(
                     hist.push(b_tok);
                     (acc, b_tok)
                 } else {
-                    match eng.decide_sampled_gpu(0, &drafts, &samp, &mut hist, &mut rng) {
+                    let q_closure = df_draft_out
+                        .as_ref()
+                        .map(|df| move |step: usize, tok: i32| df.q_prob(step, tok));
+                    let q_ref: Option<&dyn Fn(usize, i32) -> f64> =
+                        q_closure.as_ref().map(|f| f as &dyn Fn(usize, i32) -> f64);
+                    match eng
+                        .decide_sampled_gpu_with_q(0, &drafts, q_ref, &samp, &mut hist, &mut rng)
+                    {
                         Ok(pair) => pair,
                         Err(e) => {
                             if let Some(prev) = prev_spec_min_p {
@@ -2451,6 +2469,7 @@ fn serve_batched(
                                 }
                             }
                         }
+                        let mut solo_df_out: Option<crate::dflash::DFlashDraftOut> = None;
                         let (drafts_vec, mtp_pos0_ready) = if lookup_all_ok
                             && lookup_drafts.len() == b
                         {
@@ -2458,13 +2477,39 @@ fn serve_batched(
                         } else if use_solo_dflash {
                             draft_origins.clear();
                             let s0 = actives[0];
-                            // decide_sampled_gpu uses exact 1-hot draft acceptance (accept prob = p_target(draft)),
-                            // so greedy argmax drafts (tau = 0.0) maximize acceptance for both greedy and sampled runs!
-                            let ctr = slots[s0].as_ref().unwrap().emitted as u32;
-                            match eng.dflash_draft_solo(s0, seeds[0], slot_lims[0], 0.0, 0, ctr) {
-                                Ok(dr) => {
+                            let (tau, df_seed, ctr) = {
+                                let rt = slots[s0].as_mut().unwrap();
+                                let sampled = rt.needs_logits && !rt.samp.is_greedy();
+                                let tau = if sampled && rt.samp.temp > 0.0 {
+                                    crate::dflash::effective_draft_tau(
+                                        rt.samp.temp,
+                                        eng.dflash_is_causal(),
+                                    )
+                                } else {
+                                    0.0
+                                };
+                                let df_seed = if tau > 0.0 {
+                                    rt.rng.next_u64() as u32
+                                } else {
+                                    0
+                                };
+                                (tau, df_seed, rt.emitted as u32)
+                            };
+                            match eng.dflash_draft_solo(
+                                s0,
+                                seeds[0],
+                                slot_lims[0],
+                                tau,
+                                df_seed,
+                                ctr,
+                            ) {
+                                Ok(out) => {
+                                    let toks = out.tokens.clone();
+                                    if out.has_q() {
+                                        solo_df_out = Some(out);
+                                    }
                                     draft_origins.push(DraftOrigin::MtpOnly);
-                                    (vec![dr], false)
+                                    (vec![toks], false)
                                 }
                                 Err(e) => {
                                     eprintln!("talus-nemochonk: dflash_draft_solo failed: {e}");
@@ -2598,9 +2643,19 @@ fn serve_batched(
                                         Err(e) => outcomes.push(Err(e.to_string())),
                                     }
                                 } else {
-                                    match eng.decide_sampled_gpu(
+                                    let q_closure = if bi == 0 {
+                                        solo_df_out.as_ref().map(|df| {
+                                            move |step: usize, tok: i32| df.q_prob(step, tok)
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let q_ref: Option<&dyn Fn(usize, i32) -> f64> =
+                                        q_closure.as_ref().map(|f| f as &dyn Fn(usize, i32) -> f64);
+                                    match eng.decide_sampled_gpu_with_q(
                                         base,
                                         &drafts_vec[bi],
+                                        q_ref,
                                         &rt.samp,
                                         &mut rt.hist,
                                         &mut rt.rng,
@@ -3785,7 +3840,7 @@ fn run_oneshot(
                     let t_d0 = std::time::Instant::now();
                     let drafts = if used_dflash {
                         match eng.dflash_draft_solo(0, seed, d, 0.0, 0, gen_ids.len() as u32) {
-                            Ok(v) => v,
+                            Ok(v) => v.tokens,
                             Err(e) => {
                                 eprintln!("talus-nemochonk: dflash_draft failed: {e}");
                                 return 1;

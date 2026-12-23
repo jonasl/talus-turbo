@@ -2867,6 +2867,16 @@ tk_status tk_q36_dflash_quant_head_q2(
     int32_t n_out,
     tk_stream stream) TK_NOEXCEPT;
 
+tk_status tk_q36_dflash_quant_head_q2_map(
+    tk_ctx* ctx,
+    const void* src,
+    int32_t src_type,
+    const int32_t* map,
+    void* dst_q2,
+    int32_t n_in,
+    int32_t n_out,
+    tk_stream stream) TK_NOEXCEPT;
+
 tk_status tk_q36_dflash_gemv_q2_head(
     tk_ctx* ctx,
     const void* w_q2,

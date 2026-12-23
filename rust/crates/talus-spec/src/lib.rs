@@ -61,9 +61,10 @@ pub use prompt_lookup::{
     FNV1A_OFFSET_BASIS, FNV1A_PRIME, INITIAL_ACC_EST,
 };
 pub use sampling::{
-    decide_greedy, decide_sampled, draw_dist, draw_dist_sparse, generate_canonical_f64,
-    greedy_argmax, make_dist, make_dist_sparse, sample, sample_from_logits, sample_selftest,
-    select_top_k_cands, uniform_01, Cand, DraftDist, Mt19937_64, SampCfg, Sampling, SamplingParams,
+    decide_greedy, decide_sampled, decide_sparse_row, draw_dist, draw_dist_sparse,
+    generate_canonical_f64, greedy_argmax, make_dist, make_dist_sparse, sample, sample_from_logits,
+    sample_selftest, select_top_k_cands, uniform_01, Cand, DraftDist, Mt19937_64, SampCfg,
+    Sampling, SamplingParams, SpecRowDecision,
 };
 pub use service::{
     parse_logit_bias, CrossoverTable, DfCtx, DraftPick, DraftPolicy, DrafterPick, ModelSpecDecl,

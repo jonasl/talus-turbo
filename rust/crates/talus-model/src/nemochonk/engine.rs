@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use talus_core_api::{CoreError, Result};
-use talus_spec::sampling::{decide_sampled, sample_from_logits, Mt19937_64, SampCfg};
+use talus_spec::sampling::{
+    decide_sampled, decide_sparse_row, sample_from_logits, Mt19937_64, SampCfg, SpecRowDecision,
+};
 
 use super::ffi::{
     block32_bytes, ck, ckh, hipStream_t, is_q8_1_weight_qtype, DevBuf, Tkn, TknNpuStats,
@@ -1559,6 +1561,8 @@ impl NemochonkEngine {
                 let emb_rb = block32_bytes(weights.tok_embd.qtype)
                     .map(|b| (hp.n_embd / 32) * b)
                     .unwrap_or(hp.n_embd * 2);
+                let shortlist_map =
+                    crate::dflash::build_ascii_shortlist_from_gguf(model_path, 65536);
                 let target_head = crate::dflash::DFlashTargetHead {
                     embed_ptr: weights.tok_embd.ptr,
                     embed_qtype: weights.tok_embd.qtype as i32,
@@ -1566,6 +1570,8 @@ impl NemochonkEngine {
                     lm_head_ptr: weights.output.ptr,
                     lm_head_qtype: weights.output.qtype as i32,
                     n_vocab: hp.n_vocab as i32,
+                    shortlist: crate::dflash::DFlashShortlist::default(),
+                    shortlist_map,
                 };
                 match crate::dflash::DFlashEngine::load(df_path, target_head, n_sessions, stream) {
                     Ok(df) => Some(df),
@@ -2049,6 +2055,11 @@ impl NemochonkEngine {
             .is_some_and(|df| df.slot_pos(slot) == self.session_pos(slot))
     }
 
+    pub fn dflash_is_causal(&self) -> bool {
+        self.dflash.as_ref().is_some_and(|df| df.meta().causal)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn dflash_draft_solo(
         &mut self,
         slot: usize,
@@ -2057,52 +2068,46 @@ impl NemochonkEngine {
         tau: f32,
         seed: u32,
         ctr: u32,
-    ) -> Result<Vec<i32>> {
+    ) -> Result<crate::dflash::DFlashDraftOut> {
         let pos = self.session_pos(slot);
         let min_p = self.dflash_min_p;
         let stream = self.stream;
         let Some(ref mut df) = self.dflash else {
-            return Ok(Vec::new());
+            return Ok(crate::dflash::DFlashDraftOut::default());
         };
-        let out = df.draft_solo(slot, anchor, pos, max_drafts, tau, seed, ctr, stream)?;
+        let mut out = df.draft_solo(slot, anchor, pos, max_drafts, tau, seed, ctr, stream)?;
+        if out.tokens.is_empty() {
+            return Ok(out);
+        }
         if min_p < 0.0 {
             // Dynamic EV-optimal stopping: maximize E[tokens] / (T_base + dT * n_drafts)
-            // using cumulative acceptance probability prod_{j<=i} score[j].
-            // Calibrated to NemoChonk gfx1151 verify latency curve (T_base ~ 30ms, dT ~ 4.2ms/draft).
+            // Calibrated to NemoChonk gfx1151 verify latency curve (T_base ~ 26-30ms, dT ~ 4.2ms/draft).
             let t_base: f32 = std::env::var("TALUS_NEMOCHONK_DF_TBASE")
                 .ok()
                 .and_then(|v| v.trim().parse::<f32>().ok())
-                .unwrap_or(30.0);
+                .unwrap_or(28.0);
             let dt: f32 = std::env::var("TALUS_NEMOCHONK_DF_DT")
                 .ok()
                 .and_then(|v| v.trim().parse::<f32>().ok())
                 .unwrap_or(4.2);
-            let mut best_k = 1usize.min(out.tokens.len());
-            let mut best_tps =
-                (1.0f32 + out.scores.first().copied().unwrap_or(0.0)) / (t_base + dt);
-            let mut cum_p = 1.0f32;
-            let mut exp_tok = 1.0f32;
-            for (i, &sc) in out.scores.iter().enumerate() {
-                cum_p *= sc.clamp(0.0, 1.0);
-                exp_tok += cum_p;
-                let k = i + 1;
-                let tps = exp_tok / (t_base + dt * (k as f32));
-                if tps > best_tps {
-                    best_tps = tps;
-                    best_k = k;
-                }
-            }
-            return Ok(out.tokens[..best_k].to_vec());
+            let score_exp: f32 = std::env::var("TALUS_NEMOCHONK_DF_QEXP")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(1.0);
+            let best_k = out.select_ev_optimal(t_base, dt, score_exp);
+            out.truncate(best_k);
+            return Ok(out);
         }
-        let mut kept = Vec::with_capacity(out.tokens.len());
-        for (i, (&tok, &sc)) in out.tokens.iter().zip(out.scores.iter()).enumerate() {
-            kept.push(tok);
+        let mut keep_n = 0usize;
+        for (i, &sc) in out.scores.iter().enumerate() {
+            keep_n = i + 1;
             // Always keep at least 3 drafts (matching MTP floor); stop further drafts once confidence drops.
             if min_p > 0.0 && i >= 2 && sc < min_p {
                 break;
             }
         }
-        Ok(kept)
+        out.truncate(keep_n);
+        Ok(out)
     }
 
     #[inline]
@@ -7455,6 +7460,7 @@ impl NemochonkEngine {
         }
         self.check_finite(self.streams.as_f32(), t * hc * n_embd, 9000)?;
         if let Some(ref mut df) = self.dflash {
+            df.observe_tokens(sess_idx, tokens);
             df.inject_prefill(sess_idx, pos0, t, self.stream)?;
         }
 
@@ -8678,12 +8684,11 @@ impl NemochonkEngine {
                 .live_tokens
                 .extend_from_slice(&windows[bi][..k]);
             let mut dflash_injected = false;
-            if slots.len() == 1 {
-                if let Some(ref mut df) = self.dflash {
-                    if df.slot_pos(si) == pos0 {
-                        df.inject_verify(si, pos0, k, self.stream)?;
-                        dflash_injected = true;
-                    }
+            if let Some(ref mut df) = self.dflash {
+                df.observe_tokens(si, &windows[bi][..k]);
+                if slots.len() == 1 && df.slot_pos(si) == pos0 {
+                    df.inject_verify(si, pos0, k, self.stream)?;
+                    dflash_injected = true;
                 }
             }
 
@@ -10083,6 +10088,23 @@ impl NemochonkEngine {
         hist: &mut Vec<i32>,
         rng: &mut Mt19937_64,
     ) -> Result<(usize, i32)> {
+        self.decide_sampled_gpu_with_q(row0, drafts, None, samp, hist, rng)
+    }
+
+    /// Fast GPU-accelerated speculative verification with optional full proposal distribution `q_draft(step, tok)`.
+    ///
+    /// Delegates row-level rejection sampling to [`talus_spec::sampling::decide_sparse_row`] so
+    /// GPU top-128 verification and host `decide_sampled` fallback obey identical exactness rules.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_sampled_gpu_with_q(
+        &mut self,
+        row0: usize,
+        drafts: &[i32],
+        q_draft: Option<&dyn Fn(usize, i32) -> f64>,
+        samp: &SampCfg,
+        hist: &mut Vec<i32>,
+        rng: &mut Mt19937_64,
+    ) -> Result<(usize, i32)> {
         const K: usize = 128;
         let nd = drafts.len();
         let wlen = nd + 1;
@@ -10125,41 +10147,19 @@ impl NemochonkEngine {
                     let draft_tok = drafts[i];
                     let ci = &row_ids[i];
                     let cp = &mut row_p[i];
-                    if ci.len() == 1 {
-                        if ci[0] == draft_tok {
+                    let q_row = q_draft.map(|f| move |tok: i32| f(i, tok));
+                    let q_ref: Option<&dyn Fn(i32) -> f64> =
+                        q_row.as_ref().map(|f| f as &dyn Fn(i32) -> f64);
+                    match decide_sparse_row(ci, cp, draft_tok, q_ref, rng) {
+                        SpecRowDecision::Accept => {
                             acc += 1;
                             hist.push(draft_tok);
-                            continue;
                         }
-                        let b_tok = ci[0];
-                        hist.push(b_tok);
-                        return Ok((acc, b_tok));
-                    }
-                    let mut p_d = 0.0f64;
-                    let mut pos_d: Option<usize> = None;
-                    for (k, &id) in ci.iter().enumerate() {
-                        if id == draft_tok {
-                            p_d = cp[k];
-                            pos_d = Some(k);
-                            break;
+                        SpecRowDecision::Reject(b_tok) => {
+                            hist.push(b_tok);
+                            return Ok((acc, b_tok));
                         }
                     }
-                    if p_d > 0.0 && rng.uniform_01() < p_d {
-                        acc += 1;
-                        hist.push(draft_tok);
-                        continue;
-                    }
-                    if let Some(k) = pos_d {
-                        cp[k] = 0.0;
-                    }
-                    let tot: f64 = cp.iter().sum();
-                    let b_tok = if tot > 0.0 {
-                        Self::draw_sparse(ci, cp, tot, rng)
-                    } else {
-                        ci[0]
-                    };
-                    hist.push(b_tok);
-                    return Ok((acc, b_tok));
                 }
                 // All drafts accepted: sample bonus from final row
                 let b_tok = Self::draw_sparse(&row_ids[nd], &row_p[nd], 1.0, rng);
@@ -10176,7 +10176,9 @@ impl NemochonkEngine {
             });
         }
         let mut acc = 0usize;
-        let b_tok = decide_sampled(logits, n_vocab, drafts, nd, samp, hist, rng, &mut acc, None);
+        let b_tok = decide_sampled(
+            logits, n_vocab, drafts, nd, samp, hist, rng, &mut acc, q_draft,
+        );
         Ok((acc, b_tok))
     }
 }

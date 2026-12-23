@@ -95,6 +95,9 @@ void gemm_f16(const float* x_f32, uint16_t* x_f16, const uint16_t* w_f16, float*
 /// Quantize target output head (Q6_K=14, Q8_0=8, Q4_K=12, Q4_0=2) [n_out, n_in] into draft-only 84-byte/256
 /// DFlashQ2 blocks for fast 1-pass shortlist head projection (167 MiB for 248320 x 2048).
 void quant_head_q2(const void* src, int src_type, void* dst_q2, int n_in, int n_out, void* stream);
+/// Quantize a mapped subset `src[map[0..n_out-1]]` of the target output head into compact DFlashQ2 blocks.
+void quant_head_q2_map(const void* src, int src_type, const int32_t* map, void* dst_q2, int n_in, int n_out,
+                       void* stream);
 /// Single-pass multi-column DFlashQ2 x Q8_1 GEMV for 1 <= ncols <= 32.
 /// When prefix_rows > 0 and tail_delta > 0, rows [prefix_rows..n_out) read weight rows [prefix_rows+tail_delta..).
 void gemv_q2_head(const void* w_q2, const void* x_q8, float* y, int n_in, int n_out, int ncols, void* stream,

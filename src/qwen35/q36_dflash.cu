@@ -1153,13 +1153,15 @@ __device__ __forceinline__ float q40_at256(const uint8_t* blk256, int r) {
 }
 
 __global__ void __launch_bounds__(256) k_quant_head_q2(const uint8_t* __restrict__ src, int src_type,
-                                                       uint8_t* __restrict__ dst, int n_in, int n_out) {
+                                                       const int32_t* __restrict__ map, uint8_t* __restrict__ dst,
+                                                       int n_in, int n_out) {
     const int row = blockIdx.y;
     const int blk = blockIdx.x;
     const int r = threadIdx.x;
     if (row >= n_out) return;
     const int nblk = n_in >> 8;
-    const size_t sb_idx = (size_t) row * nblk + blk;
+    const int src_row = map ? map[row] : row;
+    const size_t sb_idx = (size_t) src_row * nblk + blk;
 
     float val = 0.f;
     if (src_type == 14) {
@@ -2437,7 +2439,7 @@ __global__ void __launch_bounds__(kTkThreads)
         const int x_stride = n_in >> 5;
         const TqQ81* xrow = x_q8 + (size_t) row * x_stride;
         if (w < kout) {
-            const int tok = top_i[w];
+            const int tok = map ? map[top_i[w]] : top_i[w];
             float sum = 0.f;
             if (exact_head_type == 14) {
                 const int nblk = n_in >> 8;
@@ -3074,7 +3076,14 @@ void gemm_f16(const float* x_f32, uint16_t* x_f16, const uint16_t* w_f16, float*
 void quant_head_q2(const void* src, int src_type, void* dst_q2, int n_in, int n_out, void* stream) {
     if (n_in <= 0 || n_out <= 0 || (n_in & 255) != 0) return;
     k_quant_head_q2<<<dim3((unsigned) (n_in >> 8), (unsigned) n_out), 256, 0, (cudaStream_t) stream>>>(
-        static_cast<const uint8_t*>(src), src_type, static_cast<uint8_t*>(dst_q2), n_in, n_out);
+        static_cast<const uint8_t*>(src), src_type, nullptr, static_cast<uint8_t*>(dst_q2), n_in, n_out);
+}
+
+void quant_head_q2_map(const void* src, int src_type, const int32_t* map, void* dst_q2, int n_in, int n_out,
+                       void* stream) {
+    if (n_in <= 0 || n_out <= 0 || (n_in & 255) != 0) return;
+    k_quant_head_q2<<<dim3((unsigned) (n_in >> 8), (unsigned) n_out), 256, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(src), src_type, map, static_cast<uint8_t*>(dst_q2), n_in, n_out);
 }
 
 void gemv_q2_head(const void* w_q2, const void* x_q8, float* y, int n_in, int n_out, int ncols, void* stream,
@@ -3517,6 +3526,14 @@ tk_status tk_q36_dflash_quant_head_q2(tk_ctx* ctx, const void* src, int32_t src_
     TK_TRY_BEGIN
     talus::q36::dflash::quant_head_q2(src, src_type, dst_q2, n_in, n_out, stream);
     return check_last_cuda_error(ctx, "tk_q36_dflash_quant_head_q2");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_quant_head_q2_map(tk_ctx* ctx, const void* src, int32_t src_type, const int32_t* map,
+                                          void* dst_q2, int32_t n_in, int32_t n_out, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::quant_head_q2_map(src, src_type, map, dst_q2, n_in, n_out, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_quant_head_q2_map");
     TK_TRY_END(ctx);
 }
 
