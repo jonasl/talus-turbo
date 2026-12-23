@@ -71,14 +71,21 @@ inline sk::QsaShapes shapes_of(const tk_qwen4exp_p2_qsa_shapes_t* s) {
 }
 inline sk::KvHostPools host_of(const tk_qwen4exp_p2_kv_pools_t* h) {
     sk::KvHostPools r;
-    static_assert(sizeof(r) == sizeof(*h), "qwen4exp-p2: KvHostPools mirror");
-    std::memcpy(&r, h, sizeof(r));
+    r.k_pool = h->k_pool; r.v_pool = h->v_pool;
+    r.k_q = h->k_q; r.v_q = h->v_q;
+    r.k_scale = h->k_scale; r.v_scale = h->v_scale;
+    r.k_q4 = h->k_q4; r.v_q4 = h->v_q4;
+    r.chunk = h->chunk; r.chunk_host = h->chunk_host;
+    r.chunk_shift = h->chunk_shift;
     return r;
 }
 inline sk::QsaAttnPools attn_of(const tk_qwen4exp_p2_attn_pools_t* p) {
     sk::QsaAttnPools r;
-    static_assert(sizeof(r) == sizeof(*p), "qwen4exp-p2: QsaAttnPools mirror");
-    std::memcpy(&r, p, sizeof(r));
+    r.k_pool = p->k_pool; r.v_pool = p->v_pool;
+    r.k_q = p->k_q; r.v_q = p->v_q;
+    r.k_scale = p->k_scale; r.v_scale = p->v_scale;
+    r.k_q4 = p->k_q4; r.v_q4 = p->v_q4;
+    r.page_table = p->page_table;
     return r;
 }
 inline void qsa_info_of(const sc::QsaState& st, tk_qwen4exp_p2_qsa_info_t* o) {
@@ -97,14 +104,16 @@ inline void qsa_info_of(const sc::QsaState& st, tk_qwen4exp_p2_qsa_info_t* o) {
     o->k_pool = st.k_pool; o->v_pool = st.v_pool; o->k_q = st.k_q; o->v_q = st.v_q;
     o->k_scale = st.k_scale; o->v_scale = st.v_scale; o->k_q4 = st.k_q4; o->v_q4 = st.v_q4;
     o->page_table = st.page_table;
-    std::memcpy(&o->host, &st.host, sizeof(o->host));
+    o->host = {st.host.k_pool, st.host.v_pool, st.host.k_q, st.host.v_q,
+               st.host.k_scale, st.host.v_scale, st.host.k_q4, st.host.v_q4,
+               st.host.chunk, st.host.chunk_host, st.host.chunk_shift, 0};
     sk::QsaAttnPools ap{};
     ap.page_table = st.page_table;
     if (st.kv_hybrid) { ap.k_q = st.k_q; ap.k_scale = st.k_scale; ap.v_q4 = st.v_q4; }
     else if (st.kv_q4) { ap.k_q4 = st.k_q4; ap.v_q4 = st.v_q4; }
     else if (st.kv_int8) { ap.k_q = st.k_q; ap.v_q = st.v_q; ap.k_scale = st.k_scale; ap.v_scale = st.v_scale; }
     else { ap.k_pool = st.k_pool; ap.v_pool = st.v_pool; }
-    std::memcpy(&o->attn, &ap, sizeof(o->attn));
+    o->attn = {ap.k_pool, ap.v_pool, ap.k_q, ap.v_q, ap.k_scale, ap.v_scale, ap.k_q4, ap.v_q4, ap.page_table};
     o->idx = {st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
 }
 }  // namespace
