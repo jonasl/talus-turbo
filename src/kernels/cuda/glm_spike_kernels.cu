@@ -3262,11 +3262,17 @@ hipError_t mmvq_v1_dispatch(const GlmMmvqCfg& c, const void* W, size_t eb, const
                             const void* W2 = nullptr, float* y2 = nullptr) {
 #define GLM_V1(R_, NW_, WPE_) \
     if (c.r == R_ && c.nw == NW_ && c.wpe == WPE_) return mmvq_v1_launch<TY, R_, NW_, WPE_>(W, eb, xq, ids, y, N, K, ne, T, xg, s1, c.pers, st, W2, y2);
+#if defined(TALUS_GLM_MMVQ_ALL_INSTANCES)
 #define GLM_V1_W(R_, NW_) GLM_V1(R_, NW_, 4) GLM_V1(R_, NW_, 8) GLM_V1(R_, NW_, 12) GLM_V1(R_, NW_, 16)
     GLM_V1_W(1, 2) GLM_V1_W(1, 4) GLM_V1_W(1, 8)
     GLM_V1_W(2, 2) GLM_V1_W(2, 4) GLM_V1_W(2, 8)
     GLM_V1_W(4, 1) GLM_V1_W(4, 2) GLM_V1_W(4, 4) GLM_V1_W(4, 8)
 #undef GLM_V1_W
+#else
+    // Only instantiate the (R, NW, WPE) triples referenced by kMmvqGfx1151 / kMmvqGeneric.
+    // Build with -DTALUS_GLM_MMVQ_ALL_INSTANCES=ON for full GLM_MMVQ_CFG sweeps.
+    GLM_V1(4, 4, 8) GLM_V1(4, 2, 8) GLM_V1(2, 8, 8) GLM_V1(4, 8, 8)
+#endif
 #undef GLM_V1
     return hipErrorInvalidValue;
 }

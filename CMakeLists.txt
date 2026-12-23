@@ -416,6 +416,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(TALUS_W32_ALL_INSTANCES)
     target_compile_definitions(strata_kernels PRIVATE TALUS_W32_ALL_INSTANCES=1)
   endif()
+  # Prune dead GLM v1 MMVQ template instantiations by default; enable for GLM_MMVQ_CFG tuning sweeps.
+  option(TALUS_GLM_MMVQ_ALL_INSTANCES "Instantiate all (R,NW,WPE) GLM v1 MMVQ kernels for tuning sweeps" OFF)
   # Scope -Wno-sign-compare strictly to vendored upstream Strata kernel sources.
   if(NOT MSVC)
     set_source_files_properties(
@@ -1657,14 +1659,14 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(talus-q27w-bench tests/hip/q27_wide_bench.cpp)
     target_link_libraries(talus-q27w-bench PRIVATE strata_kernels strata_hip_runtime)
     add_executable(talus-attn-bench tests/hip/laguna_attn_bench.cpp)
-    target_link_libraries(talus-attn-bench PRIVATE strata_hip_runtime)
+    target_link_libraries(talus-attn-bench PRIVATE strata_hip_runtime strata_warnings)
     # MiMo prompt attention (full K192/V128 + SWA sinks) bitwise hash + timing on synthetic pools
     add_executable(talus-mimo-attn-bench tests/hip/mimo_attn_bench.cpp)
     target_include_directories(talus-mimo-attn-bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(talus-mimo-attn-bench PRIVATE strata_kernels strata_hip_runtime)
     # Laguna grouped verify attention vs the per-token kernel (bitwise + timing)
     add_executable(talus-vattn-bench tests/hip/laguna_vattn_bench.cpp)
-    target_link_libraries(talus-vattn-bench PRIVATE strata_hip_runtime)
+    target_link_libraries(talus-vattn-bench PRIVATE strata_hip_runtime strata_warnings)
     if(STRATA_BUILD_TESTS)
       # Optional real-model diagnostic: pass the GGUF shard containing the native PLE key.
       add_executable(hip_ple_iq4 tests/hip/ple_iq4.cpp)
@@ -1997,6 +1999,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       target_include_directories(talus_kernels_glm
         PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
+      if(TALUS_GLM_MMVQ_ALL_INSTANCES)
+        target_compile_definitions(talus_kernels_glm PRIVATE TALUS_GLM_MMVQ_ALL_INSTANCES=1)
+      endif()
       target_link_libraries(talus_kernels_glm PUBLIC talus_kernels_common ${_strata_gpu_runtime_target})
       if(STRATA_ENABLE_HIP AND _strata_has_gfx11)
         target_compile_definitions(talus_kernels_glm PRIVATE STRATA_WMMA_GFX11=1)

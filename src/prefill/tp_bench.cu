@@ -425,7 +425,9 @@ __global__ void k_bench_swiglu(const float* g, const float* __restrict__ u, floa
 // groups.  Activations bf16 [rows][k] (sorted by expert).
 typedef __bf16 v16bf __attribute__((ext_vector_type(16)));
 typedef float v8f __attribute__((ext_vector_type(8)));
+#if defined(__gfx1151__) || defined(__gfx1100__)
 __constant__ float kIq4nlValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+#endif
 __global__ void __launch_bounds__(256) k_bench_moe_bf16_iq4nl(const uint8_t* __restrict__ w, size_t expert_bytes, int k,
                                                               const __bf16* __restrict__ x, const int32_t* __restrict__ bounds,
                                                               const int32_t* __restrict__ ids, float* __restrict__ dst, int64_t ldd) {
