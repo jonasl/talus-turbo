@@ -34,7 +34,7 @@ use crate::qwen4exp::ffi::{
 use crate::qwen4exp::skeleton::Qwen4ExpModelConfig;
 
 // qwen4exp-r2: the prompt path's buffer setup (Prefill's sizing statics, carve, relayout, init's device half)
-mod setup;
+pub(crate) mod setup;
 
 /// `STRATA_PREFILL_EQUAL`: off by default, `=1` opts in (same rule as generate.cpp). talus#49 shipped it on in
 /// v0.1.2-rc1, but it failed the release KLD gate on prompts over 16K, so v0.1.2 ships it off (talus#55).

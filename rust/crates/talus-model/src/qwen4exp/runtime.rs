@@ -5873,7 +5873,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             let used_owned_pf;
             let step_res = if use_owned_pf {
                 used_owned_pf = true;
-                let pf = self.rt.owned_prefill.take().unwrap();
+                let mut pf = self.rt.owned_prefill.take().unwrap();
                 let pic = bslot
                     .pic_rows
                     .as_deref()
@@ -5962,15 +5962,8 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     bslot.last_tok = pred;
                     if !bslot.is_prefilling() {
                         bslot.prefill_done_at = Some(std::time::Instant::now());
-                        // Save an in-RAM checkpoint at the end of non-trivial prompts for warm multi-turn reuse.
-                        if bslot.prompt.len() >= 16 && bslot.prompt.len() > bslot.reused_tokens + 16
-                        {
-                            if let Err(e) =
-                                self.rt.save_lane_checkpoint_with_pred(slot_id, Some(pred))
-                            {
-                                eprintln!("talus-qwen4exp: save_lane_checkpoint warn: {e}");
-                            }
-                        }
+                        let want_ckpt = bslot.prompt.len() >= 16
+                            && bslot.prompt.len() > bslot.reused_tokens + 16;
                         // Prompt finished: sample first token if non-greedy/biased/penalized.
                         let need_host = !bslot.samp.is_greedy()
                             || bslot.samp.has_penalties(&bslot.recent)
@@ -6021,6 +6014,13 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                     Self::emit(out, &format!("BADM {s} 0"))?;
                                 }
                             }
+                            if want_ckpt {
+                                if let Err(e) =
+                                    self.rt.save_lane_checkpoint_with_pred(slot_id, Some(pred))
+                                {
+                                    eprintln!("talus-qwen4exp: save_lane_checkpoint warn: {e}");
+                                }
+                            }
                             bslot.clear();
                             self.rt.touch_lane(slot_id);
                             return Ok(());
@@ -6060,6 +6060,15 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                     ),
                                 )?;
                                 Self::emit(out, &format!("BADM {s} {cont}"))?;
+                            }
+                        }
+                        // Save an in-RAM checkpoint AFTER emitting token 0 so D2H checkpoint copy
+                        // does not stall TTFT (lane state is identical before decode step 1).
+                        if want_ckpt {
+                            if let Err(e) =
+                                self.rt.save_lane_checkpoint_with_pred(slot_id, Some(pred))
+                            {
+                                eprintln!("talus-qwen4exp: save_lane_checkpoint warn: {e}");
                             }
                         }
                         if finished_now {

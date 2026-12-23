@@ -8,7 +8,7 @@ use core::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
 use talus_core_api::DeviceId;
-use talus_hip::DeviceBuf;
+use talus_hip::{DeviceBuf, HostMapped};
 
 use super::ffi::{
     TkP2AttnPools, TkP2ExpertFmt, TkP2IdxBufs, TkP2KvPools, TkP2QsaShapes, TkP3LayerWeights,
@@ -293,6 +293,87 @@ struct OwnedP2Fns {
         i64,
         Vp,
     ) -> i32,
+    gr16_broadcast: unsafe extern "C" fn(*const f32, *mut u16, i64, i32, Vp),
+    gr16_norm_rs: unsafe extern "C" fn(
+        *const u16,
+        *const f32,
+        f32,
+        *mut f32,
+        *mut u16,
+        i64,
+        i32,
+        Vp,
+        *mut u16,
+        i64,
+    ),
+    gr16_upmix_ld2: unsafe extern "C" fn(
+        *const u16,
+        *const u16,
+        *const u16,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut u16,
+        *mut u16,
+        i64,
+        i32,
+        i64,
+        i64,
+        Vp,
+    ) -> i32,
+    gr16_upmix_qact: unsafe extern "C" fn(
+        *const u16,
+        *const u16,
+        *const u16,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut u16,
+        *mut u16,
+        *mut u8,
+        i64,
+        i32,
+        i64,
+        i64,
+        Vp,
+    ) -> i32,
+    gr16_write_norm_rs: unsafe extern "C" fn(
+        *mut u16,
+        *const f32,
+        *const f32,
+        i64,
+        *const f32,
+        f32,
+        *mut f32,
+        *mut u16,
+        i64,
+        i32,
+        Vp,
+        *mut u16,
+        i64,
+    ),
+    gr16_write: unsafe extern "C" fn(*mut u16, *const f32, *const f32, i64, i64, i32, Vp),
+    gr16_widen: unsafe extern "C" fn(*const u16, *mut f32, i64, i32, Vp),
+    gr16_narrow: unsafe extern "C" fn(*const f32, *mut u16, i64, i32, Vp),
+    moe16_write_norm_rs: unsafe extern "C" fn(
+        *const u16,
+        *const i32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut u16,
+        *const f32,
+        i64,
+        *const f32,
+        f32,
+        *mut f32,
+        *mut u16,
+        i64,
+        i32,
+        Vp,
+        *mut u16,
+        i64,
+    ),
 }
 
 unsafe impl Send for OwnedP2Fns {}
@@ -353,11 +434,74 @@ impl OwnedP2Fns {
             to_f16: load_p2_sym("tk_qwen4exp_p2_to_f16")?,
             to_bf16: load_p2_sym("tk_qwen4exp_p2_to_bf16")?,
             pf_hcdown_bf16: load_p2_sym("tk_qwen4exp_p2_pf_hcdown_bf16")?,
+            gr16_broadcast: load_p2_sym("tk_qwen4exp_p2_gr16_broadcast")?,
+            gr16_norm_rs: load_p2_sym("tk_qwen4exp_p2_gr16_norm_rs")?,
+            gr16_upmix_ld2: load_p2_sym("tk_qwen4exp_p2_gr16_upmix_ld2")?,
+            gr16_upmix_qact: load_p2_sym("tk_qwen4exp_p2_gr16_upmix_qact")?,
+            gr16_write_norm_rs: load_p2_sym("tk_qwen4exp_p2_gr16_write_norm_rs")?,
+            gr16_write: load_p2_sym("tk_qwen4exp_p2_gr16_write")?,
+            gr16_widen: load_p2_sym("tk_qwen4exp_p2_gr16_widen")?,
+            gr16_narrow: load_p2_sym("tk_qwen4exp_p2_gr16_narrow")?,
+            moe16_write_norm_rs: load_p2_sym("tk_qwen4exp_p2_moe16_write_norm_rs")?,
         })
     }
 }
 
 /// Rust-owned batched WMMA/hipBLASLt prefill workspace and `pf::Gemm` handle.
+/// Lightweight non-blocking HIP event timer (mirrors `main`'s `PfTimer` in `prefill.cpp`).
+struct PfEvTimer {
+    on: bool,
+    evs: Vec<(usize, hip_sys::hipEvent_t)>,
+    ms: [f64; 10],
+}
+
+impl PfEvTimer {
+    fn new(on: bool) -> Self {
+        Self {
+            on,
+            evs: Vec::new(),
+            ms: [0.0; 10],
+        }
+    }
+    fn mark(&mut self, phase: usize, cs: Vp) {
+        if !self.on {
+            return;
+        }
+        let mut ev: hip_sys::hipEvent_t = ptr::null_mut();
+        if unsafe { hip_sys::hipEventCreate(&mut ev) } == hip_sys::hipSuccess {
+            let _ = unsafe { hip_sys::hipEventRecord(ev, cs.cast()) };
+            self.evs.push((phase, ev));
+        }
+    }
+    fn fold(&mut self) {
+        if !self.on || self.evs.len() < 2 {
+            return;
+        }
+        for i in 0..self.evs.len() - 1 {
+            let (ph, e0) = self.evs[i];
+            let (_, e1) = self.evs[i + 1];
+            let mut dt = 0.0f32;
+            if unsafe { hip_sys::hipEventElapsedTime(&mut dt, e0, e1) } == hip_sys::hipSuccess
+                && ph < self.ms.len()
+            {
+                self.ms[ph] += dt as f64;
+            }
+        }
+        for &(_, e) in &self.evs {
+            let _ = unsafe { hip_sys::hipEventDestroy(e) };
+        }
+        self.evs.clear();
+    }
+}
+
+impl Drop for PfEvTimer {
+    fn drop(&mut self) {
+        for &(_, e) in &self.evs {
+            let _ = unsafe { hip_sys::hipEventDestroy(e) };
+        }
+    }
+}
+
 pub struct OwnedPrefill {
     fns: OwnedP2Fns,
     gemm: Vp,
@@ -369,6 +513,7 @@ pub struct OwnedPrefill {
     ple_emb: DeviceBuf<f32>,
     r_buf: DeviceBuf<f32>,
     rs_buf: DeviceBuf<f32>,
+    r16_buf: DeviceBuf<u16>,
     xn16: DeviceBuf<u16>,
     lo_buf: DeviceBuf<f32>,
     lo16: DeviceBuf<u16>,
@@ -414,12 +559,34 @@ pub struct OwnedPrefill {
     slot_dev: DeviceBuf<i32>,
     src_dev: DeviceBuf<i32>,
     dm_buf: DeviceBuf<f32>,
+    // Reusable pinned host staging buffers + async completion events (avoids per-chunk
+    // 83.9 MiB pageable alloc/page-fault + synchronous H2D copy and inter-chunk stream syncs).
+    tok_host: HostMapped<i32>,
+    steps_host: HostMapped<i32>,
+    ple_host: HostMapped<f32>,
+    ple_rows: Vec<u32>,
+    hdr_copied: hip_sys::hipEvent_t,
+    ple_copied: hip_sys::hipEvent_t,
+    hdr_pending: bool,
+    ple_pending: bool,
 }
 
 unsafe impl Send for OwnedPrefill {}
 
 impl Drop for OwnedPrefill {
     fn drop(&mut self) {
+        if !self.hdr_copied.is_null() {
+            unsafe {
+                let _ = hip_sys::hipEventDestroy(self.hdr_copied);
+            }
+            self.hdr_copied = ptr::null_mut();
+        }
+        if !self.ple_copied.is_null() {
+            unsafe {
+                let _ = hip_sys::hipEventDestroy(self.ple_copied);
+            }
+            self.ple_copied = ptr::null_mut();
+        }
         if !self.gemm.is_null() {
             unsafe { (self.fns.gemm_destroy)(self.gemm) };
             self.gemm = ptr::null_mut();
@@ -470,6 +637,28 @@ impl OwnedPrefill {
         let ha_bytes = t * k * nff * 4;
         let f_scratch_bytes = (4usize << 20).max(t * k * 16 + ne * 64);
 
+        let mut hdr_copied: hip_sys::hipEvent_t = ptr::null_mut();
+        let mut ple_copied: hip_sys::hipEvent_t = ptr::null_mut();
+        unsafe {
+            let rc1 =
+                hip_sys::hipEventCreateWithFlags(&mut hdr_copied, hip_sys::hipEventDisableTiming);
+            let rc2 =
+                hip_sys::hipEventCreateWithFlags(&mut ple_copied, hip_sys::hipEventDisableTiming);
+            if rc1 != hip_sys::hipSuccess || rc2 != hip_sys::hipSuccess {
+                if !hdr_copied.is_null() {
+                    let _ = hip_sys::hipEventDestroy(hdr_copied);
+                }
+                if !ple_copied.is_null() {
+                    let _ = hip_sys::hipEventDestroy(ple_copied);
+                }
+                (fns.gemm_destroy)(gemm);
+                return Err(format!(
+                    "owned prefill: hipEventCreateWithFlags failed ({rc1:?}, {rc2:?})"
+                ));
+            }
+        }
+        let n_ple_heads = super::weights::ple_reader::PLE_N_HEADS;
+
         Ok(Self {
             fns,
             gemm,
@@ -481,6 +670,7 @@ impl OwnedPrefill {
             ple_emb: DeviceBuf::alloc(device, t * n).map_err(|e| mk("ple_emb", e))?,
             r_buf: DeviceBuf::alloc(device, t * hc * n).map_err(|e| mk("r_buf", e))?,
             rs_buf: DeviceBuf::alloc(device, t * hc).map_err(|e| mk("rs_buf", e))?,
+            r16_buf: DeviceBuf::alloc(device, t * hc * n).map_err(|e| mk("r16_buf", e))?,
             xn16: DeviceBuf::alloc(device, t * (hc * n + 64)).map_err(|e| mk("xn16", e))?,
             lo_buf: DeviceBuf::alloc(device, t * hc_lr).map_err(|e| mk("lo_buf", e))?,
             lo16: DeviceBuf::alloc(device, t * hc_lr).map_err(|e| mk("lo16", e))?,
@@ -524,6 +714,15 @@ impl OwnedPrefill {
             slot_dev: DeviceBuf::alloc(device, t * k).map_err(|e| mk("slot_dev", e))?,
             src_dev: DeviceBuf::alloc(device, t * k).map_err(|e| mk("src_dev", e))?,
             dm_buf: DeviceBuf::alloc(device, t * k * n).map_err(|e| mk("dm_buf", e))?,
+            tok_host: HostMapped::alloc(device, t).map_err(|e| mk("tok_host", e))?,
+            steps_host: HostMapped::alloc(device, t * K_STEP_COUNT)
+                .map_err(|e| mk("steps_host", e))?,
+            ple_host: HostMapped::alloc(device, t * n).map_err(|e| mk("ple_host", e))?,
+            ple_rows: vec![0u32; t * n_ple_heads],
+            hdr_copied,
+            ple_copied,
+            hdr_pending: false,
+            ple_pending: false,
         })
     }
 
@@ -547,7 +746,7 @@ impl OwnedPrefill {
     /// starting at `pos0`. If `run_head` is true, runs the final output head on the last token
     /// (`t - 1`) and returns its greedy argmax token ID (and populates `verifier_arena` `head_logits`).
     pub fn run_chunk(
-        &self,
+        &mut self,
         rt: &mut StandaloneRuntime,
         slot: Option<usize>,
         tokens: &[i32],
@@ -563,7 +762,7 @@ impl OwnedPrefill {
     /// into `self.emb` before broadcasting to `R`.
     #[allow(clippy::too_many_arguments)]
     pub fn run_chunk_with_pic(
-        &self,
+        &mut self,
         rt: &mut StandaloneRuntime,
         slot: Option<usize>,
         tokens: &[i32],
@@ -601,91 +800,98 @@ impl OwnedPrefill {
         let nff = cfg.n_ff;
         let eps = cfg.rms_eps as f32;
         let cs: Vp = rt.stream.raw().cast();
-        let f = &self.fns;
+        let f = self.fns;
 
-        // 1. Upload tokens and QSA step records `[pos, n_kv, n_bid, width]` to device.
-        let mut host_steps = vec![0i32; t * K_STEP_COUNT];
-        for i in 0..t {
-            let pos = i64::from(pos0) + i as i64;
-            let n_kv = pos + 1;
-            let n_bid = n_kv / cfg.idx_block.max(1);
-            let width = qsa_selection_width(n_kv, cfg.idx_top_k, cfg.idx_block);
-            host_steps[i * 4] = pos as i32;
-            host_steps[i * 4 + 1] = n_kv as i32;
-            host_steps[i * 4 + 2] = n_bid as i32;
-            host_steps[i * 4 + 3] = width as i32;
+        // Match `main`'s `prefill/setup.rs` default: `TALUS_FN_HC_BF16` defaults to `2` (FP16 `R`),
+        // `1` = BF16, `0` = FP32 kill-switch. Explicit `TALUS_PF_R16` overrides if set.
+        let r16_fmt: i32 = match std::env::var("TALUS_PF_R16").ok().as_deref() {
+            Some("0") => 0,
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => super::prefill::setup::hc16_fmt(),
+        };
+
+        // 1. Upload tokens and QSA step records `[pos, n_kv, n_bid, width]` via reusable pinned host buffers.
+        if self.hdr_pending {
+            let rc = unsafe { hip_sys::hipEventSynchronize(self.hdr_copied) };
+            if rc != hip_sys::hipSuccess {
+                return Err(format!("owned prefill: hdr event sync failed ({rc:?})"));
+            }
+            self.hdr_pending = false;
+        }
+        self.tok_host.as_mut_slice()[..t].copy_from_slice(tokens);
+        {
+            let host_steps = self.steps_host.as_mut_slice();
+            for i in 0..t {
+                let pos = i64::from(pos0) + i as i64;
+                let n_kv = pos + 1;
+                let n_bid = n_kv / cfg.idx_block.max(1);
+                let width = qsa_selection_width(n_kv, cfg.idx_top_k, cfg.idx_block);
+                host_steps[i * 4] = pos as i32;
+                host_steps[i * 4 + 1] = n_kv as i32;
+                host_steps[i * 4 + 2] = n_bid as i32;
+                host_steps[i * 4 + 3] = width as i32;
+            }
         }
         unsafe {
             let rc1 = hip_sys::hipMemcpyAsync(
                 self.tok_dev.as_mut_ptr().cast(),
-                tokens.as_ptr().cast(),
+                self.tok_host.as_ptr().cast(),
                 t * 4,
                 hip_sys::hipMemcpyHostToDevice,
                 cs.cast(),
             );
             let rc2 = hip_sys::hipMemcpyAsync(
                 self.steps_dev.as_mut_ptr().cast(),
-                host_steps.as_ptr().cast(),
-                host_steps.len() * 4,
+                self.steps_host.as_ptr().cast(),
+                t * K_STEP_COUNT * 4,
                 hip_sys::hipMemcpyHostToDevice,
                 cs.cast(),
             );
-            if rc1 != hip_sys::hipSuccess || rc2 != hip_sys::hipSuccess {
+            let rc3 = hip_sys::hipEventRecord(self.hdr_copied, cs.cast());
+            if rc1 != hip_sys::hipSuccess
+                || rc2 != hip_sys::hipSuccess
+                || rc3 != hip_sys::hipSuccess
+            {
                 return Err(format!(
-                    "owned prefill: H2D upload failed ({rc1:?}, {rc2:?})"
+                    "owned prefill: H2D upload failed ({rc1:?}, {rc2:?}, {rc3:?})"
                 ));
             }
+            self.hdr_pending = true;
         }
 
-        // 2. Gather PLE rows for all `t` tokens on host & upload to `ple_emb` (updating ONLY target lane PLE).
+        // 2. Capture lane PLE prev state and advance it deterministically; actual multi-threaded PLE
+        //    gather + pinned H2D runs at entry to layer 1, overlapped behind layer 0 GPU execution.
         let ple_on = rt.objects.ple_table.is_some() && rt.ple_scratch.is_some();
-        if ple_on {
-            let mut prev = match slot {
+        let ple_prev0 = if ple_on {
+            let prev0 = match slot {
                 None => rt.objects.main_session.ple_prev,
                 Some(idx) => rt.objects.batch_sessions[idx].ple_prev,
             };
-            let n_heads = super::weights::ple_reader::PLE_N_HEADS;
-            let mut all_rows = vec![0u32; t * n_heads];
-            for (i, &tok) in tokens.iter().enumerate() {
-                let mut rows = [0u32; super::weights::ple_reader::PLE_N_HEADS];
-                super::weights::ple::ngram_rows_one(tok, prev, &mut rows);
-                all_rows[i * n_heads..(i + 1) * n_heads].copy_from_slice(&rows);
-                prev = [prev[1], tok];
-            }
-            let mut ple_host = vec![0f32; t * (n as usize)];
-            rt.objects
-                .ple_table
-                .as_ref()
-                .unwrap()
-                .gather_batch(&all_rows, t, &mut ple_host)?;
-            let rc = unsafe {
-                hip_sys::hipMemcpyAsync(
-                    self.ple_emb.as_mut_ptr().cast(),
-                    ple_host.as_ptr().cast(),
-                    ple_host.len() * 4,
-                    hip_sys::hipMemcpyHostToDevice,
-                    cs.cast(),
-                )
+            let prev_end = if t >= 2 {
+                [tokens[t - 2], tokens[t - 1]]
+            } else {
+                [prev0[1], tokens[0]]
             };
-            if rc != hip_sys::hipSuccess {
-                return Err(format!("owned prefill: PLE H2D failed ({rc:?})"));
-            }
             let last_tok = *tokens.last().unwrap_or(&-1);
             match slot {
                 None => {
-                    rt.objects.main_session.ple_prev = prev;
+                    rt.objects.main_session.ple_prev = prev_end;
                     rt.objects.main_session.ple_token = last_tok;
-                    rt.main_lane.ple_prev = prev;
+                    rt.main_lane.ple_prev = prev_end;
                     rt.main_lane.ple_token = last_tok;
                 }
                 Some(idx) => {
-                    rt.objects.batch_sessions[idx].ple_prev = prev;
+                    rt.objects.batch_sessions[idx].ple_prev = prev_end;
                     rt.objects.batch_sessions[idx].ple_token = last_tok;
-                    rt.batch_lanes[idx].ple_prev = prev;
+                    rt.batch_lanes[idx].ple_prev = prev_end;
                     rt.batch_lanes[idx].ple_token = last_tok;
                 }
             }
-        }
+            prev0
+        } else {
+            [-1, -1]
+        };
 
         // 3. Embed `tokens` -> `emb` (splicing vision rows if present) -> broadcast to `R[t, hc, n]`.
         unsafe {
@@ -731,7 +937,17 @@ impl OwnedPrefill {
                     i += run;
                 }
             }
-            (f.gr_broadcast)(self.emb.as_ptr(), self.r_buf.as_mut_ptr(), t64, cs);
+            if r16_fmt > 0 {
+                (f.gr16_broadcast)(
+                    self.emb.as_ptr(),
+                    self.r16_buf.as_mut_ptr(),
+                    t64,
+                    r16_fmt,
+                    cs,
+                );
+            } else {
+                (f.gr_broadcast)(self.emb.as_ptr(), self.r_buf.as_mut_ptr(), t64, cs);
+            }
         }
 
         // 4. Build layer weights, PLE weights, and expert cache pointers once.
@@ -782,19 +998,32 @@ impl OwnedPrefill {
         let ldx_hc = if pf_pad { hc * n + 64 } else { hc * n };
         let ldx_zv = if pf_pad { zv + 64 } else { 0 };
         let ldx_n = if pf_pad { n + 64 } else { 0 };
+        let ld_n_upmix = if pf_pad { n + 64 } else { n };
+        let rem_after = (prompt_len - (i64::from(pos0) + t64)).max(0);
         let mut blob_ptrs: Vec<*const u8> = vec![ptr::null(); max_batch as usize];
         let prof = std::env::var("TALUS_PF_PROF").ok().as_deref() == Some("1");
+        let ev_prof = std::env::var("TALUS_PF_EVPROF").ok().as_deref() == Some("1");
         let sync_t = || -> std::time::Instant {
             if prof {
                 let _ = rt.sync_stream();
             }
             std::time::Instant::now()
         };
+        let mut ev_t = PfEvTimer::new(ev_prof);
         let mut t_ple = 0.0f64;
         let mut t_hc = 0.0f64;
+        let mut t_hcd = 0.0f64;
+        let mut t_upm = 0.0f64;
+        let mut t_wr = 0.0f64;
+        let mut n_hcd_ok = 0u32;
+        let mut n_upm_ok = 0u32;
+        let mut n_dm16_ok = 0u32;
         let mut t_gdn = 0.0f64;
         let mut t_qsa = 0.0f64;
         let mut t_moe = 0.0f64;
+        let mut t_sh = 0.0f64;
+        let mut t_exp = 0.0f64;
+        let mut t_comb = 0.0f64;
         let mut t_df = 0.0f64;
         let t_all = sync_t();
 
@@ -803,7 +1032,106 @@ impl OwnedPrefill {
             let w = &layers[l];
             unsafe {
                 // --- PLE block (at entry to layer 1, BEFORE layer 1 Attention HC read, matching `prefill.rs:2621`) ---
+                // Gather PLE rows across multiple CPU threads into reusable pinned `self.ple_host`
+                // while layer 0 executes asynchronously on the GPU, then issue pinned async H2D.
                 if l == 1 && ple_on {
+                    if self.ple_pending {
+                        let rc = hip_sys::hipEventSynchronize(self.ple_copied);
+                        if rc != hip_sys::hipSuccess {
+                            return Err(format!("owned prefill: ple event sync failed ({rc:?})"));
+                        }
+                        self.ple_pending = false;
+                    }
+                    let ple_table = rt.objects.ple_table.as_ref().unwrap();
+                    let n_heads = super::weights::ple_reader::PLE_N_HEADS;
+                    let n_us = n as usize;
+                    let nth = if ple_table.mmap_mode() && t >= 128 {
+                        (t / 64).min(8)
+                    } else {
+                        1
+                    };
+                    let rows_all = &mut self.ple_rows[..t * n_heads];
+                    let emb_all = &mut self.ple_host.as_mut_slice()[..t * n_us];
+                    if nth > 1 {
+                        let mut first_err: Option<String> = None;
+                        std::thread::scope(|sc| {
+                            let mut handles = Vec::with_capacity(nth);
+                            let mut rem_rows = rows_all;
+                            let mut rem_emb = emb_all;
+                            for k in 0..nth {
+                                let a = t * k / nth;
+                                let b = t * (k + 1) / nth;
+                                let cnt = b - a;
+                                let (r_cur, r_rest) = rem_rows.split_at_mut(cnt * n_heads);
+                                let (e_cur, e_rest) = rem_emb.split_at_mut(cnt * n_us);
+                                rem_rows = r_rest;
+                                rem_emb = e_rest;
+                                handles.push(sc.spawn(move || -> Result<(), String> {
+                                    let at = |idx: usize| -> i32 {
+                                        if idx < 2 {
+                                            ple_prev0[idx]
+                                        } else {
+                                            tokens[idx - 2]
+                                        }
+                                    };
+                                    let mut pv = [at(a), at(a + 1)];
+                                    for i in 0..cnt {
+                                        let tok = tokens[a + i];
+                                        super::weights::ple::ngram_rows_one(
+                                            tok,
+                                            pv,
+                                            &mut r_cur[i * n_heads..(i + 1) * n_heads],
+                                        );
+                                        pv = [pv[1], tok];
+                                    }
+                                    ple_table.gather_batch(r_cur, cnt, e_cur)
+                                }));
+                            }
+                            for h in handles {
+                                match h.join() {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(e);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if first_err.is_none() {
+                                            first_err =
+                                                Some("owned prefill: PLE worker panicked".into());
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        if let Some(e) = first_err {
+                            return Err(e);
+                        }
+                    } else {
+                        let mut pv = ple_prev0;
+                        for (i, &tok) in tokens.iter().enumerate() {
+                            super::weights::ple::ngram_rows_one(
+                                tok,
+                                pv,
+                                &mut rows_all[i * n_heads..(i + 1) * n_heads],
+                            );
+                            pv = [pv[1], tok];
+                        }
+                        ple_table.gather_batch(rows_all, t, emb_all)?;
+                    }
+                    let rc1 = hip_sys::hipMemcpyAsync(
+                        self.ple_emb.as_mut_ptr().cast(),
+                        self.ple_host.as_ptr().cast(),
+                        t * n_us * 4,
+                        hip_sys::hipMemcpyHostToDevice,
+                        cs.cast(),
+                    );
+                    let rc2 = hip_sys::hipEventRecord(self.ple_copied, cs.cast());
+                    if rc1 != hip_sys::hipSuccess || rc2 != hip_sys::hipSuccess {
+                        return Err(format!("owned prefill: PLE H2D failed ({rc1:?}, {rc2:?})"));
+                    }
+                    self.ple_pending = true;
+                    ev_t.mark(0, cs);
                     let tp = sync_t();
                     if let Some(ref sp) = standalone_ple {
                         let hdim = hc * n;
@@ -865,6 +1193,15 @@ impl OwnedPrefill {
                                 0.0,
                                 0,
                             );
+                            if r16_fmt > 0 {
+                                (f.gr16_widen)(
+                                    self.r16_buf.as_ptr(),
+                                    self.r_buf.as_mut_ptr(),
+                                    t64,
+                                    r16_fmt,
+                                    cs,
+                                );
+                            }
                             let rc = postops(
                                 &sp.weights,
                                 key,
@@ -880,7 +1217,25 @@ impl OwnedPrefill {
                             if rc < 0 {
                                 return Err("owned prefill: ple_postops_batch_raw failed".into());
                             }
+                            if r16_fmt > 0 {
+                                (f.gr16_narrow)(
+                                    self.r_buf.as_ptr(),
+                                    self.r16_buf.as_mut_ptr(),
+                                    t64,
+                                    r16_fmt,
+                                    cs,
+                                );
+                            }
                         } else {
+                            if r16_fmt > 0 {
+                                (f.gr16_widen)(
+                                    self.r16_buf.as_ptr(),
+                                    self.r_buf.as_mut_ptr(),
+                                    t64,
+                                    r16_fmt,
+                                    cs,
+                                );
+                            }
                             for ti in 0..t {
                                 let emb_i = self.ple_emb.as_ptr().add(ti * (n as usize));
                                 let r_i = self.r_buf.as_mut_ptr().add(ti * (hc * n) as usize);
@@ -899,6 +1254,15 @@ impl OwnedPrefill {
                                 }
                                 (f.ple_history_advance)(ss_ple_hist, norm_out, cs);
                             }
+                            if r16_fmt > 0 {
+                                (f.gr16_narrow)(
+                                    self.r_buf.as_ptr(),
+                                    self.r16_buf.as_mut_ptr(),
+                                    t64,
+                                    r16_fmt,
+                                    cs,
+                                );
+                            }
                         }
                     }
                     if prof {
@@ -907,20 +1271,37 @@ impl OwnedPrefill {
                 }
 
                 let th0 = sync_t();
+                ev_t.mark(1, cs);
                 // --- Attention/Mixer HC Read --- (fused into previous layer's MoE HC write except at l=0 or after PLE at l=1)
                 if l == 0 || (l == 1 && ple_on) {
-                    (f.gr_norm_rs)(
-                        self.r_buf.as_ptr(),
-                        w.hc_norm[0],
-                        eps,
-                        self.rs_buf.as_mut_ptr(),
-                        self.xn16.as_mut_ptr(),
-                        t64,
-                        cs,
-                        ptr::null_mut(),
-                        ldx_hc,
-                    );
+                    if r16_fmt > 0 {
+                        (f.gr16_norm_rs)(
+                            self.r16_buf.as_ptr(),
+                            w.hc_norm[0],
+                            eps,
+                            self.rs_buf.as_mut_ptr(),
+                            self.xn16.as_mut_ptr(),
+                            t64,
+                            r16_fmt,
+                            cs,
+                            ptr::null_mut(),
+                            ldx_hc,
+                        );
+                    } else {
+                        (f.gr_norm_rs)(
+                            self.r_buf.as_ptr(),
+                            w.hc_norm[0],
+                            eps,
+                            self.rs_buf.as_mut_ptr(),
+                            self.xn16.as_mut_ptr(),
+                            t64,
+                            cs,
+                            ptr::null_mut(),
+                            ldx_hc,
+                        );
+                    }
                 }
+                let thcd0 = sync_t();
                 let fused0 = t64 >= 16
                     && !w.hc_down[0].is_null()
                     && !w.hc_inject[0].is_null()
@@ -937,6 +1318,12 @@ impl OwnedPrefill {
                         hc * n,
                         cs,
                     ) != 0;
+                if prof {
+                    if fused0 {
+                        n_hcd_ok += 1;
+                    }
+                    t_hcd += sync_t().duration_since(thcd0).as_secs_f64() * 1000.0;
+                }
                 if !fused0 {
                     let wd0 = self.hc_bf16_ptr(w.hc_down[0], w.hc_q8_down[0], hc_lr * hc * n, cs);
                     (f.gemm_bf16)(
@@ -972,21 +1359,54 @@ impl OwnedPrefill {
                     cs,
                     ptr::null_mut(),
                 );
+                let tupm0 = sync_t();
+                ev_t.mark(2, cs);
+                let need_tap =
+                    dflash_active && super::dflash::tap_needed_for_chunk(l as i64, rem_after);
+                let upmix0_mixed = if need_tap {
+                    self.mixed.as_mut_ptr()
+                } else {
+                    ptr::null_mut()
+                };
                 let upmixed0 = !w.hc_up[0].is_null()
-                    && (f.gr_upmix)(
-                        self.lo16.as_ptr(),
-                        w.hc_up[0],
-                        self.r_buf.as_ptr(),
-                        self.rs_buf.as_ptr(),
-                        w.hc_norm[0],
-                        self.mixed.as_mut_ptr(),
-                        self.mixed16.as_mut_ptr(),
-                        self.mixed_h.as_mut_ptr(),
-                        t64,
-                        cs,
-                        ldx_n,
-                        ldx_n,
-                    ) != 0;
+                    && if r16_fmt > 0 {
+                        (f.gr16_upmix_ld2)(
+                            self.lo16.as_ptr(),
+                            w.hc_up[0],
+                            self.r16_buf.as_ptr(),
+                            self.rs_buf.as_ptr(),
+                            w.hc_norm[0],
+                            upmix0_mixed,
+                            self.mixed16.as_mut_ptr(),
+                            self.mixed_h.as_mut_ptr(),
+                            t64,
+                            r16_fmt,
+                            ld_n_upmix,
+                            ld_n_upmix,
+                            cs,
+                        ) != 0
+                    } else {
+                        (f.gr_upmix)(
+                            self.lo16.as_ptr(),
+                            w.hc_up[0],
+                            self.r_buf.as_ptr(),
+                            self.rs_buf.as_ptr(),
+                            w.hc_norm[0],
+                            upmix0_mixed,
+                            self.mixed16.as_mut_ptr(),
+                            self.mixed_h.as_mut_ptr(),
+                            t64,
+                            cs,
+                            ld_n_upmix,
+                            ld_n_upmix,
+                        ) != 0
+                    };
+                if prof {
+                    if upmixed0 {
+                        n_upm_ok += 1;
+                    }
+                    t_upm += sync_t().duration_since(tupm0).as_secs_f64() * 1000.0;
+                }
                 let ldx_m0 = if upmixed0 { ldx_n } else { 0 };
                 if !upmixed0 {
                     let wu0 = self.hc_bf16_ptr(w.hc_up[0], w.hc_q8_up[0], hc * n * hc_lr, cs);
@@ -1016,14 +1436,15 @@ impl OwnedPrefill {
                     );
                 }
 
-                // DFlash2 target-layer feature tap during prefill.
-                if dflash_active && super::dflash::is_tap_layer(l as i64) {
+                // DFlash2 target-layer feature tap during prefill (tail chunks only).
+                if need_tap {
                     super::dflash::tap_prefill(l as i64, self.mixed.as_ptr(), t64, cs);
                 }
                 if prof {
                     t_hc += sync_t().duration_since(th0).as_secs_f64() * 1000.0;
                 }
                 let tm0 = sync_t();
+                ev_t.mark(if qsa_idx[l] < 0 { 3 } else { 4 }, cs);
 
                 // --- Mixer: GDN or QSA ---
                 if qsa_idx[l] < 0 {
@@ -1457,20 +1878,44 @@ impl OwnedPrefill {
                     }
                 }
                 let tmhc0 = sync_t();
-                (f.gr_write_norm_rs)(
-                    self.r_buf.as_mut_ptr(),
-                    self.bo.as_ptr(),
-                    self.inj.as_ptr(),
-                    hc,
-                    w.hc_norm[1],
-                    eps,
-                    self.rs_buf.as_mut_ptr(),
-                    self.xn16.as_mut_ptr(),
-                    t64,
-                    cs,
-                    ptr::null_mut(),
-                    ldx_hc,
-                );
+                let twr0 = sync_t();
+                ev_t.mark(5, cs);
+                if r16_fmt > 0 {
+                    (f.gr16_write_norm_rs)(
+                        self.r16_buf.as_mut_ptr(),
+                        self.bo.as_ptr(),
+                        self.inj.as_ptr(),
+                        hc,
+                        w.hc_norm[1],
+                        eps,
+                        self.rs_buf.as_mut_ptr(),
+                        self.xn16.as_mut_ptr(),
+                        t64,
+                        r16_fmt,
+                        cs,
+                        ptr::null_mut(),
+                        ldx_hc,
+                    );
+                } else {
+                    (f.gr_write_norm_rs)(
+                        self.r_buf.as_mut_ptr(),
+                        self.bo.as_ptr(),
+                        self.inj.as_ptr(),
+                        hc,
+                        w.hc_norm[1],
+                        eps,
+                        self.rs_buf.as_mut_ptr(),
+                        self.xn16.as_mut_ptr(),
+                        t64,
+                        cs,
+                        ptr::null_mut(),
+                        ldx_hc,
+                    );
+                }
+                if prof {
+                    t_wr += sync_t().duration_since(twr0).as_secs_f64() * 1000.0;
+                }
+                ev_t.mark(6, cs);
                 let fused1 = t64 >= 16
                     && !w.hc_down[1].is_null()
                     && !w.hc_inject[1].is_null()
@@ -1522,21 +1967,66 @@ impl OwnedPrefill {
                     cs,
                     ptr::null_mut(),
                 );
-                let upmixed1 = !w.hc_up[1].is_null()
-                    && (f.gr_upmix)(
-                        self.lo16.as_ptr(),
-                        w.hc_up[1],
-                        self.r_buf.as_ptr(),
-                        self.rs_buf.as_ptr(),
-                        w.hc_norm[1],
-                        self.mixed.as_mut_ptr(),
-                        self.mixed16.as_mut_ptr(),
-                        self.mixed_h.as_mut_ptr(),
-                        t64,
-                        cs,
-                        ldx_n,
-                        ldx_n,
-                    ) != 0;
+                let mut upmix1_qact_done = false;
+                let mut upmixed1 = false;
+                if !w.hc_up[1].is_null() {
+                    if r16_fmt > 0 {
+                        if (f.gr16_upmix_qact)(
+                            self.lo16.as_ptr(),
+                            w.hc_up[1],
+                            self.r16_buf.as_ptr(),
+                            self.rs_buf.as_ptr(),
+                            w.hc_norm[1],
+                            ptr::null_mut(),
+                            self.mixed16.as_mut_ptr(),
+                            self.mixed_h.as_mut_ptr(),
+                            self.xa_buf.as_mut_ptr(),
+                            t64,
+                            r16_fmt,
+                            ld_n_upmix,
+                            ld_n_upmix,
+                            cs,
+                        ) != 0
+                        {
+                            upmixed1 = true;
+                            upmix1_qact_done = true;
+                        }
+                    }
+                    if !upmixed1 {
+                        upmixed1 = if r16_fmt > 0 {
+                            (f.gr16_upmix_ld2)(
+                                self.lo16.as_ptr(),
+                                w.hc_up[1],
+                                self.r16_buf.as_ptr(),
+                                self.rs_buf.as_ptr(),
+                                w.hc_norm[1],
+                                self.mixed.as_mut_ptr(),
+                                self.mixed16.as_mut_ptr(),
+                                self.mixed_h.as_mut_ptr(),
+                                t64,
+                                r16_fmt,
+                                ld_n_upmix,
+                                ld_n_upmix,
+                                cs,
+                            ) != 0
+                        } else {
+                            (f.gr_upmix)(
+                                self.lo16.as_ptr(),
+                                w.hc_up[1],
+                                self.r_buf.as_ptr(),
+                                self.rs_buf.as_ptr(),
+                                w.hc_norm[1],
+                                self.mixed.as_mut_ptr(),
+                                self.mixed16.as_mut_ptr(),
+                                self.mixed_h.as_mut_ptr(),
+                                t64,
+                                cs,
+                                ld_n_upmix,
+                                ld_n_upmix,
+                            ) != 0
+                        };
+                    }
+                }
                 let ldx_m1 = if upmixed1 { ldx_n } else { 0 };
                 if !upmixed1 {
                     let wu1 = self.hc_bf16_ptr(w.hc_up[1], w.hc_q8_up[1], hc * n * hc_lr, cs);
@@ -1571,6 +2061,7 @@ impl OwnedPrefill {
                     t_hc += sync_t().duration_since(tmhc0).as_secs_f64() * 1000.0;
                 }
                 let tmfe0 = sync_t();
+                ev_t.mark(7, cs);
                 (f.gemm_bf16)(
                     self.gemm,
                     self.mixed16.as_ptr(),
@@ -1652,6 +2143,11 @@ impl OwnedPrefill {
                 );
 
                 // Fused routed experts (all resident in `cache.base`)
+                let texp0 = sync_t();
+                ev_t.mark(8, cs);
+                if prof {
+                    t_sh += texp0.duration_since(tmfe0).as_secs_f64() * 1000.0;
+                }
                 let row = &nat_lay.rows[l];
                 let row_bytes = |ty: i32, cols: i64| -> u64 {
                     if let Some((eb, bb)) = super::weights::native::block_geometry(ty as u32) {
@@ -1682,14 +2178,16 @@ impl OwnedPrefill {
                     tail_off: row.blob_bytes,
                     blob_bytes: row.blob_bytes,
                 };
-                (f.fused_quantize_act)(
-                    self.mixed.as_ptr(),
-                    t64,
-                    n,
-                    self.xa_buf.as_mut_ptr().cast(),
-                    cs,
-                    1,
-                );
+                if !upmix1_qact_done {
+                    (f.fused_quantize_act)(
+                        self.mixed.as_ptr(),
+                        t64,
+                        n,
+                        self.xa_buf.as_mut_ptr().cast(),
+                        cs,
+                        1,
+                    );
+                }
                 (f.fused_group)(
                     self.ids_dev.as_ptr(),
                     t64 * k,
@@ -1731,37 +2229,25 @@ impl OwnedPrefill {
                     );
                     e0 = e1;
                 }
-                if (f.fused_dm_f16_used)() != 0 {
-                    (f.moe_combine16)(
+                let tcomb0 = sync_t();
+                ev_t.mark(9, cs);
+                if prof {
+                    t_exp += tcomb0.duration_since(texp0).as_secs_f64() * 1000.0;
+                }
+                // --- MoE combine + HC Write (fused `moe16_write_norm_rs` when R16 + dm16 active!) ---
+                let dm16_on = (f.fused_dm_f16_used)() != 0;
+                let fuse_next = l + 1 < layers.len() && !(l == 0 && ple_on);
+                if dm16_on && r16_fmt > 0 && fuse_next {
+                    if prof {
+                        n_dm16_ok += 1;
+                    }
+                    (f.moe16_write_norm_rs)(
                         self.dm_buf.as_ptr().cast(),
                         self.slot_dev.as_ptr(),
                         self.route_w.as_ptr(),
                         self.shared.as_ptr(),
                         self.sg_out.as_ptr(),
-                        self.bo.as_mut_ptr(),
-                        t64,
-                        cs,
-                    );
-                } else {
-                    (f.moe_combine)(
-                        self.dm_buf.as_ptr(),
-                        self.slot_dev.as_ptr(),
-                        self.route_w.as_ptr(),
-                        self.shared.as_ptr(),
-                        self.sg_out.as_ptr(),
-                        self.bo.as_mut_ptr(),
-                        t64,
-                        cs,
-                        ptr::null(),
-                    );
-                }
-
-                // --- MoE HC Write (fused with next layer's Attention HC read norm when no PLE follows) ---
-                let fuse_next = l + 1 < layers.len() && !(l == 0 && ple_on);
-                if fuse_next {
-                    (f.gr_write_norm_rs)(
-                        self.r_buf.as_mut_ptr(),
-                        self.bo.as_ptr(),
+                        self.r16_buf.as_mut_ptr(),
                         self.inj.as_ptr(),
                         hc,
                         layers[l + 1].hc_norm[0],
@@ -1769,28 +2255,103 @@ impl OwnedPrefill {
                         self.rs_buf.as_mut_ptr(),
                         self.xn16.as_mut_ptr(),
                         t64,
+                        r16_fmt,
                         cs,
                         ptr::null_mut(),
                         ldx_hc,
                     );
                 } else {
-                    (f.gr_write)(
-                        self.r_buf.as_mut_ptr(),
-                        self.bo.as_ptr(),
-                        self.inj.as_ptr(),
-                        hc,
-                        t64,
-                        cs,
-                    );
+                    if dm16_on {
+                        if prof {
+                            n_dm16_ok += 1;
+                        }
+                        (f.moe_combine16)(
+                            self.dm_buf.as_ptr().cast(),
+                            self.slot_dev.as_ptr(),
+                            self.route_w.as_ptr(),
+                            self.shared.as_ptr(),
+                            self.sg_out.as_ptr(),
+                            self.bo.as_mut_ptr(),
+                            t64,
+                            cs,
+                        );
+                    } else {
+                        (f.moe_combine)(
+                            self.dm_buf.as_ptr(),
+                            self.slot_dev.as_ptr(),
+                            self.route_w.as_ptr(),
+                            self.shared.as_ptr(),
+                            self.sg_out.as_ptr(),
+                            self.bo.as_mut_ptr(),
+                            t64,
+                            cs,
+                            ptr::null(),
+                        );
+                    }
+                    if fuse_next {
+                        if r16_fmt > 0 {
+                            (f.gr16_write_norm_rs)(
+                                self.r16_buf.as_mut_ptr(),
+                                self.bo.as_ptr(),
+                                self.inj.as_ptr(),
+                                hc,
+                                layers[l + 1].hc_norm[0],
+                                eps,
+                                self.rs_buf.as_mut_ptr(),
+                                self.xn16.as_mut_ptr(),
+                                t64,
+                                r16_fmt,
+                                cs,
+                                ptr::null_mut(),
+                                ldx_hc,
+                            );
+                        } else {
+                            (f.gr_write_norm_rs)(
+                                self.r_buf.as_mut_ptr(),
+                                self.bo.as_ptr(),
+                                self.inj.as_ptr(),
+                                hc,
+                                layers[l + 1].hc_norm[0],
+                                eps,
+                                self.rs_buf.as_mut_ptr(),
+                                self.xn16.as_mut_ptr(),
+                                t64,
+                                cs,
+                                ptr::null_mut(),
+                                ldx_hc,
+                            );
+                        }
+                    } else if r16_fmt > 0 {
+                        (f.gr16_write)(
+                            self.r16_buf.as_mut_ptr(),
+                            self.bo.as_ptr(),
+                            self.inj.as_ptr(),
+                            hc,
+                            t64,
+                            r16_fmt,
+                            cs,
+                        );
+                    } else {
+                        (f.gr_write)(
+                            self.r_buf.as_mut_ptr(),
+                            self.bo.as_ptr(),
+                            self.inj.as_ptr(),
+                            hc,
+                            t64,
+                            cs,
+                        );
+                    }
                 }
                 if prof {
-                    let dt = sync_t().duration_since(tmfe0).as_secs_f64() * 1000.0;
-                    t_moe += dt;
+                    let tn = sync_t();
+                    t_comb += tn.duration_since(tcomb0).as_secs_f64() * 1000.0;
+                    t_moe += tn.duration_since(tmfe0).as_secs_f64() * 1000.0;
                 }
             }
         }
 
         // 6. DFlash2 prefill KV inject for this chunk.
+        ev_t.mark(0, cs);
         let tdf0 = sync_t();
         if dflash_active {
             let df_key = match slot {
@@ -1810,6 +2371,17 @@ impl OwnedPrefill {
         // 7. If this is the final chunk, copy row `t - 1` of `R` into `verifier_arena.r` and run `record_head`.
         let thd0 = sync_t();
         if run_head {
+            if r16_fmt > 0 {
+                unsafe {
+                    (f.gr16_widen)(
+                        self.r16_buf.as_ptr().add((t - 1) * (hc * n) as usize),
+                        self.r_buf.as_mut_ptr().add((t - 1) * (hc * n) as usize),
+                        1,
+                        r16_fmt,
+                        cs,
+                    );
+                }
+            }
             let va = rt
                 .objects
                 .verifier_arena
@@ -1835,18 +2407,40 @@ impl OwnedPrefill {
             rec.begin(1, cs)?;
             rec.record_head()?;
             rt.sync_stream()?;
+            if ev_prof {
+                ev_t.fold();
+                let m = &ev_t.ms;
+                let tot: f64 = m.iter().sum();
+                eprintln!(
+                    "[pf_ev] t={t} pos0={pos0} gpu={tot:.1}ms ({:.0} tok/s) hcd0={:.1} upm0={:.1} gdn={:.1} qsa={:.1} wr0={:.1} hc1={:.1} sh={:.1} exp={:.1} comb+wr1={:.1} ple={:.1}",
+                    (t as f64) * 1000.0 / tot.max(0.001),
+                    m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[0]
+                );
+            }
             if prof {
                 let t_head = sync_t().duration_since(thd0).as_secs_f64() * 1000.0;
                 let tot = sync_t().duration_since(t_all).as_secs_f64() * 1000.0;
-                eprintln!("[pf_prof] t={t} pos0={pos0} total={tot:.1}ms ({:.0} tok/s) ple={t_ple:.1}ms hc={t_hc:.1}ms gdn={t_gdn:.1}ms qsa={t_qsa:.1}ms moe={t_moe:.1}ms df={t_df:.1}ms head={t_head:.1}ms", (t as f64) * 1000.0 / tot.max(0.001));
+                eprintln!("[pf_prof] t={t} pos0={pos0} total={tot:.1}ms ({:.0} tok/s) ple={t_ple:.1}ms hc={t_hc:.1}ms (hcd={t_hcd:.1}/{n_hcd_ok} upm={t_upm:.1}/{n_upm_ok} wr={t_wr:.1}) gdn={t_gdn:.1}ms qsa={t_qsa:.1}ms moe={t_moe:.1}ms (sh={t_sh:.1} exp={t_exp:.1} comb={t_comb:.1} dm16={n_dm16_ok}) df={t_df:.1}ms head={t_head:.1}ms", (t as f64) * 1000.0 / tot.max(0.001));
             }
             return Ok(rt.window_io.m_out.as_slice()[0]);
         }
 
-        rt.sync_stream()?;
+        if ev_prof || prof {
+            rt.sync_stream()?;
+        }
+        if ev_prof {
+            ev_t.fold();
+            let m = &ev_t.ms;
+            let tot: f64 = m.iter().sum();
+            eprintln!(
+                "[pf_ev] t={t} pos0={pos0} gpu={tot:.1}ms ({:.0} tok/s) hcd0={:.1} upm0={:.1} gdn={:.1} qsa={:.1} wr0={:.1} hc1={:.1} sh={:.1} exp={:.1} comb+wr1={:.1} ple={:.1}",
+                (t as f64) * 1000.0 / tot.max(0.001),
+                m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[0]
+            );
+        }
         if prof {
             let tot = sync_t().duration_since(t_all).as_secs_f64() * 1000.0;
-            eprintln!("[pf_prof] t={t} pos0={pos0} total={tot:.1}ms ({:.0} tok/s) ple={t_ple:.1}ms hc={t_hc:.1}ms gdn={t_gdn:.1}ms qsa={t_qsa:.1}ms moe={t_moe:.1}ms df={t_df:.1}ms", (t as f64) * 1000.0 / tot.max(0.001));
+            eprintln!("[pf_prof] t={t} pos0={pos0} total={tot:.1}ms ({:.0} tok/s) ple={t_ple:.1}ms hc={t_hc:.1}ms (hcd={t_hcd:.1}/{n_hcd_ok} upm={t_upm:.1}/{n_upm_ok} wr={t_wr:.1}) gdn={t_gdn:.1}ms qsa={t_qsa:.1}ms moe={t_moe:.1}ms (sh={t_sh:.1} exp={t_exp:.1} comb={t_comb:.1} dm16={n_dm16_ok}) df={t_df:.1}ms", (t as f64) * 1000.0 / tot.max(0.001));
         }
         Ok(0)
     }
