@@ -10,7 +10,7 @@ use std::ptr;
 pub use hip_sys::{hipError_t, hipStream_t, hipSuccess};
 use talus_core_api::{CoreError, Result};
 
-pub const TKN_ABI_VERSION: c_int = 18;
+pub const TKN_ABI_VERSION: c_int = 19;
 pub const TKN_MAX_GDP_LAYERS: usize = 64;
 pub const TKN_MAX_MQA_LAYERS: usize = 16;
 
@@ -70,7 +70,7 @@ pub fn is_q8_1_weight_qtype(qtype: u32) -> bool {
 #[inline]
 pub fn block32_bytes(qtype: u32) -> Option<usize> {
     match qtype {
-        TKN_QTYPE_Q8_0 => Some(34),
+        TKN_QTYPE_Q8_0 | TKN_QTYPE_Q8_0_PACKED => Some(34),
         TKN_QTYPE_Q4_0 => Some(18),
         TKN_QTYPE_Q5_0 => Some(22),
         TKN_QTYPE_Q6_0 => Some(26),
@@ -225,6 +225,25 @@ pub struct Tkn {
         *const f32,
         *const f32,
         *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut c_void,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        S,
+    ) -> c_int,
+    pub hc_write_read2_norm_q8: unsafe extern "C" fn(
+        *mut f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut c_void,
         *const f32,
         *const f32,
         *mut f32,
@@ -938,6 +957,8 @@ pub struct Tkn {
         c_int,
         S,
     ) -> c_int,
+    pub npu_begin_chunk_check: unsafe extern "C" fn(*mut c_void) -> c_int,
+    pub npu_end_chunk_check: unsafe extern "C" fn(*mut c_void) -> c_int,
 }
 
 unsafe impl Send for Tkn {}
@@ -1025,6 +1046,7 @@ impl Tkn {
                 quantize_q8_1: load_sym(h, "tkn_quantize_q8_1")?,
                 hc_read_norm_q8: load_sym(h, "tkn_hc_read_norm_q8")?,
                 hc_write_read_norm_q8: load_sym(h, "tkn_hc_write_read_norm_q8")?,
+                hc_write_read2_norm_q8: load_sym(h, "tkn_hc_write_read2_norm_q8")?,
                 rms_norm_q8: load_sym(h, "tkn_rms_norm_q8")?,
                 relu_clamp_sqr_q8: load_sym(h, "tkn_relu_clamp_sqr_q8")?,
                 concat_norm2_q8: load_sym(h, "tkn_concat_norm2_q8")?,
@@ -1105,6 +1127,8 @@ impl Tkn {
                 npu_wait: load_sym(h, "tkn_npu_wait")?,
                 npu_decode_slices_f32: load_sym(h, "tkn_npu_decode_slices_f32")?,
                 npu_chain_relu2_submit: load_sym(h, "tkn_npu_chain_relu2_submit")?,
+                npu_begin_chunk_check: load_sym(h, "tkn_npu_begin_chunk_check")?,
+                npu_end_chunk_check: load_sym(h, "tkn_npu_end_chunk_check")?,
             };
             let v = unsafe { (tkn.abi_version)() };
             if v != TKN_ABI_VERSION {

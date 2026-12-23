@@ -16,7 +16,7 @@ use talus_spec::sampling::{decide_sampled, sample_from_logits, Mt19937_64, SampC
 use super::ffi::{
     block32_bytes, ck, ckh, hipStream_t, is_q8_1_weight_qtype, DevBuf, Tkn, TknNpuStats,
     TknSlotView, TKN_MAX_GDP_LAYERS, TKN_MAX_MQA_LAYERS, TKN_QTYPE_Q4_0, TKN_QTYPE_Q5_0,
-    TKN_QTYPE_Q6_0, TKN_QTYPE_Q8_0,
+    TKN_QTYPE_Q6_0, TKN_QTYPE_Q8_0, TKN_QTYPE_Q8_0_PACKED,
 };
 use super::mtp::{validate_mtp_gguf, NemochonkMtpWeights};
 use super::vision::IMG_TOK;
@@ -752,7 +752,6 @@ pub struct NemochonkEngine {
     max_ctx: usize,
     max_chunk: usize,
     slot_cap: usize,
-    idx_score_chunk: usize,
     n_gdp: usize,
     n_mqa: usize,
     conv_c: usize,
@@ -869,6 +868,172 @@ pub struct NemochonkEngine {
 
     // Shared parked LRU conversation cache in host RAM (talus-state)
     conv_cache: talus_state::ConversationCache<ParkedPayload>,
+
+    // Optional zero-overhead-when-off HIP-event prefill stage profiler (`TALUS_NEMOCHONK_PF_PROF=1`)
+    pf_prof: Option<std::cell::RefCell<PfEvProf>>,
+    // Opt-in per-layer check_finite debugging (`TALUS_NEMOCHONK_CHECK_FINITE_LAYERS=1`);
+    // by default we scan `streams` + `logits` once at end-of-chunk (saving ~57 ms/2048-tok chunk).
+    check_finite_layers: bool,
+}
+
+const PF_B_HC_NORM: usize = 0;
+const PF_B_DENSE_GDP: usize = 1;
+const PF_B_GDP_CONV: usize = 2;
+const PF_B_GDP_STEP: usize = 3;
+const PF_B_DENSE_MQA: usize = 4;
+const PF_B_MQA_ATTN: usize = 5;
+const PF_B_DENSE_FFN: usize = 6;
+const PF_B_MOE_ROUTE: usize = 7;
+const PF_B_MOE_MX_UP: usize = 8;
+const PF_B_MOE_MX_DN: usize = 9;
+const PF_B_MOE_COMB: usize = 10;
+const PF_B_MOE_SHEXP: usize = 11;
+const PF_B_NPU_SUB: usize = 12;
+const PF_B_NPU_WAIT: usize = 13;
+const PF_B_CHK_FIN: usize = 14;
+const PF_B_MTP_TAIL: usize = 15;
+const PF_N_BUCKETS: usize = 16;
+
+const PF_BUCKET_NAMES: [&str; PF_N_BUCKETS] = [
+    "hc_norm",
+    "dense_gdp",
+    "gdp_conv",
+    "gdp_step",
+    "dense_mqa",
+    "mqa_attn",
+    "dense_ffn",
+    "moe_route",
+    "moe_mx_up",
+    "moe_mx_dn",
+    "moe_comb",
+    "moe_shexp",
+    "npu_sub",
+    "npu_wait",
+    "chk_fin",
+    "mtp_tail",
+];
+
+struct PfEvProf {
+    events: Vec<hip_sys::hipEvent_t>,
+    /// `marks[k]` is the bucket index for interval `(events[k], events[k + 1])`.
+    marks: Vec<usize>,
+    active: bool,
+    t_wall: std::time::Instant,
+    host_npu_sub_ms: f64,
+    host_npu_wait_ms: f64,
+    host_npu_dec_ms: f64,
+}
+
+impl PfEvProf {
+    fn new() -> Self {
+        Self {
+            events: Vec::with_capacity(1024),
+            marks: Vec::with_capacity(1024),
+            active: false,
+            t_wall: std::time::Instant::now(),
+            host_npu_sub_ms: 0.0,
+            host_npu_wait_ms: 0.0,
+            host_npu_dec_ms: 0.0,
+        }
+    }
+
+    fn ensure_event(&mut self, idx: usize) -> Option<hip_sys::hipEvent_t> {
+        while self.events.len() <= idx {
+            let mut ev: hip_sys::hipEvent_t = ptr::null_mut();
+            let rc = unsafe { hip_sys::hipEventCreate(&mut ev) };
+            if rc != hip_sys::hipSuccess {
+                return None;
+            }
+            self.events.push(ev);
+        }
+        Some(self.events[idx])
+    }
+
+    fn begin(&mut self, stream: hipStream_t) {
+        self.marks.clear();
+        self.host_npu_sub_ms = 0.0;
+        self.host_npu_wait_ms = 0.0;
+        self.host_npu_dec_ms = 0.0;
+        self.t_wall = std::time::Instant::now();
+        if let Some(ev) = self.ensure_event(0) {
+            unsafe {
+                let _ = hip_sys::hipEventRecord(ev, stream);
+            }
+            self.active = true;
+        } else {
+            self.active = false;
+        }
+    }
+
+    fn mark(&mut self, bucket: usize, stream: hipStream_t) {
+        if !self.active {
+            return;
+        }
+        let idx = self.marks.len() + 1;
+        if let Some(ev) = self.ensure_event(idx) {
+            unsafe {
+                let _ = hip_sys::hipEventRecord(ev, stream);
+            }
+            self.marks.push(bucket);
+        }
+    }
+
+    fn finish(&mut self, t: usize, pos0: usize, stream: hipStream_t) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        unsafe {
+            let _ = hip_sys::hipStreamSynchronize(stream);
+        }
+        let wall_ms = self.t_wall.elapsed().as_secs_f64() * 1000.0;
+        let mut totals = [0.0f64; PF_N_BUCKETS];
+        for (i, &b) in self.marks.iter().enumerate() {
+            let mut dt = 0.0f32;
+            let rc = unsafe {
+                hip_sys::hipEventElapsedTime(&mut dt, self.events[i], self.events[i + 1])
+            };
+            if rc == hip_sys::hipSuccess && b < PF_N_BUCKETS {
+                totals[b] += dt as f64;
+            }
+        }
+        let gpu_ms: f64 = totals.iter().sum();
+        let tps = if wall_ms > 0.0 {
+            (t as f64) / (wall_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let mut parts = Vec::new();
+        for (b, name) in PF_BUCKET_NAMES.iter().enumerate() {
+            if totals[b] >= 0.05 {
+                let pct = if gpu_ms > 0.0 {
+                    totals[b] * 100.0 / gpu_ms
+                } else {
+                    0.0
+                };
+                parts.push(format!("{name}={:.1}ms({:.1}%)", totals[b], pct));
+            }
+        }
+        eprintln!(
+            "talus-nemochonk-pfprof: T={t} pos0={pos0} wall={wall_ms:.1}ms ({tps:.1} tok/s) gpu_ev={gpu_ms:.1}ms host_npu(sub={:.1}ms wait={:.1}ms dec={:.1}ms) | {}",
+            self.host_npu_sub_ms,
+            self.host_npu_wait_ms,
+            self.host_npu_dec_ms,
+            parts.join(" ")
+        );
+    }
+}
+
+impl Drop for PfEvProf {
+    fn drop(&mut self) {
+        for ev in self.events.drain(..) {
+            if !ev.is_null() {
+                unsafe {
+                    let _ = hip_sys::hipEventDestroy(ev);
+                }
+            }
+        }
+    }
 }
 
 unsafe impl Send for NemochonkEngine {}
@@ -953,7 +1118,7 @@ impl NemochonkEngine {
         };
 
         let max_ctx = opt.max_context.clamp(64, hp_probe.ctx_train);
-        let max_chunk = opt.max_chunk.clamp(MAX_VERIFY_ROWS, 2048);
+        let max_chunk = opt.max_chunk.clamp(MAX_VERIFY_ROWS, 4096);
         let n_sessions = opt.n_sessions.clamp(1, MAX_BATCH_SLOTS + 1);
         let runtime_est = estimate_runtime_bytes(
             &hp_probe,
@@ -1352,7 +1517,6 @@ impl NemochonkEngine {
             max_ctx,
             max_chunk,
             slot_cap,
-            idx_score_chunk,
             n_gdp,
             n_mqa,
             conv_c,
@@ -1454,6 +1618,10 @@ impl NemochonkEngine {
                     .unwrap_or(2560)
                     .saturating_mul(1024 * 1024),
             }),
+            pf_prof: (std::env::var("TALUS_NEMOCHONK_PF_PROF").as_deref() == Ok("1"))
+                .then(|| std::cell::RefCell::new(PfEvProf::new())),
+            check_finite_layers: std::env::var("TALUS_NEMOCHONK_CHECK_FINITE_LAYERS").as_deref()
+                == Ok("1"),
         })
     }
 
@@ -3520,7 +3688,11 @@ impl NemochonkEngine {
                 && (n_in % 32) == 0
                 && matches!(
                     w.qtype,
-                    TKN_QTYPE_Q8_0 | TKN_QTYPE_Q4_0 | TKN_QTYPE_Q5_0 | TKN_QTYPE_Q6_0
+                    TKN_QTYPE_Q8_0
+                        | TKN_QTYPE_Q8_0_PACKED
+                        | TKN_QTYPE_Q4_0
+                        | TKN_QTYPE_Q5_0
+                        | TKN_QTYPE_Q6_0
                 )
             {
                 let rc = unsafe {
@@ -3629,6 +3801,7 @@ impl NemochonkEngine {
 
         let mut npu_shexp_active = false;
         if let Some((npu, pad_m, up_b, _dn_b, sh_f32)) = npu_shexp {
+            let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
             let rc = unsafe {
                 (self.tkn.npu_submit_f32)(
                     npu.ctx,
@@ -3644,6 +3817,10 @@ impl NemochonkEngine {
                     s,
                 )
             };
+            if let Some(t0) = t0 {
+                self.prof_host_npu(0, t0.elapsed().as_secs_f64() * 1000.0);
+                self.prof_mark(PF_B_NPU_SUB);
+            }
             if rc == 0 {
                 npu_shexp_active = true;
             }
@@ -3800,8 +3977,13 @@ impl NemochonkEngine {
             },
             "tkn_quantize_q8_1 latent",
         )?;
+        self.prof_mark(PF_B_MOE_ROUTE);
         let up_exp_bytes = n_ff_exp * (d_lat / 32) * 17;
         let down_exp_bytes = d_lat * (n_ff_exp / 32) * 17;
+        // For T >= 2, use group-contiguous exp_up_q8 (x_per_id=2): up writes sequentially by
+        // grouped pair index, and down skips redundant k_group_experts and reads contiguously!
+        let up_x_mode: c_int = if t >= 2 { 2 } else { 0 };
+        let dn_x_mode: c_int = if t >= 2 { 2 } else { 1 };
         ck(
             unsafe {
                 (self.tkn.mxfp4_up_relu2_q8)(
@@ -3811,7 +3993,7 @@ impl NemochonkEngine {
                     t as c_int,
                     k as c_int,
                     self.act_q8.as_ptr(),
-                    0,
+                    up_x_mode,
                     self.exp_up_q8.as_mut_ptr(),
                     d_lat as c_int,
                     n_ff_exp as c_int,
@@ -3821,9 +4003,15 @@ impl NemochonkEngine {
             },
             "tkn_mxfp4_up_relu2_q8",
         )?;
+        self.prof_mark(PF_B_MOE_MX_UP);
         if npu_shexp_active {
             if let Some((npu, pad_m, _up_b, dn_b, _sh_f32)) = npu_shexp {
+                let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                 let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
+                if let Some(t0) = t0 {
+                    self.prof_host_npu(1, t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
                 let rc_c = if rc_w == 0 {
                     unsafe {
                         (self.tkn.npu_chain_relu2_submit)(
@@ -3845,6 +4033,10 @@ impl NemochonkEngine {
                 } else {
                     -1
                 };
+                if let Some(t1) = t1 {
+                    self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
+                    self.prof_mark(PF_B_NPU_WAIT);
+                }
                 if rc_c != 0 {
                     npu_shexp_active = false;
                 }
@@ -3859,7 +4051,7 @@ impl NemochonkEngine {
                     t as c_int,
                     k as c_int,
                     self.exp_up_q8.as_ptr(),
-                    1,
+                    dn_x_mode,
                     self.exp_down.as_mut_f32(),
                     n_ff_exp as c_int,
                     d_lat as c_int,
@@ -3868,6 +4060,7 @@ impl NemochonkEngine {
             },
             "tkn_mxfp4_ids_matvec_q8 down",
         )?;
+        self.prof_mark(PF_B_MOE_MX_DN);
         ck(
             unsafe {
                 (self.tkn.moe_combine_norm_q8)(
@@ -3896,12 +4089,18 @@ impl NemochonkEngine {
             t,
             use_mlp_i4,
         )?;
+        self.prof_mark(PF_B_MOE_COMB);
         if let Some(il) = npu_layer_idx {
             self.check_finite(out_ptr, t * n_embd, 1000 + (il as i32) * 10 + 7)?;
         }
         if npu_shexp_active {
             if let Some((npu, pad_m, _up_b, _dn_b, _sh_f32)) = npu_shexp {
+                let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                 let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
+                if let Some(t0) = t0 {
+                    self.prof_host_npu(1, t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
                 let rc_d = if rc_w == 0 {
                     unsafe {
                         (self.tkn.npu_decode_slices_f32)(
@@ -3920,6 +4119,10 @@ impl NemochonkEngine {
                 } else {
                     -1
                 };
+                if let Some(t1) = t1 {
+                    self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
+                    self.prof_mark(PF_B_NPU_WAIT);
+                }
                 if rc_d == 0 {
                     if let Some(il) = npu_layer_idx {
                         self.check_finite(
@@ -3928,7 +4131,7 @@ impl NemochonkEngine {
                             1000 + (il as i32) * 10 + 4,
                         )?;
                     }
-                    return ck(
+                    let res = ck(
                         unsafe {
                             (self.tkn.add)(
                                 out_ptr,
@@ -3939,6 +4142,8 @@ impl NemochonkEngine {
                         },
                         "tkn_add moe+npu_shexp",
                     );
+                    self.prof_mark(PF_B_MOE_COMB);
+                    return res;
                 }
             }
         }
@@ -3983,16 +4188,131 @@ impl NemochonkEngine {
                 t,
                 use_mlp_i4,
             )?;
+            self.prof_mark(PF_B_MOE_SHEXP);
         }
-        ck(
+        let res = ck(
             unsafe { (self.tkn.add)(out_ptr, self.shexp_out.as_f32(), (t * n_embd) as c_int, s) },
             "tkn_add moe+shexp",
-        )
+        );
+        self.prof_mark(PF_B_MOE_COMB);
+        res
+    }
+
+    fn layer_needs_cur_f32(&self, il: usize, t: usize) -> bool {
+        let l = &self.weights.layers[il];
+        if matches!(l.mixer, MixerWeights::Mqa { .. }) {
+            return true;
+        }
+        if let Some(ref n) = self.npu {
+            if n.offload_wg
+                && n.layer_wg_b[il].is_some()
+                && n.pad_m_for(&self.tkn, t, 3072).is_some()
+            {
+                return true;
+            }
+            if n.offload_wv
+                && n.layer_wv_b[il].is_some()
+                && n.pad_m_for(&self.tkn, t, 3072).is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn hc_commit_and_read_layer(
+        &self,
+        write: Option<(DevTensor, DevTensor)>,
+        next_il: Option<usize>,
+        t: usize,
+    ) -> Result<()> {
+        let hp = &self.weights.hp;
+        let s = self.stream as *mut c_void;
+        let n_embd = hp.n_embd;
+        let hc = hp.hc_mult;
+        match (write, next_il) {
+            (Some((mix, w_write)), None) => {
+                let res = ck(
+                    unsafe {
+                        (self.tkn.hc_write)(
+                            self.streams.as_mut_f32(),
+                            mix.as_f32(),
+                            w_write.as_f32(),
+                            self.upd.as_f32(),
+                            t as c_int,
+                            hc as c_int,
+                            n_embd as c_int,
+                            s,
+                        )
+                    },
+                    "tkn_hc_write",
+                );
+                self.prof_mark(PF_B_HC_NORM);
+                res
+            }
+            (write_opt, Some(nil)) => {
+                let nl = &self.weights.layers[nil];
+                let need_f32 = self.layer_needs_cur_f32(nil, t);
+                let (mix_p, ww_p, upd_p) = match write_opt {
+                    Some((mix, w_write)) => (mix.as_f32(), w_write.as_f32(), self.upd.as_f32()),
+                    None => (ptr::null(), ptr::null(), ptr::null()),
+                };
+                let (wr2_p, nw2_p, f2_p, q2_p) = match nl.ffn {
+                    FfnWeights::Moe(ref moe) => (
+                        moe.hc_moe_read.as_f32(),
+                        moe.pre_exp_norm.as_f32(),
+                        self.shortcut.as_mut_f32(),
+                        self.shortcut_q8.as_mut_ptr(),
+                    ),
+                    _ => (ptr::null(), ptr::null(), ptr::null_mut(), ptr::null_mut()),
+                };
+                let res = ck(
+                    unsafe {
+                        (self.tkn.hc_write_read2_norm_q8)(
+                            self.streams.as_mut_f32(),
+                            mix_p,
+                            ww_p,
+                            upd_p,
+                            nl.hc_attn_read.as_f32(),
+                            nl.attn_norm.as_f32(),
+                            if need_f32 {
+                                self.cur.as_mut_f32()
+                            } else {
+                                ptr::null_mut()
+                            },
+                            self.cur_q8.as_mut_ptr(),
+                            wr2_p,
+                            nw2_p,
+                            f2_p,
+                            q2_p,
+                            t as c_int,
+                            hc as c_int,
+                            n_embd as c_int,
+                            hp.rms_eps,
+                            s,
+                        )
+                    },
+                    "tkn_hc_write_read2_norm_q8",
+                );
+                self.prof_mark(PF_B_HC_NORM);
+                res
+            }
+            (None, None) => Ok(()),
+        }
     }
 
     /// Commits attention `self.upd` into `self.streams` (fusing `hc_write + hc_read_norm_q8` whenever
     /// the layer has an FFN) and executes the layer's Dense or MoE FFN block.
     fn finish_attn_and_run_ffn(&self, il: usize, t: usize) -> Result<()> {
+        self.finish_attn_and_run_ffn_next(il, t, None)
+    }
+
+    fn finish_attn_and_run_ffn_next(
+        &self,
+        il: usize,
+        t: usize,
+        next_il: Option<usize>,
+    ) -> Result<()> {
         let hp = &self.weights.hp;
         let l = &self.weights.layers[il];
         let s = self.stream as *mut c_void;
@@ -4000,21 +4320,9 @@ impl NemochonkEngine {
         let hc = hp.hc_mult;
 
         match l.ffn {
-            FfnWeights::None => ck(
-                unsafe {
-                    (self.tkn.hc_write)(
-                        self.streams.as_mut_f32(),
-                        l.hc_attn_mix.as_f32(),
-                        l.hc_attn_write.as_f32(),
-                        self.upd.as_f32(),
-                        t as c_int,
-                        hc as c_int,
-                        n_embd as c_int,
-                        s,
-                    )
-                },
-                "tkn_hc_write attn_only",
-            ),
+            FfnWeights::None => {
+                self.hc_commit_and_read_layer(Some((l.hc_attn_mix, l.hc_attn_write)), next_il, t)
+            }
             FfnWeights::Dense {
                 ffn_norm,
                 hc_ffn_read,
@@ -4047,6 +4355,7 @@ impl NemochonkEngine {
                     },
                     "tkn_hc_write_read_norm_q8 dense",
                 )?;
+                self.prof_mark(PF_B_HC_NORM);
                 let use_mlp_i4 = self.opts.prefill_i4_scope.use_mlp();
                 self.linear_prefill_role(
                     up,
@@ -4083,21 +4392,8 @@ impl NemochonkEngine {
                     t,
                     use_mlp_i4,
                 )?;
-                ck(
-                    unsafe {
-                        (self.tkn.hc_write)(
-                            self.streams.as_mut_f32(),
-                            hc_ffn_mix.as_f32(),
-                            hc_ffn_write.as_f32(),
-                            self.upd.as_f32(),
-                            t as c_int,
-                            hc as c_int,
-                            n_embd as c_int,
-                            s,
-                        )
-                    },
-                    "tkn_hc_write dense_ffn",
-                )
+                self.prof_mark(PF_B_DENSE_FFN);
+                self.hc_commit_and_read_layer(Some((hc_ffn_mix, hc_ffn_write)), next_il, t)
             }
             FfnWeights::Moe(ref moe) => {
                 let n_ff_exp = match hp.ffns[il] {
@@ -4131,6 +4427,7 @@ impl NemochonkEngine {
                     },
                     "tkn_hc_write_read_norm_q8 moe",
                 )?;
+                self.prof_mark(PF_B_HC_NORM);
                 self.run_moe_core(
                     moe.gate_inp,
                     moe.exp_probs_b,
@@ -4154,21 +4451,7 @@ impl NemochonkEngine {
                     t,
                     if want_shexp_f32 { Some(il) } else { None },
                 )?;
-                ck(
-                    unsafe {
-                        (self.tkn.hc_write)(
-                            self.streams.as_mut_f32(),
-                            moe.hc_ffn_mix.as_f32(),
-                            moe.hc_ffn_write.as_f32(),
-                            self.upd.as_f32(),
-                            t as c_int,
-                            hc as c_int,
-                            n_embd as c_int,
-                            s,
-                        )
-                    },
-                    "tkn_hc_write moe",
-                )
+                self.hc_commit_and_read_layer(Some((moe.hc_ffn_mix, moe.hc_ffn_write)), next_il, t)
             }
         }
     }
@@ -4726,9 +5009,11 @@ impl NemochonkEngine {
                     "tkn_mqa_attn mtp dense",
                 )?;
             } else {
+                let scores_cap_elems = self.idx_scores.bytes() / 4;
+                let max_sub = (scores_cap_elems / (pos0 + cnt).max(1)).max(1);
                 let mut off = 0usize;
                 while off < cnt {
-                    let sub = (cnt - off).min(self.idx_score_chunk);
+                    let sub = (cnt - off).min(max_sub);
                     let sub_pos0 = pos0 + off;
                     let sub_n_kv = sub_pos0 + sub;
                     ck(
@@ -5818,6 +6103,14 @@ impl NemochonkEngine {
         let c_v = r * h * d_v;
         let q_dim = hp.n_head * hp.head_dim;
 
+        self.prof_begin(t);
+        if t >= 128 {
+            if let Some(ref npu) = self.npu {
+                unsafe {
+                    let _ = (self.tkn.npu_begin_chunk_check)(npu.ctx);
+                }
+            }
+        }
         ckh(
             unsafe {
                 hip_sys::hipMemcpyAsync(
@@ -5860,7 +6153,11 @@ impl NemochonkEngine {
             },
             "tkn_hc_repeat",
         )?;
+        self.prof_mark(PF_B_HC_NORM);
         self.check_finite(self.cur.as_f32(), t * n_embd, 1)?;
+        if hp.n_layer > 0 {
+            self.hc_commit_and_read_layer(None, Some(0), t)?;
+        }
 
         for il in 0..hp.n_layer {
             let l = &self.weights.layers[il];
@@ -5888,48 +6185,6 @@ impl NemochonkEngine {
                 let pad_m = n.pad_m_for(&self.tkn, t, 3072)?;
                 Some((n, pad_m, bids))
             });
-            let need_cur_f32 =
-                matches!(l.mixer, MixerWeights::Mqa { .. }) || npu_wg.is_some() || npu_wv.is_some();
-            ck(
-                unsafe {
-                    (self.tkn.hc_read_norm_q8)(
-                        self.streams.as_f32(),
-                        l.hc_attn_read.as_f32(),
-                        l.attn_norm.as_f32(),
-                        if need_cur_f32 {
-                            self.cur.as_mut_f32()
-                        } else {
-                            ptr::null_mut()
-                        },
-                        self.cur_q8.as_mut_ptr(),
-                        t as c_int,
-                        hc as c_int,
-                        n_embd as c_int,
-                        hp.rms_eps,
-                        s,
-                    )
-                },
-                "tkn_hc_read_norm_q8 attn",
-            )?;
-            if let FfnWeights::Moe(ref moe) = l.ffn {
-                ck(
-                    unsafe {
-                        (self.tkn.hc_read_norm_q8)(
-                            self.streams.as_f32(),
-                            moe.hc_moe_read.as_f32(),
-                            moe.pre_exp_norm.as_f32(),
-                            self.shortcut.as_mut_f32(),
-                            self.shortcut_q8.as_mut_ptr(),
-                            t as c_int,
-                            hc as c_int,
-                            n_embd as c_int,
-                            hp.rms_eps,
-                            s,
-                        )
-                    },
-                    "tkn_hc_read_norm_q8 moe_shortcut",
-                )?;
-            }
 
             // Prefill fast path (t >= 64): dequantize cur_q8 -> cur_bf16 once per layer so sibling
             // projections (wq/wk/wv/wg or mqa wq/wk/wv/idx_k) share one BF16 activation buffer!
@@ -5951,6 +6206,7 @@ impl NemochonkEngine {
                     },
                     "tkn_dequant_q8_1_to_bf16 attn",
                 )?;
+                self.prof_mark(PF_B_HC_NORM);
                 Some(self.cur_bf16.as_ptr())
             } else {
                 None
@@ -5974,6 +6230,7 @@ impl NemochonkEngine {
                     // Phase 1: overlap GDP wv (5 slices) on NPU behind GPU wq + wk + alpha + beta
                     let mut npu_wv_active = false;
                     if let Some((npu, pad_m, bids)) = npu_wv {
+                        let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                         let rc = unsafe {
                             (self.tkn.npu_submit_f32)(
                                 npu.ctx,
@@ -5989,6 +6246,10 @@ impl NemochonkEngine {
                                 s,
                             )
                         };
+                        if let Some(t0) = t0 {
+                            self.prof_host_npu(0, t0.elapsed().as_secs_f64() * 1000.0);
+                            self.prof_mark(PF_B_NPU_SUB);
+                        }
                         if rc == 0 {
                             npu_wv_active = true;
                         }
@@ -6046,10 +6307,16 @@ impl NemochonkEngine {
                         r * h,
                         t,
                     )?;
+                    self.prof_mark(PF_B_DENSE_GDP);
                     let mut ok_wv = false;
                     if npu_wv_active {
                         if let Some((npu, pad_m, _bids)) = npu_wv {
+                            let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                             let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
+                            if let Some(t0) = t0 {
+                                self.prof_host_npu(1, t0.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
                             let rc_d = if rc_w == 0 {
                                 unsafe {
                                     (self.tkn.npu_decode_slices_f32)(
@@ -6068,6 +6335,10 @@ impl NemochonkEngine {
                             } else {
                                 -1
                             };
+                            if let Some(t1) = t1 {
+                                self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
+                                self.prof_mark(PF_B_NPU_WAIT);
+                            }
                             ok_wv = rc_d == 0;
                             if ok_wv {
                                 self.check_finite(
@@ -6087,6 +6358,7 @@ impl NemochonkEngine {
                                 c_v,
                                 t,
                             )?;
+                            self.prof_mark(PF_B_DENSE_GDP);
                         }
                     }
 
@@ -6094,6 +6366,7 @@ impl NemochonkEngine {
                     // Reuses already-encoded a_3072 when wv ran on NPU (zero activation re-encode!).
                     let mut npu_wg_active = false;
                     if let Some((npu, pad_m, bids)) = npu_wg {
+                        let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                         let rc = if ok_wv {
                             unsafe {
                                 (self.tkn.npu_submit_reuse_a)(
@@ -6125,6 +6398,10 @@ impl NemochonkEngine {
                                 )
                             }
                         };
+                        if let Some(t0) = t0 {
+                            self.prof_host_npu(0, t0.elapsed().as_secs_f64() * 1000.0);
+                            self.prof_mark(PF_B_NPU_SUB);
+                        }
                         if rc == 0 {
                             npu_wg_active = true;
                         }
@@ -6141,6 +6418,7 @@ impl NemochonkEngine {
                             t,
                             layer_mixer_i4,
                         )?;
+                        self.prof_mark(PF_B_DENSE_GDP);
                     }
 
                     let gs = &self.sessions[sess_idx].gdp[st_idx];
@@ -6164,6 +6442,7 @@ impl NemochonkEngine {
                         },
                         "tkn_gdp_conv_silu",
                     )?;
+                    self.prof_mark(PF_B_GDP_CONV);
                     ck(
                         unsafe {
                             (self.tkn.gdp_step)(
@@ -6188,10 +6467,16 @@ impl NemochonkEngine {
                         },
                         "tkn_gdp_step",
                     )?;
+                    self.prof_mark(PF_B_GDP_STEP);
                     if npu_wg_active {
                         let mut ok_wg = false;
                         if let Some((npu, pad_m, _bids)) = npu_wg {
+                            let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                             let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
+                            if let Some(t0) = t0 {
+                                self.prof_host_npu(1, t0.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
                             let rc_d = if rc_w == 0 {
                                 unsafe {
                                     (self.tkn.npu_decode_slices_f32)(
@@ -6210,6 +6495,10 @@ impl NemochonkEngine {
                             } else {
                                 -1
                             };
+                            if let Some(t1) = t1 {
+                                self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
+                                self.prof_mark(PF_B_NPU_WAIT);
+                            }
                             ok_wg = rc_d == 0;
                             if ok_wg {
                                 self.check_finite(
@@ -6229,6 +6518,7 @@ impl NemochonkEngine {
                                 hp.ssm_d_inner,
                                 t,
                             )?;
+                            self.prof_mark(PF_B_DENSE_GDP);
                         }
                     }
                     ck(
@@ -6247,6 +6537,7 @@ impl NemochonkEngine {
                         },
                         "tkn_gdp_gate_norm_q8",
                     )?;
+                    self.prof_mark(PF_B_GDP_STEP);
                     self.linear_prefill_role(
                         wo,
                         None,
@@ -6258,6 +6549,7 @@ impl NemochonkEngine {
                         t,
                         layer_mixer_i4,
                     )?;
+                    self.prof_mark(PF_B_DENSE_GDP);
                 }
                 MixerWeights::Mqa {
                     wq,
@@ -6274,6 +6566,7 @@ impl NemochonkEngine {
                 } => {
                     let mut npu_mqa_q_active = false;
                     if let Some((npu, pad_m, bids)) = npu_mqa_q {
+                        let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                         let rc = unsafe {
                             (self.tkn.npu_submit_f32)(
                                 npu.ctx,
@@ -6289,6 +6582,10 @@ impl NemochonkEngine {
                                 s,
                             )
                         };
+                        if let Some(t0) = t0 {
+                            self.prof_host_npu(0, t0.elapsed().as_secs_f64() * 1000.0);
+                            self.prof_mark(PF_B_NPU_SUB);
+                        }
                         if rc == 0 {
                             npu_mqa_q_active = true;
                         }
@@ -6328,6 +6625,7 @@ impl NemochonkEngine {
                         t,
                         layer_mixer_i4,
                     )?;
+                    self.prof_mark(PF_B_DENSE_MQA);
 
                     let ms = &self.sessions[sess_idx].mqa[st_idx];
                     ck(
@@ -6377,10 +6675,16 @@ impl NemochonkEngine {
                     let n_kv = pos0 + t;
                     let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
                     if n_kv <= hp.idx_topk {
+                        self.prof_mark(PF_B_MQA_ATTN);
                         if npu_mqa_q_active {
                             let mut ok_q = false;
                             if let Some((npu, pad_m, _bids)) = npu_mqa_q {
+                                let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                                 let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
+                                if let Some(t0) = t0 {
+                                    self.prof_host_npu(1, t0.elapsed().as_secs_f64() * 1000.0);
+                                }
+                                let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
                                 let rc_d = if rc_w == 0 {
                                     unsafe {
                                         (self.tkn.npu_decode_slices_f32)(
@@ -6399,6 +6703,10 @@ impl NemochonkEngine {
                                 } else {
                                     -1
                                 };
+                                if let Some(t1) = t1 {
+                                    self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
+                                    self.prof_mark(PF_B_NPU_WAIT);
+                                }
                                 ok_q = rc_d == 0;
                                 if ok_q {
                                     self.check_finite(
@@ -6418,6 +6726,7 @@ impl NemochonkEngine {
                                     q_dim,
                                     t,
                                 )?;
+                                self.prof_mark(PF_B_DENSE_MQA);
                             }
                         }
                         ck(
@@ -6474,9 +6783,11 @@ impl NemochonkEngine {
                             t,
                         )?;
                         let w_scale = 1.0f32 / ((hp.idx_heads * hp.idx_dim) as f32).sqrt();
+                        let scores_cap_elems = self.idx_scores.bytes() / 4;
+                        let max_sub = (scores_cap_elems / (pos0 + t).max(1)).max(1);
                         let mut off = 0usize;
                         while off < t {
-                            let sub = (t - off).min(self.idx_score_chunk);
+                            let sub = (t - off).min(max_sub);
                             let sub_pos0 = pos0 + off;
                             let sub_n_kv = sub_pos0 + sub;
                             ck(
@@ -6515,9 +6826,15 @@ impl NemochonkEngine {
                             off += sub;
                         }
                         if npu_mqa_q_active {
+                            self.prof_mark(PF_B_MQA_ATTN);
                             let mut ok_q = false;
                             if let Some((npu, pad_m, _bids)) = npu_mqa_q {
+                                let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                                 let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
+                                if let Some(t0) = t0 {
+                                    self.prof_host_npu(1, t0.elapsed().as_secs_f64() * 1000.0);
+                                }
+                                let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
                                 let rc_d = if rc_w == 0 {
                                     unsafe {
                                         (self.tkn.npu_decode_slices_f32)(
@@ -6536,6 +6853,10 @@ impl NemochonkEngine {
                                 } else {
                                     -1
                                 };
+                                if let Some(t1) = t1 {
+                                    self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
+                                    self.prof_mark(PF_B_NPU_WAIT);
+                                }
                                 ok_q = rc_d == 0;
                                 if ok_q {
                                     self.check_finite(
@@ -6555,6 +6876,7 @@ impl NemochonkEngine {
                                     q_dim,
                                     t,
                                 )?;
+                                self.prof_mark(PF_B_DENSE_MQA);
                             }
                         }
                         ck(
@@ -6591,6 +6913,7 @@ impl NemochonkEngine {
                         },
                         "tkn_quantize_q8_1 mqa_out",
                     )?;
+                    self.prof_mark(PF_B_MQA_ATTN);
                     self.linear_prefill_role(
                         wo,
                         None,
@@ -6602,17 +6925,20 @@ impl NemochonkEngine {
                         t,
                         layer_mixer_i4,
                     )?;
+                    self.prof_mark(PF_B_DENSE_MQA);
                 }
             }
 
             self.check_finite(self.upd.as_f32(), t * n_embd, 1000 + (il as i32) * 10 + 5)?;
-            self.finish_attn_and_run_ffn(il, t)?;
+            let next_il = (il + 1 < hp.n_layer).then_some(il + 1);
+            self.finish_attn_and_run_ffn_next(il, t, next_il)?;
             self.check_finite(
                 self.streams.as_f32(),
                 t * hc * n_embd,
                 1000 + (il as i32) * 10 + 6,
             )?;
         }
+        self.check_finite(self.streams.as_f32(), t * hc * n_embd, 9000)?;
 
         let sess = &mut self.sessions[sess_idx];
         sess.pos += t;
@@ -6784,6 +7110,8 @@ impl NemochonkEngine {
         if compute_logits {
             self.check_finite(self.logits_d.as_f32(), hp.n_vocab, 9001)?;
         }
+        self.prof_mark(PF_B_MTP_TAIL);
+        self.prof_finish(t, pos0);
 
         Ok(())
     }
@@ -8683,6 +9011,15 @@ impl NemochonkEngine {
                 unsafe { hip_sys::hipStreamSynchronize(self.stream) },
                 "hipStreamSynchronize prefill",
             )?;
+            if let Some(ref npu) = self.npu {
+                let rc = unsafe { (self.tkn.npu_end_chunk_check)(npu.ctx) };
+                if rc != 0 {
+                    return Err(CoreError::KernelError {
+                        code: -99,
+                        message: format!("npu async prefill chunk failed rc={rc} off={off} n={n}"),
+                    });
+                }
+            }
             off += n;
             if pre_think_split == Some(off) {
                 let _ = self.save_gdp_snapshot(sess);
@@ -8765,8 +9102,50 @@ impl NemochonkEngine {
         self.prefill_one_chunk_ex(session, tokens, compute_logits, false)
     }
 
+    #[inline]
+    fn prof_begin(&self, t: usize) {
+        if t >= 64 {
+            if let Some(ref p) = self.pf_prof {
+                p.borrow_mut().begin(self.stream);
+            }
+        }
+    }
+
+    #[inline]
+    fn prof_mark(&self, bucket: usize) {
+        if let Some(ref p) = self.pf_prof {
+            p.borrow_mut().mark(bucket, self.stream);
+        }
+    }
+
+    #[inline]
+    fn prof_host_npu(&self, which: usize, dt_ms: f64) {
+        if let Some(ref p) = self.pf_prof {
+            let mut b = p.borrow_mut();
+            if b.active {
+                match which {
+                    0 => b.host_npu_sub_ms += dt_ms,
+                    1 => b.host_npu_wait_ms += dt_ms,
+                    _ => b.host_npu_dec_ms += dt_ms,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn prof_finish(&self, t: usize, pos0: usize) {
+        if let Some(ref p) = self.pf_prof {
+            p.borrow_mut().finish(t, pos0, self.stream);
+        }
+    }
+
     fn check_finite(&self, ptr: *const f32, n: usize, tag: i32) -> Result<()> {
         if n == 0 {
+            return Ok(());
+        }
+        // Per-layer tags (1000..8999) are opt-in via TALUS_NEMOCHONK_CHECK_FINITE_LAYERS=1;
+        // end-of-chunk `streams` (9000) and `logits` (9001) are always checked unconditionally!
+        if (1000..9000).contains(&tag) && !self.check_finite_layers {
             return Ok(());
         }
         ck(
@@ -8780,7 +9159,9 @@ impl NemochonkEngine {
                 )
             },
             "tkn_check_finite_f32",
-        )
+        )?;
+        self.prof_mark(PF_B_CHK_FIN);
+        Ok(())
     }
 
     fn describe_nan_tag(&self, tag: i32) -> String {
@@ -8843,6 +9224,18 @@ impl NemochonkEngine {
                 )
             })
             .and_then(|()| {
+                if let Some(ref npu) = self.npu {
+                    let rc = unsafe { (self.tkn.npu_end_chunk_check)(npu.ctx) };
+                    if rc != 0 {
+                        return Err(CoreError::KernelError {
+                            code: -99,
+                            message: format!(
+                                "npu async prefill chunk failed rc={rc} pos0={pos0} t={}",
+                                tokens.len()
+                            ),
+                        });
+                    }
+                }
                 let mut nan_out = [0i32; 2];
                 ckh(
                     unsafe {

@@ -13,7 +13,7 @@ use talus_gguf::{GgufModel, GgufValue, TensorEntry, TensorLocation};
 
 use super::ffi::{
     block32_bytes, ck, ckh, hipStream_t, DevBuf, Tkn, TKN_QTYPE_Q4_0, TKN_QTYPE_Q5_0,
-    TKN_QTYPE_Q6_0, TKN_QTYPE_Q8_0,
+    TKN_QTYPE_Q6_0, TKN_QTYPE_Q8_0, TKN_QTYPE_Q8_0_PACKED,
 };
 
 /// Dynamic load-time GPU requantization policy for `Q8_0` dense trunk tensors (`--trunk-quant`).
@@ -663,6 +663,50 @@ pub(crate) fn upload_tensor_maybe_requant(
     let raw_bytes = e.byte_size as usize;
     let raw_qtype = e.qtype as u32;
 
+    if target_qtype == TKN_QTYPE_Q8_0_PACKED && raw_qtype == TKN_QTYPE_Q8_0 {
+        let (dev_stage, tkn, stream) = req_stage_d.ok_or_else(|| CoreError::InvalidArgument {
+            reason: format!("nemochonk: missing GPU pack staging buffer for {name}"),
+        })?;
+        if raw_bytes <= stage.len().min(dev_stage.bytes()) {
+            let n_in = e.dims[0] as usize;
+            let n_out = e.dims[1] as usize;
+            file.read_exact_at(&mut stage[..raw_bytes], start_pos)
+                .map_err(|err| CoreError::InvalidArgument {
+                    reason: format!("nemochonk: pread {name}: {err}"),
+                })?;
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        dev_stage.as_mut_ptr(),
+                        stage.as_ptr() as *const c_void,
+                        raw_bytes,
+                        hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                        stream,
+                    )
+                },
+                "hipMemcpyAsync H2D pack_q8_0 stage",
+            )?;
+            ck(
+                unsafe {
+                    (tkn.requant_q8_0)(
+                        dev_stage.as_ptr(),
+                        dst as *mut c_void,
+                        TKN_QTYPE_Q8_0_PACKED as c_int,
+                        n_out as c_int,
+                        n_in as c_int,
+                        stream as *mut c_void,
+                    )
+                },
+                "tkn_requant_q8_0 pack",
+            )?;
+            ckh(
+                unsafe { hip_sys::hipStreamSynchronize(stream) },
+                "hipStreamSynchronize pack_q8_0",
+            )?;
+            return Ok((TKN_QTYPE_Q8_0_PACKED, raw_bytes));
+        }
+    }
+
     if target_qtype != raw_qtype && raw_qtype == TKN_QTYPE_Q8_0 {
         let (dev_stage, tkn, stream) = req_stage_d.ok_or_else(|| CoreError::InvalidArgument {
             reason: format!("nemochonk: missing GPU requant staging buffer for {name}"),
@@ -808,9 +852,13 @@ impl NemochonkWeights {
             Vec::with_capacity(required.len());
         const ALIGN: usize = 4096;
         const MAX_SLAB_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB slabs avoid KFD single-BO limits
+        const CHUNK: usize = 64 * 1024 * 1024;
+        let pack_q8 =
+            requant_ctx.is_some() && std::env::var("TALUS_NEMOCHONK_PACK_Q8").as_deref() != Ok("0");
         let mut total_aligned = 0usize;
         let mut raw_total_bytes = 0usize;
         let mut n_requant = 0usize;
+        let mut n_packed = 0usize;
         let mut slab_plan: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut cur_slab_size = 0usize;
         let mut cur_slab_indices: Vec<usize> = Vec::new();
@@ -820,9 +868,23 @@ impl NemochonkWeights {
                 .ok_or_else(|| CoreError::InvalidArgument {
                     reason: format!("nemochonk: missing required tensor {name}"),
                 })?;
-            let (target_qt, target_bytes) = trunk_quant.target_bytes(&name, e);
+            let (mut target_qt, target_bytes) = trunk_quant.target_bytes(&name, e);
             if target_qt != e.qtype as u32 {
                 n_requant += 1;
+            } else if pack_q8
+                && target_qt == TKN_QTYPE_Q8_0
+                && name != "token_embd.weight"
+                && name != "output.weight"
+                && (e.byte_size as usize) <= CHUNK
+                && e.n_dims >= 2
+                && e.dims[0] >= 32
+                && (e.dims[0] % 32) == 0
+                && e.dims[1] > 0
+                && e.dims[2] == 1
+                && e.dims[3] == 1
+            {
+                target_qt = TKN_QTYPE_Q8_0_PACKED;
+                n_packed += 1;
             }
             raw_total_bytes += align_up(e.byte_size as usize, ALIGN);
             let sz = align_up(target_bytes, ALIGN);
@@ -841,11 +903,12 @@ impl NemochonkWeights {
 
         let avail = check_available_memory(total_aligned, runtime_bytes)?;
         eprintln!(
-            "talus-nemochonk: memory check ok ({:.2} GiB available, loading {:.2} GiB weights in {} slabs, trunk_quant={})",
+            "talus-nemochonk: memory check ok ({:.2} GiB available, loading {:.2} GiB weights in {} slabs, trunk_quant={}, q8_packed={})",
             avail as f64 / (1024.0 * 1024.0 * 1024.0),
             total_aligned as f64 / (1024.0 * 1024.0 * 1024.0),
             slab_plan.len(),
             trunk_quant.as_str(),
+            n_packed,
         );
 
         // Open shard files once and copy tensor-by-tensor through a 64 MiB host staging buffer.
@@ -862,9 +925,8 @@ impl NemochonkWeights {
             data_offsets.push(shard.data_start());
         }
 
-        const CHUNK: usize = 64 * 1024 * 1024;
         let mut stage = vec![0u8; CHUNK];
-        let req_stage_d = if n_requant > 0 {
+        let req_stage_d = if n_requant > 0 || n_packed > 0 {
             Some(DevBuf::alloc(CHUNK)?)
         } else {
             None

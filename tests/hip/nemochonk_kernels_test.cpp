@@ -150,6 +150,36 @@ static void test_wide_residual_and_norms(std::mt19937& rng, hipStream_t stream) 
     std::printf("[PASS] wide_residual (repeat+write+read_norm): max_abs_diff = %.2e\n", md);
     if (md > 1e-5f) std::exit(1);
 
+    // Verify fused tkn_hc_write_read2_norm_q8 (register-resident S=3 dual-read!) matches separate calls
+    {
+        std::vector<float> wr2(S), nw2(D);
+        for (auto& v : wr2) v = dist(rng);
+        for (auto& v : nw2) v = 0.5f + std::fabs(dist(rng));
+        DevVec<float> dwr2(S), dnw2(D), ds_fused(T * S * D), dout1(T * D), dout2(T * D), dout2_ref(T * D);
+        DevVec<uint8_t> dq1(size_t(T) * (D / 32) * 36), dq2(size_t(T) * (D / 32) * 36);
+        DevVec<uint8_t> dq1_ref(dq1.n), dq2_ref(dq2.n);
+        dwr2.upload(wr2); dnw2.upload(nw2);
+        CHECK_TKN(tkn_hc_repeat(dx.ptr, ds_fused.ptr, T, S, D, stream));
+        CHECK_TKN(tkn_hc_write_read2_norm_q8(ds_fused.ptr, dmix.ptr, dww.ptr, dupd.ptr,
+                                             dwr.ptr, dnw.ptr, dout1.ptr, dq1.ptr,
+                                             dwr2.ptr, dnw2.ptr, dout2.ptr, dq2.ptr,
+                                             T, S, D, eps, stream));
+        // Reference: dstreams already has hc_write applied; read both separately
+        CHECK_TKN(tkn_hc_read_norm_q8(dstreams.ptr, dwr.ptr, dnw.ptr, nullptr, dq1_ref.ptr, T, S, D, eps, stream));
+        CHECK_TKN(tkn_hc_read_norm_q8(dstreams.ptr, dwr2.ptr, dnw2.ptr, dout2_ref.ptr, dq2_ref.ptr, T, S, D, eps, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<float> h1(T * D), h2(T * D), h2r(T * D);
+        std::vector<uint8_t> bq1(dq1.n), bq1r(dq1.n), bq2(dq2.n), bq2r(dq2.n);
+        dout1.download(h1); dout2.download(h2); dout2_ref.download(h2r);
+        dq1.download(bq1); dq1_ref.download(bq1r); dq2.download(bq2); dq2_ref.download(bq2r);
+        const float md1 = max_abs_diff(h1, got);
+        const float md2 = max_abs_diff(h2, h2r);
+        int bd = 0;
+        for (size_t i = 0; i < bq1.size(); ++i) bd += (bq1[i] != bq1r[i]) + (bq2[i] != bq2r[i]);
+        std::printf("[PASS] tkn_hc_write_read2_norm_q8: md1=%.2e md2=%.2e q8_byte_diffs=%d\n", md1, md2, bd);
+        if (md1 > 1e-5f || md2 > 1e-5f || bd > 0) std::exit(1);
+    }
+
     // Clamped ReLU^2
     std::vector<float> act_in(4096), act_ref(4096), act_got(4096);
     std::uniform_real_distribution<float> wide(-40.0f, 40.0f);
@@ -540,6 +570,27 @@ static void test_mxfp4_and_router(std::mt19937& rng, hipStream_t stream) {
         if (byte_diffs > 0 || rel_rmse > 5e-3) {
             std::fprintf(stderr, "MXFP4 WMMA parity failed: byte_diffs=%d rel_rmse=%.5f\n", byte_diffs, rel_rmse);
             std::exit(1);
+        }
+        // Verify group-contiguous x_per_id=2 (up -> down) is bit-exact vs x_per_id=0/1!
+        if (Tm >= 2) {
+            DevVec<uint8_t> d_up_g(size_t(n_pairs_m) * (n_out / 32) * 36);
+            DevVec<float> d_dn_ref(size_t(n_pairs_m) * n_in), d_dn_g(size_t(n_pairs_m) * n_in);
+            CHECK_TKN(tkn_mxfp4_ids_matvec_q8(dW.ptr, exp_bytes, didsm.ptr, Tm, k,
+                                              dmid_q8.ptr, 1, d_dn_ref.ptr, n_out, n_in, stream));
+            CHECK_TKN(tkn_mxfp4_up_relu2_q8(dW.ptr, exp_bytes, didsm.ptr, Tm, k,
+                                            dxq.ptr, 2, d_up_g.ptr, n_in, n_out, 16.0f, stream));
+            CHECK_TKN(tkn_mxfp4_ids_matvec_q8(dW.ptr, exp_bytes, didsm.ptr, Tm, k,
+                                              d_up_g.ptr, 2, d_dn_g.ptr, n_out, n_in, stream));
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<float> h_ref(d_dn_ref.n), h_g(d_dn_g.n);
+            d_dn_ref.download(h_ref);
+            d_dn_g.download(h_g);
+            float md = max_abs_diff(h_ref, h_g);
+            if (md != 0.0f) {
+                std::fprintf(stderr, "MXFP4 grouped x_per_id=2 mismatch at T=%d: max_abs=%.3e\n", Tm, md);
+                std::exit(1);
+            }
+            std::printf("[PASS] mxfp4 grouped x_per_id=2 (T=%d): bit-exact max_abs=%.3e\n", Tm, md);
         }
     }
 }
@@ -1427,6 +1478,17 @@ static void test_prefill_i8_linear(std::mt19937& rng, hipStream_t stream) {
         const float ms_i8_q4 = bench_fn([&]() {
             CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q4_0, dw_q4.ptr, n_out, dx_q8.ptr, dy.ptr, n_in, n_out, T, stream));
         });
+        tkn_set_prefill_i8(2);
+        const float ms_bflds_q8 = bench_fn([&]() {
+            CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q8_0, dw_q8.ptr, n_out, dx_q8.ptr, dy.ptr, n_in, n_out, T, stream));
+        });
+        tkn_set_prefill_i8(3);
+        const float ms_f16lds_q8 = bench_fn([&]() {
+            CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q8_0, dw_q8.ptr, n_out, dx_q8.ptr, dy.ptr, n_in, n_out, T, stream));
+        });
+        const float ms_f16lds_q4 = bench_fn([&]() {
+            CHECK_TKN(tkn_linear_q8(TKN_QTYPE_Q4_0, dw_q4.ptr, n_out, dx_q8.ptr, dy.ptr, n_in, n_out, T, stream));
+        });
         tkn_set_prefill_i8(0);
         tkn_set_prefill_i4(1);
         const float ms_i4_q8 = bench_fn([&]() {
@@ -1439,13 +1501,15 @@ static void test_prefill_i8_linear(std::mt19937& rng, hipStream_t stream) {
         CHECK_HIP(hipEventDestroy(e0));
         CHECK_HIP(hipEventDestroy(e1));
         const double gops = 2.0 * double(T) * double(n_out) * double(n_in) * 1e-9;
-        std::printf("[PASS] prefill_i8/i4 bench (T=%d, %dx%d): bf16_x=%.3f ms (%.1f TF) | i8_q8=%.3f ms (%.1f TOPS, %.2fx) | i8_q4=%.3f ms (%.1f TOPS, %.2fx) | i4_q8=%.3f ms (%.1f TOPS, %.2fx) | i4_q4=%.3f ms (%.1f TOPS, %.2fx)\n",
+        std::printf("[PASS] prefill_i8/i4 bench (T=%d, %dx%d): bf16_x=%.3f ms (%.1f TF) | i8_q8=%.3f ms (%.1f TOPS) | i8_q4=%.3f ms (%.1f TOPS) | bf16lds_q8=%.3f ms (%.1f TF, %.2fx) | f16lds_q8=%.3f ms (%.1f TF, %.2fx) | f16lds_q4=%.3f ms (%.1f TF, %.2fx) | i4_q8=%.3f ms (%.1f TOPS)\n",
                     T, n_out, n_in,
                     ms_bf16, gops / ms_bf16,
-                    ms_i8_q8, gops / ms_i8_q8, ms_bf16 / ms_i8_q8,
-                    ms_i8_q4, gops / ms_i8_q4, ms_bf16 / ms_i8_q4,
-                    ms_i4_q8, gops / ms_i4_q8, ms_bf16 / ms_i4_q8,
-                    ms_i4_q4, gops / ms_i4_q4, ms_bf16 / ms_i4_q4);
+                    ms_i8_q8, gops / ms_i8_q8,
+                    ms_i8_q4, gops / ms_i8_q4,
+                    ms_bflds_q8, gops / ms_bflds_q8, ms_bf16 / ms_bflds_q8,
+                    ms_f16lds_q8, gops / ms_f16lds_q8, ms_bf16 / ms_f16lds_q8,
+                    ms_f16lds_q4, gops / ms_f16lds_q4, ms_bf16 / ms_f16lds_q4,
+                    ms_i4_q8, gops / ms_i4_q8);
     }
 
     // 3. W4A4 (iu4 WMMA) accuracy check on non-multiple-of-128 shape (T=130, 260x512) across Q8_0/Q4_0/Q5_0/Q6_0

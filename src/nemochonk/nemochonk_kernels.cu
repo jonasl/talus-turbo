@@ -255,6 +255,34 @@ __global__ void __launch_bounds__(256) k_dequant_q8_0_to_bf16(
     dst[ib * 32 + lane] = f32_to_bf16_rn(d * static_cast<float>(b->qs[lane]));
 }
 
+__global__ void __launch_bounds__(256) k_dequant_q8_0_packed_to_bf16(
+    const void* __restrict__ src, int64_t n_out_total, int64_t n_in,
+    uint16_t* __restrict__ dst, int64_t n_blocks) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t ib = static_cast<int64_t>(blockIdx.x) * 8 + warp;
+    if (ib >= n_blocks) return;
+    const auto* qs = static_cast<const int8_t*>(src);
+    const auto* dpl = reinterpret_cast<const __half*>(qs + n_out_total * n_in);
+    const float d = __half2float(dpl[ib]);
+    dst[ib * 32 + lane] = f32_to_bf16_rn(d * static_cast<float>(qs[ib * 32 + lane]));
+}
+
+__global__ void __launch_bounds__(256) k_pack_q8_0(
+    const block_q8_0* __restrict__ src, void* __restrict__ dst,
+    int64_t n_rows, int64_t n_in) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t n_blocks = n_rows * (n_in >> 5);
+    const int64_t ib = static_cast<int64_t>(blockIdx.x) * 8 + warp;
+    if (ib >= n_blocks) return;
+    const block_q8_0* b = src + ib;
+    auto* qs = static_cast<int8_t*>(dst);
+    auto* dpl = reinterpret_cast<__half*>(qs + n_rows * n_in);
+    qs[ib * 32 + lane] = b->qs[lane];
+    if (lane == 0) dpl[ib] = b->d;
+}
+
 __global__ void __launch_bounds__(256) k_dequant_q8_1_to_bf16(
     const block_q8_1* __restrict__ src, uint16_t* __restrict__ dst, int64_t n_blocks) {
     const int warp = threadIdx.x >> 5;
@@ -583,6 +611,142 @@ __global__ void __launch_bounds__(256) k_hc_write_read_norm_q8(
         const float v = s_tmp[i] * inv * (next_norm_w ? next_norm_w[i] : 1.0f);
         if (yf) yf[i] = v;
         warp_write_q8_1(v, yq + ib, lane);
+    }
+}
+
+// Register-resident fused optional hc_write + 1 or 2 hc_read_norm_q8 outputs in ONE streams VRAM pass!
+// Eliminates both dynamic LDS round-trips (0 dynamic smem for n_embd <= 4096) AND inter-layer / MoE-shortcut
+// redundant streams reads (~5.0 GB DRAM saved per 2048-token chunk!).
+template <bool DO_WRITE, bool HAS_READ2, bool S3>
+__global__ void __launch_bounds__(256) k_hc_write_read2_norm_q8_reg(
+    float* __restrict__ streams,
+    const float* __restrict__ mix, const float* __restrict__ w_write, const float* __restrict__ update,
+    const float* __restrict__ w_read1, const float* __restrict__ norm_w1,
+    float* __restrict__ out_f32_1, block_q8_1* __restrict__ out_q8_1,
+    const float* __restrict__ w_read2, const float* __restrict__ norm_w2,
+    float* __restrict__ out_f32_2, block_q8_1* __restrict__ out_q8_2,
+    int n_stream, int n_embd, float eps) {
+    __shared__ float sh[32];
+    __shared__ float m_sh[64];
+    __shared__ float ww_sh[8];
+    __shared__ float wr1_sh[8];
+    __shared__ float wr2_sh[8];
+
+    const int t = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb = n_embd >> 5;
+
+    if constexpr (DO_WRITE) {
+        if (threadIdx.x < n_stream * n_stream) m_sh[threadIdx.x] = mix[threadIdx.x];
+        if (threadIdx.x < n_stream) ww_sh[threadIdx.x] = w_write[threadIdx.x];
+    }
+    if (threadIdx.x < n_stream) {
+        wr1_sh[threadIdx.x] = w_read1[threadIdx.x];
+        if constexpr (HAS_READ2) wr2_sh[threadIdx.x] = w_read2[threadIdx.x];
+    }
+    __syncthreads();
+
+    float* base = streams + static_cast<size_t>(t) * n_stream * n_embd;
+    const float* upd = DO_WRITE ? (update + static_cast<size_t>(t) * n_embd) : nullptr;
+
+    float reg1[16];
+    float reg2[16];
+    float ss1 = 0.0f;
+    float ss2 = 0.0f;
+    int k = 0;
+
+    if constexpr (S3) {
+        const float wr1_0 = wr1_sh[0], wr1_1 = wr1_sh[1], wr1_2 = wr1_sh[2];
+        const float wr2_0 = HAS_READ2 ? wr2_sh[0] : 0.0f;
+        const float wr2_1 = HAS_READ2 ? wr2_sh[1] : 0.0f;
+        const float wr2_2 = HAS_READ2 ? wr2_sh[2] : 0.0f;
+        const float ww0 = DO_WRITE ? ww_sh[0] : 0.0f;
+        const float ww1 = DO_WRITE ? ww_sh[1] : 0.0f;
+        const float ww2 = DO_WRITE ? ww_sh[2] : 0.0f;
+        const float m00 = DO_WRITE ? m_sh[0] : 0.0f, m01 = DO_WRITE ? m_sh[1] : 0.0f, m02 = DO_WRITE ? m_sh[2] : 0.0f;
+        const float m10 = DO_WRITE ? m_sh[3] : 0.0f, m11 = DO_WRITE ? m_sh[4] : 0.0f, m12 = DO_WRITE ? m_sh[5] : 0.0f;
+        const float m20 = DO_WRITE ? m_sh[6] : 0.0f, m21 = DO_WRITE ? m_sh[7] : 0.0f, m22 = DO_WRITE ? m_sh[8] : 0.0f;
+
+        for (int ib = warp; ib < nb; ib += 8, ++k) {
+            const int i = (ib << 5) + lane;
+            float s0 = base[i];
+            float s1 = base[static_cast<size_t>(n_embd) + i];
+            float s2 = base[static_cast<size_t>(2 * n_embd) + i];
+            if constexpr (DO_WRITE) {
+                const float u = upd[i];
+                const float n0 = ww0 * u + m00 * s0 + m01 * s1 + m02 * s2;
+                const float n1 = ww1 * u + m10 * s0 + m11 * s1 + m12 * s2;
+                const float n2 = ww2 * u + m20 * s0 + m21 * s1 + m22 * s2;
+                base[i] = n0;
+                base[static_cast<size_t>(n_embd) + i] = n1;
+                base[static_cast<size_t>(2 * n_embd) + i] = n2;
+                s0 = n0; s1 = n1; s2 = n2;
+            }
+            const float a1 = wr1_0 * s0 + wr1_1 * s1 + wr1_2 * s2;
+            reg1[k] = a1;
+            ss1 += a1 * a1;
+            if constexpr (HAS_READ2) {
+                const float a2 = wr2_0 * s0 + wr2_1 * s1 + wr2_2 * s2;
+                reg2[k] = a2;
+                ss2 += a2 * a2;
+            }
+        }
+    } else {
+        for (int ib = warp; ib < nb; ib += 8, ++k) {
+            const int i = (ib << 5) + lane;
+            float cur[8];
+            for (int s = 0; s < n_stream; ++s) {
+                cur[s] = base[static_cast<size_t>(s) * n_embd + i];
+            }
+            float a1 = 0.0f;
+            float a2 = 0.0f;
+            if constexpr (DO_WRITE) {
+                const float u = upd[i];
+                for (int d = 0; d < n_stream; ++d) {
+                    float acc = ww_sh[d] * u;
+                    for (int s = 0; s < n_stream; ++s) acc += m_sh[d * n_stream + s] * cur[s];
+                    base[static_cast<size_t>(d) * n_embd + i] = acc;
+                    a1 += wr1_sh[d] * acc;
+                    if constexpr (HAS_READ2) a2 += wr2_sh[d] * acc;
+                }
+            } else {
+                for (int s = 0; s < n_stream; ++s) {
+                    a1 += wr1_sh[s] * cur[s];
+                    if constexpr (HAS_READ2) a2 += wr2_sh[s] * cur[s];
+                }
+            }
+            reg1[k] = a1;
+            ss1 += a1 * a1;
+            if constexpr (HAS_READ2) {
+                reg2[k] = a2;
+                ss2 += a2 * a2;
+            }
+        }
+    }
+
+    const float inv1 = rsqrtf(block_sum(ss1, sh) / static_cast<float>(n_embd) + eps);
+    float inv2 = 0.0f;
+    if constexpr (HAS_READ2) {
+        inv2 = rsqrtf(block_sum(ss2, sh) / static_cast<float>(n_embd) + eps);
+    }
+
+    float* yf1 = out_f32_1 ? (out_f32_1 + static_cast<size_t>(t) * n_embd) : nullptr;
+    block_q8_1* yq1 = out_q8_1 + static_cast<size_t>(t) * nb;
+    float* yf2 = (HAS_READ2 && out_f32_2) ? (out_f32_2 + static_cast<size_t>(t) * n_embd) : nullptr;
+    block_q8_1* yq2 = HAS_READ2 ? (out_q8_2 + static_cast<size_t>(t) * nb) : nullptr;
+
+    k = 0;
+    for (int ib = warp; ib < nb; ib += 8, ++k) {
+        const int i = (ib << 5) + lane;
+        const float v1 = reg1[k] * inv1 * (norm_w1 ? norm_w1[i] : 1.0f);
+        if (yf1) yf1[i] = v1;
+        warp_write_q8_1(v1, yq1 + ib, lane);
+        if constexpr (HAS_READ2) {
+            const float v2 = reg2[k] * inv2 * (norm_w2 ? norm_w2[i] : 1.0f);
+            if (yf2) yf2[i] = v2;
+            warp_write_q8_1(v2, yq2 + ib, lane);
+        }
     }
 }
 
@@ -1376,6 +1540,292 @@ __global__ void __launch_bounds__(128) k_q8_0_q8_1_wmma(
 #endif
 }
 
+// ---- Zero-extra-VRAM 128x128 Double-Buffered Wave32 BF16 WMMA Prefill GEMM ----
+// Dequantizes Q8_0/Q8_0_PACKED/Q4_0/Q5_0/Q6_0 weights and Q8_1 activations directly into 32.0 KiB
+// double-buffered XOR-swizzled LDS (2 CTAs/CU = 16 waves/CU, ZERO bank conflicts, ZERO DRAM
+// dequant round-trip, and ZERO per-K=32 FP32 rescale VALU overhead in the inner WMMA loop!).
+typedef __bf16 bf16x16_k __attribute__((ext_vector_type(16)));
+typedef _Float16 f16x16_k __attribute__((ext_vector_type(16)));
+typedef float f32x8_k __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ uint32_t pack2_bf16(float a, float b) {
+    return static_cast<uint32_t>(f32_to_bf16_rn(a))
+         | (static_cast<uint32_t>(f32_to_bf16_rn(b)) << 16);
+}
+
+__device__ __forceinline__ uint32_t pack2_f16_fast(float a, float b) {
+    const __half2 h2 = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h2);
+}
+
+template <int QTYPE, bool USE_F16 = false>
+__global__ void __launch_bounds__(256) k_bf16_prefill_lds(
+    const void* __restrict__ W,
+    int n_out_total,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ y,
+    int n_in, int n_out, int T) {
+#if TKN_GFX11
+    constexpr int WM = 2, WT = 4;
+    // Exactly 16 KiB per stage x 2 = 32.0 KiB -> 2 CTAs/CU on gfx1151!
+    // Stored as 4 uint4 chunks (8 halves each) per row, XOR-swizzled by (row >> 1) & 3 -> 0 bank conflicts!
+    struct Bf16Stage {
+        uint4 a[128][4];  // 8 KiB
+        uint4 b[128][4];  // 8 KiB
+    };
+    __shared__ union {
+        __attribute__((aligned(16))) Bf16Stage st[2];  // 32 KiB total
+        float out[8][16][32];                          // 16 KiB coalesced output staging
+    } smem;
+
+    const int nb = n_in >> 5;
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int wn = w & 3;
+    const int wt = w >> 2;
+    const int mb0 = blockIdx.y * 8;
+    const int tb0 = blockIdx.x * 128;
+
+    const int a_row = tid >> 1;      // 0..127
+    const int a_half = tid & 1;      // 0 or 1 (16 elems)
+    const int a_sw0 = (a_half * 2 + 0) ^ ((a_row >> 1) & 3);
+    const int a_sw1 = (a_half * 2 + 1) ^ ((a_row >> 1) & 3);
+    const int gr = mb0 * 16 + a_row;
+
+    const int b_tok = tid >> 1;      // 0..127
+    const int b_half = tid & 1;      // 0 or 1 (16 elems)
+    const int b_sw0 = (b_half * 2 + 0) ^ ((b_tok >> 1) & 3);
+    const int b_sw1 = (b_half * 2 + 1) ^ ((b_tok >> 1) & 3);
+    const int gt = min(tb0 + b_tok, T - 1);
+
+    uint4 ra0, ra1, rb0, rb1;
+
+    auto pk2 = [](float u, float v) -> uint32_t {
+        if constexpr (USE_F16) return pack2_f16_fast(u, v);
+        else return pack2_bf16(u, v);
+    };
+
+    auto cvt4_s8 = [&](uint32_t w32, float d, uint32_t& p0, uint32_t& p1) {
+        const float f0 = d * static_cast<float>(static_cast<int8_t>(w32 & 0xFFu));
+        const float f1 = d * static_cast<float>(static_cast<int8_t>((w32 >> 8) & 0xFFu));
+        const float f2 = d * static_cast<float>(static_cast<int8_t>((w32 >> 16) & 0xFFu));
+        const float f3 = d * static_cast<float>(static_cast<int8_t>(w32 >> 24));
+        p0 = pk2(f0, f1);
+        p1 = pk2(f2, f3);
+    };
+
+    auto cvt16_u32 = [&](uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3, float d, uint4& o0, uint4& o1) {
+        cvt4_s8(u0, d, o0.x, o0.y);
+        cvt4_s8(u1, d, o0.z, o0.w);
+        cvt4_s8(u2, d, o1.x, o1.y);
+        cvt4_s8(u3, d, o1.z, o1.w);
+    };
+
+    auto gload = [&](int kb) {
+        if (gr < n_out) {
+            if constexpr (QTYPE == TKN_QTYPE_Q8_0) {
+                const block_q8_0* wb = static_cast<const block_q8_0*>(W) + static_cast<size_t>(gr) * nb + kb;
+                float d = __half2float(wb->d);
+                if constexpr (USE_F16) d = fminf(fmaxf(d, -512.0f), 512.0f);
+                const auto* q16 = reinterpret_cast<const uint16_t*>(wb->qs + a_half * 16);
+                const uint32_t u0 = static_cast<uint32_t>(q16[0]) | (static_cast<uint32_t>(q16[1]) << 16);
+                const uint32_t u1 = static_cast<uint32_t>(q16[2]) | (static_cast<uint32_t>(q16[3]) << 16);
+                const uint32_t u2 = static_cast<uint32_t>(q16[4]) | (static_cast<uint32_t>(q16[5]) << 16);
+                const uint32_t u3 = static_cast<uint32_t>(q16[6]) | (static_cast<uint32_t>(q16[7]) << 16);
+                cvt16_u32(u0, u1, u2, u3, d, ra0, ra1);
+            } else if constexpr (QTYPE == TKN_QTYPE_Q8_0_PACKED) {
+                const auto* qs = static_cast<const int8_t*>(W);
+                const auto* dpl = reinterpret_cast<const __half*>(
+                    qs + static_cast<size_t>(n_out_total) * n_in);
+                const size_t bidx = static_cast<size_t>(gr) * nb + kb;
+                float d = __half2float(dpl[bidx]);
+                if constexpr (USE_F16) d = fminf(fmaxf(d, -512.0f), 512.0f);
+                const uint4 u = *reinterpret_cast<const uint4*>(qs + bidx * 32 + a_half * 16);
+                cvt16_u32(u.x, u.y, u.z, u.w, d, ra0, ra1);
+            } else if constexpr (QTYPE == TKN_QTYPE_Q4_0) {
+                const block_q4_0* wb = static_cast<const block_q4_0*>(W) + static_cast<size_t>(gr) * nb + kb;
+                float d = __half2float(wb->d);
+                if constexpr (USE_F16) d = fminf(fmaxf(d, -4096.0f), 4096.0f);
+                const auto* q16 = reinterpret_cast<const uint16_t*>(wb->qs);
+                uint32_t u[4];
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t v = static_cast<uint32_t>(q16[2 * g]) | (static_cast<uint32_t>(q16[2 * g + 1]) << 16);
+                    const uint32_t nib = a_half ? ((v >> 4) & 0x0F0F0F0Fu) : (v & 0x0F0F0F0Fu);
+                    u[g] = (nib + 0x78787878u) ^ 0x80808080u;
+                }
+                cvt16_u32(u[0], u[1], u[2], u[3], d, ra0, ra1);
+            } else if constexpr (QTYPE == TKN_QTYPE_Q5_0) {
+                const block_q5_0* wb = static_cast<const block_q5_0*>(W) + static_cast<size_t>(gr) * nb + kb;
+                float d = __half2float(wb->d);
+                if constexpr (USE_F16) d = fminf(fmaxf(d, -2048.0f), 2048.0f);
+                const uint32_t qh = static_cast<uint32_t>(wb->qh[0])
+                                  | (static_cast<uint32_t>(wb->qh[1]) << 8)
+                                  | (static_cast<uint32_t>(wb->qh[2]) << 16)
+                                  | (static_cast<uint32_t>(wb->qh[3]) << 24);
+                const auto* q16 = reinterpret_cast<const uint16_t*>(wb->qs);
+                const int sh = a_half * 16;
+                uint32_t u[4];
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t v = static_cast<uint32_t>(q16[2 * g]) | (static_cast<uint32_t>(q16[2 * g + 1]) << 16);
+                    const uint32_t nib = a_half ? ((v >> 4) & 0x0F0F0F0Fu) : (v & 0x0F0F0F0Fu);
+                    const uint32_t hb = (((qh >> (sh + 4 * g + 0)) & 1u) << 4)
+                                      | (((qh >> (sh + 4 * g + 1)) & 1u) << 12)
+                                      | (((qh >> (sh + 4 * g + 2)) & 1u) << 20)
+                                      | (((qh >> (sh + 4 * g + 3)) & 1u) << 28);
+                    u[g] = ((nib | hb) + 0x70707070u) ^ 0x80808080u;
+                }
+                cvt16_u32(u[0], u[1], u[2], u[3], d, ra0, ra1);
+            } else if constexpr (QTYPE == TKN_QTYPE_Q6_0) {
+                const block_q6_0* wb = static_cast<const block_q6_0*>(W) + static_cast<size_t>(gr) * nb + kb;
+                float d = __half2float(wb->d);
+                if constexpr (USE_F16) d = fminf(fmaxf(d, -1024.0f), 1024.0f);
+                const auto* q16 = reinterpret_cast<const uint16_t*>(wb->ql);
+                const uint8_t* qh = wb->qh + a_half * 4;
+                uint32_t u[4];
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t v = static_cast<uint32_t>(q16[2 * g]) | (static_cast<uint32_t>(q16[2 * g + 1]) << 16);
+                    const uint32_t nib = a_half ? ((v >> 4) & 0x0F0F0F0Fu) : (v & 0x0F0F0F0Fu);
+                    const uint32_t h0 = qh[g];
+                    const uint32_t hb = ((h0 & 3u) << 4)
+                                      | (((h0 >> 2) & 3u) << 12)
+                                      | (((h0 >> 4) & 3u) << 20)
+                                      | (((h0 >> 6) & 3u) << 28);
+                    u[g] = ((nib | hb) + 0x60606060u) ^ 0x80808080u;
+                }
+                cvt16_u32(u[0], u[1], u[2], u[3], d, ra0, ra1);
+            }
+        } else {
+            ra0 = make_uint4(0, 0, 0, 0);
+            ra1 = make_uint4(0, 0, 0, 0);
+        }
+
+        const block_q8_1* xb = X + static_cast<size_t>(gt) * nb + kb;
+        float xd = __low2float(xb->ds);
+        if constexpr (USE_F16) xd = fminf(fmaxf(xd, -512.0f), 512.0f);
+        const uint32_t* x32 = reinterpret_cast<const uint32_t*>(xb->qs + b_half * 16);
+        cvt16_u32(x32[0], x32[1], x32[2], x32[3], xd, rb0, rb1);
+    };
+
+    auto lstore = [&](Bf16Stage& S) {
+        S.a[a_row][a_sw0] = ra0;
+        S.a[a_row][a_sw1] = ra1;
+        S.b[b_tok][b_sw0] = rb0;
+        S.b[b_tok][b_sw1] = rb1;
+    };
+
+    f32x8_k sum[WM][WT];
+#pragma unroll
+    for (int a = 0; a < WM; ++a)
+#pragma unroll
+        for (int b = 0; b < WT; ++b) sum[a][b] = (f32x8_k){0, 0, 0, 0, 0, 0, 0, 0};
+
+    gload(0);
+    lstore(smem.st[0]);
+    __syncthreads();
+
+#pragma unroll 1
+    for (int kb = 0; kb < nb; ++kb) {
+        const bool next = (kb + 1) < nb;
+        if (next) gload(kb + 1);
+        const Bf16Stage& S = smem.st[kb & 1];
+
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int c0 = kk * 2;
+            const int c1 = kk * 2 + 1;
+            if constexpr (USE_F16) {
+                f16x16_k A[WM];
+                f16x16_k B[WT];
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    const int row = (wn * WM + a) * 16 + l16;
+                    const int sw = (row >> 1) & 3;
+                    uint4 v[2];
+                    v[0] = S.a[row][c0 ^ sw];
+                    v[1] = S.a[row][c1 ^ sw];
+                    A[a] = __builtin_bit_cast(f16x16_k, v);
+                }
+#pragma unroll
+                for (int b = 0; b < WT; ++b) {
+                    const int tok = wt * 64 + b * 16 + l16;
+                    const int sw = (tok >> 1) & 3;
+                    uint4 v[2];
+                    v[0] = S.b[tok][c0 ^ sw];
+                    v[1] = S.b[tok][c1 ^ sw];
+                    B[b] = __builtin_bit_cast(f16x16_k, v);
+                }
+#pragma unroll
+                for (int a = 0; a < WM; ++a)
+#pragma unroll
+                    for (int b = 0; b < WT; ++b)
+                        sum[a][b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A[a], B[b], sum[a][b]);
+            } else {
+                bf16x16_k A[WM];
+                bf16x16_k B[WT];
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    const int row = (wn * WM + a) * 16 + l16;
+                    const int sw = (row >> 1) & 3;
+                    uint4 v[2];
+                    v[0] = S.a[row][c0 ^ sw];
+                    v[1] = S.a[row][c1 ^ sw];
+                    A[a] = __builtin_bit_cast(bf16x16_k, v);
+                }
+#pragma unroll
+                for (int b = 0; b < WT; ++b) {
+                    const int tok = wt * 64 + b * 16 + l16;
+                    const int sw = (tok >> 1) & 3;
+                    uint4 v[2];
+                    v[0] = S.b[tok][c0 ^ sw];
+                    v[1] = S.b[tok][c1 ^ sw];
+                    B[b] = __builtin_bit_cast(bf16x16_k, v);
+                }
+#pragma unroll
+                for (int a = 0; a < WM; ++a)
+#pragma unroll
+                    for (int b = 0; b < WT; ++b)
+                        sum[a][b] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(A[a], B[b], sum[a][b]);
+            }
+        }
+
+        if (next) lstore(smem.st[(kb + 1) & 1]);
+        __syncthreads();
+    }
+
+    // Coalesced 128-byte stores to y using dead smem.out[8][16][32]!
+    const int rbase = (mb0 + wn * WM) * 16;
+    const int gr_out = rbase + lane;
+#pragma unroll
+    for (int b = 0; b < WT; ++b) {
+        const int t0 = tb0 + wt * 64 + b * 16;
+        const int cnt = min(16, T - t0);
+        if (cnt <= 0) continue;
+        if (l16 < cnt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                smem.out[w][l16][2 * i + hi]      = sum[0][b][i];
+                smem.out[w][l16][16 + 2 * i + hi] = sum[1][b][i];
+            }
+        }
+        __builtin_amdgcn_wave_barrier();
+        if (gr_out < n_out) {
+            for (int ti = 0; ti < cnt; ++ti) {
+                y[static_cast<size_t>(t0 + ti) * n_out + gr_out] = smem.out[w][ti][lane];
+            }
+        }
+        __builtin_amdgcn_wave_barrier();
+    }
+#else
+    (void)W; (void)n_out_total; (void)X; (void)y; (void)n_in; (void)n_out; (void)T;
+#endif
+}
+
 // ---- Zero-extra-VRAM 128x128 Wave32 INT8 WMMA Prefill GEMM (Q8_0/Q8_0_PACKED/Q4_0/Q5_0/Q6_0 x Q8_1) ----
 // Adapted from Talus src/prefill/tp_i8gemm.cu (k_i8gemm_lds Variant 7):
 //   - 256 threads = 8 waves = 4 (rows) x 2 (tokens); each wave owns WM=2 x WT=4 = 8 16x16 tiles (128x128/CTA)
@@ -2016,8 +2466,17 @@ static int launch_q8p(const void* W, int n_out_total, const block_q8_1* xq, floa
     }
     if (prefill_i8_enabled() && T >= 64 && n_out >= 128 && (n_in % 64) == 0) {
         const dim3 grid((T + 127) / 128, (n_out + 127) / 128, 1);
-        k_i8_prefill_lds<TKN_QTYPE_Q8_0_PACKED><<<grid, 256, 0, stream>>>(
-            W, n_out_total, xq, y, n_in, n_out, T);
+        const int mode = g_prefill_i8.load(std::memory_order_relaxed);
+        if (mode == 2) {
+            k_bf16_prefill_lds<TKN_QTYPE_Q8_0_PACKED, false><<<grid, 256, 0, stream>>>(
+                W, n_out_total, xq, y, n_in, n_out, T);
+        } else if (mode == 3) {
+            k_bf16_prefill_lds<TKN_QTYPE_Q8_0_PACKED, true><<<grid, 256, 0, stream>>>(
+                W, n_out_total, xq, y, n_in, n_out, T);
+        } else {
+            k_i8_prefill_lds<TKN_QTYPE_Q8_0_PACKED><<<grid, 256, 0, stream>>>(
+                W, n_out_total, xq, y, n_in, n_out, T);
+        }
         return last();
     }
     if (T >= 8 && n_out >= 64) {
@@ -2748,7 +3207,7 @@ int tkn_kernels_graph_prepare(int max_rows) {
 int tkn_abi_version(void) { return TKN_ABI_VERSION; }
 
 void tkn_set_prefill_i8(int enable) {
-    g_prefill_i8.store(enable ? 1 : 0, std::memory_order_relaxed);
+    g_prefill_i8.store(enable > 0 ? enable : 0, std::memory_order_relaxed);
 }
 
 int tkn_get_prefill_i8(void) {
@@ -2842,6 +3301,20 @@ int tkn_hc_read_norm_q8(const float* streams, const float* w_read, const float* 
     if (T <= 0 || n_stream <= 0 || n_stream > 8 || n_embd <= 0 || (n_embd % 32) != 0) {
         return static_cast<int>(hipErrorInvalidValue);
     }
+    if (n_embd <= 4096) {
+        if (n_stream == 3) {
+            k_hc_write_read2_norm_q8_reg<false, false, true><<<T, 256, 0, S(stream)>>>(
+                const_cast<float*>(streams), nullptr, nullptr, nullptr,
+                w_read, norm_w, out_f32, static_cast<block_q8_1*>(out_q8),
+                nullptr, nullptr, nullptr, nullptr, n_stream, n_embd, eps);
+        } else {
+            k_hc_write_read2_norm_q8_reg<false, false, false><<<T, 256, 0, S(stream)>>>(
+                const_cast<float*>(streams), nullptr, nullptr, nullptr,
+                w_read, norm_w, out_f32, static_cast<block_q8_1*>(out_q8),
+                nullptr, nullptr, nullptr, nullptr, n_stream, n_embd, eps);
+        }
+        return last();
+    }
     const size_t smem = static_cast<size_t>(n_embd) * sizeof(float);
     k_hc_read_norm_q8<<<T, 256, smem, S(stream)>>>(
         streams, w_read, norm_w, out_f32, static_cast<block_q8_1*>(out_q8), n_stream, n_embd, eps);
@@ -2855,11 +3328,91 @@ int tkn_hc_write_read_norm_q8(float* streams, const float* mix, const float* w_w
     if (T <= 0 || n_stream <= 0 || n_stream > 8 || n_embd <= 0 || (n_embd % 32) != 0) {
         return static_cast<int>(hipErrorInvalidValue);
     }
+    if (n_embd <= 4096) {
+        if (n_stream == 3) {
+            k_hc_write_read2_norm_q8_reg<true, false, true><<<T, 256, 0, S(stream)>>>(
+                streams, mix, w_write, update,
+                next_w_read, next_norm_w, next_out_f32, static_cast<block_q8_1*>(next_out_q8),
+                nullptr, nullptr, nullptr, nullptr, n_stream, n_embd, eps);
+        } else {
+            k_hc_write_read2_norm_q8_reg<true, false, false><<<T, 256, 0, S(stream)>>>(
+                streams, mix, w_write, update,
+                next_w_read, next_norm_w, next_out_f32, static_cast<block_q8_1*>(next_out_q8),
+                nullptr, nullptr, nullptr, nullptr, n_stream, n_embd, eps);
+        }
+        return last();
+    }
     const size_t smem = static_cast<size_t>(n_embd) * sizeof(float);
     k_hc_write_read_norm_q8<<<T, 256, smem, S(stream)>>>(
         streams, mix, w_write, update, next_w_read, next_norm_w,
         next_out_f32, static_cast<block_q8_1*>(next_out_q8), n_stream, n_embd, eps);
     return last();
+}
+
+int tkn_hc_write_read2_norm_q8(float* streams, const float* mix, const float* w_write, const float* update,
+                               const float* w_read1, const float* norm_w1,
+                               float* out_f32_1, void* out_q8_1,
+                               const float* w_read2, const float* norm_w2,
+                               float* out_f32_2, void* out_q8_2,
+                               int T, int n_stream, int n_embd, float eps, void* stream) {
+    if (T <= 0 || n_stream <= 0 || n_stream > 8 || n_embd <= 0 || (n_embd % 32) != 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const bool do_write = (mix != nullptr && w_write != nullptr && update != nullptr);
+    const bool has_r2 = (w_read2 != nullptr && out_q8_2 != nullptr);
+    if (n_embd <= 4096) {
+        auto* q1 = static_cast<block_q8_1*>(out_q8_1);
+        auto* q2 = static_cast<block_q8_1*>(out_q8_2);
+        if (n_stream == 3) {
+            if (do_write && has_r2) {
+                k_hc_write_read2_norm_q8_reg<true, true, true><<<T, 256, 0, S(stream)>>>(
+                    streams, mix, w_write, update, w_read1, norm_w1, out_f32_1, q1,
+                    w_read2, norm_w2, out_f32_2, q2, n_stream, n_embd, eps);
+            } else if (do_write) {
+                k_hc_write_read2_norm_q8_reg<true, false, true><<<T, 256, 0, S(stream)>>>(
+                    streams, mix, w_write, update, w_read1, norm_w1, out_f32_1, q1,
+                    nullptr, nullptr, nullptr, nullptr, n_stream, n_embd, eps);
+            } else if (has_r2) {
+                k_hc_write_read2_norm_q8_reg<false, true, true><<<T, 256, 0, S(stream)>>>(
+                    streams, nullptr, nullptr, nullptr, w_read1, norm_w1, out_f32_1, q1,
+                    w_read2, norm_w2, out_f32_2, q2, n_stream, n_embd, eps);
+            } else {
+                k_hc_write_read2_norm_q8_reg<false, false, true><<<T, 256, 0, S(stream)>>>(
+                    streams, nullptr, nullptr, nullptr, w_read1, norm_w1, out_f32_1, q1,
+                    nullptr, nullptr, nullptr, nullptr, n_stream, n_embd, eps);
+            }
+        } else {
+            if (do_write && has_r2) {
+                k_hc_write_read2_norm_q8_reg<true, true, false><<<T, 256, 0, S(stream)>>>(
+                    streams, mix, w_write, update, w_read1, norm_w1, out_f32_1, q1,
+                    w_read2, norm_w2, out_f32_2, q2, n_stream, n_embd, eps);
+            } else if (do_write) {
+                k_hc_write_read2_norm_q8_reg<true, false, false><<<T, 256, 0, S(stream)>>>(
+                    streams, mix, w_write, update, w_read1, norm_w1, out_f32_1, q1,
+                    nullptr, nullptr, nullptr, nullptr, n_stream, n_embd, eps);
+            } else if (has_r2) {
+                k_hc_write_read2_norm_q8_reg<false, true, false><<<T, 256, 0, S(stream)>>>(
+                    streams, nullptr, nullptr, nullptr, w_read1, norm_w1, out_f32_1, q1,
+                    w_read2, norm_w2, out_f32_2, q2, n_stream, n_embd, eps);
+            } else {
+                k_hc_write_read2_norm_q8_reg<false, false, false><<<T, 256, 0, S(stream)>>>(
+                    streams, nullptr, nullptr, nullptr, w_read1, norm_w1, out_f32_1, q1,
+                    nullptr, nullptr, nullptr, nullptr, n_stream, n_embd, eps);
+            }
+        }
+        return last();
+    }
+    int rc = 0;
+    if (do_write) {
+        rc = tkn_hc_write_read_norm_q8(streams, mix, w_write, update, w_read1, norm_w1, out_f32_1, out_q8_1,
+                                       T, n_stream, n_embd, eps, stream);
+    } else {
+        rc = tkn_hc_read_norm_q8(streams, w_read1, norm_w1, out_f32_1, out_q8_1,
+                                 T, n_stream, n_embd, eps, stream);
+    }
+    if (rc != 0 || !has_r2) return rc;
+    return tkn_hc_read_norm_q8(streams, w_read2, norm_w2, out_f32_2, out_q8_2,
+                               T, n_stream, n_embd, eps, stream);
 }
 
 int tkn_rms_norm(const float* x, const float* w, float* y, int rows, int cols, float eps, void* stream) {
@@ -3007,11 +3560,21 @@ int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, f
                 return last();
             }
         }
-        // Opt-in zero-extra-VRAM W8A8 (iu8 WMMA) dense prefill (T >= 64, n_in % 64 == 0).
+        // Opt-in zero-extra-VRAM fused LDS WMMA dense prefill (T >= 64, n_in % 64 == 0).
+        // mode=1: exact iu8, mode=2: BF16 LDS WMMA, mode=3: FP16 LDS WMMA
         if (prefill_i8_enabled() && T >= 64 && n_out >= 128 && (n_in % 64) == 0) {
             const dim3 grid((T + 127) / 128, (n_out + 127) / 128, 1);
-            k_i8_prefill_lds<TKN_QTYPE_Q8_0><<<grid, 256, 0, S(stream)>>>(
-                W, n_out_total, xq, y, n_in, n_out, T);
+            const int mode = g_prefill_i8.load(std::memory_order_relaxed);
+            if (mode == 2) {
+                k_bf16_prefill_lds<TKN_QTYPE_Q8_0, false><<<grid, 256, 0, S(stream)>>>(
+                    W, n_out_total, xq, y, n_in, n_out, T);
+            } else if (mode == 3) {
+                k_bf16_prefill_lds<TKN_QTYPE_Q8_0, true><<<grid, 256, 0, S(stream)>>>(
+                    W, n_out_total, xq, y, n_in, n_out, T);
+            } else {
+                k_i8_prefill_lds<TKN_QTYPE_Q8_0><<<grid, 256, 0, S(stream)>>>(
+                    W, n_out_total, xq, y, n_in, n_out, T);
+            }
             return last();
         }
         // Prefill fast path (T >= 64): dequant Q8_0 + Q8_1 -> BF16 and run 41-TFLOPS hipBLASLt BF16->BF16 (FP32 acc)!
@@ -3066,15 +3629,40 @@ int tkn_linear_q8(int qtype, const void* W, int n_out_total, const void* x_q8, f
         }
         if (prefill_i8_enabled() && T >= 64 && n_out >= 128 && (n_in % 64) == 0) {
             const dim3 grid((T + 127) / 128, (n_out + 127) / 128, 1);
-            if (qtype == TKN_QTYPE_Q4_0) {
-                k_i8_prefill_lds<TKN_QTYPE_Q4_0><<<grid, 256, 0, S(stream)>>>(
-                    W, n_out_total, xq, y, n_in, n_out, T);
-            } else if (qtype == TKN_QTYPE_Q5_0) {
-                k_i8_prefill_lds<TKN_QTYPE_Q5_0><<<grid, 256, 0, S(stream)>>>(
-                    W, n_out_total, xq, y, n_in, n_out, T);
+            const int mode = g_prefill_i8.load(std::memory_order_relaxed);
+            if (mode == 2) {
+                if (qtype == TKN_QTYPE_Q4_0) {
+                    k_bf16_prefill_lds<TKN_QTYPE_Q4_0, false><<<grid, 256, 0, S(stream)>>>(
+                        W, n_out_total, xq, y, n_in, n_out, T);
+                } else if (qtype == TKN_QTYPE_Q5_0) {
+                    k_bf16_prefill_lds<TKN_QTYPE_Q5_0, false><<<grid, 256, 0, S(stream)>>>(
+                        W, n_out_total, xq, y, n_in, n_out, T);
+                } else {
+                    k_bf16_prefill_lds<TKN_QTYPE_Q6_0, false><<<grid, 256, 0, S(stream)>>>(
+                        W, n_out_total, xq, y, n_in, n_out, T);
+                }
+            } else if (mode == 3) {
+                if (qtype == TKN_QTYPE_Q4_0) {
+                    k_bf16_prefill_lds<TKN_QTYPE_Q4_0, true><<<grid, 256, 0, S(stream)>>>(
+                        W, n_out_total, xq, y, n_in, n_out, T);
+                } else if (qtype == TKN_QTYPE_Q5_0) {
+                    k_bf16_prefill_lds<TKN_QTYPE_Q5_0, true><<<grid, 256, 0, S(stream)>>>(
+                        W, n_out_total, xq, y, n_in, n_out, T);
+                } else {
+                    k_bf16_prefill_lds<TKN_QTYPE_Q6_0, true><<<grid, 256, 0, S(stream)>>>(
+                        W, n_out_total, xq, y, n_in, n_out, T);
+                }
             } else {
-                k_i8_prefill_lds<TKN_QTYPE_Q6_0><<<grid, 256, 0, S(stream)>>>(
-                    W, n_out_total, xq, y, n_in, n_out, T);
+                if (qtype == TKN_QTYPE_Q4_0) {
+                    k_i8_prefill_lds<TKN_QTYPE_Q4_0><<<grid, 256, 0, S(stream)>>>(
+                        W, n_out_total, xq, y, n_in, n_out, T);
+                } else if (qtype == TKN_QTYPE_Q5_0) {
+                    k_i8_prefill_lds<TKN_QTYPE_Q5_0><<<grid, 256, 0, S(stream)>>>(
+                        W, n_out_total, xq, y, n_in, n_out, T);
+                } else {
+                    k_i8_prefill_lds<TKN_QTYPE_Q6_0><<<grid, 256, 0, S(stream)>>>(
+                        W, n_out_total, xq, y, n_in, n_out, T);
+                }
             }
             return last();
         }
@@ -3136,13 +3724,12 @@ int tkn_dequant_q8_1_to_bf16(const void* x_q8, void* x_bf16, int T, int n_in, vo
 
 int tkn_linear_bf16_x(int qtype, const void* W, int n_out_total, const void* x_bf16, float* y,
                       int n_in, int n_out, int T, void* stream) {
-    (void)n_out_total;
     if (T <= 0 || n_in <= 0 || n_out <= 0) return 0;
     if ((n_in % 32) != 0) return static_cast<int>(hipErrorInvalidValue);
 #if defined(__HIP_PLATFORM_AMD__)
     if (T >= 64 && n_out >= 128 && n_out <= 32768
-        && (qtype == TKN_QTYPE_Q8_0 || qtype == TKN_QTYPE_Q4_0
-            || qtype == TKN_QTYPE_Q5_0 || qtype == TKN_QTYPE_Q6_0)) {
+        && (qtype == TKN_QTYPE_Q8_0 || qtype == TKN_QTYPE_Q8_0_PACKED
+            || qtype == TKN_QTYPE_Q4_0 || qtype == TKN_QTYPE_Q5_0 || qtype == TKN_QTYPE_Q6_0)) {
         const size_t w_elems = static_cast<size_t>(n_out) * n_in;
         const size_t y_elems = static_cast<size_t>(T) * n_out;
         if (g_pf_f16.ensure(w_elems, 0, y_elems)) {
@@ -3152,6 +3739,9 @@ int tkn_linear_bf16_x(int qtype, const void* W, int n_out_total, const void* x_b
             if (qtype == TKN_QTYPE_Q8_0) {
                 k_dequant_q8_0_to_bf16<<<(w_blks + 7) / 8, 256, 0, S(stream)>>>(
                     static_cast<const block_q8_0*>(W), w_bf, w_blks);
+            } else if (qtype == TKN_QTYPE_Q8_0_PACKED) {
+                k_dequant_q8_0_packed_to_bf16<<<(w_blks + 7) / 8, 256, 0, S(stream)>>>(
+                    W, static_cast<int64_t>(n_out_total), static_cast<int64_t>(n_in), w_bf, w_blks);
             } else if (qtype == TKN_QTYPE_Q4_0) {
                 k_dequant_q4_0_to_bf16<<<(w_blks + 7) / 8, 256, 0, S(stream)>>>(
                     static_cast<const block_q4_0*>(W), w_bf, w_blks);
@@ -3204,6 +3794,11 @@ int tkn_requant_q8_0(const void* src_q8_0, void* dst, int dst_qtype,
         case TKN_QTYPE_Q6_0:
             k_requant_q8_0_to_q6_0<<<grid, 256, 0, S(stream)>>>(
                 static_cast<const block_q8_0*>(src_q8_0), static_cast<block_q6_0*>(dst), n_blocks);
+            return last();
+        case TKN_QTYPE_Q8_0_PACKED:
+            k_pack_q8_0<<<static_cast<int>((n_blocks + 7) / 8), 256, 0, S(stream)>>>(
+                static_cast<const block_q8_0*>(src_q8_0), dst,
+                static_cast<int64_t>(n_rows), static_cast<int64_t>(n_in));
             return last();
         default:
             return static_cast<int>(hipErrorInvalidValue);

@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 18
+#define TKN_ABI_VERSION 19
 
 #define TKN_MAX_GDP_LAYERS 64
 #define TKN_MAX_MQA_LAYERS 16
@@ -143,6 +143,16 @@ int tkn_hc_write_read_norm_q8(float* streams, const float* mix, const float* w_w
                               const float* next_w_read, const float* next_norm_w,
                               float* next_out_f32, void* next_out_q8,
                               int T, int n_stream, int n_embd, float eps, void* stream);
+
+/* Fused optional hc_write(streams, mix, w_write, update) [skipped if mix == NULL] +
+ * 1 or 2 hc_read_norm_q8 outputs from streams in a single VRAM pass!
+ * Eliminates inter-layer streams re-reads and MoE dual-read streams traffic. */
+int tkn_hc_write_read2_norm_q8(float* streams, const float* mix, const float* w_write, const float* update,
+                               const float* w_read1, const float* norm_w1,
+                               float* out_f32_1, void* out_q8_1,
+                               const float* w_read2, const float* norm_w2,
+                               float* out_f32_2, void* out_q8_2,
+                               int T, int n_stream, int n_embd, float eps, void* stream);
 
 /* Fused rms_norm + optional F32 write + Q8_1 quantize (out_f32 may be NULL). */
 int tkn_rms_norm_q8(const float* x, const float* w, float* out_f32, void* out_q8,
@@ -536,6 +546,11 @@ int tkn_npu_chain_relu2_submit(
     int T, int pad_M, int K, int N_slice,
     int32_t a_id, const int32_t* b_ids, const int32_t* c_ids, int n_slices,
     void* ready_stream);
+
+/* Begin/end chunk-scoped async NPU execution (GPU-side hipStreamWaitValue32 + single end-of-chunk
+ * corruption/health check after hipStreamSynchronize, eliminating per-op stream drains). */
+int tkn_npu_begin_chunk_check(void* ctx);
+int tkn_npu_end_chunk_check(void* ctx);
 
 /* Check F32 array [0..n) for nonfinite values (NaN/Inf).
  * On first nonfinite element, atomically sets out_tag_elem[0] = tag (if 0) and out_tag_elem[1] = i. */

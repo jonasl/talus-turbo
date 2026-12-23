@@ -85,6 +85,23 @@ __global__ void __launch_bounds__(256) k_npu_relu2_f32_to_bf16(
     }
 }
 
+__global__ void __launch_bounds__(256) k_npu_dequant_q8_0_packed_slice_bf16(
+    const void* __restrict__ W, int n_out_total, uint16_t* __restrict__ dst,
+    int nb_total, int row0, int valid_cols, int kb0, int nb_slice) {
+    const int64_t ib_local = static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int64_t total = static_cast<int64_t>(valid_cols) * nb_slice;
+    if (ib_local >= total) return;
+    const int r = static_cast<int>(ib_local / nb_slice);
+    const int kb = static_cast<int>(ib_local - static_cast<int64_t>(r) * nb_slice);
+    const auto* qs = static_cast<const int8_t*>(W);
+    const auto* dpl = reinterpret_cast<const __half*>(
+        qs + static_cast<size_t>(n_out_total) * (static_cast<size_t>(nb_total) * 32));
+    const size_t bidx = static_cast<size_t>(row0 + r) * nb_total + (kb0 + kb);
+    const float d = __half2float(dpl[bidx]);
+    dst[ib_local * 32 + lane] = f32_to_bf16_rn(d * static_cast<float>(qs[bidx * 32 + lane]));
+}
+
 __global__ void __launch_bounds__(256) k_npu_dequant_q4_0_slice_bf16(
     const block_q4_0* __restrict__ W, uint16_t* __restrict__ dst,
     int nb_total, int row0, int valid_cols, int kb0, int nb_slice) {
@@ -147,6 +164,8 @@ struct TknNpuCtx {
     int32_t* h_bad_info{nullptr};
     int32_t* d_bad_info{nullptr};
     uint32_t last_valid_tokens{0};
+    bool async_chunk{false};
+    bool force_sync_ops{false};
 
     ~TknNpuCtx() {
         if (d_bf16_scratch) (void)hipFree(d_bf16_scratch);
@@ -173,21 +192,24 @@ struct TknNpuCtx {
 
     bool ensure_bf16(size_t elems) {
         if (elems <= bf16_scratch_elems && d_bf16_scratch) return true;
+        // Pre-size >= 2048 * 4096 so async chunks never reallocate mid-chunk.
+        const size_t alloc = (elems > (2048ULL * 4096ULL)) ? elems : (2048ULL * 4096ULL);
         if (d_bf16_scratch) (void)hipFree(d_bf16_scratch);
         d_bf16_scratch = nullptr;
         bf16_scratch_elems = 0;
-        if (hipMalloc(&d_bf16_scratch, elems * sizeof(uint16_t)) != hipSuccess) return false;
-        bf16_scratch_elems = elems;
+        if (hipMalloc(&d_bf16_scratch, alloc * sizeof(uint16_t)) != hipSuccess) return false;
+        bf16_scratch_elems = alloc;
         return true;
     }
 
     bool ensure_f32(size_t elems) {
         if (elems <= f32_scratch_elems && d_f32_scratch) return true;
+        const size_t alloc = (elems > (2048ULL * 4096ULL)) ? elems : (2048ULL * 4096ULL);
         if (d_f32_scratch) (void)hipFree(d_f32_scratch);
         d_f32_scratch = nullptr;
         f32_scratch_elems = 0;
-        if (hipMalloc(&d_f32_scratch, elems * sizeof(float)) != hipSuccess) return false;
-        f32_scratch_elems = elems;
+        if (hipMalloc(&d_f32_scratch, alloc * sizeof(float)) != hipSuccess) return false;
+        f32_scratch_elems = alloc;
         return true;
     }
 };
@@ -376,12 +398,17 @@ int tkn_npu_encode_weight_slices(
                 static_cast<uint32_t>(row0), kN, static_cast<uint32_t>(valid_cols),
                 static_cast<uint32_t>(k_slice), static_cast<uint32_t>(k_offset),
                 static_cast<uint32_t>(k_valid), dst, kTileN, S(stream));
-        } else if (qtype == TKN_QTYPE_Q4_0 || qtype == TKN_QTYPE_Q5_0 || qtype == TKN_QTYPE_Q6_0) {
+        } else if (qtype == TKN_QTYPE_Q8_0_PACKED || qtype == TKN_QTYPE_Q4_0
+                   || qtype == TKN_QTYPE_Q5_0 || qtype == TKN_QTYPE_Q6_0) {
             const size_t slice_elems = static_cast<size_t>(valid_cols) * static_cast<size_t>(k_valid);
             if (!ctx->ensure_bf16(slice_elems)) return -6;
             const int64_t blks = static_cast<int64_t>(valid_cols) * nb_slice;
             const dim3 grid(static_cast<unsigned>((blks + 7) / 8));
-            if (qtype == TKN_QTYPE_Q4_0) {
+            if (qtype == TKN_QTYPE_Q8_0_PACKED) {
+                k_npu_dequant_q8_0_packed_slice_bf16<<<grid, 256, 0, S(stream)>>>(
+                    W_dev, n_out, ctx->d_bf16_scratch,
+                    nb_total, row0, valid_cols, kb0, nb_slice);
+            } else if (qtype == TKN_QTYPE_Q4_0) {
                 k_npu_dequant_q4_0_slice_bf16<<<grid, 256, 0, S(stream)>>>(
                     static_cast<const block_q4_0*>(W_dev), ctx->d_bf16_scratch,
                     nb_total, row0, valid_cols, kb0, nb_slice);
@@ -453,8 +480,11 @@ int tkn_npu_submit_reuse_a(
 int tkn_npu_wait(void* ctx_v, void* consumer_stream) {
     auto* ctx = static_cast<TknNpuCtx*>(ctx_v);
     if (!ctx || !ctx->gemm) return -1;
-    // Wait synchronously so NPU timeouts/aborts are observed before skipping GPU fallback.
-    (void)consumer_stream;
+    // In async chunk mode, enqueue GPU-side hipStreamWaitValue32 so CPU and GPU never drain
+    // between layers; chunk health and corruption flags are verified once after chunk sync.
+    if (ctx->async_chunk && consumer_stream != nullptr) {
+        return ctx->gemm->Wait(S(consumer_stream)) ? 0 : -2;
+    }
     return ctx->gemm->Wait(nullptr) ? 0 : -2;
 }
 
@@ -466,7 +496,7 @@ int tkn_npu_decode_slices_f32(
     if (!ctx || !ctx->gemm || !c_ids || !out_f32 || n_slices <= 0) return -1;
     if (!ctx->gemm->Healthy()) return -6;
     int32_t* bad_d = ctx->ensure_bad_info() ? ctx->d_bad_info : nullptr;
-    if (bad_d) std::memset(ctx->h_bad_info, 0, 32);
+    if (bad_d && !ctx->async_chunk) std::memset(ctx->h_bad_info, 0, 32);
     for (int sl = 0; sl < n_slices; ++sl) {
         const int col0 = sl * N_slice;
         const int valid_cols = std::min(N_slice, n_out - col0);
@@ -478,7 +508,7 @@ int tkn_npu_decode_slices_f32(
             static_cast<uint32_t>(col0), accumulate != 0,
             static_cast<uint32_t>(valid_cols), kTileN, bad_d, S(stream));
     }
-    if (bad_d) {
+    if (bad_d && !ctx->async_chunk) {
         if (hipStreamSynchronize(S(stream)) != hipSuccess) return -8;
         if (ctx->h_bad_info[0] != 0) {
             const uint32_t w0 = static_cast<uint32_t>(ctx->h_bad_info[4]);
@@ -515,7 +545,7 @@ int tkn_npu_chain_relu2_submit(
 
     // Decode all previous C slices into contiguous F32 [T, K]
     int32_t* bad_d = ctx->ensure_bad_info() ? ctx->d_bad_info : nullptr;
-    if (bad_d) std::memset(ctx->h_bad_info, 0, 32);
+    if (bad_d && !ctx->async_chunk) std::memset(ctx->h_bad_info, 0, 32);
     for (int sl = 0; sl < n_prev_slices; ++sl) {
         const int col0 = sl * N_slice;
         const int valid_cols = std::min(N_slice, K - col0);
@@ -527,7 +557,7 @@ int tkn_npu_chain_relu2_submit(
             static_cast<uint32_t>(col0), false,
             static_cast<uint32_t>(valid_cols), kTileN, bad_d, S(ready_stream));
     }
-    if (bad_d) {
+    if (bad_d && !ctx->async_chunk) {
         if (hipStreamSynchronize(S(ready_stream)) != hipSuccess) return -8;
         if (ctx->h_bad_info[0] != 0) {
             const uint32_t w0 = static_cast<uint32_t>(ctx->h_bad_info[4]);
@@ -555,6 +585,45 @@ int tkn_npu_chain_relu2_submit(
 
     ctx->last_valid_tokens = static_cast<uint32_t>(T);
     if (!ctx->gemm->SubmitKernel(kid, S(ready_stream), a_id, b_ids, c_ids, n_slices, ctx->last_valid_tokens)) return -5;
+    return 0;
+}
+
+int tkn_npu_begin_chunk_check(void* ctx_v) {
+    auto* ctx = static_cast<TknNpuCtx*>(ctx_v);
+    if (!ctx || !ctx->gemm) return -1;
+    if (ctx->ensure_bad_info()) {
+        std::memset(ctx->h_bad_info, 0, 32);
+    }
+    static const bool sync_ops = []() {
+        const char* v = std::getenv("TALUS_NPU_SYNC_OPS");
+        return v && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    ctx->async_chunk = !sync_ops;
+    return 0;
+}
+
+int tkn_npu_end_chunk_check(void* ctx_v) {
+    auto* ctx = static_cast<TknNpuCtx*>(ctx_v);
+    if (!ctx || !ctx->gemm) return 0;
+    const bool was_async = ctx->async_chunk;
+    ctx->async_chunk = false;
+    if (!was_async) return 0;
+    if (!ctx->gemm->Healthy()) {
+        std::fprintf(stderr, "talus-nemochonk-npu: NPU became unhealthy during async chunk\n");
+        return -6;
+    }
+    if (ctx->h_bad_info && ctx->h_bad_info[0] != 0) {
+        const uint32_t w0 = static_cast<uint32_t>(ctx->h_bad_info[4]);
+        const uint32_t w1 = static_cast<uint32_t>(ctx->h_bad_info[5]);
+        const uint32_t b8 = static_cast<uint32_t>(ctx->h_bad_info[6]);
+        std::fprintf(stderr,
+                     "talus-nemochonk-npu: corrupted NPU async chunk output (row=%d, col=%d, exp=%d, count=%d, bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x)\n",
+                     ctx->h_bad_info[1], ctx->h_bad_info[2], ctx->h_bad_info[3], ctx->h_bad_info[0],
+                     w0 & 0xFFu, (w0 >> 8) & 0xFFu, (w0 >> 16) & 0xFFu, (w0 >> 24) & 0xFFu,
+                     w1 & 0xFFu, (w1 >> 8) & 0xFFu, (w1 >> 16) & 0xFFu, (w1 >> 24) & 0xFFu,
+                     b8 & 0xFFu);
+        return -7;
+    }
     return 0;
 }
 
