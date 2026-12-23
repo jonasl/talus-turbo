@@ -880,6 +880,268 @@ __global__ void k_gdp_step_128x64_snaps_view(const float* __restrict__ q_mixed,
                             view->gdp_ssm[layer_idx], ssm_snaps, out, T, H, r, l2_eps, decay_min);
 }
 
+// Tree-verification conv1d + SiLU saving post-node conv_state for every topological tree node t in 0..T-1.
+// `parent_d[0] = -1`, `0 <= parent_d[t] < t`; reloads parent snapshot only when `parent_d[t] != t - 1`.
+// Does not mutate `conv_state` in place (caller commits winning leaf snapshot on accept).
+__device__ __forceinline__ void d_gdp_conv_silu_tree_snaps(
+    const float* __restrict__ q_raw,
+    const float* __restrict__ k_raw,
+    const float* __restrict__ v_raw,
+    const float* __restrict__ conv_state,
+    float* __restrict__ conv_snaps,
+    const float* __restrict__ conv_w,
+    const int32_t* __restrict__ parent_d,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    float* __restrict__ v_out,
+    int T, int c_q, int c_k, int c_v) {
+    const int C = c_q + c_k + c_v;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+
+    const float* st0 = conv_state + static_cast<size_t>(c) * 3;
+    float h0 = st0[0], h1 = st0[1], h2 = st0[2];
+    const float* w = conv_w + static_cast<size_t>(c) * 4;
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+
+    const float* src_base;
+    float* dst_base;
+    int stride;
+    if (c < c_q) {
+        src_base = q_raw + c;
+        dst_base = q_out + c;
+        stride = c_q;
+    } else if (c < c_q + c_k) {
+        const int lc = c - c_q;
+        src_base = k_raw + lc;
+        dst_base = k_out + lc;
+        stride = c_k;
+    } else {
+        const int lc = c - c_q - c_k;
+        src_base = v_raw + lc;
+        dst_base = v_out + lc;
+        stride = c_v;
+    }
+
+    const size_t snap_stride = static_cast<size_t>(C) * 3;
+    for (int t = 0; t < T; ++t) {
+        if (t > 0) {
+            const int p = parent_d[t];
+            if (p != t - 1) {
+                const float* psrc = (p < 0) ? st0 : (conv_snaps + static_cast<size_t>(p) * snap_stride + static_cast<size_t>(c) * 3);
+                h0 = psrc[0];
+                h1 = psrc[1];
+                h2 = psrc[2];
+            }
+        }
+        const float x = src_base[static_cast<size_t>(t) * stride];
+        const float conv = fmaf(w0, h0, fmaf(w1, h1, fmaf(w2, h2, w3 * x)));
+        dst_base[static_cast<size_t>(t) * stride] = siluf_(conv);
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+        float* sn = conv_snaps + static_cast<size_t>(t) * snap_stride + static_cast<size_t>(c) * 3;
+        sn[0] = h0;
+        sn[1] = h1;
+        sn[2] = h2;
+    }
+}
+
+__global__ void k_gdp_conv_silu_tree_snaps(
+    const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+    const float* __restrict__ conv_state, float* __restrict__ conv_snaps, const float* __restrict__ conv_w,
+    const int32_t* __restrict__ parent_d, float* __restrict__ q_out, float* __restrict__ k_out,
+    float* __restrict__ v_out, int T, int c_q, int c_k, int c_v) {
+    d_gdp_conv_silu_tree_snaps(q_raw, k_raw, v_raw, conv_state, conv_snaps, conv_w, parent_d,
+                               q_out, k_out, v_out, T, c_q, c_k, c_v);
+}
+
+__global__ void k_gdp_conv_silu_tree_snaps_view(
+    const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+    const tkn_slot_view_t* __restrict__ view, int layer_idx, float* __restrict__ conv_snaps,
+    const float* __restrict__ conv_w, const int32_t* __restrict__ parent_d,
+    float* __restrict__ q_out, float* __restrict__ k_out, float* __restrict__ v_out,
+    int T, int c_q, int c_k, int c_v) {
+    d_gdp_conv_silu_tree_snaps(q_raw, k_raw, v_raw, view->gdp_conv[layer_idx], conv_snaps, conv_w,
+                               parent_d, q_out, k_out, v_out, T, c_q, c_k, c_v);
+}
+
+// Tree-verification GDP step saving post-node ssm_state for every topological tree node t in 0..T-1.
+// Keeps `s_reg` in registers along contiguous DFS chains (`parent_d[t] == t - 1`) and reloads from
+// `ssm_snaps[parent_d[t]]` only on branch backtracks. Does not mutate `state` in place.
+__device__ __forceinline__ void d_gdp_step_128x64_tree_snaps(
+    const float* __restrict__ q_mixed,
+    const float* __restrict__ k_mixed,
+    const float* __restrict__ v_mixed,
+    const float* __restrict__ alpha_raw,
+    const float* __restrict__ beta_raw,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ dt_b,
+    const float* __restrict__ state,
+    float* __restrict__ ssm_snaps,
+    const int32_t* __restrict__ parent_d,
+    float* __restrict__ out,
+    int T, int H, int r,
+    float l2_eps, float decay_min) {
+    constexpr int DK = 128;
+    constexpr int DV = 64;
+    constexpr int ROWS_PER_WARP = DV / 8;
+
+    __shared__ float vec_sh[DK];
+    __shared__ float norm_sh[8];
+
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* s_head = state + static_cast<size_t>(h) * DV * DK;
+    float s_reg[ROWS_PER_WARP][4];
+#pragma unroll
+    for (int rloc = 0; rloc < ROWS_PER_WARP; ++rloc) {
+        const int j = warp * ROWS_PER_WARP + rloc;
+        const float* row = s_head + j * DK;
+        s_reg[rloc][0] = row[lane];
+        s_reg[rloc][1] = row[lane + 32];
+        s_reg[rloc][2] = row[lane + 64];
+        s_reg[rloc][3] = row[lane + 96];
+    }
+
+    const float a_val = ssm_a[h];
+    const float dtb_val = dt_b[h];
+    const float out_scale = rsqrtf(static_cast<float>(DK));
+    const size_t snap_stride = static_cast<size_t>(H) * DV * DK;
+
+    for (int t = 0; t < T; ++t) {
+        if (t > 0) {
+            const int p = parent_d[t];
+            if (p != t - 1) {
+                const float* p_head = (p < 0)
+                    ? s_head
+                    : (ssm_snaps + static_cast<size_t>(p) * snap_stride + static_cast<size_t>(h) * DV * DK);
+#pragma unroll
+                for (int rloc = 0; rloc < ROWS_PER_WARP; ++rloc) {
+                    const int j = warp * ROWS_PER_WARP + rloc;
+                    const float* row = p_head + j * DK;
+                    s_reg[rloc][0] = row[lane];
+                    s_reg[rloc][1] = row[lane + 32];
+                    s_reg[rloc][2] = row[lane + 64];
+                    s_reg[rloc][3] = row[lane + 96];
+                }
+            }
+        }
+
+        float g = softplusf_(alpha_raw[static_cast<size_t>(t) * H + h] + dtb_val) * a_val;
+        if (decay_min < 0.0f) {
+            g = fminf(fmaxf(g, decay_min), 0.0f);
+        }
+        const float decay = expf(g);
+
+        for (int u = 0; u < r; ++u) {
+            const float* k_src = k_mixed + (static_cast<size_t>(t) * r * H + static_cast<size_t>(u) * H + h) * DK;
+            float sq = 0.0f;
+            if (tid < DK) {
+                const float kv = k_src[tid];
+                vec_sh[tid] = kv;
+                sq = kv * kv;
+            }
+            sq = warp_sum(sq);
+            if (lane == 0) norm_sh[warp] = sq;
+            __syncthreads();
+            const float k_inv = rsqrtf(norm_sh[0] + norm_sh[1] + norm_sh[2] + norm_sh[3] + l2_eps);
+            if (tid < DK) vec_sh[tid] *= k_inv;
+            __syncthreads();
+
+            const float k0 = vec_sh[lane];
+            const float k1 = vec_sh[lane + 32];
+            const float k2 = vec_sh[lane + 64];
+            const float k3 = vec_sh[lane + 96];
+            const float beta = sigmoidf_(beta_raw[(static_cast<size_t>(t) * r + u) * H + h]);
+            const float* v_src = v_mixed + (static_cast<size_t>(t) * r * H + static_cast<size_t>(u) * H + h) * DV;
+
+#pragma unroll
+            for (int rloc = 0; rloc < ROWS_PER_WARP; ++rloc) {
+                const int j = warp * ROWS_PER_WARP + rloc;
+                if (u == 0) {
+                    s_reg[rloc][0] *= decay;
+                    s_reg[rloc][1] *= decay;
+                    s_reg[rloc][2] *= decay;
+                    s_reg[rloc][3] *= decay;
+                }
+                float pred = fmaf(s_reg[rloc][0], k0,
+                             fmaf(s_reg[rloc][1], k1,
+                             fmaf(s_reg[rloc][2], k2, s_reg[rloc][3] * k3)));
+                pred = warp_sum(pred);
+                const float delta = (v_src[j] - pred) * beta;
+                s_reg[rloc][0] = fmaf(delta, k0, s_reg[rloc][0]);
+                s_reg[rloc][1] = fmaf(delta, k1, s_reg[rloc][1]);
+                s_reg[rloc][2] = fmaf(delta, k2, s_reg[rloc][2]);
+                s_reg[rloc][3] = fmaf(delta, k3, s_reg[rloc][3]);
+            }
+            __syncthreads();
+        }
+
+        const float* q_src = q_mixed + (static_cast<size_t>(t) * H + h) * DK;
+        float sq = 0.0f;
+        if (tid < DK) {
+            const float qv = q_src[tid];
+            vec_sh[tid] = qv;
+            sq = qv * qv;
+        }
+        sq = warp_sum(sq);
+        if (lane == 0) norm_sh[warp] = sq;
+        __syncthreads();
+        const float q_inv = rsqrtf(norm_sh[0] + norm_sh[1] + norm_sh[2] + norm_sh[3] + l2_eps);
+        if (tid < DK) vec_sh[tid] *= q_inv;
+        __syncthreads();
+
+        const float q0 = vec_sh[lane];
+        const float q1 = vec_sh[lane + 32];
+        const float q2 = vec_sh[lane + 64];
+        const float q3 = vec_sh[lane + 96];
+        float* o_dst = out + (static_cast<size_t>(t) * H + h) * DV;
+        float* sn_head = ssm_snaps + static_cast<size_t>(t) * snap_stride + static_cast<size_t>(h) * DV * DK;
+
+#pragma unroll
+        for (int rloc = 0; rloc < ROWS_PER_WARP; ++rloc) {
+            const int j = warp * ROWS_PER_WARP + rloc;
+            float dot_q = fmaf(s_reg[rloc][0], q0,
+                          fmaf(s_reg[rloc][1], q1,
+                          fmaf(s_reg[rloc][2], q2, s_reg[rloc][3] * q3)));
+            dot_q = warp_sum(dot_q);
+            if (lane == 0) o_dst[j] = dot_q * out_scale;
+            float* srow = sn_head + j * DK;
+            srow[lane]      = s_reg[rloc][0];
+            srow[lane + 32] = s_reg[rloc][1];
+            srow[lane + 64] = s_reg[rloc][2];
+            srow[lane + 96] = s_reg[rloc][3];
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void k_gdp_step_128x64_tree_snaps(
+    const float* __restrict__ q_mixed, const float* __restrict__ k_mixed, const float* __restrict__ v_mixed,
+    const float* __restrict__ alpha_raw, const float* __restrict__ beta_raw,
+    const float* __restrict__ ssm_a, const float* __restrict__ dt_b,
+    const float* __restrict__ state, float* __restrict__ ssm_snaps, const int32_t* __restrict__ parent_d,
+    float* __restrict__ out, int T, int H, int r, float l2_eps, float decay_min) {
+    d_gdp_step_128x64_tree_snaps(q_mixed, k_mixed, v_mixed, alpha_raw, beta_raw, ssm_a, dt_b,
+                                 state, ssm_snaps, parent_d, out, T, H, r, l2_eps, decay_min);
+}
+
+__global__ void k_gdp_step_128x64_tree_snaps_view(
+    const float* __restrict__ q_mixed, const float* __restrict__ k_mixed, const float* __restrict__ v_mixed,
+    const float* __restrict__ alpha_raw, const float* __restrict__ beta_raw,
+    const float* __restrict__ ssm_a, const float* __restrict__ dt_b,
+    const tkn_slot_view_t* __restrict__ view, int layer_idx,
+    float* __restrict__ ssm_snaps, const int32_t* __restrict__ parent_d,
+    float* __restrict__ out, int T, int H, int r, float l2_eps, float decay_min) {
+    d_gdp_step_128x64_tree_snaps(q_mixed, k_mixed, v_mixed, alpha_raw, beta_raw, ssm_a, dt_b,
+                                 view->gdp_ssm[layer_idx], ssm_snaps, parent_d, out, T, H, r,
+                                 l2_eps, decay_min);
+}
+
 // ---- Chunked WY + Wave32 FP16 WMMA GDP Prefill (d_k=128, d_v=64, r=3, chunk C=16 -> L=48) ----
 // Parallelizes intra-chunk WY prep across all (T/16)*H blocks, then scans only T/16 chunks via WMMA!
 
@@ -1805,6 +2067,70 @@ int tkn_gdp_step_snaps_view(const float* q_mixed, const float* k_mixed, const fl
     k_gdp_step_128x64_snaps_view<<<H, 256, 0, S(stream)>>>(
         q_mixed, k_mixed, v_mixed, alpha_raw, beta_raw, ssm_a, dt_b,
         view, layer_idx, ssm_snaps, out, T, H, r, l2_eps, decay_min);
+    return last();
+}
+
+int tkn_gdp_conv_silu_tree_snaps(const float* q_raw, const float* k_raw, const float* v_raw,
+                                 const float* conv_state, float* conv_snaps, const float* conv_w,
+                                 const int32_t* parent_d,
+                                 float* q_out, float* k_out, float* v_out,
+                                 int T, int c_q, int c_k, int c_v, void* stream) {
+    if (T <= 0) return 0;
+    const int C = c_q + c_k + c_v;
+    if (C <= 0 || !parent_d) return static_cast<int>(hipErrorInvalidValue);
+    k_gdp_conv_silu_tree_snaps<<<(C + 255) / 256, 256, 0, S(stream)>>>(
+        q_raw, k_raw, v_raw, conv_state, conv_snaps, conv_w, parent_d,
+        q_out, k_out, v_out, T, c_q, c_k, c_v);
+    return last();
+}
+
+int tkn_gdp_step_tree_snaps(const float* q_mixed, const float* k_mixed, const float* v_mixed,
+                            const float* alpha_raw, const float* beta_raw,
+                            const float* ssm_a, const float* dt_b,
+                            const float* state, float* ssm_snaps, const int32_t* parent_d,
+                            float* out, int T, int H, int d_k, int d_v, int r,
+                            float l2_eps, float decay_min, void* stream) {
+    if (T <= 0 || H <= 0) return 0;
+    if (!parent_d || d_k != 128 || d_v != 64 || r <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_gdp_step_128x64_tree_snaps<<<H, 256, 0, S(stream)>>>(
+        q_mixed, k_mixed, v_mixed, alpha_raw, beta_raw, ssm_a, dt_b,
+        state, ssm_snaps, parent_d, out, T, H, r, l2_eps, decay_min);
+    return last();
+}
+
+int tkn_gdp_conv_silu_tree_snaps_view(const float* q_raw, const float* k_raw, const float* v_raw,
+                                      const tkn_slot_view_t* view, int layer_idx,
+                                      float* conv_snaps, const float* conv_w,
+                                      const int32_t* parent_d,
+                                      float* q_out, float* k_out, float* v_out,
+                                      int T, int c_q, int c_k, int c_v, void* stream) {
+    if (T <= 0) return 0;
+    const int C = c_q + c_k + c_v;
+    if (C <= 0 || !view || !parent_d || layer_idx < 0 || layer_idx >= TKN_MAX_GDP_LAYERS) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_gdp_conv_silu_tree_snaps_view<<<(C + 255) / 256, 256, 0, S(stream)>>>(
+        q_raw, k_raw, v_raw, view, layer_idx, conv_snaps, conv_w, parent_d,
+        q_out, k_out, v_out, T, c_q, c_k, c_v);
+    return last();
+}
+
+int tkn_gdp_step_tree_snaps_view(const float* q_mixed, const float* k_mixed, const float* v_mixed,
+                                 const float* alpha_raw, const float* beta_raw,
+                                 const float* ssm_a, const float* dt_b,
+                                 const tkn_slot_view_t* view, int layer_idx,
+                                 float* ssm_snaps, const int32_t* parent_d,
+                                 float* out, int T, int H, int d_k, int d_v, int r,
+                                 float l2_eps, float decay_min, void* stream) {
+    if (T <= 0 || H <= 0) return 0;
+    if (!view || !parent_d || layer_idx < 0 || layer_idx >= TKN_MAX_GDP_LAYERS || d_k != 128 || d_v != 64 || r <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_gdp_step_128x64_tree_snaps_view<<<H, 256, 0, S(stream)>>>(
+        q_mixed, k_mixed, v_mixed, alpha_raw, beta_raw, ssm_a, dt_b,
+        view, layer_idx, ssm_snaps, parent_d, out, T, H, r, l2_eps, decay_min);
     return last();
 }
 

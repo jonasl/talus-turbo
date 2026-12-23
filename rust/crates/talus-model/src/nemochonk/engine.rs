@@ -12,8 +12,10 @@ use std::ptr;
 
 use talus_core_api::{CoreError, Result};
 use talus_spec::sampling::{
-    decide_sampled, decide_sparse_row, sample_from_logits, Mt19937_64, SampCfg, SpecRowDecision,
+    decide_sampled, decide_sparse_row, make_dist_sparse, sample_from_logits, Mt19937_64, SampCfg,
+    SpecRowDecision,
 };
+use talus_spec::tree::{decide_tree_greedy, decide_tree_sampled, SpecTree, TreeOutcome};
 
 use super::ffi::{
     block32_bytes, ck, ckh, hipStream_t, is_q8_1_weight_qtype, DevBuf, Tkn, TknNpuStats,
@@ -899,6 +901,15 @@ pub struct NemochonkEngine {
     /// Tap readout selector (`0` = hc_head_read, `1` = next layer hc_attn_read, `2` = stream mean)
     dflash_tap_sel: u8,
     dflash_min_p: f32,
+    // Opt-in Tree-DFlash2 verification scratch (`TALUS_DFLASH_TREE=1`)
+    dflash_tree_enabled: bool,
+    dflash_tree_max_nodes: usize,
+    dflash_tree_max_branch: usize,
+    dflash_tree_max_depth: usize,
+    dflash_tree_min_p: f32,
+    tree_parent_d: DevBuf,
+    tree_mask_d: DevBuf,
+    tree_path_d: DevBuf,
 
     // Shared parked LRU conversation cache in host RAM (talus-state)
     conv_cache: talus_state::ConversationCache<ParkedPayload>,
@@ -1610,6 +1621,37 @@ impl NemochonkEngine {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .unwrap_or(-1.0); // < 0: dynamic EV-optimal stopping; 0.0: full W; > 0: static floor
+        let dflash_tree_enabled = dflash.is_some()
+            && std::env::var("TALUS_DFLASH_TREE")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+                .unwrap_or(false);
+        let dflash_tree_max_nodes: usize = std::env::var("TALUS_DFLASH_TREE_NODES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(MAX_VERIFY_ROWS)
+            .clamp(2, MAX_VERIFY_ROWS);
+        let dflash_tree_max_branch: usize = std::env::var("TALUS_DFLASH_TREE_BRANCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let dflash_tree_max_depth: usize = std::env::var("TALUS_DFLASH_TREE_DEPTH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(15)
+            .clamp(1, 15);
+        let dflash_tree_min_p: f32 = std::env::var("TALUS_DFLASH_TREE_MIN_P")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.02);
+        let tree_parent_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
+        let tree_mask_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
+        let tree_path_d = DevBuf::alloc(MAX_VERIFY_ROWS * 4)?;
+        if dflash_tree_enabled {
+            eprintln!(
+                "talus-nemochonk: Tree-DFlash2 enabled (max_nodes={dflash_tree_max_nodes} max_branch={dflash_tree_max_branch} max_depth={dflash_tree_max_depth} min_p={dflash_tree_min_p:.3})"
+            );
+        }
 
         Ok(Self {
             tkn,
@@ -1708,6 +1750,14 @@ impl NemochonkEngine {
             dflash,
             dflash_tap_sel,
             dflash_min_p,
+            dflash_tree_enabled,
+            dflash_tree_max_nodes,
+            dflash_tree_max_branch,
+            dflash_tree_max_depth,
+            dflash_tree_min_p,
+            tree_parent_d,
+            tree_mask_d,
+            tree_path_d,
             conv_cache: talus_state::ConversationCache::new(talus_state::ConvCacheConfig {
                 max_bytes: std::env::var("TALUS_CONV_CACHE_MIB")
                     .ok()
@@ -2057,6 +2107,50 @@ impl NemochonkEngine {
 
     pub fn dflash_is_causal(&self) -> bool {
         self.dflash.as_ref().is_some_and(|df| df.meta().causal)
+    }
+
+    pub fn dflash_tree_enabled(&self) -> bool {
+        self.dflash_tree_enabled && self.dflash.is_some()
+    }
+
+    pub fn dflash_draft_tree_solo(
+        &mut self,
+        slot: usize,
+        anchor: i32,
+        max_depth_room: usize,
+    ) -> Result<SpecTree> {
+        let pos = self.session_pos(slot);
+        let min_p = self.dflash_min_p;
+        let max_nodes = self.dflash_tree_max_nodes.min(MAX_VERIFY_ROWS);
+        let max_depth = self.dflash_tree_max_depth.min(max_depth_room);
+        let max_branch = self.dflash_tree_max_branch;
+        let min_branch_p = self.dflash_tree_min_p;
+        let stream = self.stream;
+        let Some(ref mut df) = self.dflash else {
+            return Ok(SpecTree::from_chain(anchor, &[], &[]));
+        };
+        let tree = df.draft_tree_solo(
+            slot,
+            anchor,
+            pos,
+            max_nodes,
+            max_depth,
+            max_branch,
+            min_branch_p,
+            stream,
+        )?;
+        if min_p < 0.0 && tree.len() > 2 {
+            let t_base: f32 = std::env::var("TALUS_NEMOCHONK_DF_TBASE")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(28.0);
+            let dt: f32 = std::env::var("TALUS_NEMOCHONK_DF_DT")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(4.2);
+            return Ok(tree.prune_ev_optimal(t_base, dt, max_nodes));
+        }
+        Ok(tree)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8598,6 +8692,1239 @@ impl NemochonkEngine {
         Ok(())
     }
 
+    /// Solo Tree-DFlash2 verification forward pass for a topological [`SpecTree`] (`len <= MAX_VERIFY_ROWS`).
+    ///
+    /// Fast-paths pure linear chains directly into `verify_windows_batch` (reusing captured linear
+    /// verify HIP graphs). For branching trees, evaluates all `T = tree.len()` nodes in one pass
+    /// using indirect `TknSlotView` HIP graphs (`GraphKey kind = 7`, one graph per `(T, sparse)`
+    /// shared across all slots and KV capacities) or eager fallback.
+    pub fn verify_tree_solo(&mut self, slot: usize, tree: &SpecTree) -> Result<()> {
+        let total = tree.len();
+        if total == 0 || total > MAX_VERIFY_ROWS {
+            return Err(CoreError::InvalidArgument {
+                reason: format!("nemochonk verify_tree_solo: invalid len={total}"),
+            });
+        }
+        if tree.is_chain() {
+            return self.verify_windows_batch(&[slot], &[&tree.tokens]);
+        }
+        let pos0 = self.sessions[slot].pos;
+        self.ensure_kv_capacities(&[(slot, pos0 + total)])?;
+
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    self.tok_d.as_mut_ptr(),
+                    tree.tokens.as_ptr() as *const c_void,
+                    total * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync tree tokens",
+        )?;
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    self.tree_parent_d.as_mut_ptr(),
+                    tree.parent.as_ptr() as *const c_void,
+                    total * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync tree parent",
+        )?;
+        ckh(
+            unsafe {
+                hip_sys::hipMemcpyAsync(
+                    self.tree_mask_d.as_mut_ptr(),
+                    tree.mask.as_ptr() as *const c_void,
+                    total * 4,
+                    hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                    self.stream,
+                )
+            },
+            "hipMemcpyAsync tree mask",
+        )?;
+
+        let hp = &self.weights.hp;
+        if self.use_graphs && hp.head_dim == 256 && is_q8_1_weight_qtype(self.weights.output.qtype)
+        {
+            let is_sparse = pos0 + total > hp.idx_topk;
+            let sparse_mask = u8::from(is_sparse);
+            let key = GraphKey::new(7, sparse_mask, &[total]);
+            self.upload_slot_views(&[slot], &[pos0], &self.slot_view_d)?;
+            let pos_i32 = pos0 as i32;
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        self.pos_d.as_mut_ptr(),
+                        (&pos_i32 as *const i32) as *const c_void,
+                        4,
+                        hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                        self.stream,
+                    )
+                },
+                "hipMemcpyAsync tree pos",
+            )?;
+            if let Some(&exec) = self.graph_cache.get(&key) {
+                return ckh(
+                    unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
+                    "hipGraphLaunch tree",
+                );
+            }
+            ck(
+                unsafe {
+                    (self.tkn.graph_prepare)(
+                        (self.max_chunk.max(MAX_VERIFY_ROWS) * hp.n_expert_used) as c_int,
+                        (MAX_VERIFY_ROWS * hp.n_head) as c_int,
+                    )
+                },
+                "tkn_graph_prepare tree",
+            )?;
+            ckh(
+                unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                "hipStreamSynchronize pre-tree-capture",
+            )?;
+            ckh(
+                unsafe {
+                    hip_sys::hipStreamBeginCapture(
+                        self.stream,
+                        hip_sys::hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                    )
+                },
+                "hipStreamBeginCapture tree",
+            )?;
+            let body_res = self.run_trunk_tree_view(total, is_sparse);
+            let mut graph: hip_sys::hipGraph_t = ptr::null_mut();
+            let end_rc = unsafe { hip_sys::hipStreamEndCapture(self.stream, &mut graph) };
+            body_res?;
+            ckh(end_rc, "hipStreamEndCapture tree")?;
+            let mut exec: hip_sys::hipGraphExec_t = ptr::null_mut();
+            let inst_rc = unsafe {
+                hip_sys::hipGraphInstantiate(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0)
+            };
+            unsafe {
+                let _ = hip_sys::hipGraphDestroy(graph);
+            }
+            ckh(inst_rc, "hipGraphInstantiate tree")?;
+            self.graph_cache.insert(key, exec);
+            return ckh(
+                unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
+                "hipGraphLaunch tree first",
+            );
+        }
+
+        self.verify_tree_solo_eager(slot, pos0, total)
+    }
+
+    fn run_trunk_tree_view(&self, total: usize, is_sparse: bool) -> Result<()> {
+        let hp = &self.weights.hp;
+        let s = self.stream as *mut c_void;
+        let n_embd = hp.n_embd;
+        let hc = hp.hc_mult;
+        let h = hp.ssm_n_group;
+        let d_k = hp.ssm_d_state;
+        let d_v = hp.ssm_d_inner / h;
+        let r = hp.ssm_householder;
+        let c_q = h * d_k;
+        let c_k = r * h * d_k;
+        let c_v = r * h * d_v;
+        let q_dim = hp.n_head * hp.head_dim;
+        let view_ptr = self.slot_view_d.as_ptr() as *const TknSlotView;
+        let mask_ptr = self.tree_mask_d.as_ptr() as *const u32;
+
+        ck(
+            unsafe {
+                (self.tkn.embed)(
+                    self.weights.tok_embd.qtype as c_int,
+                    self.weights.tok_embd.ptr,
+                    self.tok_d.as_i32(),
+                    self.cur.as_mut_f32(),
+                    total as c_int,
+                    n_embd as c_int,
+                    s,
+                )
+            },
+            "tkn_embed tree view",
+        )?;
+        ck(
+            unsafe {
+                (self.tkn.hc_repeat)(
+                    self.cur.as_f32(),
+                    self.streams.as_mut_f32(),
+                    total as c_int,
+                    hc as c_int,
+                    n_embd as c_int,
+                    s,
+                )
+            },
+            "tkn_hc_repeat tree view",
+        )?;
+
+        for il in 0..hp.n_layer {
+            let l = &self.weights.layers[il];
+            let need_cur_f32 = matches!(l.mixer, MixerWeights::Mqa { .. });
+            ck(
+                unsafe {
+                    (self.tkn.hc_read_norm_q8)(
+                        self.streams.as_f32(),
+                        l.hc_attn_read.as_f32(),
+                        l.attn_norm.as_f32(),
+                        if need_cur_f32 {
+                            self.cur.as_mut_f32()
+                        } else {
+                            ptr::null_mut()
+                        },
+                        self.cur_q8.as_mut_ptr(),
+                        total as c_int,
+                        hc as c_int,
+                        n_embd as c_int,
+                        hp.rms_eps,
+                        s,
+                    )
+                },
+                "tkn_hc_read_norm_q8 tree view attn",
+            )?;
+            if let FfnWeights::Moe(ref moe) = l.ffn {
+                ck(
+                    unsafe {
+                        (self.tkn.hc_read_norm_q8)(
+                            self.streams.as_f32(),
+                            moe.hc_moe_read.as_f32(),
+                            moe.pre_exp_norm.as_f32(),
+                            self.shortcut.as_mut_f32(),
+                            self.shortcut_q8.as_mut_ptr(),
+                            total as c_int,
+                            hc as c_int,
+                            n_embd as c_int,
+                            hp.rms_eps,
+                            s,
+                        )
+                    },
+                    "tkn_hc_read_norm_q8 tree view moe_shortcut",
+                )?;
+            }
+
+            let st_idx = self.layer_to_state_idx[il];
+            match l.mixer {
+                MixerWeights::Gdp {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    wg,
+                    conv1d,
+                    alpha,
+                    beta,
+                    ssm_a,
+                    dt_b,
+                    ssm_norm,
+                } => {
+                    self.linear_q8(
+                        wq,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.q_raw.as_mut_f32(),
+                        n_embd,
+                        c_q,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        wk,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.k_raw.as_mut_f32(),
+                        n_embd,
+                        c_k,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        wv,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.v_raw.as_mut_f32(),
+                        n_embd,
+                        c_v,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        alpha,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.alpha_raw.as_mut_f32(),
+                        n_embd,
+                        h,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        beta,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.beta_raw.as_mut_f32(),
+                        n_embd,
+                        r * h,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        wg,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.gate_raw.as_mut_f32(),
+                        n_embd,
+                        hp.ssm_d_inner,
+                        total,
+                    )?;
+                    ck(
+                        unsafe {
+                            (self.tkn.gdp_conv_silu_tree_snaps_view)(
+                                self.q_raw.as_f32(),
+                                self.k_raw.as_f32(),
+                                self.v_raw.as_f32(),
+                                view_ptr,
+                                st_idx as c_int,
+                                self.verify_conv_snaps[st_idx].as_mut_f32(),
+                                conv1d.as_f32(),
+                                self.tree_parent_d.as_i32(),
+                                self.q_mix.as_mut_f32(),
+                                self.k_mix.as_mut_f32(),
+                                self.v_mix.as_mut_f32(),
+                                total as c_int,
+                                c_q as c_int,
+                                c_k as c_int,
+                                c_v as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_gdp_conv_silu_tree_snaps_view",
+                    )?;
+                    ck(
+                        unsafe {
+                            (self.tkn.gdp_step_tree_snaps_view)(
+                                self.q_mix.as_f32(),
+                                self.k_mix.as_f32(),
+                                self.v_mix.as_f32(),
+                                self.alpha_raw.as_f32(),
+                                self.beta_raw.as_f32(),
+                                ssm_a.as_f32(),
+                                dt_b.as_f32(),
+                                view_ptr,
+                                st_idx as c_int,
+                                self.verify_ssm_snaps[st_idx].as_mut_f32(),
+                                self.tree_parent_d.as_i32(),
+                                self.gdp_out.as_mut_f32(),
+                                total as c_int,
+                                h as c_int,
+                                d_k as c_int,
+                                d_v as c_int,
+                                r as c_int,
+                                1e-6f32,
+                                hp.ssm_decay_min,
+                                s,
+                            )
+                        },
+                        "tkn_gdp_step_tree_snaps_view",
+                    )?;
+                    ck(
+                        unsafe {
+                            (self.tkn.gdp_gate_norm_q8)(
+                                self.gdp_out.as_f32(),
+                                self.gate_raw.as_f32(),
+                                ssm_norm.as_f32(),
+                                self.act_q8.as_mut_ptr(),
+                                total as c_int,
+                                h as c_int,
+                                d_v as c_int,
+                                hp.rms_eps,
+                                s,
+                            )
+                        },
+                        "tkn_gdp_gate_norm_q8 tree view",
+                    )?;
+                    self.linear_q8(
+                        wo,
+                        self.act_q8.as_ptr(),
+                        None,
+                        self.upd.as_mut_f32(),
+                        hp.ssm_d_inner,
+                        n_embd,
+                        total,
+                    )?;
+                }
+                MixerWeights::Mqa {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    idx_q_norm,
+                    idx_q_norm_b,
+                    idx_k_norm,
+                    idx_k_norm_b,
+                    idx_q_b,
+                    idx_k,
+                    idx_proj,
+                } => {
+                    self.linear_q8(
+                        wq,
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
+                        self.mqa_q.as_mut_f32(),
+                        n_embd,
+                        q_dim,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        wk,
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
+                        self.mqa_k.as_mut_f32(),
+                        n_embd,
+                        hp.head_dim,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        wv,
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
+                        self.mqa_v.as_mut_f32(),
+                        n_embd,
+                        hp.head_dim,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        idx_k,
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
+                        self.idx_k_buf.as_mut_f32(),
+                        n_embd,
+                        hp.idx_dim,
+                        total,
+                    )?;
+                    if is_sparse {
+                        ck(
+                            unsafe {
+                                (self.tkn.layer_norm)(
+                                    self.cur.as_f32(),
+                                    idx_q_norm.as_f32(),
+                                    idx_q_norm_b.as_f32(),
+                                    self.upd.as_mut_f32(),
+                                    total as c_int,
+                                    n_embd as c_int,
+                                    hp.norm_eps,
+                                    s,
+                                )
+                            },
+                            "tkn_layer_norm tree view idx_q",
+                        )?;
+                        self.linear(
+                            idx_q_b,
+                            self.upd.as_f32(),
+                            self.idx_q_buf.as_mut_f32(),
+                            n_embd,
+                            hp.idx_heads * hp.idx_dim,
+                            total,
+                        )?;
+                        self.linear(
+                            idx_proj,
+                            self.cur.as_f32(),
+                            self.idx_w_buf.as_mut_f32(),
+                            n_embd,
+                            hp.idx_heads,
+                            total,
+                        )?;
+                    }
+                    let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
+                    let w_scale = 1.0f32 / ((hp.idx_heads * hp.idx_dim) as f32).sqrt();
+                    ck(
+                        unsafe {
+                            (self.tkn.kv_store_fmt_view)(
+                                self.mqa_k.as_f32(),
+                                self.mqa_v.as_f32(),
+                                view_ptr,
+                                st_idx as c_int,
+                                total as c_int,
+                                1,
+                                hp.head_dim as c_int,
+                                self.kvf(),
+                                s,
+                            )
+                        },
+                        "tkn_kv_store_fmt_view tree",
+                    )?;
+                    ck(
+                        unsafe {
+                            (self.tkn.idx_store_f16_view)(
+                                self.idx_k_buf.as_f32(),
+                                idx_k_norm.as_f32(),
+                                idx_k_norm_b.as_f32(),
+                                hp.norm_eps,
+                                view_ptr,
+                                st_idx as c_int,
+                                total as c_int,
+                                hp.idx_dim as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_idx_store_f16_view tree",
+                    )?;
+                    if !is_sparse {
+                        ck(
+                            unsafe {
+                                (self.tkn.mqa_attn_tree_fmt_view)(
+                                    self.mqa_q.as_f32(),
+                                    view_ptr,
+                                    st_idx as c_int,
+                                    ptr::null(),
+                                    0,
+                                    mask_ptr,
+                                    self.mqa_out.as_mut_f32(),
+                                    total as c_int,
+                                    hp.n_head as c_int,
+                                    1,
+                                    hp.head_dim as c_int,
+                                    attn_scale,
+                                    self.kvf(),
+                                    s,
+                                )
+                            },
+                            "tkn_mqa_attn_tree_fmt_view dense",
+                        )?;
+                    } else {
+                        ck(
+                            unsafe {
+                                (self.tkn.idx_scores_view)(
+                                    self.idx_q_buf.as_f32(),
+                                    view_ptr,
+                                    st_idx as c_int,
+                                    self.idx_w_buf.as_f32(),
+                                    self.idx_scores.as_mut_f32(),
+                                    total as c_int,
+                                    hp.idx_heads as c_int,
+                                    hp.idx_dim as c_int,
+                                    w_scale,
+                                    s,
+                                )
+                            },
+                            "tkn_idx_scores_view tree",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.idx_scores_tree_mask_view)(
+                                    self.idx_scores.as_mut_f32(),
+                                    view_ptr,
+                                    total as c_int,
+                                    mask_ptr,
+                                    s,
+                                )
+                            },
+                            "tkn_idx_scores_tree_mask_view",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.idx_topk_view)(
+                                    self.idx_scores.as_f32(),
+                                    self.idx_topk.as_mut_i32(),
+                                    view_ptr,
+                                    total as c_int,
+                                    hp.idx_topk as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_idx_topk_view tree",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.mqa_attn_tree_fmt_view)(
+                                    self.mqa_q.as_f32(),
+                                    view_ptr,
+                                    st_idx as c_int,
+                                    self.idx_topk.as_i32(),
+                                    hp.idx_topk as c_int,
+                                    mask_ptr,
+                                    self.mqa_out.as_mut_f32(),
+                                    total as c_int,
+                                    hp.n_head as c_int,
+                                    1,
+                                    hp.head_dim as c_int,
+                                    attn_scale,
+                                    self.kvf(),
+                                    s,
+                                )
+                            },
+                            "tkn_mqa_attn_tree_fmt_view sparse",
+                        )?;
+                    }
+                    self.linear(
+                        wo,
+                        self.mqa_out.as_f32(),
+                        self.upd.as_mut_f32(),
+                        q_dim,
+                        n_embd,
+                        total,
+                    )?;
+                }
+            }
+            self.finish_attn_and_run_ffn(il, total)?;
+            self.tap_dflash_layer(il, total, false)?;
+        }
+
+        ck(
+            unsafe {
+                (self.tkn.hc_read_norm_q8)(
+                    self.streams.as_f32(),
+                    self.weights.hc_head_read.as_f32(),
+                    self.weights.output_norm.as_f32(),
+                    self.h_trunk_buf.as_mut_f32(),
+                    self.cur_q8.as_mut_ptr(),
+                    total as c_int,
+                    hc as c_int,
+                    n_embd as c_int,
+                    hp.rms_eps,
+                    s,
+                )
+            },
+            "tkn_hc_read_norm_q8 tree view head",
+        )?;
+        self.linear_q8(
+            self.weights.output,
+            self.cur_q8.as_ptr(),
+            Some(self.h_trunk_buf.as_f32()),
+            self.logits_d.as_mut_f32(),
+            n_embd,
+            hp.n_vocab,
+            total,
+        )?;
+        Ok(())
+    }
+
+    fn verify_tree_solo_eager(&mut self, slot: usize, pos0: usize, total: usize) -> Result<()> {
+        let hp = &self.weights.hp;
+        let s = self.stream as *mut c_void;
+        let n_embd = hp.n_embd;
+        let hc = hp.hc_mult;
+        let h = hp.ssm_n_group;
+        let d_k = hp.ssm_d_state;
+        let d_v = hp.ssm_d_inner / h;
+        let r = hp.ssm_householder;
+        let c_q = h * d_k;
+        let c_k = r * h * d_k;
+        let c_v = r * h * d_v;
+        let q_dim = hp.n_head * hp.head_dim;
+
+        ck(
+            unsafe {
+                (self.tkn.embed)(
+                    self.weights.tok_embd.qtype as c_int,
+                    self.weights.tok_embd.ptr,
+                    self.tok_d.as_i32(),
+                    self.cur.as_mut_f32(),
+                    total as c_int,
+                    n_embd as c_int,
+                    s,
+                )
+            },
+            "tkn_embed tree",
+        )?;
+        ck(
+            unsafe {
+                (self.tkn.hc_repeat)(
+                    self.cur.as_f32(),
+                    self.streams.as_mut_f32(),
+                    total as c_int,
+                    hc as c_int,
+                    n_embd as c_int,
+                    s,
+                )
+            },
+            "tkn_hc_repeat tree",
+        )?;
+
+        for il in 0..hp.n_layer {
+            let l = &self.weights.layers[il];
+            let need_cur_f32 = matches!(l.mixer, MixerWeights::Mqa { .. });
+            ck(
+                unsafe {
+                    (self.tkn.hc_read_norm_q8)(
+                        self.streams.as_f32(),
+                        l.hc_attn_read.as_f32(),
+                        l.attn_norm.as_f32(),
+                        if need_cur_f32 {
+                            self.cur.as_mut_f32()
+                        } else {
+                            ptr::null_mut()
+                        },
+                        self.cur_q8.as_mut_ptr(),
+                        total as c_int,
+                        hc as c_int,
+                        n_embd as c_int,
+                        hp.rms_eps,
+                        s,
+                    )
+                },
+                "tkn_hc_read_norm_q8 tree attn",
+            )?;
+            if let FfnWeights::Moe(ref moe) = l.ffn {
+                ck(
+                    unsafe {
+                        (self.tkn.hc_read_norm_q8)(
+                            self.streams.as_f32(),
+                            moe.hc_moe_read.as_f32(),
+                            moe.pre_exp_norm.as_f32(),
+                            self.shortcut.as_mut_f32(),
+                            self.shortcut_q8.as_mut_ptr(),
+                            total as c_int,
+                            hc as c_int,
+                            n_embd as c_int,
+                            hp.rms_eps,
+                            s,
+                        )
+                    },
+                    "tkn_hc_read_norm_q8 tree moe_shortcut",
+                )?;
+            }
+
+            let st_idx = self.layer_to_state_idx[il];
+            match l.mixer {
+                MixerWeights::Gdp {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    wg,
+                    conv1d,
+                    alpha,
+                    beta,
+                    ssm_a,
+                    dt_b,
+                    ssm_norm,
+                } => {
+                    self.linear_q8(
+                        wq,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.q_raw.as_mut_f32(),
+                        n_embd,
+                        c_q,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        wk,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.k_raw.as_mut_f32(),
+                        n_embd,
+                        c_k,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        wv,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.v_raw.as_mut_f32(),
+                        n_embd,
+                        c_v,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        alpha,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.alpha_raw.as_mut_f32(),
+                        n_embd,
+                        h,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        beta,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.beta_raw.as_mut_f32(),
+                        n_embd,
+                        r * h,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        wg,
+                        self.cur_q8.as_ptr(),
+                        None,
+                        self.gate_raw.as_mut_f32(),
+                        n_embd,
+                        hp.ssm_d_inner,
+                        total,
+                    )?;
+
+                    let gs = &self.sessions[slot].gdp[st_idx];
+                    ck(
+                        unsafe {
+                            (self.tkn.gdp_conv_silu_tree_snaps)(
+                                self.q_raw.as_f32(),
+                                self.k_raw.as_f32(),
+                                self.v_raw.as_f32(),
+                                gs.conv_state.as_f32(),
+                                self.verify_conv_snaps[st_idx].as_mut_f32(),
+                                conv1d.as_f32(),
+                                self.tree_parent_d.as_i32(),
+                                self.q_mix.as_mut_f32(),
+                                self.k_mix.as_mut_f32(),
+                                self.v_mix.as_mut_f32(),
+                                total as c_int,
+                                c_q as c_int,
+                                c_k as c_int,
+                                c_v as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_gdp_conv_silu_tree_snaps",
+                    )?;
+                    ck(
+                        unsafe {
+                            (self.tkn.gdp_step_tree_snaps)(
+                                self.q_mix.as_f32(),
+                                self.k_mix.as_f32(),
+                                self.v_mix.as_f32(),
+                                self.alpha_raw.as_f32(),
+                                self.beta_raw.as_f32(),
+                                ssm_a.as_f32(),
+                                dt_b.as_f32(),
+                                gs.ssm_state.as_f32(),
+                                self.verify_ssm_snaps[st_idx].as_mut_f32(),
+                                self.tree_parent_d.as_i32(),
+                                self.gdp_out.as_mut_f32(),
+                                total as c_int,
+                                h as c_int,
+                                d_k as c_int,
+                                d_v as c_int,
+                                r as c_int,
+                                1e-6f32,
+                                hp.ssm_decay_min,
+                                s,
+                            )
+                        },
+                        "tkn_gdp_step_tree_snaps",
+                    )?;
+                    ck(
+                        unsafe {
+                            (self.tkn.gdp_gate_norm_q8)(
+                                self.gdp_out.as_f32(),
+                                self.gate_raw.as_f32(),
+                                ssm_norm.as_f32(),
+                                self.act_q8.as_mut_ptr(),
+                                total as c_int,
+                                h as c_int,
+                                d_v as c_int,
+                                hp.rms_eps,
+                                s,
+                            )
+                        },
+                        "tkn_gdp_gate_norm_q8 tree",
+                    )?;
+                    self.linear_q8(
+                        wo,
+                        self.act_q8.as_ptr(),
+                        None,
+                        self.upd.as_mut_f32(),
+                        hp.ssm_d_inner,
+                        n_embd,
+                        total,
+                    )?;
+                }
+                MixerWeights::Mqa {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    idx_q_norm,
+                    idx_q_norm_b,
+                    idx_k_norm,
+                    idx_k_norm_b,
+                    idx_q_b,
+                    idx_k,
+                    idx_proj,
+                } => {
+                    self.linear_q8(
+                        wq,
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
+                        self.mqa_q.as_mut_f32(),
+                        n_embd,
+                        q_dim,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        wk,
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
+                        self.mqa_k.as_mut_f32(),
+                        n_embd,
+                        hp.head_dim,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        wv,
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
+                        self.mqa_v.as_mut_f32(),
+                        n_embd,
+                        hp.head_dim,
+                        total,
+                    )?;
+                    self.linear_q8(
+                        idx_k,
+                        self.cur_q8.as_ptr(),
+                        Some(self.cur.as_f32()),
+                        self.idx_k_buf.as_mut_f32(),
+                        n_embd,
+                        hp.idx_dim,
+                        total,
+                    )?;
+
+                    let n_kv = pos0 + total;
+                    let need_sparse = n_kv > hp.idx_topk;
+                    if need_sparse {
+                        ck(
+                            unsafe {
+                                (self.tkn.layer_norm)(
+                                    self.cur.as_f32(),
+                                    idx_q_norm.as_f32(),
+                                    idx_q_norm_b.as_f32(),
+                                    self.upd.as_mut_f32(),
+                                    total as c_int,
+                                    n_embd as c_int,
+                                    hp.norm_eps,
+                                    s,
+                                )
+                            },
+                            "tkn_layer_norm tree idx_q",
+                        )?;
+                        self.linear(
+                            idx_q_b,
+                            self.upd.as_f32(),
+                            self.idx_q_buf.as_mut_f32(),
+                            n_embd,
+                            hp.idx_heads * hp.idx_dim,
+                            total,
+                        )?;
+                        self.linear(
+                            idx_proj,
+                            self.cur.as_f32(),
+                            self.idx_w_buf.as_mut_f32(),
+                            n_embd,
+                            hp.idx_heads,
+                            total,
+                        )?;
+                    }
+
+                    let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
+                    let w_scale = 1.0f32 / ((hp.idx_heads * hp.idx_dim) as f32).sqrt();
+                    let ms = &self.sessions[slot].mqa[st_idx];
+                    ck(
+                        unsafe {
+                            (self.tkn.kv_store_fmt)(
+                                self.mqa_k.as_f32(),
+                                self.mqa_v.as_f32(),
+                                ms.k_cache.as_mut_ptr(),
+                                ms.v_cache.as_mut_ptr(),
+                                pos0 as c_int,
+                                total as c_int,
+                                1,
+                                hp.head_dim as c_int,
+                                self.kvf(),
+                                s,
+                            )
+                        },
+                        "tkn_kv_store_fmt tree",
+                    )?;
+                    ck(
+                        unsafe {
+                            (self.tkn.idx_store_f16)(
+                                self.idx_k_buf.as_f32(),
+                                idx_k_norm.as_f32(),
+                                idx_k_norm_b.as_f32(),
+                                hp.norm_eps,
+                                ms.k_idx_cache.as_mut_ptr(),
+                                pos0 as c_int,
+                                total as c_int,
+                                hp.idx_dim as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_idx_store_f16 tree",
+                    )?;
+                    let mask_ptr = self.tree_mask_d.as_ptr() as *const u32;
+                    if !need_sparse {
+                        ck(
+                            unsafe {
+                                (self.tkn.mqa_attn_tree_fmt)(
+                                    self.mqa_q.as_f32(),
+                                    ms.k_cache.as_ptr(),
+                                    ms.v_cache.as_ptr(),
+                                    ptr::null(),
+                                    0,
+                                    mask_ptr,
+                                    self.mqa_out.as_mut_f32(),
+                                    pos0 as c_int,
+                                    total as c_int,
+                                    hp.n_head as c_int,
+                                    1,
+                                    hp.head_dim as c_int,
+                                    attn_scale,
+                                    self.kvf(),
+                                    s,
+                                )
+                            },
+                            "tkn_mqa_attn_tree_fmt dense",
+                        )?;
+                    } else {
+                        ck(
+                            unsafe {
+                                (self.tkn.idx_scores)(
+                                    self.idx_q_buf.as_f32(),
+                                    ms.k_idx_cache.as_ptr(),
+                                    self.idx_w_buf.as_f32(),
+                                    self.idx_scores.as_mut_f32(),
+                                    pos0 as c_int,
+                                    total as c_int,
+                                    hp.idx_heads as c_int,
+                                    hp.idx_dim as c_int,
+                                    w_scale,
+                                    s,
+                                )
+                            },
+                            "tkn_idx_scores tree",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.idx_scores_tree_mask)(
+                                    self.idx_scores.as_mut_f32(),
+                                    pos0 as c_int,
+                                    total as c_int,
+                                    n_kv as c_int,
+                                    mask_ptr,
+                                    s,
+                                )
+                            },
+                            "tkn_idx_scores_tree_mask",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.idx_topk)(
+                                    self.idx_scores.as_f32(),
+                                    self.idx_topk.as_mut_i32(),
+                                    pos0 as c_int,
+                                    total as c_int,
+                                    n_kv as c_int,
+                                    hp.idx_topk as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_idx_topk tree",
+                        )?;
+                        ck(
+                            unsafe {
+                                (self.tkn.mqa_attn_tree_fmt)(
+                                    self.mqa_q.as_f32(),
+                                    ms.k_cache.as_ptr(),
+                                    ms.v_cache.as_ptr(),
+                                    self.idx_topk.as_i32(),
+                                    hp.idx_topk as c_int,
+                                    mask_ptr,
+                                    self.mqa_out.as_mut_f32(),
+                                    pos0 as c_int,
+                                    total as c_int,
+                                    hp.n_head as c_int,
+                                    1,
+                                    hp.head_dim as c_int,
+                                    attn_scale,
+                                    self.kvf(),
+                                    s,
+                                )
+                            },
+                            "tkn_mqa_attn_tree_fmt sparse",
+                        )?;
+                    }
+                    self.linear(
+                        wo,
+                        self.mqa_out.as_f32(),
+                        self.upd.as_mut_f32(),
+                        q_dim,
+                        n_embd,
+                        total,
+                    )?;
+                }
+            }
+
+            self.finish_attn_and_run_ffn(il, total)?;
+            self.tap_dflash_layer(il, total, false)?;
+        }
+
+        ck(
+            unsafe {
+                (self.tkn.hc_read_norm_q8)(
+                    self.streams.as_f32(),
+                    self.weights.hc_head_read.as_f32(),
+                    self.weights.output_norm.as_f32(),
+                    self.h_trunk_buf.as_mut_f32(),
+                    self.cur_q8.as_mut_ptr(),
+                    total as c_int,
+                    hc as c_int,
+                    n_embd as c_int,
+                    hp.rms_eps,
+                    s,
+                )
+            },
+            "tkn_hc_read_norm_q8 tree head",
+        )?;
+        self.linear_q8(
+            self.weights.output,
+            self.cur_q8.as_ptr(),
+            Some(self.h_trunk_buf.as_f32()),
+            self.logits_d.as_mut_f32(),
+            n_embd,
+            hp.n_vocab,
+            total,
+        )?;
+        Ok(())
+    }
+
+    /// Commit the winning accepted path from a solo [`verify_tree_solo`] pass.
+    pub fn commit_verify_tree(
+        &mut self,
+        slot: usize,
+        tree: &SpecTree,
+        outcome: &TreeOutcome,
+    ) -> Result<()> {
+        if tree.is_chain() {
+            return self.commit_verify_batch_ex(
+                &[slot],
+                &[&tree.tokens],
+                &[outcome.accepted + 1],
+                false,
+            );
+        }
+        let k = outcome.path_nodes.len().max(1);
+        let last_node = *outcome.path_nodes.last().unwrap_or(&0);
+        let pos0 = self.sessions[slot].pos;
+        let hp = &self.weights.hp;
+        let h = hp.ssm_n_group;
+        let d_k = hp.ssm_d_state;
+        let d_v = hp.ssm_d_inner / h;
+        let conv_bytes = self.conv_c * 3 * 4;
+        let ssm_bytes = h * d_v * d_k * 4;
+        let s = self.stream as *mut c_void;
+
+        // 1. Commit winning leaf GDP conv + SSM snapshot for all 32 GDP layers.
+        for l in 0..self.n_gdp {
+            let conv_src = unsafe {
+                (self.verify_conv_snaps[l].as_ptr() as *const u8).add(last_node * conv_bytes)
+            };
+            let ssm_src = unsafe {
+                (self.verify_ssm_snaps[l].as_ptr() as *const u8).add(last_node * ssm_bytes)
+            };
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        self.sessions[slot].gdp[l].conv_state.as_mut_ptr(),
+                        conv_src as *const c_void,
+                        conv_bytes,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        self.stream,
+                    )
+                },
+                "tree commit gdp conv",
+            )?;
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        self.sessions[slot].gdp[l].ssm_state.as_mut_ptr(),
+                        ssm_src as *const c_void,
+                        ssm_bytes,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        self.stream,
+                    )
+                },
+                "tree commit gdp ssm",
+            )?;
+        }
+
+        // 2. If winning path is non-contiguous in topological order, compact MQA KV caches
+        //    and DFlash2 verify tap buffers in place before advancing `pos` and injecting.
+        let need_compact = outcome
+            .path_nodes
+            .iter()
+            .enumerate()
+            .any(|(i, &nid)| nid != i);
+        if need_compact && k > 1 {
+            let path_i32: Vec<i32> = outcome.path_nodes.iter().map(|&x| x as i32).collect();
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        self.tree_path_d.as_mut_ptr(),
+                        path_i32.as_ptr() as *const c_void,
+                        k * 4,
+                        hip_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+                        self.stream,
+                    )
+                },
+                "hipMemcpyAsync tree path",
+            )?;
+            let kvf = self.kvf();
+            for l in 0..self.n_mqa {
+                let ms = &self.sessions[slot].mqa[l];
+                ck(
+                    unsafe {
+                        (self.tkn.mqa_compact_kv)(
+                            ms.k_cache.as_mut_ptr(),
+                            ms.v_cache.as_mut_ptr(),
+                            ms.k_idx_cache.as_mut_ptr(),
+                            pos0 as c_int,
+                            self.tree_path_d.as_i32(),
+                            k as c_int,
+                            1,
+                            hp.head_dim as c_int,
+                            hp.idx_dim as c_int,
+                            kvf,
+                            s,
+                        )
+                    },
+                    "tkn_mqa_compact_kv",
+                )?;
+            }
+            if let Some(ref df) = self.dflash {
+                for t in 0..crate::dflash::DFLASH_TAPS {
+                    ck(
+                        unsafe {
+                            (self.tkn.gather_f32_rows)(
+                                df.ver_tap_buf(t),
+                                self.tree_path_d.as_i32(),
+                                k as c_int,
+                                hp.n_embd as c_int,
+                                s,
+                            )
+                        },
+                        "tkn_gather_f32_rows dflash ver_tap",
+                    )?;
+                }
+            }
+        }
+
+        // 3. Advance session state and inject winning path into DFlash2 KV ring.
+        self.sessions[slot].pos = pos0 + k;
+        self.sessions[slot]
+            .live_tokens
+            .extend_from_slice(&outcome.path_tokens[..k]);
+        if let Some(ref mut df) = self.dflash {
+            df.observe_tokens(slot, &outcome.path_tokens[..k]);
+            if df.slot_pos(slot) == pos0 {
+                df.inject_verify(slot, pos0, k, self.stream)?;
+            }
+        }
+        if self.mtp.is_some() {
+            self.sessions[slot].mtp_kv_start = pos0 + k;
+        }
+        Ok(())
+    }
+
     /// Commits `k_commits[bi]` (`1..=windows[bi].len()`) verified tokens for each slot `slots[bi]`:
     /// - Rolls back GDP recurrent state to `verify_{conv,ssm}_snaps` whenever `k_commit < window.len()`.
     /// - Advances `session.pos` and `session.live_tokens`.
@@ -10180,6 +11507,142 @@ impl NemochonkEngine {
             logits, n_vocab, drafts, nd, samp, hist, rng, &mut acc, q_draft,
         );
         Ok((acc, b_tok))
+    }
+
+    /// Greedy Tree-DFlash2 verification over `logits_d[0..tree.len()]`.
+    pub fn decide_tree_greedy_gpu(&mut self, tree: &SpecTree) -> Result<TreeOutcome> {
+        let argmaxes = self.greedy_argmax_batch(tree.len())?;
+        Ok(decide_tree_greedy(tree, &argmaxes))
+    }
+
+    /// Exact GPU-accelerated multi-branch speculative rejection sampling over a [`SpecTree`].
+    ///
+    /// Uses `gpu_topk128_rows` + [`talus_spec::decide_tree_sampled`] when penalties are inactive
+    /// and every node's distribution fits in top-128; otherwise falls back cleanly to exact
+    /// path-wise host `make_dist_sparse` (preserving exact repetition/frequency/presence penalties).
+    pub fn decide_tree_sampled_gpu(
+        &mut self,
+        tree: &SpecTree,
+        samp: &SampCfg,
+        hist: &mut Vec<i32>,
+        rng: &mut Mt19937_64,
+    ) -> Result<TreeOutcome> {
+        const K: usize = 128;
+        let n = tree.len();
+        if !samp.has_penalties(hist) && samp.temp > 0.0 {
+            let (ids, vals, maxes, sums) = self.gpu_topk128_rows(0, n, 1.0 / samp.temp)?;
+            if maxes.iter().any(|v| !v.is_finite())
+                || sums.iter().any(|v| !v.is_finite() || *v <= 0.0)
+            {
+                return Err(CoreError::KernelError {
+                    code: -99,
+                    message: "nonfinite logits".to_string(),
+                });
+            }
+            let mut row_ids: Vec<Vec<i32>> = Vec::with_capacity(n);
+            let mut row_p: Vec<Vec<f64>> = Vec::with_capacity(n);
+            let mut all_exact = true;
+            for r in 0..n {
+                let mut ci = Vec::with_capacity(64);
+                let mut cp = Vec::with_capacity(64);
+                if !Self::dist_from_topk128(
+                    &ids[r * K..(r + 1) * K],
+                    &vals[r * K..(r + 1) * K],
+                    maxes[r],
+                    sums[r],
+                    samp,
+                    &mut ci,
+                    &mut cp,
+                ) {
+                    all_exact = false;
+                    break;
+                }
+                row_ids.push(ci);
+                row_p.push(cp);
+            }
+            if all_exact {
+                let outcome = decide_tree_sampled(tree, &row_ids, &row_p, rng);
+                for &tok in outcome.path_tokens.iter().skip(1) {
+                    hist.push(tok);
+                }
+                hist.push(outcome.bonus_token);
+                return Ok(outcome);
+            }
+        }
+
+        // Exact host fallback (handles penalties + distributions spilling past top-128).
+        let n_vocab = self.weights.hp.n_vocab as i32;
+        let nv = self.weights.hp.n_vocab;
+        let logits = self.host_logits_range(0, n)?;
+        if logits.iter().any(|v| v.is_nan()) {
+            return Err(CoreError::KernelError {
+                code: -99,
+                message: "nonfinite logits".to_string(),
+            });
+        }
+        let mut path_nodes = vec![0usize];
+        let mut path_tokens = vec![tree.tokens[0]];
+        let mut cur = 0usize;
+        let mut ci = Vec::new();
+        let mut cp = Vec::new();
+        loop {
+            let row = &logits[cur * nv..(cur + 1) * nv];
+            make_dist_sparse(row, n_vocab, samp, hist, &mut ci, &mut cp);
+            let mut rem_sum: f64 = cp.iter().sum();
+            let cur_i32 = cur as i32;
+            let mut accepted_child: Option<usize> = None;
+            for c in (cur + 1)..n {
+                if tree.parent[c] != cur_i32 {
+                    continue;
+                }
+                if rem_sum <= 0.0 {
+                    break;
+                }
+                let c_tok = tree.tokens[c];
+                let mut p_c = 0.0f64;
+                let mut pos_c: Option<usize> = None;
+                for (k, &id) in ci.iter().enumerate() {
+                    if id == c_tok {
+                        p_c = cp[k];
+                        pos_c = Some(k);
+                        break;
+                    }
+                }
+                if p_c <= 0.0 {
+                    continue;
+                }
+                if p_c >= rem_sum || rng.uniform_01() * rem_sum < p_c {
+                    accepted_child = Some(c);
+                    break;
+                }
+                if let Some(k) = pos_c {
+                    cp[k] = 0.0;
+                }
+                rem_sum = (rem_sum - p_c).max(0.0);
+            }
+            if let Some(next_node) = accepted_child {
+                let tok = tree.tokens[next_node];
+                path_nodes.push(next_node);
+                path_tokens.push(tok);
+                hist.push(tok);
+                cur = next_node;
+            } else {
+                let bonus = if rem_sum > 0.0 {
+                    Self::draw_sparse(&ci, &cp, rem_sum, rng)
+                } else {
+                    make_dist_sparse(row, n_vocab, samp, hist, &mut ci, &mut cp);
+                    Self::draw_sparse(&ci, &cp, 1.0, rng)
+                };
+                hist.push(bonus);
+                let accepted = path_nodes.len() - 1;
+                return Ok(TreeOutcome {
+                    path_nodes,
+                    path_tokens,
+                    bonus_token: bonus,
+                    accepted,
+                });
+            }
+        }
     }
 }
 

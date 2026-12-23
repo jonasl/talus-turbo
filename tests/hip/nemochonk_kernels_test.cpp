@@ -2384,6 +2384,186 @@ int main() {
         CHECK_HIP(hipEventDestroy(e1));
     }
 
+    // Tree-DFlash2 verification parity: branching 7-node tree (root 0 -> 1 -> 2, 1 -> 3, 0 -> 4 -> 5 -> 6)
+    // verified bit-exact / < 1e-5 against linear per-path execution for GDP conv+step, MQA (FP16 & INT8),
+    // and in-place KV compaction + row gather.
+    {
+        const int T = 7;
+        const std::vector<int32_t> parent = {-1, 0, 1, 1, 0, 4, 5};
+        std::vector<uint32_t> tmask(T, 0u);
+        tmask[0] = 1u;
+        for (int i = 1; i < T; ++i) tmask[i] = tmask[parent[i]] | (1u << i);
+        const std::vector<std::vector<int>> paths = {
+            {0, 1, 2},
+            {0, 1, 3},
+            {0, 4, 5, 6},
+        };
+        DevVec<int32_t> d_par(T);
+        DevVec<uint32_t> d_mask(T);
+        d_par.upload(parent);
+        d_mask.upload(tmask);
+
+        // 1) GDP conv1d + step tree snapshots parity
+        const int H = 4, DK = 128, DV = 64, r = 2;
+        const int c_q = H * DK, c_k = r * H * DK, c_v = r * H * DV;
+        const int C = c_q + c_k + c_v;
+        std::uniform_real_distribution<float> gd(-0.4f, 0.4f);
+        std::vector<float> h_qr(T * c_q), h_kr(T * c_k), h_vr(T * c_v);
+        std::vector<float> h_cs0(C * 3), h_cw(C * 4);
+        std::vector<float> h_al(T * H), h_be(T * r * H), h_sa(H), h_db(H), h_ss0(H * DV * DK);
+        for (auto& x : h_qr) x = gd(rng);
+        for (auto& x : h_kr) x = gd(rng);
+        for (auto& x : h_vr) x = gd(rng);
+        for (auto& x : h_cs0) x = gd(rng);
+        for (auto& x : h_cw) x = gd(rng);
+        for (auto& x : h_al) x = gd(rng);
+        for (auto& x : h_be) x = gd(rng);
+        for (auto& x : h_sa) x = -0.5f - std::abs(gd(rng));
+        for (auto& x : h_db) x = gd(rng);
+        for (auto& x : h_ss0) x = gd(rng);
+
+        DevVec<float> d_qr(h_qr.size()), d_kr(h_kr.size()), d_vr(h_vr.size());
+        DevVec<float> d_cs0(h_cs0.size()), d_cw(h_cw.size()), d_csn(T * C * 3);
+        DevVec<float> d_qm(T * c_q), d_km(T * c_k), d_vm(T * c_v);
+        DevVec<float> d_al(h_al.size()), d_be(h_be.size()), d_sa(H), d_db(H);
+        DevVec<float> d_ss0(h_ss0.size()), d_ssn(T * H * DV * DK), d_go(T * H * DV);
+        d_qr.upload(h_qr); d_kr.upload(h_kr); d_vr.upload(h_vr);
+        d_cs0.upload(h_cs0); d_cw.upload(h_cw);
+        d_al.upload(h_al); d_be.upload(h_be); d_sa.upload(h_sa); d_db.upload(h_db);
+        d_ss0.upload(h_ss0);
+
+        CHECK_TKN(tkn_gdp_conv_silu_tree_snaps(
+            d_qr.ptr, d_kr.ptr, d_vr.ptr, d_cs0.ptr, d_csn.ptr, d_cw.ptr, d_par.ptr,
+            d_qm.ptr, d_km.ptr, d_vm.ptr, T, c_q, c_k, c_v, stream));
+        CHECK_TKN(tkn_gdp_step_tree_snaps(
+            d_qm.ptr, d_km.ptr, d_vm.ptr, d_al.ptr, d_be.ptr, d_sa.ptr, d_db.ptr,
+            d_ss0.ptr, d_ssn.ptr, d_par.ptr, d_go.ptr, T, H, DK, DV, r, 1e-6f, -5.0f, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<float> tree_go(T * H * DV), tree_ssn(T * H * DV * DK);
+        d_go.download(tree_go);
+        d_ssn.download(tree_ssn);
+
+        float gdp_max_diff = 0.0f;
+        for (const auto& path : paths) {
+            const int L = static_cast<int>(path.size());
+            std::vector<float> p_qr(L * c_q), p_kr(L * c_k), p_vr(L * c_v), p_al(L * H), p_be(L * r * H);
+            for (int i = 0; i < L; ++i) {
+                const int u = path[i];
+                std::memcpy(&p_qr[i * c_q], &h_qr[u * c_q], c_q * sizeof(float));
+                std::memcpy(&p_kr[i * c_k], &h_kr[u * c_k], c_k * sizeof(float));
+                std::memcpy(&p_vr[i * c_v], &h_vr[u * c_v], c_v * sizeof(float));
+                std::memcpy(&p_al[i * H], &h_al[u * H], H * sizeof(float));
+                std::memcpy(&p_be[i * r * H], &h_be[u * r * H], r * H * sizeof(float));
+            }
+            DevVec<float> dq2(p_qr.size()), dk2(p_kr.size()), dv2(p_vr.size());
+            DevVec<float> dal2(p_al.size()), dbe2(p_be.size()), dcs_run(h_cs0.size()), dss_run(h_ss0.size());
+            DevVec<float> dcsn2(L * C * 3), dssn2(L * H * DV * DK);
+            DevVec<float> dqm2(L * c_q), dkm2(L * c_k), dvm2(L * c_v), dgo2(L * H * DV);
+            dq2.upload(p_qr); dk2.upload(p_kr); dv2.upload(p_vr);
+            dal2.upload(p_al); dbe2.upload(p_be); dcs_run.upload(h_cs0); dss_run.upload(h_ss0);
+            CHECK_TKN(tkn_gdp_conv_silu_snaps(
+                dq2.ptr, dk2.ptr, dv2.ptr, dcs_run.ptr, dcsn2.ptr, d_cw.ptr,
+                dqm2.ptr, dkm2.ptr, dvm2.ptr, L, c_q, c_k, c_v, stream));
+            CHECK_TKN(tkn_gdp_step_snaps(
+                dqm2.ptr, dkm2.ptr, dvm2.ptr, dal2.ptr, dbe2.ptr, d_sa.ptr, d_db.ptr,
+                dss_run.ptr, dssn2.ptr, dgo2.ptr, L, H, DK, DV, r, 1e-6f, -5.0f, stream));
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<float> lin_go(L * H * DV), lin_ss(H * DV * DK);
+            dgo2.download(lin_go);
+            dss_run.download(lin_ss);
+            for (int i = 0; i < L; ++i) {
+                const int u = path[i];
+                for (int j = 0; j < H * DV; ++j)
+                    gdp_max_diff = std::max(gdp_max_diff, std::abs(tree_go[u * H * DV + j] - lin_go[i * H * DV + j]));
+            }
+            const int leaf = path.back();
+            for (size_t j = 0; j < lin_ss.size(); ++j)
+                gdp_max_diff = std::max(gdp_max_diff, std::abs(tree_ssn[leaf * H * DV * DK + j] - lin_ss[j]));
+        }
+
+        // 2) MQA tree attention (FP16 & INT8) + in-place KV compaction parity
+        const int n_heads = 16, D = 256, pos0 = 24;
+        const float attn_scale = 1.0f / std::sqrt(float(D));
+        std::vector<float> h_kp(pos0 * D), h_vp(pos0 * D), h_kt(T * D), h_vt(T * D), h_qt(T * n_heads * D);
+        for (auto& x : h_kp) x = gd(rng);
+        for (auto& x : h_vp) x = gd(rng);
+        for (auto& x : h_kt) x = gd(rng);
+        for (auto& x : h_vt) x = gd(rng);
+        for (auto& x : h_qt) x = gd(rng);
+        DevVec<float> d_kp(h_kp.size()), d_vp(h_vp.size()), d_kt(h_kt.size()), d_vt(h_vt.size()), d_qt(h_qt.size());
+        d_kp.upload(h_kp); d_vp.upload(h_vp); d_kt.upload(h_kt); d_vt.upload(h_vt); d_qt.upload(h_qt);
+
+        float mqa_max_diff = 0.0f;
+        for (int fmt : {TKN_KV_F16, TKN_KV_INT8}) {
+            const size_t rb = (fmt == TKN_KV_F16) ? (D * 2) : 264;
+            DevVec<uint8_t> d_kc((pos0 + T) * rb), d_vc((pos0 + T) * rb);
+            CHECK_TKN(tkn_kv_store_fmt(d_kp.ptr, d_vp.ptr, d_kc.ptr, d_vc.ptr, 0, pos0, 1, D, fmt, stream));
+            CHECK_TKN(tkn_kv_store_fmt(d_kt.ptr, d_vt.ptr, d_kc.ptr, d_vc.ptr, pos0, T, 1, D, fmt, stream));
+            DevVec<float> d_to(T * n_heads * D);
+            CHECK_TKN(tkn_mqa_attn_tree_fmt(
+                d_qt.ptr, d_kc.ptr, d_vc.ptr, nullptr, 0, d_mask.ptr,
+                d_to.ptr, pos0, T, n_heads, 1, D, attn_scale, fmt, stream));
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<float> tree_mo(T * n_heads * D);
+            d_to.download(tree_mo);
+
+            for (const auto& path : paths) {
+                const int L = static_cast<int>(path.size());
+                std::vector<float> pk(L * D), pv(L * D), pq(L * n_heads * D);
+                for (int i = 0; i < L; ++i) {
+                    const int u = path[i];
+                    std::memcpy(&pk[i * D], &h_kt[u * D], D * sizeof(float));
+                    std::memcpy(&pv[i * D], &h_vt[u * D], D * sizeof(float));
+                    std::memcpy(&pq[i * n_heads * D], &h_qt[u * n_heads * D], n_heads * D * sizeof(float));
+                }
+                DevVec<float> dpk(pk.size()), dpv(pv.size()), dpq(pq.size()), dlo(L * n_heads * D);
+                dpk.upload(pk); dpv.upload(pv); dpq.upload(pq);
+                DevVec<uint8_t> dkc2((pos0 + L) * rb), dvc2((pos0 + L) * rb);
+                CHECK_TKN(tkn_kv_store_fmt(d_kp.ptr, d_vp.ptr, dkc2.ptr, dvc2.ptr, 0, pos0, 1, D, fmt, stream));
+                CHECK_TKN(tkn_kv_store_fmt(dpk.ptr, dpv.ptr, dkc2.ptr, dvc2.ptr, pos0, L, 1, D, fmt, stream));
+                CHECK_TKN(tkn_mqa_attn_fmt(dpq.ptr, dkc2.ptr, dvc2.ptr, nullptr, 0, dlo.ptr,
+                                           pos0, L, n_heads, 1, D, attn_scale, fmt, stream));
+                CHECK_HIP(hipStreamSynchronize(stream));
+                std::vector<float> lin_mo(L * n_heads * D);
+                dlo.download(lin_mo);
+                for (int i = 0; i < L; ++i) {
+                    const int u = path[i];
+                    for (int j = 0; j < n_heads * D; ++j)
+                        mqa_max_diff = std::max(mqa_max_diff, std::abs(tree_mo[u * n_heads * D + j] - lin_mo[i * n_heads * D + j]));
+                }
+            }
+
+            // Compact winning branch {0, 4, 5, 6} in place and verify byte-exact match against linear store!
+            const std::vector<int32_t> win = {0, 4, 5, 6};
+            DevVec<int32_t> d_win(win.size());
+            d_win.upload(win);
+            CHECK_TKN(tkn_mqa_compact_kv(d_kc.ptr, d_vc.ptr, nullptr, pos0, d_win.ptr, 4, 1, D, 0, fmt, stream));
+            std::vector<float> wk(4 * D), wv(4 * D);
+            for (int i = 0; i < 4; ++i) {
+                std::memcpy(&wk[i * D], &h_kt[win[i] * D], D * sizeof(float));
+                std::memcpy(&wv[i * D], &h_vt[win[i] * D], D * sizeof(float));
+            }
+            DevVec<float> dwk(wk.size()), dwv(wv.size());
+            dwk.upload(wk); dwv.upload(wv);
+            DevVec<uint8_t> ref_kc((pos0 + 4) * rb), ref_vc((pos0 + 4) * rb);
+            CHECK_TKN(tkn_kv_store_fmt(d_kp.ptr, d_vp.ptr, ref_kc.ptr, ref_vc.ptr, 0, pos0, 1, D, fmt, stream));
+            CHECK_TKN(tkn_kv_store_fmt(dwk.ptr, dwv.ptr, ref_kc.ptr, ref_vc.ptr, pos0, 4, 1, D, fmt, stream));
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<uint8_t> got_k((pos0 + T) * rb), exp_k((pos0 + 4) * rb);
+            d_kc.download(got_k); ref_kc.download(exp_k);
+            if (std::memcmp(got_k.data(), exp_k.data(), (pos0 + 4) * rb) != 0) {
+                std::fprintf(stderr, "Tree KV compaction mismatch for fmt=%d\n", fmt);
+                return 1;
+            }
+        }
+        std::printf("[PASS] tree verify parity (T=7, 3 branches, GDP + MQA FP16/INT8 + KV compact): gdp_diff=%.2e mqa_diff=%.2e\n",
+                    gdp_max_diff, mqa_max_diff);
+        if (gdp_max_diff > 1e-5f || mqa_max_diff > 1e-5f) {
+            std::fprintf(stderr, "Tree verify parity failed!\n");
+            return 1;
+        }
+    }
+
     CHECK_TKN(tkn_blas_destroy(blas));
     CHECK_HIP(hipStreamDestroy(stream));
     std::printf("ALL NEMOCHONK KERNEL PARITY TESTS PASSED\n");

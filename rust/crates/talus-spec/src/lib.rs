@@ -31,6 +31,7 @@ pub mod service;
 pub mod spec_policy;
 pub mod ssamp;
 pub mod traits;
+pub mod tree;
 
 pub use adraft::{
     AdraftMode, DFlashStopMode, DFlashStoppingPolicy, DraftLen, DEFAULT_EMA_ALPHA,
@@ -74,6 +75,9 @@ pub use spec_policy::HybridSpecPolicy;
 pub use traits::{
     Accept, DeviceDrafter, HostDrafter, RoundExecutor, RoundIo, RoundOutcome, RoundPlan,
     RoundStats, SpecController, SpecRoundOutcome,
+};
+pub use tree::{
+    decide_tree_greedy, decide_tree_sampled, SpecTree, TreeOutcome, MAX_SPEC_TREE_NODES,
 };
 
 #[cfg(test)]

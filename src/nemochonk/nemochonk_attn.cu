@@ -2555,7 +2555,8 @@ __global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_fmt(
     float* __restrict__ part_l,
     int pos0_host, const int32_t* __restrict__ pos_d,
     const tkn_slot_view_t* __restrict__ view, int layer_idx,
-    int n_heads, int n_kv_heads, float scale) {
+    int n_heads, int n_kv_heads, float scale,
+    const uint32_t* __restrict__ tree_mask = nullptr) {
     constexpr int HD = 256;
     constexpr bool K_ROT = (FMT == TKN_KV_Q4_0);              // K stored Hadamard-rotated
     constexpr bool V_ROT = (FMT == TKN_KV_Q4_0 || FMT == TKN_KV_K8V4);  // V rotated
@@ -2602,11 +2603,16 @@ __global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_fmt(
     const int s_end = min(s_beg + chunk, n_steps);
 
     const int32_t* idx_row = topk_idx ? (topk_idx + static_cast<size_t>(t) * top_k) : nullptr;
-    const size_t k_stride = static_cast<size_t>(n_kv_heads) *
-                            ((FMT == TKN_KV_INT8 || FMT == TKN_KV_K8V4) ? KV_INT8_ROW_BYTES
-                                                                        : KV_Q4_ROW_BYTES);
-    const size_t v_stride = static_cast<size_t>(n_kv_heads) *
-                            (V_ROT ? KV_Q4_ROW_BYTES : KV_INT8_ROW_BYTES);
+    constexpr size_t k_head_bytes = (FMT == TKN_KV_F16)
+                                        ? (HD * 2)
+                                        : ((FMT == TKN_KV_INT8 || FMT == TKN_KV_K8V4) ? KV_INT8_ROW_BYTES
+                                                                                      : KV_Q4_ROW_BYTES);
+    constexpr size_t v_head_bytes = (FMT == TKN_KV_F16)
+                                        ? (HD * 2)
+                                        : (V_ROT ? KV_Q4_ROW_BYTES : KV_INT8_ROW_BYTES);
+    const size_t k_stride = static_cast<size_t>(n_kv_heads) * k_head_bytes;
+    const size_t v_stride = static_cast<size_t>(n_kv_heads) * v_head_bytes;
+    const uint32_t tmask = tree_mask ? tree_mask[t] : 0xFFFFFFFFu;
 
     float m_max = -INFINITY;
     float l_sum = 0.0f;
@@ -2615,13 +2621,19 @@ __global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_fmt(
     for (int step = s_beg; step < s_end; ++step) {
         const int ik = idx_row ? idx_row[step] : step;
         if (ik < 0 || ik > pos0 + t) continue;
+        if (tree_mask && ik >= pos0 && ((tmask >> (ik - pos0)) & 1u) == 0u) continue;
 
         const uint8_t* kr = k_base + static_cast<size_t>(ik) * k_stride +
-                              static_cast<size_t>(kv_h) *
-                                  ((FMT == TKN_KV_INT8 || FMT == TKN_KV_K8V4) ? KV_INT8_ROW_BYTES
-                                                                              : KV_Q4_ROW_BYTES);
+                              static_cast<size_t>(kv_h) * k_head_bytes;
         float dot = 0.0f;
-        if (FMT == TKN_KV_INT8 || FMT == TKN_KV_K8V4) {
+        if (FMT == TKN_KV_F16) {
+            const __half2* kh2 = reinterpret_cast<const __half2*>(kr);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 kf = __half22float2(kh2[i * 32 + lane]);
+                dot = fmaf(q_reg[2 * i + 0], kf.x, fmaf(q_reg[2 * i + 1], kf.y, dot));
+            }
+        } else if (FMT == TKN_KV_INT8 || FMT == TKN_KV_K8V4) {
             const __half* ks = reinterpret_cast<const __half*>(kr);
             const uint8_t* kc = kr + 8;
 #pragma unroll
@@ -2652,12 +2664,16 @@ __global__ void __launch_bounds__(128) k_mqa_attn_d256_split_p1_fmt(
         l_sum = l_sum * exp_old + exp_cur;
 
         const uint8_t* vr = v_base + static_cast<size_t>(ik) * v_stride +
-                            static_cast<size_t>(kv_h) * (V_ROT ? KV_Q4_ROW_BYTES
-                                                               : KV_INT8_ROW_BYTES);
+                            static_cast<size_t>(kv_h) * v_head_bytes;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             float v0, v1;
-            if (FMT == TKN_KV_INT8) {
+            if (FMT == TKN_KV_F16) {
+                const __half2* vh2 = reinterpret_cast<const __half2*>(vr);
+                const float2 vf = __half22float2(vh2[i * 32 + lane]);
+                v0 = vf.x;
+                v1 = vf.y;
+            } else if (FMT == TKN_KV_INT8) {
                 const __half* vs = reinterpret_cast<const __half*>(vr);
                 const uint8_t* vc = vr + 8;
                 const float s = __half2float(vs[i]);
@@ -3640,6 +3656,208 @@ int tkn_mqa_attn_sparse_fmt_view(const float* q, const tkn_slot_view_t* view, in
     }
     k_mqa_attn_d256_split_p2<<<grid2, 256, 0, S(stream)>>>(
         g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l, out, n_heads);
+    return last();
+}
+
+// Mask out non-ancestor intra-tree indexer scores so `tkn_idx_topk` only selects valid tree paths.
+__global__ void k_idx_scores_tree_mask(float* __restrict__ scores, int pos0, int T, int n_kv,
+                                       const uint32_t* __restrict__ tree_mask) {
+    const int t = blockIdx.x;
+    const int j = threadIdx.x;
+    if (t >= T || j >= T) return;
+    if (((tree_mask[t] >> j) & 1u) == 0u) {
+        scores[static_cast<size_t>(t) * n_kv + pos0 + j] = -INFINITY;
+    }
+}
+
+__global__ void k_idx_scores_tree_mask_view(float* __restrict__ scores,
+                                            const tkn_slot_view_t* __restrict__ view, int T,
+                                            const uint32_t* __restrict__ tree_mask) {
+    const int t = blockIdx.x;
+    const int j = threadIdx.x;
+    if (t >= T || j >= T) return;
+    if (((tree_mask[t] >> j) & 1u) == 0u) {
+        scores[static_cast<size_t>(t) * view->ld_scores + view->pos + j] = -INFINITY;
+    }
+}
+
+// In-place compaction of winning tree path rows `[pos0 + path_nodes[i]] -> [pos0 + i]` for
+// strictly increasing `path_nodes[0..k_len-1]` (safe in-place since each thread handles one
+// fixed byte offset sequentially across `i = 0..k_len-1` and `path_nodes[i] >= i`).
+__global__ void k_compact_rows_bytes(uint8_t* __restrict__ base, int pos0,
+                                     const int32_t* __restrict__ path_nodes,
+                                     int k_len, size_t row_bytes) {
+    const size_t b = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= row_bytes) return;
+    for (int i = 0; i < k_len; ++i) {
+        const int src = path_nodes[i];
+        if (src != i) {
+            base[static_cast<size_t>(pos0 + i) * row_bytes + b] =
+                base[static_cast<size_t>(pos0 + src) * row_bytes + b];
+        }
+    }
+}
+
+__global__ void k_gather_f32_rows_inplace(float* __restrict__ buf,
+                                          const int32_t* __restrict__ path_nodes,
+                                          int k_len, int cols) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= cols) return;
+    for (int i = 0; i < k_len; ++i) {
+        const int src = path_nodes[i];
+        if (src != i) {
+            buf[static_cast<size_t>(i) * cols + c] = buf[static_cast<size_t>(src) * cols + c];
+        }
+    }
+}
+
+int tkn_idx_scores_tree_mask(float* scores, int pos0, int T, int n_kv,
+                             const uint32_t* tree_mask_d, void* stream) {
+    if (T <= 0 || T > 32 || !scores || !tree_mask_d) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_idx_scores_tree_mask<<<T, 32, 0, S(stream)>>>(scores, pos0, T, n_kv, tree_mask_d);
+    return last();
+}
+
+int tkn_idx_scores_tree_mask_view(float* scores, const tkn_slot_view_t* view, int T,
+                                  const uint32_t* tree_mask_d, void* stream) {
+    if (T <= 0 || T > 32 || !scores || !view || !tree_mask_d) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_idx_scores_tree_mask_view<<<T, 32, 0, S(stream)>>>(scores, view, T, tree_mask_d);
+    return last();
+}
+
+int tkn_mqa_attn_tree_fmt_view(const float* q, const tkn_slot_view_t* view, int layer_idx,
+                               const int32_t* topk_idx, int top_k,
+                               const uint32_t* tree_mask_d,
+                               float* out, int T, int n_heads, int n_kv_heads,
+                               int head_dim, float scale, int kv_fmt, void* stream) {
+    if (T <= 0 || T > 32 || n_heads <= 0 || n_kv_heads <= 0 || head_dim != 256
+        || !view || !tree_mask_d || layer_idx < 0 || layer_idx >= TKN_MAX_MQA_LAYERS) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    TKN_FMT_CHECK();
+    if (!g_mqa_split.ensure(static_cast<size_t>(T) * n_heads)) {
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
+    const dim3 grid1((n_heads + 3) / 4, T, MQA_SPLIT_K);
+    const dim3 grid2(n_heads, T, 1);
+    switch (kv_fmt) {
+        case TKN_KV_F16:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_F16, 2><<<grid1, 128, 0, S(stream)>>>(
+                q, nullptr, nullptr, topk_idx, top_k, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, nullptr, view, layer_idx, n_heads, n_kv_heads, scale, tree_mask_d);
+            break;
+        case TKN_KV_INT8:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_INT8, 2><<<grid1, 128, 0, S(stream)>>>(
+                q, nullptr, nullptr, topk_idx, top_k, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, nullptr, view, layer_idx, n_heads, n_kv_heads, scale, tree_mask_d);
+            break;
+        case TKN_KV_Q4_0:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_Q4_0, 2><<<grid1, 128, 0, S(stream)>>>(
+                q, nullptr, nullptr, topk_idx, top_k, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, nullptr, view, layer_idx, n_heads, n_kv_heads, scale, tree_mask_d);
+            break;
+        case TKN_KV_K8V4:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_K8V4, 2><<<grid1, 128, 0, S(stream)>>>(
+                q, nullptr, nullptr, topk_idx, top_k, g_mqa_split.part_o, g_mqa_split.part_m,
+                g_mqa_split.part_l, 0, nullptr, view, layer_idx, n_heads, n_kv_heads, scale, tree_mask_d);
+            break;
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_mqa_attn_d256_split_p2<<<grid2, 256, 0, S(stream)>>>(
+        g_mqa_split.part_o, g_mqa_split.part_m, g_mqa_split.part_l, out, n_heads);
+    return last();
+}
+
+int tkn_mqa_attn_tree_fmt(const float* q, const void* k_cache, const void* v_cache,
+                          const int32_t* topk_idx, int top_k,
+                          const uint32_t* tree_mask_d,
+                          float* out, int pos0, int T, int n_heads, int n_kv_heads,
+                          int head_dim, float scale, int kv_fmt, void* stream) {
+    if (T <= 0 || T > 32 || n_heads <= 0 || n_kv_heads <= 0 || head_dim != 256 || !tree_mask_d) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    TKN_FMT_CHECK();
+    MqaSplitScratch& split = (static_cast<size_t>(T) * n_heads <= g_mqa_split.cap_rows &&
+                              g_mqa_split.part_o != nullptr)
+                                 ? g_mqa_split
+                                 : g_mqa_split_prefill;
+    if (!split.ensure(static_cast<size_t>(T) * n_heads)) {
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
+    const dim3 grid1((n_heads + 3) / 4, T, MQA_SPLIT_K);
+    const dim3 grid2(n_heads, T, 1);
+    switch (kv_fmt) {
+        case TKN_KV_F16:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_F16, 0><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, topk_idx, top_k, split.part_o, split.part_m,
+                split.part_l, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, scale, tree_mask_d);
+            break;
+        case TKN_KV_INT8:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_INT8, 0><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, topk_idx, top_k, split.part_o, split.part_m,
+                split.part_l, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, scale, tree_mask_d);
+            break;
+        case TKN_KV_Q4_0:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_Q4_0, 0><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, topk_idx, top_k, split.part_o, split.part_m,
+                split.part_l, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, scale, tree_mask_d);
+            break;
+        case TKN_KV_K8V4:
+            k_mqa_attn_d256_split_p1_fmt<TKN_KV_K8V4, 0><<<grid1, 128, 0, S(stream)>>>(
+                q, k_cache, v_cache, topk_idx, top_k, split.part_o, split.part_m,
+                split.part_l, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, scale, tree_mask_d);
+            break;
+        default:
+            return static_cast<int>(hipErrorInvalidValue);
+    }
+    k_mqa_attn_d256_split_p2<<<grid2, 256, 0, S(stream)>>>(
+        split.part_o, split.part_m, split.part_l, out, n_heads);
+    return last();
+}
+
+int tkn_mqa_compact_kv(void* k_cache, void* v_cache, void* k_idx_cache,
+                       int pos0, const int32_t* path_nodes_d, int k_len,
+                       int n_kv_heads, int head_dim, int idx_dim, int kv_fmt, void* stream) {
+    if (k_len <= 1) return 0;
+    if (!path_nodes_d || n_kv_heads <= 0 || head_dim <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    TKN_FMT_CHECK();
+    const size_t k_rb = static_cast<size_t>(n_kv_heads) *
+                        (kv_fmt == TKN_KV_F16
+                             ? static_cast<size_t>(head_dim) * 2
+                             : ((kv_fmt == TKN_KV_INT8 || kv_fmt == TKN_KV_K8V4) ? KV_INT8_ROW_BYTES
+                                                                                 : KV_Q4_ROW_BYTES));
+    const size_t v_rb = static_cast<size_t>(n_kv_heads) *
+                        (kv_fmt == TKN_KV_F16
+                             ? static_cast<size_t>(head_dim) * 2
+                             : ((kv_fmt == TKN_KV_Q4_0 || kv_fmt == TKN_KV_K8V4) ? KV_Q4_ROW_BYTES
+                                                                                 : KV_INT8_ROW_BYTES));
+    if (k_cache) {
+        k_compact_rows_bytes<<<static_cast<unsigned>((k_rb + 255) / 256), 256, 0, S(stream)>>>(
+            static_cast<uint8_t*>(k_cache), pos0, path_nodes_d, k_len, k_rb);
+    }
+    if (v_cache) {
+        k_compact_rows_bytes<<<static_cast<unsigned>((v_rb + 255) / 256), 256, 0, S(stream)>>>(
+            static_cast<uint8_t*>(v_cache), pos0, path_nodes_d, k_len, v_rb);
+    }
+    if (k_idx_cache && idx_dim > 0) {
+        const size_t idx_rb = static_cast<size_t>(idx_dim) * 2;
+        k_compact_rows_bytes<<<static_cast<unsigned>((idx_rb + 255) / 256), 256, 0, S(stream)>>>(
+            static_cast<uint8_t*>(k_idx_cache), pos0, path_nodes_d, k_len, idx_rb);
+    }
+    return last();
+}
+
+int tkn_gather_f32_rows(float* buf, const int32_t* path_nodes_d, int k_len, int cols, void* stream) {
+    if (k_len <= 1 || cols <= 0) return 0;
+    if (!buf || !path_nodes_d) return static_cast<int>(hipErrorInvalidValue);
+    k_gather_f32_rows_inplace<<<(cols + 255) / 256, 256, 0, S(stream)>>>(buf, path_nodes_d, k_len, cols);
     return last();
 }
 

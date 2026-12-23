@@ -74,6 +74,17 @@ void select_chain_q(const int32_t* cand, const float* unary, const float* gate, 
 void select_chain32_q(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
                       const int32_t* anchor, int32_t* out, float* score, float* q, const float* tau,
                       const uint32_t* seed, const uint32_t* ctr, int n, void* stream);
+/// Adaptive priority-expanded candidate tree selector (TOPK = 16 or 32) on the device.
+/// Expands the highest cumulative-probability frontier nodes up to `max_nodes` (<= 32) and
+/// `max_depth` (<= block_size - 1), branching up to `max_branch` children per node with
+/// cumulative path prob >= `min_branch_p`. Writes topological arrays `out_tok`, `out_parent`
+/// (`parent[0] = -1`, `0 <= parent[i] < i`), `out_prob`, and `*out_count`.
+void select_tree16(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
+                   const int32_t* anchor, int32_t* out_tok, int32_t* out_parent, float* out_prob, int32_t* out_count,
+                   int max_nodes, int max_depth, int max_branch, float min_branch_p, void* stream);
+void select_tree32(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
+                   const int32_t* anchor, int32_t* out_tok, int32_t* out_parent, float* out_prob, int32_t* out_count,
+                   int max_nodes, int max_depth, int max_branch, float min_branch_p, void* stream);
 /// Dequantize a row-major Q4_K matrix [n_out, n_in] (n_in % 256 == 0) into FP16 [n_out, n_in].
 void dequant_q4k_f16(const void* q4k, uint16_t* out_f16, int n_in, int n_out, void* stream);
 /// Dequantize a row-major Q6_K matrix [n_out, n_in] (n_in % 256 == 0) into FP16 [n_out, n_in].

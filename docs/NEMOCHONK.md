@@ -505,3 +505,13 @@ For `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf` (`40` layers = `32` GDP +
 | `vision solo` / `batch x4` | `44.84` / `25.82 tok/s` | **`50.51`** / **`26.84 tok/s`** | **`52.05`** / **`27.91 tok/s`** | **`48.17`** / **`27.49 tok/s`** |
 
 *\*Baseline `6113b9d` ran with `--batch 4`, capping `parallel x8` to 4 concurrent slots.*
+
+### Reusable DFlash2 Extensions (`q_i` Rejection Sampling, Mapped Shortlist, Tree-DFlash2)
+
+Implemented in the shared, engine-agnostic layers (`talus_spec::{sampling,tree}`, `talus_model::dflash`, `libtalus_kernels_common.so`) and wired end-to-end into `nemochonk`:
+
+- **Full-distribution `q_i` speculative rejection sampling** (`talus_spec::decide_sparse_row`, `DFlashDraftOut::{cand,q,q_prob}`, `effective_draft_tau`): 200k-trial chi-squared verified exact invariance. On NemoChonk at `temp=1.0, top_p=0.95`, the 95B target distribution is sharper than DFlash2's `q_i` (`p_1 ≈ 0.85–1.00` vs `q_1 ≈ 0.50–0.80`), so greedy 1-hot (`tau = 0.0`, default for non-causal drafters; `TALUS_DFLASH_TAU_SCALE=1.0` for causal/flatter models) remains optimal (`chat accept 0.486` vs `0.442`).
+- **Compact mapped `q2_head` shortlist** (`tk_q36_dflash_quant_head_q2_map`, `DFlashShortlist`, `build_ascii_shortlist_from_gguf`, per-slot >5% miss auto-fallback): NemoChonk's Tekken 262k vocab interleaves English/code BPEs with non-ASCII scripts up to ID 229k; `map(65536/262144)` cuts steady-state draft latency from `6.96 → 5.79 ms/rd` (`-16.8%`, CLI greedy SQL `56.88 → 59.02 tok/s`) with automatic full-vocab fallback on multilingual turns.
+- **Adaptive Tree-DFlash2** (`talus_spec::tree::{SpecTree,TreeOutcome,decide_tree_greedy,decide_tree_sampled}`, `tk_q36_dflash_select_tree{16,32}`, `DFlashEngine::draft_tree_solo`, HIP-graphed `tkn_gdp_{conv_silu,step}_tree_snaps_view` + `tkn_mqa_attn_tree_fmt_view` + `tkn_mqa_compact_kv`):
+  - Verified `0.00e+00` GDP / `5.96e-08` MQA HIP kernel parity, 200k-trial chi-squared exactness for multi-branch tree rejection sampling, and **256/256 bit-exact greedy token parity** against linear decode.
+  - Under `TALUS_DFLASH_TREE=1` (opt-in on `nemochonk`), HIP-graphed Tree-DFlash2 (`n8_b2` / `n12_b3`) improves greedy SQL (`58.49 → 59.82 tok/s`, `2.46 → 2.61 tok/rd`, `+2.3%`), `edit` (`136.86 → 139.85 tok/s`, `+2.2%`), and `code` (`63.35 → 63.41 tok/s`), while `chat` (`51.84` vs `52.83 tok/s`) is bounded by NemoChonk's `~4.2 ms/node` 512-expert MoE verify slope on 256 GB/s LPDDR5X (making the reusable tree stack especially impactful on dense or lower-expert-count engines).

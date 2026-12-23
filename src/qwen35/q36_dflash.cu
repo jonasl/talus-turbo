@@ -469,6 +469,170 @@ __global__ void __launch_bounds__(256) k_select_chain(const int32_t* cand, const
     }
 }
 
+/// Adaptive priority-expanded tree builder (1 block of 256 = 8 waves of 32), templated on TOPK (16 or 32).
+/// Evaluates the exact low-rank bilinear + unary transition scores on demand for each expanded tree node
+/// and promotes the highest cumulative-probability frontier node until `max_nodes` (<= 32) is reached.
+template <int TOPK>
+__global__ void __launch_bounds__(256) k_select_tree(
+    const int32_t* cand, const float* unary, const float* gate, const uint8_t* pred, const uint8_t* succ,
+    const int32_t* anchor, int32_t* out_tok, int32_t* out_parent, float* out_prob, int32_t* out_count,
+    int max_nodes, int max_depth, int max_branch, float min_branch_p) {
+    constexpr size_t kRowB = 144;
+    constexpr int kPerWave = TOPK / 8;
+    constexpr int kMaxNodes = 32;
+    constexpr int kMaxFront = 128;
+
+    __shared__ float cond[256];
+    __shared__ float sc[TOPK];
+    __shared__ float probs[TOPK];
+    __shared__ int32_t t_tok[kMaxNodes];
+    __shared__ int32_t t_par[kMaxNodes];
+    __shared__ int32_t t_dep[kMaxNodes];
+    __shared__ float t_prob[kMaxNodes];
+    __shared__ int32_t f_tok[kMaxFront];
+    __shared__ int32_t f_par[kMaxFront];
+    __shared__ int32_t f_dep[kMaxFront];
+    __shared__ float f_prob[kMaxFront];
+    __shared__ int n_nodes;
+    __shared__ int n_front;
+    __shared__ int cur_expand;
+    __shared__ int done;
+
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+
+    const int cap_n = max_nodes < 2 ? 2 : (max_nodes > kMaxNodes ? kMaxNodes : max_nodes);
+    const int cap_d = max_depth < 1 ? 1 : max_depth;
+    const int cap_b = max_branch < 1 ? 1 : (max_branch > TOPK ? TOPK : max_branch);
+
+    if (tid == 0) {
+        t_tok[0] = *anchor;
+        t_par[0] = -1;
+        t_dep[0] = 0;
+        t_prob[0] = 1.0f;
+        n_nodes = 1;
+        n_front = 0;
+        cur_expand = 0;
+        done = 0;
+    }
+    __syncthreads();
+
+    while (n_nodes < cap_n && !done) {
+        const int u = cur_expand;
+        const int d = (u >= 0) ? (t_dep[u] + 1) : (cap_d + 1);
+        if (u >= 0 && d <= cap_d) {
+            const int32_t prev_tok = t_tok[u];
+            cond[tid] = q4k_at(pred + (size_t) prev_tok * kRowB, tid) * gate[(size_t) d * 256 + tid];
+            __syncthreads();
+            for (int cc = kPerWave * w; cc < kPerWave * (w + 1); ++cc) {
+                const uint8_t* srow = succ + (size_t) cand[d * TOPK + cc] * kRowB;
+                float s = 0.f;
+                for (int r = lane * 8; r < lane * 8 + 8; ++r) s += q4k_at(srow, r) * cond[r];
+                for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
+                if (lane == 0) sc[cc] = s + unary[d * TOPK + cc];
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float mx = sc[0];
+                for (int j = 1; j < TOPK; ++j)
+                    if (sc[j] > mx) mx = sc[j];
+                float z = 0.f;
+                for (int j = 0; j < TOPK; ++j) {
+                    probs[j] = expf(sc[j] - mx);
+                    z += probs[j];
+                }
+                const float inv_z = z > 0.f ? (1.f / z) : 0.f;
+                for (int j = 0; j < TOPK; ++j) probs[j] *= inv_z;
+
+                // Select up to cap_b distinct-token highest-prob children of u.
+                uint32_t used = 0u;
+                int32_t picked_toks[TOPK];
+                int n_picked = 0;
+                const float base_p = t_prob[u];
+                for (int k = 0; k < cap_b; ++k) {
+                    int best_j = -1;
+                    float best_p = -1.f;
+                    for (int j = 0; j < TOPK; ++j) {
+                        if ((used & (1u << j)) != 0u) continue;
+                        if (probs[j] > best_p) {
+                            best_p = probs[j];
+                            best_j = j;
+                        }
+                    }
+                    if (best_j < 0) break;
+                    used |= (1u << best_j);
+                    const int32_t tok_id = cand[d * TOPK + best_j];
+                    bool dup = false;
+                    for (int p = 0; p < n_picked; ++p) {
+                        if (picked_toks[p] == tok_id) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    const float cp = base_p * best_p;
+                    // Always allow at least the top-1 child of root (u == 0) so tree has >= 2 nodes.
+                    if (cp < min_branch_p && !(u == 0 && n_picked == 0)) break;
+                    picked_toks[n_picked++] = tok_id;
+                    if (n_front < kMaxFront) {
+                        const int fi = n_front++;
+                        f_tok[fi] = tok_id;
+                        f_par[fi] = u;
+                        f_dep[fi] = d;
+                        f_prob[fi] = cp;
+                    } else {
+                        int min_fi = 0;
+                        for (int fi = 1; fi < kMaxFront; ++fi)
+                            if (f_prob[fi] < f_prob[min_fi]) min_fi = fi;
+                        if (cp > f_prob[min_fi]) {
+                            f_tok[min_fi] = tok_id;
+                            f_par[min_fi] = u;
+                            f_dep[min_fi] = d;
+                            f_prob[min_fi] = cp;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            if (n_front == 0) {
+                done = 1;
+                cur_expand = -1;
+            } else {
+                int best_f = 0;
+                for (int fi = 1; fi < n_front; ++fi) {
+                    if (f_prob[fi] > f_prob[best_f]) best_f = fi;
+                }
+                const int nid = n_nodes++;
+                t_tok[nid] = f_tok[best_f];
+                t_par[nid] = f_par[best_f];
+                t_dep[nid] = f_dep[best_f];
+                t_prob[nid] = f_prob[best_f];
+                --n_front;
+                if (best_f < n_front) {
+                    f_tok[best_f] = f_tok[n_front];
+                    f_par[best_f] = f_par[n_front];
+                    f_dep[best_f] = f_dep[n_front];
+                    f_prob[best_f] = f_prob[n_front];
+                }
+                cur_expand = nid;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        for (int i = 0; i < n_nodes; ++i) {
+            out_tok[i] = t_tok[i];
+            out_parent[i] = t_par[i];
+            out_prob[i] = t_prob[i];
+        }
+        *out_count = n_nodes;
+    }
+}
+
 __global__ void __launch_bounds__(256) k_dequant_q4k_f16(const uint8_t* __restrict__ q4k, uint16_t* __restrict__ out,
                                                          int n_in, int n_out) {
     constexpr size_t kBlkB = 144;
@@ -3000,6 +3164,20 @@ void select_chain32_q(const int32_t* cand, const float* unary, const float* gate
     k_select_chain<32><<<1, 256, 0, (cudaStream_t) stream>>>(cand, unary, gate, (const uint8_t*) pred, (const uint8_t*) succ,
                                                              anchor, out, score, n, q, tau, seed, ctr);
 }
+void select_tree16(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
+                   const int32_t* anchor, int32_t* out_tok, int32_t* out_parent, float* out_prob, int32_t* out_count,
+                   int max_nodes, int max_depth, int max_branch, float min_branch_p, void* stream) {
+    k_select_tree<16><<<1, 256, 0, (cudaStream_t) stream>>>(
+        cand, unary, gate, (const uint8_t*) pred, (const uint8_t*) succ, anchor, out_tok, out_parent, out_prob,
+        out_count, max_nodes, max_depth, max_branch, min_branch_p);
+}
+void select_tree32(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
+                   const int32_t* anchor, int32_t* out_tok, int32_t* out_parent, float* out_prob, int32_t* out_count,
+                   int max_nodes, int max_depth, int max_branch, float min_branch_p, void* stream) {
+    k_select_tree<32><<<1, 256, 0, (cudaStream_t) stream>>>(
+        cand, unary, gate, (const uint8_t*) pred, (const uint8_t*) succ, anchor, out_tok, out_parent, out_prob,
+        out_count, max_nodes, max_depth, max_branch, min_branch_p);
+}
 void dequant_q4k_f16(const void* q4k, uint16_t* out_f16, int n_in, int n_out, void* stream) {
     if (n_in <= 0 || n_out <= 0 || (n_in & 255) != 0) return;
     k_dequant_q4k_f16<<<dim3((unsigned) (n_in >> 8), (unsigned) n_out), 256, 0, (cudaStream_t) stream>>>(
@@ -3676,6 +3854,30 @@ tk_status tk_q36_dflash_select_chain32_q(tk_ctx* ctx, const int32_t* cand, const
     talus::q36::dflash::select_chain32_q(cand, unary, gate, pred, succ, anchor, out, score, q, tau, seed, ctr, n,
                                          stream);
     return check_last_cuda_error(ctx, "tk_q36_dflash_select_chain32_q");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_select_tree16(tk_ctx* ctx, const int32_t* cand, const float* unary, const float* gate,
+                                      const void* pred, const void* succ, const int32_t* anchor, int32_t* out_tok,
+                                      int32_t* out_parent, float* out_prob, int32_t* out_count, int32_t max_nodes,
+                                      int32_t max_depth, int32_t max_branch, float min_branch_p,
+                                      tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::select_tree16(cand, unary, gate, pred, succ, anchor, out_tok, out_parent, out_prob, out_count,
+                                      max_nodes, max_depth, max_branch, min_branch_p, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_select_tree16");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_select_tree32(tk_ctx* ctx, const int32_t* cand, const float* unary, const float* gate,
+                                      const void* pred, const void* succ, const int32_t* anchor, int32_t* out_tok,
+                                      int32_t* out_parent, float* out_prob, int32_t* out_count, int32_t max_nodes,
+                                      int32_t max_depth, int32_t max_branch, float min_branch_p,
+                                      tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::select_tree32(cand, unary, gate, pred, succ, anchor, out_tok, out_parent, out_prob, out_count,
+                                      max_nodes, max_depth, max_branch, min_branch_p, stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_select_tree32");
     TK_TRY_END(ctx);
 }
 

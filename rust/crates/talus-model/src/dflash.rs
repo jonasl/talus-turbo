@@ -850,6 +850,24 @@ type FnSelectChainQ = unsafe extern "C" fn(
     i32,
     *mut c_void,
 ) -> i32;
+type FnSelectTree = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    *const f32,
+    *const f32,
+    *const c_void,
+    *const c_void,
+    *const i32,
+    *mut i32,
+    *mut i32,
+    *mut f32,
+    *mut i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    *mut c_void,
+) -> i32;
 type FnDequantF16 =
     unsafe extern "C" fn(*mut c_void, *const c_void, *mut u16, i32, i32, *mut c_void) -> i32;
 type FnGemmF16 = unsafe extern "C" fn(
@@ -967,6 +985,8 @@ struct DfCommonFfi {
     set_i32: FnSetI32,
     select_chain16_q: FnSelectChainQ,
     select_chain32_q: FnSelectChainQ,
+    select_tree16: FnSelectTree,
+    select_tree32: FnSelectTree,
     dequant_q4k_f16: FnDequantF16,
     dequant_q6k_f16: FnDequantF16,
     gemm_f16: FnGemmF16,
@@ -1002,6 +1022,8 @@ impl DfCommonFfi {
             set_i32: load_sym(h, "tk_q36_dflash_set_i32")?,
             select_chain16_q: load_sym(h, "tk_q36_dflash_select_chain_q")?,
             select_chain32_q: load_sym(h, "tk_q36_dflash_select_chain32_q")?,
+            select_tree16: load_sym(h, "tk_q36_dflash_select_tree16")?,
+            select_tree32: load_sym(h, "tk_q36_dflash_select_tree32")?,
             dequant_q4k_f16: load_sym(h, "tk_q36_dflash_dequant_q4k_f16")?,
             dequant_q6k_f16: load_sym(h, "tk_q36_dflash_dequant_q6k_f16")?,
             gemm_f16: load_sym(h, "tk_q36_dflash_gemm_f16")?,
@@ -1237,6 +1259,14 @@ pub struct DFlashEngine {
     draft_score_h: *mut f32,
     cand_h: *mut i32,
     draft_q_h: *mut f32,
+    tree_tok_d: *mut i32,
+    tree_par_d: *mut i32,
+    tree_prob_d: *mut f32,
+    tree_cnt_d: *mut i32,
+    tree_tok_h: *mut i32,
+    tree_par_h: *mut i32,
+    tree_prob_h: *mut f32,
+    tree_cnt_h: *mut i32,
     shortlist: DFlashShortlist,
 
     slots: Vec<DfSlot>,
@@ -1790,6 +1820,15 @@ impl DFlashEngine {
         let draft_score_h = rt_allocs.alloc_host(max_b * 4)?.cast::<f32>();
         let cand_h = rt_allocs.alloc_host(max_b * topk * 4)?.cast::<i32>();
         let draft_q_h = rt_allocs.alloc_host(max_b * topk * 4)?.cast::<f32>();
+        let tree_cap = talus_spec::MAX_SPEC_TREE_NODES;
+        let tree_tok_d = rt_allocs.alloc_dev(tree_cap * 4)?.cast::<i32>();
+        let tree_par_d = rt_allocs.alloc_dev(tree_cap * 4)?.cast::<i32>();
+        let tree_prob_d = rt_allocs.alloc_dev(tree_cap * 4)?.cast::<f32>();
+        let tree_cnt_d = rt_allocs.alloc_dev(4)?.cast::<i32>();
+        let tree_tok_h = rt_allocs.alloc_host(tree_cap * 4)?.cast::<i32>();
+        let tree_par_h = rt_allocs.alloc_host(tree_cap * 4)?.cast::<i32>();
+        let tree_prob_h = rt_allocs.alloc_host(tree_cap * 4)?.cast::<f32>();
+        let tree_cnt_h = rt_allocs.alloc_host(4)?.cast::<i32>();
         let shortlist = if !q2_head.is_null() && q2_head_short.is_null() {
             target.shortlist.sanitized(nv)
         } else {
@@ -1936,6 +1975,14 @@ impl DFlashEngine {
             draft_score_h,
             cand_h,
             draft_q_h,
+            tree_tok_d,
+            tree_par_d,
+            tree_prob_d,
+            tree_cnt_d,
+            tree_tok_h,
+            tree_par_h,
+            tree_prob_h,
+            tree_cnt_h,
             shortlist,
             slots,
             weight_bytes,
@@ -3090,6 +3137,225 @@ impl DFlashEngine {
                 topk,
                 stochastic,
             })
+        }
+    }
+
+    /// Draft a priority-expanded candidate tree for `slot` starting from `anchor` at KV position
+    /// `pos` (`max_nodes <= 32`, `max_depth <= block_size - 1`, `max_branch` children/node).
+    ///
+    /// Reuses the slot's cached HIP graph for the 5-layer DFlash2 forward + `q2_head` + top-K
+    /// rescore, then runs `tk_q36_dflash_select_tree{16,32}` on GPU to construct an adaptive
+    /// candidate tree in topological order and returns a DFS-ordered [`talus_spec::SpecTree`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tree_solo(
+        &mut self,
+        slot: usize,
+        anchor: i32,
+        pos: usize,
+        max_nodes: usize,
+        max_depth: usize,
+        max_branch: usize,
+        min_branch_p: f32,
+        stream: hipStream_t,
+    ) -> Result<talus_spec::SpecTree> {
+        if slot >= self.slots.len() || max_nodes < 2 || max_depth == 0 {
+            return Ok(talus_spec::SpecTree::from_chain(anchor, &[], &[]));
+        }
+        self.observe_tokens(slot, &[anchor]);
+        let b = if !self.meta.causal || (max_depth >= 8 && self.meta.block_size >= 16) {
+            self.meta.block_size.min(16)
+        } else {
+            8i32.min(self.meta.block_size)
+        };
+        let b1 = (b - 1) as usize;
+        let cap_n = max_nodes.clamp(2, talus_spec::MAX_SPEC_TREE_NODES) as i32;
+        let cap_d = max_depth.clamp(1, b1) as i32;
+        let cap_b = max_branch.clamp(1, self.meta.selector_top_k as usize) as i32;
+        let pos_i32 = pos as i32;
+        let zero_tau = 0.0f32;
+        let zero_u32 = 0u32;
+
+        unsafe {
+            let _ = hipMemcpyAsync(
+                self.anchor_d.cast::<c_void>(),
+                (&anchor as *const i32).cast::<c_void>(),
+                4,
+                hipMemcpyHostToDevice,
+                stream,
+            );
+            let _ = hipMemcpyAsync(
+                self.pos_d.cast::<c_void>(),
+                (&pos_i32 as *const i32).cast::<c_void>(),
+                4,
+                hipMemcpyHostToDevice,
+                stream,
+            );
+            let _ = hipMemcpyAsync(
+                self.tau_d.cast::<c_void>(),
+                (&zero_tau as *const f32).cast::<c_void>(),
+                4,
+                hipMemcpyHostToDevice,
+                stream,
+            );
+            let _ = hipMemcpyAsync(
+                self.seed_d.cast::<c_void>(),
+                (&zero_u32 as *const u32).cast::<c_void>(),
+                4,
+                hipMemcpyHostToDevice,
+                stream,
+            );
+            let _ = hipMemcpyAsync(
+                self.ctr_d.cast::<c_void>(),
+                (&zero_u32 as *const u32).cast::<c_void>(),
+                4,
+                hipMemcpyHostToDevice,
+                stream,
+            );
+
+            let use_b16 = b == 16;
+            let use_short = self.slots[slot].use_shortlist && !self.q2_head.is_null();
+            if self.slots[slot].graph_stream != stream {
+                self.slots[slot].destroy_graphs();
+                self.slots[slot].graph_stream = stream;
+            }
+            let existing = match (use_b16, use_short) {
+                (true, true) => self.slots[slot].draft_graph_b16_short,
+                (true, false) => self.slots[slot].draft_graph_b16,
+                (false, true) => self.slots[slot].draft_graph_b8_short,
+                (false, false) => self.slots[slot].draft_graph_b8,
+            };
+            if !existing.is_null() {
+                let rc = hipGraphLaunch(existing, stream);
+                if rc != hipSuccess {
+                    return Err(CoreError::KernelError {
+                        code: rc.0 as i32,
+                        message: format!("dflash: hipGraphLaunch(tree) failed ({rc:?})"),
+                    });
+                }
+            } else {
+                self.record_draft_solo(slot, b, use_short, stream)?;
+                let _ = hipStreamSynchronize(stream);
+                if hipStreamBeginCapture(
+                    stream,
+                    hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                ) == hipSuccess
+                {
+                    let rec = self.record_draft_solo(slot, b, use_short, stream);
+                    let mut g: hipGraph_t = ptr::null_mut();
+                    let ce = hipStreamEndCapture(stream, &mut g);
+                    if rec.is_ok() && ce == hipSuccess && !g.is_null() {
+                        let mut exec: hipGraphExec_t = ptr::null_mut();
+                        let ie =
+                            hipGraphInstantiate(&mut exec, g, ptr::null_mut(), ptr::null_mut(), 0);
+                        let _ = hipGraphDestroy(g);
+                        if ie == hipSuccess && !exec.is_null() {
+                            match (use_b16, use_short) {
+                                (true, true) => self.slots[slot].draft_graph_b16_short = exec,
+                                (true, false) => self.slots[slot].draft_graph_b16 = exec,
+                                (false, true) => self.slots[slot].draft_graph_b8_short = exec,
+                                (false, false) => self.slots[slot].draft_graph_b8 = exec,
+                            }
+                        }
+                    } else if !g.is_null() {
+                        let _ = hipGraphDestroy(g);
+                    }
+                }
+            }
+
+            let st = stream.cast::<c_void>();
+            let sel_rc = if self.meta.selector_top_k == 32 {
+                (self.ffi.select_tree32)(
+                    ptr::null_mut(),
+                    self.cand_d,
+                    self.unary_d,
+                    self.trans_gate,
+                    self.trans_pred.cast::<c_void>(),
+                    self.trans_succ.cast::<c_void>(),
+                    self.anchor_d,
+                    self.tree_tok_d,
+                    self.tree_par_d,
+                    self.tree_prob_d,
+                    self.tree_cnt_d,
+                    cap_n,
+                    cap_d,
+                    cap_b,
+                    min_branch_p,
+                    st,
+                )
+            } else {
+                (self.ffi.select_tree16)(
+                    ptr::null_mut(),
+                    self.cand_d,
+                    self.unary_d,
+                    self.trans_gate,
+                    self.trans_pred.cast::<c_void>(),
+                    self.trans_succ.cast::<c_void>(),
+                    self.anchor_d,
+                    self.tree_tok_d,
+                    self.tree_par_d,
+                    self.tree_prob_d,
+                    self.tree_cnt_d,
+                    cap_n,
+                    cap_d,
+                    cap_b,
+                    min_branch_p,
+                    st,
+                )
+            };
+            if sel_rc != 0 {
+                return Err(CoreError::KernelError {
+                    code: sel_rc,
+                    message: format!("dflash: select_tree failed ({sel_rc})"),
+                });
+            }
+
+            let n_bytes = (cap_n as usize) * 4;
+            let _ = hipMemcpyAsync(
+                self.tree_tok_h.cast::<c_void>(),
+                self.tree_tok_d.cast::<c_void>(),
+                n_bytes,
+                hipMemcpyDeviceToHost,
+                stream,
+            );
+            let _ = hipMemcpyAsync(
+                self.tree_par_h.cast::<c_void>(),
+                self.tree_par_d.cast::<c_void>(),
+                n_bytes,
+                hipMemcpyDeviceToHost,
+                stream,
+            );
+            let _ = hipMemcpyAsync(
+                self.tree_prob_h.cast::<c_void>(),
+                self.tree_prob_d.cast::<c_void>(),
+                n_bytes,
+                hipMemcpyDeviceToHost,
+                stream,
+            );
+            let _ = hipMemcpyAsync(
+                self.tree_cnt_h.cast::<c_void>(),
+                self.tree_cnt_d.cast::<c_void>(),
+                4,
+                hipMemcpyDeviceToHost,
+                stream,
+            );
+            let rc = hipStreamSynchronize(stream);
+            if rc != hipSuccess {
+                return Err(CoreError::KernelError {
+                    code: rc.0 as i32,
+                    message: format!("dflash: draft_tree_solo sync failed ({rc:?})"),
+                });
+            }
+
+            let count = (*self.tree_cnt_h).clamp(1, cap_n) as usize;
+            let mut tokens = Vec::with_capacity(count);
+            let mut parent = Vec::with_capacity(count);
+            let mut prob = Vec::with_capacity(count);
+            for i in 0..count {
+                tokens.push(*self.tree_tok_h.add(i));
+                parent.push(*self.tree_par_h.add(i));
+                prob.push(*self.tree_prob_h.add(i));
+            }
+            Ok(talus_spec::SpecTree::from_topological(tokens, parent, prob).reorder_dfs())
         }
     }
 }

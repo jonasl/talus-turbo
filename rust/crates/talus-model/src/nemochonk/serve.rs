@@ -1159,7 +1159,8 @@ fn run_solo_gen(
 
                 let t_round = Instant::now();
                 let mut df_draft_out: Option<crate::dflash::DFlashDraftOut> = None;
-                let (drafts, mtp_pos0_ready, draft_origin) = if let Some((dr, orig)) =
+                let mut df_tree_opt: Option<talus_spec::SpecTree> = None;
+                let (mut drafts, mtp_pos0_ready, draft_origin) = if let Some((dr, orig)) =
                     propose_zero_cost_drafts(
                         copy.as_ref(),
                         &mut suffix,
@@ -1171,27 +1172,44 @@ fn run_solo_gen(
                     (dr, false, orig)
                 } else if eng.dflash_ready_for_slot(session) {
                     let df_cap = d_max_room.min(MAX_VERIFY_ROWS - 1);
-                    let tau = if !greedy && samp.temp > 0.0 {
-                        crate::dflash::effective_draft_tau(samp.temp, eng.dflash_is_causal())
-                    } else {
-                        0.0
-                    };
-                    let df_seed = if tau > 0.0 { rng.next_u64() as u32 } else { 0 };
-                    let ctr = produced as u32;
-                    match eng.dflash_draft_solo(session, seed, df_cap, tau, df_seed, ctr) {
-                        Ok(out) => {
-                            let toks = out.tokens.clone();
-                            if out.has_q() {
-                                df_draft_out = Some(out);
+                    if eng.dflash_tree_enabled() {
+                        match eng.dflash_draft_tree_solo(session, seed, df_cap) {
+                            Ok(tree) => {
+                                let n_dr = tree.n_drafts();
+                                df_tree_opt = Some(tree);
+                                (Vec::with_capacity(n_dr), false, DraftOrigin::MtpOnly)
                             }
-                            (toks, false, DraftOrigin::MtpOnly)
+                            Err(e) => {
+                                if let Some(prev) = prev_spec_min_p {
+                                    eng.set_spec_min_p(prev);
+                                }
+                                writeln!(out, "ERR {}", engine_error_text(&e))?;
+                                return out.flush();
+                            }
                         }
-                        Err(e) => {
-                            if let Some(prev) = prev_spec_min_p {
-                                eng.set_spec_min_p(prev);
+                    } else {
+                        let tau = if !greedy && samp.temp > 0.0 {
+                            crate::dflash::effective_draft_tau(samp.temp, eng.dflash_is_causal())
+                        } else {
+                            0.0
+                        };
+                        let df_seed = if tau > 0.0 { rng.next_u64() as u32 } else { 0 };
+                        let ctr = produced as u32;
+                        match eng.dflash_draft_solo(session, seed, df_cap, tau, df_seed, ctr) {
+                            Ok(out) => {
+                                let toks = out.tokens.clone();
+                                if out.has_q() {
+                                    df_draft_out = Some(out);
+                                }
+                                (toks, false, DraftOrigin::MtpOnly)
                             }
-                            writeln!(out, "ERR {}", engine_error_text(&e))?;
-                            return out.flush();
+                            Err(e) => {
+                                if let Some(prev) = prev_spec_min_p {
+                                    eng.set_spec_min_p(prev);
+                                }
+                                writeln!(out, "ERR {}", engine_error_text(&e))?;
+                                return out.flush();
+                            }
                         }
                     }
                 } else if eng.has_mtp() && d > 0 {
@@ -1220,55 +1238,118 @@ fn run_solo_gen(
                 } else {
                     (Vec::new(), false, DraftOrigin::MtpOnly)
                 };
-                let mut window = Vec::with_capacity(1 + drafts.len());
-                window.push(seed);
-                window.extend_from_slice(&drafts);
-
-                if let Err(e) = eng.verify_windows_batch(&[session], &[&window]) {
-                    if let Some(prev) = prev_spec_min_p {
-                        eng.set_spec_min_p(prev);
+                let (n_acc, bonus, offered_now) = if let Some(ref tree) = df_tree_opt {
+                    if let Err(e) = eng.verify_tree_solo(session, tree) {
+                        if let Some(prev) = prev_spec_min_p {
+                            eng.set_spec_min_p(prev);
+                        }
+                        writeln!(out, "ERR {}", engine_error_text(&e))?;
+                        return out.flush();
                     }
-                    writeln!(out, "ERR {}", engine_error_text(&e))?;
-                    return out.flush();
-                }
-
-                let (n_acc, bonus) = if greedy {
-                    let argmaxes = match eng.greedy_argmax_batch(window.len()) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            if let Some(prev) = prev_spec_min_p {
-                                eng.set_spec_min_p(prev);
+                    let outcome = if greedy {
+                        match eng.decide_tree_greedy_gpu(tree) {
+                            Ok(o) => {
+                                for &tok in o.path_tokens.iter().skip(1) {
+                                    hist.push(tok);
+                                }
+                                hist.push(o.bonus_token);
+                                o
                             }
-                            writeln!(out, "ERR {}", engine_error_text(&e))?;
-                            return out.flush();
+                            Err(e) => {
+                                if let Some(prev) = prev_spec_min_p {
+                                    eng.set_spec_min_p(prev);
+                                }
+                                writeln!(out, "ERR {}", engine_error_text(&e))?;
+                                return out.flush();
+                            }
+                        }
+                    } else {
+                        match eng.decide_tree_sampled_gpu(tree, &samp, &mut hist, &mut rng) {
+                            Ok(o) => o,
+                            Err(e) => {
+                                if let Some(prev) = prev_spec_min_p {
+                                    eng.set_spec_min_p(prev);
+                                }
+                                writeln!(out, "ERR {}", engine_error_text(&e))?;
+                                return out.flush();
+                            }
                         }
                     };
-                    let mut acc = 0usize;
-                    while acc < drafts.len() && argmaxes[acc] == drafts[acc] {
-                        hist.push(drafts[acc]);
-                        acc += 1;
-                    }
-                    let b_tok = argmaxes[acc];
-                    hist.push(b_tok);
-                    (acc, b_tok)
-                } else {
-                    let q_closure = df_draft_out
-                        .as_ref()
-                        .map(|df| move |step: usize, tok: i32| df.q_prob(step, tok));
-                    let q_ref: Option<&dyn Fn(usize, i32) -> f64> =
-                        q_closure.as_ref().map(|f| f as &dyn Fn(usize, i32) -> f64);
-                    match eng
-                        .decide_sampled_gpu_with_q(0, &drafts, q_ref, &samp, &mut hist, &mut rng)
-                    {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            if let Some(prev) = prev_spec_min_p {
-                                eng.set_spec_min_p(prev);
-                            }
-                            writeln!(out, "ERR {}", engine_error_text(&e))?;
-                            return out.flush();
+                    if let Err(e) = eng.commit_verify_tree(session, tree, &outcome) {
+                        if let Some(prev) = prev_spec_min_p {
+                            eng.set_spec_min_p(prev);
                         }
+                        writeln!(out, "ERR {}", engine_error_text(&e))?;
+                        return out.flush();
                     }
+                    drafts = outcome.path_tokens[1..].to_vec();
+                    (outcome.accepted, outcome.bonus_token, tree.n_drafts())
+                } else {
+                    let mut window = Vec::with_capacity(1 + drafts.len());
+                    window.push(seed);
+                    window.extend_from_slice(&drafts);
+
+                    if let Err(e) = eng.verify_windows_batch(&[session], &[&window]) {
+                        if let Some(prev) = prev_spec_min_p {
+                            eng.set_spec_min_p(prev);
+                        }
+                        writeln!(out, "ERR {}", engine_error_text(&e))?;
+                        return out.flush();
+                    }
+
+                    let (n_acc, bonus) = if greedy {
+                        let argmaxes = match eng.greedy_argmax_batch(window.len()) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                if let Some(prev) = prev_spec_min_p {
+                                    eng.set_spec_min_p(prev);
+                                }
+                                writeln!(out, "ERR {}", engine_error_text(&e))?;
+                                return out.flush();
+                            }
+                        };
+                        let mut acc = 0usize;
+                        while acc < drafts.len() && argmaxes[acc] == drafts[acc] {
+                            hist.push(drafts[acc]);
+                            acc += 1;
+                        }
+                        let b_tok = argmaxes[acc];
+                        hist.push(b_tok);
+                        (acc, b_tok)
+                    } else {
+                        let q_closure = df_draft_out
+                            .as_ref()
+                            .map(|df| move |step: usize, tok: i32| df.q_prob(step, tok));
+                        let q_ref: Option<&dyn Fn(usize, i32) -> f64> =
+                            q_closure.as_ref().map(|f| f as &dyn Fn(usize, i32) -> f64);
+                        match eng.decide_sampled_gpu_with_q(
+                            0, &drafts, q_ref, &samp, &mut hist, &mut rng,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                if let Some(prev) = prev_spec_min_p {
+                                    eng.set_spec_min_p(prev);
+                                }
+                                writeln!(out, "ERR {}", engine_error_text(&e))?;
+                                return out.flush();
+                            }
+                        }
+                    };
+
+                    let k_commit = n_acc + 1;
+                    if let Err(e) = eng.commit_verify_batch_ex(
+                        &[session],
+                        &[&window],
+                        &[k_commit],
+                        mtp_pos0_ready,
+                    ) {
+                        if let Some(prev) = prev_spec_min_p {
+                            eng.set_spec_min_p(prev);
+                        }
+                        writeln!(out, "ERR {}", engine_error_text(&e))?;
+                        return out.flush();
+                    }
+                    (n_acc, bonus, drafts.len())
                 };
 
                 let round_ms = t_round.elapsed().as_secs_f64() * 1000.0;
@@ -1276,24 +1357,13 @@ fn run_solo_gen(
                     draft_origin,
                     &mut copy,
                     &mut policy,
-                    drafts.len(),
+                    offered_now,
                     n_acc,
                     round_ms,
                 );
 
-                offered_total += drafts.len() as i64;
+                offered_total += offered_now as i64;
                 accepted_total += n_acc as i64;
-
-                let k_commit = n_acc + 1;
-                if let Err(e) =
-                    eng.commit_verify_batch_ex(&[session], &[&window], &[k_commit], mtp_pos0_ready)
-                {
-                    if let Some(prev) = prev_spec_min_p {
-                        eng.set_spec_min_p(prev);
-                    }
-                    writeln!(out, "ERR {}", engine_error_text(&e))?;
-                    return out.flush();
-                }
 
                 // Emit accepted drafts + bonus token, stopping immediately on EOS or budget.
                 let mut hit_end: Option<&'static str> = None;
@@ -2470,10 +2540,33 @@ fn serve_batched(
                             }
                         }
                         let mut solo_df_out: Option<crate::dflash::DFlashDraftOut> = None;
-                        let (drafts_vec, mtp_pos0_ready) = if lookup_all_ok
+                        let mut solo_df_tree: Option<talus_spec::SpecTree> = None;
+                        let (mut drafts_vec, mtp_pos0_ready) = if lookup_all_ok
                             && lookup_drafts.len() == b
                         {
                             (lookup_drafts, false)
+                        } else if use_solo_dflash && eng.dflash_tree_enabled() {
+                            draft_origins.clear();
+                            let s0 = actives[0];
+                            match eng.dflash_draft_tree_solo(s0, seeds[0], slot_lims[0]) {
+                                Ok(tree) => {
+                                    solo_df_tree = Some(tree);
+                                    draft_origins.push(DraftOrigin::MtpOnly);
+                                    (vec![Vec::new()], false)
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "talus-nemochonk: dflash_draft_tree_solo failed: {e}"
+                                    );
+                                    for &s in &actives {
+                                        if let Some(rt) = slots[s].take() {
+                                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
                         } else if use_solo_dflash {
                             draft_origins.clear();
                             let s0 = actives[0];
@@ -2561,73 +2654,103 @@ fn serve_batched(
                             }
                         };
 
-                        let windows_owned: Vec<Vec<i32>> = (0..b)
-                            .map(|bi| {
-                                let mut w = Vec::with_capacity(1 + drafts_vec[bi].len());
-                                w.push(seeds[bi]);
-                                w.extend_from_slice(&drafts_vec[bi]);
-                                w
-                            })
-                            .collect();
-                        let windows_ref: Vec<&[i32]> =
-                            windows_owned.iter().map(Vec::as_slice).collect();
-                        let total_rows: usize = windows_owned.iter().map(Vec::len).sum();
-
-                        if let Err(e) = eng.verify_windows_batch(&actives, &windows_ref) {
-                            eprintln!("talus-nemochonk: verify_windows_batch failed: {e}");
-                            for &s in &actives {
-                                if let Some(rt) = slots[s].take() {
-                                    let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                    emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
-                                }
-                            }
-                            continue;
-                        }
-
-                        let all_greedy = actives.iter().all(|&s| {
-                            let rt = slots[s].as_ref().unwrap();
-                            !rt.needs_logits || rt.samp.is_greedy()
-                        });
-
-                        let mut k_commits = vec![1usize; b];
                         let mut outcomes: Vec<Result<(usize, i32), String>> = Vec::with_capacity(b);
+                        let mut offered_counts: Vec<usize> =
+                            drafts_vec.iter().map(Vec::len).collect();
 
-                        if all_greedy {
-                            match eng.greedy_argmax_batch(total_rows) {
-                                Ok(argmaxes) => {
-                                    let mut base = 0usize;
-                                    for (bi, &s) in actives.iter().enumerate() {
-                                        let rt = slots[s].as_mut().unwrap();
-                                        let d_bi = drafts_vec[bi].len();
-                                        let mut acc = 0usize;
-                                        while acc < d_bi
-                                            && argmaxes[base + acc] == drafts_vec[bi][acc]
-                                        {
-                                            rt.hist.push(drafts_vec[bi][acc]);
-                                            acc += 1;
-                                        }
-                                        let bonus = argmaxes[base + acc];
-                                        rt.hist.push(bonus);
-                                        k_commits[bi] = acc + 1;
-                                        outcomes.push(Ok((acc, bonus)));
-                                        base += 1 + d_bi;
+                        if let Some(ref tree) = solo_df_tree {
+                            let s0 = actives[0];
+                            offered_counts[0] = tree.n_drafts();
+                            if let Err(e) = eng.verify_tree_solo(s0, tree) {
+                                eprintln!("talus-nemochonk: verify_tree_solo failed: {e}");
+                                for &s in &actives {
+                                    if let Some(rt) = slots[s].take() {
+                                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
                                     }
                                 }
-                                Err(e) => {
-                                    let msg = e.to_string();
-                                    outcomes = vec![Err(msg); b];
+                                continue;
+                            }
+                            let tree_res = {
+                                let rt = slots[s0].as_mut().unwrap();
+                                let greedy_0 = !rt.needs_logits || rt.samp.is_greedy();
+                                if greedy_0 {
+                                    eng.decide_tree_greedy_gpu(tree).inspect(|o| {
+                                        for &tok in o.path_tokens.iter().skip(1) {
+                                            rt.hist.push(tok);
+                                        }
+                                        rt.hist.push(o.bonus_token);
+                                    })
+                                } else {
+                                    eng.decide_tree_sampled_gpu(
+                                        tree,
+                                        &rt.samp,
+                                        &mut rt.hist,
+                                        &mut rt.rng,
+                                    )
                                 }
+                            };
+                            match tree_res {
+                                Ok(outcome) => {
+                                    if let Err(e) = eng.commit_verify_tree(s0, tree, &outcome) {
+                                        eprintln!(
+                                            "talus-nemochonk: commit_verify_tree failed: {e}"
+                                        );
+                                        for &s in &actives {
+                                            if let Some(rt) = slots[s].take() {
+                                                let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                                                emit!(
+                                                    out,
+                                                    "BDONE {s} {} error {ms:.1}",
+                                                    rt.emitted
+                                                );
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    drafts_vec[0] = outcome.path_tokens[1..].to_vec();
+                                    outcomes.push(Ok((outcome.accepted, outcome.bonus_token)));
+                                }
+                                Err(e) => outcomes.push(Err(e.to_string())),
                             }
                         } else {
-                            let mut base = 0usize;
-                            for (bi, &s) in actives.iter().enumerate() {
-                                let rt = slots[s].as_mut().unwrap();
-                                let d_bi = drafts_vec[bi].len();
-                                let wlen_bi = 1 + d_bi;
-                                let greedy_bi = !rt.needs_logits || rt.samp.is_greedy();
-                                if greedy_bi {
-                                    match eng.greedy_argmax_batch(base + wlen_bi) {
-                                        Ok(argmaxes) => {
+                            let windows_owned: Vec<Vec<i32>> = (0..b)
+                                .map(|bi| {
+                                    let mut w = Vec::with_capacity(1 + drafts_vec[bi].len());
+                                    w.push(seeds[bi]);
+                                    w.extend_from_slice(&drafts_vec[bi]);
+                                    w
+                                })
+                                .collect();
+                            let windows_ref: Vec<&[i32]> =
+                                windows_owned.iter().map(Vec::as_slice).collect();
+                            let total_rows: usize = windows_owned.iter().map(Vec::len).sum();
+
+                            if let Err(e) = eng.verify_windows_batch(&actives, &windows_ref) {
+                                eprintln!("talus-nemochonk: verify_windows_batch failed: {e}");
+                                for &s in &actives {
+                                    if let Some(rt) = slots[s].take() {
+                                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                                    }
+                                }
+                                continue;
+                            }
+
+                            let all_greedy = actives.iter().all(|&s| {
+                                let rt = slots[s].as_ref().unwrap();
+                                !rt.needs_logits || rt.samp.is_greedy()
+                            });
+
+                            let mut k_commits = vec![1usize; b];
+
+                            if all_greedy {
+                                match eng.greedy_argmax_batch(total_rows) {
+                                    Ok(argmaxes) => {
+                                        let mut base = 0usize;
+                                        for (bi, &s) in actives.iter().enumerate() {
+                                            let rt = slots[s].as_mut().unwrap();
+                                            let d_bi = drafts_vec[bi].len();
                                             let mut acc = 0usize;
                                             while acc < d_bi
                                                 && argmaxes[base + acc] == drafts_vec[bi][acc]
@@ -2639,52 +2762,83 @@ fn serve_batched(
                                             rt.hist.push(bonus);
                                             k_commits[bi] = acc + 1;
                                             outcomes.push(Ok((acc, bonus)));
+                                            base += 1 + d_bi;
                                         }
-                                        Err(e) => outcomes.push(Err(e.to_string())),
                                     }
-                                } else {
-                                    let q_closure = if bi == 0 {
-                                        solo_df_out.as_ref().map(|df| {
-                                            move |step: usize, tok: i32| df.q_prob(step, tok)
-                                        })
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        outcomes = vec![Err(msg); b];
+                                    }
+                                }
+                            } else {
+                                let mut base = 0usize;
+                                for (bi, &s) in actives.iter().enumerate() {
+                                    let rt = slots[s].as_mut().unwrap();
+                                    let d_bi = drafts_vec[bi].len();
+                                    let wlen_bi = 1 + d_bi;
+                                    let greedy_bi = !rt.needs_logits || rt.samp.is_greedy();
+                                    if greedy_bi {
+                                        match eng.greedy_argmax_batch(base + wlen_bi) {
+                                            Ok(argmaxes) => {
+                                                let mut acc = 0usize;
+                                                while acc < d_bi
+                                                    && argmaxes[base + acc] == drafts_vec[bi][acc]
+                                                {
+                                                    rt.hist.push(drafts_vec[bi][acc]);
+                                                    acc += 1;
+                                                }
+                                                let bonus = argmaxes[base + acc];
+                                                rt.hist.push(bonus);
+                                                k_commits[bi] = acc + 1;
+                                                outcomes.push(Ok((acc, bonus)));
+                                            }
+                                            Err(e) => outcomes.push(Err(e.to_string())),
+                                        }
                                     } else {
-                                        None
-                                    };
-                                    let q_ref: Option<&dyn Fn(usize, i32) -> f64> =
-                                        q_closure.as_ref().map(|f| f as &dyn Fn(usize, i32) -> f64);
-                                    match eng.decide_sampled_gpu_with_q(
-                                        base,
-                                        &drafts_vec[bi],
-                                        q_ref,
-                                        &rt.samp,
-                                        &mut rt.hist,
-                                        &mut rt.rng,
-                                    ) {
-                                        Ok((acc, bonus)) => {
-                                            k_commits[bi] = acc + 1;
-                                            outcomes.push(Ok((acc, bonus)));
+                                        let q_closure = if bi == 0 {
+                                            solo_df_out.as_ref().map(|df| {
+                                                move |step: usize, tok: i32| df.q_prob(step, tok)
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        let q_ref: Option<&dyn Fn(usize, i32) -> f64> = q_closure
+                                            .as_ref()
+                                            .map(|f| f as &dyn Fn(usize, i32) -> f64);
+                                        match eng.decide_sampled_gpu_with_q(
+                                            base,
+                                            &drafts_vec[bi],
+                                            q_ref,
+                                            &rt.samp,
+                                            &mut rt.hist,
+                                            &mut rt.rng,
+                                        ) {
+                                            Ok((acc, bonus)) => {
+                                                k_commits[bi] = acc + 1;
+                                                outcomes.push(Ok((acc, bonus)));
+                                            }
+                                            Err(e) => outcomes.push(Err(e.to_string())),
                                         }
-                                        Err(e) => outcomes.push(Err(e.to_string())),
+                                    }
+                                    base += wlen_bi;
+                                }
+                            }
+
+                            if let Err(e) = eng.commit_verify_batch_ex(
+                                &actives,
+                                &windows_ref,
+                                &k_commits,
+                                mtp_pos0_ready,
+                            ) {
+                                eprintln!("talus-nemochonk: commit_verify_batch failed: {e}");
+                                for &s in &actives {
+                                    if let Some(rt) = slots[s].take() {
+                                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
                                     }
                                 }
-                                base += wlen_bi;
+                                continue;
                             }
-                        }
-
-                        if let Err(e) = eng.commit_verify_batch_ex(
-                            &actives,
-                            &windows_ref,
-                            &k_commits,
-                            mtp_pos0_ready,
-                        ) {
-                            eprintln!("talus-nemochonk: commit_verify_batch failed: {e}");
-                            for &s in &actives {
-                                if let Some(rt) = slots[s].take() {
-                                    let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                    emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
-                                }
-                            }
-                            continue;
                         }
 
                         let round_ms = t_dec_step.elapsed().as_secs_f64() * 1000.0;
@@ -2719,11 +2873,11 @@ fn serve_batched(
                                             orig,
                                             &mut rt.copy,
                                             &mut rt.policy,
-                                            drafts_vec[bi].len(),
+                                            offered_counts[bi],
                                             n_acc,
                                             round_ms,
                                         );
-                                        rt.offered += drafts_vec[bi].len();
+                                        rt.offered += offered_counts[bi];
                                         rt.accepted += n_acc;
                                         for &tok in drafts_vec[bi][..n_acc]
                                             .iter()
@@ -3838,6 +3992,62 @@ fn run_oneshot(
                 let d = max_d.min(room_ctx).min(room_gen.saturating_sub(1));
                 if d > 0 {
                     let t_d0 = std::time::Instant::now();
+                    if used_dflash && eng.dflash_tree_enabled() {
+                        let tree = match eng.dflash_draft_tree_solo(0, seed, d) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                eprintln!("talus-nemochonk: dflash_draft_tree failed: {e}");
+                                return 1;
+                            }
+                        };
+                        let t_d1 = std::time::Instant::now();
+                        if let Err(e) = eng.verify_tree_solo(0, &tree) {
+                            eprintln!("talus-nemochonk: verify_tree failed: {e}");
+                            return 1;
+                        }
+                        let t_v1 = std::time::Instant::now();
+                        let outcome = match eng.decide_tree_greedy_gpu(&tree) {
+                            Ok(o) => o,
+                            Err(e) => {
+                                eprintln!("talus-nemochonk: decide_tree failed: {e}");
+                                return 1;
+                            }
+                        };
+                        let t_a1 = std::time::Instant::now();
+                        offered += tree.n_drafts();
+                        accepted += outcome.accepted;
+                        if let Err(e) = eng.commit_verify_tree(0, &tree, &outcome) {
+                            eprintln!("talus-nemochonk: commit_tree failed: {e}");
+                            return 1;
+                        }
+                        let t_c1 = std::time::Instant::now();
+                        if df_prof {
+                            prof_rounds += 1;
+                            prof_win_sum += tree.len();
+                            prof_draft_ms += (t_d1 - t_d0).as_secs_f64() * 1e3;
+                            prof_verify_ms += (t_v1 - t_d1).as_secs_f64() * 1e3;
+                            prof_argmax_ms += (t_a1 - t_v1).as_secs_f64() * 1e3;
+                            prof_commit_ms += (t_c1 - t_a1).as_secs_f64() * 1e3;
+                        }
+                        let mut stop = false;
+                        for &tok in outcome
+                            .path_tokens
+                            .iter()
+                            .skip(1)
+                            .chain(std::iter::once(&outcome.bonus_token))
+                        {
+                            emit_tok(&mut gen_ids, tok);
+                            seed = tok;
+                            if gen_ids.len() >= cfg.max_new || eos_ids.contains(&tok) {
+                                stop = true;
+                                break;
+                            }
+                        }
+                        if stop {
+                            break;
+                        }
+                        continue;
+                    }
                     let drafts = if used_dflash {
                         match eng.dflash_draft_solo(0, seed, d, 0.0, 0, gen_ids.len() as u32) {
                             Ok(v) => v.tokens,

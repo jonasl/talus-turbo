@@ -2877,6 +2877,42 @@ tk_status tk_q36_dflash_quant_head_q2_map(
     int32_t n_out,
     tk_stream stream) TK_NOEXCEPT;
 
+tk_status tk_q36_dflash_select_tree16(
+    tk_ctx* ctx,
+    const int32_t* cand,
+    const float* unary,
+    const float* gate,
+    const void* pred,
+    const void* succ,
+    const int32_t* anchor,
+    int32_t* out_tok,
+    int32_t* out_parent,
+    float* out_prob,
+    int32_t* out_count,
+    int32_t max_nodes,
+    int32_t max_depth,
+    int32_t max_branch,
+    float min_branch_p,
+    tk_stream stream) TK_NOEXCEPT;
+
+tk_status tk_q36_dflash_select_tree32(
+    tk_ctx* ctx,
+    const int32_t* cand,
+    const float* unary,
+    const float* gate,
+    const void* pred,
+    const void* succ,
+    const int32_t* anchor,
+    int32_t* out_tok,
+    int32_t* out_parent,
+    float* out_prob,
+    int32_t* out_count,
+    int32_t max_nodes,
+    int32_t max_depth,
+    int32_t max_branch,
+    float min_branch_p,
+    tk_stream stream) TK_NOEXCEPT;
+
 tk_status tk_q36_dflash_gemv_q2_head(
     tk_ctx* ctx,
     const void* w_q2,

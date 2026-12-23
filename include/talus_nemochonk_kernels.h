@@ -481,6 +481,60 @@ int tkn_mqa_attn_sparse_fmt_view(const float* q, const tkn_slot_view_t* view, in
                                  float* out, int T, int n_heads, int n_kv_heads,
                                  int head_dim, float scale, int kv_fmt, void* stream);
 
+/* ---- Tree-DFlash2 verification (GDP tree snapshots + MQA tree mask + KV compaction) ---- */
+
+int tkn_gdp_conv_silu_tree_snaps(const float* q_raw, const float* k_raw, const float* v_raw,
+                                 const float* conv_state, float* conv_snaps, const float* conv_w,
+                                 const int32_t* parent_d,
+                                 float* q_out, float* k_out, float* v_out,
+                                 int T, int c_q, int c_k, int c_v, void* stream);
+
+int tkn_gdp_step_tree_snaps(const float* q_mixed, const float* k_mixed, const float* v_mixed,
+                            const float* alpha_raw, const float* beta_raw,
+                            const float* ssm_a, const float* dt_b,
+                            const float* state, float* ssm_snaps, const int32_t* parent_d,
+                            float* out, int T, int H, int d_k, int d_v, int r,
+                            float l2_eps, float decay_min, void* stream);
+
+int tkn_idx_scores_tree_mask(float* scores, int pos0, int T, int n_kv,
+                             const uint32_t* tree_mask_d, void* stream);
+
+int tkn_mqa_attn_tree_fmt(const float* q, const void* k_cache, const void* v_cache,
+                          const int32_t* topk_idx, int top_k,
+                          const uint32_t* tree_mask_d,
+                          float* out, int pos0, int T, int n_heads, int n_kv_heads,
+                          int head_dim, float scale, int kv_fmt, void* stream);
+
+int tkn_mqa_compact_kv(void* k_cache, void* v_cache, void* k_idx_cache,
+                       int pos0, const int32_t* path_nodes_d, int k_len,
+                       int n_kv_heads, int head_dim, int idx_dim, int kv_fmt, void* stream);
+
+int tkn_gather_f32_rows(float* buf, const int32_t* path_nodes_d, int k_len, int cols, void* stream);
+
+int tkn_gdp_conv_silu_tree_snaps_view(const float* q_raw, const float* k_raw, const float* v_raw,
+                                      const tkn_slot_view_t* view, int layer_idx,
+                                      float* conv_snaps, const float* conv_w,
+                                      const int32_t* parent_d,
+                                      float* q_out, float* k_out, float* v_out,
+                                      int T, int c_q, int c_k, int c_v, void* stream);
+
+int tkn_gdp_step_tree_snaps_view(const float* q_mixed, const float* k_mixed, const float* v_mixed,
+                                 const float* alpha_raw, const float* beta_raw,
+                                 const float* ssm_a, const float* dt_b,
+                                 const tkn_slot_view_t* view, int layer_idx,
+                                 float* ssm_snaps, const int32_t* parent_d,
+                                 float* out, int T, int H, int d_k, int d_v, int r,
+                                 float l2_eps, float decay_min, void* stream);
+
+int tkn_idx_scores_tree_mask_view(float* scores, const tkn_slot_view_t* view, int T,
+                                  const uint32_t* tree_mask_d, void* stream);
+
+int tkn_mqa_attn_tree_fmt_view(const float* q, const tkn_slot_view_t* view, int layer_idx,
+                               const int32_t* topk_idx, int top_k,
+                               const uint32_t* tree_mask_d,
+                               float* out, int T, int n_heads, int n_kv_heads,
+                               int head_dim, float scale, int kv_fmt, void* stream);
+
 /* ---- Pixtral native vision tower (mmproj-NemoChonk-*-BF16.gguf) ---- */
 
 int tkn_vision_load(const char* mmproj_path, void** out_ctx, char* err_buf, size_t err_cap);
