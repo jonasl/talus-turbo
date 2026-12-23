@@ -776,8 +776,7 @@ impl OwnedPrefill {
         let ss_gdn_state = ss.gdn_state;
         let ss_ple_hist = ss.ple_hist;
         let ss_qsa = ss.qsa_states.clone();
-        let dflash_active =
-            super::dflash::is_active() && (slot.is_none() || super::dflash::use_for_batch_n(2));
+        let dflash_active = super::dflash::is_active();
 
         let pf_pad = std::env::var("STRATA_PF_PAD").ok().as_deref() == Some("1");
         let ldx_hc = if pf_pad { hc * n + 64 } else { hc * n };

@@ -2629,20 +2629,26 @@ impl<'a> WindowRecorder<'a> {
         let (mb, cap) = (v.max_blocks, v.cap);
         if v.batch_rec != 0 {
             if let Some(sb) = self.standalone_batch.as_ref() {
-                for t in tb..te {
-                    let s0 = self.slot_idx(t);
+                let mut t = tb;
+                while t < te {
+                    let first = t;
+                    let s0 = self.slot_idx(first);
+                    while t < te && self.slot_idx(t) == s0 {
+                        t += 1;
+                    }
+                    let gn = t - first;
                     let sq = &sb.qsa[s0];
                     let qr = &sq.layers[qi as usize] as *const TkP3QsaRaw;
-                    let steps_t = pf(v.step, t * sc);
+                    let steps_f = pf(v.step, first * sc);
                     ck!(
                         self,
                         (sq.block_scores_raw)(
                             qr,
-                            pf(v.qidx, t * iq * id),
-                            steps_t,
-                            1,
+                            pf(v.qidx, first * iq * id),
+                            steps_f,
+                            gn,
                             mb,
-                            pf(v.scores, t * mb),
+                            pf(v.scores, first * mb),
                             cs
                         )
                     );
@@ -2650,12 +2656,12 @@ impl<'a> WindowRecorder<'a> {
                         self,
                         (sq.block_topk_raw)(
                             qr,
-                            pf(v.scores, t * mb),
-                            steps_t,
-                            1,
+                            pf(v.scores, first * mb),
+                            steps_f,
+                            gn,
                             mb,
                             cap,
-                            pf(v.sel, t * cap),
+                            pf(v.sel, first * cap),
                             cs
                         )
                     );
@@ -2663,13 +2669,13 @@ impl<'a> WindowRecorder<'a> {
                         self,
                         (sq.attn_raw)(
                             qr,
-                            pf(v.qcur, t * nh * hd),
-                            pf(v.sel, t * cap),
-                            steps_t,
+                            pf(v.qcur, first * nh * hd),
+                            pf(v.sel, first * cap),
+                            steps_f,
                             cap,
-                            pf(v.attn_scratch, t * v.attn_scratch_floats),
-                            pf(v.attn, t * nh * hd),
-                            1,
+                            pf(v.attn_scratch, first * v.attn_scratch_floats),
+                            pf(v.attn, first * nh * hd),
+                            gn,
                             cs
                         )
                     );

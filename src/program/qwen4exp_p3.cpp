@@ -941,6 +941,22 @@ int tk_qwen4exp_p3_gdn_commit_layers_raw(
     }
 }
 
+int tk_qwen4exp_p3_gdn_commit_layers_batch_slots_raw(
+    float* const* gdn_states, int64_t gdn_floats, int64_t state_floats,
+    const float* const* qkv_ls, int64_t qkv_stride, const float* const* h_ls, int64_t h_stride,
+    const float* const* gate_ls, const float* const* beta_ls, int64_t gb_stride,
+    const int32_t* n_keeps, int n_slots, int conv_channels, int h_k, int h_v, int n_layers, void* s) {
+    try {
+        const bool ok = gdn_commit_layers_batch_slots(
+            gdn_states, gdn_floats, state_floats, qkv_ls, qkv_stride, h_ls, h_stride,
+            gate_ls, beta_ls, gb_stride, n_keeps, n_slots, conv_channels, h_k, h_v, n_layers, s);
+        return ok ? 0 : -1;
+    } catch (const std::exception& e) {
+        g_err = e.what();
+        return -1;
+    }
+}
+
 void tk_qwen4exp_p3_enable_native_defaults_raw(void) {
     gr_set_fp32_activations(true);
     gr_set_native_mmvf(true);

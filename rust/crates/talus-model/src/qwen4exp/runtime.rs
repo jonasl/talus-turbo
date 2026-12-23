@@ -190,6 +190,8 @@ pub struct StandaloneLaneState {
     pub checkpoints: Vec<super::conv_state::Checkpoint>,
     /// Greedy first output token corresponding to each entry in `checkpoints`, for exact-prompt reuse.
     pub checkpoint_preds: Vec<Option<i32>>,
+    /// Device-resident copies of `checkpoints[i].gdn` for ~0.3 ms D2D restore on `exact_pred`/prefix hits.
+    pub checkpoint_gdn_dev: Vec<Option<std::sync::Arc<talus_hip::DeviceBuf<u8>>>>,
 }
 
 impl Default for StandaloneLaneState {
@@ -202,6 +204,7 @@ impl Default for StandaloneLaneState {
             pinned: false,
             checkpoints: Vec::new(),
             checkpoint_preds: Vec::new(),
+            checkpoint_gdn_dev: Vec::new(),
         }
     }
 }
@@ -215,6 +218,7 @@ impl StandaloneLaneState {
         self.last_active = std::time::Instant::now();
         self.checkpoints.clear();
         self.checkpoint_preds.clear();
+        self.checkpoint_gdn_dev.clear();
     }
 
     /// Find an exact-match checkpoint with a cached greedy first token.
@@ -1365,6 +1369,164 @@ impl StandaloneRuntime {
         Ok((self.window_io.m_out.as_slice()[..total_t].to_vec(), r_base))
     }
 
+    /// Commit `n_keep` accepted tokens across 1..=8 batch slots in ONE batched launch (2 GPU kernels
+    /// total instead of `2 * n_slots` sequential launches), then restore each slot's `ple_hist`.
+    pub fn commit_batch_slots(
+        &mut self,
+        items: &[(usize, usize, i32)],
+        max_t: i32,
+    ) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items.len() == 1 || items.len() > 8 {
+            for &(slot, row0, n_keep) in items {
+                self.commit_batch_slot(slot, row0, n_keep, max_t)?;
+            }
+            return Ok(());
+        }
+        type FnGdnCommitBatch = unsafe extern "C" fn(
+            *const *mut f32,
+            i64,
+            i64,
+            *const *const f32,
+            i64,
+            *const *const f32,
+            i64,
+            *const *const f32,
+            *const *const f32,
+            i64,
+            *const i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            *mut std::ffi::c_void,
+        ) -> i32;
+        static SYM: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let sym_opt = *SYM.get_or_init(|| {
+            extern "C" {
+                fn dlsym(
+                    handle: *mut std::ffi::c_void,
+                    symbol: *const std::ffi::c_char,
+                ) -> *mut std::ffi::c_void;
+            }
+            let p = unsafe {
+                dlsym(
+                    std::ptr::null_mut(),
+                    c"tk_qwen4exp_p3_gdn_commit_layers_batch_slots_raw".as_ptr(),
+                )
+            };
+            if p.is_null() {
+                None
+            } else {
+                Some(p as usize)
+            }
+        });
+        let Some(sym_addr) = sym_opt else {
+            for &(slot, row0, n_keep) in items {
+                self.commit_batch_slot(slot, row0, n_keep, max_t)?;
+            }
+            return Ok(());
+        };
+        let va =
+            self.objects.verifier_arena.as_ref().ok_or_else(|| {
+                "standalone batch commit: verifier_arena not allocated".to_string()
+            })?;
+        let mc = &self.plan.model_cfg;
+        let ch = mc.ssm_conv_channels as usize;
+        let hv = mc.ssm_v_heads as usize;
+        let hk = mc.ssm_k_heads as usize;
+        let gdn_floats = super::session::gdn_state_floats(mc) as i64;
+        let state_floats = mc.ssm_state_size * mc.ssm_v_heads * mc.ssm_state_size;
+        let mt = max_t.max(1) as usize;
+        let qkv_stride = mt * ch;
+        let h_stride = mt * ch;
+        let gb_stride = mt * hv;
+        let mut states = [std::ptr::null_mut::<f32>(); 8];
+        let mut qkvs = [std::ptr::null::<f32>(); 8];
+        let mut hs = [std::ptr::null::<f32>(); 8];
+        let mut gates = [std::ptr::null::<f32>(); 8];
+        let mut betas = [std::ptr::null::<f32>(); 8];
+        let mut keeps = [0i32; 8];
+        let mut n_gdn = 0i32;
+        for (i, &(slot, row0, n_keep)) in items.iter().enumerate() {
+            let ss = self
+                .objects
+                .batch_sessions
+                .get(slot)
+                .ok_or_else(|| format!("standalone batch commit: slot {slot} out of range"))?;
+            n_gdn = n_gdn.max(ss.gdn_alloc.max(0) as i32);
+            states[i] = ss.gdn_state;
+            qkvs[i] = unsafe { va.slot(17).cast::<f32>().add(row0 * ch) };
+            hs[i] = unsafe { va.slot(18).cast::<f32>().add(row0 * ch) };
+            gates[i] = unsafe { va.slot(19).cast::<f32>().add(row0 * hv) };
+            betas[i] = unsafe { va.slot(20).cast::<f32>().add(row0 * hv) };
+            keeps[i] = n_keep;
+        }
+        let cs: *mut std::ffi::c_void = self.stream.raw().cast();
+        if n_gdn > 0 {
+            let f: FnGdnCommitBatch = unsafe { std::mem::transmute_copy(&sym_addr) };
+            let rc = unsafe {
+                f(
+                    states.as_ptr(),
+                    gdn_floats,
+                    state_floats,
+                    qkvs.as_ptr(),
+                    qkv_stride as i64,
+                    hs.as_ptr(),
+                    h_stride as i64,
+                    gates.as_ptr(),
+                    betas.as_ptr(),
+                    gb_stride as i64,
+                    keeps.as_ptr(),
+                    items.len() as i32,
+                    ch as i32,
+                    hk as i32,
+                    hv as i32,
+                    n_gdn,
+                    cs,
+                )
+            };
+            if rc != 0 {
+                return Err(
+                    "standalone batch commit: gdn_commit_layers_batch_slots_raw failed".into(),
+                );
+            }
+        }
+        // Restore each slot's `ple_hist` from its accepted row in `hist_snap`.
+        let hist_floats = (super::session::NG_HIST * super::session::NG_HC_DIM) as usize;
+        if hist_floats > 0 {
+            let snap_base = va.slot(60).cast::<f32>();
+            for &(slot, row0, n_keep) in items {
+                if n_keep <= 0 {
+                    continue;
+                }
+                let ss = &self.objects.batch_sessions[slot];
+                if ss.ple_hist.is_null() {
+                    continue;
+                }
+                let src = unsafe { snap_base.add((row0 + n_keep as usize - 1) * hist_floats) };
+                let rc_h = unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        ss.ple_hist.cast(),
+                        src.cast(),
+                        hist_floats * 4,
+                        hip_sys::hipMemcpyDeviceToDevice,
+                        cs.cast(),
+                    )
+                };
+                if rc_h != hip_sys::hipSuccess {
+                    return Err(format!(
+                        "standalone batch commit ple_hist restore failed ({rc_h:?})"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Commit `n_keep` accepted tokens starting at batch row `row0` for batch `slot`:
     /// advances GDN conv/recurrent state across all GDN layers in 1 launch and restores `ple_hist`
     /// from `hist_snap[(row0 + n_keep - 1) * hs]`.
@@ -1388,21 +1550,18 @@ impl StandaloneRuntime {
             .get(slot)
             .ok_or_else(|| format!("standalone batch commit: slot {slot} out of range"))?;
         let cs: *mut std::ffi::c_void = self.stream.raw().cast();
-        let commit_dev = va.slot(3).cast::<i32>();
-        let rc = unsafe {
-            hip_sys::hipMemcpyAsync(
-                commit_dev.cast(),
-                (&n_keep as *const i32).cast(),
-                4,
-                hip_sys::hipMemcpyHostToDevice,
-                cs.cast(),
-            )
-        };
-        if rc != hip_sys::hipSuccess {
-            return Err(format!(
-                "standalone batch commit n_keep upload failed ({rc:?})"
-            ));
-        }
+        // Pre-populated device lookup table [0..=32] eliminates pageable-stack H2D syncs per slot.
+        static COMMIT_LUT: std::sync::OnceLock<Result<talus_hip::DeviceBuf<i32>, String>> =
+            std::sync::OnceLock::new();
+        let lut = COMMIT_LUT
+            .get_or_init(|| {
+                let host: Vec<i32> = (0..=32).collect();
+                talus_hip::DeviceBuf::<i32>::from_slice(self.device, &host)
+                    .map_err(|e| format!("standalone batch commit LUT alloc failed: {e}"))
+            })
+            .as_ref()
+            .map_err(|e| e.clone())?;
+        let commit_dev = unsafe { lut.as_ptr().add((n_keep.clamp(0, 32)) as usize) };
         type FnGdnCommitLayers = unsafe extern "C" fn(
             *mut f32,
             i64,
@@ -2494,6 +2653,30 @@ impl StandaloneRuntime {
             ..Default::default()
         };
         super::conv_state::checkpoint_save(&mut ckpt, &dev, &lay)?;
+        let gdn_dev = if !ckpt.gdn.is_empty() && !lay.gdn_state.is_null() {
+            match talus_hip::DeviceBuf::<u8>::alloc(self.device, ckpt.gdn.len()) {
+                Ok(db) => {
+                    let rc = unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            db.as_ptr().cast_mut().cast(),
+                            lay.gdn_state.cast(),
+                            ckpt.gdn.len(),
+                            hip_sys::hipMemcpyDeviceToDevice,
+                            self.stream.raw(),
+                        )
+                    };
+                    if rc == hip_sys::hipSuccess {
+                        let _ = self.sync_stream();
+                        Some(std::sync::Arc::new(db))
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         let lane = match slot {
             None => &mut self.main_lane,
             Some(idx) => &mut self.batch_lanes[idx],
@@ -2501,21 +2684,28 @@ impl StandaloneRuntime {
         let ckpt_len = ckpt.ids.len();
         let mut keep_c = Vec::with_capacity(lane.checkpoints.len() + 1);
         let mut keep_p = Vec::with_capacity(lane.checkpoints.len() + 1);
-        for (i, c) in lane.checkpoints.drain(..).enumerate() {
+        let mut keep_g = Vec::with_capacity(lane.checkpoints.len() + 1);
+        let mut old_g = std::mem::take(&mut lane.checkpoint_gdn_dev);
+        old_g.resize_with(lane.checkpoints.len(), || None);
+        for ((i, c), gd) in lane.checkpoints.drain(..).enumerate().zip(old_g) {
             let p = lane.checkpoint_preds.get(i).copied().flatten();
             if c.ids.len() != ckpt_len {
                 keep_c.push(c);
                 keep_p.push(p);
+                keep_g.push(gd);
             }
         }
         keep_c.push(ckpt);
         keep_p.push(pred);
+        keep_g.push(gdn_dev);
         while keep_c.len() > cap {
             keep_c.remove(0);
             keep_p.remove(0);
+            keep_g.remove(0);
         }
         lane.checkpoints = keep_c;
         lane.checkpoint_preds = keep_p;
+        lane.checkpoint_gdn_dev = keep_g;
         if std::env::var("TALUS_CKPT_TRACE").ok().as_deref() == Some("1") {
             eprintln!(
                 "[ckpt_trace] save slot={slot:?} len={ckpt_len} pred={pred:?} total_ckpts={}",
@@ -2543,15 +2733,105 @@ impl StandaloneRuntime {
                     .exact_checkpoint_index(prompt),
             };
             if let Some((ci, pred)) = exact {
-                self.sync_stream()?;
                 let lay = self.build_p5_layout(slot)?;
                 let dev = Self::p5_device_standalone();
                 let (ckpt_ids, n) = {
-                    let ckpt = match slot {
-                        None => &self.main_lane.checkpoints[ci],
-                        Some(idx) => &self.batch_lanes[idx].checkpoints[ci],
+                    let lane = match slot {
+                        None => &self.main_lane,
+                        Some(idx) => &self.batch_lanes[idx],
                     };
-                    super::conv_state::checkpoint_restore(ckpt, &dev, &lay)?;
+                    let ckpt = &lane.checkpoints[ci];
+                    if let Some(Some(gd)) = lane.checkpoint_gdn_dev.get(ci) {
+                        let rc = unsafe {
+                            hip_sys::hipMemcpyAsync(
+                                lay.gdn_state.cast(),
+                                gd.as_ptr().cast(),
+                                gd.len(),
+                                hip_sys::hipMemcpyDeviceToDevice,
+                                self.stream.raw(),
+                            )
+                        };
+                        if rc != hip_sys::hipSuccess {
+                            super::conv_state::checkpoint_restore(ckpt, &dev, &lay)?;
+                        } else {
+                            let n_qsa = (lay.n_qsa as usize).min(lay.qsa.len());
+                            let tail_b = if n_qsa > 0 {
+                                ckpt.tails.len() / n_qsa
+                            } else {
+                                0
+                            };
+                            let dead_b = if n_qsa > 0 {
+                                ckpt.dead.len() / n_qsa
+                            } else {
+                                0
+                            };
+                            let bp_b = if n_qsa > 0 {
+                                ckpt.block_pos.len() / n_qsa
+                            } else {
+                                0
+                            };
+                            let s_raw = self.stream.raw();
+                            // Queue all tiny metadata H2D copies asynchronously on `self.stream`
+                            // (avoids 41 synchronous `hipStreamSynchronize` calls per slot inside `p5_copy`).
+                            if !ckpt.ple.is_empty() && !lay.ple_hist.is_null() {
+                                unsafe {
+                                    let _ = hip_sys::hipMemcpyAsync(
+                                        lay.ple_hist.cast(),
+                                        ckpt.ple.as_ptr().cast(),
+                                        ckpt.ple.len(),
+                                        hip_sys::hipMemcpyHostToDevice,
+                                        s_raw,
+                                    );
+                                }
+                            }
+                            for (j, st) in lay.qsa[..n_qsa].iter().enumerate() {
+                                unsafe {
+                                    if tail_b > 0 {
+                                        let _ = hip_sys::hipMemcpyAsync(
+                                            st.idx_tail.cast(),
+                                            ckpt.tails[j * tail_b..].as_ptr().cast(),
+                                            tail_b,
+                                            hip_sys::hipMemcpyHostToDevice,
+                                            s_raw,
+                                        );
+                                    }
+                                    if dead_b > 0 {
+                                        let _ = hip_sys::hipMemcpyAsync(
+                                            st.idx_dead.cast(),
+                                            ckpt.dead[j * dead_b..].as_ptr().cast(),
+                                            dead_b,
+                                            hip_sys::hipMemcpyHostToDevice,
+                                            s_raw,
+                                        );
+                                    }
+                                    if bp_b > 0 {
+                                        let _ = hip_sys::hipMemcpyAsync(
+                                            st.idx_block_pos.cast(),
+                                            ckpt.block_pos[j * bp_b..].as_ptr().cast(),
+                                            bp_b,
+                                            hip_sys::hipMemcpyHostToDevice,
+                                            s_raw,
+                                        );
+                                    }
+                                    if !ckpt.ids.is_empty() && dead_b > 0 {
+                                        let row = ckpt.ids.len() / lay.idx_block as usize;
+                                        let dst =
+                                            st.idx_pooled.add(row * lay.idx_key_dim as usize * 4);
+                                        let _ = hip_sys::hipMemcpyAsync(
+                                            dst.cast(),
+                                            ckpt.dead[j * dead_b..].as_ptr().cast(),
+                                            dead_b,
+                                            hip_sys::hipMemcpyHostToDevice,
+                                            s_raw,
+                                        );
+                                    }
+                                }
+                            }
+                            let _ = self.sync_stream();
+                        }
+                    } else {
+                        super::conv_state::checkpoint_restore(ckpt, &dev, &lay)?;
+                    }
                     (ckpt.ids.clone(), ckpt.ids.len())
                 };
                 let ple_prev = [
@@ -2632,7 +2912,6 @@ impl StandaloneRuntime {
             );
         }
         if let Some(ci) = ckpt_idx {
-            self.sync_stream()?;
             let lay = self.build_p5_layout(slot)?;
             let dev = Self::p5_device_standalone();
             let (ckpt_ids, n) = {
@@ -5226,10 +5505,24 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         .enumerate()
                         .map(|(i, &idx)| (idx, win_bufs[i].as_slice(), win_pos[i]))
                         .collect();
+                    let bprof = std::env::var("TALUS_BATCH_PROF").ok().as_deref() == Some("1");
+                    let tb0 = std::time::Instant::now();
                     match self.rt.forward_batch_slots_verify(&windows, max_t, true) {
                         Ok((preds, r_base)) => {
+                            let tv_ms = if bprof {
+                                tb0.elapsed().as_secs_f64() * 1000.0
+                            } else {
+                                0.0
+                            };
+                            let tc0 = if bprof {
+                                std::time::Instant::now()
+                            } else {
+                                tb0
+                            };
                             let n_embd = self.rt.plan.model_cfg.n_embd.max(1) as usize;
                             let mut still: Vec<(usize, usize, i32, i32)> = Vec::with_capacity(n_c);
+                            let mut commit_items: Vec<(usize, usize, i32)> =
+                                Vec::with_capacity(n_c);
                             let mut commit_err: Option<String> = None;
                             for (i, &idx) in dec_slots.iter().enumerate() {
                                 let row0 = win_row0[i];
@@ -5259,12 +5552,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                         done_reason = Some("length");
                                     }
                                 }
-                                if let Err(e) =
-                                    self.rt.commit_batch_slot(idx, row0, keep as i32, max_t)
-                                {
-                                    commit_err = Some(e);
-                                    break;
-                                }
+                                commit_items.push((idx, row0, keep as i32));
                                 for j in 0..keep {
                                     self.rt.batch_lanes[idx].live_ids.push(w[j]);
                                 }
@@ -5295,9 +5583,23 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                     still.push((idx, row0, win_pos[i], keep as i32));
                                 }
                             }
+                            if let Err(e) = self.rt.commit_batch_slots(&commit_items, max_t) {
+                                commit_err = Some(e);
+                            }
                             if let Some(e) = commit_err {
                                 return Err(std::io::Error::other(e));
                             }
+                            let tc_ms = if bprof {
+                                let _ = self.rt.sync_stream();
+                                tc0.elapsed().as_secs_f64() * 1000.0
+                            } else {
+                                0.0
+                            };
+                            let td0 = if bprof {
+                                std::time::Instant::now()
+                            } else {
+                                tb0
+                            };
                             if !still.is_empty() && !r_base.is_null() {
                                 let ns = still.len();
                                 let next_cap = ((max_t as usize) / ns).clamp(2, 8);
@@ -5378,7 +5680,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                     let mtp_cap = std::env::var("TALUS_MTP_MAX_STEPS")
                                         .ok()
                                         .and_then(|v| v.parse::<usize>().ok())
-                                        .unwrap_or_else(|| if ns <= 3 { 2 } else { 1 })
+                                        .unwrap_or(if ns <= 3 { 2 } else { 1 })
                                         .clamp(1, 7);
                                     let n_steps = (next_want as usize).min(min_room).min(mtp_cap);
                                     if n_steps > 0 {
@@ -5415,6 +5717,12 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                         }
                                     }
                                 }
+                            }
+                            if bprof {
+                                let td_ms = td0.elapsed().as_secs_f64() * 1000.0;
+                                eprintln!(
+                                    "[batch_prof] c={n_c} total_t={total_rows} verify={tv_ms:.2}ms commit={tc_ms:.2}ms draft={td_ms:.2}ms"
+                                );
                             }
                             return Ok(());
                         }
@@ -5470,6 +5778,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             return Ok(());
         };
         let spec_k = self.rt.plan.opts.spec.clamp(0, (max_t - 1).max(0)) as usize;
+        let active_batch_slots = self.batch.slots.iter().filter(|s| s.active).count();
         let bslot = match slot_id {
             None => &mut self.batch.main_slot,
             Some(idx) => &mut self.batch.slots[idx],
@@ -5626,10 +5935,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             };
             match step_res {
                 Ok(pred) => {
-                    if !used_owned_pf
-                        && super::dflash::is_active()
-                        && (slot_id.is_none() || super::dflash::use_for_batch_n(2))
-                    {
+                    if !used_owned_pf && super::dflash::is_active() {
                         let cs = self.rt.stream.raw().cast();
                         let df_key = match slot_id {
                             None => std::ptr::dangling_mut::<std::ffi::c_void>(),
@@ -5759,10 +6065,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         if finished_now {
                             bslot.clear();
                             self.rt.touch_lane(slot_id);
-                        } else if super::dflash::is_active()
-                            && (slot_id.is_none() || super::dflash::use_for_batch_n(1))
-                            && spec_k > 0
-                        {
+                        } else if super::dflash::is_active() && spec_k > 0 {
                             let df_key = match slot_id {
                                 None => std::ptr::dangling_mut::<std::ffi::c_void>(),
                                 Some(idx) => (idx + 2) as *mut std::ffi::c_void,
@@ -5825,7 +6128,10 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             None => std::ptr::dangling_mut::<std::ffi::c_void>(),
             Some(idx) => (idx + 2) as *mut std::ffi::c_void,
         };
-        if super::dflash::is_active() && (slot_id.is_none() || super::dflash::use_for_batch_n(1)) {
+        let is_solo_slot = slot_id.is_none() || active_batch_slots <= 1;
+        let use_df_here =
+            super::dflash::is_active() && (is_solo_slot || super::dflash::use_for_batch_n(1));
+        if use_df_here {
             let tau = if bslot.samp.is_greedy() {
                 0.0
             } else {
@@ -5860,7 +6166,15 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             };
             if let Some(m) = cm {
                 let take = copy_vec.len().min(copy_k);
-                if take >= 4 {
+                let min_take = if !bslot.pending_drafts.is_empty() {
+                    std::env::var("TALUS_COPY_MIN_DF_OVERRIDE")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(12)
+                } else {
+                    4
+                };
+                if take >= min_take {
                     draft_buf[..take].copy_from_slice(&copy_vec[..take]);
                     bslot.pending_drafts.clear();
                     active_copy = Some(m);
@@ -6006,10 +6320,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         Self::emit_done(bslot, reason, out)?;
                         bslot.clear();
                         self.rt.touch_lane(slot_id);
-                    } else if super::dflash::is_active()
-                        && (slot_id.is_none() || super::dflash::use_for_batch_n(1))
-                        && !(active_copy.is_some() && accepted == n_draft)
-                    {
+                    } else if use_df_here && !(active_copy.is_some() && accepted == n_draft) {
                         let df_max = (super::dflash::solo_max_drafts() as usize)
                             .max(spec_k)
                             .min((max_t - 1).max(1) as usize)
@@ -6099,10 +6410,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     Self::emit_done(bslot, reason, out)?;
                     bslot.clear();
                     self.rt.touch_lane(slot_id);
-                } else if super::dflash::is_active()
-                    && (slot_id.is_none() || super::dflash::use_for_batch_n(1))
-                    && spec_k > 0
-                {
+                } else if use_df_here && spec_k > 0 {
                     let df_max = (super::dflash::solo_max_drafts() as usize)
                         .max(spec_k)
                         .min((max_t - 1).max(1) as usize)

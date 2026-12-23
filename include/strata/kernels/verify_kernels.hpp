@@ -82,6 +82,13 @@ void gdn_step_norm_batch_slots(const GdnStepBatchSlots& slots, int n_groups, con
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+/// Batched multi-slot GDN commit: commits 1..8 slots across all GDN layers in 2 kernel launches instead of 2*n_slots.
+bool gdn_commit_layers_batch_slots(float* const* state_ptrs, int64_t state_stride, int64_t conv_off,
+                                   const float* const* qkv_ptrs, int64_t qkv_stride,
+                                   const float* const* h_ptrs, int64_t h_stride,
+                                   const float* const* gate_ptrs, const float* const* beta_ptrs, int64_t gb_stride,
+                                   const int32_t* n_keeps, int n_slots, int conv_channels, int h_k, int h_v,
+                                   int n_layers, void* stream);
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be

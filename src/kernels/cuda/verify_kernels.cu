@@ -463,6 +463,14 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_batch_slots_kernel(GdnSt
             y[(size_t) t * value_dim + head * S + col] = yv;
             if constexpr (Q) gdn_q8_1_store(xq, (size_t) t * value_dim + head * S + col, yv);
         }
+        // In multi-slot verify (COMMIT == false), every slot is guaranteed to accept >= 1 token.
+        // Persist token 0's updated state in-register so commit_batch_slots skips all n_keep == 1 slots!
+        if constexpr (!COMMIT) {
+            if (t == 0) {
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+            }
+        }
     }
     if constexpr (COMMIT) {
 #pragma unroll
@@ -1208,6 +1216,74 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
         n_keep);
     check("gdn_commit_layers");
+    return true;
+}
+
+struct GdnCommitBatchSlots {
+    float* state[8];
+    const float* qkv[8];
+    const float* h[8];
+    const float* gate[8];
+    const float* beta[8];
+    int32_t n_keep[8];
+};
+
+__global__ void gdn_conv_commit_batch_slots_kernel(GdnCommitBatchSlots slots, long long hist_stride, long long conv_off,
+                                                   long long qkv_stride, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int s = blockIdx.z;
+    const int n = slots.n_keep[s];
+    if (n <= 0) return;
+    const long long l = blockIdx.y;
+    float* hist = slots.state[s] + conv_off + l * hist_stride;
+    const float* qkv = slots.qkv[s] + l * qkv_stride;
+    float seq[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = n + j;
+        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+    }
+    hist[c * 3] = seq[0];
+    hist[c * 3 + 1] = seq[1];
+    hist[c * 3 + 2] = seq[2];
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_step_commit_batch_slots_kernel(GdnCommitBatchSlots slots,
+                                                                              long long state_stride, long long h_stride,
+                                                                              int C, long long gb_stride, int h_k, int h_v,
+                                                                              int n_layers) {
+    const int s = blockIdx.z / n_layers;
+    // Token 0 was already committed in-register during gdn_step_norm_batch_slots_kernel (COMMIT == false).
+    const int n = slots.n_keep[s] - 1;
+    if (n <= 0) return;
+    const long long l = blockIdx.z % n_layers;
+    gdn_step_commit_body(slots.state[s] + l * state_stride, slots.h[s] + l * h_stride + C, C,
+                         slots.gate[s] + l * gb_stride + h_v, slots.beta[s] + l * gb_stride + h_v, h_k, h_v, n);
+}
+
+bool gdn_commit_layers_batch_slots(float* const* state_ptrs, int64_t state_stride, int64_t conv_off,
+                                   const float* const* qkv_ptrs, int64_t qkv_stride,
+                                   const float* const* h_ptrs, int64_t h_stride,
+                                   const float* const* gate_ptrs, const float* const* beta_ptrs, int64_t gb_stride,
+                                   const int32_t* n_keeps, int n_slots, int conv_channels, int h_k, int h_v,
+                                   int n_layers, void* stream) {
+    if (n_slots < 1 || n_slots > 8 || n_layers <= 0 || h_v <= 0 || h_k <= 0 || h_v % h_k != 0) return false;
+    GdnCommitBatchSlots slots{};
+    for (int i = 0; i < n_slots; ++i) {
+        slots.state[i] = state_ptrs[i];
+        slots.qkv[i] = qkv_ptrs[i];
+        slots.h[i] = h_ptrs[i];
+        slots.gate[i] = gate_ptrs[i];
+        slots.beta[i] = beta_ptrs[i];
+        slots.n_keep[i] = n_keeps[i];
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_conv_commit_batch_slots_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers, (unsigned) n_slots), 256, 0, st>>>(
+        slots, (long long) state_stride, (long long) conv_off, (long long) qkv_stride, conv_channels);
+    gdn_step_commit_batch_slots_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) (n_slots * n_layers)), dim3(32, RG), 0, st>>>(
+        slots, (long long) state_stride, (long long) h_stride, conv_channels, (long long) gb_stride, h_k, h_v, n_layers);
+    check("gdn_commit_layers_batch_slots");
     return true;
 }
 
