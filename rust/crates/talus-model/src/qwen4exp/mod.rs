@@ -15,6 +15,7 @@ pub mod ffi;
 pub mod finish;
 pub mod kld_flags;
 pub mod kv_pool_hook;
+pub mod mtp_standalone;
 pub mod picture;
 pub mod prefill;
 pub mod prefill_owned;

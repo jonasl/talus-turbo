@@ -776,11 +776,13 @@ impl OwnedPrefill {
         let ss_gdn_state = ss.gdn_state;
         let ss_ple_hist = ss.ple_hist;
         let ss_qsa = ss.qsa_states.clone();
-        let dflash_active = slot.is_none() && super::dflash::is_active();
+        let dflash_active =
+            super::dflash::is_active() && (slot.is_none() || super::dflash::use_for_batch_n(2));
 
-        let ldx_hc = hc * n + 64;
-        let ldx_zv = zv + 64;
-        let ldx_n = n + 64;
+        let pf_pad = std::env::var("STRATA_PF_PAD").ok().as_deref() == Some("1");
+        let ldx_hc = if pf_pad { hc * n + 64 } else { hc * n };
+        let ldx_zv = if pf_pad { zv + 64 } else { 0 };
+        let ldx_n = if pf_pad { n + 64 } else { 0 };
         let mut blob_ptrs: Vec<*const u8> = vec![ptr::null(); max_batch as usize];
         let prof = std::env::var("TALUS_PF_PROF").ok().as_deref() == Some("1");
         let sync_t = || -> std::time::Instant {
@@ -1566,6 +1568,10 @@ impl OwnedPrefill {
                 }
 
                 // --- MoE Router + Shared Expert + Fused Routed Experts ---
+                if prof {
+                    t_hc += sync_t().duration_since(tmhc0).as_secs_f64() * 1000.0;
+                }
+                let tmfe0 = sync_t();
                 (f.gemm_bf16)(
                     self.gemm,
                     self.mixed16.as_ptr(),
@@ -1647,10 +1653,6 @@ impl OwnedPrefill {
                 );
 
                 // Fused routed experts (all resident in `cache.base`)
-                if prof {
-                    t_hc += sync_t().duration_since(tmhc0).as_secs_f64() * 1000.0;
-                }
-                let tmfe0 = sync_t();
                 let row = &nat_lay.rows[l];
                 let row_bytes = |ty: i32, cols: i64| -> u64 {
                     if let Some((eb, bb)) = super::weights::native::block_geometry(ty as u32) {
@@ -1792,14 +1794,12 @@ impl OwnedPrefill {
         // 6. DFlash2 prefill KV inject for this chunk.
         let tdf0 = sync_t();
         if dflash_active {
+            let df_key = match slot {
+                None => ptr::dangling_mut::<c_void>(),
+                Some(idx) => (idx + 2) as *mut c_void,
+            };
             if let Err(e) = unsafe {
-                super::dflash::prefill_from_pf(
-                    ptr::dangling_mut::<c_void>(),
-                    t64,
-                    i64::from(pos0),
-                    prompt_len,
-                    cs,
-                )
+                super::dflash::prefill_from_pf(df_key, t64, i64::from(pos0), prompt_len, cs)
             } {
                 eprintln!("talus-qwen4exp: dflash::prefill_from_pf warn: {e}");
             }
