@@ -726,6 +726,19 @@ pub struct StandaloneQsa {
         i64,
         *mut c_void,
     ) -> c_int,
+    pub attn_shared_raw: Option<
+        unsafe extern "C" fn(
+            *const TkP3QsaRaw,
+            *const f32,
+            *const i32,
+            *const i32,
+            i64,
+            *mut f32,
+            *mut f32,
+            i64,
+            *mut c_void,
+        ) -> c_int,
+    >,
 }
 
 unsafe impl Send for StandaloneQsa {}
@@ -787,6 +800,33 @@ pub struct StandalonePle {
             *mut f32,
             *mut f32,
             i32,
+            *mut c_void,
+        ) -> c_int,
+    >,
+    pub ple_postops_batch_snap_raw: Option<
+        unsafe extern "C" fn(
+            *const super::weights::ple::TkQwen4ExpP1PleWeights,
+            *mut f32,
+            *mut f32,
+            *const f32,
+            *mut f32,
+            *mut f32,
+            *mut f32,
+            *mut f32,
+            i32,
+            *mut f32,
+            *mut c_void,
+        ) -> c_int,
+    >,
+    pub ple_block_projected_raw: Option<
+        unsafe extern "C" fn(
+            *const super::weights::ple::TkQwen4ExpP1PleWeights,
+            *const f32,
+            *const f32,
+            *mut f32,
+            *mut f32,
+            *mut f32,
+            *mut c_void,
             *mut c_void,
         ) -> c_int,
     >,
@@ -1683,13 +1723,67 @@ impl<'a> WindowRecorder<'a> {
                     );
                 }
             }
+            if let Some(sp) = self.standalone_ple.as_ref() {
+                if let Some(post_snap) = sp.ple_postops_batch_snap_raw {
+                    ck!(
+                        self,
+                        (post_snap)(
+                            &sp.weights,
+                            pf(v.xn, tb * hc * nn),
+                            self.rt_row(tb),
+                            pf(v.z, tb * nn),
+                            v.ple_hist,
+                            qn,
+                            gated,
+                            pgate,
+                            n,
+                            pf(v.hist_snap, tb * hs),
+                            cs
+                        )
+                    );
+                } else {
+                    return Err("decode: standalone_ple missing ple_postops_batch_snap_raw".into());
+                }
+            } else {
+                ck!(
+                    self,
+                    (f.ple_postops_batch_snap)(
+                        v.ss,
+                        pf(v.xn, tb * hc * nn),
+                        self.rt_row(tb),
+                        pf(v.z, tb * nn),
+                        qn,
+                        gated,
+                        pgate,
+                        n,
+                        pf(v.hist_snap, tb * hs),
+                        cs
+                    )
+                );
+            }
+        } else if batched
+            && v.batch_rec == 0
+            && multi_write
+            && self
+                .standalone_ple
+                .as_ref()
+                .and_then(|sp| sp.ple_postops_batch_snap_raw)
+                .is_some()
+        {
+            let sp = self.standalone_ple.as_ref().unwrap();
+            let post_snap = sp.ple_postops_batch_snap_raw.unwrap();
+            let kn = v.k * nn;
+            let qn = pf(v.parts, tb * kn);
+            let gated = pf(v.hit_out, tb * kn);
+            let pgate = pf(v.lo, tb * v.hc_lr);
             ck!(
                 self,
-                (f.ple_postops_batch_snap)(
-                    v.ss,
-                    pf(v.xn, tb * hc * nn),
+                (post_snap)(
+                    &sp.weights,
+                    pf(v.ple_key, tb * hcd),
                     self.rt_row(tb),
-                    pf(v.z, tb * nn),
+                    pf(v.ple_val, tb * nn),
+                    v.ple_hist,
                     qn,
                     gated,
                     pgate,
@@ -1723,31 +1817,93 @@ impl<'a> WindowRecorder<'a> {
                     v.ple_hist
                 };
                 if ple_batch_kv {
-                    ck!(
-                        self,
-                        (f.ple_block_projected)(
-                            v.ss,
-                            pf(v.xn, t * hc * nn),
-                            pf(v.z, t * nn),
-                            self.rt_row(t),
-                            hist,
-                            normalized,
-                            cs
-                        )
-                    );
+                    if let Some(sp) = self.standalone_ple.as_ref() {
+                        if let Some(proj) = sp.ple_block_projected_raw {
+                            ck!(
+                                self,
+                                (proj)(
+                                    &sp.weights,
+                                    pf(v.xn, t * hc * nn),
+                                    pf(v.z, t * nn),
+                                    self.rt_row(t),
+                                    hist,
+                                    normalized,
+                                    sp.scratch,
+                                    cs
+                                )
+                            );
+                        } else {
+                            ck!(
+                                self,
+                                (sp.ple_block_raw)(
+                                    &sp.weights,
+                                    pf(v.ple, t * nn),
+                                    self.rt_row(t),
+                                    hist,
+                                    normalized,
+                                    sp.scratch,
+                                    cs
+                                )
+                            );
+                        }
+                    } else {
+                        ck!(
+                            self,
+                            (f.ple_block_projected)(
+                                v.ss,
+                                pf(v.xn, t * hc * nn),
+                                pf(v.z, t * nn),
+                                self.rt_row(t),
+                                hist,
+                                normalized,
+                                cs
+                            )
+                        );
+                    }
                 } else if let Some(sp) = self.standalone_ple.as_ref() {
-                    ck!(
-                        self,
-                        (sp.ple_block_raw)(
-                            &sp.weights,
-                            pf(v.ple, t * nn),
-                            self.rt_row(t),
-                            hist,
-                            normalized,
-                            sp.scratch,
-                            cs
-                        )
-                    );
+                    if batched {
+                        if let Some(proj) = sp.ple_block_projected_raw {
+                            ck!(
+                                self,
+                                (proj)(
+                                    &sp.weights,
+                                    pf(v.ple_key, t * hcd),
+                                    pf(v.ple_val, t * nn),
+                                    self.rt_row(t),
+                                    hist,
+                                    normalized,
+                                    sp.scratch,
+                                    cs
+                                )
+                            );
+                        } else {
+                            ck!(
+                                self,
+                                (sp.ple_block_raw)(
+                                    &sp.weights,
+                                    pf(v.ple, t * nn),
+                                    self.rt_row(t),
+                                    hist,
+                                    normalized,
+                                    sp.scratch,
+                                    cs
+                                )
+                            );
+                        }
+                    } else {
+                        ck!(
+                            self,
+                            (sp.ple_block_raw)(
+                                &sp.weights,
+                                pf(v.ple, t * nn),
+                                self.rt_row(t),
+                                hist,
+                                normalized,
+                                sp.scratch,
+                                cs
+                            )
+                        );
+                    }
                 } else {
                     ck!(
                         self,
@@ -2329,19 +2485,36 @@ impl<'a> WindowRecorder<'a> {
                         );
                     }
                 }
-                for t in tb..te {
-                    let s0 = self.slot_idx(t);
+                let mut t = tb;
+                while t < te {
+                    let first = t;
+                    let s0 = self.slot_idx(first);
+                    while t < te && self.slot_idx(t) == s0 {
+                        t += 1;
+                    }
+                    let gn = (t - first) as c_int;
                     let sq = &sb.qsa[s0];
                     let qr = &sq.layers[qi as usize] as *const TkP3QsaRaw;
+                    if !v.tail_snap_b.is_null() && ts > 0 {
+                        ck!(
+                            self,
+                            (f.copy_from_mapped)(
+                                pf(v.tail_snap_b, (s0 as i64 * v.n_qsa_layers + qi) * ts),
+                                sq.layers[qi as usize].idx_tail,
+                                ts,
+                                cs
+                            )
+                        );
+                    }
                     ck!(
                         self,
                         (sq.indexer_append_raw)(
                             qr,
-                            pf(idx_raw, t * id),
+                            pf(idx_raw, first * id),
                             id,
-                            pf(v.step, t * sc + sp),
+                            pf(v.step, first * sc + sp),
                             sc as c_int,
-                            1,
+                            gn,
                             w.ik_norm,
                             v.eps,
                             cs
@@ -2652,19 +2825,53 @@ impl<'a> WindowRecorder<'a> {
                             cs
                         )
                     );
-                    ck!(
-                        self,
-                        (sq.block_topk_raw)(
-                            qr,
-                            pf(v.scores, first * mb),
-                            steps_f,
-                            gn,
-                            mb,
-                            cap,
-                            pf(v.sel, first * cap),
-                            cs
-                        )
-                    );
+                }
+                // `qsa_block_topk` depends only on `scores` & `steps` (slot-independent): run all rows in 1 launch.
+                let sq0 = &sb.qsa[self.slot_idx(tb)];
+                let qr0 = &sq0.layers[qi as usize] as *const TkP3QsaRaw;
+                ck!(
+                    self,
+                    (sq0.block_topk_raw)(
+                        qr0,
+                        pf(v.scores, tb * mb),
+                        pf(v.step, tb * sc),
+                        n as i64,
+                        mb,
+                        cap,
+                        pf(v.sel, tb * cap),
+                        cs
+                    )
+                );
+                let mut t = tb;
+                while t < te {
+                    let first = t;
+                    let s0 = self.slot_idx(first);
+                    while t < te && self.slot_idx(t) == s0 {
+                        t += 1;
+                    }
+                    let gn = t - first;
+                    let sq = &sb.qsa[s0];
+                    let qr = &sq.layers[qi as usize] as *const TkP3QsaRaw;
+                    let steps_f = pf(v.step, first * sc);
+                    if e.qsa_shared && gn >= 4 {
+                        if let Some(shared_fn) = sq.attn_shared_raw {
+                            ck!(
+                                self,
+                                (shared_fn)(
+                                    qr,
+                                    pf(v.qcur, first * nh * hd),
+                                    pf(v.sel, first * cap),
+                                    steps_f,
+                                    cap,
+                                    v.attn_scratch,
+                                    pf(v.attn, first * nh * hd),
+                                    gn,
+                                    cs
+                                )
+                            );
+                            continue;
+                        }
+                    }
                     ck!(
                         self,
                         (sq.attn_raw)(
@@ -2808,20 +3015,54 @@ impl<'a> WindowRecorder<'a> {
                     cs
                 )
             );
-            ck!(
-                self,
-                (sq.attn_raw)(
-                    qr,
-                    pf(v.qcur, tb * nh * hd),
-                    pf(v.sel, tb * cap),
-                    steps,
-                    cap,
-                    pf(v.attn_scratch, tb * v.attn_scratch_floats),
-                    pf(v.attn, tb * nh * hd),
-                    n as i64,
-                    cs
-                )
-            );
+            if e.qsa_shared && n >= 2 {
+                if let Some(shared_fn) = sq.attn_shared_raw {
+                    ck!(
+                        self,
+                        (shared_fn)(
+                            qr,
+                            pf(v.qcur, tb * nh * hd),
+                            pf(v.sel, tb * cap),
+                            steps,
+                            cap,
+                            v.attn_scratch,
+                            pf(v.attn, tb * nh * hd),
+                            n as i64,
+                            cs
+                        )
+                    );
+                } else {
+                    ck!(
+                        self,
+                        (sq.attn_raw)(
+                            qr,
+                            pf(v.qcur, tb * nh * hd),
+                            pf(v.sel, tb * cap),
+                            steps,
+                            cap,
+                            pf(v.attn_scratch, tb * v.attn_scratch_floats),
+                            pf(v.attn, tb * nh * hd),
+                            n as i64,
+                            cs
+                        )
+                    );
+                }
+            } else {
+                ck!(
+                    self,
+                    (sq.attn_raw)(
+                        qr,
+                        pf(v.qcur, tb * nh * hd),
+                        pf(v.sel, tb * cap),
+                        steps,
+                        cap,
+                        pf(v.attn_scratch, tb * v.attn_scratch_floats),
+                        pf(v.attn, tb * nh * hd),
+                        n as i64,
+                        cs
+                    )
+                );
+            }
         } else {
             let steps = pf(v.step, tb * sc);
             ck!(

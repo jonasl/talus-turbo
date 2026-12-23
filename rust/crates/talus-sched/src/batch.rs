@@ -395,6 +395,16 @@ pub trait BatchedEngineBackend {
     fn note_cancel(&mut self, _slot: usize, _out: &mut dyn Write) -> std::io::Result<()> {
         Ok(())
     }
+    /// The loop consumed a solo `STOP` signal from the [`InputQueue`]; pass it to the backend.
+    fn note_stop(&mut self, _out: &mut dyn Write) -> std::io::Result<()> {
+        Ok(())
+    }
+    /// Optional brief coalescing window when a newly admitted batch slot has emitted its initial
+    /// token and is waiting for sibling `BGEN`/`BPREFILL` arrivals before starting its first GPU
+    /// decode step (`Duration::ZERO` by default).
+    fn batch_coalesce_wait(&self) -> Duration {
+        Duration::ZERO
+    }
     /// Emits this engine's `MEM` line; the default carries just the token count.
     fn emit_mem(&self, out: &mut dyn Write) -> std::io::Result<()> {
         write_mem_line(out, &[("tokens", self.total_tokens() as u64)])
@@ -476,6 +486,10 @@ pub fn serve_batched_stdio<B: BatchedEngineBackend>(
             backend.evict_idle(now, out)?;
         }
 
+        if input.is_stopped() {
+            input.clear_stop();
+            backend.note_stop(out)?;
+        }
         for slot in 0..backend.n_slots() {
             if input.take_slot_cancel(slot) {
                 backend.note_cancel(slot, out)?;
@@ -483,7 +497,20 @@ pub fn serve_batched_stdio<B: BatchedEngineBackend>(
         }
 
         let line = if backend.has_active_work() {
-            input.try_next_line()
+            if let Some(l) = input.try_next_line() {
+                Some(l)
+            } else {
+                let wait = backend.batch_coalesce_wait();
+                if !wait.is_zero() {
+                    match input.next_line_timed(wait) {
+                        WaitLine::Line(l) => Some(l),
+                        WaitLine::Timeout => None,
+                        WaitLine::Eof => return Ok(()),
+                    }
+                } else {
+                    None
+                }
+            }
         } else if backend.idle_evict_enabled() {
             match input.next_line_timed(Duration::from_secs(1)) {
                 WaitLine::Line(l) => Some(l),
@@ -494,9 +521,16 @@ pub fn serve_batched_stdio<B: BatchedEngineBackend>(
             input.next_line()
         };
         if let Some((text, frame)) = line {
-            if !backend.handle_command(parse_slot_command(&text), frame, out)? {
+            let cmd = parse_slot_command(&text);
+            if matches!(cmd, SlotCommand::Gen { .. }) {
+                // Clear any stale trailing `STOP` from a previously finished solo request
+                // that arrived while the engine was idle before this new `GEN`.
+                input.clear_stop();
+            }
+            if !backend.handle_command(cmd, frame, out)? {
                 return Ok(());
             }
+            continue;
         }
         if backend.has_active_work() {
             backend.step_quantum(out)?;

@@ -35,7 +35,7 @@ impl Default for StandaloneSpecSizes {
     fn default() -> Self {
         Self {
             max_t: 32,
-            plan_i32: 1024,
+            plan_i32: 4096,
             hit_grouped_scratch: 16 << 20,
             native_expert_scratch: 16 << 20,
             argmax_scratch: 256 << 10,
@@ -102,7 +102,14 @@ impl MappedWindowIo {
 
     /// Stage a single token, its 4-element `QsaStep` descriptor (`kStepPos`, `kStepNKv`,
     /// `kStepNBid`, `kStepWidth`), and its RoPE positions into row 0 of the mapped input buffers.
-    pub fn stage_single_token(&mut self, token: i32, pos: i32, idx_top_k: i64, idx_block: i64) {
+    pub fn stage_single_token(
+        &mut self,
+        token: i32,
+        pos: i32,
+        mrope_offset: i32,
+        idx_top_k: i64,
+        idx_block: i64,
+    ) {
         self.m_tok.as_mut_slice()[0] = token;
         let n_kv = i64::from(pos) + 1;
         let n_bid = n_kv / idx_block.max(1);
@@ -112,47 +119,72 @@ impl MappedWindowIo {
         step[1] = n_kv as i32;
         step[2] = n_bid as i32;
         step[3] = width as i32;
+        let rpos = (pos + mrope_offset).max(0);
         for p in self.m_pos.as_mut_slice().iter_mut() {
-            *p = pos;
+            *p = rpos;
         }
         self.m_out.as_mut_slice()[0] = -1;
         self.m_nf.as_mut_slice()[0] = 0;
         self.m_plan_err.as_mut_slice()[0] = 0;
     }
 
+    /// Write `pos` into the 3 planar RoPE position tables (`Q[0..mt*nh]`, `K[mt*nh..mt*(nh+nkv)]`,
+    /// `IdxQ[mt*(nh+nkv)..mt*(nh+nkv+iq)]`) matching `decode.rs:2266-2268`.
+    #[inline]
+    pub fn set_row_pos(
+        &mut self,
+        row: usize,
+        pos: i32,
+        max_t: usize,
+        nh: usize,
+        nkv: usize,
+        iq: usize,
+    ) {
+        let mp = self.m_pos.as_mut_slice();
+        let q0 = row * nh;
+        let k0 = max_t * nh + row * nkv;
+        let i0 = max_t * (nh + nkv) + row * iq;
+        if q0 + nh <= mp.len() {
+            mp[q0..q0 + nh].fill(pos);
+        }
+        if k0 + nkv <= mp.len() {
+            mp[k0..k0 + nkv].fill(pos);
+        }
+        if i0 + iq <= mp.len() {
+            mp[i0..i0 + iq].fill(pos);
+        }
+    }
+
     /// Stage `tokens.len()` tokens at consecutive positions `pos0..pos0 + t` into mapped I/O buffers
     /// for a multi-token verify/decode window (`t = 1..=max_t`).
+    #[allow(clippy::too_many_arguments)]
     pub fn stage_window_tokens(
         &mut self,
         tokens: &[i32],
         pos0: i32,
-        pos_stride: usize,
+        mrope_offset: i32,
+        max_t: usize,
+        nh: usize,
+        nkv: usize,
+        iq: usize,
         idx_top_k: i64,
         idx_block: i64,
     ) {
-        let t = tokens.len();
-        let tok_s = self.m_tok.as_mut_slice();
-        let step_s = self.m_step.as_mut_slice();
-        let pos_s = self.m_pos.as_mut_slice();
-        let out_s = self.m_out.as_mut_slice();
         for (i, &tok) in tokens.iter().enumerate() {
             let pos = pos0 + i as i32;
-            tok_s[i] = tok;
+            self.m_tok.as_mut_slice()[i] = tok;
             let n_kv = i64::from(pos) + 1;
             let n_bid = n_kv / idx_block.max(1);
             let width = super::session::qsa_selection_width(n_kv, idx_top_k, idx_block);
             let base = i * super::session::K_STEP_COUNT;
+            let step_s = self.m_step.as_mut_slice();
             step_s[base] = pos;
             step_s[base + 1] = n_kv as i32;
             step_s[base + 2] = n_bid as i32;
             step_s[base + 3] = width as i32;
-            let pbase = i * pos_stride;
-            if pbase + pos_stride <= pos_s.len() {
-                pos_s[pbase..pbase + pos_stride].fill(pos);
-            }
-            out_s[i] = -1;
+            self.set_row_pos(i, (pos + mrope_offset).max(0), max_t, nh, nkv, iq);
+            self.m_out.as_mut_slice()[i] = -1;
         }
-        let _ = t;
         self.m_nf.as_mut_slice()[0] = 0;
         self.m_plan_err.as_mut_slice()[0] = 0;
     }
@@ -192,6 +224,8 @@ pub struct StandaloneLaneState {
     pub checkpoint_preds: Vec<Option<i32>>,
     /// Device-resident copies of `checkpoints[i].gdn` for ~0.3 ms D2D restore on `exact_pred`/prefix hits.
     pub checkpoint_gdn_dev: Vec<Option<std::sync::Arc<talus_hip::DeviceBuf<u8>>>>,
+    /// Vision 3D M-RoPE offset for text tokens decoded after image patches (`0` for text-only prompts).
+    pub mrope_offset: i32,
 }
 
 impl Default for StandaloneLaneState {
@@ -205,6 +239,7 @@ impl Default for StandaloneLaneState {
             checkpoints: Vec::new(),
             checkpoint_preds: Vec::new(),
             checkpoint_gdn_dev: Vec::new(),
+            mrope_offset: 0,
         }
     }
 }
@@ -219,12 +254,17 @@ impl StandaloneLaneState {
         self.checkpoints.clear();
         self.checkpoint_preds.clear();
         self.checkpoint_gdn_dev.clear();
+        self.mrope_offset = 0;
     }
 
-    /// Find an exact-match checkpoint with a cached greedy first token.
+    /// Find an exact-match checkpoint with a cached greedy first token whose KV prefix is still live.
     pub fn exact_checkpoint_index(&self, prompt: &[i64]) -> Option<(usize, i32)> {
         for (i, ckpt) in self.checkpoints.iter().enumerate() {
-            if ckpt.ids.len() != prompt.len() || ckpt.ids.is_empty() {
+            let n = ckpt.ids.len();
+            if n != prompt.len() || n == 0 {
+                continue;
+            }
+            if self.live_ids.len() < n || self.live_ids[..n] != ckpt.ids[..n] {
                 continue;
             }
             if let Some(Some(pred)) = self.checkpoint_preds.get(i).copied() {
@@ -241,12 +281,15 @@ impl StandaloneLaneState {
         None
     }
 
-    /// Find the longest in-RAM checkpoint whose `ids` are a strict prefix of `prompt`.
+    /// Find the longest in-RAM checkpoint whose `ids` are a strict prefix of `prompt` and still live in KV.
     pub fn best_checkpoint_index(&self, prompt: &[i64]) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, ckpt) in self.checkpoints.iter().enumerate() {
             let n = ckpt.ids.len();
             if n == 0 || n >= prompt.len() {
+                continue;
+            }
+            if self.live_ids.len() < n || self.live_ids[..n] != ckpt.ids[..n] {
                 continue;
             }
             if ckpt
@@ -315,6 +358,11 @@ pub struct StandaloneRuntime {
     pub batch_lanes: Vec<StandaloneLaneState>,
     pub batch_graphs:
         std::collections::BTreeMap<(Vec<usize>, bool), talus_hip::graph::CapturedGraph>,
+    pub qsa_ik_norms: Vec<usize>,
+    pub batch_tail_snap: Option<talus_hip::DeviceBuf<f32>>,
+    pub d_spec_dtok: Option<talus_hip::DeviceBuf<i32>>,
+    pub d_spec_qbuf: Option<talus_hip::DeviceBuf<i32>>,
+    pub d_sample_out: Option<talus_hip::DeviceBuf<i32>>,
 }
 
 impl StandaloneRuntime {
@@ -505,6 +553,14 @@ impl StandaloneRuntime {
         } else {
             None
         };
+        let n_qsa_l = objects.main_session.qsa_states.len();
+        let ts_elems =
+            ((plan.model_cfg.idx_block - 1).max(0) * plan.model_cfg.idx_key_dim) as usize;
+        let batch_tail_snap = if n_batch > 0 && n_qsa_l > 0 && ts_elems > 0 {
+            talus_hip::DeviceBuf::<f32>::alloc(device, n_batch * n_qsa_l * ts_elems).ok()
+        } else {
+            None
+        };
         Ok(Self {
             device,
             stream,
@@ -534,7 +590,38 @@ impl StandaloneRuntime {
             main_lane: StandaloneLaneState::default(),
             batch_lanes: vec![StandaloneLaneState::default(); n_batch],
             batch_graphs: std::collections::BTreeMap::new(),
+            qsa_ik_norms: Vec::new(),
+            batch_tail_snap,
+            d_spec_dtok: None,
+            d_spec_qbuf: None,
+            d_sample_out: None,
         })
+    }
+
+    /// Return the active vision M-RoPE offset for `slot` (`0` for text-only prompts).
+    #[inline]
+    pub fn lane_mrope_offset(&self, slot: Option<usize>) -> i32 {
+        match slot {
+            None => self.main_lane.mrope_offset,
+            Some(idx) => self
+                .batch_lanes
+                .get(idx)
+                .map(|l| l.mrope_offset)
+                .unwrap_or(0),
+        }
+    }
+
+    /// Set the active vision M-RoPE offset for `slot`.
+    #[inline]
+    pub fn set_lane_mrope_offset(&mut self, slot: Option<usize>, off: i32) {
+        match slot {
+            None => self.main_lane.mrope_offset = off,
+            Some(idx) => {
+                if let Some(l) = self.batch_lanes.get_mut(idx) {
+                    l.mrope_offset = off;
+                }
+            }
+        }
     }
 
     /// Boot only if `estimate_boot_bytes(plan, &sizes) <= available_bytes`.
@@ -822,24 +909,34 @@ impl StandaloneRuntime {
             *const i32,
             *mut std::ffi::c_void,
         ) -> i32;
-        extern "C" {
-            fn dlsym(
-                handle: *mut std::ffi::c_void,
-                symbol: *const std::ffi::c_char,
-            ) -> *mut std::ffi::c_void;
-        }
-        let sym = unsafe {
-            dlsym(
-                std::ptr::null_mut(),
-                c"tk_qwen4exp_p3_gdn_commit_layers_raw".as_ptr(),
-            )
-        };
-        if sym.is_null() {
-            return Err("standalone commit: missing tk_qwen4exp_p3_gdn_commit_layers_raw".into());
-        }
+        static GDN_COMMIT_WIN_SYM: std::sync::OnceLock<Result<usize, String>> =
+            std::sync::OnceLock::new();
+        let sym_addr = *GDN_COMMIT_WIN_SYM
+            .get_or_init(|| {
+                extern "C" {
+                    fn dlsym(
+                        handle: *mut std::ffi::c_void,
+                        symbol: *const std::ffi::c_char,
+                    ) -> *mut std::ffi::c_void;
+                }
+                let sym = unsafe {
+                    dlsym(
+                        std::ptr::null_mut(),
+                        c"tk_qwen4exp_p3_gdn_commit_layers_raw".as_ptr(),
+                    )
+                };
+                if sym.is_null() {
+                    Err("standalone commit: missing tk_qwen4exp_p3_gdn_commit_layers_raw".into())
+                } else {
+                    Ok(sym as usize)
+                }
+            })
+            .as_ref()
+            .map_err(|e| e.clone())?;
+        let sym = sym_addr as *mut std::ffi::c_void;
         let f_commit: FnGdnCommitLayers = unsafe { std::mem::transmute_copy(&sym) };
-        let c = &self.plan.model_cfg;
-        let gdn_floats = super::session::gdn_state_floats(c) as i64;
+        let c = self.plan.model_cfg;
+        let gdn_floats = super::session::gdn_state_floats(&c) as i64;
         let state_floats = c.ssm_state_size * c.ssm_v_heads * c.ssm_state_size;
         let ch = c.ssm_conv_channels;
         let hv = c.ssm_v_heads;
@@ -874,6 +971,157 @@ impl StandaloneRuntime {
             };
             if r < 0 {
                 return Err("standalone commit: gdn_commit_layers failed".into());
+            }
+        }
+        // Roll back PLE history and QSA indexer tails whenever any draft was rejected (`n_keep < t`).
+        if n_keep < t {
+            let hs = (super::session::NG_HIST as i64 * c.hc * c.n_embd) as usize;
+            if hs > 0 && !ss.ple_hist.is_null() {
+                let hist_snap = va.slot(60).cast::<f32>();
+                let src = unsafe { hist_snap.add((n_keep as usize - 1) * hs) };
+                let rc_h = unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        ss.ple_hist.cast(),
+                        src.cast(),
+                        hs * 4,
+                        hip_sys::hipMemcpyDeviceToDevice,
+                        cs.cast(),
+                    )
+                };
+                if rc_h != hip_sys::hipSuccess {
+                    return Err(format!(
+                        "standalone commit ple_hist restore failed ({rc_h:?})"
+                    ));
+                }
+            }
+            static IDX_APPEND_SYM: std::sync::OnceLock<Result<usize, String>> =
+                std::sync::OnceLock::new();
+            let ix_addr = *IDX_APPEND_SYM
+                .get_or_init(|| {
+                    extern "C" {
+                        fn dlsym(
+                            handle: *mut std::ffi::c_void,
+                            symbol: *const std::ffi::c_char,
+                        ) -> *mut std::ffi::c_void;
+                    }
+                    let sym = unsafe {
+                        dlsym(
+                            std::ptr::null_mut(),
+                            c"tk_qwen4exp_p3_indexer_append_raw".as_ptr(),
+                        )
+                    };
+                    if sym.is_null() {
+                        Err("standalone commit: missing tk_qwen4exp_p3_indexer_append_raw".into())
+                    } else {
+                        Ok(sym as usize)
+                    }
+                })
+                .as_ref()
+                .map_err(|e| e.clone())?;
+            let ix_p = ix_addr as *mut std::ffi::c_void;
+            type FnIdxAppendRaw = unsafe extern "C" fn(
+                *const TkP3QsaRaw,
+                *const f32,
+                i64,
+                *const i32,
+                i32,
+                i32,
+                *const f32,
+                f32,
+                *mut std::ffi::c_void,
+            ) -> i32;
+            let idx_append_raw: FnIdxAppendRaw = unsafe { std::mem::transmute_copy(&ix_p) };
+            let tail_snap = va.slot(35).cast::<f32>();
+            let idx_raw_l = va.slot(28).cast::<f32>();
+            if self.qsa_ik_norms.is_empty() {
+                let (_, qsa_idx) = self.layer_ordinals();
+                let mut norms = Vec::new();
+                for (l, &qi) in qsa_idx.iter().enumerate() {
+                    if qi < 0 {
+                        continue;
+                    }
+                    let ik_name = format!("blk.{l}.indexer.k_norm.weight");
+                    let ptr = self
+                        .objects
+                        .weights
+                        .table
+                        .find(&ik_name)
+                        .ok_or_else(|| format!("standalone commit: missing {ik_name}"))?
+                        .data as usize;
+                    norms.push(ptr);
+                }
+                self.qsa_ik_norms = norms;
+            }
+            let ss_q = match slot {
+                None => &self.objects.main_session,
+                Some(idx) => &self.objects.batch_sessions[idx],
+            };
+            let ts = ((c.idx_block - 1).max(0) * c.idx_key_dim) as usize;
+            let id = c.idx_key_dim;
+            let eps = c.rms_eps as f32;
+            let m_step = self.window_io.m_step.as_device_ptr();
+            let sc = super::session::K_STEP_COUNT as i32;
+            let page_size = self.plan.session_alloc_options().page_size.max(1) as i32;
+            for (qi_u, st) in ss_q.qsa_states.iter().enumerate() {
+                if qi_u >= self.qsa_ik_norms.len() {
+                    break;
+                }
+                if ts > 0 && !st.idx_tail.is_null() {
+                    let rc_t = unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            st.idx_tail.cast(),
+                            tail_snap.add(qi_u * ts).cast(),
+                            ts * 4,
+                            hip_sys::hipMemcpyDeviceToDevice,
+                            cs.cast(),
+                        )
+                    };
+                    if rc_t != hip_sys::hipSuccess {
+                        return Err(format!(
+                            "standalone commit idx_tail restore QSA#{qi_u} failed ({rc_t:?})"
+                        ));
+                    }
+                }
+                let qr = TkP3QsaRaw {
+                    n_head: c.n_head,
+                    n_head_kv: c.n_head_kv,
+                    head_dim: c.head_dim,
+                    n_rot: c.n_rot,
+                    idx_q_heads: c.idx_q_heads,
+                    idx_key_dim: c.idx_key_dim,
+                    idx_block: c.idx_block,
+                    idx_top_k: c.idx_top_k,
+                    max_cells: st.max_cells,
+                    n_pages: st.n_pages,
+                    page_size,
+                    kv_int8: i32::from(st.kv_int8),
+                    kv_q4: i32::from(st.kv_q4),
+                    kv_hybrid: i32::from(st.kv_hybrid),
+                    kv_rot: i32::from(st.kv_rot),
+                    pad0: 0,
+                    k_pool: st.k_pool,
+                    v_pool: st.v_pool,
+                    k_q: st.k_q,
+                    v_q: st.v_q,
+                    k_scale: st.k_scale,
+                    v_scale: st.v_scale,
+                    k_q4: st.k_q4,
+                    v_q4: st.v_q4,
+                    page_table: st.page_table,
+                    idx_tail: st.idx_tail,
+                    idx_dead: st.idx_dead,
+                    idx_pooled: st.idx_pooled,
+                    idx_block_pos: st.idx_block_pos,
+                };
+                let ik_norm = self.qsa_ik_norms[qi_u] as *const f32;
+                let raw = unsafe { idx_raw_l.add((qi_u as i64 * mt * id) as usize) };
+                let rc_i =
+                    unsafe { idx_append_raw(&qr, raw, id, m_step, sc, n_keep, ik_norm, eps, cs) };
+                if rc_i < 0 {
+                    return Err(format!(
+                        "standalone commit indexer_append QSA#{qi_u} failed"
+                    ));
+                }
             }
         }
         self.sync_stream()
@@ -994,16 +1242,13 @@ impl StandaloneRuntime {
                 &mut ple_host[..t * n_embd],
             )?;
         }
-        let pos_stride = (self.plan.model_cfg.n_head
-            + self.plan.model_cfg.n_head_kv
-            + self.plan.model_cfg.idx_q_heads)
-            .max(1) as usize;
+        let nh = self.plan.model_cfg.n_head.max(1) as usize;
+        let nkv = self.plan.model_cfg.n_head_kv.max(1) as usize;
+        let iq = self.plan.model_cfg.idx_q_heads.max(1) as usize;
+        let max_t_u = max_t.max(1) as usize;
         let sc = super::session::K_STEP_COUNT;
-        let mt = self.window_io.m_tok.as_mut_slice();
-        let ms = self.window_io.m_step.as_mut_slice();
-        let mp = self.window_io.m_pos.as_mut_slice();
         for (i, (&tok, &pos)) in tokens.iter().zip(positions.iter()).enumerate() {
-            mt[i] = tok;
+            self.window_io.m_tok.as_mut_slice()[i] = tok;
             let n_kv = pos + 1;
             let n_bid = n_kv / self.plan.model_cfg.idx_block.max(1) as i32;
             let width = super::session::qsa_selection_width(
@@ -1011,13 +1256,14 @@ impl StandaloneRuntime {
                 self.plan.model_cfg.idx_top_k,
                 self.plan.model_cfg.idx_block,
             ) as i32;
+            let ms = self.window_io.m_step.as_mut_slice();
             ms[i * sc] = pos;
             ms[i * sc + 1] = n_kv;
             ms[i * sc + 2] = n_bid;
             ms[i * sc + 3] = width;
-            for j in 0..pos_stride {
-                mp[i * pos_stride + j] = pos;
-            }
+            let moff = self.lane_mrope_offset(Some(slots[i]));
+            self.window_io
+                .set_row_pos(i, (pos + moff).max(0), max_t_u, nh, nkv, iq);
         }
         let use_graph = std::env::var("TALUS_FN_NO_GRAPH").ok().as_deref() != Some("1")
             && std::env::var("TALUS_FN_BATCH_NO_GRAPH").ok().as_deref() != Some("1");
@@ -1206,20 +1452,17 @@ impl StandaloneRuntime {
                 &mut ple_host[..total_t * n_embd],
             )?;
         }
-        let pos_stride = (self.plan.model_cfg.n_head
-            + self.plan.model_cfg.n_head_kv
-            + self.plan.model_cfg.idx_q_heads)
-            .max(1) as usize;
+        let nh = self.plan.model_cfg.n_head.max(1) as usize;
+        let nkv = self.plan.model_cfg.n_head_kv.max(1) as usize;
+        let iq = self.plan.model_cfg.idx_q_heads.max(1) as usize;
+        let max_t_u = max_t.max(1) as usize;
         let sc = super::session::K_STEP_COUNT;
-        let mt = self.window_io.m_tok.as_mut_slice();
-        let ms = self.window_io.m_step.as_mut_slice();
-        let mp = self.window_io.m_pos.as_mut_slice();
         let mut brow_i32 = Vec::with_capacity(total_t);
         let mut row = 0usize;
         for &(s, toks, pos0) in windows {
             for (j, &tok) in toks.iter().enumerate() {
                 let pos = pos0 + j as i32;
-                mt[row] = tok;
+                self.window_io.m_tok.as_mut_slice()[row] = tok;
                 let n_kv = pos + 1;
                 let n_bid = n_kv / self.plan.model_cfg.idx_block.max(1) as i32;
                 let width = super::session::qsa_selection_width(
@@ -1227,18 +1470,21 @@ impl StandaloneRuntime {
                     self.plan.model_cfg.idx_top_k,
                     self.plan.model_cfg.idx_block,
                 ) as i32;
+                let ms = self.window_io.m_step.as_mut_slice();
                 ms[row * sc] = pos;
                 ms[row * sc + 1] = n_kv;
                 ms[row * sc + 2] = n_bid;
                 ms[row * sc + 3] = width;
-                for h in 0..pos_stride {
-                    mp[row * pos_stride + h] = pos;
-                }
+                let moff = self.lane_mrope_offset(Some(s));
+                self.window_io
+                    .set_row_pos(row, (pos + moff).max(0), max_t_u, nh, nkv, iq);
                 brow_i32.push(s as i32);
                 row += 1;
             }
         }
-        let use_graph = std::env::var("TALUS_FN_NO_GRAPH").ok().as_deref() != Some("1")
+        let ev_prof = std::env::var("TALUS_BATCH_EVPROF").ok().as_deref() == Some("1");
+        let use_graph = !ev_prof
+            && std::env::var("TALUS_FN_NO_GRAPH").ok().as_deref() != Some("1")
             && std::env::var("TALUS_FN_BATCH_NO_GRAPH").ok().as_deref() != Some("1");
         let graph_key = (
             brow_i32.iter().map(|&x| x as usize).collect::<Vec<_>>(),
@@ -1353,18 +1599,83 @@ impl StandaloneRuntime {
                 self.batch_graphs.insert(graph_key, g);
                 super::dflash::note_ver_run(r_base);
                 return Ok((self.window_io.m_out.as_slice()[..total_t].to_vec(), r_base));
+            } else if let Err(ref e) = cap_res {
+                if std::env::var("TALUS_BATCH_PROF").ok().as_deref() == Some("1") {
+                    eprintln!(
+                        "[batch_graph] verify capture failed total_t={total_t} c={}: {e}",
+                        windows.len()
+                    );
+                }
             }
         }
-        rec.begin(total_t as i32, cs)?;
-        rec.record_inputs()?;
-        for l in 0..n_layers {
-            rec.record_pre(l, 0)?;
-            if run_post {
-                rec.record_post(l, 0)?;
+        if ev_prof {
+            let mut evs: Vec<(usize, hip_sys::hipEvent_t)> = Vec::new();
+            let mut mark = |ph: usize| {
+                let mut ev: hip_sys::hipEvent_t = std::ptr::null_mut();
+                if unsafe { hip_sys::hipEventCreate(&mut ev) } == hip_sys::hipSuccess {
+                    let _ = unsafe { hip_sys::hipEventRecord(ev, raw_stream) };
+                    evs.push((ph, ev));
+                }
+            };
+            let (_, qsa_idx) = self.layer_ordinals();
+            rec.begin(total_t as i32, cs)?;
+            mark(0); // inputs
+            rec.record_inputs()?;
+            for l in 0..n_layers {
+                let ph_pre = if l == 1 {
+                    1 // L1 (includes PLE)
+                } else if qsa_idx[l as usize] >= 0 {
+                    3 // QSA pre
+                } else {
+                    2 // GDN pre
+                };
+                mark(ph_pre);
+                rec.record_pre(l, 0)?;
+                if run_post {
+                    mark(4); // post (MoE)
+                    rec.record_post(l, 0)?;
+                }
             }
+            mark(5); // head
+            rec.record_head()?;
+            mark(6); // end
+            self.sync_stream()?;
+            let mut ms = [0.0f64; 6];
+            for i in 0..evs.len().saturating_sub(1) {
+                let mut dt = 0.0f32;
+                if unsafe { hip_sys::hipEventElapsedTime(&mut dt, evs[i].1, evs[i + 1].1) }
+                    == hip_sys::hipSuccess
+                    && evs[i].0 < ms.len()
+                {
+                    ms[evs[i].0] += dt as f64;
+                }
+            }
+            for &(_, ev) in &evs {
+                let _ = unsafe { hip_sys::hipEventDestroy(ev) };
+            }
+            let tot: f64 = ms.iter().sum();
+            eprintln!(
+                "[batch_ev] c={} total_t={total_t} gpu={tot:.2}ms inp={:.2} l1_ple={:.2} gdn_pre={:.2} qsa_pre={:.2} post={:.2} head={:.2}",
+                windows.len(),
+                ms[0],
+                ms[1],
+                ms[2],
+                ms[3],
+                ms[4],
+                ms[5]
+            );
+        } else {
+            rec.begin(total_t as i32, cs)?;
+            rec.record_inputs()?;
+            for l in 0..n_layers {
+                rec.record_pre(l, 0)?;
+                if run_post {
+                    rec.record_post(l, 0)?;
+                }
+            }
+            rec.record_head()?;
+            self.sync_stream()?;
         }
-        rec.record_head()?;
-        self.sync_stream()?;
         super::dflash::note_ver_run(r_base);
         Ok((self.window_io.m_out.as_slice()[..total_t].to_vec(), r_base))
     }
@@ -1373,14 +1684,14 @@ impl StandaloneRuntime {
     /// total instead of `2 * n_slots` sequential launches), then restore each slot's `ple_hist`.
     pub fn commit_batch_slots(
         &mut self,
-        items: &[(usize, usize, i32)],
+        items: &[(usize, usize, i32, i32)],
         max_t: i32,
     ) -> Result<(), String> {
         if items.is_empty() {
             return Ok(());
         }
         if items.len() == 1 || items.len() > 8 {
-            for &(slot, row0, n_keep) in items {
+            for &(slot, row0, n_keep, _win_len) in items {
                 self.commit_batch_slot(slot, row0, n_keep, max_t)?;
             }
             return Ok(());
@@ -1425,7 +1736,7 @@ impl StandaloneRuntime {
             }
         });
         let Some(sym_addr) = sym_opt else {
-            for &(slot, row0, n_keep) in items {
+            for &(slot, row0, n_keep, _win_len) in items {
                 self.commit_batch_slot(slot, row0, n_keep, max_t)?;
             }
             return Ok(());
@@ -1434,11 +1745,11 @@ impl StandaloneRuntime {
             self.objects.verifier_arena.as_ref().ok_or_else(|| {
                 "standalone batch commit: verifier_arena not allocated".to_string()
             })?;
-        let mc = &self.plan.model_cfg;
+        let mc = self.plan.model_cfg;
         let ch = mc.ssm_conv_channels as usize;
         let hv = mc.ssm_v_heads as usize;
         let hk = mc.ssm_k_heads as usize;
-        let gdn_floats = super::session::gdn_state_floats(mc) as i64;
+        let gdn_floats = super::session::gdn_state_floats(&mc) as i64;
         let state_floats = mc.ssm_state_size * mc.ssm_v_heads * mc.ssm_state_size;
         let mt = max_t.max(1) as usize;
         let qkv_stride = mt * ch;
@@ -1451,7 +1762,7 @@ impl StandaloneRuntime {
         let mut betas = [std::ptr::null::<f32>(); 8];
         let mut keeps = [0i32; 8];
         let mut n_gdn = 0i32;
-        for (i, &(slot, row0, n_keep)) in items.iter().enumerate() {
+        for (i, &(slot, row0, n_keep, _win_len)) in items.iter().enumerate() {
             let ss = self
                 .objects
                 .batch_sessions
@@ -1496,10 +1807,11 @@ impl StandaloneRuntime {
             }
         }
         // Restore each slot's `ple_hist` from its accepted row in `hist_snap`.
-        let hist_floats = (super::session::NG_HIST * super::session::NG_HC_DIM) as usize;
+        let hist_floats = (super::session::NG_HIST as i64 * mc.hc * mc.n_embd) as usize;
+        let idx_raw_l = va.slot(28).cast::<f32>();
         if hist_floats > 0 {
             let snap_base = va.slot(60).cast::<f32>();
-            for &(slot, row0, n_keep) in items {
+            for &(slot, row0, n_keep, _win_len) in items {
                 if n_keep <= 0 {
                     continue;
                 }
@@ -1521,6 +1833,147 @@ impl StandaloneRuntime {
                     return Err(format!(
                         "standalone batch commit ple_hist restore failed ({rc_h:?})"
                     ));
+                }
+            }
+        }
+        // Roll back QSA indexer tails for any slot that rejected >= 1 draft (`n_keep < win_len`).
+        let any_reject = items.iter().any(|&(_, _, nk, wl)| nk > 0 && nk < wl);
+        if any_reject {
+            if let Some(tsb_ptr) = self.batch_tail_snap.as_ref().map(|b| b.as_ptr()) {
+                static IDX_APPEND_BSYM: std::sync::OnceLock<Result<usize, String>> =
+                    std::sync::OnceLock::new();
+                let ix_addr = *IDX_APPEND_BSYM
+                    .get_or_init(|| {
+                        extern "C" {
+                            fn dlsym(
+                                handle: *mut std::ffi::c_void,
+                                symbol: *const std::ffi::c_char,
+                            ) -> *mut std::ffi::c_void;
+                        }
+                        let sym = unsafe {
+                            dlsym(
+                                std::ptr::null_mut(),
+                                c"tk_qwen4exp_p3_indexer_append_raw".as_ptr(),
+                            )
+                        };
+                        if sym.is_null() {
+                            Err("standalone batch commit: missing tk_qwen4exp_p3_indexer_append_raw"
+                                .into())
+                        } else {
+                            Ok(sym as usize)
+                        }
+                    })
+                    .as_ref()
+                    .map_err(|e| e.clone())?;
+                let ix_p = ix_addr as *mut std::ffi::c_void;
+                type FnIdxAppendRaw = unsafe extern "C" fn(
+                    *const TkP3QsaRaw,
+                    *const f32,
+                    i64,
+                    *const i32,
+                    i32,
+                    i32,
+                    *const f32,
+                    f32,
+                    *mut std::ffi::c_void,
+                ) -> i32;
+                let idx_append_raw: FnIdxAppendRaw = unsafe { std::mem::transmute_copy(&ix_p) };
+                if self.qsa_ik_norms.is_empty() {
+                    let (_, qsa_idx) = self.layer_ordinals();
+                    let mut norms = Vec::new();
+                    for (l, &qi) in qsa_idx.iter().enumerate() {
+                        if qi < 0 {
+                            continue;
+                        }
+                        let ik_name = format!("blk.{l}.indexer.k_norm.weight");
+                        let ptr = self
+                            .objects
+                            .weights
+                            .table
+                            .find(&ik_name)
+                            .ok_or_else(|| format!("standalone batch commit: missing {ik_name}"))?
+                            .data as usize;
+                        norms.push(ptr);
+                    }
+                    self.qsa_ik_norms = norms;
+                }
+                let ts = ((mc.idx_block - 1).max(0) * mc.idx_key_dim) as usize;
+                let id = mc.idx_key_dim;
+                let eps = mc.rms_eps as f32;
+                let sc = super::session::K_STEP_COUNT as i32;
+                let m_step = self.window_io.m_step.as_device_ptr();
+                let page_size = self.plan.session_alloc_options().page_size.max(1) as i32;
+                let n_qsa_l = self.objects.main_session.qsa_states.len();
+                for &(slot, row0, n_keep, win_len) in items {
+                    if n_keep <= 0 || n_keep >= win_len {
+                        continue;
+                    }
+                    let ss = &self.objects.batch_sessions[slot];
+                    let step_row = unsafe { m_step.add(row0 * (sc as usize)) };
+                    for (qi_u, st) in ss.qsa_states.iter().enumerate() {
+                        if qi_u >= self.qsa_ik_norms.len() {
+                            break;
+                        }
+                        if ts > 0 && !st.idx_tail.is_null() {
+                            let src = unsafe { tsb_ptr.add((slot * n_qsa_l + qi_u) * ts) };
+                            let rc_t = unsafe {
+                                hip_sys::hipMemcpyAsync(
+                                    st.idx_tail.cast(),
+                                    src.cast(),
+                                    ts * 4,
+                                    hip_sys::hipMemcpyDeviceToDevice,
+                                    cs.cast(),
+                                )
+                            };
+                            if rc_t != hip_sys::hipSuccess {
+                                return Err(format!(
+                                    "standalone batch commit idx_tail restore s={slot} QSA#{qi_u} failed ({rc_t:?})"
+                                ));
+                            }
+                        }
+                        let qr = TkP3QsaRaw {
+                            n_head: mc.n_head,
+                            n_head_kv: mc.n_head_kv,
+                            head_dim: mc.head_dim,
+                            n_rot: mc.n_rot,
+                            idx_q_heads: mc.idx_q_heads,
+                            idx_key_dim: mc.idx_key_dim,
+                            idx_block: mc.idx_block,
+                            idx_top_k: mc.idx_top_k,
+                            max_cells: st.max_cells,
+                            n_pages: st.n_pages,
+                            page_size,
+                            kv_int8: i32::from(st.kv_int8),
+                            kv_q4: i32::from(st.kv_q4),
+                            kv_hybrid: i32::from(st.kv_hybrid),
+                            kv_rot: i32::from(st.kv_rot),
+                            pad0: 0,
+                            k_pool: st.k_pool,
+                            v_pool: st.v_pool,
+                            k_q: st.k_q,
+                            v_q: st.v_q,
+                            k_scale: st.k_scale,
+                            v_scale: st.v_scale,
+                            k_q4: st.k_q4,
+                            v_q4: st.v_q4,
+                            page_table: st.page_table,
+                            idx_tail: st.idx_tail,
+                            idx_dead: st.idx_dead,
+                            idx_pooled: st.idx_pooled,
+                            idx_block_pos: st.idx_block_pos,
+                        };
+                        let ik_norm = self.qsa_ik_norms[qi_u] as *const f32;
+                        let raw =
+                            unsafe { idx_raw_l.add(((qi_u * mt + row0) as i64 * id) as usize) };
+                        let rc_i = unsafe {
+                            idx_append_raw(&qr, raw, id, step_row, sc, n_keep, ik_norm, eps, cs)
+                        };
+                        if rc_i < 0 {
+                            return Err(format!(
+                                "standalone batch commit indexer_append s={slot} QSA#{qi_u} failed"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1650,7 +2103,7 @@ impl StandaloneRuntime {
             }
         }
         // Restore `ple_hist` from `hist_snap[(row0 + n_keep - 1) * hs]`.
-        let hs = (super::session::NG_HIST * super::session::NG_HC_DIM) as usize;
+        let hs = (super::session::NG_HIST as i64 * c.hc * c.n_embd) as usize;
         if hs > 0 && !ss.ple_hist.is_null() {
             let snap_row = row0 + (n_keep as usize) - 1;
             let src = unsafe { va.slot(60).cast::<f32>().add(snap_row * hs) };
@@ -1704,14 +2157,18 @@ impl StandaloneRuntime {
             }
             return Ok(out);
         }
-        let pos_stride = (self.plan.model_cfg.n_head
-            + self.plan.model_cfg.n_head_kv
-            + self.plan.model_cfg.idx_q_heads)
-            .max(1) as usize;
+        let nh = self.plan.model_cfg.n_head.max(1) as usize;
+        let nkv = self.plan.model_cfg.n_head_kv.max(1) as usize;
+        let iq = self.plan.model_cfg.idx_q_heads.max(1) as usize;
+        let moff = self.lane_mrope_offset(slot);
         self.window_io.stage_window_tokens(
             tokens,
             pos0,
-            pos_stride,
+            moff,
+            max_t.max(1) as usize,
+            nh,
+            nkv,
+            iq,
             self.plan.model_cfg.idx_top_k,
             self.plan.model_cfg.idx_block,
         );
@@ -1737,10 +2194,12 @@ impl StandaloneRuntime {
         let all_res = self.all_experts_resident();
         let trace = std::env::var("TALUS_FN_STANDALONE_TRACE").ok().as_deref() == Some("1");
         let no_graph = std::env::var("TALUS_FN_NO_GRAPH").ok().as_deref() == Some("1");
+        let moff = self.lane_mrope_offset(slot);
         if !trace && !no_graph && (!run_post || all_res) && self.objects.verifier_arena.is_some() {
             self.window_io.stage_single_token(
                 token,
                 pos,
+                moff,
                 self.plan.model_cfg.idx_top_k,
                 self.plan.model_cfg.idx_block,
             );
@@ -1756,6 +2215,7 @@ impl StandaloneRuntime {
             self.window_io.stage_single_token(
                 token,
                 pos,
+                moff,
                 self.plan.model_cfg.idx_top_k,
                 self.plan.model_cfg.idx_block,
             );
@@ -1796,6 +2256,7 @@ impl StandaloneRuntime {
         self.window_io.stage_single_token(
             token,
             pos,
+            moff,
             self.plan.model_cfg.idx_top_k,
             self.plan.model_cfg.idx_block,
         );
@@ -2724,7 +3185,7 @@ impl StandaloneRuntime {
         is_greedy: bool,
     ) -> Result<(usize, Option<i32>), String> {
         if is_greedy {
-            let exact = match slot {
+            let own_exact = match slot {
                 None => self.main_lane.exact_checkpoint_index(prompt),
                 Some(idx) => self
                     .batch_lanes
@@ -2732,11 +3193,225 @@ impl StandaloneRuntime {
                     .ok_or_else(|| format!("standalone: batch slot {idx} out of range"))?
                     .exact_checkpoint_index(prompt),
             };
-            if let Some((ci, pred)) = exact {
+            // Cross-slot checkpoint lookup: if `slot`'s own lane missed, search sibling lanes
+            // (`main_lane` + all `batch_lanes`) whose live KV still holds `ckpt.ids` intact.
+            let found: Option<(Option<usize>, usize, i32)> = if let Some((ci, pred)) = own_exact {
+                Some((slot, ci, pred))
+            } else {
+                let mut hit: Option<(Option<usize>, usize, i32)> = None;
+                let n_batch = self.batch_lanes.len();
+                let pool_active = self.objects.kv_pool.active();
+                let dst_lane_idx = match slot {
+                    None => 0,
+                    Some(idx) => idx + 1,
+                };
+                let dst_ok = !pool_active
+                    || self.objects.kv_pool.lane_held_cells(dst_lane_idx) >= prompt.len() as u64;
+                if dst_ok {
+                    for cand_idx in 0..=n_batch {
+                        let cand_slot = if cand_idx == 0 {
+                            None
+                        } else {
+                            Some(cand_idx - 1)
+                        };
+                        if cand_slot == slot {
+                            continue;
+                        }
+                        let lane = match cand_slot {
+                            None => &self.main_lane,
+                            Some(i) => &self.batch_lanes[i],
+                        };
+                        if let Some((ci, pred)) = lane.exact_checkpoint_index(prompt) {
+                            let ck = &lane.checkpoints[ci];
+                            let n = ck.ids.len();
+                            let live_matches =
+                                lane.live_ids.len() >= n && lane.live_ids[..n] == ck.ids[..n];
+                            let src_held = !pool_active
+                                || self.objects.kv_pool.lane_held_cells(cand_idx) >= n as u64;
+                            if live_matches && src_held {
+                                hit = Some((cand_slot, ci, pred));
+                                break;
+                            }
+                        }
+                    }
+                }
+                hit
+            };
+            if let Some((src_slot, ci, pred)) = found {
                 let lay = self.build_p5_layout(slot)?;
                 let dev = Self::p5_device_standalone();
+                let s_raw = self.stream.raw();
+                // Cross-slot hit: copy live KV pages and QSA `idx_pooled` blocks D2D from `src_slot` -> `slot`.
+                let mut cloned_for_dst: Option<(
+                    super::conv_state::Checkpoint,
+                    Option<std::sync::Arc<talus_hip::DeviceBuf<u8>>>,
+                )> = None;
+                if src_slot != slot {
+                    let src_lane_idx = match src_slot {
+                        None => 0,
+                        Some(idx) => idx + 1,
+                    };
+                    let dst_lane_idx = match slot {
+                        None => 0,
+                        Some(idx) => idx + 1,
+                    };
+                    let n_tok = prompt.len();
+                    let cfg = self.plan.model_cfg;
+                    let n_kv = cfg.n_head_kv.max(1) as usize;
+                    let hd = cfg.head_dim.max(1) as usize;
+                    let page_size = self.plan.session_alloc_options().page_size.max(1) as usize;
+                    let idx_block = cfg.idx_block.max(1) as usize;
+                    let idx_dim = cfg.idx_key_dim.max(1) as usize;
+                    let n_blocks = n_tok / idx_block;
+                    let kv_q8_groups = hd / (super::session::KV_Q8_GROUP as usize);
+                    let q4_row = super::session::kv_q4_bytes_per_head(cfg.head_dim) as usize;
+                    let pool_active = self.objects.kv_pool.active();
+                    let chunk_cells = if pool_active {
+                        self.objects.kv_pool.chunk_cells().max(1) as usize
+                    } else {
+                        n_tok.max(1)
+                    };
+                    let src_tbl: Vec<i32> = if pool_active {
+                        self.objects
+                            .kv_pool
+                            .lane_chunk_table(src_lane_idx)
+                            .unwrap_or(&[])
+                            .to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let dst_tbl: Vec<i32> = if pool_active {
+                        self.objects
+                            .kv_pool
+                            .lane_chunk_table(dst_lane_idx)
+                            .unwrap_or(&[])
+                            .to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let src_ss = match src_slot {
+                        None => &self.objects.main_session,
+                        Some(idx) => &self.objects.batch_sessions[idx],
+                    };
+                    let dst_ss = match slot {
+                        None => &self.objects.main_session,
+                        Some(idx) => &self.objects.batch_sessions[idx],
+                    };
+                    let n_qsa = src_ss.qsa_states.len().min(dst_ss.qsa_states.len());
+                    let mut kv_ok = true;
+                    for qi in 0..n_qsa {
+                        let ss_src = &src_ss.qsa_states[qi];
+                        let ss_dst = &dst_ss.qsa_states[qi];
+                        if n_blocks > 0
+                            && !ss_src.idx_pooled.is_null()
+                            && !ss_dst.idx_pooled.is_null()
+                        {
+                            let rc = unsafe {
+                                hip_sys::hipMemcpyAsync(
+                                    ss_dst.idx_pooled.cast(),
+                                    ss_src.idx_pooled.cast(),
+                                    n_blocks * idx_dim * 4,
+                                    hip_sys::hipMemcpyDeviceToDevice,
+                                    s_raw,
+                                )
+                            };
+                            if rc != hip_sys::hipSuccess {
+                                kv_ok = false;
+                                break;
+                            }
+                        }
+                        let n_chunks = n_tok.div_ceil(chunk_cells);
+                        for ch in 0..n_chunks {
+                            let tok_in_ch = (n_tok - ch * chunk_cells).min(chunk_cells);
+                            let pages_in_ch = tok_in_ch.div_ceil(page_size);
+                            let n_rows = pages_in_ch * n_kv * page_size;
+                            let (src_row0, dst_row0) = if pool_active {
+                                let Some(&spc) = src_tbl.get(ch) else {
+                                    kv_ok = false;
+                                    break;
+                                };
+                                let Some(&dpc) = dst_tbl.get(ch) else {
+                                    kv_ok = false;
+                                    break;
+                                };
+                                if spc < 0 || dpc < 0 {
+                                    kv_ok = false;
+                                    break;
+                                }
+                                (
+                                    (spc as usize) * chunk_cells * n_kv,
+                                    (dpc as usize) * chunk_cells * n_kv,
+                                )
+                            } else {
+                                (ch * chunk_cells * n_kv, ch * chunk_cells * n_kv)
+                            };
+                            let cp = |dst_p: *mut u8, src_p: *const u8, row_bytes: usize| -> bool {
+                                if dst_p.is_null() || src_p.is_null() {
+                                    return true;
+                                }
+                                let rc = unsafe {
+                                    hip_sys::hipMemcpyAsync(
+                                        dst_p.add(dst_row0 * row_bytes).cast(),
+                                        src_p.add(src_row0 * row_bytes).cast(),
+                                        n_rows * row_bytes,
+                                        hip_sys::hipMemcpyDeviceToDevice,
+                                        s_raw,
+                                    )
+                                };
+                                rc == hip_sys::hipSuccess
+                            };
+                            if ss_dst.kv_hybrid {
+                                kv_ok &= cp(ss_dst.k_q.cast(), ss_src.k_q.cast(), hd);
+                                kv_ok &= cp(
+                                    ss_dst.k_scale.cast(),
+                                    ss_src.k_scale.cast(),
+                                    kv_q8_groups * 2,
+                                );
+                                kv_ok &= cp(ss_dst.v_q4, ss_src.v_q4, q4_row);
+                            } else if ss_dst.kv_q4 {
+                                kv_ok &= cp(ss_dst.k_q4, ss_src.k_q4, q4_row);
+                                kv_ok &= cp(ss_dst.v_q4, ss_src.v_q4, q4_row);
+                            } else if ss_dst.kv_int8 {
+                                kv_ok &= cp(ss_dst.k_q.cast(), ss_src.k_q.cast(), hd);
+                                kv_ok &= cp(ss_dst.v_q.cast(), ss_src.v_q.cast(), hd);
+                                kv_ok &= cp(
+                                    ss_dst.k_scale.cast(),
+                                    ss_src.k_scale.cast(),
+                                    kv_q8_groups * 2,
+                                );
+                                kv_ok &= cp(
+                                    ss_dst.v_scale.cast(),
+                                    ss_src.v_scale.cast(),
+                                    kv_q8_groups * 2,
+                                );
+                            } else {
+                                kv_ok &= cp(ss_dst.k_pool.cast(), ss_src.k_pool.cast(), hd * 2);
+                                kv_ok &= cp(ss_dst.v_pool.cast(), ss_src.v_pool.cast(), hd * 2);
+                            }
+                            if !kv_ok {
+                                break;
+                            }
+                        }
+                        if !kv_ok {
+                            break;
+                        }
+                    }
+                    if !kv_ok {
+                        return self
+                            .prepare_lane_for_prompt(slot, prompt)
+                            .map(|n| (n, None));
+                    }
+                    let src_lane = match src_slot {
+                        None => &self.main_lane,
+                        Some(idx) => &self.batch_lanes[idx],
+                    };
+                    cloned_for_dst = Some((
+                        src_lane.checkpoints[ci].clone(),
+                        src_lane.checkpoint_gdn_dev.get(ci).cloned().flatten(),
+                    ));
+                }
                 let (ckpt_ids, n) = {
-                    let lane = match slot {
+                    let lane = match src_slot {
                         None => &self.main_lane,
                         Some(idx) => &self.batch_lanes[idx],
                     };
@@ -2748,7 +3423,7 @@ impl StandaloneRuntime {
                                 gd.as_ptr().cast(),
                                 gd.len(),
                                 hip_sys::hipMemcpyDeviceToDevice,
-                                self.stream.raw(),
+                                s_raw,
                             )
                         };
                         if rc != hip_sys::hipSuccess {
@@ -2770,9 +3445,6 @@ impl StandaloneRuntime {
                             } else {
                                 0
                             };
-                            let s_raw = self.stream.raw();
-                            // Queue all tiny metadata H2D copies asynchronously on `self.stream`
-                            // (avoids 41 synchronous `hipStreamSynchronize` calls per slot inside `p5_copy`).
                             if !ckpt.ple.is_empty() && !lay.ple_hist.is_null() {
                                 unsafe {
                                     let _ = hip_sys::hipMemcpyAsync(
@@ -2834,6 +3506,18 @@ impl StandaloneRuntime {
                     }
                     (ckpt.ids.clone(), ckpt.ids.len())
                 };
+                if let Some((ck_clone, gd_clone)) = cloned_for_dst {
+                    let dst_lane = match slot {
+                        None => &mut self.main_lane,
+                        Some(idx) => &mut self.batch_lanes[idx],
+                    };
+                    dst_lane.checkpoints.clear();
+                    dst_lane.checkpoint_preds.clear();
+                    dst_lane.checkpoint_gdn_dev.clear();
+                    dst_lane.checkpoints.push(ck_clone);
+                    dst_lane.checkpoint_preds.push(Some(pred));
+                    dst_lane.checkpoint_gdn_dev.push(gd_clone);
+                }
                 let ple_prev = [
                     if n >= 2 { ckpt_ids[n - 2] } else { -1 },
                     if n >= 1 { ckpt_ids[n - 1] } else { -1 },
@@ -2947,18 +3631,10 @@ impl StandaloneRuntime {
         }
         match slot {
             None => {
-                let saved_c = std::mem::take(&mut self.main_lane.checkpoints);
-                let saved_p = std::mem::take(&mut self.main_lane.checkpoint_preds);
                 self.reset_main_session()?;
-                self.main_lane.checkpoints = saved_c;
-                self.main_lane.checkpoint_preds = saved_p;
             }
             Some(idx) => {
-                let saved_c = std::mem::take(&mut self.batch_lanes[idx].checkpoints);
-                let saved_p = std::mem::take(&mut self.batch_lanes[idx].checkpoint_preds);
                 self.reset_slot(idx)?;
-                self.batch_lanes[idx].checkpoints = saved_c;
-                self.batch_lanes[idx].checkpoint_preds = saved_p;
             }
         }
         Ok(0)
@@ -3013,6 +3689,237 @@ impl StandaloneRuntime {
             lane.clear();
         }
         self.sync_stream()
+    }
+
+    fn sampler_params_of(
+        cfg: &talus_spec::sampling::SampCfg,
+        counter: u64,
+    ) -> super::verify_mtp::SamplerParams {
+        let greedy = cfg.is_greedy();
+        super::verify_mtp::SamplerParams {
+            top_k: cfg.top_k.max(0),
+            top_p: cfg.top_p,
+            min_p: cfg.min_p,
+            temperature: if greedy { 0.0 } else { cfg.temp },
+            min_keep: 1,
+            penalty_last_n: 0,
+            penalty_repeat: 1.0,
+            penalty_freq: 0.0,
+            penalty_present: 0.0,
+            seed: if cfg.seed == 0 {
+                talus_spec::sampling::Mt19937_64::DEFAULT_SEED
+            } else {
+                cfg.seed
+            },
+            counter,
+            greedy,
+            logit_bias: std::ptr::null(),
+            gumbel: false,
+        }
+    }
+
+    /// Sample row 0 of `head_logits` on the GPU using `tk_qwen4exp_p3_sample_tokens` (for sampled
+    /// requests without penalties/bias), avoiding a 1 MB D2H copy + 248k-float CPU softmax.
+    fn sample_head_logits_gpu_one(
+        &mut self,
+        cfg: &talus_spec::sampling::SampCfg,
+        counter: u64,
+    ) -> Result<i32, String> {
+        let p3 = self
+            .p3
+            .ok_or_else(|| "standalone gpu sample: p3 not bound".to_string())?;
+        let va = self
+            .objects
+            .verifier_arena
+            .as_ref()
+            .ok_or_else(|| "standalone gpu sample: verifier_arena not allocated".to_string())?;
+        let head_logits = va.slot(57).cast::<f32>();
+        let nv = self.plan.model_cfg.n_vocab.max(1) as i32;
+        let sp = Self::sampler_params_of(cfg, counter);
+        let cs = self.stream.raw().cast();
+        let rc = unsafe {
+            (p3.sample_tokens)(
+                head_logits,
+                1,
+                nv,
+                std::ptr::null(),
+                0,
+                (&sp as *const super::verify_mtp::SamplerParams).cast(),
+                self.window_io.m_out.as_device_ptr(),
+                cs,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("standalone gpu sample_tokens failed (rc={rc})"));
+        }
+        self.sync_stream()?;
+        Ok(unsafe { std::ptr::read_volatile(self.window_io.m_out.as_ptr()) })
+    }
+
+    /// Verify a `1 + drafts.len()` window on the GPU with exact speculative rejection sampling
+    /// (`tk_qwen4exp_p3_sample_tokens_spec`), falling back to `sample_tokens` if `spec` declines.
+    /// Returns `out[0..=drafts.len()]` where `out[i] == drafts[i]` iff draft `i` is accepted.
+    fn sample_head_logits_gpu_spec(
+        &mut self,
+        cfg: &talus_spec::sampling::SampCfg,
+        counter: u64,
+        drafts: &[i32],
+        hq: &[i32],
+        n_q: usize,
+    ) -> Result<Vec<i32>, String> {
+        let p3 = self
+            .p3
+            .ok_or_else(|| "standalone gpu spec sample: p3 not bound".to_string())?;
+        let t = 1 + drafts.len();
+        if t > self.window_io.m_out.len() || t > super::verify_mtp::K_VERIFY_MAX_T {
+            return Err(format!(
+                "standalone gpu spec sample: window {t} exceeds m_out {}",
+                self.window_io.m_out.len()
+            ));
+        }
+        if self.d_spec_dtok.is_none() {
+            self.d_spec_dtok = Some(
+                DeviceBuf::<i32>::alloc(self.device, super::verify_mtp::K_VERIFY_MAX_T)
+                    .map_err(|e| format!("standalone d_spec_dtok alloc: {e}"))?,
+            );
+        }
+        if self.d_spec_qbuf.is_none() {
+            self.d_spec_qbuf = Some(
+                DeviceBuf::<i32>::alloc(
+                    self.device,
+                    super::verify_mtp::K_VERIFY_MAX_T * super::verify_mtp::K_SPEC_Q_STRIDE,
+                )
+                .map_err(|e| format!("standalone d_spec_qbuf alloc: {e}"))?,
+            );
+        }
+        let va = self.objects.verifier_arena.as_ref().ok_or_else(|| {
+            "standalone gpu spec sample: verifier_arena not allocated".to_string()
+        })?;
+        let head_logits = va.slot(57).cast::<f32>();
+        let nv = self.plan.model_cfg.n_vocab.max(1) as i32;
+        let sp = Self::sampler_params_of(cfg, counter);
+        let cs = self.stream.raw();
+        let d_dtok = self.d_spec_dtok.as_mut().unwrap().as_mut_ptr();
+        let d_qbuf = self.d_spec_qbuf.as_mut().unwrap().as_mut_ptr();
+        let nq_use = n_q
+            .min(drafts.len())
+            .min(hq.len() / super::verify_mtp::K_SPEC_Q_STRIDE);
+        let mut judged = false;
+        if !drafts.is_empty() {
+            let rc1 = unsafe {
+                hip_sys::hipMemcpyAsync(
+                    d_dtok.cast(),
+                    drafts.as_ptr().cast(),
+                    drafts.len() * 4,
+                    hip_sys::hipMemcpyHostToDevice,
+                    cs,
+                )
+            };
+            let rc2 = if nq_use > 0 {
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        d_qbuf.cast(),
+                        hq.as_ptr().cast(),
+                        nq_use * super::verify_mtp::K_SPEC_Q_STRIDE * 4,
+                        hip_sys::hipMemcpyHostToDevice,
+                        cs,
+                    )
+                }
+            } else {
+                hip_sys::hipSuccess
+            };
+            if rc1 == hip_sys::hipSuccess && rc2 == hip_sys::hipSuccess {
+                let r = unsafe {
+                    (p3.sample_tokens_spec)(
+                        head_logits,
+                        t as i32,
+                        nv,
+                        std::ptr::null(),
+                        0,
+                        (&sp as *const super::verify_mtp::SamplerParams).cast(),
+                        d_dtok,
+                        d_qbuf,
+                        nq_use as i32,
+                        self.window_io.m_out.as_device_ptr(),
+                        cs.cast(),
+                    )
+                };
+                if r < 0 {
+                    return Err(format!("standalone gpu sample_tokens_spec failed (rc={r})"));
+                }
+                judged = r != 0;
+            }
+        }
+        if !judged {
+            let rc = unsafe {
+                (p3.sample_tokens)(
+                    head_logits,
+                    t as i32,
+                    nv,
+                    std::ptr::null(),
+                    0,
+                    (&sp as *const super::verify_mtp::SamplerParams).cast(),
+                    self.window_io.m_out.as_device_ptr(),
+                    cs.cast(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("standalone gpu sample_tokens failed (rc={rc})"));
+            }
+        }
+        self.sync_stream()?;
+        let mut out = vec![0i32; t];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = unsafe { std::ptr::read_volatile(self.window_io.m_out.as_ptr().add(i)) };
+        }
+        Ok(out)
+    }
+
+    /// Read row `row` of `head_logits` into `logits_buf` and build its sparse target sampling
+    /// distribution (`penalties -> top-k -> temperature -> min-p -> top-p`) for exact speculative
+    /// rejection sampling (`talus_spec::ssamp::judge`).
+    fn target_dist_from_head_logits_row(
+        &self,
+        row: usize,
+        cfg: &talus_spec::sampling::SampCfg,
+        recent: &[i32],
+        bias: &[(i32, f32)],
+        logits_buf: &mut Vec<f32>,
+    ) -> Result<talus_spec::ssamp::SparseDist, String> {
+        let va = self
+            .objects
+            .verifier_arena
+            .as_ref()
+            .ok_or_else(|| "standalone sample: verifier_arena not allocated".to_string())?;
+        let head_logits = va.slot(57).cast::<f32>();
+        let nv = self.plan.model_cfg.n_vocab.max(1) as usize;
+        if logits_buf.len() != nv {
+            logits_buf.resize(nv, 0.0);
+        }
+        let rc = unsafe {
+            hip_sys::hipMemcpy(
+                logits_buf.as_mut_ptr().cast(),
+                head_logits.add(row * nv).cast(),
+                nv * 4,
+                hip_sys::hipMemcpyDeviceToHost,
+            )
+        };
+        if rc != hip_sys::hipSuccess {
+            return Err(format!(
+                "standalone sample: logits D2H row {row} failed ({rc:?})"
+            ));
+        }
+        for &(tok, b) in bias {
+            if tok >= 0 && (tok as usize) < logits_buf.len() {
+                logits_buf[tok as usize] += b;
+            }
+        }
+        let mut ids = Vec::new();
+        let mut p = Vec::new();
+        talus_spec::sampling::make_dist_sparse(
+            logits_buf, nv as i32, cfg, recent, &mut ids, &mut p,
+        );
+        Ok(talus_spec::ssamp::SparseDist { ids, p })
     }
 
     /// Read row `row` of `head_logits` from the verifier arena and sample one token with `cfg` + `bias`.
@@ -3302,24 +4209,49 @@ impl StandaloneRuntime {
         } else {
             false
         };
-        let last_tok = *tokens.last().unwrap_or(&-1);
+        // NOTE: Do NOT advance `ple_prev`/`ple_token` here — speculative verify windows may
+        // reject trailing drafts (`n_keep < tokens.len()`). Callers must call
+        // `sync_lane_ple_prev_from_live_ids(slot)` once `live_ids` is extended with the
+        // accepted prefix.
+        Ok(gathered)
+    }
+
+    /// Synchronize `ple_prev` and `ple_token` on both `OwnedSession` and `LaneConvState` from the
+    /// last two committed tokens of `live_ids` (used after every multi-token prefill/verify commit).
+    pub fn sync_lane_ple_prev_from_live_ids(&mut self, slot: Option<usize>) {
         match slot {
             None => {
+                let ids = &self.main_lane.live_ids;
+                let n = ids.len();
+                let prev = [
+                    if n >= 2 { ids[n - 2] } else { -1 },
+                    if n >= 1 { ids[n - 1] } else { -1 },
+                ];
+                let tok = if n >= 1 { ids[n - 1] } else { -1 };
                 self.objects.main_session.ple_prev = prev;
-                self.objects.main_session.ple_token = last_tok;
+                self.objects.main_session.ple_token = tok;
                 self.main_lane.ple_prev = prev;
-                self.main_lane.ple_token = last_tok;
+                self.main_lane.ple_token = tok;
             }
             Some(idx) => {
-                self.objects.batch_sessions[idx].ple_prev = prev;
-                self.objects.batch_sessions[idx].ple_token = last_tok;
-                if let Some(lane) = self.batch_lanes.get_mut(idx) {
+                if let (Some(lane), Some(ss)) = (
+                    self.batch_lanes.get_mut(idx),
+                    self.objects.batch_sessions.get_mut(idx),
+                ) {
+                    let ids = &lane.live_ids;
+                    let n = ids.len();
+                    let prev = [
+                        if n >= 2 { ids[n - 2] } else { -1 },
+                        if n >= 1 { ids[n - 1] } else { -1 },
+                    ];
+                    let tok = if n >= 1 { ids[n - 1] } else { -1 };
+                    ss.ple_prev = prev;
+                    ss.ple_token = tok;
                     lane.ple_prev = prev;
-                    lane.ple_token = last_tok;
+                    lane.ple_token = tok;
                 }
             }
         }
-        Ok(gathered)
     }
 
     /// Gather the 16-head n-gram PLE row for `(token, lane.ple_prev)` into `window_io.m_ple[..n_embd]`
@@ -3453,10 +4385,9 @@ impl StandaloneRuntime {
             }
         }
         let n_batch = self.objects.batch_sessions.len();
+        let sp_on = i32::from(std::env::var("TALUS_SLOT_PREFILL").ok().as_deref() != Some("0"));
         let batch_kv = if n_batch > 0 {
-            // Keep `slot_prefill=0` until DFlash2/MTP drafting is wired for `slot_id.is_some()`.
-            // `batch_slots={n_batch}` still runs concurrent `BGEN` requests across all batch slots.
-            format!(" batch_slots={n_batch} slot_prefill=0")
+            format!(" batch_slots={n_batch} slot_prefill={sp_on}")
         } else {
             String::new()
         };
@@ -3523,6 +4454,8 @@ impl StandaloneRuntime {
             max_t,
             trace,
             batch: OwnedBatchState::new(n_slots),
+            coalesce_until: None,
+            coalesce_cap: None,
         };
         let input = Arc::new(InputQueue::new());
         input.attach_stdin();
@@ -4019,6 +4952,19 @@ impl StandaloneRuntime {
             v.ev_join = ej.raw().cast();
             v.sh_fork_ready = 1;
         }
+        if let Some(tsb) = self.batch_tail_snap.as_ref() {
+            v.tail_snap_b = tsb.as_ptr().cast_mut();
+        }
+        if let Ok(Some(sp)) = self.standalone_ple() {
+            let pw = &sp.weights;
+            v.ple_key_bf16 = i32::from(!pw.key_bf16.is_null());
+            v.ple_value_bf16 = i32::from(!pw.value_bf16.is_null());
+            v.ple_key_native = i32::from(!pw.key_native_data.is_null() && pw.key_native_type >= 0);
+            v.ple_w_key_bf16 = pw.key_bf16;
+            v.ple_w_value_bf16 = pw.value_bf16;
+            v.ple_w_key_native = pw.key_native_data;
+            v.ple_w_key_native_type = pw.key_native_type;
+        }
         v.n_slots = self.objects.batch_sessions.len() as i32;
         Ok(v)
     }
@@ -4125,6 +5071,17 @@ impl StandaloneRuntime {
         let bs_p = load(b"tk_qwen4exp_p3_qsa_block_scores_raw\0")?;
         let bt_p = load(b"tk_qwen4exp_p3_qsa_block_topk_raw\0")?;
         let at_p = load(b"tk_qwen4exp_p3_qsa_attn_raw\0")?;
+        let ats_p = unsafe {
+            dlsym(
+                std::ptr::null_mut(),
+                c"tk_qwen4exp_p3_qsa_attn_shared_raw".as_ptr(),
+            )
+        };
+        let attn_shared_raw = if ats_p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&ats_p) })
+        };
         Ok(Some(StandaloneQsa {
             layers,
             kv_append_raw: unsafe { std::mem::transmute_copy(&kv_p) },
@@ -4132,6 +5089,7 @@ impl StandaloneRuntime {
             block_scores_raw: unsafe { std::mem::transmute_copy(&bs_p) },
             block_topk_raw: unsafe { std::mem::transmute_copy(&bt_p) },
             attn_raw: unsafe { std::mem::transmute_copy(&at_p) },
+            attn_shared_raw,
         }))
     }
 
@@ -4205,6 +5163,28 @@ impl StandaloneRuntime {
         } else {
             Some(unsafe { std::mem::transmute_copy(&sym_batch) })
         };
+        let sym_snap = unsafe {
+            dlsym(
+                std::ptr::null_mut(),
+                c"tk_qwen4exp_p3_ple_postops_batch_snap_raw".as_ptr(),
+            )
+        };
+        let ple_postops_batch_snap_raw = if sym_snap.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&sym_snap) })
+        };
+        let sym_proj = unsafe {
+            dlsym(
+                std::ptr::null_mut(),
+                c"tk_qwen4exp_p3_ple_block_projected_raw".as_ptr(),
+            )
+        };
+        let ple_block_projected_raw = if sym_proj.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&sym_proj) })
+        };
         let weights = super::weights::ple::ple_wire(
             &self.objects.weights.table,
             self.objects.weights.native_dense.as_ref(),
@@ -4216,6 +5196,8 @@ impl StandaloneRuntime {
             scratch_bytes: self.ple_scratch_bytes,
             ple_block_raw: unsafe { std::mem::transmute_copy(&sym) },
             ple_postops_batch_raw,
+            ple_postops_batch_snap_raw,
+            ple_block_projected_raw,
         }))
     }
 
@@ -4645,6 +5627,231 @@ pub fn estimate_boot_bytes(plan: &Q4EnginePlan, sizes: &StandaloneSpecSizes) -> 
         .saturating_add(cache_bytes)
 }
 
+/// Standalone-runtime port of `engine.rs::FnCopy`: adaptive long-span copy proposer with
+/// `choose_len`, `wide_cap` + `adaptive_copy_window_cap`, bypass (`plan_next`), chaining
+/// (`chain_after`), and post-verify acceptance/ramp tracking (`observe`).
+pub struct StandaloneCopy {
+    cp: talus_spec::copy::CopyProposer,
+    enabled: bool,
+    bypass: bool,
+    chain: bool,
+    row_cost: f64,
+    min_gain: f64,
+    next: Option<talus_spec::copy::CopyMatch>,
+    next_toks: Vec<i32>,
+    cur: Option<(talus_spec::copy::CopyMatch, usize, bool)>,
+    out: Vec<i32>,
+    base_rows: usize,
+    wide_q: f64,
+    mid_rows: usize,
+    long_ok: bool,
+    ramp: bool,
+    adapt: bool,
+    last_accepted_run: usize,
+    reject_streak: u32,
+}
+
+impl StandaloneCopy {
+    pub fn from_env() -> Self {
+        let flag = |n: &str| talus_spec::copy::copy_env_f64(n).is_none_or(|v| v != 0.0);
+        Self {
+            cp: talus_spec::copy::CopyProposer::new(talus_spec::copy::copy_cfg_from_env()),
+            enabled: talus_spec::copy::copy_enabled(),
+            bypass: flag("BYPASS"),
+            chain: flag("CHAIN"),
+            row_cost: talus_spec::copy::copy_env_f64("ROWCOST")
+                .unwrap_or(0.10)
+                .max(0.0),
+            min_gain: talus_spec::copy::copy_env_f64("GAIN").unwrap_or(0.03),
+            next: None,
+            next_toks: Vec::new(),
+            cur: None,
+            out: Vec::new(),
+            base_rows: 8,
+            wide_q: talus_spec::copy::copy_env_f64("WIDE_Q").unwrap_or(0.95),
+            mid_rows: super::verify_mtp::K_COPY_MID_ROWS,
+            long_ok: false,
+            ramp: flag("WIDE_RAMP"),
+            adapt: flag("ADAPT"),
+            last_accepted_run: 0,
+            reject_streak: 0,
+        }
+    }
+
+    pub fn begin(&mut self, ids: &[i32]) {
+        self.cp.sync(ids);
+        self.cp.begin_request();
+        self.next = None;
+        self.next_toks.clear();
+        self.cur = None;
+        self.long_ok = false;
+        self.last_accepted_run = 0;
+        self.reject_streak = 0;
+        let _ = self.cp.take_stats();
+    }
+
+    #[inline]
+    pub fn push(&mut self, tok: i32) {
+        if self.enabled {
+            self.cp.push(tok);
+        }
+    }
+
+    fn wide_cap(&self, m: &talus_spec::copy::CopyMatch, avail: usize, rows: usize) -> usize {
+        let cap = if rows + avail <= self.base_rows || self.cp.accept_rate(m) >= self.wide_q {
+            avail
+        } else {
+            avail.min(self.base_rows.saturating_sub(rows))
+        };
+        let cap = if self.ramp && !self.long_ok && rows + cap > self.mid_rows {
+            cap.min(self.mid_rows.saturating_sub(rows))
+        } else {
+            cap
+        };
+        if self.adapt {
+            let adapt_cap = talus_spec::copy::adaptive_copy_window_cap(
+                m.len,
+                m.resumed,
+                self.base_rows,
+                self.mid_rows,
+                super::verify_mtp::K_VERIFY_MAX_T,
+                self.last_accepted_run,
+                self.reject_streak,
+                self.long_ok,
+                rows,
+            );
+            cap.min(adapt_cap)
+        } else {
+            cap
+        }
+    }
+
+    pub fn plan_next<F: Fn(i32) -> bool>(&mut self, cap: i32, sampled: bool, is_eos: F) -> bool {
+        self.next = None;
+        if !self.enabled || !self.bypass || cap < 1 {
+            return false;
+        }
+        let m = self
+            .cp
+            .propose(&[], cap as usize, sampled, sampled, is_eos, &mut self.out);
+        if let Some(m) = m {
+            let k = self.cp.choose_len(
+                &m,
+                self.wide_cap(&m, self.out.len(), 1),
+                self.row_cost,
+                self.min_gain,
+            );
+            if k > 0 {
+                self.next_toks.clear();
+                self.next_toks.extend_from_slice(&self.out[..k]);
+                self.next = Some(m);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn take_next(&mut self, max_len: usize, dst: &mut [i32]) -> usize {
+        let Some(m) = self.next.take() else {
+            return 0;
+        };
+        let n = self.next_toks.len().min(max_len).min(dst.len());
+        if n == 0 {
+            return 0;
+        }
+        dst[..n].copy_from_slice(&self.next_toks[..n]);
+        self.cur = Some((m, n, false));
+        n
+    }
+
+    pub fn chain_after<F: Fn(i32) -> bool>(
+        &mut self,
+        drafts: &[i32],
+        cap: usize,
+        sampled: bool,
+        is_eos: F,
+        cbuf: &mut [i32],
+    ) -> usize {
+        if !self.enabled || !self.chain || cap < 1 || drafts.is_empty() {
+            return 0;
+        }
+        if drafts.iter().any(|&t| is_eos(t)) {
+            return 0;
+        }
+        let cap = cap.min(cbuf.len());
+        let Some(m) = self
+            .cp
+            .propose(drafts, cap, sampled, false, is_eos, &mut self.out)
+        else {
+            return 0;
+        };
+        let k = self.cp.choose_len(
+            &m,
+            self.wide_cap(&m, self.out.len(), 1 + drafts.len()),
+            self.row_cost,
+            self.min_gain,
+        );
+        if k == 0 {
+            return 0;
+        }
+        cbuf[..k].copy_from_slice(&self.out[..k]);
+        self.cur = Some((m, k, true));
+        k
+    }
+
+    pub fn observe(&mut self, a: i32, t_mtp: i32) {
+        self.long_ok = false;
+        if let Some((m, k, chained)) = self.cur.take() {
+            let mtp_rows = if chained { (t_mtp - 1).max(0) } else { 0 };
+            let whole = a >= mtp_rows + k as i32;
+            self.long_ok = whole && 1 + mtp_rows as usize + k >= self.mid_rows;
+            if whole {
+                self.reject_streak = 0;
+                self.last_accepted_run = 1 + mtp_rows as usize + k;
+            } else {
+                self.reject_streak = self.reject_streak.saturating_add(1);
+                let acc_win = 1 + a.max(0) as usize;
+                self.last_accepted_run = acc_win.max(self.base_rows);
+            }
+            if chained {
+                if a >= mtp_rows {
+                    self.cp.observe(&m, k, (a - mtp_rows) as usize, true);
+                }
+            } else {
+                self.cp.observe(&m, k, a.max(0) as usize, false);
+            }
+        } else {
+            self.reject_streak = 0;
+            self.last_accepted_run = 0;
+        }
+    }
+}
+
+fn parse_dflash_hq(df_hq: &[i32], nd: usize) -> Vec<talus_spec::ssamp::SparseDist> {
+    const STRIDE: usize = super::verify_mtp::K_SPEC_Q_STRIDE;
+    let mut out = Vec::with_capacity(nd);
+    for i in 0..nd {
+        let base = i * STRIDE;
+        if base + STRIDE > df_hq.len() {
+            out.push(talus_spec::ssamp::SparseDist::new());
+            continue;
+        }
+        let mut pairs = Vec::with_capacity(16);
+        for j in 0..64 {
+            let id = df_hq[base + j];
+            if id < 0 {
+                break;
+            }
+            let w = f32::from_bits(df_hq[base + 64 + j] as u32) as f64;
+            if w > 0.0 && w.is_finite() {
+                pairs.push((id, w));
+            }
+        }
+        out.push(talus_spec::ssamp::SparseDist::from_weights(pairs));
+    }
+    out
+}
+
 /// Pure-Rust owned state for one active cooperative prefill/decode lane (`main` or `batch slot i`).
 pub struct OwnedBSlot {
     pub active: bool,
@@ -4664,16 +5871,19 @@ pub struct OwnedBSlot {
     pub rng: talus_spec::sampling::Mt19937_64,
     pub recent: Vec<i32>,
     pub lookup: talus_spec::PromptLookupDrafter,
-    pub copy_proposer: talus_spec::copy::CopyProposer,
+    pub copy_proposer: StandaloneCopy,
     pub pending_drafts: Vec<i32>,
+    pub pending_draft_hq: Vec<i32>,
     pub t0: std::time::Instant,
     pub prefill_done_at: Option<std::time::Instant>,
     pub reused_tokens: usize,
     pub drafts_offered: u64,
     pub drafts_accepted: u64,
     pub exact_pred: Option<i32>,
+    pub need_solo_exact_df: bool,
     pub pic_rows: Option<Vec<f32>>,
     pub pic_row_of: Vec<i64>,
+    pub pic_mrope: Vec<i32>,
 }
 
 impl OwnedBSlot {
@@ -4698,18 +5908,19 @@ impl OwnedBSlot {
             ),
             recent: Vec::new(),
             lookup: talus_spec::PromptLookupDrafter::new(),
-            copy_proposer: talus_spec::copy::CopyProposer::new(
-                talus_spec::copy::copy_cfg_from_env(),
-            ),
+            copy_proposer: StandaloneCopy::from_env(),
             pending_drafts: Vec::new(),
+            pending_draft_hq: Vec::new(),
             t0: std::time::Instant::now(),
             prefill_done_at: None,
             reused_tokens: 0,
             drafts_offered: 0,
             drafts_accepted: 0,
             exact_pred: None,
+            need_solo_exact_df: false,
             pic_rows: None,
             pic_row_of: Vec::new(),
+            pic_mrope: Vec::new(),
         }
     }
 
@@ -4747,9 +5958,9 @@ impl OwnedBSlot {
         self.recent = prompt.clone();
         self.lookup = talus_spec::PromptLookupDrafter::new();
         self.lookup.reset(&prompt);
-        self.copy_proposer.sync(&prompt);
-        self.copy_proposer.begin_request();
+        self.copy_proposer.begin(&prompt);
         self.pending_drafts.clear();
+        self.pending_draft_hq.clear();
         self.prompt = prompt;
         self.samp = samp;
         self.bias = bias;
@@ -4760,8 +5971,10 @@ impl OwnedBSlot {
         self.drafts_offered = 0;
         self.drafts_accepted = 0;
         self.exact_pred = None;
+        self.need_solo_exact_df = false;
         self.pic_rows = None;
         self.pic_row_of.clear();
+        self.pic_mrope.clear();
     }
 
     pub fn clear(&mut self) {
@@ -4771,6 +5984,12 @@ impl OwnedBSlot {
         self.prompt_pos = 0;
         self.produced = 0;
         self.recent.clear();
+        self.pending_drafts.clear();
+        self.pending_draft_hq.clear();
+        self.need_solo_exact_df = false;
+        self.pic_rows = None;
+        self.pic_row_of.clear();
+        self.pic_mrope.clear();
     }
 }
 
@@ -4856,6 +6075,8 @@ struct StandaloneServeAdapter<'a> {
     max_t: i32,
     trace: bool,
     batch: OwnedBatchState,
+    coalesce_until: Option<std::time::Instant>,
+    coalesce_cap: Option<std::time::Instant>,
 }
 
 impl StandaloneServeAdapter<'_> {
@@ -4877,9 +6098,6 @@ impl StandaloneServeAdapter<'_> {
         let bias = parse_logit_bias_text(req.bias_text.as_deref());
         let prompt_i32: Vec<i32> = req.ids.iter().map(|&t| t as i32).collect();
         let is_greedy = samp.is_greedy() && !samp.has_penalties(&prompt_i32) && bias.is_empty();
-        let (start_pos, exact_pred) = self
-            .rt
-            .prepare_lane_for_prompt_exact(slot, &req.ids, is_greedy)?;
         if self.rt.objects.kv_pool.active() {
             let need_cells = (req.ids.len() as i64) + max_new.max(0) + 64;
             let lane_idx = match slot {
@@ -4892,6 +6110,21 @@ impl StandaloneServeAdapter<'_> {
                 ));
             }
         }
+        let (start_pos, exact_pred) = if req.geni {
+            match slot {
+                None => self.rt.reset_main_session()?,
+                Some(idx) => self.rt.reset_slot(idx)?,
+            }
+            (0, None)
+        } else {
+            let res = self
+                .rt
+                .prepare_lane_for_prompt_exact(slot, &req.ids, is_greedy)?;
+            if res.0 == 0 {
+                self.rt.set_lane_mrope_offset(slot, 0);
+            }
+            res
+        };
         let bslot = match slot {
             None => &mut self.batch.main_slot,
             Some(idx) => self
@@ -5011,7 +6244,7 @@ impl StandaloneServeAdapter<'_> {
         &mut self,
         req: &super::cli::ParsedServeGenRequest,
         frame: Option<&[u8]>,
-    ) -> Result<Option<(Vec<f32>, Vec<i64>)>, String> {
+    ) -> Result<Option<(Vec<f32>, Vec<i64>, Vec<i32>)>, String> {
         use super::vision::{ImageEncoder, PixelImage, RawImage};
         use super::vision_req::{build, place, PicRec};
 
@@ -5029,7 +6262,7 @@ impl StandaloneServeAdapter<'_> {
                 req.ids.len() as i64,
                 &req.img_keys,
             )?;
-            return Ok(Some((p.rows, p.row_of)));
+            return Ok(Some((p.rows, p.row_of, p.mrope)));
         }
         if !req.pixels {
             return Ok(None);
@@ -5177,7 +6410,7 @@ impl StandaloneServeAdapter<'_> {
                 content: &[],
             })
             .collect();
-        let (row_of, _mrope, _keys) = place(
+        let (row_of, mrope, _keys) = place(
             &recs,
             &req.ids,
             pad_id,
@@ -5188,7 +6421,7 @@ impl StandaloneServeAdapter<'_> {
             req.vid_frames,
             "image encoder",
         )?;
-        Ok(Some((all_rows, row_of)))
+        Ok(Some((all_rows, row_of, mrope)))
     }
 }
 
@@ -5228,6 +6461,32 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
         Ok(())
     }
 
+    fn note_stop(&mut self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        if self.batch.main_slot.active {
+            Self::emit_done(&self.batch.main_slot, "cancel", out)?;
+            self.batch.main_slot.clear();
+            self.rt.touch_lane(None);
+        }
+        Ok(())
+    }
+
+    fn batch_coalesce_wait(&self) -> std::time::Duration {
+        let Some(until) = self.coalesce_until else {
+            return std::time::Duration::ZERO;
+        };
+        if self.batch.main_slot.active {
+            return std::time::Duration::ZERO;
+        }
+        let any_pending_prefill_or_first =
+            self.batch.slots.iter().any(|s| {
+                s.active && (s.is_prefilling() || !s.first_emitted || s.exact_pred.is_some())
+            });
+        if any_pending_prefill_or_first {
+            return std::time::Duration::ZERO;
+        }
+        until.saturating_duration_since(std::time::Instant::now())
+    }
+
     fn handle_command(
         &mut self,
         cmd: talus_sched::batch::SlotCommand<'_>,
@@ -5259,9 +6518,17 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         };
                         match self.admit_request(None, req.max_new, &req) {
                             Ok(reused) => {
-                                if let Some((rows, row_of)) = pic {
+                                if let Some((rows, row_of, mrope)) = pic {
+                                    let n = req.ids.len();
+                                    let moff = if n > 0 && mrope.len() >= n * 3 {
+                                        mrope[(n - 1) * 3] - (n - 1) as i32
+                                    } else {
+                                        0
+                                    };
+                                    self.rt.set_lane_mrope_offset(None, moff);
                                     self.batch.main_slot.pic_rows = Some(rows);
                                     self.batch.main_slot.pic_row_of = row_of;
+                                    self.batch.main_slot.pic_mrope = mrope;
                                 }
                                 if reused > 0 {
                                     Self::emit(out, &format!("REUSE {reused}"))?;
@@ -5292,10 +6559,18 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                 };
                                 match self.admit_request(Some(slot), max_new, &req) {
                                     Ok(_) => {
-                                        if let Some((rows, row_of)) = pic {
+                                        if let Some((rows, row_of, mrope)) = pic {
+                                            let n = req.ids.len();
+                                            let moff = if n > 0 && mrope.len() >= n * 3 {
+                                                mrope[(n - 1) * 3] - (n - 1) as i32
+                                            } else {
+                                                0
+                                            };
+                                            self.rt.set_lane_mrope_offset(Some(slot), moff);
                                             if let Some(s) = self.batch.slots.get_mut(slot) {
                                                 s.pic_rows = Some(rows);
                                                 s.pic_row_of = row_of;
+                                                s.pic_mrope = mrope;
                                             }
                                         }
                                     }
@@ -5440,6 +6715,89 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
         let all_res = self.rt.all_experts_resident();
         let has_va = self.rt.objects.verifier_arena.is_some();
 
+        // Fast-flush ALL pending exact-hit batch admissions together before entering decode
+        // so concurrent `BPREFILL`/`BGEN` bursts emit every slot's token 0 in ~1 ms and enter
+        // full-concurrency batched decode on step 1 (matching `main`'s `slot_prefill_finish_batch`).
+        if !self.batch.main_slot.active {
+            let active_batch_slots = self.batch.slots.iter().filter(|s| s.active).count();
+            if active_batch_slots >= 1 {
+                let mut flushed_any = false;
+                for s_idx in 0..self.batch.slots.len() {
+                    let ready_exact = {
+                        let b = &self.batch.slots[s_idx];
+                        b.active
+                            && !b.stop_requested
+                            && !b.first_emitted
+                            && !b.is_prefilling()
+                            && b.exact_pred.is_some()
+                    };
+                    if !ready_exact {
+                        continue;
+                    }
+                    let bslot = &mut self.batch.slots[s_idx];
+                    let Some(tok) = bslot.exact_pred.take() else {
+                        continue;
+                    };
+                    flushed_any = true;
+                    bslot.last_tok = tok;
+                    bslot.prefill_done_at = Some(std::time::Instant::now());
+                    let prompt_ms = bslot
+                        .prefill_done_at
+                        .unwrap_or_else(std::time::Instant::now)
+                        .saturating_duration_since(bslot.t0)
+                        .as_secs_f64()
+                        * 1000.0;
+                    let prompt_total = bslot.prompt.len();
+                    let cache_n = bslot.reused_tokens.min(prompt_total);
+                    let prompt_new = prompt_total.saturating_sub(cache_n);
+                    bslot.produced += 1;
+                    bslot.first_emitted = true;
+                    bslot.recent.push(tok);
+                    bslot.lookup.push(tok);
+                    bslot.copy_proposer.push(tok);
+                    let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
+                    let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
+                    let cont = i32::from(!finished_now);
+                    if bslot.from_bprefill {
+                        Self::emit(out, &format!("BPT {s_idx} {tok}"))?;
+                        Self::emit(
+                            out,
+                            &format!(
+                                "BPDONE {s_idx} {prompt_total} {prompt_ms:.1} 0.0 {reason} {cache_n}"
+                            ),
+                        )?;
+                        Self::emit(out, &format!("BPADMIT {s_idx} {cont}"))?;
+                    } else {
+                        Self::emit(out, &format!("T {tok}"))?;
+                        Self::emit(
+                            out,
+                            &format!(
+                                "DONE 1 {prompt_total} {prompt_ms:.1} 0.0 {reason} 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
+                            ),
+                        )?;
+                        Self::emit(out, &format!("BADM {s_idx} {cont}"))?;
+                    }
+                    if finished_now {
+                        bslot.clear();
+                        self.rt.touch_lane(Some(s_idx));
+                    } else {
+                        bslot.need_solo_exact_df = bslot.pic_rows.is_none();
+                    }
+                }
+                if flushed_any {
+                    let now = std::time::Instant::now();
+                    let cap = *self
+                        .coalesce_cap
+                        .get_or_insert(now + std::time::Duration::from_millis(6));
+                    self.coalesce_until =
+                        Some((now + std::time::Duration::from_millis(3)).min(cap));
+                    return Ok(());
+                }
+            }
+        }
+        self.coalesce_until = None;
+        self.coalesce_cap = None;
+
         // True batched multi-slot decode: when 2+ batch slots are ready to decode (greedy,
         // no prefill/stop/main active), step ALL of them in ONE forward pass so weights are
         // read ONCE for all C slots instead of C separate passes.
@@ -5466,6 +6824,9 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                 }
             }
             if dec_slots.len() >= 2 && (dec_slots.len() as i32) <= max_t {
+                for &idx in &dec_slots {
+                    self.batch.slots[idx].need_solo_exact_df = false;
+                }
                 let use_df_batch = super::dflash::use_for_batch_n(dec_slots.len())
                     && self.rt.plan.opts.spec > 0
                     && std::env::var("TALUS_FN_BATCH_NO_VERIFY").ok().as_deref() != Some("1");
@@ -5521,9 +6882,17 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                             };
                             let n_embd = self.rt.plan.model_cfg.n_embd.max(1) as usize;
                             let mut still: Vec<(usize, usize, i32, i32)> = Vec::with_capacity(n_c);
-                            let mut commit_items: Vec<(usize, usize, i32)> =
+                            let mut commit_items: Vec<(usize, usize, i32, i32)> =
                                 Vec::with_capacity(n_c);
                             let mut commit_err: Option<String> = None;
+                            let btrace =
+                                std::env::var("TALUS_BATCH_TRACE").ok().as_deref() == Some("1");
+                            if btrace {
+                                eprintln!(
+                                    "[btrace] step wins={:?} preds={:?} pos={:?}",
+                                    win_bufs, preds, win_pos
+                                );
+                            }
                             for (i, &idx) in dec_slots.iter().enumerate() {
                                 let row0 = win_row0[i];
                                 let w = &win_bufs[i];
@@ -5552,10 +6921,11 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                         done_reason = Some("length");
                                     }
                                 }
-                                commit_items.push((idx, row0, keep as i32));
+                                commit_items.push((idx, row0, keep as i32, w.len() as i32));
                                 for j in 0..keep {
                                     self.rt.batch_lanes[idx].live_ids.push(w[j]);
                                 }
+                                self.rt.sync_lane_ple_prev_from_live_ids(Some(idx));
                                 let s = &mut self.batch.slots[idx];
                                 s.pos += keep as i32;
                                 s.produced += keep as i64;
@@ -5664,7 +7034,8 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                                 row0 + (keep_i32 as usize).saturating_sub(1);
                                             let anchor = preds[last_row];
                                             let r_ptr = unsafe { r_base.add(last_row * hcn) };
-                                            (idx, anchor, r_ptr, pos0 + keep_i32)
+                                            let moff = self.rt.lane_mrope_offset(Some(idx));
+                                            (idx, anchor, r_ptr, (pos0 + keep_i32 + moff).max(0))
                                         })
                                         .collect();
                                     let min_room = still
@@ -5680,7 +7051,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                     let mtp_cap = std::env::var("TALUS_MTP_MAX_STEPS")
                                         .ok()
                                         .and_then(|v| v.parse::<usize>().ok())
-                                        .unwrap_or(if ns <= 3 { 2 } else { 1 })
+                                        .unwrap_or(if ns <= 4 { 2 } else { 1 })
                                         .clamp(1, 7);
                                     let n_steps = (next_want as usize).min(min_room).min(mtp_cap);
                                     if n_steps > 0 {
@@ -5774,7 +7145,20 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             }
         }
 
-        let Some(slot_id) = self.batch.pick_next_active() else {
+        // When `main_slot` is inactive and any batch slot still needs prefill/admission
+        // (`is_prefilling() || !first_emitted`), finish prefilling sibling batch slots BEFORE
+        // decoding any already-prefilled batch slot (matches `engine.rs:3648` `any_prefilling()`).
+        let pf_slot = if !self.batch.main_slot.active {
+            self.batch
+                .slots
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.active && (s.is_prefilling() || !s.first_emitted))
+                .map(|(i, _)| Some(i))
+        } else {
+            None
+        };
+        let Some(slot_id) = pf_slot.or_else(|| self.batch.pick_next_active()) else {
             return Ok(());
         };
         let spec_k = self.rt.plan.opts.spec.clamp(0, (max_t - 1).max(0)) as usize;
@@ -5847,6 +7231,79 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                 if finished_now {
                     bslot.clear();
                     self.rt.touch_lane(slot_id);
+                } else {
+                    let is_solo_slot = slot_id.is_none() || active_batch_slots <= 1;
+                    let sampled = !bslot.samp.is_greedy();
+                    let stop_toks = bslot.samp.stop_tokens.clone();
+                    let ignore_eos = bslot.ignore_eos;
+                    let copy_cap = ((max_t - 1).max(0) as usize)
+                        .min((bslot.max_new - bslot.produced).max(0) as usize)
+                        as i32;
+                    let planned_copy = bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
+                        !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
+                    });
+                    if super::dflash::is_active() && spec_k > 0 && is_solo_slot {
+                        let df_key = match slot_id {
+                            None => std::ptr::dangling_mut::<std::ffi::c_void>(),
+                            Some(idx) => (idx + 2) as *mut std::ffi::c_void,
+                        };
+                        super::dflash::note_solo_mtp(df_key);
+                        let tau = if bslot.samp.is_greedy() {
+                            0.0
+                        } else {
+                            bslot.samp.temp.max(0.0)
+                        };
+                        unsafe {
+                            super::dflash::set_sampling(df_key, tau, bslot.rng.next_u64() as u32);
+                        }
+                        let df_max = (super::dflash::solo_max_drafts() as usize)
+                            .max(spec_k)
+                            .min((max_t - 1).max(1) as usize)
+                            .min(15);
+                        let k_want = if planned_copy {
+                            1
+                        } else {
+                            df_max.min((bslot.max_new - bslot.produced).max(0) as usize) as i32
+                        };
+                        if k_want > 0 {
+                            let mut df_out = [0i32; 16];
+                            let mut df_hq = [0i32; 16 * super::verify_mtp::K_SPEC_Q_STRIDE];
+                            let out_hq_ptr = if sampled {
+                                df_hq.as_mut_ptr()
+                            } else {
+                                std::ptr::null_mut()
+                            };
+                            let min_p = self.rt.plan.opts.spec_min_p as f32;
+                            let cs = self.rt.stream.raw().cast();
+                            if let Ok(Some(nd)) = unsafe {
+                                super::dflash::draft_solo_exact(
+                                    df_key,
+                                    prompt_total as i64,
+                                    tok,
+                                    k_want,
+                                    min_p,
+                                    &mut df_out,
+                                    None,
+                                    out_hq_ptr,
+                                    cs,
+                                )
+                            } {
+                                if !planned_copy && nd > 0 {
+                                    bslot.pending_drafts.clear();
+                                    bslot
+                                        .pending_drafts
+                                        .extend_from_slice(&df_out[..nd as usize]);
+                                    bslot.pending_draft_hq.clear();
+                                    if sampled {
+                                        bslot.pending_draft_hq.extend_from_slice(
+                                            &df_hq[..(nd as usize)
+                                                * super::verify_mtp::K_SPEC_Q_STRIDE],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -5877,7 +7334,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                 let pic = bslot
                     .pic_rows
                     .as_deref()
-                    .map(|r| (r, bslot.pic_row_of.as_slice()));
+                    .map(|r| (r, bslot.pic_row_of.as_slice(), bslot.pic_mrope.as_slice()));
                 let res = pf.run_chunk_with_pic(
                     self.rt,
                     slot_id,
@@ -5957,24 +7414,36 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         None => self.rt.main_lane.live_ids.extend_from_slice(&chunk),
                         Some(idx) => self.rt.batch_lanes[idx].live_ids.extend_from_slice(&chunk),
                     }
+                    self.rt.sync_lane_ple_prev_from_live_ids(slot_id);
                     bslot.prompt_pos = end;
                     bslot.pos += chunk.len() as i32;
                     bslot.last_tok = pred;
                     if !bslot.is_prefilling() {
                         bslot.prefill_done_at = Some(std::time::Instant::now());
-                        let want_ckpt = bslot.prompt.len() >= 16
+                        let want_ckpt = bslot.pic_rows.is_none()
+                            && bslot.prompt.len() >= 16
                             && bslot.prompt.len() > bslot.reused_tokens + 16;
                         // Prompt finished: sample first token if non-greedy/biased/penalized.
                         let need_host = !bslot.samp.is_greedy()
                             || bslot.samp.has_penalties(&bslot.recent)
                             || !bslot.bias.is_empty();
                         if need_host {
-                            match self.rt.sample_from_head_logits(
-                                &bslot.samp,
-                                &bslot.recent,
-                                &mut bslot.rng,
-                                &bslot.bias,
-                            ) {
+                            let use_gpu_samp = !bslot.samp.is_greedy()
+                                && !bslot.samp.has_penalties(&bslot.recent)
+                                && bslot.bias.is_empty()
+                                && self.rt.p3.is_some();
+                            let sres = if use_gpu_samp {
+                                self.rt
+                                    .sample_head_logits_gpu_one(&bslot.samp, bslot.pos as u64)
+                            } else {
+                                self.rt.sample_from_head_logits(
+                                    &bslot.samp,
+                                    &bslot.recent,
+                                    &mut bslot.rng,
+                                    &bslot.bias,
+                                )
+                            };
+                            match sres {
                                 Ok(t) => bslot.last_tok = t,
                                 Err(e) => {
                                     Self::emit_err(slot_id, &e, out)?;
@@ -6074,46 +7543,99 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         if finished_now {
                             bslot.clear();
                             self.rt.touch_lane(slot_id);
-                        } else if super::dflash::is_active() && spec_k > 0 {
-                            let df_key = match slot_id {
-                                None => std::ptr::dangling_mut::<std::ffi::c_void>(),
-                                Some(idx) => (idx + 2) as *mut std::ffi::c_void,
-                            };
-                            let df_max = (super::dflash::solo_max_drafts() as usize)
-                                .max(spec_k)
-                                .min((max_t - 1).max(1) as usize)
-                                .min(15);
-                            let k_want =
-                                df_max.min((bslot.max_new - bslot.produced).max(0) as usize) as i32;
-                            if k_want > 0 {
-                                let mut df_out = [0i32; 16];
-                                let min_p = self.rt.plan.opts.spec_min_p as f32;
-                                let cs = self.rt.stream.raw().cast();
-                                match unsafe {
-                                    super::dflash::draft_solo_after_prefill(
+                        } else {
+                            let is_solo_slot = slot_id.is_none() || active_batch_slots <= 1;
+                            let sampled = !bslot.samp.is_greedy();
+                            let stop_toks = bslot.samp.stop_tokens.clone();
+                            let ignore_eos = bslot.ignore_eos;
+                            let copy_cap = ((max_t - 1).max(0) as usize)
+                                .min((bslot.max_new - bslot.produced).max(0) as usize)
+                                as i32;
+                            let planned_copy =
+                                bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
+                                    !ignore_eos
+                                        && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
+                                });
+                            if super::dflash::is_active() && spec_k > 0 && is_solo_slot {
+                                let df_key = match slot_id {
+                                    None => std::ptr::dangling_mut::<std::ffi::c_void>(),
+                                    Some(idx) => (idx + 2) as *mut std::ffi::c_void,
+                                };
+                                super::dflash::note_solo_mtp(df_key);
+                                let tau = if bslot.samp.is_greedy() {
+                                    0.0
+                                } else {
+                                    bslot.samp.temp.max(0.0)
+                                };
+                                unsafe {
+                                    super::dflash::set_sampling(
                                         df_key,
-                                        i64::from(bslot.pos),
-                                        tok,
-                                        k_want,
-                                        min_p,
-                                        &mut df_out,
-                                        None,
-                                        std::ptr::null_mut(),
-                                        cs,
-                                    )
-                                } {
-                                    Ok(Some(nd)) if nd > 0 => {
-                                        bslot.pending_drafts.clear();
-                                        bslot
-                                            .pending_drafts
-                                            .extend_from_slice(&df_out[..nd as usize]);
+                                        tau,
+                                        bslot.rng.next_u64() as u32,
+                                    );
+                                }
+                                let df_max = (super::dflash::solo_max_drafts() as usize)
+                                    .max(spec_k)
+                                    .min((max_t - 1).max(1) as usize)
+                                    .min(15);
+                                let k_want = if planned_copy {
+                                    1
+                                } else {
+                                    df_max.min((bslot.max_new - bslot.produced).max(0) as usize)
+                                        as i32
+                                };
+                                if k_want > 0 {
+                                    let mut df_out = [0i32; 16];
+                                    let mut df_hq = [0i32; 16 * super::verify_mtp::K_SPEC_Q_STRIDE];
+                                    let out_hq_ptr = if sampled {
+                                        df_hq.as_mut_ptr()
+                                    } else {
+                                        std::ptr::null_mut()
+                                    };
+                                    let min_p = self.rt.plan.opts.spec_min_p as f32;
+                                    let cs = self.rt.stream.raw().cast();
+                                    match unsafe {
+                                        super::dflash::draft_solo_after_prefill(
+                                            df_key,
+                                            i64::from(bslot.pos),
+                                            tok,
+                                            k_want,
+                                            min_p,
+                                            &mut df_out,
+                                            None,
+                                            out_hq_ptr,
+                                            cs,
+                                        )
+                                    } {
+                                        Ok(Some(nd)) => {
+                                            if !planned_copy && nd > 0 {
+                                                bslot.pending_drafts.clear();
+                                                bslot
+                                                    .pending_drafts
+                                                    .extend_from_slice(&df_out[..nd as usize]);
+                                                bslot.pending_draft_hq.clear();
+                                                if sampled {
+                                                    bslot.pending_draft_hq.extend_from_slice(
+                                                        &df_hq[..(nd as usize)
+                                                            * super::verify_mtp::K_SPEC_Q_STRIDE],
+                                                    );
+                                                }
+                                            }
+                                            if is_solo_slot && bslot.pic_rows.is_none() {
+                                                unsafe {
+                                                    super::dflash::exact_ring_save(
+                                                        prompt_total as i64,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "talus-qwen4exp: dflash::draft_solo_after_prefill warn: {e}"
+                                            );
+                                        }
+                                        _ => {}
                                     }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "talus-qwen4exp: dflash::draft_solo_after_prefill warn: {e}"
-                                        );
-                                    }
-                                    _ => {}
                                 }
                             }
                         }
@@ -6140,73 +7662,122 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
         let is_solo_slot = slot_id.is_none() || active_batch_slots <= 1;
         let use_df_here =
             super::dflash::is_active() && (is_solo_slot || super::dflash::use_for_batch_n(1));
-        if use_df_here {
-            let tau = if bslot.samp.is_greedy() {
-                0.0
-            } else {
-                bslot.samp.temp.max(0.0)
-            };
-            unsafe {
-                super::dflash::set_sampling(df_key, tau, bslot.rng.next_u64() as u32);
+        if use_df_here && is_solo_slot {
+            super::dflash::note_solo_mtp(df_key);
+        }
+        let mut draft_buf = [0i32; super::verify_mtp::K_VERIFY_MAX_T];
+        let sampled = !bslot.samp.is_greedy();
+        let stop_toks = bslot.samp.stop_tokens.clone();
+        let ignore_eos = bslot.ignore_eos;
+        if bslot.need_solo_exact_df {
+            bslot.need_solo_exact_df = false;
+            if is_solo_slot && use_df_here && spec_k > 0 && room > 1 {
+                let copy_cap = ((max_t - 1).max(0) as usize).min(room) as i32;
+                let planned_copy = bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
+                    !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
+                });
+                let tau = if bslot.samp.is_greedy() {
+                    0.0
+                } else {
+                    bslot.samp.temp.max(0.0)
+                };
+                unsafe {
+                    super::dflash::set_sampling(df_key, tau, bslot.rng.next_u64() as u32);
+                }
+                let df_max = (super::dflash::solo_max_drafts() as usize)
+                    .max(spec_k)
+                    .min((max_t - 1).max(1) as usize)
+                    .min(15);
+                let k_want = if planned_copy {
+                    1
+                } else {
+                    df_max.min(room) as i32
+                };
+                if k_want > 0 {
+                    let mut df_out = [0i32; 16];
+                    let mut df_hq = [0i32; 16 * super::verify_mtp::K_SPEC_Q_STRIDE];
+                    let out_hq_ptr = if sampled {
+                        df_hq.as_mut_ptr()
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    let min_p = self.rt.plan.opts.spec_min_p as f32;
+                    let cs = self.rt.stream.raw().cast();
+                    if let Ok(Some(nd)) = unsafe {
+                        super::dflash::draft_solo_exact(
+                            df_key,
+                            bslot.prompt.len() as i64,
+                            bslot.last_tok,
+                            k_want,
+                            min_p,
+                            &mut df_out,
+                            None,
+                            out_hq_ptr,
+                            cs,
+                        )
+                    } {
+                        if !planned_copy && nd > 0 {
+                            bslot.pending_drafts.clear();
+                            bslot
+                                .pending_drafts
+                                .extend_from_slice(&df_out[..nd as usize]);
+                            bslot.pending_draft_hq.clear();
+                            if sampled {
+                                bslot.pending_draft_hq.extend_from_slice(
+                                    &df_hq[..(nd as usize) * super::verify_mtp::K_SPEC_Q_STRIDE],
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
-        let mut draft_buf = [0i32; 16];
-        let mut active_copy: Option<talus_spec::copy::CopyMatch> = None;
-        let n_draft = if can_spec {
-            let k = spec_k.min(room - 1).min(draft_buf.len());
-            let copy_k = ((max_t - 1).max(0) as usize)
+        let (n_draft, t_mtp, active_hq, active_nq) = if can_spec {
+            let max_draft = ((max_t - 1).max(0) as usize)
                 .min(room - 1)
                 .min(draft_buf.len());
-            let sampled = !bslot.samp.is_greedy();
-            let mut copy_vec = Vec::new();
-            let stop_toks = bslot.samp.stop_tokens.clone();
-            let ignore_eos = bslot.ignore_eos;
-            let cm = if copy_k > 0 {
-                bslot.copy_proposer.propose(
-                    &[],
-                    copy_k,
-                    sampled,
-                    sampled,
-                    |t| !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t)),
-                    &mut copy_vec,
-                )
-            } else {
-                None
-            };
-            if let Some(m) = cm {
-                let take = copy_vec.len().min(copy_k);
-                let min_take = if !bslot.pending_drafts.is_empty() {
-                    std::env::var("TALUS_COPY_MIN_DF_OVERRIDE")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(12)
-                } else {
-                    4
-                };
-                if take >= min_take {
-                    draft_buf[..take].copy_from_slice(&copy_vec[..take]);
-                    bslot.pending_drafts.clear();
-                    active_copy = Some(m);
-                    take
-                } else if !bslot.pending_drafts.is_empty() {
-                    let take = bslot.pending_drafts.len().min(copy_k);
-                    draft_buf[..take].copy_from_slice(&bslot.pending_drafts[..take]);
-                    bslot.pending_drafts.clear();
-                    take
-                } else {
-                    bslot.lookup.draft(k, &mut draft_buf[..k], 3)
-                }
-            } else if !bslot.pending_drafts.is_empty() {
-                let take = bslot.pending_drafts.len().min(copy_k);
-                draft_buf[..take].copy_from_slice(&bslot.pending_drafts[..take]);
+            let k = spec_k.min(max_draft);
+            let copy_n = bslot.copy_proposer.take_next(max_draft, &mut draft_buf);
+            if copy_n > 0 {
                 bslot.pending_drafts.clear();
-                take
+                bslot.pending_draft_hq.clear();
+                (copy_n, 1 + copy_n, Vec::new(), 0usize)
+            } else if !bslot.pending_drafts.is_empty() {
+                let n_df = bslot.pending_drafts.len().min(max_draft);
+                draft_buf[..n_df].copy_from_slice(&bslot.pending_drafts[..n_df]);
+                bslot.pending_drafts.clear();
+                let mut df_hq = std::mem::take(&mut bslot.pending_draft_hq);
+                let nq = (df_hq.len() / super::verify_mtp::K_SPEC_Q_STRIDE).min(n_df);
+                df_hq.truncate(nq * super::verify_mtp::K_SPEC_Q_STRIDE);
+                let chain_cap = max_draft.saturating_sub(n_df);
+                let mut cbuf = [0i32; super::verify_mtp::K_VERIFY_MAX_T];
+                let chain_n = if chain_cap > 0 {
+                    bslot.copy_proposer.chain_after(
+                        &draft_buf[..n_df],
+                        chain_cap,
+                        sampled,
+                        |t| !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t)),
+                        &mut cbuf[..chain_cap],
+                    )
+                } else {
+                    0
+                };
+                if chain_n > 0 {
+                    draft_buf[n_df..n_df + chain_n].copy_from_slice(&cbuf[..chain_n]);
+                }
+                (n_df + chain_n, 1 + n_df, df_hq, nq)
+            } else if !use_df_here && self.rt.mtp_drafter.is_none() {
+                bslot.pending_draft_hq.clear();
+                let n_lk = bslot.lookup.draft(k, &mut draft_buf[..k], 3);
+                (n_lk, 1 + n_lk, Vec::new(), 0usize)
             } else {
-                bslot.lookup.draft(k, &mut draft_buf[..k], 3)
+                bslot.pending_draft_hq.clear();
+                (0, 1, Vec::new(), 0usize)
             }
         } else {
             bslot.pending_drafts.clear();
-            0
+            bslot.pending_draft_hq.clear();
+            (0, 1, Vec::new(), 0usize)
         };
         if n_draft > 0 {
             let mut win = Vec::with_capacity(1 + n_draft);
@@ -6222,26 +7793,69 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     bslot.drafts_offered += n_draft as u64;
                     let mut accepted = 0usize;
                     let mut final_tok = preds[0];
-                    if need_host {
-                        // Exact lossless speculative verification for sampled/penalized/biased requests:
-                        // sample target token from row `i` of `head_logits` and accept `draft_buf[i]` iff equal.
+                    let use_gpu_spec = need_host
+                        && !bslot.samp.is_greedy()
+                        && !bslot.samp.has_penalties(&bslot.recent)
+                        && bslot.bias.is_empty()
+                        && self.rt.p3.is_some();
+                    if use_gpu_spec {
+                        match self.rt.sample_head_logits_gpu_spec(
+                            &bslot.samp,
+                            pos as u64,
+                            &draft_buf[..n_draft],
+                            &active_hq,
+                            active_nq,
+                        ) {
+                            Ok(gpu_out) => {
+                                final_tok = gpu_out[0];
+                                for i in 0..n_draft {
+                                    if gpu_out[i] == draft_buf[i] {
+                                        accepted += 1;
+                                        final_tok = gpu_out[i + 1];
+                                    } else {
+                                        final_tok = gpu_out[i];
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                Self::emit_err(slot_id, &e, out)?;
+                                bslot.clear();
+                                return Ok(());
+                            }
+                        }
+                    } else if need_host {
+                        // Exact lossless speculative rejection sampling (`talus_spec::ssamp::judge`):
+                        // host fallback for requests with repeat/freq/presence penalties or logit bias.
+                        let active_q = parse_dflash_hq(&active_hq, active_nq);
                         let mut sim_recent = bslot.recent.clone();
+                        let mut logits_buf = Vec::new();
+                        let empty_q = talus_spec::ssamp::SparseDist::new();
                         let mut sample_err: Option<String> = None;
                         for i in 0..n_draft {
-                            match self.rt.sample_from_head_logits_row(
+                            match self.rt.target_dist_from_head_logits_row(
                                 i,
                                 &bslot.samp,
                                 &sim_recent,
-                                &mut bslot.rng,
                                 &bslot.bias,
+                                &mut logits_buf,
                             ) {
-                                Ok(target_tok) => {
-                                    if target_tok == draft_buf[i] {
-                                        accepted += 1;
-                                        sim_recent.push(target_tok);
-                                    } else {
-                                        final_tok = target_tok;
-                                        break;
+                                Ok(p) => {
+                                    let q = active_q.get(i).unwrap_or(&empty_q);
+                                    match talus_spec::ssamp::judge(
+                                        &p,
+                                        q,
+                                        draft_buf[i],
+                                        &mut bslot.rng,
+                                    ) {
+                                        talus_spec::ssamp::Verdict::Accept => {
+                                            accepted += 1;
+                                            sim_recent.push(draft_buf[i]);
+                                        }
+                                        talus_spec::ssamp::Verdict::Reject(repl) => {
+                                            final_tok = repl;
+                                            break;
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -6251,14 +7865,14 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                             }
                         }
                         if sample_err.is_none() && accepted == n_draft {
-                            match self.rt.sample_from_head_logits_row(
+                            match self.rt.target_dist_from_head_logits_row(
                                 n_draft,
                                 &bslot.samp,
                                 &sim_recent,
-                                &mut bslot.rng,
                                 &bslot.bias,
+                                &mut logits_buf,
                             ) {
-                                Ok(bonus) => final_tok = bonus,
+                                Ok(p_bonus) => final_tok = p_bonus.draw(&mut bslot.rng),
                                 Err(e) => sample_err = Some(e),
                             }
                         }
@@ -6298,6 +7912,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                             .live_ids
                             .extend_from_slice(&win[..n_keep as usize]),
                     }
+                    self.rt.sync_lane_ple_prev_from_live_ids(slot_id);
                     bslot.pos += n_keep;
                     // Emit accepted drafts + bonus/correction token.
                     let mut emitted_eos = false;
@@ -6321,45 +7936,108 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         bslot.last_tok = final_tok;
                         emitted_eos = bslot.is_eos(final_tok);
                     }
-                    if let Some(m) = active_copy {
-                        bslot.copy_proposer.observe(&m, n_draft, accepted, false);
-                    }
+                    bslot.copy_proposer.observe(accepted as i32, t_mtp as i32);
                     if emitted_eos || bslot.produced >= bslot.max_new {
                         let reason = if emitted_eos { "stop" } else { "length" };
                         Self::emit_done(bslot, reason, out)?;
                         bslot.clear();
+                        if let Some(d) = self.rt.mtp_drafter.as_mut() {
+                            d.reset_slot(slot_id.unwrap_or(0));
+                        }
                         self.rt.touch_lane(slot_id);
-                    } else if use_df_here && !(active_copy.is_some() && accepted == n_draft) {
-                        let df_max = (super::dflash::solo_max_drafts() as usize)
-                            .max(spec_k)
-                            .min((max_t - 1).max(1) as usize)
-                            .min(15);
-                        let k_want =
-                            df_max.min((bslot.max_new - bslot.produced).max(0) as usize) as i32;
-                        if k_want > 0 {
-                            let mut df_out = [0i32; 16];
-                            let min_p = self.rt.plan.opts.spec_min_p as f32;
-                            let cs = self.rt.stream.raw().cast();
-                            let toks_for_df = [&win[..accepted], &[final_tok]].concat();
-                            if let Ok(Some(nd)) = unsafe {
-                                super::dflash::draft_solo(
-                                    df_key,
-                                    &toks_for_df,
-                                    i64::from(pos),
-                                    accepted as i32,
-                                    k_want,
-                                    min_p,
-                                    &mut df_out,
-                                    None,
-                                    std::ptr::null_mut(),
-                                    cs,
-                                )
-                            } {
-                                if nd > 0 {
-                                    bslot.pending_drafts.clear();
-                                    bslot
-                                        .pending_drafts
-                                        .extend_from_slice(&df_out[..nd as usize]);
+                    } else {
+                        let rem_after = (bslot.max_new - bslot.produced).max(0) as usize;
+                        let copy_cap = ((max_t - 1).max(0) as usize).min(rem_after) as i32;
+                        let planned_copy = bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
+                            !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
+                        });
+                        if use_df_here {
+                            let df_max = (super::dflash::solo_max_drafts() as usize)
+                                .max(spec_k)
+                                .min((max_t - 1).max(1) as usize)
+                                .min(15);
+                            let k_want = if planned_copy {
+                                1
+                            } else {
+                                df_max.min(rem_after) as i32
+                            };
+                            if k_want > 0 {
+                                let mut df_out = [0i32; 16];
+                                let mut df_hq = [0i32; 16 * super::verify_mtp::K_SPEC_Q_STRIDE];
+                                let out_hq_ptr = if sampled {
+                                    df_hq.as_mut_ptr()
+                                } else {
+                                    std::ptr::null_mut()
+                                };
+                                let min_p = self.rt.plan.opts.spec_min_p as f32;
+                                let cs = self.rt.stream.raw().cast();
+                                let toks_for_df = [&win[..accepted], &[final_tok]].concat();
+                                if let Ok(Some(nd)) = unsafe {
+                                    super::dflash::draft_solo(
+                                        df_key,
+                                        &toks_for_df,
+                                        i64::from(pos),
+                                        accepted as i32,
+                                        k_want,
+                                        min_p,
+                                        &mut df_out,
+                                        None,
+                                        out_hq_ptr,
+                                        cs,
+                                    )
+                                } {
+                                    if !planned_copy && nd > 0 {
+                                        bslot.pending_drafts.clear();
+                                        bslot
+                                            .pending_drafts
+                                            .extend_from_slice(&df_out[..nd as usize]);
+                                        bslot.pending_draft_hq.clear();
+                                        if sampled {
+                                            bslot.pending_draft_hq.extend_from_slice(
+                                                &df_hq[..(nd as usize)
+                                                    * super::verify_mtp::K_SPEC_Q_STRIDE],
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !planned_copy && spec_k > 0 && has_va {
+                            let moff = self.rt.lane_mrope_offset(slot_id);
+                            let r_base = self
+                                .rt
+                                .objects
+                                .verifier_arena
+                                .as_ref()
+                                .map(|va| va.slot(6).cast::<f32>().cast_const())
+                                .unwrap_or(std::ptr::null());
+                            let hc = self.rt.plan.model_cfg.hc.max(1) as usize;
+                            let n_embd = self.rt.plan.model_cfg.n_embd.max(1) as usize;
+                            let n_steps = spec_k
+                                .min(rem_after)
+                                .min((max_t - 1).max(1) as usize)
+                                .min(4);
+                            if n_steps > 0 && !r_base.is_null() {
+                                if let (Some(w), Some(d)) =
+                                    (self.rt.mtp_weights.as_ref(), self.rt.mtp_drafter.as_mut())
+                                {
+                                    let r_ptr = unsafe { r_base.add(accepted * hc * n_embd) };
+                                    let mtp_slot = slot_id.unwrap_or(0);
+                                    let mtp_pos = (pos + n_keep + moff).max(0);
+                                    let mut bufs = [[0i32; 16]];
+                                    if let Ok(nd) = unsafe {
+                                        d.draft_slots_batch(
+                                            w,
+                                            &[(mtp_slot, final_tok, r_ptr, mtp_pos)],
+                                            n_steps,
+                                            &mut bufs,
+                                        )
+                                    } {
+                                        if nd > 0 {
+                                            bslot.pending_drafts.clear();
+                                            bslot.pending_drafts.extend_from_slice(&bufs[0][..nd]);
+                                            bslot.pending_draft_hq.clear();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -6388,12 +8066,21 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                 }
                 bslot.pos += 1;
                 let next_tok = if need_host {
-                    match self.rt.sample_from_head_logits(
-                        &bslot.samp,
-                        &bslot.recent,
-                        &mut bslot.rng,
-                        &bslot.bias,
-                    ) {
+                    let use_gpu_samp = !bslot.samp.is_greedy()
+                        && !bslot.samp.has_penalties(&bslot.recent)
+                        && bslot.bias.is_empty()
+                        && self.rt.p3.is_some();
+                    let sres = if use_gpu_samp {
+                        self.rt.sample_head_logits_gpu_one(&bslot.samp, pos as u64)
+                    } else {
+                        self.rt.sample_from_head_logits(
+                            &bslot.samp,
+                            &bslot.recent,
+                            &mut bslot.rng,
+                            &bslot.bias,
+                        )
+                    };
+                    match sres {
                         Ok(t) => t,
                         Err(e) => {
                             Self::emit_err(slot_id, &e, out)?;
@@ -6418,38 +8105,100 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     };
                     Self::emit_done(bslot, reason, out)?;
                     bslot.clear();
+                    if let Some(d) = self.rt.mtp_drafter.as_mut() {
+                        d.reset_slot(slot_id.unwrap_or(0));
+                    }
                     self.rt.touch_lane(slot_id);
-                } else if use_df_here && spec_k > 0 {
-                    let df_max = (super::dflash::solo_max_drafts() as usize)
-                        .max(spec_k)
-                        .min((max_t - 1).max(1) as usize)
-                        .min(15);
-                    let k_want =
-                        df_max.min((bslot.max_new - bslot.produced).max(0) as usize) as i32;
-                    if k_want > 0 {
-                        let mut df_out = [0i32; 16];
-                        let min_p = self.rt.plan.opts.spec_min_p as f32;
-                        let cs = self.rt.stream.raw().cast();
-                        let one_tok = [next_tok];
-                        if let Ok(Some(nd)) = unsafe {
-                            super::dflash::draft_solo(
-                                df_key,
-                                &one_tok,
-                                i64::from(pos),
-                                0,
-                                k_want,
-                                min_p,
-                                &mut df_out,
-                                None,
-                                std::ptr::null_mut(),
-                                cs,
-                            )
-                        } {
-                            if nd > 0 {
-                                bslot.pending_drafts.clear();
-                                bslot
-                                    .pending_drafts
-                                    .extend_from_slice(&df_out[..nd as usize]);
+                } else {
+                    let rem_after = (bslot.max_new - bslot.produced).max(0) as usize;
+                    let copy_cap = ((max_t - 1).max(0) as usize).min(rem_after) as i32;
+                    let planned_copy = bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
+                        !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
+                    });
+                    if use_df_here && spec_k > 0 {
+                        let df_max = (super::dflash::solo_max_drafts() as usize)
+                            .max(spec_k)
+                            .min((max_t - 1).max(1) as usize)
+                            .min(15);
+                        let k_want = if planned_copy {
+                            1
+                        } else {
+                            df_max.min(rem_after) as i32
+                        };
+                        if k_want > 0 {
+                            let mut df_out = [0i32; 16];
+                            let mut df_hq = [0i32; 16 * super::verify_mtp::K_SPEC_Q_STRIDE];
+                            let out_hq_ptr = if sampled {
+                                df_hq.as_mut_ptr()
+                            } else {
+                                std::ptr::null_mut()
+                            };
+                            let min_p = self.rt.plan.opts.spec_min_p as f32;
+                            let cs = self.rt.stream.raw().cast();
+                            let one_tok = [next_tok];
+                            if let Ok(Some(nd)) = unsafe {
+                                super::dflash::draft_solo(
+                                    df_key,
+                                    &one_tok,
+                                    i64::from(pos),
+                                    0,
+                                    k_want,
+                                    min_p,
+                                    &mut df_out,
+                                    None,
+                                    out_hq_ptr,
+                                    cs,
+                                )
+                            } {
+                                if !planned_copy && nd > 0 {
+                                    bslot.pending_drafts.clear();
+                                    bslot
+                                        .pending_drafts
+                                        .extend_from_slice(&df_out[..nd as usize]);
+                                    bslot.pending_draft_hq.clear();
+                                    if sampled {
+                                        bslot.pending_draft_hq.extend_from_slice(
+                                            &df_hq[..(nd as usize)
+                                                * super::verify_mtp::K_SPEC_Q_STRIDE],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else if !planned_copy && spec_k > 0 && has_va {
+                        let moff = self.rt.lane_mrope_offset(slot_id);
+                        let r_base = self
+                            .rt
+                            .objects
+                            .verifier_arena
+                            .as_ref()
+                            .map(|va| va.slot(6).cast::<f32>().cast_const())
+                            .unwrap_or(std::ptr::null());
+                        let n_steps = spec_k
+                            .min(rem_after)
+                            .min((max_t - 1).max(1) as usize)
+                            .min(4);
+                        if n_steps > 0 && !r_base.is_null() {
+                            if let (Some(w), Some(d)) =
+                                (self.rt.mtp_weights.as_ref(), self.rt.mtp_drafter.as_mut())
+                            {
+                                let mtp_slot = slot_id.unwrap_or(0);
+                                let mtp_pos = (pos + 1 + moff).max(0);
+                                let mut bufs = [[0i32; 16]];
+                                if let Ok(nd) = unsafe {
+                                    d.draft_slots_batch(
+                                        w,
+                                        &[(mtp_slot, next_tok, r_base, mtp_pos)],
+                                        n_steps,
+                                        &mut bufs,
+                                    )
+                                } {
+                                    if nd > 0 {
+                                        bslot.pending_drafts.clear();
+                                        bslot.pending_drafts.extend_from_slice(&bufs[0][..nd]);
+                                        bslot.pending_draft_hq.clear();
+                                    }
+                                }
                             }
                         }
                     }

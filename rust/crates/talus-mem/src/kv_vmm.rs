@@ -887,6 +887,12 @@ impl KvVmmPool {
         (self.map.held(lane.id) as u64).saturating_mul(chunk)
     }
 
+    /// Returns the physical chunk table (`logical_chunk -> physical_chunk`) for `lane_idx`.
+    pub fn lane_chunk_table(&self, lane_idx: usize) -> Option<&[i32]> {
+        let lane = self.lanes.get(lane_idx)?;
+        Some(self.map.table(lane.id))
+    }
+
     /// Returns `(total_cells, free_cells, main_cells, slot_cells, kv_mib)` for the `POOL` wire gauge.
     pub fn pool_stats(&self, n_slots: usize) -> (u64, u64, u64, Vec<u64>, u64) {
         let mut slot_cells = vec![0u64; n_slots];

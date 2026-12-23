@@ -1347,6 +1347,9 @@ p3_fns! {
     head_mix_row: fn(*const c_void, *const c_void, *mut c_void, *mut f32, *mut f32, *mut f32, c_int, S) -> c_int;
     argmax_rows: fn(*const f32, c_int, c_int, *mut c_void, *mut i32, S) -> c_int;
     sample_greedy: fn(*const f32, c_int, c_int, *mut i32, S) -> c_int;
+    sample_tokens: fn(*const f32, c_int, c_int, *const i32, c_int, *const c_void, *mut i32, S) -> c_int;
+    sample_tokens_spec: fn(*const f32, c_int, c_int, *const i32, c_int, *const c_void, *const i32, *const i32, c_int, *mut i32, S) -> c_int;
+    mrope_table_set: fn(*const i32) -> ();
     logits_nonfinite_rows: fn(*const f32, c_int, c_int, *mut u32, S) -> c_int;
     gpu_noop: fn(S) -> c_int;
 }

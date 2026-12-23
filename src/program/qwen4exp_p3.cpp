@@ -22,6 +22,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
@@ -703,6 +704,29 @@ int tk_qwen4exp_p3_sample_greedy(const float* logits, int rows, int n, int32_t* 
     sp.temperature = 0.0f;
     P3_TRY(sample_tokens(logits, rows, n, nullptr, 0, sp, out, s))
 }
+int tk_qwen4exp_p3_sample_tokens(const float* logits, int n_tokens, int n_vocab, const int32_t* history,
+                                 int history_len, const void* params, int32_t* out, void* s) {
+    if (!params) return -1;
+    P3_TRY(sample_tokens(logits, n_tokens, n_vocab, history, history_len,
+                         *static_cast<const SamplerParams*>(params), out, s))
+}
+int tk_qwen4exp_p3_sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const int32_t* history,
+                                      int history_len, const void* params, const int32_t* dtok, const int32_t* qbuf,
+                                      int n_q, int32_t* out, void* s) {
+    if (!params) return 0;
+    try {
+        return sample_tokens_spec(logits, n_tokens, n_vocab, history, history_len,
+                                  *static_cast<const SamplerParams*>(params), dtok, qbuf, n_q, out, s)
+                   ? 1
+                   : 0;
+    } catch (const std::exception& e) {
+        g_err = e.what();
+        return -1;
+    }
+}
+void tk_qwen4exp_p3_mrope_table_set(const int32_t* device_table) {
+    mrope_table_set(device_table);
+}
 int tk_qwen4exp_p3_logits_nonfinite_rows(const float* logits, int rows, int n, uint32_t* flags, void* s) {
     P3_TRY(logits_nonfinite_rows(logits, rows, n, flags, s))
 }
@@ -852,6 +876,23 @@ int tk_qwen4exp_p3_qsa_attn_raw(const tk_qwen4exp_p3_qsa_raw_t* q, const float* 
     P3_TRY(qsa_decode_attn_batch(qbuf, pools, sel, steps, cap, raw_qsa_shapes(q), scratch, attn, n, s))
 }
 
+int tk_qwen4exp_p3_qsa_attn_shared_raw(const tk_qwen4exp_p3_qsa_raw_t* q, const float* qbuf, const int32_t* sel,
+                                       const int32_t* steps, int64_t cap, float* scratch, float* attn, int64_t n,
+                                       void* s) {
+    if (!q) return -1;
+    QsaAttnPools pools{};
+    pools.k_pool = q->k_pool;
+    pools.v_pool = q->v_pool;
+    pools.k_q = q->k_q;
+    pools.v_q = q->v_q;
+    pools.k_scale = q->k_scale;
+    pools.v_scale = q->v_scale;
+    pools.k_q4 = q->k_q4;
+    pools.v_q4 = q->v_q4;
+    pools.page_table = q->page_table;
+    P3_TRY(qsa_decode_attn_shared(qbuf, pools, sel, steps, cap, raw_qsa_shapes(q), scratch, attn, n, s))
+}
+
 int tk_qwen4exp_p3_expert_grouped_raw(int32_t gu_type, int32_t d_type, int64_t n_embd, int64_t n_ff,
                                       const unsigned long long* gp, const int32_t* gs, const int32_t* gn,
                                       const int32_t* dst, const int32_t* tok, int64_t cap,
@@ -922,6 +963,47 @@ int tk_qwen4exp_p3_ple_postops_batch_raw(const tk_qwen4exp_p3_ple_weights_raw_t*
     pw.key_native_q8_1 = w->key_native_q8_1;
     pw.key_bf16 = w->key_bf16;
     P3_TRY(native_ple_postops_batch(key, R, value, hist, pw, qn, gated, gate, n, s))
+}
+
+int tk_qwen4exp_p3_ple_postops_batch_snap_raw(const tk_qwen4exp_p3_ple_weights_raw_t* w, float* key, float* R,
+                                              const float* value, float* hist, float* qn, float* gated, float* gate,
+                                              int32_t n, float* snap, void* s) {
+    if (!w) return -1;
+    PleWeights pw{};
+    pw.key_codes = w->key_codes;
+    pw.key_scales = w->key_scales;
+    pw.value_bf16 = w->value_bf16;
+    pw.norm_key = w->norm_key;
+    pw.norm_query = w->norm_query;
+    pw.norm_conv = w->norm_conv;
+    pw.conv1d_f16 = w->conv1d_f16;
+    pw.key_native_data = w->key_native_data;
+    pw.key_native_type = w->key_native_type;
+    pw.key_native_q8_1 = w->key_native_q8_1;
+    pw.key_bf16 = w->key_bf16;
+    P3_TRY(native_ple_postops_batch_snap(key, R, value, hist, pw, qn, gated, gate, n, snap, s))
+}
+
+int tk_qwen4exp_p3_ple_block_projected_raw(const tk_qwen4exp_p3_ple_weights_raw_t* w, const float* key,
+                                           const float* value, float* R, float* hist, float* normalized, void* scratch,
+                                           void* s) {
+    if (!w) return -1;
+    PleWeights pw{};
+    pw.key_codes = w->key_codes;
+    pw.key_scales = w->key_scales;
+    pw.value_bf16 = w->value_bf16;
+    pw.norm_key = w->norm_key;
+    pw.norm_query = w->norm_query;
+    pw.norm_conv = w->norm_conv;
+    pw.conv1d_f16 = w->conv1d_f16;
+    pw.key_native_data = w->key_native_data;
+    pw.key_native_type = w->key_native_type;
+    pw.key_native_q8_1 = w->key_native_q8_1;
+    pw.key_bf16 = w->key_bf16;
+    PleOut po{};
+    po.normalized = normalized;
+    po.result = R;
+    P3_TRY(ple_block_projected(key, value, R, hist, pw, po, scratch, s))
 }
 
 int tk_qwen4exp_p3_gdn_commit_layers_raw(

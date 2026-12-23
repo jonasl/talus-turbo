@@ -569,6 +569,7 @@ pub struct OwnedPrefill {
     ple_copied: hip_sys::hipEvent_t,
     hdr_pending: bool,
     ple_pending: bool,
+    mrope_dev: Option<DeviceBuf<i32>>,
 }
 
 unsafe impl Send for OwnedPrefill {}
@@ -723,6 +724,7 @@ impl OwnedPrefill {
             ple_copied,
             hdr_pending: false,
             ple_pending: false,
+            mrope_dev: None,
         })
     }
 
@@ -758,8 +760,8 @@ impl OwnedPrefill {
         self.run_chunk_with_pic(rt, slot, tokens, pos0, prompt_len, max_t, run_head, None)
     }
 
-    /// Like [`Self::run_chunk`], optionally splicing vision embedding rows `(rows, row_of)`
-    /// into `self.emb` before broadcasting to `R`.
+    /// Like [`Self::run_chunk`], optionally splicing vision embedding rows `(rows, row_of, mrope)`
+    /// into `self.emb` before broadcasting to `R` and activating 3D M-RoPE when `mrope` is non-empty.
     #[allow(clippy::too_many_arguments)]
     pub fn run_chunk_with_pic(
         &mut self,
@@ -770,8 +772,18 @@ impl OwnedPrefill {
         prompt_len: i64,
         max_t: i32,
         run_head: bool,
-        pic: Option<(&[f32], &[i64])>,
+        pic: Option<(&[f32], &[i64], &[i32])>,
     ) -> Result<i32, String> {
+        struct MropeGuard(Option<unsafe extern "C" fn(*const i32)>);
+        impl Drop for MropeGuard {
+            fn drop(&mut self) {
+                if let Some(f) = self.0 {
+                    unsafe {
+                        f(ptr::null());
+                    }
+                }
+            }
+        }
         let t = tokens.len();
         if t == 0 || t > self.max_chunk {
             return Err(format!(
@@ -801,6 +813,41 @@ impl OwnedPrefill {
         let eps = cfg.rms_eps as f32;
         let cs: Vp = rt.stream.raw().cast();
         let f = self.fns;
+        let mut _mrope_guard = MropeGuard(None);
+        if let Some((_, _, mrope)) = pic {
+            if !mrope.is_empty() {
+                let need = mrope.len();
+                let need_alloc = self.mrope_dev.as_ref().is_none_or(|b| b.len() < need);
+                if need_alloc {
+                    let _ = rt.sync_stream();
+                    self.mrope_dev = Some(
+                        DeviceBuf::<i32>::alloc(rt.device, need)
+                            .map_err(|e| format!("owned prefill: mrope_dev alloc failed: {e}"))?,
+                    );
+                }
+                if let Some(ref mut mbuf) = self.mrope_dev {
+                    let rc = unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            mbuf.as_mut_ptr().cast(),
+                            mrope.as_ptr().cast(),
+                            need * 4,
+                            hip_sys::hipMemcpyHostToDevice,
+                            cs.cast(),
+                        )
+                    };
+                    if rc != hip_sys::hipSuccess {
+                        return Err(format!("owned prefill: mrope H2D failed ({rc:?})"));
+                    }
+                    if let Some(p3) = rt.p3 {
+                        let mset = p3.mrope_table_set;
+                        unsafe {
+                            mset(mbuf.as_ptr());
+                        }
+                        _mrope_guard.0 = Some(mset);
+                    }
+                }
+            }
+        }
 
         // Match `main`'s `prefill/setup.rs` default: `TALUS_FN_HC_BF16` defaults to `2` (FP16 `R`),
         // `1` = BF16, `0` = FP32 kill-switch. Explicit `TALUS_PF_R16` overrides if set.
@@ -896,7 +943,7 @@ impl OwnedPrefill {
         // 3. Embed `tokens` -> `emb` (splicing vision rows if present) -> broadcast to `R[t, hc, n]`.
         unsafe {
             rt.launch_embed_rows(self.tok_dev.as_ptr(), t64, self.emb.as_mut_ptr())?;
-            if let Some((pic_rows, pic_row_of)) = pic {
+            if let Some((pic_rows, pic_row_of, _)) = pic {
                 let n_us = n as usize;
                 let mut i = 0usize;
                 while i < t {

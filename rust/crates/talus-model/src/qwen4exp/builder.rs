@@ -523,7 +523,15 @@ impl Q4EnginePlan {
             .as_ref()
             .map(|l| l.max_blob_bytes())
             .unwrap_or(0);
-        let q8_1 = max_t.max(1) as u64 * (self.model_cfg.n_embd as u64 / 32) * 36;
+        let max_in = (self.model_cfg.n_embd as u64)
+            .max(self.model_cfg.ssm_value_dim as u64)
+            .max((self.model_cfg.n_head * self.model_cfg.head_dim) as u64)
+            .max(self.model_cfg.n_ff as u64);
+        let q8_1 = max_t.max(1) as u64 * (max_in / 32) * 36;
+        // `native_q8_1_il_bytes(n_in, ncols)` uses `(n_in / 32) * cp(ncols) * (16*4 + 4)` bytes
+        // with `cp(ncols) <= ncols + 1`; pad generously so `v.xil` (slot 16) can never overflow
+        // into `v.qkv_l` (slot 17) at `T = 8..32` and `n_in = 4096..6144`.
+        let q8_1_il = (max_t.max(1) as u64 + 2) * (max_in / 32) * 72;
         VerifierArenaSpec {
             cfg: self.model_cfg,
             max_t: max_t.max(1),
@@ -531,7 +539,7 @@ impl Q4EnginePlan {
             max_blob,
             plan_i32,
             q8_1_bytes: q8_1,
-            q8_1_il_bytes: q8_1,
+            q8_1_il_bytes: q8_1_il,
             hit_grouped_scratch,
             native_expert_scratch,
             argmax_scratch,
