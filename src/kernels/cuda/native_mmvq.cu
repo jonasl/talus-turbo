@@ -470,9 +470,11 @@ __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
 
 // The pinned nonlinear IQ4 codebook and its CUDA two-stage byte lookup. The
 // explicit alignment satisfies the four 32-bit table loads; values are unchanged.
+#if !(defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && TALUS_FAST_DOTS)
 __device__ __align__(4) int8_t iq4nl_values[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
+#endif
 
 __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && TALUS_FAST_DOTS
@@ -872,7 +874,7 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
 // row) value is accumulated over kbx in the same order, summed across warps in the same order and reduced with
 // the same warp tree as the ncols = 1 kernel, so every column is BITWISE equal to a single-column call on that
 // column (checked by bench/micro/native_mmvq_multi.cpp). The ncols = 1 kernels are untouched.
-constexpr int MAX_NCOLS = 8;
+[[maybe_unused]] constexpr int MAX_NCOLS = 8;
 
 // Each format splits its dot product into `load` (everything that depends only on the weight block: codes,
 // unpacked scales, block scale) and `apply` (the activation loads and the original *_impl expression). `load` runs
@@ -1213,7 +1215,8 @@ struct SmallTraits<Q51Block, 4> {
     // W is four activation bytes = elements 4W..4W+3: plane elements 0..15 take
     // the low nibbles of qs[0..15], elements 16..31 the high nibbles of the same
     // bytes.  The qh bit-plane is element-indexed (bit e ⇒ value 16 on e).
-    static constexpr int DIV = 32, T = 2, KBY = 1, BPI = 2 * WARPS * WARP / 4;
+    static constexpr int DIV = 32, T = 2, KBY = 1;
+    [[maybe_unused]] static constexpr int BPI = 2 * WARPS * WARP / 4;
     __device__ static int kqs(int tid) { return (tid % 2) * 4; }  // x-word base
     struct W { int vi0[4], vi1[4]; float d; float m; };
     __device__ static W load(const Block* __restrict__ w, int iqs) {
@@ -1414,7 +1417,7 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 #pragma unroll
             for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
             tmp[j][i] = warp_sum(tmp[j][i]);
-            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+            if (int(threadIdx.x) == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
         }
     }
 }
@@ -3213,6 +3216,7 @@ void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }
 namespace {
 // sm_80 and newer (measured on sm_86 and sm_120), Volta (sm_70) and Pascal (sm_60, sm_61), each with its own table
 // above; Turing keeps native_mmvq's kernels unchanged
+#if !defined(__HIPCC__)
 // Volta (PR 1401): opt-in with STRATA_SM70_TABLE=1 until the author confirms on a V100 with the final code
 bool sm70_opt_in() { const char* v = std::getenv("STRATA_SM70_TABLE"); return v != nullptr && std::atoi(v) != 0; }
 // Pascal (sm_60, GP100): the same interleaved kernels (bitwise equal to native_mmvq's, mmvq_il_parity), its own table
@@ -3221,6 +3225,7 @@ bool sm60_table_on() { const char* v = std::getenv("STRATA_SM60_TABLE"); return 
 // Pascal (sm_61: Tesla P40 / P4, GTX 10 series; native dp4a): the same interleaved kernels (bitwise equal to
 // native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  STRATA_SM61_TABLE=0 keeps native_mmvq's kernels.
 bool sm61_table_on() { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
+#endif
 bool il_arch_ok() {
     static int ok[16] = {};   // 0 unknown, 1 yes, -1 no, by device ordinal
     int dev = 0;
@@ -4521,11 +4526,19 @@ __global__ void native_mmvq_w32_multi_wide_ts_kernel(W32Multi m, const Q81Block*
 // cg (above 8 columns): 0 = every column in one pass, 8 = the columns in groups of 8 inside the kernel (the wave's
 // weight blocks loaded again per group), -8 = one launch per 8 columns.
 struct W32Cfg { int r, w, cg = 0, sg = 0; };   // sg: the load-first schedule (W 8 instances)
+struct W32Rule { int type, n0, n1, r, w, cg = 0, sg = 0; };
+// S10: the rules live in one source, shared with the Rust host (talus_kernels::w32).
+constexpr W32Rule kW32Generic[] = {
+#include "strata/kernels/w32_rules_generic.inc"
+};
+constexpr W32Rule kW32Gfx1151[] = {
+#include "strata/kernels/w32_rules_gfx1151.inc"
+};
 constexpr bool w32_valid(int n, int r, int w) {
     return w == 0 ? n <= 8 : w == 12 ? (n >= 5 && n <= 8) : w == 8 ? (n >= 2 && (n <= 8 || r <= 2))
          : w == 6 ? (n >= 11 && r == 2) : false;   // (W 6: up to 256 VGPRs, the 11..16-column R 2 single pass)
 }
-W32Cfg w32_sanitize(int n, W32Cfg c) {
+constexpr W32Cfg w32_sanitize(int n, W32Cfg c) {
     if (n <= 8 || (c.cg != 8 && c.cg != -8)) c.cg = 0;
     if (c.r != 1 && c.r != 2 && c.r != 4) c.r = 1;
     if (n > 8 && c.r == 4) c.r = 2;
@@ -4534,21 +4547,76 @@ W32Cfg w32_sanitize(int n, W32Cfg c) {
     if (!w32_valid(n, c.r, c.w)) c.w = n > 8 ? 8 : 0;
     return c;
 }
+constexpr W32Cfg w32_generic_cfg(int type, int n) {
+    for (const W32Rule& q : kW32Generic)
+        if ((q.type < 0 || q.type == type) && n >= q.n0 && n <= q.n1 && q.w >= 0) return w32_sanitize(n, W32Cfg{q.r, q.w, q.cg, q.sg});
+    return w32_sanitize(n, W32Cfg{1, 0});
+}
+constexpr W32Cfg w32_gfx1151_cfg(int type, int n) {
+    for (const W32Rule& q : kW32Gfx1151)
+        if ((q.type < 0 || q.type == type) && n >= q.n0 && n <= q.n1 && q.w >= 0) return w32_sanitize(n, W32Cfg{q.r, q.w, q.cg, q.sg});
+    return w32_generic_cfg(type, n);
+}
+constexpr bool w32_cfg_matches(W32Cfg c, int n, int r, int w, int cg, int sg) {
+    const int eff_cg = (w == 8 && n > 8 && c.cg == 8) ? 8 : n;
+    const int eff_sg = (w == 8) ? c.sg : 0;
+    return c.r == r && c.w == w && eff_cg == cg && eff_sg == sg;
+}
+// By default instantiate only the (R, W, CG, SG) cells referenced by kW32Gfx1151 / kW32Generic for (T, N).
+// Build with -DTALUS_W32_ALL_INSTANCES=ON for full STRATA_MMVQ_W32_TAB sweeping.
+constexpr bool w32_cell_needed(int T, int N, int R, int W, int CG, int SG) {
+#if defined(TALUS_W32_ALL_INSTANCES)
+    (void) T; (void) N; (void) R; (void) W; (void) CG; (void) SG;
+    return true;
+#else
+    return w32_cfg_matches(w32_gfx1151_cfg(T, N), N, R, W, CG, SG)
+        || w32_cfg_matches(w32_generic_cfg(T, N), N, R, W, CG, SG);
+#endif
+}
+constexpr bool w32_rw_needed(int T, int N, int R, int W) {
+#if defined(TALUS_W32_ALL_INSTANCES)
+    (void) T; (void) N; (void) R; (void) W;
+    return true;
+#else
+    const W32Cfg a = w32_gfx1151_cfg(T, N), b = w32_generic_cfg(T, N);
+    return (a.r == R && a.w == W) || (b.r == R && b.w == W);
+#endif
+}
 W32Cfg w32_cfg(int type, int ncols);
-template<typename F, int N, int R, int W>
+template<typename F, int T, int N, int R, int W>
 void w32_one(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, unsigned blocks, cudaStream_t s,
              int cg, int sg) {
-    if constexpr (!w32_valid(N, R, W)) throw std::invalid_argument("native MMVQ (w32): no such instance");
-    else if constexpr (W == 0) native_mmvq_w32_kernel<F, N, R, 1><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
-    else if constexpr (W == 8) {
+    if constexpr (!w32_valid(N, R, W) || !w32_rw_needed(T, N, R, W)) {
+        (void) w; (void) x; (void) y; (void) n_in; (void) n_out; (void) blocks; (void) s; (void) cg; (void) sg;
+        throw std::invalid_argument("native MMVQ (w32): instance not compiled (build with -DTALUS_W32_ALL_INSTANCES=ON)");
+    } else if constexpr (W == 0) {
+        native_mmvq_w32_kernel<F, N, R, 1><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
+    } else if constexpr (W == 8) {
+        constexpr int C8 = N > 8 ? 8 : N;
         if (N > 8 && cg == 8) {
-            if (sg) native_mmvq_w32_wide_kernel<F, N, R, W, (N > 8 ? 8 : N), 1><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
-            else native_mmvq_w32_wide_kernel<F, N, R, W, (N > 8 ? 8 : N)><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
-        } else if (sg) native_mmvq_w32_wide_kernel<F, N, R, W, N, 1><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
-        else native_mmvq_w32_wide_kernel<F, N, R, W><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
-    } else native_mmvq_w32_wide_kernel<F, N, R, W><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
+            if (sg) {
+                if constexpr (w32_cell_needed(T, N, R, W, C8, 1))
+                    native_mmvq_w32_wide_kernel<F, N, R, W, C8, 1><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
+                else throw std::invalid_argument("native MMVQ (w32): instance not compiled (build with -DTALUS_W32_ALL_INSTANCES=ON)");
+            } else {
+                if constexpr (w32_cell_needed(T, N, R, W, C8, 0))
+                    native_mmvq_w32_wide_kernel<F, N, R, W, C8><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
+                else throw std::invalid_argument("native MMVQ (w32): instance not compiled (build with -DTALUS_W32_ALL_INSTANCES=ON)");
+            }
+        } else if (sg) {
+            if constexpr (w32_cell_needed(T, N, R, W, N, 1))
+                native_mmvq_w32_wide_kernel<F, N, R, W, N, 1><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
+            else throw std::invalid_argument("native MMVQ (w32): instance not compiled (build with -DTALUS_W32_ALL_INSTANCES=ON)");
+        } else {
+            if constexpr (w32_cell_needed(T, N, R, W, N, 0))
+                native_mmvq_w32_wide_kernel<F, N, R, W><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
+            else throw std::invalid_argument("native MMVQ (w32): instance not compiled (build with -DTALUS_W32_ALL_INSTANCES=ON)");
+        }
+    } else {
+        native_mmvq_w32_wide_kernel<F, N, R, W><<<blocks, 128, 0, s>>>(w, x, y, n_in, n_out);
+    }
 }
-template<typename F, int R, int W>
+template<typename F, int T, int R, int W>
 void w32_launch_rw(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s,
                    int cg = 0, int sg = 0) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -4557,15 +4625,15 @@ void w32_launch_rw(const void* weights, const void* x_q8_1, float* y, int n_in, 
     if (cg == -8 && ncols > 8) {   // one launch per 8 columns: column j of a launch is column c0 + j of the batch
         for (int c0 = 0; c0 < ncols; c0 += 8) {
             const int nc = std::min(8, ncols - c0);
-            if (nc >= 2) w32_launch_rw<F, R, W>(weights, x + std::size_t(c0) * (n_in / Q8K), y + std::size_t(c0) * n_out,
-                                                n_in, n_out, nc, s, 0, sg);
-            else w32_launch_rw<F, R, 0>(weights, x + std::size_t(c0) * (n_in / Q8K), y + std::size_t(c0) * n_out, n_in,
-                                        n_out, nc, s);
+            if (nc >= 2) w32_launch_rw<F, T, R, W>(weights, x + std::size_t(c0) * (n_in / Q8K), y + std::size_t(c0) * n_out,
+                                                   n_in, n_out, nc, s, 0, sg);
+            else w32_launch_rw<F, T, R, 0>(weights, x + std::size_t(c0) * (n_in / Q8K), y + std::size_t(c0) * n_out, n_in,
+                                           n_out, nc, s);
         }
         return;
     }
     switch (ncols) {
-#define STRATA_W32_CASE(N) case N: w32_one<F, N, R, W>(w, x, y, n_in, n_out, blocks, s, cg, sg); break;
+#define STRATA_W32_CASE(N) case N: w32_one<F, T, N, R, W>(w, x, y, n_in, n_out, blocks, s, cg, sg); break;
         STRATA_W32_CASE(1) STRATA_W32_CASE(2) STRATA_W32_CASE(3) STRATA_W32_CASE(4)
         STRATA_W32_CASE(5) STRATA_W32_CASE(6) STRATA_W32_CASE(7) STRATA_W32_CASE(8)
         STRATA_W32_CASE(9) STRATA_W32_CASE(10) STRATA_W32_CASE(11) STRATA_W32_CASE(12)
@@ -4574,17 +4642,22 @@ void w32_launch_rw(const void* weights, const void* x_q8_1, float* y, int n_in, 
         default: throw std::invalid_argument("native MMVQ (w32) requires 1 <= ncols <= 16");
     }
 }
-template<typename F, int N, int R, int W>
+template<typename F, int T, int N, int R, int W>
 void w32_multi_one(W32Multi m, int blocks, const Q81Block* x, int n_in, cudaStream_t s) {
-    if constexpr (!w32_valid(N, R, W) || N > 8) throw std::invalid_argument("native MMVQ (w32 multi): no such instance");
-    else if constexpr (W == 0) native_mmvq_w32_multi_kernel<F, N, R><<<unsigned(blocks), 128, 0, s>>>(m, x, n_in);
-    else native_mmvq_w32_multi_wide_kernel<F, N, R, W><<<unsigned(blocks), 128, 0, s>>>(m, x, n_in);
+    if constexpr (!w32_valid(N, R, W) || N > 8 || !w32_cell_needed(T, N, R, W, N, 0)) {
+        (void) m; (void) blocks; (void) x; (void) n_in; (void) s;
+        throw std::invalid_argument("native MMVQ (w32 multi): instance not compiled (build with -DTALUS_W32_ALL_INSTANCES=ON)");
+    } else if constexpr (W == 0) {
+        native_mmvq_w32_multi_kernel<F, N, R><<<unsigned(blocks), 128, 0, s>>>(m, x, n_in);
+    } else {
+        native_mmvq_w32_multi_wide_kernel<F, N, R, W><<<unsigned(blocks), 128, 0, s>>>(m, x, n_in);
+    }
 }
-template<typename F, int R, int W>
+template<typename F, int T, int R, int W>
 void w32_multi_launch_rw(W32Multi m, int blocks, const void* x_q8_1, int n_in, int ncols, cudaStream_t s) {
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     switch (ncols) {
-#define STRATA_W32M_CASE(N) case N: w32_multi_one<F, N, R, W>(m, blocks, x, n_in, s); break;
+#define STRATA_W32M_CASE(N) case N: w32_multi_one<F, T, N, R, W>(m, blocks, x, n_in, s); break;
         STRATA_W32M_CASE(1) STRATA_W32M_CASE(2) STRATA_W32M_CASE(3) STRATA_W32M_CASE(4)
         STRATA_W32M_CASE(5) STRATA_W32M_CASE(6) STRATA_W32M_CASE(7) STRATA_W32M_CASE(8)
 #undef STRATA_W32M_CASE
@@ -4592,11 +4665,11 @@ void w32_multi_launch_rw(W32Multi m, int blocks, const void* x_q8_1, int n_in, i
     }
 }
 #define STRATA_W32_RW(FN, ...) \
-    if (c.w == 0) { if (c.r >= 4) FN<F, 4, 0>(__VA_ARGS__); else if (c.r == 2) FN<F, 2, 0>(__VA_ARGS__); else FN<F, 1, 0>(__VA_ARGS__); } \
-    else if (c.w == 12) { if (c.r >= 4) FN<F, 4, 12>(__VA_ARGS__); else if (c.r == 2) FN<F, 2, 12>(__VA_ARGS__); else FN<F, 1, 12>(__VA_ARGS__); } \
-    else if (c.w == 6) { FN<F, 2, 6>(__VA_ARGS__); } \
-    else { if (c.r >= 4) FN<F, 4, 8>(__VA_ARGS__); else if (c.r == 2) FN<F, 2, 8>(__VA_ARGS__); else FN<F, 1, 8>(__VA_ARGS__); }
-template<typename F>
+    if (c.w == 0) { if (c.r >= 4) FN<F, T, 4, 0>(__VA_ARGS__); else if (c.r == 2) FN<F, T, 2, 0>(__VA_ARGS__); else FN<F, T, 1, 0>(__VA_ARGS__); } \
+    else if (c.w == 12) { if (c.r >= 4) FN<F, T, 4, 12>(__VA_ARGS__); else if (c.r == 2) FN<F, T, 2, 12>(__VA_ARGS__); else FN<F, T, 1, 12>(__VA_ARGS__); } \
+    else if (c.w == 6) { FN<F, T, 2, 6>(__VA_ARGS__); } \
+    else { if (c.r >= 4) FN<F, T, 4, 8>(__VA_ARGS__); else if (c.r == 2) FN<F, T, 2, 8>(__VA_ARGS__); else FN<F, T, 1, 8>(__VA_ARGS__); }
+template<typename F, int T>
 void w32_multi_launch(W32Cfg c, int n, const void* const* w, float* const* y, const int* n_out, const void* x, int n_in,
                       int ncols, cudaStream_t s) {
     W32Multi m{};
@@ -4614,7 +4687,7 @@ void w32_multi_launch(W32Cfg c, int n, const void* const* w, float* const* y, co
     }
     STRATA_W32_RW(w32_multi_launch_rw, m, blocks, x, n_in, ncols, s)
 }
-template<typename F>
+template<typename F, int T>
 void w32_launch(W32Cfg c, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     STRATA_W32_RW(w32_launch_rw, weights, x_q8_1, y, n_in, n_out, ncols, s, c.cg, c.w == 8 ? c.sg : 0)
 }
@@ -4655,14 +4728,7 @@ bool w32_on() {
 // gfx1151 is the only tuned entry, other gfx11 parts take the generic rules (generic rules).
 // STRATA_MMVQ_W32_TAB="type:cols:R:W[:CG[:SG]],..." (type or cols '*', cols also "lo-hi") goes first, for in-engine sweeps;
 // STRATA_MMVQ_W32_R=1|2|4 forces R; STRATA_MMVQ_W32_RTAB=0 drops the gfx1151 rules.
-struct W32Rule { int type, n0, n1, r, w, cg = 0, sg = 0; };
-// S10: the rules live in one source, shared with the Rust host (talus_kernels::w32).
-constexpr W32Rule kW32Generic[] = {
-#include "strata/kernels/w32_rules_generic.inc"
-};
-constexpr W32Rule kW32Gfx1151[] = {
-#include "strata/kernels/w32_rules_gfx1151.inc"
-};
+// S10: W32Rule, kW32Generic and kW32Gfx1151 are defined above w32_one so default builds prune unused instances.
 std::vector<W32Rule> w32_env_rules() {
     std::vector<W32Rule> r;
     const char* e = std::getenv("STRATA_MMVQ_W32_TAB");
@@ -4889,23 +4955,23 @@ bool native_mmvq_w32_multi(int t, int n, const void* const* w, float* const* y, 
     }
     TALUS_VTRACE("mmvq_w32_multi", (g_kq8 && (t == 12 || t == 13)) ? "w32_kq8" : "w32", t, ncols, r.r * 100 + r.w, n);
     switch (t) {
-    case 2: w32_multi_launch<SmallTraits<Q40Block, 4>>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 6: w32_multi_launch<SmallTraits<Q50Block, 4>>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 8: w32_multi_launch<SmallTraits<Q80Block, 8>>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 20: w32_multi_launch<SmallTraits<IQ4NLBlock, 4>>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 11: w32_multi_launch<Q3KTraits>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 12: if (g_kq8) w32_multi_launch<KQ8Traits<false>>(r, n, w, y, n_out, x, n_in, ncols, s);
-             else w32_multi_launch<Q4KTraits>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 13: if (g_kq8) w32_multi_launch<KQ8Traits<true>>(r, n, w, y, n_out, x, n_in, ncols, s);
-             else w32_multi_launch<Q5KTraits>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 14: w32_multi_launch<Q6KTraits>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 23: w32_multi_launch<IQ4XSTraits>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 10: w32_multi_launch<IqTraits<10>>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 16: w32_multi_launch<IqTraits<16>>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 17: w32_multi_launch<IqTraits<17>>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 18: w32_multi_launch<IqTraits<18>>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 21: w32_multi_launch<IqTraits<21>>(r, n, w, y, n_out, x, n_in, ncols, s); break;
-    case 22: w32_multi_launch<IqTraits<22>>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 2: w32_multi_launch<SmallTraits<Q40Block, 4>, 2>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 6: w32_multi_launch<SmallTraits<Q50Block, 4>, 6>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 8: w32_multi_launch<SmallTraits<Q80Block, 8>, 8>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 20: w32_multi_launch<SmallTraits<IQ4NLBlock, 4>, 20>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 11: w32_multi_launch<Q3KTraits, 11>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 12: if (g_kq8) w32_multi_launch<KQ8Traits<false>, 12>(r, n, w, y, n_out, x, n_in, ncols, s);
+             else w32_multi_launch<Q4KTraits, 12>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 13: if (g_kq8) w32_multi_launch<KQ8Traits<true>, 13>(r, n, w, y, n_out, x, n_in, ncols, s);
+             else w32_multi_launch<Q5KTraits, 13>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 14: w32_multi_launch<Q6KTraits, 14>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 23: w32_multi_launch<IQ4XSTraits, 23>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 10: w32_multi_launch<IqTraits<10>, 10>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 16: w32_multi_launch<IqTraits<16>, 16>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 17: w32_multi_launch<IqTraits<17>, 17>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 18: w32_multi_launch<IqTraits<18>, 18>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 21: w32_multi_launch<IqTraits<21>, 21>(r, n, w, y, n_out, x, n_in, ncols, s); break;
+    case 22: w32_multi_launch<IqTraits<22>, 22>(r, n, w, y, n_out, x, n_in, ncols, s); break;
     default: return false;
     }
     launch_check();
@@ -5254,6 +5320,8 @@ __global__ void native_mmvq_xt_kq8_kernel(const void* __restrict__ wv, const Q81
             if (col < ncols) y[std::size_t(col) * n_out + row] = s;
         }
     }
+#else
+    (void) wv; (void) x; (void) y; (void) n_in; (void) n_out; (void) ncols; (void) nct;
 #endif
 }
 // --- - exact wide dense mat-vec for Q6_K / Q8_0 (per-4 / per-8 value rounding: no matrix-core gain on gfx11) ----
@@ -5893,25 +5961,25 @@ bool native_mmvq_w32(int t, const void* w, const void* x, float* y, int n_in, in
     }
     TALUS_VTRACE("mmvq_w32", (g_kq8 && (t == 12 || t == 13)) ? "w32_kq8" : "w32", t, ncols, r.r, r.w);
     switch (t) {
-    case 2: w32_launch<SmallTraits<Q40Block, 4>>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 6: w32_launch<SmallTraits<Q50Block, 4>>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 8: w32_launch<SmallTraits<Q80Block, 8>>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 20: w32_launch<SmallTraits<IQ4NLBlock, 4>>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 11: w32_launch<Q3KTraits>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 12: if (g_kq8) w32_launch<KQ8Traits<false>>(r, w, x, y, n_in, n_out, ncols, s);
-             else w32_launch<Q4KTraits>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 13: if (g_kq8) w32_launch<KQ8Traits<true>>(r, w, x, y, n_in, n_out, ncols, s);
-             else w32_launch<Q5KTraits>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 14: w32_launch<Q6KTraits>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 23: w32_launch<IQ4XSTraits>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 42: w32_launch<Q20Traits>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 10: w32_launch<IqTraits<10>>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 16: w32_launch<IqTraits<16>>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 17: w32_launch<IqTraits<17>>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 18: w32_launch<IqTraits<18>>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 21: w32_launch<IqTraits<21>>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 22: w32_launch<IqTraits<22>>(r, w, x, y, n_in, n_out, ncols, s); break;
-    case 29: w32_launch<IqTraits<29>>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 2: w32_launch<SmallTraits<Q40Block, 4>, 2>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 6: w32_launch<SmallTraits<Q50Block, 4>, 6>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 8: w32_launch<SmallTraits<Q80Block, 8>, 8>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 20: w32_launch<SmallTraits<IQ4NLBlock, 4>, 20>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 11: w32_launch<Q3KTraits, 11>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 12: if (g_kq8) w32_launch<KQ8Traits<false>, 12>(r, w, x, y, n_in, n_out, ncols, s);
+             else w32_launch<Q4KTraits, 12>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 13: if (g_kq8) w32_launch<KQ8Traits<true>, 13>(r, w, x, y, n_in, n_out, ncols, s);
+             else w32_launch<Q5KTraits, 13>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 14: w32_launch<Q6KTraits, 14>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 23: w32_launch<IQ4XSTraits, 23>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 42: w32_launch<Q20Traits, 42>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 10: w32_launch<IqTraits<10>, 10>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 16: w32_launch<IqTraits<16>, 16>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 17: w32_launch<IqTraits<17>, 17>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 18: w32_launch<IqTraits<18>, 18>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 21: w32_launch<IqTraits<21>, 21>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 22: w32_launch<IqTraits<22>, 22>(r, w, x, y, n_in, n_out, ncols, s); break;
+    case 29: w32_launch<IqTraits<29>, 29>(r, w, x, y, n_in, n_out, ncols, s); break;
     default: return false;
     }
     launch_check();

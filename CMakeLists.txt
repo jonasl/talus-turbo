@@ -411,6 +411,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/gemma4_route.cu
                           src/kernels/cuda/mimo_kernels.cu)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  # Prune dead w32 MMVQ template instantiations by default; enable for STRATA_MMVQ_W32_TAB tuning sweeps.
+  option(TALUS_W32_ALL_INSTANCES "Instantiate all (N,R,W,CG,SG) w32 MMVQ kernels for tuning sweeps" OFF)
+  if(TALUS_W32_ALL_INSTANCES)
+    target_compile_definitions(strata_kernels PRIVATE TALUS_W32_ALL_INSTANCES=1)
+  endif()
+  # Scope -Wno-sign-compare strictly to vendored upstream Strata kernel sources.
+  if(NOT MSVC)
+    set_source_files_properties(
+      src/kernels/cuda/native_mmvq.cu
+      src/kernels/cuda/iq_kernels.cu
+      PROPERTIES COMPILE_OPTIONS "-Wno-sign-compare")
+  endif()
 
   # Qwen4 geometry-independent kernels shared between flash_next and q4_lite (`libtalus_kernels_qwen4.so`).
   add_library(strata_kernels_qwen4_shared STATIC

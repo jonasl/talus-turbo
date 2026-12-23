@@ -165,7 +165,9 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
         const uint8_t* qs = (const uint8_t*) &qs_packed;
         const int qh = bq2->qh[iqs / 2];
         const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
+#if !TALUS_IQ_SIGN4
         const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+#endif
         const uint64_t* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = (const uint64_t*) s_grid;
         else grid_lut = iq2s_grid;
@@ -234,7 +236,9 @@ template<> struct Split<21> {   // IQ3_S
         const uint8_t* qs = (const uint8_t*) &qs_packed;
         const int qh = bq3->qh[iqs / 2];
         const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
+#if !TALUS_IQ_SIGN4
         const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+#endif
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
