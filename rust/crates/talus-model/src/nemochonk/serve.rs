@@ -62,6 +62,8 @@ struct NemochonkCli {
     prefill_i4_scope: PrefillI4Scope,
     mxfp4_i8: bool,
     npu_dir: Option<PathBuf>,
+    dflash_path: Option<PathBuf>,
+    drafter_mode: crate::dflash::DrafterMode,
     no_warmup: bool,
     batch_mtp: bool,
     vision: bool,
@@ -296,6 +298,12 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
             "--no-mtp" => {
                 no_mtp = true;
             }
+            "--dflash" | "--dflash-gguf" => {
+                let _ = next(&mut i, a)?;
+            }
+            "--drafter" => {
+                let _ = next(&mut i, a)?;
+            }
             "--vision" => {
                 vision = true;
             }
@@ -378,6 +386,9 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
             }
         }
     }
+    let (dflash_str, drafter_mode) =
+        crate::dflash::parse_drafter_cli(argv, "TALUS_NEMOCHONK_DFLASH")?;
+    let dflash_path = dflash_str.map(PathBuf::from);
     Ok(NemochonkCli {
         model,
         max_context,
@@ -398,6 +409,8 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         prefill_i4_scope,
         mxfp4_i8,
         npu_dir,
+        dflash_path,
+        drafter_mode,
         no_warmup,
         batch_mtp,
         vision,
@@ -1061,7 +1074,9 @@ fn run_solo_gen(
     let greedy_pred = can_cache_greedy.then_some(nx);
     // Constrained decoding (`json_schema`) and `logit_bias` decode one token per step without drafting
     // so the grammar/bias masks govern every target distribution cleanly.
-    let use_mtp = eng.has_mtp() && mtp_depth > 0 && matcher.is_none() && logit_bias.is_none();
+    let use_mtp = ((eng.has_mtp() && mtp_depth > 0) || eng.has_dflash())
+        && matcher.is_none()
+        && logit_bias.is_none();
 
     if use_mtp {
         // Emit the first (prefill-sampled) token IMMEDIATELY before snapshotting GDP state or
@@ -1153,7 +1168,21 @@ fn run_solo_gen(
                         eos_ids,
                     ) {
                     (dr, false, orig)
-                } else {
+                } else if eng.dflash_ready_for_slot(session) {
+                    let df_cap = d_max_room.min(MAX_VERIFY_ROWS - 1);
+                    let tau = if greedy { 0.0 } else { samp.temp };
+                    let ctr = produced as u32;
+                    match eng.dflash_draft_solo(session, seed, df_cap, tau, cmd.seed as u32, ctr) {
+                        Ok(dr) => (dr, false, DraftOrigin::MtpOnly),
+                        Err(e) => {
+                            if let Some(prev) = prev_spec_min_p {
+                                eng.set_spec_min_p(prev);
+                            }
+                            writeln!(out, "ERR {}", engine_error_text(&e))?;
+                            return out.flush();
+                        }
+                    }
+                } else if eng.has_mtp() && d > 0 {
                     match eng.mtp_draft_batch(&[session], &[seed], d) {
                         Ok(mut v) => {
                             let mut dr = v.remove(0);
@@ -1176,6 +1205,8 @@ fn run_solo_gen(
                             return out.flush();
                         }
                     }
+                } else {
+                    (Vec::new(), false, DraftOrigin::MtpOnly)
                 };
                 let mut window = Vec::with_capacity(1 + drafts.len());
                 window.push(seed);
@@ -2341,10 +2372,13 @@ fn serve_batched(
                         let rt = slots[s].as_ref().unwrap();
                         rt.matcher.is_some() || rt.logit_bias.is_some()
                     });
-                    let d_batch = if eng.has_mtp()
+                    let use_solo_dflash =
+                        b == 1 && !any_constrained && eng.dflash_ready_for_slot(actives[0]);
+                    let d_batch = if ((eng.has_mtp()
                         && mtp_depth > 0
+                        && (b == 1 || (batch_mtp && b <= batch_mtp_max_b)))
+                        || use_solo_dflash)
                         && !any_constrained
-                        && (b == 1 || (batch_mtp && b <= batch_mtp_max_b))
                     {
                         let min_room = actives
                             .iter()
@@ -2360,10 +2394,14 @@ fn serve_batched(
                             .unwrap_or(0);
                         // Scale MTP draft depth by batch size B to stay inside the MXFP4/Q8_0
                         // bandwidth sweet spot (`B=1..2: d<=3`, `B=3..4: d<=2`, `B>=5: d<=1`).
-                        let b_depth_cap = match b {
-                            1 | 2 => mtp_depth,
-                            3 | 4 => mtp_depth.min(2),
-                            _ => mtp_depth.min(1),
+                        let b_depth_cap = if use_solo_dflash {
+                            d_cap
+                        } else {
+                            match b {
+                                1 | 2 => mtp_depth,
+                                3 | 4 => mtp_depth.min(2),
+                                _ => mtp_depth.min(1),
+                            }
                         };
                         b_depth_cap.min(d_cap).min(min_room)
                     } else {
@@ -2416,6 +2454,43 @@ fn serve_batched(
                             && lookup_drafts.len() == b
                         {
                             (lookup_drafts, false)
+                        } else if use_solo_dflash {
+                            draft_origins.clear();
+                            let s0 = actives[0];
+                            let (tau, seed_u32, ctr) = {
+                                let rt = slots[s0].as_mut().unwrap();
+                                let sampled = rt.needs_logits && !rt.samp.is_greedy();
+                                let tau = if sampled { rt.samp.temp } else { 0.0 };
+                                let seed_u32 = if sampled {
+                                    (rt.rng.next_u64() & 0xFFFF_FFFF) as u32
+                                } else {
+                                    0
+                                };
+                                (tau, seed_u32, rt.emitted as u32)
+                            };
+                            match eng.dflash_draft_solo(
+                                s0,
+                                seeds[0],
+                                slot_lims[0],
+                                tau,
+                                seed_u32,
+                                ctr,
+                            ) {
+                                Ok(dr) => {
+                                    draft_origins.push(DraftOrigin::MtpOnly);
+                                    (vec![dr], false)
+                                }
+                                Err(e) => {
+                                    eprintln!("talus-nemochonk: dflash_draft_solo failed: {e}");
+                                    for &s in &actives {
+                                        if let Some(rt) = slots[s].take() {
+                                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
                         } else {
                             draft_origins.clear();
                             match eng.mtp_draft_batch(&actives, &seeds, d_batch) {
@@ -3697,7 +3772,7 @@ fn run_oneshot(
     if cfg.max_new > 0 {
         emit_tok(&mut gen_ids, first);
         let mut seed = first;
-        let use_mtp = eng.has_mtp() && cfg.mtp_depth > 0;
+        let use_mtp = (eng.has_mtp() && cfg.mtp_depth > 0) || eng.has_dflash();
         while gen_ids.len() < cfg.max_new
             && !eos_ids.contains(&seed)
             && eng.pos() + 1 < eng.max_context()
@@ -3705,13 +3780,28 @@ fn run_oneshot(
             if use_mtp {
                 let room_ctx = eng.max_context().saturating_sub(eng.pos() + 1);
                 let room_gen = cfg.max_new.saturating_sub(gen_ids.len());
-                let d = cfg.mtp_depth.min(room_ctx).min(room_gen.saturating_sub(1));
+                let max_d = if eng.dflash_ready_for_slot(0) {
+                    MAX_VERIFY_ROWS - 1
+                } else {
+                    cfg.mtp_depth
+                };
+                let d = max_d.min(room_ctx).min(room_gen.saturating_sub(1));
                 if d > 0 {
-                    let drafts = match eng.mtp_draft_batch(&[0], &[seed], d) {
-                        Ok(mut v) => v.remove(0),
-                        Err(e) => {
-                            eprintln!("talus-nemochonk: mtp_draft failed: {e}");
-                            return 1;
+                    let drafts = if eng.dflash_ready_for_slot(0) {
+                        match eng.dflash_draft_solo(0, seed, d, 0.0, 0, gen_ids.len() as u32) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("talus-nemochonk: dflash_draft failed: {e}");
+                                return 1;
+                            }
+                        }
+                    } else {
+                        match eng.mtp_draft_batch(&[0], &[seed], d) {
+                            Ok(mut v) => v.remove(0),
+                            Err(e) => {
+                                eprintln!("talus-nemochonk: mtp_draft failed: {e}");
+                                return 1;
+                            }
                         }
                     };
                     let mut win = Vec::with_capacity(1 + drafts.len());
@@ -3859,6 +3949,8 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
         prefill_i4_scope: cfg.prefill_i4_scope,
         mxfp4_i8: cfg.mxfp4_i8,
         npu_dir: cfg.npu_dir.clone(),
+        dflash_path: cfg.dflash_path.clone(),
+        drafter_mode: cfg.drafter_mode,
         kernels_lib: None,
     };
     let mut eng = match NemochonkEngine::load(Path::new(&cfg.model), &opt) {

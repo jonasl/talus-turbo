@@ -22,6 +22,7 @@
     clippy::unnecessary_cast
 )]
 
+pub mod dflash;
 pub mod gemma4;
 pub mod glm;
 pub mod grammar;

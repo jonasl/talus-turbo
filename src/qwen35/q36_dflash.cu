@@ -80,20 +80,25 @@ __global__ void k_sum5_rms(Ptr5 ys, const float* w, float* out, int n, float eps
 }
 
 __global__ void k_dyn_conv(const float* in, const float* dyn, const float* base, float* out, int n, int group, int side,
-                           int block_mask, void* q8 = nullptr) {
+                           int block_mask, int ksize, void* q8 = nullptr) {
     const int i = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n) return;
     const int ng = n / group, g = c / group;
-    const float* d = dyn + (size_t) i * (4 * ng) + side * 2 * ng;
-    const float* b = base + (size_t) side * 2 * n;
+    const float* d = dyn + (size_t) i * (2 * ksize * ng) + (size_t) side * ksize * ng;
+    const float* b = base + (size_t) side * ksize * n;
+    const int pos_in_blk = i & block_mask;
     float v = (b[c] + d[g]) * in[(size_t) i * n + c];
-    if ((i & block_mask) != 0) v += (b[n + c] + d[ng + g]) * in[(size_t) (i - 1) * n + c];
+    for (int t = 1; t < ksize; ++t) {
+        if (pos_in_blk >= t) {
+            v += (b[(size_t) t * n + c] + d[(size_t) t * ng + g]) * in[(size_t) (i - t) * n + c];
+        }
+    }
     const size_t idx = (size_t) i * n + c;
     out[idx] = v;
     if (q8) dfa_q8_put(v, q8, idx);
 }
 
-/// one block per (head, row), hd threads
+/// one block per (head, row), hd threads (theta <= 0 skips RoPE for NoPE drafter layers)
 __global__ void k_qk_norm_rope(float* x, const float* w, int heads, int hd, const int32_t* pos, float theta, float eps) {
     __shared__ float sh[32];
     __shared__ float v[256];
@@ -101,7 +106,12 @@ __global__ void k_qk_norm_rope(float* x, const float* w, int heads, int hd, cons
     float* xr = x + ((size_t) r * heads + h) * hd;
     const float a = xr[d];
     const float s = block_sum(a * a, sh);
-    v[d] = a * rsqrtf(s / hd + eps) * w[d];
+    const float normed = a * rsqrtf(s / hd + eps) * w[d];
+    if (theta <= 0.0f) {
+        xr[d] = normed;
+        return;
+    }
+    v[d] = normed;
     __syncthreads();
     const int half = hd / 2, j = d < half ? d : d - half;
     const float p = (float) (*pos + r);
@@ -243,8 +253,8 @@ __global__ void __launch_bounds__(256) k_dfa_part_r(const float* q, const float*
         return;
     }
     for (int idx = tid; idx < QV * HD; idx += 256) {
-        const int qi = idx / HD, d = idx % HD, i = r0 + qi / gq, j = qi % gq;
-        sq[qi][d] = i < rows ? q[((size_t) i * heads + g * gq + j) * HD + d] * scale : 0.f;
+        const int qi = idx / HD, d = idx % HD, loc_r = qi / gq, i = r0 + loc_r, j = qi % gq;
+        sq[qi][d] = (loc_r < rgrp && i < rows) ? q[((size_t) i * heads + g * gq + j) * HD + d] * scale : 0.f;
     }
     for (int t = 0; t < kChunk / kTile; ++t) {
         __syncthreads();
@@ -253,14 +263,14 @@ __global__ void __launch_bounds__(256) k_dfa_part_r(const float* q, const float*
             sk[kk][d] = kp <= hi ? kring[((size_t) (kp % ring) * heads_kv + g) * HD + d] : 0.f;
         }
         __syncthreads();
-        const int qi = tid >> 3, i = r0 + qi / gq;
+        const int qi = tid >> 3, loc_r = qi / gq, i = r0 + loc_r;
         const int k_hi = causal ? (P + i) : hi;
         for (int m = 0; m < kTile / 8; ++m) {
             const int kk = (tid & 7) + 8 * m, kp = k0 + t * kTile + kk;
             float dot = 0.f;
 #pragma unroll 8
             for (int d = 0; d < HD; ++d) dot += sq[qi][d] * sk[kk][d];
-            const bool ok = i < rows && kp <= k_hi && kp >= P + i - window + 1;
+            const bool ok = loc_r < rgrp && i < rows && kp <= k_hi && kp >= P + i - window + 1;
             ss[qi][t * kTile + kk] = ok ? dot : -INFINITY;
         }
     }
@@ -408,15 +418,17 @@ __device__ __forceinline__ float u01_hash(uint64_t k) {
     return ((float) (uint32_t) (k >> 40) + 0.5f) * (1.0f / 16777216.0f);
 }
 
-/// one block of 256 (8 waves of 32)
+/// one block of 256 (8 waves of 32), templated on TOPK (16 or 32 candidates per slot)
+template <int TOPK>
 __global__ void __launch_bounds__(256) k_select_chain(const int32_t* cand, const float* unary, const float* gate,
                                                       const uint8_t* pred, const uint8_t* succ, const int32_t* anchor,
                                                       int32_t* out, float* score, int n, float* qout = nullptr,
                                                       const float* tau_p = nullptr, const uint32_t* seed_p = nullptr,
                                                       const uint32_t* ctr_p = nullptr) {
     constexpr size_t kRowB = 144;
+    constexpr int kPerWave = TOPK / 8;
     __shared__ float cond[256];
-    __shared__ float sc[16];
+    __shared__ float sc[TOPK];
     __shared__ int prev;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     if (tid == 0) prev = *anchor;
@@ -424,35 +436,35 @@ __global__ void __launch_bounds__(256) k_select_chain(const int32_t* cand, const
         __syncthreads();
         cond[tid] = q4k_at(pred + (size_t) prev * kRowB, tid) * gate[(size_t) i * 256 + tid];
         __syncthreads();
-        for (int cc = 2 * w; cc < 2 * w + 2; ++cc) {
-            const uint8_t* srow = succ + (size_t) cand[i * 16 + cc] * kRowB;
+        for (int cc = kPerWave * w; cc < kPerWave * (w + 1); ++cc) {
+            const uint8_t* srow = succ + (size_t) cand[i * TOPK + cc] * kRowB;
             float s = 0.f;
             for (int r = lane * 8; r < lane * 8 + 8; ++r) s += q4k_at(srow, r) * cond[r];
             for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
-            if (lane == 0) sc[cc] = s + unary[i * 16 + cc];
+            if (lane == 0) sc[cc] = s + unary[i * TOPK + cc];
         }
         __syncthreads();
         if (tid == 0) {
             const float tau = tau_p ? *tau_p : 0.f;
             const float te = tau > 0.f ? tau : 1.f;
             int b = 0;
-            for (int j = 1; j < 16; ++j)
+            for (int j = 1; j < TOPK; ++j)
                 if (sc[j] > sc[b]) b = j;
             float z = 0.f;
-            for (int j = 0; j < 16; ++j) z += expf((sc[j] - sc[b]) / te);
+            for (int j = 0; j < TOPK; ++j) z += expf((sc[j] - sc[b]) / te);
             if (score) score[i - 1] = 1.f / z;   // max_j q_i(j)
             if (qout)
-                for (int j = 0; j < 16; ++j) qout[(i - 1) * 16 + j] = expf((sc[j] - sc[b]) / te) / z;
+                for (int j = 0; j < TOPK; ++j) qout[(i - 1) * TOPK + j] = expf((sc[j] - sc[b]) / te) / z;
             if (tau > 0.f) {   // a draw from q_i: Gumbel-max over score / tau
                 const uint64_t base = ((uint64_t) *seed_p << 32) ^ ((uint64_t) *ctr_p * 64 + 32 + (uint64_t) i) * 0xD6E8FEB86659FD93ull;
                 float bv = -INFINITY;
-                for (int j = 0; j < 16; ++j) {
+                for (int j = 0; j < TOPK; ++j) {
                     const float v = sc[j] / tau - logf(-logf(u01_hash(base + (uint64_t) j * 0x9E3779B97F4A7C15ull)));
                     if (v > bv) { bv = v; b = j; }
                 }
             }
-            out[i - 1] = cand[i * 16 + b];
-            prev = cand[i * 16 + b];
+            out[i - 1] = cand[i * TOPK + b];
+            prev = cand[i * TOPK + b];
         }
     }
 }
@@ -500,15 +512,15 @@ __global__ void __launch_bounds__(256) k_dequant_q6k_f16(const uint8_t* __restri
 __global__ void __launch_bounds__(512) k_conv_add_norm(const float* __restrict__ in, const float* __restrict__ dyn,
                                                        const float* __restrict__ base, float* __restrict__ x,
                                                        const float* __restrict__ w, float* __restrict__ h_out,
-                                                       int n, int group, int block_mask, float eps, void* q8) {
+                                                       int n, int group, int block_mask, int ksize, float eps, void* q8) {
     __shared__ float sh[16];
     const int i = blockIdx.x;
     const int tid = threadIdx.x;
     const int ng = n / group;
-    const float* d = dyn + (size_t) i * (4 * ng) + 2 * ng;
-    const float* b = base + (size_t) 2 * n;
+    const float* d = dyn + (size_t) i * (2 * ksize * ng) + (size_t) ksize * ng;
+    const float* b = base + (size_t) ksize * n;
     const size_t o0 = (size_t) i * n;
-    const bool has_prev = (i & block_mask) != 0;
+    const int pos_in_blk = i & block_mask;
 
     float v_reg[8];
     int niter = 0;
@@ -518,7 +530,11 @@ __global__ void __launch_bounds__(512) k_conv_add_norm(const float* __restrict__
         if (c < n) {
             const int g = c / group;
             float yc = (b[c] + d[g]) * in[o0 + c];
-            if (has_prev) yc += (b[n + c] + d[ng + g]) * in[o0 - n + c];
+            for (int t = 1; t < ksize; ++t) {
+                if (pos_in_blk >= t) {
+                    yc += (b[(size_t) t * n + c] + d[(size_t) t * ng + g]) * in[o0 - (size_t) t * n + c];
+                }
+            }
             const float xv = x[o0 + c] + yc;
             x[o0 + c] = xv;
             v_reg[niter] = xv;
@@ -799,8 +815,8 @@ __global__ void __launch_bounds__(256) k_dfa_part_r_f16(const float* q, const __
         return;
     }
     for (int idx = tid; idx < QV * HD; idx += 256) {
-        const int qi = idx / HD, d = idx % HD, i = r0 + qi / gq, j = qi % gq;
-        sq[qi][d] = i < rows ? q[((size_t) i * heads + g * gq + j) * HD + d] * scale : 0.f;
+        const int qi = idx / HD, d = idx % HD, loc_r = qi / gq, i = r0 + loc_r, j = qi % gq;
+        sq[qi][d] = (loc_r < rgrp && i < rows) ? q[((size_t) i * heads + g * gq + j) * HD + d] * scale : 0.f;
     }
     for (int t = 0; t < kChunk / kTile; ++t) {
         __syncthreads();
@@ -809,14 +825,14 @@ __global__ void __launch_bounds__(256) k_dfa_part_r_f16(const float* q, const __
             sk[kk][d] = kp <= hi ? __half2float(kring[((size_t) (kp % ring) * heads_kv + g) * HD + d]) : 0.f;
         }
         __syncthreads();
-        const int qi = tid >> 3, i = r0 + qi / gq;
+        const int qi = tid >> 3, loc_r = qi / gq, i = r0 + loc_r;
         const int k_hi = causal ? (P + i) : hi;
         for (int m = 0; m < kTile / 8; ++m) {
             const int kk = (tid & 7) + 8 * m, kp = k0 + t * kTile + kk;
             float dot = 0.f;
 #pragma unroll 8
             for (int d = 0; d < HD; ++d) dot += sq[qi][d] * sk[kk][d];
-            const bool ok = i < rows && kp <= k_hi && kp >= P + i - window + 1;
+            const bool ok = loc_r < rgrp && i < rows && kp <= k_hi && kp >= P + i - window + 1;
             ss[qi][t * kTile + kk] = ok ? dot : -INFINITY;
         }
     }
@@ -1941,7 +1957,7 @@ __global__ void __launch_bounds__(32)
 __global__ void __launch_bounds__(256)
     k_inject_kv_scatter_f16(DfPtr8F k_ptrs, DfPtr8CF v_ptrs, DfPtr8CF k_norms, DfPtr8V k_rings, DfPtr8V v_rings,
                             int n_kv, int hd, const int32_t* __restrict__ pos_d, int ring_len, float rope_theta,
-                            float rms_eps) {
+                            float rms_eps, uint32_t no_rope_mask) {
     const int h = (int) blockIdx.x;
     const int r = (int) blockIdx.y;
     const int l = (int) blockIdx.z;
@@ -1973,13 +1989,16 @@ __global__ void __launch_bounds__(256)
     sk[tid] = kv_val * red[0] * k_norms.p[l][tid];
     __syncthreads();
 
-    const int half = hd >> 1;
-    const int i = tid < half ? tid : (tid - half);
-    const float ang = (float) pos * powf(rope_theta, -2.0f * (float) i / (float) hd);
-    float sn, cs;
-    sincosf(ang, &sn, &cs);
-    const float x0 = sk[i], x1 = sk[i + half];
-    const float k_rot = tid < half ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+    float k_rot = sk[tid];
+    if (rope_theta > 0.0f && ((no_rope_mask & (1u << l)) == 0u)) {
+        const int half = hd >> 1;
+        const int i = tid < half ? tid : (tid - half);
+        const float ang = (float) pos * powf(rope_theta, -2.0f * (float) i / (float) hd);
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        const float x0 = sk[i], x1 = sk[i + half];
+        k_rot = tid < half ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+    }
 
     __half* kr = static_cast<__half*>(k_rings.p[l]);
     __half* vr = static_cast<__half*>(v_rings.p[l]);
@@ -2075,6 +2094,7 @@ constexpr int kTkMaxGroups = 256;
 constexpr int kTkThreads = 1024;
 constexpr int kTkEqList = 1024;
 
+template <int TOPK>
 __global__ void __launch_bounds__(kTkThreads)
     k_tk_select_rescore(const float* __restrict__ x, int nv, int ng, int b1, const uint32_t* __restrict__ gk,
                         const int32_t* __restrict__ map, const uint8_t* __restrict__ exact_head, int exact_head_type,
@@ -2285,7 +2305,7 @@ __global__ void __launch_bounds__(kTkThreads)
         __syncthreads();
     }
 
-    // Parallel rank of the 32 candidates by wave 0 -> write exact top-16 into cand/unary.
+    // Parallel rank of the 32 candidates by wave 0 -> write exact top-TOPK into cand/unary.
     if (w == 0 && l < kout) {
         const float v = top_v[l];
         const int id = top_i[l];
@@ -2295,10 +2315,10 @@ __global__ void __launch_bounds__(kTkThreads)
             const int idj = top_i[j];
             if (vj > v || (vj == v && idj < id)) ++rank;
         }
-        if (rank < 16) {
+        if (rank < TOPK) {
             const int g_idx = row / b1;
             const int r_idx = row % b1;
-            const size_t dst_off = ((size_t) g_idx * (b1 + 1) + (r_idx + 1)) * 16;
+            const size_t dst_off = ((size_t) g_idx * (b1 + 1) + (r_idx + 1)) * TOPK;
             cand[dst_off + rank] = map ? map[id] : id;
             unary[dst_off + rank] = v;
         }
@@ -2691,10 +2711,15 @@ void sum5_rms(const float* const* ys, const float* w, float* out, int n, int row
 }
 void dyn_conv(const float* in, const float* dyn, const float* base, float* out, int n, int rows, int group, int side,
               void* stream, void* q8) {
+    dyn_conv_k(in, dyn, base, out, n, rows, group, side, 2, stream, q8);
+}
+void dyn_conv_k(const float* in, const float* dyn, const float* base, float* out, int n, int rows, int group, int side,
+                int ksize, void* stream, void* q8) {
     const int bmask = rows < 0 ? 15 : 7;
     const int r = rows < 0 ? -rows : rows;
-    if (n <= 0 || r <= 0) return;
-    k_dyn_conv<<<dim3((n + 255) / 256, r), 256, 0, (cudaStream_t) stream>>>(in, dyn, base, out, n, group, side, bmask, q8);
+    if (n <= 0 || r <= 0 || ksize <= 0) return;
+    k_dyn_conv<<<dim3((n + 255) / 256, r), 256, 0, (cudaStream_t) stream>>>(
+        in, dyn, base, out, n, group, side, bmask, ksize, q8);
 }
 void qk_norm_rope(float* x, const float* w, int heads, int hd, int rows, const int32_t* pos, float theta, float eps,
                   void* stream) {
@@ -2723,12 +2748,15 @@ void block_attn(const float* q, const float* kring, const float* vring, const in
 }
 int attn_rows_ok(int heads, int heads_kv, int hd, int rows) {
     const int r = rows < 0 ? -rows : rows;
-    return heads_kv > 0 && (heads == 4 * heads_kv || heads == 8 * heads_kv) && hd == 128 && r >= 1 && r <= kRowsMax;
+    return heads_kv > 0 && (heads % heads_kv) == 0 && (heads / heads_kv) >= 1 && (heads / heads_kv) <= 32
+        && hd == 128 && r >= 1 && r <= kRowsMax;
 }
 size_t attn_scratch_floats_rows(int heads, int hd, int window, int rows) {
     const int r = rows < 0 ? -rows : rows;
     const int ngr = (r + 3) / 4, nch = (window + r - 1 + kChunk - 1) / kChunk;
-    return (size_t) ngr * nch * heads * kRows / 4 * 4 * (hd + 2) + 64;
+    const size_t a = (size_t) ngr * nch * heads * kRows / 4 * 4 * (hd + 2) + 64;
+    const size_t b = (size_t) nch * heads * r * (hd + 2) + 64;
+    return a > b ? a : b;
 }
 void block_attn_rows(const float* q, const float* kring, const float* vring, const int32_t* pos, int heads,
                      int heads_kv, int hd, int ring, int window, float scale, int rows, float* part, float* out,
@@ -2759,14 +2787,20 @@ void top16(const float* logits, int nv, int rows, const int32_t* map, int32_t* c
 }
 void select_chain(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
                   const int32_t* anchor, int32_t* out, float* score, int n, void* stream) {
-    k_select_chain<<<1, 256, 0, (cudaStream_t) stream>>>(cand, unary, gate, (const uint8_t*) pred, (const uint8_t*) succ,
-                                                        anchor, out, score, n);
+    k_select_chain<16><<<1, 256, 0, (cudaStream_t) stream>>>(cand, unary, gate, (const uint8_t*) pred, (const uint8_t*) succ,
+                                                             anchor, out, score, n);
 }
 void select_chain_q(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
                     const int32_t* anchor, int32_t* out, float* score, float* q, const float* tau, const uint32_t* seed,
                     const uint32_t* ctr, int n, void* stream) {
-    k_select_chain<<<1, 256, 0, (cudaStream_t) stream>>>(cand, unary, gate, (const uint8_t*) pred, (const uint8_t*) succ,
-                                                        anchor, out, score, n, q, tau, seed, ctr);
+    k_select_chain<16><<<1, 256, 0, (cudaStream_t) stream>>>(cand, unary, gate, (const uint8_t*) pred, (const uint8_t*) succ,
+                                                             anchor, out, score, n, q, tau, seed, ctr);
+}
+void select_chain32_q(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
+                      const int32_t* anchor, int32_t* out, float* score, float* q, const float* tau,
+                      const uint32_t* seed, const uint32_t* ctr, int n, void* stream) {
+    k_select_chain<32><<<1, 256, 0, (cudaStream_t) stream>>>(cand, unary, gate, (const uint8_t*) pred, (const uint8_t*) succ,
+                                                             anchor, out, score, n, q, tau, seed, ctr);
 }
 void dequant_q4k_f16(const void* q4k, uint16_t* out_f16, int n_in, int n_out, void* stream) {
     if (n_in <= 0 || n_out <= 0 || (n_in & 255) != 0) return;
@@ -2780,10 +2814,14 @@ void dequant_q6k_f16(const void* q6k, uint16_t* out_f16, int n_in, int n_out, vo
 }
 void conv_add_norm(const float* in, const float* dyn, const float* base, float* x, const float* w, float* h_out,
                    int n, int rows, int group, float eps, void* stream, void* q8) {
+    conv_add_norm_k(in, dyn, base, x, w, h_out, n, rows, group, 2, eps, stream, q8);
+}
+void conv_add_norm_k(const float* in, const float* dyn, const float* base, float* x, const float* w, float* h_out,
+                     int n, int rows, int group, int ksize, float eps, void* stream, void* q8) {
     const int bmask = rows < 0 ? 15 : 7;
     const int r = rows < 0 ? -rows : rows;
-    if (n <= 0 || r <= 0) return;
-    k_conv_add_norm<<<r, 512, 0, (cudaStream_t) stream>>>(in, dyn, base, x, w, h_out, n, group, bmask, eps, q8);
+    if (n <= 0 || r <= 0 || ksize <= 0) return;
+    k_conv_add_norm<<<r, 512, 0, (cudaStream_t) stream>>>(in, dyn, base, x, w, h_out, n, group, bmask, ksize, eps, q8);
 }
 void block_attn_f16_q8(const float* q, const void* kring_f16, const void* vring_f16, const int32_t* pos, int heads,
                        int heads_kv, int hd, int ring, int window, float scale, int rows, float* part, float* out,
@@ -2902,7 +2940,7 @@ void top16_batched(const float* logits, int nv, int ng, int b1, const int32_t* m
         auto* gk = reinterpret_cast<uint32_t*>(scratch_i);
         k_tk_gmax<<<dim3((unsigned) ((ng_grp + 255) / 256), (unsigned) total_rows), 256, 0, cs>>>(
             logits, nv, ng_grp, gk);
-        k_tk_select_rescore<<<(unsigned) total_rows, kTkThreads, 0, cs>>>(
+        k_tk_select_rescore<16><<<(unsigned) total_rows, kTkThreads, 0, cs>>>(
             logits, nv, ng_grp, b1, gk, map, static_cast<const uint8_t*>(exact_head), exact_head_type,
             static_cast<const TqQ81*>(x_q8), n_in, cand, unary, prefix_rows, tail_delta);
         return;
@@ -2912,6 +2950,22 @@ void top16_batched(const float* logits, int nv, int ng, int b1, const int32_t* m
     k_top32_merge_rescore<<<(unsigned) total_rows, 256, 0, cs>>>(
         scratch_v, scratch_i, nv, S, b1, map, static_cast<const uint8_t*>(exact_head), exact_head_type,
         static_cast<const TqQ81*>(x_q8), n_in, cand, unary);
+}
+
+void top32_batched(const float* logits, int nv, int ng, int b1, const int32_t* map, const void* exact_head,
+                   int exact_head_type, const void* x_q8, int n_in, int32_t* cand, float* unary, float* scratch_v,
+                   int32_t* scratch_i, void* stream, int prefix_rows, int tail_delta) {
+    (void) scratch_v;
+    const int total_rows = ng * b1;
+    if (total_rows <= 0 || nv < kShortK) return;
+    auto cs = (cudaStream_t) stream;
+    const int ng_grp = (nv + 31) / 32;
+    auto* gk = reinterpret_cast<uint32_t*>(scratch_i);
+    k_tk_gmax<<<dim3((unsigned) ((ng_grp + 255) / 256), (unsigned) total_rows), 256, 0, cs>>>(
+        logits, nv, ng_grp, gk);
+    k_tk_select_rescore<32><<<(unsigned) total_rows, kTkThreads, 0, cs>>>(
+        logits, nv, ng_grp, b1, gk, map, static_cast<const uint8_t*>(exact_head), exact_head_type,
+        static_cast<const TqQ81*>(x_q8), n_in, cand, unary, prefix_rows, tail_delta);
 }
 
 void pack_q4k_tile16(const void* src_q4k, void* dst_tiled, int n_in, int n_out, void* stream) {
@@ -2985,7 +3039,7 @@ void quant_taps5_q8(const float* const* taps, void* out_q8, int d_model, int row
 
 void inject_kv_scatter_f16(int n_layers, float* const* k_ptrs, const float* const* v_ptrs, const float* const* k_norms,
                            void* const* k_rings, void* const* v_rings, int n_kv, int hd, int rows, const int32_t* pos_d,
-                           int ring_len, float rope_theta, float rms_eps, void* stream) {
+                           int ring_len, float rope_theta, float rms_eps, void* stream, uint32_t no_rope_mask) {
     if (n_layers <= 0 || n_layers > 8 || n_kv <= 0 || hd <= 0 || hd > 256 || rows <= 0) return;
     DfPtr8F kp{};
     DfPtr8CF vp{}, kn{};
@@ -3000,7 +3054,7 @@ void inject_kv_scatter_f16(int n_layers, float* const* k_ptrs, const float* cons
     const unsigned bdim = (unsigned) ((hd + 31) & ~31);
     k_inject_kv_scatter_f16<<<dim3((unsigned) n_kv, (unsigned) rows, (unsigned) n_layers), bdim, 0,
                               (cudaStream_t) stream>>>(
-        kp, vp, kn, kr, vr, n_kv, hd, pos_d, ring_len, rope_theta, rms_eps);
+        kp, vp, kn, kr, vr, n_kv, hd, pos_d, ring_len, rope_theta, rms_eps, no_rope_mask);
 }
 
 }  // namespace talus::q36::dflash
@@ -3343,8 +3397,61 @@ tk_status tk_q36_dflash_inject_kv_scatter_f16(tk_ctx* ctx, int32_t n_layers, flo
                                               float rms_eps, tk_stream stream) TK_NOEXCEPT {
     TK_TRY_BEGIN
     talus::q36::dflash::inject_kv_scatter_f16(n_layers, k_ptrs, v_ptrs, k_norms, k_rings, v_rings, n_kv, hd, rows,
-                                              pos_d, ring_len, rope_theta, rms_eps, stream);
+                                              pos_d, ring_len, rope_theta, rms_eps, stream, 0u);
     return check_last_cuda_error(ctx, "tk_q36_dflash_inject_kv_scatter_f16");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_inject_kv_scatter_f16_ex(tk_ctx* ctx, int32_t n_layers, float* const* k_ptrs,
+                                                 const float* const* v_ptrs, const float* const* k_norms,
+                                                 void* const* k_rings, void* const* v_rings, int32_t n_kv, int32_t hd,
+                                                 int32_t rows, const int32_t* pos_d, int32_t ring_len, float rope_theta,
+                                                 float rms_eps, uint32_t no_rope_mask, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::inject_kv_scatter_f16(n_layers, k_ptrs, v_ptrs, k_norms, k_rings, v_rings, n_kv, hd, rows,
+                                              pos_d, ring_len, rope_theta, rms_eps, stream, no_rope_mask);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_inject_kv_scatter_f16_ex");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_dyn_conv_k_q8(tk_ctx* ctx, const float* x_in, const float* dyn, const float* base, float* out,
+                                      void* q8, int32_t n, int32_t rows, int32_t group, int32_t side, int32_t ksize,
+                                      tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::dyn_conv_k(x_in, dyn, base, out, n, rows, group, side, ksize, stream, q8);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_dyn_conv_k_q8");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_conv_add_norm_k_q8(tk_ctx* ctx, const float* in, const float* dyn, const float* base, float* x,
+                                           const float* w, float* h_out, void* q8, int32_t n, int32_t rows,
+                                           int32_t group, int32_t ksize, float eps, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::conv_add_norm_k(in, dyn, base, x, w, h_out, n, rows, group, ksize, eps, stream, q8);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_conv_add_norm_k_q8");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_top32_batched_sub(tk_ctx* ctx, const float* logits, int32_t nv, int32_t ng, int32_t b1,
+                                          const int32_t* map, const void* exact_head, int32_t exact_head_type,
+                                          const void* x_q8, int32_t n_in, int32_t* cand, float* unary, float* scratch_v,
+                                          int32_t* scratch_i, int32_t prefix_rows, int32_t tail_delta,
+                                          tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::top32_batched(logits, nv, ng, b1, map, exact_head, exact_head_type, x_q8, n_in, cand, unary,
+                                      scratch_v, scratch_i, stream, prefix_rows, tail_delta);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_top32_batched_sub");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_dflash_select_chain32_q(tk_ctx* ctx, const int32_t* cand, const float* unary, const float* gate,
+                                         const void* pred, const void* succ, const int32_t* anchor, int32_t* out,
+                                         float* score, float* q, const float* tau, const uint32_t* seed,
+                                         const uint32_t* ctr, int32_t n, tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    talus::q36::dflash::select_chain32_q(cand, unary, gate, pred, succ, anchor, out, score, q, tau, seed, ctr, n,
+                                         stream);
+    return check_last_cuda_error(ctx, "tk_q36_dflash_select_chain32_q");
     TK_TRY_END(ctx);
 }
 

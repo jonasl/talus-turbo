@@ -750,6 +750,27 @@ __global__ void __launch_bounds__(256) k_hc_write_read2_norm_q8_reg(
     }
 }
 
+__global__ void __launch_bounds__(256) k_hc_read(
+    const float* __restrict__ streams, const float* __restrict__ w_read,
+    float* __restrict__ out, int T, int n_stream, int n_embd) {
+    __shared__ float wr[8];
+    if (threadIdx.x < n_stream) {
+        wr[threadIdx.x] = w_read ? w_read[threadIdx.x] : (1.0f / static_cast<float>(n_stream));
+    }
+    __syncthreads();
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(T) * n_embd;
+    if (idx >= total) return;
+    const int64_t t = idx / n_embd;
+    const int64_t i = idx - t * n_embd;
+    const float* base = streams + t * n_stream * n_embd + i;
+    float acc = 0.0f;
+    for (int s = 0; s < n_stream; ++s) {
+        acc += wr[s] * base[static_cast<size_t>(s) * n_embd];
+    }
+    out[idx] = acc;
+}
+
 __global__ void k_hc_write(float* __restrict__ streams, const float* __restrict__ mix,
                            const float* __restrict__ w_write, const float* __restrict__ update,
                            int T, int n_stream, int n_embd) {
@@ -3292,6 +3313,17 @@ int tkn_quantize_q8_1(const float* x, void* out_q8, int T, int n_in, void* strea
     const int64_t n_blocks = static_cast<int64_t>(T) * (n_in / 32);
     k_quantize_q8_1<<<(n_blocks + 7) / 8, 256, 0, S(stream)>>>(
         x, static_cast<block_q8_1*>(out_q8), n_blocks);
+    return last();
+}
+
+int tkn_hc_read(const float* streams, const float* w_read, float* out,
+                int T, int n_stream, int n_embd, void* stream) {
+    if (T <= 0 || n_stream <= 0 || n_stream > 8 || n_embd <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const int64_t total = static_cast<int64_t>(T) * n_embd;
+    k_hc_read<<<static_cast<unsigned>((total + 255) / 256), 256, 0, S(stream)>>>(
+        streams, w_read, out, T, n_stream, n_embd);
     return last();
 }
 

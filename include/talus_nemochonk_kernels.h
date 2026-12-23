@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define TKN_ABI_VERSION 19
+#define TKN_ABI_VERSION 20
 
 #define TKN_MAX_GDP_LAYERS 64
 #define TKN_MAX_MQA_LAYERS 16
@@ -131,6 +131,11 @@ int tkn_topk_logits_rows(const float* x, int n, int rows, int ld,
 
 /* Quantize F32 [T][n_in] -> block_q8_1 [T][n_in / 32]. */
 int tkn_quantize_q8_1(const float* x, void* out_q8, int T, int n_in, void* stream);
+
+/* Unnormalized wide-residual stream readout: out[t][i] = sum_s w_read[s] * streams[t][s][i]
+ * (or mean across streams when w_read == NULL). Used for DFlash2 block_readout feature taps. */
+int tkn_hc_read(const float* streams, const float* w_read, float* out,
+                int T, int n_stream, int n_embd, void* stream);
 
 /* Fused hc_read_norm + optional F32 write + Q8_1 quantize (out_f32 may be NULL). */
 int tkn_hc_read_norm_q8(const float* streams, const float* w_read, const float* norm_w,

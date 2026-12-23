@@ -165,6 +165,10 @@ pub struct NemochonkOptions {
     pub mxfp4_i8: bool,
     /// Optional XDNA2 NPU artifact directory (`--npu [DIR]` or `TALUS_NPU_DIR`) for hybrid GPU+NPU prefill.
     pub npu_dir: Option<PathBuf>,
+    /// Optional generic DFlash2 block-diffusion drafter GGUF (`--dflash` / `TALUS_NEMOCHONK_DFLASH`).
+    pub dflash_path: Option<PathBuf>,
+    /// Drafter selection mode (`--drafter auto|mtp|dflash`).
+    pub drafter_mode: crate::dflash::DrafterMode,
     pub kernels_lib: Option<PathBuf>,
 }
 
@@ -188,6 +192,8 @@ impl Default for NemochonkOptions {
             prefill_i4_scope: PrefillI4Scope::Off,
             mxfp4_i8: false,
             npu_dir: None,
+            dflash_path: None,
+            drafter_mode: crate::dflash::DrafterMode::MtpOnly,
             kernels_lib: None,
         }
     }
@@ -866,6 +872,12 @@ pub struct NemochonkEngine {
     // Optional XDNA2 NPU prefill accelerator (shexp + GDP wg overlap)
     npu: Option<NpuPrefillState>,
 
+    // Optional generic DFlash2 block-diffusion drafter (`talus_model::dflash::DFlashEngine`)
+    dflash: Option<crate::dflash::DFlashEngine>,
+    /// Tap readout selector (`0` = hc_head_read, `1` = next layer hc_attn_read, `2` = stream mean)
+    dflash_tap_sel: u8,
+    dflash_min_p: f32,
+
     // Shared parked LRU conversation cache in host RAM (talus-state)
     conv_cache: talus_state::ConversationCache<ParkedPayload>,
 
@@ -1341,20 +1353,31 @@ impl NemochonkEngine {
         let q_dim = hp.n_head * hp.head_dim;
         let ptr_sz = std::mem::size_of::<*mut f32>();
 
-        // Verify rollback buffers + MTP activation scratch (allocated only when MTP is loaded)
+        // Verify rollback buffers + MTP activation scratch (allocated when MTP or DFlash2 is loaded)
+        let has_dflash_opt = opt.drafter_mode.uses_dflash() && opt.dflash_path.is_some();
         let mut verify_conv_snaps = Vec::new();
         let mut verify_ssm_snaps = Vec::new();
-        let (h_trunk_buf, mtp_x_buf, mtp_res_buf, mtp_h_out, mtp_h_in) = if has_mtp {
+        if has_mtp || has_dflash_opt {
             for _ in 0..n_gdp {
                 verify_conv_snaps.push(DevBuf::alloc(MAX_VERIFY_ROWS * conv_c * 3 * 4)?);
                 verify_ssm_snaps.push(DevBuf::alloc(MAX_VERIFY_ROWS * h * d_v * d_k * 4)?);
             }
+        }
+        let (h_trunk_buf, mtp_x_buf, mtp_res_buf, mtp_h_out, mtp_h_in) = if has_mtp {
             (
                 DevBuf::alloc(max_chunk * n_embd * 4)?,
                 DevBuf::alloc(max_chunk * n_embd * 4)?,
                 DevBuf::alloc(max_chunk * n_embd * 4)?,
                 DevBuf::alloc(max_chunk * n_embd * 4)?,
                 DevBuf::alloc(max_chunk * n_embd * 4)?,
+            )
+        } else if has_dflash_opt {
+            (
+                DevBuf::alloc(MAX_VERIFY_ROWS * n_embd * 4)?,
+                DevBuf::empty(),
+                DevBuf::empty(),
+                DevBuf::empty(),
+                DevBuf::empty(),
             )
         } else {
             (
@@ -1507,6 +1530,49 @@ impl NemochonkEngine {
             .as_deref()
             .and_then(|d| NpuPrefillState::init(d, &tkn, &weights, max_chunk, stream));
 
+        let dflash = if opt.drafter_mode.uses_dflash() {
+            if let Some(ref df_path) = opt.dflash_path {
+                let emb_rb = block32_bytes(weights.tok_embd.qtype)
+                    .map(|b| (hp.n_embd / 32) * b)
+                    .unwrap_or(hp.n_embd * 2);
+                let target_head = crate::dflash::DFlashTargetHead {
+                    embed_ptr: weights.tok_embd.ptr,
+                    embed_qtype: weights.tok_embd.qtype as i32,
+                    embed_row_bytes: emb_rb,
+                    lm_head_ptr: weights.output.ptr,
+                    lm_head_qtype: weights.output.qtype as i32,
+                    n_vocab: hp.n_vocab as i32,
+                };
+                match crate::dflash::DFlashEngine::load(df_path, target_head, n_sessions, stream) {
+                    Ok(df) => Some(df),
+                    Err(e) => {
+                        eprintln!(
+                            "talus-nemochonk: DFlash2 init failed ({e}); falling back to MTP"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let dflash_tap_sel: u8 = match std::env::var("TALUS_NEMOCHONK_DF_TAP")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "next" => 1,
+            "mean" => 2,
+            _ => 0,
+        };
+        let dflash_min_p: f32 = std::env::var("TALUS_NEMOCHONK_DF_MIN_P")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.35);
+
         Ok(Self {
             tkn,
             weights,
@@ -1601,6 +1667,9 @@ impl NemochonkEngine {
             vision_cursor: 0,
             mtp_vision_cursor: 0,
             npu,
+            dflash,
+            dflash_tap_sel,
+            dflash_min_p,
             conv_cache: talus_state::ConversationCache::new(talus_state::ConvCacheConfig {
                 max_bytes: std::env::var("TALUS_CONV_CACHE_MIB")
                     .ok()
@@ -1936,8 +2005,97 @@ impl NemochonkEngine {
         self.mtp.is_some()
     }
 
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    /// Returns true if DFlash2 is loaded and `slot`'s K/V ring is synchronized with the trunk's
+    /// current position (so solo drafting can run immediately without a ring mismatch).
+    pub fn dflash_ready_for_slot(&self, slot: usize) -> bool {
+        self.dflash
+            .as_ref()
+            .is_some_and(|df| df.slot_pos(slot) == self.session_pos(slot))
+    }
+
+    pub fn dflash_draft_solo(
+        &mut self,
+        slot: usize,
+        anchor: i32,
+        max_drafts: usize,
+        tau: f32,
+        seed: u32,
+        ctr: u32,
+    ) -> Result<Vec<i32>> {
+        let pos = self.session_pos(slot);
+        let min_p = self.dflash_min_p;
+        let stream = self.stream;
+        let Some(ref mut df) = self.dflash else {
+            return Ok(Vec::new());
+        };
+        let out = df.draft_solo(slot, anchor, pos, max_drafts, tau, seed, ctr, stream)?;
+        let mut kept = Vec::with_capacity(out.tokens.len());
+        for (i, (&tok, &sc)) in out.tokens.iter().zip(out.scores.iter()).enumerate() {
+            kept.push(tok);
+            // Always keep at least 3 drafts (matching MTP floor); stop further drafts once confidence drops.
+            if min_p > 0.0 && i >= 2 && sc < min_p {
+                break;
+            }
+        }
+        Ok(kept)
+    }
+
+    #[inline]
+    fn tap_dflash_layer(&self, il: usize, t: usize, is_prefill: bool) -> Result<()> {
+        let Some(ref df) = self.dflash else {
+            return Ok(());
+        };
+        let Some(tap_idx) = df.tap_index(il) else {
+            return Ok(());
+        };
+        let hp = &self.weights.hp;
+        let dst = if is_prefill {
+            df.pf_tap_buf(tap_idx)
+        } else {
+            df.ver_tap_buf(tap_idx)
+        };
+        let w_read = match self.dflash_tap_sel {
+            1 => {
+                if il + 1 < hp.n_layer {
+                    self.weights.layers[il + 1].hc_attn_read.as_f32()
+                } else {
+                    self.weights.hc_head_read.as_f32()
+                }
+            }
+            2 => ptr::null(),
+            _ => self.weights.hc_head_read.as_f32(),
+        };
+        ck(
+            unsafe {
+                (self.tkn.hc_read)(
+                    self.streams.as_f32(),
+                    w_read,
+                    dst,
+                    t as c_int,
+                    hp.hc_mult as c_int,
+                    hp.n_embd as c_int,
+                    self.stream as *mut c_void,
+                )
+            },
+            "tkn_hc_read dflash tap",
+        )
+    }
+
     pub fn mtp_bytes(&self) -> usize {
-        self.mtp.as_ref().map(|m| m.total_bytes).unwrap_or(0)
+        let m = self.mtp.as_ref().map(|m| m.total_bytes).unwrap_or(0);
+        let d = self
+            .dflash
+            .as_ref()
+            .map(|df| {
+                let (w, k) = df.footprint_bytes();
+                (w + k) as usize
+            })
+            .unwrap_or(0);
+        m + d
     }
 
     pub fn max_context(&self) -> usize {
@@ -2528,6 +2686,9 @@ impl NemochonkEngine {
     }
 
     pub fn reset_session(&mut self, session: usize) -> Result<()> {
+        if let Some(ref mut df) = self.dflash {
+            df.reset_slot(session);
+        }
         if session < self.sessions.len() && self.sessions[session].lazy {
             let sess = &mut self.sessions[session];
             sess.pos = 0;
@@ -3029,6 +3190,15 @@ impl NemochonkEngine {
                         "cross-slot share mtp k_idx D2D",
                     )?;
                 }
+                if let Some(ref mut df) = self.dflash {
+                    if df.slot_pos(src_session) >= reuse {
+                        let _ = df.copy_slot(src_session, session, reuse, self.stream);
+                    } else {
+                        df.reset_slot(session);
+                    }
+                }
+            } else if let Some(ref mut df) = self.dflash {
+                df.truncate_slot(session, reuse);
             }
 
             let mut off = 0usize;
@@ -5863,6 +6033,9 @@ impl NemochonkEngine {
             }
 
             self.finish_attn_and_run_ffn(il, t)?;
+            if slots.len() == 1 && verify_snaps {
+                self.tap_dflash_layer(il, t, false)?;
+            }
         }
 
         // Final norm + LM head
@@ -6104,6 +6277,9 @@ impl NemochonkEngine {
         let q_dim = hp.n_head * hp.head_dim;
 
         self.prof_begin(t);
+        if let Some(ref mut df) = self.dflash {
+            df.ensure_pf_tap_cap(t)?;
+        }
         if t >= 128 {
             if let Some(ref npu) = self.npu {
                 unsafe {
@@ -6932,6 +7108,7 @@ impl NemochonkEngine {
             self.check_finite(self.upd.as_f32(), t * n_embd, 1000 + (il as i32) * 10 + 5)?;
             let next_il = (il + 1 < hp.n_layer).then_some(il + 1);
             self.finish_attn_and_run_ffn_next(il, t, next_il)?;
+            self.tap_dflash_layer(il, t, true)?;
             self.check_finite(
                 self.streams.as_f32(),
                 t * hc * n_embd,
@@ -6939,6 +7116,9 @@ impl NemochonkEngine {
             )?;
         }
         self.check_finite(self.streams.as_f32(), t * hc * n_embd, 9000)?;
+        if let Some(ref mut df) = self.dflash {
+            df.inject_prefill(sess_idx, pos0, t, self.stream)?;
+        }
 
         let sess = &mut self.sessions[sess_idx];
         sess.pos += t;
@@ -8156,6 +8336,13 @@ impl NemochonkEngine {
             self.sessions[si]
                 .live_tokens
                 .extend_from_slice(&windows[bi][..k]);
+            if slots.len() == 1 {
+                if let Some(ref mut df) = self.dflash {
+                    if df.slot_pos(si) == pos0 {
+                        df.inject_verify(si, pos0, k, self.stream)?;
+                    }
+                }
+            }
 
             // Queue MTP catch-up BEFORE overwriting mtp_pending_h when mtp_pos0_ready == false!
             if self.mtp.is_some() {

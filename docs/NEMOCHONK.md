@@ -31,7 +31,7 @@ experts, an external 1-layer MoE Multi-Token Prediction (MTP) drafter, and a
 The `nemochonk` backend stays decoupled from the `qwen4exp` kernel library:
 
 - **Shared kernel library**: Built standalone as
-  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v18, declared in
+  `build-nemochonk/libtalus_kernels_nemochonk.so` (C ABI v20, declared in
   `include/talus_nemochonk_kernels.h`) via
   `BUILD=build-nemochonk STRATA_GEOMETRY=nemochonk BUILD_Q4LITE=0 ./build.sh`
   and dynamically loaded (`dlopen`/`dlsym`) by `talus-model::nemochonk::ffi`.
@@ -407,71 +407,74 @@ For `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf` (`40` layers = `32` GDP +
     `--mxfp4-i8` (`0.123 ms`, `0.84x`) because per-32 `e8m0` rescaling inside
     the K-loop saturates VALU.
 
-### Phase 0 — Measure Exact Stage Breakdown (Zero Guesswork)
+### Phase 0 — Measure Exact Stage Breakdown (Completed)
 
-1. Add a zero-overhead-when-off HIP-event stage profiler
-   (`TALUS_NEMOCHONK_PF_PROF=1`) to `NemochonkEngine::forward_chunk_ex`,
-   breaking each prefill chunk into exact milliseconds for: `dense_gdp`,
-   `dense_mqa`, `dense_ffn`, `moe_latent`, `moe_mxfp4_up`, `moe_mxfp4_down`,
-   `gdp_conv_silu`, `gdp_wy_prep`, `gdp_wy_scan`, `mqa_attn+idx`,
-   `npu_submit/wait/decode`, `check_finite`, and `hc_norms`.
-2. Run controlled A/B measurements on `pp2k` / `pp32k` comparing `--npu` vs
-   `--no-npu` and `--prefill-i8` vs `--no-prefill-i8` (`hipBLASLt`) to verify
-   actual wall-clock savings vs sync overhead before tuning.
+1. Added zero-overhead-when-off HIP-event stage profiler
+   (`TALUS_NEMOCHONK_PF_PROF=1`) to `NemochonkEngine::forward_chunk_ex`.
+2. Measured baseline steady-state `T = 2048, pos0 = 2048` chunk
+   (`1,814.7 ms = 1,128.6 tok/s` live `--prefill-i8 --npu` vs
+   `1,937.0 ms = 1,057.3 tok/s` GPU-only `--prefill-i8`, `2,018.6 ms`
+   `hipBLASLt BF16`, `2,361.9 ms` `--mxfp4-i8`):
+   - `moe_mx_dn`: `520.5 ms` (`28.7%`) — scattered `exp_up_q8` gathers +
+     16-way scattered FP32 stores + `26.2 KiB` LDS (`2` CTAs/CU).
+   - `moe_mx_up`: `277.4 ms` (`15.3%`) — 16× redundant `Q8_1 -> BF16`
+     dequant + scattered `out_q8` writes.
+   - `gdp_step`: `225.2 ms` (`12.4%`) — `24` CTAs on `40` CUs (`54.5 KiB` LDS).
+   - `dense_gdp`: `212.8 ms` (`11.7%`).
+   - `mqa_attn`: `121.6 ms` (`6.7%`) — `idx_score_chunk` fixed to `32` at
+     `slot_cap = 262144` forced 64 launches of `q16` instead of `q64`.
+   - `hc_norm`: `117.1 ms` (`6.5%`) — redundant inter-layer + MoE dual reads.
+   - `gdp_conv`: `60.4 ms` (`3.3%`) — sequential `t = 0..T` loop.
+   - `npu_sub + npu_wait`: `57.8 ms` (`3.2%`) + `128` per-op `hipStreamSynchronize` drains.
+   - `chk_fin`: `57.5 ms` (`3.2%`) — per-layer full-buffer NaN scans.
 
-### Phase 1 — Prefill Push (`1,150 -> 1,800–2,200+ tok/s`, Lossless First)
+### Phase 1 — Prefill Push (`1,150 -> 1,800–2,200+ tok/s`, Implemented — Pending Idle-Box Benchmark)
 
 1. **Eliminate the 128 per-chunk NPU `hipStreamSynchronize` drains and coalesce
    `check_finite` (`nemochonk_npu.cu`, `engine.rs`):**
-   - Replace per-op `hipStreamSynchronize` in `tkn_npu_decode_slices_f32` and
-     `tkn_npu_chain_relu2_submit` (`32 wv + 32 wg + 8 mqa_q + 56 shexp` drains
-     per chunk) with an asynchronous device corruption flag checked once per
-     chunk alongside `nan_flag_d`, re-running the chunk on GPU-only fallback if
-     tripped.
-   - Gate `k_check_finite_f32` to end-of-chunk `streams` / `logits` instead of
-     4–5 full-buffer scans per layer (~`5 GB` DRAM reads/chunk), retaining
-     per-layer scanning on debug/retry paths.
-   - Overlap NPU completion checks via HIP events/callbacks where possible so
-     the GPU command queue never drains between layers.
+   - Implemented `tkn_npu_begin_chunk_check` / `tkn_npu_end_chunk_check`
+     (opt-out `TALUS_NPU_SYNC_OPS=1`) using GPU-side `hipStreamWaitValue32`
+     and single end-of-chunk corruption/health check.
+   - Coalesced `k_check_finite_f32` to end-of-chunk `streams` + `logits`
+     (opt-in per-layer via `TALUS_NEMOCHONK_CHECK_FINITE_LAYERS=1`).
 2. **Optimize `nemochonk_mxfp4.cu` BF16 WMMA and lift solo chunk cap to `4096`:**
-   - Pre-convert `latent` (`[T, 768]`, `3 MB` at `T = 2048`) to BF16 once per
-     MoE layer so all `16` CTAs/expert in `k_mxfp4_grouped_wmma_up_relu2_q8`
-     load BF16 directly instead of redundantly dequantizing `Q8_1` 16 times.
-   - Double-buffer LDS (`s_x`/`s_w`) in `k_mxfp4_grouped_wmma_{up,down}_m64`
-     and add a wider tile / L2-resident pass for `T >= 3072`.
-   - Lift `NemochonkEngine`'s `max_chunk` clamp (`2048 -> 4096`) for solo
-     prefills with no active decoders while preserving bounded interleave
-     chunks (`<= 1024` / `<= 512`) during concurrent decode so `parallel x1–x4`
-     TTFT p95 (`3.2–8.55 ms`) never regresses. Support `pad_M = 4096` (or
-     split `2 x 2048`) on the NPU path.
-3. **Raise dense trunk prefill GEMM throughput from `28 -> 45–60+ TFLOPS/TOPS`:**
-   - **Lossless path:** Pack `Q8_0` trunk weights into `TKN_QTYPE_Q8_0_PACKED`
-     at load time in `weights.rs` (zero extra VRAM, aligned 128-bit loads for
-     both prefill and decode). Build a double-buffered FP16/BF16 WMMA kernel
-     reading `Q8_0_PACKED` / `Q4_0` directly into LDS/registers (avoiding both
-     `k_i8_prefill_lds`'s per-K=32 FP32 rescale VALU bottleneck and
-     `hipBLASLt`'s 75 MB DRAM weight-dequant + 50 MB FP32-cast round-trips).
-     Fuse sibling projections (`wq+wk` in GDP, `wq+wk+wv` in MQA) where
-     layouts align.
-   - **Opt-in W4A4 path (`--prefill-i4`):** Pre-pack Hadamard-rotated `iu4`
-     weights once at load time (~`1.2 GB` dense trunk), reuse rotated
-     activations across sibling projections, and add double-buffered LDS
-     staging to `k_w4_gemm`.
-4. **Parallelize `k_gdp_conv_silu` in `T` (`nemochonk_gdp.cu`):**
-   - Replace the 1-thread-per-channel `for (t = 0..T)` strided loop (`67.6 KB`
-     stride across `16,896` channels) with a 2D `(channel_block, t_tile)`
-     coalesced kernel.
+   - Implemented group-contiguous `exp_up_q8` (`x_per_id = 2`, skipping
+     redundant `k_group_experts` in `down`), coalesced LDS-staged `s_out`
+     stores, pre-converted BF16 `latent` (`k_mx_q8_1_to_bf16`), and
+     128-token / 128-row single-pass WMMA kernels
+     (`k_mxfp4_grouped_wmma_up_relu2_q8_m128_bf16x` at `10 KiB` LDS and
+     `k_mxfp4_grouped_wmma_down_m128` at `18.5 KiB` LDS, verified bit-exact
+     `0 / 4,608,000` byte diffs in `nemochonk_kernels_test`).
+   - Lifted `NemochonkEngine`'s `max_chunk` clamp from `2048` to `4096`.
+3. **Raise dense trunk prefill GEMM throughput & eliminate `hc_norm` traffic:**
+   - Enabled zero-VRAM load-time `TKN_QTYPE_Q8_0_PACKED` packing in
+     `weights.rs` (with `k_pack_q8_0`, `tkn_linear_bf16_x`, and NPU support).
+   - Added double-buffered XOR-swizzled `k_bf16_prefill_lds` (BF16/FP16 WMMA
+     direct from quantized blocks) alongside integer-exact `k_i8_prefill_lds`.
+   - Added register-resident `tkn_hc_write_read2_norm_q8` fusing inter-layer
+     `hc_write` with next-layer dual `hc_read_norm_q8` (verified bit-exact
+     `0` Q8 byte diffs in `nemochonk_kernels_test`).
+4. **Parallelize `k_gdp_conv_silu`, split `k_gdp_wy_scan`, and fix DSA sub-chunking:**
+   - Implemented 2D T-parallel `k_gdp_conv_silu_prefill` + `k_gdp_conv_state_update`.
+   - Split `k_gdp_wy_scan_dv16` (`96` CTAs, `28.5 KiB` LDS, 100% CU saturation).
+   - Fixed dynamic `idx_scores` sub-chunking (`scores_cap_elems / (pos0 + t)`)
+     so `k_idx_scores_wmma_q64` runs at `--max-context 262144`, and lowered
+     `k_idx_topk_11bit` threshold to `n_kv >= 4096`.
 
 ### Phase 2 — Decode Push (`51.3 / 58.4 -> 65–90+ tok/s`)
 
 1. **Benchmark `--trunk-quant balanced` / `fast` and activate `Q8_0_PACKED`:**
-   - Measure quality (PPL / KL / coding canaries) and throughput of
-     `--trunk-quant balanced` (`Q5_0` mixers + `Q6_0` `output.weight`,
-     `~3.97 GB/tok`, projecting `~62–65 tok/s` chat and `~70+ tok/s` code) vs
-     `ffn`, and activate `Q8_0_PACKED` at load time to speed up remaining
-     `Q8_0` decode projections (`off` and `ffn`).
-2. **Integrate paused DFlash2 drafter (`nemochonk` worktree, separate track):**
-   - Wire the 5-layer `NemoChonk-Nano-95B-A7B-DFlash2-Q4_K_M.gguf` drafter
-     (`block_size = 16`, taps `[0, 10, 19, 29, 39]`) alongside MTP under
-     `--drafter auto` to multiply accepted tokens per verify pass on top of
-     the raw bandwidth gains.
+   - `Q8_0_PACKED` is now active by default (`TALUS_NEMOCHONK_PACK_Q8=0` to
+     disable); full `--trunk-quant balanced` vs `ffn` quality/throughput sweep
+     runs once the box has free memory headroom outside production serving.
+2. **Generic reusable DFlash2 drafter (`rust/crates/talus-model/src/dflash.rs`):**
+   - Generalized `src/qwen35/q36_dflash.{hpp,cu}` in `libtalus_kernels_common.so`
+     for `conv_kernel_size = 2|4`, arbitrary GQA (`gq = 3`), per-layer NoPE
+     (`no_rope_mask`), and exact top-32 selector chains (`top32_batched_sub` +
+     `select_chain32_q`).
+   - Built instantiable, engine-agnostic `talus_model::dflash::DFlashEngine`
+     (reusable across `nemochonk`, `qwen4exp`, `qwen35`, `laguna`, `mimo`, and
+     future models) and wired `--dflash` / `--drafter auto|mtp|dflash` plus
+     `tkn_hc_read` (`ABI v20`) feature taps into `nemochonk` (`engine.rs`,
+     `serve.rs`). Live `TALUS_NEMOCHONK_DF_TAP` acceptance verification & full
+     `run_suite.py` validation pending free memory headroom on the box.

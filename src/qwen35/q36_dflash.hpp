@@ -19,7 +19,11 @@ void sum5_rms(const float* const* ys, const float* w, float* out, int n, int row
 /// dyn rows are [2 sides][2 taps][n / group]; base is [2 sides][2 taps][n]
 void dyn_conv(const float* in, const float* dyn, const float* base, float* out, int n, int rows, int group, int side,
               void* stream, void* q8 = nullptr);
+/// Arbitrary-tap-count (ksize = 2 or 4) variant of dyn_conv.
+void dyn_conv_k(const float* in, const float* dyn, const float* base, float* out, int n, int rows, int group, int side,
+                int ksize, void* stream, void* q8 = nullptr);
 /// per (row, head): rms over hd (weight w[hd]), then NEOX RoPE over the whole head at position *pos + row
+/// (theta <= 0 skips RoPE for NoPE drafter layers).
 void qk_norm_rope(float* x, const float* w, int heads, int hd, int rows, const int32_t* pos, float theta, float eps,
                   void* stream);
 /// the K / V rows (heads_kv * hd floats each) into the ring caches at cells (*pos + r) mod ring
@@ -66,6 +70,10 @@ void select_chain(const int32_t* cand, const float* unary, const float* gate, co
 void select_chain_q(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
                     const int32_t* anchor, int32_t* out, float* score, float* q, const float* tau, const uint32_t* seed,
                     const uint32_t* ctr, int n, void* stream);
+/// Top-32 candidate selector chain walk (for drafters with selector_top_k = 32 such as NemoChonk DFlash2).
+void select_chain32_q(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
+                      const int32_t* anchor, int32_t* out, float* score, float* q, const float* tau,
+                      const uint32_t* seed, const uint32_t* ctr, int n, void* stream);
 /// Dequantize a row-major Q4_K matrix [n_out, n_in] (n_in % 256 == 0) into FP16 [n_out, n_in].
 void dequant_q4k_f16(const void* q4k, uint16_t* out_f16, int n_in, int n_out, void* stream);
 /// Dequantize a row-major Q6_K matrix [n_out, n_in] (n_in % 256 == 0) into FP16 [n_out, n_in].
@@ -73,6 +81,9 @@ void dequant_q6k_f16(const void* q6k, uint16_t* out_f16, int n_in, int n_out, vo
 /// Fused side-1 dyn_conv + residual add (x += conv(in)) + RMSNorm (h = rms(x) * w) + optional Q8_1 quantization.
 void conv_add_norm(const float* in, const float* dyn, const float* base, float* x, const float* w, float* h_out,
                    int n, int rows, int group, float eps, void* stream, void* q8 = nullptr);
+/// Arbitrary-tap-count (ksize = 2 or 4) variant of conv_add_norm.
+void conv_add_norm_k(const float* in, const float* dyn, const float* base, float* x, const float* w, float* h_out,
+                     int n, int rows, int group, int ksize, float eps, void* stream, void* q8 = nullptr);
 /// F16 KV-ring WMMA block-causal attention (rows = 8 or -8 for causal, heads = 4*k*heads_kv, hd = 128) + optional Q8_1 output.
 void block_attn_f16_q8(const float* q, const void* kring_f16, const void* vring_f16, const int32_t* pos, int heads,
                        int heads_kv, int hd, int ring, int window, float scale, int rows, float* part, float* out,
@@ -96,6 +107,10 @@ int gemv_kq_multi(int ggml_type, const void* w, const void* x_q8, float* y, int 
 void top16_batched(const float* logits, int nv, int ng, int b1, const int32_t* map, const void* exact_head,
                    int exact_head_type, const void* x_q8, int n_in, int32_t* cand, float* unary, float* scratch_v,
                    int32_t* scratch_i, void* stream, int prefix_rows = 0, int tail_delta = 0);
+/// Same 2-stage parallel selector + exact rescore outputting all 32 candidates (selector_top_k = 32).
+void top32_batched(const float* logits, int nv, int ng, int b1, const int32_t* map, const void* exact_head,
+                   int exact_head_type, const void* x_q8, int n_in, int32_t* cand, float* unary, float* scratch_v,
+                   int32_t* scratch_i, void* stream, int prefix_rows = 0, int tail_delta = 0);
 /// Repack row-major Q4_K [n_out, n_in] into 16-row coalesced tiles (2304 B per 16x256 tile; pad n_out to 16).
 void pack_q4k_tile16(const void* src_q4k, void* dst_tiled, int n_in, int n_out, void* stream);
 /// Repack row-major Q6_K [n_out, n_in] into 16-row coalesced tiles (3584 B per 16x256 tile; pad n_out to 16).
@@ -106,8 +121,9 @@ int gemv_tiled_multi(int ggml_type, int n_mats, const void* const* w_ptrs, float
 /// Quantize 5 separate [rows, d_model] FP32 tap buffers directly into contiguous [rows, 5 * d_model] Q8_1.
 void quant_taps5_q8(const float* const* taps, void* out_q8, int d_model, int rows, void* stream);
 /// Fused K QK-norm + RoPE + F16 K/V ring store across all n_layers (<= 8) in one launch.
+/// Bit `l` in `no_rope_mask` skips RoPE on layer `l` (NoPE drafter layers).
 void inject_kv_scatter_f16(int n_layers, float* const* k_ptrs, const float* const* v_ptrs, const float* const* k_norms,
                            void* const* k_rings, void* const* v_rings, int n_kv, int hd, int rows, const int32_t* pos_d,
-                           int ring_len, float rope_theta, float rms_eps, void* stream);
+                           int ring_len, float rope_theta, float rms_eps, void* stream, uint32_t no_rope_mask = 0);
 
 }  // namespace talus::q36::dflash
