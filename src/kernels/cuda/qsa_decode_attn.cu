@@ -517,17 +517,18 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
-    // One cell's 12 weights (three broadcast float4 loads) into the 12 accumulators; the cells are folded in
+    // One cell's G weights (G / 4 broadcast float4 loads) into the G accumulators; the cells are folded in
     // ascending order, so the sums are the plain loop's, bit for bit.
     const auto fold = [&](int c, float v) {
         const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
-        const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-        acc[0] = fmaf(w0.x, v, acc[0]);  acc[1] = fmaf(w0.y, v, acc[1]);
-        acc[2] = fmaf(w0.z, v, acc[2]);  acc[3] = fmaf(w0.w, v, acc[3]);
-        acc[4] = fmaf(w1.x, v, acc[4]);  acc[5] = fmaf(w1.y, v, acc[5]);
-        acc[6] = fmaf(w1.z, v, acc[6]);  acc[7] = fmaf(w1.w, v, acc[7]);
-        acc[8] = fmaf(w2.x, v, acc[8]);  acc[9] = fmaf(w2.y, v, acc[9]);
-        acc[10] = fmaf(w2.z, v, acc[10]); acc[11] = fmaf(w2.w, v, acc[11]);
+#pragma unroll
+        for (int g4 = 0; g4 < G / 4; ++g4) {
+            const float4 w = w4[g4];
+            acc[4 * g4 + 0] = fmaf(w.x, v, acc[4 * g4 + 0]);
+            acc[4 * g4 + 1] = fmaf(w.y, v, acc[4 * g4 + 1]);
+            acc[4 * g4 + 2] = fmaf(w.z, v, acc[4 * g4 + 2]);
+            acc[4 * g4 + 3] = fmaf(w.w, v, acc[4 * g4 + 3]);
+        }
     };
     int c = 0;
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
@@ -927,13 +928,14 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_shared_kernel(const float*
         for (int qi = 0; qi < K; ++qi) {
             if (m & (1u << qi)) {
                 const float4* w4 = reinterpret_cast<const float4*>(spt[qi][c]);
-                const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-                acc[qi][0] = fmaf(w0.x, v, acc[qi][0]);   acc[qi][1] = fmaf(w0.y, v, acc[qi][1]);
-                acc[qi][2] = fmaf(w0.z, v, acc[qi][2]);   acc[qi][3] = fmaf(w0.w, v, acc[qi][3]);
-                acc[qi][4] = fmaf(w1.x, v, acc[qi][4]);   acc[qi][5] = fmaf(w1.y, v, acc[qi][5]);
-                acc[qi][6] = fmaf(w1.z, v, acc[qi][6]);   acc[qi][7] = fmaf(w1.w, v, acc[qi][7]);
-                acc[qi][8] = fmaf(w2.x, v, acc[qi][8]);   acc[qi][9] = fmaf(w2.y, v, acc[qi][9]);
-                acc[qi][10] = fmaf(w2.z, v, acc[qi][10]); acc[qi][11] = fmaf(w2.w, v, acc[qi][11]);
+#pragma unroll
+                for (int g4 = 0; g4 < G / 4; ++g4) {
+                    const float4 w = w4[g4];
+                    acc[qi][4 * g4 + 0] = fmaf(w.x, v, acc[qi][4 * g4 + 0]);
+                    acc[qi][4 * g4 + 1] = fmaf(w.y, v, acc[qi][4 * g4 + 1]);
+                    acc[qi][4 * g4 + 2] = fmaf(w.z, v, acc[qi][4 * g4 + 2]);
+                    acc[qi][4 * g4 + 3] = fmaf(w.w, v, acc[qi][4 * g4 + 3]);
+                }
             }
         }
     };
