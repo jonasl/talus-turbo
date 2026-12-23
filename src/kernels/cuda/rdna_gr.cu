@@ -283,7 +283,6 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
         }
     }
     const int e0 = c * N + h * H;
-#pragma unroll 4
     for (int it = t; it < T * (H / 4); it += TH) {
         const int k = it / (H / 4), i = (it - k * (H / 4)) * 4;
         const FusedGrArgs& a = m.a[k];

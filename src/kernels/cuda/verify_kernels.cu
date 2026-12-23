@@ -123,9 +123,7 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
         const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
         const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
         const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-#pragma unroll
-        for (int t = 0; t < MAX_T; ++t) {
-            if (!EXACT_T && t >= T) break;
+        auto accum_t = [&](int t) {
             const float* xt = x + (size_t) t * n;
             const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
             const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
@@ -135,15 +133,19 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
             a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
             a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
             acc[t] = a;
+        };
+        if constexpr (EXACT_T) {
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) accum_t(t);
+        } else {
+            for (int t = 0; t < T; ++t) accum_t(t);
         }
     }
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) {
-        if (!EXACT_T && t >= T) break;
+    auto emit_t = [&](int t) {
         float a = acc[t];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-        if (lane != 0) continue;
+        if (lane != 0) return;
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
         } else {
@@ -151,6 +153,12 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
             const float sp = v > 20.0f ? v : log1pf(__expf(v));
             gate[(size_t) t * h_v + r] = sp * ssm_a[r];
         }
+    };
+    if constexpr (EXACT_T) {
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) emit_t(t);
+    } else {
+        for (int t = 0; t < T; ++t) emit_t(t);
     }
 }
 

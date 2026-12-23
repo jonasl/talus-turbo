@@ -160,9 +160,10 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
     float v[GRW_PER];
     float ss = 0.0f;
-    int k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = k * 256 + (int) threadIdx.x;
+        if constexpr (N % 256 != 0) { if (d >= N) break; }
         const float x = fmaf(bo[t * N + d], sc, r[d]);
         r[d] = x;
         v[k] = x;
@@ -170,9 +171,10 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
-    k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = k * 256 + (int) threadIdx.x;
+        if constexpr (N % 256 != 0) { if (d >= N) break; }
         const float x = v[k] * rs * w[c * N + d];
         const uint16_t h = act16(x);
         xn16[xo + d] = h;
@@ -199,9 +201,10 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
     const bool steer = *on != 0 && s != 0.0f;
     float x[GRW_PER];
     float dot = 0.0f;
-    int k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = k * 256 + (int) threadIdx.x;
+        if constexpr (N % 256 != 0) { if (d >= N) break; }
         const float xv = fmaf(bo[t * N + d], sc, r[d]);
         x[k] = xv;
         if (steer && mode == 0) dot = fmaf(xv, v_l[d], dot);
@@ -221,9 +224,10 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
         dot = part[0] * s;
     }
     float ss = 0.0f;
-    k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = k * 256 + (int) threadIdx.x;
+        if constexpr (N % 256 != 0) { if (d >= N) break; }
         float xv = x[k];
         if (steer) xv = mode == 0 ? fmaf(-dot, v_l[d], xv) : xv + v_l[d];
         r[d] = xv;
@@ -232,9 +236,10 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
-    k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = k * 256 + (int) threadIdx.x;
+        if constexpr (N % 256 != 0) { if (d >= N) break; }
         const float y = x[k] * rs * w[c * N + d];
         const uint16_t h = act16(y);
         xn16[t * ldx + (int64_t) c * N + d] = h;
@@ -2929,9 +2934,10 @@ __global__ void __launch_bounds__(256) moe_write_norm_rs_kernel(const float* __r
         const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
         float v[GRW_PER];
         float ss = 0.0f;
-        int k = 0;
 #pragma unroll
-        for (int d = threadIdx.x; d < N; d += 256, ++k) {
+        for (int k = 0; k < GRW_PER; ++k) {
+            const int d = k * 256 + (int) threadIdx.x;
+            if constexpr (N % 256 != 0) { if (d >= N) break; }
             const float x = fmaf(sbo[d], sc, r[d]);
             r[d] = x;
             v[k] = x;
@@ -2939,9 +2945,10 @@ __global__ void __launch_bounds__(256) moe_write_norm_rs_kernel(const float* __r
         }
         const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
         if (threadIdx.x == 0) rs_out[row] = rs;
-        k = 0;
 #pragma unroll
-        for (int d = threadIdx.x; d < N; d += 256, ++k) {
+        for (int k = 0; k < GRW_PER; ++k) {
+            const int d = k * 256 + (int) threadIdx.x;
+            if constexpr (N % 256 != 0) { if (d >= N) break; }
             const float x = v[k] * rs * wn[c * N + d];
             const uint16_t h = act16(x);
             xn16[xo + d] = h;
