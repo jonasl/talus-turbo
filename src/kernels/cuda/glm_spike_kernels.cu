@@ -1301,8 +1301,19 @@ __device__ __forceinline__ void glm_v1_tile(
 // the grid table once and walks tiles rb-fastest (consecutive workgroups on adjacent rows of one expert).
 // FQ (persistent, x_group 1, <= 4 token vectors of <= 4096): x arrives as f32 and each workgroup quantizes it into
 // LDS with glm_quantize_q8_1_kernel's operations (same q8_1 bytes), so the f32 entry point is one launch.
+// Cap __launch_bounds__ waves-per-EU to what LDS/VGPR budgets allow on gfx1151 so ld.lld does not warn.
+constexpr int glm_mmvq_v1_wpe(int ty, int r, int nw, int wpe, bool fq) {
+    int cap = wpe;
+    if (fq && nw <= 4) {
+        cap = (ty == 22) ? (nw <= 2 ? 2 : 4) : (nw <= 2 ? 3 : 5);
+    } else if (!fq && ty == 122 && r == 4 && nw == 2) {
+        cap = 6;
+    }
+    return wpe < cap ? wpe : cap;
+}
+
 template <int TY, int R, int NW, int WPE, bool DEDUP, bool PERS, bool FQ = false>
-__global__ __launch_bounds__(NW * 32, WPE)
+__global__ __launch_bounds__(NW * 32, glm_mmvq_v1_wpe(TY, R, NW, WPE, FQ))
 void glm_mmvq_ids_v1_kernel(
     const char*    __restrict__ weights,
     size_t                      expert_bytes,
