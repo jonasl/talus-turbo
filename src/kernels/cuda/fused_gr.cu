@@ -1879,7 +1879,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
         }
     }
     __syncthreads();
-#pragma unroll(PF ? RPW8 : 2)
+#pragma unroll PF ? RPW8 : 2
     for (int qq = 0; qq < RPW8; ++qq) {
         const int r = warp + qq * WARPS;
         const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;

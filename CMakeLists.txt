@@ -423,6 +423,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_source_files_properties(
       src/kernels/cuda/native_mmvq.cu
       src/kernels/cuda/iq_kernels.cu
+      src/prefill/kernels.cu
+      src/kernels/cuda/gr.cu
+      src/kernels/cuda/ple.cu
+      src/kernels/cuda/qsa_select.cu
+      src/kernels/cuda/shared_expert.cu
+      src/kernels/cuda/kv_stream.cu
       PROPERTIES COMPILE_OPTIONS "-Wno-sign-compare")
   endif()
 
@@ -1622,6 +1628,11 @@ if(STRATA_NATIVE_EXPERTS)
       target_compile_definitions(strata_mmq PRIVATE STRATA_ORCA_Q4KS_MMQ=1)
     endif()
     target_link_libraries(strata_mmq PUBLIC ggml-base hip::host roc::hipblas)
+    if(NOT MSVC)
+      target_compile_options(strata_mmq PRIVATE
+        $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-result>
+        $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-value>)
+    endif()
     target_link_libraries(strata_prefill PUBLIC strata_mmq)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_MMQ=1 STRATA_PREFILL_FUSED=1)
     if(STRATA_BUILD_TESTS)
@@ -1780,7 +1791,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
             ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml
             "${strata_llamacpp_SOURCE_DIR}/ggml/include"
             "${strata_llamacpp_SOURCE_DIR}/ggml/src")
-  target_link_libraries(strata_prefill_geo PUBLIC strata_core ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
+  target_link_libraries(strata_prefill_geo PUBLIC strata_core strata_warnings ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
   if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
     target_compile_definitions(strata_prefill_geo PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)
     target_link_libraries(strata_prefill_geo PRIVATE roc::hipblaslt)

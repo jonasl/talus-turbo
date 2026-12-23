@@ -49,6 +49,7 @@ constexpr int QS = HD + 8;        // q row stride in halves (bank-conflict-free 
 // instruction accumulates in as well - but the sum now rounds twice, so the two paths do not agree bit for bit.
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
 #if !STRATA_PA_SM80 && (defined(__HIPCC__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750)
+    (void) c; (void) a; (void) b;
     __trap();   // AMD and pre-Turing builds: no mma.sync (the host keeps the old kernel there)
 #elif !STRATA_PA_SM80
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
@@ -447,6 +448,7 @@ __device__ __forceinline__ int swz(int cell, int byte) {   // byte offset of (ce
 }
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool valid) {
 #if !STRATA_PA_SM80
+    (void) smem; (void) gmem; (void) valid;
     __trap();
 #else
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);

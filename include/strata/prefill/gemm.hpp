@@ -73,13 +73,13 @@ private:
     /// algorithm (ALGO2) survives that state, but is markedly slower for the wide shapes, so only the shapes that
     /// fail move, and they are remembered here ((K << 32) | N, up to kF16AlgoSlots).  CUDA only.
     static constexpr int kF16AlgoSlots = 32;
-    int64_t f16_algo_shape_[kF16AlgoSlots] = {};
-    int f16_algo_n_ = 0;
+    [[maybe_unused]] int64_t f16_algo_shape_[kF16AlgoSlots] = {};
+    [[maybe_unused]] int f16_algo_n_ = 0;
     // below sm_80: FP16 (Pascal: fp32) copies of a BF16 product's weight and activation slice (Gemm::bf16)
     uint16_t* tc_w_ = nullptr;
-    int64_t tc_w_elems_ = 0;
+    [[maybe_unused]] int64_t tc_w_elems_ = 0;
     uint16_t* tc_x_ = nullptr;
-    int64_t tc_x_elems_ = 0;
+    [[maybe_unused]] int64_t tc_x_elems_ = 0;
     bool native_mmq(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                     int64_t ldy);
     void* mmq_ctx_ = nullptr;

@@ -33,10 +33,11 @@ constexpr int UT = 256;                 // union kernel threads
 #endif
 typedef _Float16 th16 __attribute__((ext_vector_type(16)));
 typedef float tf8 __attribute__((ext_vector_type(8)));
-__device__ __forceinline__ tf8 twmma(th16 a, th16 b, tf8 c) {
+[[maybe_unused]] __device__ __forceinline__ tf8 twmma(th16 a, th16 b, tf8 c) {
 #if FNP_TA_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
+    (void) a; (void) b;
     __builtin_trap();
     return c;
 #endif

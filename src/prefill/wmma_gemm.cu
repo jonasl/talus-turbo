@@ -310,9 +310,17 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
 // group).  FP32 accumulation, K in another order than hipBLASLt: rounding-level, quality-gated.
 // ===========================================================================
 namespace pfg {
+#if !defined(__HIP_DEVICE_COMPILE__)
+// Kernels below compile their bodies only for gfx11 device passes; silence stub-param noise on the host pass.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-parameter"
+#pragma clang diagnostic ignored "-Wunused-const-variable"
+#endif
 typedef _Float16 h16 __attribute__((ext_vector_type(16)));
 typedef float f8 __attribute__((ext_vector_type(8)));
-constexpr int BM = 128, BK = 32, LDK = BK + 8, GM = 8;
+constexpr int BM = 128, BK = 32;
+[[maybe_unused]] constexpr int GM = 8;
+[[maybe_unused]] constexpr int LDK = BK + 8;
 __device__ __forceinline__ h16 frag(const _Float16* p) {
     const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
@@ -389,6 +397,8 @@ __global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, co
                 }
             }
         }
+#else
+    (void) X; (void) W; (void) Y; (void) M; (void) N; (void) K; (void) ldy; (void) accumulate; (void) ldx; (void) ldw;
 #endif
 }
 // #11: kernel_bk64 with W read as GGUF Q8_0 blocks (34 bytes per 32 values, row_bytes apart): the loader decodes each
@@ -1234,6 +1244,9 @@ __global__ void __launch_bounds__(128) kernel_bf16_narrow(const uint16_t* __rest
         }
     }
 }
+#if !defined(__HIP_DEVICE_COMPILE__)
+#pragma clang diagnostic pop
+#endif
 }  // namespace pfg
 
 bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
