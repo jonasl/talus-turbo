@@ -353,6 +353,7 @@ struct NpuGemm::Impl {
         xrt_abi::Pimpl bo{};
         bool has_bo{false};
         void* private_host{nullptr};
+        bool owns_private_host{false};
     };
     std::deque<Buffer> buffers;
     mutable std::mutex buffers_mutex;
@@ -458,6 +459,11 @@ struct NpuGemm::Impl {
             if (b.has_bo) {
                 xrt.bo_dtor(&b.bo);
                 b.has_bo = false;
+            }
+            if (b.owns_private_host && b.private_host != nullptr) {
+                std::free(b.private_host);
+                b.private_host = nullptr;
+                b.owns_private_host = false;
             }
             if (b.host != nullptr) {
                 (void)hipHostFree(b.host);
@@ -665,13 +671,8 @@ struct NpuGemm::Impl {
     bool ReopenXrtDeviceLocked(std::string* err) {
         try {
             DestroyKernelsAndContext();
-            std::vector<std::vector<std::uint8_t>> saved_private(buffers.size());
             for (std::size_t id = 0; id < buffers.size(); ++id) {
                 auto& b = buffers[id];
-                if (config.isolate && b.has_bo && b.host == nullptr && b.private_host != nullptr && b.bytes > 0) {
-                    saved_private[id].resize(b.bytes);
-                    copy_pool.Copy(saved_private[id].data(), b.private_host, b.bytes);
-                }
                 if (b.has_bo) {
                     try {
                         xrt.bo_dtor(&b.bo);
@@ -680,7 +681,9 @@ struct NpuGemm::Impl {
                     b.bo = {};
                     b.has_bo = false;
                     b.synced_bytes = 0;
-                    b.private_host = nullptr;
+                    if (!b.owns_private_host) {
+                        b.private_host = nullptr;
+                    }
                 }
             }
             xclbin.reset();
@@ -706,19 +709,9 @@ struct NpuGemm::Impl {
             }
             for (std::size_t id = 0; id < buffers.size(); ++id) {
                 auto& b = buffers[id];
-                if (config.isolate) {
-                    xrt.bo_ctor_sz(&b.bo, &device, b.bytes, kXrtBoHostOnly, static_cast<std::uint32_t>(group_a));
-                    b.has_bo = true;
-                    b.private_host = xrt.bo_map(&b.bo);
-                    if (!saved_private[id].empty() && b.private_host != nullptr) {
-                        copy_pool.Copy(b.private_host, saved_private[id].data(), b.bytes);
-                        saved_private[id].clear();
-                        saved_private[id].shrink_to_fit();
-                    }
-                } else {
-                    xrt.bo_ctor_ptr(&b.bo, &device, b.host, b.bytes, kXrtBoShareUserptr, static_cast<std::uint32_t>(group_a));
-                    b.has_bo = true;
-                }
+                void* backing = config.isolate ? b.private_host : b.host;
+                xrt.bo_ctor_ptr(&b.bo, &device, backing, b.bytes, kXrtBoShareUserptr, static_cast<std::uint32_t>(group_a));
+                b.has_bo = true;
             }
             for (std::size_t id = 0; id < buffers.size(); ++id) {
                 CopyToNpu(static_cast<int>(id));
@@ -1316,9 +1309,13 @@ hipStream_t NpuGemm::StageStream() const noexcept { return impl_->stage_stream; 
 int NpuGemm::NewBuffer(std::size_t bytes, std::string* error) {
     Impl& i = *impl_;
     void* host = nullptr;
-    const unsigned flags = hipHostMallocMapped | (i.config.isolate ? hipHostMallocNonCoherent : hipHostMallocCoherent);
+    // Always use coherent mapped host memory even when isolate=true: CopyPool reads/writes
+    // `host` from the CPU while HIP kernels write/read `device` on the GPU, so NonCoherent
+    // can serve stale GPU L2 cache lines on small reused buffers (T=128..512).
+    // Isolation from amdxdna comes from allocating separate kXrtBoHostOnly BOs below.
+    const unsigned flags = hipHostMallocMapped | hipHostMallocCoherent;
     hipError_t herr = hipHostMalloc(&host, bytes, flags);
-    if (herr != hipSuccess && !i.config.isolate) {
+    if (herr != hipSuccess) {
         herr = hipHostMalloc(&host, bytes, hipHostMallocMapped);
     }
     if (herr != hipSuccess) {
@@ -1337,9 +1334,19 @@ int NpuGemm::NewBuffer(std::size_t bytes, std::string* error) {
     }
     try {
         if (i.config.isolate) {
-            i.xrt.bo_ctor_sz(&buf.bo, &i.device, bytes, kXrtBoHostOnly, static_cast<std::uint32_t>(i.group_a));
+            // Allocate a separate page-aligned CPU-only host buffer (never mapped by HIP/KFD)
+            // and register it via kXrtBoShareUserptr (AMDXDNA_BO_SHARE): this preserves full
+            // KFD <-> amdxdna page-table isolation while avoiding kXrtBoHostOnly's silent
+            // uncached/dropped-zero output bug on amdxdna (verified rel_rmse 0.75 -> 0.0130).
+            void* p = nullptr;
+            if (posix_memalign(&p, 4096, bytes) != 0 || p == nullptr) {
+                throw std::runtime_error("posix_memalign failed for isolated NPU buffer");
+            }
+            std::memset(p, 0, bytes);
+            buf.private_host = p;
+            buf.owns_private_host = true;
+            i.xrt.bo_ctor_ptr(&buf.bo, &i.device, p, bytes, kXrtBoShareUserptr, static_cast<std::uint32_t>(i.group_a));
             buf.has_bo = true;
-            buf.private_host = i.xrt.bo_map(&buf.bo);
         } else {
             i.xrt.bo_ctor_ptr(&buf.bo, &i.device, host, bytes, kXrtBoShareUserptr, static_cast<std::uint32_t>(i.group_a));
             buf.has_bo = true;
@@ -1352,6 +1359,9 @@ int NpuGemm::NewBuffer(std::size_t bytes, std::string* error) {
         }
         return out_id;
     } catch (const std::exception& e) {
+        if (buf.owns_private_host && buf.private_host != nullptr) {
+            std::free(buf.private_host);
+        }
         (void)hipHostFree(host);
         if (error) *error = std::string("NPU buffer setup failed: ") + e.what();
         return -1;
