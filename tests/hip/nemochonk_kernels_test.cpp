@@ -287,8 +287,9 @@ static void test_q8_linear_and_embed(std::mt19937& rng, hipStream_t stream, void
         std::vector<float> got_p(T * n_out);
         dy.download(got_p);
         const float md_p = max_abs_diff(got_p, ref_q81);
-        std::printf("[PASS] tkn_linear_q8 Q8_0_PACKED (T=%d): max_abs_diff(vs Q8_1)=%.2e\n", T, md_p);
-        if (md_p > 5e-4f) std::exit(1);
+        const float md_eq = max_abs_diff(got_p, got);
+        std::printf("[PASS] tkn_linear_q8 Q8_0_PACKED (T=%d): max_abs_diff(vs Q8_1)=%.2e (vs Q8_0)=%.2e\n", T, md_p, md_eq);
+        if (md_p > q_tol || md_eq > 1e-4f) std::exit(1);
 
         // Prefix slice check (first 128 rows of 192-row packed matrix, 0 extra VRAM)
         const int n_slice = 128;
@@ -301,7 +302,7 @@ static void test_q8_linear_and_embed(std::mt19937& rng, hipStream_t stream, void
             std::memcpy(&ref_s[t * n_slice], &ref_q81[t * n_out], n_slice * sizeof(float));
         }
         const float md_s = max_abs_diff(got_s, ref_s);
-        if (md_s > 5e-4f) {
+        if (md_s > q_tol) {
             std::fprintf(stderr, "Q8_0_PACKED prefix slice mismatch T=%d md=%.2e\n", T, md_s);
             std::exit(1);
         }
@@ -591,6 +592,29 @@ static void test_mxfp4_and_router(std::mt19937& rng, hipStream_t stream) {
                 std::exit(1);
             }
             std::printf("[PASS] mxfp4 grouped x_per_id=2 (T=%d): bit-exact max_abs=%.3e\n", Tm, md);
+            if (Tm >= 1536) {
+                DevVec<uint16_t> d_up_bf(size_t(Tm) * k * n_out);
+                DevVec<float> d_dn_bf(size_t(Tm) * k * n_in);
+                CHECK_TKN(tkn_mxfp4_up_relu2_q8(dW.ptr, exp_bytes, didsm.ptr, Tm, k,
+                                                dxq.ptr, 3, d_up_bf.ptr, n_in, n_out, 16.0f, stream));
+                CHECK_TKN(tkn_mxfp4_ids_matvec_q8(dW.ptr, exp_bytes, didsm.ptr, Tm, k,
+                                                  d_up_bf.ptr, 3, d_dn_bf.ptr, n_out, n_in, stream));
+                CHECK_HIP(hipStreamSynchronize(stream));
+                std::vector<float> h_bf(d_dn_bf.n);
+                d_dn_bf.download(h_bf);
+                double se = 0.0, sr = 0.0;
+                for (size_t i = 0; i < h_ref.size(); ++i) {
+                    double d = double(h_bf[i]) - double(h_ref[i]);
+                    se += d * d;
+                    sr += double(h_ref[i]) * double(h_ref[i]);
+                }
+                double rel = std::sqrt(se / std::max(1e-12, sr));
+                std::printf("[PASS] mxfp4 grouped x_per_id=3 BF16 exp_up (T=%d): rel_rmse=%.4e\n", Tm, rel);
+                if (!std::isfinite(rel) || rel > 0.02) {
+                    std::fprintf(stderr, "MXFP4 grouped x_per_id=3 mismatch at T=%d: rel=%.4e\n", Tm, rel);
+                    std::exit(1);
+                }
+            }
         }
     }
 }

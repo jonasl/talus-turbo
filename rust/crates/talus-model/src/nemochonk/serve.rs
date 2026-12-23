@@ -1170,9 +1170,10 @@ fn run_solo_gen(
                     (dr, false, orig)
                 } else if eng.dflash_ready_for_slot(session) {
                     let df_cap = d_max_room.min(MAX_VERIFY_ROWS - 1);
-                    let tau = if greedy { 0.0 } else { samp.temp };
+                    // decide_sampled_gpu uses exact 1-hot draft acceptance (accept prob = p_target(draft)),
+                    // so greedy argmax drafts (tau = 0.0) maximize acceptance for both greedy and sampled runs!
                     let ctr = produced as u32;
-                    match eng.dflash_draft_solo(session, seed, df_cap, tau, cmd.seed as u32, ctr) {
+                    match eng.dflash_draft_solo(session, seed, df_cap, 0.0, 0, ctr) {
                         Ok(dr) => (dr, false, DraftOrigin::MtpOnly),
                         Err(e) => {
                             if let Some(prev) = prev_spec_min_p {
@@ -2457,25 +2458,10 @@ fn serve_batched(
                         } else if use_solo_dflash {
                             draft_origins.clear();
                             let s0 = actives[0];
-                            let (tau, seed_u32, ctr) = {
-                                let rt = slots[s0].as_mut().unwrap();
-                                let sampled = rt.needs_logits && !rt.samp.is_greedy();
-                                let tau = if sampled { rt.samp.temp } else { 0.0 };
-                                let seed_u32 = if sampled {
-                                    (rt.rng.next_u64() & 0xFFFF_FFFF) as u32
-                                } else {
-                                    0
-                                };
-                                (tau, seed_u32, rt.emitted as u32)
-                            };
-                            match eng.dflash_draft_solo(
-                                s0,
-                                seeds[0],
-                                slot_lims[0],
-                                tau,
-                                seed_u32,
-                                ctr,
-                            ) {
+                            // decide_sampled_gpu uses exact 1-hot draft acceptance (accept prob = p_target(draft)),
+                            // so greedy argmax drafts (tau = 0.0) maximize acceptance for both greedy and sampled runs!
+                            let ctr = slots[s0].as_ref().unwrap().emitted as u32;
+                            match eng.dflash_draft_solo(s0, seeds[0], slot_lims[0], 0.0, 0, ctr) {
                                 Ok(dr) => {
                                     draft_origins.push(DraftOrigin::MtpOnly);
                                     (vec![dr], false)
@@ -3769,6 +3755,14 @@ fn run_oneshot(
         }
     };
 
+    let df_prof = std::env::var("TALUS_DFLASH_PROF").as_deref() == Ok("1");
+    let mut prof_rounds = 0usize;
+    let mut prof_draft_ms = 0.0f64;
+    let mut prof_verify_ms = 0.0f64;
+    let mut prof_argmax_ms = 0.0f64;
+    let mut prof_commit_ms = 0.0f64;
+    let mut prof_win_sum = 0usize;
+
     if cfg.max_new > 0 {
         emit_tok(&mut gen_ids, first);
         let mut seed = first;
@@ -3780,14 +3774,16 @@ fn run_oneshot(
             if use_mtp {
                 let room_ctx = eng.max_context().saturating_sub(eng.pos() + 1);
                 let room_gen = cfg.max_new.saturating_sub(gen_ids.len());
-                let max_d = if eng.dflash_ready_for_slot(0) {
+                let used_dflash = eng.dflash_ready_for_slot(0);
+                let max_d = if used_dflash {
                     MAX_VERIFY_ROWS - 1
                 } else {
                     cfg.mtp_depth
                 };
                 let d = max_d.min(room_ctx).min(room_gen.saturating_sub(1));
                 if d > 0 {
-                    let drafts = if eng.dflash_ready_for_slot(0) {
+                    let t_d0 = std::time::Instant::now();
+                    let drafts = if used_dflash {
                         match eng.dflash_draft_solo(0, seed, d, 0.0, 0, gen_ids.len() as u32) {
                             Ok(v) => v,
                             Err(e) => {
@@ -3804,6 +3800,7 @@ fn run_oneshot(
                             }
                         }
                     };
+                    let t_d1 = std::time::Instant::now();
                     let mut win = Vec::with_capacity(1 + drafts.len());
                     win.push(seed);
                     win.extend_from_slice(&drafts);
@@ -3811,6 +3808,7 @@ fn run_oneshot(
                         eprintln!("talus-nemochonk: verify failed: {e}");
                         return 1;
                     }
+                    let t_v1 = std::time::Instant::now();
                     let argmaxes = match eng.greedy_argmax_batch(win.len()) {
                         Ok(v) => v,
                         Err(e) => {
@@ -3818,6 +3816,7 @@ fn run_oneshot(
                             return 1;
                         }
                     };
+                    let t_a1 = std::time::Instant::now();
                     let mut acc = 0usize;
                     while acc < drafts.len() && argmaxes[acc] == drafts[acc] {
                         acc += 1;
@@ -3825,9 +3824,20 @@ fn run_oneshot(
                     let bonus = argmaxes[acc];
                     offered += drafts.len();
                     accepted += acc;
-                    if let Err(e) = eng.commit_verify_batch(&[0], &[&win], &[acc + 1]) {
+                    if let Err(e) =
+                        eng.commit_verify_batch_ex(&[0], &[&win], &[acc + 1], !used_dflash)
+                    {
                         eprintln!("talus-nemochonk: commit failed: {e}");
                         return 1;
+                    }
+                    let t_c1 = std::time::Instant::now();
+                    if df_prof {
+                        prof_rounds += 1;
+                        prof_win_sum += win.len();
+                        prof_draft_ms += (t_d1 - t_d0).as_secs_f64() * 1e3;
+                        prof_verify_ms += (t_v1 - t_d1).as_secs_f64() * 1e3;
+                        prof_argmax_ms += (t_a1 - t_v1).as_secs_f64() * 1e3;
+                        prof_commit_ms += (t_c1 - t_a1).as_secs_f64() * 1e3;
                     }
                     let mut done = false;
                     for &tok in drafts[..acc].iter().chain(std::iter::once(&bonus)) {
@@ -3873,6 +3883,20 @@ fn run_oneshot(
             print!(" {id}");
         }
         println!();
+    }
+
+    if df_prof && prof_rounds > 0 {
+        let r = prof_rounds as f64;
+        eprintln!(
+            "talus-dflash-prof: rounds={} tok_per_rd={:.2} avg_win={:.2} draft={:.2}ms/rd verify_launch={:.2}ms/rd verify+argmax={:.2}ms/rd commit={:.2}ms/rd",
+            prof_rounds,
+            gen_ids.len() as f64 / r,
+            prof_win_sum as f64 / r,
+            prof_draft_ms / r,
+            prof_verify_ms / r,
+            (prof_verify_ms + prof_argmax_ms) / r,
+            prof_commit_ms / r,
+        );
     }
 
     let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;

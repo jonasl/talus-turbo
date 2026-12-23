@@ -180,6 +180,7 @@ fn meta_i64_array(f: &GgufFile, k: &str) -> Vec<i64> {
                 GgufValue::U16(x) => *x as i64,
                 GgufValue::I8(x) => *x as i64,
                 GgufValue::U8(x) => *x as i64,
+                GgufValue::Bool(x) => i64::from(*x),
                 _ => 0,
             })
             .collect(),
@@ -428,6 +429,8 @@ fn discover_common_lib() -> Result<(*mut c_void, PathBuf)> {
     })
 }
 
+type FnCtxCreate = unsafe extern "C" fn(i32, *const c_void, *mut *mut c_void) -> i32;
+type FnCtxDestroy = unsafe extern "C" fn(*mut c_void);
 type FnMmvq = unsafe extern "C" fn(
     *mut c_void,
     i32,
@@ -656,6 +659,8 @@ type FnInjectKvScatterEx = unsafe extern "C" fn(
 ) -> i32;
 
 struct DfCommonFfi {
+    ctx_create: FnCtxCreate,
+    ctx_destroy: FnCtxDestroy,
     mmvq: FnMmvq,
     quantize_q8_1: FnQuantQ8,
     embed_rows: FnEmbedRows,
@@ -688,6 +693,8 @@ struct DfCommonFfi {
 impl DfCommonFfi {
     unsafe fn load(h: *mut c_void) -> Result<Self> {
         Ok(Self {
+            ctx_create: load_sym(h, "tk_ctx_create")?,
+            ctx_destroy: load_sym(h, "tk_ctx_destroy")?,
             mmvq: load_sym(h, "tk_mmvq")?,
             quantize_q8_1: load_sym(h, "tk_quantize_q8_1")?,
             embed_rows: load_sym(h, "tk_q36_embed_rows")?,
@@ -859,6 +866,7 @@ impl DfSlot {
 /// Reusable, instantiable DFlash2 engine shared across Talus model backends.
 pub struct DFlashEngine {
     ffi: DfCommonFfi,
+    tk_ctx: *mut c_void,
     meta: DFlashMeta,
     target: DFlashTargetHead,
     ring_len: i32,
@@ -940,6 +948,12 @@ impl Drop for DFlashEngine {
         for s in &mut self.slots {
             s.destroy_graphs();
         }
+        if !self.tk_ctx.is_null() {
+            unsafe {
+                (self.ffi.ctx_destroy)(self.tk_ctx);
+            }
+            self.tk_ctx = ptr::null_mut();
+        }
     }
 }
 
@@ -980,6 +994,14 @@ impl DFlashEngine {
         }
         let (lib_h, lib_path) = discover_common_lib()?;
         let ffi = unsafe { DfCommonFfi::load(lib_h)? };
+        let mut tk_ctx: *mut c_void = ptr::null_mut();
+        let crc = unsafe { (ffi.ctx_create)(0, ptr::null(), &mut tk_ctx) };
+        if crc != 0 || tk_ctx.is_null() {
+            return Err(CoreError::KernelError {
+                code: crc,
+                message: format!("dflash: tk_ctx_create failed ({crc})"),
+            });
+        }
         let f = GgufFile::open(path).map_err(|e| CoreError::InvalidArgument {
             reason: format!("dflash: open {}: {e}", path.display()),
         })?;
@@ -1288,8 +1310,10 @@ impl DFlashEngine {
         }
 
         // Build draft-only 2-bit Q2 shortlist copy of target LM head (Q8_0/Q6_K/Q4_K/Q4_0)
+        let disable_q2 = std::env::var("TALUS_DFLASH_NO_Q2").as_deref() == Ok("1");
         let nv = target.n_vocab;
-        let q2_head = if !target.lm_head_ptr.is_null()
+        let q2_head = if !disable_q2
+            && !target.lm_head_ptr.is_null()
             && matches!(target.lm_head_qtype, 8 | 14 | 12 | 2)
             && (e & 255) == 0
         {
@@ -1470,6 +1494,7 @@ impl DFlashEngine {
 
         Ok(Self {
             ffi,
+            tk_ctx,
             meta,
             target,
             ring_len,
@@ -1693,7 +1718,7 @@ impl DFlashEngine {
             }
         }
         let _ = (self.ffi.mmvq)(
-            ptr::null_mut(),
+            self.tk_ctx,
             m.qtype,
             m.d.cast::<c_void>(),
             self.x_q8.cast::<c_void>(),
@@ -1890,6 +1915,21 @@ impl DFlashEngine {
             return Err(CoreError::InvalidArgument {
                 reason: format!("dflash: inject_verify n_rows={n_rows} > {DFLASH_VER_TAP_CAP}"),
             });
+        }
+        if std::env::var("TALUS_DFLASH_USE_PF_INJECT").as_deref() == Ok("1") {
+            let bytes = n_rows * (self.meta.d_model as usize) * 4;
+            for t in 0..DFLASH_TAPS {
+                unsafe {
+                    let _ = hipMemcpyAsync(
+                        self.pf_tap[t].cast::<c_void>(),
+                        self.ver_tap[t].cast::<c_void>(),
+                        bytes,
+                        hipMemcpyDeviceToDevice,
+                        stream,
+                    );
+                }
+            }
+            return self.inject_prefill(slot, pos0, n_rows, stream);
         }
         let st = stream.cast::<c_void>();
         let e = self.meta.d_model;
@@ -2155,7 +2195,7 @@ impl DFlashEngine {
             }
             if !fuse_wo_q8 {
                 let _ = (self.ffi.quantize_q8_1)(
-                    ptr::null_mut(),
+                    self.tk_ctx,
                     self.att,
                     self.x_q8.cast::<c_void>(),
                     q_w as i32,
@@ -2245,7 +2285,7 @@ impl DFlashEngine {
         );
         // Selector hidden projection -> trans_gate[1..b-1]
         let _ = (self.ffi.mmvq)(
-            ptr::null_mut(),
+            self.tk_ctx,
             self.sel_hidden.qtype,
             self.sel_hidden.d.cast::<c_void>(),
             self.h_x_q8.cast::<c_void>(),
@@ -2259,7 +2299,7 @@ impl DFlashEngine {
         let nv = self.target.n_vocab;
         if !self.q2_head.is_null() {
             let _ = (self.ffi.gemv_q2_head_sub)(
-                ptr::null_mut(),
+                self.tk_ctx,
                 self.q2_head.cast::<c_void>(),
                 self.h_x_q8.cast::<c_void>(),
                 self.logits,
@@ -2272,7 +2312,7 @@ impl DFlashEngine {
             );
         } else {
             let _ = (self.ffi.mmvq)(
-                ptr::null_mut(),
+                self.tk_ctx,
                 self.target.lm_head_qtype,
                 self.target.lm_head_ptr,
                 self.h_x_q8.cast::<c_void>(),
@@ -2386,8 +2426,10 @@ impl DFlashEngine {
                 scores: Vec::new(),
             });
         }
-        let b = if max_drafts >= 8 && self.meta.block_size >= 16 {
-            16i32
+        // Non-causal (bidirectional) block-diffusion drafters trained at B=16 must always run at B=16;
+        // causal drafters can shrink to B=8 when max_drafts < 8.
+        let b = if !self.meta.causal || (max_drafts >= 8 && self.meta.block_size >= 16) {
+            self.meta.block_size.min(16)
         } else {
             8i32.min(self.meta.block_size)
         };
@@ -2508,7 +2550,18 @@ impl DFlashEngine {
                 tokens.push(*self.draft_tok_h.add(i));
                 scores.push(*self.draft_score_h.add(i));
             }
-            // Clear any zero-init noise on unused tap slots only on demand
+            if std::env::var("TALUS_DFLASH_DEBUG").as_deref() == Ok("1") {
+                let preview: Vec<String> = tokens
+                    .iter()
+                    .zip(scores.iter())
+                    .take(8)
+                    .map(|(t, s)| format!("{t}({s:.2})"))
+                    .collect();
+                eprintln!(
+                    "talus-dflash-dbg: slot={slot} pos={pos} anchor={anchor} b={b} drafts=[{}]",
+                    preview.join(" ")
+                );
+            }
             let _ = hipMemsetAsync;
             Ok(DFlashDraftOut { tokens, scores })
         }

@@ -833,15 +833,18 @@ pub fn check_available_memory(weight_bytes: usize, runtime_bytes: usize) -> Resu
 impl NemochonkWeights {
     /// Loads all trunk tensors from `path` into GPU device memory using a single sequential pread pass.
     pub fn load(path: &Path) -> Result<Self> {
-        Self::load_with_runtime_estimate(path, 512 * 1024 * 1024, TrunkQuant::Off, None)
+        Self::load_with_runtime_estimate(path, 512 * 1024 * 1024, TrunkQuant::Off, false, None)
     }
 
     /// Loads all trunk tensors after verifying `MemAvailable` can cover weights + `runtime_bytes` + reserve.
     /// When `trunk_quant != Off`, requantizes eligible `Q8_0` trunk tensors on GPU during load.
+    /// When `preserve_output_q8` is true (e.g. DFlash2 active), keeps `output.weight` in `Q8_0` so
+    /// DFlash2's Q2 shortlist + exact Q8_0 target rescore works seamlessly under `balanced`/`fast`.
     pub fn load_with_runtime_estimate(
         path: &Path,
         runtime_bytes: usize,
         trunk_quant: TrunkQuant,
+        preserve_output_q8: bool,
         requant_ctx: Option<(&Tkn, hipStream_t)>,
     ) -> Result<Self> {
         let g = GgufModel::open(path)?;
@@ -853,8 +856,11 @@ impl NemochonkWeights {
         const ALIGN: usize = 4096;
         const MAX_SLAB_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB slabs avoid KFD single-BO limits
         const CHUNK: usize = 64 * 1024 * 1024;
+        // Keep native contiguous Q8_0 by default: k_q8_0_q8_1_matvec_t streams adjacent (d, qs)
+        // in one cache line per 32 elements and measured 15-25% faster on decode/verify than split
+        // (qs, dpl) Q8_0_PACKED. Opt-in via TALUS_NEMOCHONK_PACK_Q8=1 for experimental testing.
         let pack_q8 =
-            requant_ctx.is_some() && std::env::var("TALUS_NEMOCHONK_PACK_Q8").as_deref() != Ok("0");
+            requant_ctx.is_some() && std::env::var("TALUS_NEMOCHONK_PACK_Q8").as_deref() == Ok("1");
         let mut total_aligned = 0usize;
         let mut raw_total_bytes = 0usize;
         let mut n_requant = 0usize;
@@ -868,7 +874,11 @@ impl NemochonkWeights {
                 .ok_or_else(|| CoreError::InvalidArgument {
                     reason: format!("nemochonk: missing required tensor {name}"),
                 })?;
-            let (mut target_qt, target_bytes) = trunk_quant.target_bytes(&name, e);
+            let (mut target_qt, mut target_bytes) = trunk_quant.target_bytes(&name, e);
+            if preserve_output_q8 && name == "output.weight" && e.qtype as u32 == TKN_QTYPE_Q8_0 {
+                target_qt = TKN_QTYPE_Q8_0;
+                target_bytes = e.byte_size as usize;
+            }
             if target_qt != e.qtype as u32 {
                 n_requant += 1;
             } else if pack_q8

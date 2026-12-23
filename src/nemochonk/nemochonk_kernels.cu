@@ -753,9 +753,15 @@ __global__ void __launch_bounds__(256) k_hc_write_read2_norm_q8_reg(
 __global__ void __launch_bounds__(256) k_hc_read(
     const float* __restrict__ streams, const float* __restrict__ w_read,
     float* __restrict__ out, int T, int n_stream, int n_embd) {
+    const int pick = (n_stream < 0) ? ((-n_stream) - 1) : -1;
+    const int ns = (n_stream < 0) ? 3 : n_stream;
     __shared__ float wr[8];
-    if (threadIdx.x < n_stream) {
-        wr[threadIdx.x] = w_read ? w_read[threadIdx.x] : (1.0f / static_cast<float>(n_stream));
+    if (threadIdx.x < ns) {
+        if (pick >= 0) {
+            wr[threadIdx.x] = (threadIdx.x == pick) ? 1.0f : 0.0f;
+        } else {
+            wr[threadIdx.x] = w_read ? w_read[threadIdx.x] : (1.0f / static_cast<float>(ns));
+        }
     }
     __syncthreads();
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -763,9 +769,9 @@ __global__ void __launch_bounds__(256) k_hc_read(
     if (idx >= total) return;
     const int64_t t = idx / n_embd;
     const int64_t i = idx - t * n_embd;
-    const float* base = streams + t * n_stream * n_embd + i;
+    const float* base = streams + t * ns * n_embd + i;
     float acc = 0.0f;
-    for (int s = 0; s < n_stream; ++s) {
+    for (int s = 0; s < ns; ++s) {
         acc += wr[s] * base[static_cast<size_t>(s) * n_embd];
     }
     out[idx] = acc;
@@ -2500,7 +2506,33 @@ static int launch_q8p(const void* W, int n_out_total, const block_q8_1* xq, floa
         }
         return last();
     }
-    if (T >= 8 && n_out >= 64) {
+    if (T >= 64 && n_out >= 128 && n_out <= 32768) {
+        const size_t w_elems = static_cast<size_t>(n_out) * n_in;
+        const size_t x_elems = static_cast<size_t>(T) * n_in;
+        const size_t y_elems = static_cast<size_t>(T) * n_out;
+        if (g_pf_f16.ensure(w_elems, x_elems, y_elems)) {
+            const int64_t w_blks = static_cast<int64_t>(w_elems / 32);
+            const int64_t x_blks = static_cast<int64_t>(x_elems / 32);
+            auto* w_bf = reinterpret_cast<uint16_t*>(g_pf_f16.w_f16);
+            auto* x_bf = reinterpret_cast<uint16_t*>(g_pf_f16.x_f16);
+            auto* y_bf = reinterpret_cast<uint16_t*>(g_pf_f16.y_f16);
+            k_dequant_q8_0_packed_to_bf16<<<(w_blks + 7) / 8, 256, 0, stream>>>(
+                W, static_cast<int64_t>(n_out_total), static_cast<int64_t>(n_in), w_bf, w_blks);
+            k_dequant_q8_1_to_bf16<<<(x_blks + 7) / 8, 256, 0, stream>>>(
+                xq, x_bf, x_blks);
+            if (tkn_lt::gemm_bf16_bf16_acc32(
+                    nullptr, stream, true, false, n_out, T, n_in,
+                    1.0f, w_bf, n_in, 0,
+                    x_bf, n_in, 0,
+                    0.0f, y_bf, n_out, 0, 1)) {
+                const int64_t n2 = static_cast<int64_t>((y_elems + 1) / 2);
+                k_bf16_to_f32<<<(n2 + 255) / 256, 256, 0, stream>>>(
+                    y_bf, y, static_cast<int64_t>(y_elems));
+                return last();
+            }
+        }
+    }
+    if (T >= 32 && n_out >= 16) {
         const dim3 grid((n_out + 63) / 64, (T + 15) / 16, 1);
         k_q8p_wmma<<<grid, 128, 0, stream>>>(qs, dpl, xq, y, n_in, n_out, T);
         return last();
@@ -3318,7 +3350,7 @@ int tkn_quantize_q8_1(const float* x, void* out_q8, int T, int n_in, void* strea
 
 int tkn_hc_read(const float* streams, const float* w_read, float* out,
                 int T, int n_stream, int n_embd, void* stream) {
-    if (T <= 0 || n_stream <= 0 || n_stream > 8 || n_embd <= 0) {
+    if (T <= 0 || n_stream == 0 || n_stream < -3 || n_stream > 8 || n_embd <= 0) {
         return static_cast<int>(hipErrorInvalidValue);
     }
     const int64_t total = static_cast<int64_t>(T) * n_embd;

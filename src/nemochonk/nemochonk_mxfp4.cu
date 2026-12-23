@@ -1308,6 +1308,271 @@ __global__ void __launch_bounds__(256) k_mxfp4_grouped_wmma_down_m128(
 #endif
 }
 
+// 128-token single-pass Wave32 BF16 WMMA grouped MXFP4 down-projection reading contiguous grouped BF16 x_bf16!
+// Double-buffered ping-pong s_x[2][128][40] (20 KiB) + union s_w/s_out (8.5 KiB) = 28.5 KiB LDS (2 CTAs/CU = 16 waves/CU):
+// cuts __syncthreads() in half (256 -> 128) and overlaps 128-bit uint4 x_bf16 global loads with BF16 WMMA compute!
+__global__ void __launch_bounds__(256) k_mxfp4_grouped_wmma_down_m128_bf16x(
+    const uint8_t* __restrict__ W, size_t expert_bytes,
+    const int32_t* __restrict__ grp_exp, const int32_t* __restrict__ grp_off,
+    const int32_t* __restrict__ grp_pairs, const int32_t* __restrict__ grp_n_active,
+    const uint16_t* __restrict__ x_bf16,
+    float* __restrict__ y, int n_in, int n_out) {
+#if TKN_MX_GFX11
+    const int g_idx = blockIdx.y;
+    if (g_idx >= grp_n_active[0]) return;
+
+    constexpr int ASTR = 40;  // 32 bf16 (1 block) + 8 pad
+    __shared__ __attribute__((aligned(16))) uint16_t s_x[2][128][ASTR];  // 20.0 KiB ping-pong
+    __shared__ union {
+        uint32_t s_w[8][16][17];                                         //  8.5 KiB
+        float s_out[8][16][16];                                          //  8.0 KiB coalesced store staging
+    } smem_w;
+    __shared__ int s_pid[128];
+
+    const int tid = threadIdx.x;
+    const int wv = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int row0 = (blockIdx.x * 8 + wv) * 16;
+    const int e = grp_exp[g_idx];
+    const int p_beg = grp_off[g_idx];
+    const int p_end = grp_off[g_idx + 1];
+    const int nb = n_in / QK_MXFP4;
+    const size_t row_bytes = static_cast<size_t>(nb) * MXFP4_BLOCK_BYTES;
+    const uint8_t* exp_base = W + static_cast<size_t>(e) * expert_bytes;
+
+    for (int p0 = p_beg; p0 < p_end; p0 += 128) {
+        const int pn = min(128, p_end - p0);
+        if (tid < 128) {
+            s_pid[tid] = (tid < pn) ? grp_pairs[p0 + tid] : 0;
+        }
+        __syncthreads();
+
+        f32x8 acc[8];
+#pragma unroll
+        for (int ti = 0; ti < 8; ++ti) acc[ti] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+
+        const int r0 = tid >> 2;         // 0..63
+        const int c8 = (tid & 3) << 3;   // 0, 8, 16, 24
+        const int r1 = r0 + 64;
+        const bool v0 = (r0 < pn);
+        const bool v1 = (r1 < pn);
+        const uint16_t* x_row0 = x_bf16 + static_cast<size_t>(p0 + r0) * n_in + c8;
+        const uint16_t* x_row1 = x_bf16 + static_cast<size_t>(p0 + r1) * n_in + c8;
+
+        // Pre-fetch block 0 of x_bf16 into registers
+        uint4 nxt0 = v0 ? *reinterpret_cast<const uint4*>(x_row0) : make_uint4(0, 0, 0, 0);
+        uint4 nxt1 = v1 ? *reinterpret_cast<const uint4*>(x_row1) : make_uint4(0, 0, 0, 0);
+
+        for (int blk0 = 0; blk0 < nb; blk0 += 4) {
+            load_16x4blk_mxfp4_coalesced(exp_base, row0, n_out, row_bytes, blk0, lane, smem_w.s_w[wv]);
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                const int buf = kb & 1;
+                *reinterpret_cast<uint4*>(&s_x[buf][r0][c8]) = nxt0;
+                *reinterpret_cast<uint4*>(&s_x[buf][r1][c8]) = nxt1;
+                __syncthreads();
+
+                // Issue global prefetch for next K-block while WMMAs consume s_x[buf]!
+                const int next_blk = blk0 + kb + 1;
+                if (next_blk < nb) {
+                    const int next_off = next_blk * 32;
+                    nxt0 = v0 ? *reinterpret_cast<const uint4*>(x_row0 + next_off) : make_uint4(0, 0, 0, 0);
+                    nxt1 = v1 ? *reinterpret_cast<const uint4*>(x_row1 + next_off) : make_uint4(0, 0, 0, 0);
+                }
+
+                uint8_t eb;
+                uint32_t q[4];
+                unpack_mxfp4_block_5w(smem_w.s_w[wv][l16], kb * MXFP4_BLOCK_BYTES, eb, q);
+                const float d = e8m0_to_fp32_half(eb);
+                {
+                    u32x8 own;
+                    decode_mxfp4_half_bf16<false>(d, q, own);
+                    const bf16x16 A = __builtin_bit_cast(bf16x16, own);
+#pragma unroll
+                    for (int ti = 0; ti < 8; ++ti) {
+                        if (ti == 0 || pn > ti * 16) {
+                            const bf16x16 B = *reinterpret_cast<const bf16x16*>(&s_x[buf][ti * 16 + l16][0]);
+                            acc[ti] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(A, B, acc[ti]);
+                        }
+                    }
+                }
+                {
+                    u32x8 own;
+                    decode_mxfp4_half_bf16<true>(d, q, own);
+                    const bf16x16 A = __builtin_bit_cast(bf16x16, own);
+#pragma unroll
+                    for (int ti = 0; ti < 8; ++ti) {
+                        if (ti == 0 || pn > ti * 16) {
+                            const bf16x16 B = *reinterpret_cast<const bf16x16*>(&s_x[buf][ti * 16 + l16][16]);
+                            acc[ti] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(A, B, acc[ti]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        const int gr = row0 + l16;
+#pragma unroll
+        for (int ti = 0; ti < 8; ++ti) {
+            const int cnt = min(16, pn - ti * 16);
+            if (cnt <= 0) break;
+            if (l16 < cnt) {
+#pragma unroll
+                for (int kk = 0; kk < 8; ++kk) {
+                    smem_w.s_out[wv][l16][2 * kk + hi] = acc[ti][kk];
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
+            if (gr < n_out) {
+                for (int c_i = hi; c_i < cnt; c_i += 2) {
+                    y[static_cast<size_t>(s_pid[ti * 16 + c_i]) * n_out + gr] = smem_w.s_out[wv][c_i][l16];
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
+        }
+        __syncthreads();
+    }
+#else
+    (void)W; (void)expert_bytes; (void)grp_exp; (void)grp_off; (void)grp_pairs;
+    (void)grp_n_active; (void)x_bf16; (void)y; (void)n_in; (void)n_out;
+#endif
+}
+
+// 128-token single-pass Wave32 BF16 WMMA fused MXFP4 up-projection + relu_clamp_sqr -> contiguous grouped BF16!
+// Ping-pong s_x[2][128][40] (20 KiB LDS -> 2 CTAs/CU = 16 waves/CU) halves __syncthreads() and overlaps x_bf16 loads!
+__global__ void __launch_bounds__(256) k_mxfp4_grouped_wmma_up_relu2_bf16_m128(
+    const uint8_t* __restrict__ W, size_t expert_bytes,
+    const int32_t* __restrict__ grp_exp, const int32_t* __restrict__ grp_off,
+    const int32_t* __restrict__ grp_pairs, const int32_t* __restrict__ grp_n_active,
+    int k, const uint16_t* __restrict__ x_bf16,
+    uint16_t* __restrict__ out_bf16, int n_in, int n_out, float relu_limit) {
+#if TKN_MX_GFX11
+    const int g_idx = blockIdx.y;
+    if (g_idx >= grp_n_active[0]) return;
+
+    constexpr int ASTR = 40;
+    __shared__ union {
+        __attribute__((aligned(16))) uint16_t s_x[2][128][ASTR];  // 20.0 KiB ping-pong
+        uint16_t s_out[8][16][16];                                //  4.0 KiB coalesced BF16 output staging
+    } smem;
+    __shared__ int s_xrow[128];
+
+    const int tid = threadIdx.x;
+    const int wv = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int row0 = (blockIdx.x * 8 + wv) * 16;
+    const int my_row = row0 + l16;
+    const int e = grp_exp[g_idx];
+    const int p_beg = grp_off[g_idx];
+    const int p_end = grp_off[g_idx + 1];
+    const int nb = n_in / QK_MXFP4;
+    const size_t row_bytes = static_cast<size_t>(nb) * MXFP4_BLOCK_BYTES;
+    const uint8_t* wrow = W + static_cast<size_t>(e) * expert_bytes + static_cast<size_t>(my_row) * row_bytes;
+
+    for (int p0 = p_beg; p0 < p_end; p0 += 128) {
+        const int pn = min(128, p_end - p0);
+        if (tid < 128) {
+            s_xrow[tid] = (tid < pn) ? (grp_pairs[p0 + tid] / k) : 0;
+        }
+        __syncthreads();
+
+        f32x8 acc[8];
+#pragma unroll
+        for (int ti = 0; ti < 8; ++ti) acc[ti] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+
+        const int r0 = tid >> 2;
+        const int c8 = (tid & 3) << 3;
+        const int r1 = r0 + 64;
+        const bool v0 = (r0 < pn);
+        const bool v1 = (r1 < pn);
+        const uint16_t* x_row0 = x_bf16 + static_cast<size_t>(s_xrow[r0]) * n_in + c8;
+        const uint16_t* x_row1 = x_bf16 + static_cast<size_t>(s_xrow[r1]) * n_in + c8;
+
+        uint4 nxt0 = v0 ? *reinterpret_cast<const uint4*>(x_row0) : make_uint4(0, 0, 0, 0);
+        uint4 nxt1 = v1 ? *reinterpret_cast<const uint4*>(x_row1) : make_uint4(0, 0, 0, 0);
+
+        for (int blk0 = 0; blk0 < nb; blk0 += 4) {
+            const uint32_t* w32 = reinterpret_cast<const uint32_t*>(
+                wrow + static_cast<size_t>(blk0) * MXFP4_BLOCK_BYTES);
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                const int buf = kb & 1;
+                *reinterpret_cast<uint4*>(&smem.s_x[buf][r0][c8]) = nxt0;
+                *reinterpret_cast<uint4*>(&smem.s_x[buf][r1][c8]) = nxt1;
+                __syncthreads();
+
+                const int next_blk = blk0 + kb + 1;
+                if (next_blk < nb) {
+                    const int next_off = next_blk * 32;
+                    nxt0 = v0 ? *reinterpret_cast<const uint4*>(x_row0 + next_off) : make_uint4(0, 0, 0, 0);
+                    nxt1 = v1 ? *reinterpret_cast<const uint4*>(x_row1 + next_off) : make_uint4(0, 0, 0, 0);
+                }
+
+                uint8_t eb;
+                uint32_t q[4];
+                unpack_mxfp4_block_5w(w32, kb * MXFP4_BLOCK_BYTES, eb, q);
+                const float d = e8m0_to_fp32_half(eb);
+                {
+                    u32x8 own;
+                    decode_mxfp4_half_bf16<false>(d, q, own);
+                    const bf16x16 A = __builtin_bit_cast(bf16x16, own);
+#pragma unroll
+                    for (int ti = 0; ti < 8; ++ti) {
+                        if (ti == 0 || pn > ti * 16) {
+                            const bf16x16 B = *reinterpret_cast<const bf16x16*>(&smem.s_x[buf][ti * 16 + l16][0]);
+                            acc[ti] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(A, B, acc[ti]);
+                        }
+                    }
+                }
+                {
+                    u32x8 own;
+                    decode_mxfp4_half_bf16<true>(d, q, own);
+                    const bf16x16 A = __builtin_bit_cast(bf16x16, own);
+#pragma unroll
+                    for (int ti = 0; ti < 8; ++ti) {
+                        if (ti == 0 || pn > ti * 16) {
+                            const bf16x16 B = *reinterpret_cast<const bf16x16*>(&smem.s_x[buf][ti * 16 + l16][16]);
+                            acc[ti] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(A, B, acc[ti]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // Wave-local coalesced 32-byte BF16 stores (zero __syncthreads inside epilogue!)
+        const int gr = row0 + l16;
+#pragma unroll
+        for (int ti = 0; ti < 8; ++ti) {
+            const int cnt = min(16, pn - ti * 16);
+            if (cnt <= 0) break;
+            if (l16 < cnt) {
+#pragma unroll
+                for (int kk = 0; kk < 8; ++kk) {
+                    smem.s_out[wv][l16][2 * kk + hi] = f32_to_bf16_rn(relu_clamp_sqr_f(acc[ti][kk], relu_limit));
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
+            if (gr < n_out) {
+                for (int c_i = hi; c_i < cnt; c_i += 2) {
+                    out_bf16[static_cast<size_t>(p0 + ti * 16 + c_i) * n_out + gr] = smem.s_out[wv][c_i][l16];
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
+        }
+        __syncthreads();
+    }
+#else
+    (void)W; (void)expert_bytes; (void)grp_exp; (void)grp_off; (void)grp_pairs;
+    (void)grp_n_active; (void)k; (void)x_bf16; (void)out_bf16; (void)n_in; (void)n_out; (void)relu_limit;
+#endif
+}
+
 // 128-token single-pass Wave32 BF16 WMMA fused MXFP4 up-projection + relu_clamp_sqr + Q8_1 (128 rows/CTA, 10 KiB LDS!).
 // - 8 waves x 16 rows/wave = 4 Q8_1 output blocks/CTA (2 waves collaborate per 32-elem Q8_1 block).
 // - ZERO permlanex16, 128-bit uint4 BF16 x loads, 64 accum VGPRs, 10.0 KiB LDS -> max CU occupancy!
@@ -2181,9 +2446,9 @@ int tkn_mxfp4_ids_matvec_q8(const void* W, size_t expert_bytes, const int32_t* i
     if (!g_mx_scratch.ensure(0, static_cast<size_t>(n_pairs))) {
         return static_cast<int>(hipErrorOutOfMemory);
     }
-    // x_per_id == 2 reuses the exact expert grouping just built by tkn_mxfp4_up_relu2_q8(x_per_id=2)
-    // on the same stream and reads exp_up_q8 contiguously in grouped order!
-    if (x_per_id != 2) {
+    // x_per_id == 2 or 3 reuses the exact expert grouping just built by tkn_mxfp4_up_relu2_q8
+    // on the same stream; x_per_id == 3 reads contiguous grouped BF16 directly (zero Q8_1 dequant!).
+    if (x_per_id != 2 && x_per_id != 3) {
         k_group_experts<<<1, 256, 0, S(stream)>>>(
             ids, n_pairs, g_mx_scratch.grp_exp, g_mx_scratch.grp_off,
             g_mx_scratch.grp_pairs, g_mx_scratch.grp_n_active);
@@ -2192,6 +2457,15 @@ int tkn_mxfp4_ids_matvec_q8(const void* W, size_t expert_bytes, const int32_t* i
 #if defined(__HIP_PLATFORM_AMD__)
     if (T >= 32 && (n_out % 256) == 0 && (n_in % 128) == 0) {
         const dim3 grid(n_out / 256, max_y, 1);
+        if (x_per_id == 3 && T >= 1536) {
+            const dim3 grid128(n_out / 128, max_y, 1);
+            k_mxfp4_grouped_wmma_down_m128_bf16x<<<grid128, 256, 0, S(stream)>>>(
+                static_cast<const uint8_t*>(W), expert_bytes,
+                g_mx_scratch.grp_exp, g_mx_scratch.grp_off,
+                g_mx_scratch.grp_pairs, g_mx_scratch.grp_n_active,
+                static_cast<const uint16_t*>(x_q8), y, n_in, n_out);
+            return last();
+        }
         if (mxfp4_i8_enabled()) {
             if (T >= 1536) {
                 k_mxfp4_grouped_i8_down<64><<<grid, 256, 0, S(stream)>>>(
@@ -2294,6 +2568,18 @@ int tkn_mxfp4_up_relu2_q8(const void* W, size_t expert_bytes, const int32_t* ids
             return last();
         }
         if (T >= 1536) {
+            if (x_per_id == 3 && g_mx_scratch.ensure_bf16(static_cast<size_t>(T) * n_in)) {
+                const int64_t x_blks = static_cast<int64_t>(T) * (n_in / QK_MXFP4);
+                k_mx_q8_1_to_bf16<<<(x_blks + 7) / 8, 256, 0, S(stream)>>>(
+                    xq, g_mx_scratch.x_bf16, x_blks);
+                const dim3 grid128(n_out / 128, max_y, 1);
+                k_mxfp4_grouped_wmma_up_relu2_bf16_m128<<<grid128, 256, 0, S(stream)>>>(
+                    static_cast<const uint8_t*>(W), expert_bytes,
+                    g_mx_scratch.grp_exp, g_mx_scratch.grp_off,
+                    g_mx_scratch.grp_pairs, g_mx_scratch.grp_n_active,
+                    k, g_mx_scratch.x_bf16, static_cast<uint16_t*>(out_q8), n_in, n_out, relu_limit);
+                return last();
+            }
             if (x_per_id != 1 && g_mx_scratch.ensure_bf16(static_cast<size_t>(T) * n_in)) {
                 const int64_t x_blks = static_cast<int64_t>(T) * (n_in / QK_MXFP4);
                 k_mx_q8_1_to_bf16<<<(x_blks + 7) / 8, 256, 0, S(stream)>>>(

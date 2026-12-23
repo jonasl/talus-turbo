@@ -3269,7 +3269,7 @@ int tkn_idx_topk(const float* scores, int32_t* topk_idx,
             g_topk_split.meta, g_topk_split.cand_idx, g_topk_split.cand_key);
         return last();
     }
-    if (n_kv >= 4096) {
+    if (n_kv >= 8192) {
         k_idx_topk_11bit<<<T, 256, 0, S(stream)>>>(scores, topk_idx, pos0, n_kv, top_k);
         return last();
     }

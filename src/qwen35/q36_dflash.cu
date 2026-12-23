@@ -767,6 +767,202 @@ __global__ void __launch_bounds__(256) k_dfa_wmma_f16_part(const float* __restri
 #endif
 }
 
+/// RDNA 3.5 F16 WMMA attention for 16-row blocks and ANY GQA ratio (heads % heads_kv == 0, e.g. 24:8 gq=3).
+/// Grid: (heads, nch), 128 threads (4 waves). Each wave owns 4 of the 16 queries for 1 head.
+__global__ void __launch_bounds__(128) k_dfa_wmma_f16_part_q16(const float* __restrict__ q,
+                                                               const __half* __restrict__ kring,
+                                                               const __half* __restrict__ vring,
+                                                               const int32_t* __restrict__ pos,
+                                                               int heads, int heads_kv, int ring, int window,
+                                                               float scale, int causal, float* __restrict__ part) {
+#if DFLASH_RDNA_WMMA_F16
+    constexpr int HD = 128, NQ = 16, RPW = 4, KP = HD + 8, SR = NQ + 1;
+    const int h = blockIdx.x;
+    const int split = blockIdx.y;
+    const int nsplits = gridDim.y;
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;
+    const int l = tid & 31;
+    const int gq = heads / heads_kv;
+    const int kv_head = h / gq;
+
+    const int P = *pos;
+    const int lo = max(0, P - window + 1);
+    const int hi = P + NQ - 1;
+    const int k0 = lo + split * kChunk;
+    const int k1 = min(hi + 1, k0 + kChunk);
+
+    if (k0 >= k1) {
+        if (l == 0) {
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const int row = RPW * w + r;
+                float* e = part + (((size_t) h * nsplits + split) * NQ + row) * (HD + 2);
+                e[0] = -INFINITY;
+                e[1] = 0.f;
+            }
+        }
+        return;
+    }
+
+    __shared__ __attribute__((aligned(16))) _Float16 sk[32][KP];
+    __shared__ __attribute__((aligned(16))) _Float16 sv[32][HD];
+    __shared__ float ss[32][SR];
+    __shared__ float4 sp[4][32];
+
+    const int kb = w & 1, j16 = l & 15;
+    df_h16 bq[8];
+    if (w < 2) {
+        const float* qp = q + ((size_t) j16 * heads + h) * HD;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float4* q4 = reinterpret_cast<const float4*>(qp + 16 * c);
+            df_h16 v;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 x = q4[i];
+                v[4 * i] = (_Float16) (x.x * scale);
+                v[4 * i + 1] = (_Float16) (x.y * scale);
+                v[4 * i + 2] = (_Float16) (x.z * scale);
+                v[4 * i + 3] = (_Float16) (x.w * scale);
+            }
+            bq[c] = v;
+        }
+    }
+
+    const int lk0 = tid >> 3, lp = tid & 7;  // 16 rows per half-load (lk0=0..15, lk1=16..31)
+    const int kv_stride = heads_kv * HD;
+    uint4 rk0[2], rk1[2], rv0[2], rv1[2];
+    auto fetch = [&](int t0) {
+        const int kp0 = t0 + lk0;
+        if (kp0 < k1) {
+            const size_t cell = (size_t) (kp0 % ring);
+            const size_t off = cell * kv_stride + kv_head * HD + 16 * lp;
+            rk0[0] = *reinterpret_cast<const uint4*>(kring + off);
+            rk0[1] = *reinterpret_cast<const uint4*>(kring + off + 8);
+            rv0[0] = *reinterpret_cast<const uint4*>(vring + off);
+            rv0[1] = *reinterpret_cast<const uint4*>(vring + off + 8);
+        } else {
+            rk0[0] = rk0[1] = rv0[0] = rv0[1] = make_uint4(0, 0, 0, 0);
+        }
+        const int kp1 = t0 + lk0 + 16;
+        if (kp1 < k1) {
+            const size_t cell = (size_t) (kp1 % ring);
+            const size_t off = cell * kv_stride + kv_head * HD + 16 * lp;
+            rk1[0] = *reinterpret_cast<const uint4*>(kring + off);
+            rk1[1] = *reinterpret_cast<const uint4*>(kring + off + 8);
+            rv1[0] = *reinterpret_cast<const uint4*>(vring + off);
+            rv1[1] = *reinterpret_cast<const uint4*>(vring + off + 8);
+        } else {
+            rk1[0] = rk1[1] = rv1[0] = rv1[1] = make_uint4(0, 0, 0, 0);
+        }
+    };
+
+    float m[RPW], s[RPW];
+    float4 o[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        m[r] = -INFINITY;
+        s[r] = 0.f;
+        o[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+
+    fetch(k0);
+    for (int t0 = k0; t0 < k1; t0 += 32) {
+        __syncthreads();
+        *reinterpret_cast<uint4*>(&sk[lk0][16 * lp]) = rk0[0];
+        *reinterpret_cast<uint4*>(&sk[lk0][16 * lp + 8]) = rk0[1];
+        *reinterpret_cast<uint4*>(&sv[lk0][16 * lp]) = rv0[0];
+        *reinterpret_cast<uint4*>(&sv[lk0][16 * lp + 8]) = rv0[1];
+        *reinterpret_cast<uint4*>(&sk[lk0 + 16][16 * lp]) = rk1[0];
+        *reinterpret_cast<uint4*>(&sk[lk0 + 16][16 * lp + 8]) = rk1[1];
+        *reinterpret_cast<uint4*>(&sv[lk0 + 16][16 * lp]) = rv1[0];
+        *reinterpret_cast<uint4*>(&sv[lk0 + 16][16 * lp + 8]) = rv1[1];
+        __syncthreads();
+        if (t0 + 32 < k1) fetch(t0 + 32);
+
+        if (w < 2) {
+            const _Float16* kr = sk[kb * 16 + j16];
+            df_f8 c = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int qi = 0; qi < 8; ++qi) {
+                c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    df_cat16(*reinterpret_cast<const uint4*>(kr + 16 * qi),
+                             *reinterpret_cast<const uint4*>(kr + 16 * qi + 8)),
+                    bq[qi], c);
+            }
+            const int half = l >> 4;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                ss[kb * 16 + 2 * i + half][j16] = c[i];
+            }
+        }
+        __syncthreads();
+
+        const int kp = t0 + l;
+        const bool valid = kp < k1;
+        float pr[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int row = RPW * w + r;
+            const int k_hi = causal ? (P + row) : hi;
+            const bool seen = valid && kp <= k_hi && kp >= P + row - window + 1;
+            const float x = seen ? ss[l][row] : -INFINITY;
+            float mt = x;
+#pragma unroll
+            for (int y = 16; y > 0; y >>= 1) mt = fmaxf(mt, __shfl_xor(mt, y, 32));
+            const float mn = fmaxf(m[r], mt);
+            const float al = mn == -INFINITY ? 1.f : __expf(m[r] - mn);
+            pr[r] = mn == -INFINITY ? 0.f : __expf(x - mn);
+            s[r] = s[r] * al + pr[r];
+            o[r].x *= al; o[r].y *= al; o[r].z *= al; o[r].w *= al;
+            m[r] = mn;
+        }
+        sp[w][l] = make_float4(pr[0], pr[1], pr[2], pr[3]);
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+        const int nk = min(32, k1 - t0);
+#pragma unroll 8
+        for (int k = 0; k < nk; ++k) {
+            const uint2 raw = *reinterpret_cast<const uint2*>(&sv[k][4 * l]);
+            const __half2* hp = reinterpret_cast<const __half2*>(&raw);
+            const float2 v01 = __half22float2(hp[0]);
+            const float2 v23 = __half22float2(hp[1]);
+            const float4 p = sp[w][k];
+            const float pp[RPW] = {p.x, p.y, p.z, p.w};
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                o[r].x += pp[r] * v01.x;
+                o[r].y += pp[r] * v01.y;
+                o[r].z += pp[r] * v23.x;
+                o[r].w += pp[r] * v23.y;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        float st = s[r];
+#pragma unroll
+        for (int y = 16; y > 0; y >>= 1) st += __shfl_xor(st, y, 32);
+        const int row = RPW * w + r;
+        float* e = part + (((size_t) h * nsplits + split) * NQ + row) * (HD + 2);
+        e[2 + 4 * l] = o[r].x;
+        e[3 + 4 * l] = o[r].y;
+        e[4 + 4 * l] = o[r].z;
+        e[5 + 4 * l] = o[r].w;
+        if (l == 0) {
+            e[0] = m[r];
+            e[1] = st;
+        }
+    }
+#else
+    (void) q; (void) kring; (void) vring; (void) pos; (void) heads; (void) heads_kv;
+    (void) ring; (void) window; (void) scale; (void) causal; (void) part;
+#endif
+}
+
 /// Merge partials of k_dfa_wmma_f16_part and optionally write Q8_1 activations directly.
 /// Grid: (heads, NQ), 128 threads (4 warps of 32 = exact Q8_1 blocks).
 template <int NQ>
@@ -2839,6 +3035,17 @@ void block_attn_f16_q8(const float* q, const void* kring_f16, const void* vring_
     }
     if (r == 16 && hd == 128 && heads_kv > 0 && (heads % (2 * heads_kv)) == 0) {
         k_dfa_wmma_f16_part<16, 2><<<dim3(heads / 2, nch), 256, 0, (cudaStream_t) stream>>>(
+            q, static_cast<const __half*>(kring_f16), static_cast<const __half*>(vring_f16), pos, heads, heads_kv,
+            ring, window, scale, causal, part);
+        k_dfa_wmma_merge_q8<16><<<dim3(heads, 16), 128, 0, (cudaStream_t) stream>>>(part, heads, nch, out, q8);
+        return;
+    }
+    static const bool force_scalar = []() {
+        const char* v = getenv("TALUS_DFLASH_SCALAR_ATTN");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (!force_scalar && r == 16 && hd == 128 && heads_kv > 0 && (heads % heads_kv) == 0) {
+        k_dfa_wmma_f16_part_q16<<<dim3(heads, nch), 128, 0, (cudaStream_t) stream>>>(
             q, static_cast<const __half*>(kring_f16), static_cast<const __half*>(vring_f16), pos, heads, heads_kv,
             ring, window, scale, causal, part);
         k_dfa_wmma_merge_q8<16><<<dim3(heads, 16), 128, 0, (cudaStream_t) stream>>>(part, heads, nch, out, q8);
