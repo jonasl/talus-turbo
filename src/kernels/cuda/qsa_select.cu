@@ -187,6 +187,7 @@ __device__ __forceinline__ uint32_t tf32_hi(float x) {
 }
 __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
 #if !STRATA_SEL_SM80
+    (void) c; (void) a; (void) b;
     __trap();
 #else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -196,7 +197,7 @@ __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint
 #endif
 }
 
-__global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled,
+[[maybe_unused]] __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled,
                                                               const float* __restrict__ q_idx,
                                                               const int32_t* __restrict__ steps, int64_t nq,
                                                               int64_t max_blocks, int64_t reach,
@@ -331,6 +332,7 @@ __device__ __forceinline__ sel_f8 wmma_bf16(const sel_s8& a, const sel_s8& b, co
 #elif STRATA_SEL_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #else
+    (void) a; (void) b;
     __trap();
     return c;
 #endif
@@ -737,7 +739,7 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
 // Ti; this one ~6.9 (256 queries: 4.5x at 4K, 6.8x at 120K-250K).  FP32 like the warp kernel in another summation
 // order, so not bitwise (as the tensor-core scorer).  Blocks < n_bid only; the tail block is block_scores_tail_kernel's.
 constexpr int SM_QT = 32, SM_NB = 64, SM_KC = 32, SM_QS = SM_QT * IDX_HEADS + 4, SM_KS = SM_NB + 4;
-__global__ void __launch_bounds__(256) block_scores_simt_kernel(const float* __restrict__ pooled,
+[[maybe_unused]] __global__ void __launch_bounds__(256) block_scores_simt_kernel(const float* __restrict__ pooled,
                                                                 const float* __restrict__ q_idx,
                                                                 const int32_t* __restrict__ steps, int64_t nq,
                                                                 int64_t max_blocks, int64_t reach,

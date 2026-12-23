@@ -43,7 +43,7 @@ typedef float tf8 __attribute__((ext_vector_type(8)));
 #endif
 }
 
-__device__ __forceinline__ th16 codes16(const uint8_t* p) {   // 16 int8 codes, exact in FP16
+[[maybe_unused]] __device__ __forceinline__ th16 codes16(const uint8_t* p) {   // 16 int8 codes, exact in FP16
     const uint4 v = *reinterpret_cast<const uint4*>(p);
     const uint32_t w[4] = {v.x, v.y, v.z, v.w};
     th16 h;
@@ -345,6 +345,8 @@ __global__ void __launch_bounds__(THREADS) tile_attn_kernel(const float* __restr
         for (int j = 0; j < 4; ++j) o[16 * j] = acc[j][i] * inv;
     }
 #else
+    (void) q; (void) p; (void) uni; (void) ucount; (void) cap;
+    (void) n_q; (void) n_kv_heads; (void) page_size; (void) scale_log2; (void) attn;
     __builtin_trap();
 #endif
 }

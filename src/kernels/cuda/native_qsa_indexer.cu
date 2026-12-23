@@ -210,7 +210,7 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
     dead[d] = y;
 }
 template <bool TAB>
-__global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
+__global__ void append_blocks(const float* __restrict__ raw, int64_t /*n*/, int64_t p0, int pos_base,
                               const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
                               const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                               int64_t first_block, int64_t last_block, float theta_scale, float freq_scale,

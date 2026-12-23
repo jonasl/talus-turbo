@@ -114,7 +114,7 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
             rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
         }
         float bs = b * s;
-        float bc = b * c;
+        [[maybe_unused]] float bc = b * c;
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
         asm volatile("mov.f32 %0, %1;" : "=f"(bs) : "f"(bs));
         asm volatile("mov.f32 %0, %1;" : "=f"(bc) : "f"(bc));

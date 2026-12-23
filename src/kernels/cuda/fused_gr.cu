@@ -475,7 +475,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q32_kernel(GrMulti m) {
 // card's opt-in limit at kFusedGrMaxT tokens (Ampere 99 KB: S = 1; Turing / HIP 64 KB: S = 2); a card where
 // neither fits keeps the default kernels.
 constexpr int PR = LR + HC;                        // partial rows per (token, stream): 320 down + 4 inject
-constexpr int TQ3 = N / 8 / 32;                    // uint4 weight chunks per lane in one stream's slice (10)
+[[maybe_unused]] constexpr int TQ3 = N / 8 / 32;                    // uint4 weight chunks per lane in one stream's slice (10)
 
 template <int S, int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
 __global__ void __launch_bounds__(THREADS) gr_down_v3_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
@@ -807,7 +807,7 @@ __device__ __forceinline__ void cp_async_wait0() {
 }
 
 // `dot8` with its 8 activations as two float4: the same eight fmaf in the same order
-__device__ __forceinline__ float dot8v(const uint4 w, const float4 x0, const float4 x1) {
+[[maybe_unused]] __device__ __forceinline__ float dot8v(const uint4 w, const float4 x0, const float4 x1) {
     float acc = 0.0f;
     acc = fmaf(__uint_as_float(w.x << 16), x0.x, acc);
     acc = fmaf(__uint_as_float(w.x & 0xffff0000u), x0.y, acc);
@@ -902,7 +902,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
 }
 
 // the current device is Volta (sm_70): the fast norm/up is its default
-bool cur_dev_volta() {
+[[maybe_unused]] bool cur_dev_volta() {
 #if defined(__HIPCC__)
     return false;
 #else
@@ -1993,12 +1993,12 @@ __device__ __forceinline__ int gr_xor_i(int v, int off) {
 __device__ __forceinline__ float gr_xor_f(float v, int off) {
     return __int_as_float(gr_xor_i(__float_as_int(v), off));
 }
-__device__ __forceinline__ float gr_wsum_f(float v) {
+[[maybe_unused]] __device__ __forceinline__ float gr_wsum_f(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += gr_xor_f(v, o);
     return v;
 }
-__device__ __forceinline__ void gr_q81_put_lane(float xi, GrQ81* dst_blocks, int elem_idx) {
+[[maybe_unused]] __device__ __forceinline__ void gr_q81_put_lane(float xi, GrQ81* dst_blocks, int elem_idx) {
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, gr_xor_f(amax, o));
@@ -2010,18 +2010,18 @@ __device__ __forceinline__ void gr_q81_put_lane(float xi, GrQ81* dst_blocks, int
     b->qs[elem_idx & 31] = q;
     if ((elem_idx & 31) == 0) b->ds = q8_1_ds(d, sum);
 }
-__device__ __forceinline__ unsigned gr_fused_take(unsigned* ctr, unsigned* sh_item) {
+[[maybe_unused]] __device__ __forceinline__ unsigned gr_fused_take(unsigned* ctr, unsigned* sh_item) {
     __syncthreads();
     if (threadIdx.x == 0) *sh_item = atomicAdd(ctr, 1u);
     __syncthreads();
     return *sh_item;
 }
-__device__ __forceinline__ void gr_fused_done(unsigned* ctr) {
+[[maybe_unused]] __device__ __forceinline__ void gr_fused_done(unsigned* ctr) {
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
-__device__ __forceinline__ void gr_fused_wait(unsigned* ctr, unsigned target) {
+[[maybe_unused]] __device__ __forceinline__ void gr_fused_wait(unsigned* ctr, unsigned target) {
     if (threadIdx.x == 0) {
         while (__hip_atomic_load(ctr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < target) {
             __builtin_amdgcn_s_sleep(1);
@@ -2030,10 +2030,10 @@ __device__ __forceinline__ void gr_fused_wait(unsigned* ctr, unsigned target) {
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 }
-__device__ __forceinline__ void gr_ld_i2(const uint8_t* p, int (&v)[2]) {
+[[maybe_unused]] __device__ __forceinline__ void gr_ld_i2(const uint8_t* p, int (&v)[2]) {
     __builtin_memcpy(v, p, sizeof(v));
 }
-__device__ __forceinline__ int gr_dp4a(int a, int b, int c) {
+[[maybe_unused]] __device__ __forceinline__ int gr_dp4a(int a, int b, int c) {
 #if defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else

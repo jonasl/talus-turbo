@@ -50,7 +50,7 @@ void ck(cudaError_t e, const char* what) {
 }
 
 constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, {d0, d1}, 8 unused
-constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
+[[maybe_unused]] constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
 constexpr float MAGICF = 12582912.0f;
 // 16 warps, each 64 weight rows x 16 routed rows; WW of them along the weight rows and 16 / WW along the routed rows: a
 // work item is (WR = 64 WW weight rows) x (TR = 256 / WW routed rows of one expert) - 256 x 64 or 128 x 128, chosen
@@ -86,17 +86,17 @@ static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeo
               "the block layouts this file decodes");
 
 // block bytes, scale per 16 values, codebook bytes in shared memory
-__host__ __device__ constexpr int block_bytes(int t) {
+[[maybe_unused]] __host__ __device__ constexpr int block_bytes(int t) {
     return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
          : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
          : t == T_Q6_K ? 210 : 18;
 }
 // the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
-__host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
-__host__ __device__ constexpr int raw_words(int t) {
+[[maybe_unused]] __host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
+[[maybe_unused]] __host__ __device__ constexpr int raw_words(int t) {
     return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : t == T_Q6_K ? 18 : 5;
 }
-__host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S || t == T_Q6_K; }
+[[maybe_unused]] __host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S || t == T_Q6_K; }
 __host__ __device__ constexpr int grid_bytes(int t) {
     return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
          : t == T_IQ3_S ? 512 * 4 : 0;
@@ -177,20 +177,20 @@ __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
 #endif
 #if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIPCC__)
 #if defined(__HIPCC__)
-__device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF; }
+[[maybe_unused]] __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF; }
 #endif
 // ---- the load stage: a 32-value sub-block's bytes into registers, then int8 and scales
 __device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *(const uint16_t*) p; }
 __device__ __forceinline__ uint32_t ld32(const uint8_t* p) { return ld16(p) | (ld16(p + 2) << 16); }
-__device__ __forceinline__ float half_at(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) w)); }
+[[maybe_unused]] __device__ __forceinline__ float half_at(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) w)); }
 // llama.cpp's sign unpacking: 7 bits of signs, the 8th their parity (bit 7 of v may be anything)
-__device__ __forceinline__ uint32_t unpack_ksigns(uint32_t v) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t unpack_ksigns(uint32_t v) {
     v &= 0xFF;
     const uint32_t p = __popc(v) & 1;
     return (v ^ p << 7) * 0x01010101u;
 }
 // 8 bytes of a codebook entry with the sign byte `s` (broadcast) applied: bits 0-3 to .x, 4-7 to .y
-__device__ __forceinline__ void signed8(uint32_t gx, uint32_t gy, uint32_t s, uint32_t& qx, uint32_t& qy) {
+[[maybe_unused]] __device__ __forceinline__ void signed8(uint32_t gx, uint32_t gy, uint32_t s, uint32_t& qx, uint32_t& qy) {
     const uint32_t m0 = __vcmpne4(s & 0x08040201u, 0), m1 = __vcmpne4(s & 0x80402010u, 0);
     qx = __vsub4(gx ^ m0, m0);
     qy = __vsub4(gy ^ m1, m1);
@@ -201,12 +201,12 @@ __device__ __forceinline__ void signed8(uint32_t gx, uint32_t gy, uint32_t s, ui
 // bytes whose sign bit is set (bits 0-3 for .x, 4-7 for .y), c = m & 0x01010101.  q = (g ^ m) + c is -g where the sign
 // is set - the two's complement, byte-wise - and g elsewhere; no byte carries into the next, because no codebook entry
 // has a zero byte (256 - g with g in 1..127; the grids' bytes are 1..62), so it is the bytes signed8 gives.
-__device__ __forceinline__ void signed8t(uint32_t gx, uint32_t gy, const uint4 sg, uint32_t& qx, uint32_t& qy) {
+[[maybe_unused]] __device__ __forceinline__ void signed8t(uint32_t gx, uint32_t gy, const uint4 sg, uint32_t& qx, uint32_t& qy) {
     qx = (gx ^ sg.x) + sg.y;
     qy = (gy ^ sg.z) + sg.w;
 }
-__host__ __device__ constexpr int sign_entries(int t) { return t == T_IQ2_S || t == T_IQ3_S ? 256 : 128; }
-__device__ __forceinline__ uint4 sign_entry(int i, bool parity) {
+[[maybe_unused]] __host__ __device__ constexpr int sign_entries(int t) { return t == T_IQ2_S || t == T_IQ3_S ? 256 : 128; }
+[[maybe_unused]] __device__ __forceinline__ uint4 sign_entry(int i, bool parity) {
     uint32_t b = (uint32_t) i;
     if (parity) b ^= (__popc(b) & 1) << 7;
     const uint32_t m0 = __vcmpne4(((b & 15) * 0x01010101u) & 0x08040201u, 0),
@@ -223,12 +223,12 @@ __device__ __forceinline__ uint32_t table16_one(uint32_t x, const uint32_t (&t)[
     const uint32_t a = __builtin_amdgcn_perm(t[1], t[0], p), b = __builtin_amdgcn_perm(t[3], t[2], p);
     return __builtin_amdgcn_perm(b, a, ((x >> 1) & 0x04040404u) | 0x03020100u);
 }
-__device__ __forceinline__ void table16(uint32_t q4, const uint32_t (&t)[4], uint32_t& lo, uint32_t& hi) {
+[[maybe_unused]] __device__ __forceinline__ void table16(uint32_t q4, const uint32_t (&t)[4], uint32_t& lo, uint32_t& hi) {
     lo = table16_one(q4, t);
     hi = table16_one(q4 >> 4, t);
 }
 #else
-__device__ __forceinline__ void table16(uint32_t q4, const uint32_t (&t)[4], uint32_t& lo, uint32_t& hi) {
+[[maybe_unused]] __device__ __forceinline__ void table16(uint32_t q4, const uint32_t (&t)[4], uint32_t& lo, uint32_t& hi) {
     uint32_t tmp[2];
     const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
 #pragma unroll
@@ -245,7 +245,7 @@ __device__ __forceinline__ void table16(uint32_t q4, const uint32_t (&t)[4], uin
 // Raw bytes of sub-block `ib` of the block at `bp` (IQ: the 256-value super-block, ib 0..7; Q2_0: the 64-value block,
 // ib 0..1; IQ4_NL: the 32-value block).
 // 32 bits at a 2-byte aligned address (one load when it is 4-byte aligned)
-__device__ __forceinline__ uint32_t ld32a(const uint8_t* p) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t ld32a(const uint8_t* p) {
     return ((uintptr_t) p & 3) == 0 ? *(const uint32_t*) p : ld32(p);
 }
 template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[NW]) {
@@ -671,6 +671,8 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                 }
         }
     }
+#else
+    (void) b; (void) geo; (void) tb; (void) act; (void) src; (void) out; (void) dm;
 #endif
 }
 
@@ -716,7 +718,7 @@ constexpr int NW_LB = 1;
 #else
 constexpr int NW_LB = 8;
 #endif
-__device__ __forceinline__ void nw_barrier() {
+[[maybe_unused]] __device__ __forceinline__ void nw_barrier() {
 #if STRATA_NAT_W11
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
@@ -735,18 +737,19 @@ constexpr int NW_THREADS = 256;
 #if STRATA_NAT_W12
 typedef uint2 nw_frag;
 typedef nw_i2 nw_ab;
-__device__ __forceinline__ nw_ab nw_v(uint2 v) { return nw_ab{(int) v.x, (int) v.y}; }
+[[maybe_unused]] __device__ __forceinline__ nw_ab nw_v(uint2 v) { return nw_ab{(int) v.x, (int) v.y}; }
 #else
 typedef uint4 nw_frag;
 typedef nw_i4 nw_ab;
-__device__ __forceinline__ nw_ab nw_v(uint4 v) { return nw_ab{(int) v.x, (int) v.y, (int) v.z, (int) v.w}; }
+[[maybe_unused]] __device__ __forceinline__ nw_ab nw_v(uint4 v) { return nw_ab{(int) v.x, (int) v.y, (int) v.z, (int) v.w}; }
 #endif
-__device__ __forceinline__ nw_i8 nw_wmma(nw_ab a, nw_ab b, nw_i8 c) {
+[[maybe_unused]] __device__ __forceinline__ nw_i8 nw_wmma(nw_ab a, nw_ab b, nw_i8 c) {
 #if STRATA_NAT_W11
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
 #elif STRATA_NAT_W12
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
 #else
+    (void) a; (void) b;
     __builtin_trap();
     return c;
 #endif
@@ -992,6 +995,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         }
     }
 #else
+    (void) b; (void) geo; (void) tb; (void) act; (void) src; (void) out; (void) dm;
     __builtin_trap();
 #endif
 }

@@ -1185,18 +1185,19 @@ struct alignas(16) SmemW {
     float mrow[16];
 };
 
-__device__ __forceinline__ wf8 wmma_f16(wh8 a, wh8 b, wf8 c) {
+[[maybe_unused]] __device__ __forceinline__ wf8 wmma_f16(wh8 a, wh8 b, wf8 c) {
 #if STRATA_PA_WMMA && STRATA_PA_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #elif STRATA_PA_WMMA
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 #else
+    (void) a; (void) b;
     __builtin_trap();
     return c;
 #endif
 }
 
-__device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, exact: |code| <= 128
+[[maybe_unused]] __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, exact: |code| <= 128
     wh8 h;
 #pragma unroll
     for (int i = 0; i < PA_KL; ++i) h[i] = (_Float16) (int) (int8_t) (x[i / 4] >> (8 * (i % 4)));
@@ -1406,6 +1407,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
             if (row < G) attn[(size_t) row * HD + dim0 + j * 16 + col] = acc[j][i] * inv[i];
         }
 #else
+    (void) q; (void) p; (void) ids; (void) steps; (void) n_kv_heads;
+    (void) page_size; (void) scale_log2; (void) attn; (void) cap;
     __builtin_trap();
 #endif
 }
@@ -2000,6 +2003,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
         }
     }
 #else
+    (void) q; (void) p; (void) ids; (void) steps; (void) n_kv_heads;
+    (void) page_size; (void) scale_log2; (void) attn; (void) cap;
+    (void) qf; (void) o16; (void) ld16; (void) rpf;
     __builtin_trap();
 #endif
 }

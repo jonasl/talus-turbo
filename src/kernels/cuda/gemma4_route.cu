@@ -23,7 +23,7 @@ constexpr int kWave = 32;
 constexpr int kRowsPerBlock = 8;  // blockDim 256
 constexpr int kMaxExpertsPerLane = 8;  // up to 256 experts
 
-__device__ __forceinline__ float wave_sum(float v) {
+[[maybe_unused]] __device__ __forceinline__ float wave_sum(float v) {
 #pragma unroll
     for (int o = kWave / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;

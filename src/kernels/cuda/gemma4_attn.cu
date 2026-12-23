@@ -314,7 +314,6 @@ __global__ void gemma4_decode_split_kernel(const float* __restrict__ q, const fl
     const int hiX = min(min(D + hi, filled - 1), rows - 1);
     const int cnt = hiX >= D ? hiX - D + 1 : 0;
     const int rA = cnt > 0 ? (filled - 1 - hiX) % rows : 0;
-    const int end1 = cnt > 0 ? min(rows, rA + cnt) : 0;
     const int end2 = rA + cnt > rows ? rA + cnt - rows : 0;
     const int span = vpart ? cnt : lim;
     const int j0 = min(split * chunk, span);

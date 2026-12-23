@@ -167,7 +167,7 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
 // projection and the layer input) and write different outputs, so they only share a node: blocks [0, conv) run the conv body,
 // the following blocks (token row 0 only) the a/b body, each exactly as its own kernel.
 template <int MAX_T, bool EXACT_T>
-__global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
+__global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int /*conv_blocks*/, float* hist, const float* __restrict__ qkv,
                                                         const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
                                                         float eps, int t_begin, bool commit, const float* __restrict__ x,
                                                         const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
@@ -1537,7 +1537,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
 // The same plan in one block of 128 threads (n <= 128): thread i owns entry i. Groups are the distinct experts in
 // order of first occurrence; group g's entries are its occurrences in increasing i - exactly the loop above
 // (S26: the one-thread loop took ~44 us per call on gfx1151, 48 per window).
-__global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+[[maybe_unused]] __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                          int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                          long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
                                          uint32_t ring) {

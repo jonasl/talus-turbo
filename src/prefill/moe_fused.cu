@@ -41,26 +41,26 @@ void ck(cudaError_t e, const char* what) {
 }
 
 constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, then {d0, c0, d1, c1}
-constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
+[[maybe_unused]] constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
 constexpr float MAGICF = 12582912.0f;
 // The Strata Q2_0 blob (moe_mmq.cu strata_q2_kernel, kernels.cu blob_dequant_kernel): gate/up codes [1280][640 B]
 // (rows interleaved: gate of feature f at row 2f, its up at 2f + 1), down codes [2560][160 B], gate/up scales
 // [1280][40] fp16, down scales [2560][10] fp16.
 constexpr int N_EMBD = strata::core::kCompiledGeometry.n_embd, N_FF = strata::core::kCompiledGeometry.n_ff;
 constexpr int GU_ROWS = 2 * N_FF, GU_KB = N_EMBD / 64, D_KB = N_FF / 64;
-constexpr size_t O_GU_CODES = 0, O_D_CODES = (size_t) GU_ROWS * (N_EMBD / 4),
+[[maybe_unused]] constexpr size_t O_GU_CODES = 0, O_D_CODES = (size_t) GU_ROWS * (N_EMBD / 4),
                  O_GU_SC = O_D_CODES + (size_t) N_EMBD * (N_FF / 4),
                  O_D_SC = O_GU_SC + (size_t) GU_ROWS * GU_KB * 2;
 constexpr int THREADS = 512;            // 16 warps: 4 along the weight rows (64 each) x 4 along the tile rows (16 each)
 constexpr int WROWS = 256;              // weight rows per work item: 128 features of gate/up, or 256 outputs of down
 constexpr int STAGES = 4;               // cp.async pipeline depth, one 64-weight block of K per stage
 constexpr int STAGE_BYTES = WROWS * 16 + kTileRows * AB;
-constexpr size_t smem_bytes(bool gu) {
+[[maybe_unused]] constexpr size_t smem_bytes(bool gu) {
     return (size_t) WROWS * (gu ? GU_KB : D_KB) * 2 + STAGES * STAGE_BYTES + kTileRows * 4;
 }
 
 // the stored position of value k of a 32-value half-block (see "The K order")
-__host__ __device__ __forceinline__ int perm32(int k) { return 8 * (k & 3) + 4 * (k >> 4) + ((k & 15) >> 2); }
+[[maybe_unused]] __host__ __device__ __forceinline__ int perm32(int k) { return 8 * (k & 3) + 4 * (k >> 4) + ((k & 15) >> 2); }
 // where value k of a 32-value half-block is stored: perm32 for the CUDA kernel; on HIP the gfx11 WMMA kernel's order
 // (value 4b + t of a 16-value word at 4t + b: see expert_w11_kernel)
 __host__ __device__ __forceinline__ int act_pos(int k) {
@@ -361,6 +361,8 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
                 }
         }
     }
+#else
+    (void) b; (void) tb; (void) act; (void) src; (void) out; (void) dm;
 #endif
 }
 
@@ -386,10 +388,11 @@ typedef int w11_i8 __attribute__((ext_vector_type(8)));
 constexpr int W_ROWS = 128;                       // weight rows per work item (GU: 64 features = one H block)
 constexpr int W_THREADS = 256;                    // 8 waves: 4 along the weight rows (32 each) x 2 along the tile (32)
 
-__device__ __forceinline__ w11_i8 wmma_iu8(w11_i4 a, w11_i4 b, w11_i8 c) {
+[[maybe_unused]] __device__ __forceinline__ w11_i8 wmma_iu8(w11_i4 a, w11_i4 b, w11_i8 c) {
 #if STRATA_FUSED_W11
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a, true, b, c, false);
 #else
+    (void) a; (void) b;
     __builtin_trap();
     return c;
 #endif
@@ -570,6 +573,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
         }
     }
 #else
+    (void) b; (void) tb; (void) act; (void) src; (void) out; (void) dm;
     __builtin_trap();
 #endif
 }

@@ -90,7 +90,7 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
 // Exact-intent score reduce-scatter: the same butterfly pairs as twelve warp_sum calls,
 // with 16 shuffle exchanges instead of 60. Used only by the opt-in gfx906 INT8
 // query-swizzled specialization; softmax, value accumulation and merge are unchanged.
-__device__ __forceinline__ float reduce12_gfx906(const float (&part)[16], int lane) {
+[[maybe_unused]] __device__ __forceinline__ float reduce12_gfx906(const float (&part)[16], int lane) {
     float r8[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -113,7 +113,7 @@ __device__ __forceinline__ float reduce12_gfx906(const float (&part)[16], int la
     const float r1 = (hi2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi2 ? r2[0] : r2[1], 2);
     return r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
 }
-__device__ __forceinline__ int reduce12_head_of_lane(int lane) {
+[[maybe_unused]] __device__ __forceinline__ int reduce12_head_of_lane(int lane) {
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
 }
 
