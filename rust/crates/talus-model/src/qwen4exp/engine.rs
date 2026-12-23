@@ -4304,6 +4304,16 @@ unsafe extern "C" fn cb_run_serve_loop(
                         cancelled = true;
                         break;
                     }
+                    // Single-pass path: emit PP line after the entire segment completes.
+                    let ms = r0.elapsed().as_secs_f64() * 1000.0;
+                    let done = n_prompt - read_from;
+                    let tps = if ms > 0.0 {
+                        (done as f64) / (ms / 1000.0)
+                    } else {
+                        0.0
+                    };
+                    println!("PP {} {} {:.0} {:.1}", done, n_prompt, ms, tps);
+                    let _ = std::io::stdout().flush();
                     in_pass_ckpt_pending = armed_in_pass;
                     let mut head_nf = 0i32;
                     let head_rc = ops.take_prefill_head(&mut prefill_head_tok, &mut head_nf);
@@ -4371,8 +4381,10 @@ unsafe extern "C" fn cb_run_serve_loop(
                 cancelled = true;
                 break;
             }
-            let done = to - read_from;
+            // PP line reports progress relative to where reading started (to - read_from),
+            // and the server adds leg.reused to get cumulative progress for TUI/webUI.
             let ms = r0.elapsed().as_secs_f64() * 1000.0;
+            let done = to - read_from;
             let tps = if ms > 0.0 {
                 (done as f64) / (ms / 1000.0)
             } else {
