@@ -6,10 +6,15 @@
 
 #include "common.cuh"
 #include "mmq.cuh"
+#if defined(GGML_USE_HIP)
+#include "mmq-few.cuh"
+#endif
 #include "quantize.cuh"
+#include "q8_ds_layout.hpp"
 
 #include "strata/prefill/mmq_kq_abi.hpp"
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +52,31 @@ void ck(cudaError_t e, const char* what) {
 }
 
 int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
+
+// The 18e1bd7e pin replaced MMQ's expert_bounds with a per-tile ggml_cuda_mm_id_tile_spec (mmid.cuh): tile q covers
+// the activation rows [bounds[q], bounds[q+1]) of dst and its weights live at x + q * stride_channel_x.  One launch
+// over the device bounds builds it; ntj == n then matches the old one-block-per-expert grid.
+__global__ void tile_spec_kernel(const int32_t* __restrict__ bounds, ggml_cuda_mm_id_tile_spec* __restrict__ spec, int n) {
+    const int q = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    if (q < n) spec[q] = ggml_cuda_mm_id_tile_spec{q, bounds[q], bounds[q + 1], 0};
+}
+
+// mmq.cu's ggml_cuda_mmq_get_J_best has internal linkage there; the fewest-tile-that-fits choice it makes is what
+// args.J_best now asks for explicitly (the old pin picked J inside mul_mat_q_switch_J from ncols_max/ncols_opt).
+int j_best(ggml_type t, int64_t ncols, bool fallback, int cc, size_t smpbo) {
+    int J_best = 0;
+    int ntiles_J_best = INT_MAX;
+    for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(t, J, fallback, cc, GGML_PREC_Q8);
+        if (config.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(config, cc) > smpbo) continue;
+        const int ntiles_x = (int) ((ncols + config.J - 1) / config.J);
+        if (ntiles_x < ntiles_J_best) {
+            J_best = J;
+            ntiles_J_best = ntiles_x;
+        }
+    }
+    return J_best;
+}
 
 // ... plus, in the same launch, the expert's 16-byte NVFP4 tail (tail -> tail_dst) and the zeroed MMQ tails after
 // the group's last slot (nz uint4 after ab_dst's and c_dst's copies): one launch per expert instead of a kernel,
@@ -241,7 +271,7 @@ bool fits(int t, int64_t w_rows) {
         const size_t smpbo = info.devices[id].smpbo;
         bool any = false;
         for (int J = 8; J <= 128 && !any; J += 8) {
-            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, fallback, cc);
+            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, fallback, cc, GGML_PREC_Q8);
             any = c.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c, cc) <= smpbo;
         }
         if (!any) {
@@ -262,7 +292,7 @@ size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
     return (size_t) rows * (size_t) (cols / ggml_blck_size((ggml_type) t)) * ggml_type_size((ggml_type) t);
 }
 
-int q8_layout(int t) { return (int) mmq_get_q8_1_ds_layout((ggml_type) t); }
+int q8_layout(int t) { return (int) mmq_get_q8_1_ds_layout((ggml_type) t, ggml_cuda_info().devices[0].cc); }
 
 size_t q8_bytes(int64_t rows, int64_t cols) {
     return (size_t) rows * (size_t) pad512(cols) * sizeof(block_q8_1_mmq) / (4 * QK8_1) + 128 * sizeof(block_q8_1_mmq);
@@ -330,16 +360,16 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     }
 #endif
     (void) yscale;
-    quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
-                           (cudaStream_t) stream);
+    quantize_mmq_q8_1_cuda(x, GGML_TYPE_F32, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols),
+                           rows, 1, 1, (cudaStream_t) stream);
     ck(cudaGetLastError(), "quantize");
 }
 
 void quantize_scatter(const float* x, const int32_t* smap, void* xq, int t, int64_t cols, int64_t n_tok, int64_t n_rows,
                       int k, void* stream) {
     if (n_tok <= 0) return;
-    quantize_scatter_mmq_q8_1_cuda(x, smap, xq, (ggml_type) t, cols, cols, pad512(cols), n_tok, n_rows, k,
-                                   (cudaStream_t) stream);
+    quantize_scatter_mmq_q8_1_cuda(x, GGML_TYPE_F32, smap, xq, (ggml_type) t, cols, cols, pad512(cols), n_tok, n_rows,
+                                   k, (cudaStream_t) stream);
     ck(cudaGetLastError(), "quantize_scatter");
 }
 
@@ -348,32 +378,58 @@ Context::Context() {
     cudaGetDevice(&dev);
     ctx_ = new ggml_backend_cuda_context(dev);
 }
-Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
+Context::~Context() {
+    if (tile_spec_ != nullptr) cudaFree(tile_spec_);
+    delete (ggml_backend_cuda_context*) ctx_;
+}
 
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
     const ggml_type t = (ggml_type) p.type;
     const int64_t qk = ggml_blck_size(t), bpr = p.w_cols / qk;
-    const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, p.y_scale,
-                        p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
-                        p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
-                        1, 1, 0, 0, 0,
-                        p.max_rows, p.max_rows};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
+
+    // The pin's MMQ wants its expert map as a tile_spec, not the flat bounds pair this API carries: rebuild one per
+    // expert on the device (cached scratch), then hand mul_mat_q_case ntj == n tiles and the J it picked.
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const ggml_cuda_device_info::cuda_device_info& di = ggml_cuda_info().devices[dev];
+    if (tile_spec_cap_ < p.n) {
+        if (tile_spec_ != nullptr) cudaFree(tile_spec_);
+        cudaMalloc(&tile_spec_, (size_t) p.n * sizeof(ggml_cuda_mm_id_tile_spec));
+        ck(cudaGetLastError(), "tile_spec alloc");
+        tile_spec_cap_ = p.n;
+    }
+    ggml_cuda_mm_id_tile_spec* ts = (ggml_cuda_mm_id_tile_spec*) tile_spec_;
+    tile_spec_kernel<<<(unsigned) ((p.n + 255) / 256), 256, 0, s>>>(p.bounds, ts, p.n);
+    ck(cudaGetLastError(), "tile_spec");
+
+    const bool fallback = p.w_rows % 128 != 0;   // ggml_cuda_mmq_needs_fallback (mm.cuh)
+    const int J_best = j_best(t, p.max_rows, fallback, di.cc, di.smpbo);
+    if (J_best == 0) {
+        std::fprintf(stderr, "prefill mmq: no MMQ tile for %s (%lld rows)\n", ggml_type_name(t), (long long) p.w_rows);
+        std::exit(1);
+    }
+
+    const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, ts, (void*) p.dst, GGML_TYPE_F32, p.y_scale,
+                        p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
+                        p.n, 1, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
+                        1, 1, 0, 0, 0,
+                        p.n, J_best};
     switch (t) {
 #ifdef STRATA_ORCA_Q4KS_MMQ
-        case GGML_TYPE_Q5_0: mul_mat_q_case<GGML_TYPE_Q5_0>(ctx, a, s); break;
+        case GGML_TYPE_Q5_0: mul_mat_q_case<GGML_TYPE_Q5_0, GGML_PREC_Q8>(ctx, a, s); break;
 #endif
-        case GGML_TYPE_Q2_0: mul_mat_q_case<GGML_TYPE_Q2_0>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_XXS: mul_mat_q_case<GGML_TYPE_IQ2_XXS>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_XS: mul_mat_q_case<GGML_TYPE_IQ2_XS>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_S: mul_mat_q_case<GGML_TYPE_IQ2_S>(ctx, a, s); break;
-        case GGML_TYPE_IQ3_XXS: mul_mat_q_case<GGML_TYPE_IQ3_XXS>(ctx, a, s); break;
-        case GGML_TYPE_IQ3_S: mul_mat_q_case<GGML_TYPE_IQ3_S>(ctx, a, s); break;
-        case GGML_TYPE_IQ4_NL: mul_mat_q_case<GGML_TYPE_IQ4_NL>(ctx, a, s); break;
-        case GGML_TYPE_IQ4_XS: mul_mat_q_case<GGML_TYPE_IQ4_XS>(ctx, a, s); break;
-        case GGML_TYPE_Q8_0: mul_mat_q_case<GGML_TYPE_Q8_0>(ctx, a, s); break;
+        case GGML_TYPE_Q2_0: mul_mat_q_case<GGML_TYPE_Q2_0, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_IQ2_XXS: mul_mat_q_case<GGML_TYPE_IQ2_XXS, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_IQ2_XS: mul_mat_q_case<GGML_TYPE_IQ2_XS, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_IQ2_S: mul_mat_q_case<GGML_TYPE_IQ2_S, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_IQ3_XXS: mul_mat_q_case<GGML_TYPE_IQ3_XXS, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_IQ3_S: mul_mat_q_case<GGML_TYPE_IQ3_S, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_IQ4_NL: mul_mat_q_case<GGML_TYPE_IQ4_NL, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_IQ4_XS: mul_mat_q_case<GGML_TYPE_IQ4_XS, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_Q8_0: mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8>(ctx, a, s); break;
 #if defined(STRATA_MMQ_KQUANTS) && defined(STRATA_KQ_DSO)
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_Q5_1: {
             const int e = kq::run((int) t, &a, s);
@@ -384,14 +440,14 @@ void Context::run(const Product& p, void* stream) {
             break;
         }
 #elif defined(STRATA_MMQ_KQUANTS)
-        case GGML_TYPE_Q4_K: mul_mat_q_case<GGML_TYPE_Q4_K>(ctx, a, s); break;
-        case GGML_TYPE_Q5_K: mul_mat_q_case<GGML_TYPE_Q5_K>(ctx, a, s); break;
-        case GGML_TYPE_Q6_K: mul_mat_q_case<GGML_TYPE_Q6_K>(ctx, a, s); break;
-        case GGML_TYPE_Q5_1: mul_mat_q_case<GGML_TYPE_Q5_1>(ctx, a, s); break;
+        case GGML_TYPE_Q4_K: mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_Q5_K: mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_Q6_K: mul_mat_q_case<GGML_TYPE_Q6_K, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_Q5_1: mul_mat_q_case<GGML_TYPE_Q5_1, GGML_PREC_Q8>(ctx, a, s); break;
 #endif
 #ifdef STRATA_MMQ_Q23K
-        case GGML_TYPE_Q2_K: mul_mat_q_case<GGML_TYPE_Q2_K>(ctx, a, s); break;
-        case GGML_TYPE_Q3_K: mul_mat_q_case<GGML_TYPE_Q3_K>(ctx, a, s); break;
+        case GGML_TYPE_Q2_K: mul_mat_q_case<GGML_TYPE_Q2_K, GGML_PREC_Q8>(ctx, a, s); break;
+        case GGML_TYPE_Q3_K: mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(ctx, a, s); break;
 #endif
 #if !defined(GGML_USE_HIP)   // NVFP4: CUDA only (no HIP instance, no W4A8 unit)
         case GGML_TYPE_NVFP4:
@@ -404,6 +460,62 @@ void Context::run(const Product& p, void* stream) {
             std::exit(1);
     }
     ck(cudaGetLastError(), "mul_mat_q");
+}
+
+bool few_mmq_enabled() {
+#if defined(GGML_USE_HIP)
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PF_FEWMMQ");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+bool Context::run_few(const void* w, int ggml_t, int64_t w_rows, int64_t w_cols, const float* x, int64_t rows,
+                      float* dst, int64_t ld_dst, void* stream) {
+#if defined(GGML_USE_HIP)
+    if (!few_mmq_enabled() || rows <= 0 || w_rows <= 0 || w_cols <= 0 || stream == nullptr) return false;
+    const ggml_type t = (ggml_type) ggml_t;
+    const int64_t qk = ggml_blck_size(t);
+    if (qk <= 0 || w_cols % qk != 0) return false;
+    const size_t tsz = ggml_type_size(t);
+    const size_t row_bytes = (size_t) (w_cols / qk) * tsz;
+
+    ggml_tensor src0{}, src1{}, dst_t{};
+    src0.type = t;
+    src0.data = const_cast<void*>(w);
+    src0.ne[0] = w_cols; src0.ne[1] = w_rows; src0.ne[2] = 1; src0.ne[3] = 1;
+    src0.nb[0] = tsz; src0.nb[1] = row_bytes; src0.nb[2] = row_bytes * (size_t) w_rows; src0.nb[3] = src0.nb[2];
+
+    src1.type = GGML_TYPE_F32;
+    src1.data = const_cast<float*>(x);
+    src1.ne[0] = w_cols; src1.ne[1] = rows; src1.ne[2] = 1; src1.ne[3] = 1;
+    src1.nb[0] = sizeof(float); src1.nb[1] = (size_t) w_cols * sizeof(float);
+    src1.nb[2] = src1.nb[1] * (size_t) rows; src1.nb[3] = src1.nb[2];
+
+    dst_t.type = GGML_TYPE_F32;
+    dst_t.data = dst;
+    dst_t.ne[0] = w_rows; dst_t.ne[1] = rows; dst_t.ne[2] = 1; dst_t.ne[3] = 1;
+    dst_t.nb[0] = sizeof(float); dst_t.nb[1] = (size_t) ld_dst * sizeof(float);
+    dst_t.nb[2] = dst_t.nb[1] * (size_t) rows; dst_t.nb[3] = dst_t.nb[2];
+
+    auto& ctx = *(ggml_backend_cuda_context*) ctx_;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!ggml_cuda_should_use_mmq_few(&src0, &src1, nullptr, &dst_t, cc)) return false;
+
+    const cudaStream_t prev = ctx.streams[ctx.device][ctx.curr_stream_no];
+    ctx.streams[ctx.device][ctx.curr_stream_no] = (cudaStream_t) stream;
+    ggml_cuda_mul_mat_q_few(ctx, &src0, &src1, nullptr, &dst_t, nullptr);
+    ctx.streams[ctx.device][ctx.curr_stream_no] = prev;
+    ck(cudaGetLastError(), "mul_mat_q_few");
+    return true;
+#else
+    (void) w; (void) ggml_t; (void) w_rows; (void) w_cols; (void) x; (void) rows; (void) dst; (void) ld_dst; (void) stream;
+    return false;
+#endif
 }
 
 void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const void* down, size_t d_bytes,

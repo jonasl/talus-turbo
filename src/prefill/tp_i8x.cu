@@ -69,8 +69,9 @@ __global__ void __launch_bounds__(256) k_i8x(const char* __restrict__ x, int str
 #endif
 }
 
-// the largest tile stride of the covered layouts (Q8_0 / Q8_1 76 ints, Q3_K 84; Q2_K's 100 as the bound)
-constexpr size_t kTileBytes = (size_t) 128 * ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q2_K) * sizeof(int);
+// the largest tile stride of the covered layouts (Q8_0 / Q8_1 76 ints, Q3_K 84; Q6_K's 91 as the bound - before the
+// 18e1bd7e pin Q2_K's dedicated 100-int layout was the bound; that layout is gone, Q2_K re-quantizes to Q8_0 on load)
+constexpr size_t kTileBytes = (size_t) 128 * ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K) * sizeof(int);
 
 template <ggml_type type, int MODE> void launch(const void* w, int n, int k, I8Mat& out, cudaStream_t s) {
     const int stride_blocks = k / ggml_blck_size(type);
@@ -94,12 +95,14 @@ bool gfx11() {   // (tp_fa.cu's tp_gfx11_wmma lives in strata_prefill, linked af
 
 }  // namespace
 
+// IQ2_XS stays on MMQ since the 18e1bd7e pin (its upstream loader re-quantizes to Q8_0 on load instead of the old
+// per-16 scale layout). Q8_0, Q4_K, Q5_K and Q6_K all keep their 128-row/256-thread tiles via TpTiles<type>::kJ = 96.
 int i8x_mode(int t) {
     switch (t) {
         case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_Q8_0: case GGML_TYPE_Q5_0:
             return 0;
-        case GGML_TYPE_Q3_K: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_Q3_K: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ1_M:
             return 1;
         case GGML_TYPE_Q6_K: {   // mode 1 (see k_i8x); TALUS_PF_I8_Q6K=0 keeps Q6_K on MMQ
             static const bool on = [] { const char* e = std::getenv("TALUS_PF_I8_Q6K"); return e == nullptr || e[0] != '0'; }();
@@ -142,7 +145,6 @@ bool i8x_expand(const void* w, int t, int n, int k, I8Mat& out, void* stream) {
         case GGML_TYPE_Q4_K: launch<GGML_TYPE_Q4_K, 2>(w, n, k, out, s); break;
         case GGML_TYPE_Q5_K: launch<GGML_TYPE_Q5_K, 2>(w, n, k, out, s); break;
 #endif
-        case GGML_TYPE_IQ2_XS: launch<GGML_TYPE_IQ2_XS, 1>(w, n, k, out, s); break;
         case GGML_TYPE_IQ2_S: launch<GGML_TYPE_IQ2_S, 1>(w, n, k, out, s); break;
         case GGML_TYPE_IQ1_M: launch<GGML_TYPE_IQ1_M, 1>(w, n, k, out, s); break;
         default: return false;

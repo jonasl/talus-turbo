@@ -15,8 +15,8 @@
 #include <memory>
 
 // the head size and column tiles this engine uses (llama.cpp's choice for GQA 6: ncols2 = 2)
-DECL_FATTN_MMA_F16_CASE(256, 256, 16, 2);
-DECL_FATTN_MMA_F16_CASE(256, 256, 32, 2);
+DECL_FATTN_MMA_F16_CASE(256, 256, 16, 2, GGML_TYPE_F16, GGML_TYPE_F16);
+DECL_FATTN_MMA_F16_CASE(256, 256, 32, 2, GGML_TYPE_F16, GGML_TYPE_F16);
 
 // The sparse path's mask compaction lives in fattn.cu; launch_fattn calls it only for use_sparse, which the HIP
 // build never selects.
@@ -29,6 +29,8 @@ void ggml_cuda_flash_attn_ext_compact_mask(const ggml_tensor*, int32_t*, int32_t
 // taken (null: a call would fault loudly).  ggml-cuda.cu's device switch, for the context's stream / pool.
 to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type) { return nullptr; }
 to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type) { return nullptr; }
+// The 18e1bd7e pin's launch_fattn also asks for the rows variant (Q8_0 K/V through convert.cu's table); same contract.
+to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type) { return nullptr; }
 void ggml_cuda_set_device(int device) {
     int cur = -1;
     CUDA_CHECK(cudaGetDevice(&cur));

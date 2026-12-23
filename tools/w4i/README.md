@@ -25,7 +25,7 @@ d293452b9031fa58d3fe6e70fd8f6534575bfe548d0abfc2208346d6f9887cc3  Qwen3.8-27B-UD
 
 ```bash
 # 1. llama.cpp at tag b11062 (the version Talus pins), CPU build
-git clone https://github.com/ggml-org/llama.cpp && git -C llama.cpp checkout 3cf03257f219afbe7334045ff7c6a06ac68c627d
+git clone https://github.com/ggml-org/llama.cpp && git -C llama.cpp checkout 18e1bd7e513971330432b4d0f5b217cf5237dbc1
 cmake -S llama.cpp -B llama.cpp/build-cpu -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_AVX512=ON \
       -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF
 cmake --build llama.cpp/build-cpu -j --target llama llama-tokenize

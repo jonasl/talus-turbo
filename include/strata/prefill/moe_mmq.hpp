@@ -20,6 +20,8 @@ bool supported(int ggml_type);
 /// `w_rows` rows that fits the card's shared memory - the same test its tile choice makes, which aborts the process
 /// ("J_best=0") when nothing fits.  false (said once per type) keeps that product on the non-MMQ path.
 bool fits(int ggml_type, int64_t w_rows);
+/// STRATA_PF_FEWMMQ=1 (default off): opt-in upstream few-row MMQ (#32224) for small dense prompt projections.
+bool few_mmq_enabled();
 /// NVFP4 prompt precision, STRATA_PREFILL_NVFP4: w4a8 (default) - int8 tensor cores, Q8_1 activations, what decode
 /// runs at; w4a4 - Blackwell's FP4 x FP4 MMA, activations rounded to NVFP4 (faster, first-token KL up to 0.03 vs
 /// fp16); fp16 - the dequantize + FP16 GEMM path (the reference).
@@ -82,9 +84,16 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     void run(const Product& p, void* stream);
+    /// Upstream few-row MMQ (#32224, RDNA 3/4 WMMA) for a single dense matrix [w_rows, w_cols] against FP32 x
+    /// [rows, w_cols] -> FP32 dst [rows, ld_dst]. Gated by STRATA_PF_FEWMMQ=1 (default off) and upstream's
+    /// ggml_cuda_should_use_mmq_few eligibility check. Returns true if launched, false to fall back to regular MMQ.
+    bool run_few(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, const float* x, int64_t rows,
+                 float* dst, int64_t ld_dst, void* stream);
 
 private:
     void* ctx_ = nullptr;
+    void* tile_spec_ = nullptr;      ///< device scratch: one ggml_cuda_mm_id_tile_spec per expert, rebuilt in run()
+    int64_t tile_spec_cap_ = 0;
 };
 
 /// A GGUF-native expert (gate at `gate`, up at `up`, down at `down`, each its GGUF rows) into a group buffer's

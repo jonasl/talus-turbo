@@ -4,7 +4,7 @@ The image decoder of Strata's own Qwen vision tower (`tools/vision/own/`, own-st
 to 8-bit RGB. The same decoder llama.cpp's mtmd uses in the `strata-vision` helper today, so the pixels that reach the tower are the same ones.
 Phase 3 deletes `third_party/strata-llama`, whose `vendor/stb/stb_image.h` this file is a copy of; this folder is what stays.
 
-pin: 3cf03257f219afbe7334045ff7c6a06ac68c627d
+pin: 18e1bd7e513971330432b4d0f5b217cf5237dbc1
 
 Source: `vendor/stb/stb_image.h` of https://github.com/ggml-org/llama.cpp at that commit (the same pin as `third_party/strata-ggml`,
 `third_party/strata-gguf-py` and `third_party/strata-llama`). It is stb_image **v2.30** by Sean Barrett (https://github.com/nothings/stb). Licence: MIT or

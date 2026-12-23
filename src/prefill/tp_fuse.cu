@@ -9,6 +9,7 @@
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
+#include "q8_ds_layout.hpp"
 
 #include "strata/prefill/tp_fuse.hpp"
 
@@ -42,13 +43,13 @@ __global__ void k_swiglu_q8(const float* __restrict__ g, const float* __restrict
     amax = fmaxf(amax, fabsf(xi.w));
 #pragma unroll
     for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1)
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        amax = fmaxf(amax, __shfl_xor_sync((ggml_cuda_thread_mask_t) 0xFFFFFFFF, amax, offset, WARP_SIZE));
     float sum;
     if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
         sum = xi.x + xi.y + xi.z + xi.w;
 #pragma unroll
         for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1)
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+            sum += __shfl_xor_sync((ggml_cuda_thread_mask_t) 0xFFFFFFFF, sum, offset, WARP_SIZE);
     }
     const float d_inv = 127.0f / amax;
     char4 q;
@@ -79,7 +80,8 @@ void swiglu_q8_mmq(const float* g, const float* u, void* xq, int wtype, int64_t 
     const int64_t block_num_y = (ne0 + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 nb((unsigned) rows, (unsigned) block_num_y, 1), bs(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     const cudaStream_t s = (cudaStream_t) stream;
-    switch (mmq_get_q8_1_ds_layout((ggml_type) wtype)) {
+    const int cc = ggml_cuda_info().devices[0].cc;
+    switch (mmq_get_q8_1_ds_layout((ggml_type) wtype, cc)) {
         case MMQ_Q8_1_DS_LAYOUT_D4: k_swiglu_q8<MMQ_Q8_1_DS_LAYOUT_D4><<<nb, bs, 0, s>>>(g, u, xq, cols, cols, ne0, (int) rows); break;
         case MMQ_Q8_1_DS_LAYOUT_DS4: k_swiglu_q8<MMQ_Q8_1_DS_LAYOUT_DS4><<<nb, bs, 0, s>>>(g, u, xq, cols, cols, ne0, (int) rows); break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6: k_swiglu_q8<MMQ_Q8_1_DS_LAYOUT_D2S6><<<nb, bs, 0, s>>>(g, u, xq, cols, cols, ne0, (int) rows); break;

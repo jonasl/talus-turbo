@@ -138,19 +138,13 @@ pub fn moe_version(
     }
 }
 
-/// `moe_mode` / `i8x_mode`: the dot mode of a tp_moe type (Q2_K 3, or refused with `TP_MOE_Q2K=0`; Q6_K mode 1, or refused with
-/// `TALUS_PF_I8_Q6K=0`), -1 = none.
-pub fn moe_dot_mode(ty: i32, q2k_on: bool, q6k_on: bool) -> i32 {
+/// `moe_mode` / `i8x_mode`: the dot mode of a tp_moe type (Q6_K mode 1, or refused with
+/// `TALUS_PF_I8_Q6K=0`), -1 = none. Q2_K (10) and IQ2_XS (17) stay on MMQ since the 18e1bd7e pin
+/// (their upstream loaders re-quantize to Q8_0 on load).
+pub fn moe_dot_mode(ty: i32, _q2k_on: bool, q6k_on: bool) -> i32 {
     match ty {
-        10 => {
-            if q2k_on {
-                3
-            } else {
-                -1
-            }
-        }
         23 | 20 | 21 | 18 | 16 | 8 | 6 => 0,
-        11 | 17 | 22 => 1,
+        11 | 22 => 1,
         14 => {
             if q6k_on {
                 1

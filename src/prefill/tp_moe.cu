@@ -14,6 +14,7 @@
 // SPDX-License-Identifier: MIT
 #include "common.cuh"
 #include "mmq.cuh"
+#include "q8_ds_layout.hpp"
 
 #include "strata/prefill/tp_i8gemm.hpp"
 #include "strata/prefill/tp_moe.hpp"
@@ -33,15 +34,15 @@ typedef int v8i __attribute__((ext_vector_type(8)));
 typedef int v2i __attribute__((ext_vector_type(2)));
 typedef int v3i __attribute__((ext_vector_type(3)));
 
-constexpr int kJ = 128;          // MMQ's tile configuration whose loader we borrow (256 threads, I = 128 rows)
+constexpr int kJ = 96;           // MMQ's tile configuration whose loader we borrow (256 threads, I = 128 rows)
 constexpr int kXBlock = 144;     // block_q8_1_mmq
 // the MMQ tile's row stride (ints) by mode: Q8_0 / Q8_1 layouts 76, Q3_K's (the per-16 scale types) 84, Q2_K's 100
-// (mode 3: Q2_K, MMQ's vec_dot_q2_K_q8_1_mma arithmetic on the D2S6 q8_1 layout)
+// (mode 3: Q2_K - dead since the 18e1bd7e pin, see moe_q2k_on; its stride bound is Q8_0's now, Q2_K re-quantizes on load)
 // (mode 4, Q6_K, MMQ's vec_dot_q6_K_q8_1_mma arithmetic on the D4 q8_1 layout; one-expert products only)
 constexpr int kStride[5] = {ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0),
                             ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K),
                             ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1),
-                            ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q2_K),
+                            ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0),
                             ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K)};
 
 __device__ __forceinline__ v8i wmma_i8(v4i a, v4i b, v8i c) {
@@ -345,10 +346,10 @@ __device__ __forceinline__ void moe5_body(const int* __restrict__ tile, const ch
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
     constexpr int I = TpTiles<type>::I;
     if constexpr (MODE == 3)
-        static_assert(I == 128 && ggml_cuda_mmq_get_nthreads(type, TpTiles<type>::kJ, false) == 256 && TpTiles<type>::ss <= kStride[3],
+        static_assert(I == 128 && ggml_cuda_mmq_get_nthreads(type, TpTiles<type>::kJ, false, GGML_PREC_Q8) == 256 && TpTiles<type>::ss <= kStride[3],
                       "Q2_K: MMQ's 128-row, 256-thread tile");
     if constexpr (MODE == 4)
-        static_assert(I == 128 && ggml_cuda_mmq_get_nthreads(type, TpTiles<type>::kJ, false) == 256 && TpTiles<type>::ss <= kStride[4],
+        static_assert(I == 128 && ggml_cuda_mmq_get_nthreads(type, TpTiles<type>::kJ, false, GGML_PREC_Q8) == 256 && TpTiles<type>::ss <= kStride[4],
                       "Q6_K: MMQ's 128-row, 256-thread tile");
     constexpr bool kSplit = kFast && TpSplit<type>::ok;
     // GU : the tile's rows 0-63 are gate rows row0.., 64-127 the up rows row0..; wave rp multiplies gate tile rp
@@ -1278,13 +1279,12 @@ static bool moe_ktail_type(int t) { return t == GGML_TYPE_IQ4_NL || t == GGML_TY
 
 /// Q2_K on tp_moe (mode 3, MMQ's arithmetic): TP_MOE_Q2K=0 keeps MMQ.  Grouped products only (one expert = the dense
 /// tk_prefill_mmq route keeps MMQ until measured).
+/// OFF since the 18e1bd7e pin: MMQ's Q2_K loader now re-quantizes to Q8_0 on load (the dedicated SRAM layout is gone),
+/// so mode 3's D2S6 decoder no longer sees the tile bytes it decodes.  Q2_K stays on mul_mat_q_case, which runs the
+/// new format natively; porting mode 3 to the re-quantized tiles is deferred to the testing phase.
 static bool moe_q2k_on() {
-#if defined(STRATA_MMQ_KQUANTS)
-    static const bool on = [] { const char* v = std::getenv("TP_MOE_Q2K"); return v == nullptr || v[0] != '0'; }();
-    return on;
-#else
+    (void) std::getenv("TP_MOE_Q2K");   // keep the knob readable in traces; it no longer enables anything
     return false;
-#endif
 }
 static int moe_mode(int t) { return t == GGML_TYPE_Q2_K ? (moe_q2k_on() ? 3 : -1) : i8x_mode(t); }
 
@@ -1344,7 +1344,7 @@ bool moe_gu_supported(int t, int n, int k) {
 bool moe_gu_q8_supported(int gu_type, int down_type, int n, int k) {
     if (!moe_gu_supported(gu_type, n, k) || gu_type == GGML_TYPE_IQ1_M || moe_mode(gu_type) != 0) return false;
     if (down_type < 0 || down_type >= GGML_TYPE_COUNT) return false;
-    return mmq_get_q8_1_ds_layout((ggml_type) down_type) == MMQ_Q8_1_DS_LAYOUT_D4 && n % 128 == 0;
+    return mmq_get_q8_1_ds_layout((ggml_type) down_type, ggml_cuda_info().devices[0].cc) == MMQ_Q8_1_DS_LAYOUT_D4 && n % 128 == 0;
 }
 
 int g_iq1m_tok = 0;   // talus-pf-bench: k_moe1m rows per block under test (0 = TP_MOE_IQ1M_TOK / default)
@@ -1403,7 +1403,7 @@ bool moe_gemm(const MoeProduct& p, void* stream) {
             case GGML_TYPE_IQ3_S: ok = launch_gu<GGML_TYPE_IQ3_S, 0>(p, s); break;
             case GGML_TYPE_IQ3_XXS: ok = launch_gu<GGML_TYPE_IQ3_XXS, 0>(p, s); break;
             case GGML_TYPE_IQ2_XXS: ok = launch_gu<GGML_TYPE_IQ2_XXS, 0>(p, s); break;
-            case GGML_TYPE_IQ2_XS: ok = launch_gu<GGML_TYPE_IQ2_XS, 1>(p, s); break;
+            // IQ2_XS retired since the 18e1bd7e pin (re-quantized tiles; see i8x_mode's comment)
             case GGML_TYPE_IQ2_S: ok = launch_gu<GGML_TYPE_IQ2_S, 1>(p, s); break;
             case GGML_TYPE_IQ1_M: ok = launch_gu<GGML_TYPE_IQ1_M, 1>(p, s); break;
             default: break;
@@ -1411,6 +1411,8 @@ bool moe_gemm(const MoeProduct& p, void* stream) {
         return ok && cudaGetLastError() == cudaSuccess;
     }
     if (!moe_supported(p.type, p.n, p.k) || p.max_rows <= 0 || p.n_experts <= 0) return false;
+    // Q2_K and IQ2_XS stay on MMQ since the 18e1bd7e pin (their upstream loaders re-quantize to Q8_0 on load).
+    // Q8_0, Q4_K, Q5_K and Q6_K all keep their 128-row/256-thread tiles via TpTiles<type>::kJ = 96.
     switch (p.type) {
         case GGML_TYPE_IQ4_XS: launch<GGML_TYPE_IQ4_XS, 0>(p, s); break;
         case GGML_TYPE_IQ4_NL: launch<GGML_TYPE_IQ4_NL, 0>(p, s); break;
@@ -1419,13 +1421,12 @@ bool moe_gemm(const MoeProduct& p, void* stream) {
         case GGML_TYPE_IQ2_XXS: launch<GGML_TYPE_IQ2_XXS, 0>(p, s); break;
         case GGML_TYPE_Q8_0: launch<GGML_TYPE_Q8_0, 0>(p, s); break;
         case GGML_TYPE_Q5_0: launch<GGML_TYPE_Q5_0, 0>(p, s); break;
-        case GGML_TYPE_IQ2_XS: launch<GGML_TYPE_IQ2_XS, 1>(p, s); break;
         case GGML_TYPE_IQ2_S: launch<GGML_TYPE_IQ2_S, 1>(p, s); break;
         case GGML_TYPE_IQ1_M: launch<GGML_TYPE_IQ1_M, 1>(p, s); break;
 #if defined(STRATA_MMQ_KQUANTS)
         case GGML_TYPE_Q2_K:
             if (p.n_experts <= 1) return false;
-            launch<GGML_TYPE_Q2_K, 3>(p, s);
+            launch<GGML_TYPE_Q2_K, 3>(p, s);   // dead: moe_q2k_on() is off since the pin (re-quantized tiles)
             break;
         case GGML_TYPE_Q3_K: launch<GGML_TYPE_Q3_K, 1>(p, s); break;
         case GGML_TYPE_Q4_K: launch<GGML_TYPE_Q4_K, 2>(p, s); break;

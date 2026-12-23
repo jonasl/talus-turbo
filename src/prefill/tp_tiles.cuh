@@ -1,6 +1,6 @@
 // src/prefill/tp_tiles.cuh - the weight-tile loaders of the Talus prefill int8 kernels (tp_i8x expansion, tp_moe).
 //
-// For every type MMQ covers this is MMQ's own tile loader (ggml_cuda_mmq_get_load_tiles, J = 128: 256 threads, 128 rows,
+// For every type MMQ covers this is MMQ's own tile loader (ggml_cuda_mmq_get_load_tiles, J = 96: 256 threads, 128 rows,
 // one 256-value K step), so the int8 values and scales are bit for bit the ones mul_mat_q multiplies.  IQ1_M has no MMQ
 // path; its loader here writes the same 128-row tile in the per-16-scale layout (MMQ's Q3_K SRAM layout, the "q8_0_16"
 // dot, I8Mat mode 1), exactly representing the dequantized weights:
@@ -100,7 +100,7 @@ template <ggml_type type> static __device__ __forceinline__ void tp_tables_init(
 template <ggml_type type> static __device__ __forceinline__ void tp_load_tiles_fast(const char* __restrict__ x, int* __restrict__ x_tile,
                                                                                    const int kbx0, const int i_max, const int stride,
                                                                                    const int* __restrict__ tab) {
-    constexpr int ss = ggml_cuda_mmq_get_sram_stride(type, 128, false);
+    constexpr int ss = ggml_cuda_mmq_get_sram_stride(type, 96, false, GGML_PREC_Q8);
     int* x_qs = x_tile;
     float* x_df = (float*) (x_qs + 2 * MMQ_TILE_NE_K);
     const int2* tsg = (const int2*) tab;
@@ -512,10 +512,13 @@ template <> struct TpSplit<GGML_TYPE_Q4_K> {
 };
 
 /// The 128-row tile of `type`: loader, SRAM row stride (ints), weight blocks per 256-value K step.
+/// Uses J = 96 because on the 18e1bd7e pin's RDNA 3.5 config table, J = 96 is the column width where every
+/// covered type (including Q4_K, Q5_K, Q6_K, Q8_0) keeps its 256-thread, I = 128 tile loader (load_tiles only
+/// depends on nthreads/I/sram_layout, not J).
 template <ggml_type type> struct TpTiles {
-    static constexpr int kJ = 128;
-    static constexpr int I = ggml_cuda_mmq_get_I(type, kJ, false);
-    static constexpr int ss = ggml_cuda_mmq_get_sram_stride(type, kJ, false);
+    static constexpr int kJ = 96;
+    static constexpr int I = ggml_cuda_mmq_get_I(type, kJ, false, GGML_PREC_Q8);
+    static constexpr int ss = ggml_cuda_mmq_get_sram_stride(type, kJ, false, GGML_PREC_Q8);
     static constexpr int blocks_per_iter = MMQ_ITER_K / ggml_cuda_type_traits<type>::qk;
     static __device__ __forceinline__ void load(const char* x, int* tile, int kbx0, int i_max, int stride,
                                                 const int* tab = nullptr) {
@@ -525,8 +528,8 @@ template <ggml_type type> struct TpTiles {
                 return;
             }
         }
-        constexpr ggml_cuda_mmq_load_tiles_t lt = ggml_cuda_mmq_get_load_tiles<type, kJ, false>();
-        lt(x, tile, kbx0, i_max, stride);
+        constexpr ggml_cuda_mmq_load_tiles_t lt = ggml_cuda_mmq_get_load_tiles<type, kJ, false, GGML_PREC_Q8, false>();
+        lt(x, nullptr, tile, kbx0, i_max, stride);   // the pin's loaders take the fused gate weight (null here)
     }
 };
 /// Q2_K: MMQ has no J = 128 configuration for Q2_K on RDNA 3.5 (the lookup falls back to a Q8_0-layout default whose
@@ -534,14 +537,15 @@ template <ggml_type type> struct TpTiles {
 /// 128-row, 256-thread tile in the Q2_K layout.
 template <ggml_type type, int J> struct TpTilesJ {
     static constexpr int kJ = J;
-    static constexpr int I = ggml_cuda_mmq_get_I(type, J, false);
-    static constexpr int ss = ggml_cuda_mmq_get_sram_stride(type, J, false);
+    static constexpr int I = ggml_cuda_mmq_get_I(type, J, false, GGML_PREC_Q8);
+    static constexpr int ss = ggml_cuda_mmq_get_sram_stride(type, J, false, GGML_PREC_Q8);
     static constexpr int blocks_per_iter = MMQ_ITER_K / ggml_cuda_type_traits<type>::qk;
     static __device__ __forceinline__ void load(const char* x, int* tile, int kbx0, int i_max, int stride, const int* tab = nullptr) {
         (void) tab;
-        static_assert(ggml_cuda_mmq_get_sram_layout(type, J, false) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q2_K, "Q2_K layout");
-        constexpr ggml_cuda_mmq_load_tiles_t lt = ggml_cuda_mmq_get_load_tiles<type, J, false>();
-        lt(x, tile, kbx0, i_max, stride);
+        // Since the 18e1bd7e pin Q2_K's tile re-quantizes to Q8_0 on load: the SRAM layout is Q8_0's again.
+        static_assert(ggml_cuda_mmq_get_sram_layout(type, J, false, GGML_PREC_Q8) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, "Q2_K layout");
+        constexpr ggml_cuda_mmq_load_tiles_t lt = ggml_cuda_mmq_get_load_tiles<type, J, false, GGML_PREC_Q8, false>();
+        lt(x, nullptr, tile, kbx0, i_max, stride);
     }
 };
 template <> struct TpTiles<GGML_TYPE_Q2_K> : TpTilesJ<GGML_TYPE_Q2_K, 80> {};

@@ -2,9 +2,14 @@
 // and quantize code reference, for the MMQ kernels compiled into strata_mmq without the rest of ggml-cuda.cu.
 #include "strata/core/emulate.hpp"
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-arch.cuh"   // blackwell_mma_available for the prec-src1 selection below   // the 18e1bd7e pin split common.cuh: the context/device types live here now
+#include "graph.cuh"            // ggml_backend_cuda_context holds unique_ptrs to these; both must be complete here
+#include "internal-ops.cuh"
 
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -140,8 +145,85 @@ struct CachingPool : ggml_cuda_pool {
 };
 }  // namespace
 
-std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(int, int) {
+std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(ggml_backend_cuda_context &, int, int) {
     return std::unique_ptr<ggml_cuda_pool>(new CachingPool());
 }
 
+// ggml-cuda.cu defines these out of line since the 18e1bd7e pin and is not part of strata_mmq; the MMQ-only use
+// never touches streams, cublas or graphs, so an empty destructor plus the constructor's member init suffice.
+ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
+    device(device),
+    name(GGML_CUDA_NAME + std::to_string(device)),
+    concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()),
+    internal_async(std::make_unique<ggml_cuda_internal_async>()) {
+}
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {}
+
+// internal-ops.cu defines this out of line and is not part of strata_mmq; the context's unique_ptr member needs it
+// at link time.  Verbatim from the pin: our contexts never create the side-stream ops, so it always finds them null.
+ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+    if (event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(event));
+    }
+    if (event_call != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(event_call));
+    }
+    for (cudaStream_t stream : streams) {
+        if (stream != nullptr) {
+            CUDA_CHECK(cudaStreamDestroy(stream));
+        }
+    }
+}
+
+// mmq-few.cu / mmvq.cu reach these from the pin's mmq.cu / fusion.cu, which are not part of strata_mmq.  The prec
+// selection is verbatim from mmq.cu (GGML_CUDA_MMQ_PREC must behave identically); convert_lookup is stubbed: it finds
+// a pre-converted src1 scratch that only the ggml-cuda graph machinery creates, and Talus launches these kernels
+// directly, so its callers take their on-the-fly conversion path (the same nullptr contract as fattn_prefill's
+// convert accessors).
+static ggml_prec ggml_cuda_mmq_get_prec_env() {
+    const char * env_c = getenv("GGML_CUDA_MMQ_PREC");
+    if (env_c == nullptr) {
+        return GGML_PREC_UNDEFINED;
+    }
+    std::string env_cpp = env_c;
+    for (char & c : env_cpp) {
+        c = std::tolower(c);
+    }
+    if (env_cpp == "q4") {
+        return GGML_PREC_Q4;
+    }
+    if (env_cpp == "q8") {
+        return GGML_PREC_Q8;
+    }
+    if (env_cpp != "auto") {
+        GGML_LOG_WARN("%s: Unknown value for GGML_CUDA_MMQ_PREC: '%s'. Available: 'q4', 'q8', 'auto'.\n", __func__, env_cpp.c_str());
+    }
+    return GGML_PREC_UNDEFINED;
+}
+
+static ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
+    static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
+    return prec_env != GGML_PREC_UNDEFINED ? prec_env : prec_requested;
+}
+
+bool ggml_cuda_mmq_prec_src1_supported(const ggml_prec prec_requested) {
+    const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
+    return prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4;
+}
+
+ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec_requested, const int cc) {
+    GGML_ASSERT(ggml_cuda_mmq_prec_src1_supported(prec_requested));
+    const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
+
+    // Q4 only for the FP4 types on Blackwell
+    const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
+    if (prec == GGML_PREC_Q8 || !can_use_q4) {
+        return GGML_PREC_Q8;
+    }
+    return GGML_PREC_Q4;
+}
+
+const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context &, const ggml_tensor *, ggml_type) {
+    return nullptr;
+}

@@ -842,6 +842,7 @@ bool try_dense_native_mmq(
     for (int64_t r0 = 0; r0 < T; r0 += R) {
         const int64_t rows = std::min<int64_t>(R, T - r0);
         mmq::f16_to_f32(X + r0 * K, xf, rows * K, stream);
+        if (mmq_ctx->run_few(W, ggml_type, N, K, xf, rows, Y + r0 * ldy, ldy, stream)) continue;
         mmq::quantize(xf, nullptr, xq, ggml_type, K, K, rows, stream);
         mmq::set_bounds(bounds, static_cast<int32_t>(rows), stream);
         mmq::Product p;

@@ -1349,7 +1349,7 @@ if(STRATA_NATIVE_EXPERTS)
     include(FetchContent)
     FetchContent_Declare(strata_llamacpp
       GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
-      GIT_TAG 3cf03257f219afbe7334045ff7c6a06ac68c627d
+      GIT_TAG 18e1bd7e513971330432b4d0f5b217cf5237dbc1
       GIT_SHALLOW FALSE)
     FetchContent_GetProperties(strata_llamacpp)
     if(NOT strata_llamacpp_POPULATED)
@@ -1601,7 +1601,10 @@ if(STRATA_NATIVE_EXPERTS)
       src/prefill/moe_w16_nat_d.cu
       src/prefill/moe_w16_mq_gu.cu
       src/prefill/moe_w16_mq_d.cu
-      "${_strata_mmq}/quantize.cu")
+      "${_strata_mmq}/quantize.cu"
+      "${_strata_mmq}/mmq-few.cu"   # upstream's few-row MMQ (#32224): WMMA on RDNA3/4, tuned for gfx1151; the engine-side complement is gated by STRATA_PF_FEWMMQ when it is wired
+      "${_strata_mmq}/mmvq.cu"      # get_mmvq_mmid_max_batch: mmq-few's batch gate
+      src/prefill/fattn_split_ku.cu) # the pin's fattn.cu split-KV utilities (mask scan, combine), extracted
     if(STRATA_MMQ_KQUANTS)
       # the same K-quant instances as the CUDA branch: on HIP they serve the dense GGUF projections
       # of Gemm::native (STRATA_DENSE_MMQ=1), the mixed-quant packs' attention/PLE tensors
@@ -1635,6 +1638,11 @@ if(STRATA_NATIVE_EXPERTS)
     endif()
     target_link_libraries(strata_prefill PUBLIC strata_mmq)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_MMQ=1 STRATA_PREFILL_FUSED=1)
+    # few-row MMQ bench (upstream #32224): eligibility, agreement with the regular MMQ path, and timing on this card
+    add_executable(hip_mmq_few_bench tests/hip/mmq_few_bench.cu)
+    target_compile_definitions(hip_mmq_few_bench PRIVATE GGML_USE_HIP=1)   # without it common.cuh takes the NVIDIA vendor branch
+    target_include_directories(hip_mmq_few_bench PRIVATE "${_strata_gg}/include" "${_strata_gg}/src" "${_strata_mmq}")
+    target_link_libraries(hip_mmq_few_bench PRIVATE strata_mmq ggml-base)   # NOT strata_hip_runtime: its force-included hip_compat shim rewrites ROCm's own __shfl_*_sync bf16 overloads in vendors/hip.h
     if(STRATA_BUILD_TESTS)
       # Aurora: the gfx11 fused experts against the FP64 reference and MMQ (tests/cuda's test; exit 77 off gfx11)
       add_executable(hip_prefill_fused_moe tests/cuda/prefill_fused_moe_test.cpp)

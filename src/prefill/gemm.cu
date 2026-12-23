@@ -862,7 +862,8 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         const char* e = std::getenv("STRATA_DENSE_MMQ");
         return e && e[0] == '1';
     }();
-    if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
+    const bool few_only = !enabled && mmq::few_mmq_enabled() && T <= 16;
+    if ((!enabled && !few_only) || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
     // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
     // row, bytes past the tensor, which no caller guarantees to be zeros). The MoE path is safe
@@ -898,6 +899,8 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
     for (int64_t r0 = 0; r0 < T; r0 += R) {
         const int64_t rows = (T - r0 < R) ? T - r0 : R;
         mmq::f16_to_f32(X + r0 * K, xf, rows * K, stream_);
+        if (ctx->run_few(W, type, N, K, xf, rows, Y + r0 * ldy, ldy, stream_)) continue;
+        if (few_only) return false;
         mmq::quantize(xf, nullptr, xq, type, K, K, rows, stream_);
         mmq::set_bounds(bounds, (int32_t) rows, stream_);
         mmq::Product p;
