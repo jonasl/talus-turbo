@@ -100,8 +100,8 @@ struct Api {
     void* lib{nullptr};
     void (*dev_ctor)(Pimpl*, unsigned int){};
     void (*dev_dtor)(Pimpl*){};
-    Uuid (*dev_reg_xclbin)(Pimpl*, const Pimpl*){};
-    void (*xcl_ctor_str)(Pimpl*, const std::string&){};
+    Uuid (*dev_reg_xclbin)(Pimpl*, const void*){};
+    void (*xcl_ctor_str)(void*, const std::string&){};
     void (*hwctx_ctor)(Pimpl*, const Pimpl*, const Uuid*, int){};
     void (*hwctx_dtor)(Pimpl*){};
     void (*kern_ctor)(Pimpl*, const Pimpl*, const std::string&){};
@@ -309,7 +309,11 @@ struct NpuGemm::Impl {
     Config config;
     xrt_abi::Api xrt;
     xrt_abi::Pimpl device{};
-    xrt_abi::Pimpl xclbin{};
+    // xrt::xclbin is a header-only pimpl wrapper around std::shared_ptr<xclbin_impl> (~xclbin is not exported).
+    static_assert(sizeof(std::shared_ptr<void>) == sizeof(xrt_abi::Pimpl) &&
+                  alignof(std::shared_ptr<void>) == alignof(xrt_abi::Pimpl),
+                  "xrt::xclbin pimpl ABI");
+    std::shared_ptr<void> xclbin;
     xrt_abi::Pimpl context{};
     xrt_abi::Uuid reg_uuid{};
     int group_inst{1};
@@ -473,7 +477,7 @@ struct NpuGemm::Impl {
         }
         kernels.clear();
         if (context.ptr) xrt.hwctx_dtor(&context);
-        if (xclbin.ptr) reinterpret_cast<std::shared_ptr<void>*>(&xclbin)->~shared_ptr();
+        xclbin.reset();
         if (device.ptr) xrt.dev_dtor(&device);
     }
 
@@ -679,10 +683,7 @@ struct NpuGemm::Impl {
                     b.private_host = nullptr;
                 }
             }
-            if (xclbin.ptr) {
-                reinterpret_cast<std::shared_ptr<void>*>(&xclbin)->~shared_ptr();
-                xclbin = {};
-            }
+            xclbin.reset();
             if (device.ptr) {
                 try {
                     xrt.dev_dtor(&device);
