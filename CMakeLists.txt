@@ -1589,6 +1589,10 @@ if(STRATA_NATIVE_EXPERTS)
       src/prefill/tp_fuse.cu  # Talus: SwiGLU straight into MMQ's q8_1 blocks (bitwise)
       src/prefill/tp_moe.cu   # grouped expert GEMM (MMQ tile loader + int8 WMMA, bitwise MMQ)
       src/prefill/moe_w16.cu  # opt-in bf16 prompt experts for the native packs (STRATA_PF_W16=1)
+      src/prefill/moe_w16_nat_gu.cu
+      src/prefill/moe_w16_nat_d.cu
+      src/prefill/moe_w16_mq_gu.cu
+      src/prefill/moe_w16_mq_d.cu
       "${_strata_mmq}/quantize.cu")
     if(STRATA_MMQ_KQUANTS)
       # the same K-quant instances as the CUDA branch: on HIP they serve the dense GGUF projections
@@ -1761,6 +1765,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/prefill/moe_fused.cu
       src/prefill/moe_fused_iq.cu
       src/prefill/moe_w16.cu
+      src/prefill/moe_w16_nat_gu.cu
+      src/prefill/moe_w16_nat_d.cu
+      src/prefill/moe_w16_mq_gu.cu
+      src/prefill/moe_w16_mq_d.cu
     )
   endif()
   add_library(strata_prefill_geo STATIC ${_strata_prefill_geo_sources})
