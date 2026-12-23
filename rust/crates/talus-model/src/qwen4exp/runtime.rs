@@ -6277,6 +6277,37 @@ impl StandaloneServeAdapter<'_> {
             Some(s) => Self::emit(out, &format!("BERR {s} {err}")),
         }
     }
+
+    fn emit_prefill_err(
+        from_bprefill: bool,
+        slot_id: Option<usize>,
+        err: &str,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        match slot_id {
+            Some(s) if from_bprefill => Self::emit(out, &format!("BPERR {s} {err}")),
+            _ => Self::emit_err(slot_id, err, out),
+        }
+    }
+
+    fn emit_prefill_cancel(
+        bslot: &OwnedBSlot,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        match bslot.slot_id {
+            Some(s) if bslot.from_bprefill && !bslot.first_emitted => {
+                let prompt_total = bslot.prompt.len();
+                let cache_n = bslot.reused_tokens.min(prompt_total);
+                let prompt_ms = bslot.t0.elapsed().as_secs_f64() * 1000.0;
+                Self::emit(
+                    out,
+                    &format!("BPDONE {s} {prompt_total} {prompt_ms:.1} 0.0 cancel {cache_n}"),
+                )?;
+                Self::emit(out, &format!("BPADMIT {s} 0"))
+            }
+            _ => Self::emit_done(bslot, "stop", out),
+        }
+    }
 }
 
 fn samp_cfg_from_req(req: &super::cli::ParsedServeGenRequest) -> talus_spec::sampling::SampCfg {
@@ -7250,7 +7281,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             Some(idx) => &mut self.batch.slots[idx],
         };
         if bslot.stop_requested {
-            Self::emit_done(bslot, "stop", out)?;
+            Self::emit_prefill_cancel(bslot, out)?;
             bslot.clear();
             self.rt.touch_lane(slot_id);
             return Ok(());
@@ -7528,7 +7559,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                             match sres {
                                 Ok(t) => bslot.last_tok = t,
                                 Err(e) => {
-                                    Self::emit_err(slot_id, &e, out)?;
+                                    Self::emit_prefill_err(bslot.from_bprefill, slot_id, &e, out)?;
                                     bslot.clear();
                                     return Ok(());
                                 }
@@ -7724,7 +7755,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     }
                 }
                 Err(e) => {
-                    Self::emit_err(slot_id, &e, out)?;
+                    Self::emit_prefill_err(bslot.from_bprefill, slot_id, &e, out)?;
                     bslot.clear();
                 }
             }
@@ -8589,6 +8620,42 @@ mod tests {
 
         batch.clear_all();
         assert!(!batch.has_active());
+    }
+
+    #[test]
+    fn bprefill_cancel_and_err_helpers_emit_bp_protocol() {
+        let mut slot = OwnedBSlot::inactive(Some(2));
+        let samp = talus_spec::sampling::SampCfg::default();
+        slot.admit(vec![1, 2, 3, 4], 1, 10, samp, vec![], false);
+        slot.from_bprefill = true;
+
+        let mut buf = Vec::new();
+        StandaloneServeAdapter::emit_prefill_cancel(&slot, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].starts_with("BPDONE 2 4 ") && lines[0].ends_with(" 0.0 cancel 1"),
+            "unexpected BPDONE line: {}",
+            lines[0]
+        );
+        assert_eq!(lines[1], "BPADMIT 2 0");
+
+        let mut err_buf = Vec::new();
+        StandaloneServeAdapter::emit_prefill_err(true, Some(2), "boom", &mut err_buf).unwrap();
+        assert_eq!(String::from_utf8(err_buf).unwrap(), "BPERR 2 boom\n");
+
+        // After first_emitted, cancel falls back to BDONE.
+        slot.first_emitted = true;
+        let mut post_buf = Vec::new();
+        StandaloneServeAdapter::emit_prefill_cancel(&slot, &mut post_buf).unwrap();
+        assert!(String::from_utf8(post_buf)
+            .unwrap()
+            .starts_with("BDONE 2 0 stop "));
+        // Non-bprefill error still emits BERR.
+        let mut berr_buf = Vec::new();
+        StandaloneServeAdapter::emit_prefill_err(false, Some(2), "boom", &mut berr_buf).unwrap();
+        assert_eq!(String::from_utf8(berr_buf).unwrap(), "BERR 2 boom\n");
     }
 
     #[test]

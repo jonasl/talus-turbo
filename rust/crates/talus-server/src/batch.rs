@@ -602,6 +602,31 @@ impl<'a> BatchClient<'a> {
                             }
                             self.bus.release_done(slot, Vec::new());
                             return Err(crate::engine::engine_err_from_text(why));
+                        } else if let Some(rest) = trimmed.strip_prefix("BERR ") {
+                            self.bus.set_slot_prefilling(slot, false);
+                            let why = rest
+                                .split_once(' ')
+                                .map(|(_, msg)| msg.trim())
+                                .unwrap_or(rest.trim());
+                            self.bus.release_done(slot, Vec::new());
+                            return Err(crate::engine::engine_err_from_text(why));
+                        } else if let Some(rest) = trimmed.strip_prefix("BDONE ") {
+                            // Defensive: if an engine ends a BPREFILL slot with BDONE instead of
+                            // BPDONE+BPADMIT (e.g. an older binary on prefill cancel), release the
+                            // slot immediately instead of deadlocking forever.
+                            self.bus.set_slot_prefilling(slot, false);
+                            let f: Vec<&str> = rest.split_whitespace().collect();
+                            leg.finish = f.get(2).unwrap_or(&"stop").to_string();
+                            leg.cont = false;
+                            self.bus.release_done(slot, Vec::new());
+                            if cancel.load(Ordering::Relaxed) || aborted {
+                                leg.cancelled = true;
+                                return Ok(leg);
+                            }
+                            return Err(EngineError::InvalidRequest(format!(
+                                "slot {slot} ended with BDONE before BPADMIT ({})",
+                                leg.finish
+                            )));
                         }
                     }
                 }
@@ -2370,6 +2395,97 @@ mod tests {
             client.try_pick_imgs(&[10, 11, 12, 99, 101], Some(&[0xabcd1234])),
             Some(0)
         );
+    }
+
+    #[test]
+    fn admit_prefill_handles_berr_and_early_bdone_without_hanging() {
+        // BERR routed to slot queue fails the admission cleanly.
+        let (bus, feeder) = EngineBus::manual(2);
+        let (tx, rx) = mpsc::channel::<String>();
+        let sink = ScriptSink(tx);
+        let client = BatchClient {
+            bus: &bus,
+            sink: &sink,
+            groups: 1,
+        };
+        let cancel = AtomicBool::new(false);
+        std::thread::spawn(move || {
+            let _ = rx.recv().unwrap();
+            feeder.push("BERR 0 prefill chunk failed");
+        });
+        let err = client
+            .admit_prefill(
+                &|s| format!("BPREFILL {s} 4 1,2,3"),
+                &[1, 2, 3],
+                &mut || Ok(0),
+                None,
+                &cancel,
+                &mut |_, _| true,
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+        assert!(format!("{err}").contains("prefill chunk failed"));
+        assert!(bus.slots_idle());
+
+        // Early BDONE while cancelled releases slot and returns cancelled leg.
+        let (bus, feeder) = EngineBus::manual(2);
+        let (tx, rx) = mpsc::channel::<String>();
+        let sink = ScriptSink(tx);
+        let client = BatchClient {
+            bus: &bus,
+            sink: &sink,
+            groups: 1,
+        };
+        let cancel = AtomicBool::new(true);
+        std::thread::spawn(move || {
+            let _ = rx.recv().unwrap();
+            let bstop = rx.recv_timeout(Duration::from_millis(200)).unwrap();
+            assert_eq!(bstop, "BSTOP 0");
+            feeder.push("BDONE 0 0 stop 0.0 0 0");
+        });
+        let leg = client
+            .admit_prefill(
+                &|s| format!("BPREFILL {s} 4 1,2,3"),
+                &[1, 2, 3],
+                &mut || Ok(0),
+                None,
+                &cancel,
+                &mut |_, _| true,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert!(leg.cancelled);
+        assert!(!leg.cont);
+        assert_eq!(leg.finish, "stop");
+        assert!(bus.slots_idle());
+
+        // Unexpected BDONE without cancel releases slot and returns an error.
+        let (bus, feeder) = EngineBus::manual(2);
+        let (tx, rx) = mpsc::channel::<String>();
+        let sink = ScriptSink(tx);
+        let client = BatchClient {
+            bus: &bus,
+            sink: &sink,
+            groups: 1,
+        };
+        let cancel = AtomicBool::new(false);
+        std::thread::spawn(move || {
+            let _ = rx.recv().unwrap();
+            feeder.push("BDONE 0 0 stop 0.0 0 0");
+        });
+        let err = client
+            .admit_prefill(
+                &|s| format!("BPREFILL {s} 4 1,2,3"),
+                &[1, 2, 3],
+                &mut || Ok(0),
+                None,
+                &cancel,
+                &mut |_, _| true,
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+        assert!(format!("{err}").contains("BDONE before BPADMIT"));
+        assert!(bus.slots_idle());
     }
 
     #[test]

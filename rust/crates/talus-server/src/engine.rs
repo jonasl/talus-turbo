@@ -3361,6 +3361,7 @@ impl EngineBus {
             if matches!(
                 head,
                 "BT" | "BDONE"
+                    | "BERR"
                     | "BPRESUME"
                     | "BPP"
                     | "BPT"
