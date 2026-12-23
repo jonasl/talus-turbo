@@ -4371,6 +4371,15 @@ unsafe extern "C" fn cb_run_serve_loop(
                 cancelled = true;
                 break;
             }
+            let done = to - read_from;
+            let ms = r0.elapsed().as_secs_f64() * 1000.0;
+            let tps = if ms > 0.0 {
+                (done as f64) / (ms / 1000.0)
+            } else {
+                0.0
+            };
+            println!("PP {} {} {:.0} {:.1}", done, n_prompt, ms, tps);
+            let _ = std::io::stdout().flush();
             at = to;
             if to == cut_plan.turn_at
                 || to == cut_plan.root_at
