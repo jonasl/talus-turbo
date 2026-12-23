@@ -910,10 +910,23 @@ fn run_solo_gen(
     }
 
     let tail = &ids[reuse..];
+    let samp = samp_from_cmd(cmd);
+    let greedy = !cmd.needs_logits() || samp.is_greedy();
+    let needs_host_logits = logit_bias.is_some() || matcher.is_some();
+    let can_cache_greedy = greedy && !samp.has_penalties(ids) && !needs_host_logits;
+    let exact_cached_tok = if tail.is_empty() && can_cache_greedy {
+        eng.take_exact_greedy_tok(session)
+    } else {
+        let _ = eng.take_exact_greedy_tok(session);
+        None
+    };
+
     let t_pp = Instant::now();
     let mut last_mem_emit = Instant::now() - Duration::from_secs(1);
     let mut pp_io_err: Option<io::Error> = None;
-    let prefill_res = if tail.is_empty() {
+    let prefill_res = if exact_cached_tok.is_some() {
+        Ok(true)
+    } else if tail.is_empty() {
         eng.logits_from_pending_h(session).map(|()| true)
     } else {
         eng.prefill_with_engine(tail, |e, done, total| {
@@ -946,11 +959,10 @@ fn run_solo_gen(
         }
     };
     let prompt_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
-    emit_mem_report(eng, n_slots, session, out);
-    let _ = eng.take_mem_dirty();
-    last_mem_emit = Instant::now();
 
     if !completed || cancel.is_cancelled() {
+        emit_mem_report(eng, n_slots, session, out);
+        let _ = eng.take_mem_dirty();
         if let Some(prev) = prev_spec_min_p {
             eng.set_spec_min_p(prev);
         }
@@ -968,13 +980,6 @@ fn run_solo_gen(
         return write_done_line(out, &done);
     }
 
-    if cmd.use_cache && !tail.is_empty() {
-        let _ = eng.save_gdp_snapshot(session);
-    }
-
-    let samp = samp_from_cmd(cmd);
-    let greedy = !cmd.needs_logits() || samp.is_greedy();
-    let needs_host_logits = logit_bias.is_some() || matcher.is_some();
     let mut rng = Mt19937_64::new(cmd.seed);
     let mut hist: Vec<i32> = ids.clone();
     let mut scratch: Vec<f32> = Vec::new();
@@ -986,7 +991,9 @@ fn run_solo_gen(
     let mut offered_total = 0i64;
     let finish;
 
-    let first_tok = if !needs_host_logits {
+    let first_tok = if let Some(tok) = exact_cached_tok {
+        Ok(Some(tok))
+    } else if !needs_host_logits {
         eng.sample_row_gpu(0, &samp, &hist, &mut rng).map(Some)
     } else {
         eng.host_logits().map(|l| {
@@ -1005,6 +1012,11 @@ fn run_solo_gen(
     let mut nx = match first_tok {
         Ok(Some(t)) => t,
         Ok(None) => {
+            if cmd.use_cache && !tail.is_empty() {
+                let _ = eng.save_gdp_snapshot_with_pred(session, None);
+            }
+            emit_mem_report(eng, n_slots, session, out);
+            let _ = eng.take_mem_dirty();
             if let Some(prev) = prev_spec_min_p {
                 eng.set_spec_min_p(prev);
             }
@@ -1046,11 +1058,25 @@ fn run_solo_gen(
         }
     }
 
+    let greedy_pred = can_cache_greedy.then_some(nx);
     // Constrained decoding (`json_schema`) and `logit_bias` decode one token per step without drafting
     // so the grammar/bias masks govern every target distribution cleanly.
     let use_mtp = eng.has_mtp() && mtp_depth > 0 && matcher.is_none() && logit_bias.is_none();
 
     if use_mtp {
+        // Emit the first (prefill-sampled) token IMMEDIATELY before snapshotting GDP state or
+        // indexing suffix/copy tables so TTFT pays zero host-snapshot or drafter-setup latency.
+        write_token_line(out, nx)?;
+        produced += 1;
+        hist.push(nx);
+
+        if cmd.use_cache && (!tail.is_empty() || greedy_pred.is_some()) {
+            let _ = eng.save_gdp_snapshot_with_pred(session, greedy_pred);
+        }
+        emit_mem_report(eng, n_slots, session, out);
+        let _ = eng.take_mem_dirty();
+        last_mem_emit = Instant::now();
+
         // Hybrid CopyProposer (up to 15 tok) + SuffixDrafter (min_match=3, max_match=64) +
         // online-calibrated NemochonkSpecPolicy + MTP-with-chaining.
         let mut suffix = SuffixDrafter::new(3, 64, 65536);
@@ -1062,11 +1088,6 @@ fn run_solo_gen(
             c
         });
         let mut policy = NemochonkSpecPolicy::nemochonk_default();
-
-        // Emit the first (prefill-sampled) token; it becomes the seed for round 0.
-        write_token_line(out, nx)?;
-        produced += 1;
-        hist.push(nx);
         suffix.append(nx);
         if let Some(ref mut cp) = copy {
             cp.push(nx);
@@ -1254,6 +1275,14 @@ fn run_solo_gen(
             write_token_line(out, nx)?;
             produced += 1;
             hist.push(nx);
+            if produced == 1 {
+                if cmd.use_cache && (!tail.is_empty() || greedy_pred.is_some()) {
+                    let _ = eng.save_gdp_snapshot_with_pred(session, greedy_pred);
+                }
+                emit_mem_report(eng, n_slots, session, out);
+                let _ = eng.take_mem_dirty();
+                last_mem_emit = Instant::now();
+            }
             if let Some(ref mut m) = matcher {
                 m.advance(nx as u32);
             }
@@ -1938,7 +1967,21 @@ fn serve_batched(
                         );
                         eng.set_pressure_eviction_protected(&protected);
 
-                        let step_res: Result<bool, String> = if tail_len == 0 {
+                        let greedy_pf = !pf.needs_logits || pf.samp.is_greedy();
+                        let can_cache_greedy = greedy_pf
+                            && !pf.samp.has_penalties(&pf.prompt_ids)
+                            && pf.logit_bias.is_none()
+                            && pf.matcher.is_none();
+                        let exact_cached_tok = if tail_len == 0 && can_cache_greedy {
+                            eng.take_exact_greedy_tok(pick_s)
+                        } else {
+                            let _ = eng.take_exact_greedy_tok(pick_s);
+                            None
+                        };
+
+                        let step_res: Result<bool, String> = if exact_cached_tok.is_some() {
+                            Ok(true)
+                        } else if tail_len == 0 {
                             eng.logits_from_pending_h(pick_s)
                                 .map(|()| true)
                                 .map_err(|e| e.to_string())
@@ -2101,8 +2144,10 @@ fn serve_batched(
                                 } else {
                                     pf.t_pp.elapsed().as_secs_f64() * 1000.0
                                 };
-                                let greedy = !pf.needs_logits || pf.samp.is_greedy();
-                                let first_res = if pf.logit_bias.is_none() && pf.matcher.is_none() {
+                                let greedy = greedy_pf;
+                                let first_res = if let Some(tok) = exact_cached_tok {
+                                    Ok(Some(tok))
+                                } else if pf.logit_bias.is_none() && pf.matcher.is_none() {
                                     eng.sample_row_gpu(0, &pf.samp, &pf.prompt_ids, &mut pf.rng)
                                         .map(Some)
                                 } else {
@@ -2154,7 +2199,7 @@ fn serve_batched(
                                     }
                                     Ok(None) => {
                                         if tail_len > 0 {
-                                            let _ = eng.save_gdp_snapshot(pick_s);
+                                            let _ = eng.save_gdp_snapshot_with_pred(pick_s, None);
                                         }
                                         emit!(
                                             out,
@@ -2164,11 +2209,7 @@ fn serve_batched(
                                         emit!(out, "BPADMIT {pick_s} 0");
                                     }
                                     Ok(Some(first_tok)) => {
-                                        // Only snapshot AFTER finite logits are confirmed so poisoned
-                                        // NaN states are never cached into future turns.
-                                        if tail_len > 0 {
-                                            let _ = eng.save_gdp_snapshot(pick_s);
-                                        }
+                                        let greedy_pred = can_cache_greedy.then_some(first_tok);
                                         if pf.max_new == 0 {
                                             emit!(
                                                 out,
@@ -2176,6 +2217,12 @@ fn serve_batched(
                                                 pf.reuse
                                             );
                                             emit!(out, "BPADMIT {pick_s} 0");
+                                            if tail_len > 0 || greedy_pred.is_some() {
+                                                let _ = eng.save_gdp_snapshot_with_pred(
+                                                    pick_s,
+                                                    greedy_pred,
+                                                );
+                                            }
                                         } else {
                                             let slot_cap = eng.session_cap_limit(pick_s);
                                             let hit_eos =
@@ -2220,6 +2267,12 @@ fn serve_batched(
                                                     pf.reuse
                                                 );
                                                 emit!(out, "BPADMIT {pick_s} 0");
+                                                if tail_len > 0 || greedy_pred.is_some() {
+                                                    let _ = eng.save_gdp_snapshot_with_pred(
+                                                        pick_s,
+                                                        greedy_pred,
+                                                    );
+                                                }
                                             } else {
                                                 emit!(
                                                     out,
@@ -2227,6 +2280,14 @@ fn serve_batched(
                                                     pf.reuse
                                                 );
                                                 emit!(out, "BPADMIT {pick_s} 1");
+                                                // Save GDP snapshot AFTER emitting BPT/BPADMIT so
+                                                // client TTFT pays zero host-snapshot copy latency.
+                                                if tail_len > 0 || greedy_pred.is_some() {
+                                                    let _ = eng.save_gdp_snapshot_with_pred(
+                                                        pick_s,
+                                                        greedy_pred,
+                                                    );
+                                                }
                                                 let mut suffix = SuffixDrafter::new(3, 64, 65536);
                                                 suffix.append_slice(&hist);
                                                 let copy = copy_enabled().then(|| {
@@ -3309,9 +3370,24 @@ fn serve_batched(
                     }
                 }
                 let tail = &gen_cmd.prompt_ids[reuse..];
+                let samp = samp_from_cmd(&gen_cmd);
+                let needs_logits = gen_cmd.needs_logits();
+                let greedy = !needs_logits || samp.is_greedy();
+                let can_cache_greedy = greedy
+                    && !samp.has_penalties(&gen_cmd.prompt_ids)
+                    && logit_bias.is_none()
+                    && matcher.is_none();
+                let exact_cached_tok = if tail.is_empty() && can_cache_greedy {
+                    eng.take_exact_greedy_tok(slot)
+                } else {
+                    let _ = eng.take_exact_greedy_tok(slot);
+                    None
+                };
 
                 let t_pp = Instant::now();
-                let prefill_ok = if tail.is_empty() {
+                let prefill_ok = if exact_cached_tok.is_some() {
+                    Ok(true)
+                } else if tail.is_empty() {
                     eng.logits_from_pending_h(slot).map(|()| true)
                 } else {
                     eng.prefill_with_engine(tail, |e, done, total| {
@@ -3326,16 +3402,19 @@ fn serve_batched(
                 };
                 eng.clear_vision_rows();
                 let prompt_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
-                emit_mem_report(eng, n_slots, solo_session, &mut out);
-                let _ = eng.take_mem_dirty();
-                pool_timer.mark_emitted(eng.total_pos());
 
                 match prefill_ok {
                     Err(e) => {
+                        emit_mem_report(eng, n_slots, solo_session, &mut out);
+                        let _ = eng.take_mem_dirty();
+                        pool_timer.mark_emitted(eng.total_pos());
                         emit!(out, "{}", bgen_error_message(&e, "prefill failed: "));
                         continue;
                     }
                     Ok(false) => {
+                        emit_mem_report(eng, n_slots, solo_session, &mut out);
+                        let _ = eng.take_mem_dirty();
+                        pool_timer.mark_emitted(eng.total_pos());
                         emit!(out, "DONE 0 {plen} {prompt_ms:.1} 0.0 cancel 0 0 {reuse}");
                         emit!(out, "BADM {slot} 0");
                         continue;
@@ -3343,16 +3422,11 @@ fn serve_batched(
                     Ok(true) => {}
                 }
 
-                if gen_cmd.use_cache && !tail.is_empty() {
-                    let _ = eng.save_gdp_snapshot(slot);
-                }
-
-                let samp = samp_from_cmd(&gen_cmd);
                 let mut rng = Mt19937_64::new(gen_cmd.seed);
                 let mut hist = gen_cmd.prompt_ids.clone();
-                let needs_logits = gen_cmd.needs_logits();
-                let greedy = !needs_logits || samp.is_greedy();
-                let first_res = if logit_bias.is_none() && matcher.is_none() {
+                let first_res = if let Some(tok) = exact_cached_tok {
+                    Ok(Some(tok))
+                } else if logit_bias.is_none() && matcher.is_none() {
                     eng.sample_row_gpu(0, &samp, &hist, &mut rng).map(Some)
                 } else {
                     eng.host_logits().map(|l| {
@@ -3371,6 +3445,12 @@ fn serve_batched(
                 let first_tok = match first_res {
                     Ok(Some(t)) => t,
                     Ok(None) => {
+                        if gen_cmd.use_cache && !tail.is_empty() {
+                            let _ = eng.save_gdp_snapshot_with_pred(slot, None);
+                        }
+                        emit_mem_report(eng, n_slots, solo_session, &mut out);
+                        let _ = eng.take_mem_dirty();
+                        pool_timer.mark_emitted(eng.total_pos());
                         emit!(out, "DONE 0 {plen} {prompt_ms:.1} 0.0 stop 0 0 {reuse}");
                         emit!(out, "BADM {slot} 0");
                         continue;
@@ -3381,10 +3461,17 @@ fn serve_batched(
                     }
                 };
 
+                let greedy_pred = can_cache_greedy.then_some(first_tok);
                 let max_new = gen_cmd.max_new.max(0) as usize;
                 if max_new == 0 {
                     emit!(out, "DONE 0 {plen} {prompt_ms:.1} 0.0 length 0 0 {reuse}");
                     emit!(out, "BADM {slot} 0");
+                    if gen_cmd.use_cache && (!tail.is_empty() || greedy_pred.is_some()) {
+                        let _ = eng.save_gdp_snapshot_with_pred(slot, greedy_pred);
+                    }
+                    emit_mem_report(eng, n_slots, solo_session, &mut out);
+                    let _ = eng.take_mem_dirty();
+                    pool_timer.mark_emitted(eng.total_pos());
                     continue;
                 }
 
@@ -3409,11 +3496,23 @@ fn serve_batched(
                     let fin = if hit_eos { "stop" } else { "length" };
                     emit!(out, "DONE 1 {plen} {prompt_ms:.1} 0.0 {fin} 0 0 {reuse}");
                     emit!(out, "BADM {slot} 0");
+                    if gen_cmd.use_cache && (!tail.is_empty() || greedy_pred.is_some()) {
+                        let _ = eng.save_gdp_snapshot_with_pred(slot, greedy_pred);
+                    }
+                    emit_mem_report(eng, n_slots, solo_session, &mut out);
+                    let _ = eng.take_mem_dirty();
+                    pool_timer.mark_emitted(eng.total_pos());
                     continue;
                 }
 
                 emit!(out, "DONE 1 {plen} {prompt_ms:.1} 0.0 length 0 0 {reuse}");
                 emit!(out, "BADM {slot} 1");
+                if gen_cmd.use_cache && (!tail.is_empty() || greedy_pred.is_some()) {
+                    let _ = eng.save_gdp_snapshot_with_pred(slot, greedy_pred);
+                }
+                emit_mem_report(eng, n_slots, solo_session, &mut out);
+                let _ = eng.take_mem_dirty();
+                pool_timer.mark_emitted(eng.total_pos());
                 let mut suffix = SuffixDrafter::new(3, 64, 65536);
                 suffix.append_slice(&hist);
                 let copy = copy_enabled().then(|| {

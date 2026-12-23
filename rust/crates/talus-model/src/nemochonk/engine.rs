@@ -533,12 +533,15 @@ fn splits_img_span(prompt: &[i32], n: usize) -> bool {
 }
 
 /// Host-RAM snapshot of all 32 GDP layers' recurrent states (plus MTP `pending_h` when MTP is loaded).
+#[derive(Clone)]
 struct GdpSnapshot {
     tokens: Vec<i32>,
     img_keys: Vec<String>,
     payload: Vec<u8>,
     pending_h: Option<Vec<u8>>,
     mtp_kv_start: usize,
+    /// Cached greedy first output token (`argmax(logits[0])`, no penalties/bias/grammar) for zero-GEMV exact resends.
+    exact_greedy_tok: Option<i32>,
 }
 
 /// Complete parked conversation payload (GDP states + MQA K/V/idx + optional MTP K/V/idx + pending_h)
@@ -581,6 +584,8 @@ struct SessionState {
     live_img_keys: Vec<String>,
     /// Saved GDP snapshots whose prefixes match MQA KV rows `0..snap.tokens.len()`.
     snapshots: Vec<GdpSnapshot>,
+    /// Populated by `prepare_prefix_with_imgs` on an exact full-prompt hit with a cached greedy token.
+    exact_greedy_tok: Option<i32>,
 }
 
 impl SessionState {
@@ -1097,6 +1102,7 @@ impl NemochonkEngine {
                     live_tokens: Vec::new(),
                     live_img_keys: Vec::new(),
                     snapshots: Vec::new(),
+                    exact_greedy_tok: None,
                 });
             } else {
                 let (gdp, mqa, mtp_kv, mtp_pending_h) = Self::alloc_session_buffers(
@@ -1128,6 +1134,7 @@ impl NemochonkEngine {
                     live_tokens: Vec::new(),
                     live_img_keys: Vec::new(),
                     snapshots: Vec::new(),
+                    exact_greedy_tok: None,
                 });
             }
         }
@@ -2454,10 +2461,29 @@ impl NemochonkEngine {
         sess.live_tokens.clear();
         sess.live_img_keys.clear();
         sess.snapshots.clear();
+        sess.exact_greedy_tok = None;
         Ok(())
     }
 
+    pub fn peek_exact_greedy_tok(&self, session: usize) -> Option<i32> {
+        self.sessions.get(session).and_then(|s| s.exact_greedy_tok)
+    }
+
+    pub fn take_exact_greedy_tok(&mut self, session: usize) -> Option<i32> {
+        self.sessions
+            .get_mut(session)
+            .and_then(|s| s.exact_greedy_tok.take())
+    }
+
     pub fn save_gdp_snapshot(&mut self, session: usize) -> Result<()> {
+        self.save_gdp_snapshot_with_pred(session, None)
+    }
+
+    pub fn save_gdp_snapshot_with_pred(
+        &mut self,
+        session: usize,
+        exact_greedy_tok: Option<i32>,
+    ) -> Result<()> {
         if self.sessions[session].lazy || self.sessions[session].pos == 0 {
             return Ok(());
         }
@@ -2465,12 +2491,18 @@ impl NemochonkEngine {
         if self.sessions[session].live_tokens.len() != pos {
             return Ok(());
         }
-        if self.sessions[session]
-            .snapshots
-            .iter()
-            .any(|s| s.tokens.len() == pos && s.tokens == self.sessions[session].live_tokens)
         {
-            return Ok(());
+            let sess = &mut self.sessions[session];
+            if let Some(existing) = sess
+                .snapshots
+                .iter_mut()
+                .find(|s| s.tokens.len() == pos && s.tokens == sess.live_tokens)
+            {
+                if existing.exact_greedy_tok.is_none() && exact_greedy_tok.is_some() {
+                    existing.exact_greedy_tok = exact_greedy_tok;
+                }
+                return Ok(());
+            }
         }
         let total_bytes: usize = self.sessions[session]
             .gdp
@@ -2551,6 +2583,7 @@ impl NemochonkEngine {
             payload,
             pending_h,
             mtp_kv_start: sess.mtp_kv_start,
+            exact_greedy_tok,
         };
         if let Some(slot) = sess.snapshots.iter_mut().find(|s| s.tokens.len() == pos) {
             *slot = snap;
@@ -2614,6 +2647,7 @@ impl NemochonkEngine {
         use_cache: bool,
     ) -> Result<usize> {
         self.ensure_session(session)?;
+        self.sessions[session].exact_greedy_tok = None;
         if !use_cache || prompt.len() <= 1 {
             self.reset_session(session)?;
             self.sessions[session].live_img_keys = img_keys.to_vec();
@@ -2640,7 +2674,16 @@ impl NemochonkEngine {
                 && imgs_match(n, &sess.live_img_keys)
             {
                 let pos = sess.pos;
+                let exact_pred = if n == prompt.len() {
+                    sess.snapshots
+                        .iter()
+                        .find(|s| s.tokens.len() == n && s.tokens == sess.live_tokens)
+                        .and_then(|s| s.exact_greedy_tok)
+                } else {
+                    None
+                };
                 self.sessions[session].live_img_keys = img_keys.to_vec();
+                self.sessions[session].exact_greedy_tok = exact_pred;
                 return Ok(pos);
             }
         }
@@ -2878,6 +2921,16 @@ impl NemochonkEngine {
             )?;
             let src_mtp_start = self.sessions[src_session].mtp_kv_start;
             let snap_mtp_start = self.sessions[src_session].snapshots[idx].mtp_kv_start;
+            let snap_pred = if reuse == prompt.len() {
+                self.sessions[src_session].snapshots[idx].exact_greedy_tok
+            } else {
+                None
+            };
+            let cloned_snap = if src_session != session {
+                Some(self.sessions[src_session].snapshots[idx].clone())
+            } else {
+                None
+            };
             let mtp_kv_valid = src_mtp_start == snap_mtp_start && snap_mtp_start <= reuse;
             let next_mtp_start = if mtp_kv_valid { snap_mtp_start } else { reuse };
             let sess = &mut self.sessions[session];
@@ -2886,10 +2939,14 @@ impl NemochonkEngine {
             sess.live_tokens.clear();
             sess.live_tokens.extend_from_slice(&prompt[..reuse]);
             sess.live_img_keys = img_keys.to_vec();
+            sess.exact_greedy_tok = snap_pred;
             if src_session == session {
                 sess.snapshots.retain(|s| s.tokens.len() <= reuse);
             } else {
                 sess.snapshots.clear();
+                if let Some(cs) = cloned_snap {
+                    sess.snapshots.push(cs);
+                }
             }
             return Ok(reuse);
         }
