@@ -919,6 +919,55 @@ pub struct NemochonkEngine {
     // Opt-in per-layer check_finite debugging (`TALUS_NEMOCHONK_CHECK_FINITE_LAYERS=1`);
     // by default we scan `streams` + `logits` once at end-of-chunk (saving ~57 ms/2048-tok chunk).
     check_finite_layers: bool,
+    // Intra-chunk layer-yield HIP events & lazy 1.5 MiB streams prefix save buffer (`MAX_VERIFY_ROWS`).
+    yield_ev_start: hip_sys::hipEvent_t,
+    yield_ev_end: hip_sys::hipEvent_t,
+    yield_ev_dec: hip_sys::hipEvent_t,
+    yield_streams_save: Option<DevBuf>,
+}
+
+/// Result of [`NemochonkEngine::prefill_one_chunk_ex_yield`].
+#[derive(Debug, Clone, Copy)]
+pub struct NemoPrefillOutcome {
+    /// Number of intra-chunk layer yields executed during this chunk.
+    pub yields: usize,
+    /// Estimated GPU ms for the un-yielded tail layers after the final yield (`None` when no
+    /// intra-chunk yields occurred, so the caller accounts the full chunk wall time).
+    pub unyielded_tail_ms: Option<f64>,
+}
+
+/// GPU-event timing handle handed to `NemochonkEngine`'s intra-chunk layer-yield callback.
+pub struct NemoYieldGpuTimer {
+    ev_start: hip_sys::hipEvent_t,
+    ev_end: hip_sys::hipEvent_t,
+    ev_dec: hip_sys::hipEvent_t,
+    stream: hipStream_t,
+}
+
+impl NemoYieldGpuTimer {
+    /// Measures `(prefill_slice_ms, first_decode_step_ms)` via HIP events after decode step 0
+    /// has executed and synchronized on the shared stream.
+    pub fn finish_first_decode_step(&self) -> (f64, f64) {
+        let mut pf_ms = 0.0f32;
+        let mut dec_ms = 0.0f32;
+        unsafe {
+            let _ = hip_sys::hipEventRecord(self.ev_dec, self.stream);
+            let _ = hip_sys::hipEventSynchronize(self.ev_dec);
+            let rc1 = hip_sys::hipEventElapsedTime(&mut pf_ms, self.ev_start, self.ev_end);
+            let rc2 = hip_sys::hipEventElapsedTime(&mut dec_ms, self.ev_end, self.ev_dec);
+            let pf = if rc1 == hip_sys::hipSuccess && pf_ms.is_finite() && pf_ms > 0.0 {
+                f64::from(pf_ms)
+            } else {
+                0.0
+            };
+            let dec = if rc2 == hip_sys::hipSuccess && dec_ms.is_finite() && dec_ms > 0.0 {
+                f64::from(dec_ms)
+            } else {
+                0.0
+            };
+            (pf, dec)
+        }
+    }
 }
 
 const PF_B_HC_NORM: usize = 0;
@@ -1097,6 +1146,18 @@ impl Drop for NemochonkEngine {
                 unsafe {
                     let _ = hip_sys::hipGraphExecDestroy(exec);
                 }
+            }
+        }
+        for ev in [
+            &mut self.yield_ev_start,
+            &mut self.yield_ev_end,
+            &mut self.yield_ev_dec,
+        ] {
+            if !ev.is_null() {
+                unsafe {
+                    let _ = hip_sys::hipEventDestroy(*ev);
+                }
+                *ev = ptr::null_mut();
             }
         }
         if !self.ev_sh_start.is_null() {
@@ -1779,6 +1840,10 @@ impl NemochonkEngine {
                 .then(|| std::cell::RefCell::new(PfEvProf::new())),
             check_finite_layers: std::env::var("TALUS_NEMOCHONK_CHECK_FINITE_LAYERS").as_deref()
                 == Ok("1"),
+            yield_ev_start: ptr::null_mut(),
+            yield_ev_end: ptr::null_mut(),
+            yield_ev_dec: ptr::null_mut(),
+            yield_streams_save: None,
         })
     }
 
@@ -6515,9 +6580,75 @@ impl NemochonkEngine {
         compute_logits: bool,
         skip_mtp: bool,
     ) -> Result<()> {
+        let mut disabled = talus_sched::LayerYieldPlanner::new(0.0);
+        let _ = self.forward_chunk_ex_yield(
+            tokens,
+            compute_logits,
+            skip_mtp,
+            &mut disabled,
+            false,
+            0.0,
+            &mut |_, _| Ok((0.0, false)),
+        )?;
+        Ok(())
+    }
+
+    fn ensure_yield_resources(&mut self, hc: usize, n_embd: usize) -> Result<()> {
+        if self.yield_ev_start.is_null() {
+            let mut s: hip_sys::hipEvent_t = ptr::null_mut();
+            let mut e: hip_sys::hipEvent_t = ptr::null_mut();
+            let mut d: hip_sys::hipEvent_t = ptr::null_mut();
+            unsafe {
+                ckh(
+                    hip_sys::hipEventCreate(&mut s),
+                    "hipEventCreate yield_start",
+                )?;
+                if let Err(err) = ckh(hip_sys::hipEventCreate(&mut e), "hipEventCreate yield_end") {
+                    let _ = hip_sys::hipEventDestroy(s);
+                    return Err(err);
+                }
+                if let Err(err) = ckh(hip_sys::hipEventCreate(&mut d), "hipEventCreate yield_dec") {
+                    let _ = hip_sys::hipEventDestroy(s);
+                    let _ = hip_sys::hipEventDestroy(e);
+                    return Err(err);
+                }
+            }
+            self.yield_ev_start = s;
+            self.yield_ev_end = e;
+            self.yield_ev_dec = d;
+        }
+        let need_bytes = MAX_VERIFY_ROWS * hc * n_embd * 4;
+        if self
+            .yield_streams_save
+            .as_ref()
+            .is_none_or(|b| b.bytes() < need_bytes)
+        {
+            self.yield_streams_save = Some(DevBuf::alloc(need_bytes)?);
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::forward_chunk_ex`], with time-adaptive intra-chunk layer yielding driven by
+    /// [`talus_sched::LayerYieldPlanner`]. Saves only the `<= 1.5 MiB` `MAX_VERIFY_ROWS` prefix of
+    /// `self.streams` during a yield so active decoding slots can run on the same engine with
+    /// zero impact on the remaining prefill rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_chunk_ex_yield(
+        &mut self,
+        tokens: &[i32],
+        compute_logits: bool,
+        skip_mtp: bool,
+        yield_planner: &mut talus_sched::LayerYieldPlanner,
+        has_active_decoders: bool,
+        decode_share: f64,
+        on_yield: &mut dyn FnMut(&mut NemochonkEngine, &NemoYieldGpuTimer) -> Result<(f64, bool)>,
+    ) -> Result<NemoPrefillOutcome> {
         let t = tokens.len();
         if t == 0 {
-            return Ok(());
+            return Ok(NemoPrefillOutcome {
+                yields: 0,
+                unyielded_tail_ms: None,
+            });
         }
         if t > self.max_chunk {
             return Err(CoreError::InvalidArgument {
@@ -6532,7 +6663,7 @@ impl NemochonkEngine {
             "hipMemsetAsync nan_flag",
         )?;
 
-        let hp = &self.weights.hp;
+        let hp = self.weights.hp.clone();
         if self.use_graphs
             && t == 1
             && compute_logits
@@ -6545,7 +6676,10 @@ impl NemochonkEngine {
             let sess = &mut self.sessions[sess_idx];
             sess.pos += 1;
             sess.live_tokens.push(tokens[0]);
-            return Ok(());
+            return Ok(NemoPrefillOutcome {
+                yields: 0,
+                unyielded_tail_ms: None,
+            });
         }
         let s = self.stream as *mut c_void;
         let n_embd = hp.n_embd;
@@ -6618,255 +6752,91 @@ impl NemochonkEngine {
             self.hc_commit_and_read_layer(None, Some(0), t)?;
         }
 
+        let mut yield_sess =
+            yield_planner.begin_chunk(t, hp.n_layer, has_active_decoders, decode_share);
+        if yield_sess.is_enabled() {
+            self.ensure_yield_resources(hc, n_embd)?;
+            unsafe {
+                let _ = hip_sys::hipEventRecord(self.yield_ev_start, self.stream);
+            }
+        }
+
         for il in 0..hp.n_layer {
-            let l = &self.weights.layers[il];
-            let npu_wg = self.npu.as_ref().and_then(|n| {
-                if !n.offload_wg {
-                    return None;
-                }
-                let bids = n.layer_wg_b[il]?;
-                let plan = n.pad_m_plan(&self.tkn, t, 3072)?;
-                Some((n, plan, bids))
-            });
-            let npu_wv = self.npu.as_ref().and_then(|n| {
-                if !n.offload_wv {
-                    return None;
-                }
-                let bids = n.layer_wv_b[il]?;
-                let plan = n.pad_m_plan(&self.tkn, t, 3072)?;
-                Some((n, plan, bids))
-            });
-            let npu_mqa_q = self.npu.as_ref().and_then(|n| {
-                if !n.offload_mqa_q {
-                    return None;
-                }
-                let bids = n.layer_mqa_q_b[il]?;
-                let plan = n.pad_m_plan(&self.tkn, t, 3072)?;
-                Some((n, plan, bids))
-            });
+            let do_yield = yield_sess.should_yield_after(il, hp.n_layer);
+            {
+                let l = &self.weights.layers[il];
+                let npu_wg = self.npu.as_ref().and_then(|n| {
+                    if !n.offload_wg {
+                        return None;
+                    }
+                    let bids = n.layer_wg_b[il]?;
+                    let plan = n.pad_m_plan(&self.tkn, t, 3072)?;
+                    Some((n, plan, bids))
+                });
+                let npu_wv = self.npu.as_ref().and_then(|n| {
+                    if !n.offload_wv {
+                        return None;
+                    }
+                    let bids = n.layer_wv_b[il]?;
+                    let plan = n.pad_m_plan(&self.tkn, t, 3072)?;
+                    Some((n, plan, bids))
+                });
+                let npu_mqa_q = self.npu.as_ref().and_then(|n| {
+                    if !n.offload_mqa_q {
+                        return None;
+                    }
+                    let bids = n.layer_mqa_q_b[il]?;
+                    let plan = n.pad_m_plan(&self.tkn, t, 3072)?;
+                    Some((n, plan, bids))
+                });
 
-            // Prefill fast path (t >= 64): dequantize cur_q8 -> cur_bf16 once per layer so sibling
-            // projections (wq/wk/wv/wg or mqa wq/wk/wv/idx_k) share one BF16 activation buffer!
-            // Skipped when prefill_i8 is enabled or this layer's mixer runs on prefill_i4.
-            let layer_mixer_i4 = match l.mixer {
-                MixerWeights::Gdp { .. } => self.opts.prefill_i4_scope.use_gdp(il),
-                MixerWeights::Mqa { .. } => self.opts.prefill_i4_scope.use_mqa(),
-            };
-            let cur_bf16 = if t >= 64 && !self.opts.prefill_i8 && !layer_mixer_i4 {
-                ck(
-                    unsafe {
-                        (self.tkn.dequant_q8_1_to_bf16)(
-                            self.cur_q8.as_ptr(),
-                            self.cur_bf16.as_mut_ptr(),
-                            t as c_int,
-                            n_embd as c_int,
-                            s,
-                        )
-                    },
-                    "tkn_dequant_q8_1_to_bf16 attn",
-                )?;
-                self.prof_mark(PF_B_HC_NORM);
-                Some(self.cur_bf16.as_ptr())
-            } else {
-                None
-            };
-
-            let st_idx = self.layer_to_state_idx[il];
-            match l.mixer {
-                MixerWeights::Gdp {
-                    wq,
-                    wk,
-                    wv,
-                    wo,
-                    wg,
-                    conv1d,
-                    alpha,
-                    beta,
-                    ssm_a,
-                    dt_b,
-                    ssm_norm,
-                } => {
-                    // Phase 1: overlap GDP wv (5 slices) on NPU behind GPU wq + wk + alpha + beta
-                    // Supports both 1-pass (T <= 2048) and 2-pass (2048 < T <= 4096) overlap!
-                    let mut npu_wv_active = false;
-                    if let Some((npu, (t0_n, pad0, _t1_n, _pad1), bids)) = npu_wv {
-                        let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
-                        let rc = unsafe {
-                            (self.tkn.npu_submit_f32)(
-                                npu.ctx,
-                                self.cur.as_f32(),
-                                t0_n as c_int,
-                                pad0 as c_int,
-                                3072,
-                                1024,
-                                npu.a_3072,
-                                bids.as_ptr(),
-                                npu.c_wv.as_ptr(),
-                                5,
+                // Prefill fast path (t >= 64): dequantize cur_q8 -> cur_bf16 once per layer so sibling
+                // projections (wq/wk/wv/wg or mqa wq/wk/wv/idx_k) share one BF16 activation buffer!
+                // Skipped when prefill_i8 is enabled or this layer's mixer runs on prefill_i4.
+                let layer_mixer_i4 = match l.mixer {
+                    MixerWeights::Gdp { .. } => self.opts.prefill_i4_scope.use_gdp(il),
+                    MixerWeights::Mqa { .. } => self.opts.prefill_i4_scope.use_mqa(),
+                };
+                let cur_bf16 = if t >= 64 && !self.opts.prefill_i8 && !layer_mixer_i4 {
+                    ck(
+                        unsafe {
+                            (self.tkn.dequant_q8_1_to_bf16)(
+                                self.cur_q8.as_ptr(),
+                                self.cur_bf16.as_mut_ptr(),
+                                t as c_int,
+                                n_embd as c_int,
                                 s,
                             )
-                        };
-                        if let Some(t0) = t0 {
-                            self.prof_host_npu(0, t0.elapsed().as_secs_f64() * 1000.0);
-                            self.prof_mark(PF_B_NPU_SUB);
-                        }
-                        if rc == 0 {
-                            npu_wv_active = true;
-                        }
-                    }
-                    self.linear_prefill_role(
-                        wq,
-                        cur_bf16,
-                        self.cur_q8.as_ptr(),
-                        None,
-                        self.q_raw.as_mut_f32(),
-                        n_embd,
-                        c_q,
-                        t,
-                        layer_mixer_i4,
+                        },
+                        "tkn_dequant_q8_1_to_bf16 attn",
                     )?;
-                    self.linear_prefill_role(
-                        wk,
-                        cur_bf16,
-                        self.cur_q8.as_ptr(),
-                        None,
-                        self.k_raw.as_mut_f32(),
-                        n_embd,
-                        c_k,
-                        t,
-                        layer_mixer_i4,
-                    )?;
-                    if !npu_wv_active {
-                        self.linear_prefill_role(
-                            wv,
-                            cur_bf16,
-                            self.cur_q8.as_ptr(),
-                            None,
-                            self.v_raw.as_mut_f32(),
-                            n_embd,
-                            c_v,
-                            t,
-                            layer_mixer_i4,
-                        )?;
-                    } else if let Some((_npu, (t0_n, _pad0, t1_n, _pad1), _bids)) = npu_wv {
-                        if t1_n > 0 {
-                            // Hybrid T > 2048: GPU computes wv tail [t0_n..t] while NPU finishes [0..t0_n] (0ms stall!)
-                            let q8_rb = (n_embd / 32) * 36;
-                            let tail_q8 = unsafe {
-                                (self.cur_q8.as_ptr() as *const u8).add(t0_n * q8_rb)
-                                    as *const c_void
-                            };
-                            let tail_bf = cur_bf16.map(|p| unsafe { p.add(t0_n * n_embd) });
-                            self.linear_prefill_role(
-                                wv,
-                                tail_bf,
-                                tail_q8,
-                                None,
-                                unsafe { self.v_raw.as_mut_f32().add(t0_n * c_v) },
-                                n_embd,
-                                c_v,
-                                t1_n,
-                                layer_mixer_i4,
-                            )?;
-                        }
-                    }
-                    self.linear_q8(
-                        alpha,
-                        self.cur_q8.as_ptr(),
-                        None,
-                        self.alpha_raw.as_mut_f32(),
-                        n_embd,
-                        h,
-                        t,
-                    )?;
-                    self.linear_q8(
-                        beta,
-                        self.cur_q8.as_ptr(),
-                        None,
-                        self.beta_raw.as_mut_f32(),
-                        n_embd,
-                        r * h,
-                        t,
-                    )?;
-                    self.prof_mark(PF_B_DENSE_GDP);
-                    let mut ok_wv = false;
-                    let mut wv_reusable_a = false;
-                    if npu_wv_active {
-                        if let Some((npu, (t0_n, pad0, _t1_n, _pad1), _bids)) = npu_wv {
-                            let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
-                            let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
-                            if let Some(t0) = t0 {
-                                self.prof_host_npu(1, t0.elapsed().as_secs_f64() * 1000.0);
-                            }
-                            let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
-                            let rc_d = if rc_w == 0 {
-                                unsafe {
-                                    (self.tkn.npu_decode_slices_f32)(
-                                        npu.ctx,
-                                        npu.c_wv.as_ptr(),
-                                        5,
-                                        pad0 as c_int,
-                                        t0_n as c_int,
-                                        1024,
-                                        c_v as c_int,
-                                        self.v_raw.as_mut_f32(),
-                                        0,
-                                        s,
-                                    )
-                                }
-                            } else {
-                                -1
-                            };
-                            if let Some(t1) = t1 {
-                                self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
-                                self.prof_mark(PF_B_NPU_WAIT);
-                            }
-                            ok_wv = rc_d == 0;
-                            // a_3072 holds [0..t0_n] for both T<=2048 and T>2048 -> wg half 0 reuses it!
-                            wv_reusable_a = ok_wv;
-                            if ok_wv {
-                                self.check_finite(
-                                    self.v_raw.as_f32(),
-                                    t * c_v,
-                                    1000 + (il as i32) * 10 + 1,
-                                )?;
-                            }
-                        }
-                        if !ok_wv {
-                            self.linear_q8(
-                                wv,
-                                self.cur_q8.as_ptr(),
-                                None,
-                                self.v_raw.as_mut_f32(),
-                                n_embd,
-                                c_v,
-                                t,
-                            )?;
-                            self.prof_mark(PF_B_DENSE_GDP);
-                        }
-                    }
+                    self.prof_mark(PF_B_HC_NORM);
+                    Some(self.cur_bf16.as_ptr())
+                } else {
+                    None
+                };
 
-                    // Phase 2: overlap GDP wg (2 slices) on NPU behind low-power conv_silu + gdp_step!
-                    // Reuses already-encoded a_3072 when 1-pass wv ran on NPU (zero activation re-encode!).
-                    let mut npu_wg_active = false;
-                    if let Some((npu, (t0_n, pad0, _t1_n, _pad1), bids)) = npu_wg {
-                        let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
-                        let rc = if wv_reusable_a {
-                            unsafe {
-                                (self.tkn.npu_submit_reuse_a)(
-                                    npu.ctx,
-                                    pad0 as c_int,
-                                    3072,
-                                    1024,
-                                    npu.a_3072,
-                                    bids.as_ptr(),
-                                    npu.c_wg.as_ptr(),
-                                    2,
-                                    s,
-                                )
-                            }
-                        } else {
-                            unsafe {
+                let st_idx = self.layer_to_state_idx[il];
+                match l.mixer {
+                    MixerWeights::Gdp {
+                        wq,
+                        wk,
+                        wv,
+                        wo,
+                        wg,
+                        conv1d,
+                        alpha,
+                        beta,
+                        ssm_a,
+                        dt_b,
+                        ssm_norm,
+                    } => {
+                        // Phase 1: overlap GDP wv (5 slices) on NPU behind GPU wq + wk + alpha + beta
+                        // Supports both 1-pass (T <= 2048) and 2-pass (2048 < T <= 4096) overlap!
+                        let mut npu_wv_active = false;
+                        if let Some((npu, (t0_n, pad0, _t1_n, _pad1), bids)) = npu_wv {
+                            let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
+                            let rc = unsafe {
                                 (self.tkn.npu_submit_f32)(
                                     npu.ctx,
                                     self.cur.as_f32(),
@@ -6876,61 +6846,98 @@ impl NemochonkEngine {
                                     1024,
                                     npu.a_3072,
                                     bids.as_ptr(),
-                                    npu.c_wg.as_ptr(),
-                                    2,
+                                    npu.c_wv.as_ptr(),
+                                    5,
                                     s,
                                 )
+                            };
+                            if let Some(t0) = t0 {
+                                self.prof_host_npu(0, t0.elapsed().as_secs_f64() * 1000.0);
+                                self.prof_mark(PF_B_NPU_SUB);
                             }
-                        };
-                        if let Some(t0) = t0 {
-                            self.prof_host_npu(0, t0.elapsed().as_secs_f64() * 1000.0);
-                            self.prof_mark(PF_B_NPU_SUB);
+                            if rc == 0 {
+                                npu_wv_active = true;
+                            }
                         }
-                        if rc == 0 {
-                            npu_wg_active = true;
-                        }
-                    }
-                    if !npu_wg_active {
                         self.linear_prefill_role(
-                            wg,
+                            wq,
                             cur_bf16,
                             self.cur_q8.as_ptr(),
                             None,
-                            self.gate_raw.as_mut_f32(),
+                            self.q_raw.as_mut_f32(),
                             n_embd,
-                            hp.ssm_d_inner,
+                            c_q,
                             t,
                             layer_mixer_i4,
                         )?;
-                        self.prof_mark(PF_B_DENSE_GDP);
-                    }
-
-                    let gs = &self.sessions[sess_idx].gdp[st_idx];
-                    ck(
-                        unsafe {
-                            (self.tkn.gdp_conv_silu)(
-                                self.q_raw.as_f32(),
-                                self.k_raw.as_f32(),
-                                self.v_raw.as_f32(),
-                                gs.conv_state.as_mut_f32(),
-                                conv1d.as_f32(),
-                                self.q_mix.as_mut_f32(),
-                                self.k_mix.as_mut_f32(),
-                                self.v_mix.as_mut_f32(),
-                                t as c_int,
-                                c_q as c_int,
-                                c_k as c_int,
-                                c_v as c_int,
-                                s,
-                            )
-                        },
-                        "tkn_gdp_conv_silu",
-                    )?;
-                    self.prof_mark(PF_B_GDP_CONV);
-                    if npu_wg_active {
-                        if let Some((npu, (t0_n, pad0, t1_n, pad1), bids)) = npu_wg {
+                        self.linear_prefill_role(
+                            wk,
+                            cur_bf16,
+                            self.cur_q8.as_ptr(),
+                            None,
+                            self.k_raw.as_mut_f32(),
+                            n_embd,
+                            c_k,
+                            t,
+                            layer_mixer_i4,
+                        )?;
+                        if !npu_wv_active {
+                            self.linear_prefill_role(
+                                wv,
+                                cur_bf16,
+                                self.cur_q8.as_ptr(),
+                                None,
+                                self.v_raw.as_mut_f32(),
+                                n_embd,
+                                c_v,
+                                t,
+                                layer_mixer_i4,
+                            )?;
+                        } else if let Some((_npu, (t0_n, _pad0, t1_n, _pad1), _bids)) = npu_wv {
                             if t1_n > 0 {
-                                // Decode half 0 wg -> gate_raw[0..t0_n] and submit half 1 behind gdp_step (~13ms)!
+                                // Hybrid T > 2048: GPU computes wv tail [t0_n..t] while NPU finishes [0..t0_n] (0ms stall!)
+                                let q8_rb = (n_embd / 32) * 36;
+                                let tail_q8 = unsafe {
+                                    (self.cur_q8.as_ptr() as *const u8).add(t0_n * q8_rb)
+                                        as *const c_void
+                                };
+                                let tail_bf = cur_bf16.map(|p| unsafe { p.add(t0_n * n_embd) });
+                                self.linear_prefill_role(
+                                    wv,
+                                    tail_bf,
+                                    tail_q8,
+                                    None,
+                                    unsafe { self.v_raw.as_mut_f32().add(t0_n * c_v) },
+                                    n_embd,
+                                    c_v,
+                                    t1_n,
+                                    layer_mixer_i4,
+                                )?;
+                            }
+                        }
+                        self.linear_q8(
+                            alpha,
+                            self.cur_q8.as_ptr(),
+                            None,
+                            self.alpha_raw.as_mut_f32(),
+                            n_embd,
+                            h,
+                            t,
+                        )?;
+                        self.linear_q8(
+                            beta,
+                            self.cur_q8.as_ptr(),
+                            None,
+                            self.beta_raw.as_mut_f32(),
+                            n_embd,
+                            r * h,
+                            t,
+                        )?;
+                        self.prof_mark(PF_B_DENSE_GDP);
+                        let mut ok_wv = false;
+                        let mut wv_reusable_a = false;
+                        if npu_wv_active {
+                            if let Some((npu, (t0_n, pad0, _t1_n, _pad1), _bids)) = npu_wv {
                                 let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                                 let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
                                 if let Some(t0) = t0 {
@@ -6941,13 +6948,13 @@ impl NemochonkEngine {
                                     unsafe {
                                         (self.tkn.npu_decode_slices_f32)(
                                             npu.ctx,
-                                            npu.c_wg.as_ptr(),
-                                            2,
+                                            npu.c_wv.as_ptr(),
+                                            5,
                                             pad0 as c_int,
                                             t0_n as c_int,
                                             1024,
-                                            hp.ssm_d_inner as c_int,
-                                            self.gate_raw.as_mut_f32(),
+                                            c_v as c_int,
+                                            self.v_raw.as_mut_f32(),
                                             0,
                                             s,
                                         )
@@ -6955,284 +6962,120 @@ impl NemochonkEngine {
                                 } else {
                                     -1
                                 };
-                                let rc_s1 = if rc_d == 0 {
-                                    unsafe {
-                                        (self.tkn.npu_submit_f32)(
-                                            npu.ctx,
-                                            self.cur.as_f32().add(t0_n * n_embd),
-                                            t1_n as c_int,
-                                            pad1 as c_int,
-                                            3072,
-                                            1024,
-                                            npu.a_3072,
-                                            bids.as_ptr(),
-                                            npu.c_wg.as_ptr(),
-                                            2,
-                                            s,
-                                        )
-                                    }
-                                } else {
-                                    rc_d
-                                };
                                 if let Some(t1) = t1 {
                                     self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
                                     self.prof_mark(PF_B_NPU_WAIT);
                                 }
-                                if rc_s1 != 0 {
-                                    npu_wg_active = false;
+                                ok_wv = rc_d == 0;
+                                // a_3072 holds [0..t0_n] for both T<=2048 and T>2048 -> wg half 0 reuses it!
+                                wv_reusable_a = ok_wv;
+                                if ok_wv {
+                                    self.check_finite(
+                                        self.v_raw.as_f32(),
+                                        t * c_v,
+                                        1000 + (il as i32) * 10 + 1,
+                                    )?;
                                 }
                             }
-                        }
-                    }
-                    ck(
-                        unsafe {
-                            (self.tkn.gdp_step)(
-                                self.q_mix.as_f32(),
-                                self.k_mix.as_f32(),
-                                self.v_mix.as_f32(),
-                                self.alpha_raw.as_f32(),
-                                self.beta_raw.as_f32(),
-                                ssm_a.as_f32(),
-                                dt_b.as_f32(),
-                                gs.ssm_state.as_mut_f32(),
-                                self.gdp_out.as_mut_f32(),
-                                t as c_int,
-                                h as c_int,
-                                d_k as c_int,
-                                d_v as c_int,
-                                r as c_int,
-                                1e-6f32,
-                                hp.ssm_decay_min,
-                                s,
-                            )
-                        },
-                        "tkn_gdp_step",
-                    )?;
-                    self.prof_mark(PF_B_GDP_STEP);
-                    if npu_wg_active {
-                        let mut ok_wg = false;
-                        if let Some((npu, (t0_n, pad0, t1_n, pad1), _bids)) = npu_wg {
-                            let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
-                            let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
-                            if let Some(t0) = t0 {
-                                self.prof_host_npu(1, t0.elapsed().as_secs_f64() * 1000.0);
+                            if !ok_wv {
+                                self.linear_q8(
+                                    wv,
+                                    self.cur_q8.as_ptr(),
+                                    None,
+                                    self.v_raw.as_mut_f32(),
+                                    n_embd,
+                                    c_v,
+                                    t,
+                                )?;
+                                self.prof_mark(PF_B_DENSE_GDP);
                             }
-                            let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
-                            let (dec_t, dec_pad, dec_off) = if t1_n > 0 {
-                                (t1_n, pad1, t0_n * hp.ssm_d_inner)
-                            } else {
-                                (t0_n, pad0, 0)
-                            };
-                            let rc_d = if rc_w == 0 {
+                        }
+
+                        // Phase 2: overlap GDP wg (2 slices) on NPU behind low-power conv_silu + gdp_step!
+                        // Reuses already-encoded a_3072 when 1-pass wv ran on NPU (zero activation re-encode!).
+                        let mut npu_wg_active = false;
+                        if let Some((npu, (t0_n, pad0, _t1_n, _pad1), bids)) = npu_wg {
+                            let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
+                            let rc = if wv_reusable_a {
                                 unsafe {
-                                    (self.tkn.npu_decode_slices_f32)(
+                                    (self.tkn.npu_submit_reuse_a)(
                                         npu.ctx,
+                                        pad0 as c_int,
+                                        3072,
+                                        1024,
+                                        npu.a_3072,
+                                        bids.as_ptr(),
                                         npu.c_wg.as_ptr(),
                                         2,
-                                        dec_pad as c_int,
-                                        dec_t as c_int,
-                                        1024,
-                                        hp.ssm_d_inner as c_int,
-                                        self.gate_raw.as_mut_f32().add(dec_off),
-                                        0,
                                         s,
                                     )
                                 }
                             } else {
-                                -1
+                                unsafe {
+                                    (self.tkn.npu_submit_f32)(
+                                        npu.ctx,
+                                        self.cur.as_f32(),
+                                        t0_n as c_int,
+                                        pad0 as c_int,
+                                        3072,
+                                        1024,
+                                        npu.a_3072,
+                                        bids.as_ptr(),
+                                        npu.c_wg.as_ptr(),
+                                        2,
+                                        s,
+                                    )
+                                }
                             };
-                            if let Some(t1) = t1 {
-                                self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
-                                self.prof_mark(PF_B_NPU_WAIT);
+                            if let Some(t0) = t0 {
+                                self.prof_host_npu(0, t0.elapsed().as_secs_f64() * 1000.0);
+                                self.prof_mark(PF_B_NPU_SUB);
                             }
-                            ok_wg = rc_d == 0;
-                            if ok_wg {
-                                self.check_finite(
-                                    self.gate_raw.as_f32(),
-                                    t * hp.ssm_d_inner,
-                                    1000 + (il as i32) * 10 + 2,
-                                )?;
+                            if rc == 0 {
+                                npu_wg_active = true;
                             }
                         }
-                        if !ok_wg {
-                            self.linear_q8(
+                        if !npu_wg_active {
+                            self.linear_prefill_role(
                                 wg,
+                                cur_bf16,
                                 self.cur_q8.as_ptr(),
                                 None,
                                 self.gate_raw.as_mut_f32(),
                                 n_embd,
                                 hp.ssm_d_inner,
                                 t,
+                                layer_mixer_i4,
                             )?;
                             self.prof_mark(PF_B_DENSE_GDP);
                         }
-                    }
-                    ck(
-                        unsafe {
-                            (self.tkn.gdp_gate_norm_q8)(
-                                self.gdp_out.as_f32(),
-                                self.gate_raw.as_f32(),
-                                ssm_norm.as_f32(),
-                                self.act_q8.as_mut_ptr(),
-                                t as c_int,
-                                h as c_int,
-                                d_v as c_int,
-                                hp.rms_eps,
-                                s,
-                            )
-                        },
-                        "tkn_gdp_gate_norm_q8",
-                    )?;
-                    self.prof_mark(PF_B_GDP_STEP);
-                    self.linear_prefill_role(
-                        wo,
-                        None,
-                        self.act_q8.as_ptr(),
-                        None,
-                        self.upd.as_mut_f32(),
-                        hp.ssm_d_inner,
-                        n_embd,
-                        t,
-                        layer_mixer_i4,
-                    )?;
-                    self.prof_mark(PF_B_DENSE_GDP);
-                }
-                MixerWeights::Mqa {
-                    wq,
-                    wk,
-                    wv,
-                    wo,
-                    idx_q_norm,
-                    idx_q_norm_b,
-                    idx_k_norm,
-                    idx_k_norm_b,
-                    idx_q_b,
-                    idx_k,
-                    idx_proj,
-                } => {
-                    let mut npu_mqa_q_active = false;
-                    if let Some((npu, (t0_n, pad0, _t1_n, _pad1), bids)) = npu_mqa_q {
-                        let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
-                        let rc = unsafe {
-                            (self.tkn.npu_submit_f32)(
-                                npu.ctx,
-                                self.cur.as_f32(),
-                                t0_n as c_int,
-                                pad0 as c_int,
-                                3072,
-                                1024,
-                                npu.a_3072,
-                                bids.as_ptr(),
-                                npu.c_up_shexp.as_ptr(),
-                                4,
-                                s,
-                            )
-                        };
-                        if let Some(t0) = t0 {
-                            self.prof_host_npu(0, t0.elapsed().as_secs_f64() * 1000.0);
-                            self.prof_mark(PF_B_NPU_SUB);
-                        }
-                        if rc == 0 {
-                            npu_mqa_q_active = true;
-                        }
-                    }
-                    if !npu_mqa_q_active {
-                        self.linear_prefill_role(
-                            wq,
-                            cur_bf16,
-                            self.cur_q8.as_ptr(),
-                            Some(self.cur.as_f32()),
-                            self.mqa_q.as_mut_f32(),
-                            n_embd,
-                            q_dim,
-                            t,
-                            layer_mixer_i4,
+
+                        let gs = &self.sessions[sess_idx].gdp[st_idx];
+                        ck(
+                            unsafe {
+                                (self.tkn.gdp_conv_silu)(
+                                    self.q_raw.as_f32(),
+                                    self.k_raw.as_f32(),
+                                    self.v_raw.as_f32(),
+                                    gs.conv_state.as_mut_f32(),
+                                    conv1d.as_f32(),
+                                    self.q_mix.as_mut_f32(),
+                                    self.k_mix.as_mut_f32(),
+                                    self.v_mix.as_mut_f32(),
+                                    t as c_int,
+                                    c_q as c_int,
+                                    c_k as c_int,
+                                    c_v as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_gdp_conv_silu",
                         )?;
-                    }
-                    self.linear_prefill_role(
-                        wk,
-                        cur_bf16,
-                        self.cur_q8.as_ptr(),
-                        Some(self.cur.as_f32()),
-                        self.mqa_k.as_mut_f32(),
-                        n_embd,
-                        hp.head_dim,
-                        t,
-                        layer_mixer_i4,
-                    )?;
-                    self.linear_prefill_role(
-                        wv,
-                        cur_bf16,
-                        self.cur_q8.as_ptr(),
-                        Some(self.cur.as_f32()),
-                        self.mqa_v.as_mut_f32(),
-                        n_embd,
-                        hp.head_dim,
-                        t,
-                        layer_mixer_i4,
-                    )?;
-                    self.prof_mark(PF_B_DENSE_MQA);
-
-                    let ms = &self.sessions[sess_idx].mqa[st_idx];
-                    ck(
-                        unsafe {
-                            (self.tkn.kv_store_fmt)(
-                                self.mqa_k.as_f32(),
-                                self.mqa_v.as_f32(),
-                                ms.k_cache.as_mut_ptr(),
-                                ms.v_cache.as_mut_ptr(),
-                                pos0 as c_int,
-                                t as c_int,
-                                1,
-                                hp.head_dim as c_int,
-                                self.kvf(),
-                                s,
-                            )
-                        },
-                        "tkn_kv_store_f16",
-                    )?;
-                    self.linear_bf16_or_q8(
-                        idx_k,
-                        cur_bf16,
-                        self.cur_q8.as_ptr(),
-                        Some(self.cur.as_f32()),
-                        self.idx_k_buf.as_mut_f32(),
-                        n_embd,
-                        hp.idx_dim,
-                        t,
-                    )?;
-                    ck(
-                        unsafe {
-                            (self.tkn.idx_store_f16)(
-                                self.idx_k_buf.as_f32(),
-                                idx_k_norm.as_f32(),
-                                idx_k_norm_b.as_f32(),
-                                hp.norm_eps,
-                                ms.k_idx_cache.as_mut_ptr(),
-                                pos0 as c_int,
-                                t as c_int,
-                                hp.idx_dim as c_int,
-                                s,
-                            )
-                        },
-                        "tkn_idx_store_f16",
-                    )?;
-
-                    let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
-                    // Split exact dense prefix (pos < idx_topk, <= 2048 causal keys -> 0 indexer work)
-                    // from sparse DSA suffix (pos >= idx_topk). For T=4096 at pos0=0, saves half of DSA!
-                    let t_dense = if pos0 < hp.idx_topk {
-                        (hp.idx_topk - pos0).min(t)
-                    } else {
-                        0
-                    };
-                    let t_sparse = t - t_dense;
-                    let mut npu_mqa_q_half1_submitted = false;
-                    if t_sparse > 0 {
-                        // If 2-pass NPU mqa_q is active, decode half 0 now and overlap half 1 behind DSA indexer!
-                        if npu_mqa_q_active {
-                            if let Some((npu, (t0_n, pad0, t1_n, pad1), bids)) = npu_mqa_q {
+                        self.prof_mark(PF_B_GDP_CONV);
+                        if npu_wg_active {
+                            if let Some((npu, (t0_n, pad0, t1_n, pad1), bids)) = npu_wg {
                                 if t1_n > 0 {
+                                    // Decode half 0 wg -> gate_raw[0..t0_n] and submit half 1 behind gdp_step (~13ms)!
                                     let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                                     let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
                                     if let Some(t0) = t0 {
@@ -7243,13 +7086,13 @@ impl NemochonkEngine {
                                         unsafe {
                                             (self.tkn.npu_decode_slices_f32)(
                                                 npu.ctx,
-                                                npu.c_up_shexp.as_ptr(),
-                                                4,
+                                                npu.c_wg.as_ptr(),
+                                                2,
                                                 pad0 as c_int,
                                                 t0_n as c_int,
                                                 1024,
-                                                q_dim as c_int,
-                                                self.mqa_q.as_mut_f32(),
+                                                hp.ssm_d_inner as c_int,
+                                                self.gate_raw.as_mut_f32(),
                                                 0,
                                                 s,
                                             )
@@ -7268,8 +7111,8 @@ impl NemochonkEngine {
                                                 1024,
                                                 npu.a_3072,
                                                 bids.as_ptr(),
-                                                npu.c_up_shexp.as_ptr(),
-                                                4,
+                                                npu.c_wg.as_ptr(),
+                                                2,
                                                 s,
                                             )
                                         }
@@ -7280,150 +7123,40 @@ impl NemochonkEngine {
                                         self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
                                         self.prof_mark(PF_B_NPU_WAIT);
                                     }
-                                    if rc_s1 == 0 {
-                                        npu_mqa_q_half1_submitted = true;
-                                    } else {
-                                        npu_mqa_q_active = false;
+                                    if rc_s1 != 0 {
+                                        npu_wg_active = false;
                                     }
                                 }
                             }
                         }
-                        let cur_sp = unsafe { self.cur.as_f32().add(t_dense * n_embd) };
                         ck(
                             unsafe {
-                                (self.tkn.layer_norm)(
-                                    cur_sp,
-                                    idx_q_norm.as_f32(),
-                                    idx_q_norm_b.as_f32(),
-                                    self.upd.as_mut_f32(),
-                                    t_sparse as c_int,
-                                    n_embd as c_int,
-                                    hp.norm_eps,
+                                (self.tkn.gdp_step)(
+                                    self.q_mix.as_f32(),
+                                    self.k_mix.as_f32(),
+                                    self.v_mix.as_f32(),
+                                    self.alpha_raw.as_f32(),
+                                    self.beta_raw.as_f32(),
+                                    ssm_a.as_f32(),
+                                    dt_b.as_f32(),
+                                    gs.ssm_state.as_mut_f32(),
+                                    self.gdp_out.as_mut_f32(),
+                                    t as c_int,
+                                    h as c_int,
+                                    d_k as c_int,
+                                    d_v as c_int,
+                                    r as c_int,
+                                    1e-6f32,
+                                    hp.ssm_decay_min,
                                     s,
                                 )
                             },
-                            "tkn_layer_norm idx_q",
+                            "tkn_gdp_step",
                         )?;
-                        self.linear(
-                            idx_q_b,
-                            self.upd.as_f32(),
-                            self.idx_q_buf.as_mut_f32(),
-                            n_embd,
-                            hp.idx_heads * hp.idx_dim,
-                            t_sparse,
-                        )?;
-                        self.linear(
-                            idx_proj,
-                            cur_sp,
-                            self.idx_w_buf.as_mut_f32(),
-                            n_embd,
-                            hp.idx_heads,
-                            t_sparse,
-                        )?;
-                        let w_scale = 1.0f32 / ((hp.idx_heads * hp.idx_dim) as f32).sqrt();
-                        let scores_cap_elems = self.idx_scores.bytes() / 4;
-                        let n_kv_max = (pos0 + t).max(1);
-                        let cap_sub = (scores_cap_elems / n_kv_max).max(1);
-                        // Keep idx_scores working set L2-resident (~8 MB = 2M floats) while staying >= 64
-                        // so k_idx_scores_wmma_q64 always fires (even at --max-context 262144!).
-                        let l2_sub = ((2 * 1024 * 1024) / n_kv_max).max(64);
-                        let max_sub = l2_sub.min(cap_sub).max(1);
-                        let mut off = 0usize;
-                        while off < t_sparse {
-                            let sub = (t_sparse - off).min(max_sub);
-                            let sub_pos0 = pos0 + t_dense + off;
-                            let sub_n_kv = sub_pos0 + sub;
-                            ck(
-                                unsafe {
-                                    (self.tkn.idx_scores)(
-                                        self.idx_q_buf
-                                            .as_f32()
-                                            .add(off * hp.idx_heads * hp.idx_dim),
-                                        ms.k_idx_cache.as_ptr(),
-                                        self.idx_w_buf.as_f32().add(off * hp.idx_heads),
-                                        self.idx_scores.as_mut_f32(),
-                                        sub_pos0 as c_int,
-                                        sub as c_int,
-                                        hp.idx_heads as c_int,
-                                        hp.idx_dim as c_int,
-                                        w_scale,
-                                        s,
-                                    )
-                                },
-                                "tkn_idx_scores",
-                            )?;
-                            ck(
-                                unsafe {
-                                    (self.tkn.idx_topk)(
-                                        self.idx_scores.as_f32(),
-                                        self.idx_topk.as_mut_i32().add(off * hp.idx_topk),
-                                        sub_pos0 as c_int,
-                                        sub as c_int,
-                                        sub_n_kv as c_int,
-                                        hp.idx_topk as c_int,
-                                        s,
-                                    )
-                                },
-                                "tkn_idx_topk",
-                            )?;
-                            off += sub;
-                        }
-                    }
-                    self.prof_mark(PF_B_MQA_ATTN);
-                    if npu_mqa_q_active {
-                        let mut ok_q = false;
-                        if let Some((npu, (t0_n, pad0, t1_n, pad1), bids)) = npu_mqa_q {
-                            if t1_n > 0 && !npu_mqa_q_half1_submitted {
-                                let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
-                                let rc_w0 = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
-                                if let Some(t0) = t0 {
-                                    self.prof_host_npu(1, t0.elapsed().as_secs_f64() * 1000.0);
-                                }
-                                let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
-                                let rc_d0 = if rc_w0 == 0 {
-                                    unsafe {
-                                        (self.tkn.npu_decode_slices_f32)(
-                                            npu.ctx,
-                                            npu.c_up_shexp.as_ptr(),
-                                            4,
-                                            pad0 as c_int,
-                                            t0_n as c_int,
-                                            1024,
-                                            q_dim as c_int,
-                                            self.mqa_q.as_mut_f32(),
-                                            0,
-                                            s,
-                                        )
-                                    }
-                                } else {
-                                    -1
-                                };
-                                let rc_s1 = if rc_d0 == 0 {
-                                    unsafe {
-                                        (self.tkn.npu_submit_f32)(
-                                            npu.ctx,
-                                            self.cur.as_f32().add(t0_n * n_embd),
-                                            t1_n as c_int,
-                                            pad1 as c_int,
-                                            3072,
-                                            1024,
-                                            npu.a_3072,
-                                            bids.as_ptr(),
-                                            npu.c_up_shexp.as_ptr(),
-                                            4,
-                                            s,
-                                        )
-                                    }
-                                } else {
-                                    rc_d0
-                                };
-                                if let Some(t1) = t1 {
-                                    self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
-                                    self.prof_mark(PF_B_NPU_WAIT);
-                                }
-                                npu_mqa_q_half1_submitted = rc_s1 == 0;
-                            }
-                            if t1_n == 0 || npu_mqa_q_half1_submitted {
+                        self.prof_mark(PF_B_GDP_STEP);
+                        if npu_wg_active {
+                            let mut ok_wg = false;
+                            if let Some((npu, (t0_n, pad0, t1_n, pad1), _bids)) = npu_wg {
                                 let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
                                 let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
                                 if let Some(t0) = t0 {
@@ -7431,7 +7164,7 @@ impl NemochonkEngine {
                                 }
                                 let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
                                 let (dec_t, dec_pad, dec_off) = if t1_n > 0 {
-                                    (t1_n, pad1, t0_n * q_dim)
+                                    (t1_n, pad1, t0_n * hp.ssm_d_inner)
                                 } else {
                                     (t0_n, pad0, 0)
                                 };
@@ -7439,13 +7172,13 @@ impl NemochonkEngine {
                                     unsafe {
                                         (self.tkn.npu_decode_slices_f32)(
                                             npu.ctx,
-                                            npu.c_up_shexp.as_ptr(),
-                                            4,
+                                            npu.c_wg.as_ptr(),
+                                            2,
                                             dec_pad as c_int,
                                             dec_t as c_int,
                                             1024,
-                                            q_dim as c_int,
-                                            self.mqa_q.as_mut_f32().add(dec_off),
+                                            hp.ssm_d_inner as c_int,
+                                            self.gate_raw.as_mut_f32().add(dec_off),
                                             0,
                                             s,
                                         )
@@ -7457,113 +7190,599 @@ impl NemochonkEngine {
                                     self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
                                     self.prof_mark(PF_B_NPU_WAIT);
                                 }
-                                ok_q = rc_d == 0;
-                                if ok_q {
+                                ok_wg = rc_d == 0;
+                                if ok_wg {
                                     self.check_finite(
-                                        self.mqa_q.as_f32(),
-                                        t * q_dim,
-                                        1000 + (il as i32) * 10 + 3,
+                                        self.gate_raw.as_f32(),
+                                        t * hp.ssm_d_inner,
+                                        1000 + (il as i32) * 10 + 2,
                                     )?;
                                 }
                             }
+                            if !ok_wg {
+                                self.linear_q8(
+                                    wg,
+                                    self.cur_q8.as_ptr(),
+                                    None,
+                                    self.gate_raw.as_mut_f32(),
+                                    n_embd,
+                                    hp.ssm_d_inner,
+                                    t,
+                                )?;
+                                self.prof_mark(PF_B_DENSE_GDP);
+                            }
                         }
-                        if !ok_q {
-                            self.linear_q8(
+                        ck(
+                            unsafe {
+                                (self.tkn.gdp_gate_norm_q8)(
+                                    self.gdp_out.as_f32(),
+                                    self.gate_raw.as_f32(),
+                                    ssm_norm.as_f32(),
+                                    self.act_q8.as_mut_ptr(),
+                                    t as c_int,
+                                    h as c_int,
+                                    d_v as c_int,
+                                    hp.rms_eps,
+                                    s,
+                                )
+                            },
+                            "tkn_gdp_gate_norm_q8",
+                        )?;
+                        self.prof_mark(PF_B_GDP_STEP);
+                        self.linear_prefill_role(
+                            wo,
+                            None,
+                            self.act_q8.as_ptr(),
+                            None,
+                            self.upd.as_mut_f32(),
+                            hp.ssm_d_inner,
+                            n_embd,
+                            t,
+                            layer_mixer_i4,
+                        )?;
+                        self.prof_mark(PF_B_DENSE_GDP);
+                    }
+                    MixerWeights::Mqa {
+                        wq,
+                        wk,
+                        wv,
+                        wo,
+                        idx_q_norm,
+                        idx_q_norm_b,
+                        idx_k_norm,
+                        idx_k_norm_b,
+                        idx_q_b,
+                        idx_k,
+                        idx_proj,
+                    } => {
+                        let mut npu_mqa_q_active = false;
+                        if let Some((npu, (t0_n, pad0, _t1_n, _pad1), bids)) = npu_mqa_q {
+                            let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
+                            let rc = unsafe {
+                                (self.tkn.npu_submit_f32)(
+                                    npu.ctx,
+                                    self.cur.as_f32(),
+                                    t0_n as c_int,
+                                    pad0 as c_int,
+                                    3072,
+                                    1024,
+                                    npu.a_3072,
+                                    bids.as_ptr(),
+                                    npu.c_up_shexp.as_ptr(),
+                                    4,
+                                    s,
+                                )
+                            };
+                            if let Some(t0) = t0 {
+                                self.prof_host_npu(0, t0.elapsed().as_secs_f64() * 1000.0);
+                                self.prof_mark(PF_B_NPU_SUB);
+                            }
+                            if rc == 0 {
+                                npu_mqa_q_active = true;
+                            }
+                        }
+                        if !npu_mqa_q_active {
+                            self.linear_prefill_role(
                                 wq,
+                                cur_bf16,
                                 self.cur_q8.as_ptr(),
                                 Some(self.cur.as_f32()),
                                 self.mqa_q.as_mut_f32(),
                                 n_embd,
                                 q_dim,
                                 t,
+                                layer_mixer_i4,
                             )?;
-                            self.prof_mark(PF_B_DENSE_MQA);
                         }
-                    }
-                    if t_dense > 0 {
+                        self.linear_prefill_role(
+                            wk,
+                            cur_bf16,
+                            self.cur_q8.as_ptr(),
+                            Some(self.cur.as_f32()),
+                            self.mqa_k.as_mut_f32(),
+                            n_embd,
+                            hp.head_dim,
+                            t,
+                            layer_mixer_i4,
+                        )?;
+                        self.linear_prefill_role(
+                            wv,
+                            cur_bf16,
+                            self.cur_q8.as_ptr(),
+                            Some(self.cur.as_f32()),
+                            self.mqa_v.as_mut_f32(),
+                            n_embd,
+                            hp.head_dim,
+                            t,
+                            layer_mixer_i4,
+                        )?;
+                        self.prof_mark(PF_B_DENSE_MQA);
+
+                        let ms = &self.sessions[sess_idx].mqa[st_idx];
                         ck(
                             unsafe {
-                                (self.tkn.mqa_attn_fmt)(
-                                    self.mqa_q.as_f32(),
-                                    ms.k_cache.as_ptr(),
-                                    ms.v_cache.as_ptr(),
-                                    ptr::null(),
-                                    0,
-                                    self.mqa_out.as_mut_f32(),
+                                (self.tkn.kv_store_fmt)(
+                                    self.mqa_k.as_f32(),
+                                    self.mqa_v.as_f32(),
+                                    ms.k_cache.as_mut_ptr(),
+                                    ms.v_cache.as_mut_ptr(),
                                     pos0 as c_int,
-                                    t_dense as c_int,
-                                    hp.n_head as c_int,
+                                    t as c_int,
                                     1,
                                     hp.head_dim as c_int,
-                                    attn_scale,
                                     self.kvf(),
                                     s,
                                 )
                             },
-                            "tkn_mqa_attn dense",
+                            "tkn_kv_store_f16",
                         )?;
-                    }
-                    if t_sparse > 0 {
+                        self.linear_bf16_or_q8(
+                            idx_k,
+                            cur_bf16,
+                            self.cur_q8.as_ptr(),
+                            Some(self.cur.as_f32()),
+                            self.idx_k_buf.as_mut_f32(),
+                            n_embd,
+                            hp.idx_dim,
+                            t,
+                        )?;
                         ck(
                             unsafe {
-                                (self.tkn.mqa_attn_fmt)(
-                                    self.mqa_q.as_f32().add(t_dense * q_dim),
-                                    ms.k_cache.as_ptr(),
-                                    ms.v_cache.as_ptr(),
-                                    self.idx_topk.as_i32(),
-                                    hp.idx_topk as c_int,
-                                    self.mqa_out.as_mut_f32().add(t_dense * q_dim),
-                                    (pos0 + t_dense) as c_int,
-                                    t_sparse as c_int,
-                                    hp.n_head as c_int,
-                                    1,
-                                    hp.head_dim as c_int,
-                                    attn_scale,
-                                    self.kvf(),
+                                (self.tkn.idx_store_f16)(
+                                    self.idx_k_buf.as_f32(),
+                                    idx_k_norm.as_f32(),
+                                    idx_k_norm_b.as_f32(),
+                                    hp.norm_eps,
+                                    ms.k_idx_cache.as_mut_ptr(),
+                                    pos0 as c_int,
+                                    t as c_int,
+                                    hp.idx_dim as c_int,
                                     s,
                                 )
                             },
-                            "tkn_mqa_attn sparse",
+                            "tkn_idx_store_f16",
                         )?;
+
+                        let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
+                        // Split exact dense prefix (pos < idx_topk, <= 2048 causal keys -> 0 indexer work)
+                        // from sparse DSA suffix (pos >= idx_topk). For T=4096 at pos0=0, saves half of DSA!
+                        let t_dense = if pos0 < hp.idx_topk {
+                            (hp.idx_topk - pos0).min(t)
+                        } else {
+                            0
+                        };
+                        let t_sparse = t - t_dense;
+                        let mut npu_mqa_q_half1_submitted = false;
+                        if t_sparse > 0 {
+                            // If 2-pass NPU mqa_q is active, decode half 0 now and overlap half 1 behind DSA indexer!
+                            if npu_mqa_q_active {
+                                if let Some((npu, (t0_n, pad0, t1_n, pad1), bids)) = npu_mqa_q {
+                                    if t1_n > 0 {
+                                        let t0 =
+                                            self.pf_prof.is_some().then(std::time::Instant::now);
+                                        let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
+                                        if let Some(t0) = t0 {
+                                            self.prof_host_npu(
+                                                1,
+                                                t0.elapsed().as_secs_f64() * 1000.0,
+                                            );
+                                        }
+                                        let t1 =
+                                            self.pf_prof.is_some().then(std::time::Instant::now);
+                                        let rc_d = if rc_w == 0 {
+                                            unsafe {
+                                                (self.tkn.npu_decode_slices_f32)(
+                                                    npu.ctx,
+                                                    npu.c_up_shexp.as_ptr(),
+                                                    4,
+                                                    pad0 as c_int,
+                                                    t0_n as c_int,
+                                                    1024,
+                                                    q_dim as c_int,
+                                                    self.mqa_q.as_mut_f32(),
+                                                    0,
+                                                    s,
+                                                )
+                                            }
+                                        } else {
+                                            -1
+                                        };
+                                        let rc_s1 = if rc_d == 0 {
+                                            unsafe {
+                                                (self.tkn.npu_submit_f32)(
+                                                    npu.ctx,
+                                                    self.cur.as_f32().add(t0_n * n_embd),
+                                                    t1_n as c_int,
+                                                    pad1 as c_int,
+                                                    3072,
+                                                    1024,
+                                                    npu.a_3072,
+                                                    bids.as_ptr(),
+                                                    npu.c_up_shexp.as_ptr(),
+                                                    4,
+                                                    s,
+                                                )
+                                            }
+                                        } else {
+                                            rc_d
+                                        };
+                                        if let Some(t1) = t1 {
+                                            self.prof_host_npu(
+                                                2,
+                                                t1.elapsed().as_secs_f64() * 1000.0,
+                                            );
+                                            self.prof_mark(PF_B_NPU_WAIT);
+                                        }
+                                        if rc_s1 == 0 {
+                                            npu_mqa_q_half1_submitted = true;
+                                        } else {
+                                            npu_mqa_q_active = false;
+                                        }
+                                    }
+                                }
+                            }
+                            let cur_sp = unsafe { self.cur.as_f32().add(t_dense * n_embd) };
+                            ck(
+                                unsafe {
+                                    (self.tkn.layer_norm)(
+                                        cur_sp,
+                                        idx_q_norm.as_f32(),
+                                        idx_q_norm_b.as_f32(),
+                                        self.upd.as_mut_f32(),
+                                        t_sparse as c_int,
+                                        n_embd as c_int,
+                                        hp.norm_eps,
+                                        s,
+                                    )
+                                },
+                                "tkn_layer_norm idx_q",
+                            )?;
+                            self.linear(
+                                idx_q_b,
+                                self.upd.as_f32(),
+                                self.idx_q_buf.as_mut_f32(),
+                                n_embd,
+                                hp.idx_heads * hp.idx_dim,
+                                t_sparse,
+                            )?;
+                            self.linear(
+                                idx_proj,
+                                cur_sp,
+                                self.idx_w_buf.as_mut_f32(),
+                                n_embd,
+                                hp.idx_heads,
+                                t_sparse,
+                            )?;
+                            let w_scale = 1.0f32 / ((hp.idx_heads * hp.idx_dim) as f32).sqrt();
+                            let scores_cap_elems = self.idx_scores.bytes() / 4;
+                            let n_kv_max = (pos0 + t).max(1);
+                            let cap_sub = (scores_cap_elems / n_kv_max).max(1);
+                            // Keep idx_scores working set L2-resident (~8 MB = 2M floats) while staying >= 64
+                            // so k_idx_scores_wmma_q64 always fires (even at --max-context 262144!).
+                            let l2_sub = ((2 * 1024 * 1024) / n_kv_max).max(64);
+                            let max_sub = l2_sub.min(cap_sub).max(1);
+                            let mut off = 0usize;
+                            while off < t_sparse {
+                                let sub = (t_sparse - off).min(max_sub);
+                                let sub_pos0 = pos0 + t_dense + off;
+                                let sub_n_kv = sub_pos0 + sub;
+                                ck(
+                                    unsafe {
+                                        (self.tkn.idx_scores)(
+                                            self.idx_q_buf
+                                                .as_f32()
+                                                .add(off * hp.idx_heads * hp.idx_dim),
+                                            ms.k_idx_cache.as_ptr(),
+                                            self.idx_w_buf.as_f32().add(off * hp.idx_heads),
+                                            self.idx_scores.as_mut_f32(),
+                                            sub_pos0 as c_int,
+                                            sub as c_int,
+                                            hp.idx_heads as c_int,
+                                            hp.idx_dim as c_int,
+                                            w_scale,
+                                            s,
+                                        )
+                                    },
+                                    "tkn_idx_scores",
+                                )?;
+                                ck(
+                                    unsafe {
+                                        (self.tkn.idx_topk)(
+                                            self.idx_scores.as_f32(),
+                                            self.idx_topk.as_mut_i32().add(off * hp.idx_topk),
+                                            sub_pos0 as c_int,
+                                            sub as c_int,
+                                            sub_n_kv as c_int,
+                                            hp.idx_topk as c_int,
+                                            s,
+                                        )
+                                    },
+                                    "tkn_idx_topk",
+                                )?;
+                                off += sub;
+                            }
+                        }
+                        self.prof_mark(PF_B_MQA_ATTN);
+                        if npu_mqa_q_active {
+                            let mut ok_q = false;
+                            if let Some((npu, (t0_n, pad0, t1_n, pad1), bids)) = npu_mqa_q {
+                                if t1_n > 0 && !npu_mqa_q_half1_submitted {
+                                    let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
+                                    let rc_w0 = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
+                                    if let Some(t0) = t0 {
+                                        self.prof_host_npu(1, t0.elapsed().as_secs_f64() * 1000.0);
+                                    }
+                                    let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
+                                    let rc_d0 = if rc_w0 == 0 {
+                                        unsafe {
+                                            (self.tkn.npu_decode_slices_f32)(
+                                                npu.ctx,
+                                                npu.c_up_shexp.as_ptr(),
+                                                4,
+                                                pad0 as c_int,
+                                                t0_n as c_int,
+                                                1024,
+                                                q_dim as c_int,
+                                                self.mqa_q.as_mut_f32(),
+                                                0,
+                                                s,
+                                            )
+                                        }
+                                    } else {
+                                        -1
+                                    };
+                                    let rc_s1 = if rc_d0 == 0 {
+                                        unsafe {
+                                            (self.tkn.npu_submit_f32)(
+                                                npu.ctx,
+                                                self.cur.as_f32().add(t0_n * n_embd),
+                                                t1_n as c_int,
+                                                pad1 as c_int,
+                                                3072,
+                                                1024,
+                                                npu.a_3072,
+                                                bids.as_ptr(),
+                                                npu.c_up_shexp.as_ptr(),
+                                                4,
+                                                s,
+                                            )
+                                        }
+                                    } else {
+                                        rc_d0
+                                    };
+                                    if let Some(t1) = t1 {
+                                        self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
+                                        self.prof_mark(PF_B_NPU_WAIT);
+                                    }
+                                    npu_mqa_q_half1_submitted = rc_s1 == 0;
+                                }
+                                if t1_n == 0 || npu_mqa_q_half1_submitted {
+                                    let t0 = self.pf_prof.is_some().then(std::time::Instant::now);
+                                    let rc_w = unsafe { (self.tkn.npu_wait)(npu.ctx, s) };
+                                    if let Some(t0) = t0 {
+                                        self.prof_host_npu(1, t0.elapsed().as_secs_f64() * 1000.0);
+                                    }
+                                    let t1 = self.pf_prof.is_some().then(std::time::Instant::now);
+                                    let (dec_t, dec_pad, dec_off) = if t1_n > 0 {
+                                        (t1_n, pad1, t0_n * q_dim)
+                                    } else {
+                                        (t0_n, pad0, 0)
+                                    };
+                                    let rc_d = if rc_w == 0 {
+                                        unsafe {
+                                            (self.tkn.npu_decode_slices_f32)(
+                                                npu.ctx,
+                                                npu.c_up_shexp.as_ptr(),
+                                                4,
+                                                dec_pad as c_int,
+                                                dec_t as c_int,
+                                                1024,
+                                                q_dim as c_int,
+                                                self.mqa_q.as_mut_f32().add(dec_off),
+                                                0,
+                                                s,
+                                            )
+                                        }
+                                    } else {
+                                        -1
+                                    };
+                                    if let Some(t1) = t1 {
+                                        self.prof_host_npu(2, t1.elapsed().as_secs_f64() * 1000.0);
+                                        self.prof_mark(PF_B_NPU_WAIT);
+                                    }
+                                    ok_q = rc_d == 0;
+                                    if ok_q {
+                                        self.check_finite(
+                                            self.mqa_q.as_f32(),
+                                            t * q_dim,
+                                            1000 + (il as i32) * 10 + 3,
+                                        )?;
+                                    }
+                                }
+                            }
+                            if !ok_q {
+                                self.linear_q8(
+                                    wq,
+                                    self.cur_q8.as_ptr(),
+                                    Some(self.cur.as_f32()),
+                                    self.mqa_q.as_mut_f32(),
+                                    n_embd,
+                                    q_dim,
+                                    t,
+                                )?;
+                                self.prof_mark(PF_B_DENSE_MQA);
+                            }
+                        }
+                        if t_dense > 0 {
+                            ck(
+                                unsafe {
+                                    (self.tkn.mqa_attn_fmt)(
+                                        self.mqa_q.as_f32(),
+                                        ms.k_cache.as_ptr(),
+                                        ms.v_cache.as_ptr(),
+                                        ptr::null(),
+                                        0,
+                                        self.mqa_out.as_mut_f32(),
+                                        pos0 as c_int,
+                                        t_dense as c_int,
+                                        hp.n_head as c_int,
+                                        1,
+                                        hp.head_dim as c_int,
+                                        attn_scale,
+                                        self.kvf(),
+                                        s,
+                                    )
+                                },
+                                "tkn_mqa_attn dense",
+                            )?;
+                        }
+                        if t_sparse > 0 {
+                            ck(
+                                unsafe {
+                                    (self.tkn.mqa_attn_fmt)(
+                                        self.mqa_q.as_f32().add(t_dense * q_dim),
+                                        ms.k_cache.as_ptr(),
+                                        ms.v_cache.as_ptr(),
+                                        self.idx_topk.as_i32(),
+                                        hp.idx_topk as c_int,
+                                        self.mqa_out.as_mut_f32().add(t_dense * q_dim),
+                                        (pos0 + t_dense) as c_int,
+                                        t_sparse as c_int,
+                                        hp.n_head as c_int,
+                                        1,
+                                        hp.head_dim as c_int,
+                                        attn_scale,
+                                        self.kvf(),
+                                        s,
+                                    )
+                                },
+                                "tkn_mqa_attn sparse",
+                            )?;
+                        }
+                        ck(
+                            unsafe {
+                                (self.tkn.quantize_q8_1)(
+                                    self.mqa_out.as_f32(),
+                                    self.act_q8.as_mut_ptr(),
+                                    t as c_int,
+                                    q_dim as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_quantize_q8_1 mqa_out",
+                        )?;
+                        self.prof_mark(PF_B_MQA_ATTN);
+                        self.linear_prefill_role(
+                            wo,
+                            None,
+                            self.act_q8.as_ptr(),
+                            Some(self.mqa_out.as_f32()),
+                            self.upd.as_mut_f32(),
+                            q_dim,
+                            n_embd,
+                            t,
+                            layer_mixer_i4,
+                        )?;
+                        self.prof_mark(PF_B_DENSE_MQA);
                     }
-                    ck(
-                        unsafe {
-                            (self.tkn.quantize_q8_1)(
-                                self.mqa_out.as_f32(),
-                                self.act_q8.as_mut_ptr(),
-                                t as c_int,
-                                q_dim as c_int,
-                                s,
-                            )
-                        },
-                        "tkn_quantize_q8_1 mqa_out",
-                    )?;
-                    self.prof_mark(PF_B_MQA_ATTN);
-                    self.linear_prefill_role(
-                        wo,
-                        None,
-                        self.act_q8.as_ptr(),
-                        Some(self.mqa_out.as_f32()),
-                        self.upd.as_mut_f32(),
-                        q_dim,
-                        n_embd,
-                        t,
-                        layer_mixer_i4,
-                    )?;
-                    self.prof_mark(PF_B_DENSE_MQA);
+                }
+
+                self.check_finite(self.upd.as_f32(), t * n_embd, 1000 + (il as i32) * 10 + 5)?;
+                let next_il = if do_yield {
+                    None
+                } else {
+                    (il + 1 < hp.n_layer).then_some(il + 1)
+                };
+                self.finish_attn_and_run_ffn_next(il, t, next_il)?;
+                self.tap_dflash_layer(il, t, true)?;
+                self.check_finite(
+                    self.streams.as_f32(),
+                    t * hc * n_embd,
+                    1000 + (il as i32) * 10 + 6,
+                )?;
+            }
+            if do_yield {
+                let save_bytes = t.min(MAX_VERIFY_ROWS) * hc * n_embd * 4;
+                let save_ptr = self.yield_streams_save.as_ref().unwrap().as_mut_ptr();
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            save_ptr,
+                            self.streams.as_ptr(),
+                            save_bytes,
+                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                            self.stream,
+                        )
+                    },
+                    "yield save streams prefix",
+                )?;
+                unsafe {
+                    let _ = hip_sys::hipEventRecord(self.yield_ev_end, self.stream);
+                }
+                let timer = NemoYieldGpuTimer {
+                    ev_start: self.yield_ev_start,
+                    ev_end: self.yield_ev_end,
+                    ev_dec: self.yield_ev_dec,
+                    stream: self.stream,
+                };
+                let (pf_ms, keep_yielding) = on_yield(self, &timer)?;
+                self.active_session = sess_idx;
+                let save_ptr = self.yield_streams_save.as_ref().unwrap().as_ptr();
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            self.streams.as_mut_ptr(),
+                            save_ptr,
+                            save_bytes,
+                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                            self.stream,
+                        )
+                    },
+                    "yield restore streams prefix",
+                )?;
+                self.hc_commit_and_read_layer(None, Some(il + 1), t)?;
+                yield_sess.record_yield(yield_planner, il, hp.n_layer, pf_ms);
+                if !keep_yielding {
+                    yield_sess = talus_sched::ChunkYieldSession::disabled();
+                } else {
+                    unsafe {
+                        let _ = hip_sys::hipEventRecord(self.yield_ev_start, self.stream);
+                    }
                 }
             }
-
-            self.check_finite(self.upd.as_f32(), t * n_embd, 1000 + (il as i32) * 10 + 5)?;
-            let next_il = (il + 1 < hp.n_layer).then_some(il + 1);
-            self.finish_attn_and_run_ffn_next(il, t, next_il)?;
-            self.tap_dflash_layer(il, t, true)?;
-            self.check_finite(
-                self.streams.as_f32(),
-                t * hc * n_embd,
-                1000 + (il as i32) * 10 + 6,
-            )?;
         }
+        let yields_done = yield_sess.yields_done();
+        let unyielded_tail_ms = if yields_done > 0 {
+            let rem_layers = yield_sess.remaining_layers_after_last_yield(hp.n_layer);
+            let ema = yield_planner.ema_ms_per_layer();
+            Some(if ema > 0.0 {
+                (rem_layers as f64) * ema
+            } else {
+                0.0
+            })
+        } else {
+            None
+        };
         self.check_finite(self.streams.as_f32(), t * hc * n_embd, 9000)?;
         if let Some(ref mut df) = self.dflash {
             df.observe_tokens(sess_idx, tokens);
@@ -7743,7 +7962,10 @@ impl NemochonkEngine {
         self.prof_mark(PF_B_MTP_TAIL);
         self.prof_finish(t, pos0);
 
-        Ok(())
+        Ok(NemoPrefillOutcome {
+            yields: yields_done,
+            unyielded_tail_ms,
+        })
     }
 
     /// Drafts `depth` (`1..=3`) greedy MTP tokens in parallel across `B = slots.len()` sessions.
@@ -11088,22 +11310,62 @@ impl NemochonkEngine {
         compute_logits: bool,
         skip_mtp: bool,
     ) -> Result<()> {
+        let mut disabled = talus_sched::LayerYieldPlanner::new(0.0);
+        let _ = self.prefill_one_chunk_ex_yield(
+            session,
+            tokens,
+            compute_logits,
+            skip_mtp,
+            &mut disabled,
+            false,
+            0.0,
+            &mut |_, _| Ok((0.0, false)),
+        )?;
+        Ok(())
+    }
+
+    /// Like [`Self::prefill_one_chunk_ex`], with time-adaptive intra-chunk layer yielding driven
+    /// by [`talus_sched::LayerYieldPlanner`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_one_chunk_ex_yield(
+        &mut self,
+        session: usize,
+        tokens: &[i32],
+        compute_logits: bool,
+        skip_mtp: bool,
+        yield_planner: &mut talus_sched::LayerYieldPlanner,
+        has_active_decoders: bool,
+        decode_share: f64,
+        on_yield: &mut dyn FnMut(&mut NemochonkEngine, &NemoYieldGpuTimer) -> Result<(f64, bool)>,
+    ) -> Result<NemoPrefillOutcome> {
         if tokens.is_empty() {
-            return Ok(());
+            return Ok(NemoPrefillOutcome {
+                yields: 0,
+                unyielded_tail_ms: None,
+            });
         }
         let prev_active = self.active_session;
         self.active_session = session;
         let pos0 = self.sessions[session].pos;
         let prev_bucket = pos0 / SNAP_LADDER_TOKENS;
         let res = self
-            .forward_chunk_ex(tokens, compute_logits, skip_mtp)
-            .and_then(|()| {
+            .forward_chunk_ex_yield(
+                tokens,
+                compute_logits,
+                skip_mtp,
+                yield_planner,
+                has_active_decoders,
+                decode_share,
+                on_yield,
+            )
+            .and_then(|outcome| {
                 ckh(
                     unsafe { hip_sys::hipStreamSynchronize(self.stream) },
                     "hipStreamSynchronize prefill_one_chunk",
-                )
+                )?;
+                Ok(outcome)
             })
-            .and_then(|()| {
+            .and_then(|outcome| {
                 if let Some(ref npu) = self.npu {
                     let rc = unsafe { (self.tkn.npu_end_chunk_check)(npu.ctx) };
                     if rc != 0 {
@@ -11139,7 +11401,7 @@ impl NemochonkEngine {
                         ),
                     });
                 }
-                Ok(())
+                Ok(outcome)
             });
         if res.is_ok() && !compute_logits {
             let cur_bucket = self.sessions[session].pos / SNAP_LADDER_TOKENS;

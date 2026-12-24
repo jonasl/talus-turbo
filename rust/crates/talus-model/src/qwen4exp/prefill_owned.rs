@@ -567,26 +567,90 @@ pub struct OwnedPrefill {
     ple_rows: Vec<u32>,
     hdr_copied: hip_sys::hipEvent_t,
     ple_copied: hip_sys::hipEvent_t,
+    yield_ev_start: hip_sys::hipEvent_t,
+    yield_ev_end: hip_sys::hipEvent_t,
+    yield_ev_dec: hip_sys::hipEvent_t,
     hdr_pending: bool,
     ple_pending: bool,
     mrope_dev: Option<DeviceBuf<i32>>,
+}
+
+/// Result of [`OwnedPrefill::run_chunk_with_pic_yield`].
+#[derive(Debug, Clone, Copy)]
+pub struct PrefillChunkOutcome {
+    /// Greedy argmax prediction of the final token (valid when `run_head == true`).
+    pub pred: i32,
+    /// Number of intra-chunk layer yields executed during this chunk.
+    pub yields: usize,
+    /// Estimated GPU ms for the un-yielded tail layers after the final yield (`None` when no
+    /// intra-chunk yields occurred, so the caller accounts the full chunk wall time).
+    pub unyielded_tail_ms: Option<f64>,
+}
+
+/// GPU-event timing handle handed to the intra-chunk layer-yield callback.
+pub struct LayerYieldGpuTimer {
+    ev_start: hip_sys::hipEvent_t,
+    ev_end: hip_sys::hipEvent_t,
+    ev_dec: hip_sys::hipEvent_t,
+    stream: Vp,
+}
+
+impl LayerYieldGpuTimer {
+    /// Measures `(prefill_slice_ms, first_decode_step_ms)` using HIP events after the caller has
+    /// executed and synchronized the first decode step on the shared stream.
+    ///
+    /// Because the decode step runs right behind `ev_end` on the same FIFO stream with no
+    /// intermediate CPU sync, both `ev_start` and `ev_end` are already complete when decode step 0
+    /// returns; recording `ev_dec` right after step 0 isolates step 0's true latency without
+    /// charging the prefill slice's wait time to decode.
+    pub fn finish_first_decode_step(&self) -> (f64, f64) {
+        let mut pf_ms = 0.0f32;
+        let mut dec_ms = 0.0f32;
+        unsafe {
+            let _ = hip_sys::hipEventRecord(self.ev_dec, self.stream.cast());
+            let _ = hip_sys::hipEventSynchronize(self.ev_dec);
+            let rc1 = hip_sys::hipEventElapsedTime(&mut pf_ms, self.ev_start, self.ev_end);
+            let rc2 = hip_sys::hipEventElapsedTime(&mut dec_ms, self.ev_end, self.ev_dec);
+            let pf = if rc1 == hip_sys::hipSuccess && pf_ms.is_finite() && pf_ms > 0.0 {
+                f64::from(pf_ms)
+            } else {
+                0.0
+            };
+            let dec = if rc2 == hip_sys::hipSuccess && dec_ms.is_finite() && dec_ms > 0.0 {
+                f64::from(dec_ms)
+            } else {
+                0.0
+            };
+            (pf, dec)
+        }
+    }
+}
+
+#[inline]
+fn sync_t_if_prof(rt: &StandaloneRuntime, prof: bool) -> std::time::Instant {
+    if prof {
+        let _ = rt.sync_stream();
+    }
+    std::time::Instant::now()
 }
 
 unsafe impl Send for OwnedPrefill {}
 
 impl Drop for OwnedPrefill {
     fn drop(&mut self) {
-        if !self.hdr_copied.is_null() {
-            unsafe {
-                let _ = hip_sys::hipEventDestroy(self.hdr_copied);
+        for ev in [
+            &mut self.hdr_copied,
+            &mut self.ple_copied,
+            &mut self.yield_ev_start,
+            &mut self.yield_ev_end,
+            &mut self.yield_ev_dec,
+        ] {
+            if !ev.is_null() {
+                unsafe {
+                    let _ = hip_sys::hipEventDestroy(*ev);
+                }
+                *ev = ptr::null_mut();
             }
-            self.hdr_copied = ptr::null_mut();
-        }
-        if !self.ple_copied.is_null() {
-            unsafe {
-                let _ = hip_sys::hipEventDestroy(self.ple_copied);
-            }
-            self.ple_copied = ptr::null_mut();
         }
         if !self.gemm.is_null() {
             unsafe { (self.fns.gemm_destroy)(self.gemm) };
@@ -640,21 +704,37 @@ impl OwnedPrefill {
 
         let mut hdr_copied: hip_sys::hipEvent_t = ptr::null_mut();
         let mut ple_copied: hip_sys::hipEvent_t = ptr::null_mut();
+        let mut yield_ev_start: hip_sys::hipEvent_t = ptr::null_mut();
+        let mut yield_ev_end: hip_sys::hipEvent_t = ptr::null_mut();
+        let mut yield_ev_dec: hip_sys::hipEvent_t = ptr::null_mut();
         unsafe {
             let rc1 =
                 hip_sys::hipEventCreateWithFlags(&mut hdr_copied, hip_sys::hipEventDisableTiming);
             let rc2 =
                 hip_sys::hipEventCreateWithFlags(&mut ple_copied, hip_sys::hipEventDisableTiming);
-            if rc1 != hip_sys::hipSuccess || rc2 != hip_sys::hipSuccess {
-                if !hdr_copied.is_null() {
-                    let _ = hip_sys::hipEventDestroy(hdr_copied);
-                }
-                if !ple_copied.is_null() {
-                    let _ = hip_sys::hipEventDestroy(ple_copied);
+            let rc3 = hip_sys::hipEventCreate(&mut yield_ev_start);
+            let rc4 = hip_sys::hipEventCreate(&mut yield_ev_end);
+            let rc5 = hip_sys::hipEventCreate(&mut yield_ev_dec);
+            if rc1 != hip_sys::hipSuccess
+                || rc2 != hip_sys::hipSuccess
+                || rc3 != hip_sys::hipSuccess
+                || rc4 != hip_sys::hipSuccess
+                || rc5 != hip_sys::hipSuccess
+            {
+                for ev in [
+                    hdr_copied,
+                    ple_copied,
+                    yield_ev_start,
+                    yield_ev_end,
+                    yield_ev_dec,
+                ] {
+                    if !ev.is_null() {
+                        let _ = hip_sys::hipEventDestroy(ev);
+                    }
                 }
                 (fns.gemm_destroy)(gemm);
                 return Err(format!(
-                    "owned prefill: hipEventCreateWithFlags failed ({rc1:?}, {rc2:?})"
+                    "owned prefill: hipEventCreate failed ({rc1:?}, {rc2:?}, {rc3:?}, {rc4:?}, {rc5:?})"
                 ));
             }
         }
@@ -722,6 +802,9 @@ impl OwnedPrefill {
             ple_rows: vec![0u32; t * n_ple_heads],
             hdr_copied,
             ple_copied,
+            yield_ev_start,
+            yield_ev_end,
+            yield_ev_dec,
             hdr_pending: false,
             ple_pending: false,
             mrope_dev: None,
@@ -774,6 +857,47 @@ impl OwnedPrefill {
         run_head: bool,
         pic: Option<(&[f32], &[i64], &[i32])>,
     ) -> Result<i32, String> {
+        let mut disabled = talus_sched::LayerYieldPlanner::new(0.0);
+        let outcome = self.run_chunk_with_pic_yield(
+            rt,
+            slot,
+            tokens,
+            pos0,
+            prompt_len,
+            max_t,
+            run_head,
+            pic,
+            &mut disabled,
+            false,
+            0.0,
+            &mut |_, _| Ok((0.0, false)),
+        )?;
+        Ok(outcome.pred)
+    }
+
+    /// Like [`Self::run_chunk_with_pic`], with time-adaptive intra-chunk layer yielding driven by
+    /// [`talus_sched::LayerYieldPlanner`]. When `has_active_decoders` is true and `decode_share > 0`,
+    /// keeps the prefill chunk at full GEMM width and pauses cleanly between transformer layers
+    /// every ~`target_slice_ms` to invoke `on_yield(rt, &timer)` for interleaved decode steps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_chunk_with_pic_yield(
+        &mut self,
+        rt: &mut StandaloneRuntime,
+        slot: Option<usize>,
+        tokens: &[i32],
+        pos0: i32,
+        prompt_len: i64,
+        max_t: i32,
+        run_head: bool,
+        pic: Option<(&[f32], &[i64], &[i32])>,
+        yield_planner: &mut talus_sched::LayerYieldPlanner,
+        has_active_decoders: bool,
+        decode_share: f64,
+        on_yield: &mut dyn FnMut(
+            &mut StandaloneRuntime,
+            &LayerYieldGpuTimer,
+        ) -> Result<(f64, bool), String>,
+    ) -> Result<PrefillChunkOutcome, String> {
         struct MropeGuard(Option<unsafe extern "C" fn(*const i32)>);
         impl Drop for MropeGuard {
             fn drop(&mut self) {
@@ -1022,16 +1146,12 @@ impl OwnedPrefill {
         };
         let cap = qsa_selection_width(K_TOPK_MAX_CELLS, cfg.idx_top_k, cfg.idx_block);
         let max_batch = unsafe { (f.fused_max_batch)() }.max(1);
-        let cache = rt
-            .objects
-            .expert_cache
-            .as_ref()
-            .ok_or_else(|| "owned prefill: expert_cache not allocated".to_string())?;
-        let nat_lay = rt
-            .plan
-            .native_experts
-            .as_ref()
-            .ok_or_else(|| "owned prefill: native_experts layout missing".to_string())?;
+        if rt.objects.expert_cache.is_none() {
+            return Err("owned prefill: expert_cache not allocated".to_string());
+        }
+        if rt.plan.native_experts.is_none() {
+            return Err("owned prefill: native_experts layout missing".to_string());
+        }
         let ss = match slot {
             None => &rt.objects.main_session,
             Some(idx) => &rt.objects.batch_sessions[idx],
@@ -1050,12 +1170,6 @@ impl OwnedPrefill {
         let mut blob_ptrs: Vec<*const u8> = vec![ptr::null(); max_batch as usize];
         let prof = std::env::var("TALUS_PF_PROF").ok().as_deref() == Some("1");
         let ev_prof = std::env::var("TALUS_PF_EVPROF").ok().as_deref() == Some("1");
-        let sync_t = || -> std::time::Instant {
-            if prof {
-                let _ = rt.sync_stream();
-            }
-            std::time::Instant::now()
-        };
         let mut ev_t = PfEvTimer::new(ev_prof);
         let mut t_ple = 0.0f64;
         let mut t_hc = 0.0f64;
@@ -1072,10 +1186,19 @@ impl OwnedPrefill {
         let mut t_exp = 0.0f64;
         let mut t_comb = 0.0f64;
         let mut t_df = 0.0f64;
-        let t_all = sync_t();
+        let t_all = sync_t_if_prof(rt, prof);
+
+        let n_layers = cfg.n_layers as usize;
+        let mut yield_sess =
+            yield_planner.begin_chunk(t, n_layers, has_active_decoders, decode_share);
+        if yield_sess.is_enabled() {
+            unsafe {
+                let _ = hip_sys::hipEventRecord(self.yield_ev_start, cs.cast());
+            }
+        }
 
         // 5. Execute all `n_layers` batched layers.
-        for l in 0..cfg.n_layers as usize {
+        for l in 0..n_layers {
             let w = &layers[l];
             unsafe {
                 // --- PLE block (at entry to layer 1, BEFORE layer 1 Attention HC read, matching `prefill.rs:2621`) ---
@@ -1179,7 +1302,7 @@ impl OwnedPrefill {
                     }
                     self.ple_pending = true;
                     ev_t.mark(0, cs);
-                    let tp = sync_t();
+                    let tp = sync_t_if_prof(rt, prof);
                     if let Some(ref sp) = standalone_ple {
                         let hdim = hc * n;
                         let use_batch_ple = sp.ple_postops_batch_raw.is_some()
@@ -1313,11 +1436,11 @@ impl OwnedPrefill {
                         }
                     }
                     if prof {
-                        t_ple += sync_t().duration_since(tp).as_secs_f64() * 1000.0;
+                        t_ple += sync_t_if_prof(rt, prof).duration_since(tp).as_secs_f64() * 1000.0;
                     }
                 }
 
-                let th0 = sync_t();
+                let th0 = sync_t_if_prof(rt, prof);
                 ev_t.mark(1, cs);
                 // --- Attention/Mixer HC Read --- (fused into previous layer's MoE HC write except at l=0 or after PLE at l=1)
                 if l == 0 || (l == 1 && ple_on) {
@@ -1348,7 +1471,7 @@ impl OwnedPrefill {
                         );
                     }
                 }
-                let thcd0 = sync_t();
+                let thcd0 = sync_t_if_prof(rt, prof);
                 let fused0 = t64 >= 16
                     && !w.hc_down[0].is_null()
                     && !w.hc_inject[0].is_null()
@@ -1369,7 +1492,7 @@ impl OwnedPrefill {
                     if fused0 {
                         n_hcd_ok += 1;
                     }
-                    t_hcd += sync_t().duration_since(thcd0).as_secs_f64() * 1000.0;
+                    t_hcd += sync_t_if_prof(rt, prof).duration_since(thcd0).as_secs_f64() * 1000.0;
                 }
                 if !fused0 {
                     let wd0 = self.hc_bf16_ptr(w.hc_down[0], w.hc_q8_down[0], hc_lr * hc * n, cs);
@@ -1406,7 +1529,7 @@ impl OwnedPrefill {
                     cs,
                     ptr::null_mut(),
                 );
-                let tupm0 = sync_t();
+                let tupm0 = sync_t_if_prof(rt, prof);
                 ev_t.mark(2, cs);
                 let need_tap =
                     dflash_active && super::dflash::tap_needed_for_chunk(l as i64, rem_after);
@@ -1452,7 +1575,7 @@ impl OwnedPrefill {
                     if upmixed0 {
                         n_upm_ok += 1;
                     }
-                    t_upm += sync_t().duration_since(tupm0).as_secs_f64() * 1000.0;
+                    t_upm += sync_t_if_prof(rt, prof).duration_since(tupm0).as_secs_f64() * 1000.0;
                 }
                 let ldx_m0 = if upmixed0 { ldx_n } else { 0 };
                 if !upmixed0 {
@@ -1488,9 +1611,9 @@ impl OwnedPrefill {
                     super::dflash::tap_prefill(l as i64, self.mixed.as_ptr(), t64, cs);
                 }
                 if prof {
-                    t_hc += sync_t().duration_since(th0).as_secs_f64() * 1000.0;
+                    t_hc += sync_t_if_prof(rt, prof).duration_since(th0).as_secs_f64() * 1000.0;
                 }
-                let tm0 = sync_t();
+                let tm0 = sync_t_if_prof(rt, prof);
                 ev_t.mark(if qsa_idx[l] < 0 { 3 } else { 4 }, cs);
 
                 // --- Mixer: GDN or QSA ---
@@ -1917,15 +2040,15 @@ impl OwnedPrefill {
 
                 // --- Fused Attention HC Write + MoE HC Read Norm ---
                 if prof {
-                    let dt = sync_t().duration_since(tm0).as_secs_f64() * 1000.0;
+                    let dt = sync_t_if_prof(rt, prof).duration_since(tm0).as_secs_f64() * 1000.0;
                     if qsa_idx[l] < 0 {
                         t_gdn += dt;
                     } else {
                         t_qsa += dt;
                     }
                 }
-                let tmhc0 = sync_t();
-                let twr0 = sync_t();
+                let tmhc0 = sync_t_if_prof(rt, prof);
+                let twr0 = sync_t_if_prof(rt, prof);
                 ev_t.mark(5, cs);
                 if r16_fmt > 0 {
                     (f.gr16_write_norm_rs)(
@@ -1960,7 +2083,7 @@ impl OwnedPrefill {
                     );
                 }
                 if prof {
-                    t_wr += sync_t().duration_since(twr0).as_secs_f64() * 1000.0;
+                    t_wr += sync_t_if_prof(rt, prof).duration_since(twr0).as_secs_f64() * 1000.0;
                 }
                 ev_t.mark(6, cs);
                 let fused1 = t64 >= 16
@@ -2105,9 +2228,9 @@ impl OwnedPrefill {
 
                 // --- MoE Router + Shared Expert + Fused Routed Experts ---
                 if prof {
-                    t_hc += sync_t().duration_since(tmhc0).as_secs_f64() * 1000.0;
+                    t_hc += sync_t_if_prof(rt, prof).duration_since(tmhc0).as_secs_f64() * 1000.0;
                 }
-                let tmfe0 = sync_t();
+                let tmfe0 = sync_t_if_prof(rt, prof);
                 ev_t.mark(7, cs);
                 (f.gemm_bf16)(
                     self.gemm,
@@ -2190,12 +2313,12 @@ impl OwnedPrefill {
                 );
 
                 // Fused routed experts (all resident in `cache.base`)
-                let texp0 = sync_t();
+                let texp0 = sync_t_if_prof(rt, prof);
                 ev_t.mark(8, cs);
                 if prof {
                     t_sh += texp0.duration_since(tmfe0).as_secs_f64() * 1000.0;
                 }
-                let row = &nat_lay.rows[l];
+                let row = &rt.plan.native_experts.as_ref().unwrap().rows[l];
                 let row_bytes = |ty: i32, cols: i64| -> u64 {
                     if let Some((eb, bb)) = super::weights::native::block_geometry(ty as u32) {
                         ((cols.max(0) as u64) / eb.max(1)) * bb
@@ -2245,6 +2368,7 @@ impl OwnedPrefill {
                     self.src_dev.as_mut_ptr(),
                     cs,
                 );
+                let cache = rt.objects.expert_cache.as_ref().unwrap();
                 let mut e0 = 0i32;
                 while e0 < ne as i32 {
                     let e1 = (e0 + max_batch).min(ne as i32);
@@ -2276,7 +2400,7 @@ impl OwnedPrefill {
                     );
                     e0 = e1;
                 }
-                let tcomb0 = sync_t();
+                let tcomb0 = sync_t_if_prof(rt, prof);
                 ev_t.mark(9, cs);
                 if prof {
                     t_exp += tcomb0.duration_since(texp0).as_secs_f64() * 1000.0;
@@ -2390,16 +2514,60 @@ impl OwnedPrefill {
                     }
                 }
                 if prof {
-                    let tn = sync_t();
+                    let tn = sync_t_if_prof(rt, prof);
                     t_comb += tn.duration_since(tcomb0).as_secs_f64() * 1000.0;
                     t_moe += tn.duration_since(tmfe0).as_secs_f64() * 1000.0;
                 }
             }
+            if yield_sess.should_yield_after(l, n_layers) {
+                unsafe {
+                    let _ = hip_sys::hipEventRecord(self.yield_ev_end, cs.cast());
+                    if let Some(mset) = _mrope_guard.0 {
+                        mset(ptr::null());
+                    }
+                }
+                let timer = LayerYieldGpuTimer {
+                    ev_start: self.yield_ev_start,
+                    ev_end: self.yield_ev_end,
+                    ev_dec: self.yield_ev_dec,
+                    stream: cs,
+                };
+                let yres = on_yield(rt, &timer);
+                if let Some(mset) = _mrope_guard.0 {
+                    if let Some(ref mbuf) = self.mrope_dev {
+                        unsafe {
+                            mset(mbuf.as_ptr());
+                        }
+                    }
+                }
+                let (pf_ms, keep_yielding) = yres?;
+                yield_sess.record_yield(yield_planner, l, n_layers, pf_ms);
+                if !keep_yielding {
+                    yield_sess = talus_sched::ChunkYieldSession::disabled();
+                } else {
+                    unsafe {
+                        let _ = hip_sys::hipEventRecord(self.yield_ev_start, cs.cast());
+                    }
+                }
+            }
         }
+
+        let yields_done = yield_sess.yields_done();
+        let unyielded_tail_ms = if yields_done > 0 {
+            let rem_layers = yield_sess.remaining_layers_after_last_yield(n_layers);
+            let ema = yield_planner.ema_ms_per_layer();
+            Some(if ema > 0.0 {
+                (rem_layers as f64) * ema
+            } else {
+                0.0
+            })
+        } else {
+            None
+        };
 
         // 6. DFlash2 prefill KV inject for this chunk.
         ev_t.mark(0, cs);
-        let tdf0 = sync_t();
+        let tdf0 = sync_t_if_prof(rt, prof);
         if dflash_active {
             let df_key = match slot {
                 None => ptr::dangling_mut::<c_void>(),
@@ -2412,11 +2580,11 @@ impl OwnedPrefill {
             }
         }
         if prof {
-            t_df += sync_t().duration_since(tdf0).as_secs_f64() * 1000.0;
+            t_df += sync_t_if_prof(rt, prof).duration_since(tdf0).as_secs_f64() * 1000.0;
         }
 
         // 7. If this is the final chunk, copy row `t - 1` of `R` into `verifier_arena.r` and run `record_head`.
-        let thd0 = sync_t();
+        let thd0 = sync_t_if_prof(rt, prof);
         if run_head {
             if r16_fmt > 0 {
                 unsafe {
@@ -2465,16 +2633,20 @@ impl OwnedPrefill {
                 );
             }
             if prof {
-                let t_head = sync_t().duration_since(thd0).as_secs_f64() * 1000.0;
-                let tot = sync_t().duration_since(t_all).as_secs_f64() * 1000.0;
+                let t_head = sync_t_if_prof(rt, prof).duration_since(thd0).as_secs_f64() * 1000.0;
+                let tot = sync_t_if_prof(rt, prof).duration_since(t_all).as_secs_f64() * 1000.0;
                 eprintln!("[pf_prof] t={t} pos0={pos0} total={tot:.1}ms ({:.0} tok/s) ple={t_ple:.1}ms hc={t_hc:.1}ms (hcd={t_hcd:.1}/{n_hcd_ok} upm={t_upm:.1}/{n_upm_ok} wr={t_wr:.1}) gdn={t_gdn:.1}ms qsa={t_qsa:.1}ms moe={t_moe:.1}ms (sh={t_sh:.1} exp={t_exp:.1} comb={t_comb:.1} dm16={n_dm16_ok}) df={t_df:.1}ms head={t_head:.1}ms", (t as f64) * 1000.0 / tot.max(0.001));
             }
-            return Ok(rt.window_io.m_out.as_slice()[0]);
+            return Ok(PrefillChunkOutcome {
+                pred: rt.window_io.m_out.as_slice()[0],
+                yields: yields_done,
+                unyielded_tail_ms,
+            });
         }
 
-        if ev_prof || prof {
-            rt.sync_stream()?;
-        }
+        // Synchronize at chunk boundary so `BPP` progress/tok/s reflects actual GPU completion
+        // and Fair round-robin switching between prefill slots never misattributes GPU time.
+        rt.sync_stream()?;
         if ev_prof {
             ev_t.fold();
             let m = &ev_t.ms;
@@ -2486,9 +2658,13 @@ impl OwnedPrefill {
             );
         }
         if prof {
-            let tot = sync_t().duration_since(t_all).as_secs_f64() * 1000.0;
+            let tot = sync_t_if_prof(rt, prof).duration_since(t_all).as_secs_f64() * 1000.0;
             eprintln!("[pf_prof] t={t} pos0={pos0} total={tot:.1}ms ({:.0} tok/s) ple={t_ple:.1}ms hc={t_hc:.1}ms (hcd={t_hcd:.1}/{n_hcd_ok} upm={t_upm:.1}/{n_upm_ok} wr={t_wr:.1}) gdn={t_gdn:.1}ms qsa={t_qsa:.1}ms moe={t_moe:.1}ms (sh={t_sh:.1} exp={t_exp:.1} comb={t_comb:.1} dm16={n_dm16_ok}) df={t_df:.1}ms", (t as f64) * 1000.0 / tot.max(0.001));
         }
-        Ok(0)
+        Ok(PrefillChunkOutcome {
+            pred: 0,
+            yields: yields_done,
+            unyielded_tail_ms,
+        })
     }
 }

@@ -24,9 +24,9 @@ use crate::qwen4exp::spec::parse_logit_bias;
 use talus_mem::kv_pool::SessionPoolController;
 use talus_mem::probe::probe_mem_figures;
 use talus_sched::{
-    parse_gen_line, parse_slot_command, prefill_sched_from_env, select_prefill_slot,
-    write_done_line, write_mem_line, write_pool_line, write_pp_line, write_resume_line,
-    write_token_line, CancelToken, DoneStats, GenCommand, InputQueue, PrefillCand, SlotCommand,
+    parse_gen_line, parse_slot_command, write_done_line, write_mem_line, write_pool_line,
+    write_pp_line, write_resume_line, write_token_line, CancelToken, DecodeInterleaver, DoneStats,
+    GenCommand, InputQueue, LayerYieldPlanner, PrefillCand, PrefillScheduler, SlotCommand,
     WaitLine,
 };
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
@@ -1753,6 +1753,608 @@ impl VisionWorker {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_nemochonk_decode_round<W: Write>(
+    eng: &mut NemochonkEngine,
+    slots: &mut [Option<BatchSlot>],
+    pool_ctl: &mut SessionPoolController,
+    out: &mut W,
+    eos_ids: &[i32],
+    mtp_depth: usize,
+    batch_mtp: bool,
+    batch_mtp_max_b: usize,
+    scratch: &mut Vec<f32>,
+) -> bool {
+    let actives: Vec<usize> = (0..slots.len()).filter(|&s| slots[s].is_some()).collect();
+    if actives.is_empty() {
+        return false;
+    }
+    let t_round = Instant::now();
+
+    // Determine whether packed --batch-mtp can run on this active set
+    let b = actives.len();
+    let d_cap = (MAX_VERIFY_ROWS / b).saturating_sub(1);
+    let any_constrained = actives.iter().any(|&s| {
+        let rt = slots[s].as_ref().unwrap();
+        rt.matcher.is_some() || rt.logit_bias.is_some()
+    });
+    let use_solo_dflash = b == 1 && !any_constrained && eng.dflash_ready_for_slot(actives[0]);
+    let d_batch =
+        if ((eng.has_mtp() && mtp_depth > 0 && (b == 1 || (batch_mtp && b <= batch_mtp_max_b)))
+            || use_solo_dflash)
+            && !any_constrained
+        {
+            let min_room = actives
+                .iter()
+                .map(|&s| {
+                    let rt = slots[s].as_ref().unwrap();
+                    let room_ctx = eng
+                        .session_cap_limit(s)
+                        .saturating_sub(eng.session_pos(s) + 1);
+                    let room_gen = rt.max_new.saturating_sub(rt.emitted);
+                    room_ctx.min(room_gen.saturating_sub(1))
+                })
+                .min()
+                .unwrap_or(0);
+            // Scale MTP draft depth by batch size B to stay inside the MXFP4/Q8_0
+            // bandwidth sweet spot (`B=1..2: d<=3`, `B=3..4: d<=2`, `B>=5: d<=1`).
+            let b_depth_cap = if use_solo_dflash {
+                d_cap
+            } else {
+                match b {
+                    1 | 2 => mtp_depth,
+                    3 | 4 => mtp_depth.min(2),
+                    _ => mtp_depth.min(1),
+                }
+            };
+            b_depth_cap.min(d_cap).min(min_room)
+        } else {
+            0
+        };
+
+    if d_batch > 0 {
+        // Hybrid drafting: at B=1 allow full CopyProposer/SuffixDrafter bypass +
+        // MTP chaining up to W=16; at B>=2 keep uniform per-slot draft lengths
+        // so slot-independent HIP graphs stay tiny and hot (zero cold captures).
+        let seeds: Vec<i32> = actives
+            .iter()
+            .map(|&s| slots[s].as_ref().unwrap().last_tok)
+            .collect();
+        let slot_lims: Vec<usize> = actives
+            .iter()
+            .map(|&s| {
+                let rt = slots[s].as_ref().unwrap();
+                let room_ctx = eng
+                    .session_cap_limit(s)
+                    .saturating_sub(eng.session_pos(s) + 1);
+                let room_gen = rt.max_new.saturating_sub(rt.emitted);
+                d_cap.min(room_ctx).min(room_gen.saturating_sub(1))
+            })
+            .collect();
+        let mut lookup_all_ok = b == 1;
+        let mut lookup_drafts: Vec<Vec<i32>> = Vec::with_capacity(b);
+        let mut draft_origins: Vec<DraftOrigin> = Vec::with_capacity(b);
+        if b == 1 {
+            for (bi, &s) in actives.iter().enumerate() {
+                let rt = slots[s].as_mut().unwrap();
+                let sampled = rt.needs_logits && !rt.samp.is_greedy();
+                if let Some((dr, orig)) = propose_zero_cost_drafts(
+                    rt.copy.as_ref(),
+                    &mut rt.suffix,
+                    &rt.policy,
+                    slot_lims[bi],
+                    sampled,
+                    eos_ids,
+                ) {
+                    lookup_drafts.push(dr);
+                    draft_origins.push(orig);
+                } else {
+                    lookup_all_ok = false;
+                    break;
+                }
+            }
+        }
+        let mut solo_df_out: Option<crate::dflash::DFlashDraftOut> = None;
+        let mut solo_df_tree: Option<talus_spec::SpecTree> = None;
+        let (mut drafts_vec, mtp_pos0_ready) = if lookup_all_ok && lookup_drafts.len() == b {
+            (lookup_drafts, false)
+        } else if use_solo_dflash && eng.dflash_tree_enabled() {
+            draft_origins.clear();
+            let s0 = actives[0];
+            match eng.dflash_draft_tree_solo(s0, seeds[0], slot_lims[0]) {
+                Ok(tree) => {
+                    solo_df_tree = Some(tree);
+                    draft_origins.push(DraftOrigin::MtpOnly);
+                    (vec![Vec::new()], false)
+                }
+                Err(e) => {
+                    eprintln!("talus-nemochonk: dflash_draft_tree_solo failed: {e}");
+                    for &s in &actives {
+                        if let Some(rt) = slots[s].take() {
+                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                        }
+                    }
+                    return true;
+                }
+            }
+        } else if use_solo_dflash {
+            draft_origins.clear();
+            let s0 = actives[0];
+            let (tau, df_seed, ctr) = {
+                let rt = slots[s0].as_mut().unwrap();
+                let sampled = rt.needs_logits && !rt.samp.is_greedy();
+                let tau = if sampled && rt.samp.temp > 0.0 {
+                    crate::dflash::effective_draft_tau(rt.samp.temp, eng.dflash_is_causal())
+                } else {
+                    0.0
+                };
+                let df_seed = if tau > 0.0 {
+                    rt.rng.next_u64() as u32
+                } else {
+                    0
+                };
+                (tau, df_seed, rt.emitted as u32)
+            };
+            match eng.dflash_draft_solo(s0, seeds[0], slot_lims[0], tau, df_seed, ctr) {
+                Ok(out) => {
+                    let toks = out.tokens.clone();
+                    if out.has_q() {
+                        solo_df_out = Some(out);
+                    }
+                    draft_origins.push(DraftOrigin::MtpOnly);
+                    (vec![toks], false)
+                }
+                Err(e) => {
+                    eprintln!("talus-nemochonk: dflash_draft_solo failed: {e}");
+                    for &s in &actives {
+                        if let Some(rt) = slots[s].take() {
+                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                        }
+                    }
+                    return true;
+                }
+            }
+        } else {
+            draft_origins.clear();
+            match eng.mtp_draft_batch(&actives, &seeds, d_batch) {
+                Ok(mut v) => {
+                    if b == 1 {
+                        for (bi, &s) in actives.iter().enumerate() {
+                            let rt = slots[s].as_mut().unwrap();
+                            let sampled = rt.needs_logits && !rt.samp.is_greedy();
+                            let orig = try_chain_after_mtp(
+                                &mut v[bi],
+                                rt.copy.as_ref(),
+                                &mut rt.suffix,
+                                &rt.policy,
+                                slot_lims[bi],
+                                sampled,
+                                eos_ids,
+                            );
+                            draft_origins.push(orig);
+                        }
+                    } else {
+                        for _ in 0..b {
+                            draft_origins.push(DraftOrigin::MtpOnly);
+                        }
+                    }
+                    (v, true)
+                }
+                Err(e) => {
+                    eprintln!("talus-nemochonk: mtp_draft_batch failed: {e}");
+                    for &s in &actives {
+                        if let Some(rt) = slots[s].take() {
+                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                        }
+                    }
+                    return true;
+                }
+            }
+        };
+
+        let mut outcomes: Vec<Result<(usize, i32), String>> = Vec::with_capacity(b);
+        let mut offered_counts: Vec<usize> = drafts_vec.iter().map(Vec::len).collect();
+
+        if let Some(ref tree) = solo_df_tree {
+            let s0 = actives[0];
+            offered_counts[0] = tree.n_drafts();
+            if let Err(e) = eng.verify_tree_solo(s0, tree) {
+                eprintln!("talus-nemochonk: verify_tree_solo failed: {e}");
+                for &s in &actives {
+                    if let Some(rt) = slots[s].take() {
+                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                    }
+                }
+                return true;
+            }
+            let tree_res = {
+                let rt = slots[s0].as_mut().unwrap();
+                let greedy_0 = !rt.needs_logits || rt.samp.is_greedy();
+                if greedy_0 {
+                    eng.decide_tree_greedy_gpu(tree).inspect(|o| {
+                        for &tok in o.path_tokens.iter().skip(1) {
+                            rt.hist.push(tok);
+                        }
+                        rt.hist.push(o.bonus_token);
+                    })
+                } else {
+                    eng.decide_tree_sampled_gpu(tree, &rt.samp, &mut rt.hist, &mut rt.rng)
+                }
+            };
+            match tree_res {
+                Ok(outcome) => {
+                    if let Err(e) = eng.commit_verify_tree(s0, tree, &outcome) {
+                        eprintln!("talus-nemochonk: commit_verify_tree failed: {e}");
+                        for &s in &actives {
+                            if let Some(rt) = slots[s].take() {
+                                let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                                emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                            }
+                        }
+                        return true;
+                    }
+                    drafts_vec[0] = outcome.path_tokens[1..].to_vec();
+                    outcomes.push(Ok((outcome.accepted, outcome.bonus_token)));
+                }
+                Err(e) => outcomes.push(Err(e.to_string())),
+            }
+        } else {
+            let windows_owned: Vec<Vec<i32>> = (0..b)
+                .map(|bi| {
+                    let mut w = Vec::with_capacity(1 + drafts_vec[bi].len());
+                    w.push(seeds[bi]);
+                    w.extend_from_slice(&drafts_vec[bi]);
+                    w
+                })
+                .collect();
+            let windows_ref: Vec<&[i32]> = windows_owned.iter().map(Vec::as_slice).collect();
+            let total_rows: usize = windows_owned.iter().map(Vec::len).sum();
+
+            if let Err(e) = eng.verify_windows_batch(&actives, &windows_ref) {
+                eprintln!("talus-nemochonk: verify_windows_batch failed: {e}");
+                for &s in &actives {
+                    if let Some(rt) = slots[s].take() {
+                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                    }
+                }
+                return true;
+            }
+
+            let all_greedy = actives.iter().all(|&s| {
+                let rt = slots[s].as_ref().unwrap();
+                !rt.needs_logits || rt.samp.is_greedy()
+            });
+
+            let mut k_commits = vec![1usize; b];
+
+            if all_greedy {
+                match eng.greedy_argmax_batch(total_rows) {
+                    Ok(argmaxes) => {
+                        let mut base = 0usize;
+                        for (bi, &s) in actives.iter().enumerate() {
+                            let rt = slots[s].as_mut().unwrap();
+                            let d_bi = drafts_vec[bi].len();
+                            let mut acc = 0usize;
+                            while acc < d_bi && argmaxes[base + acc] == drafts_vec[bi][acc] {
+                                rt.hist.push(drafts_vec[bi][acc]);
+                                acc += 1;
+                            }
+                            let bonus = argmaxes[base + acc];
+                            rt.hist.push(bonus);
+                            k_commits[bi] = acc + 1;
+                            outcomes.push(Ok((acc, bonus)));
+                            base += 1 + d_bi;
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        outcomes = vec![Err(msg); b];
+                    }
+                }
+            } else {
+                let mut base = 0usize;
+                for (bi, &s) in actives.iter().enumerate() {
+                    let rt = slots[s].as_mut().unwrap();
+                    let d_bi = drafts_vec[bi].len();
+                    let wlen_bi = 1 + d_bi;
+                    let greedy_bi = !rt.needs_logits || rt.samp.is_greedy();
+                    if greedy_bi {
+                        match eng.greedy_argmax_batch(base + wlen_bi) {
+                            Ok(argmaxes) => {
+                                let mut acc = 0usize;
+                                while acc < d_bi && argmaxes[base + acc] == drafts_vec[bi][acc] {
+                                    rt.hist.push(drafts_vec[bi][acc]);
+                                    acc += 1;
+                                }
+                                let bonus = argmaxes[base + acc];
+                                rt.hist.push(bonus);
+                                k_commits[bi] = acc + 1;
+                                outcomes.push(Ok((acc, bonus)));
+                            }
+                            Err(e) => outcomes.push(Err(e.to_string())),
+                        }
+                    } else {
+                        let q_closure = if bi == 0 {
+                            solo_df_out
+                                .as_ref()
+                                .map(|df| move |step: usize, tok: i32| df.q_prob(step, tok))
+                        } else {
+                            None
+                        };
+                        let q_ref: Option<&dyn Fn(usize, i32) -> f64> =
+                            q_closure.as_ref().map(|f| f as &dyn Fn(usize, i32) -> f64);
+                        match eng.decide_sampled_gpu_with_q(
+                            base,
+                            &drafts_vec[bi],
+                            q_ref,
+                            &rt.samp,
+                            &mut rt.hist,
+                            &mut rt.rng,
+                        ) {
+                            Ok((acc, bonus)) => {
+                                k_commits[bi] = acc + 1;
+                                outcomes.push(Ok((acc, bonus)));
+                            }
+                            Err(e) => outcomes.push(Err(e.to_string())),
+                        }
+                    }
+                    base += wlen_bi;
+                }
+            }
+
+            if let Err(e) =
+                eng.commit_verify_batch_ex(&actives, &windows_ref, &k_commits, mtp_pos0_ready)
+            {
+                eprintln!("talus-nemochonk: commit_verify_batch failed: {e}");
+                for &s in &actives {
+                    if let Some(rt) = slots[s].take() {
+                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                    }
+                }
+                return true;
+            }
+        }
+
+        let round_ms = t_round.elapsed().as_secs_f64() * 1000.0;
+        for (bi, &s) in actives.iter().enumerate() {
+            pool_ctl.touch(s);
+            let mut finished: Option<&'static str> = None;
+            let emitted_now;
+            let dec_ms;
+            let save_snap;
+            let acc_tot;
+            let off_tot;
+            {
+                let rt = slots[s].as_mut().unwrap();
+                match &outcomes[bi] {
+                    Err(e) => {
+                        eprintln!("talus-nemochonk: slot {s} mtp error: {e}");
+                        finished = Some(if e.contains("nonfinite") {
+                            "nonfinite"
+                        } else {
+                            "error"
+                        });
+                    }
+                    Ok((n_acc, bonus)) => {
+                        let (n_acc, bonus) = (*n_acc, *bonus);
+                        let orig = draft_origins
+                            .get(bi)
+                            .copied()
+                            .unwrap_or(DraftOrigin::MtpOnly);
+                        observe_draft_origin(
+                            orig,
+                            &mut rt.copy,
+                            &mut rt.policy,
+                            offered_counts[bi],
+                            n_acc,
+                            round_ms,
+                        );
+                        rt.offered += offered_counts[bi];
+                        rt.accepted += n_acc;
+                        for &tok in drafts_vec[bi][..n_acc]
+                            .iter()
+                            .chain(std::iter::once(&bonus))
+                        {
+                            emit!(out, "BT {s} {tok}");
+                            rt.emitted += 1;
+                            rt.last_tok = tok;
+                            rt.suffix.append(tok);
+                            if let Some(ref mut cp) = rt.copy {
+                                cp.push(tok);
+                            }
+                            if !rt.ignore_eos && eos_ids.contains(&tok) {
+                                finished = Some("stop");
+                                break;
+                            }
+                            if rt.emitted >= rt.max_new
+                                || eng.session_pos(s) + 1 >= eng.session_cap_limit(s)
+                            {
+                                finished = Some("length");
+                                break;
+                            }
+                        }
+                    }
+                }
+                emitted_now = rt.emitted;
+                dec_ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                save_snap =
+                    rt.use_cache && finished.is_some_and(|f| f != "error" && f != "nonfinite");
+                acc_tot = rt.accepted;
+                off_tot = rt.offered;
+            }
+            if let Some(fin) = finished {
+                if fin == "nonfinite" {
+                    let _ = eng.reset_session(s);
+                } else if save_snap {
+                    let _ = eng.save_gdp_snapshot(s);
+                }
+                slots[s] = None;
+                if off_tot > 0 {
+                    emit!(
+                        out,
+                        "BDONE {s} {emitted_now} {fin} {dec_ms:.1} {acc_tot} {off_tot}"
+                    );
+                } else {
+                    emit!(out, "BDONE {s} {emitted_now} {fin} {dec_ms:.1}");
+                }
+                let tps = if dec_ms > 0.0 {
+                    (emitted_now as f64) * 1000.0 / dec_ms
+                } else {
+                    0.0
+                };
+                eprintln!(
+                                    "talus-nemochonk: slot {s} done ({fin}): {emitted_now} tok in {dec_ms:.1} ms ({tps:.2} tok/s), mtp {acc_tot}/{off_tot}"
+                                );
+            }
+        }
+        return true;
+    }
+
+    // Plain packed decode_batch fallback (no MTP or constrained decoding or 1 token remaining)
+    let step_toks: Vec<i32> = actives
+        .iter()
+        .map(|&s| slots[s].as_ref().unwrap().last_tok)
+        .collect();
+
+    if let Err(e) = eng.decode_batch(&actives, &step_toks) {
+        eprintln!("talus-nemochonk: decode_batch failed: {e}");
+        for &s in &actives {
+            if let Some(rt) = slots[s].take() {
+                let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+                emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+            }
+        }
+        return true;
+    }
+
+    let all_greedy = actives.iter().all(|&s| {
+        let rt = slots[s].as_ref().unwrap();
+        (!rt.needs_logits || rt.samp.is_greedy()) && rt.logit_bias.is_none() && rt.matcher.is_none()
+    });
+
+    let next_toks: Vec<Result<Option<i32>, String>> = if all_greedy {
+        match eng.greedy_argmax_batch(actives.len()) {
+            Ok(v) => v.into_iter().map(|t| Ok(Some(t))).collect(),
+            Err(e) => {
+                let msg = e.to_string();
+                vec![Err(msg); actives.len()]
+            }
+        }
+    } else {
+        actives
+            .iter()
+            .enumerate()
+            .map(|(bi, &s)| {
+                let rt = slots[s].as_mut().unwrap();
+                if rt.logit_bias.is_none() && rt.matcher.is_none() {
+                    eng.sample_row_gpu(bi, &rt.samp, &rt.hist, &mut rt.rng)
+                        .map(Some)
+                        .map_err(|e| e.to_string())
+                } else {
+                    match eng.host_logits_row(bi) {
+                        Ok(logits) => {
+                            let greedy = !rt.needs_logits || rt.samp.is_greedy();
+                            Ok(pick_token_from_logits(
+                                logits,
+                                &rt.samp,
+                                greedy,
+                                &rt.hist,
+                                &mut rt.rng,
+                                rt.logit_bias.as_deref(),
+                                rt.matcher.as_ref(),
+                                scratch,
+                            ))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+            })
+            .collect()
+    };
+
+    for (bi, &s) in actives.iter().enumerate() {
+        pool_ctl.touch(s);
+        let mut finished: Option<&'static str> = None;
+        let emitted_now;
+        let dec_ms;
+        let save_snap;
+        let acc_tot;
+        let off_tot;
+        {
+            let rt = slots[s].as_mut().unwrap();
+            match &next_toks[bi] {
+                Err(e) => {
+                    eprintln!("talus-nemochonk: slot {s} sample error: {e}");
+                    finished = Some(if e.contains("nonfinite") {
+                        "nonfinite"
+                    } else {
+                        "error"
+                    });
+                }
+                Ok(None) => {
+                    finished = Some("stop");
+                }
+                Ok(Some(tok)) => {
+                    let tok = *tok;
+                    emit!(out, "BT {s} {tok}");
+                    rt.emitted += 1;
+                    rt.last_tok = tok;
+                    rt.hist.push(tok);
+                    rt.suffix.append(tok);
+                    if let Some(ref mut cp) = rt.copy {
+                        cp.push(tok);
+                    }
+                    if let Some(ref mut m) = rt.matcher {
+                        m.advance(tok as u32);
+                    }
+                    if !rt.ignore_eos && eos_ids.contains(&tok) {
+                        finished = Some("stop");
+                    } else if rt.emitted >= rt.max_new
+                        || eng.session_pos(s) + 1 >= eng.session_cap_limit(s)
+                    {
+                        finished = Some("length");
+                    }
+                }
+            }
+            emitted_now = rt.emitted;
+            dec_ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
+            save_snap = rt.use_cache && finished.is_some_and(|f| f != "error" && f != "nonfinite");
+            acc_tot = rt.accepted;
+            off_tot = rt.offered;
+        }
+        if let Some(fin) = finished {
+            if fin == "nonfinite" {
+                let _ = eng.reset_session(s);
+            } else if save_snap {
+                let _ = eng.save_gdp_snapshot(s);
+            }
+            slots[s] = None;
+            if off_tot > 0 {
+                emit!(
+                    out,
+                    "BDONE {s} {emitted_now} {fin} {dec_ms:.1} {acc_tot} {off_tot}"
+                );
+            } else {
+                emit!(out, "BDONE {s} {emitted_now} {fin} {dec_ms:.1}");
+            }
+            let tps = if dec_ms > 0.0 {
+                (emitted_now as f64) * 1000.0 / dec_ms
+            } else {
+                0.0
+            };
+            eprintln!(
+                                "talus-nemochonk: slot {s} done ({fin}): {emitted_now} tok in {dec_ms:.1} ms ({tps:.2} tok/s)"
+                            );
+        }
+    }
+    true
+}
+
 fn serve_batched(
     eng: &mut NemochonkEngine,
     model_path: &Path,
@@ -1810,10 +2412,9 @@ fn serve_batched(
     let mut prefills: Vec<Option<PendingPrefill>> = (0..n_slots).map(|_| None).collect();
     let mut pending_vision: Vec<Option<PendingVisionPrefill>> =
         (0..n_slots).map(|_| None).collect();
-    let mut decode_share: f64 = 0.5;
-    let mut decode_debt_ms: f64 = 0.0;
-    let (pf_sched_mode, pf_max_conc) = prefill_sched_from_env();
-    let mut last_pf_rr_slot: Option<usize> = None;
+    let mut interleaver = DecodeInterleaver::from_env();
+    let mut pf_sched = PrefillScheduler::from_env();
+    let mut yield_planner = LayerYieldPlanner::from_env();
     let pool_cap_limits = (0..eng.n_sessions())
         .map(|s| eng.session_cap_limit(s))
         .collect::<Vec<_>>();
@@ -2012,27 +2613,17 @@ fn serve_batched(
                             }
                         })
                         .collect();
-                    let next_pf = select_prefill_slot(
-                        &pf_cands,
-                        pf_sched_mode,
-                        pf_max_conc,
-                        last_pf_rr_slot,
-                        eng.opts().kv_pool_tokens,
-                        active_used_kv,
-                    );
+                    let next_pf =
+                        pf_sched.peek(&pf_cands, eng.opts().kv_pool_tokens, active_used_kv);
                     let has_fast_pf = next_pf.is_some_and(|(_, is_fast)| is_fast);
 
                     // Interleave larger BPREFILL chunks with active decode steps according to `decode_share`.
-                    let run_prefill_now = has_fast_pf
-                        || (next_pf.is_some()
-                            && (actives.is_empty()
-                                || (decode_share < 0.99 && decode_debt_ms <= 0.0)));
+                    let run_prefill_now = next_pf.is_some()
+                        && !interleaver.should_run_decode(!actives.is_empty(), true, has_fast_pf);
 
                     if run_prefill_now {
                         let (pick_s, is_fast_admit) = next_pf.unwrap();
-                        if !is_fast_admit {
-                            last_pf_rr_slot = Some(pick_s);
-                        }
+                        pf_sched.note_dispatched(pick_s, is_fast_admit);
                         let mut pf = prefills[pick_s].take().unwrap();
                         if pf.cancelled || input.take_slot_cancel(pick_s) {
                             let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
@@ -2163,18 +2754,77 @@ fn serve_batched(
                             let remaining_after = tail_len.saturating_sub(pf.tail_off + step_n);
                             let mtp_win = eng.opts().mtp_window;
                             let skip_mtp = !is_last && mtp_win > 0 && remaining_after >= mtp_win;
+                            let mut decode_in_chunk_ms = 0.0f64;
+                            let has_dec_now = !actives.is_empty();
+                            let share_now = interleaver.decode_share();
                             let r = vis_res.and_then(|()| {
-                                eng.prefill_one_chunk_ex(pick_s, chunk_toks, is_last, skip_mtp)
-                                    .map_err(|e| engine_error_text(&e))
+                                eng.prefill_one_chunk_ex_yield(
+                                    pick_s,
+                                    chunk_toks,
+                                    is_last,
+                                    skip_mtp,
+                                    &mut yield_planner,
+                                    has_dec_now && !is_fast_admit,
+                                    share_now,
+                                    &mut |eng, timer| {
+                                        let ran0 = run_nemochonk_decode_round(
+                                            eng,
+                                            &mut slots,
+                                            &mut pool_ctl,
+                                            &mut out,
+                                            eos_ids,
+                                            mtp_depth,
+                                            batch_mtp,
+                                            batch_mtp_max_b,
+                                            &mut scratch,
+                                        );
+                                        let (pf_ms, dec0_ms) = timer.finish_first_decode_step();
+                                        if !ran0 {
+                                            return Ok((pf_ms, false));
+                                        }
+                                        decode_in_chunk_ms += dec0_ms;
+                                        let still_dec = slots.iter().any(|s| s.is_some());
+                                        interleaver.on_prefill_work(pf_ms, false, still_dec);
+                                        interleaver.on_decode_work(dec0_ms);
+                                        while slots.iter().any(|s| s.is_some())
+                                            && interleaver.credit_ms() > 0.0
+                                        {
+                                            let td = Instant::now();
+                                            let ran = run_nemochonk_decode_round(
+                                                eng,
+                                                &mut slots,
+                                                &mut pool_ctl,
+                                                &mut out,
+                                                eos_ids,
+                                                mtp_depth,
+                                                batch_mtp,
+                                                batch_mtp_max_b,
+                                                &mut scratch,
+                                            );
+                                            let dms = td.elapsed().as_secs_f64() * 1000.0;
+                                            decode_in_chunk_ms += dms;
+                                            if !ran {
+                                                break;
+                                            }
+                                            interleaver.on_decode_work(dms);
+                                        }
+                                        let keep = slots.iter().any(|s| s.is_some())
+                                            && interleaver.decode_share() > 0.0;
+                                        Ok((pf_ms, keep))
+                                    },
+                                )
+                                .map_err(|e| engine_error_text(&e))
                             });
                             eng.clear_vision_rows();
-                            if r.is_ok() {
+                            if let Ok(outcome) = &r {
                                 pf.vision_row_off += n_img_in_chunk;
                                 pf.tail_off += step_n;
                                 if pre_think_split == Some(pf.tail_off) {
                                     let _ = eng.save_gdp_snapshot(pick_s);
                                 }
-                                let step_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
+                                let step_ms = (t_chunk.elapsed().as_secs_f64() * 1000.0
+                                    - decode_in_chunk_ms)
+                                    .max(0.0);
                                 pf.pf_ms += step_ms;
                                 let tps = if pf.pf_ms > 0.0 {
                                     (pf.tail_off as f64) * 1000.0 / pf.pf_ms
@@ -2191,30 +2841,13 @@ fn serve_batched(
                                 emit_mem_report(eng, n_slots, solo_session, &mut out);
                                 let _ = eng.take_mem_dirty();
                                 pool_timer.mark_emitted(eng.total_pos());
+                                let still_dec = slots.iter().any(|s| s.is_some());
+                                let credit_pf_ms = outcome.unyielded_tail_ms.unwrap_or(step_ms);
+                                interleaver.on_prefill_work(credit_pf_ms, is_fast_admit, still_dec);
                             }
-                            r.map(|()| is_last)
+                            r.map(|_| is_last)
                         };
 
-                        let chunk_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
-                        if !is_fast_admit && !actives.is_empty() && decode_share > 0.0 {
-                            let ratio = (decode_share / (1.0 - decode_share).max(0.01)).min(10.0);
-                            // For short/medium admission (e.g. vision batch x4, <= 1536 tok left),
-                            // cap decode_debt_ms tightly so waiting slots join B=4 decode quickly;
-                            // for long background prefills (> 1536 tok left), allow debt up to
-                            // 1200 ms so active decoders actually receive their configured decode_share
-                            // instead of getting starved down to ~18% GPU duty cycle.
-                            let rem_after = tail_len.saturating_sub(pf.tail_off);
-                            let more_waiting =
-                                pf_actives.len() > 1 || has_vision || matches!(step_res, Ok(false));
-                            let debt_cap = if matches!(step_res, Ok(false)) && rem_after > 1536 {
-                                1200.0
-                            } else if more_waiting && actives.len() < 4 {
-                                150.0
-                            } else {
-                                450.0
-                            };
-                            decode_debt_ms = (chunk_ms * ratio).clamp(1.0, debt_cap);
-                        }
                         pool_ctl.touch(pick_s);
 
                         if pf.cancelled || input.take_slot_cancel(pick_s) {
@@ -2453,634 +3086,19 @@ fn serve_batched(
                     }
 
                     let t_dec_step = Instant::now();
-
-                    // Determine whether packed --batch-mtp can run on this active set
-                    let b = actives.len();
-                    let d_cap = (MAX_VERIFY_ROWS / b).saturating_sub(1);
-                    let any_constrained = actives.iter().any(|&s| {
-                        let rt = slots[s].as_ref().unwrap();
-                        rt.matcher.is_some() || rt.logit_bias.is_some()
-                    });
-                    let use_solo_dflash =
-                        b == 1 && !any_constrained && eng.dflash_ready_for_slot(actives[0]);
-                    let d_batch = if ((eng.has_mtp()
-                        && mtp_depth > 0
-                        && (b == 1 || (batch_mtp && b <= batch_mtp_max_b)))
-                        || use_solo_dflash)
-                        && !any_constrained
-                    {
-                        let min_room = actives
-                            .iter()
-                            .map(|&s| {
-                                let rt = slots[s].as_ref().unwrap();
-                                let room_ctx = eng
-                                    .session_cap_limit(s)
-                                    .saturating_sub(eng.session_pos(s) + 1);
-                                let room_gen = rt.max_new.saturating_sub(rt.emitted);
-                                room_ctx.min(room_gen.saturating_sub(1))
-                            })
-                            .min()
-                            .unwrap_or(0);
-                        // Scale MTP draft depth by batch size B to stay inside the MXFP4/Q8_0
-                        // bandwidth sweet spot (`B=1..2: d<=3`, `B=3..4: d<=2`, `B>=5: d<=1`).
-                        let b_depth_cap = if use_solo_dflash {
-                            d_cap
-                        } else {
-                            match b {
-                                1 | 2 => mtp_depth,
-                                3 | 4 => mtp_depth.min(2),
-                                _ => mtp_depth.min(1),
-                            }
-                        };
-                        b_depth_cap.min(d_cap).min(min_room)
-                    } else {
-                        0
-                    };
-
-                    if d_batch > 0 {
-                        // Hybrid drafting: at B=1 allow full CopyProposer/SuffixDrafter bypass +
-                        // MTP chaining up to W=16; at B>=2 keep uniform per-slot draft lengths
-                        // so slot-independent HIP graphs stay tiny and hot (zero cold captures).
-                        let seeds: Vec<i32> = actives
-                            .iter()
-                            .map(|&s| slots[s].as_ref().unwrap().last_tok)
-                            .collect();
-                        let slot_lims: Vec<usize> = actives
-                            .iter()
-                            .map(|&s| {
-                                let rt = slots[s].as_ref().unwrap();
-                                let room_ctx = eng
-                                    .session_cap_limit(s)
-                                    .saturating_sub(eng.session_pos(s) + 1);
-                                let room_gen = rt.max_new.saturating_sub(rt.emitted);
-                                d_cap.min(room_ctx).min(room_gen.saturating_sub(1))
-                            })
-                            .collect();
-                        let mut lookup_all_ok = b == 1;
-                        let mut lookup_drafts: Vec<Vec<i32>> = Vec::with_capacity(b);
-                        let mut draft_origins: Vec<DraftOrigin> = Vec::with_capacity(b);
-                        if b == 1 {
-                            for (bi, &s) in actives.iter().enumerate() {
-                                let rt = slots[s].as_mut().unwrap();
-                                let sampled = rt.needs_logits && !rt.samp.is_greedy();
-                                if let Some((dr, orig)) = propose_zero_cost_drafts(
-                                    rt.copy.as_ref(),
-                                    &mut rt.suffix,
-                                    &rt.policy,
-                                    slot_lims[bi],
-                                    sampled,
-                                    eos_ids,
-                                ) {
-                                    lookup_drafts.push(dr);
-                                    draft_origins.push(orig);
-                                } else {
-                                    lookup_all_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        let mut solo_df_out: Option<crate::dflash::DFlashDraftOut> = None;
-                        let mut solo_df_tree: Option<talus_spec::SpecTree> = None;
-                        let (mut drafts_vec, mtp_pos0_ready) = if lookup_all_ok
-                            && lookup_drafts.len() == b
-                        {
-                            (lookup_drafts, false)
-                        } else if use_solo_dflash && eng.dflash_tree_enabled() {
-                            draft_origins.clear();
-                            let s0 = actives[0];
-                            match eng.dflash_draft_tree_solo(s0, seeds[0], slot_lims[0]) {
-                                Ok(tree) => {
-                                    solo_df_tree = Some(tree);
-                                    draft_origins.push(DraftOrigin::MtpOnly);
-                                    (vec![Vec::new()], false)
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "talus-nemochonk: dflash_draft_tree_solo failed: {e}"
-                                    );
-                                    for &s in &actives {
-                                        if let Some(rt) = slots[s].take() {
-                                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
-                                        }
-                                    }
-                                    continue;
-                                }
-                            }
-                        } else if use_solo_dflash {
-                            draft_origins.clear();
-                            let s0 = actives[0];
-                            let (tau, df_seed, ctr) = {
-                                let rt = slots[s0].as_mut().unwrap();
-                                let sampled = rt.needs_logits && !rt.samp.is_greedy();
-                                let tau = if sampled && rt.samp.temp > 0.0 {
-                                    crate::dflash::effective_draft_tau(
-                                        rt.samp.temp,
-                                        eng.dflash_is_causal(),
-                                    )
-                                } else {
-                                    0.0
-                                };
-                                let df_seed = if tau > 0.0 {
-                                    rt.rng.next_u64() as u32
-                                } else {
-                                    0
-                                };
-                                (tau, df_seed, rt.emitted as u32)
-                            };
-                            match eng.dflash_draft_solo(
-                                s0,
-                                seeds[0],
-                                slot_lims[0],
-                                tau,
-                                df_seed,
-                                ctr,
-                            ) {
-                                Ok(out) => {
-                                    let toks = out.tokens.clone();
-                                    if out.has_q() {
-                                        solo_df_out = Some(out);
-                                    }
-                                    draft_origins.push(DraftOrigin::MtpOnly);
-                                    (vec![toks], false)
-                                }
-                                Err(e) => {
-                                    eprintln!("talus-nemochonk: dflash_draft_solo failed: {e}");
-                                    for &s in &actives {
-                                        if let Some(rt) = slots[s].take() {
-                                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
-                                        }
-                                    }
-                                    continue;
-                                }
-                            }
-                        } else {
-                            draft_origins.clear();
-                            match eng.mtp_draft_batch(&actives, &seeds, d_batch) {
-                                Ok(mut v) => {
-                                    if b == 1 {
-                                        for (bi, &s) in actives.iter().enumerate() {
-                                            let rt = slots[s].as_mut().unwrap();
-                                            let sampled = rt.needs_logits && !rt.samp.is_greedy();
-                                            let orig = try_chain_after_mtp(
-                                                &mut v[bi],
-                                                rt.copy.as_ref(),
-                                                &mut rt.suffix,
-                                                &rt.policy,
-                                                slot_lims[bi],
-                                                sampled,
-                                                eos_ids,
-                                            );
-                                            draft_origins.push(orig);
-                                        }
-                                    } else {
-                                        for _ in 0..b {
-                                            draft_origins.push(DraftOrigin::MtpOnly);
-                                        }
-                                    }
-                                    (v, true)
-                                }
-                                Err(e) => {
-                                    eprintln!("talus-nemochonk: mtp_draft_batch failed: {e}");
-                                    for &s in &actives {
-                                        if let Some(rt) = slots[s].take() {
-                                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
-                                        }
-                                    }
-                                    continue;
-                                }
-                            }
-                        };
-
-                        let mut outcomes: Vec<Result<(usize, i32), String>> = Vec::with_capacity(b);
-                        let mut offered_counts: Vec<usize> =
-                            drafts_vec.iter().map(Vec::len).collect();
-
-                        if let Some(ref tree) = solo_df_tree {
-                            let s0 = actives[0];
-                            offered_counts[0] = tree.n_drafts();
-                            if let Err(e) = eng.verify_tree_solo(s0, tree) {
-                                eprintln!("talus-nemochonk: verify_tree_solo failed: {e}");
-                                for &s in &actives {
-                                    if let Some(rt) = slots[s].take() {
-                                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
-                                    }
-                                }
-                                continue;
-                            }
-                            let tree_res = {
-                                let rt = slots[s0].as_mut().unwrap();
-                                let greedy_0 = !rt.needs_logits || rt.samp.is_greedy();
-                                if greedy_0 {
-                                    eng.decide_tree_greedy_gpu(tree).inspect(|o| {
-                                        for &tok in o.path_tokens.iter().skip(1) {
-                                            rt.hist.push(tok);
-                                        }
-                                        rt.hist.push(o.bonus_token);
-                                    })
-                                } else {
-                                    eng.decide_tree_sampled_gpu(
-                                        tree,
-                                        &rt.samp,
-                                        &mut rt.hist,
-                                        &mut rt.rng,
-                                    )
-                                }
-                            };
-                            match tree_res {
-                                Ok(outcome) => {
-                                    if let Err(e) = eng.commit_verify_tree(s0, tree, &outcome) {
-                                        eprintln!(
-                                            "talus-nemochonk: commit_verify_tree failed: {e}"
-                                        );
-                                        for &s in &actives {
-                                            if let Some(rt) = slots[s].take() {
-                                                let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                                emit!(
-                                                    out,
-                                                    "BDONE {s} {} error {ms:.1}",
-                                                    rt.emitted
-                                                );
-                                            }
-                                        }
-                                        continue;
-                                    }
-                                    drafts_vec[0] = outcome.path_tokens[1..].to_vec();
-                                    outcomes.push(Ok((outcome.accepted, outcome.bonus_token)));
-                                }
-                                Err(e) => outcomes.push(Err(e.to_string())),
-                            }
-                        } else {
-                            let windows_owned: Vec<Vec<i32>> = (0..b)
-                                .map(|bi| {
-                                    let mut w = Vec::with_capacity(1 + drafts_vec[bi].len());
-                                    w.push(seeds[bi]);
-                                    w.extend_from_slice(&drafts_vec[bi]);
-                                    w
-                                })
-                                .collect();
-                            let windows_ref: Vec<&[i32]> =
-                                windows_owned.iter().map(Vec::as_slice).collect();
-                            let total_rows: usize = windows_owned.iter().map(Vec::len).sum();
-
-                            if let Err(e) = eng.verify_windows_batch(&actives, &windows_ref) {
-                                eprintln!("talus-nemochonk: verify_windows_batch failed: {e}");
-                                for &s in &actives {
-                                    if let Some(rt) = slots[s].take() {
-                                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
-                                    }
-                                }
-                                continue;
-                            }
-
-                            let all_greedy = actives.iter().all(|&s| {
-                                let rt = slots[s].as_ref().unwrap();
-                                !rt.needs_logits || rt.samp.is_greedy()
-                            });
-
-                            let mut k_commits = vec![1usize; b];
-
-                            if all_greedy {
-                                match eng.greedy_argmax_batch(total_rows) {
-                                    Ok(argmaxes) => {
-                                        let mut base = 0usize;
-                                        for (bi, &s) in actives.iter().enumerate() {
-                                            let rt = slots[s].as_mut().unwrap();
-                                            let d_bi = drafts_vec[bi].len();
-                                            let mut acc = 0usize;
-                                            while acc < d_bi
-                                                && argmaxes[base + acc] == drafts_vec[bi][acc]
-                                            {
-                                                rt.hist.push(drafts_vec[bi][acc]);
-                                                acc += 1;
-                                            }
-                                            let bonus = argmaxes[base + acc];
-                                            rt.hist.push(bonus);
-                                            k_commits[bi] = acc + 1;
-                                            outcomes.push(Ok((acc, bonus)));
-                                            base += 1 + d_bi;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let msg = e.to_string();
-                                        outcomes = vec![Err(msg); b];
-                                    }
-                                }
-                            } else {
-                                let mut base = 0usize;
-                                for (bi, &s) in actives.iter().enumerate() {
-                                    let rt = slots[s].as_mut().unwrap();
-                                    let d_bi = drafts_vec[bi].len();
-                                    let wlen_bi = 1 + d_bi;
-                                    let greedy_bi = !rt.needs_logits || rt.samp.is_greedy();
-                                    if greedy_bi {
-                                        match eng.greedy_argmax_batch(base + wlen_bi) {
-                                            Ok(argmaxes) => {
-                                                let mut acc = 0usize;
-                                                while acc < d_bi
-                                                    && argmaxes[base + acc] == drafts_vec[bi][acc]
-                                                {
-                                                    rt.hist.push(drafts_vec[bi][acc]);
-                                                    acc += 1;
-                                                }
-                                                let bonus = argmaxes[base + acc];
-                                                rt.hist.push(bonus);
-                                                k_commits[bi] = acc + 1;
-                                                outcomes.push(Ok((acc, bonus)));
-                                            }
-                                            Err(e) => outcomes.push(Err(e.to_string())),
-                                        }
-                                    } else {
-                                        let q_closure = if bi == 0 {
-                                            solo_df_out.as_ref().map(|df| {
-                                                move |step: usize, tok: i32| df.q_prob(step, tok)
-                                            })
-                                        } else {
-                                            None
-                                        };
-                                        let q_ref: Option<&dyn Fn(usize, i32) -> f64> = q_closure
-                                            .as_ref()
-                                            .map(|f| f as &dyn Fn(usize, i32) -> f64);
-                                        match eng.decide_sampled_gpu_with_q(
-                                            base,
-                                            &drafts_vec[bi],
-                                            q_ref,
-                                            &rt.samp,
-                                            &mut rt.hist,
-                                            &mut rt.rng,
-                                        ) {
-                                            Ok((acc, bonus)) => {
-                                                k_commits[bi] = acc + 1;
-                                                outcomes.push(Ok((acc, bonus)));
-                                            }
-                                            Err(e) => outcomes.push(Err(e.to_string())),
-                                        }
-                                    }
-                                    base += wlen_bi;
-                                }
-                            }
-
-                            if let Err(e) = eng.commit_verify_batch_ex(
-                                &actives,
-                                &windows_ref,
-                                &k_commits,
-                                mtp_pos0_ready,
-                            ) {
-                                eprintln!("talus-nemochonk: commit_verify_batch failed: {e}");
-                                for &s in &actives {
-                                    if let Some(rt) = slots[s].take() {
-                                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-
-                        let round_ms = t_dec_step.elapsed().as_secs_f64() * 1000.0;
-                        decode_debt_ms = (decode_debt_ms - round_ms).max(0.0);
-
-                        for (bi, &s) in actives.iter().enumerate() {
-                            pool_ctl.touch(s);
-                            let mut finished: Option<&'static str> = None;
-                            let emitted_now;
-                            let dec_ms;
-                            let save_snap;
-                            let acc_tot;
-                            let off_tot;
-                            {
-                                let rt = slots[s].as_mut().unwrap();
-                                match &outcomes[bi] {
-                                    Err(e) => {
-                                        eprintln!("talus-nemochonk: slot {s} mtp error: {e}");
-                                        finished = Some(if e.contains("nonfinite") {
-                                            "nonfinite"
-                                        } else {
-                                            "error"
-                                        });
-                                    }
-                                    Ok((n_acc, bonus)) => {
-                                        let (n_acc, bonus) = (*n_acc, *bonus);
-                                        let orig = draft_origins
-                                            .get(bi)
-                                            .copied()
-                                            .unwrap_or(DraftOrigin::MtpOnly);
-                                        observe_draft_origin(
-                                            orig,
-                                            &mut rt.copy,
-                                            &mut rt.policy,
-                                            offered_counts[bi],
-                                            n_acc,
-                                            round_ms,
-                                        );
-                                        rt.offered += offered_counts[bi];
-                                        rt.accepted += n_acc;
-                                        for &tok in drafts_vec[bi][..n_acc]
-                                            .iter()
-                                            .chain(std::iter::once(&bonus))
-                                        {
-                                            emit!(out, "BT {s} {tok}");
-                                            rt.emitted += 1;
-                                            rt.last_tok = tok;
-                                            rt.suffix.append(tok);
-                                            if let Some(ref mut cp) = rt.copy {
-                                                cp.push(tok);
-                                            }
-                                            if !rt.ignore_eos && eos_ids.contains(&tok) {
-                                                finished = Some("stop");
-                                                break;
-                                            }
-                                            if rt.emitted >= rt.max_new
-                                                || eng.session_pos(s) + 1
-                                                    >= eng.session_cap_limit(s)
-                                            {
-                                                finished = Some("length");
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                emitted_now = rt.emitted;
-                                dec_ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                save_snap = rt.use_cache
-                                    && finished.is_some_and(|f| f != "error" && f != "nonfinite");
-                                acc_tot = rt.accepted;
-                                off_tot = rt.offered;
-                            }
-                            if let Some(fin) = finished {
-                                if fin == "nonfinite" {
-                                    let _ = eng.reset_session(s);
-                                } else if save_snap {
-                                    let _ = eng.save_gdp_snapshot(s);
-                                }
-                                slots[s] = None;
-                                if off_tot > 0 {
-                                    emit!(
-                                        out,
-                                        "BDONE {s} {emitted_now} {fin} {dec_ms:.1} {acc_tot} {off_tot}"
-                                    );
-                                } else {
-                                    emit!(out, "BDONE {s} {emitted_now} {fin} {dec_ms:.1}");
-                                }
-                                let tps = if dec_ms > 0.0 {
-                                    (emitted_now as f64) * 1000.0 / dec_ms
-                                } else {
-                                    0.0
-                                };
-                                eprintln!(
-                                    "talus-nemochonk: slot {s} done ({fin}): {emitted_now} tok in {dec_ms:.1} ms ({tps:.2} tok/s), mtp {acc_tot}/{off_tot}"
-                                );
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Plain packed decode_batch fallback (no MTP or constrained decoding or 1 token remaining)
-                    let step_toks: Vec<i32> = actives
-                        .iter()
-                        .map(|&s| slots[s].as_ref().unwrap().last_tok)
-                        .collect();
-
-                    if let Err(e) = eng.decode_batch(&actives, &step_toks) {
-                        eprintln!("talus-nemochonk: decode_batch failed: {e}");
-                        for &s in &actives {
-                            if let Some(rt) = slots[s].take() {
-                                let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
-                            }
-                        }
-                        continue;
-                    }
-
-                    let all_greedy = actives.iter().all(|&s| {
-                        let rt = slots[s].as_ref().unwrap();
-                        (!rt.needs_logits || rt.samp.is_greedy())
-                            && rt.logit_bias.is_none()
-                            && rt.matcher.is_none()
-                    });
-
-                    let next_toks: Vec<Result<Option<i32>, String>> = if all_greedy {
-                        match eng.greedy_argmax_batch(actives.len()) {
-                            Ok(v) => v.into_iter().map(|t| Ok(Some(t))).collect(),
-                            Err(e) => {
-                                let msg = e.to_string();
-                                vec![Err(msg); actives.len()]
-                            }
-                        }
-                    } else {
-                        actives
-                            .iter()
-                            .enumerate()
-                            .map(|(bi, &s)| {
-                                let rt = slots[s].as_mut().unwrap();
-                                if rt.logit_bias.is_none() && rt.matcher.is_none() {
-                                    eng.sample_row_gpu(bi, &rt.samp, &rt.hist, &mut rt.rng)
-                                        .map(Some)
-                                        .map_err(|e| e.to_string())
-                                } else {
-                                    match eng.host_logits_row(bi) {
-                                        Ok(logits) => {
-                                            let greedy = !rt.needs_logits || rt.samp.is_greedy();
-                                            Ok(pick_token_from_logits(
-                                                logits,
-                                                &rt.samp,
-                                                greedy,
-                                                &rt.hist,
-                                                &mut rt.rng,
-                                                rt.logit_bias.as_deref(),
-                                                rt.matcher.as_ref(),
-                                                &mut scratch,
-                                            ))
-                                        }
-                                        Err(e) => Err(e.to_string()),
-                                    }
-                                }
-                            })
-                            .collect()
-                    };
-
-                    let step_ms = t_dec_step.elapsed().as_secs_f64() * 1000.0;
-                    decode_debt_ms = (decode_debt_ms - step_ms).max(0.0);
-
-                    for (bi, &s) in actives.iter().enumerate() {
-                        pool_ctl.touch(s);
-                        let mut finished: Option<&'static str> = None;
-                        let emitted_now;
-                        let dec_ms;
-                        let save_snap;
-                        let acc_tot;
-                        let off_tot;
-                        {
-                            let rt = slots[s].as_mut().unwrap();
-                            match &next_toks[bi] {
-                                Err(e) => {
-                                    eprintln!("talus-nemochonk: slot {s} sample error: {e}");
-                                    finished = Some(if e.contains("nonfinite") {
-                                        "nonfinite"
-                                    } else {
-                                        "error"
-                                    });
-                                }
-                                Ok(None) => {
-                                    finished = Some("stop");
-                                }
-                                Ok(Some(tok)) => {
-                                    let tok = *tok;
-                                    emit!(out, "BT {s} {tok}");
-                                    rt.emitted += 1;
-                                    rt.last_tok = tok;
-                                    rt.hist.push(tok);
-                                    rt.suffix.append(tok);
-                                    if let Some(ref mut cp) = rt.copy {
-                                        cp.push(tok);
-                                    }
-                                    if let Some(ref mut m) = rt.matcher {
-                                        m.advance(tok as u32);
-                                    }
-                                    if !rt.ignore_eos && eos_ids.contains(&tok) {
-                                        finished = Some("stop");
-                                    } else if rt.emitted >= rt.max_new
-                                        || eng.session_pos(s) + 1 >= eng.session_cap_limit(s)
-                                    {
-                                        finished = Some("length");
-                                    }
-                                }
-                            }
-                            emitted_now = rt.emitted;
-                            dec_ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                            save_snap = rt.use_cache
-                                && finished.is_some_and(|f| f != "error" && f != "nonfinite");
-                            acc_tot = rt.accepted;
-                            off_tot = rt.offered;
-                        }
-                        if let Some(fin) = finished {
-                            if fin == "nonfinite" {
-                                let _ = eng.reset_session(s);
-                            } else if save_snap {
-                                let _ = eng.save_gdp_snapshot(s);
-                            }
-                            slots[s] = None;
-                            if off_tot > 0 {
-                                emit!(
-                                    out,
-                                    "BDONE {s} {emitted_now} {fin} {dec_ms:.1} {acc_tot} {off_tot}"
-                                );
-                            } else {
-                                emit!(out, "BDONE {s} {emitted_now} {fin} {dec_ms:.1}");
-                            }
-                            let tps = if dec_ms > 0.0 {
-                                (emitted_now as f64) * 1000.0 / dec_ms
-                            } else {
-                                0.0
-                            };
-                            eprintln!(
-                                "talus-nemochonk: slot {s} done ({fin}): {emitted_now} tok in {dec_ms:.1} ms ({tps:.2} tok/s)"
-                            );
-                        }
+                    if run_nemochonk_decode_round(
+                        eng,
+                        &mut slots,
+                        &mut pool_ctl,
+                        &mut out,
+                        eos_ids,
+                        mtp_depth,
+                        batch_mtp,
+                        batch_mtp_max_b,
+                        &mut scratch,
+                    ) {
+                        let dec_ms = t_dec_step.elapsed().as_secs_f64() * 1000.0;
+                        interleaver.on_decode_work(dec_ms);
                     }
                     continue;
                 }
@@ -3162,7 +3180,7 @@ fn serve_batched(
                 }
             }
             SlotCommand::BShare(v) => {
-                decode_share = v.clamp(0.0, 1.0);
+                interleaver.set_decode_share(v);
             }
             SlotCommand::BYield => {}
             SlotCommand::Pin => {
@@ -3327,7 +3345,7 @@ fn serve_batched(
                 let (synthetic_gen, img_keys, img_bytes, pf_decode_share) =
                     strip_vision_tokens(&rest);
                 if let Some(ds) = pf_decode_share {
-                    decode_share = ds;
+                    interleaver.set_decode_share(ds);
                 }
                 let is_img = img_keys.is_some() || img_bytes.is_some() || frame.is_some();
                 let Ok(gen_cmd) = parse_gen_line(&synthetic_gen) else {
@@ -4334,7 +4352,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use talus_sched::PrefillSchedMode;
+    use talus_sched::{select_prefill_slot, PrefillSchedMode};
 
     #[test]
     fn strip_vision_tokens_extracts_decode_share() {

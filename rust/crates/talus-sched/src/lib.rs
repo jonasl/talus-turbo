@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 pub mod batch;
 pub mod framing;
 pub mod input_queue;
+pub mod interleave;
 pub mod telemetry;
 pub mod vision_worker;
 
@@ -25,6 +26,11 @@ pub use framing::{
     slice_raw_vision_frame, strip_vision_tokens, PixelSpec, VisionLineMeta, MAX_FRAME_BYTES,
 };
 pub use input_queue::{parse_bstop_slot, InputQueue, WaitLine, MAX_TRACKED_SLOTS};
+pub use interleave::{
+    decode_share_from_env, ChunkYieldSession, DecodeInterleaver, LayerYieldPlanner,
+    PrefillScheduler, DEFAULT_DECODE_SHARE, DEFAULT_MAX_CREDIT_MS, DEFAULT_PREFILL_YIELD_MS,
+    MIN_LAYER_YIELD_TOKENS,
+};
 pub use telemetry::{format_pool_slots, write_mem_line, write_pool_line};
 pub use vision_worker::AsyncVisionWorker;
 

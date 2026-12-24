@@ -4090,6 +4090,7 @@ impl EngineBus {
             .count()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn has_long_prefill_after(&self, min_elapsed: Duration) -> bool {
         self.inner.lock().unwrap().slot.iter().any(|st| {
             st.prefilling
@@ -4099,6 +4100,7 @@ impl EngineBus {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn has_long_prefill(&self) -> bool {
         self.has_long_prefill_after(Duration::from_secs(3))
     }
@@ -4989,8 +4991,11 @@ impl StdioSubprocessEngine {
         if !self.adaptive_decode_share.load(Ordering::Relaxed) {
             return None;
         }
-        let queued = self.waiters.count() > 0
-            || bus.is_some_and(|b| b.prefilling_count() > 1 || b.has_long_prefill());
+        // Only step decode share down under genuine queue/prefill contention (waiters blocked
+        // for a slot or 2+ concurrent prefills). A single background prefill with zero waiters
+        // keeps `base_decode_share` (default 0.50), because the cooperative GPU-timed
+        // `DecodeInterleaver` + `LayerYieldPlanner` already guarantees prefill gets `1 - share`.
+        let queued = self.waiters.count() > 0 || bus.is_some_and(|b| b.prefilling_count() > 1);
         Some(if queued {
             self.queued_decode_share
         } else {
@@ -5151,7 +5156,20 @@ impl StdioSubprocessEngine {
             .and_then(|v| v.trim().parse::<f64>().ok())
             .map(|v| v.max(0.0))
             .unwrap_or(0.5);
-        let queued_decode_share = base_decode_share.min(0.2);
+        let queued_decode_share = env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "TALUS_QUEUED_DECODE_SHARE" || k == "STRATA_QUEUED_DECODE_SHARE")
+            .map(|(_, v)| v.clone())
+            .or_else(|| {
+                std::env::var("TALUS_QUEUED_DECODE_SHARE")
+                    .or_else(|_| std::env::var("STRATA_QUEUED_DECODE_SHARE"))
+                    .ok()
+            })
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or_else(|| base_decode_share.min(0.30));
         let engine = Self {
             exe: exe_path,
             args: args.to_vec(),
