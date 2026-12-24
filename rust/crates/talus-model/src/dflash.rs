@@ -741,11 +741,25 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T> {
 }
 
 fn discover_common_lib() -> Result<(*mut c_void, PathBuf)> {
+    // If an engine kernel library (split `libtalus_kernels_common.so` via DT_NEEDED or monolithic
+    // `libtalus_kernels.so`) was already loaded with RTLD_GLOBAL, reuse the process symbol table.
+    if unsafe { load_sym::<*mut c_void>(ptr::null_mut(), "tk_q36_dflash_rms_rows_q8").is_ok() }
+        && unsafe { load_sym::<*mut c_void>(ptr::null_mut(), "tk_ctx_create").is_ok() }
+    {
+        return Ok((ptr::null_mut(), PathBuf::from("<RTLD_DEFAULT>")));
+    }
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("TALUS_KERNELS_COMMON_LIB") {
         let p = p.trim();
         if !p.is_empty() {
             cands.push(PathBuf::from(p));
+        }
+    }
+    if let Ok(dir) = std::env::var("TALUS_KERNELS_PREBUILT") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            cands.push(PathBuf::from(dir).join("libtalus_kernels_common.so"));
+            cands.push(PathBuf::from(dir).join("libtalus_kernels.so"));
         }
     }
     if let Ok(p) = std::env::var("TALUS_KERNELS_LIB") {
@@ -756,6 +770,7 @@ fn discover_common_lib() -> Result<(*mut c_void, PathBuf)> {
                 cands.push(root.join("build/libtalus_kernels_common.so"));
             }
         }
+        cands.push(path);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {

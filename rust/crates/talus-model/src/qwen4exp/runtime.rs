@@ -4547,19 +4547,14 @@ impl StandaloneRuntime {
                 emb_table: emb.table,
                 emb_row_bytes: emb.row_bytes,
                 emb_n_embd: emb.n_embd,
-                embed_rows_fn: emb.embed_rows_fn,
+                max_slots: self.objects.batch_sessions.len() + 1,
+                stream: self.stream.raw(),
             })
         } else {
             None
         };
         unsafe {
-            super::dflash::maybe_init_standalone(
-                super::dflash::DfP3Ops {
-                    g_mmvq: p3.mmvq,
-                    g_quantize_q8_1: p3.quantize_q8_1,
-                },
-                df_model,
-            );
+            super::dflash::maybe_init_standalone(df_model);
             if super::dflash::is_active() {
                 super::dflash::note_solo_mtp(std::ptr::dangling_mut::<std::ffi::c_void>());
             }
