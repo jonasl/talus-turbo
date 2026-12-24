@@ -2002,7 +2002,10 @@ impl ScriptedMockEngine {
                 }
                 continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("RESUME ") {
+            if let Some(rest) = trimmed
+                .strip_prefix("RESUME ")
+                .or_else(|| trimmed.strip_prefix("REUSE "))
+            {
                 reused = rest.trim().parse::<usize>().unwrap_or(0);
             } else if let Some(rest) = trimmed.strip_prefix("PP ") {
                 let f: Vec<&str> = rest.split_whitespace().collect();
@@ -5930,7 +5933,10 @@ impl StdioSubprocessEngine {
             last_output = Instant::now();
             if let Some(rest) = trimmed.strip_prefix("L ") {
                 pending_lp = TokenLogprob::parse_l(rest);
-            } else if let Some(rest) = trimmed.strip_prefix("RESUME ") {
+            } else if let Some(rest) = trimmed
+                .strip_prefix("RESUME ")
+                .or_else(|| trimmed.strip_prefix("REUSE "))
+            {
                 reused = rest.trim().parse::<usize>().unwrap_or(0);
                 handle.bus.solo_resume(reused);
             } else if let Some(rest) = trimmed.strip_prefix("PP ") {
