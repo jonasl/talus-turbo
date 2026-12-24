@@ -21,12 +21,10 @@
 //!   same tokens as `TALUS_FN_RUST=0`), `SAVE` file bytes equal to the C++ engine's, `RESTORE` round trips both ways.
 
 pub mod file;
-pub mod serve;
 
 use std::os::raw::c_char;
 
-use crate::qwen4exp::ffi::{Qwen4ExpKernels, TkQwen4ExpConvStateSizes, TkQwen4ExpServeCtx};
-use crate::qwen4exp::skeleton::Qwen4ExpModelConfig;
+use crate::qwen4exp::ffi::TkQwen4ExpServeCtx;
 
 pub use file::{SessionError, SessionFileIdentity, SessionStatus};
 
@@ -1929,73 +1927,6 @@ pub struct CheckpointMeta {
     pub pinned: bool,
     pub is_tail: bool,
     pub host_bytes: u64,
-}
-
-/// Piece 5 multi-turn conversation state manager owned by `Qwen4ExpRustEngine`.
-#[derive(Debug)]
-pub struct Piece5ConvState {
-    pub prompt_cache_cap: usize,
-    pub min_free_ram_mib: u64,
-    pub state_sizes: TkQwen4ExpConvStateSizes,
-    pub checkpoints: Vec<CheckpointMeta>,
-    /// The serve-side conversation state once the C++ serve lambdas hand it over ([`serve::ConvServe`]).
-    pub serve: Option<Box<serve::ConvServe>>,
-}
-
-impl Clone for Piece5ConvState {
-    fn clone(&self) -> Self {
-        Self {
-            prompt_cache_cap: self.prompt_cache_cap,
-            min_free_ram_mib: self.min_free_ram_mib,
-            state_sizes: self.state_sizes,
-            checkpoints: self.checkpoints.clone(),
-            serve: None,
-        }
-    }
-}
-
-impl Piece5ConvState {
-    pub fn new(_cfg: &Qwen4ExpModelConfig) -> Self {
-        Self {
-            prompt_cache_cap: 8,
-            min_free_ram_mib: 4096,
-            state_sizes: TkQwen4ExpConvStateSizes::default(),
-            checkpoints: Vec::new(),
-            serve: None,
-        }
-    }
-
-    /// Queries the per-checkpoint GDN, PLE and QSA tail byte sizes of the active session.
-    pub unsafe fn query_state_sizes(
-        &mut self,
-        kernels: &Qwen4ExpKernels,
-        ctx: *mut TkQwen4ExpServeCtx,
-    ) -> Result<TkQwen4ExpConvStateSizes, String> {
-        let mut sizes = TkQwen4ExpConvStateSizes::default();
-        if (kernels.p5_state_sizes)(ctx, &mut sizes) < 0 {
-            return Err("tk_qwen4exp_p5_state_sizes failed".to_string());
-        }
-        self.state_sizes = sizes;
-        Ok(sizes)
-    }
-
-    /// Hands the `--serve` conversation state to Rust: registers the hooks the C++ serve lambdas call.
-    pub unsafe fn attach_serve(&mut self, ctx: *mut TkQwen4ExpServeCtx) -> Result<(), String> {
-        let mut s = serve::ConvServe::resolve(ctx)?;
-        let hooks = serve::hooks_for(&mut s);
-        let reg = s.api.register;
-        self.serve = Some(s);
-        let p = self.serve.as_mut().unwrap();
-        let hooks = serve::P5Hooks {
-            user: (&mut **p as *mut serve::ConvServe).cast(),
-            ..hooks
-        };
-        if reg(ctx, &hooks) < 0 {
-            self.serve = None;
-            return Err("tk_qwen4exp_p5_register_hooks failed".to_string());
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

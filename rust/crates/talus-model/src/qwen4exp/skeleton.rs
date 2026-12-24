@@ -16,14 +16,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::qwen4exp::conv_state::Piece5ConvState;
-use crate::qwen4exp::decode::Piece3Decode;
-use crate::qwen4exp::ffi::Qwen4ExpKernels;
-use crate::qwen4exp::kld_flags::Piece6KldFlags;
-use crate::qwen4exp::prefill::Piece2Prefill;
-use crate::qwen4exp::verify_mtp::Piece4VerifyMtp;
-use crate::qwen4exp::weights::Piece1Weights;
-
 /// Magic header (`"TALUSFND"`) for per-layer binary dump files written under `TALUS_FN_DUMP=<dir>`.
 pub const LAYER_DUMP_MAGIC: u64 = 0x5441_4C55_5346_4E44;
 
@@ -880,48 +872,6 @@ impl LayerDumpHarness {
             missing_in_lhs,
             missing_in_rhs,
         })
-    }
-}
-
-/// Top-level Flash-Next (`qwen4exp`) pure-Rust engine struct owning model config, per-arch seam,
-/// device buffers, KV/GDN/PLE state, scratch arena, streams, layer-dump harness, and Pieces 1–6.
-pub struct Qwen4ExpRustEngine {
-    pub config: Qwen4ExpModelConfig,
-    pub seam: Qwen4ExpArchSeam,
-    pub buffers: Qwen4ExpDeviceBuffers,
-    pub state: Qwen4ExpKvGdnState,
-    pub arena: Qwen4ExpScratchArena,
-    pub streams: Qwen4ExpStreams,
-    pub dump: LayerDumpHarness,
-    pub kernels: Option<Qwen4ExpKernels>,
-    pub piece1_weights: Piece1Weights,
-    pub piece2_prefill: Piece2Prefill,
-    pub piece3_decode: Piece3Decode,
-    pub piece4_verify_mtp: Piece4VerifyMtp,
-    pub piece5_conv_state: Piece5ConvState,
-    pub piece6_kld_flags: Piece6KldFlags,
-}
-
-impl Qwen4ExpRustEngine {
-    pub fn new(config: Qwen4ExpModelConfig, kernels: Option<Qwen4ExpKernels>) -> Self {
-        let seam = Qwen4ExpArchSeam::from_env();
-        let state = Qwen4ExpKvGdnState::new(&config);
-        Self {
-            config,
-            seam,
-            buffers: Qwen4ExpDeviceBuffers::default(),
-            state,
-            arena: Qwen4ExpScratchArena::default(),
-            streams: Qwen4ExpStreams::default(),
-            dump: LayerDumpHarness::from_env(),
-            kernels,
-            piece1_weights: Piece1Weights::new(&config),
-            piece2_prefill: Piece2Prefill::new(&config),
-            piece3_decode: Piece3Decode::new(&config),
-            piece4_verify_mtp: Piece4VerifyMtp::new(&config),
-            piece5_conv_state: Piece5ConvState::new(&config),
-            piece6_kld_flags: Piece6KldFlags::new(&config),
-        }
     }
 }
 

@@ -8,30 +8,6 @@ use super::*;
 // The prompt path's loan planning: plan_lend (generate / the resident RAM lend region) and the serve chunk scan
 // =====================================================================================================================
 
-/// `tk_qwen4exp_p1_planner_t`: the cache, the knobs, and the prompt path's pricing (Prefill statics) as callbacks.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct TkQwen4ExpP1Planner {
-    pub user: *mut c_void,
-    pub cache_slots: i64,
-    pub cache_bytes: i64,
-    pub slot_offsets: *const u64,
-    pub max_blob: u64,
-    pub prefill_auto: i32,
-    pub prefill_chunk: i64,
-    pub prefill_auto_max: i64,
-    pub prefill_auto_cap: i64,
-    pub max_context: i64,
-    pub auto_ceiling: i64,
-    pub lend_pct: i64,
-    pub bytes_needed: Option<unsafe extern "C" fn(user: *mut c_void, chunk: i64) -> u64>,
-    pub bytes_needed_no_ring: Option<unsafe extern "C" fn(user: *mut c_void, chunk: i64) -> u64>,
-    pub set_ring_budget: Option<unsafe extern "C" fn(user: *mut c_void, room: i64, small: i64)>,
-    pub ring_cap_for: Option<unsafe extern "C" fn(user: *mut c_void, chunk: i64) -> i64>,
-    pub ring_default_slots: Option<unsafe extern "C" fn(user: *mut c_void) -> i64>,
-    pub ring_bytes_enabled: Option<unsafe extern "C" fn(user: *mut c_void) -> c_int>,
-}
-
 /// The prompt path's pricing, as the planner sees it (a trait so the arithmetic is unit-testable).
 pub trait PrefillPricing {
     fn bytes_needed(&mut self, chunk: i64) -> u64;
@@ -40,46 +16,6 @@ pub trait PrefillPricing {
     fn ring_cap_for(&mut self, chunk: i64) -> i64;
     fn ring_default_slots(&mut self) -> i64;
     fn ring_bytes_enabled(&mut self) -> bool;
-}
-
-pub(super) struct CPricing(pub(super) TkQwen4ExpP1Planner);
-
-impl PrefillPricing for CPricing {
-    fn bytes_needed(&mut self, c: i64) -> u64 {
-        self.0
-            .bytes_needed
-            .map(|f| unsafe { f(self.0.user, c) })
-            .unwrap_or(0)
-    }
-    fn bytes_needed_no_ring(&mut self, c: i64) -> u64 {
-        self.0
-            .bytes_needed_no_ring
-            .map(|f| unsafe { f(self.0.user, c) })
-            .unwrap_or(0)
-    }
-    fn set_ring_budget(&mut self, room: i64, small: i64) {
-        if let Some(f) = self.0.set_ring_budget {
-            unsafe { f(self.0.user, room, small) }
-        }
-    }
-    fn ring_cap_for(&mut self, c: i64) -> i64 {
-        self.0
-            .ring_cap_for
-            .map(|f| unsafe { f(self.0.user, c) })
-            .unwrap_or(0)
-    }
-    fn ring_default_slots(&mut self) -> i64 {
-        self.0
-            .ring_default_slots
-            .map(|f| unsafe { f(self.0.user) })
-            .unwrap_or(0)
-    }
-    fn ring_bytes_enabled(&mut self) -> bool {
-        self.0
-            .ring_bytes_enabled
-            .map(|f| unsafe { f(self.0.user) } != 0)
-            .unwrap_or(false)
-    }
 }
 
 /// The planner's numbers (the cache and the knobs).
@@ -123,31 +59,6 @@ pub fn biggest_chunk(ceiling: i64, mut ok: impl FnMut(i64) -> bool) -> i64 {
 }
 
 impl LendPlanner {
-    pub(super) fn from_c(c: &TkQwen4ExpP1Planner) -> Self {
-        Self {
-            slots: c.cache_slots,
-            bytes: c.cache_bytes,
-            offsets: if c.slot_offsets.is_null() || c.cache_slots <= 0 {
-                None
-            } else {
-                Some(
-                    unsafe {
-                        std::slice::from_raw_parts(c.slot_offsets, c.cache_slots as usize + 1)
-                    }
-                    .to_vec(),
-                )
-            },
-            max_blob: c.max_blob,
-            prefill_auto: c.prefill_auto != 0,
-            prefill_chunk: c.prefill_chunk,
-            prefill_auto_max: c.prefill_auto_max,
-            prefill_auto_cap: c.prefill_auto_cap,
-            max_context: c.max_context,
-            auto_ceiling: c.auto_ceiling,
-            lend_pct: c.lend_pct,
-        }
-    }
-
     /// `slots_from_bytes` / `part_slots`: the tail slots `need` bytes take.
     pub fn slots_for_bytes(&self, need: u64) -> i64 {
         split_lend_slots(

@@ -15,6 +15,32 @@ use super::ffi::{
 };
 use super::runtime::StandaloneRuntime;
 use super::session::{qsa_selection_width, K_STEP_COUNT, K_TOPK_MAX_CELLS};
+/// `TALUS_FN_HC_BF16` = "2" (FP16, default), "1" (BF16), "0" (FP32 kill-switch).
+#[inline]
+fn hc16_fmt() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("TALUS_FN_HC_BF16").ok().as_deref() {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    })
+}
+
+/// Returns `true` when `STRATA_PREFILL_EQUAL=1` enables equal-chunk splitting.
+pub fn equal_chunks_enabled(env: Option<&str>) -> bool {
+    matches!(env, Some(v) if !v.is_empty() && v != "0")
+}
+
+/// Equal-chunk divider matching `weights::serve_equal_chunk`.
+pub fn equal_chunk(tokens: i64, max_chunk: i64) -> i64 {
+    let equal_chunks = equal_chunks_enabled(std::env::var("STRATA_PREFILL_EQUAL").ok().as_deref());
+    let stream_all_min = std::env::var("STRATA_PREFILL_STREAM_MIN")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1024);
+    super::weights::serve_equal_chunk(tokens, max_chunk, equal_chunks, stream_all_min)
+}
+
 use super::skeleton::Qwen4ExpModelConfig;
 
 /// Maximum tokens per batched GEMM prefill chunk (matches `--prefill 8192`).
@@ -979,7 +1005,7 @@ impl OwnedPrefill {
             Some("0") => 0,
             Some("1") => 1,
             Some("2") => 2,
-            _ => super::prefill::setup::hc16_fmt(),
+            _ => hc16_fmt(),
         };
 
         // 1. Upload tokens and QSA step records `[pos, n_kv, n_bid, width]` via reusable pinned host buffers.

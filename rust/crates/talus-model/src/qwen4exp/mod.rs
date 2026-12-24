@@ -12,7 +12,6 @@ pub mod ffi;
 pub mod kld_flags;
 pub mod mtp_standalone;
 pub mod picture;
-pub mod prefill;
 pub mod prefill_owned;
 pub mod runtime;
 pub mod session;
@@ -28,7 +27,7 @@ pub use cli::{
     classify_serve_line, has_pack_flag, is_qwen4exp_invocation, is_qwen4exp_model,
     parse_fn_dump_compare_args, parse_i64_list, ServeCommandKind, ARCH_NAME,
 };
-pub use conv_state::{CheckpointMeta, Piece5ConvState};
+pub use conv_state::CheckpointMeta;
 pub use decode::Piece3Decode;
 pub use engine::run_qwen4exp_cli;
 pub use ffi::{
@@ -38,17 +37,15 @@ pub use ffi::{
 pub use kld_flags::{
     classify_niche_flag, compute_sparse_topk_kld, NicheFlagDisposition, Piece6KldFlags,
 };
-pub use prefill::{equal_chunk, equal_chunks_enabled, Piece2Prefill};
+pub use prefill_owned::{equal_chunk, equal_chunks_enabled};
 pub use skeleton::{
     fnv1a64_bytes, BlockDeviceBuffers, GdnDeviceBuffers, GdnLayerState, LayerDumpComparison,
     LayerDumpEntry, LayerDumpHarness, LayerDumpHeader, MoeDeviceBuffers, PleStateLayout,
     QsaDeviceBuffers, QsaLayerState, Qwen4ExpArchSeam, Qwen4ExpDeviceBuffers, Qwen4ExpKvGdnState,
-    Qwen4ExpModelConfig, Qwen4ExpRustEngine, Qwen4ExpScratchArena, Qwen4ExpStreams,
-    TensorDiffReport, LAYER_DUMP_MAGIC,
+    Qwen4ExpModelConfig, Qwen4ExpScratchArena, Qwen4ExpStreams, TensorDiffReport, LAYER_DUMP_MAGIC,
 };
 pub use spec::{parse_logit_bias, DraftPick, DraftPolicy, SuffixDrafter};
 pub use state::{
     compute_prompt_cuts, message_checkpoint_boundary, prompt_end_checkpoint, PromptCutPlan,
 };
-pub use verify_mtp::Piece4VerifyMtp;
-pub use weights::{ExpertCacheLayout, Piece1Weights};
+pub use weights::ExpertCacheLayout;

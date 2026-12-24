@@ -61,7 +61,10 @@ pub struct TkQwen4ExpP1Services {
 pub(super) fn services() -> Option<&'static TkQwen4ExpP1Services> {
     static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let p = *S.get_or_init(|| unsafe {
-        let sym = dlsym(RTLD_DEFAULT, c"tk_qwen4exp_p1_services".as_ptr());
+        unsafe extern "C" {
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+        let sym = dlsym(std::ptr::null_mut(), c"tk_qwen4exp_p1_services".as_ptr());
         if sym.is_null() {
             return 0;
         }

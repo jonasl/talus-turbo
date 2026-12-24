@@ -37,37 +37,26 @@
 
 use core::ffi::{c_char, c_int, c_void};
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::qwen4exp::ffi::{Qwen4ExpKernels, TkQwen4ExpServeCtx, TkQwen4ExpWeightsInfo};
-use crate::qwen4exp::skeleton::Qwen4ExpModelConfig;
-
 pub mod cache;
-pub mod hooks;
 pub mod lend;
 pub mod native;
 pub mod pack;
 pub mod plan;
 pub mod ple;
-// ---- qwen4exp-r1 begin ----
-// the residual of Piece 1: the expert source and the PLE table reader (FileExpertSource / PleTable adopt them)
 pub mod ple_reader;
-pub mod r1;
 pub mod source;
 pub mod sys;
-// ---- qwen4exp-r1 end ----
 
 pub use cache::*;
 #[allow(unused_imports)]
 use cache::*;
-pub use hooks::*;
-#[allow(unused_imports)]
-use hooks::*;
 pub use lend::*;
 #[allow(unused_imports)]
 use lend::*;
@@ -126,73 +115,6 @@ impl ExpertCacheLayout {
         } else {
             0
         }
-    }
-}
-
-/// Piece 1 state handle owned by `Qwen4ExpRustEngine`.
-#[derive(Clone, Debug)]
-pub struct Piece1Weights {
-    pub native_pack: bool,
-    pub mtp_loaded: bool,
-    pub ple_ready: bool,
-    pub expert_cache: ExpertCacheLayout,
-    /// The dense weight table the Rust loader built (`None` on the C++ path, or before the load).
-    pub weights: Option<WeightTable>,
-    /// Whether the hook table is registered with `libtalus_kernels.so`.
-    pub hooks_installed: bool,
-    /// Everything else the Rust loaders hold (native attachments, head, embedding, PLE pointers, d_res, cache tables),
-    /// refreshed by `sync_from_ctx`.
-    pub snapshot: Piece1Snapshot,
-}
-
-impl Piece1Weights {
-    pub fn new(cfg: &Qwen4ExpModelConfig) -> Self {
-        Self {
-            native_pack: false,
-            mtp_loaded: false,
-            ple_ready: false,
-            expert_cache: ExpertCacheLayout::new(cfg.n_layers as usize, cfg.n_expert as usize),
-            weights: None,
-            hooks_installed: install_rust_hooks() && {
-                r1::install_r1_hooks();
-                true
-            }, // qwen4exp-r1: + r1
-            snapshot: Piece1Snapshot::default(),
-        }
-    }
-
-    /// Synchronizes Piece 1 metadata from the active engine context via `tk_qwen4exp_p1_query_weights_info`,
-    /// the residency table via `tk_qwen4exp_p1_expert_cache_info`, and adopts the weight table the Rust loader built.
-    pub unsafe fn sync_from_ctx(
-        &mut self,
-        kernels: &Qwen4ExpKernels,
-        ctx: *mut TkQwen4ExpServeCtx,
-    ) -> Result<(), String> {
-        let mut info = TkQwen4ExpWeightsInfo::default();
-        if (kernels.p1_query_weights_info)(ctx, &mut info) < 0 {
-            return Err("tk_qwen4exp_p1_query_weights_info failed".to_string());
-        }
-        self.native_pack = info.native_pack != 0;
-        self.mtp_loaded = info.mtp_loaded != 0;
-        self.ple_ready = info.ple_ready != 0;
-        self.expert_cache.total_slots = info.cache_slots;
-        self.expert_cache.resident_count = info.resident_experts.max(0) as usize;
-        self.expert_cache.cache_bytes = info.cache_bytes;
-        self.expert_cache.max_blob_bytes = info.max_blob_bytes.max(0) as usize;
-        let n = (kernels.p1_expert_cache_info)(ctx, std::ptr::null_mut(), 0);
-        if n > 0 {
-            let mut v = vec![-1i32; n as usize];
-            let got = (kernels.p1_expert_cache_info)(ctx, v.as_mut_ptr(), v.len());
-            if got > 0 {
-                v.truncate(got as usize);
-                self.expert_cache.host_res = v;
-            }
-        }
-        self.snapshot = piece1_snapshot();
-        if self.weights.is_none() {
-            self.weights = self.snapshot.weights.clone();
-        }
-        Ok(())
     }
 }
 

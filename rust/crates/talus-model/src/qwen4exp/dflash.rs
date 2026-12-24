@@ -28,7 +28,7 @@ use talus_gguf::{GgufFile, GgufValue};
 use crate::qwen35::ffi::{GgufFileExt, TensorInfoExt};
 use crate::qwen35::weights::qtype_row_bytes;
 use crate::qwen4exp::ffi::load_sym_from;
-use crate::qwen4exp::verify_mtp::{P4Ffi, TkP4SlotDraftReq};
+use crate::qwen4exp::verify_mtp::TkP4SlotDraftReq;
 
 const K_TAPS: usize = 5;
 const K_LAYERS: usize = 5;
@@ -1401,15 +1401,6 @@ unsafe fn upload_bytes(src: &[u8], allocs: &mut AllocLedger) -> Result<*mut u8, 
         return Err(format!("dflash: hipMemcpy H2D failed ({rc:?})"));
     }
     Ok(d)
-}
-
-/// Initialize the global Qwen4 DFlash2 drafter if `--dflash` / `--dflash-gguf` or `TALUS_Q4_DFLASH` is set.
-pub(crate) unsafe fn maybe_init(lib_handle: *mut c_void, p4: P4Ffi) {
-    let ops = DfP3Ops {
-        g_mmvq: p4.g_mmvq,
-        g_quantize_q8_1: p4.g_quantize_q8_1,
-    };
-    maybe_init_with_ops(lib_handle, ops);
 }
 
 /// Initialize the global Qwen4 DFlash2 drafter directly from Rust `Fnp3Fns` stateless launchers
