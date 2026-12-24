@@ -107,6 +107,17 @@ pub fn gemma_spaces_fixed() -> bool {
         .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
+/// Inkling-2-Mini / Neutrino-2 (`o200k_base`) pre-tokenizer regex (`tokenizer.ggml.pre == "inkling2"`).
+pub const INKLING2_PATTERN: &str = concat!(
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+    r"|\p{N}{1,3}",
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*",
+    r"|\s*[\r\n]+",
+    r"|\s+(?!\S)",
+    r"|\s+",
+);
+
 /// Return the pre-tokenizer regex stages for a `tokenizer.ggml.pre` identifier.
 pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError> {
     match pre {
@@ -117,6 +128,7 @@ pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError
         "gpt2" => Ok(&[GPT2_PATTERN]),
         "tekken" | "pixtral" => Ok(&[TEKKEN_PATTERN]),
         "tekken-num3" => Ok(&[TEKKEN_NUM3_PATTERN]),
+        "inkling2" | "o200k" | "o200k_base" => Ok(&[INKLING2_PATTERN]),
         "gemma" | "gemma4" | "gemma3" => Ok(&[GEMMA_PATTERN]),
         other => Err(TokenizerError::UnknownPreTokenizer(other.to_string())),
     }

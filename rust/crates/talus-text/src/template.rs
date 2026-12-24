@@ -154,6 +154,20 @@ fn filter_tojson(value: MjValue, kwargs: Kwargs) -> Result<MjValue, MjError> {
         .ok()
         .flatten()
         .unwrap_or(false);
+    let compact: bool = kwargs
+        .get::<Option<MjValue>>("separators")
+        .ok()
+        .flatten()
+        .is_some_and(|v| {
+            v.try_iter()
+                .ok()
+                .map(|mut it| {
+                    let a = it.next().and_then(|x| x.as_str().map(str::to_string));
+                    let b = it.next().and_then(|x| x.as_str().map(str::to_string));
+                    a.as_deref() == Some(",") && b.as_deref() == Some(":")
+                })
+                .unwrap_or(false)
+        });
     let mut json_val: Value = serde_json::to_value(&value).map_err(|e| {
         MjError::new(
             ErrorKind::InvalidOperation,
@@ -162,6 +176,15 @@ fn filter_tojson(value: MjValue, kwargs: Kwargs) -> Result<MjValue, MjError> {
     })?;
     if sort_keys {
         json_val = sort_json_keys(json_val);
+    }
+    if compact && indent.is_none() {
+        let s = serde_json::to_string(&json_val).map_err(|e| {
+            MjError::new(
+                ErrorKind::InvalidOperation,
+                format!("tojson compact serialization failed: {e}"),
+            )
+        })?;
+        return Ok(MjValue::from_safe_string(s));
     }
     Ok(MjValue::from_safe_string(to_python_json(&json_val, indent)))
 }
