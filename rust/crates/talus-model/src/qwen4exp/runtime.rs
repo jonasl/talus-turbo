@@ -6449,6 +6449,18 @@ impl StandaloneServeAdapter<'_> {
         }
     }
 
+    /// The reuse census of a fresh `BPREFILL` admission, before its first
+    /// chunk's `BPP`: what the wire contract asks every engine to speak (the
+    /// server divides only what crossed the window), so a checkpoint restore
+    /// never reads as freshly consumed tokens.
+    fn emit_bprefill_resume(
+        slot: usize,
+        reuse: usize,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        Self::emit(out, &format!("BPRESUME {slot} {reuse}"))
+    }
+
     fn emit_prefill_progress(
         bslot: &OwnedBSlot,
         out: &mut dyn std::io::Write,
@@ -6902,6 +6914,16 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                             Ok(_) => {
                                 if let Some(s) = self.batch.slots.get_mut(req.slot) {
                                     s.from_bprefill = true;
+                                    // BPRESUME <slot> <resume>: the census of
+                                    // what the checkpoint brought in.  This
+                                    // engine's BPP `done` counts cumulatively
+                                    // from the restore position, so without
+                                    // the census the server divides restored
+                                    // tokens by the compute clock too and
+                                    // reads a cache-hit prefill many times
+                                    // above its real rate - with the ETA it
+                                    // derives collapsing to zero mid-prompt.
+                                    Self::emit_bprefill_resume(req.slot, s.reused_tokens, out)?;
                                 }
                             }
                             Err(e) => Self::emit(out, &format!("BPERR {} {e}", req.slot))?,
@@ -8988,6 +9010,14 @@ mod tests {
     #[test]
     fn emit_prefill_progress_formats_pp_and_bpp() {
         let samp = talus_spec::sampling::SampCfg::default();
+
+        // The BPREFILL admission census precedes every BPP: the server
+        // subtracts it from BPP's cumulative `done`, so a checkpoint restore
+        // never reads as freshly consumed tokens (an inflated live rate, and
+        // an ETA derived from it, collapsing to zero mid-prompt).
+        let mut rbuf = Vec::new();
+        StandaloneServeAdapter::emit_bprefill_resume(2, 18_432, &mut rbuf).unwrap();
+        assert_eq!(String::from_utf8(rbuf).unwrap(), "BPRESUME 2 18432\n");
 
         // Batch BPREFILL slot emits cumulative done (`BPP <slot> <done> <total> <ms> <tps>`).
         let mut bslot = OwnedBSlot::inactive(Some(2));
