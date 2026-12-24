@@ -658,6 +658,7 @@ __global__ void __launch_bounds__(256) k_sconv4_seq(
     const float* __restrict__ static_w,
     const float* __restrict__ dyn_taps,
     float* __restrict__ history,
+    float* __restrict__ hist_trace,
     float* __restrict__ out,
     int T, int C, int n_heads) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -682,6 +683,12 @@ __global__ void __launch_bounds__(256) k_sconv4_seq(
         h0 = h1;
         h1 = h2;
         h2 = x;
+        if (hist_trace != nullptr) {
+            float* tr = hist_trace + static_cast<size_t>(t) * (3 * static_cast<size_t>(C));
+            tr[0 * C + c] = h0;
+            tr[1 * C + c] = h1;
+            tr[2 * C + c] = h2;
+        }
     }
     history[0 * C + c] = h0;
     history[1 * C + c] = h1;
@@ -1222,11 +1229,17 @@ int tki_sconv4_step_slots(const float* cur, const float* static_w, const float* 
 int tki_sconv4_seq(const float* cur, const float* static_w, const float* dyn_taps,
                    float* history, float* out,
                    int T, int C, int n_heads, void* stream) {
+    return tki_sconv4_seq_trace(cur, static_w, dyn_taps, history, nullptr, out, T, C, n_heads, stream);
+}
+
+int tki_sconv4_seq_trace(const float* cur, const float* static_w, const float* dyn_taps,
+                         float* history, float* hist_trace, float* out,
+                         int T, int C, int n_heads, void* stream) {
     if (T <= 0 || C <= 0) return 0;
     hipStream_t s = static_cast<hipStream_t>(stream);
     dim3 grid(static_cast<unsigned>((C + 255) / 256));
     hipLaunchKernelGGL(k_sconv4_seq, grid, dim3(256), 0, s,
-                       cur, static_w, dyn_taps, history, out, T, C, n_heads);
+                       cur, static_w, dyn_taps, history, hist_trace, out, T, C, n_heads);
     return static_cast<int>(hipGetLastError());
 }
 

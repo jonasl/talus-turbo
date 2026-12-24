@@ -2031,7 +2031,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     if(STRATA_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2/inkling2_kernels.cu")
       set(_talus_inkling2_sources
         src/inkling2/inkling2_kernels.cu
-        src/inkling2/inkling2_attn.cu)
+        src/inkling2/inkling2_attn.cu
+        src/inkling2/dspark_kernels.cu)
       set_source_files_properties(${_talus_inkling2_sources} PROPERTIES LANGUAGE HIP)
       add_library(talus_kernels_inkling2 SHARED ${_talus_inkling2_sources})
       set_target_properties(talus_kernels_inkling2 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")

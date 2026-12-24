@@ -122,6 +122,12 @@ int tki_sconv4_seq(const float* cur, const float* static_w, const float* dyn_tap
                    float* history, float* out,
                    int T, int C, int n_heads, void* stream);
 
+/* Same as tki_sconv4_seq, plus saves post-step [3, C] history after each t in 0..T-1 into
+ * hist_trace[T * 3 * C] for zero-recompute speculative verify rollback. */
+int tki_sconv4_seq_trace(const float* cur, const float* static_w, const float* dyn_taps,
+                         float* history, float* hist_trace, float* out,
+                         int T, int C, int n_heads, void* stream);
+
 /* ---- 4. QK/Rel L2 Clip + Weightless V Norm + Log-Pos Tau ---- */
 
 /* In-place prep for B tokens:
@@ -275,6 +281,77 @@ int tki_add(const float* a, const float* b, float* out, int n, void* stream);
 
 /* Copy all 48 visits' ShortConv-4 histories between two flat buffers (for speculative snapshot/rollback). */
 int tki_copy_f32(const float* src, float* dst, size_t n_floats, void* stream);
+
+/* ---- 9. Generic DSpark Block-8 Recurrent Markov Drafter kernels ---- */
+
+/* Mix 4 target hidden-state taps with pre-softmaxed mix_w[4] + RMSNorm(norm_w, rms_eps).
+ * If pos_arr != NULL and ring_cap > 0, row m is written to out[(pos_arr[m] % ring_cap) * hidden]. */
+int tki_dspark_mix_taps(const float* tap0, const float* tap1,
+                        const float* tap2, const float* tap3,
+                        const float* mix_w_4, const float* norm_w,
+                        float* out, const int32_t* pos_arr, int ring_cap,
+                        int n_tok, int hidden, float rms_eps, void* stream);
+
+/* Per-head RMSNorm + NeoX half-split RoPE (pairs (d, d + head_dim/2)) on x[n_tok, n_heads, head_dim]. */
+int tki_dspark_rmsnorm_rope(float* x, const float* norm_w, const int32_t* pos_arr,
+                            float rope_theta, float rms_eps,
+                            int n_tok, int n_heads, int head_dim, void* stream);
+
+/* Store K/V [n_tok, n_kv, head_dim] F32 into FP16 context cache [cap, n_kv, head_dim]. */
+int tki_dspark_kv_store_f16(const float* k_f32, const float* v_f32,
+                            void* k_cache, void* v_cache,
+                            const int32_t* pos_arr, int n_tok,
+                            int n_kv, int head_dim, int cap, int is_swa, void* stream);
+
+/* Fill cur[1..block_size-1] from mask_embd[(s-1)*hidden]. */
+int tki_dspark_fill_mask(const float* mask_embd, float* cur,
+                         int block_size, int hidden, void* stream);
+
+/* Non-causal Block-B attention: attends committed FP16 ctx [c0..apos-1] + all B draft tokens. */
+int tki_dspark_block_attn(const float* q, const float* kd, const float* vd,
+                          const void* ctx_k_f16, const void* ctx_v_f16,
+                          int apos, int is_swa, int swa_win, int ctx_cap,
+                          int block_size, int n_head, int n_kv, int head_dim,
+                          float* out, void* stream);
+
+/* Standard SwiGLU: out[i] = silu(gate[i]) * up[i]. */
+int tki_dspark_swiglu(const float* gate, const float* up, float* out, int n, void* stream);
+
+/* Two-stage parallel Top-K candidate extraction from base_logits[n_slots, ld] (vocab <= ld).
+ * tmp_ids/tmp_vals must hold [n_slots, 2048] elements; cand_ids/cand_base hold [n_slots, k_cand]. */
+int tki_dspark_top_cand(const float* base_logits, int vocab, int ld,
+                        int n_slots, int k_cand,
+                        int32_t* tmp_ids, float* tmp_vals,
+                        int32_t* cand_ids, float* cand_base, void* stream);
+
+/* Build joint_out[2*rank + 2*hidden] = [state, bf16(markov_w1[*prev_tok_dev]), hidden_s, f_rnn[(apos-1)%frnn_cap]]. */
+int tki_dspark_markov_prep(const int32_t* prev_tok_dev, const float* state,
+                           const float* hidden_s, const float* f_rnn_ring,
+                           int apos, int frnn_cap,
+                           const uint16_t* markov_w1_bf16,
+                           float* joint_out, int rank, int hidden, void* stream);
+
+/* Wave32 BF16 GEMV with bias: y[n_out] = W_bf16[n_out, n_in] @ x[n_in] + bias[n_out]. */
+int tki_dspark_bf16_matvec_bias(const uint16_t* w_bf16, const float* bias,
+                                const float* x, float* y,
+                                int n_in, int n_out, void* stream);
+
+/* GRU state update: proj[3*rank] -> updates state[rank] in-place, writes lat_out[rank] = tanh(p2). */
+int tki_dspark_markov_gru_upd(const float* proj, float* state, float* lat_out,
+                              int rank, void* stream);
+
+/* Score k_cand candidates against markov_w2[row, 0..rank] BF16 + markov_w2_bias[row] + cand_base[k],
+ * apply softcap*tanh(x/softcap), pick top-1 -> writes *prev_tok_dev, *out_id_slot, *out_conf_slot. */
+int tki_dspark_markov_score_top1(const uint16_t* markov_w2_bf16,
+                                 const float* markov_w2_bias,
+                                 const float* lat,
+                                 const int32_t* cand_ids,
+                                 const float* cand_base,
+                                 int k_cand, int rank, float softcap,
+                                 int32_t* prev_tok_dev,
+                                 int32_t* out_id_slot,
+                                 float* out_conf_slot,
+                                 void* stream);
 
 #ifdef __cplusplus
 }
