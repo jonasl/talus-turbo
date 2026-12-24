@@ -6796,22 +6796,22 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                 }
             }
             SlotCommand::Evict => {
-                // On-demand idle-only cache eviction: never cancel active requests or evict pinned lanes.
-                if self.batch.has_active()
-                    || self.rt.main_lane.pinned
-                    || self.rt.batch_lanes.iter().any(|l| l.pinned)
-                {
-                    Self::emit(out, "EVICT_BUSY")?;
-                    return Ok(true);
-                }
+                // On-demand idle-only cache eviction: evict every idle, unpinned lane even when
+                // other requests are currently active. Never cancel active requests or evict pinned lanes.
                 let pool_active = self.rt.objects.kv_pool.active();
-                if pool_active && self.rt.objects.kv_pool.lane_held_cells(0) > 0 {
-                    let _ = self.rt.objects.kv_pool.shrink_lane(0, 0);
+                if !self.batch.main_slot.active && !self.rt.main_lane.pinned {
+                    if pool_active && self.rt.objects.kv_pool.lane_held_cells(0) > 0 {
+                        let _ = self.rt.objects.kv_pool.shrink_lane(0, 0);
+                    }
+                    let _ = self.rt.reset_main_session();
                 }
-                let _ = self.rt.reset_main_session();
                 let n_batch = self.rt.batch_lanes.len();
                 for idx in 0..n_batch {
                     let lane_idx = idx + 1;
+                    let active = self.batch.slots.get(idx).is_some_and(|s| s.active);
+                    if active || self.rt.batch_lanes[idx].pinned {
+                        continue;
+                    }
                     let held = pool_active && self.rt.objects.kv_pool.lane_held_cells(lane_idx) > 0;
                     let had_state = held
                         || !self.rt.batch_lanes[idx].live_ids.is_empty()

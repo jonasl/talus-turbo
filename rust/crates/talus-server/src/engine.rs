@@ -3343,16 +3343,18 @@ impl EngineBus {
             return;
         }
         if line.trim() == "EVICTED" {
-            // The engine has discarded every session and parked conversation. Drop the server's
-            // prefix mirrors too, otherwise a later request could resume a prefix the engine no
-            // longer has. EVICT is idle-only, so no live stream owns these fields.
+            // The engine has discarded every idle, unpinned session and parked conversation.
+            // Drop the server's prefix mirrors for idle slots only so active streams keep their
+            // state intact.
             let mut inner = self.inner.lock().unwrap();
             for st in &mut inner.slot {
-                st.held.clear();
-                st.held_imgs = Some(Vec::new());
-                st.held_stream.clear();
-                st.tail.clear();
-                st.releasing_imgs = Some(Vec::new());
+                if !st.busy && !st.claimed && !st.releasing && !st.prefilling {
+                    st.held.clear();
+                    st.held_imgs = Some(Vec::new());
+                    st.held_stream.clear();
+                    st.tail.clear();
+                    st.releasing_imgs = Some(Vec::new());
+                }
             }
         }
         let mut inner = self.inner.lock().unwrap();
@@ -7208,17 +7210,16 @@ impl Engine for StdioSubprocessEngine {
             Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
             Err(std::sync::TryLockError::Poisoned(_)) => self.proc.lock().unwrap(),
         };
-        // Generation increments `busy` while holding `proc` during admission, then releases the
-        // process lock while decoding. Taking `proc` here therefore closes the admission race:
-        // any already-admitted request is visible, and a new one cannot enter until EVICT ends.
-        // A locked process means another leg is active; refuse rather than waiting for it.
-        if self.busy.load(Ordering::SeqCst) != 0 {
+        // Unlike generation, EVICT must never start an unloaded engine.
+        let handle = self.running_existing(&mut slot)?;
+        // Solo engines (nslots == 0) share the ctl queue with generation, so refuse while busy.
+        // Batched engines route generation on per-slot queues; EVICT is safe while slots are active.
+        let is_solo = handle.bus.inner.lock().unwrap().nslots == 0;
+        if self.busy.load(Ordering::SeqCst) != 0 && is_solo {
             return Ok(false);
         }
         self.busy.fetch_add(1, Ordering::SeqCst);
         let _busy = BusyGuard(&self.busy);
-        // Unlike generation, EVICT must never start an unloaded engine.
-        let handle = self.running_existing(&mut slot)?;
         handle.bus.drain_ctl();
         {
             let mut stdin = handle.stdin.lock().unwrap();

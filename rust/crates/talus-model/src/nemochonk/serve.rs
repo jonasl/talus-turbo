@@ -3245,36 +3245,28 @@ fn serve_batched(
                 }
             }
             SlotCommand::Evict => {
-                // EVICT is a cache-maintenance command, never a cancellation command. In
-                // particular, do not take the CLEAR/RESET path's `take()`/cancel steps here.
+                // EVICT is a cache-maintenance command, never a cancellation command. Evict every
+                // idle, unpinned session and unpinned parked conversation even when other slots
+                // are active. Active and pinned caches are left untouched.
                 let busy = slots.iter().any(Option::is_some)
                     || prefills.iter().any(Option::is_some)
                     || pending_vision.iter().any(Option::is_some);
-                if busy {
-                    emit!(out, "EVICT_BUSY");
-                    eprintln!("talus-nemochonk: EVICT refused while a request is active");
-                    continue;
-                }
-                let Some(freed) = eng.evict_idle_caches() else {
-                    // Pinned sessions and pinned parked conversations retain their existing
-                    // pin semantics; leave every cache untouched and ask the caller to retry later.
-                    emit!(out, "EVICT_BUSY");
-                    eprintln!("talus-nemochonk: EVICT refused because a cache is pinned");
-                    continue;
-                };
-                for s in 0..eng.n_sessions() {
+                let protected =
+                    pressure_protected_sessions(&slots, &prefills, &pending_vision, &[]);
+                let freed = eng.evict_idle_caches(&protected);
+                for &s in &freed {
                     pool_ctl.mark_freed(s);
-                }
-                for s in freed {
                     emit!(out, "BEVICT {s}");
                 }
-                if let Some(vw) = vision_worker.as_ref() {
-                    // This submits a FIFO job to the VisionWorker thread; the tower and its
-                    // weights stay loaded while only the picture-row cache is cleared.
-                    let vrow = vw.clear_sync();
-                    emit!(out, "{vrow}");
+                if !busy {
+                    if let Some(vw) = vision_worker.as_ref() {
+                        // This submits a FIFO job to the VisionWorker thread; the tower and its
+                        // weights stay loaded while only the picture-row cache is cleared.
+                        let vrow = vw.clear_sync();
+                        emit!(out, "{vrow}");
+                    }
+                    eng.evict_vision_rows();
                 }
-                eng.evict_vision_rows();
                 emit_mem_report(eng, n_slots, solo_session, &mut out);
                 let _ = eng.take_mem_dirty();
                 pool_timer.mark_emitted(eng.total_pos());

@@ -2377,19 +2377,17 @@ impl NemochonkEngine {
         n
     }
 
-    /// Evict all idle KV and parked-conversation caches without unloading model weights.
+    /// Evict all idle, unpinned KV and parked-conversation caches without unloading model weights.
     ///
-    /// `None` means a pinned session or parked entry would have to be discarded. The caller
-    /// reports that as `EVICT_BUSY`; no cache is changed in that case. Lazy sessions are already
-    /// evicted and are simply omitted from the returned list of newly freed sessions.
-    pub fn evict_idle_caches(&mut self) -> Option<Vec<usize>> {
-        if self.sessions.iter().any(|s| s.pinned)
-            || self.conv_cache.entries().iter().any(|e| e.pinned)
-        {
-            return None;
-        }
+    /// Sessions in `protected` and pinned sessions/parked entries are left untouched. Lazy
+    /// sessions are already evicted and are simply omitted from the returned list of newly freed
+    /// sessions.
+    pub fn evict_idle_caches(&mut self, protected: &[usize]) -> Vec<usize> {
         let mut freed = Vec::new();
         for session in 0..self.n_sessions() {
+            if protected.contains(&session) || self.sessions[session].pinned {
+                continue;
+            }
             if self.sessions[session].lazy {
                 // A lazy session has no device arena, but it can still carry reset metadata after
                 // an unusual restore/error path. Clear that metadata without allocating it.
@@ -2398,8 +2396,22 @@ impl NemochonkEngine {
                 freed.push(session);
             }
         }
-        self.clear_conv_cache();
-        Some(freed)
+        // Remove all unpinned parked entries while keeping pinned ones untouched.
+        let unpinned: Vec<usize> = self
+            .conv_cache
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.pinned)
+            .map(|(i, _)| i)
+            .collect();
+        if !unpinned.is_empty() {
+            for idx in unpinned.into_iter().rev() {
+                let _ = self.conv_cache.take(idx);
+            }
+            self.mem_dirty = true;
+        }
+        freed
     }
 
     pub fn take_mem_dirty(&mut self) -> bool {

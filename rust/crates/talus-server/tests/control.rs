@@ -140,23 +140,24 @@ fn evict_endpoint_is_independent_of_control_dir_and_reports_busy() {
     let (_, status) = http(srv.port(), "GET", "/v1/talus/status", None);
     assert_eq!(status.get_bool("cache_evict"), Some(true));
 
-    // A complete request holds the read side of the quiescence gate. Eviction refuses rather than
-    // waiting for, or cancelling, that request.
+    // Holding the read side of the quiescence gate no longer blocks eviction: the engine still
+    // receives EVICT so it can free idle, unpinned lanes/caches while active requests keep running.
     let request_guard = srv.state.request_gate.read().unwrap();
-    let (code, _) = http(srv.port(), "POST", "/v1/talus/evict", Some("{}"));
-    assert_eq!(code, 409);
+    let (code, body) = http(srv.port(), "POST", "/v1/talus/evict", Some("{}"));
+    assert_eq!(code, 200, "{body:?}");
+    assert_eq!(body.get_str("status"), Some("evicted"));
     drop(request_guard);
-    assert_eq!(engine.evictions(), 0);
+    assert_eq!(engine.evictions(), 1);
 
     let (code, body) = http(srv.port(), "POST", "/v1/talus/evict", Some("{}"));
     assert_eq!(code, 200, "{body:?}");
     assert_eq!(body.get_str("status"), Some("evicted"));
-    assert_eq!(engine.evictions(), 1);
+    assert_eq!(engine.evictions(), 2);
 
     engine.set_evict_busy(true);
     let (code, _) = http(srv.port(), "POST", "/v1/talus/evict", Some("{}"));
     assert_eq!(code, 409);
-    assert_eq!(engine.evictions(), 1, "a busy eviction changes no cache");
+    assert_eq!(engine.evictions(), 2, "a busy eviction changes no cache");
 
     engine.set_evict_busy(false);
     engine.unload().unwrap();
@@ -165,7 +166,7 @@ fn evict_endpoint_is_independent_of_control_dir_and_reports_busy() {
 }
 
 #[test]
-fn evict_refuses_an_active_http_request_without_cancelling_it() {
+fn evict_runs_while_http_request_is_active_without_cancelling_it() {
     if std::env::var("STRATA_API_KEY").is_ok() {
         return;
     }
@@ -200,9 +201,10 @@ fn evict_refuses_an_active_http_request_without_cancelling_it() {
             .load(std::sync::atomic::Ordering::SeqCst)
             > 0
     );
-    let (code, _) = http(srv.port(), "POST", "/v1/talus/evict", Some("{}"));
-    assert_eq!(code, 409);
-    assert_eq!(engine.evictions(), 0);
+    let (code, body) = http(srv.port(), "POST", "/v1/talus/evict", Some("{}"));
+    assert_eq!(code, 200, "{body:?}");
+    assert_eq!(body.get_str("status"), Some("evicted"));
+    assert_eq!(engine.evictions(), 1);
     let (code, _) = request.join().unwrap();
     assert_eq!(code, 200, "the active request was not cancelled");
 }

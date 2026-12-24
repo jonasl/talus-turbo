@@ -1093,15 +1093,11 @@ fn evict_post(state: &ServiceState, peer_is_local: bool) -> PostReply {
             "cache eviction is accepted only from this computer unless the server has an API key",
         );
     }
-    let _quiescence = match state.request_gate.try_write() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return error(
-                409,
-                "cache eviction is busy: wait for active requests to finish",
-            );
-        }
-    };
+    // Try to take the write side of the quiescence gate. When idle, this blocks new requests
+    // while eviction runs and allows clearing the server's vision cache files safely. When busy,
+    // still ask the engine to evict every idle, unpinned lane/cache without touching active
+    // requests or their vision files.
+    let idle_guard = state.request_gate.try_write().ok();
     if state.control.restarting.load(Ordering::SeqCst) {
         return error(409, "a restart is already under way");
     }
@@ -1117,10 +1113,12 @@ fn evict_post(state: &ServiceState, peer_is_local: bool) -> PostReply {
     match state.engine.evict_cache() {
         Ok(true) => {
             state.touch_activity();
-            // Only after EVICTED is it safe to delete the server's SVE/combine files. The
-            // write-side guard keeps vision preparation and complete requests out meanwhile.
-            if let Some(vision) = state.vision.as_ref() {
-                vision.clear_cache();
+            // Only clear the server's SVE/combine files when the quiescence gate was acquired,
+            // so in-flight requests never lose vision files they are currently using.
+            if idle_guard.is_some() {
+                if let Some(vision) = state.vision.as_ref() {
+                    vision.clear_cache();
+                }
             }
             PostReply {
                 code: 200,
