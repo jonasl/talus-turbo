@@ -11,12 +11,14 @@ use std::time::Instant;
 use talus_mem::probe::{parse_meminfo, probe_mem_figures};
 use talus_sched::{
     batch::{serve_batched_stdio, BatchedEngineBackend, LoopTimers, ServeStartup, SlotCommand},
-    parse_gen_line, write_done_line, write_mem_line, write_pool_line, write_pp_line,
-    write_resume_line, write_shrunk_line, write_token_line, DecodeInterleaver, DoneStats,
-    InputQueue, PrefillCand, PrefillScheduler,
+    parse_gen_line, write_bdone_line, write_bevict_line, write_bpdone_line, write_bpp_line,
+    write_bresume_line, write_bt_line, write_done_line, write_evict_reply, write_mem_line,
+    write_pool_line, write_pp_line, write_resume_line, write_shrunk_line, write_slot_err_line,
+    write_token_line, DecodeInterleaver, DoneStats, InputQueue, PrefillCand, PrefillScheduler,
 };
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
 use talus_spec::{copy_cfg_from_env, copy_enabled, CopyProposer};
+use talus_state::session_file::{format_restored_line, format_saved_line};
 use talus_text::json_grammar::Matcher;
 
 use crate::grammar::{self, GrammarCtx};
@@ -34,6 +36,9 @@ struct Inkling2Cli {
     kv_grow: bool,
     kv_format: i32,
     kv_idle_evict_s: u64,
+    conv_cache_mib: usize,
+    conv_cache_slots: usize,
+    dspark: Option<PathBuf>,
     mmproj: Option<PathBuf>,
     serve: bool,
     tokens: Option<String>,
@@ -50,6 +55,15 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
     let mut kv_grow: bool = true;
     let mut kv_format: i32 = TKI_KV_F16;
     let mut kv_idle_evict_s: u64 = 0;
+    let mut conv_cache_mib: usize = std::env::var("TALUS_CONV_CACHE_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048);
+    let mut conv_cache_slots: usize = 4;
+    let mut dspark: Option<PathBuf> = std::env::var_os("TALUS_DSPARK_GGUF")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut no_spec = false;
     let mut mmproj: Option<PathBuf> = std::env::var_os("TALUS_VISION_MM")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -143,17 +157,42 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
                     }
                 }
             }
+            "--conversation-cache-mib" => {
+                let v = next(&mut i, a)?;
+                conv_cache_mib = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
+            }
+            "--conversation-cache-slots" => {
+                let v = next(&mut i, a)?;
+                conv_cache_slots = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
+            }
+            "--dspark" | "--dspark-gguf" => {
+                dspark = Some(PathBuf::from(next(&mut i, a)?));
+            }
+            "--dflash" | "--dflash-gguf" => {
+                let p = PathBuf::from(next(&mut i, a)?);
+                if crate::dspark::is_dspark_gguf(&p) {
+                    dspark = Some(p);
+                }
+            }
+            "--no-spec" => no_spec = true,
+            "--drafter" => {
+                let v = next(&mut i, a)?;
+                if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") {
+                    no_spec = true;
+                }
+            }
             // Ignore shared server/launcher flags gracefully
-            "--adaptive-decode-share" | "--no-graph" | "--no-mtp" | "--no-spec" => {}
+            "--adaptive-decode-share" | "--no-graph" | "--no-mtp" => {}
             "--vram-reserve-mib"
             | "--spec"
             | "--mtp"
             | "--mtp-gguf"
-            | "--dflash"
-            | "--dflash-gguf"
-            | "--drafter"
-            | "--conversation-cache-mib"
-            | "--conversation-cache-slots"
             | "--conversation-cache-min-tokens" => {
                 let _ = next(&mut i, a);
             }
@@ -173,6 +212,9 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
         kv_grow,
         kv_format,
         kv_idle_evict_s,
+        conv_cache_mib,
+        conv_cache_slots,
+        dspark: if no_spec { None } else { dspark },
         mmproj,
         serve,
         tokens,
@@ -273,26 +315,17 @@ impl Inkling2Backend {
         let parsed = match parse_gen_line(&line) {
             Ok(g) => g,
             Err(e) => {
-                if is_batch {
-                    writeln!(out, "BERR {slot} {e}")?;
-                } else {
-                    writeln!(out, "ERR {e}")?;
-                }
-                return out.flush();
+                return write_slot_err_line(out, slot, is_batch, &e);
             }
         };
         if parsed.prompt_ids.is_empty() {
-            if is_batch {
-                writeln!(out, "BERR {slot} empty prompt")?;
-            } else {
-                writeln!(out, "ERR empty prompt")?;
-            }
-            return out.flush();
+            return write_slot_err_line(out, slot, is_batch, "empty prompt");
         }
 
         // Strict prefix reuse check (only safe if prompt extends seen_tokens without rewind,
-        // since ShortConv-4 and SWA rings are causal/rolling).
-        let reuse = {
+        // since ShortConv-4 and SWA rings are causal/rolling). On mismatch, park the previous
+        // conversation in the shared ConversationCache and attempt an exact parked prefix restore.
+        let mut reuse = {
             let seen = &self.eng.sessions[slot].seen_tokens;
             if !seen.is_empty()
                 && parsed.prompt_ids.len() > seen.len()
@@ -304,19 +337,25 @@ impl Inkling2Backend {
             }
         };
         if reuse == 0 {
-            if let Err(e) = self.eng.reset_slot(slot) {
-                if is_batch {
-                    writeln!(out, "BERR {slot} {e}")?;
-                } else {
-                    writeln!(out, "ERR {e}")?;
+            let _ = self.eng.park_slot(slot);
+            match self.eng.try_restore_parked(slot, &parsed.prompt_ids) {
+                Ok(n) if n > 0 => {
+                    reuse = n;
+                    self.mem_dirty = true;
                 }
-                return out.flush();
+                _ => {
+                    if let Err(e) = self.eng.reset_slot(slot) {
+                        return write_slot_err_line(out, slot, is_batch, &e.to_string());
+                    }
+                }
             }
-        } else if is_batch {
-            writeln!(out, "BRESUME {slot} {reuse}")?;
-            out.flush()?;
-        } else {
-            write_resume_line(out, reuse)?;
+        }
+        if reuse > 0 {
+            if is_batch {
+                write_bresume_line(out, slot, reuse)?;
+            } else {
+                write_resume_line(out, reuse)?;
+            }
         }
 
         let samp = SampCfg {
@@ -402,8 +441,7 @@ impl Inkling2Backend {
                 .map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1000.0);
             let p_tok = st.prompt.len();
             if st.is_prefill_only {
-                writeln!(out, "BPDONE {slot} {p_tok} {:.1}", st.prefill_ms)?;
-                out.flush()?;
+                write_bpdone_line(out, slot, p_tok, st.prefill_ms)?;
             } else if st.is_batch {
                 if st.spec_offered > 0 {
                     writeln!(
@@ -411,10 +449,10 @@ impl Inkling2Backend {
                         "BDONE {slot} {gen_n} {reason} {gen_ms:.1} {} {}",
                         st.spec_accepted, st.spec_offered
                     )?;
+                    out.flush()?;
                 } else {
-                    writeln!(out, "BDONE {slot} {gen_n} {reason} {gen_ms:.1}")?;
+                    write_bdone_line(out, slot, gen_n, reason, gen_ms)?;
                 }
-                out.flush()?;
             } else {
                 let stats = DoneStats {
                     produced: gen_n as i64,
@@ -491,13 +529,50 @@ impl BatchedEngineBackend for Inkling2Backend {
                 self.mem_dirty = true;
             }
             SlotCommand::Evict => {
-                let mask = self.active_mask();
-                let (evicted, _) = self.eng.shrink_idle(0, &mask);
-                for s in evicted {
-                    writeln!(out, "BEVICT {s}")?;
+                if self.has_active_work() {
+                    write_evict_reply(out, true)?;
+                } else {
+                    let mask = self.active_mask();
+                    let (evicted, _) = self.eng.shrink_idle(0, &mask);
+                    for s in evicted {
+                        write_bevict_line(out, s)?;
+                    }
+                    let _ = self.eng.conv_cache.clear();
+                    if let Some(ref mut vis) = self.vision {
+                        if vis.trim_cache(0) > 0 {
+                            writeln!(out, "{}", vis.vrow_line())?;
+                        }
+                    }
+                    write_evict_reply(out, false)?;
+                    self.mem_dirty = true;
                 }
-                out.flush()?;
-                self.mem_dirty = true;
+            }
+            SlotCommand::Save(path) => {
+                let t0 = Instant::now();
+                match self.eng.save_slot_file(0, std::path::Path::new(path)) {
+                    Ok((n, bytes)) => {
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        writeln!(out, "{}", format_saved_line(n, bytes, ms))?;
+                        out.flush()?;
+                    }
+                    Err(e) => {
+                        write_slot_err_line(out, 0, false, &e.to_string())?;
+                    }
+                }
+            }
+            SlotCommand::Restore(path) => {
+                let t0 = Instant::now();
+                match self.eng.restore_slot_file(0, std::path::Path::new(path)) {
+                    Ok((n, bytes)) => {
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        writeln!(out, "{}", format_restored_line(n, bytes, ms))?;
+                        out.flush()?;
+                        self.mem_dirty = true;
+                    }
+                    Err(e) => {
+                        write_slot_err_line(out, 0, false, &e.to_string())?;
+                    }
+                }
             }
             SlotCommand::BShare(share) => {
                 self.interleaver.set_decode_share(share);
@@ -521,12 +596,18 @@ impl BatchedEngineBackend for Inkling2Backend {
                         writeln!(out, "{}", vis.vrow_line())?;
                     }
                 }
+                let rem_cc = (target_bytes as usize).saturating_sub(freed);
+                if target_bytes == 0 || rem_cc > 0 {
+                    freed += self.eng.conv_cache.evict_unpinned_bytes(rem_cc);
+                }
                 let mask = self.active_mask();
                 let rem = (target_bytes as usize).saturating_sub(freed);
-                let (evicted, kv_freed) = self.eng.shrink_idle(rem, &mask);
-                freed += kv_freed;
-                for s in evicted {
-                    writeln!(out, "BEVICT {s}")?;
+                if target_bytes == 0 || rem > 0 {
+                    let (evicted, kv_freed) = self.eng.shrink_idle(rem, &mask);
+                    freed += kv_freed;
+                    for s in evicted {
+                        write_bevict_line(out, s)?;
+                    }
                 }
                 let avail = std::fs::read_to_string("/proc/meminfo")
                     .ok()
@@ -649,18 +730,8 @@ impl BatchedEngineBackend for Inkling2Backend {
                         let a = self.slots[s].as_mut().unwrap();
                         a.prefill_pos += slice.len();
                         let ms = a.prefill_t0.elapsed().as_secs_f64() * 1000.0;
-                        let tps = if ms > 0.0 {
-                            (a.prefill_pos as f64) / (ms / 1000.0)
-                        } else {
-                            0.0
-                        };
                         if a.is_batch {
-                            writeln!(
-                                out,
-                                "BPP {s} {} {total_prompt} {ms:.1} {tps:.1}",
-                                a.prefill_pos
-                            )?;
-                            out.flush()?;
+                            write_bpp_line(out, s, a.prefill_pos, total_prompt, ms)?;
                         } else {
                             write_pp_line(out, a.prefill_pos as i64, total_prompt as i64, ms)?;
                         }
@@ -695,8 +766,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                                             }
                                             a.generated.push(t);
                                             if a.is_batch {
-                                                writeln!(out, "BT {s} {t}")?;
-                                                out.flush()?;
+                                                write_bt_line(out, s, t)?;
                                             } else {
                                                 write_token_line(out, t)?;
                                             }
@@ -743,24 +813,23 @@ impl BatchedEngineBackend for Inkling2Backend {
         }
 
         let dec_t0 = Instant::now();
-        // Solo greedy lossless CopyProposer multi-token verify (zero extra drafter weight reads!)
+        // Solo greedy lossless hybrid speculative verify: CopyProposer first (prompt/edit matches),
+        // then generic DSpark Block-8 Recurrent Markov drafter when loaded.
         if dec_slots.len() == 1 {
             let s = dec_slots[0];
             let anchor = dec_toks[0];
+            let pos0 = self.eng.sessions[s].n_seen;
             let mut drafts = Vec::new();
-            let maybe_match = {
+            let (max_d, greedy_ok, maybe_copy) = {
                 let a = self.slots[s].as_ref().unwrap();
                 let room = a
                     .max_new
                     .saturating_sub(a.generated.len())
                     .saturating_sub(1);
-                let ctx_room = self
-                    .eng
-                    .opts
-                    .max_ctx
-                    .saturating_sub(self.eng.sessions[s].n_seen + 1);
+                let ctx_room = self.eng.opts.max_ctx.saturating_sub(pos0 + 1);
                 let max_d = room.min(ctx_room).min(MAX_BATCH_SLOTS - 1);
-                if a.samp.is_greedy() && a.matcher.is_none() && max_d >= 2 {
+                let greedy_ok = a.samp.is_greedy() && a.matcher.is_none();
+                let cm = if greedy_ok && max_d >= 2 {
                     a.copy_proposer.as_ref().and_then(|cp| {
                         cp.propose(
                             &[],
@@ -773,71 +842,71 @@ impl BatchedEngineBackend for Inkling2Backend {
                     })
                 } else {
                     None
-                }
+                };
+                (max_d, greedy_ok, cm)
             };
-            if let Some(cm) = maybe_match.filter(|_| drafts.len() >= 2) {
-                let pos0 = self.eng.sessions[s].n_seen;
+            let used_copy = maybe_copy.is_some() && drafts.len() >= 2;
+            if !used_copy && greedy_ok && max_d >= 1 && self.eng.dspark.is_some() {
+                if let Ok(Some((ds_ids, _confs))) = self.eng.draft_dspark(s, anchor, pos0) {
+                    drafts.clear();
+                    drafts.extend(ds_ids.into_iter().take(max_d));
+                }
+            }
+            if !drafts.is_empty() {
                 let mut window = Vec::with_capacity(1 + drafts.len());
                 window.push(anchor);
                 window.extend_from_slice(&drafts);
-                if let Ok(snap) = self.eng.snapshot_sconv(s) {
-                    if let Ok(logits_rows) = self.eng.verify_window(s, &window) {
-                        let a = self.slots[s].as_mut().unwrap();
-                        a.spec_offered += drafts.len() as i64;
-                        let mut accepted = 0usize;
-                        let mut emitted = Vec::new();
-                        let mut stop_reason: Option<&'static str> = None;
-                        for (i, row) in logits_rows.iter().enumerate() {
-                            let tok = sample_from_logits(row, &a.samp, &a.generated, &mut a.rng);
-                            if !a.ignore_eos && a.eos_ids.contains(&tok) {
-                                stop_reason = Some("stop");
-                                break;
-                            }
-                            emitted.push(tok);
-                            a.generated.push(tok);
-                            if let Some(cp) = a.copy_proposer.as_mut() {
-                                cp.push(tok);
-                            }
-                            if a.generated.len() >= a.max_new {
-                                stop_reason = Some("length");
-                                break;
-                            }
-                            if i < drafts.len() && tok == drafts[i] {
-                                accepted += 1;
-                                a.spec_accepted += 1;
-                            } else {
-                                break;
-                            }
+                if let Ok(logits_rows) = self.eng.verify_window(s, &window) {
+                    let a = self.slots[s].as_mut().unwrap();
+                    a.spec_offered += drafts.len() as i64;
+                    let mut accepted = 0usize;
+                    let mut emitted = Vec::new();
+                    let mut stop_reason: Option<&'static str> = None;
+                    for (i, row) in logits_rows.iter().enumerate() {
+                        let tok = sample_from_logits(row, &a.samp, &a.generated, &mut a.rng);
+                        if !a.ignore_eos && a.eos_ids.contains(&tok) {
+                            stop_reason = Some("stop");
+                            break;
                         }
+                        emitted.push(tok);
+                        a.generated.push(tok);
                         if let Some(cp) = a.copy_proposer.as_mut() {
+                            cp.push(tok);
+                        }
+                        if a.generated.len() >= a.max_new {
+                            stop_reason = Some("length");
+                            break;
+                        }
+                        if i < drafts.len() && tok == drafts[i] {
+                            accepted += 1;
+                            a.spec_accepted += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if used_copy {
+                        if let (Some(cp), Some(cm)) = (a.copy_proposer.as_mut(), maybe_copy) {
                             cp.observe(&cm, drafts.len(), accepted, true);
                         }
-                        // Rewind ShortConv + KV cleanly if any draft was rejected
-                        if accepted < drafts.len() {
-                            let _ = self.eng.restore_sconv(s, &snap, pos0);
-                            if !window[..=accepted].is_empty() {
-                                let _ =
-                                    self.eng.prefill_chunk(s, &window[..=accepted], false, None);
-                            }
-                        }
-                        let is_b = a.is_batch;
-                        for &t in &emitted {
-                            if is_b {
-                                writeln!(out, "BT {s} {t}")?;
-                            } else {
-                                write_token_line(out, t)?;
-                            }
-                        }
-                        out.flush()?;
-                        if let Some(reason) = stop_reason {
-                            self.finish_slot(s, reason, out)?;
-                        } else if let Some(&last_t) = emitted.last() {
-                            self.slots[s].as_mut().unwrap().next_tok = Some(last_t);
-                        }
-                        self.interleaver
-                            .on_decode_work(dec_t0.elapsed().as_secs_f64() * 1000.0);
-                        return Ok(());
                     }
+                    // O(1) on-GPU ShortConv-4 trace rollback + DSpark tap commit (zero re-prefill!).
+                    let _ = self.eng.commit_verify(s, pos0, accepted + 1, window.len());
+                    let is_b = a.is_batch;
+                    for &t in &emitted {
+                        if is_b {
+                            write_bt_line(out, s, t)?;
+                        } else {
+                            write_token_line(out, t)?;
+                        }
+                    }
+                    if let Some(reason) = stop_reason {
+                        self.finish_slot(s, reason, out)?;
+                    } else if let Some(&last_t) = emitted.last() {
+                        self.slots[s].as_mut().unwrap().next_tok = Some(last_t);
+                    }
+                    self.interleaver
+                        .on_decode_work(dec_t0.elapsed().as_secs_f64() * 1000.0);
+                    return Ok(());
                 }
             }
         }
@@ -868,7 +937,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                                 }
                                 a.generated.push(t);
                                 if a.is_batch {
-                                    writeln!(out, "BT {s} {t}")?;
+                                    write_bt_line(out, s, t)?;
                                 } else {
                                     write_token_line(out, t)?;
                                 }
@@ -908,14 +977,14 @@ impl BatchedEngineBackend for Inkling2Backend {
         let mask = self.active_mask();
         let evicted = self.eng.evict_expired_idle(&mask);
         for s in evicted {
-            writeln!(out, "BEVICT {s}")?;
+            write_bevict_line(out, s)?;
             self.mem_dirty = true;
         }
-        out.flush()
+        Ok(())
     }
 
     fn take_mem_dirty(&mut self) -> bool {
-        std::mem::replace(&mut self.mem_dirty, false)
+        std::mem::replace(&mut self.mem_dirty, false) || self.eng.conv_cache.take_dirty()
     }
 
     fn total_tokens(&self) -> usize {
@@ -944,6 +1013,7 @@ impl BatchedEngineBackend for Inkling2Backend {
         let fields = [
             ("weights", to_mib(m.weights)),
             ("kv", to_mib(m.kv)),
+            ("conv_cache", to_mib(self.eng.conv_cache.bytes())),
             ("scratch", to_mib(m.scratch)),
             ("fp", pf.fp_mib),
             ("rss_kib", pf.rss_kib),
@@ -976,6 +1046,9 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
         kv_grow: cli.kv_grow,
         kv_format: cli.kv_format,
         kv_idle_evict_s: cli.kv_idle_evict_s,
+        conv_cache_mib: cli.conv_cache_mib,
+        conv_cache_slots: cli.conv_cache_slots,
+        dspark_path: cli.dspark.clone(),
     };
     let eng = match Inkling2Engine::open(opts) {
         Ok(e) => e,
@@ -1004,11 +1077,12 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
             "f16"
         };
         let info = format!(
-            "INFO engine=inkling2 arch={} visits={} batch_slots={} slot_cache=1 kv={} grammar={}",
+            "INFO engine=inkling2 arch={} visits={} batch_slots={} slot_cache=1 kv={} dspark={} grammar={}",
             eng.meta().arch,
             eng.meta().n_visits,
             eng.sessions.len(),
             kv_str,
+            if eng.dspark.is_some() { 1 } else { 0 },
             if has_grammar { "json_schema" } else { "none" }
         );
         let ready = format!("{} stop", eng.opts.max_ctx);
@@ -1079,26 +1153,91 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
     let mut rng = Mt19937_64::default();
     rng.seed(0);
     let mut gen = Vec::new();
+    let mut spec_acc = 0usize;
+    let mut spec_off = 0usize;
     let t_dec = Instant::now();
-    for step in 0..cli.max_new {
-        let tok = sample_from_logits(&logits, &samp, &gen, &mut rng);
-        if eos_ids.contains(&tok) {
-            break;
+    if !logits.is_empty() && cli.max_new > 0 {
+        let first = sample_from_logits(&logits, &samp, &gen, &mut rng);
+        if !eos_ids.contains(&first) {
+            gen.push(first);
         }
-        gen.push(tok);
-        if step + 1 < cli.max_new {
-            match eng.decode_slots(&[0], &[tok]) {
-                Ok(mut v) => logits = v.remove(0),
+    }
+    while gen.len() < cli.max_new && !gen.is_empty() {
+        let anchor = *gen.last().unwrap();
+        let pos0 = eng.sessions[0].n_seen;
+        let room = cli.max_new - gen.len();
+        let max_d = room
+            .saturating_sub(1)
+            .min(eng.opts.max_ctx.saturating_sub(pos0 + 1))
+            .min(MAX_BATCH_SLOTS - 1);
+        if eng.dspark.is_some() && max_d >= 1 {
+            let (ds_ids, _) = match eng.draft_dspark(0, anchor, pos0) {
+                Ok(Some(v)) => v,
+                Ok(None) => (Vec::new(), Vec::new()),
+                Err(e) => {
+                    eprintln!("talus-inkling2: dspark draft failed: {e}");
+                    return 1;
+                }
+            };
+            let drafts: Vec<i32> = ds_ids.into_iter().take(max_d).collect();
+            let mut window = Vec::with_capacity(1 + drafts.len());
+            window.push(anchor);
+            window.extend_from_slice(&drafts);
+            let rows = match eng.verify_window(0, &window) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("talus-inkling2: verify failed: {e}");
+                    return 1;
+                }
+            };
+            spec_off += drafts.len();
+            let mut accepted = 0usize;
+            let mut stopped = false;
+            for (i, lg) in rows.iter().enumerate() {
+                let tok = sample_from_logits(lg, &samp, &gen, &mut rng);
+                if eos_ids.contains(&tok) {
+                    stopped = true;
+                    break;
+                }
+                gen.push(tok);
+                if gen.len() >= cli.max_new {
+                    stopped = true;
+                    break;
+                }
+                if i < drafts.len() && tok == drafts[i] {
+                    accepted += 1;
+                    spec_acc += 1;
+                } else {
+                    break;
+                }
+            }
+            let _ = eng.commit_verify(0, pos0, accepted + 1, window.len());
+            if stopped {
+                break;
+            }
+        } else {
+            let tok = match eng.decode_slots(&[0], &[anchor]) {
+                Ok(v) => sample_from_logits(&v[0], &samp, &gen, &mut rng),
                 Err(e) => {
                     eprintln!("talus-inkling2: decode failed: {e}");
                     return 1;
                 }
+            };
+            if eos_ids.contains(&tok) {
+                break;
             }
+            gen.push(tok);
         }
     }
     let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     let ids_str: Vec<String> = gen.iter().map(ToString::to_string).collect();
     println!("{}", ids_str.join(","));
+    if spec_off > 0 {
+        eprintln!(
+            "inkling2: dspark accepted {spec_acc}/{spec_off} ({:.1}%)",
+            (spec_acc as f64) * 100.0 / (spec_off as f64)
+        );
+    }
     eprintln!(
         "inkling2: prompt={} ({:.1} ms, {:.1} tok/s), gen={} ({:.1} ms, {:.1} tok/s)",
         prompt.len(),

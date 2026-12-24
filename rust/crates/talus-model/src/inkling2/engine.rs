@@ -9,22 +9,25 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hip_sys::{
     hipError_t, hipGraphDestroy, hipGraphExecDestroy, hipGraphExec_t, hipGraphInstantiate,
-    hipGraphLaunch, hipGraph_t, hipMemcpyAsync, hipMemcpyDeviceToDevice, hipMemcpyDeviceToHost,
-    hipMemcpyHostToDevice, hipMemsetAsync, hipStreamBeginCapture, hipStreamCaptureMode,
-    hipStreamCreateWithFlags, hipStreamDestroy, hipStreamEndCapture, hipStreamNonBlocking,
-    hipStreamSynchronize, hipStream_t,
+    hipGraphLaunch, hipGraph_t, hipMemcpy, hipMemcpyAsync, hipMemcpyDeviceToDevice,
+    hipMemcpyDeviceToHost, hipMemcpyHostToDevice, hipMemsetAsync, hipStreamBeginCapture,
+    hipStreamCaptureMode, hipStreamCreateWithFlags, hipStreamDestroy, hipStreamEndCapture,
+    hipStreamNonBlocking, hipStreamSynchronize, hipStream_t,
 };
 use talus_core_api::{CoreError, QuantType, Result, StreamHandle};
 use talus_hip::DevBuf;
 use talus_kernels::{quant_type_to_tk, FfiKernelBackend};
 use talus_kernels_sys::*;
 use talus_mem::kv_pool::SessionPoolController;
+use talus_mem::probe::conversation_mem_available;
+use talus_state::{AdmitOutcome, ConvCacheConfig, ConversationCache, ParkedEntry};
 
+use crate::dspark::DSparkRuntime;
 use crate::inkling2::ffi::{
     check_tki, Tki, TkiAttnSlotDesc, TkiBlockPtrs12, TkiFPtr3, TkiMutFPtr3, TkiPtr3, TKI_KV_F16,
     TKI_KV_INT8,
@@ -61,6 +64,9 @@ pub struct Inkling2Options {
     pub kv_grow: bool,
     pub kv_format: i32, // TKI_KV_F16 or TKI_KV_INT8
     pub kv_idle_evict_s: u64,
+    pub conv_cache_mib: usize,
+    pub conv_cache_slots: usize,
+    pub dspark_path: Option<PathBuf>,
 }
 
 impl Default for Inkling2Options {
@@ -74,7 +80,43 @@ impl Default for Inkling2Options {
             kv_grow: true,
             kv_format: TKI_KV_F16,
             kv_idle_evict_s: 0,
+            conv_cache_mib: 2048,
+            conv_cache_slots: 4,
+            dspark_path: None,
         }
+    }
+}
+
+/// Host-RAM parked conversation snapshot for [`talus_state::ConversationCache`] and `SAVE`/`RESTORE`.
+#[derive(Debug, Clone)]
+pub struct Inkling2ParkedState {
+    pub n_seen: usize,
+    pub kv_format: i32,
+    pub k_swa: Vec<Vec<u8>>,
+    pub v_swa: Vec<Vec<u8>>,
+    pub k_glob: Vec<Vec<u8>>,
+    pub v_glob: Vec<Vec<u8>>,
+    pub ks_glob: Vec<Vec<u8>>,
+    pub vs_glob: Vec<Vec<u8>>,
+    pub sc_k_hist: Vec<Vec<u8>>,
+    pub sc_v_hist: Vec<Vec<u8>>,
+    pub sc_attn_hist: Vec<Vec<u8>>,
+    pub sc_mlp_hist: Vec<Vec<u8>>,
+}
+
+impl Inkling2ParkedState {
+    pub fn byte_size(&self) -> usize {
+        let sum = |v: &[Vec<u8>]| v.iter().map(Vec::len).sum::<usize>();
+        sum(&self.k_swa)
+            + sum(&self.v_swa)
+            + sum(&self.k_glob)
+            + sum(&self.v_glob)
+            + sum(&self.ks_glob)
+            + sum(&self.vs_glob)
+            + sum(&self.sc_k_hist)
+            + sum(&self.sc_v_hist)
+            + sum(&self.sc_attn_hist)
+            + sum(&self.sc_mlp_hist)
     }
 }
 
@@ -384,6 +426,12 @@ struct Inkling2Scratch {
     pf_moe_idx: DevBuf,    // [max_T * top_k] i32 packed token indices for all active experts
     pf_moe_w: DevBuf,      // [max_T * top_k] f32 packed route weights for all active experts
     attn_split_sc: DevBuf, // [MAX_BATCH_SLOTS * n_head * 16 * (head_dim + 2)] f32 split-KV scratch
+    taps: [DevBuf; 4],     // [4] of [max_T * D] f32 for DSpark taps [5, 23, 41, 48]
+    // Per-step ShortConv-4 history trace for zero-recompute speculative verify rollback
+    sc_k_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * kv_dim] f32
+    sc_v_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * kv_dim] f32
+    sc_a_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * D] f32
+    sc_m_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * D] f32
     total_bytes: usize,
 }
 
@@ -459,6 +507,16 @@ impl Inkling2Scratch {
             pf_moe_idx: mk(max_t * meta.top_k * 4)?,
             pf_moe_w: mk(max_t * meta.top_k * 4)?,
             attn_split_sc: mk(MAX_BATCH_SLOTS * meta.n_head * 16 * (meta.head_dim + 2) * 4)?,
+            taps: [
+                mk(max_t * d * 4)?,
+                mk(max_t * d * 4)?,
+                mk(max_t * d * 4)?,
+                mk(max_t * d * 4)?,
+            ],
+            sc_k_trace: mk(meta.n_visits * MAX_BATCH_SLOTS * 3 * kv_dim * 4)?,
+            sc_v_trace: mk(meta.n_visits * MAX_BATCH_SLOTS * 3 * kv_dim * 4)?,
+            sc_a_trace: mk(meta.n_visits * MAX_BATCH_SLOTS * 3 * d * 4)?,
+            sc_m_trace: mk(meta.n_visits * MAX_BATCH_SLOTS * 3 * d * 4)?,
             total_bytes: tot,
         })
     }
@@ -475,6 +533,8 @@ pub struct Inkling2Engine {
     use_graphs: bool,
     pub sessions: Vec<Inkling2Session>,
     pub pool_ctrl: SessionPoolController,
+    pub conv_cache: ConversationCache<Inkling2ParkedState>,
+    pub dspark: Option<DSparkRuntime>,
     sc: Inkling2Scratch,
 }
 
@@ -535,12 +595,29 @@ impl Inkling2Engine {
         };
         let cap_limits = vec![opts.max_ctx; n_sess];
         let pool_ctrl = SessionPoolController::new(pool_tokens, opts.kv_idle_evict_s, &cap_limits);
+        let conv_cache = ConversationCache::new(ConvCacheConfig {
+            max_bytes: opts.conv_cache_mib.saturating_mul(1024 * 1024),
+            max_slots: opts.conv_cache_slots,
+            min_tokens: 256,
+            ..ConvCacheConfig::default()
+        });
         let mut blas_handle: *mut c_void = std::ptr::null_mut();
         unsafe {
             check_tki((tki.tki_blas_create)(&mut blas_handle), "tki_blas_create")?;
         }
         let use_graphs = !std::env::var_os("TALUS_INKLING2_GRAPH")
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
+        let dspark = if let Some(ref dp) = opts.dspark_path {
+            Some(DSparkRuntime::open(
+                dp,
+                n_sess,
+                opts.max_ctx,
+                max_t,
+                weights.meta.vocab_padded,
+            )?)
+        } else {
+            None
+        };
 
         Ok(Self {
             opts,
@@ -553,6 +630,8 @@ impl Inkling2Engine {
             use_graphs,
             sessions,
             pool_ctrl,
+            conv_cache,
+            dspark,
             sc,
         })
     }
@@ -643,6 +722,328 @@ impl Inkling2Engine {
             }
         }
         evicted
+    }
+
+    /// Snapshot live session `slot` (SWA rings, active Global KV rows `0..n_seen`, and ShortConv-4
+    /// histories) from GPU into a host-RAM [`Inkling2ParkedState`].
+    pub fn snapshot_slot(&self, slot: usize) -> Result<Option<(Vec<i32>, Inkling2ParkedState)>> {
+        let sess = self
+            .sessions
+            .get(slot)
+            .ok_or_else(|| invalid(format!("slot {slot} out of range")))?;
+        if !sess.allocated || sess.n_seen == 0 {
+            return Ok(None);
+        }
+        unsafe {
+            hip_ok(hipStreamSynchronize(self.stream), "snapshot sync")?;
+        }
+        let d2h = |buf: &DevBuf, bytes: usize| -> Result<Vec<u8>> {
+            let mut v = vec![0u8; bytes];
+            if bytes > 0 {
+                unsafe {
+                    hip_ok(
+                        hipMemcpy(
+                            v.as_mut_ptr() as *mut c_void,
+                            buf.as_ptr(),
+                            bytes,
+                            hipMemcpyDeviceToHost,
+                        ),
+                        "snapshot d2h",
+                    )?;
+                }
+            }
+            Ok(v)
+        };
+        let meta = &self.weights.meta;
+        let kv_dim = meta.kv_dim();
+        let n_grp = meta.n_kv * (meta.head_dim / 64);
+        let elem_b = if self.opts.kv_format == TKI_KV_INT8 {
+            1
+        } else {
+            2
+        };
+        let glob_b = sess.n_seen * kv_dim * elem_b;
+        let glob_sb = sess.n_seen * n_grp * 2;
+        let swa_rows = sess.n_seen.min(sess.swa_ring);
+        let swa_b = swa_rows * kv_dim * 2;
+
+        let mut k_swa = Vec::with_capacity(sess.k_swa.len());
+        let mut v_swa = Vec::with_capacity(sess.v_swa.len());
+        for (kb, vb) in sess.k_swa.iter().zip(sess.v_swa.iter()) {
+            k_swa.push(d2h(kb, swa_b)?);
+            v_swa.push(d2h(vb, swa_b)?);
+        }
+        let mut k_glob = Vec::with_capacity(sess.k_glob.len());
+        let mut v_glob = Vec::with_capacity(sess.v_glob.len());
+        for (kb, vb) in sess.k_glob.iter().zip(sess.v_glob.iter()) {
+            k_glob.push(d2h(kb, glob_b)?);
+            v_glob.push(d2h(vb, glob_b)?);
+        }
+        let mut ks_glob = Vec::with_capacity(sess.ks_glob.len());
+        let mut vs_glob = Vec::with_capacity(sess.vs_glob.len());
+        for (ksb, vsb) in sess.ks_glob.iter().zip(sess.vs_glob.iter()) {
+            ks_glob.push(d2h(ksb, glob_sb)?);
+            vs_glob.push(d2h(vsb, glob_sb)?);
+        }
+        let mut sc_k_hist = Vec::with_capacity(sess.sc_k_hist.len());
+        let mut sc_v_hist = Vec::with_capacity(sess.sc_v_hist.len());
+        let mut sc_attn_hist = Vec::with_capacity(sess.sc_attn_hist.len());
+        let mut sc_mlp_hist = Vec::with_capacity(sess.sc_mlp_hist.len());
+        for i in 0..sess.sc_k_hist.len() {
+            sc_k_hist.push(d2h(&sess.sc_k_hist[i], sess.sc_k_hist[i].bytes())?);
+            sc_v_hist.push(d2h(&sess.sc_v_hist[i], sess.sc_v_hist[i].bytes())?);
+            sc_attn_hist.push(d2h(&sess.sc_attn_hist[i], sess.sc_attn_hist[i].bytes())?);
+            sc_mlp_hist.push(d2h(&sess.sc_mlp_hist[i], sess.sc_mlp_hist[i].bytes())?);
+        }
+        Ok(Some((
+            sess.seen_tokens.clone(),
+            Inkling2ParkedState {
+                n_seen: sess.n_seen,
+                kv_format: self.opts.kv_format,
+                k_swa,
+                v_swa,
+                k_glob,
+                v_glob,
+                ks_glob,
+                vs_glob,
+                sc_k_hist,
+                sc_v_hist,
+                sc_attn_hist,
+                sc_mlp_hist,
+            },
+        )))
+    }
+
+    /// Upload a parked [`Inkling2ParkedState`] into live session `slot`.
+    pub fn restore_state_into_slot(
+        &mut self,
+        slot: usize,
+        tokens: Vec<i32>,
+        st: &Inkling2ParkedState,
+    ) -> Result<()> {
+        if st.kv_format != self.opts.kv_format {
+            return Err(invalid(format!(
+                "parked kv_format {} != active {}",
+                st.kv_format, self.opts.kv_format
+            )));
+        }
+        if slot >= self.sessions.len() {
+            return Err(invalid(format!("slot {slot} out of range")));
+        }
+        self.drop_graphs();
+        let meta = &self.weights.meta;
+        let init_g = st.n_seen.max(INITIAL_KV_ROWS);
+        self.sessions[slot].alloc_base(meta, init_g, self.opts.kv_format)?;
+        self.sessions[slot].ensure_global_cap(meta, st.n_seen, self.opts.kv_format, self.stream)?;
+        let h2d = |dst: &DevBuf, src: &[u8]| -> Result<()> {
+            if !src.is_empty() {
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            dst.as_mut_ptr(),
+                            src.as_ptr() as *const c_void,
+                            src.len(),
+                            hipMemcpyHostToDevice,
+                            self.stream,
+                        ),
+                        "restore h2d",
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        let sess = &mut self.sessions[slot];
+        for (dst, src) in sess.k_swa.iter().zip(st.k_swa.iter()) {
+            h2d(dst, src)?;
+        }
+        for (dst, src) in sess.v_swa.iter().zip(st.v_swa.iter()) {
+            h2d(dst, src)?;
+        }
+        for (dst, src) in sess.k_glob.iter().zip(st.k_glob.iter()) {
+            h2d(dst, src)?;
+        }
+        for (dst, src) in sess.v_glob.iter().zip(st.v_glob.iter()) {
+            h2d(dst, src)?;
+        }
+        for (dst, src) in sess.ks_glob.iter().zip(st.ks_glob.iter()) {
+            h2d(dst, src)?;
+        }
+        for (dst, src) in sess.vs_glob.iter().zip(st.vs_glob.iter()) {
+            h2d(dst, src)?;
+        }
+        for i in 0..sess.sc_k_hist.len().min(st.sc_k_hist.len()) {
+            h2d(&sess.sc_k_hist[i], &st.sc_k_hist[i])?;
+            h2d(&sess.sc_v_hist[i], &st.sc_v_hist[i])?;
+            h2d(&sess.sc_attn_hist[i], &st.sc_attn_hist[i])?;
+            h2d(&sess.sc_mlp_hist[i], &st.sc_mlp_hist[i])?;
+        }
+        unsafe {
+            hip_ok(hipStreamSynchronize(self.stream), "restore sync")?;
+        }
+        sess.n_seen = st.n_seen;
+        sess.seen_tokens = tokens;
+        sess.last_used = Instant::now();
+        Ok(())
+    }
+
+    /// Park session `slot` into the shared [`ConversationCache`] if eligible and RAM headroom allows.
+    pub fn park_slot(&mut self, slot: usize) -> Result<bool> {
+        if !self.conv_cache.enabled() {
+            return Ok(false);
+        }
+        let Some((tokens, st)) = self.snapshot_slot(slot)? else {
+            return Ok(false);
+        };
+        let payload_bytes = st.byte_size();
+        if !self.conv_cache.eligible(tokens.len(), payload_bytes) {
+            return Ok(false);
+        }
+        let entry = ParkedEntry {
+            tokens,
+            img_keys: Vec::new(),
+            payload: st,
+            payload_bytes,
+            pinned: self.sessions[slot].pinned,
+            last_used: 0,
+        };
+        let avail = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| conversation_mem_available(&s))
+            .map(|v| v as u64);
+        Ok(matches!(
+            self.conv_cache.insert_with_admission(entry, avail, false),
+            AdmitOutcome::Inserted { .. }
+        ))
+    }
+
+    /// Search [`ConversationCache`] for an exact full-prefix hit longer than `slot`'s live prefix
+    /// and restore it into `slot`. Returns the restored token count (0 on miss).
+    pub fn try_restore_parked(&mut self, slot: usize, prompt: &[i32]) -> Result<usize> {
+        if !self.conv_cache.enabled() || prompt.len() < 2 {
+            return Ok(0);
+        }
+        let prefix_limit = prompt.len().saturating_sub(1);
+        let live_match = self
+            .sessions
+            .get(slot)
+            .map(|s| {
+                s.seen_tokens
+                    .iter()
+                    .zip(prompt.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .unwrap_or(0);
+        let Some(hit) = self
+            .conv_cache
+            .find_best_prefix(&prompt[..prefix_limit], None, |_| true)
+        else {
+            return Ok(0);
+        };
+        if hit.matched_tokens <= live_match {
+            return Ok(0);
+        }
+        let Some(entry) = self.conv_cache.touch(hit.index).cloned() else {
+            return Ok(0);
+        };
+        self.restore_state_into_slot(slot, entry.tokens, &entry.payload)?;
+        Ok(hit.matched_tokens)
+    }
+
+    /// Save live session `slot` to a binary session file (`SAVE <path>`).
+    pub fn save_slot_file(&self, slot: usize, path: &Path) -> Result<(usize, u64)> {
+        let Some((tokens, st)) = self.snapshot_slot(slot)? else {
+            return Err(invalid("session is empty"));
+        };
+        let mut out = Vec::with_capacity(st.byte_size() + tokens.len() * 4 + 64);
+        out.extend_from_slice(b"TLINK2S1");
+        out.extend_from_slice(&(st.n_seen as u64).to_le_bytes());
+        out.extend_from_slice(&st.kv_format.to_le_bytes());
+        out.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
+        for &t in &tokens {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        let write_vecs = |dst: &mut Vec<u8>, vs: &[Vec<u8>]| {
+            dst.extend_from_slice(&(vs.len() as u32).to_le_bytes());
+            for v in vs {
+                dst.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                dst.extend_from_slice(v);
+            }
+        };
+        write_vecs(&mut out, &st.k_swa);
+        write_vecs(&mut out, &st.v_swa);
+        write_vecs(&mut out, &st.k_glob);
+        write_vecs(&mut out, &st.v_glob);
+        write_vecs(&mut out, &st.ks_glob);
+        write_vecs(&mut out, &st.vs_glob);
+        write_vecs(&mut out, &st.sc_k_hist);
+        write_vecs(&mut out, &st.sc_v_hist);
+        write_vecs(&mut out, &st.sc_attn_hist);
+        write_vecs(&mut out, &st.sc_mlp_hist);
+        std::fs::write(path, &out).map_err(|e| invalid(format!("save {}: {e}", path.display())))?;
+        Ok((st.n_seen, out.len() as u64))
+    }
+
+    /// Restore live session `slot` from a binary session file (`RESTORE <path>`).
+    pub fn restore_slot_file(&mut self, slot: usize, path: &Path) -> Result<(usize, u64)> {
+        let raw =
+            std::fs::read(path).map_err(|e| invalid(format!("restore {}: {e}", path.display())))?;
+        if raw.len() < 28 || &raw[..8] != b"TLINK2S1" {
+            return Err(invalid("invalid inkling2 session file header"));
+        }
+        let mut pos = 8usize;
+        let read_u32 = |p: &mut usize| -> Result<u32> {
+            if *p + 4 > raw.len() {
+                return Err(invalid("truncated session file"));
+            }
+            let v = u32::from_le_bytes(raw[*p..*p + 4].try_into().unwrap());
+            *p += 4;
+            Ok(v)
+        };
+        let read_u64 = |p: &mut usize| -> Result<u64> {
+            if *p + 8 > raw.len() {
+                return Err(invalid("truncated session file"));
+            }
+            let v = u64::from_le_bytes(raw[*p..*p + 8].try_into().unwrap());
+            *p += 8;
+            Ok(v)
+        };
+        let n_seen = read_u64(&mut pos)? as usize;
+        let kv_format = read_u32(&mut pos)? as i32;
+        let n_tok = read_u64(&mut pos)? as usize;
+        let mut tokens = Vec::with_capacity(n_tok);
+        for _ in 0..n_tok {
+            tokens.push(read_u32(&mut pos)? as i32);
+        }
+        let read_vecs = |p: &mut usize| -> Result<Vec<Vec<u8>>> {
+            let n = read_u32(p)? as usize;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let len = read_u64(p)? as usize;
+                if *p + len > raw.len() {
+                    return Err(invalid("truncated session blob"));
+                }
+                out.push(raw[*p..*p + len].to_vec());
+                *p += len;
+            }
+            Ok(out)
+        };
+        let st = Inkling2ParkedState {
+            n_seen,
+            kv_format,
+            k_swa: read_vecs(&mut pos)?,
+            v_swa: read_vecs(&mut pos)?,
+            k_glob: read_vecs(&mut pos)?,
+            v_glob: read_vecs(&mut pos)?,
+            ks_glob: read_vecs(&mut pos)?,
+            vs_glob: read_vecs(&mut pos)?,
+            sc_k_hist: read_vecs(&mut pos)?,
+            sc_v_hist: read_vecs(&mut pos)?,
+            sc_attn_hist: read_vecs(&mut pos)?,
+            sc_mlp_hist: read_vecs(&mut pos)?,
+        };
+        self.restore_state_into_slot(slot, tokens, &st)?;
+        Ok((n_seen, raw.len() as u64))
     }
 
     /// Shared quantized linear projection: `y[T, n_out] = x[T, n_in] @ w^T`.
@@ -810,6 +1211,16 @@ impl Inkling2Engine {
 
         self.sessions[slot].n_seen = end_pos;
         self.sessions[slot].seen_tokens.extend_from_slice(tokens);
+
+        if let Some(ref ds) = self.dspark {
+            let taps = [
+                self.sc.taps[0].as_ptr() as *const f32,
+                self.sc.taps[1].as_ptr() as *const f32,
+                self.sc.taps[2].as_ptr() as *const f32,
+                self.sc.taps[3].as_ptr() as *const f32,
+            ];
+            ds.ingest_taps(slot, taps, &pos_host, &self.tki, &self.backend, self.stream)?;
+        }
 
         if want_logits {
             let v_u = meta.vocab_unpadded;
@@ -1076,9 +1487,151 @@ impl Inkling2Engine {
             )?;
             hip_ok(hipStreamSynchronize(self.stream), "sync decode logits")?;
         }
+        if let Some(ref ds) = self.dspark {
+            let d = meta.hidden;
+            for (i, &sl) in slot_ids.iter().enumerate() {
+                let pos = (self.sessions[sl].n_seen.saturating_sub(1)) as i32;
+                let taps = unsafe {
+                    [
+                        (self.sc.taps[0].as_ptr() as *const f32).add(i * d),
+                        (self.sc.taps[1].as_ptr() as *const f32).add(i * d),
+                        (self.sc.taps[2].as_ptr() as *const f32).add(i * d),
+                        (self.sc.taps[3].as_ptr() as *const f32).add(i * d),
+                    ]
+                };
+                ds.ingest_taps(sl, taps, &[pos], &self.tki, &self.backend, self.stream)?;
+            }
+        }
         Ok((0..b_len)
             .map(|i| flat[i * v_p..i * v_p + v_u].to_vec())
             .collect())
+    }
+
+    /// Commit `n_commit` (`1..=window_len`) verified tokens starting at `pos0` after
+    /// [`Self::verify_window`]: restores each visit's exact post-step ShortConv-4 history from the
+    /// on-GPU trace in O(1) D2D copies (zero re-prefill!) and ingests the committed taps into DSpark.
+    pub fn commit_verify(
+        &mut self,
+        slot: usize,
+        pos0: usize,
+        n_commit: usize,
+        window_len: usize,
+    ) -> Result<()> {
+        let meta = &self.weights.meta;
+        let kv_dim = meta.kv_dim();
+        let d = meta.hidden;
+        let kv_hist_b = 3 * kv_dim * 4;
+        let d_hist_b = 3 * d * 4;
+        if n_commit < window_len && n_commit > 0 {
+            let t_idx = n_commit - 1;
+            let sess = &mut self.sessions[slot];
+            for v in 0..meta.n_visits {
+                let kv_off = (v * MAX_BATCH_SLOTS + t_idx) * 3 * kv_dim;
+                let d_off = (v * MAX_BATCH_SLOTS + t_idx) * 3 * d;
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            sess.sc_k_hist[v].as_mut_ptr(),
+                            (self.sc.sc_k_trace.as_ptr() as *const f32).add(kv_off)
+                                as *const c_void,
+                            kv_hist_b,
+                            hipMemcpyDeviceToDevice,
+                            self.stream,
+                        ),
+                        "commit_verify sc_k",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            sess.sc_v_hist[v].as_mut_ptr(),
+                            (self.sc.sc_v_trace.as_ptr() as *const f32).add(kv_off)
+                                as *const c_void,
+                            kv_hist_b,
+                            hipMemcpyDeviceToDevice,
+                            self.stream,
+                        ),
+                        "commit_verify sc_v",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            sess.sc_attn_hist[v].as_mut_ptr(),
+                            (self.sc.sc_a_trace.as_ptr() as *const f32).add(d_off) as *const c_void,
+                            d_hist_b,
+                            hipMemcpyDeviceToDevice,
+                            self.stream,
+                        ),
+                        "commit_verify sc_a",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            sess.sc_mlp_hist[v].as_mut_ptr(),
+                            (self.sc.sc_m_trace.as_ptr() as *const f32).add(d_off) as *const c_void,
+                            d_hist_b,
+                            hipMemcpyDeviceToDevice,
+                            self.stream,
+                        ),
+                        "commit_verify sc_m",
+                    )?;
+                }
+            }
+            sess.n_seen = pos0 + n_commit;
+            sess.seen_tokens.truncate(pos0 + n_commit);
+        }
+        self.commit_dspark_verify_taps(slot, pos0, n_commit)
+    }
+
+    /// Commit `n_commit` accepted verify-window target taps starting at `pos0` into DSpark.
+    pub fn commit_dspark_verify_taps(
+        &self,
+        slot: usize,
+        pos0: usize,
+        n_commit: usize,
+    ) -> Result<()> {
+        let Some(ref ds) = self.dspark else {
+            return Ok(());
+        };
+        if n_commit == 0 {
+            return Ok(());
+        }
+        let positions: Vec<i32> = (0..n_commit).map(|i| (pos0 + i) as i32).collect();
+        let taps = [
+            self.sc.taps[0].as_ptr() as *const f32,
+            self.sc.taps[1].as_ptr() as *const f32,
+            self.sc.taps[2].as_ptr() as *const f32,
+            self.sc.taps[3].as_ptr() as *const f32,
+        ];
+        ds.ingest_taps(
+            slot,
+            taps,
+            &positions,
+            &self.tki,
+            &self.backend,
+            self.stream,
+        )
+    }
+
+    /// Draft up to `block_size - 1` speculative tokens using the loaded DSpark Block-8 drafter.
+    pub fn draft_dspark(
+        &self,
+        slot: usize,
+        anchor_tok: i32,
+        apos: usize,
+    ) -> Result<Option<(Vec<i32>, Vec<f32>)>> {
+        let Some(ref ds) = self.dspark else {
+            return Ok(None);
+        };
+        let res = ds.draft_block(
+            slot,
+            anchor_tok,
+            apos,
+            self.weights.token_embd.buf.as_ptr(),
+            self.weights.token_embd.qtype,
+            self.weights.output.buf.as_ptr(),
+            self.weights.output.qtype,
+            &self.tki,
+            &self.backend,
+            self.stream,
+        )?;
+        Ok(Some(res))
     }
 
     /// Snapshot all 48 visits' ShortConv-4 histories of `slot` into host/device memory for exact
@@ -1302,6 +1855,30 @@ impl Inkling2Engine {
             let ctx = eng.backend.raw_ctx();
             let s = eng.stream;
             let bytes_td = n_tok * d * 4;
+
+            // Capture DSpark target taps [5, 23, 41] before visit 5, 23, 41 (HIP-graph safe).
+            if eng.dspark.is_some() {
+                let tap_idx = match v_idx {
+                    5 => Some(0usize),
+                    23 => Some(1usize),
+                    41 => Some(2usize),
+                    _ => None,
+                };
+                if let Some(ti) = tap_idx {
+                    unsafe {
+                        hip_ok(
+                            hipMemcpyAsync(
+                                eng.sc.taps[ti].as_mut_ptr(),
+                                eng.sc.cur.as_ptr(),
+                                bytes_td,
+                                hipMemcpyDeviceToDevice,
+                                s,
+                            ),
+                            "capture dspark tap",
+                        )?;
+                    }
+                }
+            }
 
             // residual = cur
             unsafe {
@@ -1659,13 +2236,30 @@ impl Inkling2Engine {
             // ShortConv-4 on K and V
             if let Some((pslot, _pos0)) = prefill_seq {
                 let sess = &eng.sessions[pslot];
+                let k_tr = if all_logits {
+                    unsafe {
+                        (eng.sc.sc_k_trace.as_mut_ptr() as *mut f32)
+                            .add(v_idx * MAX_BATCH_SLOTS * 3 * kv_dim)
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
+                let v_tr = if all_logits {
+                    unsafe {
+                        (eng.sc.sc_v_trace.as_mut_ptr() as *mut f32)
+                            .add(v_idx * MAX_BATCH_SLOTS * 3 * kv_dim)
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
                 unsafe {
                     check_tki(
-                        (eng.tki.tki_sconv4_seq)(
+                        (eng.tki.tki_sconv4_seq_trace)(
                             eng.sc.k_raw.as_ptr() as *const f32,
                             layer.k_sconv.as_ptr() as *const f32,
                             k_dyn_ptr,
                             sess.sc_k_hist[v_idx].as_ptr() as *mut f32,
+                            k_tr,
                             eng.sc.k_conv.as_mut_ptr() as *mut f32,
                             n_tok as i32,
                             kv_dim as i32,
@@ -1675,11 +2269,12 @@ impl Inkling2Engine {
                         "sconv4_seq k",
                     )?;
                     check_tki(
-                        (eng.tki.tki_sconv4_seq)(
+                        (eng.tki.tki_sconv4_seq_trace)(
                             eng.sc.v_raw.as_ptr() as *const f32,
                             layer.v_sconv.as_ptr() as *const f32,
                             v_dyn_ptr,
                             sess.sc_v_hist[v_idx].as_ptr() as *mut f32,
+                            v_tr,
                             eng.sc.v_conv.as_mut_ptr() as *mut f32,
                             n_tok as i32,
                             kv_dim as i32,
@@ -1970,13 +2565,22 @@ impl Inkling2Engine {
                 )?;
             }
             if let Some((pslot, _)) = prefill_seq {
+                let a_tr = if all_logits {
+                    unsafe {
+                        (eng.sc.sc_a_trace.as_mut_ptr() as *mut f32)
+                            .add(v_idx * MAX_BATCH_SLOTS * 3 * d)
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
                 unsafe {
                     check_tki(
-                        (eng.tki.tki_sconv4_seq)(
+                        (eng.tki.tki_sconv4_seq_trace)(
                             eng.sc.o_proj.as_ptr() as *const f32,
                             layer.attn_sconv.as_ptr() as *const f32,
                             std::ptr::null(),
                             eng.sessions[pslot].sc_attn_hist[v_idx].as_ptr() as *mut f32,
+                            a_tr,
                             eng.sc.sconv_out.as_mut_ptr() as *mut f32,
                             n_tok as i32,
                             d as i32,
@@ -2371,6 +2975,7 @@ impl Inkling2Engine {
                     }
                 } else {
                     let qt = quant_type_to_tk(layer.exp_gu.qtype);
+                    let q8_row_bytes = (d / 32) * 36;
                     unsafe {
                         (tk.tk_quantize_q8_1)(
                             ctx,
@@ -2380,24 +2985,30 @@ impl Inkling2Engine {
                             n_tok as i32,
                             s as tk_stream,
                         );
-                        let rc = (tk.tk_mmvq_ids)(
-                            ctx,
-                            qt,
-                            layer.exp_gu.buf.as_ptr(),
-                            layer.exp_gu.expert_bytes,
-                            eng.sc.route_ids.as_ptr() as *const i32,
-                            n_ids as i32,
-                            eng.sc.xq.as_ptr(),
-                            false,
-                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                            d as i32,
-                            (2 * meta.inter) as i32,
-                            std::ptr::null(),
-                            std::ptr::null_mut(),
-                            s as tk_stream,
-                        );
-                        if rc != TK_OK {
-                            return Err(invalid(format!("tk_mmvq_ids gu failed: {rc}")));
+                        // tk_mmvq_ids with x_per_id=false broadcasts x[0] across all n_ids;
+                        // dispatch per token so each token's top_k experts read its own x[t].
+                        for t in 0..n_tok {
+                            let rc = (tk.tk_mmvq_ids)(
+                                ctx,
+                                qt,
+                                layer.exp_gu.buf.as_ptr(),
+                                layer.exp_gu.expert_bytes,
+                                (eng.sc.route_ids.as_ptr() as *const i32).add(t * meta.top_k),
+                                meta.top_k as i32,
+                                (eng.sc.xq.as_ptr() as *const u8).add(t * q8_row_bytes)
+                                    as *const c_void,
+                                false,
+                                (eng.sc.moe_gu.as_mut_ptr() as *mut f32)
+                                    .add(t * meta.top_k * 2 * meta.inter),
+                                d as i32,
+                                (2 * meta.inter) as i32,
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                                s as tk_stream,
+                            );
+                            if rc != TK_OK {
+                                return Err(invalid(format!("tk_mmvq_ids gu failed: {rc}")));
+                            }
                         }
                     }
                 }
@@ -2495,13 +3106,22 @@ impl Inkling2Engine {
 
             // Post-MLP ShortConv + residual add
             if let Some((pslot, _)) = prefill_seq {
+                let m_tr = if all_logits {
+                    unsafe {
+                        (eng.sc.sc_m_trace.as_mut_ptr() as *mut f32)
+                            .add(v_idx * MAX_BATCH_SLOTS * 3 * d)
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
                 unsafe {
                     check_tki(
-                        (eng.tki.tki_sconv4_seq)(
+                        (eng.tki.tki_sconv4_seq_trace)(
                             eng.sc.moe_out.as_ptr() as *const f32,
                             layer.mlp_sconv.as_ptr() as *const f32,
                             std::ptr::null(),
                             eng.sessions[pslot].sc_mlp_hist[v_idx].as_ptr() as *mut f32,
+                            m_tr,
                             eng.sc.sconv_out.as_mut_ptr() as *mut f32,
                             n_tok as i32,
                             d as i32,
@@ -2654,7 +3274,7 @@ impl Inkling2Engine {
         }
 
         // 3. Output AttnRes + output_norm + unembed + softcap(30.0)
-        if want_logits {
+        if want_logits || self.dspark.is_some() {
             let bp = make_bp(&active_blocks, &self.sc);
             unsafe {
                 check_tki(
@@ -2672,32 +3292,46 @@ impl Inkling2Engine {
                     ),
                     "output attn_res_mix_norm",
                 )?;
-            }
-            let (h_ptr, n_logit_rows) = if prefill_seq.is_some() && !all_logits {
-                // Only compute logits for the final token of the prefill chunk!
-                let last_ptr =
-                    unsafe { (self.sc.mlp_in.as_ptr() as *const f32).add((n_tok - 1) * d) };
-                (last_ptr, 1usize)
-            } else {
-                (self.sc.mlp_in.as_ptr() as *const f32, n_tok)
-            };
-            self.project_q(
-                &self.weights.output,
-                h_ptr,
-                self.sc.logits.as_mut_ptr() as *mut f32,
-                n_logit_rows,
-            )?;
-            if meta.logit_softcap > 0.0 {
-                unsafe {
-                    check_tki(
-                        (self.tki.tki_softcap)(
-                            self.sc.logits.as_mut_ptr() as *mut f32,
-                            (n_logit_rows * meta.vocab_padded) as i32,
-                            meta.logit_softcap,
-                            s as *mut c_void,
+                if self.dspark.is_some() {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            self.sc.taps[3].as_mut_ptr(),
+                            self.sc.mlp_in.as_ptr(),
+                            n_tok * d * 4,
+                            hipMemcpyDeviceToDevice,
+                            s,
                         ),
-                        "logit softcap",
+                        "capture dspark tap[3]",
                     )?;
+                }
+            }
+            if want_logits {
+                let (h_ptr, n_logit_rows) = if prefill_seq.is_some() && !all_logits {
+                    // Only compute logits for the final token of the prefill chunk!
+                    let last_ptr =
+                        unsafe { (self.sc.mlp_in.as_ptr() as *const f32).add((n_tok - 1) * d) };
+                    (last_ptr, 1usize)
+                } else {
+                    (self.sc.mlp_in.as_ptr() as *const f32, n_tok)
+                };
+                self.project_q(
+                    &self.weights.output,
+                    h_ptr,
+                    self.sc.logits.as_mut_ptr() as *mut f32,
+                    n_logit_rows,
+                )?;
+                if meta.logit_softcap > 0.0 {
+                    unsafe {
+                        check_tki(
+                            (self.tki.tki_softcap)(
+                                self.sc.logits.as_mut_ptr() as *mut f32,
+                                (n_logit_rows * meta.vocab_padded) as i32,
+                                meta.logit_softcap,
+                                s as *mut c_void,
+                            ),
+                            "logit softcap",
+                        )?;
+                    }
                 }
             }
         }
