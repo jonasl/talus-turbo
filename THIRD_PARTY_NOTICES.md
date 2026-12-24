@@ -275,3 +275,18 @@ term (`gemma4v_ref.cpp`, `gemma4v_load.cpp`, and the server-side predictor in
 `rust/crates/talus-server/src/vision.rs`). The prompt contract (one `<|image|>` per
 picture expanded to `<|image>` + rows x `<|image|>` + `<image|>`) follows gufo's
 `vision/prompt.cpp` and the model's HF `chat_template.jinja`.
+
+---
+
+## 7. Inkling-2-Mini (`src/inkling2/`, `rust/crates/talus-model/src/inkling2/`)
+
+The pure-Rust Inkling-2-Mini engine (`rust/crates/talus-model/src/inkling2/`) and its thin HIP kernel plugin
+(`include/talus_inkling2_kernels.h`, `src/inkling2/inkling2_kernels.cu`, `src/inkling2/inkling2_attn.cu`) implement
+the 24-physical / 48-virtual looped MoE architecture of [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
+by Thinking Machines Lab (Apache-2.0).
+
+The HIP kernel designs for Attention-Residual depth mixing, rank-64 tanh loop message controllers, 4-tap causal
+ShortConv (static and global dynamic taps), QK/Rel L2 clipping, and RelPos Sink GQA attention are ported from
+upstream [Strata](https://github.com/Niko1221/Strata) (`engine/src/inkling2/hip/`, `Copyright (c) 2026 Niko1221 and
+the Strata contributors`, MIT License). GGUF layout mapping (`inkling2_loop` mainline and PR #32187 keys) follows
+Strata's `ink_gguf_loader.h` (MIT, based on Project Maya and llama.cpp).

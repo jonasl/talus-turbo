@@ -2027,6 +2027,27 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       endif()
     endif()
 
+    # Inkling-2-Mini (`libtalus_kernels_inkling2.so`)
+    if(STRATA_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2/inkling2_kernels.cu")
+      set(_talus_inkling2_sources
+        src/inkling2/inkling2_kernels.cu
+        src/inkling2/inkling2_attn.cu)
+      set_source_files_properties(${_talus_inkling2_sources} PROPERTIES LANGUAGE HIP)
+      add_library(talus_kernels_inkling2 SHARED ${_talus_inkling2_sources})
+      set_target_properties(talus_kernels_inkling2 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+      target_include_directories(talus_kernels_inkling2
+        PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+      target_link_libraries(talus_kernels_inkling2 PUBLIC talus_kernels_common ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+      if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/inkling2_kernels_test.cpp")
+        add_executable(inkling2_kernels_test tests/hip/inkling2_kernels_test.cpp)
+        set_source_files_properties(tests/hip/inkling2_kernels_test.cpp PROPERTIES LANGUAGE HIP)
+        target_include_directories(inkling2_kernels_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_link_libraries(inkling2_kernels_test PRIVATE talus_kernels_inkling2 ${_strata_gpu_runtime_target})
+        set_target_properties(inkling2_kernels_test PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+      endif()
+    endif()
+
     # Gemma 4 + Gemma4v (`libtalus_kernels_gemma4.so`)
     if(STRATA_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/gufo-gemma4/hip/moe_prefill.hip.cpp")
       set(_talus_gemma4_sources

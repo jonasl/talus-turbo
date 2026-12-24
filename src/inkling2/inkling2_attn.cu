@@ -1,0 +1,364 @@
+// src/inkling2/inkling2_attn.cu - Inkling-2-Mini SWA-1024 Ring & Global (FP16 / Int8 Paged) KV Store + RelPos Sink GQA Attention
+//
+// Mathematical semantics follow Inkling-2-Mini (Thinking Machines Lab, Apache-2.0) and Strata's
+// reference (`engine/src/inkling2/ink_cpu_backend.cpp` + `hip/ink_hip_ops.hip.h`, MIT).
+// SPDX-License-Identifier: MIT
+
+#include "talus_inkling2_kernels.h"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+
+namespace {
+
+__device__ __forceinline__ float wave32_sum(float v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
+__device__ __forceinline__ float wave16_sum(float v) {
+    v += __shfl_xor(v, 8, 16);
+    v += __shfl_xor(v, 4, 16);
+    v += __shfl_xor(v, 2, 16);
+    v += __shfl_xor(v, 1, 16);
+    return v;
+}
+
+__device__ __forceinline__ float wave16_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 8, 16));
+    v = fmaxf(v, __shfl_xor(v, 4, 16));
+    v = fmaxf(v, __shfl_xor(v, 2, 16));
+    v = fmaxf(v, __shfl_xor(v, 1, 16));
+    return v;
+}
+
+__device__ __forceinline__ size_t phys_row_of(
+    int logical_pos, int kv_cap, int is_swa, const int32_t* page_table, int chunk_shift) {
+    if (is_swa) {
+        return static_cast<size_t>(logical_pos % kv_cap);
+    }
+    if (page_table != nullptr && chunk_shift > 0) {
+        const int c = logical_pos >> chunk_shift;
+        const int off = logical_pos & ((1 << chunk_shift) - 1);
+        const int pc = page_table[c];
+        return (static_cast<size_t>(pc) << chunk_shift) + static_cast<size_t>(off);
+    }
+    return static_cast<size_t>(logical_pos);
+}
+
+// Store one [head_dim] vector (per head kh, 32 lanes, head_dim == 128 -> 4 elems/lane) into F16 or Int8 (g64)
+__device__ __forceinline__ void store_vec_head(
+    const float* __restrict__ src,
+    void* __restrict__ dst_buf,
+    void* __restrict__ dst_scale,
+    size_t row, int kh, int n_kv, int head_dim, int kv_fmt, int lane) {
+    const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kh)) * static_cast<size_t>(head_dim);
+    if (kv_fmt == TKI_KV_INT8 && dst_scale != nullptr) {
+        // 64-element symmetric quantization: lanes 0..15 cover elements 0..63, lanes 16..31 cover 64..127
+        const int grp = lane >> 4; // 0 or 1 for head_dim == 128
+        const int d0 = lane * 4;
+        float v0 = src[d0 + 0], v1 = src[d0 + 1], v2 = src[d0 + 2], v3 = src[d0 + 3];
+        float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        amax = wave16_max(amax);
+        const float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        int8_t* out_q = static_cast<int8_t*>(dst_buf) + base + d0;
+        out_q[0] = static_cast<int8_t>(rintf(fmaxf(-127.0f, fminf(127.0f, v0 * inv))));
+        out_q[1] = static_cast<int8_t>(rintf(fmaxf(-127.0f, fminf(127.0f, v1 * inv))));
+        out_q[2] = static_cast<int8_t>(rintf(fmaxf(-127.0f, fminf(127.0f, v2 * inv))));
+        out_q[3] = static_cast<int8_t>(rintf(fmaxf(-127.0f, fminf(127.0f, v3 * inv))));
+        if ((lane & 15) == 0) {
+            const int n_grp = head_dim >> 6;
+            const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kh)) * static_cast<size_t>(n_grp) + grp;
+            static_cast<__half*>(dst_scale)[sidx] = __float2half(sc);
+        }
+    } else {
+        __half* out_h = static_cast<__half*>(dst_buf) + base;
+        for (int j = lane; j < head_dim; j += 32) {
+            out_h[j] = __float2half(src[j]);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32) k_kv_store_slots(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const tki_attn_slot_desc_t* __restrict__ slots_dev,
+    int B, int n_kv, int head_dim, int is_swa, int kv_fmt, int chunk_shift) {
+    const int kh = blockIdx.x;
+    const int b = blockIdx.y;
+    if (kh >= n_kv || b >= B) return;
+    const int lane = threadIdx.x;
+
+    const tki_attn_slot_desc_t sl = slots_dev[b];
+    const size_t row = phys_row_of(sl.pos, sl.kv_cap, is_swa, sl.page_table, chunk_shift);
+    const int fmt = is_swa ? TKI_KV_F16 : kv_fmt;
+
+    const float* ks = k_in + (static_cast<size_t>(b) * n_kv + kh) * head_dim;
+    const float* vs = v_in + (static_cast<size_t>(b) * n_kv + kh) * head_dim;
+    store_vec_head(ks, sl.k_buf, sl.k_scale, row, kh, n_kv, head_dim, fmt, lane);
+    store_vec_head(vs, sl.v_buf, sl.v_scale, row, kh, n_kv, head_dim, fmt, lane);
+}
+
+__global__ void __launch_bounds__(32) k_kv_store_seq(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    void* __restrict__ k_buf,
+    void* __restrict__ v_buf,
+    void* __restrict__ k_scale,
+    void* __restrict__ v_scale,
+    const int32_t* __restrict__ page_table,
+    int pos0, int T, int n_kv, int head_dim, int kv_cap,
+    int is_swa, int kv_fmt, int chunk_shift) {
+    const int kh = blockIdx.x;
+    const int t = blockIdx.y;
+    if (kh >= n_kv || t >= T) return;
+    const int lane = threadIdx.x;
+
+    const int pos = pos0 + t;
+    const size_t row = phys_row_of(pos, kv_cap, is_swa, page_table, chunk_shift);
+    const int fmt = is_swa ? TKI_KV_F16 : kv_fmt;
+
+    const float* ks = k_in + (static_cast<size_t>(t) * n_kv + kh) * head_dim;
+    const float* vs = v_in + (static_cast<size_t>(t) * n_kv + kh) * head_dim;
+    store_vec_head(ks, k_buf, k_scale, row, kh, n_kv, head_dim, fmt, lane);
+    store_vec_head(vs, v_buf, v_scale, row, kh, n_kv, head_dim, fmt, lane);
+}
+
+// Single-wave-per-head exact online-softmax RelPos Sink GQA kernel (head_dim == 128, d_rel <= 16).
+// 32 lanes hold 4 Q elements and 4 O accumulators each in registers -> zero LDS!
+__device__ __forceinline__ void attn_head_wave32(
+    const float* __restrict__ qh,
+    const float* __restrict__ rh,
+    float sink_score,
+    const float* __restrict__ gate_h,
+    const float* __restrict__ rel_proj_t,
+    const void* __restrict__ k_buf,
+    const void* __restrict__ v_buf,
+    const void* __restrict__ k_scale,
+    const void* __restrict__ v_scale,
+    const int32_t* __restrict__ page_table,
+    float* __restrict__ out_h,
+    int pos, int kvh, int n_kv, int head_dim,
+    int d_rel, int rel_extent, int swa_win, int kv_cap,
+    int is_swa, int kv_fmt, int chunk_shift, int lane) {
+    const int d0 = lane * 4;
+    const float4 qv = *reinterpret_cast<const float4*>(qh + d0);
+    const float r_lane = (lane < d_rel) ? rh[lane] : 0.0f;
+    const float attn_scale = rsqrtf(static_cast<float>(head_dim));
+    const int fmt = is_swa ? TKI_KV_F16 : kv_fmt;
+    const int n_grp = head_dim >> 6;
+    const int grp = lane >> 4;
+
+    float h_max = sink_score;
+    float h_sum = 1.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    const int k_start = is_swa ? max(0, pos - swa_win + 1) : 0;
+    for (int kp = k_start; kp <= pos; ++kp) {
+        const size_t row = phys_row_of(kp, kv_cap, is_swa, page_table, chunk_shift);
+        const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(head_dim);
+
+        float k0, k1, k2, k3;
+        float v0, v1, v2, v3;
+        if (fmt == TKI_KV_INT8 && k_scale != nullptr && v_scale != nullptr) {
+            const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(n_grp) + grp;
+            const float ksc = __half2float(static_cast<const __half*>(k_scale)[sidx]);
+            const float vsc = __half2float(static_cast<const __half*>(v_scale)[sidx]);
+            const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(k_buf) + base + d0);
+            const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(v_buf) + base + d0);
+            k0 = static_cast<float>(kq.x) * ksc; k1 = static_cast<float>(kq.y) * ksc;
+            k2 = static_cast<float>(kq.z) * ksc; k3 = static_cast<float>(kq.w) * ksc;
+            v0 = static_cast<float>(vq.x) * vsc; v1 = static_cast<float>(vq.y) * vsc;
+            v2 = static_cast<float>(vq.z) * vsc; v3 = static_cast<float>(vq.w) * vsc;
+        } else {
+            const uint2 kh2 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_buf) + base + d0);
+            const uint2 vh2 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_buf) + base + d0);
+            const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
+            const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
+            const __half2 va = *reinterpret_cast<const __half2*>(&vh2.x);
+            const __half2 vb = *reinterpret_cast<const __half2*>(&vh2.y);
+            k0 = __low2float(ka);  k1 = __high2float(ka);
+            k2 = __low2float(kb);  k3 = __high2float(kb);
+            v0 = __low2float(va);  v1 = __high2float(va);
+            v2 = __low2float(vb);  v3 = __high2float(vb);
+        }
+
+        float dot = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
+        dot = wave32_sum(dot);
+
+        const int dist = pos - kp;
+        float rbias = 0.0f;
+        if (dist < rel_extent) {
+            const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
+            float rdot = wave16_sum(r_lane * rp);
+            rbias = __shfl(rdot, 0, 32);
+        }
+
+        const float sc = dot * attn_scale + rbias;
+        if (sc > h_max) {
+            const float exp_old = __expf(h_max - sc);
+            h_sum = h_sum * exp_old + 1.0f;
+            o0 = fmaf(o0, exp_old, v0);
+            o1 = fmaf(o1, exp_old, v1);
+            o2 = fmaf(o2, exp_old, v2);
+            o3 = fmaf(o3, exp_old, v3);
+            h_max = sc;
+        } else {
+            const float w = __expf(sc - h_max);
+            h_sum += w;
+            o0 = fmaf(w, v0, o0);
+            o1 = fmaf(w, v1, o1);
+            o2 = fmaf(w, v2, o2);
+            o3 = fmaf(w, v3, o3);
+        }
+    }
+
+    const float inv = 1.0f / h_sum;
+    const float4 gv = *reinterpret_cast<const float4*>(gate_h + d0);
+    const float s0 = 1.0f / (1.0f + __expf(-gv.x));
+    const float s1 = 1.0f / (1.0f + __expf(-gv.y));
+    const float s2 = 1.0f / (1.0f + __expf(-gv.z));
+    const float s3 = 1.0f / (1.0f + __expf(-gv.w));
+    *reinterpret_cast<float4*>(out_h + d0) = make_float4(
+        (o0 * inv) * s0, (o1 * inv) * s1, (o2 * inv) * s2, (o3 * inv) * s3);
+}
+
+__global__ void __launch_bounds__(32) k_attn_decode_slots(
+    const float* __restrict__ q,
+    const float* __restrict__ r,
+    const float* __restrict__ sinks,
+    const float* __restrict__ gate_a,
+    const float* __restrict__ rel_proj_t,
+    const tki_attn_slot_desc_t* __restrict__ slots_dev,
+    float* __restrict__ out,
+    int B, int n_head, int n_kv, int head_dim,
+    int d_rel, int rel_extent, int swa_win,
+    int is_swa, int kv_fmt, int chunk_shift) {
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    if (h >= n_head || b >= B) return;
+    const int lane = threadIdx.x;
+    const int kvh = h / (n_head / n_kv);
+    const tki_attn_slot_desc_t sl = slots_dev[b];
+
+    attn_head_wave32(
+        q + (static_cast<size_t>(b) * n_head + h) * head_dim,
+        r + (static_cast<size_t>(b) * n_head + h) * d_rel,
+        sinks[static_cast<size_t>(b) * n_head + h],
+        gate_a + (static_cast<size_t>(b) * n_head + h) * head_dim,
+        rel_proj_t,
+        sl.k_buf, sl.v_buf, sl.k_scale, sl.v_scale, sl.page_table,
+        out + (static_cast<size_t>(b) * n_head + h) * head_dim,
+        sl.pos, kvh, n_kv, head_dim, d_rel, rel_extent, swa_win, sl.kv_cap,
+        is_swa, kv_fmt, chunk_shift, lane);
+}
+
+__global__ void __launch_bounds__(32) k_attn_prefill_seq(
+    const float* __restrict__ q,
+    const float* __restrict__ r,
+    const float* __restrict__ sinks,
+    const float* __restrict__ gate_a,
+    const float* __restrict__ rel_proj_t,
+    const void* __restrict__ k_buf,
+    const void* __restrict__ v_buf,
+    const void* __restrict__ k_scale,
+    const void* __restrict__ v_scale,
+    const int32_t* __restrict__ page_table,
+    float* __restrict__ out,
+    int pos0, int T, int n_head, int n_kv, int head_dim,
+    int d_rel, int rel_extent, int swa_win, int kv_cap,
+    int is_swa, int kv_fmt, int chunk_shift) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    if (h >= n_head || t >= T) return;
+    const int lane = threadIdx.x;
+    const int kvh = h / (n_head / n_kv);
+
+    attn_head_wave32(
+        q + (static_cast<size_t>(t) * n_head + h) * head_dim,
+        r + (static_cast<size_t>(t) * n_head + h) * d_rel,
+        sinks[static_cast<size_t>(t) * n_head + h],
+        gate_a + (static_cast<size_t>(t) * n_head + h) * head_dim,
+        rel_proj_t,
+        k_buf, v_buf, k_scale, v_scale, page_table,
+        out + (static_cast<size_t>(t) * n_head + h) * head_dim,
+        pos0 + t, kvh, n_kv, head_dim, d_rel, rel_extent, swa_win, kv_cap,
+        is_swa, kv_fmt, chunk_shift, lane);
+}
+
+}  // namespace
+
+extern "C" {
+
+int tki_kv_store_slots(const float* k_in, const float* v_in,
+                       const tki_attn_slot_desc_t* slots_dev,
+                       int B, int n_kv, int head_dim,
+                       int is_swa, int kv_fmt, int chunk_shift, void* stream) {
+    if (B <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>(n_kv), static_cast<unsigned>(B));
+    hipLaunchKernelGGL(k_kv_store_slots, grid, dim3(32), 0, s,
+                       k_in, v_in, slots_dev, B, n_kv, head_dim, is_swa, kv_fmt, chunk_shift);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_kv_store_seq(const float* k_in, const float* v_in,
+                     void* k_buf, void* v_buf, void* k_scale, void* v_scale,
+                     const int32_t* page_table,
+                     int pos0, int T, int n_kv, int head_dim, int kv_cap,
+                     int is_swa, int kv_fmt, int chunk_shift, void* stream) {
+    if (T <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>(n_kv), static_cast<unsigned>(T));
+    hipLaunchKernelGGL(k_kv_store_seq, grid, dim3(32), 0, s,
+                       k_in, v_in, k_buf, v_buf, k_scale, v_scale, page_table,
+                       pos0, T, n_kv, head_dim, kv_cap, is_swa, kv_fmt, chunk_shift);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_attn_decode_slots(const float* q, const float* r, const float* sinks, const float* gate_a,
+                          const float* rel_proj_t,
+                          const tki_attn_slot_desc_t* slots_dev,
+                          float* out,
+                          int B, int n_head, int n_kv, int head_dim,
+                          int d_rel, int rel_extent, int swa_win,
+                          int is_swa, int kv_fmt, int chunk_shift, void* stream) {
+    if (B <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(B));
+    hipLaunchKernelGGL(k_attn_decode_slots, grid, dim3(32), 0, s,
+                       q, r, sinks, gate_a, rel_proj_t, slots_dev, out,
+                       B, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win,
+                       is_swa, kv_fmt, chunk_shift);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_attn_prefill_seq(const float* q, const float* r, const float* sinks, const float* gate_a,
+                         const float* rel_proj_t,
+                         const void* k_buf, const void* v_buf,
+                         const void* k_scale, const void* v_scale,
+                         const int32_t* page_table,
+                         float* out,
+                         int pos0, int T, int n_head, int n_kv, int head_dim,
+                         int d_rel, int rel_extent, int swa_win, int kv_cap,
+                         int is_swa, int kv_fmt, int chunk_shift, void* stream) {
+    if (T <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(T));
+    hipLaunchKernelGGL(k_attn_prefill_seq, grid, dim3(32), 0, s,
+                       q, r, sinks, gate_a, rel_proj_t,
+                       k_buf, v_buf, k_scale, v_scale, page_table, out,
+                       pos0, T, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, kv_cap,
+                       is_swa, kv_fmt, chunk_shift);
+    return static_cast<int>(hipGetLastError());
+}
+
+}  // extern "C"

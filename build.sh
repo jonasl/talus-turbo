@@ -142,7 +142,7 @@ if [ "${STALE_CHECK:-1}" != 0 ]; then
 else
   rm -f "$BUILD/src-manifest" "$BUILD/src-manifest.new"   # not checked: the next checked build starts from "unknown"
 fi
-DEFAULT_TARGETS="talus_kernels_common talus_kernels_qwen4 talus_kernels_qwen4_flashnext talus_kernels_qwen35 talus_kernels_laguna talus_kernels_glm talus_kernels_gemma4 talus-pf-bench talus-attn-bench hip_laguna_mmvq_check"
+DEFAULT_TARGETS="talus_kernels_common talus_kernels_qwen4 talus_kernels_qwen4_flashnext talus_kernels_qwen35 talus_kernels_laguna talus_kernels_glm talus_kernels_gemma4 talus_kernels_inkling2 inkling2_kernels_test talus-pf-bench talus-attn-bench hip_laguna_mmvq_check"
 if [ "${STRATA_GEOMETRY:-}" = "q4_lite" ]; then
   DEFAULT_TARGETS="talus_kernels_qwen4_q4lite"
 fi
