@@ -20,10 +20,11 @@
 //! engine; [`expand_ids`] fails loudly when the prompt does not carry exactly one
 //! soft token per picture.
 
-use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use talus_kernels_sys::LibTalusKernels;
+use talus_sched::vision_worker::{LruRowCache, RowBuf};
 
 use crate::qwen4exp::vision::MappedRows;
 
@@ -62,12 +63,17 @@ pub struct PicSpan {
     pub pic: std::sync::Arc<VisionPic>,
 }
 
-struct CacheEntry {
-    pic: std::sync::Arc<VisionPic>,
+impl RowBuf for VisionPic {
+    /// Live soft-token rows (`n * width` f32s).
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.n * self.width * std::mem::size_of::<f32>()
+    }
 }
 
 /// The tower handle plus the engine-side row cache (keyed by the server's picture
-/// keys; a repeat sighting skips decode+resize+encode entirely).
+/// keys; a repeat sighting skips decode+resize+encode entirely). Storage rides on
+/// [`LruRowCache`] and `VROW` formatting rides on [`talus_sched::telemetry::format_vrow_line`].
 pub struct Gemma4Vision {
     encode: unsafe extern "C" fn(
         *mut std::ffi::c_void,
@@ -85,11 +91,7 @@ pub struct Gemma4Vision {
     handle: *mut std::ffi::c_void,
     width: usize,
     soft_tokens: u32,
-    cache: HashMap<String, CacheEntry>,
-    order: Vec<String>,
-    cap_bytes: usize,
-    /// Row-cache hits since load (the `VROW` fourth field).
-    hits: u64,
+    cache: LruRowCache<String, Arc<VisionPic>>,
     /// Per-request image-row cap (`TALUS_VISION_MAX_ROWS`, same name and default as
     /// the qwen encoder's): every picture's rows count, cache hits included.
     max_rows: usize,
@@ -143,10 +145,7 @@ impl Gemma4Vision {
             handle,
             width,
             soft_tokens: SOFT_TOKENS,
-            cache: HashMap::new(),
-            order: Vec::new(),
-            cap_bytes: cap_bytes.max(1),
-            hits: 0,
+            cache: LruRowCache::new(cap_bytes.max(1)),
             max_rows: std::env::var("TALUS_VISION_MAX_ROWS")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -176,23 +175,28 @@ impl Gemma4Vision {
         (prep, tower)
     }
 
-    /// `VROW <row_bytes> <row_cap> <entries> <hits> <tower_bytes> <floor_bytes>` —
-    /// the server's memory-facing surfaces read it instance-wide (the bus router
-    /// keeps no queue for it).  Floor is 0: this engine claims no pressure floor.
+    /// `VROW <row_bytes> <row_cap> <entries> <hits> <tower_bytes> <floor_bytes>` (without
+    /// trailing newline) — the server's memory-facing surfaces read it instance-wide (the bus
+    /// router keeps no queue for it). Floor is 0: this engine claims no pressure floor.
     pub fn vrow_line(&self) -> String {
-        let bytes: usize = self
-            .cache
-            .values()
-            .map(|e| e.pic.n * e.pic.width * std::mem::size_of::<f32>())
-            .sum();
-        format!(
-            "VROW {} {} {} {} {} 0",
-            bytes,
-            self.cap_bytes,
-            self.cache.len(),
-            self.hits,
-            self.resident_bytes()
+        talus_sched::telemetry::format_vrow_line(
+            self.cache.bytes() as u64,
+            self.cache.cap() as u64,
+            self.cache.entries(),
+            self.cache.hits(),
+            self.resident_bytes() as u64,
+            0,
         )
+    }
+
+    /// Trims oldest cached picture embeddings down to `target_bytes`, returning bytes freed.
+    pub fn trim_cache(&mut self, target_bytes: usize) -> usize {
+        self.cache.trim_to(target_bytes)
+    }
+
+    /// Drops every cached picture embedding while keeping the loaded tower weights resident.
+    pub fn clear_cache(&mut self) -> usize {
+        self.cache.clear()
     }
 
     /// One GENI request's pictures: split the frame by `img_bytes`, encode each
@@ -278,15 +282,9 @@ impl Gemma4Vision {
         key: &str,
         bytes: &[u8],
         expect_px: Option<(i32, i32)>,
-    ) -> Result<std::sync::Arc<VisionPic>, String> {
-        if let Some(e) = self.cache.remove(key) {
-            self.order.retain(|k| k != key);
-            self.order.push(key.to_string());
-            self.hits += 1;
-            let pic = e.pic.clone();
-            self.cache
-                .insert(key.to_string(), CacheEntry { pic: pic.clone() });
-            return Ok(pic);
+    ) -> Result<Arc<VisionPic>, String> {
+        if let Some(pic) = self.cache.get(key) {
+            return Ok(Arc::clone(pic));
         }
         // The budget bounds the pooled rows: (w/48)*(h/48) <= soft_tokens exactly
         // (the resize floors both sides under the patch budget), so the mapped
@@ -324,28 +322,13 @@ impl Gemma4Vision {
                 ));
             }
         }
-        let pic = std::sync::Arc::new(VisionPic {
-            rows: std::sync::Arc::new(mapped),
+        let pic = Arc::new(VisionPic {
+            rows: Arc::new(mapped),
             n,
             width: self.width,
         });
-        // Row cache: byte-capped, oldest-out on overflow (the entries are small;
-        // a 256-row picture is ~2.9 MiB of f32).  The newest entry always survives.
-        self.order.push(key.to_string());
-        self.cache
-            .insert(key.to_string(), CacheEntry { pic: pic.clone() });
-        loop {
-            let used: usize = self
-                .cache
-                .values()
-                .map(|e| e.pic.n * e.pic.width * std::mem::size_of::<f32>())
-                .sum();
-            if used <= self.cap_bytes || self.cache.len() <= 1 {
-                break;
-            }
-            let oldest = self.order.remove(0);
-            self.cache.remove(&oldest);
-        }
+        // Row cache: byte-capped, oldest-out on overflow; the newest entry always survives.
+        self.cache.put(key.to_string(), Arc::clone(&pic));
         Ok(pic)
     }
 }

@@ -2716,6 +2716,14 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 eprintln!("talus-nemochonk: on-demand cache eviction complete");
                 emit!(out, "EVICTED");
             }
+            SlotCommand::Shrink { .. } => {
+                // Phase 3 wires full multi-class reclamation; answer truthfully until then.
+                use talus_mem::HostMemProbe;
+                let avail = talus_mem::probe::LinuxProcMemProbe::new()
+                    .mem_available_bytes()
+                    .unwrap_or(0) as u64;
+                talus_sched::telemetry::write_shrunk_line(out, 0, avail)?;
+            }
             SlotCommand::Clear | SlotCommand::Reset => {
                 let cleared_toks = self.eng.total_pos();
                 for s in 0..self.n_slots {

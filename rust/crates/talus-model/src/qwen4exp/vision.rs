@@ -299,44 +299,36 @@ pub fn upload_device_pictures(
     upload_mapped_pictures(&wrapped, n_embd)
 }
 
-/// Host LRU cache of vision-tower embedding rows, keyed by the server's `img_keys` hash.
-/// Mirrors `VisionRowCache` in `src/program/generate.cpp` for pure-Rust `cb_run_serve_loop`.
-pub struct VisionRowCache {
-    held: std::collections::HashMap<u64, VisionRowEntry>,
-    cap: usize,
-    bytes: usize,
-    seq: u64,
-    /// Rows served without a tower pass, since the engine loaded.
-    hits: u64,
-    /// The tower's resident device bytes, and the pressure-floor claim it
-    /// causes, both fixed once the tower is loaded.  `VROW` reporting turns on
-    /// when either claim is real: a loaded tower, or a row cache with capacity,
-    /// since the cache's footprint is measured independently of the tower and
-    /// the subprocess encoder's mode has a live cache with no engine-side
-    /// tower at all.
-    tower_bytes: u64,
-    floor_bytes: u64,
-    wire: bool,
-}
-
-struct VisionRowEntry {
+struct VisionRowValue {
     n: i64,
     nx: i64,
     ny: i64,
-    seq: u64,
     rows: std::sync::Arc<MappedRows>,
+}
+
+impl talus_sched::vision_worker::RowBuf for VisionRowValue {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.rows.byte_len()
+    }
+}
+
+/// Host LRU cache of vision-tower embedding rows, keyed by the server's `img_keys` hash.
+/// Backed by the shared [`talus_sched::vision_worker::LruRowCache`] and formatted through
+/// [`talus_sched::telemetry::write_vrow_line`].
+pub struct VisionRowCache {
+    held: talus_sched::vision_worker::LruRowCache<u64, VisionRowValue>,
+    /// The tower's resident device bytes, fixed once the tower is loaded.  `VROW`
+    /// reporting turns on when either this or the cache's own capacity is real.
+    tower_bytes: u64,
+    wire: bool,
 }
 
 impl VisionRowCache {
     pub fn new(cap_bytes: usize) -> Self {
         Self {
-            held: std::collections::HashMap::new(),
-            cap: cap_bytes,
-            bytes: 0,
-            seq: 0,
-            hits: 0,
+            held: talus_sched::vision_worker::LruRowCache::new(cap_bytes),
             tower_bytes: 0,
-            floor_bytes: 0,
             wire: false,
         }
     }
@@ -348,8 +340,8 @@ impl VisionRowCache {
     /// never hides one whose footprint is being measured.
     pub fn set_residency(&mut self, tower_bytes: u64, floor_bytes: u64) {
         self.tower_bytes = tower_bytes;
-        self.floor_bytes = floor_bytes;
-        self.wire = tower_bytes > 0 || self.cap > 0;
+        self.held.set_floor_bytes(floor_bytes);
+        self.wire = tower_bytes > 0 || self.held.cap() > 0;
         self.emit();
     }
 
@@ -359,20 +351,20 @@ impl VisionRowCache {
     /// clock of its own to stay current.
     fn emit(&self) {
         if self.wire {
-            println!(
-                "VROW {} {} {} {} {} {}",
-                self.bytes,
-                self.cap,
-                self.held.len(),
-                self.hits,
+            let _ = talus_sched::telemetry::write_vrow_line(
+                &mut std::io::stdout(),
+                self.held.bytes() as u64,
+                self.held.cap() as u64,
+                self.held.entries(),
+                self.held.hits(),
                 self.tower_bytes,
-                self.floor_bytes
+                self.held.floor_bytes(),
             );
         }
     }
 
     pub fn cap(&self) -> usize {
-        self.cap
+        self.held.cap()
     }
 
     /// The engine's own view of what the cache is holding - bytes, entries,
@@ -381,7 +373,7 @@ impl VisionRowCache {
     /// reports.
     #[allow(dead_code)] // the wire line is this number's production delivery
     pub fn stats(&self) -> (usize, usize, u64) {
-        (self.bytes, self.held.len(), self.hits)
+        (self.held.bytes(), self.held.entries(), self.held.hits())
     }
 
     /// Whether this cache reports on `VROW` - true once a tower is loaded or
@@ -393,25 +385,14 @@ impl VisionRowCache {
     }
 
     pub fn get(&mut self, key: u64) -> Option<(i64, i64, i64, std::sync::Arc<MappedRows>)> {
-        if self.cap == 0 {
-            return None;
-        }
-        let e = self.held.get_mut(&key)?;
-        self.seq = self.seq.wrapping_add(1);
-        e.seq = self.seq;
+        let e = self.held.get(&key)?;
         let hit = (e.n, e.nx, e.ny, std::sync::Arc::clone(&e.rows));
-        // The report moves only the hit counter, and `e`'s borrow has ended by
-        // now; emitting after materialising the tuple keeps the two apart.
-        self.hits = self.hits.wrapping_add(1);
         self.emit();
         Some(hit)
     }
 
     pub fn peek(&self, key: u64) -> Option<(i64, i64, i64, std::sync::Arc<MappedRows>)> {
-        if self.cap == 0 {
-            return None;
-        }
-        let e = self.held.get(&key)?;
+        let e = self.held.peek(&key)?;
         Some((e.n, e.nx, e.ny, std::sync::Arc::clone(&e.rows)))
     }
 
@@ -423,38 +404,15 @@ impl VisionRowCache {
         ny: i64,
         rows: std::sync::Arc<MappedRows>,
     ) {
-        if self.cap == 0 || rows.is_empty() {
+        if self.held.cap() == 0 || rows.is_empty() {
             return;
         }
-        if let Some(old) = self.held.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.rows.byte_len());
-        }
-        let add_bytes = rows.byte_len();
-        self.bytes = self.bytes.saturating_add(add_bytes);
-        self.seq = self.seq.wrapping_add(1);
-        self.held.insert(
-            key,
-            VisionRowEntry {
-                n,
-                nx,
-                ny,
-                seq: self.seq,
-                rows,
-            },
-        );
-        while self.bytes > self.cap && self.held.len() > 1 {
-            let Some(&victim) = self.held.iter().min_by_key(|(_, e)| e.seq).map(|(k, _)| k) else {
-                break;
-            };
-            if let Some(old) = self.held.remove(&victim) {
-                self.bytes = self.bytes.saturating_sub(old.rows.byte_len());
-            }
-        }
+        self.held.put(key, VisionRowValue { n, nx, ny, rows });
         self.emit();
     }
 
     pub fn put(&mut self, key: u64, n: i64, nx: i64, ny: i64, rows: &[f32]) {
-        if self.cap == 0 || rows.is_empty() {
+        if self.held.cap() == 0 || rows.is_empty() {
             return;
         }
         self.put_mapped(
@@ -466,15 +424,21 @@ impl VisionRowCache {
         );
     }
 
+    /// Evicts oldest cached image rows until resident bytes <= `target_bytes`, returning freed bytes.
+    pub fn trim_to(&mut self, target_bytes: usize) -> usize {
+        let freed = self.held.trim_to(target_bytes);
+        if freed > 0 {
+            self.emit();
+        }
+        freed
+    }
+
     /// Drop all cached image rows and report the bytes released (emitting an updated `VROW` line).
     pub fn clear(&mut self) -> usize {
-        let freed = self.bytes;
-        if self.held.is_empty() && freed == 0 {
-            return 0;
+        let freed = self.held.clear();
+        if freed > 0 {
+            self.emit();
         }
-        self.held.clear();
-        self.bytes = 0;
-        self.emit();
         freed
     }
 }

@@ -1113,7 +1113,10 @@ impl talus_mem::pressure::Shed for Q36StdioBackend {
             ShedClass::PromptSnapshots => self.pc.shed_snaps(),
             ShedClass::PromptCacheRam => self.pc.shed_stashes(),
             ShedClass::TransientArenas => talus_mem::pressure::trim_host_heap(),
-            ShedClass::DecodeGraphs => 0,
+            ShedClass::DecodeGraphs
+            | ShedClass::VisionCache
+            | ShedClass::ExpertCache
+            | ShedClass::KvPoolIdle => 0,
         }
     }
 }

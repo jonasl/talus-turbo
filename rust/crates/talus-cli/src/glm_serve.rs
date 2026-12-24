@@ -436,6 +436,9 @@ impl GlmBackend {
                 talus_mem::pressure::ShedClass::PromptSnapshots => "snapshots",
                 talus_mem::pressure::ShedClass::PromptCacheRam => "pcache",
                 talus_mem::pressure::ShedClass::TransientArenas => "arenas",
+                talus_mem::pressure::ShedClass::VisionCache => "vision",
+                talus_mem::pressure::ShedClass::ExpertCache => "experts",
+                talus_mem::pressure::ShedClass::KvPoolIdle => "kvpool",
             };
             if want != "1" && !want.split(',').any(|w| w == key) {
                 continue;

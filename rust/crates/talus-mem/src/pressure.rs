@@ -54,14 +54,24 @@ pub enum ShedClass {
     PromptCacheRam,
     /// Transient arenas and allocator caches that the next prompt chunk grows back (prefill scratch pools).
     TransientArenas,
+    /// Vision row cache (`LruRowCache`): oldest cached image embeddings trimmed first.
+    VisionCache,
+    /// MoE expert cache (`ExpertCacheArena`): coldest unpinned VMM chunks unmapped back to file tier.
+    ExpertCache,
+    /// KV pool idle chunks: unmap retained / idle VMM chunks or free idle session KV allocations.
+    KvPoolIdle,
 }
 
 /// The fixed shedding order (operator, 2026-10-30): what costs least to rebuild and never changes outputs first
-/// (graphs, arenas), then the prompt cache's RAM tier, the prompt snapshots last.
-pub const SHED_ORDER: [ShedClass; 4] = [
+/// (graphs, arenas, vision rows), then RAM conversation cache, idle KV pool chunks, cold experts, and
+/// prompt snapshots last.
+pub const SHED_ORDER: [ShedClass; 7] = [
     ShedClass::DecodeGraphs,
     ShedClass::TransientArenas,
+    ShedClass::VisionCache,
     ShedClass::PromptCacheRam,
+    ShedClass::KvPoolIdle,
+    ShedClass::ExpertCache,
     ShedClass::PromptSnapshots,
 ];
 
@@ -99,8 +109,56 @@ impl ShedClass {
             Self::PromptSnapshots => "prompt snapshots",
             Self::PromptCacheRam => "prompt-cache RAM tier",
             Self::TransientArenas => "transient arenas",
+            Self::VisionCache => "vision row cache",
+            Self::ExpertCache => "expert cache",
+            Self::KvPoolIdle => "KV pool idle chunks",
         }
     }
+
+    /// Canonical wire token for the `SHRINK <bytes> [class,...]` command.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::DecodeGraphs => "graphs",
+            Self::TransientArenas => "arenas",
+            Self::VisionCache => "vision_cache",
+            Self::PromptCacheRam => "conv_cache",
+            Self::KvPoolIdle => "kv_idle",
+            Self::ExpertCache => "expert_cache",
+            Self::PromptSnapshots => "snapshots",
+        }
+    }
+
+    /// Parse a wire token from `SHRINK <bytes> [class,...]` into a [`ShedClass`].
+    pub fn from_wire_name(s: &str) -> Option<Self> {
+        match s.trim() {
+            "graphs" | "decode_graphs" => Some(Self::DecodeGraphs),
+            "arenas" | "transient_arenas" => Some(Self::TransientArenas),
+            "vision" | "vision_cache" => Some(Self::VisionCache),
+            "pcache" | "conv_cache" | "prompt_cache_ram" => Some(Self::PromptCacheRam),
+            "kv" | "kv_idle" | "kv_pool_idle" => Some(Self::KvPoolIdle),
+            "experts" | "expert_cache" => Some(Self::ExpertCache),
+            "snapshots" | "prompt_snapshots" => Some(Self::PromptSnapshots),
+            _ => None,
+        }
+    }
+}
+
+/// Resolves the comma-separated class filter from `SHRINK <bytes> [class,...]` in [`SHED_ORDER`].
+///
+/// An empty `classes_csv` selects every class in [`SHED_ORDER`]. Unknown tokens are ignored.
+pub fn resolve_shrink_classes(classes_csv: &str) -> Vec<ShedClass> {
+    let trimmed = classes_csv.trim();
+    if trimmed.is_empty() {
+        return SHED_ORDER.to_vec();
+    }
+    let requested: Vec<ShedClass> = trimmed
+        .split(',')
+        .filter_map(ShedClass::from_wire_name)
+        .collect();
+    SHED_ORDER
+        .into_iter()
+        .filter(|c| requested.contains(c))
+        .collect()
 }
 
 /// An owner of rebuildable memory (an engine, a serve backend).
@@ -531,6 +589,9 @@ impl Pressure {
                 ShedClass::PromptSnapshots => "shed-snaps",
                 ShedClass::PromptCacheRam => "shed-pcache",
                 ShedClass::TransientArenas => "shed-arenas",
+                ShedClass::VisionCache => "shed-vision",
+                ShedClass::ExpertCache => "shed-experts",
+                ShedClass::KvPoolIdle => "shed-kvpool",
             };
             let inexact = owner.inexact(class);
             self.log_first(key, || {
@@ -867,5 +928,22 @@ mod tests {
         o.avail_kb = 1000 * 1024;
         o.write();
         assert_eq!(p.below_hard_exit(), None);
+    }
+
+    #[test]
+    fn shrink_classes_resolve_in_shed_order() {
+        assert_eq!(resolve_shrink_classes(""), SHED_ORDER.to_vec());
+        // Caller order is normalized to cheapest-first SHED_ORDER, unknown names dropped.
+        assert_eq!(
+            resolve_shrink_classes("expert_cache,vision_cache,bogus,kv_idle"),
+            vec![
+                ShedClass::VisionCache,
+                ShedClass::KvPoolIdle,
+                ShedClass::ExpertCache,
+            ]
+        );
+        for c in SHED_ORDER {
+            assert_eq!(ShedClass::from_wire_name(c.wire_name()), Some(c));
+        }
     }
 }

@@ -284,6 +284,13 @@ pub enum SlotCommand<'a> {
     /// On-demand, idle-only cache eviction. Engines that do not implement it answer
     /// `EVICT_UNSUPPORTED`; it is deliberately separate from the destructive CLEAR/RESET commands.
     Evict,
+    /// Cooperative memory reclaim: `SHRINK <target_bytes> [class,class,...]` asks the engine to
+    /// free up to `target_bytes` across the requested shed classes (empty = every class in
+    /// `SHED_ORDER`) and answer `SHRUNK <freed_bytes> <avail_bytes>`.
+    Shrink {
+        target_bytes: u64,
+        classes: &'a str,
+    },
     Pin,
     Unpin,
     Save(&'a str),
@@ -324,6 +331,15 @@ pub fn parse_slot_command(line: &str) -> SlotCommand<'_> {
         "CLEAR" => SlotCommand::Clear,
         "RESET" => SlotCommand::Reset,
         "EVICT" => SlotCommand::Evict,
+        "SHRINK" => {
+            let mut it = rest.split_whitespace();
+            let target_bytes = it.next().and_then(|s| s.parse().ok()).unwrap_or(0u64);
+            let classes = it.next().unwrap_or("");
+            SlotCommand::Shrink {
+                target_bytes,
+                classes,
+            }
+        }
         "PIN" => SlotCommand::Pin,
         "UNPIN" => SlotCommand::Unpin,
         "SAVE" => SlotCommand::Save(rest.trim()),
@@ -976,6 +992,31 @@ mod tests {
         assert!(
             txt.contains("READY 1024 stop"),
             "banner emitted before EOF: {txt}"
+        );
+    }
+
+    #[test]
+    fn shrink_command_parses_target_and_classes() {
+        assert_eq!(
+            parse_slot_command("SHRINK 268435456 vision_cache,expert_cache"),
+            SlotCommand::Shrink {
+                target_bytes: 268435456,
+                classes: "vision_cache,expert_cache",
+            }
+        );
+        assert_eq!(
+            parse_slot_command("SHRINK 1024"),
+            SlotCommand::Shrink {
+                target_bytes: 1024,
+                classes: "",
+            }
+        );
+        assert_eq!(
+            parse_slot_command("SHRINK bad"),
+            SlotCommand::Shrink {
+                target_bytes: 0,
+                classes: "",
+            }
         );
     }
 }

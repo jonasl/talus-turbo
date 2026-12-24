@@ -31,8 +31,11 @@ pub use interleave::{
     PrefillScheduler, DEFAULT_DECODE_SHARE, DEFAULT_MAX_CREDIT_MS, DEFAULT_PREFILL_YIELD_MS,
     MIN_LAYER_YIELD_TOKENS,
 };
-pub use telemetry::{format_pool_slots, write_mem_line, write_pool_line};
-pub use vision_worker::AsyncVisionWorker;
+pub use telemetry::{
+    format_pool_slots, format_vms_line, format_vrow_line, write_mem_line, write_pool_line,
+    write_shrunk_line, write_vms_line, write_vrow_line,
+};
+pub use vision_worker::{AsyncVisionWorker, LruRowCache, RowBuf};
 
 pub const CRATE_NAME: &str = "talus-sched";
 

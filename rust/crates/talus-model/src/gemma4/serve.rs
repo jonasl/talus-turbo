@@ -2072,6 +2072,15 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                 emit!(out, "EVICTED");
                 Ok(true)
             }
+            SlotCommand::Shrink { .. } => {
+                // Phase 3 wires full multi-class reclamation; answer truthfully until then.
+                use talus_mem::HostMemProbe;
+                let avail = talus_mem::probe::LinuxProcMemProbe::new()
+                    .mem_available_bytes()
+                    .unwrap_or(0) as u64;
+                talus_sched::telemetry::write_shrunk_line(out, 0, avail)?;
+                Ok(true)
+            }
             SlotCommand::Clear | SlotCommand::Reset => {
                 for s in 0..self.n_slots {
                     if let Some(rt) = self.slots[s].as_mut() {

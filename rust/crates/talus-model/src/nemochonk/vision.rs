@@ -1,13 +1,15 @@
 //! Native Pixtral vision tower wrapper (`tkn_vision_*` in `libtalus_kernels_nemochonk.so`)
 //! with an engine-side LRU row cache keyed by `talus-server`'s `img_keys` SHA-256 prefix.
+//! Storage rides on [`talus_sched::vision_worker::LruRowCache`]; `VROW` lines are formatted via
+//! [`talus_sched::telemetry::format_vrow_line`].
 
-use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 
 use talus_core_api::{CoreError, Result};
+use talus_sched::vision_worker::{LruRowCache, RowBuf};
 
 use super::ffi::Tkn;
 
@@ -20,7 +22,13 @@ pub const IMG_END_TOK: i32 = 13;
 pub struct CachedPic {
     pub rows: Arc<Vec<f32>>,
     pub n_rows: usize,
-    pub bytes: usize,
+}
+
+impl RowBuf for CachedPic {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.rows.len() * std::mem::size_of::<f32>()
+    }
 }
 
 pub struct NemochonkVision {
@@ -31,25 +39,10 @@ pub struct NemochonkVision {
     pub max_tokens: i32,
     pub proj_dim: usize,
     pub weight_bytes: usize,
-    cache: HashMap<String, CachedPic>,
-    order: VecDeque<String>,
-    cache_bytes: usize,
-    cap_bytes: usize,
-    hits: u64,
+    cache: LruRowCache<String, CachedPic>,
 }
 
 unsafe impl Send for NemochonkVision {}
-
-fn format_vrow(
-    row_bytes: usize,
-    row_cap: usize,
-    entries: usize,
-    hits: u64,
-    tower_bytes: usize,
-    floor_bytes: usize,
-) -> String {
-    format!("VROW {row_bytes} {row_cap} {entries} {hits} {tower_bytes} {floor_bytes}")
-}
 
 impl Drop for NemochonkVision {
     fn drop(&mut self) {
@@ -116,11 +109,7 @@ impl NemochonkVision {
             max_tokens,
             proj_dim: proj_dim as usize,
             weight_bytes,
-            cache: HashMap::new(),
-            order: VecDeque::new(),
-            cache_bytes: 0,
-            cap_bytes: cap_bytes.max(32 * 1024 * 1024),
-            hits: 0,
+            cache: LruRowCache::new(cap_bytes.max(32 * 1024 * 1024)),
         })
     }
 
@@ -133,18 +122,21 @@ impl NemochonkVision {
     }
 
     /// `VROW <row_bytes> <row_cap> <entries> <hits> <tower_bytes> <floor_bytes>`
-    /// telemetry line for `talus-server` / `talus-tui`. The tower's weight arena is
-    /// resident at load, even before the first image; NemoChonk does not install
-    /// the pressure guard, so its floor claim is zero.
+    /// telemetry line (without trailing newline) for `talus-server` / `talus-tui`.
     pub fn vrow_line(&self) -> String {
-        format_vrow(
-            self.cache_bytes,
-            self.cap_bytes,
-            self.cache.len(),
-            self.hits,
-            self.weight_bytes,
+        talus_sched::telemetry::format_vrow_line(
+            self.cache.bytes() as u64,
+            self.cache.cap() as u64,
+            self.cache.entries(),
+            self.cache.hits(),
+            self.weight_bytes as u64,
             0,
         )
+    }
+
+    /// Trims oldest cached picture embeddings down to `target_bytes`, returning bytes freed.
+    pub fn trim_cache(&mut self, target_bytes: usize) -> usize {
+        self.cache.trim_to(target_bytes)
     }
 
     /// Drop every cached picture embedding while keeping the loaded vision tower and its weights.
@@ -154,8 +146,6 @@ impl NemochonkVision {
     /// telemetry counter and are intentionally retained; row bytes and entries drop to zero.
     pub fn clear_cache(&mut self) {
         self.cache.clear();
-        self.order.clear();
-        self.cache_bytes = 0;
     }
 
     /// Encodes `img_bytes` (or returns cached embeddings for `key`).
@@ -165,13 +155,8 @@ impl NemochonkVision {
         key: &str,
         img_bytes: &[u8],
     ) -> Result<(Arc<Vec<f32>>, usize, f64, f64)> {
-        if let Some(hit) = self.cache.get(key).cloned() {
-            self.hits += 1;
-            if let Some(pos) = self.order.iter().position(|k| k == key) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(key.to_string());
-            return Ok((hit.rows, hit.n_rows, 0.0, 0.0));
+        if let Some(hit) = self.cache.get(key) {
+            return Ok((Arc::clone(&hit.rows), hit.n_rows, 0.0, 0.0));
         }
 
         let max_rows = self.max_tokens as usize;
@@ -205,28 +190,17 @@ impl NemochonkVision {
         }
         let n_rows = n_rows as usize;
         buf.truncate(n_rows * self.proj_dim);
-        let bytes = buf.len() * 4;
+        let bytes = buf.len() * std::mem::size_of::<f32>();
         let arc = Arc::new(buf);
 
-        if !key.is_empty() && bytes <= self.cap_bytes {
-            while self.cache_bytes + bytes > self.cap_bytes {
-                let Some(old) = self.order.pop_front() else {
-                    break;
-                };
-                if let Some(rm) = self.cache.remove(&old) {
-                    self.cache_bytes = self.cache_bytes.saturating_sub(rm.bytes);
-                }
-            }
-            self.cache.insert(
+        if !key.is_empty() && bytes <= self.cache.cap() {
+            self.cache.put(
                 key.to_string(),
                 CachedPic {
                     rows: Arc::clone(&arc),
                     n_rows,
-                    bytes,
                 },
             );
-            self.order.push_back(key.to_string());
-            self.cache_bytes += bytes;
         }
 
         Ok((arc, n_rows, prep_ms, tower_ms))
@@ -235,13 +209,45 @@ impl NemochonkVision {
 
 #[cfg(test)]
 mod tests {
-    use super::format_vrow;
+    use super::*;
 
     #[test]
-    fn vrow_carries_the_loaded_tower_and_pressure_floor() {
-        assert_eq!(
-            format_vrow(0, 256 * 1024 * 1024, 0, 0, 1_700_000_000, 0),
-            "VROW 0 268435456 0 0 1700000000 0"
+    fn vrow_carries_the_loaded_tower_and_pressure_floor_without_trailing_newline() {
+        let line =
+            talus_sched::telemetry::format_vrow_line(0, 256 * 1024 * 1024, 0, 0, 1_700_000_000, 0);
+        assert_eq!(line, "VROW 0 268435456 0 0 1700000000 0");
+        assert!(!line.ends_with('\n'));
+    }
+
+    #[test]
+    fn row_cache_tracks_bytes_hits_and_trim() {
+        let mut c: LruRowCache<String, CachedPic> = LruRowCache::new(2 * 4 * 4);
+        c.put(
+            "a".to_string(),
+            CachedPic {
+                rows: Arc::new(vec![1.0f32; 4]),
+                n_rows: 1,
+            },
         );
+        c.put(
+            "b".to_string(),
+            CachedPic {
+                rows: Arc::new(vec![2.0f32; 4]),
+                n_rows: 1,
+            },
+        );
+        assert_eq!(c.bytes(), 2 * 4 * 4);
+        assert!(c.get("a").is_some());
+        assert_eq!(c.hits(), 1);
+        c.put(
+            "c".to_string(),
+            CachedPic {
+                rows: Arc::new(vec![3.0f32; 4]),
+                n_rows: 1,
+            },
+        );
+        assert!(c.peek("b").is_none());
+        assert_eq!(c.trim_to(0), 2 * 4 * 4);
+        assert_eq!(c.entries(), 0);
     }
 }

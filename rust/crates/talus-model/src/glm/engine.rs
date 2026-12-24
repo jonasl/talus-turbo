@@ -4684,8 +4684,12 @@ impl talus_mem::pressure::Shed for GlmEngine {
             ShedClass::TransientArenas => {
                 freed_by(|| prefill::trim_arenas(self)) + talus_mem::pressure::trim_host_heap()
             }
-            // prompt snapshots belong to the serve backend; GLM keeps no RAM-tier prompt cache
-            ShedClass::PromptSnapshots | ShedClass::PromptCacheRam => 0,
+            // prompt snapshots belong to the serve backend; GLM keeps no RAM-tier prompt/vision/expert/KV pool cache
+            ShedClass::PromptSnapshots
+            | ShedClass::PromptCacheRam
+            | ShedClass::VisionCache
+            | ShedClass::ExpertCache
+            | ShedClass::KvPoolIdle => 0,
         }
     }
 }
