@@ -36,7 +36,7 @@ pub use cli::{
 };
 pub use conv_state::{CheckpointMeta, Piece5ConvState};
 pub use decode::Piece3Decode;
-pub use engine::{run_qwen4exp_cli, Qwen4ExpDriverState};
+pub use engine::run_qwen4exp_cli;
 pub use ffi::{
     Qwen4ExpKernels, TkQwen4ExpConvStateSizes, TkQwen4ExpKldReport, TkQwen4ExpPrefillStats,
     TkQwen4ExpRustDriver, TkQwen4ExpWeightsInfo,
