@@ -3033,7 +3033,10 @@ impl StandaloneRuntime {
                 return Err((
                     SessionError::Memory,
                     false,
-                    format!("kv_pool reserve_lane({lane_idx}, {need_cells}) failed during restore"),
+                    format!(
+                        "KV pool full: the decoding lanes hold all {} cells of --kv-pool-tokens; try again when one finishes",
+                        self.objects.kv_pool.pool_stats(0).0
+                    ),
                 ));
             }
         }
@@ -4016,7 +4019,8 @@ impl StandaloneRuntime {
             };
             if !self.objects.kv_pool.reserve_lane(lane_idx, need_cells)? {
                 return Err(format!(
-                    "standalone kv_pool reserve_lane({lane_idx}, {need_cells}) failed"
+                    "KV pool full: the decoding lanes hold all {} cells of --kv-pool-tokens; try again when one finishes",
+                    self.objects.kv_pool.pool_stats(0).0
                 ));
             }
         }
@@ -6158,11 +6162,81 @@ impl StandaloneServeAdapter<'_> {
         out.flush()
     }
 
+    /// Reserves `need_cells` for `target_lane`, evicting idle unpinned lanes in LRU order
+    /// when the KV pool has insufficient free chunks. Returns `"KV pool full: ..."` on failure
+    /// so `talus-server` maps it to HTTP 503 with `code: "kv_pool_full"` and `Retry-After`.
+    fn reserve_lane_or_evict(
+        &mut self,
+        target_lane: usize,
+        need_cells: i64,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), String> {
+        if self
+            .rt
+            .objects
+            .kv_pool
+            .reserve_lane(target_lane, need_cells)?
+        {
+            return Ok(());
+        }
+        // Gather idle, unpinned, non-target lanes holding KV cells, oldest `last_active` first.
+        let mut candidates: Vec<(std::time::Instant, usize)> = Vec::new();
+        if target_lane != 0
+            && !self.batch.main_slot.active
+            && !self.rt.main_lane.pinned
+            && self.rt.objects.kv_pool.lane_held_cells(0) > 0
+        {
+            candidates.push((self.rt.main_lane.last_active, 0));
+        }
+        for idx in 0..self.rt.batch_lanes.len() {
+            let lane_idx = idx + 1;
+            let active = self.batch.slots.get(idx).is_some_and(|s| s.active);
+            if target_lane != lane_idx
+                && !active
+                && !self.rt.batch_lanes[idx].pinned
+                && self.rt.objects.kv_pool.lane_held_cells(lane_idx) > 0
+            {
+                candidates.push((self.rt.batch_lanes[idx].last_active, lane_idx));
+            }
+        }
+        candidates.sort_by_key(|&(t, _)| t);
+
+        let mut reserved = false;
+        for (_, cand_lane) in candidates {
+            if self.rt.objects.kv_pool.shrink_lane(cand_lane, 0).is_ok() {
+                if cand_lane == 0 {
+                    let _ = self.rt.reset_main_session();
+                } else {
+                    let idx = cand_lane - 1;
+                    let _ = self.rt.reset_slot(idx);
+                    let _ = Self::emit(out, &format!("BEVICT {idx}"));
+                }
+                if self
+                    .rt
+                    .objects
+                    .kv_pool
+                    .reserve_lane(target_lane, need_cells)?
+                {
+                    reserved = true;
+                    break;
+                }
+            }
+        }
+        if !reserved {
+            return Err(format!(
+                "KV pool full: the decoding lanes hold all {} cells of --kv-pool-tokens; try again when one finishes",
+                self.rt.objects.kv_pool.pool_stats(0).0
+            ));
+        }
+        Ok(())
+    }
+
     fn admit_request(
         &mut self,
         slot: Option<usize>,
         max_new: i64,
         req: &super::cli::ParsedServeGenRequest,
+        out: &mut dyn std::io::Write,
     ) -> Result<usize, String> {
         if req.ids.is_empty() {
             return Err("GEN: prompt must not be empty".into());
@@ -6177,11 +6251,7 @@ impl StandaloneServeAdapter<'_> {
                 None => 0,
                 Some(idx) => idx + 1,
             };
-            if !self.rt.objects.kv_pool.reserve_lane(lane_idx, need_cells)? {
-                return Err(format!(
-                    "kv_pool reserve_lane({lane_idx}, {need_cells}) failed"
-                ));
-            }
+            self.reserve_lane_or_evict(lane_idx, need_cells, out)?;
         }
         let (start_pos, exact_pred) = if req.geni {
             match slot {
@@ -6629,7 +6699,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                 return Ok(true);
                             }
                         };
-                        match self.admit_request(None, req.max_new, &req) {
+                        match self.admit_request(None, req.max_new, &req, out) {
                             Ok(reused) => {
                                 if let Some((rows, row_of, mrope)) = pic {
                                     let n = req.ids.len();
@@ -6670,7 +6740,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                         return Ok(true);
                                     }
                                 };
-                                match self.admit_request(Some(slot), max_new, &req) {
+                                match self.admit_request(Some(slot), max_new, &req, out) {
                                     Ok(_) => {
                                         if let Some((rows, row_of, mrope)) = pic {
                                             let n = req.ids.len();
@@ -6701,7 +6771,12 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                 let n_slots = self.n_slots();
                 match parse_serve_bprefill_line(&line, 0.0, 0.0, 0, false, n_slots) {
                     Ok(req) => {
-                        match self.admit_request(Some(req.slot), req.gen.max_new.max(1), &req.gen) {
+                        match self.admit_request(
+                            Some(req.slot),
+                            req.gen.max_new.max(1),
+                            &req.gen,
+                            out,
+                        ) {
                             Ok(_) => {
                                 if let Some(s) = self.batch.slots.get_mut(req.slot) {
                                     s.from_bprefill = true;
