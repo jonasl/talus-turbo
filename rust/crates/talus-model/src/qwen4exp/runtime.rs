@@ -6078,7 +6078,7 @@ pub enum QuantumKind {
     Decode,
 }
 
-const DEFAULT_PREFILL_INTERLEAVE_CHUNK: usize = 1024;
+const DEFAULT_PREFILL_INTERLEAVE_CHUNK: usize = 4096;
 const MAX_DECODE_CREDIT_MS: f64 = 500.0;
 
 fn prefill_interleave_chunk_cap() -> usize {
@@ -6446,6 +6446,27 @@ impl StandaloneServeAdapter<'_> {
         match slot_id {
             None => Self::emit(out, &format!("ERR {err}")),
             Some(s) => Self::emit(out, &format!("BERR {s} {err}")),
+        }
+    }
+
+    fn emit_prefill_progress(
+        bslot: &OwnedBSlot,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let total = bslot.prompt.len();
+        let done = bslot.prompt_pos.min(total);
+        let new_done = done.saturating_sub(bslot.reused_tokens.min(total));
+        let ms = bslot.t0.elapsed().as_secs_f64() * 1000.0;
+        let tps = if ms > 0.0 {
+            (new_done as f64) / (ms / 1000.0)
+        } else {
+            0.0
+        };
+        match bslot.slot_id {
+            Some(s) if bslot.from_bprefill => {
+                Self::emit(out, &format!("BPP {s} {done} {total} {ms:.0} {tps:.1}"))
+            }
+            _ => Self::emit(out, &format!("PP {new_done} {total} {ms:.0} {tps:.1}")),
         }
     }
 
@@ -7755,6 +7776,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         bslot.prompt_pos = end;
                         bslot.pos += chunk.len() as i32;
                         bslot.last_tok = pred;
+                        Self::emit_prefill_progress(bslot, out)?;
                         if !bslot.is_prefilling() {
                             bslot.prefill_done_at = Some(std::time::Instant::now());
                             let want_ckpt = bslot.pic_rows.is_none()
@@ -8961,6 +8983,39 @@ mod tests {
         let mut berr_buf = Vec::new();
         StandaloneServeAdapter::emit_prefill_err(false, Some(2), "boom", &mut berr_buf).unwrap();
         assert_eq!(String::from_utf8(berr_buf).unwrap(), "BERR 2 boom\n");
+    }
+
+    #[test]
+    fn emit_prefill_progress_formats_pp_and_bpp() {
+        let samp = talus_spec::sampling::SampCfg::default();
+
+        // Batch BPREFILL slot emits cumulative done (`BPP <slot> <done> <total> <ms> <tps>`).
+        let mut bslot = OwnedBSlot::inactive(Some(2));
+        bslot.admit(vec![1; 100], 20, 10, samp.clone(), vec![], false);
+        bslot.from_bprefill = true;
+        bslot.prompt_pos = 60;
+        let mut buf = Vec::new();
+        StandaloneServeAdapter::emit_prefill_progress(&bslot, &mut buf).unwrap();
+        let line = String::from_utf8(buf).unwrap();
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(parts[0], "BPP");
+        assert_eq!(parts[1], "2");
+        assert_eq!(parts[2], "60");
+        assert_eq!(parts[3], "100");
+        assert_eq!(parts.len(), 6);
+
+        // Main / non-BPREFILL lane emits new tokens read (`PP <new_done> <total> <ms> <tps>`).
+        let mut main_slot = OwnedBSlot::inactive(None);
+        main_slot.admit(vec![1; 100], 20, 10, samp, vec![], false);
+        main_slot.prompt_pos = 60;
+        let mut mbuf = Vec::new();
+        StandaloneServeAdapter::emit_prefill_progress(&main_slot, &mut mbuf).unwrap();
+        let mline = String::from_utf8(mbuf).unwrap();
+        let mparts: Vec<&str> = mline.split_whitespace().collect();
+        assert_eq!(mparts[0], "PP");
+        assert_eq!(mparts[1], "40");
+        assert_eq!(mparts[2], "100");
+        assert_eq!(mparts.len(), 5);
     }
 
     #[test]
