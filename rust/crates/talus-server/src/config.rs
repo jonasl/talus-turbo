@@ -41,17 +41,19 @@ pub enum EngineKind {
     Qwen4Exp,
     NemoChonk,
     Gemma4,
+    Inkling2,
 }
 
 impl EngineKind {
-    /// Recognizes Tier-1 pure-Rust engines (`qwen4exp`, `nemochonk`, `gemma4`) as well as known
-    /// reference engine names (`qwen35`, `laguna`, `mimo`, `glm` -> `Other`). Returns `None` only
-    /// on unrecognized/typoed strings.
+    /// Recognizes Tier-1 pure-Rust engines (`qwen4exp`, `nemochonk`, `gemma4`, `inkling2`) as well
+    /// as known reference engine names (`qwen35`, `laguna`, `mimo`, `glm` -> `Other`). Returns
+    /// `None` only on unrecognized/typoed strings.
     pub fn from_name(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "qwen4exp" => Some(Self::Qwen4Exp),
             "nemochonk" => Some(Self::NemoChonk),
             "gemma4" => Some(Self::Gemma4),
+            "inkling2" | "inkling2_loop" | "neutrino2" => Some(Self::Inkling2),
             "qwen35" | "qwen35moe" | "laguna" | "mimo" | "mimo2" | "glm" | "glm4moe" | "glm5" => {
                 Some(Self::Other)
             }
@@ -65,6 +67,7 @@ impl EngineKind {
             Self::Qwen4Exp => "qwen4exp",
             Self::NemoChonk => "nemochonk",
             Self::Gemma4 => "gemma4",
+            Self::Inkling2 => "inkling2",
         }
     }
 }
@@ -770,7 +773,7 @@ impl ServerConfig {
                     EngineKind::Gemma4 => {
                         push_engine_flag(&mut self.engine_args, "--draft-vocab", Some(v.clone()));
                     }
-                    EngineKind::Other => {}
+                    EngineKind::Inkling2 | EngineKind::Other => {}
                 }
             }
             // prompt_lookup: no engine flag yet on the three in-scope parsers; stored, not emitted.
@@ -815,7 +818,10 @@ impl ServerConfig {
 }
 
 fn kind_supports_kv_format(kind: EngineKind) -> bool {
-    matches!(kind, EngineKind::Qwen4Exp | EngineKind::NemoChonk)
+    matches!(
+        kind,
+        EngineKind::Qwen4Exp | EngineKind::NemoChonk | EngineKind::Inkling2
+    )
 }
 
 /// Default cap on simultaneous HTTP connections. The engine runs one sequence at a time; this bounds the threads and

@@ -332,6 +332,7 @@ pub fn kernels_lib(cfg: &ServerConfig) -> Option<FileEntry> {
         crate::config::EngineKind::Qwen4Exp => "qwen4exp".to_string(),
         crate::config::EngineKind::NemoChonk => "nemochonk".to_string(),
         crate::config::EngineKind::Gemma4 => "gemma4".to_string(),
+        crate::config::EngineKind::Inkling2 => "inkling2".to_string(),
         crate::config::EngineKind::Other => cfg
             .raw_config
             .get_str("engine")
@@ -348,6 +349,7 @@ pub fn kernels_lib(cfg: &ServerConfig) -> Option<FileEntry> {
         ],
         "nemochonk" => &["libtalus_kernels_nemochonk.so"],
         "gemma4" => &["libtalus_kernels_gemma4.so"],
+        "inkling2" | "inkling2_loop" | "neutrino2" => &["libtalus_kernels_inkling2.so"],
         "qwen35" | "qwen35moe" => &["libtalus_kernels_qwen35.so"],
         "laguna" => &["libtalus_kernels_laguna.so"],
         "glm" | "glm5" => &["libtalus_kernels_glm.so"],

@@ -1,0 +1,2584 @@
+//! Pure-Rust Inkling-2-Mini GPU executor (`talus-hip` + `talus-kernels-sys` + `libtalus_kernels_inkling2.so`).
+//!
+//! Executes the exact 24-physical -> 48-virtual looped MoE forward pass with:
+//! - Multi-slot sessions (`solo` + `--batch 1..=8`) backed by `talus_mem::kv_pool::SessionPoolController`
+//! - 40 fixed SWA-1024 FP16 rings + 8 lazy-growing global KV caches (`F16` or `Int8`)
+//! - Per-slot 4-tap causal ShortConv-4 histories & exact prefix continuation
+//! - Real physical `shrink_cache` reclamation (`ShedClass::KvPoolIdle`) for same-box co-residency
+//! - Intra-chunk layer yielding hook for `talus_sched::LayerYieldPlanner`
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use hip_sys::{
+    hipError_t, hipGraphDestroy, hipGraphExecDestroy, hipGraphExec_t, hipGraphInstantiate,
+    hipGraphLaunch, hipGraph_t, hipMemcpyAsync, hipMemcpyDeviceToDevice, hipMemcpyDeviceToHost,
+    hipMemcpyHostToDevice, hipMemsetAsync, hipStreamBeginCapture, hipStreamCaptureMode,
+    hipStreamCreateWithFlags, hipStreamDestroy, hipStreamEndCapture, hipStreamNonBlocking,
+    hipStreamSynchronize, hipStream_t,
+};
+use talus_core_api::{CoreError, QuantType, Result, StreamHandle};
+use talus_hip::DevBuf;
+use talus_kernels::{quant_type_to_tk, FfiKernelBackend};
+use talus_kernels_sys::*;
+use talus_mem::kv_pool::SessionPoolController;
+
+use crate::inkling2::ffi::{
+    check_tki, Tki, TkiAttnSlotDesc, TkiBlockPtrs12, TkiFPtr3, TkiMutFPtr3, TkiPtr3, TKI_KV_F16,
+    TKI_KV_INT8,
+};
+use crate::inkling2::weights::{DevMatrix, Inkling2Meta, Inkling2Weights};
+
+pub const MAX_BATCH_SLOTS: usize = 8;
+pub const INITIAL_KV_ROWS: usize = 2048;
+
+fn invalid(reason: impl Into<String>) -> CoreError {
+    CoreError::InvalidArgument {
+        reason: reason.into(),
+    }
+}
+
+fn hip_ok(code: hipError_t, op: &str) -> Result<()> {
+    if code.is_success() {
+        Ok(())
+    } else {
+        Err(CoreError::HipError {
+            code: code.code(),
+            message: format!("inkling2 HIP {op} failed: {}", hip_sys::error_string(code)),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Inkling2Options {
+    pub model_path: PathBuf,
+    pub max_ctx: usize,
+    pub max_chunk: usize,
+    pub batch_slots: usize,
+    pub kv_pool_tokens: usize,
+    pub kv_grow: bool,
+    pub kv_format: i32, // TKI_KV_F16 or TKI_KV_INT8
+    pub kv_idle_evict_s: u64,
+}
+
+impl Default for Inkling2Options {
+    fn default() -> Self {
+        Self {
+            model_path: PathBuf::new(),
+            max_ctx: 32768,
+            max_chunk: 512,
+            batch_slots: 1,
+            kv_pool_tokens: 0,
+            kv_grow: true,
+            kv_format: TKI_KV_F16,
+            kv_idle_evict_s: 0,
+        }
+    }
+}
+
+pub struct Inkling2MemFigures {
+    pub weights: usize,
+    pub scratch: usize,
+    pub kv: usize,
+}
+
+/// Per-session GPU state (lazily allocated on first prefill/decode; freed cleanly on eviction/SHRINK).
+pub struct Inkling2Session {
+    pub allocated: bool,
+    pub n_seen: usize,
+    pub seen_tokens: Vec<i32>,
+    pub global_cap: usize,
+    pub swa_ring: usize,
+    pub last_used: Instant,
+    pub pinned: bool,
+    // 40 virtual SWA-1024 rings: [swa_ring, kv_dim] f16
+    pub k_swa: Vec<DevBuf>,
+    pub v_swa: Vec<DevBuf>,
+    // 8 virtual global layers: [global_cap, kv_dim] f16 or i8 (+ optional [global_cap, n_kv * (head_dim/64)] f16 scales)
+    pub k_glob: Vec<DevBuf>,
+    pub v_glob: Vec<DevBuf>,
+    pub ks_glob: Vec<DevBuf>,
+    pub vs_glob: Vec<DevBuf>,
+    // 48-visit ShortConv-4 histories (F32, 3 lags per visit)
+    pub sc_k_hist: Vec<DevBuf>,    // [48] of [3 * kv_dim] f32
+    pub sc_v_hist: Vec<DevBuf>,    // [48] of [3 * kv_dim] f32
+    pub sc_attn_hist: Vec<DevBuf>, // [48] of [3 * D] f32
+    pub sc_mlp_hist: Vec<DevBuf>,  // [48] of [3 * D] f32
+    pub kv_bytes: usize,
+}
+
+impl Inkling2Session {
+    fn empty(swa_ring: usize) -> Self {
+        Self {
+            allocated: false,
+            n_seen: 0,
+            seen_tokens: Vec::new(),
+            global_cap: 0,
+            swa_ring,
+            last_used: Instant::now(),
+            pinned: false,
+            k_swa: Vec::new(),
+            v_swa: Vec::new(),
+            k_glob: Vec::new(),
+            v_glob: Vec::new(),
+            ks_glob: Vec::new(),
+            vs_glob: Vec::new(),
+            sc_k_hist: Vec::new(),
+            sc_v_hist: Vec::new(),
+            sc_attn_hist: Vec::new(),
+            sc_mlp_hist: Vec::new(),
+            kv_bytes: 0,
+        }
+    }
+
+    fn alloc_base(&mut self, meta: &Inkling2Meta, init_global: usize, kv_fmt: i32) -> Result<()> {
+        if self.allocated {
+            return Ok(());
+        }
+        let kv_dim = meta.kv_dim();
+        let d = meta.hidden;
+        let swa_bytes = self.swa_ring * kv_dim * 2;
+        let mut bytes = 0usize;
+
+        self.k_swa.clear();
+        self.v_swa.clear();
+        for _ in 0..meta.n_swa_visits {
+            let kb = DevBuf::alloc_zeroed(swa_bytes)?;
+            let vb = DevBuf::alloc_zeroed(swa_bytes)?;
+            bytes += kb.bytes() + vb.bytes();
+            self.k_swa.push(kb);
+            self.v_swa.push(vb);
+        }
+
+        self.sc_k_hist.clear();
+        self.sc_v_hist.clear();
+        self.sc_attn_hist.clear();
+        self.sc_mlp_hist.clear();
+        for _ in 0..meta.n_visits {
+            let kh = DevBuf::alloc_zeroed(3 * kv_dim * 4)?;
+            let vh = DevBuf::alloc_zeroed(3 * kv_dim * 4)?;
+            let ah = DevBuf::alloc_zeroed(3 * d * 4)?;
+            let mh = DevBuf::alloc_zeroed(3 * d * 4)?;
+            bytes += kh.bytes() + vh.bytes() + ah.bytes() + mh.bytes();
+            self.sc_k_hist.push(kh);
+            self.sc_v_hist.push(vh);
+            self.sc_attn_hist.push(ah);
+            self.sc_mlp_hist.push(mh);
+        }
+
+        self.kv_bytes = bytes;
+        self.global_cap = 0;
+        self.allocated = true;
+        self.ensure_global_cap(meta, init_global, kv_fmt, std::ptr::null_mut())
+    }
+
+    fn ensure_global_cap(
+        &mut self,
+        meta: &Inkling2Meta,
+        need: usize,
+        kv_fmt: i32,
+        stream: hipStream_t,
+    ) -> Result<()> {
+        if need <= self.global_cap {
+            return Ok(());
+        }
+        let mut new_cap = if self.global_cap == 0 {
+            INITIAL_KV_ROWS.max(need)
+        } else {
+            (self.global_cap * 2).max(need)
+        };
+        new_cap = (new_cap + 255) & !255;
+
+        let kv_dim = meta.kv_dim();
+        let n_grp = meta.n_kv * (meta.head_dim / 64);
+        let elem_b = if kv_fmt == TKI_KV_INT8 { 1 } else { 2 };
+        let old_cap = self.global_cap;
+
+        let mut new_k = Vec::with_capacity(meta.n_global_visits);
+        let mut new_v = Vec::with_capacity(meta.n_global_visits);
+        let mut new_ks = Vec::new();
+        let mut new_vs = Vec::new();
+
+        for g in 0..meta.n_global_visits {
+            let kb = DevBuf::alloc(new_cap * kv_dim * elem_b)?;
+            let vb = DevBuf::alloc(new_cap * kv_dim * elem_b)?;
+            if old_cap > 0 && g < self.k_glob.len() {
+                let copy_b = old_cap * kv_dim * elem_b;
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            kb.as_mut_ptr(),
+                            self.k_glob[g].as_ptr(),
+                            copy_b,
+                            hipMemcpyDeviceToDevice,
+                            stream,
+                        ),
+                        "grow k_glob",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            vb.as_mut_ptr(),
+                            self.v_glob[g].as_ptr(),
+                            copy_b,
+                            hipMemcpyDeviceToDevice,
+                            stream,
+                        ),
+                        "grow v_glob",
+                    )?;
+                }
+            }
+            new_k.push(kb);
+            new_v.push(vb);
+
+            if kv_fmt == TKI_KV_INT8 {
+                let ksb = DevBuf::alloc(new_cap * n_grp * 2)?;
+                let vsb = DevBuf::alloc(new_cap * n_grp * 2)?;
+                if old_cap > 0 && g < self.ks_glob.len() {
+                    let copy_sb = old_cap * n_grp * 2;
+                    unsafe {
+                        hip_ok(
+                            hipMemcpyAsync(
+                                ksb.as_mut_ptr(),
+                                self.ks_glob[g].as_ptr(),
+                                copy_sb,
+                                hipMemcpyDeviceToDevice,
+                                stream,
+                            ),
+                            "grow ks_glob",
+                        )?;
+                        hip_ok(
+                            hipMemcpyAsync(
+                                vsb.as_mut_ptr(),
+                                self.vs_glob[g].as_ptr(),
+                                copy_sb,
+                                hipMemcpyDeviceToDevice,
+                                stream,
+                            ),
+                            "grow vs_glob",
+                        )?;
+                    }
+                }
+                new_ks.push(ksb);
+                new_vs.push(vsb);
+            }
+        }
+        if old_cap > 0 {
+            unsafe {
+                hip_ok(hipStreamSynchronize(stream), "sync grow kv")?;
+            }
+        }
+        // Recompute kv_bytes delta
+        let old_glob_b: usize = self.k_glob.iter().map(DevBuf::bytes).sum::<usize>()
+            + self.v_glob.iter().map(DevBuf::bytes).sum::<usize>()
+            + self.ks_glob.iter().map(DevBuf::bytes).sum::<usize>()
+            + self.vs_glob.iter().map(DevBuf::bytes).sum::<usize>();
+        let new_glob_b: usize = new_k.iter().map(DevBuf::bytes).sum::<usize>()
+            + new_v.iter().map(DevBuf::bytes).sum::<usize>()
+            + new_ks.iter().map(DevBuf::bytes).sum::<usize>()
+            + new_vs.iter().map(DevBuf::bytes).sum::<usize>();
+        self.kv_bytes = self.kv_bytes.saturating_sub(old_glob_b) + new_glob_b;
+        self.k_glob = new_k;
+        self.v_glob = new_v;
+        self.ks_glob = new_ks;
+        self.vs_glob = new_vs;
+        self.global_cap = new_cap;
+        Ok(())
+    }
+
+    fn reset_state(&mut self, stream: hipStream_t) -> Result<()> {
+        self.n_seen = 0;
+        self.seen_tokens.clear();
+        if !self.allocated {
+            return Ok(());
+        }
+        for b in self
+            .sc_k_hist
+            .iter_mut()
+            .chain(self.sc_v_hist.iter_mut())
+            .chain(self.sc_attn_hist.iter_mut())
+            .chain(self.sc_mlp_hist.iter_mut())
+        {
+            unsafe {
+                hip_ok(
+                    hipMemsetAsync(b.as_mut_ptr(), 0, b.bytes(), stream),
+                    "zero sconv",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Release all GPU KV + ShortConv buffers back to the OS, returning exact freed bytes.
+    pub fn release(&mut self) -> usize {
+        let freed = self.kv_bytes;
+        self.k_swa.clear();
+        self.v_swa.clear();
+        self.k_glob.clear();
+        self.v_glob.clear();
+        self.ks_glob.clear();
+        self.vs_glob.clear();
+        self.sc_k_hist.clear();
+        self.sc_v_hist.clear();
+        self.sc_attn_hist.clear();
+        self.sc_mlp_hist.clear();
+        self.allocated = false;
+        self.n_seen = 0;
+        self.global_cap = 0;
+        self.seen_tokens.clear();
+        self.kv_bytes = 0;
+        freed
+    }
+}
+
+struct Inkling2Scratch {
+    tok_ids: DevBuf,        // [max_T] i32
+    pos_dev: DevBuf,        // [max_T] i32
+    cur: DevBuf,            // [max_T, D] f32
+    residual: DevBuf,       // [max_T, D] f32
+    blocks: Vec<DevBuf>,    // 6 x [max_T, D] f32 (depth bank)
+    prelude: DevBuf,        // [max_T, D] f32
+    bank_b: DevBuf,         // [max_T, D] f32 (cross-pass bank block)
+    bank_out: DevBuf,       // [max_T, D] f32
+    msgs: DevBuf,           // [max_T, 4, D] f32
+    in0: DevBuf,            // [max_T, D] f32
+    in1: DevBuf,            // [max_T, D] f32
+    in2: DevBuf,            // [max_T, D] f32
+    in_tmp: DevBuf,         // [max_T, 3, D] f32
+    lc_inv: DevBuf,         // [6 * max_T] f32
+    lc_gate: DevBuf,        // [3 * max_T * rank] f32
+    xq: DevBuf,             // [max_T, max(D, q_dim)] q8_1 (36 bytes per 32 elems)
+    q: DevBuf,              // [max_T, q_dim] f32
+    k_raw: DevBuf,          // [max_T, kv_dim] f32
+    v_raw: DevBuf,          // [max_T, kv_dim] f32
+    k_conv: DevBuf,         // [max_T, kv_dim] f32
+    v_conv: DevBuf,         // [max_T, kv_dim] f32
+    k_dyn: DevBuf,          // [max_T, n_kv * 4] f32
+    v_dyn: DevBuf,          // [max_T, n_kv * 4] f32
+    r_raw: DevBuf,          // [max_T, n_head * d_rel] f32
+    sinks: DevBuf,          // [max_T, n_head] f32
+    gate_a: DevBuf,         // [max_T, q_dim] f32
+    attn_out: DevBuf,       // [max_T, q_dim] f32
+    o_proj: DevBuf,         // [max_T, D] f32
+    sconv_out: DevBuf,      // [max_T, D] f32
+    mlp_in: DevBuf,         // [max_T, D] f32
+    router_logits: DevBuf,  // [max_T, n_experts] f32
+    route_ids: DevBuf,      // [max_T, top_k] i32
+    route_w: DevBuf,        // [max_T, top_k] f32
+    moe_gu: DevBuf,         // [max_T * top_k, 2 * inter] f32
+    moe_act: DevBuf,        // [max_T * top_k, inter] f32
+    moe_dn: DevBuf,         // [max_T * top_k, D] f32
+    moe_out: DevBuf,        // [max_T, D] f32
+    logits: DevBuf,         // [MAX_BATCH_SLOTS, vocab_padded] f32
+    swa_descs_all: DevBuf,  // [n_swa_visits * MAX_BATCH_SLOTS] TkiAttnSlotDesc
+    glob_descs_all: DevBuf, // [n_global_visits * MAX_BATCH_SLOTS] TkiAttnSlotDesc
+    sc_k_ptrs_all: DevBuf,  // [n_visits * MAX_BATCH_SLOTS] *mut f32
+    sc_v_ptrs_all: DevBuf,  // [n_visits * MAX_BATCH_SLOTS] *mut f32
+    sc_a_ptrs_all: DevBuf,  // [n_visits * MAX_BATCH_SLOTS] *mut f32
+    sc_m_ptrs_all: DevBuf,  // [n_visits * MAX_BATCH_SLOTS] *mut f32
+    // FP16 WMMA prefill scratch (Q8_0 trunk + grouped NVFP4 MoE)
+    pf_w_f16: DevBuf,   // [max(3072*2304, 2304*2304)] f16 (~14 MiB)
+    pf_x_f16: DevBuf,   // [max_T * 3072] f16
+    pf_moe_x: DevBuf,   // [max_T * D] f32 gathered expert inputs
+    pf_moe_idx: DevBuf, // [max_T] i32 token indices for one expert
+    pf_moe_w: DevBuf,   // [max_T] f32 route weights for one expert
+    total_bytes: usize,
+}
+
+impl Inkling2Scratch {
+    fn alloc(meta: &Inkling2Meta, max_t: usize) -> Result<Self> {
+        let d = meta.hidden;
+        let q_dim = meta.q_dim();
+        let kv_dim = meta.kv_dim();
+        let mut tot = 0usize;
+        let mut mk = |bytes: usize| -> Result<DevBuf> {
+            let b = DevBuf::alloc(bytes.max(64))?;
+            tot += b.bytes();
+            Ok(b)
+        };
+        let mut blocks = Vec::with_capacity(6);
+        for _ in 0..6 {
+            blocks.push(mk(max_t * d * 4)?);
+        }
+        let max_q_in = d.max(q_dim).max(meta.inter);
+        let q8_1_row = (max_q_in / 32) * 36;
+        Ok(Self {
+            tok_ids: mk(max_t * 4)?,
+            pos_dev: mk(max_t * 4)?,
+            cur: mk(max_t * d * 4)?,
+            residual: mk(max_t * d * 4)?,
+            blocks,
+            prelude: mk(max_t * d * 4)?,
+            bank_b: mk(max_t * d * 4)?,
+            bank_out: mk(max_t * d * 4)?,
+            msgs: mk(max_t * 4 * d * 4)?,
+            in0: mk(max_t * d * 4)?,
+            in1: mk(max_t * d * 4)?,
+            in2: mk(max_t * d * 4)?,
+            in_tmp: mk(max_t * 3 * d * 4)?,
+            lc_inv: mk(6 * max_t * 4)?,
+            lc_gate: mk(3 * max_t * meta.gate_rank * 4)?,
+            xq: mk(max_t * meta.top_k * q8_1_row)?,
+            q: mk(max_t * q_dim * 4)?,
+            k_raw: mk(max_t * kv_dim * 4)?,
+            v_raw: mk(max_t * kv_dim * 4)?,
+            k_conv: mk(max_t * kv_dim * 4)?,
+            v_conv: mk(max_t * kv_dim * 4)?,
+            k_dyn: mk(max_t * meta.n_kv * 4 * 4)?,
+            v_dyn: mk(max_t * meta.n_kv * 4 * 4)?,
+            r_raw: mk(max_t * meta.n_head * meta.d_rel * 4)?,
+            sinks: mk(max_t * meta.n_head * 4)?,
+            gate_a: mk(max_t * q_dim * 4)?,
+            attn_out: mk(max_t * q_dim * 4)?,
+            o_proj: mk(max_t * d * 4)?,
+            sconv_out: mk(max_t * d * 4)?,
+            mlp_in: mk(max_t * d * 4)?,
+            router_logits: mk(max_t * meta.n_experts * 4)?,
+            route_ids: mk(max_t * meta.top_k * 4)?,
+            route_w: mk(max_t * meta.top_k * 4)?,
+            moe_gu: mk(max_t * meta.top_k * 2 * meta.inter * 4)?,
+            moe_act: mk(max_t * meta.top_k * meta.inter * 4)?,
+            moe_dn: mk(max_t * meta.top_k * d * 4)?,
+            moe_out: mk(max_t * d * 4)?,
+            logits: mk(MAX_BATCH_SLOTS * meta.vocab_padded * 4)?,
+            swa_descs_all: mk(meta.n_swa_visits
+                * MAX_BATCH_SLOTS
+                * std::mem::size_of::<TkiAttnSlotDesc>())?,
+            glob_descs_all: mk(meta.n_global_visits
+                * MAX_BATCH_SLOTS
+                * std::mem::size_of::<TkiAttnSlotDesc>())?,
+            sc_k_ptrs_all: mk(meta.n_visits * MAX_BATCH_SLOTS * std::mem::size_of::<*mut f32>())?,
+            sc_v_ptrs_all: mk(meta.n_visits * MAX_BATCH_SLOTS * std::mem::size_of::<*mut f32>())?,
+            sc_a_ptrs_all: mk(meta.n_visits * MAX_BATCH_SLOTS * std::mem::size_of::<*mut f32>())?,
+            sc_m_ptrs_all: mk(meta.n_visits * MAX_BATCH_SLOTS * std::mem::size_of::<*mut f32>())?,
+            pf_w_f16: mk(q_dim.max(2 * meta.inter) * d.max(q_dim) * 2)?,
+            pf_x_f16: mk(max_t * q_dim.max(d) * 2)?,
+            pf_moe_x: mk(max_t * d * 4)?,
+            pf_moe_idx: mk(max_t * 4)?,
+            pf_moe_w: mk(max_t * 4)?,
+            total_bytes: tot,
+        })
+    }
+}
+
+pub struct Inkling2Engine {
+    pub opts: Inkling2Options,
+    pub weights: Inkling2Weights,
+    pub tki: Tki,
+    pub backend: FfiKernelBackend,
+    pub stream: hipStream_t,
+    blas_handle: *mut c_void,
+    decode_graphs: HashMap<usize, hipGraphExec_t>,
+    use_graphs: bool,
+    pub sessions: Vec<Inkling2Session>,
+    pub pool_ctrl: SessionPoolController,
+    sc: Inkling2Scratch,
+}
+
+impl Drop for Inkling2Engine {
+    fn drop(&mut self) {
+        self.drop_graphs();
+        if !self.blas_handle.is_null() {
+            unsafe {
+                let _ = (self.tki.tki_blas_destroy)(self.blas_handle);
+            }
+        }
+        if !self.stream.is_null() {
+            unsafe {
+                let _ = hipStreamDestroy(self.stream);
+            }
+        }
+    }
+}
+
+impl Inkling2Engine {
+    pub fn open(opts: Inkling2Options) -> Result<Self> {
+        let tki = Tki::load()?;
+        let mut stream: hipStream_t = std::ptr::null_mut();
+        unsafe {
+            hip_ok(
+                hipStreamCreateWithFlags(&mut stream, hipStreamNonBlocking),
+                "hipStreamCreateWithFlags",
+            )?;
+        }
+        let backend = FfiKernelBackend::open_for_engine(
+            "inkling2",
+            0,
+            None,
+            StreamHandle {
+                raw: stream as u64,
+                device: talus_core_api::DeviceId(0),
+            },
+        )?;
+        let weights = Inkling2Weights::load(&opts.model_path)?;
+        let max_t = opts.max_chunk.max(MAX_BATCH_SLOTS);
+        let sc = Inkling2Scratch::alloc(&weights.meta, max_t)?;
+        let n_slots = opts.batch_slots.clamp(1, MAX_BATCH_SLOTS);
+        let n_sess = n_slots;
+        let swa_ring = weights.meta.swa_win.max(1024);
+        let sessions = (0..n_sess)
+            .map(|_| Inkling2Session::empty(swa_ring))
+            .collect();
+        let pool_tokens = if opts.kv_pool_tokens > 0 {
+            opts.kv_pool_tokens
+        } else {
+            opts.max_ctx * n_sess
+        };
+        let cap_limits = vec![opts.max_ctx; n_sess];
+        let pool_ctrl = SessionPoolController::new(pool_tokens, opts.kv_idle_evict_s, &cap_limits);
+        let mut blas_handle: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            check_tki((tki.tki_blas_create)(&mut blas_handle), "tki_blas_create")?;
+        }
+        let use_graphs = !std::env::var_os("TALUS_INKLING2_GRAPH")
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
+
+        Ok(Self {
+            opts,
+            weights,
+            tki,
+            backend,
+            stream,
+            blas_handle,
+            decode_graphs: HashMap::new(),
+            use_graphs,
+            sessions,
+            pool_ctrl,
+            sc,
+        })
+    }
+
+    pub fn drop_graphs(&mut self) {
+        for (_, exec) in self.decode_graphs.drain() {
+            if !exec.is_null() {
+                unsafe {
+                    let _ = hipGraphExecDestroy(exec);
+                }
+            }
+        }
+    }
+
+    pub fn meta(&self) -> &Inkling2Meta {
+        &self.weights.meta
+    }
+
+    pub fn mem_figures(&self) -> Inkling2MemFigures {
+        let kv: usize = self.sessions.iter().map(|s| s.kv_bytes).sum();
+        Inkling2MemFigures {
+            weights: self.weights.total_bytes,
+            scratch: self.sc.total_bytes,
+            kv,
+        }
+    }
+
+    pub fn total_kv_tokens(&self) -> usize {
+        self.sessions.iter().map(|s| s.n_seen).sum()
+    }
+
+    pub fn reset_slot(&mut self, slot: usize) -> Result<()> {
+        if slot >= self.sessions.len() {
+            return Err(invalid(format!("slot {slot} out of range")));
+        }
+        self.sessions[slot].reset_state(self.stream)?;
+        Ok(())
+    }
+
+    /// Reclaim idle unpinned sessions' KV + ShortConv GPU memory (`SHRINK` / idle eviction).
+    pub fn shrink_idle(
+        &mut self,
+        target_bytes: usize,
+        active_mask: &[bool],
+    ) -> (Vec<usize>, usize) {
+        let mut order: Vec<(usize, Instant)> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| {
+                s.allocated && !s.pinned && !active_mask.get(*i).copied().unwrap_or(false)
+            })
+            .map(|(i, s)| (i, s.last_used))
+            .collect();
+        order.sort_by_key(|(_, ts)| *ts);
+
+        let mut evicted = Vec::new();
+        let mut freed = 0usize;
+        for (idx, _) in order {
+            if target_bytes > 0 && freed >= target_bytes {
+                break;
+            }
+            let f = self.sessions[idx].release();
+            if f > 0 {
+                freed += f;
+                evicted.push(idx);
+            }
+        }
+        (evicted, freed)
+    }
+
+    /// Evict idle sessions older than `idle_evict_s`.
+    pub fn evict_expired_idle(&mut self, active_mask: &[bool]) -> Vec<usize> {
+        let secs = self.opts.kv_idle_evict_s;
+        if secs == 0 {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let mut evicted = Vec::new();
+        for (i, s) in self.sessions.iter_mut().enumerate() {
+            if s.allocated
+                && !s.pinned
+                && !active_mask.get(i).copied().unwrap_or(false)
+                && now.duration_since(s.last_used).as_secs() >= secs
+            {
+                s.release();
+                evicted.push(i);
+            }
+        }
+        evicted
+    }
+
+    /// Shared quantized linear projection: `y[T, n_out] = x[T, n_in] @ w^T`.
+    /// Uses hipBLAS FP16 WMMA Tensor Cores for `Q8_0` trunk prefill (`n_tok >= 16`) and
+    /// wave32 `tk_mmvq` for decode/verify (`n_tok <= 15` or vocab head).
+    fn project_q(
+        &self,
+        w: &DevMatrix,
+        x_f32: *const f32,
+        y_f32: *mut f32,
+        n_tok: usize,
+    ) -> Result<()> {
+        if w.qtype == QuantType::Q8_0
+            && n_tok >= 16
+            && w.n_out * w.n_in * 2 <= self.sc.pf_w_f16.bytes()
+        {
+            unsafe {
+                check_tki(
+                    (self.tki.tki_q8_0_gemm_f16)(
+                        self.blas_handle,
+                        w.buf.as_ptr(),
+                        x_f32,
+                        y_f32,
+                        self.sc.pf_w_f16.as_mut_ptr(),
+                        self.sc.pf_x_f16.as_mut_ptr(),
+                        n_tok as i32,
+                        w.n_in as i32,
+                        w.n_out as i32,
+                        self.stream as *mut c_void,
+                    ),
+                    "tki_q8_0_gemm_f16",
+                )?;
+            }
+            return Ok(());
+        }
+        let tk = self.backend.lib();
+        let ctx = self.backend.raw_ctx();
+        let qtype = quant_type_to_tk(w.qtype);
+        let mut off = 0usize;
+        while off < n_tok {
+            let chunk = (n_tok - off).min(64);
+            unsafe {
+                let x_ptr = x_f32.add(off * w.n_in);
+                let y_ptr = y_f32.add(off * w.n_out);
+                let rc = (tk.tk_quantize_q8_1)(
+                    ctx,
+                    x_ptr,
+                    self.sc.xq.as_mut_ptr(),
+                    w.n_in as i32,
+                    chunk as i32,
+                    self.stream as tk_stream,
+                );
+                if rc != TK_OK {
+                    return Err(invalid(format!("tk_quantize_q8_1 failed: {rc}")));
+                }
+                let rc = (tk.tk_mmvq)(
+                    ctx,
+                    qtype,
+                    w.buf.as_ptr(),
+                    self.sc.xq.as_ptr(),
+                    y_ptr,
+                    w.n_in as i32,
+                    w.n_out as i32,
+                    chunk as i32,
+                    self.stream as tk_stream,
+                );
+                if rc != TK_OK {
+                    return Err(invalid(format!("project_q (chunk={chunk}) failed: {rc}")));
+                }
+            }
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    /// Run a contiguous prefill chunk `[tokens]` for `slot` starting at `pos0 = sessions[slot].n_seen`.
+    /// Returns logits for the last token if `want_logits` is true.
+    pub fn prefill_chunk(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        want_logits: bool,
+        mut on_visit: Option<&mut dyn FnMut(usize)>,
+    ) -> Result<Option<Vec<f32>>> {
+        let t_len = tokens.len();
+        if t_len == 0 {
+            return Ok(None);
+        }
+        if t_len > self.opts.max_chunk {
+            return Err(invalid(format!(
+                "prefill_chunk T={t_len} > max_chunk={}",
+                self.opts.max_chunk
+            )));
+        }
+        let meta = self.weights.meta.clone();
+        let pos0 = self.sessions[slot].n_seen;
+        let end_pos = pos0 + t_len;
+        if end_pos > self.opts.max_ctx {
+            return Err(invalid(format!(
+                "KV pool full: pos {end_pos} exceeds max_ctx {}",
+                self.opts.max_ctx
+            )));
+        }
+        self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
+        self.sessions[slot].ensure_global_cap(&meta, end_pos, self.opts.kv_format, self.stream)?;
+        self.sessions[slot].last_used = Instant::now();
+
+        let pos_host: Vec<i32> = (0..t_len).map(|i| (pos0 + i) as i32).collect();
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.tok_ids.as_mut_ptr(),
+                    tokens.as_ptr() as *const c_void,
+                    t_len * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d tok_ids",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.pos_dev.as_mut_ptr(),
+                    pos_host.as_ptr() as *const c_void,
+                    t_len * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d pos_dev",
+            )?;
+        }
+
+        self.run_48_visits(
+            &[slot],
+            Some((slot, pos0)),
+            t_len,
+            want_logits,
+            false,
+            &mut on_visit,
+        )?;
+
+        self.sessions[slot].n_seen = end_pos;
+        self.sessions[slot].seen_tokens.extend_from_slice(tokens);
+
+        if want_logits {
+            let v_u = meta.vocab_unpadded;
+            let mut out = vec![0.0f32; v_u];
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(
+                        out.as_mut_ptr() as *mut c_void,
+                        self.sc.logits.as_ptr(),
+                        v_u * 4,
+                        hipMemcpyDeviceToHost,
+                        self.stream,
+                    ),
+                    "d2h logits",
+                )?;
+                hip_ok(hipStreamSynchronize(self.stream), "sync prefill logits")?;
+            }
+            Ok(Some(out))
+        } else {
+            unsafe {
+                hip_ok(hipStreamSynchronize(self.stream), "sync prefill chunk")?;
+            }
+            Ok(None)
+        }
+    }
+
+    /// Upload all 48-visit per-slot KV descriptors and ShortConv history pointers in one batch
+    /// before decode / HIP graph replay (zero H2D copies inside the 48-visit loop!).
+    fn upload_decode_tables(&self, slot_ids: &[usize]) -> Result<()> {
+        let meta = &self.weights.meta;
+        let b_len = slot_ids.len();
+        let kv_fmt = self.opts.kv_format;
+        let s = self.stream;
+
+        let mut swa_descs = Vec::with_capacity(meta.n_swa_visits * b_len);
+        for kv_slot in 0..meta.n_swa_visits {
+            for &si in slot_ids {
+                let sess = &self.sessions[si];
+                swa_descs.push(TkiAttnSlotDesc {
+                    k_buf: sess.k_swa[kv_slot].as_ptr() as *mut c_void,
+                    v_buf: sess.v_swa[kv_slot].as_ptr() as *mut c_void,
+                    k_scale: std::ptr::null_mut(),
+                    v_scale: std::ptr::null_mut(),
+                    page_table: std::ptr::null(),
+                    pos: sess.n_seen as i32,
+                    kv_cap: sess.swa_ring as i32,
+                });
+            }
+        }
+        let mut glob_descs = Vec::with_capacity(meta.n_global_visits * b_len);
+        for kv_slot in 0..meta.n_global_visits {
+            for &si in slot_ids {
+                let sess = &self.sessions[si];
+                glob_descs.push(TkiAttnSlotDesc {
+                    k_buf: sess.k_glob[kv_slot].as_ptr() as *mut c_void,
+                    v_buf: sess.v_glob[kv_slot].as_ptr() as *mut c_void,
+                    k_scale: if kv_fmt == TKI_KV_INT8 {
+                        sess.ks_glob[kv_slot].as_ptr() as *mut c_void
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    v_scale: if kv_fmt == TKI_KV_INT8 {
+                        sess.vs_glob[kv_slot].as_ptr() as *mut c_void
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    page_table: std::ptr::null(),
+                    pos: sess.n_seen as i32,
+                    kv_cap: sess.global_cap as i32,
+                });
+            }
+        }
+        let mut sc_k = Vec::with_capacity(meta.n_visits * b_len);
+        let mut sc_v = Vec::with_capacity(meta.n_visits * b_len);
+        let mut sc_a = Vec::with_capacity(meta.n_visits * b_len);
+        let mut sc_m = Vec::with_capacity(meta.n_visits * b_len);
+        for v_idx in 0..meta.n_visits {
+            for &si in slot_ids {
+                let sess = &self.sessions[si];
+                sc_k.push(sess.sc_k_hist[v_idx].as_ptr() as *mut f32);
+                sc_v.push(sess.sc_v_hist[v_idx].as_ptr() as *mut f32);
+                sc_a.push(sess.sc_attn_hist[v_idx].as_ptr() as *mut f32);
+                sc_m.push(sess.sc_mlp_hist[v_idx].as_ptr() as *mut f32);
+            }
+        }
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.swa_descs_all.as_mut_ptr(),
+                    swa_descs.as_ptr() as *const c_void,
+                    swa_descs.len() * std::mem::size_of::<TkiAttnSlotDesc>(),
+                    hipMemcpyHostToDevice,
+                    s,
+                ),
+                "h2d swa_descs_all",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.glob_descs_all.as_mut_ptr(),
+                    glob_descs.as_ptr() as *const c_void,
+                    glob_descs.len() * std::mem::size_of::<TkiAttnSlotDesc>(),
+                    hipMemcpyHostToDevice,
+                    s,
+                ),
+                "h2d glob_descs_all",
+            )?;
+            let ptr_b = sc_k.len() * std::mem::size_of::<*mut f32>();
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.sc_k_ptrs_all.as_mut_ptr(),
+                    sc_k.as_ptr() as *const c_void,
+                    ptr_b,
+                    hipMemcpyHostToDevice,
+                    s,
+                ),
+                "h2d sc_k_ptrs_all",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.sc_v_ptrs_all.as_mut_ptr(),
+                    sc_v.as_ptr() as *const c_void,
+                    ptr_b,
+                    hipMemcpyHostToDevice,
+                    s,
+                ),
+                "h2d sc_v_ptrs_all",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.sc_a_ptrs_all.as_mut_ptr(),
+                    sc_a.as_ptr() as *const c_void,
+                    ptr_b,
+                    hipMemcpyHostToDevice,
+                    s,
+                ),
+                "h2d sc_a_ptrs_all",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.sc_m_ptrs_all.as_mut_ptr(),
+                    sc_m.as_ptr() as *const c_void,
+                    ptr_b,
+                    hipMemcpyHostToDevice,
+                    s,
+                ),
+                "h2d sc_m_ptrs_all",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Run one batched decode step across `slot_ids` (`1..=MAX_BATCH_SLOTS`) with 1 token per slot.
+    /// Uses captured HIP graphs (keyed by `B`) for zero host launch overhead across all 48 visits.
+    pub fn decode_slots(&mut self, slot_ids: &[usize], tokens: &[i32]) -> Result<Vec<Vec<f32>>> {
+        let b_len = slot_ids.len();
+        if b_len == 0 || b_len != tokens.len() || b_len > MAX_BATCH_SLOTS {
+            return Err(invalid("invalid decode_slots batch"));
+        }
+        let meta = self.weights.meta.clone();
+        let mut pos_host = Vec::with_capacity(b_len);
+        for &s in slot_ids {
+            let pos = self.sessions[s].n_seen;
+            if pos + 1 > self.opts.max_ctx {
+                return Err(invalid(format!(
+                    "KV pool full: slot {s} pos {} exceeds max_ctx {}",
+                    pos + 1,
+                    self.opts.max_ctx
+                )));
+            }
+            self.sessions[s].alloc_base(&meta, pos + 1, self.opts.kv_format)?;
+            self.sessions[s].ensure_global_cap(&meta, pos + 1, self.opts.kv_format, self.stream)?;
+            self.sessions[s].last_used = Instant::now();
+            pos_host.push(pos as i32);
+        }
+
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.tok_ids.as_mut_ptr(),
+                    tokens.as_ptr() as *const c_void,
+                    b_len * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d decode tok_ids",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.pos_dev.as_mut_ptr(),
+                    pos_host.as_ptr() as *const c_void,
+                    b_len * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d decode pos_dev",
+            )?;
+        }
+        self.upload_decode_tables(slot_ids)?;
+
+        if self.use_graphs {
+            if let Some(&exec) = self.decode_graphs.get(&b_len) {
+                unsafe {
+                    hip_ok(hipGraphLaunch(exec, self.stream), "hipGraphLaunch decode")?;
+                }
+            } else {
+                let mut graph: hipGraph_t = std::ptr::null_mut();
+                let mut exec: hipGraphExec_t = std::ptr::null_mut();
+                unsafe {
+                    hip_ok(
+                        hipStreamBeginCapture(
+                            self.stream,
+                            hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                        ),
+                        "hipStreamBeginCapture decode",
+                    )?;
+                }
+                let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+                let cap_res = self.run_48_visits(slot_ids, None, b_len, true, true, &mut no_cb);
+                unsafe {
+                    let end_rc = hipStreamEndCapture(self.stream, &mut graph);
+                    if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
+                        if !graph.is_null() {
+                            let _ = hipGraphDestroy(graph);
+                        }
+                        cap_res?;
+                        hip_ok(end_rc, "hipStreamEndCapture decode")?;
+                    }
+                    let inst_rc = hipGraphInstantiate(
+                        &mut exec,
+                        graph,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    let _ = hipGraphDestroy(graph);
+                    hip_ok(inst_rc, "hipGraphInstantiate decode")?;
+                    hip_ok(hipGraphLaunch(exec, self.stream), "hipGraphLaunch decode")?;
+                }
+                self.decode_graphs.insert(b_len, exec);
+            }
+        } else {
+            let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+            self.run_48_visits(slot_ids, None, b_len, true, true, &mut no_cb)?;
+        }
+
+        for (&s, &tok) in slot_ids.iter().zip(tokens.iter()) {
+            self.sessions[s].n_seen += 1;
+            self.sessions[s].seen_tokens.push(tok);
+        }
+
+        let v_u = meta.vocab_unpadded;
+        let v_p = meta.vocab_padded;
+        let mut flat = vec![0.0f32; b_len * v_p];
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    flat.as_mut_ptr() as *mut c_void,
+                    self.sc.logits.as_ptr(),
+                    b_len * v_p * 4,
+                    hipMemcpyDeviceToHost,
+                    self.stream,
+                ),
+                "d2h decode logits",
+            )?;
+            hip_ok(hipStreamSynchronize(self.stream), "sync decode logits")?;
+        }
+        Ok((0..b_len)
+            .map(|i| flat[i * v_p..i * v_p + v_u].to_vec())
+            .collect())
+    }
+
+    /// Snapshot all 48 visits' ShortConv-4 histories of `slot` into host/device memory for exact
+    /// speculative-verify rollback.
+    pub fn snapshot_sconv(&self, slot: usize) -> Result<Vec<Vec<u8>>> {
+        let sess = &self.sessions[slot];
+        if !sess.allocated {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(sess.sc_k_hist.len() * 4);
+        unsafe {
+            hip_ok(hipStreamSynchronize(self.stream), "sync before sconv snap")?;
+        }
+        for b in sess
+            .sc_k_hist
+            .iter()
+            .chain(sess.sc_v_hist.iter())
+            .chain(sess.sc_attn_hist.iter())
+            .chain(sess.sc_mlp_hist.iter())
+        {
+            let mut host = vec![0u8; b.bytes()];
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(
+                        host.as_mut_ptr() as *mut c_void,
+                        b.as_ptr(),
+                        b.bytes(),
+                        hipMemcpyDeviceToHost,
+                        self.stream,
+                    ),
+                    "d2h sconv snap",
+                )?;
+            }
+            out.push(host);
+        }
+        unsafe {
+            hip_ok(hipStreamSynchronize(self.stream), "sync sconv snap")?;
+        }
+        Ok(out)
+    }
+
+    /// Restore a ShortConv-4 snapshot captured by [`Self::snapshot_sconv`] and rewind `n_seen` to
+    /// `keep_len`.
+    pub fn restore_sconv(&mut self, slot: usize, snap: &[Vec<u8>], keep_len: usize) -> Result<()> {
+        let sess = &mut self.sessions[slot];
+        sess.n_seen = keep_len;
+        sess.seen_tokens.truncate(keep_len);
+        if !sess.allocated || snap.is_empty() {
+            return Ok(());
+        }
+        for (b, host) in sess
+            .sc_k_hist
+            .iter_mut()
+            .chain(sess.sc_v_hist.iter_mut())
+            .chain(sess.sc_attn_hist.iter_mut())
+            .chain(sess.sc_mlp_hist.iter_mut())
+            .zip(snap.iter())
+        {
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(
+                        b.as_mut_ptr(),
+                        host.as_ptr() as *const c_void,
+                        host.len(),
+                        hipMemcpyHostToDevice,
+                        self.stream,
+                    ),
+                    "h2d sconv restore",
+                )?;
+            }
+        }
+        unsafe {
+            hip_ok(hipStreamSynchronize(self.stream), "sync sconv restore")?;
+        }
+        Ok(())
+    }
+
+    /// Multi-token speculative verify pass for ONE slot: runs `tokens` (`1..=MAX_BATCH_SLOTS`)
+    /// causally in a single 48-visit pass and returns `[tokens.len()][vocab_unpadded]` logits.
+    /// Callers snapshot ShortConv-4 before calling and call [`Self::commit_verify`] with the
+    /// number of accepted tokens (1..=tokens.len()).
+    pub fn verify_window(&mut self, slot: usize, tokens: &[i32]) -> Result<Vec<Vec<f32>>> {
+        let m = tokens.len();
+        if m == 0 || m > MAX_BATCH_SLOTS {
+            return Err(invalid(format!("verify_window invalid len {m}")));
+        }
+        let meta = self.weights.meta.clone();
+        let pos0 = self.sessions[slot].n_seen;
+        let end_pos = pos0 + m;
+        if end_pos > self.opts.max_ctx {
+            return Err(invalid(format!(
+                "KV pool full: verify pos {end_pos} exceeds max_ctx {}",
+                self.opts.max_ctx
+            )));
+        }
+        self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
+        self.sessions[slot].ensure_global_cap(&meta, end_pos, self.opts.kv_format, self.stream)?;
+        self.sessions[slot].last_used = Instant::now();
+
+        let pos_host: Vec<i32> = (0..m).map(|i| (pos0 + i) as i32).collect();
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.tok_ids.as_mut_ptr(),
+                    tokens.as_ptr() as *const c_void,
+                    m * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d verify tok_ids",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.pos_dev.as_mut_ptr(),
+                    pos_host.as_ptr() as *const c_void,
+                    m * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d verify pos_dev",
+            )?;
+        }
+        let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+        self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &mut no_cb)?;
+
+        self.sessions[slot].n_seen = end_pos;
+        self.sessions[slot].seen_tokens.extend_from_slice(tokens);
+
+        let v_u = meta.vocab_unpadded;
+        let v_p = meta.vocab_padded;
+        let mut flat = vec![0.0f32; m * v_p];
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    flat.as_mut_ptr() as *mut c_void,
+                    self.sc.logits.as_ptr(),
+                    m * v_p * 4,
+                    hipMemcpyDeviceToHost,
+                    self.stream,
+                ),
+                "d2h verify logits",
+            )?;
+            hip_ok(hipStreamSynchronize(self.stream), "sync verify logits")?;
+        }
+        Ok((0..m)
+            .map(|i| flat[i * v_p..i * v_p + v_u].to_vec())
+            .collect())
+    }
+
+    /// Core 48-visit looped forward pass shared by chunked prefill (`prefill_seq = Some((slot, pos0))`),
+    /// speculative verification (`all_logits = true`), and multi-slot decode (`prefill_seq = None`).
+    fn run_48_visits(
+        &mut self,
+        _slot_ids: &[usize],
+        prefill_seq: Option<(usize, usize)>,
+        n_tok: usize,
+        want_logits: bool,
+        all_logits: bool,
+        on_visit: &mut Option<&mut dyn FnMut(usize)>,
+    ) -> Result<()> {
+        let meta = &self.weights.meta;
+        let d = meta.hidden;
+        let kv_dim = meta.kv_dim();
+        let tk = self.backend.lib();
+        let ctx = self.backend.raw_ctx();
+        let s = self.stream;
+
+        // 1. Token embedding + embed_norm
+        unsafe {
+            let rc = (tk.tk_embed_q8_0)(
+                ctx,
+                self.weights.token_embd.buf.as_ptr(),
+                self.sc.tok_ids.as_ptr() as *const i32,
+                self.sc.cur.as_mut_ptr() as *mut f32,
+                d as i32,
+                n_tok as i32,
+                s as tk_stream,
+            );
+            if rc != TK_OK {
+                return Err(invalid(format!("tk_embed_q8_0 failed: {rc}")));
+            }
+            let rc = (tk.tk_rms_norm)(
+                ctx,
+                self.sc.cur.as_mut_ptr() as *mut f32,
+                self.weights.token_embd_norm.as_ptr() as *const f32,
+                n_tok as i64,
+                d as i64,
+                meta.rms_eps,
+                s as tk_stream,
+            );
+            if rc != TK_OK {
+                return Err(invalid(format!("tk_rms_norm embed failed: {rc}")));
+            }
+        }
+
+        // Depth block tracking (indices into self.sc.blocks)
+        let mut active_blocks: Vec<usize> = Vec::with_capacity(6);
+        let mut prelude_blocks: Vec<usize> = Vec::new();
+        let mut visit = 0usize;
+
+        let make_bp = |blocks: &[usize], sc: &Inkling2Scratch| -> TkiBlockPtrs12 {
+            let mut bp = TkiBlockPtrs12::default();
+            for (k, &bi) in blocks.iter().enumerate() {
+                bp.p[k] = sc.blocks[bi].as_ptr() as *const f32;
+            }
+            bp
+        };
+
+        // Helper closure-style macro for running one virtual visit
+        let run_one_visit = |eng: &Inkling2Engine,
+                             ip: usize,
+                             v_idx: usize,
+                             has_msgs: bool,
+                             active_blocks: &mut Vec<usize>|
+         -> Result<()> {
+            let meta = &eng.weights.meta;
+            let layer = &eng.weights.layers[ip];
+            let is_swa = layer.is_swa;
+            let kv_slot = meta.visit_kv_slot[v_idx];
+            let tk = eng.backend.lib();
+            let ctx = eng.backend.raw_ctx();
+            let s = eng.stream;
+            let bytes_td = n_tok * d * 4;
+
+            // residual = cur
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(
+                        eng.sc.residual.as_mut_ptr(),
+                        eng.sc.cur.as_ptr(),
+                        bytes_td,
+                        hipMemcpyDeviceToDevice,
+                        s,
+                    ),
+                    "save residual",
+                )?;
+            }
+
+            // k1: AttnRes depth mix -> in0, in1, in2
+            if ip > 0 {
+                let bp = make_bp(active_blocks, &eng.sc);
+                let q_res = layer.attn_res_query.as_ref().unwrap().as_ptr() as *const f32;
+                if is_swa {
+                    unsafe {
+                        check_tki(
+                            (eng.tki.tki_attn_res_mix)(
+                                bp,
+                                active_blocks.len() as i32,
+                                eng.sc.cur.as_ptr() as *const f32,
+                                q_res,
+                                eng.sc.in0.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                1,
+                                d as i32,
+                                meta.rms_eps,
+                                s as *mut c_void,
+                            ),
+                            "attn_res_mix(1)",
+                        )?;
+                        hip_ok(
+                            hipMemcpyAsync(
+                                eng.sc.in1.as_mut_ptr(),
+                                eng.sc.in0.as_ptr(),
+                                bytes_td,
+                                hipMemcpyDeviceToDevice,
+                                s,
+                            ),
+                            "dup in1",
+                        )?;
+                        hip_ok(
+                            hipMemcpyAsync(
+                                eng.sc.in2.as_mut_ptr(),
+                                eng.sc.in0.as_ptr(),
+                                bytes_td,
+                                hipMemcpyDeviceToDevice,
+                                s,
+                            ),
+                            "dup in2",
+                        )?;
+                    }
+                } else {
+                    unsafe {
+                        check_tki(
+                            (eng.tki.tki_attn_res_mix_multi)(
+                                bp,
+                                active_blocks.len() as i32,
+                                eng.sc.cur.as_ptr() as *const f32,
+                                q_res,
+                                eng.sc.in_tmp.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                3,
+                                d as i32,
+                                meta.rms_eps,
+                                s as *mut c_void,
+                            ),
+                            "attn_res_mix_multi(3)",
+                        )?;
+                        check_tki(
+                            (eng.tki.tki_deinterleave3)(
+                                eng.sc.in_tmp.as_ptr() as *const f32,
+                                eng.sc.in0.as_mut_ptr() as *mut f32,
+                                eng.sc.in1.as_mut_ptr() as *mut f32,
+                                eng.sc.in2.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                d as i32,
+                                s as *mut c_void,
+                            ),
+                            "deinterleave3",
+                        )?;
+                    }
+                }
+            } else {
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            eng.sc.in0.as_mut_ptr(),
+                            eng.sc.cur.as_ptr(),
+                            bytes_td,
+                            hipMemcpyDeviceToDevice,
+                            s,
+                        ),
+                        "l0 in0",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            eng.sc.in1.as_mut_ptr(),
+                            eng.sc.cur.as_ptr(),
+                            bytes_td,
+                            hipMemcpyDeviceToDevice,
+                            s,
+                        ),
+                        "l0 in1",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            eng.sc.in2.as_mut_ptr(),
+                            eng.sc.cur.as_ptr(),
+                            bytes_td,
+                            hipMemcpyDeviceToDevice,
+                            s,
+                        ),
+                        "l0 in2",
+                    )?;
+                }
+            }
+
+            // Optional Rank-64 Loop Message Controller (pass > 0 on core layers)
+            if has_msgs {
+                let ctrls = layer.controllers.as_ref().unwrap();
+                let bf16 = i32::from(ctrls[0].bf16);
+                let cur_in = TkiFPtr3 {
+                    p: [
+                        eng.sc.in0.as_ptr() as *const f32,
+                        eng.sc.in1.as_ptr() as *const f32,
+                        eng.sc.in2.as_ptr() as *const f32,
+                    ],
+                };
+                let wd = TkiPtr3 {
+                    p: [
+                        ctrls[0].down.as_ptr(),
+                        ctrls[1].down.as_ptr(),
+                        ctrls[2].down.as_ptr(),
+                    ],
+                };
+                let wg = TkiPtr3 {
+                    p: [
+                        ctrls[0].gain.as_ptr(),
+                        ctrls[1].gain.as_ptr(),
+                        ctrls[2].gain.as_ptr(),
+                    ],
+                };
+                let wf = TkiPtr3 {
+                    p: [
+                        ctrls[0].forget.as_ptr(),
+                        ctrls[1].forget.as_ptr(),
+                        ctrls[2].forget.as_ptr(),
+                    ],
+                };
+                let out_p = TkiMutFPtr3 {
+                    p: [
+                        eng.sc.in0.as_mut_ptr() as *mut f32,
+                        eng.sc.in1.as_mut_ptr() as *mut f32,
+                        eng.sc.in2.as_mut_ptr() as *mut f32,
+                    ],
+                };
+                unsafe {
+                    check_tki(
+                        (eng.tki.tki_loop_ctrl_step3)(
+                            cur_in,
+                            eng.sc.msgs.as_ptr() as *const f32,
+                            wd,
+                            wg,
+                            wf,
+                            bf16,
+                            eng.sc.lc_inv.as_mut_ptr() as *mut f32,
+                            eng.sc.lc_gate.as_mut_ptr() as *mut f32,
+                            out_p,
+                            n_tok as i32,
+                            d as i32,
+                            meta.gate_rank as i32,
+                            meta.rms_eps,
+                            s as *mut c_void,
+                        ),
+                        "loop_ctrl_step3",
+                    )?;
+                }
+            }
+
+            // Input RMSNorm(s)
+            unsafe {
+                if is_swa {
+                    let an = layer.attn_norm.as_ref().unwrap().as_ptr() as *const f32;
+                    let rc = (tk.tk_rms_norm)(
+                        ctx,
+                        eng.sc.in0.as_mut_ptr() as *mut f32,
+                        an,
+                        n_tok as i64,
+                        d as i64,
+                        meta.rms_eps,
+                        s as tk_stream,
+                    );
+                    if rc != TK_OK {
+                        return Err(invalid(format!("tk_rms_norm in0 failed: {rc}")));
+                    }
+                    if has_msgs {
+                        (tk.tk_rms_norm)(
+                            ctx,
+                            eng.sc.in1.as_mut_ptr() as *mut f32,
+                            an,
+                            n_tok as i64,
+                            d as i64,
+                            meta.rms_eps,
+                            s as tk_stream,
+                        );
+                        (tk.tk_rms_norm)(
+                            ctx,
+                            eng.sc.in2.as_mut_ptr() as *mut f32,
+                            an,
+                            n_tok as i64,
+                            d as i64,
+                            meta.rms_eps,
+                            s as tk_stream,
+                        );
+                    } else {
+                        hip_ok(
+                            hipMemcpyAsync(
+                                eng.sc.in1.as_mut_ptr(),
+                                eng.sc.in0.as_ptr(),
+                                bytes_td,
+                                hipMemcpyDeviceToDevice,
+                                s,
+                            ),
+                            "norm in1",
+                        )?;
+                        hip_ok(
+                            hipMemcpyAsync(
+                                eng.sc.in2.as_mut_ptr(),
+                                eng.sc.in0.as_ptr(),
+                                bytes_td,
+                                hipMemcpyDeviceToDevice,
+                                s,
+                            ),
+                            "norm in2",
+                        )?;
+                    }
+                } else {
+                    (tk.tk_rms_norm)(
+                        ctx,
+                        eng.sc.in0.as_mut_ptr() as *mut f32,
+                        layer.q_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
+                        n_tok as i64,
+                        d as i64,
+                        meta.rms_eps,
+                        s as tk_stream,
+                    );
+                    (tk.tk_rms_norm)(
+                        ctx,
+                        eng.sc.in1.as_mut_ptr() as *mut f32,
+                        layer.k_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
+                        n_tok as i64,
+                        d as i64,
+                        meta.rms_eps,
+                        s as tk_stream,
+                    );
+                    (tk.tk_rms_norm)(
+                        ctx,
+                        eng.sc.in2.as_mut_ptr() as *mut f32,
+                        layer.v_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
+                        n_tok as i64,
+                        d as i64,
+                        meta.rms_eps,
+                        s as tk_stream,
+                    );
+                }
+            }
+
+            // Q, K, V, R, Sink, Gate projections
+            eng.project_q(
+                &layer.wq,
+                eng.sc.in0.as_ptr() as *const f32,
+                eng.sc.q.as_mut_ptr() as *mut f32,
+                n_tok,
+            )?;
+            eng.project_q(
+                &layer.wk,
+                eng.sc.in1.as_ptr() as *const f32,
+                eng.sc.k_raw.as_mut_ptr() as *mut f32,
+                n_tok,
+            )?;
+            eng.project_q(
+                &layer.wv,
+                eng.sc.in2.as_ptr() as *const f32,
+                eng.sc.v_raw.as_mut_ptr() as *mut f32,
+                n_tok,
+            )?;
+            eng.project_q(
+                &layer.wr,
+                eng.sc.in0.as_ptr() as *const f32,
+                eng.sc.r_raw.as_mut_ptr() as *mut f32,
+                n_tok,
+            )?;
+            eng.project_q(
+                &layer.wgate,
+                eng.sc.in0.as_ptr() as *const f32,
+                eng.sc.gate_a.as_mut_ptr() as *mut f32,
+                n_tok,
+            )?;
+            unsafe {
+                check_tki(
+                    (eng.tki.tki_bf16_matmul)(
+                        eng.sc.in0.as_ptr() as *const f32,
+                        layer.sink_proj.as_ptr() as *const u16,
+                        eng.sc.sinks.as_mut_ptr() as *mut f32,
+                        n_tok as i32,
+                        meta.n_head as i32,
+                        d as i32,
+                        s as *mut c_void,
+                    ),
+                    "sink_proj",
+                )?;
+            }
+
+            let (k_dyn_ptr, v_dyn_ptr) = if !is_swa {
+                unsafe {
+                    check_tki(
+                        (eng.tki.tki_bf16_matmul)(
+                            eng.sc.in1.as_ptr() as *const f32,
+                            layer.k_sconv_dyn.as_ref().unwrap().as_ptr() as *const u16,
+                            eng.sc.k_dyn.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            (meta.n_kv * 4) as i32,
+                            d as i32,
+                            s as *mut c_void,
+                        ),
+                        "k_sconv_dyn",
+                    )?;
+                    check_tki(
+                        (eng.tki.tki_bf16_matmul)(
+                            eng.sc.in2.as_ptr() as *const f32,
+                            layer.v_sconv_dyn.as_ref().unwrap().as_ptr() as *const u16,
+                            eng.sc.v_dyn.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            (meta.n_kv * 4) as i32,
+                            d as i32,
+                            s as *mut c_void,
+                        ),
+                        "v_sconv_dyn",
+                    )?;
+                }
+                (
+                    eng.sc.k_dyn.as_ptr() as *const f32,
+                    eng.sc.v_dyn.as_ptr() as *const f32,
+                )
+            } else {
+                (std::ptr::null(), std::ptr::null())
+            };
+
+            // ShortConv-4 on K and V
+            if let Some((pslot, _pos0)) = prefill_seq {
+                let sess = &eng.sessions[pslot];
+                unsafe {
+                    check_tki(
+                        (eng.tki.tki_sconv4_seq)(
+                            eng.sc.k_raw.as_ptr() as *const f32,
+                            layer.k_sconv.as_ptr() as *const f32,
+                            k_dyn_ptr,
+                            sess.sc_k_hist[v_idx].as_ptr() as *mut f32,
+                            eng.sc.k_conv.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            kv_dim as i32,
+                            meta.n_kv as i32,
+                            s as *mut c_void,
+                        ),
+                        "sconv4_seq k",
+                    )?;
+                    check_tki(
+                        (eng.tki.tki_sconv4_seq)(
+                            eng.sc.v_raw.as_ptr() as *const f32,
+                            layer.v_sconv.as_ptr() as *const f32,
+                            v_dyn_ptr,
+                            sess.sc_v_hist[v_idx].as_ptr() as *mut f32,
+                            eng.sc.v_conv.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            kv_dim as i32,
+                            meta.n_kv as i32,
+                            s as *mut c_void,
+                        ),
+                        "sconv4_seq v",
+                    )?;
+                }
+            } else {
+                unsafe {
+                    let k_ptrs =
+                        (eng.sc.sc_k_ptrs_all.as_ptr() as *const *mut f32).add(v_idx * n_tok);
+                    let v_ptrs =
+                        (eng.sc.sc_v_ptrs_all.as_ptr() as *const *mut f32).add(v_idx * n_tok);
+                    check_tki(
+                        (eng.tki.tki_sconv4_step_slots)(
+                            eng.sc.k_raw.as_ptr() as *const f32,
+                            layer.k_sconv.as_ptr() as *const f32,
+                            k_dyn_ptr,
+                            k_ptrs,
+                            eng.sc.k_conv.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            kv_dim as i32,
+                            meta.n_kv as i32,
+                            s as *mut c_void,
+                        ),
+                        "sconv4_step k",
+                    )?;
+                    check_tki(
+                        (eng.tki.tki_sconv4_step_slots)(
+                            eng.sc.v_raw.as_ptr() as *const f32,
+                            layer.v_sconv.as_ptr() as *const f32,
+                            v_dyn_ptr,
+                            v_ptrs,
+                            eng.sc.v_conv.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            kv_dim as i32,
+                            meta.n_kv as i32,
+                            s as *mut c_void,
+                        ),
+                        "sconv4_step v",
+                    )?;
+                }
+            }
+
+            // QK/Rel L2 clip + V weightless RMSNorm + global tau
+            unsafe {
+                check_tki(
+                    (eng.tki.tki_qkvr_prep)(
+                        eng.sc.q.as_mut_ptr() as *mut f32,
+                        eng.sc.r_raw.as_mut_ptr() as *mut f32,
+                        eng.sc.k_conv.as_mut_ptr() as *mut f32,
+                        eng.sc.v_conv.as_mut_ptr() as *mut f32,
+                        layer.q_clip_scale.as_ptr() as *const f32,
+                        i32::from(layer.q_clip_per_head),
+                        layer.r_clip_scale.as_ptr() as *const f32,
+                        i32::from(layer.r_clip_per_head),
+                        eng.sc.pos_dev.as_ptr() as *const i32,
+                        i32::from(!is_swa),
+                        n_tok as i32,
+                        meta.n_head as i32,
+                        meta.n_kv as i32,
+                        meta.head_dim as i32,
+                        meta.d_rel as i32,
+                        meta.qk_l2_clip,
+                        meta.rel_l2_clip,
+                        meta.rms_eps,
+                        meta.log_scale_floor,
+                        meta.log_scale_alpha,
+                        s as *mut c_void,
+                    ),
+                    "qkvr_prep",
+                )?;
+            }
+
+            // KV store + RelPos Sink GQA Attention + sigmoid(gate_a)
+            let kv_fmt = eng.opts.kv_format;
+            if let Some((pslot, pos0)) = prefill_seq {
+                let sess = &eng.sessions[pslot];
+                let (k_buf, v_buf, k_sc, v_sc, kv_cap) = if is_swa {
+                    (
+                        sess.k_swa[kv_slot].as_ptr() as *mut c_void,
+                        sess.v_swa[kv_slot].as_ptr() as *mut c_void,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        sess.swa_ring as i32,
+                    )
+                } else {
+                    (
+                        sess.k_glob[kv_slot].as_ptr() as *mut c_void,
+                        sess.v_glob[kv_slot].as_ptr() as *mut c_void,
+                        if kv_fmt == TKI_KV_INT8 {
+                            sess.ks_glob[kv_slot].as_ptr() as *mut c_void
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        if kv_fmt == TKI_KV_INT8 {
+                            sess.vs_glob[kv_slot].as_ptr() as *mut c_void
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        sess.global_cap as i32,
+                    )
+                };
+                unsafe {
+                    check_tki(
+                        (eng.tki.tki_kv_store_seq)(
+                            eng.sc.k_conv.as_ptr() as *const f32,
+                            eng.sc.v_conv.as_ptr() as *const f32,
+                            k_buf,
+                            v_buf,
+                            k_sc,
+                            v_sc,
+                            std::ptr::null(),
+                            pos0 as i32,
+                            n_tok as i32,
+                            meta.n_kv as i32,
+                            meta.head_dim as i32,
+                            kv_cap,
+                            i32::from(is_swa),
+                            kv_fmt,
+                            0,
+                            s as *mut c_void,
+                        ),
+                        "kv_store_seq",
+                    )?;
+                    check_tki(
+                        (eng.tki.tki_attn_prefill_seq)(
+                            eng.sc.q.as_ptr() as *const f32,
+                            eng.sc.r_raw.as_ptr() as *const f32,
+                            eng.sc.sinks.as_ptr() as *const f32,
+                            eng.sc.gate_a.as_ptr() as *const f32,
+                            layer.rel_proj_t.as_ptr() as *const f32,
+                            k_buf,
+                            v_buf,
+                            k_sc,
+                            v_sc,
+                            std::ptr::null(),
+                            eng.sc.attn_out.as_mut_ptr() as *mut f32,
+                            pos0 as i32,
+                            n_tok as i32,
+                            meta.n_head as i32,
+                            meta.n_kv as i32,
+                            meta.head_dim as i32,
+                            meta.d_rel as i32,
+                            meta.rel_extent as i32,
+                            meta.swa_win as i32,
+                            kv_cap,
+                            i32::from(is_swa),
+                            kv_fmt,
+                            0,
+                            s as *mut c_void,
+                        ),
+                        "attn_prefill_seq",
+                    )?;
+                }
+            } else {
+                unsafe {
+                    let descs_ptr = if is_swa {
+                        (eng.sc.swa_descs_all.as_ptr() as *const TkiAttnSlotDesc)
+                            .add(kv_slot * n_tok)
+                    } else {
+                        (eng.sc.glob_descs_all.as_ptr() as *const TkiAttnSlotDesc)
+                            .add(kv_slot * n_tok)
+                    };
+                    check_tki(
+                        (eng.tki.tki_kv_store_slots)(
+                            eng.sc.k_conv.as_ptr() as *const f32,
+                            eng.sc.v_conv.as_ptr() as *const f32,
+                            descs_ptr,
+                            n_tok as i32,
+                            meta.n_kv as i32,
+                            meta.head_dim as i32,
+                            i32::from(is_swa),
+                            kv_fmt,
+                            0,
+                            s as *mut c_void,
+                        ),
+                        "kv_store_slots",
+                    )?;
+                    check_tki(
+                        (eng.tki.tki_attn_decode_slots)(
+                            eng.sc.q.as_ptr() as *const f32,
+                            eng.sc.r_raw.as_ptr() as *const f32,
+                            eng.sc.sinks.as_ptr() as *const f32,
+                            eng.sc.gate_a.as_ptr() as *const f32,
+                            layer.rel_proj_t.as_ptr() as *const f32,
+                            descs_ptr,
+                            eng.sc.attn_out.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            meta.n_head as i32,
+                            meta.n_kv as i32,
+                            meta.head_dim as i32,
+                            meta.d_rel as i32,
+                            meta.rel_extent as i32,
+                            meta.swa_win as i32,
+                            i32::from(is_swa),
+                            kv_fmt,
+                            0,
+                            s as *mut c_void,
+                        ),
+                        "attn_decode_slots",
+                    )?;
+                }
+            }
+
+            // O-proj + post-attention ShortConv
+            eng.project_q(
+                &layer.wo,
+                eng.sc.attn_out.as_ptr() as *const f32,
+                eng.sc.o_proj.as_mut_ptr() as *mut f32,
+                n_tok,
+            )?;
+            if let Some((pslot, _)) = prefill_seq {
+                unsafe {
+                    check_tki(
+                        (eng.tki.tki_sconv4_seq)(
+                            eng.sc.o_proj.as_ptr() as *const f32,
+                            layer.attn_sconv.as_ptr() as *const f32,
+                            std::ptr::null(),
+                            eng.sessions[pslot].sc_attn_hist[v_idx].as_ptr() as *mut f32,
+                            eng.sc.sconv_out.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            d as i32,
+                            0,
+                            s as *mut c_void,
+                        ),
+                        "sconv4_seq attn",
+                    )?;
+                }
+            } else {
+                unsafe {
+                    let a_ptrs =
+                        (eng.sc.sc_a_ptrs_all.as_ptr() as *const *mut f32).add(v_idx * n_tok);
+                    check_tki(
+                        (eng.tki.tki_sconv4_step_slots)(
+                            eng.sc.o_proj.as_ptr() as *const f32,
+                            layer.attn_sconv.as_ptr() as *const f32,
+                            std::ptr::null(),
+                            a_ptrs,
+                            eng.sc.sconv_out.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            d as i32,
+                            0,
+                            s as *mut c_void,
+                        ),
+                        "sconv4_step attn",
+                    )?;
+                }
+            }
+
+            // Attention-Residual block boundary rule
+            if ip % meta.block_size == 0 {
+                let blk_slot = active_blocks.len();
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            eng.sc.blocks[blk_slot].as_mut_ptr(),
+                            eng.sc.residual.as_ptr(),
+                            bytes_td,
+                            hipMemcpyDeviceToDevice,
+                            s,
+                        ),
+                        "push block",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            eng.sc.cur.as_mut_ptr(),
+                            eng.sc.sconv_out.as_ptr(),
+                            bytes_td,
+                            hipMemcpyDeviceToDevice,
+                            s,
+                        ),
+                        "reset cur at block boundary",
+                    )?;
+                }
+                active_blocks.push(blk_slot);
+            } else {
+                unsafe {
+                    check_tki(
+                        (eng.tki.tki_add)(
+                            eng.sc.residual.as_ptr() as *const f32,
+                            eng.sc.sconv_out.as_ptr() as *const f32,
+                            eng.sc.cur.as_mut_ptr() as *mut f32,
+                            (n_tok * d) as i32,
+                            s as *mut c_void,
+                        ),
+                        "cur = residual + a_sconv",
+                    )?;
+                }
+            }
+
+            // MoE sublayer: residual = cur -> AttnRes mix -> optional FFN loop controller -> ffn_norm
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(
+                        eng.sc.residual.as_mut_ptr(),
+                        eng.sc.cur.as_ptr(),
+                        bytes_td,
+                        hipMemcpyDeviceToDevice,
+                        s,
+                    ),
+                    "save mlp residual",
+                )?;
+                let bp = make_bp(active_blocks, &eng.sc);
+                if !has_msgs {
+                    check_tki(
+                        (eng.tki.tki_attn_res_mix_norm)(
+                            bp,
+                            active_blocks.len() as i32,
+                            eng.sc.cur.as_ptr() as *const f32,
+                            layer.ffn_res_query.as_ptr() as *const f32,
+                            layer.ffn_norm.as_ptr() as *const f32,
+                            eng.sc.mlp_in.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            d as i32,
+                            meta.rms_eps,
+                            s as *mut c_void,
+                        ),
+                        "attn_res_mix_norm mlp",
+                    )?;
+                } else {
+                    check_tki(
+                        (eng.tki.tki_attn_res_mix)(
+                            bp,
+                            active_blocks.len() as i32,
+                            eng.sc.cur.as_ptr() as *const f32,
+                            layer.ffn_res_query.as_ptr() as *const f32,
+                            eng.sc.mlp_in.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            1,
+                            d as i32,
+                            meta.rms_eps,
+                            s as *mut c_void,
+                        ),
+                        "attn_res_mix mlp",
+                    )?;
+                    let c_mlp = &layer.controllers.as_ref().unwrap()[3];
+                    check_tki(
+                        (eng.tki.tki_loop_ctrl_step)(
+                            eng.sc.mlp_in.as_ptr() as *const f32,
+                            eng.sc.msgs.as_ptr() as *const f32,
+                            4,
+                            3,
+                            c_mlp.down.as_ptr(),
+                            c_mlp.gain.as_ptr(),
+                            c_mlp.forget.as_ptr(),
+                            i32::from(c_mlp.bf16),
+                            eng.sc.lc_inv.as_mut_ptr() as *mut f32,
+                            eng.sc.lc_gate.as_mut_ptr() as *mut f32,
+                            eng.sc.mlp_in.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            d as i32,
+                            meta.gate_rank as i32,
+                            meta.rms_eps,
+                            s as *mut c_void,
+                        ),
+                        "loop_ctrl_step mlp",
+                    )?;
+                    let rc = (tk.tk_rms_norm)(
+                        ctx,
+                        eng.sc.mlp_in.as_mut_ptr() as *mut f32,
+                        layer.ffn_norm.as_ptr() as *const f32,
+                        n_tok as i64,
+                        d as i64,
+                        meta.rms_eps,
+                        s as tk_stream,
+                    );
+                    if rc != TK_OK {
+                        return Err(invalid(format!("tk_rms_norm mlp failed: {rc}")));
+                    }
+                }
+            }
+
+            // Router logits [n_tok, n_experts] (F32) + Sigmoid+Bias Top-8 Routing
+            unsafe {
+                let rc = if n_tok <= 8 {
+                    (tk.tk_f32_matvec_rows_n)(
+                        ctx,
+                        layer.router_w.as_ptr() as *const f32,
+                        eng.sc.mlp_in.as_ptr() as *const f32,
+                        eng.sc.router_logits.as_mut_ptr() as *mut f32,
+                        d as i32,
+                        meta.n_experts as i32,
+                        n_tok as i32,
+                        s as tk_stream,
+                    )
+                } else {
+                    (tk.tk_f32_matmul)(
+                        ctx,
+                        layer.router_w.as_ptr() as *const f32,
+                        eng.sc.mlp_in.as_ptr() as *const f32,
+                        eng.sc.router_logits.as_mut_ptr() as *mut f32,
+                        d as i32,
+                        meta.n_experts as i32,
+                        n_tok as i32,
+                        s as tk_stream,
+                    )
+                };
+                if rc != TK_OK {
+                    return Err(invalid(format!("router matmul failed: {rc}")));
+                }
+                check_tki(
+                    (eng.tki.tki_route_sigmoid_bias_topk)(
+                        eng.sc.router_logits.as_ptr() as *const f32,
+                        layer.router_b.as_ptr() as *const f32,
+                        eng.sc.route_ids.as_mut_ptr() as *mut i32,
+                        eng.sc.route_w.as_mut_ptr() as *mut f32,
+                        n_tok as i32,
+                        meta.n_experts as i32,
+                        meta.top_k as i32,
+                        meta.route_scale,
+                        s as *mut c_void,
+                    ),
+                    "route_sigmoid_bias_topk",
+                )?;
+            }
+
+            // MoE Experts: grouped FP16 WMMA for prefill (n_tok >= 16, NVFP4) or indirect MMVQ for decode/verify
+            let n_ids = n_tok * meta.top_k;
+            let use_grouped_pf =
+                prefill_seq.is_some() && n_tok >= 16 && layer.exp_gu.qtype == QuantType::NVFP4;
+
+            if use_grouped_pf {
+                // D2H routing table (tiny: n_tok * 8 * 4 bytes = 16 KB at T=512), group by expert
+                let mut h_ids = vec![0i32; n_ids];
+                let mut h_w = vec![0.0f32; n_ids];
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            h_ids.as_mut_ptr() as *mut c_void,
+                            eng.sc.route_ids.as_ptr(),
+                            n_ids * 4,
+                            hipMemcpyDeviceToHost,
+                            s,
+                        ),
+                        "d2h route_ids",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            h_w.as_mut_ptr() as *mut c_void,
+                            eng.sc.route_w.as_ptr(),
+                            n_ids * 4,
+                            hipMemcpyDeviceToHost,
+                            s,
+                        ),
+                        "d2h route_w",
+                    )?;
+                    hip_ok(
+                        hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
+                        "zero moe_out",
+                    )?;
+                    hip_ok(hipStreamSynchronize(s), "sync route table")?;
+                }
+                let mut groups: Vec<Vec<(i32, f32)>> = vec![Vec::new(); meta.n_experts];
+                for t in 0..n_tok {
+                    for k in 0..meta.top_k {
+                        let e = h_ids[t * meta.top_k + k] as usize;
+                        if e < meta.n_experts {
+                            groups[e].push((t as i32, h_w[t * meta.top_k + k]));
+                        }
+                    }
+                }
+                for (eid, pairs) in groups.iter().enumerate() {
+                    let m = pairs.len();
+                    if m == 0 {
+                        continue;
+                    }
+                    let idx_v: Vec<i32> = pairs.iter().map(|&(t, _)| t).collect();
+                    let w_v: Vec<f32> = pairs.iter().map(|&(_, w)| w).collect();
+                    let gu_sc = layer.exp_gu_scale_host[eid];
+                    let dn_sc = layer.exp_dn_scale_host[eid];
+                    unsafe {
+                        let w_gu_e = (layer.exp_gu.buf.as_ptr() as *const u8)
+                            .add(eid * layer.exp_gu.expert_bytes)
+                            as *const c_void;
+                        let w_dn_e = (layer.exp_dn.buf.as_ptr() as *const u8)
+                            .add(eid * layer.exp_dn.expert_bytes)
+                            as *const c_void;
+                        hip_ok(
+                            hipMemcpyAsync(
+                                eng.sc.pf_moe_idx.as_mut_ptr(),
+                                idx_v.as_ptr() as *const c_void,
+                                m * 4,
+                                hipMemcpyHostToDevice,
+                                s,
+                            ),
+                            "h2d pf_moe_idx",
+                        )?;
+                        hip_ok(
+                            hipMemcpyAsync(
+                                eng.sc.pf_moe_w.as_mut_ptr(),
+                                w_v.as_ptr() as *const c_void,
+                                m * 4,
+                                hipMemcpyHostToDevice,
+                                s,
+                            ),
+                            "h2d pf_moe_w",
+                        )?;
+                        check_tki(
+                            (eng.tki.tki_gather_f32)(
+                                eng.sc.mlp_in.as_ptr() as *const f32,
+                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                eng.sc.pf_moe_x.as_mut_ptr() as *mut f32,
+                                m as i32,
+                                d as i32,
+                                s as *mut c_void,
+                            ),
+                            "gather moe x",
+                        )?;
+                        check_tki(
+                            (eng.tki.tki_nvfp4_gemm_f16)(
+                                eng.blas_handle,
+                                w_gu_e,
+                                gu_sc,
+                                eng.sc.pf_moe_x.as_ptr() as *const f32,
+                                eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                eng.sc.pf_w_f16.as_mut_ptr(),
+                                eng.sc.pf_x_f16.as_mut_ptr(),
+                                m as i32,
+                                d as i32,
+                                (2 * meta.inter) as i32,
+                                s as *mut c_void,
+                            ),
+                            "nvfp4_gemm_f16 gu",
+                        )?;
+                        check_tki(
+                            (eng.tki.tki_situ_concat)(
+                                eng.sc.moe_gu.as_ptr() as *const f32,
+                                eng.sc.moe_act.as_mut_ptr() as *mut f32,
+                                m as i32,
+                                meta.inter as i32,
+                                meta.situ_beta,
+                                meta.situ_lb,
+                                s as *mut c_void,
+                            ),
+                            "situ_concat pf",
+                        )?;
+                        check_tki(
+                            (eng.tki.tki_nvfp4_gemm_f16)(
+                                eng.blas_handle,
+                                w_dn_e,
+                                dn_sc,
+                                eng.sc.moe_act.as_ptr() as *const f32,
+                                eng.sc.moe_dn.as_mut_ptr() as *mut f32,
+                                eng.sc.pf_w_f16.as_mut_ptr(),
+                                eng.sc.pf_x_f16.as_mut_ptr(),
+                                m as i32,
+                                meta.inter as i32,
+                                d as i32,
+                                s as *mut c_void,
+                            ),
+                            "nvfp4_gemm_f16 dn",
+                        )?;
+                        check_tki(
+                            (eng.tki.tki_scatter_add_f32)(
+                                eng.sc.moe_dn.as_ptr() as *const f32,
+                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                m as i32,
+                                d as i32,
+                                s as *mut c_void,
+                            ),
+                            "scatter_add moe",
+                        )?;
+                    }
+                }
+            } else {
+                let gu_scale_ptr = layer
+                    .exp_gu_scale
+                    .as_ref()
+                    .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
+                let dn_scale_ptr = layer
+                    .exp_dn_scale
+                    .as_ref()
+                    .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
+
+                if layer.exp_gu.qtype == QuantType::NVFP4 {
+                    unsafe {
+                        check_tki(
+                            (eng.tki.tki_nvfp4_mmvq_ids)(
+                                layer.exp_gu.buf.as_ptr(),
+                                layer.exp_gu.expert_bytes,
+                                gu_scale_ptr,
+                                eng.sc.route_ids.as_ptr() as *const i32,
+                                n_ids as i32,
+                                meta.top_k as i32,
+                                eng.sc.mlp_in.as_ptr() as *const f32,
+                                0,
+                                eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                d as i32,
+                                (2 * meta.inter) as i32,
+                                s as *mut c_void,
+                            ),
+                            "nvfp4_mmvq_ids gu",
+                        )?;
+                    }
+                } else {
+                    let qt = quant_type_to_tk(layer.exp_gu.qtype);
+                    unsafe {
+                        (tk.tk_quantize_q8_1)(
+                            ctx,
+                            eng.sc.mlp_in.as_ptr() as *const f32,
+                            eng.sc.xq.as_mut_ptr(),
+                            d as i32,
+                            n_tok as i32,
+                            s as tk_stream,
+                        );
+                        let rc = (tk.tk_mmvq_ids)(
+                            ctx,
+                            qt,
+                            layer.exp_gu.buf.as_ptr(),
+                            layer.exp_gu.expert_bytes,
+                            eng.sc.route_ids.as_ptr() as *const i32,
+                            n_ids as i32,
+                            eng.sc.xq.as_ptr(),
+                            false,
+                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                            d as i32,
+                            (2 * meta.inter) as i32,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            s as tk_stream,
+                        );
+                        if rc != TK_OK {
+                            return Err(invalid(format!("tk_mmvq_ids gu failed: {rc}")));
+                        }
+                    }
+                }
+
+                unsafe {
+                    check_tki(
+                        (eng.tki.tki_situ_concat)(
+                            eng.sc.moe_gu.as_ptr() as *const f32,
+                            eng.sc.moe_act.as_mut_ptr() as *mut f32,
+                            n_ids as i32,
+                            meta.inter as i32,
+                            meta.situ_beta,
+                            meta.situ_lb,
+                            s as *mut c_void,
+                        ),
+                        "situ_concat",
+                    )?;
+                }
+
+                if layer.exp_dn.qtype == QuantType::NVFP4 {
+                    unsafe {
+                        check_tki(
+                            (eng.tki.tki_nvfp4_mmvq_ids)(
+                                layer.exp_dn.buf.as_ptr(),
+                                layer.exp_dn.expert_bytes,
+                                dn_scale_ptr,
+                                eng.sc.route_ids.as_ptr() as *const i32,
+                                n_ids as i32,
+                                1,
+                                eng.sc.moe_act.as_ptr() as *const f32,
+                                1,
+                                eng.sc.moe_dn.as_mut_ptr() as *mut f32,
+                                meta.inter as i32,
+                                d as i32,
+                                s as *mut c_void,
+                            ),
+                            "nvfp4_mmvq_ids dn",
+                        )?;
+                    }
+                } else {
+                    let qt = quant_type_to_tk(layer.exp_dn.qtype);
+                    unsafe {
+                        (tk.tk_quantize_q8_1)(
+                            ctx,
+                            eng.sc.moe_act.as_ptr() as *const f32,
+                            eng.sc.xq.as_mut_ptr(),
+                            meta.inter as i32,
+                            n_ids as i32,
+                            s as tk_stream,
+                        );
+                        let rc = (tk.tk_mmvq_ids)(
+                            ctx,
+                            qt,
+                            layer.exp_dn.buf.as_ptr(),
+                            layer.exp_dn.expert_bytes,
+                            eng.sc.route_ids.as_ptr() as *const i32,
+                            n_ids as i32,
+                            eng.sc.xq.as_ptr(),
+                            true,
+                            eng.sc.moe_dn.as_mut_ptr() as *mut f32,
+                            meta.inter as i32,
+                            d as i32,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            s as tk_stream,
+                        );
+                        if rc != TK_OK {
+                            return Err(invalid(format!("tk_mmvq_ids dn failed: {rc}")));
+                        }
+                    }
+                }
+
+                // Weighted combine: moe_out[t] = sum_k route_w[t, k] * moe_dn[t*top_k + k]
+                unsafe {
+                    hip_ok(
+                        hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
+                        "zero moe_out",
+                    )?;
+                    let rc = (tk.tk_moe_combine_multi)(
+                        ctx,
+                        eng.sc.moe_dn.as_ptr() as *const f32,
+                        eng.sc.route_w.as_ptr() as *const f32,
+                        std::ptr::null(),
+                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                        d as i64,
+                        meta.top_k as i32,
+                        n_tok as i32,
+                        s as tk_stream,
+                    );
+                    if rc != TK_OK {
+                        return Err(invalid(format!("tk_moe_combine_multi failed: {rc}")));
+                    }
+                }
+            }
+
+            // Post-MLP ShortConv + residual add
+            if let Some((pslot, _)) = prefill_seq {
+                unsafe {
+                    check_tki(
+                        (eng.tki.tki_sconv4_seq)(
+                            eng.sc.moe_out.as_ptr() as *const f32,
+                            layer.mlp_sconv.as_ptr() as *const f32,
+                            std::ptr::null(),
+                            eng.sessions[pslot].sc_mlp_hist[v_idx].as_ptr() as *mut f32,
+                            eng.sc.sconv_out.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            d as i32,
+                            0,
+                            s as *mut c_void,
+                        ),
+                        "sconv4_seq mlp",
+                    )?;
+                }
+            } else {
+                unsafe {
+                    let m_ptrs =
+                        (eng.sc.sc_m_ptrs_all.as_ptr() as *const *mut f32).add(v_idx * n_tok);
+                    check_tki(
+                        (eng.tki.tki_sconv4_step_slots)(
+                            eng.sc.moe_out.as_ptr() as *const f32,
+                            layer.mlp_sconv.as_ptr() as *const f32,
+                            std::ptr::null(),
+                            m_ptrs,
+                            eng.sc.sconv_out.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            d as i32,
+                            0,
+                            s as *mut c_void,
+                        ),
+                        "sconv4_step mlp",
+                    )?;
+                }
+            }
+            unsafe {
+                check_tki(
+                    (eng.tki.tki_add)(
+                        eng.sc.residual.as_ptr() as *const f32,
+                        eng.sc.sconv_out.as_ptr() as *const f32,
+                        eng.sc.cur.as_mut_ptr() as *mut f32,
+                        (n_tok * d) as i32,
+                        s as *mut c_void,
+                    ),
+                    "cur = residual + m_sconv",
+                )?;
+            }
+            Ok(())
+        };
+
+        // 2a. Prelude: physical layers 0..core_start
+        for ip in 0..meta.core_start {
+            run_one_visit(self, ip, visit, false, &mut active_blocks)?;
+            if let Some(cb) = on_visit.as_deref_mut() {
+                cb(visit);
+            }
+            visit += 1;
+        }
+
+        // 2b. Looped Core: physical layers core_start..core_end x num_passes
+        let bytes_td = n_tok * d * 4;
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.prelude.as_mut_ptr(),
+                    self.sc.cur.as_ptr(),
+                    bytes_td,
+                    hipMemcpyDeviceToDevice,
+                    s,
+                ),
+                "save prelude",
+            )?;
+        }
+        prelude_blocks.clone_from(&active_blocks);
+
+        for p_idx in 0..meta.num_passes {
+            if p_idx > 0 {
+                // bank = blocks[prelude_blocks.len() + 1 ..] (1 block for core_len=12, block_size=6)
+                let bank_idx = active_blocks[prelude_blocks.len() + 1];
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            self.sc.bank_b.as_mut_ptr(),
+                            self.sc.blocks[bank_idx].as_ptr(),
+                            bytes_td,
+                            hipMemcpyDeviceToDevice,
+                            s,
+                        ),
+                        "save bank_b",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            self.sc.bank_out.as_mut_ptr(),
+                            self.sc.cur.as_ptr(),
+                            bytes_td,
+                            hipMemcpyDeviceToDevice,
+                            s,
+                        ),
+                        "save bank_out",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            self.sc.cur.as_mut_ptr(),
+                            self.sc.prelude.as_ptr(),
+                            bytes_td,
+                            hipMemcpyDeviceToDevice,
+                            s,
+                        ),
+                        "restore prelude",
+                    )?;
+                }
+                active_blocks.clone_from(&prelude_blocks);
+            }
+            for ip in meta.core_start..meta.core_end {
+                if p_idx > 0 {
+                    let mut bank_bp = TkiBlockPtrs12::default();
+                    bank_bp.p[0] = self.sc.bank_b.as_ptr() as *const f32;
+                    let mq = self.weights.layers[ip]
+                        .loop_msg_query
+                        .as_ref()
+                        .unwrap()
+                        .as_ptr() as *const f32;
+                    unsafe {
+                        check_tki(
+                            (self.tki.tki_attn_res_mix_multi)(
+                                bank_bp,
+                                1,
+                                self.sc.bank_out.as_ptr() as *const f32,
+                                mq,
+                                self.sc.msgs.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                4,
+                                d as i32,
+                                meta.rms_eps,
+                                s as *mut c_void,
+                            ),
+                            "cross-pass msgs",
+                        )?;
+                    }
+                }
+                run_one_visit(self, ip, visit, p_idx > 0, &mut active_blocks)?;
+                if let Some(cb) = on_visit.as_deref_mut() {
+                    cb(visit);
+                }
+                visit += 1;
+            }
+        }
+
+        // 2c. Coda: physical layers core_end..n_phys
+        for ip in meta.core_end..meta.n_phys {
+            run_one_visit(self, ip, visit, false, &mut active_blocks)?;
+            if let Some(cb) = on_visit.as_deref_mut() {
+                cb(visit);
+            }
+            visit += 1;
+        }
+
+        // 3. Output AttnRes + output_norm + unembed + softcap(30.0)
+        if want_logits {
+            let bp = make_bp(&active_blocks, &self.sc);
+            unsafe {
+                check_tki(
+                    (self.tki.tki_attn_res_mix_norm)(
+                        bp,
+                        active_blocks.len() as i32,
+                        self.sc.cur.as_ptr() as *const f32,
+                        self.weights.output_res_query.as_ptr() as *const f32,
+                        self.weights.output_norm.as_ptr() as *const f32,
+                        self.sc.mlp_in.as_mut_ptr() as *mut f32,
+                        n_tok as i32,
+                        d as i32,
+                        meta.rms_eps,
+                        s as *mut c_void,
+                    ),
+                    "output attn_res_mix_norm",
+                )?;
+            }
+            let (h_ptr, n_logit_rows) = if prefill_seq.is_some() && !all_logits {
+                // Only compute logits for the final token of the prefill chunk!
+                let last_ptr =
+                    unsafe { (self.sc.mlp_in.as_ptr() as *const f32).add((n_tok - 1) * d) };
+                (last_ptr, 1usize)
+            } else {
+                (self.sc.mlp_in.as_ptr() as *const f32, n_tok)
+            };
+            self.project_q(
+                &self.weights.output,
+                h_ptr,
+                self.sc.logits.as_mut_ptr() as *mut f32,
+                n_logit_rows,
+            )?;
+            if meta.logit_softcap > 0.0 {
+                unsafe {
+                    check_tki(
+                        (self.tki.tki_softcap)(
+                            self.sc.logits.as_mut_ptr() as *mut f32,
+                            (n_logit_rows * meta.vocab_padded) as i32,
+                            meta.logit_softcap,
+                            s as *mut c_void,
+                        ),
+                        "logit softcap",
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}

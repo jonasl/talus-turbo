@@ -4037,7 +4037,7 @@ where
             return 0;
         }
         if arg == "--families" {
-            println!("qwen4exp qwen35 qwen35moe laguna mimo2 glm4moe glm5-next nemochonk");
+            println!("qwen4exp qwen35 qwen35moe laguna mimo2 glm4moe glm5-next nemochonk inkling2");
             return 0;
         }
     }
@@ -4057,6 +4057,9 @@ where
         }
         if talus_model::nemochonk::is_nemochonk_gguf(mp) {
             return nemochonk_serve::run(&argv);
+        }
+        if talus_model::inkling2::is_inkling2_gguf(mp) {
+            return talus_model::inkling2::serve::run(&argv, parse_ids_arg);
         }
     }
     match parse_cli_args(argv) {
