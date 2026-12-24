@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use talus_core_api::Result;
-use talus_sched::{write_mem_line, write_pool_line, InputQueue, WaitLine};
+use talus_sched::{write_mem_line, write_pool_line, InputQueue};
 use talus_spec::adraft::DraftLen;
 use talus_spec::pause::AdaptivePausePolicy;
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
@@ -238,7 +238,7 @@ fn proc_mem_kib() -> (u64, u64, u64) {
 
 /// `MEM k=v ...` + `POOL ... mib=`: the footprint buckets the server's status
 /// endpoint prices.  Emitted at boot and again whenever a KV pool grew.
-fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut impl Write) {
+fn emit_mem_only(engine: &Gemma4Engine, out: &mut (impl Write + ?Sized)) -> io::Result<()> {
     let f = engine.mem_figures();
     let (anon_kib, mut file_kib, rss_kib) = proc_mem_kib();
     if engine.model.weights_are_mapped() {
@@ -246,7 +246,7 @@ fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut impl Write) {
         // reporting them as file-resident too would double-count.
         file_kib = 0;
     }
-    let _ = write_mem_line(
+    write_mem_line(
         out,
         &[
             ("weights", f.weights as u64),
@@ -258,14 +258,11 @@ fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut impl Write) {
             ("anon_mib", anon_kib / 1024),
             ("file_bytes", file_kib * 1024),
         ],
-    );
-    // The gauge ledger (qwen4's cells/free/main/slots shape) comes from
-    // `kv_pool_figures`: per-allocated-session global-layer row capacity, lazy
-    // stubs contributing nothing.  Note unit split: `cells`/`free`/`main`/`slots`
-    // count global-layer token rows, while `mib=` prices live slot-0 KV bytes
-    // across all layers (fixed SWA rings + f16 mirrors + global pools); the
-    // lazy/evictable sessions ride the MEM line's `slots=` figure, so the two
-    // footprint buckets partition KV without double-counting.
+    )
+}
+
+fn emit_mem_report(engine: &mut Gemma4Engine, out: &mut (impl Write + ?Sized)) {
+    let _ = emit_mem_only(engine, out);
     let kv_mib = engine.kv_primary_bytes() as u64 / 1048576;
     if std::env::var_os("TALUS_GEMMA4_MEMDEBUG").is_some() {
         eprintln!(
@@ -570,7 +567,7 @@ fn admit_vision(
 #[allow(clippy::too_many_arguments)]
 fn run_gen_leg(
     engine: &mut Gemma4Engine,
-    out: &mut impl Write,
+    out: &mut (impl Write + ?Sized),
     stop: &AtomicBool,
     eos_ids: &[i32],
     cap: f32,
@@ -1098,7 +1095,7 @@ fn slot_geometry(max_ctx: usize) -> (usize, usize) {
 #[allow(clippy::too_many_arguments)]
 fn admit_batch_slot(
     engine: &mut Gemma4Engine,
-    out: &mut impl Write,
+    out: &mut (impl Write + ?Sized),
     slot: usize,
     rt: &mut BatchSlot,
     prompt: &[i32],
@@ -1228,7 +1225,7 @@ fn admit_batch_slot(
 #[allow(clippy::too_many_arguments)]
 fn step_batch_slot(
     engine: &mut Gemma4Engine,
-    out: &mut impl Write,
+    out: &mut (impl Write + ?Sized),
     slot: usize,
     rt: &mut BatchSlot,
     eos_ids: &[i32],
@@ -1267,7 +1264,7 @@ fn step_batch_slot(
 #[allow(clippy::too_many_arguments)]
 fn step_inner(
     engine: &mut Gemma4Engine,
-    out: &mut impl Write,
+    out: &mut (impl Write + ?Sized),
     slot: usize,
     rt: &mut BatchSlot,
     eos_ids: &[i32],
@@ -1338,7 +1335,7 @@ fn retire(slots: &mut [Option<BatchSlot>], stashed: &mut [Option<Vec<i32>>], s: 
 #[allow(clippy::too_many_arguments)]
 fn window_pass(
     engine: &mut Gemma4Engine,
-    out: &mut impl Write,
+    out: &mut (impl Write + ?Sized),
     slots: &mut [Option<BatchSlot>],
     stashed: &mut [Option<Vec<i32>>],
     actives: &[usize],
@@ -1477,7 +1474,7 @@ fn window_pass(
 /// (exact argmax judging) and primed (`pending` set by the plain window).
 fn window_pass_mtp(
     engine: &mut Gemma4Engine,
-    out: &mut impl Write,
+    out: &mut (impl Write + ?Sized),
     slots: &mut [Option<BatchSlot>],
     stashed: &mut [Option<Vec<i32>>],
     actives: &[usize],
@@ -1736,289 +1733,368 @@ fn window_pass_mtp(
 /// requests are not slot-eligible) run inline on a dedicated full-geometry
 /// session through [`run_gen_leg`], pausing the slot decoders for their
 /// duration.
-pub fn serve_batched(
-    engine: &mut Gemma4Engine,
-    eos_ids: &[i32],
-    n_slots: usize,
-    mtp: bool,
-) -> Result<()> {
-    let v_len = engine.meta().n_vocab;
-    let cap = engine.meta().logit_softcap;
-    let ctx = engine.opts().max_ctx;
-    let chunk = engine.opts().chunk;
-    let (mut slot_ctx, slot_ring) = slot_geometry(ctx);
-    let growth_cap = engine.opts().kv_growth_cap;
-    if growth_cap >= 1024 && slot_ctx > growth_cap {
-        eprintln!(
-            "gemma4: clamping slot_ctx {slot_ctx} -> {growth_cap} to match per-session --kv-pool-tokens cap"
-        );
-        slot_ctx = growth_cap;
-    }
-    // Sessions 1..n_slots back the server's slot ids; the last one is the
-    // dedicated solo session (full geometry — logprob legs keep solo ctx).
-    for _ in 1..n_slots {
-        engine.add_session(slot_ctx, slot_ring)?;
-    }
-    let solo_session = engine.add_session(0, 0)?;
-    // P38 (--kv-grow): idle conversations hold no KV bytes — slots allocate on
-    // first admission and --kv-idle-evict hands them back.  "Idle" for a slot
-    // means no re-admission since `last_active` (per-step updates keep it live
-    // while legs run).
-    let evict_s = engine.opts().kv_idle_evict_s;
-    if engine.opts().kv_grow {
-        engine.make_sessions_lazy(slot_ctx, slot_ring, solo_session)?;
-        eprintln!(
-            "gemma4: --kv-grow session KV lazy (slot 0 eager {slot_ctx}/{slot_ring}, rest stubs; solo full geometry); idle eviction {evict_s}s"
-        );
-    }
-    let mut pool_ctl = talus_mem::kv_pool::SessionPoolController::new(
-        engine.opts().kv_growth_cap * engine.session_count(),
-        evict_s,
-        &vec![slot_ctx; engine.session_count()],
-    );
-    let mut slots: Vec<Option<BatchSlot>> = (0..n_slots).map(|_| None).collect();
-    // P28: finished slots' committed token logs (see `retire`) — the session KV
-    // stays resident, so a re-admission rolls back to the common prefix instead
-    // of re-prefilling.  Cleared by CLEAR/RESET like everything else.
-    let mut stashed: Vec<Option<Vec<i32>>> = (0..n_slots).map(|_| None).collect();
-    let mut solo_cached: Vec<i32> = Vec::new();
-    // P25b: packed-window row cap and the per-row softcap scratch.
-    const WIN_MAX: usize = crate::gemma4::engine::WINDOW_MAX_ROWS;
-    let mut win_scratch = vec![0f32; v_len];
-    let mut rng = Mt19937_64::new(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(42, |d| d.as_nanos() as u64),
-    );
+struct Gemma4PendingPrefill {
+    prompt: Vec<i32>,
+    /// Committed prefix already resident in the session KV (tokens `0..start`).
+    start: usize,
+    /// Prefix reuse count reported in `BPRESUME` / `BPDONE`.
+    reuse: usize,
+    /// Full-skip flag when `reuse == prompt.len() && ids.len() == prompt.len()`.
+    full_skip: bool,
+    /// Offset within `prompt[start..]` already prefilled.
+    tail_off: usize,
+    samp: SampCfg,
+    think: ThinkTracker,
+    max_new: i64,
+    t_pp: std::time::Instant,
+    pf_ms: f64,
+    cancelled: bool,
+}
 
-    if std::env::var_os("TALUS_GEMMA4_MEMDEBUG").is_some() {
-        for (i, (sr, fr, b)) in engine.kv_debug().iter().enumerate() {
-            eprintln!("gemma4-memdebug session {i}: swa_rows {sr} full_rows {fr} bytes {b}");
+#[allow(clippy::too_many_arguments)]
+fn run_gemma4_decode_round(
+    engine: &mut Gemma4Engine,
+    slots: &mut [Option<BatchSlot>],
+    stashed: &mut [Option<Vec<i32>>],
+    pool_ctl: &mut talus_mem::kv_pool::SessionPoolController,
+    out: &mut dyn Write,
+    eos_ids: &[i32],
+    cap: f32,
+    v_len: usize,
+    mtp: bool,
+    rng: &mut Mt19937_64,
+    win_scratch: &mut Vec<f32>,
+) -> bool {
+    const WIN_MAX: usize = crate::gemma4::engine::WINDOW_MAX_ROWS;
+    let actives: Vec<usize> = (0..slots.len()).filter(|&s| slots[s].is_some()).collect();
+    if actives.is_empty() {
+        return false;
+    }
+    let mtp_go = mtp
+        && engine.mtp_ready()
+        && actives.len() <= WIN_MAX
+        && actives.iter().all(|&s| {
+            let rt = slots[s].as_ref().unwrap();
+            spec_sampler_ok(&rt.samp) && (rt.pending.is_some() || rt.in_mtp)
+        });
+    if mtp_go {
+        window_pass_mtp(engine, &mut *out, slots, stashed, &actives, eos_ids);
+    } else if actives.len() >= 2
+        && actives.len() <= WIN_MAX
+        && !std::env::var_os("TALUS_GEMMA4_NO_WINDOW").is_some_and(|v| v == "1")
+    {
+        window_pass(
+            engine,
+            &mut *out,
+            slots,
+            stashed,
+            &actives,
+            eos_ids,
+            cap,
+            rng,
+            v_len,
+            win_scratch,
+        );
+    } else {
+        for &s in &actives {
+            let mut rt = slots[s].take().expect("active");
+            if step_batch_slot(engine, &mut *out, s, &mut rt, eos_ids, cap, rng) {
+                slots[s] = Some(rt);
+            } else {
+                stashed[s] = (rt.finish == "eos" || rt.finish == "length")
+                    .then(|| std::mem::take(&mut rt.ids));
+            }
         }
     }
-
-    let out = io::stdout();
-    let mut out = out.lock();
-    emit!(
-        out,
-        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_pool_mib={} \
-         batch_slots={n_slots} slot_ctx={slot_ctx} slot_ring={slot_ring} load_s=0.0",
-        engine.kv_bytes(),
-        engine.kv_bytes() as u64 / 1048576
-    );
-    emit!(out, "READY {ctx} stop");
-    // The tower's footprint belongs on the wire from boot, before any picture.
-    if let Some(v) = engine.vision() {
-        emit!(out, "{}", v.vrow_line());
+    for &s in &actives {
+        pool_ctl.touch(s);
     }
-    emit_mem_report(engine, &mut out);
+    true
+}
 
-    let input = Arc::new(InputQueue::new());
-    input.attach_stdin();
+struct Gemma4ServeBackend<'a> {
+    engine: &'a mut Gemma4Engine,
+    eos_ids: &'a [i32],
+    input: Arc<InputQueue>,
+    n_slots: usize,
+    solo_session: usize,
+    ctx: usize,
+    v_len: usize,
+    cap: f32,
+    chunk: usize,
+    mtp: bool,
+    evict_s: u64,
+    pool_ctl: talus_mem::kv_pool::SessionPoolController,
+    slots: Vec<Option<BatchSlot>>,
+    prefills: Vec<Option<Gemma4PendingPrefill>>,
+    stashed: Vec<Option<Vec<i32>>>,
+    solo_cached: Vec<i32>,
+    win_scratch: Vec<f32>,
+    rng: Mt19937_64,
+    interleaver: talus_sched::DecodeInterleaver,
+    pf_sched: talus_sched::PrefillScheduler,
+    yield_planner: talus_sched::LayerYieldPlanner,
+}
 
-    let mut pool_timer = talus_sched::PoolReportTimer::default_200ms();
-    let mut evict_timer = talus_sched::IdleEvictTimer::default_1s();
-    let evict_idle = |engine: &mut Gemma4Engine,
-                      out: &mut io::StdoutLock<'_>,
-                      pool_ctl: &mut talus_mem::kv_pool::SessionPoolController,
-                      slots: &[Option<BatchSlot>],
-                      stashed: &mut [Option<Vec<i32>>],
-                      solo_cached: &mut Vec<i32>,
-                      now: std::time::Instant| {
-        for s in 0..n_slots {
-            if slots[s].is_none() && pool_ctl.is_due_for_evict(s, now) {
-                if let Some(ref toks) = stashed[s] {
-                    let _ = engine.park_session_if_worthwhile(s, toks);
+impl Gemma4ServeBackend<'_> {
+    fn parse_request_kv(
+        rest: &str,
+        with_slot: bool,
+    ) -> std::result::Result<
+        (
+            usize,
+            i64,
+            SampCfg,
+            i64,
+            Option<f64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Vec<i32>,
+        ),
+        &'static str,
+    > {
+        let mut it = rest.split_whitespace();
+        let slot = if with_slot {
+            it.next()
+                .and_then(|v| v.parse::<usize>().ok())
+                .ok_or("bad slot")?
+        } else {
+            usize::MAX
+        };
+        let max_new = it
+            .next()
+            .and_then(|v| v.parse::<i64>().ok())
+            .ok_or("bad max_new")?;
+        let mut samp = default_samp();
+        let mut think_budget = -1i64;
+        let mut decode_share = None;
+        let mut img_keys: Option<String> = None;
+        let mut img_bytes: Option<String> = None;
+        let mut img_px: Option<String> = None;
+        let mut prompt: Vec<i32> = Vec::new();
+        for tok in it.by_ref() {
+            if tok == "@raw" {
+                continue;
+            }
+            if let Some((k, v)) = tok.split_once('=') {
+                match k {
+                    "temperature" => samp.temp = v.parse().unwrap_or(samp.temp),
+                    "top_p" => samp.top_p = v.parse().unwrap_or(samp.top_p),
+                    "top_k" => samp.top_k = v.parse().unwrap_or(samp.top_k),
+                    "max_thinking_tokens" => think_budget = v.parse().unwrap_or(-1),
+                    "decode_share" => {
+                        if let Ok(fv) = v.parse::<f64>() {
+                            if fv.is_finite() {
+                                decode_share = Some(fv.clamp(0.0, 1.0));
+                            }
+                        }
+                    }
+                    "img_keys" => img_keys = Some(v.to_owned()),
+                    "img_bytes" => img_bytes = Some(v.to_owned()),
+                    "img_px" => img_px = Some(v.to_owned()),
+                    _ => {}
                 }
-                if engine.free_session(s) {
-                    pool_ctl.mark_freed(s);
-                    stashed[s] = None;
-                    // The server's prefix mirror for this slot is stale
-                    // with the rows (same contract qwen4's evict honours).
+                continue;
+            }
+            prompt = tok
+                .split(',')
+                .filter_map(|s| s.parse::<i32>().ok())
+                .collect();
+            break;
+        }
+        if prompt.is_empty() {
+            return Err("bad prompt");
+        }
+        Ok((
+            slot,
+            max_new,
+            samp,
+            think_budget,
+            decode_share,
+            img_keys,
+            img_bytes,
+            img_px,
+            prompt,
+        ))
+    }
+
+    fn drain_cancels(&mut self, out: &mut dyn Write) {
+        for s in 0..self.n_slots {
+            if self.slots[s].as_ref().is_some_and(|rt| rt.cancelled) {
+                let mut rt = self.slots[s].take().expect("checked above");
+                step_batch_slot(
+                    self.engine,
+                    &mut *out,
+                    s,
+                    &mut rt,
+                    self.eos_ids,
+                    self.cap,
+                    &mut self.rng,
+                );
+            }
+            if self.prefills[s].as_ref().is_some_and(|pf| pf.cancelled) {
+                let pf = self.prefills[s].take().expect("checked above");
+                let ms = pf.t_pp.elapsed().as_secs_f64() * 1e3;
+                emit!(
+                    out,
+                    "BPDONE {s} {} {ms:.1} 0.0 cancel {}",
+                    pf.prompt.len(),
+                    pf.reuse
+                );
+                emit!(out, "BPADMIT {s} 0");
+            }
+        }
+    }
+}
+
+impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
+    fn max_context(&self) -> usize {
+        self.ctx
+    }
+
+    fn n_slots(&self) -> usize {
+        self.n_slots
+    }
+
+    fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64) {
+        let kv_mib = self.engine.kv_primary_bytes() as u64 / 1048576;
+        let (cells, free, main, slots) = self.engine.kv_pool_figures();
+        (cells, free, main, slots, kv_mib)
+    }
+
+    fn has_active_work(&self) -> bool {
+        self.slots.iter().any(|s| s.is_some()) || self.prefills.iter().any(|p| p.is_some())
+    }
+
+    fn take_mem_dirty(&mut self) -> bool {
+        self.engine.take_mem_dirty()
+    }
+
+    fn total_tokens(&self) -> usize {
+        self.engine.n_seen_total()
+    }
+
+    fn idle_evict_enabled(&self) -> bool {
+        self.evict_s > 0
+    }
+
+    fn emit_mem(&self, out: &mut dyn Write) -> io::Result<()> {
+        emit_mem_only(self.engine, out)
+    }
+
+    fn note_cancel(&mut self, slot: usize, _out: &mut dyn Write) -> io::Result<()> {
+        if let Some(rt) = self.slots.get_mut(slot).and_then(|o| o.as_mut()) {
+            rt.cancelled = true;
+        }
+        if let Some(pf) = self.prefills.get_mut(slot).and_then(|o| o.as_mut()) {
+            pf.cancelled = true;
+        }
+        Ok(())
+    }
+
+    fn evict_idle(&mut self, now: std::time::Instant, out: &mut dyn Write) -> io::Result<()> {
+        for s in 0..self.n_slots {
+            if self.slots[s].is_none()
+                && self.prefills[s].is_none()
+                && self.pool_ctl.is_due_for_evict(s, now)
+            {
+                if let Some(ref toks) = self.stashed[s] {
+                    let _ = self.engine.park_session_if_worthwhile(s, toks);
+                }
+                if self.engine.free_session(s) {
+                    self.pool_ctl.mark_freed(s);
+                    self.stashed[s] = None;
                     emit!(out, "BEVICT {s}");
                     eprintln!("gemma4: idle eviction session {s}");
                 }
             }
         }
-        if pool_ctl.is_due_for_evict(solo_session, now) {
-            if !solo_cached.is_empty() {
-                let _ = engine.park_session_if_worthwhile(solo_session, solo_cached);
+        if self.pool_ctl.is_due_for_evict(self.solo_session, now) {
+            if !self.solo_cached.is_empty() {
+                let _ = self
+                    .engine
+                    .park_session_if_worthwhile(self.solo_session, &self.solo_cached);
             }
-            if engine.free_session(solo_session) {
-                pool_ctl.mark_freed(solo_session);
-                solo_cached.clear();
+            if self.engine.free_session(self.solo_session) {
+                self.pool_ctl.mark_freed(self.solo_session);
+                self.solo_cached.clear();
                 eprintln!("gemma4: idle eviction solo session");
             }
         }
-    };
-    loop {
-        // A KV pool that grew during the previous request re-prices the
-        // footprint's KV bucket (the boot INFO snapshot is stale by then); a
-        // moved committed-token count refreshes the TUI's gauge ledger too —
-        // throttled to 200 ms so decode doesn't load the wire per token.
-        let n_now = engine.n_seen_total();
-        if pool_timer.should_emit(engine.take_mem_dirty(), n_now) {
-            emit_mem_report(engine, &mut out);
-            pool_timer.mark_emitted(n_now);
-        }
-        // One command per iteration when slots are decoding (fairness: every
-        // active slot advances one step between commands); block only when
-        // idle.
-        let line = if slots.iter().any(|s| s.is_some()) {
-            match input.try_next_line() {
-                Some(l) => Some(l),
-                None => {
-                    // Cancelled legs first: BSTOP has no ack, the slot frees
-                    // at its BDONE.
-                    for s in 0..n_slots {
-                        if input.take_slot_cancel(s) {
-                            if let Some(rt) = slots[s].as_mut() {
-                                rt.cancelled = true;
-                            }
-                        }
-                        if slots[s].as_ref().is_some_and(|rt| rt.cancelled) {
-                            let mut rt = slots[s].take().expect("checked above");
-                            step_batch_slot(engine, &mut out, s, &mut rt, eos_ids, cap, &mut rng);
-                        }
-                    }
-                    let actives: Vec<usize> =
-                        (0..n_slots).filter(|&s| slots[s].is_some()).collect();
-                    // P25b: packed MTP rounds when the drafter is ready, every
-                    // active slot is greedy-eligible, and all are primed.
-                    let mtp_go = mtp
-                        && engine.mtp_ready()
-                        && !actives.is_empty()
-                        && actives.len() <= WIN_MAX
-                        && actives.iter().all(|&s| {
-                            let rt = slots[s].as_ref().unwrap();
-                            spec_sampler_ok(&rt.samp) && (rt.pending.is_some() || rt.in_mtp)
-                        });
-                    if mtp_go {
-                        window_pass_mtp(
-                            engine,
-                            &mut out,
-                            &mut slots,
-                            &mut stashed,
-                            &actives,
-                            eos_ids,
-                        );
-                    } else if actives.len() >= 2
-                        && actives.len() <= WIN_MAX
-                        && !std::env::var_os("TALUS_GEMMA4_NO_WINDOW").is_some_and(|v| v == "1")
-                    {
-                        // P25b: packed window — all active slots advance one
-                        // token per pass through shared multi-row GEMMs.
-                        window_pass(
-                            engine,
-                            &mut out,
-                            &mut slots,
-                            &mut stashed,
-                            &actives,
-                            eos_ids,
-                            cap,
-                            &mut rng,
-                            v_len,
-                            &mut win_scratch,
-                        );
-                    } else {
-                        for &s in &actives {
-                            let mut rt = slots[s].take().expect("active");
-                            if step_batch_slot(engine, &mut out, s, &mut rt, eos_ids, cap, &mut rng)
-                            {
-                                slots[s] = Some(rt);
-                            }
+        Ok(())
+    }
+
+    fn handle_command(
+        &mut self,
+        cmd: talus_sched::SlotCommand<'_>,
+        frame: Option<Vec<u8>>,
+        out: &mut dyn Write,
+    ) -> io::Result<bool> {
+        use talus_sched::SlotCommand;
+        match cmd {
+            SlotCommand::Quit => Ok(false),
+            SlotCommand::Stop => Ok(true),
+            SlotCommand::BStop(s_opt) => {
+                if let Some(s) = s_opt {
+                    self.note_cancel(s, out)?;
+                }
+                Ok(true)
+            }
+            SlotCommand::BShare(v) => {
+                self.interleaver.set_decode_share(v);
+                Ok(true)
+            }
+            SlotCommand::BYield => {
+                if let Some(last) = self.pf_sched.last_rr_slot {
+                    self.pf_sched.yield_from(last);
+                }
+                Ok(true)
+            }
+            SlotCommand::Evict => {
+                for s in 0..self.n_slots {
+                    if self.slots[s].is_none() && self.prefills[s].is_none() {
+                        let had = self.stashed[s].is_some() || self.engine.session_n_seen(s) > 0;
+                        if self.engine.free_session(s) || had {
+                            self.pool_ctl.mark_freed(s);
+                            self.stashed[s] = None;
+                            emit!(out, "BEVICT {s}");
                         }
                     }
-                    for &s in &actives {
-                        pool_ctl.touch(s);
-                    }
-                    if let Some(now) = evict_timer.poll(evict_s > 0) {
-                        evict_idle(
-                            engine,
-                            &mut out,
-                            &mut pool_ctl,
-                            &slots,
-                            &mut stashed,
-                            &mut solo_cached,
-                            now,
-                        );
-                    }
-                    continue;
                 }
-            }
-        } else if evict_s > 0 {
-            // P38: idle wait with a 1 s tick; on expiry, free the sessions idle
-            // for evict_s+ (stash cleared with them — re-admission reprefills).
-            match input.next_line_timed(std::time::Duration::from_secs(1)) {
-                WaitLine::Line(l) => Some(l),
-                WaitLine::Eof => return Ok(()), // stdin closed: the server is gone
-                WaitLine::Timeout => {
-                    let now = std::time::Instant::now();
-                    evict_timer.reset(now);
-                    evict_idle(
-                        engine,
-                        &mut out,
-                        &mut pool_ctl,
-                        &slots,
-                        &mut stashed,
-                        &mut solo_cached,
-                        now,
-                    );
-                    None
+                if !self.solo_cached.is_empty() || self.engine.session_n_seen(self.solo_session) > 0
+                {
+                    let _ = self.engine.free_session(self.solo_session);
+                    self.pool_ctl.mark_freed(self.solo_session);
+                    self.solo_cached.clear();
                 }
+                self.engine.clear_conv_cache();
+                emit!(out, "EVICTED");
+                Ok(true)
             }
-        } else {
-            match input.next_line() {
-                Some(l) => Some(l),
-                None => return Ok(()), // stdin closed: the server is gone
-            }
-        };
-        let Some((line, frame)) = line else { continue };
-        let trimmed = line.trim().to_owned();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some()
-            && (trimmed.starts_with("BGEN") || trimmed.starts_with("GEN"))
-        {
-            eprintln!("gemma4 batch: raw line: {trimmed}");
-        }
-        let slot_cmd = talus_sched::parse_slot_command(&trimmed);
-        let mut it = trimmed.split_whitespace();
-        let cmd = it.next().unwrap_or("");
-        match slot_cmd {
-            talus_sched::SlotCommand::Quit => return Ok(()),
-            talus_sched::SlotCommand::BStop(s_opt) => {
-                let s = s_opt.unwrap_or(usize::MAX);
-                if let Some(rt) = slots.get_mut(s).and_then(|o| o.as_mut()) {
-                    rt.cancelled = true;
-                }
-                continue;
-            }
-            // Decode-share / give-way hints belong to the interleaved-prefill
-            // scheduler (P25b); admission is inline here, so both are moot.
-            talus_sched::SlotCommand::BShare(_) | talus_sched::SlotCommand::BYield => continue,
-            talus_sched::SlotCommand::Clear | talus_sched::SlotCommand::Reset => {
-                for s in 0..n_slots {
-                    if let Some(rt) = slots[s].as_mut() {
+            SlotCommand::Clear | SlotCommand::Reset => {
+                for s in 0..self.n_slots {
+                    if let Some(rt) = self.slots[s].as_mut() {
                         rt.cancelled = true;
                     }
+                    if let Some(pf) = self.prefills[s].as_mut() {
+                        pf.cancelled = true;
+                    }
                 }
-                for s in 0..engine.session_count() {
-                    engine.activate(s);
-                    engine.reset();
+                for s in 0..self.engine.session_count() {
+                    self.engine.activate(s);
+                    self.engine.reset();
                 }
-                engine.activate(solo_session);
-                solo_cached.clear();
-                // The KV is gone; every stashed log would lie about it.
-                for x in stashed.iter_mut() {
+                self.engine.activate(self.solo_session);
+                self.solo_cached.clear();
+                for x in self.stashed.iter_mut() {
                     *x = None;
                 }
-                engine.clear_conv_cache();
+                self.engine.clear_conv_cache();
                 emit!(out, "CLEAR");
-                continue;
+                Ok(true)
             }
-            talus_sched::SlotCommand::Save(path_s) => {
+            SlotCommand::Save(path_s) => {
                 if path_s.is_empty() {
                     emit!(
                         out,
@@ -2031,9 +2107,9 @@ pub fn serve_batched(
                     );
                 } else {
                     let t0 = std::time::Instant::now();
-                    match engine.save_session_to_file(
-                        solo_session,
-                        &solo_cached,
+                    match self.engine.save_session_to_file(
+                        self.solo_session,
+                        &self.solo_cached,
                         std::path::Path::new(path_s),
                     ) {
                         Ok((n_tok, bytes)) => {
@@ -2055,9 +2131,9 @@ pub fn serve_batched(
                         ),
                     }
                 }
-                continue;
+                Ok(true)
             }
-            talus_sched::SlotCommand::Restore(path_s) => {
+            SlotCommand::Restore(path_s) => {
                 if path_s.is_empty() {
                     emit!(
                         out,
@@ -2070,15 +2146,16 @@ pub fn serve_batched(
                     );
                 } else {
                     let t0 = std::time::Instant::now();
-                    match engine
-                        .restore_session_from_file(solo_session, std::path::Path::new(path_s))
+                    match self
+                        .engine
+                        .restore_session_from_file(self.solo_session, std::path::Path::new(path_s))
                     {
                         Ok((toks, bytes)) => {
                             let n_tok = toks.len();
-                            solo_cached = toks;
-                            pool_ctl.touch(solo_session);
+                            self.solo_cached = toks;
+                            self.pool_ctl.touch(self.solo_session);
                             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            emit_mem_report(engine, &mut out);
+                            emit_mem_report(self.engine, &mut *out);
                             emit!(
                                 out,
                                 "{}",
@@ -2096,13 +2173,10 @@ pub fn serve_batched(
                         ),
                     }
                 }
-                continue;
+                Ok(true)
             }
-            talus_sched::SlotCommand::BGen { .. } | talus_sched::SlotCommand::Gen { .. } => {}
-            // P27: geometry handshake for the server's own predictor — align
-            // and the soft-token budget (the v1 tower runs one fixed budget).
-            talus_sched::SlotCommand::VGeom => {
-                match engine.vision() {
+            SlotCommand::VGeom => {
+                match self.engine.vision() {
                     Some(v) => emit!(
                         out,
                         "VGEOM {} {} {}",
@@ -2112,194 +2186,618 @@ pub fn serve_batched(
                     ),
                     None => emit!(out, "ERR VGEOM: this engine has no native tower"),
                 }
-                continue;
+                Ok(true)
+            }
+            SlotCommand::BPrefill(rest) => {
+                let (slot, max_new, samp, think_budget, ds, _, _, _, prompt) =
+                    match Self::parse_request_kv(rest, true) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            emit!(out, "ERR BPREFILL: {msg}");
+                            return Ok(true);
+                        }
+                    };
+                if let Some(share) = ds {
+                    self.interleaver.set_decode_share(share);
+                }
+                if slot >= self.n_slots {
+                    emit!(out, "BPERR {slot} slot out of range");
+                    return Ok(true);
+                }
+                if self.slots[slot].is_some() || self.prefills[slot].is_some() {
+                    emit!(out, "BPERR {slot} slot busy");
+                    return Ok(true);
+                }
+                if let Err(e) = self.engine.ensure_session(slot) {
+                    emit!(out, "BPERR {slot} {e}");
+                    return Ok(true);
+                }
+                self.engine.activate(slot);
+                let row_cap = self.engine.session_row_cap(slot);
+                if prompt.len() > row_cap {
+                    emit!(
+                        out,
+                        "BPERR {slot} KV pool full: slot {slot} prompt ({} tokens) exceeds session cap ({row_cap}); increase --kv-pool-tokens or TALUS_GEMMA4_SLOT_CTX",
+                        prompt.len()
+                    );
+                    return Ok(true);
+                }
+                self.pool_ctl.touch(slot);
+                let seeded_ids = match self.stashed[slot].take() {
+                    Some(v) if !v.is_empty() => v,
+                    _ => self
+                        .engine
+                        .try_restore_parked_prefix(slot, &prompt)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                };
+                let reuse = prompt
+                    .iter()
+                    .zip(seeded_ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let full_skip = reuse == prompt.len() && seeded_ids.len() == prompt.len();
+                let start = if full_skip {
+                    prompt.len()
+                } else {
+                    let cont = cont_enabled();
+                    let want = if !cont {
+                        0
+                    } else if reuse >= prompt.len() {
+                        prompt.len() - 1
+                    } else {
+                        reuse
+                    };
+                    if cont && self.engine.try_truncate_to(want) {
+                        want
+                    } else {
+                        self.engine.reset();
+                        0
+                    }
+                };
+                self.input.clear_slot_cancel(slot);
+                emit!(out, "BPRESUME {slot} {start}");
+                if start > 0 {
+                    emit!(out, "BPP {slot} {start} {} 0.0 0.0", prompt.len());
+                }
+                self.prefills[slot] = Some(Gemma4PendingPrefill {
+                    prompt,
+                    start,
+                    reuse: start,
+                    full_skip,
+                    tail_off: 0,
+                    samp,
+                    think: ThinkTracker::new(think_budget),
+                    max_new,
+                    t_pp: std::time::Instant::now(),
+                    pf_ms: 0.0,
+                    cancelled: false,
+                });
+                Ok(true)
+            }
+            SlotCommand::BGen { is_img, rest } => {
+                let (slot, max_new, samp, think_budget, ds, img_keys, img_bytes, img_px, prompt) =
+                    match Self::parse_request_kv(rest, true) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            emit!(out, "SERR nogen 0 {msg}");
+                            return Ok(true);
+                        }
+                    };
+                if let Some(share) = ds {
+                    self.interleaver.set_decode_share(share);
+                }
+                if is_img {
+                    let (Some(ks), Some(bs)) = (img_keys.as_deref(), img_bytes.as_deref()) else {
+                        emit!(out, "ERR vision 0 BGENI without img_keys/img_bytes");
+                        return Ok(true);
+                    };
+                    match admit_vision(self.engine, ks, bs, img_px.as_deref(), frame, &prompt) {
+                        Ok((prep, tower)) => {
+                            if let Some(v) = self.engine.vision() {
+                                emit!(out, "{}", v.vrow_line());
+                            }
+                            if tower >= 0.0 {
+                                emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
+                            }
+                        }
+                        Err(e) => {
+                            emit!(out, "ERR vision 0 {e}");
+                            return Ok(true);
+                        }
+                    }
+                }
+                if slot >= self.n_slots {
+                    emit!(out, "ERR BGEN: slot {slot} out of range");
+                    self.engine.clear_vision();
+                    return Ok(true);
+                }
+                if self.slots[slot].is_some() || self.prefills[slot].is_some() {
+                    emit!(out, "ERR BGEN: slot {slot} busy");
+                    self.engine.clear_vision();
+                    return Ok(true);
+                }
+                if let Err(e) = self.engine.ensure_session(slot) {
+                    emit!(out, "ERR BGEN: {e}");
+                    self.engine.clear_vision();
+                    return Ok(true);
+                }
+                self.pool_ctl.touch(slot);
+                let seeded_ids = match self.stashed[slot].take() {
+                    Some(v) if !v.is_empty() => v,
+                    _ => self
+                        .engine
+                        .try_restore_parked_prefix(slot, &prompt)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                };
+                let mut rt = BatchSlot {
+                    session: slot,
+                    ids: seeded_ids,
+                    samp,
+                    think: ThinkTracker::new(think_budget),
+                    max_new,
+                    emitted: 0,
+                    finish: "stop",
+                    logits: None,
+                    pending: None,
+                    seed_emitted: false,
+                    in_mtp: false,
+                    cancelled: false,
+                    t_dec: std::time::Instant::now(),
+                };
+                self.input.clear_slot_cancel(slot);
+                let cont = admit_batch_slot(
+                    self.engine,
+                    &mut *out,
+                    slot,
+                    &mut rt,
+                    &prompt,
+                    max_new,
+                    self.input.cancel_token().as_atomic(),
+                    &self.input,
+                    self.eos_ids,
+                    self.cap,
+                    &mut self.rng,
+                    self.chunk,
+                );
+                self.engine.clear_vision();
+                if cont {
+                    self.slots[slot] = Some(rt);
+                } else if rt.finish == "eos" || rt.finish == "length" {
+                    self.stashed[slot] = Some(rt.ids);
+                }
+                Ok(true)
+            }
+            SlotCommand::Gen { is_img, rest } => {
+                let (_, max_new, samp, think_budget, _, img_keys, img_bytes, img_px, prompt) =
+                    match Self::parse_request_kv(rest, false) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            emit!(out, "SERR nogen 0 {msg}");
+                            return Ok(true);
+                        }
+                    };
+                if is_img {
+                    let (Some(ks), Some(bs)) = (img_keys.as_deref(), img_bytes.as_deref()) else {
+                        emit!(out, "ERR vision 0 GENI without img_keys/img_bytes");
+                        return Ok(true);
+                    };
+                    match admit_vision(self.engine, ks, bs, img_px.as_deref(), frame, &prompt) {
+                        Ok((prep, tower)) => {
+                            if let Some(v) = self.engine.vision() {
+                                emit!(out, "{}", v.vrow_line());
+                            }
+                            if tower >= 0.0 {
+                                emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
+                            }
+                        }
+                        Err(e) => {
+                            emit!(out, "ERR vision 0 {e}");
+                            return Ok(true);
+                        }
+                    }
+                }
+                if let Err(e) = self.engine.ensure_session(self.solo_session) {
+                    emit!(out, "ERR leg {e}");
+                    self.engine.clear_vision();
+                    return Ok(true);
+                }
+                self.engine.activate(self.solo_session);
+                self.pool_ctl.touch(self.solo_session);
+                let r = run_gen_leg(
+                    self.engine,
+                    &mut *out,
+                    self.input.cancel_token().as_atomic(),
+                    self.eos_ids,
+                    self.cap,
+                    self.v_len,
+                    &mut self.rng,
+                    samp,
+                    think_budget,
+                    max_new,
+                    &prompt,
+                    &mut self.solo_cached,
+                    self.chunk,
+                );
+                self.engine.clear_vision();
+                if let Err(e) = r {
+                    emit!(out, "ERR leg {e}");
+                }
+                Ok(true)
             }
             other => {
                 let name = match other {
-                    talus_sched::SlotCommand::Unknown(s) => s,
-                    _ => cmd,
+                    SlotCommand::Unknown(s) => s,
+                    _ => "unknown",
                 };
                 emit!(out, "SERR badcmd 0 {name}");
-                continue;
+                Ok(true)
             }
-        }
-        // `BGEN <slot> <max_new> …` carries the slot id; the solo `GEN` does not.
-        let slot_arg = if cmd == "BGEN" || cmd == "BGENI" {
-            match it.next().and_then(|v| v.parse::<usize>().ok()) {
-                Some(s) => s,
-                None => {
-                    emit!(out, "SERR nogen 0 bad slot");
-                    continue;
-                }
-            }
-        } else {
-            usize::MAX
-        };
-        let Some(max_new_str) = it.next() else {
-            emit!(out, "SERR nogen 0 missing max_new");
-            continue;
-        };
-        let Ok(max_new) = max_new_str.parse::<i64>() else {
-            emit!(out, "SERR nogen 0 bad max_new");
-            continue;
-        };
-        let mut samp = default_samp();
-        let mut think_budget = -1i64;
-        let mut prompt: Vec<i32> = Vec::new();
-        let mut keys_ok = true;
-        // P27: the GENI vision keys and the `@raw` marker (the ids follow it).
-        let mut img_keys: Option<String> = None;
-        let mut img_bytes: Option<String> = None;
-        let mut img_px: Option<String> = None;
-        for tok in it.by_ref() {
-            if tok == "@raw" {
-                continue; // the comma-list ids follow
-            }
-            if let Some((k, v)) = tok.split_once('=') {
-                match k {
-                    "temperature" => samp.temp = v.parse().unwrap_or(samp.temp),
-                    "top_p" => samp.top_p = v.parse().unwrap_or(samp.top_p),
-                    "top_k" => samp.top_k = v.parse().unwrap_or(samp.top_k),
-                    "max_thinking_tokens" => think_budget = v.parse().unwrap_or(-1),
-                    "img_keys" => img_keys = Some(v.to_owned()),
-                    "img_bytes" => img_bytes = Some(v.to_owned()),
-                    "img_px" => img_px = Some(v.to_owned()),
-                    _ => {}
-                }
-                continue;
-            }
-            prompt = tok
-                .split(',')
-                .filter_map(|s| s.parse::<i32>().ok())
-                .collect();
-            if prompt.is_empty() {
-                keys_ok = false;
-            }
-            break;
-        }
-        if !keys_ok || prompt.is_empty() {
-            emit!(out, "SERR nogen 0 bad prompt");
-            continue;
-        }
-        if cmd == "GENI" || cmd == "BGENI" {
-            // P27: split the @raw frame, encode through the tower's row cache,
-            // and arm the prefill injector.  A hard ERR (no `BGEN:` prefix) so
-            // the server does not retry other slots.
-            let (Some(ks), Some(bs)) = (img_keys.as_deref(), img_bytes.as_deref()) else {
-                emit!(out, "ERR vision 0 GENI without img_keys/img_bytes");
-                continue;
-            };
-            match admit_vision(engine, ks, bs, img_px.as_deref(), frame, &prompt) {
-                Ok((prep, tower)) => {
-                    if let Some(v) = engine.vision() {
-                        // The cache's footprint and hit count just moved.
-                        emit!(out, "{}", v.vrow_line());
-                    }
-                    if tower >= 0.0 {
-                        // Always the solo copy (`-1`): the bus router claims any
-                        // `VMS <slot>` head into the slot's private queue (where a
-                        // BGENI leg's ctl reader never sees it and the router's own
-                        // prefill/decode telemetry would misfire), while `-1` fails
-                        // the usize parse and lands on the ctl queue admit_with_imgs
-                        // reads.  The batch parser sums what arrives, slot value or not.
-                        emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
-                    }
-                }
-                Err(e) => {
-                    emit!(out, "ERR vision 0 {e}");
-                    continue;
-                }
-            }
-        }
-
-        if cmd == "BGEN" || cmd == "BGENI" {
-            let slot = slot_arg;
-            if slot >= n_slots {
-                emit!(out, "ERR BGEN: slot {slot} out of range");
-                continue;
-            }
-            if slots[slot].is_some() {
-                // Transient (the server's claim should prevent this): the
-                // client retries another slot.
-                emit!(out, "ERR BGEN: slot {slot} busy");
-                continue;
-            }
-            // P38: allocate the slot's KV now (--kv-grow lazy stubs) — the
-            // admission prefill below writes into it.
-            engine.ensure_session(slot)?;
-            pool_ctl.touch(slot);
-            let seeded_ids = match stashed[slot].take() {
-                Some(v) if !v.is_empty() => v,
-                _ => engine
-                    .try_restore_parked_prefix(slot, &prompt)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-            };
-            let mut rt = BatchSlot {
-                session: slot,
-                // P28: the finished leg's log (if this slot served one and the
-                // KV was never touched since), else a restored parked conversation.
-                ids: seeded_ids,
-                samp: std::mem::take(&mut samp),
-                think: ThinkTracker::new(think_budget),
-                max_new,
-                emitted: 0,
-                finish: "stop",
-                logits: None,
-                pending: None,
-                seed_emitted: false,
-                in_mtp: false,
-                cancelled: false,
-                t_dec: std::time::Instant::now(),
-            };
-            input.clear_slot_cancel(slot);
-            let cont = admit_batch_slot(
-                engine,
-                &mut out,
-                slot,
-                &mut rt,
-                &prompt,
-                max_new,
-                input.cancel_token().as_atomic(),
-                &input,
-                eos_ids,
-                cap,
-                &mut rng,
-                chunk,
-            );
-            engine.clear_vision(); // the prefill ran (or failed); decode never re-arms
-            if cont {
-                slots[slot] = Some(rt);
-            }
-            continue;
-        }
-
-        // Solo GEN leg on the dedicated session (logprob requests and any
-        // promoted solo traffic): runs inline, slot decoders pause for it.
-        engine.ensure_session(solo_session)?;
-        engine.activate(solo_session);
-        pool_ctl.touch(solo_session);
-        let r = run_gen_leg(
-            engine,
-            &mut out,
-            input.cancel_token().as_atomic(),
-            eos_ids,
-            cap,
-            v_len,
-            &mut rng,
-            samp,
-            think_budget,
-            max_new,
-            &prompt,
-            &mut solo_cached,
-            chunk,
-        );
-        engine.clear_vision();
-        if let Err(e) = r {
-            emit!(out, "ERR leg {e}");
         }
     }
+
+    fn step_quantum(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        self.drain_cancels(out);
+
+        let has_decoders = self.slots.iter().any(|s| s.is_some());
+        let pf_actives: Vec<usize> = (0..self.n_slots)
+            .filter(|&s| self.prefills[s].is_some())
+            .collect();
+
+        let active_used_kv: usize = (0..self.n_slots)
+            .filter(|&s| self.slots[s].is_some() || self.prefills[s].is_some())
+            .map(|s| self.engine.session_n_seen(s))
+            .sum();
+        let pf_cands: Vec<talus_sched::PrefillCand> = pf_actives
+            .iter()
+            .map(|&s| {
+                let pf = self.prefills[s].as_ref().unwrap();
+                let plen = pf.prompt.len();
+                let done = pf.start + pf.tail_off;
+                let rem = plen.saturating_sub(done);
+                let cap_rows = self.engine.session_row_cap(s);
+                talus_sched::PrefillCand {
+                    slot: s,
+                    rem,
+                    done,
+                    reuse: pf.reuse,
+                    tail_off: pf.tail_off,
+                    kv_growth: plen.saturating_sub(cap_rows),
+                    wait_secs: pf.t_pp.elapsed().as_secs_f64(),
+                }
+            })
+            .collect();
+
+        // Gemma4 enforces per-slot `session_row_cap` upfront on BPREFILL admission (and grows
+        // per-slot global pools independently), so pass `kv_pool_tokens = 0` to avoid falsely
+        // triggering the 65536-token shared-pool headroom guard on small `--max-context` configs.
+        let next_pf = self.pf_sched.peek(&pf_cands, 0, active_used_kv);
+        let has_fast_pf = next_pf.is_some_and(|(_, is_fast)| is_fast);
+        let run_prefill_now = next_pf.is_some()
+            && !self
+                .interleaver
+                .should_run_decode(has_decoders, true, has_fast_pf);
+
+        if run_prefill_now {
+            let (pick_s, is_fast_admit) = next_pf.unwrap();
+            self.pf_sched.note_dispatched(pick_s, is_fast_admit);
+            let mut pf = self.prefills[pick_s].take().unwrap();
+            if pf.cancelled || self.input.take_slot_cancel(pick_s) {
+                let ms = pf.t_pp.elapsed().as_secs_f64() * 1e3;
+                emit!(
+                    out,
+                    "BPDONE {pick_s} {} {ms:.1} 0.0 cancel {}",
+                    pf.prompt.len(),
+                    pf.reuse
+                );
+                emit!(out, "BPADMIT {pick_s} 0");
+                return Ok(());
+            }
+            let plen = pf.prompt.len();
+            let tail_len = plen.saturating_sub(pf.start);
+            let t_chunk = std::time::Instant::now();
+            let mut decode_in_chunk_ms = 0.0f64;
+
+            let step_res: std::result::Result<bool, String> = if pf.full_skip || tail_len == 0 {
+                Ok(true)
+            } else {
+                let step_n = self.chunk.min(tail_len - pf.tail_off);
+                let beg = pf.start + pf.tail_off;
+                let end = beg + step_n;
+                let is_last = pf.tail_off + step_n == tail_len;
+                let chunk_toks = &pf.prompt[beg..end];
+                self.engine.activate(pick_s);
+                let share_now = self.interleaver.decode_share();
+                let r = self.engine.prefill_chunk_ex_yield(
+                    chunk_toks,
+                    is_last,
+                    &mut self.yield_planner,
+                    has_decoders && !is_fast_admit,
+                    share_now,
+                    &mut |eng, timer| {
+                        let ran0 = run_gemma4_decode_round(
+                            eng,
+                            &mut self.slots,
+                            &mut self.stashed,
+                            &mut self.pool_ctl,
+                            out,
+                            self.eos_ids,
+                            self.cap,
+                            self.v_len,
+                            self.mtp,
+                            &mut self.rng,
+                            &mut self.win_scratch,
+                        );
+                        let (pf_ms, dec0_ms) = timer.finish_first_decode_step();
+                        if !ran0 {
+                            return Ok((pf_ms, false));
+                        }
+                        decode_in_chunk_ms += dec0_ms;
+                        let still_dec = self.slots.iter().any(|s| s.is_some());
+                        self.interleaver.on_prefill_work(pf_ms, false, still_dec);
+                        self.interleaver.on_decode_work(dec0_ms);
+                        while self.slots.iter().any(|s| s.is_some())
+                            && self.interleaver.credit_ms() > 0.0
+                        {
+                            let td = std::time::Instant::now();
+                            let ran = run_gemma4_decode_round(
+                                eng,
+                                &mut self.slots,
+                                &mut self.stashed,
+                                &mut self.pool_ctl,
+                                out,
+                                self.eos_ids,
+                                self.cap,
+                                self.v_len,
+                                self.mtp,
+                                &mut self.rng,
+                                &mut self.win_scratch,
+                            );
+                            let dms = td.elapsed().as_secs_f64() * 1e3;
+                            decode_in_chunk_ms += dms;
+                            if !ran {
+                                break;
+                            }
+                            self.interleaver.on_decode_work(dms);
+                        }
+                        let keep = self.slots.iter().any(|s| s.is_some())
+                            && self.interleaver.decode_share() > 0.0;
+                        Ok((pf_ms, keep))
+                    },
+                );
+                match r {
+                    Ok(outcome) => {
+                        pf.tail_off += step_n;
+                        let step_ms =
+                            (t_chunk.elapsed().as_secs_f64() * 1e3 - decode_in_chunk_ms).max(0.0);
+                        pf.pf_ms += step_ms;
+                        let tps = if pf.pf_ms > 0.0 {
+                            (pf.tail_off as f64) * 1e3 / pf.pf_ms
+                        } else {
+                            0.0
+                        };
+                        emit!(
+                            out,
+                            "BPP {pick_s} {} {plen} {:.1} {tps:.1}",
+                            pf.start + pf.tail_off,
+                            pf.pf_ms
+                        );
+                        let still_dec = self.slots.iter().any(|s| s.is_some());
+                        let credit_pf_ms = outcome.unyielded_tail_ms.unwrap_or(step_ms);
+                        self.interleaver
+                            .on_prefill_work(credit_pf_ms, is_fast_admit, still_dec);
+                        Ok(is_last)
+                    }
+                    Err(e) => Err(pool_full_reason(&e)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("pp {e}"))),
+                }
+            };
+            self.pool_ctl.touch(pick_s);
+
+            if pf.cancelled || self.input.take_slot_cancel(pick_s) {
+                let ms = pf.t_pp.elapsed().as_secs_f64() * 1e3;
+                emit!(
+                    out,
+                    "BPDONE {pick_s} {plen} {ms:.1} 0.0 cancel {}",
+                    pf.reuse
+                );
+                emit!(out, "BPADMIT {pick_s} 0");
+                return Ok(());
+            }
+
+            match step_res {
+                Err(e) => {
+                    emit!(out, "BPERR {pick_s} {e}");
+                }
+                Ok(false) => {
+                    self.prefills[pick_s] = Some(pf);
+                }
+                Ok(true) => {
+                    let prompt_ms = if pf.pf_ms > 0.0 {
+                        pf.pf_ms
+                    } else {
+                        pf.t_pp.elapsed().as_secs_f64() * 1e3
+                    };
+                    self.engine.activate(pick_s);
+                    let mut logits = self.engine.last_logits();
+                    serve_softcap(&mut logits, self.cap);
+                    let next = sample_from_logits(&logits, &pf.samp, &pf.prompt, &mut self.rng);
+                    if self.eos_ids.contains(&next) || pf.max_new <= 0 {
+                        emit!(
+                            out,
+                            "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 eos {}",
+                            pf.reuse
+                        );
+                        emit!(out, "BPADMIT {pick_s} 0");
+                        self.stashed[pick_s] = Some(pf.prompt);
+                    } else {
+                        let mut think = pf.think;
+                        think.observe(next);
+                        let mut ids = pf.prompt;
+                        ids.push(next);
+                        emit!(out, "BPT {pick_s} {next}");
+                        let finished_now = pf.max_new <= 1;
+                        if finished_now {
+                            emit!(
+                                out,
+                                "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 length {}",
+                                pf.reuse
+                            );
+                            emit!(out, "BPADMIT {pick_s} 0");
+                            self.stashed[pick_s] = Some(ids);
+                        } else {
+                            emit!(
+                                out,
+                                "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 stop {}",
+                                pf.reuse
+                            );
+                            emit!(out, "BPADMIT {pick_s} 1");
+                            self.slots[pick_s] = Some(BatchSlot {
+                                session: pick_s,
+                                ids,
+                                samp: pf.samp,
+                                think,
+                                max_new: pf.max_new,
+                                emitted: 1,
+                                finish: "stop",
+                                logits: None,
+                                pending: None,
+                                seed_emitted: false,
+                                in_mtp: false,
+                                cancelled: false,
+                                t_dec: std::time::Instant::now(),
+                            });
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if has_decoders {
+            let td = std::time::Instant::now();
+            if run_gemma4_decode_round(
+                self.engine,
+                &mut self.slots,
+                &mut self.stashed,
+                &mut self.pool_ctl,
+                out,
+                self.eos_ids,
+                self.cap,
+                self.v_len,
+                self.mtp,
+                &mut self.rng,
+                &mut self.win_scratch,
+            ) {
+                let dms = td.elapsed().as_secs_f64() * 1e3;
+                self.interleaver.on_decode_work(dms);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn serve_batched(
+    engine: &mut Gemma4Engine,
+    eos_ids: &[i32],
+    n_slots: usize,
+    mtp: bool,
+) -> Result<()> {
+    let v_len = engine.meta().n_vocab;
+    let cap = engine.meta().logit_softcap;
+    let ctx = engine.opts().max_ctx;
+    let chunk = engine.opts().chunk;
+    let (mut slot_ctx, slot_ring) = slot_geometry(ctx);
+    let growth_cap = engine.opts().kv_growth_cap;
+    if growth_cap >= 1024 && slot_ctx > growth_cap {
+        eprintln!(
+            "gemma4: clamping slot_ctx {slot_ctx} -> {growth_cap} to match per-session --kv-pool-tokens cap"
+        );
+        slot_ctx = growth_cap;
+    }
+    for _ in 1..n_slots {
+        engine.add_session(slot_ctx, slot_ring)?;
+    }
+    let solo_session = engine.add_session(0, 0)?;
+    let evict_s = engine.opts().kv_idle_evict_s;
+    if engine.opts().kv_grow {
+        engine.make_sessions_lazy(slot_ctx, slot_ring, solo_session)?;
+        eprintln!(
+            "gemma4: --kv-grow session KV lazy (slot 0 eager {slot_ctx}/{slot_ring}, rest stubs; solo full geometry); idle eviction {evict_s}s"
+        );
+    }
+    let pool_ctl = talus_mem::kv_pool::SessionPoolController::new(
+        engine.opts().kv_growth_cap * engine.session_count(),
+        evict_s,
+        &vec![slot_ctx; engine.session_count()],
+    );
+    if std::env::var_os("TALUS_GEMMA4_MEMDEBUG").is_some() {
+        for (i, (sr, fr, b)) in engine.kv_debug().iter().enumerate() {
+            eprintln!("gemma4-memdebug session {i}: swa_rows {sr} full_rows {fr} bytes {b}");
+        }
+    }
+
+    let info_line = format!(
+        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_pool_mib={} batch_slots={n_slots} slot_cache=1 slot_prefill=1 slot_ctx={slot_ctx} slot_ring={slot_ring} load_s=0.0",
+        engine.kv_bytes(),
+        engine.kv_bytes() as u64 / 1048576
+    );
+    let vrow_line = engine.vision().map(|v| v.vrow_line());
+    let ready_body = format!("{ctx} stop");
+    let startup = talus_sched::batch::ServeStartup {
+        info: &info_line,
+        vrow: vrow_line.as_deref(),
+        ready: &ready_body,
+    };
+
+    let input = Arc::new(InputQueue::new());
+    input.attach_stdin();
+
+    let mut backend = Gemma4ServeBackend {
+        engine,
+        eos_ids,
+        input: Arc::clone(&input),
+        n_slots,
+        solo_session,
+        ctx,
+        v_len,
+        cap,
+        chunk,
+        mtp,
+        evict_s,
+        pool_ctl,
+        slots: (0..n_slots).map(|_| None).collect(),
+        prefills: (0..n_slots).map(|_| None).collect(),
+        stashed: (0..n_slots).map(|_| None).collect(),
+        solo_cached: Vec::new(),
+        win_scratch: vec![0f32; v_len],
+        rng: Mt19937_64::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(42, |d| d.as_nanos() as u64),
+        ),
+        interleaver: talus_sched::DecodeInterleaver::from_env(),
+        pf_sched: talus_sched::PrefillScheduler::from_env(),
+        yield_planner: talus_sched::LayerYieldPlanner::from_env(),
+    };
+
+    let out = io::stdout();
+    let mut out = out.lock();
+    talus_sched::batch::serve_batched_stdio(
+        &mut backend,
+        &input,
+        &mut out,
+        &startup,
+        talus_sched::batch::LoopTimers::default(),
+    )
+    .map_err(|e| talus_core_api::CoreError::KernelError {
+        code: -1,
+        message: format!("gemma4 serve_batched_stdio: {e}"),
+    })
 }
 
 /// Argument-parsing entry point (direct invocation / smoke tests).

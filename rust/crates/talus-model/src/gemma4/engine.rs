@@ -750,6 +750,71 @@ pub struct Gemma4Engine {
     /// many of its rows are already placed (reset by [`Gemma4Engine::set_vision`]).
     vision_pic: usize,
     vision_row: usize,
+    /// Reusable HIP events & lazy stream prefix save buffer for intra-chunk layer yields.
+    yield_events: Option<Gemma4YieldEvents>,
+    yield_stream_save: Option<DevBuf>,
+}
+
+struct Gemma4YieldEvents {
+    start: hip_sys::hipEvent_t,
+    end: hip_sys::hipEvent_t,
+    dec: hip_sys::hipEvent_t,
+}
+
+impl Drop for Gemma4YieldEvents {
+    fn drop(&mut self) {
+        for ev in [self.start, self.end, self.dec] {
+            if !ev.is_null() {
+                unsafe {
+                    let _ = hip_sys::hipEventDestroy(ev);
+                }
+            }
+        }
+    }
+}
+
+/// Result of [`Gemma4Engine::prefill_chunk_ex_yield`].
+#[derive(Debug, Clone, Copy)]
+pub struct Gemma4PrefillOutcome {
+    /// Number of intra-chunk layer yields executed during this chunk.
+    pub yields: usize,
+    /// Estimated GPU ms for the un-yielded tail layers after the final yield (`None` when no
+    /// intra-chunk yields occurred, so the caller accounts the full chunk wall time).
+    pub unyielded_tail_ms: Option<f64>,
+}
+
+/// GPU-event timing handle handed to `Gemma4Engine`'s intra-chunk layer-yield callback.
+pub struct Gemma4YieldGpuTimer {
+    ev_start: hip_sys::hipEvent_t,
+    ev_end: hip_sys::hipEvent_t,
+    ev_dec: hip_sys::hipEvent_t,
+    stream: hip_sys::hipStream_t,
+}
+
+impl Gemma4YieldGpuTimer {
+    /// Measures `(prefill_slice_ms, first_decode_step_ms)` via HIP events after decode step 0
+    /// has executed and synchronized on the shared stream.
+    pub fn finish_first_decode_step(&self) -> (f64, f64) {
+        let mut pf_ms = 0.0f32;
+        let mut dec_ms = 0.0f32;
+        unsafe {
+            let _ = hip_sys::hipEventRecord(self.ev_dec, self.stream);
+            let _ = hip_sys::hipEventSynchronize(self.ev_dec);
+            let rc1 = hip_sys::hipEventElapsedTime(&mut pf_ms, self.ev_start, self.ev_end);
+            let rc2 = hip_sys::hipEventElapsedTime(&mut dec_ms, self.ev_end, self.ev_dec);
+            let pf = if rc1 == hip_sys::hipSuccess && pf_ms.is_finite() && pf_ms > 0.0 {
+                f64::from(pf_ms)
+            } else {
+                0.0
+            };
+            let dec = if rc2 == hip_sys::hipSuccess && dec_ms.is_finite() && dec_ms > 0.0 {
+                f64::from(dec_ms)
+            } else {
+                0.0
+            };
+            (pf, dec)
+        }
+    }
 }
 
 // SAFETY: the serve loop drives one engine from one thread.
@@ -1048,6 +1113,8 @@ impl Gemma4Engine {
             vision_pending: None,
             vision_pic: 0,
             vision_row: 0,
+            yield_events: None,
+            yield_stream_save: None,
         };
         eng.build_rope_tables()?;
         // MTP drafter (P1): load when a `gemma4-assistant` GGUF is configured.
@@ -2644,6 +2711,76 @@ impl Gemma4Engine {
         Ok(self.sc.logits_host.clone())
     }
 
+    /// Runs one already-sized prefill chunk on the active session with optional `emit_logits`
+    /// (`false` skips the tied lm_head GEMM and D2H copy on intermediate chunks) and time-adaptive
+    /// intra-chunk layer yielding driven by [`talus_sched::LayerYieldPlanner`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_chunk_ex_yield(
+        &mut self,
+        tokens: &[i32],
+        emit_logits: bool,
+        yield_planner: &mut talus_sched::LayerYieldPlanner,
+        has_active_decoders: bool,
+        decode_share: f64,
+        on_yield: &mut dyn FnMut(&mut Gemma4Engine, &Gemma4YieldGpuTimer) -> Result<(f64, bool)>,
+    ) -> Result<Gemma4PrefillOutcome> {
+        let outcome = self.forward_yield(
+            tokens,
+            emit_logits,
+            yield_planner,
+            has_active_decoders,
+            decode_share,
+            on_yield,
+        )?;
+        if !emit_logits {
+            // Sync at chunk boundary so `BPP` progress/tok/s reflects actual GPU completion
+            // and Fair RR slot switching never misattributes GPU time.
+            unsafe {
+                let _ = hip_sys::hipStreamSynchronize(self.stream as hip_sys::hipStream_t);
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn ensure_yield_resources(&mut self, save_bytes: usize) -> Result<()> {
+        if self.yield_events.is_none() {
+            let mut s: hip_sys::hipEvent_t = std::ptr::null_mut();
+            let mut e: hip_sys::hipEvent_t = std::ptr::null_mut();
+            let mut d: hip_sys::hipEvent_t = std::ptr::null_mut();
+            let ok = unsafe {
+                hip_sys::hipEventCreate(&mut s) == hip_sys::hipSuccess
+                    && hip_sys::hipEventCreate(&mut e) == hip_sys::hipSuccess
+                    && hip_sys::hipEventCreate(&mut d) == hip_sys::hipSuccess
+            };
+            if !ok {
+                for ev in [s, e, d] {
+                    if !ev.is_null() {
+                        unsafe {
+                            let _ = hip_sys::hipEventDestroy(ev);
+                        }
+                    }
+                }
+                return Err(CoreError::KernelError {
+                    code: -1,
+                    message: "gemma4: hipEventCreate failed for layer yield".into(),
+                });
+            }
+            self.yield_events = Some(Gemma4YieldEvents {
+                start: s,
+                end: e,
+                dec: d,
+            });
+        }
+        if self
+            .yield_stream_save
+            .as_ref()
+            .is_none_or(|b| b.nbytes < save_bytes)
+        {
+            self.yield_stream_save = Some(DevBuf::alloc(save_bytes)?);
+        }
+        Ok(())
+    }
+
     fn alloc_pools(
         meta: &Gemma4Meta,
         max_ctx: usize,
@@ -3942,6 +4079,23 @@ impl Gemma4Engine {
     /// Runs one chunk (prefill when `tokens.len() > 1`). When `emit`, the
     /// final token's logits are staged to the host mirror.
     fn forward(&mut self, tokens: &[i32], emit: bool) -> Result<()> {
+        let mut disabled = talus_sched::LayerYieldPlanner::new(0.0);
+        let _ = self.forward_yield(tokens, emit, &mut disabled, false, 0.0, &mut |_, _| {
+            Ok((0.0, false))
+        })?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_yield(
+        &mut self,
+        tokens: &[i32],
+        emit: bool,
+        yield_planner: &mut talus_sched::LayerYieldPlanner,
+        has_active_decoders: bool,
+        decode_share: f64,
+        on_yield: &mut dyn FnMut(&mut Gemma4Engine, &Gemma4YieldGpuTimer) -> Result<(f64, bool)>,
+    ) -> Result<Gemma4PrefillOutcome> {
         let fwd_timing = std::env::var_os("TALUS_GEMMA4_FWD_TIMING").is_some();
         let fw0 = std::time::Instant::now();
         let t = tokens.len();
@@ -3950,11 +4104,13 @@ impl Gemma4Engine {
         self.ensure_pool_rows(t)?;
         let meta = self.model.meta.clone();
         let h = meta.n_embd;
+        let pf_sess = self.cur;
+        let pos0 = self.sessions[pf_sess].n_seen;
 
         // Physical positions (ring for SWA, direct for globals; kernels
         // translate via `filled`/`rows`, so upload the *logical* position).
         for (i, ph) in self.sc.pos_host[..t].iter_mut().enumerate() {
-            *ph = (self.sessions[self.cur].n_seen + i) as i32;
+            *ph = (pos0 + i) as i32;
         }
         hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..t]))?;
 
@@ -4000,6 +4156,17 @@ impl Gemma4Engine {
         } else {
             None
         };
+        let cap_rows = WINDOW_MAX_ROWS * (self.opts.mtp_drafts + 1);
+        let save_bytes = t.min(cap_rows) * h * 4;
+        let mut yield_sess =
+            yield_planner.begin_chunk(t, meta.n_layer, has_active_decoders, decode_share);
+        if yield_sess.is_enabled() {
+            self.ensure_yield_resources(save_bytes)?;
+            let ev_start = self.yield_events.as_ref().unwrap().start;
+            unsafe {
+                let _ = hip_sys::hipEventRecord(ev_start, self.stream as hip_sys::hipStream_t);
+            }
+        }
         for il in 0..meta.n_layer {
             let g0 = 1.0f32;
             self.attn_layer(il, t, g0, &[(self.cur, 0, t)])?;
@@ -4067,7 +4234,79 @@ impl Gemma4Engine {
                     }
                 }
             }
+            if yield_sess.should_yield_after(il, meta.n_layer) {
+                let (ev_start, ev_end, ev_dec) = {
+                    let ev = self.yield_events.as_ref().unwrap();
+                    (ev.start, ev.end, ev.dec)
+                };
+                let save_dev = self.yield_stream_save.as_ref().unwrap().dev;
+                let stream_raw = self.stream as hip_sys::hipStream_t;
+                unsafe {
+                    let rc = hip_sys::hipMemcpyAsync(
+                        save_dev,
+                        self.sc.stream.dev as *const c_void,
+                        save_bytes,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        stream_raw,
+                    );
+                    if rc != hip_sys::hipSuccess {
+                        return Err(CoreError::KernelError {
+                            code: -1,
+                            message: format!("gemma4: yield save stream prefix failed ({rc:?})"),
+                        });
+                    }
+                    let _ = hip_sys::hipEventRecord(ev_end, stream_raw);
+                }
+                let timer = Gemma4YieldGpuTimer {
+                    ev_start,
+                    ev_end,
+                    ev_dec,
+                    stream: stream_raw,
+                };
+                let (pf_ms, keep_yielding) = on_yield(self, &timer)?;
+                self.cur = pf_sess;
+                for (i, ph) in self.sc.pos_host[..t].iter_mut().enumerate() {
+                    *ph = (pos0 + i) as i32;
+                }
+                hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..t]))?;
+                let save_dev = self.yield_stream_save.as_ref().unwrap().dev;
+                unsafe {
+                    let rc = hip_sys::hipMemcpyAsync(
+                        self.sc.stream.dev,
+                        save_dev as *const c_void,
+                        save_bytes,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        stream_raw,
+                    );
+                    if rc != hip_sys::hipSuccess {
+                        return Err(CoreError::KernelError {
+                            code: -1,
+                            message: format!("gemma4: yield restore stream prefix failed ({rc:?})"),
+                        });
+                    }
+                }
+                yield_sess.record_yield(yield_planner, il, meta.n_layer, pf_ms);
+                if !keep_yielding {
+                    yield_sess = talus_sched::ChunkYieldSession::disabled();
+                } else {
+                    unsafe {
+                        let _ = hip_sys::hipEventRecord(ev_start, stream_raw);
+                    }
+                }
+            }
         }
+        let yields_done = yield_sess.yields_done();
+        let unyielded_tail_ms = if yields_done > 0 {
+            let rem_layers = yield_sess.remaining_layers_after_last_yield(meta.n_layer);
+            let ema = yield_planner.ema_ms_per_layer();
+            Some(if ema > 0.0 {
+                (rem_layers as f64) * ema
+            } else {
+                0.0
+            })
+        } else {
+            None
+        };
 
         let fw_layers = if fwd_timing {
             Some(fw0.elapsed())
@@ -4178,7 +4417,10 @@ impl Gemma4Engine {
                 fw0.elapsed().as_micros(),
             );
         }
-        Ok(())
+        Ok(Gemma4PrefillOutcome {
+            yields: yields_done,
+            unyielded_tail_ms,
+        })
     }
 
     /// Attention sub-layer for chunk `tokens[..t]` at layer `il`.

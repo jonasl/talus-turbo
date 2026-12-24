@@ -405,6 +405,11 @@ pub trait BatchedEngineBackend {
     fn batch_coalesce_wait(&self) -> Duration {
         Duration::ZERO
     }
+    /// Optional short poll timeout when no sync decode/prefill work is active but background async
+    /// work (such as an async vision encoder) is in flight (`None` by default).
+    fn async_poll_wait(&self) -> Option<Duration> {
+        None
+    }
     /// Emits this engine's `MEM` line; the default carries just the token count.
     fn emit_mem(&self, out: &mut dyn Write) -> std::io::Result<()> {
         write_mem_line(out, &[("tokens", self.total_tokens() as u64)])
@@ -511,6 +516,12 @@ pub fn serve_batched_stdio<B: BatchedEngineBackend>(
                     None
                 }
             }
+        } else if let Some(wait) = backend.async_poll_wait() {
+            match input.next_line_timed(wait) {
+                WaitLine::Line(l) => Some(l),
+                WaitLine::Timeout => None,
+                WaitLine::Eof => return Ok(()),
+            }
         } else if backend.idle_evict_enabled() {
             match input.next_line_timed(Duration::from_secs(1)) {
                 WaitLine::Line(l) => Some(l),
@@ -518,7 +529,10 @@ pub fn serve_batched_stdio<B: BatchedEngineBackend>(
                 WaitLine::Eof => return Ok(()),
             }
         } else {
-            input.next_line()
+            match input.next_line() {
+                Some(l) => Some(l),
+                None => return Ok(()),
+            }
         };
         if let Some((text, frame)) = line {
             let cmd = parse_slot_command(&text);
