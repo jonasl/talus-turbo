@@ -1,7 +1,7 @@
 //! Shared single-threaded FIFO background vision worker (`AsyncVisionWorker`).
 //!
 //! Replaces the duplicated thread/condvar/channel worker plumbing in
-//! `qwen4exp::engine::VisionWorker` and `nemochonk::serve::VisionWorker`.
+//! `nemochonk::serve::VisionWorker` (and the removed legacy `qwen4exp::engine::VisionWorker`).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};

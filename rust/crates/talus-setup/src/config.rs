@@ -162,7 +162,7 @@ pub fn run_config(m: &ModelInstall, ch: &Choices, c: &Ctx) -> Value {
                 // the native pack always decodes in verify windows: the engine refuses to start without --spec T
                 // (T >= 2). With no --mtp, no prompt lookup and no long copies every window holds one token: plain
                 // decode. TALUS_COPY=0 is part of that: the copy proposer does not depend on --mtp or --suffix-draft and
-                // would widen this --spec 2 to 16-row windows (qwen4exp::engine::widen_verify_for_copy).
+                // would widen this --spec 2 to 32-row windows (qwen4exp::engine::widen_verify_for_copy).
                 a(&["--spec", "2", "--suffix-draft", "0"]);
                 env.insert("TALUS_COPY".into(), json!("0"));
             }
