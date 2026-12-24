@@ -23,9 +23,11 @@
 )]
 
 pub mod dflash;
+pub mod dspark;
 pub mod gemma4;
 pub mod glm;
 pub mod grammar;
+pub mod inkling2;
 pub mod laguna;
 pub mod mimo;
 pub mod nemochonk;
