@@ -38,6 +38,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use talus_core_api::{CoreError, QuantType, Result};
+use talus_hip::DevBuf;
 use talus_kernels::{quant_type_to_tk, FfiConfig, FfiKernelBackend};
 use talus_kernels_sys::*;
 
@@ -297,43 +298,6 @@ fn dbg_hash(dev: *const c_void, nbytes: usize) -> u64 {
 #[inline]
 pub(crate) fn q8_1_bytes(n_in: usize, ncols: usize) -> usize {
     n_in.div_ceil(32) * 36 * ncols.max(1)
-}
-
-/// Device buffer backed by the shared [`talus_hip::DevBuf`] RAII owner.
-pub struct DevBuf {
-    inner: talus_hip::DevBuf,
-    pub dev: *mut c_void,
-    pub nbytes: usize,
-}
-
-impl DevBuf {
-    #[inline]
-    pub fn alloc(nbytes: usize) -> Result<Self> {
-        let inner = talus_hip::DevBuf::alloc(nbytes)?;
-        let dev = inner.as_mut_ptr();
-        Ok(Self { inner, dev, nbytes })
-    }
-
-    /// Unallocated stub for the lazy session pools (`--kv-grow`): zero bytes,
-    /// no device pointer; `ensure_session` fills it on first admission.
-    #[inline]
-    fn empty() -> Self {
-        Self {
-            inner: talus_hip::DevBuf::empty(),
-            dev: std::ptr::null_mut(),
-            nbytes: 0,
-        }
-    }
-    #[inline]
-    pub fn off(&self, elems: usize) -> *mut c_void {
-        // SAFETY: callers offset within the allocated float buffer.
-        unsafe { self.inner.offset_f32(elems) }
-    }
-    #[inline]
-    pub fn f32s(&self) -> &[f32] {
-        // SAFETY: Gemma 4 runs on unified memory; no concurrent GPU writes at read points.
-        unsafe { self.inner.as_f32_slice() }
-    }
 }
 
 /// Per-layer KV pools (FP32 rows `[rows, n_kv * head_dim]`).
@@ -944,12 +908,12 @@ impl Gemma4Engine {
                             }
                         }
                         let buf = DevBuf::alloc(host.len())?;
-                        hip_h2d(buf.dev, &host)?;
+                        hip_h2d(buf.as_mut_ptr(), &host)?;
                         dn_pad.push(buf);
                     }
                     eprintln!(
                         "gemma4: grouped MoE down slabs K-padded {f} -> {dn_kpad} (+{} MiB)",
-                        dn_pad.iter().map(|b| b.nbytes).sum::<usize>() >> 20
+                        dn_pad.iter().map(|b| b.bytes()).sum::<usize>() >> 20
                     );
                 }
             } else {
@@ -1224,9 +1188,9 @@ impl Gemma4Engine {
                     "more <|image|> placeholders than vision rows in the prompt",
                 ));
             };
-            let dst =
-                unsafe { (self.sc.stream.dev as *mut u8).add(i * h * std::mem::size_of::<f32>()) }
-                    as *mut c_void;
+            let dst = unsafe {
+                (self.sc.stream.as_mut_ptr() as *mut u8).add(i * h * std::mem::size_of::<f32>())
+            } as *mut c_void;
             match span.pic.rows.dev_ptr() {
                 Some(dev) => hip_d2d_on(
                     self.stream,
@@ -1562,9 +1526,9 @@ impl Gemma4Engine {
             let mut k_bytes = vec![0u8; bytes];
             let mut v_bytes = vec![0u8; bytes];
             if bytes > 0 {
-                hip_d2h(&mut k_bytes, p.k.dev)?;
+                hip_d2h(&mut k_bytes, p.k.as_mut_ptr())?;
                 if let Some(ref v) = p.v {
-                    hip_d2h(&mut v_bytes, v.dev)?;
+                    hip_d2h(&mut v_bytes, v.as_mut_ptr())?;
                 }
             }
             layers.push(Gemma4ParkedLayer {
@@ -1625,11 +1589,11 @@ impl Gemma4Engine {
                 pool.rows = new_rows;
             }
             if !saved.k_bytes.is_empty() {
-                hip_h2d(pool.k.dev, &saved.k_bytes)?;
+                hip_h2d(pool.k.as_mut_ptr(), &saved.k_bytes)?;
             }
             if let Some(ref v) = pool.v {
                 if !saved.v_bytes.is_empty() {
-                    hip_h2d(v.dev, &saved.v_bytes)?;
+                    hip_h2d(v.as_mut_ptr(), &saved.v_bytes)?;
                 }
             }
             pool.next = saved.next % pool.rows.max(1);
@@ -1876,15 +1840,15 @@ impl Gemma4Engine {
                 + l.router.nbytes
                 + l.exp_gate_up.nbytes
                 + l.exp_down.nbytes
-                + l.attn_q_norm.nbytes
-                + l.attn_k_norm.nbytes
-                + l.attn_norm.nbytes
-                + l.post_attention_norm.nbytes
-                + l.ffn_norm.nbytes
-                + l.post_ffw_norm.nbytes
-                + l.post_ffw_norm_1.nbytes
-                + l.post_ffw_norm_2.nbytes
-                + l.pre_ffw_norm_2.nbytes;
+                + l.attn_q_norm.bytes()
+                + l.attn_k_norm.bytes()
+                + l.attn_norm.bytes()
+                + l.post_attention_norm.bytes()
+                + l.ffn_norm.bytes()
+                + l.post_ffw_norm.bytes()
+                + l.post_ffw_norm_1.bytes()
+                + l.post_ffw_norm_2.bytes()
+                + l.pre_ffw_norm_2.bytes();
             if let Some(v) = &l.attn_v {
                 w += v.nbytes;
             }
@@ -1898,16 +1862,16 @@ impl Gemma4Engine {
                 .into_iter()
                 .flatten()
             {
-                packed += b.nbytes;
+                packed += b.bytes();
             }
         }
-        w += self.model.token_embd.nbytes + self.model.output_norm.nbytes;
-        packed += self.dn_pad.iter().map(|b| b.nbytes).sum::<usize>();
+        w += self.model.token_embd.nbytes + self.model.output_norm.bytes();
+        packed += self.dn_pad.iter().map(|b| b.bytes()).sum::<usize>();
         let mtp = self.mtp.as_ref().map_or(0, |m| {
             m.pre_proj.nbytes
                 + m.post_proj.nbytes
                 + m.head.nbytes
-                + m.output_norm.nbytes
+                + m.output_norm.bytes()
                 + m.blocks
                     .iter()
                     .map(|b| {
@@ -1916,15 +1880,15 @@ impl Gemma4Engine {
                             + b.gate.nbytes
                             + b.up.nbytes
                             + b.down.nbytes
-                            + b.attn_norm.nbytes
-                            + b.q_norm.nbytes
-                            + b.post_attention_norm.nbytes
-                            + b.post_ffw_norm.nbytes
+                            + b.attn_norm.bytes()
+                            + b.q_norm.bytes()
+                            + b.post_attention_norm.bytes()
+                            + b.post_ffw_norm.bytes()
                     })
                     .sum::<usize>()
         });
         macro_rules! sc {
-            ($($f:ident),+ $(,)?) => { vec![$(self.sc.$f.nbytes),+].iter().sum() };
+            ($($f:ident),+ $(,)?) => { vec![$(self.sc.$f.bytes()),+].iter().sum() };
         }
         let scratch = sc!(
             stream,
@@ -1990,7 +1954,7 @@ impl Gemma4Engine {
                 &m.save_k,
                 &m.save_v,
             ] {
-                scratch += b.nbytes;
+                scratch += b.bytes();
             }
         }
         Gemma4MemFigures {
@@ -2011,10 +1975,10 @@ impl Gemma4Engine {
                 s.pools
                     .iter()
                     .map(|p| {
-                        p.k.nbytes
-                            + p.v.as_ref().map_or(0, |b| b.nbytes)
-                            + p.k16.nbytes
-                            + p.v16.nbytes
+                        p.k.bytes()
+                            + p.v.as_ref().map_or(0, |b| b.bytes())
+                            + p.k16.bytes()
+                            + p.v16.bytes()
                     })
                     .sum::<usize>()
             })
@@ -2030,10 +1994,10 @@ impl Gemma4Engine {
                 s.pools
                     .iter()
                     .map(|p| {
-                        p.k.nbytes
-                            + p.v.as_ref().map_or(0, |b| b.nbytes)
-                            + p.k16.nbytes
-                            + p.v16.nbytes
+                        p.k.bytes()
+                            + p.v.as_ref().map_or(0, |b| b.bytes())
+                            + p.k16.bytes()
+                            + p.v16.bytes()
                     })
                     .sum::<usize>()
             })
@@ -2051,10 +2015,10 @@ impl Gemma4Engine {
                 s.pools
                     .iter()
                     .map(|p| {
-                        p.k.nbytes
-                            + p.v.as_ref().map_or(0, |b| b.nbytes)
-                            + p.k16.nbytes
-                            + p.v16.nbytes
+                        p.k.bytes()
+                            + p.v.as_ref().map_or(0, |b| b.bytes())
+                            + p.k16.bytes()
+                            + p.v16.bytes()
                     })
                     .sum::<usize>()
             })
@@ -2069,10 +2033,10 @@ impl Gemma4Engine {
             .map(|s| {
                 let (mut swa_rows, mut full_rows, mut bytes) = (0, 0, 0);
                 for (il, p) in s.pools.iter().enumerate() {
-                    bytes += p.k.nbytes
-                        + p.v.as_ref().map_or(0, |b| b.nbytes)
-                        + p.k16.nbytes
-                        + p.v16.nbytes;
+                    bytes += p.k.bytes()
+                        + p.v.as_ref().map_or(0, |b| b.bytes())
+                        + p.k16.bytes()
+                        + p.v16.bytes();
                     if self.model.meta.is_full[il] {
                         full_rows = p.rows;
                     } else {
@@ -2139,27 +2103,31 @@ impl Gemma4Engine {
             .ok_or_else(|| invalid("mtp scratch missing"))?;
         let h = self.model.meta.n_embd;
         // Chain hidden ← seed hidden (post-norm row of the last committed token).
-        hip_d2d(msc.h_in.dev, msc.h_row.dev as *const c_void, h * 4)?;
-        let tok_dev = msc.tok.dev;
+        hip_d2d(
+            msc.h_in.as_mut_ptr(),
+            msc.h_row.as_mut_ptr() as *const c_void,
+            h * 4,
+        )?;
+        let tok_dev = msc.tok.as_mut_ptr();
         hip_h2d(tok_dev, by_i32(&[tok]))?;
         let pos0 = self.sessions[self.cur].n_seen as i32;
         // Rope position for the draft Q (fused norm+rope reads `sc.pos`).
         self.sc.pos_host[0] = pos0;
-        hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..1]))?;
+        hip_h2d(self.sc.pos.as_mut_ptr(), by_i32(&self.sc.pos_host[..1]))?;
         // Mask bound: committed keys only.
         let mask: i32 = pos0.wrapping_sub(1);
-        hip_h2d(msc.mask_pos.dev, by_i32(&[mask]))?;
+        hip_h2d(msc.mask_pos.as_mut_ptr(), by_i32(&[mask]))?;
         let rope_adv = self.rope_adv_enabled();
         for k in 0..n {
             if rope_adv && k > 0 {
                 self.sc.pos_host[0] = pos0 + k as i32;
-                hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..1]))?;
+                hip_h2d(self.sc.pos.as_mut_ptr(), by_i32(&self.sc.pos_host[..1]))?;
             }
             self.mtp_step(k)?;
             self.mtp_step_greedy(k)?;
         }
         let mut out = vec![0i32; n];
-        hip_d2h(by_i32_mut(&mut out), msc.picks.dev)?;
+        hip_d2h(by_i32_mut(&mut out), msc.picks.as_mut_ptr())?;
         Ok(out)
     }
 
@@ -2184,25 +2152,55 @@ impl Gemma4Engine {
             (self.tk.tk_embed_q8_0)(
                 c,
                 self.model.token_embd.dev,
-                msc.tok.dev as *const i32,
-                msc.cat.dev as *mut f32,
+                msc.tok.as_mut_ptr() as *const i32,
+                msc.cat.as_mut_ptr() as *mut f32,
                 h as i32,
                 1,
                 s,
             )
         })?;
-        hip_d2d(msc.cat.off(h), msc.h_in.dev as *const c_void, h * 4)?;
-        self.quantize(msc.cat.dev as *const f32, msc.xq.dev, 2 * h, 1)?;
-        self.project(&mtp.pre_proj, msc.xq.dev as *const c_void, msc.cur.dev, 1)?;
+        hip_d2d(
+            unsafe { msc.cat.offset_f32(h) },
+            msc.h_in.as_mut_ptr() as *const c_void,
+            h * 4,
+        )?;
+        self.quantize(
+            msc.cat.as_mut_ptr() as *const f32,
+            msc.xq.as_mut_ptr(),
+            2 * h,
+            1,
+        )?;
+        self.project(
+            &mtp.pre_proj,
+            msc.xq.as_mut_ptr() as *const c_void,
+            msc.cur.as_mut_ptr(),
+            1,
+        )?;
 
         for b in &mtp.blocks {
             let src = mtp.pool_layer(b, meta);
             let hd = b.head_dim;
             // Q: norm → project → fused per-head q-norm + rope at pos0.
-            self.rms_norm_to(msc.normed.dev, msc.cur.dev, &b.attn_norm, 1, MTP_HIDDEN)?;
-            self.quantize(msc.normed.dev as *const f32, msc.xq.dev, MTP_HIDDEN, 1)?;
-            self.project(&b.q, msc.xq.dev as *const c_void, msc.q.dev, 1)?;
-            self.head_norm_rope(msc.q.dev, &b.q_norm, MTP_N_HEAD, hd, MTP_N_HEAD)?;
+            self.rms_norm_to(
+                msc.normed.as_mut_ptr(),
+                msc.cur.as_mut_ptr(),
+                &b.attn_norm,
+                1,
+                MTP_HIDDEN,
+            )?;
+            self.quantize(
+                msc.normed.as_mut_ptr() as *const f32,
+                msc.xq.as_mut_ptr(),
+                MTP_HIDDEN,
+                1,
+            )?;
+            self.project(
+                &b.q,
+                msc.xq.as_mut_ptr() as *const c_void,
+                msc.q.as_mut_ptr(),
+                1,
+            )?;
+            self.head_norm_rope(msc.q.as_mut_ptr(), &b.q_norm, MTP_N_HEAD, hd, MTP_N_HEAD)?;
 
             // Attention against the shared target pool.  Geometry matches the
             // source layer exactly (16 Q heads, same n_kv/head_dim), so the
@@ -2216,11 +2214,11 @@ impl Gemma4Engine {
                     .tk_gemma4_attn_decode
                     .expect("gemma4 attn kernels missing: rebuild libtalus_kernels"))(
                     c,
-                    msc.q.dev as *const f32,
-                    p.k.dev,
-                    p.v.as_ref().expect("v pool").dev,
-                    msc.o.dev as *mut f32,
-                    self.sc.attn_scratch.dev as *mut f32,
+                    msc.q.as_mut_ptr() as *const f32,
+                    p.k.as_mut_ptr(),
+                    p.v.as_ref().expect("v pool").as_mut_ptr(),
+                    msc.o.as_mut_ptr() as *mut f32,
+                    self.sc.attn_scratch.as_mut_ptr() as *mut f32,
                     1,
                     MTP_N_HEAD as i32,
                     n_kv as i32,
@@ -2231,40 +2229,105 @@ impl Gemma4Engine {
                     // kernel's X/D form needs the uncapped total).
                     p.stored as i32,
                     1.0,
-                    msc.mask_pos.dev as *const i32,
+                    msc.mask_pos.as_mut_ptr() as *const i32,
                     s,
                 )
             })?;
 
             // O-proj → post-attn norm → residual (alpha 1: no γ folding here).
-            self.quantize(msc.o.dev as *const f32, msc.xq.dev, MTP_N_HEAD * hd, 1)?;
-            self.project(&b.o, msc.xq.dev as *const c_void, msc.aux.dev, 1)?;
-            self.rms_norm(msc.aux.dev, Some(&b.post_attention_norm), 1, MTP_HIDDEN)?;
-            self.axpy(msc.cur.dev, msc.aux.dev, 1.0, MTP_HIDDEN)?;
+            self.quantize(
+                msc.o.as_mut_ptr() as *const f32,
+                msc.xq.as_mut_ptr(),
+                MTP_N_HEAD * hd,
+                1,
+            )?;
+            self.project(
+                &b.o,
+                msc.xq.as_mut_ptr() as *const c_void,
+                msc.aux.as_mut_ptr(),
+                1,
+            )?;
+            self.rms_norm(
+                msc.aux.as_mut_ptr(),
+                Some(&b.post_attention_norm),
+                1,
+                MTP_HIDDEN,
+            )?;
+            self.axpy(msc.cur.as_mut_ptr(), msc.aux.as_mut_ptr(), 1.0, MTP_HIDDEN)?;
 
             // GEGLU FFN: gelu-tanh on the gate product times the up product
             // (ggml's LLM_FFN_GELU == the engine's `gelu_mul`), then down.
-            self.rms_norm_to(msc.normed.dev, msc.cur.dev, &b.ffn_norm, 1, MTP_HIDDEN)?;
-            self.quantize(msc.normed.dev as *const f32, msc.xq.dev, MTP_HIDDEN, 1)?;
-            self.project(&b.gate, msc.xq.dev as *const c_void, msc.g.dev, 1)?;
-            self.project(&b.up, msc.xq.dev as *const c_void, msc.u.dev, 1)?;
-            self.gelu_mul(msc.g.dev, msc.u.dev as *const c_void, b.ffn)?;
-            self.quantize(msc.g.dev as *const f32, msc.xq.dev, b.ffn, 1)?;
-            self.project(&b.down, msc.xq.dev as *const c_void, msc.aux2.dev, 1)?;
-            self.rms_norm(msc.aux2.dev, Some(&b.post_ffw_norm), 1, MTP_HIDDEN)?;
-            self.axpy(msc.cur.dev, msc.aux2.dev, 1.0, MTP_HIDDEN)?;
+            self.rms_norm_to(
+                msc.normed.as_mut_ptr(),
+                msc.cur.as_mut_ptr(),
+                &b.ffn_norm,
+                1,
+                MTP_HIDDEN,
+            )?;
+            self.quantize(
+                msc.normed.as_mut_ptr() as *const f32,
+                msc.xq.as_mut_ptr(),
+                MTP_HIDDEN,
+                1,
+            )?;
+            self.project(
+                &b.gate,
+                msc.xq.as_mut_ptr() as *const c_void,
+                msc.g.as_mut_ptr(),
+                1,
+            )?;
+            self.project(
+                &b.up,
+                msc.xq.as_mut_ptr() as *const c_void,
+                msc.u.as_mut_ptr(),
+                1,
+            )?;
+            self.gelu_mul(
+                msc.g.as_mut_ptr(),
+                msc.u.as_mut_ptr() as *const c_void,
+                b.ffn,
+            )?;
+            self.quantize(
+                msc.g.as_mut_ptr() as *const f32,
+                msc.xq.as_mut_ptr(),
+                b.ffn,
+                1,
+            )?;
+            self.project(
+                &b.down,
+                msc.xq.as_mut_ptr() as *const c_void,
+                msc.aux2.as_mut_ptr(),
+                1,
+            )?;
+            self.rms_norm(msc.aux2.as_mut_ptr(), Some(&b.post_ffw_norm), 1, MTP_HIDDEN)?;
+            self.axpy(msc.cur.as_mut_ptr(), msc.aux2.as_mut_ptr(), 1.0, MTP_HIDDEN)?;
 
             // layer_output_scale: cur += (s-1)·cur (the engine's alias trick).
             if b.out_scale != 1.0 {
-                self.axpy(msc.cur.dev, msc.cur.dev, b.out_scale - 1.0, MTP_HIDDEN)?;
+                self.axpy(
+                    msc.cur.as_mut_ptr(),
+                    msc.cur.as_mut_ptr(),
+                    b.out_scale - 1.0,
+                    MTP_HIDDEN,
+                )?;
             }
         }
 
         // Final norm → own head: the logits row lands in `msc.logits.dev`; the
         // token choice is the tail's job (greedy argmax or host-drawn sample).
-        self.rms_norm(msc.cur.dev, Some(&mtp.output_norm), 1, MTP_HIDDEN)?;
-        self.quantize(msc.cur.dev as *const f32, msc.xq.dev, MTP_HIDDEN, 1)?;
-        self.project(&mtp.head, msc.xq.dev as *const c_void, msc.logits.dev, 1)?;
+        self.rms_norm(msc.cur.as_mut_ptr(), Some(&mtp.output_norm), 1, MTP_HIDDEN)?;
+        self.quantize(
+            msc.cur.as_mut_ptr() as *const f32,
+            msc.xq.as_mut_ptr(),
+            MTP_HIDDEN,
+            1,
+        )?;
+        self.project(
+            &mtp.head,
+            msc.xq.as_mut_ptr() as *const c_void,
+            msc.logits.as_mut_ptr(),
+            1,
+        )?;
         Ok(())
     }
 
@@ -2283,10 +2346,10 @@ impl Gemma4Engine {
         self.call(|c, s| unsafe {
             (self.tk.tk_argmax_rows)(
                 c,
-                msc.logits.dev as *const f32,
+                msc.logits.as_mut_ptr() as *const f32,
                 1,
                 vocab,
-                (msc.picks.dev as *mut i32).add(k),
+                (msc.picks.as_mut_ptr() as *mut i32).add(k),
                 s,
             )
         })?;
@@ -2294,12 +2357,17 @@ impl Gemma4Engine {
         // pos0)` with the just-drafted id) — not the round's seed token.
         unsafe {
             hip_d2d(
-                msc.tok.dev,
-                (msc.picks.dev as *const i32).add(k) as *const c_void,
+                msc.tok.as_mut_ptr(),
+                (msc.picks.as_mut_ptr() as *const i32).add(k) as *const c_void,
                 4,
             )?
         };
-        self.project(&mtp.post_proj, msc.xq.dev as *const c_void, msc.h_in.dev, 1)?;
+        self.project(
+            &mtp.post_proj,
+            msc.xq.as_mut_ptr() as *const c_void,
+            msc.h_in.as_mut_ptr(),
+            1,
+        )?;
         Ok(())
     }
 
@@ -2315,8 +2383,13 @@ impl Gemma4Engine {
             .msc
             .as_ref()
             .ok_or_else(|| invalid("mtp scratch missing"))?;
-        hip_h2d(msc.tok.dev, by_i32(&[tok_id]))?;
-        self.project(&mtp.post_proj, msc.xq.dev as *const c_void, msc.h_in.dev, 1)?;
+        hip_h2d(msc.tok.as_mut_ptr(), by_i32(&[tok_id]))?;
+        self.project(
+            &mtp.post_proj,
+            msc.xq.as_mut_ptr() as *const c_void,
+            msc.h_in.as_mut_ptr(),
+            1,
+        )?;
         Ok(())
     }
 
@@ -2340,20 +2413,24 @@ impl Gemma4Engine {
         // Same seed block as the greedy round: chain hidden ← last committed
         // post-norm row, seed token at rope position `n_seen`, mask bound to
         // committed keys only.
-        hip_d2d(msc.h_in.dev, msc.h_row.dev as *const c_void, h * 4)?;
-        let tok_dev = msc.tok.dev;
+        hip_d2d(
+            msc.h_in.as_mut_ptr(),
+            msc.h_row.as_mut_ptr() as *const c_void,
+            h * 4,
+        )?;
+        let tok_dev = msc.tok.as_mut_ptr();
         hip_h2d(tok_dev, by_i32(&[tok]))?;
         let pos0 = self.sessions[self.cur].n_seen as i32;
         self.sc.pos_host[0] = pos0;
-        hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..1]))?;
+        hip_h2d(self.sc.pos.as_mut_ptr(), by_i32(&self.sc.pos_host[..1]))?;
         let mask: i32 = pos0.wrapping_sub(1);
-        hip_h2d(msc.mask_pos.dev, by_i32(&[mask]))?;
+        hip_h2d(msc.mask_pos.as_mut_ptr(), by_i32(&[mask]))?;
 
         let vocab = self.model.meta.n_vocab;
         if self.mtp_row.len() < vocab {
             self.mtp_row.resize(vocab, 0.0);
         }
-        let logits_dev = msc.logits.dev as *const c_void;
+        let logits_dev = msc.logits.as_mut_ptr() as *const c_void;
         // Device post-pass parity with `mtp_verify`: cap+rescale the head row
         // on-device before its D2H so the draw callback must NOT re-cap.
         let dev_cap = self.dev_cap_enabled();
@@ -2367,7 +2444,7 @@ impl Gemma4Engine {
         for k in 0..n {
             if rope_adv && k > 0 {
                 self.sc.pos_host[0] = pos0 + k as i32;
-                hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..1]))?;
+                hip_h2d(self.sc.pos.as_mut_ptr(), by_i32(&self.sc.pos_host[..1]))?;
             }
             if spec_time {
                 let t = std::time::Instant::now();
@@ -2471,7 +2548,7 @@ impl Gemma4Engine {
             .as_ref()
             .ok_or_else(|| invalid("mtp scratch gone"))?
             .picks
-            .dev;
+            .as_mut_ptr();
         let mut picks = vec![0i32; t];
         if spec_time {
             let t0 = std::time::Instant::now();
@@ -2492,7 +2569,7 @@ impl Gemma4Engine {
                     .ok_or_else(|| invalid("mtp scratch gone"))?;
                 (
                     self.model.meta.n_vocab,
-                    msc.logits_rows.dev as *const c_void,
+                    msc.logits_rows.as_mut_ptr() as *const c_void,
                 )
             };
             rows.resize(t * v, 0.0);
@@ -2593,10 +2670,10 @@ impl Gemma4Engine {
             }
             let seg1 = (p.rows - p.next).min(t);
             let seg2 = t - seg1;
-            let kd = msc.save_k.dev as *mut u8;
-            let vd = msc.save_v.dev as *mut u8;
-            let kp = p.k.dev as *const u8;
-            let vp = p.v.as_ref().expect("v pool").dev as *const u8;
+            let kd = msc.save_k.as_mut_ptr() as *mut u8;
+            let vd = msc.save_v.as_mut_ptr() as *mut u8;
+            let kp = p.k.as_mut_ptr() as *const u8;
+            let vp = p.v.as_ref().expect("v pool").as_mut_ptr() as *const u8;
             unsafe {
                 hip_d2d(
                     kd.add(off_k) as *mut c_void,
@@ -2652,7 +2729,12 @@ impl Gemma4Engine {
                 .msc
                 .as_ref()
                 .ok_or_else(|| invalid("mtp scratch missing"))?;
-            (m.save_k.dev, m.save_v.dev, m.h_all.dev, m.h_row.dev)
+            (
+                m.save_k.as_mut_ptr(),
+                m.save_v.as_mut_ptr(),
+                m.h_all.as_mut_ptr(),
+                m.h_row.as_mut_ptr(),
+            )
         };
         // Restore committed rows clobbered by the speculative tail.  The
         // wrap test mirrors `mtp_save_regions` exactly (`next0 = base % rows`).
@@ -2664,8 +2746,8 @@ impl Gemma4Engine {
             if next0 + t_all <= p.rows {
                 continue; // never saved for this pool — offsets do not advance
             }
-            let kp = p.k.dev as *mut u8;
-            let vp = p.v.as_ref().expect("v pool").dev as *mut u8;
+            let kp = p.k.as_mut_ptr() as *mut u8;
+            let vp = p.v.as_ref().expect("v pool").as_mut_ptr() as *mut u8;
             for j in accepted + 1..t_all {
                 let phys = (next0 + j) % p.rows;
                 unsafe {
@@ -2774,7 +2856,7 @@ impl Gemma4Engine {
         if self
             .yield_stream_save
             .as_ref()
-            .is_none_or(|b| b.nbytes < save_bytes)
+            .is_none_or(|b| b.bytes() < save_bytes)
         {
             self.yield_stream_save = Some(DevBuf::alloc(save_bytes)?);
         }
@@ -2885,13 +2967,13 @@ impl Gemma4Engine {
         }
         let alloc_and_copy =
             |buf: &DevBuf, old_rows: usize, new_rows: usize, copy: usize| -> Result<DevBuf> {
-                let row_bytes = buf.nbytes / old_rows;
+                let row_bytes = buf.bytes() / old_rows;
                 if row_bytes == 0 {
                     return DevBuf::alloc(0);
                 }
                 let fresh = DevBuf::alloc(new_rows * row_bytes)?;
                 if copy > 0 {
-                    hip_d2d(fresh.dev, buf.dev, copy * row_bytes)?;
+                    hip_d2d(fresh.as_mut_ptr(), buf.as_mut_ptr(), copy * row_bytes)?;
                 }
                 Ok(fresh)
             };
@@ -2947,7 +3029,7 @@ impl Gemma4Engine {
             .pools
             .iter()
             .map(|p| {
-                p.k.nbytes + p.v.as_ref().map_or(0, |b| b.nbytes) + p.k16.nbytes + p.v16.nbytes
+                p.k.bytes() + p.v.as_ref().map_or(0, |b| b.bytes()) + p.k16.bytes() + p.v16.bytes()
             })
             .sum::<usize>()
             >> 20
@@ -3022,7 +3104,7 @@ impl Gemma4Engine {
         };
         // The combine kernel's shared operand must be a nonnull zero block for
         // the vec4 path; it is never written afterwards.
-        unsafe { hip_sys::hipMemset(sc.moe_zero.dev, 0, (t * h * 4) as _) };
+        unsafe { hip_sys::hipMemset(sc.moe_zero.as_mut_ptr(), 0, (t * h * 4) as _) };
         Ok(sc)
     }
 
@@ -3033,7 +3115,7 @@ impl Gemma4Engine {
         for (slot, il) in [(0usize, 0usize), (1, 29)] {
             let omega = &tabs[il];
             let dev = DevBuf::alloc(omega.len() * 4)?;
-            hip_h2d(dev.dev, by_f32(omega))?;
+            hip_h2d(dev.as_mut_ptr(), by_f32(omega))?;
             self.rope_dev[slot] = Some(dev);
         }
         Ok(())
@@ -3080,7 +3162,7 @@ impl Gemma4Engine {
     }
 
     fn rms_norm(&self, x: *mut c_void, w: Option<&DevBuf>, rows: usize, cols: usize) -> Result<()> {
-        let wp = w.map_or(std::ptr::null(), |v| v.dev as *const f32);
+        let wp = w.map_or(std::ptr::null(), |v| v.as_mut_ptr() as *const f32);
         let eps = self.model.meta.rms_eps;
         self.call(|c, s| unsafe {
             (self.tk.tk_rms_norm)(c, x as *mut f32, wp, rows as i64, cols as i64, eps, s)
@@ -3101,7 +3183,7 @@ impl Gemma4Engine {
                 c,
                 dst as *mut f32,
                 src as *const f32,
-                w.dev as *const f32,
+                w.as_mut_ptr() as *const f32,
                 rows as i32,
                 cols as i32,
                 eps,
@@ -3230,7 +3312,7 @@ impl Gemma4Engine {
         let f = self.tk.tk_rms_norm_to_half;
         match f {
             Some(f) => {
-                let wp = w.map_or(std::ptr::null(), |v| v.dev as *const f32);
+                let wp = w.map_or(std::ptr::null(), |v| v.as_mut_ptr() as *const f32);
                 let eps = self.model.meta.rms_eps;
                 self.call(|c, s| unsafe {
                     f(
@@ -3322,7 +3404,7 @@ impl Gemma4Engine {
     ) -> Result<()> {
         let omega = self.rope_omega_ptr(head_dim);
         let eps = self.model.meta.rms_eps;
-        let pos = self.sc.pos.dev as *const i32;
+        let pos = self.sc.pos.as_mut_ptr() as *const i32;
         self.call(|c, s| unsafe {
             (self
                 .tk
@@ -3330,7 +3412,7 @@ impl Gemma4Engine {
                 .expect("gemma4 rope kernel missing: rebuild libtalus_kernels"))(
                 c,
                 x as *mut f32,
-                w.dev as *const f32,
+                w.as_mut_ptr() as *const f32,
                 rows as i32,
                 eps,
                 head_dim as i32,
@@ -3358,7 +3440,7 @@ impl Gemma4Engine {
     ) -> Result<()> {
         let omega = self.rope_omega_ptr(head_dim);
         let eps = self.model.meta.rms_eps;
-        let pos = self.sc.pos.dev as *const i32;
+        let pos = self.sc.pos.as_mut_ptr() as *const i32;
         self.call(|c, s| unsafe {
             (self
                 .tk
@@ -3366,14 +3448,14 @@ impl Gemma4Engine {
                 .expect("gemma4 rope_post kernel missing: rebuild libtalus_kernels"))(
                 c,
                 x as *mut f32,
-                w.dev as *const f32,
+                w.as_mut_ptr() as *const f32,
                 rows as i32,
                 eps,
                 head_dim as i32,
                 omega,
                 pos,
                 pos_div as i32,
-                post_w.dev as *const f32,
+                post_w.as_mut_ptr() as *const f32,
                 pairs as i32,
                 s,
             )
@@ -3406,7 +3488,10 @@ impl Gemma4Engine {
     /// Slot 0 = SWA (head_dim 256), slot 1 = global (512).
     fn rope_omega_ptr(&self, head_dim: usize) -> *const f32 {
         let slot = usize::from(head_dim == 512);
-        self.rope_dev[slot].as_ref().expect("rope omega built").dev as *const f32
+        self.rope_dev[slot]
+            .as_ref()
+            .expect("rope omega built")
+            .as_mut_ptr() as *const f32
     }
 
     // ---- forward pass ----------------------------------------------------
@@ -3464,14 +3549,14 @@ impl Gemma4Engine {
         for (b, &(s, _)) in groups.iter().enumerate() {
             self.sc.pos_host[b] = self.sessions[s].n_seen as i32;
         }
-        hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..t]))?;
-        hip_h2d(self.sc.tok.dev, by_i32(tokens))?;
+        hip_h2d(self.sc.pos.as_mut_ptr(), by_i32(&self.sc.pos_host[..t]))?;
+        hip_h2d(self.sc.tok.as_mut_ptr(), by_i32(tokens))?;
         self.call(|c, strm| unsafe {
             (self.tk.tk_embed_q8_0)(
                 c,
                 self.model.token_embd.dev,
-                self.sc.tok.dev as *const i32,
-                self.sc.stream.dev as *mut f32,
+                self.sc.tok.as_mut_ptr() as *const i32,
+                self.sc.stream.as_mut_ptr() as *mut f32,
                 h as i32,
                 t as i32,
                 strm,
@@ -3489,8 +3574,8 @@ impl Gemma4Engine {
             self.mlp_layer_t += wm.elapsed().as_secs_f64();
             let layer_scale = self.model.layers[il].layer_scalar;
             self.axpy(
-                self.sc.stream.dev,
-                self.sc.stream.dev as *const c_void,
+                self.sc.stream.as_mut_ptr(),
+                self.sc.stream.as_mut_ptr() as *const c_void,
                 layer_scale - 1.0,
                 t * h,
             )?;
@@ -3505,17 +3590,22 @@ impl Gemma4Engine {
         // rows to the host mirror (same EMBD_SCALE undo as `last_logits`).
         let v = meta.n_vocab;
         self.rms_norm_to(
-            self.sc.normed.dev,
-            self.sc.stream.dev,
+            self.sc.normed.as_mut_ptr(),
+            self.sc.stream.as_mut_ptr(),
             &self.model.output_norm,
             t,
             h,
         )?;
-        self.quantize(self.sc.normed.dev as *const f32, self.sc.xq.dev, h, t)?;
+        self.quantize(
+            self.sc.normed.as_mut_ptr() as *const f32,
+            self.sc.xq.as_mut_ptr(),
+            h,
+            t,
+        )?;
         self.project(
             &self.model.token_embd,
-            self.sc.xq.dev as *const c_void,
-            self.sc.win.dev,
+            self.sc.xq.as_mut_ptr() as *const c_void,
+            self.sc.win.as_mut_ptr(),
             t,
         )?;
         if self.sc.win_host.len() != t * v {
@@ -3524,7 +3614,7 @@ impl Gemma4Engine {
         for b in 0..t {
             hip_d2h(
                 by_f32_mut(&mut self.sc.win_host[b * v..(b + 1) * v]),
-                self.sc.win.off(b * v),
+                unsafe { self.sc.win.offset_f32(b * v) },
             )?;
         }
         for x in self.sc.win_host.iter_mut() {
@@ -3569,8 +3659,8 @@ impl Gemma4Engine {
         if self.win_h.is_none() {
             self.win_h = Some(DevBuf::alloc(self.sessions.len() * h * 4)?);
         }
-        let src = self.sc.stream.off(row * h);
-        let dst = self.win_h.as_ref().expect("win_h").off(sess * h);
+        let src = unsafe { self.sc.stream.offset_f32(row * h) };
+        let dst = unsafe { self.win_h.as_ref().expect("win_h").offset_f32(sess * h) };
         self.rms_norm_to(dst, src, &self.model.output_norm, 1, h)?;
         Ok(())
     }
@@ -3606,11 +3696,13 @@ impl Gemma4Engine {
         // Seed hidden rows ← staging; seed tokens → device.
         let mut wd = self.wdraft.take().expect("wdraft");
         {
-            let win_h = self.win_h.as_ref().expect("win_h").dev as *const c_void;
+            let win_h = self.win_h.as_ref().expect("win_h").as_mut_ptr() as *const c_void;
             for j in 0..s {
+                // SAFETY: `wd.h_in` and `win_h` are live device buffers and both offsets
+                // stay within their allocated ranges (the old `DevBuf::off` contract).
                 unsafe {
                     hip_d2d(
-                        wd.h_in.off(j * h),
+                        wd.h_in.offset_f32(j * h),
                         (win_h as *const u8).add(seeds[j].0 * h * 4) as *const c_void,
                         h * 4,
                     )?;
@@ -3618,7 +3710,7 @@ impl Gemma4Engine {
             }
         }
         let seed_toks: Vec<i32> = seeds.iter().map(|&(_, t)| t).collect();
-        hip_h2d(wd.tok.dev, by_i32(&seed_toks))?;
+        hip_h2d(wd.tok.as_mut_ptr(), by_i32(&seed_toks))?;
         // Per-row rope positions and mask bounds (committed keys only).
         let mut pos = vec![0i32; s];
         let mut mask = vec![0i32; s];
@@ -3626,8 +3718,8 @@ impl Gemma4Engine {
             pos[j] = self.sessions[seeds[j].0].n_seen as i32;
             mask[j] = pos[j] - 1;
         }
-        hip_h2d(self.sc.pos.dev, by_i32(&pos))?;
-        hip_h2d(wd.maskpos.dev, by_i32(&mask))?;
+        hip_h2d(self.sc.pos.as_mut_ptr(), by_i32(&pos))?;
+        hip_h2d(wd.maskpos.as_mut_ptr(), by_i32(&mask))?;
         let out = self.mtp_draft_loop(&mut wd, seeds, d, &mut pos)?;
         self.wdraft = Some(wd);
         Ok(out)
@@ -3686,14 +3778,14 @@ impl Gemma4Engine {
         }
         let mut next0 = Vec::new();
         self.win_save_regions(&wchains, &mut next0)?;
-        hip_h2d(self.sc.pos.dev, by_i32(&pos))?;
-        hip_h2d(self.sc.tok.dev, by_i32(&rows))?;
+        hip_h2d(self.sc.pos.as_mut_ptr(), by_i32(&pos))?;
+        hip_h2d(self.sc.tok.as_mut_ptr(), by_i32(&rows))?;
         self.call(|c, strm| unsafe {
             (self.tk.tk_embed_q8_0)(
                 c,
                 self.model.token_embd.dev,
-                self.sc.tok.dev as *const i32,
-                self.sc.stream.dev as *mut f32,
+                self.sc.tok.as_mut_ptr() as *const i32,
+                self.sc.stream.as_mut_ptr() as *mut f32,
                 h as i32,
                 total as i32,
                 strm,
@@ -3717,8 +3809,8 @@ impl Gemma4Engine {
             v_mlp += vm.elapsed().as_secs_f64();
             let layer_scale = self.model.layers[il].layer_scalar;
             self.axpy(
-                self.sc.stream.dev,
-                self.sc.stream.dev as *const c_void,
+                self.sc.stream.as_mut_ptr(),
+                self.sc.stream.as_mut_ptr() as *const c_void,
                 layer_scale - 1.0,
                 total * h,
             )?;
@@ -3734,17 +3826,22 @@ impl Gemma4Engine {
         // Head: norm every row, tied project, device argmax per row.
         let wv_rows = self.wv_rows.as_ref().expect("wv_rows");
         self.rms_norm_to(
-            wv_rows.dev,
-            self.sc.stream.dev,
+            wv_rows.as_mut_ptr(),
+            self.sc.stream.as_mut_ptr(),
             &self.model.output_norm,
             total,
             h,
         )?;
-        self.quantize(wv_rows.dev as *const f32, self.sc.xq.dev, h, total)?;
+        self.quantize(
+            wv_rows.as_mut_ptr() as *const f32,
+            self.sc.xq.as_mut_ptr(),
+            h,
+            total,
+        )?;
         self.project(
             &self.model.token_embd,
-            self.sc.xq.dev as *const c_void,
-            self.wlogits.as_ref().expect("wlogits").dev,
+            self.sc.xq.as_mut_ptr() as *const c_void,
+            self.wlogits.as_ref().expect("wlogits").as_mut_ptr(),
             total,
         )?;
         if wchk {
@@ -3755,10 +3852,10 @@ impl Gemma4Engine {
         self.call(|c, strm| unsafe {
             (self.tk.tk_argmax_rows)(
                 c,
-                self.wlogits.as_ref().expect("wlogits").dev as *const f32,
+                self.wlogits.as_ref().expect("wlogits").as_mut_ptr() as *const f32,
                 total as i32,
                 vocab,
-                self.wpicks.as_ref().expect("wpicks").dev as *mut i32,
+                self.wpicks.as_ref().expect("wpicks").as_mut_ptr() as *mut i32,
                 strm,
             )
         })?;
@@ -3769,7 +3866,7 @@ impl Gemma4Engine {
         let mut picks = vec![0i32; total];
         hip_d2h(
             by_i32_mut(&mut picks),
-            self.wpicks.as_ref().expect("wpicks").dev,
+            self.wpicks.as_ref().expect("wpicks").as_mut_ptr(),
         )?;
         self.wlast = Some(WVerifyState {
             chains: wchains,
@@ -3820,8 +3917,8 @@ impl Gemma4Engine {
         }
         let plan = self.win_save_iter(wchains, next0);
         let meta = &self.model.meta;
-        let sk = self.wsave_k.as_ref().expect("wsave_k").dev as *mut u8;
-        let sv = self.wsave_v.as_ref().expect("wsave_v").dev as *mut u8;
+        let sk = self.wsave_k.as_ref().expect("wsave_k").as_mut_ptr() as *mut u8;
+        let sv = self.wsave_v.as_ref().expect("wsave_v").as_mut_ptr() as *mut u8;
         for &(il, sess, off_k, off_v, len) in &plan {
             let p = &self.sessions[sess].pools[il];
             let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
@@ -3833,8 +3930,8 @@ impl Gemma4Engine {
             let next0 = base % p.rows;
             let seg1 = (p.rows - next0).min(len);
             let seg2 = len - seg1;
-            let kp = p.k.dev as *const u8;
-            let vp = p.v.as_ref().expect("v pool").dev as *const u8;
+            let kp = p.k.as_mut_ptr() as *const u8;
+            let vp = p.v.as_ref().expect("v pool").as_mut_ptr() as *const u8;
             unsafe {
                 hip_d2d(
                     sk.add(off_k) as *mut c_void,
@@ -3879,8 +3976,8 @@ impl Gemma4Engine {
         let plan = self.win_save_iter(&st.chains, &st.next0);
         let meta = &self.model.meta;
         let h = meta.n_embd;
-        let sk = self.wsave_k.as_ref().expect("wsave_k").dev as *mut u8;
-        let sv = self.wsave_v.as_ref().expect("wsave_v").dev as *mut u8;
+        let sk = self.wsave_k.as_ref().expect("wsave_k").as_mut_ptr() as *mut u8;
+        let sv = self.wsave_v.as_ref().expect("wsave_v").as_mut_ptr() as *mut u8;
         for (j, &(sess, off, len, base)) in st.chains.iter().enumerate() {
             let acc = accepted[j].min(len.saturating_sub(1));
             // Restore the clobbered committed rows of wrapping pools.
@@ -3891,8 +3988,8 @@ impl Gemma4Engine {
                 let p = &self.sessions[sess].pools[il];
                 let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
                 let next0 = base % p.rows;
-                let kp = p.k.dev as *mut u8;
-                let vp = p.v.as_ref().expect("v pool").dev as *mut u8;
+                let kp = p.k.as_mut_ptr() as *mut u8;
+                let vp = p.v.as_ref().expect("v pool").as_mut_ptr() as *mut u8;
                 for jj in acc + 1..l2 {
                     let phys = (next0 + jj) % p.rows;
                     unsafe {
@@ -3921,8 +4018,8 @@ impl Gemma4Engine {
             // Next round's seed hidden: the last committed row of the chain.
             let wv = self.wv_rows.as_ref().expect("wv_rows");
             hip_d2d(
-                self.win_h.as_ref().expect("win_h").off(sess * h),
-                wv.off((off + acc) * h) as *const c_void,
+                unsafe { self.win_h.as_ref().expect("win_h").offset_f32(sess * h) },
+                unsafe { wv.offset_f32((off + acc) * h) } as *const c_void,
                 h * 4,
             )?;
         }
@@ -3952,15 +4049,15 @@ impl Gemma4Engine {
                 for x in pos.iter_mut() {
                     *x += 1;
                 }
-                hip_h2d(self.sc.pos.dev, by_i32(pos))?;
+                hip_h2d(self.sc.pos.as_mut_ptr(), by_i32(pos))?;
             }
             // x = target embedding of the chain token; cat = [emb | h_in].
             self.call(|c, strm| unsafe {
                 (self.tk.tk_embed_q8_0)(
                     c,
                     self.model.token_embd.dev,
-                    wd.tok.dev as *const i32,
-                    wd.emb.dev as *mut f32,
+                    wd.tok.as_mut_ptr() as *const i32,
+                    wd.emb.as_mut_ptr() as *mut f32,
                     h as i32,
                     s as i32,
                     strm,
@@ -3968,42 +4065,69 @@ impl Gemma4Engine {
             })?;
             for j in 0..s {
                 hip_d2d(
-                    wd.cat.off(j * 2 * h),
-                    wd.emb.off(j * h) as *const c_void,
+                    unsafe { wd.cat.offset_f32(j * 2 * h) },
+                    unsafe { wd.emb.offset_f32(j * h) } as *const c_void,
                     h * 4,
                 )?;
                 hip_d2d(
-                    wd.cat.off(j * 2 * h + h),
-                    wd.h_in.off(j * h) as *const c_void,
+                    unsafe { wd.cat.offset_f32(j * 2 * h + h) },
+                    unsafe { wd.h_in.offset_f32(j * h) } as *const c_void,
                     h * 4,
                 )?;
             }
-            self.quantize(wd.cat.dev as *const f32, wd.xq.dev, 2 * h, s)?;
-            self.project(&mtp.pre_proj, wd.xq.dev as *const c_void, wd.cur.dev, s)?;
+            self.quantize(
+                wd.cat.as_mut_ptr() as *const f32,
+                wd.xq.as_mut_ptr(),
+                2 * h,
+                s,
+            )?;
+            self.project(
+                &mtp.pre_proj,
+                wd.xq.as_mut_ptr() as *const c_void,
+                wd.cur.as_mut_ptr(),
+                s,
+            )?;
             for b in &mtp.blocks {
                 let src = mtp.pool_layer(b, meta);
                 let hd = b.head_dim;
                 let full = b.full;
-                self.rms_norm_to(wd.normed.dev, wd.cur.dev, &b.attn_norm, s, MTP_HIDDEN)?;
-                self.quantize(wd.normed.dev as *const f32, wd.xq.dev, MTP_HIDDEN, s)?;
-                self.project(&b.q, wd.xq.dev as *const c_void, wd.q.dev, s)?;
-                self.head_norm_rope(wd.q.dev, &b.q_norm, MTP_N_HEAD * s, hd, MTP_N_HEAD)?;
+                self.rms_norm_to(
+                    wd.normed.as_mut_ptr(),
+                    wd.cur.as_mut_ptr(),
+                    &b.attn_norm,
+                    s,
+                    MTP_HIDDEN,
+                )?;
+                self.quantize(
+                    wd.normed.as_mut_ptr() as *const f32,
+                    wd.xq.as_mut_ptr(),
+                    MTP_HIDDEN,
+                    s,
+                )?;
+                self.project(
+                    &b.q,
+                    wd.xq.as_mut_ptr() as *const c_void,
+                    wd.q.as_mut_ptr(),
+                    s,
+                )?;
+                self.head_norm_rope(wd.q.as_mut_ptr(), &b.q_norm, MTP_N_HEAD * s, hd, MTP_N_HEAD)?;
                 // Attention: one decode call per row against its session's
                 // pool (mask bound = that session's committed count).
                 for j in 0..s {
                     let p = &self.sessions[seeds[j].0].pools[src];
                     let n_kv = meta.n_head_kv(src);
                     let window = if full { 0 } else { meta.swa_window };
-                    let qb =
-                        unsafe { (wd.q.dev as *mut u8).add(j * MTP_N_HEAD * hd * 4) } as *const f32;
-                    let ob =
-                        unsafe { (wd.o.dev as *mut u8).add(j * MTP_N_HEAD * hd * 4) } as *mut f32;
-                    let maskb = unsafe { (wd.maskpos.dev as *mut u8).add(j * 4) } as *const i32;
-                    let kp = p.k.dev;
-                    let vp = p.v.as_ref().expect("v pool").dev;
+                    let qb = unsafe { (wd.q.as_mut_ptr() as *mut u8).add(j * MTP_N_HEAD * hd * 4) }
+                        as *const f32;
+                    let ob = unsafe { (wd.o.as_mut_ptr() as *mut u8).add(j * MTP_N_HEAD * hd * 4) }
+                        as *mut f32;
+                    let maskb =
+                        unsafe { (wd.maskpos.as_mut_ptr() as *mut u8).add(j * 4) } as *const i32;
+                    let kp = p.k.as_mut_ptr();
+                    let vp = p.v.as_ref().expect("v pool").as_mut_ptr();
                     let stride = p.rows as i32;
                     let stored = p.stored as i32;
-                    let scratch = self.sc.attn_scratch.dev as *mut f32;
+                    let scratch = self.sc.attn_scratch.as_mut_ptr() as *mut f32;
                     self.call(|c, strm| unsafe {
                         (self
                             .tk
@@ -4028,50 +4152,130 @@ impl Gemma4Engine {
                         )
                     })?;
                 }
-                self.quantize(wd.o.dev as *const f32, wd.xq.dev, MTP_N_HEAD * hd, s)?;
-                self.project(&b.o, wd.xq.dev as *const c_void, wd.aux.dev, s)?;
-                self.rms_norm(wd.aux.dev, Some(&b.post_attention_norm), s, MTP_HIDDEN)?;
-                self.axpy(wd.cur.dev, wd.aux.dev, 1.0, s * MTP_HIDDEN)?;
-                self.rms_norm_to(wd.normed.dev, wd.cur.dev, &b.ffn_norm, s, MTP_HIDDEN)?;
-                self.quantize(wd.normed.dev as *const f32, wd.xq.dev, MTP_HIDDEN, s)?;
-                self.project(&b.gate, wd.xq.dev as *const c_void, wd.g.dev, s)?;
-                self.project(&b.up, wd.xq.dev as *const c_void, wd.u.dev, s)?;
-                self.gelu_mul(wd.g.dev, wd.u.dev as *const c_void, s * b.ffn)?;
-                self.quantize(wd.g.dev as *const f32, wd.xq.dev, b.ffn, s)?;
-                self.project(&b.down, wd.xq.dev as *const c_void, wd.aux2.dev, s)?;
-                self.rms_norm(wd.aux2.dev, Some(&b.post_ffw_norm), s, MTP_HIDDEN)?;
-                self.axpy(wd.cur.dev, wd.aux2.dev, 1.0, s * MTP_HIDDEN)?;
+                self.quantize(
+                    wd.o.as_mut_ptr() as *const f32,
+                    wd.xq.as_mut_ptr(),
+                    MTP_N_HEAD * hd,
+                    s,
+                )?;
+                self.project(
+                    &b.o,
+                    wd.xq.as_mut_ptr() as *const c_void,
+                    wd.aux.as_mut_ptr(),
+                    s,
+                )?;
+                self.rms_norm(
+                    wd.aux.as_mut_ptr(),
+                    Some(&b.post_attention_norm),
+                    s,
+                    MTP_HIDDEN,
+                )?;
+                self.axpy(
+                    wd.cur.as_mut_ptr(),
+                    wd.aux.as_mut_ptr(),
+                    1.0,
+                    s * MTP_HIDDEN,
+                )?;
+                self.rms_norm_to(
+                    wd.normed.as_mut_ptr(),
+                    wd.cur.as_mut_ptr(),
+                    &b.ffn_norm,
+                    s,
+                    MTP_HIDDEN,
+                )?;
+                self.quantize(
+                    wd.normed.as_mut_ptr() as *const f32,
+                    wd.xq.as_mut_ptr(),
+                    MTP_HIDDEN,
+                    s,
+                )?;
+                self.project(
+                    &b.gate,
+                    wd.xq.as_mut_ptr() as *const c_void,
+                    wd.g.as_mut_ptr(),
+                    s,
+                )?;
+                self.project(
+                    &b.up,
+                    wd.xq.as_mut_ptr() as *const c_void,
+                    wd.u.as_mut_ptr(),
+                    s,
+                )?;
+                self.gelu_mul(
+                    wd.g.as_mut_ptr(),
+                    wd.u.as_mut_ptr() as *const c_void,
+                    s * b.ffn,
+                )?;
+                self.quantize(
+                    wd.g.as_mut_ptr() as *const f32,
+                    wd.xq.as_mut_ptr(),
+                    b.ffn,
+                    s,
+                )?;
+                self.project(
+                    &b.down,
+                    wd.xq.as_mut_ptr() as *const c_void,
+                    wd.aux2.as_mut_ptr(),
+                    s,
+                )?;
+                self.rms_norm(wd.aux2.as_mut_ptr(), Some(&b.post_ffw_norm), s, MTP_HIDDEN)?;
+                self.axpy(
+                    wd.cur.as_mut_ptr(),
+                    wd.aux2.as_mut_ptr(),
+                    1.0,
+                    s * MTP_HIDDEN,
+                )?;
                 if b.out_scale != 1.0 {
-                    self.axpy(wd.cur.dev, wd.cur.dev, b.out_scale - 1.0, s * MTP_HIDDEN)?;
+                    self.axpy(
+                        wd.cur.as_mut_ptr(),
+                        wd.cur.as_mut_ptr(),
+                        b.out_scale - 1.0,
+                        s * MTP_HIDDEN,
+                    )?;
                 }
             }
-            self.rms_norm(wd.cur.dev, Some(&mtp.output_norm), s, MTP_HIDDEN)?;
-            self.quantize(wd.cur.dev as *const f32, wd.xq.dev, MTP_HIDDEN, s)?;
-            self.project(&mtp.head, wd.xq.dev as *const c_void, wd.logits.dev, s)?;
+            self.rms_norm(wd.cur.as_mut_ptr(), Some(&mtp.output_norm), s, MTP_HIDDEN)?;
+            self.quantize(
+                wd.cur.as_mut_ptr() as *const f32,
+                wd.xq.as_mut_ptr(),
+                MTP_HIDDEN,
+                s,
+            )?;
+            self.project(
+                &mtp.head,
+                wd.xq.as_mut_ptr() as *const c_void,
+                wd.logits.as_mut_ptr(),
+                s,
+            )?;
             // Greedy tail: argmax per row, chain the pick, post_project.
             let vocab = v as i32;
             self.call(|c, strm| unsafe {
                 (self.tk.tk_argmax_rows)(
                     c,
-                    wd.logits.dev as *const f32,
+                    wd.logits.as_mut_ptr() as *const f32,
                     s as i32,
                     vocab,
-                    wd.picks.dev as *mut i32,
+                    wd.picks.as_mut_ptr() as *mut i32,
                     strm,
                 )
             })?;
-            hip_d2h(by_i32_mut(&mut picks_host), wd.picks.dev)?;
+            hip_d2h(by_i32_mut(&mut picks_host), wd.picks.as_mut_ptr())?;
             for j in 0..s {
                 out[j * d + k] = picks_host[j];
                 unsafe {
                     hip_d2d(
-                        (wd.tok.dev as *mut u8).add(j * 4) as *mut c_void,
-                        (wd.picks.dev as *const u8).add(j * 4) as *const c_void,
+                        (wd.tok.as_mut_ptr() as *mut u8).add(j * 4) as *mut c_void,
+                        (wd.picks.as_mut_ptr() as *const u8).add(j * 4) as *const c_void,
                         4,
                     )?;
                 }
             }
-            self.project(&mtp.post_proj, wd.xq.dev as *const c_void, wd.h_in.dev, s)?;
+            self.project(
+                &mtp.post_proj,
+                wd.xq.as_mut_ptr() as *const c_void,
+                wd.h_in.as_mut_ptr(),
+                s,
+            )?;
         }
         Ok(out)
     }
@@ -4112,17 +4316,17 @@ impl Gemma4Engine {
         for (i, ph) in self.sc.pos_host[..t].iter_mut().enumerate() {
             *ph = (pos0 + i) as i32;
         }
-        hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..t]))?;
+        hip_h2d(self.sc.pos.as_mut_ptr(), by_i32(&self.sc.pos_host[..t]))?;
 
         // Embedding: pre-scaled Q8_0 table (delta × sqrt(n_embd)); the raw
         // (γ-scaled) residual stream starts here.  `tok_dev` must be on-device.
-        hip_h2d(self.sc.tok.dev, by_i32(tokens))?;
+        hip_h2d(self.sc.tok.as_mut_ptr(), by_i32(tokens))?;
         self.call(|c, s| unsafe {
             (self.tk.tk_embed_q8_0)(
                 c,
                 self.model.token_embd.dev,
-                self.sc.tok.dev as *const i32,
-                self.sc.stream.dev as *mut f32,
+                self.sc.tok.as_mut_ptr() as *const i32,
+                self.sc.stream.as_mut_ptr() as *mut f32,
                 h as i32,
                 t as i32,
                 s,
@@ -4133,8 +4337,11 @@ impl Gemma4Engine {
 
         if let Ok(path) = std::env::var("TALUS_GEMMA4_EMBD_DUMP") {
             unsafe { hip_sys::hipDeviceSynchronize() };
-            let row0 = f32s(self.sc.stream.dev as *const c_void, h);
-            let row = f32s(self.sc.stream.off((t - 1) * h) as *const c_void, h);
+            let row0 = f32s(self.sc.stream.as_mut_ptr() as *const c_void, h);
+            let row = f32s(
+                unsafe { self.sc.stream.offset_f32((t - 1) * h) } as *const c_void,
+                h,
+            );
             use std::io::Write as _;
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
@@ -4171,7 +4378,7 @@ impl Gemma4Engine {
             let g0 = 1.0f32;
             self.attn_layer(il, t, g0, &[(self.cur, 0, t)])?;
             if self.env_dbg && il == 1 {
-                let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
+                let sn = f32s(self.sc.stream.as_mut_ptr() as *const c_void, t * h);
                 let n0 = sn.iter().filter(|v| v.is_nan()).count();
                 let m = sn
                     .iter()
@@ -4188,8 +4395,8 @@ impl Gemma4Engine {
             // in-place x *= s: aliased axpy y += (s-1)*y
             let s = self.model.layers[il].layer_scalar;
             self.axpy(
-                self.sc.stream.dev,
-                self.sc.stream.dev as *const c_void,
+                self.sc.stream.as_mut_ptr(),
+                self.sc.stream.as_mut_ptr() as *const c_void,
                 s - 1.0,
                 t * h,
             )?;
@@ -4199,7 +4406,7 @@ impl Gemma4Engine {
                 // probe races in-flight kernels and reports stale bytes.
                 unsafe { hip_sys::hipDeviceSynchronize() };
                 let probe_n = (4096).min(t * h);
-                let probe = f32s(self.sc.stream.dev as *const c_void, probe_n);
+                let probe = f32s(self.sc.stream.as_mut_ptr() as *const c_void, probe_n);
                 let nn = probe.iter().filter(|v| v.is_nan()).count();
                 let am = probe
                     .iter()
@@ -4220,8 +4427,11 @@ impl Gemma4Engine {
                         // discriminate shared-path defects from per-position
                         // ones (p-RoPE phase, window masks). On t == 1 both
                         // writes are the same row — harmless duplication.
-                        let row0 = f32s(self.sc.stream.dev as *const c_void, h);
-                        let row = f32s(self.sc.stream.off((t - 1) * h) as *const c_void, h);
+                        let row0 = f32s(self.sc.stream.as_mut_ptr() as *const c_void, h);
+                        let row = f32s(
+                            unsafe { self.sc.stream.offset_f32((t - 1) * h) } as *const c_void,
+                            h,
+                        );
                         use std::io::Write as _;
                         if let Ok(mut f) = std::fs::OpenOptions::new()
                             .create(true)
@@ -4239,12 +4449,12 @@ impl Gemma4Engine {
                     let ev = self.yield_events.as_ref().unwrap();
                     (ev.start, ev.end, ev.dec)
                 };
-                let save_dev = self.yield_stream_save.as_ref().unwrap().dev;
+                let save_dev = self.yield_stream_save.as_ref().unwrap().as_mut_ptr();
                 let stream_raw = self.stream as hip_sys::hipStream_t;
                 unsafe {
                     let rc = hip_sys::hipMemcpyAsync(
                         save_dev,
-                        self.sc.stream.dev as *const c_void,
+                        self.sc.stream.as_ptr(),
                         save_bytes,
                         hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
                         stream_raw,
@@ -4268,12 +4478,12 @@ impl Gemma4Engine {
                 for (i, ph) in self.sc.pos_host[..t].iter_mut().enumerate() {
                     *ph = (pos0 + i) as i32;
                 }
-                hip_h2d(self.sc.pos.dev, by_i32(&self.sc.pos_host[..t]))?;
-                let save_dev = self.yield_stream_save.as_ref().unwrap().dev;
+                hip_h2d(self.sc.pos.as_mut_ptr(), by_i32(&self.sc.pos_host[..t]))?;
+                let save_dev = self.yield_stream_save.as_ref().unwrap().as_ptr();
                 unsafe {
                     let rc = hip_sys::hipMemcpyAsync(
-                        self.sc.stream.dev,
-                        save_dev as *const c_void,
+                        self.sc.stream.as_mut_ptr(),
+                        save_dev,
                         save_bytes,
                         hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
                         stream_raw,
@@ -4317,7 +4527,7 @@ impl Gemma4Engine {
         // stream is in HF units (per-layer scalars applied in place), so the
         // head is literally the reference: rmsnorm, gain, tied projection.
         let last_off = (t - 1) * h;
-        let row = self.sc.stream.off(last_off);
+        let row = unsafe { self.sc.stream.offset_f32(last_off) };
         if self.capture_all {
             // MTP verify window (P1): norm every row into `h_all`, project all
             // rows through the tied head in one multi-column call, and reduce
@@ -4327,28 +4537,33 @@ impl Gemma4Engine {
                 .as_ref()
                 .ok_or_else(|| invalid("capture_all without drafter"))?;
             self.rms_norm_to(
-                msc.h_all.dev,
-                self.sc.stream.dev,
+                msc.h_all.as_mut_ptr(),
+                self.sc.stream.as_mut_ptr(),
                 &self.model.output_norm,
                 t,
                 h,
             )?;
             if emit {
                 let v = self.model.meta.n_vocab;
-                self.quantize(msc.h_all.dev as *const f32, self.sc.xq.dev, h, t)?;
+                self.quantize(
+                    msc.h_all.as_mut_ptr() as *const f32,
+                    self.sc.xq.as_mut_ptr(),
+                    h,
+                    t,
+                )?;
                 self.project(
                     &self.model.token_embd,
-                    self.sc.xq.dev as *const c_void,
-                    msc.logits_rows.dev,
+                    self.sc.xq.as_mut_ptr() as *const c_void,
+                    msc.logits_rows.as_mut_ptr(),
                     t,
                 )?;
                 self.call(|c, s| unsafe {
                     (self.tk.tk_argmax_rows)(
                         c,
-                        msc.logits_rows.dev as *const f32,
+                        msc.logits_rows.as_mut_ptr() as *const f32,
                         t as i32,
                         v as i32,
-                        msc.picks.dev as *mut i32,
+                        msc.picks.as_mut_ptr() as *mut i32,
                         s,
                     )
                 })?;
@@ -4359,17 +4574,20 @@ impl Gemma4Engine {
             // last committed token (d2d after the in-place norm — identical
             // bits, zero perturbation of the plain path).
             if let Some(msc) = self.msc.as_ref() {
-                hip_d2d(msc.h_row.dev, row as *const c_void, h * 4)?;
+                hip_d2d(msc.h_row.as_mut_ptr(), row as *const c_void, h * 4)?;
             }
             if emit {
-                self.quantize(row as *const f32, self.sc.xq.dev, h, 1)?;
+                self.quantize(row as *const f32, self.sc.xq.as_mut_ptr(), h, 1)?;
                 self.project(
                     &self.model.token_embd,
-                    self.sc.xq.dev as *const c_void,
-                    self.sc.logits.dev,
+                    self.sc.xq.as_mut_ptr() as *const c_void,
+                    self.sc.logits.as_mut_ptr(),
                     1,
                 )?;
-                hip_d2h(by_f32_mut(&mut self.sc.logits_host), self.sc.logits.dev)?;
+                hip_d2h(
+                    by_f32_mut(&mut self.sc.logits_host),
+                    self.sc.logits.as_mut_ptr(),
+                )?;
                 // Table deltas are pre-scaled by EMBD_SCALE; undo here — BEFORE the
                 // debug dump below, so `TALUS_GEMMA4_LOGITS_DUMP` and the stats line
                 // show exactly the sampling-scale logits (softcap is applied
@@ -4447,7 +4665,7 @@ impl Gemma4Engine {
         let ph_probe = self.env_ph_probe;
         let t_proj0 = std::time::Instant::now();
 
-        let xq = self.sc.xq.dev;
+        let xq = self.sc.xq.as_mut_ptr();
         // P7: at prefill chunk sizes the QKV projections run on the vendored
         // Q8_0 F16 WMMA GEMM over binary16 activations (`xh`); below the
         // threshold (or for a non-Q8_0 weight) the q8_1 + column-chunked
@@ -4465,12 +4683,12 @@ impl Gemma4Engine {
             && wv.is_none_or(|wv| self.pf_dense_ok(wv, t));
         // P24: on the dense path the attn-norm's f16 side store replaces the
         // separate narrowing launch (identical bits — RN-even either way).
-        let normed = self.sc.normed.dev;
+        let normed = self.sc.normed.as_mut_ptr();
         if dense_head && self.tk.tk_rms_norm_to_half.is_some() {
             self.rms_norm_to_half(
                 normed,
-                Some(self.sc.xh.dev),
-                self.sc.stream.dev,
+                Some(self.sc.xh.as_mut_ptr()),
+                self.sc.stream.as_mut_ptr(),
                 Some(unsafe { &(*layer).attn_norm }),
                 t,
                 h,
@@ -4478,13 +4696,13 @@ impl Gemma4Engine {
         } else {
             self.rms_norm_to(
                 normed,
-                self.sc.stream.dev,
+                self.sc.stream.as_mut_ptr(),
                 unsafe { &(*layer).attn_norm },
                 t,
                 h,
             )?;
             if dense_head {
-                self.narrow_to(self.sc.xh.dev, normed as *const f32, t * h)?;
+                self.narrow_to(self.sc.xh.as_mut_ptr(), normed as *const f32, t * h)?;
             } else {
                 self.quantize(normed as *const f32, xq, h, t)?;
             }
@@ -4515,16 +4733,19 @@ impl Gemma4Engine {
             Some(s) => {
                 match (self.env_f16w, unsafe { (*layer).attn_qkv_h.as_ref() }) {
                     (true, Some(h)) => self.project_f16_h(
-                        h.dev,
+                        h.as_mut_ptr(),
                         s.n_out,
                         s.n_in,
-                        self.sc.xh.dev as *const c_void,
-                        self.sc.qkv.dev,
+                        self.sc.xh.as_mut_ptr() as *const c_void,
+                        self.sc.qkv.as_mut_ptr(),
                         t,
                     )?,
-                    _ => {
-                        self.project_f16(s, self.sc.xh.dev as *const c_void, self.sc.qkv.dev, t)?
-                    }
+                    _ => self.project_f16(
+                        s,
+                        self.sc.xh.as_mut_ptr() as *const c_void,
+                        self.sc.qkv.as_mut_ptr(),
+                        t,
+                    )?,
                 }
                 let qo = unsafe { (*layer).attn_q.n_out };
                 let ko = unsafe { (*layer).attn_k.n_out };
@@ -4532,30 +4753,51 @@ impl Gemma4Engine {
                 // prefill attention reads; the kernel pulls q from the slab
                 // segment and writes it back here via `q_out`.
                 (
-                    self.sc.q.dev,
-                    unsafe { (self.sc.qkv.dev as *mut u8).add(qo * 4) as *mut c_void },
+                    self.sc.q.as_mut_ptr(),
+                    unsafe { (self.sc.qkv.as_mut_ptr() as *mut u8).add(qo * 4) as *mut c_void },
                     if full {
-                        self.sc.v.dev // unused in vk mode; wrapper rejects null
+                        self.sc.v.as_mut_ptr() // unused in vk mode; wrapper rejects null
                     } else {
-                        unsafe { (self.sc.qkv.dev as *mut u8).add((qo + ko) * 4) as *mut c_void }
+                        unsafe {
+                            (self.sc.qkv.as_mut_ptr() as *mut u8).add((qo + ko) * 4) as *mut c_void
+                        }
                     },
                 )
             }
             None => {
                 if dense_head {
-                    self.project_f16(wq, self.sc.xh.dev as *const c_void, self.sc.q.dev, t)?;
-                    self.project_f16(wk, self.sc.xh.dev as *const c_void, self.sc.k.dev, t)?;
+                    self.project_f16(
+                        wq,
+                        self.sc.xh.as_mut_ptr() as *const c_void,
+                        self.sc.q.as_mut_ptr(),
+                        t,
+                    )?;
+                    self.project_f16(
+                        wk,
+                        self.sc.xh.as_mut_ptr() as *const c_void,
+                        self.sc.k.as_mut_ptr(),
+                        t,
+                    )?;
                     if let Some(wv) = wv {
-                        self.project_f16(wv, self.sc.xh.dev as *const c_void, self.sc.v.dev, t)?;
+                        self.project_f16(
+                            wv,
+                            self.sc.xh.as_mut_ptr() as *const c_void,
+                            self.sc.v.as_mut_ptr(),
+                            t,
+                        )?;
                     }
                 } else {
-                    self.project(wq, xq as *const c_void, self.sc.q.dev, t)?;
-                    self.project(wk, xq as *const c_void, self.sc.k.dev, t)?;
+                    self.project(wq, xq as *const c_void, self.sc.q.as_mut_ptr(), t)?;
+                    self.project(wk, xq as *const c_void, self.sc.k.as_mut_ptr(), t)?;
                     if let Some(wv) = wv {
-                        self.project(wv, xq as *const c_void, self.sc.v.dev, t)?;
+                        self.project(wv, xq as *const c_void, self.sc.v.as_mut_ptr(), t)?;
                     }
                 }
-                (self.sc.q.dev, self.sc.k.dev, self.sc.v.dev)
+                (
+                    self.sc.q.as_mut_ptr(),
+                    self.sc.k.as_mut_ptr(),
+                    self.sc.v.as_mut_ptr(),
+                )
             }
         };
 
@@ -4563,8 +4805,9 @@ impl Gemma4Engine {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let q0 = f32s(q as *const c_void, t * 16 * hd);
             let k0 = f32s(k as *const c_void, t * n_kv * hd);
-            let str0 = f32s(self.sc.stream.dev as *const c_void, 4).to_vec();
-            let str1 = unsafe { f32s(self.sc.stream.dev.add(h * 4) as *const c_void, 4) }.to_vec();
+            let str0 = f32s(self.sc.stream.as_mut_ptr() as *const c_void, 4).to_vec();
+            let str1 = unsafe { f32s(self.sc.stream.as_mut_ptr().add(h * 4) as *const c_void, 4) }
+                .to_vec();
             eprintln!("gemma4-dbg: il {il} PRE-ATTN q nan {} maxabs {:.4?} | k nan {} | stream0 {str0:?} stream1 {str1:?} hq {:016x}",
                     q0.iter().filter(|v| v.is_nan()).count(),
                     q0.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).fold(0f32, |a, v| a.max(v)),
@@ -4590,7 +4833,7 @@ impl Gemma4Engine {
             // row of a global layer is the raw k_proj output, weightless-
             // normed later.  Stage it now, before K is overwritten in place.
             // (P30 vk mode folds this staging into the fused kernel's k block.)
-            hip_d2d_on(self.stream, self.sc.v.dev, k, t * n_kv * hd * 4)?;
+            hip_d2d_on(self.stream, self.sc.v.as_mut_ptr(), k, t * n_kv * hd * 4)?;
         }
         if il == 0 && t > 512 && std::env::var_os("TALUS_GEMMA4_KVPOST_PROBE").is_some() {
             use std::sync::OnceLock;
@@ -4611,21 +4854,21 @@ impl Gemma4Engine {
             }
         }
         let (p0, _wrapped) = if fused_kvpost {
-            let qn = unsafe { &(*layer).attn_q_norm }.dev as *const f32;
-            let kn = unsafe { &(*layer).attn_k_norm }.dev as *const f32;
+            let qn = unsafe { &(*layer).attn_q_norm }.as_mut_ptr() as *const f32;
+            let kn = unsafe { &(*layer).attn_k_norm }.as_mut_ptr() as *const f32;
             let (kp, vp, k16p, v16p, cur_p0, pool_rows) = {
                 let p = &self.sessions[self.cur].pools[il];
                 (
-                    p.k.dev as *mut f32,
-                    p.v.as_ref().expect("v pool").dev as *mut f32,
-                    p.k16.dev,
-                    p.v16.dev,
+                    p.k.as_mut_ptr() as *mut f32,
+                    p.v.as_ref().expect("v pool").as_mut_ptr() as *mut f32,
+                    p.k16.as_mut_ptr(),
+                    p.v16.as_mut_ptr(),
                     p.next as i64,
                     p.rows as i32,
                 )
             };
             let omega = self.rope_omega_ptr(hd);
-            let pos = self.sc.pos.dev as *const i32;
+            let pos = self.sc.pos.as_mut_ptr() as *const i32;
             let eps = self.model.meta.rms_eps;
             let (post_w, pairs) = if derived {
                 (kn, self.global_pairs as i32)
@@ -4639,7 +4882,7 @@ impl Gemma4Engine {
                     .expect("gemma4 fused kvpost kernel missing: rebuild libtalus_kernels"))(
                     c,
                     match slab {
-                        Some(_) => self.sc.qkv.dev as *mut f32, // slab q segment (offset 0)
+                        Some(_) => self.sc.qkv.as_mut_ptr() as *mut f32, // slab q segment (offset 0)
                         None => q as *mut f32,
                     },
                     k as *mut f32,
@@ -4709,7 +4952,7 @@ impl Gemma4Engine {
             self.head_norm_rope(k, unsafe { &(*layer).attn_k_norm }, t * n_kv, hd, n_kv)?;
             // HF v_norm: weightless per-head RMSNorm on the value row (SWA: the
             // v_proj output; global: the staged raw K), pre-store.
-            self.head_norm_weightless(self.sc.v.dev, t * n_kv, hd)?;
+            self.head_norm_weightless(self.sc.v.as_mut_ptr(), t * n_kv, hd)?;
 
             // Store K (global: the rope'd K row *is* V) and V (SWA only).
             if ph_probe {
@@ -4726,7 +4969,8 @@ impl Gemma4Engine {
                         sess,
                         unsafe { k.add(off * kv_row_bytes) },
                         unsafe {
-                            (self.sc.v.dev as *mut u8).add(off * kv_row_bytes) as *mut c_void
+                            (self.sc.v.as_mut_ptr() as *mut u8).add(off * kv_row_bytes)
+                                as *mut c_void
                         },
                         rows,
                     )?;
@@ -4744,14 +4988,14 @@ impl Gemma4Engine {
         };
 
         // Attention → `o`.
-        let o = self.sc.o.dev;
+        let o = self.sc.o.as_mut_ptr();
         let (cos_unused, _) = (0usize, 0usize);
         let _ = (cos_unused, p0);
         // Absolute stored count: the attention kernels mask by modular row
         // age against it and stay correct across ring wraps (the old capped
         // `filled()` zeroed every SWA row past the first 1024-token fill).
         let window = if full { 0 } else { meta.swa_window };
-        let pos = self.sc.pos.dev as *const i32;
+        let pos = self.sc.pos.as_mut_ptr() as *const i32;
         if self.env_dbg && (il <= 5) {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let qn = f32s(q as *const c_void, t * 16 * hd);
@@ -4771,7 +5015,7 @@ impl Gemma4Engine {
                 dbg_hash(q as *const c_void, t * 16 * hd * 4),
                 dbg_hash(k as *const c_void, t * n_kv * hd * 4),
                 dbg_hash(
-                    unsafe { &(*layer).attn_k_norm }.dev as *const c_void,
+                    unsafe { &(*layer).attn_k_norm }.as_mut_ptr() as *const c_void,
                     hd * 4
                 )
             );
@@ -4803,12 +5047,12 @@ impl Gemma4Engine {
                     self.sessions[sess].pools[il].stored,
                 );
                 let (kp, vp) = (
-                    self.sessions[sess].pools[il].k.dev,
+                    self.sessions[sess].pools[il].k.as_mut_ptr(),
                     self.sessions[sess].pools[il]
                         .v
                         .as_ref()
                         .expect("v pool")
-                        .dev,
+                        .as_mut_ptr(),
                 );
                 if self.env_dbg {
                     eprintln!("gemma4-dbg: attn_decode il {il} sess {sess} off {off} t {rows} n_kv {n_kv} hd {hd} stride {kv_stride} win {window} filled {filled}");
@@ -4827,7 +5071,7 @@ impl Gemma4Engine {
                         kp,
                         vp,
                         ob,
-                        self.sc.attn_scratch.dev as *mut f32,
+                        self.sc.attn_scratch.as_mut_ptr() as *mut f32,
                         rows as i32,
                         Q_HEADS as i32,
                         n_kv as i32,
@@ -4864,12 +5108,12 @@ impl Gemma4Engine {
             );
             let _ = kv_stride;
             let (kp, vp) = (
-                self.sessions[wmma_sess].pools[il].k.dev,
+                self.sessions[wmma_sess].pools[il].k.as_mut_ptr(),
                 self.sessions[wmma_sess].pools[il]
                     .v
                     .as_ref()
                     .expect("v pool")
-                    .dev,
+                    .as_mut_ptr(),
             );
             // P8: vendored gufo WMMA attention over binary16 KV mirrors. Sync
             // the rows [mirror_upto, stored) — normally just this chunk — then
@@ -4879,8 +5123,8 @@ impl Gemma4Engine {
             let (k16p, v16p, mir0, cnt) = {
                 let p = &self.sessions[wmma_sess].pools[il];
                 (
-                    p.k16.dev,
-                    p.v16.dev,
+                    p.k16.as_mut_ptr(),
+                    p.v16.as_mut_ptr(),
                     p.mirror_upto,
                     p.stored.saturating_sub(p.mirror_upto),
                 )
@@ -5020,12 +5264,12 @@ impl Gemma4Engine {
                 groups.len() == 1 && groups[0] == (self.cur, 0, t),
                 "the FP32 prefill path is single-sequence; windows stay <= K_MMVQ_MAX"
             );
-            let kp = self.sessions[self.cur].pools[il].k.dev;
+            let kp = self.sessions[self.cur].pools[il].k.as_mut_ptr();
             let vp = self.sessions[self.cur].pools[il]
                 .v
                 .as_ref()
                 .expect("v pool")
-                .dev;
+                .as_mut_ptr();
             let filled = self.sessions[self.cur].pools[il].stored;
             self.call(|c, s| unsafe {
                 (self
@@ -5082,26 +5326,35 @@ impl Gemma4Engine {
         if self.pf_dense_ok(wo, t) {
             // P7: narrow [t][n_q] to binary16 (xh spans the widest n_q) and
             // run the F16 WMMA product instead of the chunked mmvq path.
-            self.narrow_to(self.sc.xh.dev, o as *const f32, t * meta.n_q(il))?;
+            self.narrow_to(self.sc.xh.as_mut_ptr(), o as *const f32, t * meta.n_q(il))?;
             match (self.env_f16w, unsafe { (*layer).attn_o_h.as_ref() }) {
                 (true, Some(h)) => self.project_f16_h(
-                    h.dev,
+                    h.as_mut_ptr(),
                     wo.n_out,
                     wo.n_in,
-                    self.sc.xh.dev as *const c_void,
-                    self.sc.aux.dev,
+                    self.sc.xh.as_mut_ptr() as *const c_void,
+                    self.sc.aux.as_mut_ptr(),
                     t,
                 )?,
-                _ => self.project_f16(wo, self.sc.xh.dev as *const c_void, self.sc.aux.dev, t)?,
+                _ => self.project_f16(
+                    wo,
+                    self.sc.xh.as_mut_ptr() as *const c_void,
+                    self.sc.aux.as_mut_ptr(),
+                    t,
+                )?,
             }
         } else {
-            let oq = self.sc.xq.off((q8_1_bytes(h, t) + q8_1_bytes(2112, t)) / 4);
+            let oq = unsafe {
+                self.sc
+                    .xq
+                    .offset_f32((q8_1_bytes(h, t) + q8_1_bytes(2112, t)) / 4)
+            };
             self.quantize(o as *const f32, oq, meta.n_q(il), t)?;
-            self.project(wo, oq as *const c_void, self.sc.aux.dev, t)?;
+            self.project(wo, oq as *const c_void, self.sc.aux.as_mut_ptr(), t)?;
         }
         if self.env_dbg && (il <= 5) {
             unsafe { hip_sys::hipDeviceSynchronize() };
-            let an = f32s(self.sc.aux.dev as *const c_void, t * h);
+            let an = f32s(self.sc.aux.as_mut_ptr() as *const c_void, t * h);
             eprintln!(
                 "gemma4-dbg: il {il} POST-O-PROJ aux nan {} maxabs {:.4?} ha {:016x} hx {:016x}",
                 an.iter().filter(|v| v.is_nan()).count(),
@@ -5109,9 +5362,9 @@ impl Gemma4Engine {
                     .filter(|v| !v.is_nan())
                     .map(|v| v.abs())
                     .fold(0f32, |a, v| a.max(v)),
-                dbg_hash(self.sc.aux.dev as *const c_void, t * h * 4),
+                dbg_hash(self.sc.aux.as_mut_ptr() as *const c_void, t * h * 4),
                 dbg_hash(
-                    self.sc.xh.dev as *const c_void,
+                    self.sc.xh.as_mut_ptr() as *const c_void,
                     t * meta.n_q(il) * 2 // f16 bytes exactly as narrow wrote them
                 )
             );
@@ -5119,7 +5372,7 @@ impl Gemma4Engine {
         if t == 1 {
             if let Ok(path) = std::env::var("TALUS_GEMMA4_AUX_DUMP") {
                 unsafe { hip_sys::hipDeviceSynchronize() };
-                let row = f32s(self.sc.aux.dev as *const c_void, h);
+                let row = f32s(self.sc.aux.as_mut_ptr() as *const c_void, h);
                 use std::io::Write as _;
                 if let Ok(mut f) = std::fs::OpenOptions::new()
                     .create(true)
@@ -5147,9 +5400,9 @@ impl Gemma4Engine {
             self.call(|c, st| unsafe {
                 (self.tk.tk_gemma4_post_attn_fuse.expect("gated"))(
                     c,
-                    self.sc.aux.dev as *mut f32,
-                    (*layer).post_attention_norm.dev as *const f32,
-                    self.sc.stream.dev as *mut f32,
+                    self.sc.aux.as_mut_ptr() as *mut f32,
+                    (*layer).post_attention_norm.as_mut_ptr() as *const f32,
+                    self.sc.stream.as_mut_ptr() as *mut f32,
                     gamma,
                     t as i64,
                     h as i64,
@@ -5159,7 +5412,7 @@ impl Gemma4Engine {
             })?;
         } else {
             self.rms_norm(
-                self.sc.aux.dev,
+                self.sc.aux.as_mut_ptr(),
                 Some(unsafe { &(*layer).post_attention_norm }),
                 t,
                 h,
@@ -5167,7 +5420,7 @@ impl Gemma4Engine {
         }
         if let Ok(path) = std::env::var("TALUS_GEMMA4_POSTATTN_DUMP") {
             unsafe { hip_sys::hipDeviceSynchronize() };
-            let all = f32s(self.sc.aux.dev as *const c_void, t * h);
+            let all = f32s(self.sc.aux.as_mut_ptr() as *const c_void, t * h);
             use std::io::Write as _;
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
@@ -5179,20 +5432,28 @@ impl Gemma4Engine {
         }
         if self.env_dbg && il == 1 {
             unsafe { hip_sys::hipDeviceSynchronize() };
-            let an = f32s(self.sc.aux.dev as *const c_void, t * h);
-            let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
+            let an = f32s(self.sc.aux.as_mut_ptr() as *const c_void, t * h);
+            let sn = f32s(self.sc.stream.as_mut_ptr() as *const c_void, t * h);
             eprintln!("gemma4-dbg: il 1 POST-RMS-POSTATTN aux nan {} tok0 [{}:{:?}] | stream-pre-axpy nan {} maxabs {:.4?}",
                 an.iter().filter(|v| v.is_nan()).count(), 0, &an[..2],
                 sn.iter().filter(|v| v.is_nan()).count(),
                 sn.iter().filter(|v| !v.is_nan()).map(|v| v.abs()).fold(0f32, |a, v| a.max(v)));
         }
         if !fuse_pa {
-            self.axpy(self.sc.stream.dev, self.sc.aux.dev, gamma, t * h)?;
+            self.axpy(
+                self.sc.stream.as_mut_ptr(),
+                self.sc.aux.as_mut_ptr(),
+                gamma,
+                t * h,
+            )?;
         }
         if let Ok(path) = std::env::var("TALUS_GEMMA4_ATTN_EXIT_DUMP") {
             unsafe { hip_sys::hipDeviceSynchronize() };
-            let row0 = f32s(self.sc.stream.dev as *const c_void, h);
-            let row = f32s(self.sc.stream.off((t - 1) * h) as *const c_void, h);
+            let row0 = f32s(self.sc.stream.as_mut_ptr() as *const c_void, h);
+            let row = f32s(
+                unsafe { self.sc.stream.offset_f32((t - 1) * h) } as *const c_void,
+                h,
+            );
             use std::io::Write as _;
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
@@ -5205,8 +5466,8 @@ impl Gemma4Engine {
         }
         if self.env_dbg && (il <= 5) {
             unsafe { hip_sys::hipDeviceSynchronize() };
-            let sn = f32s(self.sc.stream.dev as *const c_void, t * h);
-            let row1 = f32s(self.sc.stream.dev as *const c_void, t * h).to_vec();
+            let sn = f32s(self.sc.stream.as_mut_ptr() as *const c_void, t * h);
+            let row1 = f32s(self.sc.stream.as_mut_ptr() as *const c_void, t * h).to_vec();
             eprintln!(
                 "gemma4-dbg: il {il} POST-RESID stream nan {} tok1-head {:?}",
                 sn.iter().filter(|v| v.is_nan()).count(),
@@ -5244,12 +5505,12 @@ impl Gemma4Engine {
         );
         let wrapped = p0 + t > rows;
         let seg1 = (rows - p0).min(t);
-        let kd = self.sessions[sess].pools[il].k.dev as *mut u8;
+        let kd = self.sessions[sess].pools[il].k.as_mut_ptr() as *mut u8;
         let vd = self.sessions[sess].pools[il]
             .v
             .as_ref()
             .expect("v pool")
-            .dev as *mut u8;
+            .as_mut_ptr() as *mut u8;
         let s = self.stream;
         unsafe {
             // Segment 1 lands at the write cursor `p0`; only the wrapped
@@ -5297,12 +5558,12 @@ impl Gemma4Engine {
         let h = meta.n_embd;
         let layer: *const Gemma4Layer = &self.model.layers[il];
         let down_scale = unsafe { (*layer).exp_down.expert_scale.clone() };
-        let xq = self.sc.xq.dev;
+        let xq = self.sc.xq.as_mut_ptr();
         let ph_probe = self.env_ph_probe;
         let t_sh0 = std::time::Instant::now();
 
         // Shared dense expert: h1 = rmsnorm₁(down(silu(gate)·up)).
-        let n = self.sc.normed.dev;
+        let n = self.sc.normed.as_mut_ptr();
         // P21b: fuse the fold epilogue into ONE vendored MoeFinish launch for
         // prefill chunks (combine + rms₂ + axpy + rms_postffw + axpy·γ, five
         // global-memory round trips -> one register-resident pass).  The
@@ -5331,16 +5592,22 @@ impl Gemma4Engine {
         if dense_sh && self.tk.tk_rms_norm_to_half.is_some() {
             self.rms_norm_to_half(
                 n,
-                Some(self.sc.xh.dev),
-                self.sc.stream.dev,
+                Some(self.sc.xh.as_mut_ptr()),
+                self.sc.stream.as_mut_ptr(),
                 Some(unsafe { &(*layer).ffn_norm }),
                 t,
                 h,
             )?;
         } else {
-            self.rms_norm_to(n, self.sc.stream.dev, unsafe { &(*layer).ffn_norm }, t, h)?;
+            self.rms_norm_to(
+                n,
+                self.sc.stream.as_mut_ptr(),
+                unsafe { &(*layer).ffn_norm },
+                t,
+                h,
+            )?;
             if dense_sh {
-                self.narrow_to(self.sc.xh.dev, n as *const f32, t * h)?;
+                self.narrow_to(self.sc.xh.as_mut_ptr(), n as *const f32, t * h)?;
             } else {
                 self.quantize(n as *const f32, xq, h, t)?;
             }
@@ -5355,8 +5622,8 @@ impl Gemma4Engine {
             && gu_slab.as_ref().is_some_and(|s| {
                 s.n_in == h && s.n_out == 2 * meta.n_ffn_shared && s.n_out % 64 == 0
             });
-        let g = self.sc.aux.dev;
-        let u = self.sc.aux2.dev;
+        let g = self.sc.aux.as_mut_ptr();
+        let u = self.sc.aux2.as_mut_ptr();
         if self.env_gelu_fuse && dense_sh && !geglu {
             static MISS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if MISS.set(()).is_ok() {
@@ -5434,8 +5701,8 @@ impl Gemma4Engine {
                 match (self.env_f16w, gu_h) {
                     (true, Some(h)) => (self.tk.tk_gufo_dense_ge_glu_h.expect("f16w gated"))(
                         c,
-                        h.dev,
-                        self.sc.xh.dev as *const c_void,
+                        h.as_mut_ptr(),
+                        self.sc.xh.as_mut_ptr() as *const c_void,
                         g,
                         t as i64,
                         s.n_out as i64,
@@ -5446,7 +5713,7 @@ impl Gemma4Engine {
                     _ => (self.tk.tk_gufo_dense_ge_glu.unwrap())(
                         c,
                         s.dev,
-                        self.sc.xh.dev as *const c_void,
+                        self.sc.xh.as_mut_ptr() as *const c_void,
                         g,
                         t as i64,
                         s.n_out as i64,
@@ -5467,15 +5734,32 @@ impl Gemma4Engine {
                 debug_assert_eq!(st, hip_sys::hipSuccess);
             }
         } else if dense_sh {
-            self.project_f16(wg, self.sc.xh.dev as *const c_void, g, t)?;
-            self.project_f16(wu, self.sc.xh.dev as *const c_void, self.sc.eo.dev, t)?;
-            self.gelu_mul(g, self.sc.eo.dev as *const c_void, t * meta.n_ffn_shared)?;
-            self.narrow_to(self.sc.xh.dev, g as *const f32, t * meta.n_ffn_shared)?;
-            self.project_f16(wd, self.sc.xh.dev as *const c_void, u, t)?;
+            self.project_f16(wg, self.sc.xh.as_mut_ptr() as *const c_void, g, t)?;
+            self.project_f16(
+                wu,
+                self.sc.xh.as_mut_ptr() as *const c_void,
+                self.sc.eo.as_mut_ptr(),
+                t,
+            )?;
+            self.gelu_mul(
+                g,
+                self.sc.eo.as_mut_ptr() as *const c_void,
+                t * meta.n_ffn_shared,
+            )?;
+            self.narrow_to(
+                self.sc.xh.as_mut_ptr(),
+                g as *const f32,
+                t * meta.n_ffn_shared,
+            )?;
+            self.project_f16(wd, self.sc.xh.as_mut_ptr() as *const c_void, u, t)?;
         } else {
             self.project(wg, xq as *const c_void, g, t)?;
-            self.project(wu, xq as *const c_void, self.sc.eo.dev, t)?;
-            self.gelu_mul(g, self.sc.eo.dev as *const c_void, t * meta.n_ffn_shared)?;
+            self.project(wu, xq as *const c_void, self.sc.eo.as_mut_ptr(), t)?;
+            self.gelu_mul(
+                g,
+                self.sc.eo.as_mut_ptr() as *const c_void,
+                t * meta.n_ffn_shared,
+            )?;
             self.quantize(g as *const f32, xq, meta.n_ffn_shared, t)?;
             self.project(wd, xq as *const c_void, u, t)?;
         }
@@ -5496,7 +5780,10 @@ impl Gemma4Engine {
         if let Ok(path) = std::env::var("TALUS_GEMMA4_H1_DUMP") {
             unsafe { hip_sys::hipDeviceSynchronize() };
             let row0 = f32s(u as *const c_void, h);
-            let row = f32s(self.sc.aux2.off((t - 1) * h) as *const c_void, h);
+            let row = f32s(
+                unsafe { self.sc.aux2.offset_f32((t - 1) * h) } as *const c_void,
+                h,
+            );
             use std::io::Write as _;
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
@@ -5511,10 +5798,10 @@ impl Gemma4Engine {
         // Router and experts consume `ein = rmsnorm(stream, pre_ffw_norm_2)`;
         // the router's `scale` and `hidden^-0.5` gains are folded into its
         // projection columns at load time.
-        let ein = self.sc.ein.dev;
+        let ein = self.sc.ein.as_mut_ptr();
         self.rms_norm_to(
             ein,
-            self.sc.stream.dev,
+            self.sc.stream.as_mut_ptr(),
             unsafe { &(*layer).pre_ffw_norm_2 },
             t,
             h,
@@ -5523,7 +5810,7 @@ impl Gemma4Engine {
         // `scale` vector and the 1/sqrt(hidden) temperature ride the
         // projection columns (folded at load).  `normed` is free here: the
         // dense FFN consumed and re-quantized it above.
-        let rn = self.sc.normed.dev;
+        let rn = self.sc.normed.as_mut_ptr();
         // NOTE: this pair is NOT fused into one out-of-place norm — the
         // in-place tk_rms_norm and rms_norm_to kernels use different
         // reduction trees, and the swap measurably moved router-logit bits
@@ -5542,7 +5829,7 @@ impl Gemma4Engine {
             self.call(|c, st| unsafe {
                 (self.tk.tk_gemma4_router_prep.expect("gated"))(
                     c,
-                    self.sc.stream.dev as *const f32,
+                    self.sc.stream.as_mut_ptr() as *const f32,
                     rn as *mut f32,
                     t as i64,
                     h as i64,
@@ -5551,12 +5838,12 @@ impl Gemma4Engine {
                 )
             })?;
         } else {
-            hip_d2d(rn, self.sc.stream.dev, t * h * 4)?;
+            hip_d2d(rn, self.sc.stream.as_mut_ptr(), t * h * 4)?;
             self.rms_norm(rn, None, t, h)?;
         }
         // Router logits via the FP32 matvec family (`tk_mmvq` has no F32
         // path); the experts quantize their own inputs from `ein` below.
-        let rl = self.sc.router.dev;
+        let rl = self.sc.router.as_mut_ptr();
         let rp = unsafe { (*layer).router.dev } as *const f32;
         let ne = meta.n_experts;
         let ne_i = ne as i32;
@@ -5644,7 +5931,7 @@ impl Gemma4Engine {
             // 2.7x TTFT collapse), and could even land after the atomicAdds.
             let st = unsafe {
                 hip_sys::hipMemsetAsync(
-                    self.sc.pf_counts.dev,
+                    self.sc.pf_counts.as_mut_ptr(),
                     0,
                     ne * 4,
                     self.stream as hip_sys::hipStream_t,
@@ -5652,10 +5939,10 @@ impl Gemma4Engine {
             };
             debug_assert_eq!(st, hip_sys::hipSuccess);
             let ds = unsafe { (*layer).exp_down.expert_scale_dev.as_ref() }
-                .map_or(std::ptr::null::<f32>(), |b| b.dev as *const f32);
-            let ids_dev = self.sc.ids.dev;
-            let mw_dev = self.sc.moe_w.dev;
-            let cnt_dev = self.sc.pf_counts.dev;
+                .map_or(std::ptr::null::<f32>(), |b| b.as_mut_ptr() as *const f32);
+            let ids_dev = self.sc.ids.as_mut_ptr();
+            let mw_dev = self.sc.moe_w.as_mut_ptr();
+            let cnt_dev = self.sc.pf_counts.as_mut_ptr();
             let route_fn = self
                 .tk
                 .tk_gemma4_route_topk
@@ -5704,7 +5991,7 @@ impl Gemma4Engine {
         let t_exp0 = std::time::Instant::now();
         if let Ok(path) = std::env::var("TALUS_GEMMA4_EIN_DUMP") {
             unsafe { hip_sys::hipDeviceSynchronize() };
-            let all = f32s(self.sc.ein.dev as *const c_void, t * h);
+            let all = f32s(self.sc.ein.as_mut_ptr() as *const c_void, t * h);
             use std::io::Write as _;
             if let Ok(mut fd) = std::fs::OpenOptions::new()
                 .create(true)
@@ -5728,7 +6015,7 @@ impl Gemma4Engine {
             && std::env::var_os("TALUS_GEMMA4_ROUTE_DUMP").is_none()
             && std::env::var_os("TALUS_GEMMA4_EO_DUMP").is_none();
         if !dev_combine {
-            unsafe { hip_sys::hipMemset(self.sc.eo.dev, 0, (t * K_TOP_K * h * 4) as _) };
+            unsafe { hip_sys::hipMemset(self.sc.eo.as_mut_ptr(), 0, (t * K_TOP_K * h * 4) as _) };
         }
         if self.moe_grouped && t >= group_min_tok() {
             // P2: expert-sorted rows through two grouped MMQ products — one
@@ -5739,9 +6026,9 @@ impl Gemma4Engine {
                 dev_combine,
                 route_dev_on,
                 if overlap {
-                    self.sc.xh2.dev
+                    self.sc.xh2.as_mut_ptr()
                 } else {
-                    self.sc.xh.dev
+                    self.sc.xh.as_mut_ptr()
                 },
             )?;
         } else {
@@ -5810,7 +6097,7 @@ impl Gemma4Engine {
                 wh.iter().map(|v| (v * 1e4).round() / 1e4).collect::<Vec<_>>(),
                 &self.sc.ids_host[..t * K_TOP_K]);
         }
-        let rbuf = self.sc.ein.dev; // ein dead after expert gate/up quant
+        let rbuf = self.sc.ein.as_mut_ptr(); // ein dead after expert gate/up quant
         if dev_combine {
             // P4: pre-multiply the router weights by each slot's expert down
             // scale into a small `[t·K_TOP_K]` vector, then ONE device combine
@@ -5829,7 +6116,7 @@ impl Gemma4Engine {
                     wts[s] = self.sc.weights_host[s]
                         * down_scale.as_ref().map_or(1.0, |d| d[id as usize]);
                 }
-                hip_h2d(self.sc.moe_w.dev, by_f32(&self.sc.moe_w_host[..n]))?;
+                hip_h2d(self.sc.moe_w.as_mut_ptr(), by_f32(&self.sc.moe_w_host[..n]))?;
             }
             if use_finish {
                 // P21b: one register-resident pass replaces combine + rms₂ +
@@ -5840,9 +6127,9 @@ impl Gemma4Engine {
                     .expect("use_finish implies the symbol");
                 let (n1p, n2p, npp) = unsafe {
                     (
-                        (*layer).post_ffw_norm_1.dev as *const f32,
-                        (*layer).post_ffw_norm_2.dev as *const f32,
-                        (*layer).post_ffw_norm.dev as *const f32,
+                        (*layer).post_ffw_norm_1.as_mut_ptr() as *const f32,
+                        (*layer).post_ffw_norm_2.as_mut_ptr() as *const f32,
+                        (*layer).post_ffw_norm.as_mut_ptr() as *const f32,
                     )
                 };
                 let eps = self.model.meta.rms_eps;
@@ -5850,13 +6137,13 @@ impl Gemma4Engine {
                     finish(
                         c,
                         u as *const f32,
-                        self.sc.eo.dev as *const f32,
-                        self.sc.moe_w.dev as *const f32,
+                        self.sc.eo.as_mut_ptr() as *const f32,
+                        self.sc.moe_w.as_mut_ptr() as *const f32,
                         n1p,
                         n2p,
                         npp,
                         1.0,
-                        self.sc.stream.dev as *mut f32,
+                        self.sc.stream.as_mut_ptr() as *mut f32,
                         std::ptr::null(),
                         std::ptr::null_mut(),
                         t as i64,
@@ -5870,9 +6157,9 @@ impl Gemma4Engine {
                 self.call(|c, s| unsafe {
                     (self.tk.tk_moe_combine_multi)(
                         c,
-                        self.sc.eo.dev as *const f32,
-                        self.sc.moe_w.dev as *const f32,
-                        self.sc.moe_zero.dev as *const f32,
+                        self.sc.eo.as_mut_ptr() as *const f32,
+                        self.sc.moe_w.as_mut_ptr() as *const f32,
+                        self.sc.moe_zero.as_mut_ptr() as *const f32,
                         rbuf as *mut f32,
                         h as i64,
                         K_TOP_K as i32,
@@ -5882,7 +6169,7 @@ impl Gemma4Engine {
                 })?;
             }
         } else {
-            let eo_dev = self.sc.eo.dev;
+            let eo_dev = self.sc.eo.as_mut_ptr();
             let eo_slice = unsafe {
                 std::slice::from_raw_parts_mut(self.sc.eo_host.as_mut_ptr() as *mut u8, n_eo * 4)
             };
@@ -5924,7 +6211,10 @@ impl Gemma4Engine {
             if let Ok(path) = std::env::var("TALUS_GEMMA4_H2_DUMP") {
                 unsafe { hip_sys::hipDeviceSynchronize() };
                 let row0 = f32s(rbuf as *const c_void, h);
-                let row = f32s(self.sc.ein.off((t - 1) * h) as *const c_void, h);
+                let row = f32s(
+                    unsafe { self.sc.ein.offset_f32((t - 1) * h) } as *const c_void,
+                    h,
+                );
                 use std::io::Write as _;
                 if let Ok(mut f) = std::fs::OpenOptions::new()
                     .create(true)
@@ -5937,7 +6227,7 @@ impl Gemma4Engine {
             }
             self.axpy(u, rbuf, 1.0, t * h)?; // u = h1 + h2
             self.rms_norm(u, Some(unsafe { &(*layer).post_ffw_norm }), t, h)?;
-            self.axpy(self.sc.stream.dev, u, gamma, t * h)?;
+            self.axpy(self.sc.stream.as_mut_ptr(), u, gamma, t * h)?;
         }
         if ph_probe {
             unsafe { hip_sys::hipDeviceSynchronize() };
@@ -6012,11 +6302,11 @@ impl Gemma4Engine {
             let h0 = self.model.meta.n_embd;
             let n_eo_x = t * K_TOP_K * h0;
             let mut snap_a = vec![0f32; n_eo_x];
-            hip_d2h(by_f32_mut(&mut snap_a), self.sc.eo.dev)?;
+            hip_d2h(by_f32_mut(&mut snap_a), self.sc.eo.as_mut_ptr())?;
             self.experts_grouped_mmq(il, t, natural_out)?;
             unsafe { hip_sys::hipDeviceSynchronize() };
             let mut snap_b = vec![0f32; n_eo_x];
-            hip_d2h(by_f32_mut(&mut snap_b), self.sc.eo.dev)?;
+            hip_d2h(by_f32_mut(&mut snap_b), self.sc.eo.as_mut_ptr())?;
             let mut mx = 0f32;
             let (mut big, mut tiny) = (0usize, 0usize);
             for (a, b) in snap_a.iter().zip(&snap_b) {
@@ -6095,14 +6385,14 @@ impl Gemma4Engine {
         pkt.extend_from_slice(&slot_of);
         let st = unsafe {
             hip_sys::hipMemcpy(
-                self.sc.route_dev.dev,
+                self.sc.route_dev.as_mut_ptr(),
                 pkt.as_ptr() as *const c_void,
                 pkt.len() * 4,
                 hip_sys::hipMemcpyHostToDevice,
             )
         };
         debug_assert_eq!(st, hip_sys::hipSuccess);
-        let bounds_dev = self.sc.route_dev.dev as *const i32;
+        let bounds_dev = self.sc.route_dev.as_mut_ptr() as *const i32;
         let tok_dev = unsafe { (bounds_dev as *mut i32).add(ne + 1) };
 
         // Static per-t arrays: identity dst map (sorted-order output) and the
@@ -6120,7 +6410,7 @@ impl Gemma4Engine {
             }
             let st2 = unsafe {
                 hip_sys::hipMemcpy(
-                    self.sc.static_dev.dev,
+                    self.sc.static_dev.as_mut_ptr(),
                     sta.as_ptr() as *const c_void,
                     sta.len() * 4,
                     hip_sys::hipMemcpyHostToDevice,
@@ -6129,18 +6419,19 @@ impl Gemma4Engine {
             debug_assert_eq!(st2, hip_sys::hipSuccess);
             self.sc.static_for = t;
         }
-        let ident = self.sc.static_dev.dev as *const i32;
-        let idx_lo = unsafe { (self.sc.static_dev.dev as *mut i32).add(n) } as *const i32;
-        let idx_hi = unsafe { (self.sc.static_dev.dev as *mut i32).add(2 * n) } as *const i32;
+        let ident = self.sc.static_dev.as_mut_ptr() as *const i32;
+        let idx_lo = unsafe { (self.sc.static_dev.as_mut_ptr() as *mut i32).add(n) } as *const i32;
+        let idx_hi =
+            unsafe { (self.sc.static_dev.as_mut_ptr() as *mut i32).add(2 * n) } as *const i32;
 
         // 1. Expert-sorted MMQ-layout q8_1 inputs: row r quantizes ein[tok_of[r]].
-        let ein = self.sc.ein.dev as *const f32;
+        let ein = self.sc.ein.as_mut_ptr() as *const f32;
         self.call(|c, s| unsafe {
             (self.tk.tk_q36_mmq_quantize)(
                 c,
                 ein,
                 tok_dev,
-                self.sc.mq_in.dev,
+                self.sc.mq_in.as_mut_ptr(),
                 gu_qt as i32,
                 h as i64,
                 h as i64,
@@ -6156,12 +6447,12 @@ impl Gemma4Engine {
             w_cols: h as i64,
             expert_bytes: expert_bytes_gu,
             n_experts: ne as i32,
-            x_q8_1: self.sc.mq_in.dev as *const c_void,
+            x_q8_1: self.sc.mq_in.as_mut_ptr() as *const c_void,
             bounds_dev,
             ids_dev: ident,
             total_rows: n as i64,
             max_rows: max_rows as i64,
-            dst: self.sc.gu_full.dev as *mut f32,
+            dst: self.sc.gu_full.as_mut_ptr() as *mut f32,
             ld_dst: (2 * f) as i64,
             y_scale_dev: std::ptr::null(),
         };
@@ -6169,12 +6460,12 @@ impl Gemma4Engine {
             crate::pf_plans::moe_mmq(&self.tk, self.ctx, &p_gu, 1, self.stream)
         })?;
         // 3. De-interleave the halves (sorted order) and GELU-tanh them.
-        let gu = self.sc.gu.dev;
-        let gu_up = self.sc.gu_up.dev;
+        let gu = self.sc.gu.as_mut_ptr();
+        let gu_up = self.sc.gu_up.as_mut_ptr();
         self.call(|c, s| unsafe {
             (self.tk.tk_gather_rows)(
                 c,
-                self.sc.gu_full.dev,
+                self.sc.gu_full.as_mut_ptr(),
                 gu,
                 idx_lo,
                 n as i32,
@@ -6185,7 +6476,7 @@ impl Gemma4Engine {
         self.call(|c, s| unsafe {
             (self.tk.tk_gather_rows)(
                 c,
-                self.sc.gu_full.dev,
+                self.sc.gu_full.as_mut_ptr(),
                 gu_up,
                 idx_hi,
                 n as i32,
@@ -6200,7 +6491,7 @@ impl Gemma4Engine {
                 c,
                 gu as *const f32,
                 ident,
-                self.sc.mq_dn.dev,
+                self.sc.mq_dn.as_mut_ptr(),
                 dn_qt as i32,
                 f as i64,
                 f as i64,
@@ -6216,8 +6507,8 @@ impl Gemma4Engine {
         // K-padded slab when `n_ffn_expert` is not a multiple of 256 (see `dn_pad`).
         let (dn_w, dn_ebytes, dn_k) = if self.dn_kpad > 0 {
             (
-                self.dn_pad[il].dev,
-                self.dn_pad[il].nbytes / ne as usize,
+                self.dn_pad[il].as_mut_ptr(),
+                self.dn_pad[il].bytes() / ne as usize,
                 self.dn_kpad as i64,
             )
         } else {
@@ -6230,16 +6521,16 @@ impl Gemma4Engine {
             w_cols: dn_k,
             expert_bytes: dn_ebytes,
             n_experts: ne as i32,
-            x_q8_1: self.sc.mq_dn.dev as *const c_void,
+            x_q8_1: self.sc.mq_dn.as_mut_ptr() as *const c_void,
             bounds_dev,
             ids_dev: if natural_out {
-                unsafe { (self.sc.route_dev.dev as *const i32).add(ne + 1 + n) }
+                unsafe { (self.sc.route_dev.as_mut_ptr() as *const i32).add(ne + 1 + n) }
             } else {
                 ident
             },
             total_rows: n as i64,
             max_rows: max_rows as i64,
-            dst: self.sc.eo.dev as *mut f32,
+            dst: self.sc.eo.as_mut_ptr() as *mut f32,
             ld_dst: h as i64,
             y_scale_dev: std::ptr::null(),
         };
@@ -6285,7 +6576,7 @@ impl Gemma4Engine {
             }
             let st = unsafe {
                 hip_sys::hipMemcpy(
-                    self.sc.pf_counts.dev,
+                    self.sc.pf_counts.as_mut_ptr(),
                     counts.as_ptr() as *const c_void,
                     counts.len() * 4,
                     hip_sys::hipMemcpyHostToDevice,
@@ -6298,17 +6589,17 @@ impl Gemma4Engine {
         // rows_token cap | rows_slot cap], cap = n + 15*ne (16-padded bound).
         let row_cap = n + 15 * ne;
         let cap_tiles = (n + 15 * ne) / 112 + ne;
-        let base = self.sc.pf_route.dev as *mut i32;
+        let base = self.sc.pf_route.as_mut_ptr() as *mut i32;
         let pad_bounds = base;
         let cursors = unsafe { base.add(ne + 1) };
         let rows_token = unsafe { cursors.add(ne) };
         let rows_slot = unsafe { base.add(2 * ne + 1 + row_cap) };
-        let tiles = self.sc.pf_tiles.dev as *mut i32;
+        let tiles = self.sc.pf_tiles.as_mut_ptr() as *mut i32;
         let tiles_a = tiles;
 
         // ids.dev holds this chunk's routing ids (uploaded by the router).
-        let ids_dev = self.sc.ids.dev as *const i32;
-        let counts_dev = self.sc.pf_counts.dev as *const u32;
+        let ids_dev = self.sc.ids.as_mut_ptr() as *const i32;
+        let counts_dev = self.sc.pf_counts.as_mut_ptr() as *const u32;
         self.call(|c, s| unsafe {
             (self.tk.tk_gufo_route_compact)(
                 c,
@@ -6337,13 +6628,13 @@ impl Gemma4Engine {
             )
         })?;
         // fp16 activations [t][h] for the routed GEMMs.
-        let ein = self.sc.ein.dev as *const f32;
+        let ein = self.sc.ein.as_mut_ptr() as *const f32;
         // P33: `xh_in` is `xh2` when the shared FFN overlaps on the side
         // stream (geglu keeps `xh` live); otherwise the incumbent buffer.
         let xh = xh_in;
         self.call(|c, s| unsafe { (self.tk.tk_gufo_narrow)(c, ein, xh, (t * h) as i64, s) })?;
         // gate/up with the fused GeGLU epilogue: out_half [n][f], natural slot order.
-        let gu_half = self.sc.gu_half.dev as *mut c_void;
+        let gu_half = self.sc.gu_half.as_mut_ptr() as *mut c_void;
         self.call(|c, s| unsafe {
             (self.tk.tk_gufo_routed_gemm)(
                 c,
@@ -6365,7 +6656,7 @@ impl Gemma4Engine {
         })?;
         // down: gather the gu halves by slot and scatter each product row to
         // its natural slot — `eo` comes out [t][K_TOP_K][h] for the combine.
-        let eo = self.sc.eo.dev as *mut f32;
+        let eo = self.sc.eo.as_mut_ptr() as *mut f32;
         self.call(|c, s| unsafe {
             (self.tk.tk_gufo_routed_gemm)(
                 c,
@@ -6403,17 +6694,23 @@ impl Gemma4Engine {
         let gu_q_stride = q8_1_bytes(f, K_TOP_K);
         let gu_row_bytes = unsafe { (*layer).exp_gate_up.row_bytes };
         for tt in 0..t {
-            let row = self.sc.ein.off(tt * h);
-            let gu_q: *mut c_void =
-                unsafe { self.sc.gu_q.dev.cast::<c_void>().add(tt * gu_q_stride) };
+            let row = unsafe { self.sc.ein.offset_f32(tt * h) };
+            let gu_q: *mut c_void = unsafe {
+                self.sc
+                    .gu_q
+                    .as_mut_ptr()
+                    .cast::<c_void>()
+                    .add(tt * gu_q_stride)
+            };
             self.quantize(row as *const f32, gu_q, h, 1)?;
-            let y1 = self.sc.gu.off(tt * K_TOP_K * f);
-            let y2 = self.sc.gu_up.off(tt * K_TOP_K * f);
+            let y1 = unsafe { self.sc.gu.offset_f32(tt * K_TOP_K * f) };
+            let y2 = unsafe { self.sc.gu_up.offset_f32(tt * K_TOP_K * f) };
             // `ids.dev` is a *mut c_void: its `.add` is BYTE arithmetic, so the
             // tt-th selection needs 4 bytes per int32 — the element-wise add
             // shifted every token's slab by K_TOP_K ids (tt=1 read ids[8..16]
             // at K_TOP_K=8).
-            let ids_tt = unsafe { self.sc.ids.dev.cast::<i32>().add(tt * K_TOP_K) } as *const i32;
+            let ids_tt =
+                unsafe { self.sc.ids.as_mut_ptr().cast::<i32>().add(tt * K_TOP_K) } as *const i32;
             self.call(|c, s| unsafe {
                 (self.tk.tk_mmvq_ids)(
                     c,
@@ -6442,7 +6739,7 @@ impl Gemma4Engine {
                     unsafe { hip_sys::hipDeviceSynchronize() };
                     hip_d2h(
                         by_f32_mut(&mut buf),
-                        self.sc.gu.off(tt * K_TOP_K * f) as *const c_void,
+                        unsafe { self.sc.gu.offset_f32(tt * K_TOP_K * f) } as *const c_void,
                     )?;
                     use std::io::Write as _;
                     if let Ok(mut fd) = std::fs::OpenOptions::new()
@@ -6465,7 +6762,7 @@ impl Gemma4Engine {
                             &mut buf,
                             self.sc
                                 .gu_q
-                                .dev
+                                .as_mut_ptr()
                                 .cast::<c_void>()
                                 .cast::<u8>()
                                 .add(tt * gu_q_stride) as *const c_void,
@@ -6481,7 +6778,7 @@ impl Gemma4Engine {
                     }
                 }
             }
-            let eo = self.sc.eo.off(tt * K_TOP_K * h);
+            let eo = unsafe { self.sc.eo.offset_f32(tt * K_TOP_K * h) };
             let dbg_q: tk_qtype = quant_type_to_tk(unsafe { (*layer).exp_down.qtype });
             self.call(|c, s| unsafe {
                 (self.tk.tk_mmvq_ids)(
@@ -6561,7 +6858,7 @@ impl Gemma4Engine {
         let n = t * K_TOP_K;
         let e = unsafe {
             hip_sys::hipMemcpy(
-                self.sc.ids.dev,
+                self.sc.ids.as_mut_ptr(),
                 self.sc.ids_host.as_ptr() as *const c_void,
                 n * 4,
                 hip_sys::hipMemcpyHostToDevice,
@@ -6626,15 +6923,15 @@ impl Gemma4Engine {
             self.sessions[self.cur].pools[il].stored,
         );
         let window = if full { 0 } else { meta.swa_window };
-        let q = self.sc.q.dev;
-        let o = self.sc.o.dev;
-        let kp = self.sessions[self.cur].pools[il].k.dev;
+        let q = self.sc.q.as_mut_ptr();
+        let o = self.sc.o.as_mut_ptr();
+        let kp = self.sessions[self.cur].pools[il].k.as_mut_ptr();
         let vp = self.sessions[self.cur].pools[il]
             .v
             .as_ref()
             .expect("v pool")
-            .dev;
-        let pos = self.sc.pos.dev as *const i32;
+            .as_mut_ptr();
+        let pos = self.sc.pos.as_mut_ptr() as *const i32;
         let n_elem = Q_HEADS * hd;
         let o_main: Vec<f32> = f32s(o as *const c_void, t * n_elem).to_vec();
         let one = DevBuf::alloc(n_elem * 4)?;
@@ -6663,7 +6960,7 @@ impl Gemma4Engine {
                         (q as *const f32).add(b * n_elem),
                         kp,
                         vp,
-                        one.dev as *mut f32,
+                        one.as_mut_ptr() as *mut f32,
                         std::ptr::null_mut(),
                         1,
                         Q_HEADS as i32,
@@ -6679,7 +6976,7 @@ impl Gemma4Engine {
                 })?;
                 // xnack: host reads of device memory need an explicit sync.
                 unsafe { hip_sys::hipDeviceSynchronize() };
-                let o_one = f32s(one.dev as *const c_void, n_elem);
+                let o_one = f32s(one.as_mut_ptr() as *const c_void, n_elem);
                 let base = b * n_elem;
                 let mut ndiff = 0usize;
                 let mut maxd = 0f32;
@@ -6719,13 +7016,13 @@ impl Gemma4Engine {
         let pool = &self.sessions[self.cur].pools[il];
         let cap = pool.stored.min(pool.rows); // physical scan bound (rows repeat mod `rows`)
         let total = pool.stored; // after this chunk's store
-        let kpool = pool.k.f32s();
+        let kpool = unsafe { pool.k.as_f32_slice() };
         let vpool: &[f32] = match &pool.v {
-            Some(b) => b.f32s(),
+            Some(b) => unsafe { b.as_f32_slice() },
             None => kpool,
         };
         let nq_rows = t * Q_HEADS;
-        let qs = f32s(self.sc.q.dev as *const c_void, nq_rows * hd);
+        let qs = f32s(self.sc.q.as_mut_ptr() as *const c_void, nq_rows * hd);
         let mut out = vec![0f32; t * Q_HEADS * hd];
         let window = if full {
             i64::MAX

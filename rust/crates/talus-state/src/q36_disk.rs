@@ -351,19 +351,6 @@ pub fn load_import_streamed(
     Ok((any, l.bytes, l.ms))
 }
 
-/// Device staging buffer backed by the shared [`talus_hip::DevBuf`].
-struct DevBuf(talus_hip::DevBuf);
-
-impl DevBuf {
-    fn new(bytes: usize) -> Option<Self> {
-        talus_hip::DevBuf::try_alloc(bytes).map(Self)
-    }
-
-    fn as_mut_u8(&self) -> *mut u8 {
-        self.0.as_mut_u8()
-    }
-}
-
 /// : the snapshots a live-KV entry can carry: prefill-produced prefixes of `live` (within `live_pf`), deepest
 /// first, at most [`MAX_EXPORT_SNAPS`]; `None` when the deepest is below `min_tokens`. As [`plan_export`] picks them
 /// for a stash that is exactly `live`.
@@ -438,7 +425,7 @@ pub fn export_streamed_live(
             )));
         }
     }
-    let staging = DevBuf::new(max_piece)
+    let staging = talus_hip::DevBuf::try_alloc(max_piece)
         .ok_or_else(|| DiskError::Budget("staging allocation failed".into()))?;
     let mut srcs: Vec<*const u8> = Vec::new();
     let mut sections = vec![(TAG_KV, kv_bytes as u64)];
@@ -516,7 +503,7 @@ pub fn load_direct(
     }
     let pieces = q36_kv_pieces(eng, n);
     let max_piece = pieces.iter().map(|(_, b)| *b).max().unwrap_or(0);
-    let staging = DevBuf::new(max_piece)
+    let staging = talus_hip::DevBuf::try_alloc(max_piece)
         .ok_or_else(|| DiskError::Budget("staging allocation failed".into()))?;
     q36_kv_layered_begin(eng);
     let mut i = 0usize; // piece being filled

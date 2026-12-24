@@ -50,7 +50,9 @@ use std::path::Path;
 use talus_core_api::{CoreError, QuantType, Result};
 use talus_gguf::GgufFile;
 
-use crate::gemma4::engine::{q8_1_bytes, DevBuf};
+use talus_hip::DevBuf;
+
+use crate::gemma4::engine::q8_1_bytes;
 use crate::gemma4::weights::{
     check_baked_norm, dequant_row, upload_gains, upload_tensor, DevTensor, Gemma4Meta,
 };

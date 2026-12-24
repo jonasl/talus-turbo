@@ -26,8 +26,7 @@ use std::path::Path;
 
 use talus_core_api::{CoreError, QuantType, Result};
 use talus_gguf::{GgufFile, GgufValue, TensorEntry};
-
-use crate::gemma4::engine::DevBuf;
+use talus_hip::DevBuf;
 
 /// `general.architecture` for the target model.
 pub const ARCH_NAME: &str = "gemma4";
@@ -950,7 +949,7 @@ fn q8_dev_to_f16(dev: *mut c_void, nbytes: usize, n_in: usize) -> Option<DevBuf>
         }
     }
     let db = DevBuf::alloc(rows * n_in * 2).ok()?;
-    hip_write(db.dev, &out).ok()?;
+    hip_write(db.as_mut_ptr(), &out).ok()?;
     Some(db)
 }
 
@@ -1144,7 +1143,7 @@ pub(crate) fn upload_tensor(
     let expert_scale_dev = match &expert_scale {
         Some(v) => {
             let d = DevBuf::alloc(v.len() * 4)?;
-            hip_write(d.dev, unsafe {
+            hip_write(d.as_mut_ptr(), unsafe {
                 std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4)
             })?;
             Some(d)
@@ -1198,7 +1197,7 @@ fn invalid(reason: impl Into<String>) -> CoreError {
 pub(crate) fn upload_gains(v: &[f32]) -> Result<DevBuf> {
     let buf = DevBuf::alloc(v.len() * 4)?;
     let raw = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
-    hip_write(buf.dev, raw)?;
+    hip_write(buf.as_mut_ptr(), raw)?;
     Ok(buf)
 }
 
