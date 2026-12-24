@@ -34,6 +34,66 @@ fn skip_string(r: &mut BufReader<File>) -> io::Result<()> {
     r.seek_relative(i64::try_from(n).map_err(|_| bad("GGUF string length"))?)
 }
 
+fn read_string(r: &mut BufReader<File>, max_len: usize) -> io::Result<String> {
+    let n = u64::from_le_bytes(rd(r)?);
+    if n as usize > max_len {
+        return Err(bad("GGUF string too long"));
+    }
+    let mut buf = vec![0u8; n as usize];
+    r.read_exact(&mut buf)?;
+    String::from_utf8(buf).map_err(|_| bad("GGUF non-UTF8 string"))
+}
+
+/// Reads `general.architecture` from a GGUF header without mapping or parsing the tensor index.
+pub fn general_architecture(path: &Path) -> Option<String> {
+    let mut r = BufReader::new(File::open(path).ok()?);
+    if &rd::<4>(&mut r).ok()? != b"GGUF" {
+        return None;
+    }
+    let _version = u32::from_le_bytes(rd(&mut r).ok()?);
+    let _tensors = u64::from_le_bytes(rd(&mut r).ok()?);
+    let n_kv = u64::from_le_bytes(rd(&mut r).ok()?);
+    if n_kv > 1 << 20 {
+        return None;
+    }
+    for _ in 0..n_kv {
+        let klen = u64::from_le_bytes(rd(&mut r).ok()?);
+        if klen > 4096 {
+            return None;
+        }
+        let mut key = vec![0u8; klen as usize];
+        r.read_exact(&mut key).ok()?;
+        let ty = u32::from_le_bytes(rd(&mut r).ok()?);
+        if key.as_slice() == b"general.architecture" && ty == 8 {
+            return read_string(&mut r, 256).ok();
+        }
+        match ty {
+            8 => skip_string(&mut r).ok()?,
+            9 => {
+                let ety = u32::from_le_bytes(rd(&mut r).ok()?);
+                let n = u64::from_le_bytes(rd(&mut r).ok()?);
+                match fixed(ety).ok()? {
+                    Some(sz) => {
+                        let bytes = i64::try_from(n).ok()?.checked_mul(sz)?;
+                        r.seek_relative(bytes).ok()?;
+                    }
+                    None if ety == 8 => {
+                        for _ in 0..n {
+                            skip_string(&mut r).ok()?;
+                        }
+                    }
+                    None => return None,
+                }
+            }
+            _ => {
+                let sz = fixed(ty).ok()??;
+                r.seek_relative(sz).ok()?;
+            }
+        }
+    }
+    None
+}
+
 /// Every integer metadata value (u8 ... u64, non-negative i8 ... i64) of a GGUF file, by key.
 pub fn int_metadata(path: &Path) -> io::Result<HashMap<String, u64>> {
     let mut r = BufReader::new(File::open(path)?);

@@ -328,13 +328,18 @@ pub fn weight_files(cfg: &ServerConfig) -> Vec<FileEntry> {
 /// checks the split-build libraries before falling back to legacy `libtalus_kernels.so`.
 pub fn kernels_lib(cfg: &ServerConfig) -> Option<FileEntry> {
     const MONO: &str = "libtalus_kernels.so";
-    let arch_hint = cfg
-        .raw_config
-        .get_str("engine")
-        .or_else(|| cfg.raw_config.get_str("arch"))
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let arch_hint = match cfg.engine_kind {
+        crate::config::EngineKind::Qwen4Exp => "qwen4exp".to_string(),
+        crate::config::EngineKind::NemoChonk => "nemochonk".to_string(),
+        crate::config::EngineKind::Gemma4 => "gemma4".to_string(),
+        crate::config::EngineKind::Other => cfg
+            .raw_config
+            .get_str("engine")
+            .or_else(|| cfg.raw_config.get_str("arch"))
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+    };
     let split_names: &[&str] = match arch_hint.as_str() {
         "qwen4exp" => &[
             "libtalus_kernels_qwen4_q4lite.so",

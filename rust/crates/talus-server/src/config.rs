@@ -1,5 +1,8 @@
 //! Run-config JSON loading and CLI flags (`serve/runconfig.py` + `serve/server.py` parity),
 //! plus registry of deliberate feature drops / deferrals per Spec §5 (WP-1.4).
+//!
+//! Wave 2 S2.1: Unified config schema (§4.2) adds typed sections (kv, experts, cache, speculation,
+//! vision, coresidency) that emit canonical engine args for qwen4exp, nemochonk, and gemma4.
 
 use crate::engine::SamplingParams;
 use crate::json::JsonValue;
@@ -25,6 +28,793 @@ pub const DROPPED_FEATURES: &[(&str, &str)] = &[
 /// (Vision / multimodal landed: `vision.rs` drives `strata-vision` and GENI, run config `"vision"`.)
 pub const DEFERRED_FEATURES: &[(&str, &str)] =
     &[("mcp_hub", "Model Context Protocol (MCP) tool server hub")];
+
+/// Which in-scope engine a run config targets (Wave 2 S2.1, WORK_ORDER_PLAN.md §4.2). The typed
+/// sections of [`UnifiedSections`] emit canonical engine args only for these engines; every other
+/// family (`laguna`, `mimo`, `glm`, `qwen35`, ...) has no configs/weights in scope and keeps the
+/// legacy `engine_args` passthrough untouched. Detection order: an explicit `"engine"` key, then
+/// the GGUF architecture name in `"arch"`; anything else is [`EngineKind::Other`] (no emission).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EngineKind {
+    #[default]
+    Other,
+    Qwen4Exp,
+    NemoChonk,
+    Gemma4,
+}
+
+impl EngineKind {
+    /// Recognizes Tier-1 pure-Rust engines (`qwen4exp`, `nemochonk`, `gemma4`) as well as known
+    /// reference engine names (`qwen35`, `laguna`, `mimo`, `glm` -> `Other`). Returns `None` only
+    /// on unrecognized/typoed strings.
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "qwen4exp" => Some(Self::Qwen4Exp),
+            "nemochonk" => Some(Self::NemoChonk),
+            "gemma4" => Some(Self::Gemma4),
+            "qwen35" | "qwen35moe" | "laguna" | "mimo" | "mimo2" | "glm" | "glm4moe" | "glm5" => {
+                Some(Self::Other)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            Self::Qwen4Exp => "qwen4exp",
+            Self::NemoChonk => "nemochonk",
+            Self::Gemma4 => "gemma4",
+        }
+    }
+}
+
+/// Strict JSON object check shared by the section parsers.
+fn require_object(v: &JsonValue, what: &str) -> Result<(), String> {
+    if v.is_object() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what}: the \"{what}\" config key must be an object"
+        ))
+    }
+}
+
+/// A boolean key that must be JSON `true`/`false` when present (the file's house style: a word
+/// like `"yes"` is refused, not coerced).
+fn json_bool(v: &JsonValue, key: &str, what: &str) -> Result<Option<bool>, String> {
+    match v.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(x) => x
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("{what}: \"{key}\" must be true or false")),
+    }
+}
+
+/// A non-negative integer key (absent = `default`).
+fn json_count(v: &JsonValue, key: &str, what: &str, default: i64) -> Result<i64, String> {
+    match v.get(key).filter(|x| !x.is_null()) {
+        None => Ok(default),
+        Some(x) => {
+            let n = x
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| format!("{what}: \"{key}\" must be an integer >= 0"))?;
+            Ok(n)
+        }
+    }
+}
+
+/// A string key that must be one of `allowed` when present (absent = `default`).
+fn json_choice(
+    v: &JsonValue,
+    key: &str,
+    what: &str,
+    allowed: &[&str],
+    default: &str,
+) -> Result<String, String> {
+    match v.get(key).filter(|x| !x.is_null()) {
+        None => Ok(default.to_string()),
+        Some(x) => {
+            let s = x
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!("{what}: \"{key}\" must be one of {}", allowed.join(", "))
+                })?;
+            if allowed.contains(&s) {
+                Ok(s.to_string())
+            } else {
+                Err(format!(
+                    "{what}: \"{key}\" must be one of {} (got '{s}')",
+                    allowed.join(", ")
+                ))
+            }
+        }
+    }
+}
+
+/// A path key: `null`/absent = `None`, a non-empty string = `Some`.
+fn json_path(v: &JsonValue, key: &str, what: &str) -> Result<Option<PathBuf>, String> {
+    match v.get(key).filter(|x| !x.is_null()) {
+        None => Ok(None),
+        Some(x) => {
+            let s = x
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("{what}: \"{key}\" must be a path string or null"))?;
+            Ok(Some(PathBuf::from(s)))
+        }
+    }
+}
+
+fn json_path_to_value(p: &Option<PathBuf>) -> JsonValue {
+    match p {
+        Some(p) => JsonValue::Str(p.display().to_string()),
+        None => JsonValue::Null,
+    }
+}
+
+/// `"kv"` section (§4.2): the engine's KV pool. Mirrors `talus-cli::config::KvConfig` (the
+/// canonical schema of Wave 1 M1.1) - server-side because `talus-cli` depends on this crate, so
+/// the direction does not allow importing it; both serialize to the same CLI flags.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedKv {
+    /// Total token rows of KV the engine holds (0 = uncapped / engine default).
+    pub pool_tokens: i64,
+    /// `true` -> `--kv-grow`; explicitly `false` -> `--no-kv-grow`.
+    pub grow: bool,
+    /// Whether `"grow"` was present in the JSON (only an explicit `false` emits `--no-kv-grow`).
+    pub grow_given: bool,
+    /// Idle eviction interval in seconds (0 = disabled).
+    pub idle_evict_s: i64,
+    /// KV format: "auto", "fp16", "int8", "q4_0", "k8v4".
+    pub format: String,
+}
+
+impl Default for UnifiedKv {
+    fn default() -> Self {
+        Self {
+            pool_tokens: 0,
+            grow: false,
+            grow_given: false,
+            idle_evict_s: 0,
+            format: "auto".to_string(),
+        }
+    }
+}
+
+impl UnifiedKv {
+    pub fn from_json(v: &JsonValue) -> Result<Self, String> {
+        require_object(v, "kv")?;
+        let grow = json_bool(v, "grow", "kv")?;
+        Ok(Self {
+            pool_tokens: json_count(v, "pool_tokens", "kv", 0)?,
+            grow: grow.unwrap_or(false),
+            grow_given: grow.is_some(),
+            idle_evict_s: json_count(v, "idle_evict_s", "kv", 0)?,
+            format: json_choice(
+                v,
+                "format",
+                "kv",
+                &["auto", "fp16", "int8", "q4_0", "k8v4"],
+                "auto",
+            )?,
+        })
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut grow = vec![("grow", JsonValue::Bool(self.grow))];
+        if !self.grow_given {
+            grow.clear();
+        }
+        JsonValue::obj(
+            [
+                vec![("pool_tokens", JsonValue::Int(self.pool_tokens))],
+                grow,
+                vec![("idle_evict_s", JsonValue::Int(self.idle_evict_s))],
+                vec![("format", JsonValue::Str(self.format.clone()))],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+/// `"experts"` section (§4.2): the MoE expert cache (qwen4exp only - nemochonk and gemma4 have
+/// no expert-cache flags; their parsers ignore or refuse these, so emission is engine-gated).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedExperts {
+    /// Cache slots: "auto" or an integer count.
+    pub cache_slots: String,
+    /// Enable pressure eviction. No engine flag exists yet (`--expert-evict` lands with M2.1);
+    /// the value is stored for that wiring and not emitted today.
+    pub evict: bool,
+    /// Memory-map cold experts from disk (`--mmap-experts` on qwen4exp).
+    pub mmap_cold: bool,
+    /// STRP profile name (None = default; `--expert-profile` on qwen4exp).
+    pub profile: Option<String>,
+}
+
+impl Default for UnifiedExperts {
+    fn default() -> Self {
+        Self {
+            cache_slots: "auto".to_string(),
+            evict: false,
+            mmap_cold: true,
+            profile: None,
+        }
+    }
+}
+
+impl UnifiedExperts {
+    pub fn from_json(v: &JsonValue) -> Result<Self, String> {
+        require_object(v, "experts")?;
+        let slots = match v.get("cache_slots").filter(|x| !x.is_null()) {
+            None => "auto".to_string(),
+            Some(JsonValue::Int(n)) if *n >= 0 => n.to_string(),
+            Some(x) => {
+                let s = x
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "experts: \"cache_slots\" must be \"auto\" or an integer count".to_string()
+                    })?;
+                if s == "auto" || s.parse::<i64>().is_ok_and(|n| n >= 0) {
+                    s.to_string()
+                } else {
+                    return Err(
+                        "experts: \"cache_slots\" must be \"auto\" or an integer count".to_string(),
+                    );
+                }
+            }
+        };
+        Ok(Self {
+            cache_slots: slots,
+            evict: json_bool(v, "evict", "experts")?.unwrap_or(false),
+            mmap_cold: json_bool(v, "mmap_cold", "experts")?.unwrap_or(true),
+            profile: match v.get("profile").filter(|x| !x.is_null()) {
+                None => None,
+                Some(x) => Some(
+                    x.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "experts: \"profile\" must be a string or null".to_string())?
+                        .to_string(),
+                ),
+            },
+        })
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("cache_slots", JsonValue::Str(self.cache_slots.clone())),
+            ("evict", JsonValue::Bool(self.evict)),
+            ("mmap_cold", JsonValue::Bool(self.mmap_cold)),
+            (
+                "profile",
+                match &self.profile {
+                    Some(p) => JsonValue::Str(p.clone()),
+                    None => JsonValue::Null,
+                },
+            ),
+        ])
+    }
+}
+
+/// `"cache"` section (§4.2): the conversation/prompt cache tiers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedCache {
+    /// Max conversations in the RAM tier (qwen4exp: `--conversation-cache-slots`).
+    pub conversations: i64,
+    /// RAM tier size in MiB (qwen4exp: `--conversation-cache-mib`).
+    pub ram_mib: i64,
+    /// Disk directory for parked sessions ("auto" = default; maps to the engine's
+    /// `TALUS_PCACHE_DISK` environment, as for the legacy `prompt_cache_disk` key).
+    pub disk_dir: String,
+    /// Disk tier size in GiB (`TALUS_PCACHE_DISK_GIB`).
+    pub disk_gib: i64,
+    /// Enable async parking. No engine flag exists yet (M2.2 wires `AsyncParkWorker`); stored only.
+    pub async_park: bool,
+}
+
+impl Default for UnifiedCache {
+    fn default() -> Self {
+        Self {
+            conversations: 8,
+            ram_mib: 1024,
+            disk_dir: "auto".to_string(),
+            disk_gib: 32,
+            async_park: true,
+        }
+    }
+}
+
+impl UnifiedCache {
+    pub fn from_json(v: &JsonValue) -> Result<Self, String> {
+        require_object(v, "cache")?;
+        // `disk_dir` takes the legacy `prompt_cache_disk` spellings too: false = off, true/"auto" = auto.
+        let disk_dir = match v.get("disk_dir").filter(|x| !x.is_null()) {
+            None => "auto".to_string(),
+            Some(JsonValue::Bool(false)) => "off".to_string(),
+            Some(JsonValue::Bool(true)) => "auto".to_string(),
+            Some(x) => x
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .ok_or_else(|| {
+                    "cache: \"disk_dir\" must be a string, true, or false".to_string()
+                })?,
+        };
+        Ok(Self {
+            conversations: json_count(v, "conversations", "cache", 8)?,
+            ram_mib: json_count(v, "ram_mib", "cache", 1024)?,
+            disk_dir,
+            disk_gib: json_count(v, "disk_gib", "cache", 32)?,
+            async_park: json_bool(v, "async_park", "cache")?.unwrap_or(true),
+        })
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("conversations", JsonValue::Int(self.conversations)),
+            ("ram_mib", JsonValue::Int(self.ram_mib)),
+            ("disk_dir", JsonValue::Str(self.disk_dir.clone())),
+            ("disk_gib", JsonValue::Int(self.disk_gib)),
+            ("async_park", JsonValue::Bool(self.async_park)),
+        ])
+    }
+}
+
+/// `"speculation"` section (§4.2): drafter selection and MTP/DFlash/ngram weights.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedSpeculation {
+    /// Drafter selection: "auto", "mtp", "dflash", "none".
+    pub drafter: String,
+    /// DFlash2 GGUF path (None = disabled).
+    pub dflash_gguf: Option<PathBuf>,
+    /// MTP draft depth (0 = disabled; `--mtp N` on nemochonk/gemma4 - qwen4exp has no depth flag).
+    pub mtp: i64,
+    /// MTP GGUF path (None = use the main model's MTP head). qwen4exp takes it as `--mtp PATH`.
+    pub mtp_gguf: Option<PathBuf>,
+    /// Draft vocabulary: a .bin path (qwen4exp/gemma4) or "full"/"en"/N (nemochonk).
+    pub draft_vocab: Option<String>,
+    /// Enable prompt lookup drafter. No engine flag exists on the three in-scope parsers yet;
+    /// stored for the M2.x flag unification, not emitted today.
+    pub prompt_lookup: bool,
+}
+
+impl Default for UnifiedSpeculation {
+    fn default() -> Self {
+        Self {
+            drafter: "auto".to_string(),
+            dflash_gguf: None,
+            mtp: 0,
+            mtp_gguf: None,
+            draft_vocab: None,
+            prompt_lookup: true,
+        }
+    }
+}
+
+impl UnifiedSpeculation {
+    pub fn from_json(v: &JsonValue) -> Result<Self, String> {
+        require_object(v, "speculation")?;
+        Ok(Self {
+            drafter: json_choice(
+                v,
+                "drafter",
+                "speculation",
+                &["auto", "mtp", "dflash", "none"],
+                "auto",
+            )?,
+            dflash_gguf: json_path(v, "dflash_gguf", "speculation")?,
+            mtp: json_count(v, "mtp", "speculation", 0)?,
+            mtp_gguf: json_path(v, "mtp_gguf", "speculation")?,
+            draft_vocab: match v.get("draft_vocab").filter(|x| !x.is_null()) {
+                None => None,
+                Some(x) => Some(
+                    x.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "speculation: \"draft_vocab\" must be a string or null".to_string()
+                        })?
+                        .to_string(),
+                ),
+            },
+            prompt_lookup: json_bool(v, "prompt_lookup", "speculation")?.unwrap_or(true),
+        })
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("drafter", JsonValue::Str(self.drafter.clone())),
+            ("dflash_gguf", json_path_to_value(&self.dflash_gguf)),
+            ("mtp", JsonValue::Int(self.mtp)),
+            ("mtp_gguf", json_path_to_value(&self.mtp_gguf)),
+            (
+                "draft_vocab",
+                match &self.draft_vocab {
+                    Some(s) => JsonValue::Str(s.clone()),
+                    None => JsonValue::Null,
+                },
+            ),
+            ("prompt_lookup", JsonValue::Bool(self.prompt_lookup)),
+        ])
+    }
+}
+
+/// The unified `"vision"` section (§4.2): `{"mmproj": null|path, "row_cache_mib": N}`. The legacy
+/// strata-vision / native-tower block (with `"exe"` or `"native"`) keeps its own parser in
+/// `vision.rs`; this form adds the engine's row-cache budget and needs neither `exe` nor `mmproj`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedVision {
+    /// MMProj GGUF path (None = no vision).
+    pub mmproj: Option<PathBuf>,
+    /// Row cache size in MiB (qwen4exp: `--vision-rows-mib`).
+    pub row_cache_mib: i64,
+}
+
+impl Default for UnifiedVision {
+    fn default() -> Self {
+        Self {
+            mmproj: None,
+            row_cache_mib: 512,
+        }
+    }
+}
+
+impl UnifiedVision {
+    pub fn from_json(v: &JsonValue) -> Result<Self, String> {
+        require_object(v, "vision")?;
+        Ok(Self {
+            mmproj: json_path(v, "mmproj", "vision")?,
+            row_cache_mib: json_count(v, "row_cache_mib", "vision", 512)?,
+        })
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("mmproj", json_path_to_value(&self.mmproj)),
+            ("row_cache_mib", JsonValue::Int(self.row_cache_mib)),
+        ])
+    }
+}
+
+/// `"coresidency"` section (§4.2): same-box peer mesh policy (§5). No engine parses these keys
+/// yet - the peer registry and cooperative shrink land with the co-residency work - so the values
+/// are stored on the config and not emitted as engine args today.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedCoresidency {
+    /// Enable co-residency peer mesh.
+    pub enabled: bool,
+    /// Priority: "normal", "high", "low".
+    pub priority: String,
+    /// Minimum headroom in GiB before admitting large prompts.
+    pub min_headroom_gib: i64,
+}
+
+impl Default for UnifiedCoresidency {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            priority: "normal".to_string(),
+            min_headroom_gib: 8,
+        }
+    }
+}
+
+impl UnifiedCoresidency {
+    pub fn from_json(v: &JsonValue) -> Result<Self, String> {
+        require_object(v, "coresidency")?;
+        Ok(Self {
+            enabled: json_bool(v, "enabled", "coresidency")?.unwrap_or(true),
+            priority: json_choice(
+                v,
+                "priority",
+                "coresidency",
+                &["normal", "high", "low"],
+                "normal",
+            )?,
+            min_headroom_gib: json_count(v, "min_headroom_gib", "coresidency", 8)?,
+        })
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("enabled", JsonValue::Bool(self.enabled)),
+            ("priority", JsonValue::Str(self.priority.clone())),
+            ("min_headroom_gib", JsonValue::Int(self.min_headroom_gib)),
+        ])
+    }
+}
+
+/// The typed sections of the unified run-config schema (§4.2). Each section is `None` when its
+/// key is absent: legacy configs (no sections) emit exactly the args they always did, and an
+/// explicit `engine_args`/`args` entry always wins over a section-emitted flag.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UnifiedSections {
+    pub kv: Option<UnifiedKv>,
+    pub experts: Option<UnifiedExperts>,
+    pub cache: Option<UnifiedCache>,
+    pub speculation: Option<UnifiedSpeculation>,
+    pub vision: Option<UnifiedVision>,
+    pub coresidency: Option<UnifiedCoresidency>,
+}
+
+impl UnifiedSections {
+    /// The sections as JSON (round-trip of [`ServerConfig::from_json`]; also what the control
+    /// endpoint writes back into `active.json`). Absent sections stay absent.
+    pub fn to_json(&self) -> JsonValue {
+        let mut entries: Vec<(&str, JsonValue)> = Vec::new();
+        if let Some(k) = &self.kv {
+            entries.push(("kv", k.to_json()));
+        }
+        if let Some(e) = &self.experts {
+            entries.push(("experts", e.to_json()));
+        }
+        if let Some(c) = &self.cache {
+            entries.push(("cache", c.to_json()));
+        }
+        if let Some(s) = &self.speculation {
+            entries.push(("speculation", s.to_json()));
+        }
+        if let Some(v) = &self.vision {
+            entries.push(("vision", v.to_json()));
+        }
+        if let Some(c) = &self.coresidency {
+            entries.push(("coresidency", c.to_json()));
+        }
+        JsonValue::obj(entries)
+    }
+
+    fn from_json(val: &JsonValue) -> Result<Self, String> {
+        Ok(Self {
+            kv: val.get("kv").map(UnifiedKv::from_json).transpose()?,
+            experts: val
+                .get("experts")
+                .map(UnifiedExperts::from_json)
+                .transpose()?,
+            cache: val.get("cache").map(UnifiedCache::from_json).transpose()?,
+            speculation: val
+                .get("speculation")
+                .map(UnifiedSpeculation::from_json)
+                .transpose()?,
+            // The unified vision form is handled inline in `ServerConfig::from_json` (it shares the
+            // `"vision"` key with the legacy block); only the other sections are parsed here.
+            vision: None,
+            coresidency: val
+                .get("coresidency")
+                .map(UnifiedCoresidency::from_json)
+                .transpose()?,
+        })
+    }
+}
+
+/// Append `flag [value]` to engine args unless the flag is already there (the legacy
+/// `engine_args` layer wins), mirroring how `--vision` and `--batch` are deduplicated.
+fn push_engine_flag(args: &mut Vec<String>, flag: &str, value: Option<String>) {
+    if args.iter().any(|a| a == flag) {
+        return;
+    }
+    args.push(flag.to_string());
+    if let Some(v) = value {
+        args.push(v);
+    }
+}
+
+/// Append an engine environment entry unless the config already set that key (explicit "env" wins).
+fn push_engine_env(env: &mut Vec<(String, String)>, key: &str, value: String) {
+    if value.is_empty() || env.iter().any(|(k, _)| k == key) {
+        return;
+    }
+    env.push((key.to_string(), value));
+}
+
+impl ServerConfig {
+    /// Emit canonical engine args from the typed §4.2 sections for the in-scope engines.
+    /// Legacy `engine_args` always wins: flags already present are not duplicated or overridden.
+    fn emit_unified_args(&mut self) {
+        if self.engine_kind == EngineKind::Other {
+            return; // no other models have configs/weights in scope (WORK_ORDER_PLAN §4.2)
+        }
+
+        // --- KV cache ---
+        if let Some(kv) = &self.unified.kv {
+            if kv.pool_tokens > 0 {
+                push_engine_flag(
+                    &mut self.engine_args,
+                    "--kv-pool-tokens",
+                    Some(kv.pool_tokens.to_string()),
+                );
+            }
+            if kv.grow {
+                push_engine_flag(&mut self.engine_args, "--kv-grow", None);
+            } else if kv.grow_given {
+                push_engine_flag(&mut self.engine_args, "--no-kv-grow", None);
+            }
+            if kv.idle_evict_s > 0 {
+                push_engine_flag(
+                    &mut self.engine_args,
+                    "--kv-idle-evict",
+                    Some(kv.idle_evict_s.to_string()),
+                );
+            }
+            // --kv <format>: qwen4exp and nemochonk accept fp16|int8|q4_0|k8v4; gemma4's parser
+            // (serve_main) has no --kv flag, so skip it there.
+            if kv.format != "auto" && kind_supports_kv_format(self.engine_kind) {
+                push_engine_flag(&mut self.engine_args, "--kv", Some(kv.format.clone()));
+            }
+        }
+
+        // --- Expert cache (qwen4exp only) ---
+        if let Some(exp) = &self.unified.experts {
+            if self.engine_kind == EngineKind::Qwen4Exp {
+                push_engine_flag(
+                    &mut self.engine_args,
+                    "--expert-cache",
+                    Some(exp.cache_slots.clone()),
+                );
+                if exp.mmap_cold {
+                    push_engine_flag(&mut self.engine_args, "--mmap-experts", None);
+                }
+                // --expert-evict: no engine flag yet (M2.1 wires it); stored, not emitted.
+                if let Some(p) = &exp.profile {
+                    push_engine_flag(&mut self.engine_args, "--expert-profile", Some(p.clone()));
+                }
+            }
+        }
+
+        // --- Conversation / prompt cache ---
+        if let Some(cache) = &self.unified.cache {
+            // qwen4exp: --conversation-cache-slots / --conversation-cache-mib.
+            // nemochonk and gemma4 have no conversation-cache CLI flags yet; the disk tier rides
+            // TALUS_PCACHE_DISK* for all engines (the same env keys the legacy prompt_cache_disk
+            // key sets, so an explicit "env" entry still wins).
+            if self.engine_kind == EngineKind::Qwen4Exp {
+                if cache.conversations > 0 {
+                    push_engine_flag(
+                        &mut self.engine_args,
+                        "--conversation-cache-slots",
+                        Some(cache.conversations.to_string()),
+                    );
+                }
+                if cache.ram_mib > 0 {
+                    push_engine_flag(
+                        &mut self.engine_args,
+                        "--conversation-cache-mib",
+                        Some(cache.ram_mib.to_string()),
+                    );
+                }
+            }
+            push_engine_env(
+                &mut self.engine_env,
+                "TALUS_PCACHE_DISK",
+                cache.disk_dir.clone(),
+            );
+            if cache.disk_gib > 0 {
+                push_engine_env(
+                    &mut self.engine_env,
+                    "TALUS_PCACHE_DISK_GIB",
+                    cache.disk_gib.to_string(),
+                );
+            }
+        }
+
+        // --- Speculation ---
+        if let Some(spec) = &self.unified.speculation {
+            match spec.drafter.as_str() {
+                "mtp" | "dflash" => {
+                    push_engine_flag(
+                        &mut self.engine_args,
+                        "--drafter",
+                        Some(spec.drafter.clone()),
+                    );
+                }
+                // --no-mtp: nemochonk and gemma4 parse it; qwen4exp does not.
+                "none" if self.engine_kind != EngineKind::Qwen4Exp => {
+                    push_engine_flag(&mut self.engine_args, "--no-mtp", None);
+                }
+                _ => {} // "auto" = engine default, no flag
+            }
+            if let Some(p) = &spec.dflash_gguf {
+                push_engine_flag(
+                    &mut self.engine_args,
+                    "--dflash-gguf",
+                    Some(p.display().to_string()),
+                );
+            }
+            // MTP depth: nemochonk --mtp N / gemma4 --mtp N; qwen4exp has no depth flag.
+            if spec.mtp > 0 && self.engine_kind != EngineKind::Qwen4Exp {
+                push_engine_flag(&mut self.engine_args, "--mtp", Some(spec.mtp.to_string()));
+            }
+            // MTP GGUF: qwen4exp --mtp PATH; nemochonk/gemma4 --mtp-gguf PATH.
+            if let Some(p) = &spec.mtp_gguf {
+                let flag = if self.engine_kind == EngineKind::Qwen4Exp {
+                    "--mtp"
+                } else {
+                    "--mtp-gguf"
+                };
+                push_engine_flag(&mut self.engine_args, flag, Some(p.display().to_string()));
+            }
+            // Draft vocab: qwen4exp --mtp-draft-vocab; nemochonk --mtp-draft-vocab (full/en/N only,
+            // not a path); gemma4 --draft-vocab (talus-cli CliConfig).
+            if let Some(v) = &spec.draft_vocab {
+                match self.engine_kind {
+                    EngineKind::Qwen4Exp => {
+                        push_engine_flag(
+                            &mut self.engine_args,
+                            "--mtp-draft-vocab",
+                            Some(v.clone()),
+                        );
+                    }
+                    EngineKind::NemoChonk => {
+                        // nemochonk's --mtp-draft-vocab parses full/en/N, not a file path.
+                        if v == "full" || v == "en" || v.parse::<usize>().is_ok() {
+                            push_engine_flag(
+                                &mut self.engine_args,
+                                "--mtp-draft-vocab",
+                                Some(v.clone()),
+                            );
+                        }
+                    }
+                    EngineKind::Gemma4 => {
+                        push_engine_flag(&mut self.engine_args, "--draft-vocab", Some(v.clone()));
+                    }
+                    EngineKind::Other => {}
+                }
+            }
+            // prompt_lookup: no engine flag yet on the three in-scope parsers; stored, not emitted.
+        }
+
+        // --- Vision (unified form) ---
+        if let Some(v) = &self.unified.vision {
+            if let Some(p) = &v.mmproj {
+                // nemochonk and gemma4 take --mmproj PATH; qwen4exp reads TALUS_VISION_MM from the
+                // engine environment (its native-tower convention, same as vision.rs's native path).
+                match self.engine_kind {
+                    EngineKind::Qwen4Exp => {
+                        push_engine_env(
+                            &mut self.engine_env,
+                            "TALUS_VISION_MM",
+                            p.display().to_string(),
+                        );
+                    }
+                    _ => {
+                        push_engine_flag(
+                            &mut self.engine_args,
+                            "--mmproj",
+                            Some(p.display().to_string()),
+                        );
+                    }
+                }
+            }
+            // row_cache_mib: qwen4exp --vision-rows-mib; the other engines' row caches land with
+            // S2.2's LruRowCache migration.
+            if v.row_cache_mib > 0 && self.engine_kind == EngineKind::Qwen4Exp {
+                push_engine_flag(
+                    &mut self.engine_args,
+                    "--vision-rows-mib",
+                    Some(v.row_cache_mib.to_string()),
+                );
+            }
+        }
+
+        // --- Co-residency ---
+        // No engine parses these keys yet (§5 peer registry is future work); stored on the config.
+    }
+}
+
+fn kind_supports_kv_format(kind: EngineKind) -> bool {
+    matches!(kind, EngineKind::Qwen4Exp | EngineKind::NemoChonk)
+}
 
 /// Default cap on simultaneous HTTP connections. The engine runs one sequence at a time; this bounds the threads and
 /// buffers that waiting clients (agents with parallel tool calls, the TUI, health checks) can hold.
@@ -116,6 +906,14 @@ pub struct ServerConfig {
     /// talus-tui control directory (`--control-dir`): per-model run configs `<model-id>.json` and the generated
     /// `active.json`. `None` turns the control endpoint (`POST /v1/talus/apply`) off.
     pub control_dir: Option<PathBuf>,
+    /// Which in-scope engine this config targets (run config `"engine"` / `"arch"`, §4.2). Drives
+    /// which canonical flags [`ServerConfig::unified`] emits into `engine_args`.
+    pub engine_kind: EngineKind,
+    /// Typed sections of the unified schema (§4.2, Wave 2 S2.1): `kv`, `experts`, `cache`,
+    /// `speculation`, `vision` (unified form), `coresidency`. Parsed from the run config and
+    /// emitted as canonical engine args for the in-scope engines; an explicit `engine_args`
+    /// entry always wins over a section-emitted flag.
+    pub unified: UnifiedSections,
     /// The web UI's second HTTP listener (`--web-port`, run config `"web_port"`). Serves the embedded
     /// static UI and, for everything else, the same API as the main port in-process. `None` (the
     /// default) does not open it; bind failure at startup is fatal, like the main port's.
@@ -185,6 +983,8 @@ impl Default for ServerConfig {
             lib_dirs: Vec::new(),
             vision: None,
             control_dir: None,
+            engine_kind: EngineKind::default(),
+            unified: UnifiedSections::default(),
             web_port: None,
             web_chat: true,
             raw_config: JsonValue::empty_obj(),
@@ -243,6 +1043,19 @@ impl ServerConfig {
         }
         if let Some(arch) = val.get_str("arch").filter(|s| !s.trim().is_empty()) {
             cfg.model_name = default_model_name(Some(arch.trim())).to_string();
+        }
+        // Engine detection for the unified sections (§4.2): an explicit "engine" key wins, then the
+        // GGUF architecture name in "arch". Unknown engine names are refused (a typo must not silently
+        // drop every typed section); an arch outside the three in-scope engines leaves emission off.
+        if let Some(e) = val.get_str("engine").filter(|s| !s.trim().is_empty()) {
+            cfg.engine_kind = EngineKind::from_name(e).ok_or_else(|| {
+                format!(
+                    "config \"engine\": unknown engine '{}' (expected qwen4exp, nemochonk, or gemma4)",
+                    e.trim()
+                )
+            })?;
+        } else if let Some(a) = val.get_str("arch").filter(|s| !s.trim().is_empty()) {
+            cfg.engine_kind = EngineKind::from_name(a).unwrap_or(EngineKind::Other);
         }
         if let Some(m) = val.get_str("model_name").filter(|s| !s.trim().is_empty()) {
             cfg.model_name = m.trim().to_string();
@@ -395,6 +1208,7 @@ impl ServerConfig {
         if let Some(np) = val
             .get_usize("parallel")
             .or_else(|| val.get_usize("n_parallel"))
+            .or_else(|| val.get_usize("batch"))
         {
             if np >= 1 {
                 cfg.n_parallel = np;
@@ -665,14 +1479,37 @@ impl ServerConfig {
             cfg.engine_args.push(cfg.n_parallel.to_string());
         }
 
+        // Typed sections of the unified schema (§4.2), parsed strictly here; their emission into
+        // engine args happens at the end (`emit_unified_args`) so an explicit `engine_args` entry
+        // always wins. The unified "vision" form shares the `"vision"` key with the legacy block
+        // and is parsed inline below (it must not be clobbered by this call).
+        cfg.unified = UnifiedSections::from_json(val)?;
+
         // The optional "vision" block: either the strata-vision encoder subprocess, or "native":
-        // true for the vision tower compiled into the engine's kernel library (vision.rs).
-        // Present = the engine must take GENI requests, so `--vision` joins the args unless the
-        // config already carries it (mirrors serve/server.py adding --vision for its Vision class).
+        // true for the vision tower compiled into the engine's kernel library (vision.rs), or the
+        // unified schema form (§4.2) `{"mmproj": null|path, "row_cache_mib": N}` - no encoder
+        // binary, the engine loads the tower itself. Present = the engine must take GENI requests,
+        // so `--vision` joins the args unless the config already carries it (mirrors
+        // serve/server.py adding --vision for its Vision class).
         if let Some(vb) = val.get("vision") {
-            cfg.vision = Some(crate::vision::VisionConfig::from_json(vb)?);
-            if !cfg.engine_args.iter().any(|a| a == "--vision") {
-                cfg.engine_args.push("--vision".to_string());
+            if vb.get_str("exe").is_some() || vb.get_bool("native") == Some(true) {
+                cfg.vision = Some(crate::vision::VisionConfig::from_json(vb)?);
+                if !cfg.engine_args.iter().any(|a| a == "--vision") {
+                    cfg.engine_args.push("--vision".to_string());
+                }
+            } else {
+                cfg.unified.vision = Some(UnifiedVision::from_json(vb)?);
+                // A unified block with weights arms vision; one that only budgets the row cache
+                // (mmproj null) leaves the engine text-only, as no "vision" key was given.
+                if cfg
+                    .unified
+                    .vision
+                    .as_ref()
+                    .is_some_and(|v| v.mmproj.is_some())
+                    && !cfg.engine_args.iter().any(|a| a == "--vision")
+                {
+                    cfg.engine_args.push("--vision".to_string());
+                }
             }
         }
 
@@ -767,6 +1604,32 @@ impl ServerConfig {
                 }
             }
         }
+
+        // Auto-detect engine kind from GGUF `general.architecture` if neither "engine" nor "arch"
+        // was set explicitly in the JSON config.
+        if cfg.engine_kind == EngineKind::Other
+            && val.get_str("engine").is_none()
+            && val.get_str("arch").is_none()
+        {
+            if let Some(gguf) = crate::gguf_meta::model_gguf(&cfg.engine_args, &cfg.model_path) {
+                let resolved = if gguf.is_absolute() {
+                    gguf
+                } else if let Some(cwd) = cfg.cwd.as_deref() {
+                    cwd.join(gguf)
+                } else {
+                    gguf
+                };
+                if let Some(arch) = crate::gguf_meta::general_architecture(&resolved) {
+                    if let Some(kind) = EngineKind::from_name(&arch) {
+                        cfg.engine_kind = kind;
+                    }
+                }
+            }
+        }
+
+        // Last: the typed sections become canonical engine args for the in-scope engines; every
+        // flag already present in `engine_args` (the legacy layer) wins over a section emission.
+        cfg.emit_unified_args();
 
         Ok(cfg)
     }
