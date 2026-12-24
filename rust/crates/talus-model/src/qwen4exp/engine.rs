@@ -172,7 +172,6 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
         eprintln!("talus-qwen4exp: {e}");
         return 2;
     }
-    crate::qwen4exp::conv_memory_hook::set_memory_limit_bytes(prepared_plan.memory_limit_bytes);
     let mut sizes = crate::qwen4exp::runtime::StandaloneSpecSizes::default();
     if prepared_plan.opts.expert_cache > 0 {
         sizes.expert_cache_slots = i64::from(prepared_plan.opts.expert_cache);
