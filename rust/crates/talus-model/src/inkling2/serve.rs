@@ -22,6 +22,7 @@ use talus_text::json_grammar::Matcher;
 use crate::grammar::{self, GrammarCtx};
 use crate::inkling2::engine::{Inkling2Engine, Inkling2Options, MAX_BATCH_SLOTS};
 use crate::inkling2::ffi::{TKI_KV_F16, TKI_KV_INT8};
+use crate::inkling2::vision::Inkling2Vision;
 
 #[derive(Debug, Clone)]
 struct Inkling2Cli {
@@ -33,6 +34,7 @@ struct Inkling2Cli {
     kv_grow: bool,
     kv_format: i32,
     kv_idle_evict_s: u64,
+    mmproj: Option<PathBuf>,
     serve: bool,
     tokens: Option<String>,
     max_new: usize,
@@ -48,6 +50,9 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
     let mut kv_grow: bool = true;
     let mut kv_format: i32 = TKI_KV_F16;
     let mut kv_idle_evict_s: u64 = 0;
+    let mut mmproj: Option<PathBuf> = std::env::var_os("TALUS_VISION_MM")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut serve = false;
     let mut tokens: Option<String> = None;
     let mut max_new: usize = 128;
@@ -118,6 +123,10 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
                     .parse()
                     .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
             }
+            "--mmproj" => {
+                mmproj = Some(PathBuf::from(next(&mut i, a)?));
+            }
+            "--vision" => {}
             "--tokens" => tokens = Some(next(&mut i, a)?),
             "--max-new" | "-n" => {
                 let v = next(&mut i, a)?;
@@ -164,6 +173,7 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
         kv_grow,
         kv_format,
         kv_idle_evict_s,
+        mmproj,
         serve,
         tokens,
         max_new,
@@ -191,6 +201,7 @@ fn sample_or_grammar(
 
 struct ActiveSlot {
     is_batch: bool,
+    is_prefill_only: bool,
     prompt: Vec<i32>,
     prefill_pos: usize,
     prefill_t0: Instant,
@@ -214,6 +225,7 @@ struct Inkling2Backend {
     eng: Inkling2Engine,
     eos_ids: Vec<i32>,
     grammar_ctx: Option<GrammarCtx>,
+    vision: Option<Inkling2Vision>,
     slots: Vec<Option<ActiveSlot>>,
     pf_sched: PrefillScheduler,
     interleaver: DecodeInterleaver,
@@ -221,12 +233,18 @@ struct Inkling2Backend {
 }
 
 impl Inkling2Backend {
-    fn new(eng: Inkling2Engine, eos_ids: Vec<i32>, grammar_ctx: Option<GrammarCtx>) -> Self {
+    fn new(
+        eng: Inkling2Engine,
+        eos_ids: Vec<i32>,
+        grammar_ctx: Option<GrammarCtx>,
+        vision: Option<Inkling2Vision>,
+    ) -> Self {
         let n = eng.sessions.len();
         Self {
             eng,
             eos_ids,
             grammar_ctx,
+            vision,
             slots: (0..n).map(|_| None).collect(),
             pf_sched: PrefillScheduler::from_env(),
             interleaver: DecodeInterleaver::from_env(),
@@ -242,6 +260,7 @@ impl Inkling2Backend {
         &mut self,
         slot: usize,
         is_batch: bool,
+        is_prefill_only: bool,
         cmd_rest: &str,
         out: &mut dyn Write,
     ) -> io::Result<()> {
@@ -347,6 +366,7 @@ impl Inkling2Backend {
 
         self.slots[slot] = Some(ActiveSlot {
             is_batch,
+            is_prefill_only,
             prompt: parsed.prompt_ids,
             prefill_pos: reuse,
             prefill_t0: Instant::now(),
@@ -381,7 +401,10 @@ impl Inkling2Backend {
                 .decode_t0
                 .map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1000.0);
             let p_tok = st.prompt.len();
-            if st.is_batch {
+            if st.is_prefill_only {
+                writeln!(out, "BPDONE {slot} {p_tok} {:.1}", st.prefill_ms)?;
+                out.flush()?;
+            } else if st.is_batch {
                 if st.spec_offered > 0 {
                     writeln!(
                         out,
@@ -480,10 +503,28 @@ impl BatchedEngineBackend for Inkling2Backend {
                 self.interleaver.set_decode_share(share);
             }
             SlotCommand::BYield => {}
+            SlotCommand::VGeom => {
+                if let Some(ref vis) = self.vision {
+                    writeln!(out, "{}", vis.vgeom_line())?;
+                } else {
+                    writeln!(out, "VGEOM 0 0 0")?;
+                }
+                out.flush()?;
+            }
             SlotCommand::Shrink { target_bytes, .. } => {
                 self.eng.drop_graphs();
+                let mut freed = 0usize;
+                if let Some(ref mut vis) = self.vision {
+                    let vf = vis.trim_cache((target_bytes as usize).saturating_sub(freed));
+                    freed += vf;
+                    if vf > 0 {
+                        writeln!(out, "{}", vis.vrow_line())?;
+                    }
+                }
                 let mask = self.active_mask();
-                let (evicted, freed) = self.eng.shrink_idle(target_bytes as usize, &mask);
+                let rem = (target_bytes as usize).saturating_sub(freed);
+                let (evicted, kv_freed) = self.eng.shrink_idle(rem, &mask);
+                freed += kv_freed;
                 for s in evicted {
                     writeln!(out, "BEVICT {s}")?;
                 }
@@ -505,13 +546,13 @@ impl BatchedEngineBackend for Inkling2Backend {
                 }
             }
             SlotCommand::Gen { rest, .. } => {
-                self.start_slot(0, false, rest, out)?;
+                self.start_slot(0, false, false, rest, out)?;
             }
             SlotCommand::BGen { rest, .. } => {
                 if let Some((slot_str, after)) = rest.split_once(char::is_whitespace) {
                     if let Ok(slot) = slot_str.trim().parse::<usize>() {
                         if slot < self.slots.len() {
-                            self.start_slot(slot, true, after.trim_start(), out)?;
+                            self.start_slot(slot, true, false, after.trim_start(), out)?;
                         } else {
                             writeln!(out, "BERR {slot} slot out of range")?;
                             out.flush()?;
@@ -523,7 +564,13 @@ impl BatchedEngineBackend for Inkling2Backend {
                 if let Some((slot_str, after)) = rest.split_once(char::is_whitespace) {
                     if let Ok(slot) = slot_str.trim().parse::<usize>() {
                         if slot < self.slots.len() {
-                            self.start_slot(slot, true, &format!("0 {}", after.trim_start()), out)?;
+                            self.start_slot(
+                                slot,
+                                true,
+                                true,
+                                &format!("0 {}", after.trim_start()),
+                                out,
+                            )?;
                         }
                     }
                 }
@@ -946,13 +993,18 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
     if cli.serve {
         let grammar_ctx = GrammarCtx::load(&cli.model, eng.meta().vocab_unpadded, &eos_ids).ok();
         let has_grammar = grammar_ctx.is_some();
+        let vision = cli
+            .mmproj
+            .as_deref()
+            .and_then(|p| Inkling2Vision::open(p, 512 * 1024 * 1024).ok());
+        let vrow = vision.as_ref().map(Inkling2Vision::vrow_line);
         let kv_str = if cli.kv_format == TKI_KV_INT8 {
             "int8"
         } else {
             "f16"
         };
         let info = format!(
-            "INFO engine=inkling2 arch={} visits={} batch_slots={} kv={} grammar={}",
+            "INFO engine=inkling2 arch={} visits={} batch_slots={} slot_cache=1 kv={} grammar={}",
             eng.meta().arch,
             eng.meta().n_visits,
             eng.sessions.len(),
@@ -960,10 +1012,10 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
             if has_grammar { "json_schema" } else { "none" }
         );
         let ready = format!("{} stop", eng.opts.max_ctx);
-        let mut backend = Inkling2Backend::new(eng, eos_ids, grammar_ctx);
+        let mut backend = Inkling2Backend::new(eng, eos_ids, grammar_ctx, vision);
         let startup = ServeStartup {
             info: &info,
-            vrow: None,
+            vrow: vrow.as_deref(),
             ready: &ready,
         };
         let input = Arc::new(InputQueue::new());

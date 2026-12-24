@@ -378,11 +378,12 @@ struct Inkling2Scratch {
     sc_a_ptrs_all: DevBuf,  // [n_visits * MAX_BATCH_SLOTS] *mut f32
     sc_m_ptrs_all: DevBuf,  // [n_visits * MAX_BATCH_SLOTS] *mut f32
     // FP16 WMMA prefill scratch (Q8_0 trunk + grouped NVFP4 MoE)
-    pf_w_f16: DevBuf,   // [max(3072*2304, 2304*2304)] f16 (~14 MiB)
-    pf_x_f16: DevBuf,   // [max_T * 3072] f16
-    pf_moe_x: DevBuf,   // [max_T * D] f32 gathered expert inputs
-    pf_moe_idx: DevBuf, // [max_T] i32 token indices for one expert
-    pf_moe_w: DevBuf,   // [max_T] f32 route weights for one expert
+    pf_w_f16: DevBuf,      // [max(3072*2304, 2304*2304)] f16 (~14 MiB)
+    pf_x_f16: DevBuf,      // [max_T * 3072] f16
+    pf_moe_x: DevBuf,      // [max_T * D] f32 gathered expert inputs
+    pf_moe_idx: DevBuf,    // [max_T * top_k] i32 packed token indices for all active experts
+    pf_moe_w: DevBuf,      // [max_T * top_k] f32 packed route weights for all active experts
+    attn_split_sc: DevBuf, // [MAX_BATCH_SLOTS * n_head * 16 * (head_dim + 2)] f32 split-KV scratch
     total_bytes: usize,
 }
 
@@ -455,8 +456,9 @@ impl Inkling2Scratch {
             pf_w_f16: mk(q_dim.max(2 * meta.inter) * d.max(q_dim) * 2)?,
             pf_x_f16: mk(max_t * q_dim.max(d) * 2)?,
             pf_moe_x: mk(max_t * d * 4)?,
-            pf_moe_idx: mk(max_t * 4)?,
-            pf_moe_w: mk(max_t * 4)?,
+            pf_moe_idx: mk(max_t * meta.top_k * 4)?,
+            pf_moe_w: mk(max_t * meta.top_k * 4)?,
+            attn_split_sc: mk(MAX_BATCH_SLOTS * meta.n_head * 16 * (meta.head_dim + 2) * 4)?,
             total_bytes: tot,
         })
     }
@@ -494,6 +496,12 @@ impl Drop for Inkling2Engine {
 
 impl Inkling2Engine {
     pub fn open(opts: Inkling2Options) -> Result<Self> {
+        let pack_on = std::env::var_os("TALUS_INKLING2_Q8_PACKED").is_some_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+        });
+        if pack_on && std::env::var_os("STRATA_Q8_PACKED").is_none() {
+            std::env::set_var("STRATA_Q8_PACKED", "1");
+        }
         let tki = Tki::load()?;
         let mut stream: hipStream_t = std::ptr::null_mut();
         unsafe {
@@ -511,7 +519,7 @@ impl Inkling2Engine {
                 device: talus_core_api::DeviceId(0),
             },
         )?;
-        let weights = Inkling2Weights::load(&opts.model_path)?;
+        let weights = Inkling2Weights::load(&opts.model_path, &backend)?;
         let max_t = opts.max_chunk.max(MAX_BATCH_SLOTS);
         let sc = Inkling2Scratch::alloc(&weights.meta, max_t)?;
         let n_slots = opts.batch_slots.clamp(1, MAX_BATCH_SLOTS);
@@ -690,17 +698,42 @@ impl Inkling2Engine {
                 if rc != TK_OK {
                     return Err(invalid(format!("tk_quantize_q8_1 failed: {rc}")));
                 }
-                let rc = (tk.tk_mmvq)(
-                    ctx,
-                    qtype,
-                    w.buf.as_ptr(),
-                    self.sc.xq.as_ptr(),
-                    y_ptr,
-                    w.n_in as i32,
-                    w.n_out as i32,
-                    chunk as i32,
-                    self.stream as tk_stream,
-                );
+                let rc = if chunk <= 16 {
+                    if let Some(ref pk) = w.packed {
+                        (tk.tk_mmvq_packed)(
+                            ctx,
+                            pk.as_ptr(),
+                            self.sc.xq.as_ptr(),
+                            y_ptr,
+                            chunk as i32,
+                            self.stream as tk_stream,
+                        )
+                    } else {
+                        (tk.tk_mmvq)(
+                            ctx,
+                            qtype,
+                            w.buf.as_ptr(),
+                            self.sc.xq.as_ptr(),
+                            y_ptr,
+                            w.n_in as i32,
+                            w.n_out as i32,
+                            chunk as i32,
+                            self.stream as tk_stream,
+                        )
+                    }
+                } else {
+                    (tk.tk_mmvq)(
+                        ctx,
+                        qtype,
+                        w.buf.as_ptr(),
+                        self.sc.xq.as_ptr(),
+                        y_ptr,
+                        w.n_in as i32,
+                        w.n_out as i32,
+                        chunk as i32,
+                        self.stream as tk_stream,
+                    )
+                };
                 if rc != TK_OK {
                     return Err(invalid(format!("project_q (chunk={chunk}) failed: {rc}")));
                 }
@@ -1828,39 +1861,114 @@ impl Inkling2Engine {
                         ),
                         "kv_store_slots",
                     )?;
-                    check_tki(
-                        (eng.tki.tki_attn_decode_slots)(
-                            eng.sc.q.as_ptr() as *const f32,
-                            eng.sc.r_raw.as_ptr() as *const f32,
-                            eng.sc.sinks.as_ptr() as *const f32,
-                            eng.sc.gate_a.as_ptr() as *const f32,
-                            layer.rel_proj_t.as_ptr() as *const f32,
-                            descs_ptr,
-                            eng.sc.attn_out.as_mut_ptr() as *mut f32,
-                            n_tok as i32,
-                            meta.n_head as i32,
-                            meta.n_kv as i32,
-                            meta.head_dim as i32,
-                            meta.d_rel as i32,
-                            meta.rel_extent as i32,
-                            meta.swa_win as i32,
-                            i32::from(is_swa),
-                            kv_fmt,
-                            0,
-                            s as *mut c_void,
-                        ),
-                        "attn_decode_slots",
-                    )?;
+                    if is_swa {
+                        check_tki(
+                            (eng.tki.tki_attn_decode_slots)(
+                                eng.sc.q.as_ptr() as *const f32,
+                                eng.sc.r_raw.as_ptr() as *const f32,
+                                eng.sc.sinks.as_ptr() as *const f32,
+                                eng.sc.gate_a.as_ptr() as *const f32,
+                                layer.rel_proj_t.as_ptr() as *const f32,
+                                descs_ptr,
+                                eng.sc.attn_out.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                meta.n_head as i32,
+                                meta.n_kv as i32,
+                                meta.head_dim as i32,
+                                meta.d_rel as i32,
+                                meta.rel_extent as i32,
+                                meta.swa_win as i32,
+                                1,
+                                kv_fmt,
+                                0,
+                                s as *mut c_void,
+                            ),
+                            "attn_decode_slots swa",
+                        )?;
+                    } else {
+                        check_tki(
+                            (eng.tki.tki_attn_decode_slots_split)(
+                                eng.sc.q.as_ptr() as *const f32,
+                                eng.sc.r_raw.as_ptr() as *const f32,
+                                eng.sc.sinks.as_ptr() as *const f32,
+                                eng.sc.gate_a.as_ptr() as *const f32,
+                                layer.rel_proj_t.as_ptr() as *const f32,
+                                descs_ptr,
+                                eng.sc.attn_split_sc.as_mut_ptr() as *mut f32,
+                                eng.sc.attn_out.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                meta.n_head as i32,
+                                meta.n_kv as i32,
+                                meta.head_dim as i32,
+                                meta.d_rel as i32,
+                                meta.rel_extent as i32,
+                                meta.swa_win as i32,
+                                0,
+                                kv_fmt,
+                                0,
+                                16,
+                                s as *mut c_void,
+                            ),
+                            "attn_decode_slots_split global",
+                        )?;
+                    }
                 }
             }
 
-            // O-proj + post-attention ShortConv
-            eng.project_q(
-                &layer.wo,
-                eng.sc.attn_out.as_ptr() as *const f32,
-                eng.sc.o_proj.as_mut_ptr() as *mut f32,
-                n_tok,
-            )?;
+            // O-proj (optional XDNA2 NPU K=3072 prefill offload when TALUS_NPU_DIR is set) + post-attn ShortConv
+            let mut npu_done = false;
+            if prefill_seq.is_some() && n_tok >= 256 && layer.wo.n_in == 3072 {
+                if let Some(npu) = crate::npu_prefill::NpuPrefill::global() {
+                    if npu.eligible(n_tok, 3072) {
+                        let ggml_t = quant_type_to_tk(layer.wo.qtype) as i32;
+                        let n_slices = layer.wo.n_out.div_ceil(crate::npu_prefill::NPU_N as usize);
+                        unsafe {
+                            if let Some(op) = npu.start_proj(
+                                s as *mut c_void,
+                                layer.wo.buf.as_ptr(),
+                                ggml_t,
+                                layer.wo.n_in,
+                                layer.wo.n_out,
+                                0,
+                                n_slices,
+                                eng.sc.attn_out.as_ptr() as *const f32,
+                                std::ptr::null(),
+                                n_tok,
+                                true,
+                                false,
+                            ) {
+                                let covered = op.npu_rows;
+                                npu.finish_proj(
+                                    s as *mut c_void,
+                                    &op,
+                                    eng.sc.o_proj.as_mut_ptr() as *mut f32,
+                                    layer.wo.n_out,
+                                );
+                                if covered < n_tok {
+                                    let tail = n_tok - covered;
+                                    eng.project_q(
+                                        &layer.wo,
+                                        (eng.sc.attn_out.as_ptr() as *const f32)
+                                            .add(covered * layer.wo.n_in),
+                                        (eng.sc.o_proj.as_mut_ptr() as *mut f32)
+                                            .add(covered * layer.wo.n_out),
+                                        tail,
+                                    )?;
+                                }
+                                npu_done = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !npu_done {
+                eng.project_q(
+                    &layer.wo,
+                    eng.sc.attn_out.as_ptr() as *const f32,
+                    eng.sc.o_proj.as_mut_ptr() as *mut f32,
+                    n_tok,
+                )?;
+            }
             if let Some((pslot, _)) = prefill_seq {
                 unsafe {
                     check_tki(
@@ -2111,13 +2219,46 @@ impl Inkling2Engine {
                         }
                     }
                 }
+                // Pack all active experts' indices & weights into ONE H2D copy per visit!
+                let mut flat_idx = Vec::with_capacity(n_ids);
+                let mut flat_w = Vec::with_capacity(n_ids);
+                let mut active_ranges: Vec<(usize, usize, usize)> = Vec::new();
                 for (eid, pairs) in groups.iter().enumerate() {
-                    let m = pairs.len();
-                    if m == 0 {
+                    if pairs.is_empty() {
                         continue;
                     }
-                    let idx_v: Vec<i32> = pairs.iter().map(|&(t, _)| t).collect();
-                    let w_v: Vec<f32> = pairs.iter().map(|&(_, w)| w).collect();
+                    let start = flat_idx.len();
+                    for &(t, w) in pairs {
+                        flat_idx.push(t);
+                        flat_w.push(w);
+                    }
+                    active_ranges.push((eid, start, pairs.len()));
+                }
+                if !flat_idx.is_empty() {
+                    unsafe {
+                        hip_ok(
+                            hipMemcpyAsync(
+                                eng.sc.pf_moe_idx.as_mut_ptr(),
+                                flat_idx.as_ptr() as *const c_void,
+                                flat_idx.len() * 4,
+                                hipMemcpyHostToDevice,
+                                s,
+                            ),
+                            "h2d pf_moe_idx all",
+                        )?;
+                        hip_ok(
+                            hipMemcpyAsync(
+                                eng.sc.pf_moe_w.as_mut_ptr(),
+                                flat_w.as_ptr() as *const c_void,
+                                flat_w.len() * 4,
+                                hipMemcpyHostToDevice,
+                                s,
+                            ),
+                            "h2d pf_moe_w all",
+                        )?;
+                    }
+                }
+                for (eid, start, m) in active_ranges {
                     let gu_sc = layer.exp_gu_scale_host[eid];
                     let dn_sc = layer.exp_dn_scale_host[eid];
                     unsafe {
@@ -2127,30 +2268,12 @@ impl Inkling2Engine {
                         let w_dn_e = (layer.exp_dn.buf.as_ptr() as *const u8)
                             .add(eid * layer.exp_dn.expert_bytes)
                             as *const c_void;
-                        hip_ok(
-                            hipMemcpyAsync(
-                                eng.sc.pf_moe_idx.as_mut_ptr(),
-                                idx_v.as_ptr() as *const c_void,
-                                m * 4,
-                                hipMemcpyHostToDevice,
-                                s,
-                            ),
-                            "h2d pf_moe_idx",
-                        )?;
-                        hip_ok(
-                            hipMemcpyAsync(
-                                eng.sc.pf_moe_w.as_mut_ptr(),
-                                w_v.as_ptr() as *const c_void,
-                                m * 4,
-                                hipMemcpyHostToDevice,
-                                s,
-                            ),
-                            "h2d pf_moe_w",
-                        )?;
+                        let idx_ptr = (eng.sc.pf_moe_idx.as_ptr() as *const i32).add(start);
+                        let w_ptr = (eng.sc.pf_moe_w.as_ptr() as *const f32).add(start);
                         check_tki(
                             (eng.tki.tki_gather_f32)(
                                 eng.sc.mlp_in.as_ptr() as *const f32,
-                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                idx_ptr,
                                 eng.sc.pf_moe_x.as_mut_ptr() as *mut f32,
                                 m as i32,
                                 d as i32,
@@ -2205,8 +2328,8 @@ impl Inkling2Engine {
                         check_tki(
                             (eng.tki.tki_scatter_add_f32)(
                                 eng.sc.moe_dn.as_ptr() as *const f32,
-                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                idx_ptr,
+                                w_ptr,
                                 eng.sc.moe_out.as_mut_ptr() as *mut f32,
                                 m as i32,
                                 d as i32,

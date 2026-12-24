@@ -167,6 +167,18 @@ int tki_attn_decode_slots(const float* q, const float* r, const float* sinks, co
                           int d_rel, int rel_extent, int swa_win,
                           int is_swa, int kv_fmt, int chunk_shift, void* stream);
 
+/* Split-KV Global decode/batched-slots RelPos Sink GQA attention (2-pass, HIP-graph safe).
+ * n_split: number of KV splits (e.g. 16).
+ * split_scratch: [B * n_head * n_split * (head_dim + 2)] floats. */
+int tki_attn_decode_slots_split(const float* q, const float* r, const float* sinks,
+                                const float* gate_a, const float* rel_proj_t,
+                                const tki_attn_slot_desc_t* slots_dev,
+                                float* split_scratch, float* out,
+                                int B, int n_head, int n_kv, int head_dim,
+                                int d_rel, int rel_extent, int swa_win,
+                                int is_swa, int kv_fmt, int chunk_shift, int n_split,
+                                void* stream);
+
 /* Causal prefill RelPos Sink GQA attention for T contiguous tokens of ONE slot starting at pos0.
  * K/V for positions 0..pos0+T-1 must already be stored in k_buf/v_buf. */
 int tki_attn_prefill_seq(const float* q, const float* r, const float* sinks, const float* gate_a,

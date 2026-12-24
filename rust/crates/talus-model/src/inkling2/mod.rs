@@ -20,10 +20,12 @@
 pub mod engine;
 pub mod ffi;
 pub mod serve;
+pub mod vision;
 pub mod weights;
 
 pub use engine::{Inkling2Engine, Inkling2Options, MAX_BATCH_SLOTS};
 pub use ffi::{Tki, KERNELS_LIB_INKLING2, TKI_ABI_VERSION};
+pub use vision::{Inkling2Vision, Inkling2VisionMeta, Inkling2VisionPic};
 pub use weights::{Inkling2Layer, Inkling2Meta, Inkling2Weights, ARCH_NAMES};
 
 use std::path::Path;

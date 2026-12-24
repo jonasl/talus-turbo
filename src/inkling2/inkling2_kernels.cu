@@ -820,6 +820,7 @@ __global__ void __launch_bounds__(32) k_route_sigmoid_bias_topk(
                     best_e = e;
                 }
             }
+            if (best_e < 0) best_e = 0;
             ids[k] = best_e;
             ps[k] = s_probs[best_e];
             wsum += ps[k];

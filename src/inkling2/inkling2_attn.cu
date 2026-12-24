@@ -261,6 +261,174 @@ __global__ void __launch_bounds__(32) k_attn_decode_slots(
         is_swa, kv_fmt, chunk_shift, lane);
 }
 
+// Split-KV Pass 1: Grid (n_head, n_split, B), Block 32 (1 wave per (head, split, batch))
+// Each split writes [max_v, sum_exp, o[0..head_dim-1]] into split_scratch.
+__global__ void __launch_bounds__(32) k_attn_decode_split_p1(
+    const float* __restrict__ q,
+    const float* __restrict__ r,
+    const float* __restrict__ sinks,
+    const float* __restrict__ rel_proj_t,
+    const tki_attn_slot_desc_t* __restrict__ slots_dev,
+    float* __restrict__ split_scratch,
+    int B, int n_head, int n_kv, int head_dim,
+    int d_rel, int rel_extent, int swa_win,
+    int is_swa, int kv_fmt, int chunk_shift, int n_split) {
+    const int h = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int b = blockIdx.z;
+    if (h >= n_head || sp >= n_split || b >= B) return;
+    const int lane = threadIdx.x;
+    const int kvh = h / (n_head / n_kv);
+    const tki_attn_slot_desc_t sl = slots_dev[b];
+
+    const int pos = sl.pos;
+    const int k_start = is_swa ? max(0, pos - swa_win + 1) : 0;
+    const int total_k = pos - k_start + 1;
+    const int chunk = (total_k + n_split - 1) / n_split;
+    const int kp0 = k_start + sp * chunk;
+    const int kp1 = min(pos + 1, kp0 + chunk);
+
+    const int stride = head_dim + 2;
+    float* dst = split_scratch + ((static_cast<size_t>(b) * n_head + h) * n_split + sp) * stride;
+
+    if (kp0 >= kp1 && sp > 0) {
+        if (lane == 0) {
+            dst[0] = -1e30f;
+            dst[1] = 0.0f;
+        }
+        return;
+    }
+
+    const int d0 = lane * 4;
+    const float* qh = q + (static_cast<size_t>(b) * n_head + h) * head_dim;
+    const float* rh = r + (static_cast<size_t>(b) * n_head + h) * d_rel;
+    const float4 qv = *reinterpret_cast<const float4*>(qh + d0);
+    const float r_lane = (lane < d_rel) ? rh[lane] : 0.0f;
+    const float attn_scale = rsqrtf(static_cast<float>(head_dim));
+    const int fmt = is_swa ? TKI_KV_F16 : kv_fmt;
+    const int n_grp = head_dim >> 6;
+    const int grp = lane >> 4;
+
+    float h_max = (sp == 0) ? sinks[static_cast<size_t>(b) * n_head + h] : -1e30f;
+    float h_sum = (sp == 0) ? 1.0f : 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    for (int kp = kp0; kp < kp1; ++kp) {
+        const size_t row = phys_row_of(kp, sl.kv_cap, is_swa, sl.page_table, chunk_shift);
+        const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(head_dim);
+
+        float k0, k1, k2, k3;
+        float v0, v1, v2, v3;
+        if (fmt == TKI_KV_INT8 && sl.k_scale != nullptr && sl.v_scale != nullptr) {
+            const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(n_grp) + grp;
+            const float ksc = __half2float(static_cast<const __half*>(sl.k_scale)[sidx]);
+            const float vsc = __half2float(static_cast<const __half*>(sl.v_scale)[sidx]);
+            const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(sl.k_buf) + base + d0);
+            const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(sl.v_buf) + base + d0);
+            k0 = static_cast<float>(kq.x) * ksc; k1 = static_cast<float>(kq.y) * ksc;
+            k2 = static_cast<float>(kq.z) * ksc; k3 = static_cast<float>(kq.w) * ksc;
+            v0 = static_cast<float>(vq.x) * vsc; v1 = static_cast<float>(vq.y) * vsc;
+            v2 = static_cast<float>(vq.z) * vsc; v3 = static_cast<float>(vq.w) * vsc;
+        } else {
+            const uint2 kh2 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(sl.k_buf) + base + d0);
+            const uint2 vh2 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(sl.v_buf) + base + d0);
+            const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
+            const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
+            const __half2 va = *reinterpret_cast<const __half2*>(&vh2.x);
+            const __half2 vb = *reinterpret_cast<const __half2*>(&vh2.y);
+            k0 = __low2float(ka);  k1 = __high2float(ka);
+            k2 = __low2float(kb);  k3 = __high2float(kb);
+            v0 = __low2float(va);  v1 = __high2float(va);
+            v2 = __low2float(vb);  v3 = __high2float(vb);
+        }
+
+        float dot = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
+        dot = wave32_sum(dot);
+
+        const int dist = pos - kp;
+        float rbias = 0.0f;
+        if (dist < rel_extent) {
+            const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
+            float rdot = wave16_sum(r_lane * rp);
+            rbias = __shfl(rdot, 0, 32);
+        }
+
+        const float sc = dot * attn_scale + rbias;
+        if (sc > h_max) {
+            const float exp_old = (h_sum > 0.0f) ? __expf(h_max - sc) : 0.0f;
+            h_sum = h_sum * exp_old + 1.0f;
+            o0 = fmaf(o0, exp_old, v0);
+            o1 = fmaf(o1, exp_old, v1);
+            o2 = fmaf(o2, exp_old, v2);
+            o3 = fmaf(o3, exp_old, v3);
+            h_max = sc;
+        } else {
+            const float w = __expf(sc - h_max);
+            h_sum += w;
+            o0 = fmaf(w, v0, o0);
+            o1 = fmaf(w, v1, o1);
+            o2 = fmaf(w, v2, o2);
+            o3 = fmaf(w, v3, o3);
+        }
+    }
+
+    if (lane == 0) {
+        dst[0] = h_max;
+        dst[1] = h_sum;
+    }
+    dst[2 + d0 + 0] = o0;
+    dst[2 + d0 + 1] = o1;
+    dst[2 + d0 + 2] = o2;
+    dst[2 + d0 + 3] = o3;
+}
+
+// Split-KV Pass 2: Grid (n_head, B), Block 32 -> merge n_split partials + fuse sigmoid(gate_a)
+__global__ void __launch_bounds__(32) k_attn_decode_split_p2(
+    const float* __restrict__ split_scratch,
+    const float* __restrict__ gate_a,
+    float* __restrict__ out,
+    int B, int n_head, int head_dim, int n_split) {
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    if (h >= n_head || b >= B) return;
+    const int lane = threadIdx.x;
+    const int d0 = lane * 4;
+    const int stride = head_dim + 2;
+    const float* base = split_scratch + (static_cast<size_t>(b) * n_head + h) * n_split * stride;
+
+    float g_max = -1e30f;
+    for (int sp = 0; sp < n_split; ++sp) {
+        const float sm = base[sp * stride + 0];
+        const float ss = base[sp * stride + 1];
+        if (ss > 0.0f) g_max = fmaxf(g_max, sm);
+    }
+
+    float g_sum = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (int sp = 0; sp < n_split; ++sp) {
+        const float* p = base + sp * stride;
+        const float ss = p[1];
+        if (ss <= 0.0f) continue;
+        const float fac = __expf(p[0] - g_max);
+        g_sum += ss * fac;
+        o0 = fmaf(p[2 + d0 + 0], fac, o0);
+        o1 = fmaf(p[2 + d0 + 1], fac, o1);
+        o2 = fmaf(p[2 + d0 + 2], fac, o2);
+        o3 = fmaf(p[2 + d0 + 3], fac, o3);
+    }
+
+    const float inv = 1.0f / fmaxf(g_sum, 1e-30f);
+    const float* gate_h = gate_a + (static_cast<size_t>(b) * n_head + h) * head_dim;
+    const float4 gv = *reinterpret_cast<const float4*>(gate_h + d0);
+    const float s0 = 1.0f / (1.0f + __expf(-gv.x));
+    const float s1 = 1.0f / (1.0f + __expf(-gv.y));
+    const float s2 = 1.0f / (1.0f + __expf(-gv.z));
+    const float s3 = 1.0f / (1.0f + __expf(-gv.w));
+    float* out_h = out + (static_cast<size_t>(b) * n_head + h) * head_dim;
+    *reinterpret_cast<float4*>(out_h + d0) = make_float4(
+        (o0 * inv) * s0, (o1 * inv) * s1, (o2 * inv) * s2, (o3 * inv) * s3);
+}
+
 __global__ void __launch_bounds__(32) k_attn_prefill_seq(
     const float* __restrict__ q,
     const float* __restrict__ r,
@@ -338,6 +506,32 @@ int tki_attn_decode_slots(const float* q, const float* r, const float* sinks, co
                        q, r, sinks, gate_a, rel_proj_t, slots_dev, out,
                        B, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win,
                        is_swa, kv_fmt, chunk_shift);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_attn_decode_slots_split(const float* q, const float* r, const float* sinks,
+                                const float* gate_a, const float* rel_proj_t,
+                                const tki_attn_slot_desc_t* slots_dev,
+                                float* split_scratch, float* out,
+                                int B, int n_head, int n_kv, int head_dim,
+                                int d_rel, int rel_extent, int swa_win,
+                                int is_swa, int kv_fmt, int chunk_shift, int n_split,
+                                void* stream) {
+    if (B <= 0) return 0;
+    if (n_split <= 1 || split_scratch == nullptr) {
+        return tki_attn_decode_slots(q, r, sinks, gate_a, rel_proj_t, slots_dev, out,
+                                     B, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win,
+                                     is_swa, kv_fmt, chunk_shift, stream);
+    }
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 g1(static_cast<unsigned>(n_head), static_cast<unsigned>(n_split), static_cast<unsigned>(B));
+    hipLaunchKernelGGL(k_attn_decode_split_p1, g1, dim3(32), 0, s,
+                       q, r, sinks, rel_proj_t, slots_dev, split_scratch,
+                       B, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win,
+                       is_swa, kv_fmt, chunk_shift, n_split);
+    dim3 g2(static_cast<unsigned>(n_head), static_cast<unsigned>(B));
+    hipLaunchKernelGGL(k_attn_decode_split_p2, g2, dim3(32), 0, s,
+                       split_scratch, gate_a, out, B, n_head, head_dim, n_split);
     return static_cast<int>(hipGetLastError());
 }
 

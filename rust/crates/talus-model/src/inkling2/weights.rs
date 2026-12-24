@@ -9,6 +9,7 @@ use std::path::Path;
 use talus_core_api::{CoreError, QuantType, Result};
 use talus_gguf::{GgufFile, GgufModel, GgufValue};
 use talus_hip::DevBuf;
+use talus_kernels::{FfiKernelBackend, FfiPackedWeights};
 
 pub const ARCH_NAMES: &[&str] = &["inkling2_loop", "inkling2"];
 
@@ -267,6 +268,7 @@ fn val_as_f64(v: &GgufValue) -> Option<f64> {
 /// Device-resident quantized or dense matrix weight with its GGML quant type & geometry.
 pub struct DevMatrix {
     pub buf: DevBuf,
+    pub packed: Option<FfiPackedWeights>,
     pub qtype: QuantType,
     pub n_in: usize,
     pub n_out: usize,
@@ -371,8 +373,22 @@ fn upload_raw(gm: &GgufModel, name: &str) -> Result<(DevBuf, QuantType, Vec<u64>
     Ok((buf, ti.qtype, ti.dims[..ti.n_dims as usize].to_vec()))
 }
 
-fn upload_matrix(gm: &GgufModel, name: &str) -> Result<DevMatrix> {
-    let (buf, qtype, dims) = upload_raw(gm, name)?;
+fn q8_packed_enabled() -> bool {
+    std::env::var_os("TALUS_INKLING2_Q8_PACKED")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
+}
+
+fn upload_matrix(
+    gm: &GgufModel,
+    name: &str,
+    pack_backend: Option<&FfiKernelBackend>,
+) -> Result<DevMatrix> {
+    let (ti, loc) = gm
+        .find_tensor(name)
+        .ok_or_else(|| invalid(format!("inkling2 GGUF missing tensor {name}")))?;
+    let bytes = gm.shards()[loc.shard_idx].tensor_bytes(name)?;
+    let buf = upload_bytes(bytes)?;
+    let dims = &ti.dims[..ti.n_dims as usize];
     let n_in = *dims.first().unwrap_or(&0) as usize;
     let n_out = *dims.get(1).unwrap_or(&1) as usize;
     let n_experts = *dims.get(2).unwrap_or(&1) as usize;
@@ -381,9 +397,15 @@ fn upload_matrix(gm: &GgufModel, name: &str) -> Result<DevMatrix> {
     } else {
         buf.bytes()
     };
+    let packed = if n_experts == 1 && ti.qtype == QuantType::Q8_0 {
+        pack_backend.and_then(|b| unsafe { b.pack_q8_dev(buf.as_ptr(), n_in, n_out) }.ok())
+    } else {
+        None
+    };
     Ok(DevMatrix {
         buf,
-        qtype,
+        packed,
+        qtype: ti.qtype,
         n_in,
         n_out,
         n_experts,
@@ -464,12 +486,13 @@ fn upload_bf16(gm: &GgufModel, name: &str) -> Result<DevBuf> {
 }
 
 impl Inkling2Weights {
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path, backend: &FfiKernelBackend) -> Result<Self> {
         let gm = GgufModel::open(path)?;
         let meta = Inkling2Meta::from_gguf(gm.meta_shard())?;
+        let pack_b = q8_packed_enabled().then_some(backend);
 
         let mut total_bytes = 0usize;
-        let token_embd = upload_matrix(&gm, "token_embd.weight")?;
+        let token_embd = upload_matrix(&gm, "token_embd.weight", None)?;
         total_bytes += token_embd.buf.bytes();
         let (token_embd_norm, _) = upload_f32(&gm, "token_embd_norm.weight")?;
         total_bytes += token_embd_norm.bytes();
@@ -477,7 +500,7 @@ impl Inkling2Weights {
         total_bytes += output_norm.bytes();
         let (output_res_query, _) = upload_f32(&gm, "output_res_query.weight")?;
         total_bytes += output_res_query.bytes();
-        let output = upload_matrix(&gm, "output.weight")?;
+        let output = upload_matrix(&gm, "output.weight", pack_b)?;
         total_bytes += output.buf.bytes();
 
         let mut layers = Vec::with_capacity(meta.n_phys);
@@ -509,12 +532,12 @@ impl Inkling2Weights {
             let (ffn_res_query, _) = upload_f32(&gm, &format!("{b}ffn_res_query.weight"))?;
             total_bytes += ffn_res_query.bytes();
 
-            let wq = upload_matrix(&gm, &format!("{b}attn_q.weight"))?;
-            let wk = upload_matrix(&gm, &format!("{b}attn_k.weight"))?;
-            let wv = upload_matrix(&gm, &format!("{b}attn_v.weight"))?;
-            let wr = upload_matrix(&gm, &format!("{b}attn_rel.weight"))?;
-            let wgate = upload_matrix(&gm, &format!("{b}attn_gate.weight"))?;
-            let wo = upload_matrix(&gm, &format!("{b}attn_output.weight"))?;
+            let wq = upload_matrix(&gm, &format!("{b}attn_q.weight"), pack_b)?;
+            let wk = upload_matrix(&gm, &format!("{b}attn_k.weight"), pack_b)?;
+            let wv = upload_matrix(&gm, &format!("{b}attn_v.weight"), pack_b)?;
+            let wr = upload_matrix(&gm, &format!("{b}attn_rel.weight"), pack_b)?;
+            let wgate = upload_matrix(&gm, &format!("{b}attn_gate.weight"), pack_b)?;
+            let wo = upload_matrix(&gm, &format!("{b}attn_output.weight"), pack_b)?;
             let sink_proj = upload_bf16(&gm, &format!("{b}attn_sink_proj.weight"))?;
             total_bytes += wq.buf.bytes()
                 + wk.buf.bytes()
@@ -585,8 +608,8 @@ impl Inkling2Weights {
 
             let (router_w, _) = upload_f32(&gm, &format!("{b}ffn_gate_inp.weight"))?;
             let (router_b, _) = upload_f32(&gm, &format!("{b}exp_probs_b.bias"))?;
-            let exp_gu = upload_matrix(&gm, &format!("{b}ffn_gate_up_exps.weight"))?;
-            let exp_dn = upload_matrix(&gm, &format!("{b}ffn_down_exps.weight"))?;
+            let exp_gu = upload_matrix(&gm, &format!("{b}ffn_gate_up_exps.weight"), None)?;
+            let exp_dn = upload_matrix(&gm, &format!("{b}ffn_down_exps.weight"), None)?;
             let (exp_gu_scale, exp_gu_scale_host) = if gm
                 .find_tensor(&format!("{b}ffn_gate_up_exps.scale"))
                 .is_some()
@@ -652,6 +675,9 @@ impl Inkling2Weights {
             });
         }
 
+        unsafe {
+            let _ = hip_sys::hipDeviceSynchronize();
+        }
         Ok(Self {
             meta,
             token_embd,
