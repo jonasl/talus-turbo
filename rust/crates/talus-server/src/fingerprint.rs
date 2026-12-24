@@ -323,10 +323,31 @@ pub fn weight_files(cfg: &ServerConfig) -> Vec<FileEntry> {
     out
 }
 
-/// `libtalus_kernels.so`: `TALUS_KERNELS_LIB` in the run config's environment, else the first `lib_dirs` entry
-/// that has it, else next to the engine executable.
+/// Kernel library behind a run config: `TALUS_KERNELS_LIB` in the run config's environment, else
+/// per candidate directory (`TALUS_KERNELS_PREBUILT`, `lib_dirs`, next to the engine executable)
+/// checks the split-build libraries before falling back to legacy `libtalus_kernels.so`.
 pub fn kernels_lib(cfg: &ServerConfig) -> Option<FileEntry> {
-    const NAME: &str = "libtalus_kernels.so";
+    const MONO: &str = "libtalus_kernels.so";
+    let arch_hint = cfg
+        .raw_config
+        .get_str("engine")
+        .or_else(|| cfg.raw_config.get_str("arch"))
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let split_names: &[&str] = match arch_hint.as_str() {
+        "qwen4exp" => &[
+            "libtalus_kernels_qwen4_q4lite.so",
+            "libtalus_kernels_qwen4_flashnext.so",
+            "libtalus_kernels_qwen4.so",
+        ],
+        "nemochonk" => &["libtalus_kernels_nemochonk.so"],
+        "gemma4" => &["libtalus_kernels_gemma4.so"],
+        "qwen35" | "qwen35moe" => &["libtalus_kernels_qwen35.so"],
+        "laguna" => &["libtalus_kernels_laguna.so"],
+        "glm" | "glm5" => &["libtalus_kernels_glm.so"],
+        _ => &[],
+    };
     let cwd = cfg.cwd.as_deref();
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Some((_, v)) = cfg
@@ -336,11 +357,28 @@ pub fn kernels_lib(cfg: &ServerConfig) -> Option<FileEntry> {
     {
         cands.push(resolve(v, cwd));
     }
-    for d in &cfg.lib_dirs {
-        cands.push(resolve(d, cwd).join(NAME));
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some((_, v)) = cfg
+        .engine_env
+        .iter()
+        .find(|(k, _)| k == "TALUS_KERNELS_PREBUILT")
+    {
+        if !v.trim().is_empty() {
+            dirs.push(resolve(v, cwd));
+        }
     }
+    dirs.extend(cfg.lib_dirs.iter().map(|d| resolve(d, cwd)));
     if let Some(dir) = cfg.exe_path.as_deref().and_then(Path::parent) {
-        cands.push(dir.join(NAME));
+        dirs.push(dir.to_path_buf());
+    }
+    for d in &dirs {
+        for name in split_names
+            .iter()
+            .chain(std::iter::once(&MONO))
+            .chain(std::iter::once(&"libtalus_kernels_common.so"))
+        {
+            cands.push(d.join(name));
+        }
     }
     cands.iter().find_map(|p| FileEntry::stat(None, p))
 }
@@ -1299,6 +1337,36 @@ mod tests {
         assert_eq!(m.dirty, None);
         assert_eq!(m.tag.as_deref(), Some("v0.1.2-rc1"));
         assert_eq!(m.gfx_targets, vec!["gfx1151".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn kernels_lib_prefers_split_and_prebuilt() {
+        let d = tmpdir("klibs");
+        let mut cfg = cfg_with(&d);
+        std::fs::write(d.join("bin/libtalus_kernels_gemma4.so"), b"g4").unwrap();
+        cfg.raw_config.insert("arch", "gemma4");
+        assert!(kernels_lib(&cfg)
+            .unwrap()
+            .path
+            .ends_with("libtalus_kernels_gemma4.so"));
+        cfg.raw_config.insert("arch", "unknown");
+        assert!(kernels_lib(&cfg)
+            .unwrap()
+            .path
+            .ends_with("libtalus_kernels.so"));
+        let pre = d.join("prebuilt");
+        std::fs::create_dir_all(&pre).unwrap();
+        std::fs::write(pre.join("libtalus_kernels_nemochonk.so"), b"nc").unwrap();
+        cfg.raw_config.insert("arch", "nemochonk");
+        cfg.engine_env.push((
+            "TALUS_KERNELS_PREBUILT".to_string(),
+            pre.display().to_string(),
+        ));
+        assert!(kernels_lib(&cfg)
+            .unwrap()
+            .path
+            .ends_with("libtalus_kernels_nemochonk.so"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -662,17 +662,22 @@ pub fn check_system_rocm(
 
 pub fn check_binaries(paths: &Paths) -> Check {
     let bin = paths.bin();
-    let need = [
-        "libtalus_kernels.so",
-        "talus-cli",
-        "talus-server",
-        "talus-tui",
-    ];
-    let missing: Vec<&str> = need
+    let need = ["talus-cli", "talus-server", "talus-tui"];
+    let mut missing: Vec<&str> = need
         .iter()
         .copied()
         .filter(|n| !bin.join(n).exists())
         .collect();
+    let has_kernels = std::fs::read_dir(&bin).ok().is_some_and(|rd| {
+        rd.flatten().any(|e| {
+            let n = e.file_name();
+            let s = n.to_string_lossy();
+            s == "libtalus_kernels.so" || (s.starts_with("libtalus_kernels_") && s.ends_with(".so"))
+        })
+    });
+    if !has_kernels {
+        missing.push("libtalus_kernels.so (or libtalus_kernels_<engine>.so)");
+    }
     if missing.is_empty() {
         Check::new(
             "binaries",

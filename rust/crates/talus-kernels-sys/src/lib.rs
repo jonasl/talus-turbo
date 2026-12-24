@@ -2995,6 +2995,10 @@ static LAST_LOADED_KERNEL_LIB: std::sync::Mutex<Option<std::path::PathBuf>> =
 /// `libtalus_kernels.so` to be linked during `cargo test` on CPU-only build hosts.
 pub struct LibTalusKernels {
     handle: *mut c_void,
+    /// Optional sibling split-build `.so` handles (`libtalus_kernels_<engine>.so`,
+    /// `libtalus_kernels_common.so`, `libtalus_gemma4.so`) loaded on demand when the primary
+    /// library is a split-build plugin rather than the legacy monolith.
+    extra_handles: Vec<*mut c_void>,
 
     // 1. Context & Configuration
     pub tk_config_create: unsafe extern "C" fn(*mut *mut tk_config) -> tk_status,
@@ -5914,13 +5918,22 @@ impl LibTalusKernels {
         }
     }
 
-    /// Resolve an optional symbol from the loaded `libtalus_kernels` handle.
+    /// Resolve an optional symbol from the loaded `libtalus_kernels` handle (or any loaded
+    /// sibling split-build `.so` handle).
     ///
     /// # Safety
     ///
     /// `T` must match the exact C ABI signature and calling convention of `name`.
     #[cfg(unix)]
     pub unsafe fn resolve_symbol<T>(&self, name: &'static str) -> Result<T, String> {
+        if let Ok(sym) = load_sym(self.handle, name) {
+            return Ok(sym);
+        }
+        for &extra in &self.extra_handles {
+            if let Ok(sym) = load_sym(extra, name) {
+                return Ok(sym);
+            }
+        }
         load_sym(self.handle, name)
     }
 
@@ -5964,322 +5977,375 @@ impl LibTalusKernels {
                 -1
             }
 
-            // Optional sibling `libtalus_gemma4.so` plugin holding `tk_gufo_*` and `tk_gemma4v_*`.
-            // Falls back to `handle` (`libtalus_kernels.so`) for monolithic builds and `q4_lite`.
-            let g4_handle = path_ref
+            // Optional sibling split-build `.so` pool: checks the primary handle first (zero
+            // overhead for monolithic `libtalus_kernels.so`), and lazily opens sibling split
+            // plugins in the same directory on first symbol miss so e.g. `libtalus_kernels_gemma4.so`
+            // resolves every Contract v0 symbol from the single split-build directory.
+            struct HandlePool<'a> {
+                primary: *mut c_void,
+                primary_name: Option<&'a std::ffi::OsStr>,
+                dir: Option<&'a Path>,
+                g4_override: Option<*mut c_void>,
+                siblings_loaded: bool,
+                extras: Vec<*mut c_void>,
+            }
+            impl<'a> HandlePool<'a> {
+                unsafe fn ensure_siblings(&mut self) {
+                    if self.siblings_loaded {
+                        return;
+                    }
+                    self.siblings_loaded = true;
+                    let Some(dir) = self.dir else {
+                        return;
+                    };
+                    const SIBLINGS: &[&str] = &[
+                        "libtalus_kernels_common.so",
+                        "libtalus_kernels_gemma4.so",
+                        "libtalus_kernels_laguna.so",
+                        "libtalus_kernels_qwen35.so",
+                        "libtalus_kernels_glm.so",
+                    ];
+                    for name in SIBLINGS {
+                        if self.primary_name == Some(std::ffi::OsStr::new(name)) {
+                            continue;
+                        }
+                        let cand = dir.join(name);
+                        if !cand.exists() {
+                            continue;
+                        }
+                        if let Ok(cstr) = CString::new(cand.to_string_lossy().as_bytes()) {
+                            let h = dlopen(cstr.as_ptr(), RTLD_NOW);
+                            if !h.is_null() {
+                                self.extras.push(h);
+                            }
+                        }
+                    }
+                }
+
+                unsafe fn sym<T>(&mut self, name: &'static str) -> Result<T, String> {
+                    if let Ok(f) = load_sym(self.primary, name) {
+                        return Ok(f);
+                    }
+                    self.ensure_siblings();
+                    for &h in &self.extras {
+                        if let Ok(f) = load_sym(h, name) {
+                            return Ok(f);
+                        }
+                    }
+                    load_sym(self.primary, name)
+                }
+
+                unsafe fn sym_g4<T>(&mut self, name: &'static str) -> Result<T, String> {
+                    if let Some(g4) = self.g4_override {
+                        if let Ok(f) = load_sym(g4, name) {
+                            return Ok(f);
+                        }
+                    }
+                    self.sym(name)
+                }
+            }
+
+            let g4_override = path_ref
                 .parent()
                 .map(|d| d.join("libtalus_gemma4.so"))
                 .filter(|gp| gp.exists())
                 .and_then(|gp| CString::new(gp.to_string_lossy().as_bytes()).ok())
                 .map(|cg| dlopen(cg.as_ptr(), RTLD_NOW))
-                .filter(|p| !p.is_null())
-                .unwrap_or(handle);
-            unsafe fn load_g4<T>(
-                g4: *mut c_void,
-                fallback: *mut c_void,
-                name: &'static str,
-            ) -> Result<T, String> {
-                load_sym(g4, name).or_else(|e| {
-                    if g4 != fallback {
-                        load_sym(fallback, name)
-                    } else {
-                        Err(e)
-                    }
-                })
+                .filter(|p| !p.is_null());
+            let mut extras_init = Vec::new();
+            if let Some(g4) = g4_override {
+                extras_init.push(g4);
             }
+            let mut pool = HandlePool {
+                primary: handle,
+                primary_name: path_ref.file_name(),
+                dir: path_ref.parent(),
+                g4_override,
+                siblings_loaded: false,
+                extras: extras_init,
+            };
 
             if let Ok(mut guard) = LAST_LOADED_KERNEL_LIB.lock() {
                 *guard = Some(path_ref.to_path_buf());
             }
-            let load_all = || -> Result<Self, String> {
+            let load_all = |pool: &mut HandlePool<'_>| -> Result<Self, String> {
                 Ok(Self {
                     handle,
-                    tk_config_create: load_sym(handle, "tk_config_create")?,
-                    tk_config_create_for_arch: load_sym(handle, "tk_config_create_for_arch")?,
-                    tk_config_from_env: load_sym(handle, "tk_config_from_env")?,
-                    tk_config_destroy: load_sym(handle, "tk_config_destroy")?,
-                    tk_config_set_int: load_sym(handle, "tk_config_set_int")?,
-                    tk_config_get_int: load_sym(handle, "tk_config_get_int")?,
-                    tk_ctx_create: load_sym(handle, "tk_ctx_create")?,
-                    tk_ctx_destroy: load_sym(handle, "tk_ctx_destroy")?,
-                    tk_ctx_device: load_sym(handle, "tk_ctx_device")?,
-                    tk_ctx_arch: load_sym(handle, "tk_ctx_arch")?,
-                    tk_ctx_load_tuning: load_sym(handle, "tk_ctx_load_tuning")?,
-                    tk_last_error: load_sym(handle, "tk_last_error")?,
-                    tk_status_string: load_sym(handle, "tk_status_string")?,
+                    extra_handles: Vec::new(),
+                    tk_config_create: pool.sym("tk_config_create")?,
+                    tk_config_create_for_arch: pool.sym("tk_config_create_for_arch")?,
+                    tk_config_from_env: pool.sym("tk_config_from_env")?,
+                    tk_config_destroy: pool.sym("tk_config_destroy")?,
+                    tk_config_set_int: pool.sym("tk_config_set_int")?,
+                    tk_config_get_int: pool.sym("tk_config_get_int")?,
+                    tk_ctx_create: pool.sym("tk_ctx_create")?,
+                    tk_ctx_destroy: pool.sym("tk_ctx_destroy")?,
+                    tk_ctx_device: pool.sym("tk_ctx_device")?,
+                    tk_ctx_arch: pool.sym("tk_ctx_arch")?,
+                    tk_ctx_load_tuning: pool.sym("tk_ctx_load_tuning")?,
+                    tk_last_error: pool.sym("tk_last_error")?,
+                    tk_status_string: pool.sym("tk_status_string")?,
 
-                    tk_quantize_q8_1: load_sym(handle, "tk_quantize_q8_1")?,
-                    tk_pack_q8: load_sym(handle, "tk_pack_q8")?,
-                    tk_pack_q6: load_sym(handle, "tk_pack_q6")?,
-                    tk_packed_free: load_sym(handle, "tk_packed_free")?,
+                    tk_quantize_q8_1: pool.sym("tk_quantize_q8_1")?,
+                    tk_pack_q8: pool.sym("tk_pack_q8")?,
+                    tk_pack_q6: pool.sym("tk_pack_q6")?,
+                    tk_packed_free: pool.sym("tk_packed_free")?,
 
-                    tk_mmvq: load_sym(handle, "tk_mmvq")?,
-                    tk_mmvq_packed: load_sym(handle, "tk_mmvq_packed")?,
-                    tk_mmvq_ids: load_sym(handle, "tk_mmvq_ids")?,
-                    tk_f32_matvec: load_sym(handle, "tk_f32_matvec")?,
-                    tk_f32_matvec_fast: load_sym(handle, "tk_f32_matvec_fast")?,
-                    tk_f32_matvec_rows: load_sym(handle, "tk_f32_matvec_rows")?,
-                    tk_f32_matvec_rows_n: load_sym(handle, "tk_f32_matvec_rows_n")?,
-                    tk_f32_matmul: load_sym(handle, "tk_f32_matmul")?,
-                    tk_f32_sgemm: load_sym(handle, "tk_f32_sgemm").ok(),
-                    tk_route_sigmoid_topk: load_sym(handle, "tk_route_sigmoid_topk")?,
-                    tk_route_warp: load_sym(handle, "tk_route_warp")?,
-                    tk_route_topk: load_sym(handle, "tk_route_topk")?,
-                    tk_route_group: load_sym(handle, "tk_route_group")?,
-                    tk_router_route: load_sym(handle, "tk_router_route")?,
-                    tk_moe_add_slots: load_sym(handle, "tk_moe_add_slots")?,
+                    tk_mmvq: pool.sym("tk_mmvq")?,
+                    tk_mmvq_packed: pool.sym("tk_mmvq_packed")?,
+                    tk_mmvq_ids: pool.sym("tk_mmvq_ids")?,
+                    tk_f32_matvec: pool.sym("tk_f32_matvec")?,
+                    tk_f32_matvec_fast: pool.sym("tk_f32_matvec_fast")?,
+                    tk_f32_matvec_rows: pool.sym("tk_f32_matvec_rows")?,
+                    tk_f32_matvec_rows_n: pool.sym("tk_f32_matvec_rows_n")?,
+                    tk_f32_matmul: pool.sym("tk_f32_matmul")?,
+                    tk_f32_sgemm: pool.sym("tk_f32_sgemm").ok(),
+                    tk_route_sigmoid_topk: pool.sym("tk_route_sigmoid_topk")?,
+                    tk_route_warp: pool.sym("tk_route_warp")?,
+                    tk_route_topk: pool.sym("tk_route_topk")?,
+                    tk_route_group: pool.sym("tk_route_group")?,
+                    tk_router_route: pool.sym("tk_router_route")?,
+                    tk_moe_add_slots: pool.sym("tk_moe_add_slots")?,
 
-                    tk_rms_norm: load_sym(handle, "tk_rms_norm")?,
-                    tk_rms_norm_to: load_sym(handle, "tk_rms_norm_to")?,
-                    tk_rms_norm_to_half: load_sym(handle, "tk_rms_norm_to_half").ok(),
-                    tk_gemma4_post_attn_fuse: load_sym(handle, "tk_gemma4_post_attn_fuse").ok(),
-                    tk_gemma4_router_prep: load_sym(handle, "tk_gemma4_router_prep").ok(),
-                    tk_head_norm_rope: load_sym(handle, "tk_head_norm_rope")?,
-                    tk_qkv_norm_rope_store: load_sym(handle, "tk_qkv_norm_rope_store")?,
-                    tk_rope_neox: load_sym(handle, "tk_rope_neox")?,
-                    tk_mrope: load_sym(handle, "tk_mrope")?,
-                    tk_silu_mul: load_sym(handle, "tk_silu_mul")?,
-                    tk_gelu_mul: load_sym(handle, "tk_gelu_mul")?,
-                    tk_axpy: load_sym(handle, "tk_axpy")?,
-                    tk_add_norm_quant: load_sym(handle, "tk_add_norm_quant")?,
-                    tk_embed_q8_0: load_sym(handle, "tk_embed_q8_0")?,
-                    tk_gather_rows: load_sym(handle, "tk_gather_rows")?,
-                    tk_moe_combine_multi: load_sym(handle, "tk_moe_combine_multi")?,
-                    tk_gufo_narrow: load_g4(g4_handle, handle, "tk_gufo_narrow")?,
-                    tk_gufo_route_compact: load_g4(g4_handle, handle, "tk_gufo_route_compact")?,
-                    tk_gufo_build_tiles: load_g4(g4_handle, handle, "tk_gufo_build_tiles")?,
-                    tk_gufo_routed_gemm: load_g4(g4_handle, handle, "tk_gufo_routed_gemm")?,
-                    tk_gufo_dense_gemm: load_g4(g4_handle, handle, "tk_gufo_dense_gemm")?,
-                    tk_gufo_dense_ge_glu: load_g4(g4_handle, handle, "tk_gufo_dense_ge_glu").ok(),
-                    tk_gufo_dense_gemm_f16w: load_g4(g4_handle, handle, "tk_gufo_dense_gemm_f16w")
-                        .ok(),
-                    tk_gufo_dense_ge_glu_h: load_g4(g4_handle, handle, "tk_gufo_dense_ge_glu_h")
-                        .ok(),
-                    tk_gufo_moe_finish: load_g4(g4_handle, handle, "tk_gufo_moe_finish").ok(),
-                    tk_gufo_wmma_attn: load_g4(g4_handle, handle, "tk_gufo_wmma_attn").ok(),
-                    tk_gemma4_kv_mirror: load_sym(handle, "tk_gemma4_kv_mirror").ok(),
-                    tk_gemma4_kv_mirror_kder: load_sym(handle, "tk_gemma4_kv_mirror_kder").ok(),
-                    tk_gemma4_qkv_post_store: load_sym(handle, "tk_gemma4_qkv_post_store").ok(),
-                    tk_gufo_wmma_attn_derived: load_g4(
-                        g4_handle,
-                        handle,
-                        "tk_gufo_wmma_attn_derived",
-                    )
-                    .ok(),
-                    tk_gemma4_route_topk: load_sym(handle, "tk_gemma4_route_topk").ok(),
-                    tk_fill_pos: load_sym(handle, "tk_fill_pos")?,
-                    tk_fill_pos_dev: load_sym(handle, "tk_fill_pos_dev")?,
-                    tk_argmax_advance: load_sym(handle, "tk_argmax_advance")?,
-                    tk_argmax_rows: load_sym(handle, "tk_argmax_rows")?,
-                    tk_softplus_head_gate: load_sym(handle, "tk_softplus_head_gate")?,
+                    tk_rms_norm: pool.sym("tk_rms_norm")?,
+                    tk_rms_norm_to: pool.sym("tk_rms_norm_to")?,
+                    tk_rms_norm_to_half: pool.sym("tk_rms_norm_to_half").ok(),
+                    tk_gemma4_post_attn_fuse: pool.sym("tk_gemma4_post_attn_fuse").ok(),
+                    tk_gemma4_router_prep: pool.sym("tk_gemma4_router_prep").ok(),
+                    tk_head_norm_rope: pool.sym("tk_head_norm_rope")?,
+                    tk_qkv_norm_rope_store: pool.sym("tk_qkv_norm_rope_store")?,
+                    tk_rope_neox: pool.sym("tk_rope_neox")?,
+                    tk_mrope: pool.sym("tk_mrope")?,
+                    tk_silu_mul: pool.sym("tk_silu_mul")?,
+                    tk_gelu_mul: pool.sym("tk_gelu_mul")?,
+                    tk_axpy: pool.sym("tk_axpy")?,
+                    tk_add_norm_quant: pool.sym("tk_add_norm_quant")?,
+                    tk_embed_q8_0: pool.sym("tk_embed_q8_0")?,
+                    tk_gather_rows: pool.sym("tk_gather_rows")?,
+                    tk_moe_combine_multi: pool.sym("tk_moe_combine_multi")?,
+                    tk_gufo_narrow: pool.sym_g4("tk_gufo_narrow")?,
+                    tk_gufo_route_compact: pool.sym_g4("tk_gufo_route_compact")?,
+                    tk_gufo_build_tiles: pool.sym_g4("tk_gufo_build_tiles")?,
+                    tk_gufo_routed_gemm: pool.sym_g4("tk_gufo_routed_gemm")?,
+                    tk_gufo_dense_gemm: pool.sym_g4("tk_gufo_dense_gemm")?,
+                    tk_gufo_dense_ge_glu: pool.sym_g4("tk_gufo_dense_ge_glu").ok(),
+                    tk_gufo_dense_gemm_f16w: pool.sym_g4("tk_gufo_dense_gemm_f16w").ok(),
+                    tk_gufo_dense_ge_glu_h: pool.sym_g4("tk_gufo_dense_ge_glu_h").ok(),
+                    tk_gufo_moe_finish: pool.sym_g4("tk_gufo_moe_finish").ok(),
+                    tk_gufo_wmma_attn: pool.sym_g4("tk_gufo_wmma_attn").ok(),
+                    tk_gemma4_kv_mirror: pool.sym("tk_gemma4_kv_mirror").ok(),
+                    tk_gemma4_kv_mirror_kder: pool.sym("tk_gemma4_kv_mirror_kder").ok(),
+                    tk_gemma4_qkv_post_store: pool.sym("tk_gemma4_qkv_post_store").ok(),
+                    tk_gufo_wmma_attn_derived: pool.sym_g4("tk_gufo_wmma_attn_derived").ok(),
+                    tk_gemma4_route_topk: pool.sym("tk_gemma4_route_topk").ok(),
+                    tk_fill_pos: pool.sym("tk_fill_pos")?,
+                    tk_fill_pos_dev: pool.sym("tk_fill_pos_dev")?,
+                    tk_argmax_advance: pool.sym("tk_argmax_advance")?,
+                    tk_argmax_rows: pool.sym("tk_argmax_rows")?,
+                    tk_softplus_head_gate: pool.sym("tk_softplus_head_gate")?,
 
-                    tk_attn_decode: load_sym(handle, "tk_attn_decode")?,
-                    tk_attn_prefill_fa: load_sym(handle, "tk_attn_prefill_fa")?,
-                    tk_laguna_prompt_attn: load_sym(handle, "tk_laguna_prompt_attn")?,
-                    tk_laguna_prompt_attn_wmma: load_sym(handle, "tk_laguna_prompt_attn_wmma")?,
-                    tk_laguna_decode_attn: load_sym(handle, "tk_laguna_decode_attn")?,
-                    tk_attn_merge_gate_quant: load_sym(handle, "tk_attn_merge_gate_quant")?,
-                    tk_kv_store_f16: load_sym(handle, "tk_kv_store_f16")?,
-                    tk_v_store_t: load_sym(handle, "tk_v_store_t")?,
-                    tk_kv_store_q8: load_sym(handle, "tk_kv_store_q8")?,
-                    tk_kbound_update: load_sym(handle, "tk_kbound_update")?,
-                    tk_sparse_scores: load_sym(handle, "tk_sparse_scores")?,
-                    tk_sparse_select: load_sym(handle, "tk_sparse_select")?,
-                    tk_attn_swa_sinks: load_sym(handle, "tk_attn_swa_sinks")?,
-                    tk_attn_swa_sinks_mmq: load_sym(handle, "tk_attn_swa_sinks_mmq")?,
-                    tk_attn_swa_sinks_q8: load_sym(handle, "tk_attn_swa_sinks_q8")?,
-                    tk_attn_k192_v128: load_sym(handle, "tk_attn_k192_v128")?,
-                    tk_attn_k192_v128_q8: load_sym(handle, "tk_attn_k192_v128_q8")?,
-                    tk_attn_k192_v128_plan: load_sym(handle, "tk_attn_k192_v128_plan").ok(),
-                    tk_attn_swa_sinks_plan: load_sym(handle, "tk_attn_swa_sinks_plan").ok(),
-                    tk_moe_add_slots_v: load_sym(handle, "tk_moe_add_slots_v").ok(),
-                    tk_laguna_prompt_attn_v: load_sym(handle, "tk_laguna_prompt_attn_v").ok(),
-                    tk_laguna_decode_attn_v: load_sym(handle, "tk_laguna_decode_attn_v").ok(),
-                    tk_laguna_prompt_attn_wmma_v: load_sym(handle, "tk_laguna_prompt_attn_wmma_v")
-                        .ok(),
-                    tk_attn_swa_sinks_planned: load_sym(handle, "tk_attn_swa_sinks_planned").ok(),
-                    tk_attn_k192_v128_planned: load_sym(handle, "tk_attn_k192_v128_planned").ok(),
-                    tk_mimo_rope_qk_store: load_sym(handle, "tk_mimo_rope_qk_store")?,
-                    tk_axpy_norm_quant: load_sym(handle, "tk_axpy_norm_quant")?,
-                    tk_dsa_decode_indexer: load_sym(handle, "tk_dsa_decode_indexer")?,
+                    tk_attn_decode: pool.sym("tk_attn_decode")?,
+                    tk_attn_prefill_fa: pool.sym("tk_attn_prefill_fa")?,
+                    tk_laguna_prompt_attn: pool.sym("tk_laguna_prompt_attn")?,
+                    tk_laguna_prompt_attn_wmma: pool.sym("tk_laguna_prompt_attn_wmma")?,
+                    tk_laguna_decode_attn: pool.sym("tk_laguna_decode_attn")?,
+                    tk_attn_merge_gate_quant: pool.sym("tk_attn_merge_gate_quant")?,
+                    tk_kv_store_f16: pool.sym("tk_kv_store_f16")?,
+                    tk_v_store_t: pool.sym("tk_v_store_t")?,
+                    tk_kv_store_q8: pool.sym("tk_kv_store_q8")?,
+                    tk_kbound_update: pool.sym("tk_kbound_update")?,
+                    tk_sparse_scores: pool.sym("tk_sparse_scores")?,
+                    tk_sparse_select: pool.sym("tk_sparse_select")?,
+                    tk_attn_swa_sinks: pool.sym("tk_attn_swa_sinks")?,
+                    tk_attn_swa_sinks_mmq: pool.sym("tk_attn_swa_sinks_mmq")?,
+                    tk_attn_swa_sinks_q8: pool.sym("tk_attn_swa_sinks_q8")?,
+                    tk_attn_k192_v128: pool.sym("tk_attn_k192_v128")?,
+                    tk_attn_k192_v128_q8: pool.sym("tk_attn_k192_v128_q8")?,
+                    tk_attn_k192_v128_plan: pool.sym("tk_attn_k192_v128_plan").ok(),
+                    tk_attn_swa_sinks_plan: pool.sym("tk_attn_swa_sinks_plan").ok(),
+                    tk_moe_add_slots_v: pool.sym("tk_moe_add_slots_v").ok(),
+                    tk_laguna_prompt_attn_v: pool.sym("tk_laguna_prompt_attn_v").ok(),
+                    tk_laguna_decode_attn_v: pool.sym("tk_laguna_decode_attn_v").ok(),
+                    tk_laguna_prompt_attn_wmma_v: pool.sym("tk_laguna_prompt_attn_wmma_v").ok(),
+                    tk_attn_swa_sinks_planned: pool.sym("tk_attn_swa_sinks_planned").ok(),
+                    tk_attn_k192_v128_planned: pool.sym("tk_attn_k192_v128_planned").ok(),
+                    tk_mimo_rope_qk_store: pool.sym("tk_mimo_rope_qk_store")?,
+                    tk_axpy_norm_quant: pool.sym("tk_axpy_norm_quant")?,
+                    tk_dsa_decode_indexer: pool.sym("tk_dsa_decode_indexer")?,
 
-                    tk_gdn_preprocess: load_sym(handle, "tk_gdn_preprocess")?,
-                    tk_gdn_step: load_sym(handle, "tk_gdn_step")?,
-                    tk_gdn_seq: load_sym(handle, "tk_gdn_seq")?,
-                    tk_gdn_fused: load_sym(handle, "tk_gdn_fused")?,
-                    tk_kda_step: load_sym(handle, "tk_kda_step")?,
+                    tk_gdn_preprocess: pool.sym("tk_gdn_preprocess")?,
+                    tk_gdn_step: pool.sym("tk_gdn_step")?,
+                    tk_gdn_seq: pool.sym("tk_gdn_seq")?,
+                    tk_gdn_fused: pool.sym("tk_gdn_fused")?,
+                    tk_kda_step: pool.sym("tk_kda_step")?,
 
-                    tk_prefill_gemm: load_sym(handle, "tk_prefill_gemm")?,
-                    tk_prefill_mmq: load_sym(handle, "tk_prefill_mmq")?,
-                    tk_prefill_moe_mmq: load_sym(handle, "tk_prefill_moe_mmq")?,
-                    tk_prefill_moe_mmq_gu: load_sym(handle, "tk_prefill_moe_mmq_gu")?,
-                    tk_prefill_moe_mmq_gu_q8: load_sym(handle, "tk_prefill_moe_mmq_gu_q8")?,
-                    tk_prefill_moe_mmq_l: load_sym(handle, "tk_prefill_moe_mmq_l").ok(),
-                    tk_prefill_moe_mmq_gu_l: load_sym(handle, "tk_prefill_moe_mmq_gu_l").ok(),
-                    tk_prefill_moe_mmq_gu_q8_l: load_sym(handle, "tk_prefill_moe_mmq_gu_q8_l").ok(),
-                    tk_mmq_q8_buf_registered: load_sym(handle, "tk_mmq_q8_buf_registered").ok(),
-                    tk_gemma4_attn_decode: load_sym(handle, "tk_gemma4_attn_decode").ok(),
-                    tk_gemma4_attn_prefill: load_sym(handle, "tk_gemma4_attn_prefill").ok(),
-                    tk_gemma4_head_norm_rope: load_sym(handle, "tk_gemma4_head_norm_rope").ok(),
-                    tk_gemma4_head_norm_rope_post: load_sym(
-                        handle,
-                        "tk_gemma4_head_norm_rope_post",
-                    )
-                    .ok(),
-                    tk_gemma4_softcap_rows: load_sym(handle, "tk_gemma4_softcap_rows").ok(),
-                    tk_gemma4v_load: load_g4(g4_handle, handle, "tk_gemma4v_load").ok(),
-                    tk_gemma4v_grid: load_g4(g4_handle, handle, "tk_gemma4v_grid").ok(),
-                    tk_gemma4v_encode: load_g4(g4_handle, handle, "tk_gemma4v_encode").ok(),
-                    tk_gemma4v_last_phase_ms: load_g4(
-                        g4_handle,
-                        handle,
-                        "tk_gemma4v_last_phase_ms",
-                    )
-                    .ok(),
-                    tk_gemma4v_resident: load_g4(g4_handle, handle, "tk_gemma4v_resident").ok(),
-                    tk_gemma4v_destroy: load_g4(g4_handle, handle, "tk_gemma4v_destroy").ok(),
-                    tk_prefill_moe_mmq_iq: load_sym(handle, "tk_prefill_moe_mmq_iq")?,
+                    tk_prefill_gemm: pool.sym("tk_prefill_gemm")?,
+                    tk_prefill_mmq: pool.sym("tk_prefill_mmq")?,
+                    tk_prefill_moe_mmq: pool.sym("tk_prefill_moe_mmq")?,
+                    tk_prefill_moe_mmq_gu: pool.sym("tk_prefill_moe_mmq_gu")?,
+                    tk_prefill_moe_mmq_gu_q8: pool.sym("tk_prefill_moe_mmq_gu_q8")?,
+                    tk_prefill_moe_mmq_l: pool.sym("tk_prefill_moe_mmq_l").ok(),
+                    tk_prefill_moe_mmq_gu_l: pool.sym("tk_prefill_moe_mmq_gu_l").ok(),
+                    tk_prefill_moe_mmq_gu_q8_l: pool.sym("tk_prefill_moe_mmq_gu_q8_l").ok(),
+                    tk_mmq_q8_buf_registered: pool.sym("tk_mmq_q8_buf_registered").ok(),
+                    tk_gemma4_attn_decode: pool.sym("tk_gemma4_attn_decode").ok(),
+                    tk_gemma4_attn_prefill: pool.sym("tk_gemma4_attn_prefill").ok(),
+                    tk_gemma4_head_norm_rope: pool.sym("tk_gemma4_head_norm_rope").ok(),
+                    tk_gemma4_head_norm_rope_post: pool.sym("tk_gemma4_head_norm_rope_post").ok(),
+                    tk_gemma4_softcap_rows: pool.sym("tk_gemma4_softcap_rows").ok(),
+                    tk_gemma4v_load: pool.sym_g4("tk_gemma4v_load").ok(),
+                    tk_gemma4v_grid: pool.sym_g4("tk_gemma4v_grid").ok(),
+                    tk_gemma4v_encode: pool.sym_g4("tk_gemma4v_encode").ok(),
+                    tk_gemma4v_last_phase_ms: pool.sym_g4("tk_gemma4v_last_phase_ms").ok(),
+                    tk_gemma4v_resident: pool.sym_g4("tk_gemma4v_resident").ok(),
+                    tk_gemma4v_destroy: pool.sym_g4("tk_gemma4v_destroy").ok(),
+                    tk_prefill_moe_mmq_iq: pool.sym("tk_prefill_moe_mmq_iq")?,
 
-                    tk_q8_1_bytes: load_sym(handle, "tk_q8_1_bytes")?,
-                    tk_swiglu_quantize_q8_1: load_sym(handle, "tk_swiglu_quantize_q8_1")?,
-                    tk_mmvq_w32_multi: load_sym(handle, "tk_mmvq_w32_multi")?,
-                    tk_mmvq_batch: load_sym(handle, "tk_mmvq_batch")?,
+                    tk_q8_1_bytes: pool.sym("tk_q8_1_bytes")?,
+                    tk_swiglu_quantize_q8_1: pool.sym("tk_swiglu_quantize_q8_1")?,
+                    tk_mmvq_w32_multi: pool.sym("tk_mmvq_w32_multi")?,
+                    tk_mmvq_batch: pool.sym("tk_mmvq_batch")?,
 
-                    tk_q36_rms: load_sym(handle, "tk_q36_rms")?,
-                    tk_q36_rms_q8: load_sym(handle, "tk_q36_rms_q8")?,
-                    tk_q36_rms_ld: load_sym(handle, "tk_q36_rms_ld")?,
-                    tk_q36_rms_ld_q8: load_sym(handle, "tk_q36_rms_ld_q8")?,
-                    tk_q36_add_rms: load_sym(handle, "tk_q36_add_rms")?,
-                    tk_q36_add_rms_q8: load_sym(handle, "tk_q36_add_rms_q8")?,
-                    tk_q36_add_rms_exact_q8: load_sym(handle, "tk_q36_add_rms_exact_q8")?,
-                    tk_q36_moe_out: load_sym(handle, "tk_q36_moe_out")?,
-                    tk_q36_moe_out_q8: load_sym(handle, "tk_q36_moe_out_q8")?,
-                    tk_q36_gdn_ab: load_sym(handle, "tk_q36_gdn_ab")?,
-                    tk_q36_gdn_ab2: load_sym(handle, "tk_q36_gdn_ab2")?,
-                    tk_q36_add: load_sym(handle, "tk_q36_add")?,
-                    tk_q36_swiglu: load_sym(handle, "tk_q36_swiglu")?,
-                    tk_q36_gemv_f32: load_sym(handle, "tk_q36_gemv_f32")?,
-                    tk_q36_gdn_gb: load_sym(handle, "tk_q36_gdn_gb")?,
-                    tk_q36_gdn_gb2: load_sym(handle, "tk_q36_gdn_gb2")?,
-                    tk_q36_gate_rows: load_sym(handle, "tk_q36_gate_rows")?,
-                    tk_q36_attn_prep: load_sym(handle, "tk_q36_attn_prep")?,
-                    tk_q36_attn_part: load_sym(handle, "tk_q36_attn_part")?,
-                    tk_q36_attn_merge: load_sym(handle, "tk_q36_attn_merge")?,
-                    tk_q36_attn_wmma: load_sym(handle, "tk_q36_attn_wmma")?,
-                    tk_q36_group: load_sym(handle, "tk_q36_group")?,
-                    tk_q36_group_hy: load_sym(handle, "tk_q36_group_hy")?,
-                    tk_q36_merge_cpu: load_sym(handle, "tk_q36_merge_cpu")?,
-                    tk_q36_attn_softmax16: load_sym(handle, "tk_q36_attn_softmax16")?,
-                    tk_q36_gate_mul: load_sym(handle, "tk_q36_gate_mul")?,
-                    tk_q36_route_count: load_sym(handle, "tk_q36_route_count")?,
-                    tk_q36_route_scan: load_sym(handle, "tk_q36_route_scan")?,
-                    tk_q36_route_scatter: load_sym(handle, "tk_q36_route_scatter")?,
-                    tk_q36_argmax: load_sym(handle, "tk_q36_argmax")?,
-                    tk_q36_argmax_samp: load_sym(handle, "tk_q36_argmax_samp")?,
-                    tk_q36_lse: load_sym(handle, "tk_q36_lse")?,
-                    tk_q36_ctl_end: load_sym(handle, "tk_q36_ctl_end")?,
-                    tk_q36_round_prep: load_sym(handle, "tk_q36_round_prep")?,
-                    tk_q36_row_copy: load_sym(handle, "tk_q36_row_copy")?,
-                    tk_q36_chain_prep: load_sym(handle, "tk_q36_chain_prep")?,
-                    tk_q36_sgemm_nt: load_sym(handle, "tk_q36_sgemm_nt")?,
-                    tk_q36_sum_splits: load_sym(handle, "tk_q36_sum_splits")?,
-                    tk_q36_to_f16: load_sym(handle, "tk_q36_to_f16")?,
-                    tk_q36_conv_seq: load_sym(handle, "tk_q36_conv_seq")?,
-                    tk_q36_conv_ab: load_sym(handle, "tk_q36_conv_ab")?,
-                    tk_q36_conv_par: load_sym(handle, "tk_q36_conv_par")?,
-                    tk_q36_conv_hist: load_sym(handle, "tk_q36_conv_hist")?,
-                    tk_q36_gdn_seq: load_sym(handle, "tk_q36_gdn_seq")?,
-                    tk_q36_gdn_seq_cols: load_sym(handle, "tk_q36_gdn_seq_cols")?,
-                    tk_q36_gdn_seq_warp: load_sym(handle, "tk_q36_gdn_seq_warp")?,
-                    tk_q36_gdn_norm: load_sym(handle, "tk_q36_gdn_norm")?,
-                    tk_q36_flush_read: load_sym(handle, "tk_q36_flush_read")?,
-                    tk_q36_draft_conf: load_sym(handle, "tk_q36_draft_conf")?,
-                    tk_q36_draft_support: load_sym(handle, "tk_q36_draft_support")?,
-                    tk_q36_dflash_attn_chunks: load_sym(handle, "tk_q36_dflash_attn_chunks")?,
-                    tk_q36_dflash_attn_scratch_floats: load_sym(
-                        handle,
-                        "tk_q36_dflash_attn_scratch_floats",
-                    )?,
-                    tk_q36_dflash_rms_rows: load_sym(handle, "tk_q36_dflash_rms_rows")?,
-                    tk_q36_dflash_rms_rows_q8: load_sym(handle, "tk_q36_dflash_rms_rows_q8")?,
-                    tk_q36_dflash_sum5_rms: load_sym(handle, "tk_q36_dflash_sum5_rms")?,
-                    tk_q36_dflash_sum5_rms_q8: load_sym(handle, "tk_q36_dflash_sum5_rms_q8")?,
-                    tk_q36_dflash_dyn_conv: load_sym(handle, "tk_q36_dflash_dyn_conv")?,
-                    tk_q36_dflash_dyn_conv_q8: load_sym(handle, "tk_q36_dflash_dyn_conv_q8")?,
-                    tk_q36_dflash_qk_norm_rope: load_sym(handle, "tk_q36_dflash_qk_norm_rope")?,
-                    tk_q36_dflash_kv_store: load_sym(handle, "tk_q36_dflash_kv_store")?,
-                    tk_q36_dflash_kv_store_f16: load_sym(handle, "tk_q36_dflash_kv_store_f16")?,
-                    tk_q36_dflash_block_attn: load_sym(handle, "tk_q36_dflash_block_attn")?,
-                    tk_q36_dflash_swiglu: load_sym(handle, "tk_q36_dflash_swiglu")?,
-                    tk_q36_dflash_swiglu_q8: load_sym(handle, "tk_q36_dflash_swiglu_q8")?,
-                    tk_q36_dflash_add_inplace: load_sym(handle, "tk_q36_dflash_add_inplace")?,
-                    tk_q36_dflash_block_tokens: load_sym(handle, "tk_q36_dflash_block_tokens")?,
-                    tk_q36_dflash_set_i32: load_sym(handle, "tk_q36_dflash_set_i32")?,
-                    tk_q36_dflash_top16: load_sym(handle, "tk_q36_dflash_top16")?,
-                    tk_q36_dflash_select_chain: load_sym(handle, "tk_q36_dflash_select_chain")?,
-                    tk_q36_dflash_select_chain_q: load_sym(handle, "tk_q36_dflash_select_chain_q")?,
-                    tk_q36_mmvq_supported: load_sym(handle, "tk_q36_mmvq_supported")?,
-                    tk_q36_q8_0_pack_should: load_sym(handle, "tk_q36_q8_0_pack_should")?,
-                    tk_q36_q8_0_pack_host: load_sym(handle, "tk_q36_q8_0_pack_host")?,
-                    tk_q36_q8_0_packed_register: load_sym(handle, "tk_q36_q8_0_packed_register")?,
-                    tk_q36_q8_0_packed_unregister: load_sym(
-                        handle,
-                        "tk_q36_q8_0_packed_unregister",
-                    )?,
-                    tk_q36_embed_rows: load_sym(handle, "tk_q36_embed_rows")?,
-                    tk_q36_mmq_built: load_sym(handle, "tk_q36_mmq_built")?,
-                    tk_q36_mmq_supported_fits: load_sym(handle, "tk_q36_mmq_supported_fits")?,
-                    tk_q36_mmq_q8_layout: load_sym(handle, "tk_q36_mmq_q8_layout")?,
-                    tk_q36_mmq_q8_bytes: load_sym(handle, "tk_q36_mmq_q8_bytes")?,
-                    tk_q36_mmq_matrix_bytes: load_sym(handle, "tk_q36_mmq_matrix_bytes")?,
-                    tk_q36_mmq_iota: load_sym(handle, "tk_q36_mmq_iota")?,
-                    tk_q36_mmq_set_bounds: load_sym(handle, "tk_q36_mmq_set_bounds")?,
-                    tk_q36_mmq_quantize: load_sym(handle, "tk_q36_mmq_quantize")?,
-                    tk_q36_mmq_quantize_scatter: load_sym(handle, "tk_q36_mmq_quantize_scatter")?,
-                    tk_q36_mmq_swiglu: load_sym(handle, "tk_q36_mmq_swiglu")?,
-                    tk_q36_fattn_supported: load_sym(handle, "tk_q36_fattn_supported")?,
-                    tk_q36_fattn_mask_bytes: load_sym(handle, "tk_q36_fattn_mask_bytes")?,
-                    tk_q36_prefill_init_scratch: load_sym(handle, "tk_q36_prefill_init_scratch")?,
-                    tk_q36_attn_blas_prefill: load_sym(handle, "tk_q36_attn_blas_prefill")?,
-                    tk_q36_router_topk: load_sym(handle, "tk_q36_router_topk")?,
-                    tk_q36_expert_supported: load_sym(handle, "tk_q36_expert_supported")?,
-                    tk_q36_expert_layout: load_sym(handle, "tk_q36_expert_layout")?,
-                    tk_q36_expert_scratch_bytes: load_sym(handle, "tk_q36_expert_scratch_bytes")?,
-                    tk_q36_expert_grouped: load_sym(handle, "tk_q36_expert_grouped")?,
-                    talus_pf_fa_prefill: load_sym(handle, "talus_pf_fa_prefill")?,
-                    talus_pf_i8x_expand: load_sym(handle, "talus_pf_i8x_expand")?,
-                    tk_mmvq_w32_table_plan: load_sym(handle, "tk_mmvq_w32_table_plan").ok(),
-                    tk_mmvq_w32_on: load_sym(handle, "tk_mmvq_w32_on").ok(),
-                    tk_prefill_moe_mmq_lv: load_sym(handle, "tk_prefill_moe_mmq_lv").ok(),
-                    tk_prefill_moe_mmq_gu_lv: load_sym(handle, "tk_prefill_moe_mmq_gu_lv").ok(),
-                    tk_prefill_moe_mmq_gu_q8_lv: load_sym(handle, "tk_prefill_moe_mmq_gu_q8_lv")
-                        .ok(),
-                    tk_mmvq_v: load_sym(handle, "tk_mmvq_v").ok(),
-                    talus_pf_i8gemm_v: load_sym(handle, "talus_pf_i8gemm_v").ok(),
-                    talus_pf_i8gemm_swiglu_q8_v: load_sym(handle, "talus_pf_i8gemm_swiglu_q8_v")
-                        .ok(),
-                    talus_pf_i8gemm: load_sym(handle, "talus_pf_i8gemm")?,
-                    talus_pf_moe_gemm: load_sym(handle, "talus_pf_moe_gemm")
+                    tk_q36_rms: pool.sym("tk_q36_rms")?,
+                    tk_q36_rms_q8: pool.sym("tk_q36_rms_q8")?,
+                    tk_q36_rms_ld: pool.sym("tk_q36_rms_ld")?,
+                    tk_q36_rms_ld_q8: pool.sym("tk_q36_rms_ld_q8")?,
+                    tk_q36_add_rms: pool.sym("tk_q36_add_rms")?,
+                    tk_q36_add_rms_q8: pool.sym("tk_q36_add_rms_q8")?,
+                    tk_q36_add_rms_exact_q8: pool.sym("tk_q36_add_rms_exact_q8")?,
+                    tk_q36_moe_out: pool.sym("tk_q36_moe_out")?,
+                    tk_q36_moe_out_q8: pool.sym("tk_q36_moe_out_q8")?,
+                    tk_q36_gdn_ab: pool.sym("tk_q36_gdn_ab")?,
+                    tk_q36_gdn_ab2: pool.sym("tk_q36_gdn_ab2")?,
+                    tk_q36_add: pool.sym("tk_q36_add")?,
+                    tk_q36_swiglu: pool.sym("tk_q36_swiglu")?,
+                    tk_q36_gemv_f32: pool.sym("tk_q36_gemv_f32")?,
+                    tk_q36_gdn_gb: pool.sym("tk_q36_gdn_gb")?,
+                    tk_q36_gdn_gb2: pool.sym("tk_q36_gdn_gb2")?,
+                    tk_q36_gate_rows: pool.sym("tk_q36_gate_rows")?,
+                    tk_q36_attn_prep: pool.sym("tk_q36_attn_prep")?,
+                    tk_q36_attn_part: pool.sym("tk_q36_attn_part")?,
+                    tk_q36_attn_merge: pool.sym("tk_q36_attn_merge")?,
+                    tk_q36_attn_wmma: pool.sym("tk_q36_attn_wmma")?,
+                    tk_q36_group: pool.sym("tk_q36_group")?,
+                    tk_q36_group_hy: pool.sym("tk_q36_group_hy")?,
+                    tk_q36_merge_cpu: pool.sym("tk_q36_merge_cpu")?,
+                    tk_q36_attn_softmax16: pool.sym("tk_q36_attn_softmax16")?,
+                    tk_q36_gate_mul: pool.sym("tk_q36_gate_mul")?,
+                    tk_q36_route_count: pool.sym("tk_q36_route_count")?,
+                    tk_q36_route_scan: pool.sym("tk_q36_route_scan")?,
+                    tk_q36_route_scatter: pool.sym("tk_q36_route_scatter")?,
+                    tk_q36_argmax: pool.sym("tk_q36_argmax")?,
+                    tk_q36_argmax_samp: pool.sym("tk_q36_argmax_samp")?,
+                    tk_q36_lse: pool.sym("tk_q36_lse")?,
+                    tk_q36_ctl_end: pool.sym("tk_q36_ctl_end")?,
+                    tk_q36_round_prep: pool.sym("tk_q36_round_prep")?,
+                    tk_q36_row_copy: pool.sym("tk_q36_row_copy")?,
+                    tk_q36_chain_prep: pool.sym("tk_q36_chain_prep")?,
+                    tk_q36_sgemm_nt: pool.sym("tk_q36_sgemm_nt")?,
+                    tk_q36_sum_splits: pool.sym("tk_q36_sum_splits")?,
+                    tk_q36_to_f16: pool.sym("tk_q36_to_f16")?,
+                    tk_q36_conv_seq: pool.sym("tk_q36_conv_seq")?,
+                    tk_q36_conv_ab: pool.sym("tk_q36_conv_ab")?,
+                    tk_q36_conv_par: pool.sym("tk_q36_conv_par")?,
+                    tk_q36_conv_hist: pool.sym("tk_q36_conv_hist")?,
+                    tk_q36_gdn_seq: pool.sym("tk_q36_gdn_seq")?,
+                    tk_q36_gdn_seq_cols: pool.sym("tk_q36_gdn_seq_cols")?,
+                    tk_q36_gdn_seq_warp: pool.sym("tk_q36_gdn_seq_warp")?,
+                    tk_q36_gdn_norm: pool.sym("tk_q36_gdn_norm")?,
+                    tk_q36_flush_read: pool.sym("tk_q36_flush_read")?,
+                    tk_q36_draft_conf: pool.sym("tk_q36_draft_conf")?,
+                    tk_q36_draft_support: pool.sym("tk_q36_draft_support")?,
+                    tk_q36_dflash_attn_chunks: pool.sym("tk_q36_dflash_attn_chunks")?,
+                    tk_q36_dflash_attn_scratch_floats: pool
+                        .sym("tk_q36_dflash_attn_scratch_floats")?,
+                    tk_q36_dflash_rms_rows: pool.sym("tk_q36_dflash_rms_rows")?,
+                    tk_q36_dflash_rms_rows_q8: pool.sym("tk_q36_dflash_rms_rows_q8")?,
+                    tk_q36_dflash_sum5_rms: pool.sym("tk_q36_dflash_sum5_rms")?,
+                    tk_q36_dflash_sum5_rms_q8: pool.sym("tk_q36_dflash_sum5_rms_q8")?,
+                    tk_q36_dflash_dyn_conv: pool.sym("tk_q36_dflash_dyn_conv")?,
+                    tk_q36_dflash_dyn_conv_q8: pool.sym("tk_q36_dflash_dyn_conv_q8")?,
+                    tk_q36_dflash_qk_norm_rope: pool.sym("tk_q36_dflash_qk_norm_rope")?,
+                    tk_q36_dflash_kv_store: pool.sym("tk_q36_dflash_kv_store")?,
+                    tk_q36_dflash_kv_store_f16: pool.sym("tk_q36_dflash_kv_store_f16")?,
+                    tk_q36_dflash_block_attn: pool.sym("tk_q36_dflash_block_attn")?,
+                    tk_q36_dflash_swiglu: pool.sym("tk_q36_dflash_swiglu")?,
+                    tk_q36_dflash_swiglu_q8: pool.sym("tk_q36_dflash_swiglu_q8")?,
+                    tk_q36_dflash_add_inplace: pool.sym("tk_q36_dflash_add_inplace")?,
+                    tk_q36_dflash_block_tokens: pool.sym("tk_q36_dflash_block_tokens")?,
+                    tk_q36_dflash_set_i32: pool.sym("tk_q36_dflash_set_i32")?,
+                    tk_q36_dflash_top16: pool.sym("tk_q36_dflash_top16")?,
+                    tk_q36_dflash_select_chain: pool.sym("tk_q36_dflash_select_chain")?,
+                    tk_q36_dflash_select_chain_q: pool.sym("tk_q36_dflash_select_chain_q")?,
+                    tk_q36_mmvq_supported: pool.sym("tk_q36_mmvq_supported")?,
+                    tk_q36_q8_0_pack_should: pool.sym("tk_q36_q8_0_pack_should")?,
+                    tk_q36_q8_0_pack_host: pool.sym("tk_q36_q8_0_pack_host")?,
+                    tk_q36_q8_0_packed_register: pool.sym("tk_q36_q8_0_packed_register")?,
+                    tk_q36_q8_0_packed_unregister: pool.sym("tk_q36_q8_0_packed_unregister")?,
+                    tk_q36_embed_rows: pool.sym("tk_q36_embed_rows")?,
+                    tk_q36_mmq_built: pool.sym("tk_q36_mmq_built")?,
+                    tk_q36_mmq_supported_fits: pool.sym("tk_q36_mmq_supported_fits")?,
+                    tk_q36_mmq_q8_layout: pool.sym("tk_q36_mmq_q8_layout")?,
+                    tk_q36_mmq_q8_bytes: pool.sym("tk_q36_mmq_q8_bytes")?,
+                    tk_q36_mmq_matrix_bytes: pool.sym("tk_q36_mmq_matrix_bytes")?,
+                    tk_q36_mmq_iota: pool.sym("tk_q36_mmq_iota")?,
+                    tk_q36_mmq_set_bounds: pool.sym("tk_q36_mmq_set_bounds")?,
+                    tk_q36_mmq_quantize: pool.sym("tk_q36_mmq_quantize")?,
+                    tk_q36_mmq_quantize_scatter: pool.sym("tk_q36_mmq_quantize_scatter")?,
+                    tk_q36_mmq_swiglu: pool.sym("tk_q36_mmq_swiglu")?,
+                    tk_q36_fattn_supported: pool.sym("tk_q36_fattn_supported")?,
+                    tk_q36_fattn_mask_bytes: pool.sym("tk_q36_fattn_mask_bytes")?,
+                    tk_q36_prefill_init_scratch: pool.sym("tk_q36_prefill_init_scratch")?,
+                    tk_q36_attn_blas_prefill: pool.sym("tk_q36_attn_blas_prefill")?,
+                    tk_q36_router_topk: pool.sym("tk_q36_router_topk")?,
+                    tk_q36_expert_supported: pool.sym("tk_q36_expert_supported")?,
+                    tk_q36_expert_layout: pool.sym("tk_q36_expert_layout")?,
+                    tk_q36_expert_scratch_bytes: pool.sym("tk_q36_expert_scratch_bytes")?,
+                    tk_q36_expert_grouped: pool.sym("tk_q36_expert_grouped")?,
+                    talus_pf_fa_prefill: pool.sym("talus_pf_fa_prefill")?,
+                    talus_pf_i8x_expand: pool.sym("talus_pf_i8x_expand")?,
+                    tk_mmvq_w32_table_plan: pool.sym("tk_mmvq_w32_table_plan").ok(),
+                    tk_mmvq_w32_on: pool.sym("tk_mmvq_w32_on").ok(),
+                    tk_prefill_moe_mmq_lv: pool.sym("tk_prefill_moe_mmq_lv").ok(),
+                    tk_prefill_moe_mmq_gu_lv: pool.sym("tk_prefill_moe_mmq_gu_lv").ok(),
+                    tk_prefill_moe_mmq_gu_q8_lv: pool.sym("tk_prefill_moe_mmq_gu_q8_lv").ok(),
+                    tk_mmvq_v: pool.sym("tk_mmvq_v").ok(),
+                    talus_pf_i8gemm_v: pool.sym("talus_pf_i8gemm_v").ok(),
+                    talus_pf_i8gemm_swiglu_q8_v: pool.sym("talus_pf_i8gemm_swiglu_q8_v").ok(),
+                    talus_pf_i8gemm: pool.sym("talus_pf_i8gemm")?,
+                    talus_pf_moe_gemm: pool
+                        .sym("talus_pf_moe_gemm")
                         .unwrap_or(fallback_talus_pf_moe_gemm),
-                    talus_pf_swiglu_q8_mmq: load_sym(handle, "talus_pf_swiglu_q8_mmq")?,
-                    talus_pf_i8gemm_swiglu_q8: load_sym(handle, "talus_pf_i8gemm_swiglu_q8")
+                    talus_pf_swiglu_q8_mmq: pool.sym("talus_pf_swiglu_q8_mmq")?,
+                    talus_pf_i8gemm_swiglu_q8: pool
+                        .sym("talus_pf_i8gemm_swiglu_q8")
                         .unwrap_or(fallback_talus_pf_i8gemm_swiglu_q8),
-                    talus_pf_w4_act_group: load_sym(handle, "talus_pf_w4_act_group")
+                    talus_pf_w4_act_group: pool
+                        .sym("talus_pf_w4_act_group")
                         .unwrap_or(fallback_talus_pf_w4_act_group),
-                    talus_pf_w4_pack: load_sym(handle, "talus_pf_w4_pack")?,
-                    talus_pf_w4_pack_swiglu: load_sym(handle, "talus_pf_w4_pack_swiglu")
+                    talus_pf_w4_pack: pool.sym("talus_pf_w4_pack")?,
+                    talus_pf_w4_pack_swiglu: pool
+                        .sym("talus_pf_w4_pack_swiglu")
                         .unwrap_or(fallback_talus_pf_w4_pack_swiglu),
-                    talus_pf_w4_gemm: load_sym(handle, "talus_pf_w4_gemm")?,
-                    fnp_qsa_tile_attn_i8: load_sym(handle, "fnp_qsa_tile_attn_i8")
+                    talus_pf_w4_gemm: pool.sym("talus_pf_w4_gemm")?,
+                    fnp_qsa_tile_attn_i8: pool
+                        .sym("fnp_qsa_tile_attn_i8")
                         .unwrap_or(fallback_fnp_qsa_tile_attn_i8),
-                    fnp_qsa_tile_scratch_bytes_c: load_sym(handle, "fnp_qsa_tile_scratch_bytes_c")
+                    fnp_qsa_tile_scratch_bytes_c: pool
+                        .sym("fnp_qsa_tile_scratch_bytes_c")
                         .unwrap_or(fallback_fnp_qsa_tile_scratch_bytes_c),
                 })
             };
 
-            match load_all() {
-                Ok(lib) => Ok(lib),
+            match load_all(&mut pool) {
+                Ok(mut lib) => {
+                    lib.extra_handles = pool.extras;
+                    Ok(lib)
+                }
                 Err(err) => {
+                    for h in pool.extras.into_iter().rev() {
+                        let _ = dlclose(h);
+                    }
                     let _ = dlclose(handle);
                     Err(err)
                 }
@@ -6387,6 +6453,7 @@ impl LibTalusKernels {
     fn bind_extern_symbols() -> Self {
         Self {
             handle: core::ptr::null_mut(),
+            extra_handles: Vec::new(),
             tk_config_create,
             tk_config_create_for_arch,
             tk_config_from_env,
@@ -6635,11 +6702,20 @@ impl LibTalusKernels {
 impl Drop for LibTalusKernels {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if !self.handle.is_null() {
-            unsafe {
-                let _ = dlclose(self.handle);
+        {
+            for h in self.extra_handles.drain(..).rev() {
+                if !h.is_null() {
+                    unsafe {
+                        let _ = dlclose(h);
+                    }
+                }
             }
-            self.handle = core::ptr::null_mut();
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = dlclose(self.handle);
+                }
+                self.handle = core::ptr::null_mut();
+            }
         }
     }
 }
@@ -7649,6 +7725,47 @@ uint64_t fnp_qsa_tile_scratch_bytes_c(int64_t n_q, int64_t cap) {
             (lib.tk_ctx_destroy)(ctx);
             (lib.tk_config_destroy)(cfg);
         }
+
+        // Also verify sibling split-build resolution: a thin `libtalus_kernels_gemma4.so`
+        // that exports no symbols on its own resolves every Contract v0 symbol from its sibling
+        // `libtalus_kernels_common.so` in the same directory.
+        let split_dir = scratch_dir.join("split");
+        fs::create_dir_all(&split_dir).expect("create split test dir");
+        let common_so = split_dir.join("libtalus_kernels_common.so");
+        let gemma4_c = split_dir.join("gemma4_stub.c");
+        let gemma4_so = split_dir.join("libtalus_kernels_gemma4.so");
+        fs::copy(&so_file, &common_so).expect("copy stub as libtalus_kernels_common.so");
+        fs::write(
+            &gemma4_c,
+            "int tk_gemma4_split_marker(void) { return 42; }\n",
+        )
+        .expect("write split marker C file");
+        let status2 = Command::new("cc")
+            .args(["-std=c11", "-shared", "-fPIC"])
+            .arg(&gemma4_c)
+            .arg("-o")
+            .arg(&gemma4_so)
+            .status()
+            .expect("compile split gemma4 stub");
+        assert!(status2.success(), "split gemma4 stub compilation failed");
+
+        let split_lib =
+            LibTalusKernels::load(&gemma4_so).expect("load split gemma4 .so via sibling common");
+        assert!(
+            !split_lib.extra_handles.is_empty(),
+            "expected sibling common handle to be loaded"
+        );
+        unsafe {
+            let marker: unsafe extern "C" fn() -> i32 = split_lib
+                .resolve_symbol("tk_gemma4_split_marker")
+                .expect("resolve primary split symbol");
+            assert_eq!(marker(), 42);
+            let status_str = CStr::from_ptr((split_lib.tk_status_string)(TK_OK))
+                .to_str()
+                .unwrap();
+            assert_eq!(status_str, "TK_OK");
+        }
+        drop(split_lib);
 
         let _ = fs::remove_dir_all(&scratch_dir);
     }
