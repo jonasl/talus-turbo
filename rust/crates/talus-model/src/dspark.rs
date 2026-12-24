@@ -15,8 +15,9 @@
 
 use std::path::Path;
 
-use talus_core_api::{CoreError, Result};
+use talus_core_api::{CoreError, QuantType, Result};
 use talus_gguf::{GgufFile, GgufModel, GgufValue};
+use talus_hip::DevBuf;
 
 fn invalid(reason: impl Into<String>) -> CoreError {
     CoreError::InvalidArgument {
@@ -153,6 +154,141 @@ pub fn open_dspark_meta(path: &Path) -> Result<(DSparkMeta, usize)> {
     let gm = GgufModel::open(path)?;
     let meta = DSparkMeta::from_gguf(gm.meta_shard())?;
     Ok((meta, gm.tensor_count()))
+}
+
+/// Device-resident quantized or dense weight tensor for [`DSparkWeights`].
+pub struct DSparkTensor {
+    pub buf: DevBuf,
+    pub qtype: QuantType,
+    pub dims: Vec<u64>,
+}
+
+/// One DSpark transformer layer (dual context K/V + SwiGLU FFN).
+pub struct DSparkLayerWeights {
+    pub attn_norm: DSparkTensor,
+    pub attn_q: DSparkTensor,
+    pub attn_k: DSparkTensor,
+    pub attn_v: DSparkTensor,
+    pub attn_k_ctx: DSparkTensor,
+    pub attn_v_ctx: DSparkTensor,
+    pub attn_output: DSparkTensor,
+    pub attn_q_norm: DSparkTensor,
+    pub attn_k_norm: DSparkTensor,
+    pub attn_k_ctx_norm: DSparkTensor,
+    pub ctx_mix: DSparkTensor,
+    pub ctx_norm: DSparkTensor,
+    pub ffn_norm: DSparkTensor,
+    pub ffn_gate: DSparkTensor,
+    pub ffn_up: DSparkTensor,
+    pub ffn_down: DSparkTensor,
+}
+
+/// Generic GPU-resident DSpark Block-8 Recurrent Markov drafter weights.
+pub struct DSparkWeights {
+    pub meta: DSparkMeta,
+    pub layers: Vec<DSparkLayerWeights>,
+    pub markov_ctx_mix: DSparkTensor,
+    pub markov_ctx_norm: DSparkTensor,
+    pub markov_w1: DSparkTensor,
+    pub markov_w2: DSparkTensor,
+    pub markov_w2_bias: DSparkTensor,
+    pub joint_proj_w: DSparkTensor,
+    pub joint_proj_b: DSparkTensor,
+    pub mask_embd: DSparkTensor,
+    pub output_norm: DSparkTensor,
+    pub token_embd_norm: DSparkTensor,
+    pub total_bytes: usize,
+}
+
+fn upload_dspark_tensor(gm: &GgufModel, name: &str) -> Result<DSparkTensor> {
+    let (ti, loc) = gm
+        .find_tensor(name)
+        .ok_or_else(|| invalid(format!("dspark GGUF missing tensor {name}")))?;
+    let raw = gm.shards()[loc.shard_idx].tensor_bytes(name)?;
+    let buf = DevBuf::alloc(raw.len())?;
+    let err = unsafe {
+        hip_sys::hipMemcpy(
+            buf.as_mut_ptr(),
+            raw.as_ptr() as *const std::ffi::c_void,
+            raw.len(),
+            hip_sys::hipMemcpyHostToDevice,
+        )
+    };
+    if !err.is_success() {
+        return Err(CoreError::HipError {
+            code: err.code(),
+            message: format!(
+                "dspark hipMemcpy H2D {name}: {}",
+                hip_sys::error_string(err)
+            ),
+        });
+    }
+    Ok(DSparkTensor {
+        buf,
+        qtype: ti.qtype,
+        dims: ti.dims[..ti.n_dims as usize].to_vec(),
+    })
+}
+
+impl DSparkWeights {
+    /// Load all tensors of a mainline DSpark drafter GGUF directly onto GPU memory.
+    pub fn load(path: &Path) -> Result<Self> {
+        let gm = GgufModel::open(path)?;
+        let meta = DSparkMeta::from_gguf(gm.meta_shard())?;
+        let mut total_bytes = 0usize;
+        let mut load = |name: &str| -> Result<DSparkTensor> {
+            let t = upload_dspark_tensor(&gm, name)?;
+            total_bytes += t.buf.bytes();
+            Ok(t)
+        };
+        let mut layers = Vec::with_capacity(meta.n_layers);
+        for il in 0..meta.n_layers {
+            let b = format!("blk.{il}.");
+            layers.push(DSparkLayerWeights {
+                attn_norm: load(&format!("{b}attn_norm.weight"))?,
+                attn_q: load(&format!("{b}attn_q.weight"))?,
+                attn_k: load(&format!("{b}attn_k.weight"))?,
+                attn_v: load(&format!("{b}attn_v.weight"))?,
+                attn_k_ctx: load(&format!("{b}attn_k_ctx.weight"))?,
+                attn_v_ctx: load(&format!("{b}attn_v_ctx.weight"))?,
+                attn_output: load(&format!("{b}attn_output.weight"))?,
+                attn_q_norm: load(&format!("{b}attn_q_norm.weight"))?,
+                attn_k_norm: load(&format!("{b}attn_k_norm.weight"))?,
+                attn_k_ctx_norm: load(&format!("{b}attn_k_ctx_norm.weight"))?,
+                ctx_mix: load(&format!("{b}ctx_mix.weight"))?,
+                ctx_norm: load(&format!("{b}ctx_norm.weight"))?,
+                ffn_norm: load(&format!("{b}ffn_norm.weight"))?,
+                ffn_gate: load(&format!("{b}ffn_gate.weight"))?,
+                ffn_up: load(&format!("{b}ffn_up.weight"))?,
+                ffn_down: load(&format!("{b}ffn_down.weight"))?,
+            });
+        }
+        let markov_ctx_mix = load("markov_ctx_mix.weight")?;
+        let markov_ctx_norm = load("markov_ctx_norm.weight")?;
+        let markov_w1 = load("markov_w1.weight")?;
+        let markov_w2 = load("markov_w2.weight")?;
+        let markov_w2_bias = load("markov_w2.bias")?;
+        let joint_proj_w = load("joint_proj.weight")?;
+        let joint_proj_b = load("joint_proj.bias")?;
+        let mask_embd = load("mask_embd.weight")?;
+        let output_norm = load("output_norm.weight")?;
+        let token_embd_norm = load("token_embd_norm.weight")?;
+        Ok(Self {
+            meta,
+            layers,
+            markov_ctx_mix,
+            markov_ctx_norm,
+            markov_w1,
+            markov_w2,
+            markov_w2_bias,
+            joint_proj_w,
+            joint_proj_b,
+            mask_embd,
+            output_norm,
+            token_embd_norm,
+            total_bytes,
+        })
+    }
 }
 
 #[cfg(test)]
