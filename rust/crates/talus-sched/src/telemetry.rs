@@ -99,6 +99,98 @@ pub fn write_shrunk_line(
     out.flush()
 }
 
+/// Emits a `BPP <slot> <done> <total> <ms> <tps>` prefill progress line (drives TUI live prefill
+/// rate and ETA) and flushes `out`.
+pub fn write_bpp_line(
+    out: &mut (impl Write + ?Sized),
+    slot: usize,
+    done: usize,
+    total: usize,
+    elapsed_ms: f64,
+) -> std::io::Result<()> {
+    let tps = if elapsed_ms > 0.0 {
+        (done as f64) * 1000.0 / elapsed_ms
+    } else {
+        0.0
+    };
+    writeln!(out, "BPP {slot} {done} {total} {elapsed_ms:.1} {tps:.1}")?;
+    out.flush()
+}
+
+/// Emits a `BRESUME <slot> <reused_tokens>` prefix-reuse notice and flushes `out`.
+pub fn write_bresume_line(
+    out: &mut (impl Write + ?Sized),
+    slot: usize,
+    reused: usize,
+) -> std::io::Result<()> {
+    writeln!(out, "BRESUME {slot} {reused}")?;
+    out.flush()
+}
+
+/// Emits a `BPDONE <slot> <prompt_tokens> <prefill_ms>` completion line for `BPREFILL` and flushes.
+pub fn write_bpdone_line(
+    out: &mut (impl Write + ?Sized),
+    slot: usize,
+    prompt_tokens: usize,
+    prefill_ms: f64,
+) -> std::io::Result<()> {
+    writeln!(out, "BPDONE {slot} {prompt_tokens} {prefill_ms:.1}")?;
+    out.flush()
+}
+
+/// Emits a `BT <slot> <tok>` generated token line (drives TUI live decode rate) and flushes `out`.
+pub fn write_bt_line(
+    out: &mut (impl Write + ?Sized),
+    slot: usize,
+    tok: i32,
+) -> std::io::Result<()> {
+    writeln!(out, "BT {slot} {tok}")?;
+    out.flush()
+}
+
+/// Emits a `BDONE <slot> <gen_tokens> <reason> <gen_ms>` completion line and flushes `out`.
+pub fn write_bdone_line(
+    out: &mut (impl Write + ?Sized),
+    slot: usize,
+    gen_tokens: usize,
+    reason: &str,
+    gen_ms: f64,
+) -> std::io::Result<()> {
+    writeln!(out, "BDONE {slot} {gen_tokens} {reason} {gen_ms:.1}")?;
+    out.flush()
+}
+
+/// Emits a `BEVICT <slot>` idle-eviction notification and flushes `out`.
+pub fn write_bevict_line(out: &mut (impl Write + ?Sized), slot: usize) -> std::io::Result<()> {
+    writeln!(out, "BEVICT {slot}")?;
+    out.flush()
+}
+
+/// Emits a `BERR <slot> <message>` (or `ERR <message>` when `is_batch == false`) and flushes `out`.
+pub fn write_slot_err_line(
+    out: &mut (impl Write + ?Sized),
+    slot: usize,
+    is_batch: bool,
+    msg: &str,
+) -> std::io::Result<()> {
+    if is_batch {
+        writeln!(out, "BERR {slot} {msg}")?;
+    } else {
+        writeln!(out, "ERR {msg}")?;
+    }
+    out.flush()
+}
+
+/// Emits the `EVICTED` / `EVICT_BUSY` reply to an `EVICT` command and flushes `out`.
+pub fn write_evict_reply(out: &mut (impl Write + ?Sized), busy: bool) -> std::io::Result<()> {
+    if busy {
+        writeln!(out, "EVICT_BUSY")?;
+    } else {
+        writeln!(out, "EVICTED")?;
+    }
+    out.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +229,34 @@ mod tests {
             "VROW 1024 268435456 42 100 1700000000 0\n\
              VMS 3 125.5 45.2\n\
              SHRUNK 4096 65536\n"
+        );
+    }
+
+    #[test]
+    fn formats_batch_wire_events() {
+        let mut buf = Vec::new();
+        write_bresume_line(&mut buf, 1, 512).unwrap();
+        write_bpp_line(&mut buf, 1, 1024, 2048, 500.0).unwrap();
+        write_bpdone_line(&mut buf, 1, 2048, 1000.0).unwrap();
+        write_bt_line(&mut buf, 1, 42).unwrap();
+        write_bdone_line(&mut buf, 1, 16, "stop", 250.5).unwrap();
+        write_bevict_line(&mut buf, 1).unwrap();
+        write_slot_err_line(&mut buf, 1, true, "oops").unwrap();
+        write_slot_err_line(&mut buf, 0, false, "solo oops").unwrap();
+        write_evict_reply(&mut buf, false).unwrap();
+        write_evict_reply(&mut buf, true).unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "BRESUME 1 512\n\
+             BPP 1 1024 2048 500.0 2048.0\n\
+             BPDONE 1 2048 1000.0\n\
+             BT 1 42\n\
+             BDONE 1 16 stop 250.5\n\
+             BEVICT 1\n\
+             BERR 1 oops\n\
+             ERR solo oops\n\
+             EVICTED\n\
+             EVICT_BUSY\n"
         );
     }
 }
