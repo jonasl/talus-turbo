@@ -840,15 +840,30 @@ tk_status tk_mmvq_packed(
     }
     TK_TRY_BEGIN
     const void* key = (packed->mmvq_key != nullptr) ? packed->mmvq_key : packed->dev_ptr;
-    tk_dispatch_mmvq_cols(
-        static_cast<int>(packed->qtype),
-        key,
-        x_q8_1,
-        y,
-        packed->n_in,
-        packed->n_out,
-        ncols,
-        tk_effective_stream(stream));
+    void* s = tk_effective_stream(stream);
+    if (packed->registered_q8) {
+        // tk_pack_q8 stores planar (qs | d) bytes in dev_ptr and registers dev_ptr -> dev_ptr
+        // in q8_packed_registry(). Bypass native_mmvq_lds / native_mmvq_tw / native_mmvq_w32,
+        // which interpret weights as raw GGUF Q8_0 blocks, and dispatch directly to native_q8_0_mmvq.
+        strata::kernels::native_q8_0_mmvq(
+            key,
+            x_q8_1,
+            y,
+            packed->n_in,
+            packed->n_out,
+            ncols,
+            s);
+    } else {
+        tk_dispatch_mmvq_cols(
+            tk_ggml_type(packed->qtype),
+            key,
+            x_q8_1,
+            y,
+            packed->n_in,
+            packed->n_out,
+            ncols,
+            s);
+    }
     return TK_OK;
     TK_TRY_END(ctx)
 }
