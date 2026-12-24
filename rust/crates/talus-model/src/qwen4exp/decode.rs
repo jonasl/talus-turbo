@@ -3533,6 +3533,42 @@ impl<'a> WindowRecorder<'a> {
 
     /// Layer `l`, group `grp`, after the ring: the VRAM-resident experts, the PCIe share, the CPU pool's rows, the
     /// combine with the shared expert, and the last layer's residual write.
+    /// Recomputes the device-side expert execution plan for `(l, grp)` from the current `v.d_res`
+    /// table (used by the hybrid/post-eviction path after `ensure_experts_for_layer` services misses).
+    pub fn record_resident_plan(&mut self, l: i64, grp: i32) -> Result<(), String> {
+        let v = self.v;
+        let (f, cs) = (self.f, self.cs);
+        let (tb, te) = (self.tb[grp as usize] as i64, self.te[grp as usize] as i64);
+        let n = (te - tb) as i32;
+        let (k, ne) = (v.k, v.n_expert);
+        let plan_g = pf(v.plan, grp as i64 * (v.plan_i32 + 16));
+        let res_l = if v.d_res.is_null() {
+            std::ptr::null()
+        } else {
+            pc(v.d_res, l * ne)
+        };
+        ck!(
+            self,
+            (f.resident_plan)(
+                pf(v.ids, tb * k),
+                (n as i64 * k) as c_int,
+                k as c_int,
+                res_l,
+                ne as c_int,
+                v.cache_base,
+                v.slot_off_d,
+                v.blob,
+                plan_g,
+                v.max_t * k,
+                std::ptr::null_mut(),
+                0,
+                v.m_plan_err,
+                cs
+            )
+        );
+        Ok(())
+    }
+
     pub fn record_post(&mut self, l: i64, grp: i32) -> Result<(), String> {
         let v = self.v;
         let (f, cs, e, rt) = (self.f, self.cs, self.env, self.rt);

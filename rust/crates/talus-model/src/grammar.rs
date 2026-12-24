@@ -22,8 +22,12 @@ impl GrammarCtx {
     /// value is complete.
     pub fn load(model: &Path, n_vocab: usize, eos: &[i32]) -> Result<Self, String> {
         let t0 = Instant::now();
-        let tok = talus_text::Tokenizer::from_gguf(model)
-            .map_err(|e| format!("json_schema: cannot load the tokenizer: {e}"))?;
+        let tok = if model.is_dir() {
+            talus_text::Tokenizer::from_dir(model)
+        } else {
+            talus_text::Tokenizer::from_gguf(model)
+        }
+        .map_err(|e| format!("json_schema: cannot load the tokenizer: {e}"))?;
         let eos: Vec<u32> = eos.iter().filter(|&&e| e >= 0).map(|&e| e as u32).collect();
         let n_tok = tok.tokens.len();
         let vocab = Vocab::new(

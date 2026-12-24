@@ -363,6 +363,10 @@ pub struct StandaloneRuntime {
     pub d_spec_dtok: Option<talus_hip::DeviceBuf<i32>>,
     pub d_spec_qbuf: Option<talus_hip::DeviceBuf<i32>>,
     pub d_sample_out: Option<talus_hip::DeviceBuf<i32>>,
+    /// Lazily opened `<pack>/experts.bin` handle for on-demand hybrid / post-eviction expert reloads.
+    pub experts_bin_file: Option<std::fs::File>,
+    /// Reusable host staging buffer for `pread` reads from `experts.bin`.
+    pub experts_bin_buf: Vec<u8>,
 }
 
 impl StandaloneRuntime {
@@ -595,6 +599,8 @@ impl StandaloneRuntime {
             d_spec_dtok: None,
             d_spec_qbuf: None,
             d_sample_out: None,
+            experts_bin_file: None,
+            experts_bin_buf: Vec::new(),
         })
     }
 
@@ -1127,29 +1133,78 @@ impl StandaloneRuntime {
         self.sync_stream()
     }
 
-    /// Hybrid/offloaded expert miss servicing: ensures every expert ID in `ids` for `layer` is
-    /// resident in `objects.expert_cache`, streaming any missing blobs from `objects.file_source`
-    /// into round-robin cache slots and updating `d_res` on device.
+    /// Hybrid/offloaded & post-eviction expert miss servicing: ensures every expert ID in `ids`
+    /// for `layer` is resident in `objects.expert_cache`, reading missing blobs from
+    /// `<pack>/experts.bin` (via `pread`) or `objects.file_source`, remapping VMM chunks as needed,
+    /// and updating `d_res` on device.
     pub fn ensure_experts_for_layer(&mut self, layer: i64, ids: &[i32]) -> Result<usize, String> {
+        use std::os::unix::fs::FileExt;
+
+        let n_layers = self.plan.model_cfg.n_layers;
         let n_expert = self.plan.model_cfg.n_expert;
         let Some(cache) = self.objects.expert_cache.as_mut() else {
             return Err("standalone hybrid: expert_cache not allocated".into());
-        };
-        let Some(src) = self.objects.file_source.as_ref() else {
-            return Err("standalone hybrid: file_source not open".into());
         };
         let total_slots = cache.slots.max(0) as usize;
         if total_slots == 0 {
             return Err("standalone hybrid: expert_cache has 0 slots".into());
         }
-        let blob_bytes = self
+        let layer_row = self
             .plan
             .native_experts
             .as_ref()
-            .and_then(|l| l.rows.get(layer as usize).map(|r| r.blob_bytes))
+            .and_then(|l| l.rows.get(layer as usize))
+            .map(|r| (r.offset, r.blob_bytes));
+        let blob_bytes = layer_row
+            .map(|(_, bb)| bb)
             .unwrap_or(cache.blob.max(0) as u64) as usize;
+
+        // Fast path: check if all routed experts for this layer are already resident before touching I/O.
+        let mut any_miss = false;
+        for &e in ids {
+            if e < 0 || i64::from(e) >= n_expert {
+                continue;
+            }
+            let flat = (layer * n_expert + i64::from(e)) as usize;
+            if flat < cache.residency.len() && cache.residency[flat] >= 0 {
+                cache.touch(layer, i64::from(e));
+            } else {
+                any_miss = true;
+            }
+        }
+        if !any_miss {
+            return Ok(0);
+        }
+
+        // Open backing source lazily: `<pack>/experts.bin` when present, else GGUF-direct FileSource.
+        let experts_bin_path = std::path::Path::new(&self.plan.opts.pack).join("experts.bin");
+        let use_experts_bin = self.experts_bin_file.is_some() || experts_bin_path.is_file();
+        if use_experts_bin && self.experts_bin_file.is_none() {
+            let f = std::fs::File::open(&experts_bin_path)
+                .map_err(|e| format!("standalone hybrid: open experts.bin: {e}"))?;
+            self.experts_bin_file = Some(f);
+        }
+        if !use_experts_bin {
+            let Some(src) = self.objects.file_source.as_ref() else {
+                return Err("standalone hybrid: file_source not open".into());
+            };
+            if !src.mapped() {
+                src.open(
+                    &self.plan.opts.pack,
+                    &self.plan.opts.native_preset,
+                    n_layers,
+                    n_expert,
+                )?;
+            }
+        }
+        if use_experts_bin && self.experts_bin_buf.len() < blob_bytes {
+            self.experts_bin_buf.resize(blob_bytes, 0u8);
+        }
+
+        let Some(cache) = self.objects.expert_cache.as_mut() else {
+            return Err("standalone hybrid: expert_cache not allocated".into());
+        };
         let mut misses = 0usize;
-        let cs = self.stream.raw();
         for &e in ids {
             if e < 0 || i64::from(e) >= n_expert {
                 continue;
@@ -1159,17 +1214,52 @@ impl StandaloneRuntime {
                 cache.touch(layer, i64::from(e));
                 continue;
             }
-            let host_blob = src.blob(layer, i64::from(e));
-            if host_blob.is_null() {
-                return Err(format!(
-                    "standalone hybrid: missing blob for layer {layer} expert {e}"
-                ));
-            }
+            let host_blob: *const u8 = if use_experts_bin {
+                let (row_off, _) = layer_row
+                    .ok_or("standalone hybrid: native_experts layout missing for experts.bin")?;
+                let off = row_off.saturating_add((e as u64) * (blob_bytes as u64));
+                self.experts_bin_file
+                    .as_ref()
+                    .unwrap()
+                    .read_exact_at(&mut self.experts_bin_buf[..blob_bytes], off)
+                    .map_err(|err| {
+                        format!("standalone hybrid: pread experts.bin ({layer}, {e}): {err}")
+                    })?;
+                self.experts_bin_buf.as_ptr()
+            } else {
+                let ptr = self
+                    .objects
+                    .file_source
+                    .as_ref()
+                    .unwrap()
+                    .blob(layer, i64::from(e));
+                if ptr.is_null() {
+                    return Err(format!(
+                        "standalone hybrid: missing blob for layer {layer} expert {e}"
+                    ));
+                }
+                ptr
+            };
+
             let admitted = cache.admit(layer, i64::from(e));
             let victim_slot = if admitted >= 0 {
                 admitted as usize
             } else {
-                let s = (flat + misses) % total_slots;
+                // Pick a victim slot that is not already protecting another expert routed in `ids`.
+                let mut s = (flat + misses) % total_slots;
+                for _ in 0..total_slots {
+                    let protected = ids.iter().any(|&other| {
+                        if other < 0 || i64::from(other) >= n_expert {
+                            return false;
+                        }
+                        let oflat = (layer * n_expert + i64::from(other)) as usize;
+                        cache.residency.get(oflat).copied() == Some(s as i32)
+                    });
+                    if !protected {
+                        break;
+                    }
+                    s = (s + 1) % total_slots;
+                }
                 for entry in cache.residency.iter_mut() {
                     if *entry == s as i32 {
                         *entry = -1;
@@ -1177,27 +1267,7 @@ impl StandaloneRuntime {
                 }
                 s
             };
-            cache.ensure_slot_mapped(victim_slot as i32)?;
-            let dst_off = cache
-                .off
-                .get(victim_slot)
-                .copied()
-                .unwrap_or((victim_slot as u64) * (cache.blob.max(0) as u64));
-            let dst_ptr = unsafe { cache.base.add(dst_off as usize) };
-            let rc = unsafe {
-                hip_sys::hipMemcpyAsync(
-                    dst_ptr.cast(),
-                    host_blob.cast(),
-                    blob_bytes,
-                    hip_sys::hipMemcpyHostToDevice,
-                    cs,
-                )
-            };
-            if rc != hip_sys::hipSuccess {
-                return Err(format!(
-                    "standalone hybrid: H2D upload layer {layer} expert {e} failed ({rc:?})"
-                ));
-            }
+            cache.fill_slot_blocking(victim_slot as i32, host_blob, blob_bytes as i64)?;
             if flat < cache.residency.len() {
                 cache.residency[flat] = victim_slot as i32;
             }
@@ -2254,7 +2324,13 @@ impl StandaloneRuntime {
                         "standalone hybrid: ids D2H layer {l} failed ({rc:?})"
                     ));
                 }
-                let _ = self.ensure_experts_for_layer(l, &routed)?;
+                let misses = self.ensure_experts_for_layer(l, &routed)?;
+                if misses > 0 {
+                    if let Some(dr) = self.d_res.as_ref() {
+                        rec.v.d_res = dr.device_ptr() as *const i32;
+                    }
+                    rec.record_resident_plan(l, 0)?;
+                }
                 rec.record_post(l, 0)?;
             }
             rec.record_head()?;
@@ -4022,12 +4098,20 @@ impl StandaloneRuntime {
         ))
     }
 
-    /// Best GGUF path carrying `tokenizer.ggml.tokens` for lazy `GrammarCtx` construction.
+    /// Best tokenizer directory (`<pack>/tokenizer`) or GGUF path carrying `tokenizer.ggml.tokens`
+    /// for lazy `GrammarCtx` construction.
     fn grammar_model_path(&self) -> Option<std::path::PathBuf> {
+        if !self.plan.opts.pack.is_empty() {
+            let tok_dir = std::path::Path::new(&self.plan.opts.pack).join("tokenizer");
+            if tok_dir.join("vocab.json").exists() {
+                return Some(tok_dir);
+            }
+        }
         for cand in [
             self.plan.opts.native_preset.as_str(),
             self.plan.opts.embd_gguf.as_str(),
             self.plan.opts.native_head_gguf.as_str(),
+            self.plan.opts.ple_gguf.as_str(),
         ] {
             if !cand.is_empty() {
                 return Some(std::path::PathBuf::from(cand));
