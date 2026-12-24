@@ -112,7 +112,8 @@ fn status_build_engine_energy() {
             "engine",
             "build",
             "energy",
-            "cache_evict"
+            "cache_evict",
+            "coresidency"
         ]
     );
     assert_eq!(

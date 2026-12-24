@@ -488,9 +488,9 @@ impl UnifiedVision {
     }
 }
 
-/// `"coresidency"` section (§4.2): same-box peer mesh policy (§5). No engine parses these keys
-/// yet - the peer registry and cooperative shrink land with the co-residency work - so the values
-/// are stored on the config and not emitted as engine args today.
+/// `"coresidency"` section (§4.2): same-box peer mesh policy (`crate::coresidency::Coordinator`).
+/// Consumed by `ServiceState` to auto-discover peers and coordinate cooperative `SHRINK` calls;
+/// not emitted as engine CLI args.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnifiedCoresidency {
     /// Enable co-residency peer mesh.

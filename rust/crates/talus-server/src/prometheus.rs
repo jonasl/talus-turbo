@@ -114,6 +114,10 @@ pub struct PrometheusSnapshot {
     pub think_repair_swaps_total: u64,
     pub think_repair_writes_total: u64,
     pub thinking_continuations_total: u64,
+    pub coresidency_peers: u64,
+    pub coresidency_reclaimed_bytes_total: u64,
+    pub coresidency_requests_sent_total: u64,
+    pub coresidency_budget_received_bytes_total: u64,
     pub histograms: LatencyHistograms,
 }
 
@@ -428,6 +432,46 @@ pub fn render_prometheus(snap: &PrometheusSnapshot) -> String {
         &[format!(
             "talus:engine_down{{model_name=\"{m}\"}} {}",
             u8::from(snap.engine_down)
+        )],
+    );
+    metric(
+        &mut out,
+        "talus:coresidency_peers",
+        "gauge",
+        "Active co-residency peers discovered on this host.",
+        &[format!(
+            "talus:coresidency_peers{{model_name=\"{m}\"}} {}",
+            snap.coresidency_peers
+        )],
+    );
+    metric(
+        &mut out,
+        "talus:coresidency_reclaimed_bytes_total",
+        "counter",
+        "Cumulative bytes reclaimed by this server's engine for co-residency peers.",
+        &[format!(
+            "talus:coresidency_reclaimed_bytes_total{{model_name=\"{m}\"}} {}",
+            snap.coresidency_reclaimed_bytes_total
+        )],
+    );
+    metric(
+        &mut out,
+        "talus:coresidency_requests_sent_total",
+        "counter",
+        "Cumulative co-residency budget requests sent to peer servers.",
+        &[format!(
+            "talus:coresidency_requests_sent_total{{model_name=\"{m}\"}} {}",
+            snap.coresidency_requests_sent_total
+        )],
+    );
+    metric(
+        &mut out,
+        "talus:coresidency_budget_received_bytes_total",
+        "counter",
+        "Cumulative bytes freed by peer servers in response to our budget requests.",
+        &[format!(
+            "talus:coresidency_budget_received_bytes_total{{model_name=\"{m}\"}} {}",
+            snap.coresidency_budget_received_bytes_total
         )],
     );
 

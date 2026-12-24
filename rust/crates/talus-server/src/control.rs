@@ -664,6 +664,13 @@ pub fn status_json(state: &ServiceState) -> JsonValue {
             "cache_evict",
             JsonValue::from(state.engine.supports_cache_evict()),
         ),
+        (
+            "coresidency",
+            match &state.coresidency {
+                Some(coord) => coord.topology().to_json(),
+                None => JsonValue::obj(vec![("enabled", JsonValue::Bool(false))]),
+            },
+        ),
     ])
 }
 

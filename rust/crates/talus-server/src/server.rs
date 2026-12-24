@@ -183,6 +183,8 @@ pub struct ServiceState {
     pub open_connections: AtomicUsize,
     /// Generation requests currently in flight at the HTTP layer (incremented before tokenization).
     pub gen_in_flight: Arc<AtomicUsize>,
+    /// Same-box co-residency peer mesh coordinator (`Some` when `coresidency.enabled = true`).
+    pub coresidency: Option<Arc<crate::coresidency::Coordinator>>,
 }
 
 impl ServiceState {
@@ -204,6 +206,29 @@ impl ServiceState {
             max_connections: config.max_connections.max(1),
             ..HttpLimits::default()
         };
+        let coresidency = config.unified.coresidency.as_ref().and_then(|cc| {
+            if !cc.enabled {
+                return None;
+            }
+            let min_headroom_bytes =
+                (cc.min_headroom_gib.max(0) as u64).saturating_mul(1024 * 1024 * 1024);
+            let ccfg = crate::coresidency::CoordinatorConfig {
+                peers_dir: None,
+                model: config.model_name.clone(),
+                port: config.port,
+                priority: crate::coresidency::Priority::parse(&cc.priority),
+                min_headroom_bytes,
+                gen_in_flight: gen_in_flight.clone(),
+            };
+            let hook = Arc::new(crate::coresidency::EngineShrinkHook(engine.clone()));
+            match crate::coresidency::Coordinator::start(ccfg, hook) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("talus-server: co-residency mesh disabled: {e}");
+                    None
+                }
+            }
+        });
         Self {
             config,
             engine,
@@ -228,6 +253,7 @@ impl ServiceState {
             http_limits,
             open_connections: AtomicUsize::new(0),
             gen_in_flight,
+            coresidency,
         }
     }
 
@@ -362,6 +388,23 @@ impl ServiceState {
         let (running, waiting) = self.queue_counts();
         let health = self.engine.health();
         let m = self.metrics.lock().unwrap();
+        let (
+            coresidency_peers,
+            coresidency_reclaimed_bytes_total,
+            coresidency_requests_sent_total,
+            coresidency_budget_received_bytes_total,
+        ) = match &self.coresidency {
+            Some(c) => {
+                let topo = c.topology();
+                (
+                    topo.peers.len() as u64,
+                    topo.reclaimed_bytes,
+                    topo.requests_sent,
+                    topo.budget_received_bytes,
+                )
+            }
+            None => (0, 0, 0, 0),
+        };
         PrometheusSnapshot {
             model_name: self.config.model_name.clone(),
             loaded: self.engine.is_loaded(),
@@ -387,6 +430,10 @@ impl ServiceState {
             think_repair_swaps_total: m.think_repair_swaps_total,
             think_repair_writes_total: m.think_repair_writes_total,
             thinking_continuations_total: m.thinking_continuations_total,
+            coresidency_peers,
+            coresidency_reclaimed_bytes_total,
+            coresidency_requests_sent_total,
+            coresidency_budget_received_bytes_total,
             histograms: m.histograms.clone(),
         }
     }
@@ -627,6 +674,9 @@ impl ServerHandle {
         }
         if let Some(handle) = self.web_thread.take() {
             let _ = handle.join();
+        }
+        if let Some(coord) = &self.state.coresidency {
+            coord.shutdown();
         }
     }
 }
@@ -2683,6 +2733,15 @@ fn handle_post(
             }
             state.gen_in_flight.fetch_add(1, Ordering::AcqRel);
             let _gen_guard = GenInFlightGuard(&state.gen_in_flight);
+            if let Some(coord) = &state.coresidency {
+                let freed = coord.ensure_admission_headroom(0);
+                if freed > 0 {
+                    eprintln!(
+                        "[talus-coresidency] reclaimed {} MiB from peers before admission",
+                        freed / (1024 * 1024)
+                    );
+                }
+            }
             match req.path.as_str() {
                 "/completion" | "/completions" => {
                     handle_llama_completion(stream, &json_body, state)

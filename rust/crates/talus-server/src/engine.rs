@@ -704,6 +704,13 @@ pub trait Engine: Send + Sync {
         ))
     }
 
+    /// Cooperative memory reclaim: sends `SHRINK <target_bytes> [classes]` to a running engine
+    /// and returns the actual bytes freed from its `SHRUNK <freed> <avail>` reply (`Ok(0)` when
+    /// unloaded, unsupported, or nothing shrinkable). Never starts an unloaded engine.
+    fn shrink_cache(&self, _target_bytes: u64, _classes: &str) -> Result<u64, EngineError> {
+        Ok(0)
+    }
+
     fn load(&self) -> Result<(), EngineError> {
         Ok(())
     }
@@ -1168,6 +1175,18 @@ impl ScriptedMockEngine {
                     }
                     Err(e) => writeln!(writer, "ERR {e}")?,
                 }
+                writer.flush()?;
+                line.clear();
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("SHRINK") {
+                let target = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let freed = self.shrink_cache(target, "").unwrap_or(0);
+                writeln!(writer, "SHRUNK {freed} 68719476736")?;
                 writer.flush()?;
                 line.clear();
                 continue;
@@ -2389,6 +2408,27 @@ impl Engine for ScriptedMockEngine {
         self.state.lock().unwrap().cache_snapshots.clear();
         self.evictions.fetch_add(1, Ordering::Relaxed);
         Ok(true)
+    }
+
+    fn shrink_cache(&self, target_bytes: u64, _classes: &str) -> Result<u64, EngineError> {
+        if self.evict_busy.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let cap_mib = std::env::var("TALUS_MOCK_SHRINK_MIB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(256);
+        let cap = cap_mib.saturating_mul(1024 * 1024);
+        let freed = if target_bytes == 0 {
+            cap
+        } else {
+            target_bytes.min(cap)
+        };
+        if freed > 0 {
+            self.state.lock().unwrap().cache_snapshots.clear();
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(freed)
     }
 
     fn kv_pool(&self) -> Option<KvPoolMetrics> {
@@ -7288,6 +7328,60 @@ impl Engine for StdioSubprocessEngine {
         };
         self.settle_after_error(&mut slot, result.as_ref().err());
         result
+    }
+
+    fn shrink_cache(&self, target_bytes: u64, classes: &str) -> Result<u64, EngineError> {
+        // Cooperative shrink must never block on engine boot or wake an unloaded engine.
+        let mut slot = match self.proc.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(0),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        let handle = match self.running_existing(&mut slot) {
+            Ok(h) => h,
+            Err(_) => return Ok(0),
+        };
+        let is_solo = handle.bus.inner.lock().unwrap().nslots == 0;
+        if self.busy.load(Ordering::SeqCst) != 0 && is_solo {
+            return Ok(0);
+        }
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let _busy = BusyGuard(&self.busy);
+        handle.bus.drain_ctl();
+        {
+            let mut stdin = handle.stdin.lock().unwrap();
+            let line = if classes.trim().is_empty() {
+                format!("SHRINK {target_bytes}\n")
+            } else {
+                format!("SHRINK {target_bytes} {}\n", classes.trim())
+            };
+            stdin
+                .write_all(line.as_bytes())
+                .and_then(|_| stdin.flush())
+                .map_err(|e| EngineError::EngineDied(format!("SHRINK write failed: {e}")))?;
+        }
+        let deadline = Instant::now() + Duration::from_millis(450);
+        loop {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(0);
+            };
+            match handle.bus.recv_ctl(Some(rem)) {
+                Ok(BusLine::Line(line)) => {
+                    let trimmed = line.trim();
+                    let mut it = trimmed.split_whitespace();
+                    match it.next().unwrap_or("") {
+                        "SHRUNK" => {
+                            let freed = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                            return Ok(freed);
+                        }
+                        "ERR" | "SERR" => return Ok(0),
+                        _ => {}
+                    }
+                }
+                Ok(BusLine::TimedOut) | Ok(BusLine::Ended) => return Ok(0),
+                Err(_) => return Ok(0),
+            }
+        }
     }
 
     fn generate(
