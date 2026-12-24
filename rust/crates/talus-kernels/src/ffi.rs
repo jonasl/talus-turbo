@@ -542,6 +542,37 @@ impl FfiKernelBackend {
         self.check_status(st)
     }
 
+    /// Repack a device-resident `Q8_0` weight matrix into an explicit [`FfiPackedWeights`] handle
+    /// (`tk_pack_q8`). Preferred over [`Self::pack_q8`] on unified memory when the weights are
+    /// already uploaded to GPU, avoiding host-mmap `hipMemcpyDeviceToHost` hazards.
+    ///
+    /// # Safety
+    /// `dev_ptr` must be a valid device pointer to at least `row_bytes(Q8_0, n_in) * n_out` bytes.
+    pub unsafe fn pack_q8_dev(
+        &self,
+        dev_ptr: *const c_void,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<FfiPackedWeights> {
+        let mut ptr: *mut tk_packed_weights = core::ptr::null_mut();
+        let st = unsafe {
+            (self.lib.tk_pack_q8)(
+                self.ctx,
+                dev_ptr,
+                n_in as i32,
+                n_out as i32,
+                self.raw_stream(),
+                &mut ptr,
+            )
+        };
+        self.check_status(st)?;
+        Ok(FfiPackedWeights {
+            lib: Arc::clone(&self.lib),
+            ctx: self.ctx,
+            ptr,
+        })
+    }
+
     /// Repack a `Q8_0` weight matrix into an explicit [`FfiPackedWeights`] handle (`tk_pack_q8`).
     pub fn pack_q8(&self, w_q8_0: &[u8], n_in: usize, n_out: usize) -> Result<FfiPackedWeights> {
         let expected = row_bytes(QuantType::Q8_0, n_in)? * n_out;
