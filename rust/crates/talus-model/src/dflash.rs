@@ -15,6 +15,7 @@
 //! - Fast 2-bit Q2 shortlist head + exact target-head rescore (`Q8_0` / `Q6_K`), tiled Q4_K / Q6_K
 //!   multi-output GEMVs, FP16 WMMA prefill KV injection, and per-slot captured HIP graphs.
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -34,7 +35,64 @@ use crate::qwen35::weights::qtype_row_bytes;
 
 pub const DFLASH_TAPS: usize = 5;
 pub const DFLASH_LAYERS: usize = 5;
+pub const DFLASH_MAX_BATCH: usize = 4;
+pub const DFLASH_SPEC_Q_STRIDE: usize = 128;
 const DFLASH_VER_TAP_CAP: usize = 32;
+const DFLASH_MAX_DRAFT_ROWS: usize = 32;
+const DFKV_MAGIC: &[u8; 4] = b"DFKV";
+pub const DFKV_HEADER_BYTES: usize = 24;
+
+/// Binary header for serialized per-slot DFlash2 FP16 K/V ring snapshots (`DFKV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingBlobHeader {
+    pub n_layers: usize,
+    pub kv_width: usize,
+    pub start_pos: i64,
+    pub rows: usize,
+}
+
+pub fn encode_ring_header(hdr: RingBlobHeader) -> [u8; DFKV_HEADER_BYTES] {
+    let mut out = [0u8; DFKV_HEADER_BYTES];
+    out[0..4].copy_from_slice(DFKV_MAGIC);
+    out[4..6].copy_from_slice(&(hdr.n_layers as u16).to_le_bytes());
+    out[6..8].copy_from_slice(&(hdr.kv_width as u16).to_le_bytes());
+    out[8..16].copy_from_slice(&hdr.start_pos.to_le_bytes());
+    out[16..24].copy_from_slice(&(hdr.rows as u64).to_le_bytes());
+    out
+}
+
+pub fn parse_ring_header(data: &[u8]) -> Option<RingBlobHeader> {
+    if data.len() < DFKV_HEADER_BYTES || &data[0..4] != DFKV_MAGIC {
+        return None;
+    }
+    let n_layers = u16::from_le_bytes([data[4], data[5]]) as usize;
+    let kv_width = u16::from_le_bytes([data[6], data[7]]) as usize;
+    let start_pos = i64::from_le_bytes(data[8..16].try_into().ok()?);
+    let rows = u64::from_le_bytes(data[16..24].try_into().ok()?) as usize;
+    if n_layers == 0 || kv_width == 0 || start_pos < 0 || rows == 0 {
+        return None;
+    }
+    let plane_bytes = rows.checked_mul(kv_width)?.checked_mul(2)?;
+    let expected = DFKV_HEADER_BYTES.checked_add(plane_bytes.checked_mul(2 * n_layers)?)?;
+    if data.len() != expected {
+        return None;
+    }
+    Some(RingBlobHeader {
+        n_layers,
+        kv_width,
+        start_pos,
+        rows,
+    })
+}
+
+/// Per-slot request passed to [`DFlashEngine::draft_batch`].
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashBatchReq {
+    pub slot: usize,
+    pub anchor: i32,
+    pub pos: usize,
+    pub max_drafts: usize,
+}
 
 /// Which drafter serves a decode round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -356,6 +414,33 @@ impl DFlashDraftOut {
             self.cand.truncate(n * self.topk);
             self.q.truncate(n * self.topk);
         }
+    }
+
+    /// Packs stochastic top-`k` candidate IDs and proposal probabilities into the 128-`i32`
+    /// (`DFLASH_SPEC_Q_STRIDE`) row layout consumed by `sample_tokens_spec`:
+    /// `[0..k] = cand IDs`, `[k] = -1` sentinel (when `k < 64`), `[64..64+k] = q.to_bits() as i32`.
+    /// Returns the number of rows written.
+    pub fn write_q_stride_rows(&self, dst: &mut [i32]) -> usize {
+        if !self.has_q() {
+            return 0;
+        }
+        let k = self.topk.min(64);
+        let max_rows = (dst.len() / DFLASH_SPEC_Q_STRIDE).min(self.tokens.len());
+        for i in 0..max_rows {
+            let src_off = i * self.topk;
+            if src_off + k > self.cand.len() || src_off + k > self.q.len() {
+                return i;
+            }
+            let row = &mut dst[i * DFLASH_SPEC_Q_STRIDE..(i + 1) * DFLASH_SPEC_Q_STRIDE];
+            for j in 0..k {
+                row[j] = self.cand[src_off + j];
+                row[64 + j] = self.q[src_off + j].to_bits() as i32;
+            }
+            if k < 64 {
+                row[k] = -1;
+            }
+        }
+        max_rows
     }
 
     /// Reusable EV-optimal verify-width selector maximizing `E[tokens] / (t_base_ms + dt_ms * k)`.
@@ -1151,10 +1236,266 @@ struct DfLayer {
     wv_f16: *mut u16,
 }
 
+/// 14-bin online acceptance calibration + long-run rate width selector for DFlash2.
+///
+/// Sampled requests enforce a strict stopping rule (no lookahead past a rejected width) so the
+/// target output distribution remains exact. Reusable across engines (`qwen4exp`, `nemochonk`).
+#[derive(Clone, Debug)]
+pub struct Dflash2Policy {
+    seen: [f64; 14],
+    hit: [f64; 14],
+    pub sampled: bool,
+    rate_tok_per_ms: f64,
+    last_scores: [f32; 16],
+    last_n: usize,
+    last_b16: bool,
+}
+
+impl Dflash2Policy {
+    const GREEDY_PRIOR: [f64; 14] = [
+        0.05, 0.08, 0.08, 0.21, 0.26, 0.35, 0.46, 0.55, 0.66, 0.80, 0.84, 0.92, 0.97, 0.994,
+    ];
+    const SAMPLED_PRIOR: [f64; 14] = [
+        0.03, 0.03, 0.03, 0.08, 0.18, 0.27, 0.30, 0.34, 0.34, 0.34, 0.45, 0.55, 0.65, 0.79,
+    ];
+    const VERIFY_ONE_MS: [f64; 17] = [
+        0.0, 18.8, 21.5, 23.3, 25.1, 27.1, 28.7, 30.5, 32.5, 35.0, 36.9, 39.0, 41.2, 43.3, 45.6,
+        47.8, 49.8,
+    ];
+    const DRAFT_SOLO_MS: f64 = 1.9;
+    const DRAFT_SOLO_B16_MS: f64 = 2.1;
+    const DRAFT_PER_SESSION_MS: f64 = 0.55;
+    const VERIFY_BASE_MS: [f64; 9] = [0.0, 18.0, 26.5, 30.2, 36.8, 43.4, 48.5, 53.5, 54.1];
+    const VERIFY_SLOPE_MS: [f64; 3] = [2.72, 2.55, 2.35];
+
+    pub fn new(sampled: bool) -> Self {
+        let prior = if sampled {
+            Self::SAMPLED_PRIOR
+        } else {
+            Self::GREEDY_PRIOR
+        };
+        let mut hit = [0.0; 14];
+        for i in 0..14 {
+            hit[i] = 16.0 * prior[i];
+        }
+        Self {
+            seen: [16.0; 14],
+            hit,
+            sampled,
+            rate_tok_per_ms: 2.0 / (Self::DRAFT_SOLO_MS + Self::VERIFY_ONE_MS[2]),
+            last_scores: [0.0; 16],
+            last_n: 0,
+            last_b16: false,
+        }
+    }
+
+    pub fn reset_mode(&mut self, sampled: bool) {
+        if self.sampled != sampled {
+            *self = Self::new(sampled);
+        } else {
+            self.last_n = 0;
+            self.last_b16 = false;
+        }
+    }
+
+    fn bin(p: f32) -> usize {
+        if !p.is_finite() || p <= 0.0 {
+            return 0;
+        }
+        if p < 0.9 {
+            return ((p * 10.0).clamp(0.0, 8.0)) as usize;
+        }
+        let mut b = 9usize;
+        for edge in [0.95f32, 0.98, 0.99, 0.998] {
+            if p >= edge {
+                b += 1;
+            }
+        }
+        b
+    }
+
+    pub fn estimate(&self, p: f32) -> f64 {
+        let b = Self::bin(p);
+        self.hit[b] / self.seen[b]
+    }
+
+    pub fn observe_round(&mut self, accepted: usize, depth: i64) {
+        let n = self.last_n;
+        if n == 0 {
+            return;
+        }
+        let acc = accepted.min(n);
+        for i in 0..acc {
+            self.observe_one(self.last_scores[i], true);
+        }
+        if acc < n {
+            self.observe_one(self.last_scores[acc], false);
+        }
+        let draft_ms = if self.last_b16 {
+            Self::DRAFT_SOLO_B16_MS
+        } else {
+            Self::DRAFT_SOLO_MS
+        };
+        let step_ms = Self::verify_cost_solo(n + 1, depth) + draft_ms;
+        let obs_rate = ((acc + 1) as f64) / step_ms;
+        self.rate_tok_per_ms = 0.85 * self.rate_tok_per_ms + 0.15 * obs_rate;
+        self.last_n = 0;
+    }
+
+    fn observe_one(&mut self, p: f32, accepted: bool) {
+        let b = Self::bin(p);
+        self.seen[b] += 1.0;
+        if accepted {
+            self.hit[b] += 1.0;
+        }
+        if self.seen[b] > 1024.0 {
+            self.seen[b] *= 0.5;
+            self.hit[b] *= 0.5;
+        }
+    }
+
+    fn verify_cost_solo(rows: usize, depth: i64) -> f64 {
+        let r = rows.clamp(1, 16);
+        let k = (depth.clamp(0, 262_144) as f64) / 4096.0;
+        Self::VERIFY_ONE_MS[r] + k * (0.1 + 0.02 * (r - 1) as f64)
+    }
+
+    /// Choose verification width `w in 0..=cap` via long-run rate maximization.
+    /// Sampled requests stop at the first non-improving width for exact distribution preservation.
+    pub fn choose_solo(&mut self, scores: &[f32], cap: usize, depth: i64, is_b16: bool) -> usize {
+        let cap = cap.min(scores.len()).min(15);
+        if cap == 0 {
+            self.last_n = 0;
+            self.last_b16 = is_b16;
+            return 0;
+        }
+        let draft_ms = if is_b16 {
+            Self::DRAFT_SOLO_B16_MS
+        } else {
+            Self::DRAFT_SOLO_MS
+        };
+        let rate = self.rate_tok_per_ms.max(0.04);
+        let base_c = draft_ms + Self::verify_cost_solo(1, depth);
+        let mut best_w = 0usize;
+        let mut best_obj = 1.0 - rate * base_c;
+        let mut surv = 1.0f64;
+        let mut exp_tok = 1.0f64;
+        for w in 1..=cap {
+            surv *= self.estimate(scores[w - 1]);
+            exp_tok += surv;
+            let c = draft_ms + Self::verify_cost_solo(w + 1, depth);
+            let obj = exp_tok - rate * c;
+            if obj >= best_obj {
+                best_obj = obj;
+                best_w = w;
+            } else if self.sampled {
+                break;
+            }
+        }
+        for i in 0..best_w {
+            self.last_scores[i] = scores[i];
+        }
+        self.last_n = best_w;
+        self.last_b16 = is_b16;
+        best_w
+    }
+
+    fn verify_cost_batch(rows: usize, sessions: usize, depth: i64) -> f64 {
+        let s = sessions.clamp(1, 8);
+        let r = rows.max(s);
+        let base = if s == 1 && r <= 8 {
+            Self::VERIFY_ONE_MS[r]
+        } else {
+            let slope = if s <= 3 {
+                Self::VERIFY_SLOPE_MS[0]
+            } else if s == 4 {
+                Self::VERIFY_SLOPE_MS[1]
+            } else {
+                Self::VERIFY_SLOPE_MS[2]
+            };
+            Self::VERIFY_BASE_MS[s] + slope * ((r - s) as f64)
+        };
+        let k = (depth.clamp(0, 262_144) as f64) / 4096.0;
+        base + k * (0.1 * (s as f64) + 0.02 * ((r - s) as f64))
+    }
+
+    /// Optimal greedy marginal-rate batch width allocator across up to 8 sessions.
+    pub fn choose_batch_multi(
+        policies: &[&Dflash2Policy],
+        scores: &[[f32; 8]],
+        caps: &[usize],
+        total_sessions: usize,
+        max_depth: i64,
+        out_w: &mut [usize],
+    ) {
+        let ns = policies.len();
+        if ns == 0 {
+            return;
+        }
+        let mut surv = [1.0f64; 8];
+        let mut at = [0usize; 8];
+        let mut order = [0usize; 65];
+        for w in out_w.iter_mut().take(ns) {
+            *w = 0;
+        }
+        let s_all = total_sessions.max(ns).clamp(1, 8);
+        let draft_ms = Self::DRAFT_SOLO_MS + Self::DRAFT_PER_SESSION_MS * ((s_all - 1) as f64);
+        let mut rows = ns;
+        let mut expect = ns as f64;
+        let mut best_rate = expect / (draft_ms + Self::verify_cost_batch(rows, s_all, max_depth));
+        let mut best_rows = rows;
+        let row_cap = 32usize;
+        while rows < row_cap {
+            let mut pick: Option<usize> = None;
+            let mut best_gain = 0.0f64;
+            for i in 0..ns {
+                if at[i] >= caps[i].min(7) {
+                    continue;
+                }
+                let g = surv[i] * policies[i].estimate(scores[i][at[i]]);
+                if pick.is_none() || g > best_gain {
+                    pick = Some(i);
+                    best_gain = g;
+                }
+            }
+            let Some(i) = pick else {
+                break;
+            };
+            surv[i] *= policies[i].estimate(scores[i][at[i]]);
+            at[i] += 1;
+            order[rows] = i;
+            rows += 1;
+            expect += best_gain;
+            let rate = expect / (draft_ms + Self::verify_cost_batch(rows, s_all, max_depth));
+            if rate > best_rate {
+                best_rate = rate;
+                best_rows = rows;
+            }
+        }
+        for &slot_i in order.iter().take(best_rows).skip(ns) {
+            out_w[slot_i] += 1;
+        }
+    }
+
+    pub fn record_batch_draft(&mut self, scores: &[f32], n: usize) {
+        let n = n.min(scores.len()).min(15);
+        for i in 0..n {
+            self.last_scores[i] = scores[i];
+        }
+        self.last_n = n;
+        self.last_b16 = false;
+    }
+}
+
+/// Graph cache key for batched drafting: `(ng, slots, block_size, use_short, stream)`.
+type BatchGraphKey = (usize, [usize; DFLASH_MAX_BATCH], i32, bool, usize);
+
 struct DfSlot {
     k_ring: [*mut u16; DFLASH_LAYERS],
     v_ring: [*mut u16; DFLASH_LAYERS],
     pos: usize,
+    /// Earliest contiguous logical token position still valid inside this slot's KV ring.
+    ring_valid_start: usize,
     use_shortlist: bool,
     seen_toks: usize,
     miss_toks: usize,
@@ -1166,6 +1507,20 @@ struct DfSlot {
 }
 
 impl DfSlot {
+    fn note_written(&mut self, pos0: usize, count: usize, ring_len: usize) {
+        if count == 0 {
+            return;
+        }
+        let end = pos0 + count;
+        if self.pos == 0 || pos0 > self.pos || pos0 < self.ring_valid_start {
+            self.ring_valid_start = pos0;
+        }
+        self.pos = end;
+        if self.pos > ring_len {
+            self.ring_valid_start = self.ring_valid_start.max(self.pos - ring_len);
+        }
+    }
+
     fn destroy_graphs(&mut self) {
         for g in [
             &mut self.draft_graph_b8,
@@ -1212,6 +1567,8 @@ pub struct DFlashEngine {
     // Tap buffers (fixed device addresses for HIP graph capture)
     pf_tap: [*mut f32; DFLASH_TAPS],
     ver_tap: [*mut f32; DFLASH_TAPS],
+    /// Lazily allocated contiguous staging taps for multi-slot `inject_verify_batch`.
+    inj_tap: [*mut f32; DFLASH_TAPS],
 
     // Prefill FP16 WMMA injection scratch
     pf_x_f16: *mut u16,
@@ -1219,7 +1576,7 @@ pub struct DFlashEngine {
     pf_k_f32: *mut f32,
     pf_v_f32: *mut f32,
 
-    // Draft / small-inject scratch
+    // Draft / small-inject scratch (sized for up to DFLASH_MAX_DRAFT_ROWS = 32 rows)
     ctx_vec: *mut f32,
     k_inj: [*mut f32; DFLASH_LAYERS],
     v_inj: [*mut f32; DFLASH_LAYERS],
@@ -1241,6 +1598,7 @@ pub struct DFlashEngine {
     s_buf: *mut f32,
     trans_gate: *mut f32,
     logits: *mut f32,
+    logits_cap_rows: usize,
     cand_d: *mut i32,
     unary_d: *mut f32,
     tk_scratch_v: *mut f32,
@@ -1249,6 +1607,9 @@ pub struct DFlashEngine {
     anchor_d: *mut i32,
     pos_d: *mut i32,
     inj_pos_d: *mut i32,
+    anchor_h: *mut i32,
+    pos_h: *mut i32,
+    inj_pos_h: *mut i32,
     draft_tok_d: *mut i32,
     draft_score_d: *mut f32,
     draft_q_d: *mut f32,
@@ -1270,11 +1631,14 @@ pub struct DFlashEngine {
     shortlist: DFlashShortlist,
 
     slots: Vec<DfSlot>,
+    batch_graphs: HashMap<BatchGraphKey, hipGraphExec_t>,
     weight_bytes: u64,
     kv_scratch_bytes: u64,
     _weight_allocs: AllocLedger,
     _rt_allocs: AllocLedger,
     _pf_allocs: AllocLedger,
+    _logits_alloc: AllocLedger,
+    _batch_inj_alloc: AllocLedger,
 }
 
 unsafe impl Send for DFlashEngine {}
@@ -1283,6 +1647,13 @@ impl Drop for DFlashEngine {
     fn drop(&mut self) {
         for s in &mut self.slots {
             s.destroy_graphs();
+        }
+        for (_, g) in self.batch_graphs.drain() {
+            if !g.is_null() {
+                unsafe {
+                    let _ = hipGraphExecDestroy(g);
+                }
+            }
         }
         if !self.tk_ctx.is_null() {
             unsafe {
@@ -1729,7 +2100,8 @@ impl DFlashEngine {
         // Compute KV ring capacity (power-of-two >= sliding_window + 64)
         let base_win = meta.sliding_window.max(2048) as usize;
         let ring_len = (base_win + 64).next_power_of_two() as i32;
-        let max_b = meta.block_size.max(8) as usize;
+        // Support up to B=16 burst solo AND up to DFLASH_MAX_BATCH=4 batched slots (<= 32 rows).
+        let max_b = (meta.block_size.max(16) as usize).max(DFLASH_MAX_DRAFT_ROWS);
         let topk = meta.selector_top_k as usize;
 
         // Allocate runtime scratch buffers
@@ -1758,7 +2130,7 @@ impl DFlashEngine {
         }
 
         let att_floats =
-            unsafe { (ffi.attn_scratch_rows)(meta.n_heads, meta.head_dim, ring_len, max_b as i32) };
+            unsafe { (ffi.attn_scratch_rows)(meta.n_heads, meta.head_dim, ring_len, 16) };
         let x = rt_allocs.alloc_dev(max_b * eu * 4)?.cast::<f32>();
         let h_q = rt_allocs.alloc_dev(max_b * eu * 4)?.cast::<f32>();
         let x_q8 = rt_allocs.alloc_dev(x_q8_bytes)?;
@@ -1793,11 +2165,14 @@ impl DFlashEngine {
         let s_buf = rt_allocs
             .alloc_dev(max_b * (ff as usize) * 4)?
             .cast::<f32>();
+        // +1 leading row so slot `g`'s rows `1..=b1` sit at `trans_gate + g * b1 * rank + rank`.
         let trans_gate = rt_allocs
-            .alloc_dev(max_b * (meta.selector_rank as usize) * 4)?
+            .alloc_dev((max_b + 1) * (meta.selector_rank as usize) * 4)?
             .cast::<f32>();
-        let logits = rt_allocs
-            .alloc_dev(max_b * (nv as usize) * 4)?
+        let logits_cap_rows = (meta.block_size.max(16) as usize).max(16);
+        let mut logits_alloc = AllocLedger::default();
+        let logits = logits_alloc
+            .alloc_dev(logits_cap_rows * (nv as usize) * 4)?
             .cast::<f32>();
         let cand_d = rt_allocs.alloc_dev(max_b * topk * 4)?.cast::<i32>();
         let unary_d = rt_allocs.alloc_dev(max_b * topk * 4)?.cast::<f32>();
@@ -1807,9 +2182,12 @@ impl DFlashEngine {
             .alloc_dev(max_b * ng_grp.max(32) * 4)?
             .cast::<i32>();
         let block_tok = rt_allocs.alloc_dev(max_b * 4)?.cast::<i32>();
-        let anchor_d = rt_allocs.alloc_dev(4)?.cast::<i32>();
-        let pos_d = rt_allocs.alloc_dev(4)?.cast::<i32>();
-        let inj_pos_d = rt_allocs.alloc_dev(4)?.cast::<i32>();
+        let anchor_d = rt_allocs.alloc_dev(DFLASH_MAX_BATCH * 4)?.cast::<i32>();
+        let pos_d = rt_allocs.alloc_dev(DFLASH_MAX_BATCH * 4)?.cast::<i32>();
+        let inj_pos_d = rt_allocs.alloc_dev(8 * 4)?.cast::<i32>();
+        let anchor_h = rt_allocs.alloc_host(DFLASH_MAX_BATCH * 4)?.cast::<i32>();
+        let pos_h = rt_allocs.alloc_host(DFLASH_MAX_BATCH * 4)?.cast::<i32>();
+        let inj_pos_h = rt_allocs.alloc_host(8 * 4)?.cast::<i32>();
         let draft_tok_d = rt_allocs.alloc_dev(max_b * 4)?.cast::<i32>();
         let draft_score_d = rt_allocs.alloc_dev(max_b * 4)?.cast::<f32>();
         let draft_q_d = rt_allocs.alloc_dev(max_b * topk * 4)?.cast::<f32>();
@@ -1851,6 +2229,7 @@ impl DFlashEngine {
                 k_ring,
                 v_ring,
                 pos: 0,
+                ring_valid_start: 0,
                 use_shortlist: sl_active,
                 seen_toks: 0,
                 miss_toks: 0,
@@ -1876,7 +2255,9 @@ impl DFlashEngine {
         }
 
         let weight_bytes = w_allocs.total_dev_bytes();
-        let kv_scratch_bytes = rt_allocs.total_dev_bytes() + pf_allocs.total_dev_bytes();
+        let kv_scratch_bytes = rt_allocs.total_dev_bytes()
+            + pf_allocs.total_dev_bytes()
+            + logits_alloc.total_dev_bytes();
         let sl_desc = if !q2_head_short.is_null() {
             format!("shortlist=map({shortlist_map_nv}/{nv})")
         } else if shortlist.is_active(nv) {
@@ -1932,6 +2313,7 @@ impl DFlashEngine {
             shortlist_bits,
             pf_tap,
             ver_tap,
+            inj_tap: [ptr::null_mut(); DFLASH_TAPS],
             pf_x_f16,
             pf_ctx_f32,
             pf_k_f32,
@@ -1957,6 +2339,7 @@ impl DFlashEngine {
             s_buf,
             trans_gate,
             logits,
+            logits_cap_rows,
             cand_d,
             unary_d,
             tk_scratch_v,
@@ -1965,6 +2348,9 @@ impl DFlashEngine {
             anchor_d,
             pos_d,
             inj_pos_d,
+            anchor_h,
+            pos_h,
+            inj_pos_h,
             draft_tok_d,
             draft_score_d,
             draft_q_d,
@@ -1985,11 +2371,14 @@ impl DFlashEngine {
             tree_cnt_h,
             shortlist,
             slots,
+            batch_graphs: HashMap::new(),
             weight_bytes,
             kv_scratch_bytes,
             _weight_allocs: w_allocs,
             _rt_allocs: rt_allocs,
             _pf_allocs: pf_allocs,
+            _logits_alloc: logits_alloc,
+            _batch_inj_alloc: AllocLedger::default(),
         })
     }
 
@@ -2033,6 +2422,53 @@ impl DFlashEngine {
         self.meta.target_layers.iter().position(|&t| t == l)
     }
 
+    #[inline]
+    pub fn ring_len(&self) -> usize {
+        self.ring_len as usize
+    }
+
+    #[inline]
+    pub fn window(&self) -> usize {
+        let w = if self.meta.sliding_window > 0 {
+            self.meta.sliding_window as usize
+        } else {
+            self.ring_len as usize
+        };
+        w.min(self.ring_len as usize)
+    }
+
+    #[inline]
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Fixed target-layer indices and verify/decode tap pointers (graph-capturable).
+    #[inline]
+    pub fn ver_tap_ptrs(&self) -> ([i64; DFLASH_TAPS], [*mut f32; DFLASH_TAPS]) {
+        let mut layers = [-1i64; DFLASH_TAPS];
+        for (i, &l) in self.meta.target_layers.iter().take(DFLASH_TAPS).enumerate() {
+            layers[i] = l;
+        }
+        (layers, self.ver_tap)
+    }
+
+    /// Fixed target-layer indices and bulk prefill tap pointers.
+    #[inline]
+    pub fn pf_tap_ptrs(&self) -> ([i64; DFLASH_TAPS], [*mut f32; DFLASH_TAPS]) {
+        let mut layers = [-1i64; DFLASH_TAPS];
+        for (i, &l) in self.meta.target_layers.iter().take(DFLASH_TAPS).enumerate() {
+            layers[i] = l;
+        }
+        (layers, self.pf_tap)
+    }
+
+    /// True if a prefill chunk with `rem_after` tokens still following it overlaps the drafter's
+    /// sliding attention window and therefore needs tap capture.
+    #[inline]
+    pub fn tap_needed_for_chunk(&self, rem_after: usize) -> bool {
+        rem_after < self.window()
+    }
+
     /// Fixed device buffer for bulk prefill tap `tap_idx` (`[pf_tap_cap, d_model]` FP32).
     #[inline]
     pub fn pf_tap_buf(&self, tap_idx: usize) -> *mut f32 {
@@ -2043,6 +2479,55 @@ impl DFlashEngine {
     #[inline]
     pub fn ver_tap_buf(&self, tap_idx: usize) -> *mut f32 {
         self.ver_tap[tap_idx]
+    }
+
+    fn update_kv_scratch_bytes(&mut self) {
+        self.kv_scratch_bytes = self._rt_allocs.total_dev_bytes()
+            + self._pf_allocs.total_dev_bytes()
+            + self._logits_alloc.total_dev_bytes()
+            + self._batch_inj_alloc.total_dev_bytes();
+    }
+
+    fn ensure_logits_rows(&mut self, rows: usize) -> Result<()> {
+        if rows <= self.logits_cap_rows {
+            return Ok(());
+        }
+        let new_cap = rows.max(DFLASH_MAX_DRAFT_ROWS);
+        let mut fresh = AllocLedger::default();
+        let logits = fresh
+            .alloc_dev(new_cap * (self.target.n_vocab as usize) * 4)?
+            .cast::<f32>();
+        for s in &mut self.slots {
+            s.destroy_graphs();
+        }
+        for (_, g) in self.batch_graphs.drain() {
+            if !g.is_null() {
+                unsafe {
+                    let _ = hipGraphExecDestroy(g);
+                }
+            }
+        }
+        self.logits = logits;
+        self.logits_cap_rows = new_cap;
+        self._logits_alloc = fresh;
+        self.update_kv_scratch_bytes();
+        Ok(())
+    }
+
+    fn ensure_batch_inj_taps(&mut self) -> Result<()> {
+        if !self.inj_tap[0].is_null() {
+            return Ok(());
+        }
+        let eu = self.meta.d_model as usize;
+        let mut ledger = AllocLedger::default();
+        let mut taps = [ptr::null_mut::<f32>(); DFLASH_TAPS];
+        for t in 0..DFLASH_TAPS {
+            taps[t] = ledger.alloc_dev(DFLASH_VER_TAP_CAP * eu * 4)?.cast::<f32>();
+        }
+        self.inj_tap = taps;
+        self._batch_inj_alloc = ledger;
+        self.update_kv_scratch_bytes();
+        Ok(())
     }
 
     /// Ensures the prefill tap & FP16 injection scratch can hold at least `rows` tokens.
@@ -2062,9 +2547,195 @@ impl DFlashEngine {
         self.pf_v_f32 = pf_v_f32;
         self.pf_tap_cap = new_cap;
         self._pf_allocs = fresh;
-        self.kv_scratch_bytes =
-            self._rt_allocs.total_dev_bytes() + self._pf_allocs.total_dev_bytes();
+        self.update_kv_scratch_bytes();
         Ok(())
+    }
+
+    /// Serialized byte size of a `DFKV` per-slot ring snapshot up to logical token `upto`.
+    pub fn slot_ring_bytes(&self, upto: usize) -> usize {
+        let kv_w = (self.meta.n_kv * self.meta.head_dim) as usize;
+        let rows = upto.min(self.window());
+        if rows == 0 || kv_w == 0 {
+            return 0;
+        }
+        DFKV_HEADER_BYTES + 2 * DFLASH_LAYERS * rows * kv_w * 2
+    }
+
+    /// Captures `slot`'s contiguous FP16 K/V ring window `[max(0, upto - window)..upto)` into an
+    /// opaque `DFKV` byte blob for checkpointing or exact-prompt caching.
+    pub fn save_slot_ring(&self, slot: usize, upto: usize, stream: hipStream_t) -> Option<Vec<u8>> {
+        let ss = self.slots.get(slot)?;
+        if upto == 0 {
+            return None;
+        }
+        let kv_w = (self.meta.n_kv * self.meta.head_dim) as usize;
+        let ring_len = self.ring_len as usize;
+        let rows = upto.min(self.window());
+        if rows == 0 || kv_w == 0 {
+            return None;
+        }
+        let start_pos = upto - rows;
+        if start_pos < ss.ring_valid_start || upto > ss.pos {
+            return None;
+        }
+        let ring_mask = ring_len - 1;
+        let first_idx = start_pos & ring_mask;
+        let tail_rows = (ring_len - first_idx).min(rows);
+        let head_rows = rows - tail_rows;
+        let plane_bytes = rows * kv_w * 2;
+        let total_bytes = DFKV_HEADER_BYTES + 2 * DFLASH_LAYERS * plane_bytes;
+        let mut out = vec![0u8; total_bytes];
+        let hdr = encode_ring_header(RingBlobHeader {
+            n_layers: DFLASH_LAYERS,
+            kv_width: kv_w,
+            start_pos: start_pos as i64,
+            rows,
+        });
+        out[..DFKV_HEADER_BYTES].copy_from_slice(&hdr);
+        let k_base = DFKV_HEADER_BYTES;
+        let v_base = DFKV_HEADER_BYTES + DFLASH_LAYERS * plane_bytes;
+        let tail_bytes = tail_rows * kv_w * 2;
+        let head_bytes = head_rows * kv_w * 2;
+        unsafe {
+            for l in 0..DFLASH_LAYERS {
+                let k_dst = out.as_mut_ptr().add(k_base + l * plane_bytes);
+                let v_dst = out.as_mut_ptr().add(v_base + l * plane_bytes);
+                if hipMemcpyAsync(
+                    k_dst.cast::<c_void>(),
+                    ss.k_ring[l].add(first_idx * kv_w).cast::<c_void>(),
+                    tail_bytes,
+                    hipMemcpyDeviceToHost,
+                    stream,
+                ) != hipSuccess
+                    || hipMemcpyAsync(
+                        v_dst.cast::<c_void>(),
+                        ss.v_ring[l].add(first_idx * kv_w).cast::<c_void>(),
+                        tail_bytes,
+                        hipMemcpyDeviceToHost,
+                        stream,
+                    ) != hipSuccess
+                {
+                    return None;
+                }
+                if head_bytes > 0
+                    && (hipMemcpyAsync(
+                        k_dst.add(tail_bytes).cast::<c_void>(),
+                        ss.k_ring[l].cast::<c_void>(),
+                        head_bytes,
+                        hipMemcpyDeviceToHost,
+                        stream,
+                    ) != hipSuccess
+                        || hipMemcpyAsync(
+                            v_dst.add(tail_bytes).cast::<c_void>(),
+                            ss.v_ring[l].cast::<c_void>(),
+                            head_bytes,
+                            hipMemcpyDeviceToHost,
+                            stream,
+                        ) != hipSuccess)
+                {
+                    return None;
+                }
+            }
+            if hipStreamSynchronize(stream) != hipSuccess {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// Restores a previously captured `DFKV` ring blob into `slot`'s device KV rings.
+    /// Synchronizes `stream` before returning so callers may drop `data` immediately.
+    pub fn restore_slot_ring(
+        &mut self,
+        slot: usize,
+        data: &[u8],
+        upto: usize,
+        stream: hipStream_t,
+    ) -> Result<bool> {
+        if slot >= self.slots.len() || data.is_empty() || upto == 0 {
+            return Ok(false);
+        }
+        let Some(hdr) = parse_ring_header(data) else {
+            return Ok(false);
+        };
+        let kv_w = (self.meta.n_kv * self.meta.head_dim) as usize;
+        let ring_len = self.ring_len as usize;
+        if hdr.n_layers != DFLASH_LAYERS
+            || hdr.kv_width != kv_w
+            || hdr.rows > ring_len
+            || (hdr.start_pos as usize) + hdr.rows != upto
+        {
+            return Ok(false);
+        }
+        let start_pos = hdr.start_pos as usize;
+        let rows = hdr.rows;
+        let ring_mask = ring_len - 1;
+        let first_idx = start_pos & ring_mask;
+        let tail_rows = (ring_len - first_idx).min(rows);
+        let head_rows = rows - tail_rows;
+        let plane_bytes = rows * kv_w * 2;
+        let k_base = DFKV_HEADER_BYTES;
+        let v_base = DFKV_HEADER_BYTES + DFLASH_LAYERS * plane_bytes;
+        let tail_bytes = tail_rows * kv_w * 2;
+        let head_bytes = head_rows * kv_w * 2;
+        let k_ring = self.slots[slot].k_ring;
+        let v_ring = self.slots[slot].v_ring;
+        unsafe {
+            for l in 0..DFLASH_LAYERS {
+                let k_src = data.as_ptr().add(k_base + l * plane_bytes);
+                let v_src = data.as_ptr().add(v_base + l * plane_bytes);
+                if hipMemcpyAsync(
+                    k_ring[l].add(first_idx * kv_w).cast::<c_void>(),
+                    k_src.cast::<c_void>(),
+                    tail_bytes,
+                    hipMemcpyHostToDevice,
+                    stream,
+                ) != hipSuccess
+                    || hipMemcpyAsync(
+                        v_ring[l].add(first_idx * kv_w).cast::<c_void>(),
+                        v_src.cast::<c_void>(),
+                        tail_bytes,
+                        hipMemcpyHostToDevice,
+                        stream,
+                    ) != hipSuccess
+                {
+                    return Err(CoreError::KernelError {
+                        code: -1,
+                        message: "dflash: restore_slot_ring H2D failed".into(),
+                    });
+                }
+                if head_bytes > 0
+                    && (hipMemcpyAsync(
+                        k_ring[l].cast::<c_void>(),
+                        k_src.add(tail_bytes).cast::<c_void>(),
+                        head_bytes,
+                        hipMemcpyHostToDevice,
+                        stream,
+                    ) != hipSuccess
+                        || hipMemcpyAsync(
+                            v_ring[l].cast::<c_void>(),
+                            v_src.add(tail_bytes).cast::<c_void>(),
+                            head_bytes,
+                            hipMemcpyHostToDevice,
+                            stream,
+                        ) != hipSuccess)
+                {
+                    return Err(CoreError::KernelError {
+                        code: -1,
+                        message: "dflash: restore_slot_ring wrap H2D failed".into(),
+                    });
+                }
+            }
+            if hipStreamSynchronize(stream) != hipSuccess {
+                return Err(CoreError::KernelError {
+                    code: -1,
+                    message: "dflash: restore_slot_ring sync failed".into(),
+                });
+            }
+        }
+        self.slots[slot].ring_valid_start = start_pos;
+        self.slots[slot].pos = upto;
+        Ok(true)
     }
 
     #[inline]
@@ -2089,6 +2760,7 @@ impl DFlashEngine {
         let sl_active = self.shortlist_enabled();
         if let Some(s) = self.slots.get_mut(slot) {
             s.pos = 0;
+            s.ring_valid_start = 0;
             s.use_shortlist = sl_active;
             s.seen_toks = 0;
             s.miss_toks = 0;
@@ -2133,6 +2805,9 @@ impl DFlashEngine {
     pub fn truncate_slot(&mut self, slot: usize, new_pos: usize) {
         if let Some(s) = self.slots.get_mut(slot) {
             s.pos = s.pos.min(new_pos);
+            if s.pos < s.ring_valid_start {
+                s.ring_valid_start = s.pos;
+            }
         }
     }
 
@@ -2151,6 +2826,7 @@ impl DFlashEngine {
         let ring_bytes = (self.ring_len as usize) * kv_w * 2;
         let src_k = self.slots[src].k_ring;
         let src_v = self.slots[src].v_ring;
+        let src_valid_start = self.slots[src].ring_valid_start;
         let src_short = self.slots[src].use_shortlist;
         let src_seen = self.slots[src].seen_toks;
         let src_miss = self.slots[src].miss_toks;
@@ -2181,6 +2857,7 @@ impl DFlashEngine {
             }
         }
         self.slots[dst].pos = upto_pos;
+        self.slots[dst].ring_valid_start = src_valid_start.min(upto_pos);
         self.slots[dst].use_shortlist = src_short;
         self.slots[dst].seen_toks = src_seen;
         self.slots[dst].miss_toks = src_miss;
@@ -2386,12 +3063,13 @@ impl DFlashEngine {
                 );
             }
         }
-        self.slots[slot].pos = pos0 + n_rows;
+        let ring_len = self.ring_len as usize;
+        self.slots[slot].note_written(pos0, n_rows, ring_len);
         Ok(())
     }
 
     /// Inject `n_rows` (`1..=32`) verify/decode feature rows already written into `ver_tap_buf(0..5)`
-    /// into `slot`'s 5-layer FP16 K/V rings starting at `pos0`.
+    /// starting at row `0` into `slot`'s 5-layer FP16 K/V rings starting at `pos0`.
     pub fn inject_verify(
         &mut self,
         slot: usize,
@@ -2399,21 +3077,37 @@ impl DFlashEngine {
         n_rows: usize,
         stream: hipStream_t,
     ) -> Result<()> {
+        self.inject_verify_at(slot, 0, pos0, n_rows, stream)
+    }
+
+    /// Inject `n_rows` (`1..=32`) verify/decode feature rows already written into `ver_tap_buf(0..5)`
+    /// starting at `tap_row0` into `slot`'s 5-layer FP16 K/V rings starting at `pos0`.
+    pub fn inject_verify_at(
+        &mut self,
+        slot: usize,
+        tap_row0: usize,
+        pos0: usize,
+        n_rows: usize,
+        stream: hipStream_t,
+    ) -> Result<()> {
         if n_rows == 0 || slot >= self.slots.len() {
             return Ok(());
         }
-        if n_rows > DFLASH_VER_TAP_CAP {
+        if tap_row0 + n_rows > DFLASH_VER_TAP_CAP {
             return Err(CoreError::InvalidArgument {
-                reason: format!("dflash: inject_verify n_rows={n_rows} > {DFLASH_VER_TAP_CAP}"),
+                reason: format!(
+                    "dflash: inject_verify_at tap_row0={tap_row0} + n_rows={n_rows} > {DFLASH_VER_TAP_CAP}"
+                ),
             });
         }
+        let eu = self.meta.d_model as usize;
         if std::env::var("TALUS_DFLASH_USE_PF_INJECT").as_deref() == Ok("1") {
-            let bytes = n_rows * (self.meta.d_model as usize) * 4;
+            let bytes = n_rows * eu * 4;
             for t in 0..DFLASH_TAPS {
                 unsafe {
                     let _ = hipMemcpyAsync(
                         self.pf_tap[t].cast::<c_void>(),
-                        self.ver_tap[t].cast::<c_void>(),
+                        self.ver_tap[t].add(tap_row0 * eu).cast::<c_void>(),
                         bytes,
                         hipMemcpyDeviceToDevice,
                         stream,
@@ -2431,11 +3125,11 @@ impl DFlashEngine {
         unsafe {
             let _ = (self.ffi.set_i32)(ptr::null_mut(), self.inj_pos_d, pos0 as i32, st);
             let taps: [*const f32; DFLASH_TAPS] = [
-                self.ver_tap[0],
-                self.ver_tap[1],
-                self.ver_tap[2],
-                self.ver_tap[3],
-                self.ver_tap[4],
+                self.ver_tap[0].add(tap_row0 * eu),
+                self.ver_tap[1].add(tap_row0 * eu),
+                self.ver_tap[2].add(tap_row0 * eu),
+                self.ver_tap[3].add(tap_row0 * eu),
+                self.ver_tap[4].add(tap_row0 * eu),
             ];
             let _ = (self.ffi.quant_taps5_q8)(
                 ptr::null_mut(),
@@ -2457,74 +3151,222 @@ impl DFlashEngine {
                 self.meta.rms_eps,
                 st,
             );
-            let mut q4_m: Vec<&DfMat> = Vec::with_capacity(2 * DFLASH_LAYERS);
-            let mut q4_y: Vec<*mut f32> = Vec::with_capacity(2 * DFLASH_LAYERS);
-            let mut q6_m: Vec<&DfMat> = Vec::with_capacity(2 * DFLASH_LAYERS);
-            let mut q6_y: Vec<*mut f32> = Vec::with_capacity(2 * DFLASH_LAYERS);
-            for l in 0..DFLASH_LAYERS {
-                let lay = &self.layers[l];
-                for (m, y) in [(&lay.wk, self.k_inj[l]), (&lay.wv, self.v_inj[l])] {
-                    if m.qtype == 12 {
-                        q4_m.push(m);
-                        q4_y.push(y);
-                    } else if m.qtype == 14 {
-                        q6_m.push(m);
-                        q6_y.push(y);
-                    } else {
-                        self.mm_preq8(m, y, count, st);
-                    }
-                }
-            }
-            for chunk in (0..q4_m.len()).step_by(8) {
-                let end = (chunk + 8).min(q4_m.len());
-                self.mm_tiled_set(&q4_m[chunk..end], &q4_y[chunk..end], count, st);
-            }
-            for chunk in (0..q6_m.len()).step_by(8) {
-                let end = (chunk + 8).min(q6_m.len());
-                self.mm_tiled_set(&q6_m[chunk..end], &q6_y[chunk..end], count, st);
-            }
-            let mut v_ptrs = [ptr::null::<f32>(); DFLASH_LAYERS];
-            let mut kn_ptrs = [ptr::null::<f32>(); DFLASH_LAYERS];
-            let mut kr_ptrs = [ptr::null_mut::<c_void>(); DFLASH_LAYERS];
-            let mut vr_ptrs = [ptr::null_mut::<c_void>(); DFLASH_LAYERS];
-            for l in 0..DFLASH_LAYERS {
-                v_ptrs[l] = self.v_inj[l] as *const f32;
-                kn_ptrs[l] = self.layers[l].k_norm as *const f32;
-                kr_ptrs[l] = k_ring[l].cast::<c_void>();
-                vr_ptrs[l] = v_ring[l].cast::<c_void>();
-            }
-            let _ = (self.ffi.inject_kv_scatter_f16_ex)(
-                ptr::null_mut(),
-                DFLASH_LAYERS as i32,
-                self.k_inj.as_ptr(),
-                v_ptrs.as_ptr(),
-                kn_ptrs.as_ptr(),
-                kr_ptrs.as_ptr(),
-                vr_ptrs.as_ptr(),
-                self.meta.n_kv,
-                self.meta.head_dim,
-                count,
-                self.inj_pos_d,
-                self.ring_len,
-                self.meta.rope_theta,
-                self.meta.rms_eps,
-                self.meta.no_rope_mask,
-                st,
-            );
+            self.inject_project_kv_all_layers(count, st);
+            self.scatter_kv_to_slot(k_ring, v_ring, 0, count, self.inj_pos_d, st);
         }
-        self.slots[slot].pos = pos0 + n_rows;
+        let ring_len = self.ring_len as usize;
+        self.slots[slot].note_written(pos0, n_rows, ring_len);
         Ok(())
     }
 
-    unsafe fn record_draft_solo(
+    /// Batch-injects verified feature rows for multiple slots `(slot, tap_row0, n_rows, pos0)`
+    /// in a single weight pass (`fc_full` + all 5 layers' `wk`/`wv` read once).
+    pub fn inject_verify_batch(
+        &mut self,
+        items: &[(usize, usize, usize, usize)],
+        stream: hipStream_t,
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items.len() == 1 {
+            let (slot, row0, n_rows, pos0) = items[0];
+            return self.inject_verify_at(slot, row0, pos0, n_rows, stream);
+        }
+        if items.len() > 8 {
+            for chunk in items.chunks(8) {
+                self.inject_verify_batch(chunk, stream)?;
+            }
+            return Ok(());
+        }
+        let total_rows: usize = items.iter().map(|&(_, _, n, _)| n).sum();
+        if total_rows == 0 {
+            return Ok(());
+        }
+        if total_rows > DFLASH_VER_TAP_CAP {
+            for &(slot, row0, n_rows, pos0) in items {
+                self.inject_verify_at(slot, row0, pos0, n_rows, stream)?;
+            }
+            return Ok(());
+        }
+        self.ensure_batch_inj_taps()?;
+        let st = stream.cast::<c_void>();
+        let e = self.meta.d_model;
+        let eu = e as usize;
+        let mut offsets = [0usize; 8];
+        let mut off = 0usize;
+        unsafe {
+            for (i, &(slot, row0, n_rows, pos0)) in items.iter().enumerate() {
+                if slot >= self.slots.len() || row0 + n_rows > DFLASH_VER_TAP_CAP {
+                    return Err(CoreError::InvalidArgument {
+                        reason: format!(
+                            "dflash: inject_verify_batch invalid item (slot={slot}, row0={row0}, n_rows={n_rows})"
+                        ),
+                    });
+                }
+                offsets[i] = off;
+                *self.inj_pos_h.add(i) = pos0 as i32;
+                if n_rows > 0 {
+                    let bytes = n_rows * eu * 4;
+                    for t in 0..DFLASH_TAPS {
+                        let _ = hipMemcpyAsync(
+                            self.inj_tap[t].add(off * eu).cast::<c_void>(),
+                            self.ver_tap[t].add(row0 * eu).cast::<c_void>(),
+                            bytes,
+                            hipMemcpyDeviceToDevice,
+                            stream,
+                        );
+                    }
+                    off += n_rows;
+                }
+            }
+            let _ = hipMemcpyAsync(
+                self.inj_pos_d.cast::<c_void>(),
+                self.inj_pos_h.cast::<c_void>(),
+                items.len() * 4,
+                hipMemcpyHostToDevice,
+                stream,
+            );
+            let count = total_rows as i32;
+            let taps: [*const f32; DFLASH_TAPS] = [
+                self.inj_tap[0],
+                self.inj_tap[1],
+                self.inj_tap[2],
+                self.inj_tap[3],
+                self.inj_tap[4],
+            ];
+            let _ = (self.ffi.quant_taps5_q8)(
+                ptr::null_mut(),
+                taps.as_ptr(),
+                self.x_q8.cast::<c_void>(),
+                e,
+                count,
+                st,
+            );
+            self.mm_preq8(&self.fc_full, self.ctx_vec, count, st);
+            let _ = (self.ffi.rms_rows_q8)(
+                ptr::null_mut(),
+                self.ctx_vec,
+                self.tap_norm,
+                self.ctx_vec,
+                self.x_q8.cast::<c_void>(),
+                e,
+                count,
+                self.meta.rms_eps,
+                st,
+            );
+            self.inject_project_kv_all_layers(count, st);
+            for (i, &(slot, _, n_rows, _)) in items.iter().enumerate() {
+                if n_rows == 0 {
+                    continue;
+                }
+                let k_ring = self.slots[slot].k_ring;
+                let v_ring = self.slots[slot].v_ring;
+                self.scatter_kv_to_slot(
+                    k_ring,
+                    v_ring,
+                    offsets[i],
+                    n_rows as i32,
+                    self.inj_pos_d.add(i),
+                    st,
+                );
+            }
+        }
+        let ring_len = self.ring_len as usize;
+        for &(slot, _, n_rows, pos0) in items {
+            self.slots[slot].note_written(pos0, n_rows, ring_len);
+        }
+        Ok(())
+    }
+
+    unsafe fn inject_project_kv_all_layers(&self, count: i32, st: *mut c_void) {
+        let mut q4_m: Vec<&DfMat> = Vec::with_capacity(2 * DFLASH_LAYERS);
+        let mut q4_y: Vec<*mut f32> = Vec::with_capacity(2 * DFLASH_LAYERS);
+        let mut q6_m: Vec<&DfMat> = Vec::with_capacity(2 * DFLASH_LAYERS);
+        let mut q6_y: Vec<*mut f32> = Vec::with_capacity(2 * DFLASH_LAYERS);
+        for l in 0..DFLASH_LAYERS {
+            let lay = &self.layers[l];
+            for (m, y) in [(&lay.wk, self.k_inj[l]), (&lay.wv, self.v_inj[l])] {
+                if m.qtype == 12 {
+                    q4_m.push(m);
+                    q4_y.push(y);
+                } else if m.qtype == 14 {
+                    q6_m.push(m);
+                    q6_y.push(y);
+                } else {
+                    self.mm_preq8(m, y, count, st);
+                }
+            }
+        }
+        for chunk in (0..q4_m.len()).step_by(8) {
+            let end = (chunk + 8).min(q4_m.len());
+            self.mm_tiled_set(&q4_m[chunk..end], &q4_y[chunk..end], count, st);
+        }
+        for chunk in (0..q6_m.len()).step_by(8) {
+            let end = (chunk + 8).min(q6_m.len());
+            self.mm_tiled_set(&q6_m[chunk..end], &q6_y[chunk..end], count, st);
+        }
+    }
+
+    unsafe fn scatter_kv_to_slot(
         &self,
-        slot: usize,
+        k_ring: [*mut u16; DFLASH_LAYERS],
+        v_ring: [*mut u16; DFLASH_LAYERS],
+        row_off: usize,
+        count: i32,
+        pos_d: *const i32,
+        st: *mut c_void,
+    ) {
+        let kv_w = (self.meta.n_kv * self.meta.head_dim) as usize;
+        let mut k_ptrs = [ptr::null_mut::<f32>(); DFLASH_LAYERS];
+        let mut v_ptrs = [ptr::null::<f32>(); DFLASH_LAYERS];
+        let mut kn_ptrs = [ptr::null::<f32>(); DFLASH_LAYERS];
+        let mut kr_ptrs = [ptr::null_mut::<c_void>(); DFLASH_LAYERS];
+        let mut vr_ptrs = [ptr::null_mut::<c_void>(); DFLASH_LAYERS];
+        for l in 0..DFLASH_LAYERS {
+            k_ptrs[l] = self.k_inj[l].add(row_off * kv_w);
+            v_ptrs[l] = self.v_inj[l].add(row_off * kv_w) as *const f32;
+            kn_ptrs[l] = self.layers[l].k_norm as *const f32;
+            kr_ptrs[l] = k_ring[l].cast::<c_void>();
+            vr_ptrs[l] = v_ring[l].cast::<c_void>();
+        }
+        let _ = (self.ffi.inject_kv_scatter_f16_ex)(
+            ptr::null_mut(),
+            DFLASH_LAYERS as i32,
+            k_ptrs.as_ptr(),
+            v_ptrs.as_ptr(),
+            kn_ptrs.as_ptr(),
+            kr_ptrs.as_ptr(),
+            vr_ptrs.as_ptr(),
+            self.meta.n_kv,
+            self.meta.head_dim,
+            count,
+            pos_d,
+            self.ring_len,
+            self.meta.rope_theta,
+            self.meta.rms_eps,
+            self.meta.no_rope_mask,
+            st,
+        );
+    }
+
+    /// Record the 5-layer DFlash2 body + head + selector for `ng` batched slots (`1..=DFLASH_MAX_BATCH`).
+    /// When `ng == 1`, every kernel launch matches solo execution with zero extra overhead.
+    unsafe fn record_draft_slots(
+        &self,
+        slots: &[usize],
         b: i32,
         use_short: bool,
         stream: hipStream_t,
     ) -> Result<()> {
+        let ng = slots.len();
+        debug_assert!((1..=DFLASH_MAX_BATCH).contains(&ng));
         let st = stream.cast::<c_void>();
+        let bu = b as usize;
         let b1 = b - 1;
+        let b1u = b1 as usize;
+        let rows = (ng as i32) * b;
+        let hrows = (ng as i32) * b1;
         let e = self.meta.d_model;
         let eu = e as usize;
         let h = self.meta.n_heads;
@@ -2536,26 +3378,28 @@ impl DFlashEngine {
         let eps = self.meta.rms_eps;
         let sc = 1.0f32 / (hd as f32).sqrt();
         let attn_rows = if self.meta.causal { -b } else { b };
-        let conv_rows = if b == 16 { -b } else { b };
+        let conv_rows = if b == 16 { -rows } else { rows };
         let ksize = self.meta.conv_kernel;
         let fuse_wo_q8 = q_w == eu;
-        let k_ring = self.slots[slot].k_ring;
-        let v_ring = self.slots[slot].v_ring;
+        let topk = self.meta.selector_top_k as usize;
+        let rank = self.meta.selector_rank as usize;
 
-        // 1. Assemble [anchor, mask, ..., mask] and embed via target's embedding table
-        if (self.ffi.block_tokens)(
-            ptr::null_mut(),
-            self.anchor_d,
-            self.block_tok,
-            b,
-            self.meta.mask_token_id,
-            st,
-        ) != 0
-        {
-            return Err(CoreError::KernelError {
-                code: -1,
-                message: "dflash: block_tokens failed".into(),
-            });
+        // 1. Assemble [anchor, mask, ..., mask] per slot and embed via target's embedding table
+        for g in 0..ng {
+            if (self.ffi.block_tokens)(
+                ptr::null_mut(),
+                self.anchor_d.add(g),
+                self.block_tok.add(g * bu),
+                b,
+                self.meta.mask_token_id,
+                st,
+            ) != 0
+            {
+                return Err(CoreError::KernelError {
+                    code: -1,
+                    message: "dflash: block_tokens failed".into(),
+                });
+            }
         }
         if (self.ffi.embed_rows)(
             ptr::null_mut(),
@@ -2563,7 +3407,7 @@ impl DFlashEngine {
             self.target.embed_ptr,
             self.target.embed_row_bytes,
             self.block_tok,
-            b as i64,
+            rows as i64,
             e as i64,
             self.x,
             st,
@@ -2583,15 +3427,15 @@ impl DFlashEngine {
             self.h_q,
             self.x_q8.cast::<c_void>(),
             e,
-            b,
+            rows,
             eps,
             st,
         );
 
-        // 2. 5-layer DFlash2 transformer body
+        // 2. 5-layer DFlash2 transformer body (all GEMVs batched across all `rows = ng * b`)
         for l in 0..DFLASH_LAYERS {
             let lay = &self.layers[l];
-            self.mm_preq8(&lay.w_dyn, self.dyn_w, b, st);
+            self.mm_preq8(&lay.w_dyn, self.dyn_w, rows, st);
             let _ = (self.ffi.dyn_conv_k_q8)(
                 ptr::null_mut(),
                 self.h_q,
@@ -2610,85 +3454,94 @@ impl DFlashEngine {
                 self.mm_tiled_set(
                     &[&lay.wq, &lay.wk, &lay.wv],
                     &[self.q, self.k, self.v],
-                    b,
+                    rows,
                     st,
                 );
             } else if lay.wq.qtype == lay.wk.qtype {
-                self.mm_tiled_set(&[&lay.wq, &lay.wk], &[self.q, self.k], b, st);
-                self.mm_preq8(&lay.wv, self.v, b, st);
+                self.mm_tiled_set(&[&lay.wq, &lay.wk], &[self.q, self.k], rows, st);
+                self.mm_preq8(&lay.wv, self.v, rows, st);
             } else {
-                self.mm_preq8(&lay.wq, self.q, b, st);
-                self.mm_preq8(&lay.wk, self.k, b, st);
-                self.mm_preq8(&lay.wv, self.v, b, st);
+                self.mm_preq8(&lay.wq, self.q, rows, st);
+                self.mm_preq8(&lay.wk, self.k, rows, st);
+                self.mm_preq8(&lay.wv, self.v, rows, st);
             }
 
             let theta = self.meta.layer_rope_theta(l);
-            let _ = (self.ffi.qk_norm_rope)(
-                ptr::null_mut(),
-                self.q,
-                lay.q_norm,
-                h,
-                hd,
-                b,
-                self.pos_d,
-                theta,
-                eps,
-                st,
-            );
-            let _ = (self.ffi.qk_norm_rope)(
-                ptr::null_mut(),
-                self.k,
-                lay.k_norm,
-                hkv,
-                hd,
-                b,
-                self.pos_d,
-                theta,
-                eps,
-                st,
-            );
-            let _ = (self.ffi.kv_store_f16)(
-                ptr::null_mut(),
-                self.k,
-                self.v,
-                k_ring[l].cast::<c_void>(),
-                v_ring[l].cast::<c_void>(),
-                kv_w as i32,
-                kv_w as i32,
-                b,
-                self.pos_d,
-                self.ring_len,
-                st,
-            );
-            let wo_q8 = if fuse_wo_q8 {
-                self.x_q8.cast::<c_void>()
-            } else {
-                ptr::null_mut()
-            };
             let win = self.meta.layer_window(l, self.ring_len);
-            let rc = (self.ffi.block_attn_f16_q8)(
-                ptr::null_mut(),
-                self.q,
-                k_ring[l].cast::<c_void>(),
-                v_ring[l].cast::<c_void>(),
-                self.pos_d,
-                h,
-                hkv,
-                hd,
-                self.ring_len,
-                win,
-                sc,
-                attn_rows,
-                self.att_part,
-                self.att,
-                wo_q8,
-                st,
-            );
-            if rc != 0 {
-                return Err(CoreError::KernelError {
-                    code: rc,
-                    message: format!("dflash: block_attn_f16_q8 failed ({rc})"),
-                });
+            for (g, &slot_idx) in slots.iter().enumerate() {
+                let k_ring = self.slots[slot_idx].k_ring;
+                let v_ring = self.slots[slot_idx].v_ring;
+                let qg = self.q.add(g * bu * q_w);
+                let kg = self.k.add(g * bu * kv_w);
+                let vg = self.v.add(g * bu * kv_w);
+                let attg = self.att.add(g * bu * q_w);
+                let posg = self.pos_d.add(g);
+                let _ = (self.ffi.qk_norm_rope)(
+                    ptr::null_mut(),
+                    qg,
+                    lay.q_norm,
+                    h,
+                    hd,
+                    b,
+                    posg,
+                    theta,
+                    eps,
+                    st,
+                );
+                let _ = (self.ffi.qk_norm_rope)(
+                    ptr::null_mut(),
+                    kg,
+                    lay.k_norm,
+                    hkv,
+                    hd,
+                    b,
+                    posg,
+                    theta,
+                    eps,
+                    st,
+                );
+                let _ = (self.ffi.kv_store_f16)(
+                    ptr::null_mut(),
+                    kg,
+                    vg,
+                    k_ring[l].cast::<c_void>(),
+                    v_ring[l].cast::<c_void>(),
+                    kv_w as i32,
+                    kv_w as i32,
+                    b,
+                    posg,
+                    self.ring_len,
+                    st,
+                );
+                let wo_q8 = if fuse_wo_q8 {
+                    self.x_q8.add(g * bu * self.q8_row_bytes_e).cast::<c_void>()
+                } else {
+                    ptr::null_mut()
+                };
+                let rc = (self.ffi.block_attn_f16_q8)(
+                    ptr::null_mut(),
+                    qg,
+                    k_ring[l].cast::<c_void>(),
+                    v_ring[l].cast::<c_void>(),
+                    posg,
+                    h,
+                    hkv,
+                    hd,
+                    self.ring_len,
+                    win,
+                    sc,
+                    attn_rows,
+                    self.att_part,
+                    attg,
+                    wo_q8,
+                    st,
+                );
+                if rc != 0 {
+                    return Err(CoreError::KernelError {
+                        code: rc,
+                        message: format!("dflash: block_attn_f16_q8 failed ({rc})"),
+                    });
+                }
             }
             if !fuse_wo_q8 {
                 let _ = (self.ffi.quantize_q8_1)(
@@ -2696,11 +3549,11 @@ impl DFlashEngine {
                     self.att,
                     self.x_q8.cast::<c_void>(),
                     q_w as i32,
-                    b,
+                    rows,
                     st,
                 );
             }
-            self.mm_preq8(&lay.wo, self.ffn_out, b, st);
+            self.mm_preq8(&lay.wo, self.ffn_out, rows, st);
             let _ = (self.ffi.conv_add_norm_k_q8)(
                 ptr::null_mut(),
                 self.ffn_out,
@@ -2718,7 +3571,7 @@ impl DFlashEngine {
                 st,
             );
 
-            self.mm_preq8(&lay.w_ffn_dyn, self.dyn_f, b, st);
+            self.mm_preq8(&lay.w_ffn_dyn, self.dyn_f, rows, st);
             let _ = (self.ffi.dyn_conv_k_q8)(
                 ptr::null_mut(),
                 self.h_q,
@@ -2734,10 +3587,10 @@ impl DFlashEngine {
                 st,
             );
             if lay.wgate.qtype == lay.wup.qtype {
-                self.mm_tiled_set(&[&lay.wgate, &lay.wup], &[self.g_buf, self.u_buf], b, st);
+                self.mm_tiled_set(&[&lay.wgate, &lay.wup], &[self.g_buf, self.u_buf], rows, st);
             } else {
-                self.mm_preq8(&lay.wgate, self.g_buf, b, st);
-                self.mm_preq8(&lay.wup, self.u_buf, b, st);
+                self.mm_preq8(&lay.wgate, self.g_buf, rows, st);
+                self.mm_preq8(&lay.wup, self.u_buf, rows, st);
             }
             let _ = (self.ffi.swiglu_q8)(
                 ptr::null_mut(),
@@ -2745,10 +3598,10 @@ impl DFlashEngine {
                 self.u_buf,
                 self.s_buf,
                 self.x_q8.cast::<c_void>(),
-                (b as i64) * (ff as i64),
+                (rows as i64) * (ff as i64),
                 st,
             );
-            self.mm_preq8(&lay.wdown, self.ffn_out, b, st);
+            self.mm_preq8(&lay.wdown, self.ffn_out, rows, st);
             let next_norm = if l + 1 < DFLASH_LAYERS {
                 self.layers[l + 1].norm_q
             } else {
@@ -2772,27 +3625,33 @@ impl DFlashEngine {
             );
         }
 
-        // 3. Compact rows [1..b-1] into h_x_q8 for selector_hidden + LM head
-        let _ = hipMemcpyAsync(
-            self.h_x_q8.cast::<c_void>(),
-            self.x_q8.add(self.q8_row_bytes_e).cast::<c_void>(),
-            (b1 as usize) * self.q8_row_bytes_e,
-            hipMemcpyDeviceToDevice,
-            stream,
-        );
-        // Selector hidden projection -> trans_gate[1..b-1]
+        // 3. Compact rows [1..b-1] per slot into h_x_q8 for selector_hidden + LM head
+        for g in 0..ng {
+            let _ = hipMemcpyAsync(
+                self.h_x_q8
+                    .add(g * b1u * self.q8_row_bytes_e)
+                    .cast::<c_void>(),
+                self.x_q8
+                    .add((g * bu + 1) * self.q8_row_bytes_e)
+                    .cast::<c_void>(),
+                b1u * self.q8_row_bytes_e,
+                hipMemcpyDeviceToDevice,
+                stream,
+            );
+        }
+        // Selector hidden projection -> trans_gate[1 .. 1 + hrows]
         let _ = (self.ffi.mmvq)(
             self.tk_ctx,
             self.sel_hidden.qtype,
             self.sel_hidden.d.cast::<c_void>(),
             self.h_x_q8.cast::<c_void>(),
-            self.trans_gate.add(self.meta.selector_rank as usize),
+            self.trans_gate.add(rank),
             e,
             self.meta.selector_rank,
-            b1,
+            hrows,
             st,
         );
-        // LM head logits on rows [1..b-1]
+        // LM head logits on rows [1..b-1] across all slots
         let full_nv = self.target.n_vocab;
         let (q2_ptr, nv, map_ptr, prefix_rows, tail_delta) =
             if use_short && !self.q2_head_short.is_null() {
@@ -2817,7 +3676,7 @@ impl DFlashEngine {
                 self.logits,
                 e,
                 nv,
-                b1,
+                hrows,
                 prefix_rows,
                 tail_delta,
                 st,
@@ -2831,7 +3690,7 @@ impl DFlashEngine {
                 self.logits,
                 e,
                 full_nv,
-                b1,
+                hrows,
                 st,
             );
         }
@@ -2846,7 +3705,7 @@ impl DFlashEngine {
                 ptr::null_mut(),
                 self.logits,
                 nv,
-                1,
+                ng as i32,
                 b1,
                 map_ptr,
                 exact_head,
@@ -2861,29 +3720,31 @@ impl DFlashEngine {
                 tail_delta,
                 st,
             );
-            let _ = (self.ffi.select_chain32_q)(
-                ptr::null_mut(),
-                self.cand_d,
-                self.unary_d,
-                self.trans_gate,
-                self.trans_pred.cast::<c_void>(),
-                self.trans_succ.cast::<c_void>(),
-                self.anchor_d,
-                self.draft_tok_d,
-                self.draft_score_d,
-                self.draft_q_d,
-                self.tau_d,
-                self.seed_d,
-                self.ctr_d,
-                b1,
-                st,
-            );
+            for g in 0..ng {
+                let _ = (self.ffi.select_chain32_q)(
+                    ptr::null_mut(),
+                    self.cand_d.add(g * bu * topk),
+                    self.unary_d.add(g * bu * topk),
+                    self.trans_gate.add(g * b1u * rank),
+                    self.trans_pred.cast::<c_void>(),
+                    self.trans_succ.cast::<c_void>(),
+                    self.anchor_d.add(g),
+                    self.draft_tok_d.add(g * bu),
+                    self.draft_score_d.add(g * bu),
+                    self.draft_q_d.add(g * bu * topk),
+                    self.tau_d,
+                    self.seed_d,
+                    self.ctr_d,
+                    b1,
+                    st,
+                );
+            }
         } else {
             let _ = (self.ffi.top16_batched_sub)(
                 ptr::null_mut(),
                 self.logits,
                 nv,
-                1,
+                ng as i32,
                 b1,
                 map_ptr,
                 exact_head,
@@ -2898,23 +3759,25 @@ impl DFlashEngine {
                 tail_delta,
                 st,
             );
-            let _ = (self.ffi.select_chain16_q)(
-                ptr::null_mut(),
-                self.cand_d,
-                self.unary_d,
-                self.trans_gate,
-                self.trans_pred.cast::<c_void>(),
-                self.trans_succ.cast::<c_void>(),
-                self.anchor_d,
-                self.draft_tok_d,
-                self.draft_score_d,
-                self.draft_q_d,
-                self.tau_d,
-                self.seed_d,
-                self.ctr_d,
-                b1,
-                st,
-            );
+            for g in 0..ng {
+                let _ = (self.ffi.select_chain16_q)(
+                    ptr::null_mut(),
+                    self.cand_d.add(g * bu * topk),
+                    self.unary_d.add(g * bu * topk),
+                    self.trans_gate.add(g * b1u * rank),
+                    self.trans_pred.cast::<c_void>(),
+                    self.trans_succ.cast::<c_void>(),
+                    self.anchor_d.add(g),
+                    self.draft_tok_d.add(g * bu),
+                    self.draft_score_d.add(g * bu),
+                    self.draft_q_d.add(g * bu * topk),
+                    self.tau_d,
+                    self.seed_d,
+                    self.ctr_d,
+                    b1,
+                    st,
+                );
+            }
         }
         Ok(())
     }
@@ -2937,10 +3800,14 @@ impl DFlashEngine {
             return Ok(DFlashDraftOut::default());
         }
         self.observe_tokens(slot, &[anchor]);
-        // Non-causal (bidirectional) block-diffusion drafters trained at B=16 must always run at B=16;
-        // causal drafters can shrink to B=8 when max_drafts < 8.
-        let b = if !self.meta.causal || (max_drafts >= 8 && self.meta.block_size >= 16) {
-            self.meta.block_size.min(16)
+        // Non-causal (bidirectional) block-diffusion drafters trained at B=16 always run at B=16;
+        // causal drafters use B=8 for max_drafts <= 7 and expand to B=16 (burst) when max_drafts >= 8.
+        let b = if !self.meta.causal || max_drafts >= 8 {
+            16i32.min(
+                self.meta
+                    .block_size
+                    .max(if self.meta.causal { 16 } else { 8 }),
+            )
         } else {
             8i32.min(self.meta.block_size)
         };
@@ -3009,14 +3876,14 @@ impl DFlashEngine {
                 }
             } else {
                 // Warm up eagerly once, then capture into per-slot graph
-                self.record_draft_solo(slot, b, use_short, stream)?;
+                self.record_draft_slots(&[slot], b, use_short, stream)?;
                 let _ = hipStreamSynchronize(stream);
                 if hipStreamBeginCapture(
                     stream,
                     hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
                 ) == hipSuccess
                 {
-                    let rec = self.record_draft_solo(slot, b, use_short, stream);
+                    let rec = self.record_draft_slots(&[slot], b, use_short, stream);
                     let mut g: hipGraph_t = ptr::null_mut();
                     let ce = hipStreamEndCapture(stream, &mut g);
                     if rec.is_ok() && ce == hipSuccess && !g.is_null() {
@@ -3140,6 +4007,201 @@ impl DFlashEngine {
         }
     }
 
+    /// Batched multi-slot greedy drafting: drafts for multiple active slots reading every DFlash2
+    /// weight matrix once per chunk (up to 4 slots at `B=8` or 2 slots at `B=16`), with captured
+    /// HIP graphs cached per slot-set configuration.
+    pub fn draft_batch(
+        &mut self,
+        reqs: &[DFlashBatchReq],
+        stream: hipStream_t,
+    ) -> Result<Vec<DFlashDraftOut>> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if reqs.len() == 1 {
+            let r = reqs[0];
+            return Ok(vec![self.draft_solo(
+                r.slot,
+                r.anchor,
+                r.pos,
+                r.max_drafts,
+                0.0,
+                0,
+                0,
+                stream,
+            )?]);
+        }
+        let b = if !self.meta.causal {
+            self.meta.block_size.min(16)
+        } else {
+            8i32.min(self.meta.block_size)
+        };
+        let bu = b as usize;
+        let b1 = (b - 1) as usize;
+        let max_per_chunk = (DFLASH_MAX_DRAFT_ROWS / bu).clamp(1, DFLASH_MAX_BATCH);
+        let mut results = Vec::with_capacity(reqs.len());
+
+        for chunk in reqs.chunks(max_per_chunk) {
+            let ng = chunk.len();
+            if ng == 1 {
+                let r = chunk[0];
+                results.push(self.draft_solo(
+                    r.slot,
+                    r.anchor,
+                    r.pos,
+                    r.max_drafts,
+                    0.0,
+                    0,
+                    0,
+                    stream,
+                )?);
+                continue;
+            }
+            self.ensure_logits_rows(ng * b1)?;
+            let mut slot_ids = [0usize; DFLASH_MAX_BATCH];
+            let mut all_short = !self.q2_head.is_null();
+            for (g, r) in chunk.iter().enumerate() {
+                if r.slot >= self.slots.len() {
+                    return Err(CoreError::InvalidArgument {
+                        reason: format!(
+                            "dflash: draft_batch slot {} out of range ({})",
+                            r.slot,
+                            self.slots.len()
+                        ),
+                    });
+                }
+                self.observe_tokens(r.slot, &[r.anchor]);
+                slot_ids[g] = r.slot;
+                all_short = all_short && self.slots[r.slot].use_shortlist;
+                unsafe {
+                    *self.anchor_h.add(g) = r.anchor;
+                    *self.pos_h.add(g) = r.pos as i32;
+                }
+            }
+
+            let zero_tau = 0.0f32;
+            let zero_u32 = 0u32;
+            unsafe {
+                let _ = hipMemcpyAsync(
+                    self.anchor_d.cast::<c_void>(),
+                    self.anchor_h.cast::<c_void>(),
+                    ng * 4,
+                    hipMemcpyHostToDevice,
+                    stream,
+                );
+                let _ = hipMemcpyAsync(
+                    self.pos_d.cast::<c_void>(),
+                    self.pos_h.cast::<c_void>(),
+                    ng * 4,
+                    hipMemcpyHostToDevice,
+                    stream,
+                );
+                let _ = hipMemcpyAsync(
+                    self.tau_d.cast::<c_void>(),
+                    (&zero_tau as *const f32).cast::<c_void>(),
+                    4,
+                    hipMemcpyHostToDevice,
+                    stream,
+                );
+                let _ = hipMemcpyAsync(
+                    self.seed_d.cast::<c_void>(),
+                    (&zero_u32 as *const u32).cast::<c_void>(),
+                    4,
+                    hipMemcpyHostToDevice,
+                    stream,
+                );
+                let _ = hipMemcpyAsync(
+                    self.ctr_d.cast::<c_void>(),
+                    (&zero_u32 as *const u32).cast::<c_void>(),
+                    4,
+                    hipMemcpyHostToDevice,
+                    stream,
+                );
+
+                let gkey: BatchGraphKey = (ng, slot_ids, b, all_short, stream as usize);
+                if let Some(&exec) = self.batch_graphs.get(&gkey) {
+                    let rc = hipGraphLaunch(exec, stream);
+                    if rc != hipSuccess {
+                        return Err(CoreError::KernelError {
+                            code: rc.0 as i32,
+                            message: format!("dflash: batch hipGraphLaunch failed ({rc:?})"),
+                        });
+                    }
+                } else {
+                    self.record_draft_slots(&slot_ids[..ng], b, all_short, stream)?;
+                    let _ = hipStreamSynchronize(stream);
+                    if self.batch_graphs.len() < 64
+                        && hipStreamBeginCapture(
+                            stream,
+                            hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                        ) == hipSuccess
+                    {
+                        let rec = self.record_draft_slots(&slot_ids[..ng], b, all_short, stream);
+                        let mut g: hipGraph_t = ptr::null_mut();
+                        let ce = hipStreamEndCapture(stream, &mut g);
+                        if rec.is_ok() && ce == hipSuccess && !g.is_null() {
+                            let mut exec: hipGraphExec_t = ptr::null_mut();
+                            let ie = hipGraphInstantiate(
+                                &mut exec,
+                                g,
+                                ptr::null_mut(),
+                                ptr::null_mut(),
+                                0,
+                            );
+                            let _ = hipGraphDestroy(g);
+                            if ie == hipSuccess && !exec.is_null() {
+                                self.batch_graphs.insert(gkey, exec);
+                            }
+                        } else if !g.is_null() {
+                            let _ = hipGraphDestroy(g);
+                        }
+                    }
+                }
+
+                let _ = hipMemcpyAsync(
+                    self.draft_tok_h.cast::<c_void>(),
+                    self.draft_tok_d.cast::<c_void>(),
+                    ng * bu * 4,
+                    hipMemcpyDeviceToHost,
+                    stream,
+                );
+                let _ = hipMemcpyAsync(
+                    self.draft_score_h.cast::<c_void>(),
+                    self.draft_score_d.cast::<c_void>(),
+                    ng * bu * 4,
+                    hipMemcpyDeviceToHost,
+                    stream,
+                );
+                let rc = hipStreamSynchronize(stream);
+                if rc != hipSuccess {
+                    return Err(CoreError::KernelError {
+                        code: rc.0 as i32,
+                        message: format!("dflash: draft_batch sync failed ({rc:?})"),
+                    });
+                }
+
+                for (g, r) in chunk.iter().enumerate() {
+                    let out_n = r.max_drafts.min(b1);
+                    let mut tokens = Vec::with_capacity(out_n);
+                    let mut scores = Vec::with_capacity(out_n);
+                    for i in 0..out_n {
+                        tokens.push(*self.draft_tok_h.add(g * bu + i));
+                        scores.push(*self.draft_score_h.add(g * bu + i));
+                    }
+                    results.push(DFlashDraftOut {
+                        tokens,
+                        scores,
+                        cand: Vec::new(),
+                        q: Vec::new(),
+                        topk: 0,
+                        stochastic: false,
+                    });
+                }
+            }
+        }
+        Ok(results)
+    }
+
     /// Draft a priority-expanded candidate tree for `slot` starting from `anchor` at KV position
     /// `pos` (`max_nodes <= 32`, `max_depth <= block_size - 1`, `max_branch` children/node).
     ///
@@ -3233,14 +4295,14 @@ impl DFlashEngine {
                     });
                 }
             } else {
-                self.record_draft_solo(slot, b, use_short, stream)?;
+                self.record_draft_slots(&[slot], b, use_short, stream)?;
                 let _ = hipStreamSynchronize(stream);
                 if hipStreamBeginCapture(
                     stream,
                     hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
                 ) == hipSuccess
                 {
-                    let rec = self.record_draft_solo(slot, b, use_short, stream);
+                    let rec = self.record_draft_slots(&[slot], b, use_short, stream);
                     let mut g: hipGraph_t = ptr::null_mut();
                     let ce = hipStreamEndCapture(stream, &mut g);
                     if rec.is_ok() && ce == hipSuccess && !g.is_null() {
@@ -3484,5 +4546,72 @@ mod tests {
         assert_eq!(out.cand.len(), 8);
         assert_eq!(out.q.len(), 8);
         assert_eq!(out.q_prob(2, 30), 0.0);
+
+        let mut stride = vec![0i32; 2 * DFLASH_SPEC_Q_STRIDE];
+        assert_eq!(out.write_q_stride_rows(&mut stride), 2);
+        assert_eq!(&stride[0..5], &[10, 11, 10, 12, -1]);
+        assert_eq!(f32::from_bits(stride[64] as u32), 0.5);
+        assert_eq!(
+            &stride[DFLASH_SPEC_Q_STRIDE..DFLASH_SPEC_Q_STRIDE + 5],
+            &[20, 21, 22, 23, -1]
+        );
+        assert_eq!(
+            f32::from_bits(stride[DFLASH_SPEC_Q_STRIDE + 64] as u32),
+            0.7
+        );
+    }
+
+    #[test]
+    fn ring_blob_header_and_slot_validity_roundtrip() {
+        let hdr = RingBlobHeader {
+            n_layers: DFLASH_LAYERS,
+            kv_width: 1024,
+            start_pos: 512,
+            rows: 128,
+        };
+        let encoded = encode_ring_header(hdr);
+        let plane = hdr.rows * hdr.kv_width * 2;
+        let mut blob = vec![0u8; DFKV_HEADER_BYTES + 2 * hdr.n_layers * plane];
+        blob[..DFKV_HEADER_BYTES].copy_from_slice(&encoded);
+        assert_eq!(parse_ring_header(&blob), Some(hdr));
+        assert_eq!(parse_ring_header(&blob[..DFKV_HEADER_BYTES]), None);
+        blob[0] = b'X';
+        assert_eq!(parse_ring_header(&blob), None);
+
+        let mut slot = DfSlot {
+            k_ring: [ptr::null_mut(); DFLASH_LAYERS],
+            v_ring: [ptr::null_mut(); DFLASH_LAYERS],
+            pos: 0,
+            ring_valid_start: 0,
+            use_shortlist: false,
+            seen_toks: 0,
+            miss_toks: 0,
+            draft_graph_b8: ptr::null_mut(),
+            draft_graph_b16: ptr::null_mut(),
+            draft_graph_b8_short: ptr::null_mut(),
+            draft_graph_b16_short: ptr::null_mut(),
+            graph_stream: ptr::null_mut(),
+        };
+        slot.note_written(0, 1000, 2048);
+        assert_eq!((slot.ring_valid_start, slot.pos), (0, 1000));
+        slot.note_written(1000, 1500, 2048);
+        assert_eq!((slot.ring_valid_start, slot.pos), (452, 2500));
+        // Non-contiguous jump resets valid start to the new write start.
+        slot.note_written(5000, 200, 2048);
+        assert_eq!((slot.ring_valid_start, slot.pos), (5000, 5200));
+    }
+
+    #[test]
+    fn dflash2_policy_greedy_vs_sampled_stopping_rule() {
+        let mut greedy = Dflash2Policy::new(false);
+        let mut sampled = Dflash2Policy::new(true);
+        // Low score at pos 0 followed by high scores: sampled stops at 0 (no lookahead),
+        // while greedy may still inspect later widths.
+        let dip_scores = [0.02f32, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99];
+        assert_eq!(sampled.choose_solo(&dip_scores, 7, 1024, false), 0);
+        let high_scores = [0.99f32, 0.99, 0.98, 0.95, 0.90, 0.50, 0.10];
+        let wg = greedy.choose_solo(&high_scores, 7, 1024, false);
+        let ws = sampled.choose_solo(&high_scores, 7, 1024, false);
+        assert!(wg >= 3 && ws >= 1);
     }
 }
