@@ -7360,7 +7360,7 @@ impl Engine for StdioSubprocessEngine {
                 .and_then(|_| stdin.flush())
                 .map_err(|e| EngineError::EngineDied(format!("SHRINK write failed: {e}")))?;
         }
-        let deadline = Instant::now() + Duration::from_millis(450);
+        let deadline = Instant::now() + Duration::from_millis(2000);
         loop {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return Ok(0);

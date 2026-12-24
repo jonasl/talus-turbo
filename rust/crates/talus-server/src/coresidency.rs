@@ -146,8 +146,9 @@ fn write_all_bounded(stream: &mut UnixStream, data: &[u8], deadline: Instant) ->
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 /// Fast stats probe timeout.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(50);
-/// Budget shrink RPC timeout (long enough for an in-flight prefill/decode slice to yield & unmap).
-const SHRINK_RPC_TIMEOUT: Duration = Duration::from_millis(500);
+/// Budget shrink RPC timeout (long enough for an in-flight prefill/decode slice to yield and
+/// physically unmap multi-GiB VMM expert/KV chunks via KFD ioctls).
+const SHRINK_RPC_TIMEOUT: Duration = Duration::from_millis(2500);
 /// Listener per-client read/write deadline so a stalled client cannot block the RPC thread.
 const LISTENER_IO_TIMEOUT: Duration = Duration::from_millis(200);
 
