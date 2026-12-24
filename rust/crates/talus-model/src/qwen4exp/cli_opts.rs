@@ -110,6 +110,8 @@ pub struct Q4CliOptions {
     pub expert_cache_remote_placement: String,
     pub expert_cache_cpu_order: bool,
     pub expert_cache_per_layer: bool,
+    /// Elastic VMM-backed expert cache allowing pressure-driven physical chunk unmapping (`--expert-evict`).
+    pub expert_evict: bool,
     pub peer_device: i32,
     pub peer_reserve_mib: i32,
     pub peer_slots: i64,
@@ -300,6 +302,7 @@ impl Default for Q4CliOptions {
             expert_cache_remote_placement: "stripe".to_string(),
             expert_cache_cpu_order: false,
             expert_cache_per_layer: false,
+            expert_evict: false,
             peer_device: -1,
             peer_reserve_mib: 600,
             peer_slots: 0,
@@ -875,6 +878,7 @@ impl Q4CliOptions {
                 "--adapt-swaps" => o.adapt_swaps = c_atoll(&next(&mut i, "--adapt-swaps")?) as i32,
                 "--expert-cache-cpu-order" => o.expert_cache_cpu_order = true,
                 "--expert-cache-per-layer" => o.expert_cache_per_layer = true,
+                "--expert-evict" => o.expert_evict = true,
                 "--peer-device" => o.peer_device = c_atoll(&next(&mut i, "--peer-device")?) as i32,
                 "--peer-reserve-mib" => {
                     o.peer_reserve_mib = c_atoll(&next(&mut i, "--peer-reserve-mib")?) as i32

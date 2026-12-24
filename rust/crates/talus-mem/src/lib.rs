@@ -5,6 +5,7 @@
 pub mod arena;
 pub mod budget;
 pub mod error;
+pub mod expert_cache;
 pub mod kfd;
 pub mod kv_pool;
 pub mod kv_vmm;

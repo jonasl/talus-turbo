@@ -1156,6 +1156,7 @@ impl StandaloneRuntime {
             }
             let flat = (layer * n_expert + i64::from(e)) as usize;
             if flat < cache.residency.len() && cache.residency[flat] >= 0 {
+                cache.touch(layer, i64::from(e));
                 continue;
             }
             let host_blob = src.blob(layer, i64::from(e));
@@ -1164,13 +1165,19 @@ impl StandaloneRuntime {
                     "standalone hybrid: missing blob for layer {layer} expert {e}"
                 ));
             }
-            let victim_slot = (flat + misses) % total_slots;
-            // Evict previous occupant of `victim_slot`, if any.
-            for entry in cache.residency.iter_mut() {
-                if *entry == victim_slot as i32 {
-                    *entry = -1;
+            let admitted = cache.admit(layer, i64::from(e));
+            let victim_slot = if admitted >= 0 {
+                admitted as usize
+            } else {
+                let s = (flat + misses) % total_slots;
+                for entry in cache.residency.iter_mut() {
+                    if *entry == s as i32 {
+                        *entry = -1;
+                    }
                 }
-            }
+                s
+            };
+            cache.ensure_slot_mapped(victim_slot as i32)?;
             let dst_off = cache
                 .off
                 .get(victim_slot)
@@ -1194,6 +1201,7 @@ impl StandaloneRuntime {
             if flat < cache.residency.len() {
                 cache.residency[flat] = victim_slot as i32;
             }
+            cache.touch(layer, i64::from(e));
             misses += 1;
         }
         if misses > 0 {
@@ -5582,12 +5590,7 @@ impl StandaloneRuntime {
         self.objects
             .expert_cache
             .as_ref()
-            .map(|c| {
-                c.off
-                    .last()
-                    .copied()
-                    .unwrap_or_else(|| (c.slots.max(0) as u64).saturating_mul(c.blob.max(0) as u64))
-            })
+            .map(|c| c.mapped_bytes())
             .unwrap_or(0)
     }
 

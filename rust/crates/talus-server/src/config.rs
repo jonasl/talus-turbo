@@ -665,7 +665,9 @@ impl ServerConfig {
                 if exp.mmap_cold {
                     push_engine_flag(&mut self.engine_args, "--mmap-experts", None);
                 }
-                // --expert-evict: no engine flag yet (M2.1 wires it); stored, not emitted.
+                if exp.evict {
+                    push_engine_flag(&mut self.engine_args, "--expert-evict", None);
+                }
                 if let Some(p) = &exp.profile {
                     push_engine_flag(&mut self.engine_args, "--expert-profile", Some(p.clone()));
                 }

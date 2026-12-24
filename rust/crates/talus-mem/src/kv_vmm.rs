@@ -663,6 +663,46 @@ impl KvVmmPool {
         }
     }
 
+    /// Reclaims physical VMM memory under `--kv-grow` for `ShedClass::KvPoolIdle` / `SHRINK`:
+    ///
+    /// 1. Flushes warm-retained free chunks first (`self.flush_retained()`), touching no lanes.
+    /// 2. If `freed < target_bytes` (or `target_bytes == 0`, meaning reclaim all idle), shrinks
+    ///    each caller-verified **idle, unpinned** lane in `idle_lanes_lru` (oldest first) via
+    ///    [`Self::shrink_lane`] + [`Self::flush_retained`] so physical VMM pages unmap immediately
+    ///    and page tables are uploaded to GPU.
+    ///
+    /// Returns `(evicted_lane_indices, exact_physical_bytes_unmapped)`. Never touches lanes not
+    /// listed in `idle_lanes_lru` and never fabricates freed bytes when eager (`!self.grow`).
+    pub fn shrink_idle_lanes(
+        &mut self,
+        idle_lanes_lru: &[usize],
+        target_bytes: u64,
+    ) -> Result<(Vec<usize>, u64), String> {
+        if !self.active() || !self.grow {
+            return Ok((Vec::new(), 0));
+        }
+        let before = self.vram_bytes();
+        self.flush_retained();
+        let mut evicted = Vec::new();
+        let mut freed = before.saturating_sub(self.vram_bytes());
+        if target_bytes > 0 && freed >= target_bytes {
+            return Ok((evicted, freed));
+        }
+        for &lane_idx in idle_lanes_lru {
+            if self.lane_held_cells(lane_idx) == 0 {
+                continue;
+            }
+            self.shrink_lane(lane_idx, 0)?;
+            self.flush_retained();
+            evicted.push(lane_idx);
+            freed = before.saturating_sub(self.vram_bytes());
+            if target_bytes > 0 && freed >= target_bytes {
+                break;
+            }
+        }
+        Ok((evicted, before.saturating_sub(self.vram_bytes())))
+    }
+
     // ---- lane bookkeeping over session pointers (the C++ `find`/`Part` surface) ----
 
     /// The lane index owning `ss_ptr`, if any (the C++ `find`).

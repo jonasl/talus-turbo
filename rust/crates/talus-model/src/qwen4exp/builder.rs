@@ -110,12 +110,21 @@ impl Q4EngineObjects {
         if max_blob <= 0 {
             return Err("allocate_expert_cache: missing expert blob size in plan".to_string());
         }
-        let cache = ExpertCacheArena::open(
-            n_slots,
-            plan.model_cfg.n_layers,
-            plan.model_cfg.n_expert,
-            max_blob,
-        )?;
+        let cache = if plan.opts.expert_evict {
+            ExpertCacheArena::open_vmm(
+                n_slots,
+                plan.model_cfg.n_layers,
+                plan.model_cfg.n_expert,
+                max_blob,
+            )?
+        } else {
+            ExpertCacheArena::open(
+                n_slots,
+                plan.model_cfg.n_layers,
+                plan.model_cfg.n_expert,
+                max_blob,
+            )?
+        };
         self.expert_cache = Some(cache);
         Ok(())
     }
