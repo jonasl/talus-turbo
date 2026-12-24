@@ -17,6 +17,29 @@ use talus_sched::{write_mem_line, write_pool_line, InputQueue};
 use talus_spec::adraft::DraftLen;
 use talus_spec::pause::AdaptivePausePolicy;
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
+use talus_text::json_grammar::Matcher;
+
+use crate::grammar::{self, GrammarCtx};
+
+/// Sample one token from `logits`, optionally masked by a JSON-schema [`Matcher`].
+/// Returns `None` if the grammar admits no valid continuation token.
+fn sample_or_grammar(
+    logits: &[f32],
+    samp: &SampCfg,
+    hist: &[i32],
+    rng: &mut Mt19937_64,
+    matcher: Option<&Matcher>,
+) -> Option<i32> {
+    if let Some(m) = matcher {
+        let greedy = samp.is_greedy() && !samp.has_penalties(hist);
+        let mut g_scratch = Vec::new();
+        grammar::pick(m, logits, greedy, &mut g_scratch, |masked| {
+            sample_from_logits(masked, samp, hist, rng)
+        })
+    } else {
+        Some(sample_from_logits(logits, samp, hist, rng))
+    }
+}
 use talus_spec::ssamp::{self, SparseDist};
 
 use crate::gemma4::engine::{Gemma4Engine, Gemma4Options};
@@ -288,11 +311,13 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
     );
     let mut cached: Vec<i32> = Vec::new();
 
+    let mut grammar_ctx: Option<GrammarCtx> = None;
+
     let out = io::stdout();
     let mut out = out.lock();
     emit!(
         out,
-        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_pool_mib={} load_s=0.0",
+        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_pool_mib={} grammar=json_schema load_s=0.0",
         engine.kv_bytes(),
         engine.kv_bytes() as u64 / 1048576
     );
@@ -446,6 +471,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
         let mut img_keys: Option<String> = None;
         let mut img_bytes: Option<String> = None;
         let mut img_px: Option<String> = None;
+        let mut json_schema: Option<String> = None;
         for tok in it.by_ref() {
             if tok == "@raw" {
                 continue; // the comma-list ids follow
@@ -459,6 +485,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
                     "img_keys" => img_keys = Some(v.to_owned()),
                     "img_bytes" => img_bytes = Some(v.to_owned()),
                     "img_px" => img_px = Some(v.to_owned()),
+                    "json_schema" => json_schema = Some(talus_sched::gen_value_decode(v)),
                     _ => {}
                 }
                 continue;
@@ -496,6 +523,21 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             }
         }
 
+        let matcher = match GrammarCtx::compile_lazy(
+            &mut grammar_ctx,
+            engine.model_path(),
+            v_len,
+            eos_ids,
+            json_schema.as_deref(),
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                engine.clear_vision();
+                emit!(out, "ERR {e}");
+                continue;
+            }
+        };
+
         let r = run_gen_leg(
             engine,
             &mut out,
@@ -510,6 +552,7 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
             &prompt,
             &mut cached,
             chunk,
+            matcher,
         );
         engine.clear_vision(); // prefill ran (or failed); decode never re-arms
         r?;
@@ -579,6 +622,7 @@ fn run_gen_leg(
     prompt: &[i32],
     cached: &mut Vec<i32>,
     chunk: usize,
+    mut matcher: Option<Matcher>,
 ) -> Result<()> {
     let t0 = std::time::Instant::now();
     let row_cap = engine.session_row_cap(engine.cur_session());
@@ -694,7 +738,7 @@ fn run_gen_leg(
         // back to the plain loop for sampled requests.
         let greedy_spec = spec_sampler_ok(&samp);
         let ssamp_on = !samp.is_greedy() && ssamp::ssamp_enabled(SSAMP_ENV);
-        let spec = engine.mtp_ready() && (greedy_spec || ssamp_on);
+        let spec = engine.mtp_ready() && matcher.is_none() && (greedy_spec || ssamp_on);
         let sampled_mode = spec && !samp.is_greedy();
         // Device head post-pass (EMBD+softcap on-device): the engine then
         // delivers draft/verify rows already capped, so the host must not
@@ -793,12 +837,23 @@ fn run_gen_leg(
                 Some(id) => id,
                 None => match pending.take() {
                     Some(id) => id,
-                    None => sample_from_logits(&logits, &samp, cached, rng),
+                    None => {
+                        match sample_or_grammar(&logits, &samp, cached, rng, matcher.as_ref()) {
+                            Some(id) => id,
+                            None => {
+                                finish = "stop";
+                                break;
+                            }
+                        }
+                    }
                 },
             };
             if eos_ids.contains(&next) {
                 finish = "eos";
                 break;
+            }
+            if let Some(ref mut m) = matcher {
+                m.advance(next as u32);
             }
             think.observe(next);
             cached.push(next);
@@ -1066,6 +1121,7 @@ struct BatchSlot {
     in_mtp: bool,
     cancelled: bool,
     t_dec: std::time::Instant,
+    matcher: Option<Matcher>,
 }
 
 /// P25 slot geometry: per-conversation global-ctx / SWA-ring rows.  Defaults
@@ -1191,7 +1247,12 @@ fn admit_batch_slot(
     // request's full transforms (the solo loop's first iteration).
     let mut logits = engine.last_logits();
     serve_softcap(&mut logits, cap);
-    let next = sample_from_logits(&logits, &rt.samp, &rt.ids, rng);
+    let Some(next) = sample_or_grammar(&logits, &rt.samp, &rt.ids, rng, rt.matcher.as_ref()) else {
+        rt.finish = "stop";
+        emit!(out, "DONE {n_read} {prompt_ms:.1} 0.0 stop 0 0 {reuse}");
+        emit!(out, "BADM {slot} 0");
+        return false;
+    };
     if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
         eprintln!(
             "gemma4 batch: slot {slot} admission tok={next} eos={} max_new={max_new}",
@@ -1203,6 +1264,9 @@ fn admit_batch_slot(
         emit!(out, "DONE {n_read} {prompt_ms:.1} 0.0 eos 0 0 {reuse}");
         emit!(out, "BADM {slot} 0");
         return false;
+    }
+    if let Some(ref mut m) = rt.matcher {
+        m.advance(next as u32);
     }
     rt.think.observe(next);
     rt.ids.push(next);
@@ -1286,11 +1350,17 @@ fn step_inner(
         Some(id) => id,
         None => {
             let logits = rt.logits.as_ref().expect("logits cached above");
-            sample_from_logits(logits, &rt.samp, &rt.ids, rng)
+            match sample_or_grammar(logits, &rt.samp, &rt.ids, rng, rt.matcher.as_ref()) {
+                Some(id) => id,
+                None => return Ok(Some("stop")),
+            }
         }
     };
     if eos_ids.contains(&next) {
         return Ok(Some("eos"));
+    }
+    if let Some(ref mut m) = rt.matcher {
+        m.advance(next as u32);
     }
     rt.think.observe(next);
     rt.ids.push(next);
@@ -1444,7 +1514,16 @@ fn window_pass(
         serve_softcap(scratch, cap);
         let next = match rt.think.take_forced() {
             Some(id) => id,
-            None => sample_from_logits(scratch, &rt.samp, &rt.ids, rng),
+            None => match sample_or_grammar(scratch, &rt.samp, &rt.ids, rng, rt.matcher.as_ref()) {
+                Some(id) => id,
+                None => {
+                    rt.finish = "stop";
+                    let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
+                    emit!(out, "BDONE {s} {} stop {ms:.1}", rt.emitted);
+                    retire(slots, stashed, s);
+                    continue;
+                }
+            },
         };
         if eos_ids.contains(&next) {
             rt.finish = "eos";
@@ -1452,6 +1531,9 @@ fn window_pass(
             emit!(out, "BDONE {s} {} eos {ms:.1}", rt.emitted);
             retire(slots, stashed, s);
             continue;
+        }
+        if let Some(ref mut m) = rt.matcher {
+            m.advance(next as u32);
         }
         rt.think.observe(next);
         rt.ids.push(next);
@@ -1749,6 +1831,7 @@ struct Gemma4PendingPrefill {
     t_pp: std::time::Instant,
     pf_ms: f64,
     cancelled: bool,
+    matcher: Option<Matcher>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1775,7 +1858,7 @@ fn run_gemma4_decode_round(
         && actives.len() <= WIN_MAX
         && actives.iter().all(|&s| {
             let rt = slots[s].as_ref().unwrap();
-            spec_sampler_ok(&rt.samp) && (rt.pending.is_some() || rt.in_mtp)
+            rt.matcher.is_none() && spec_sampler_ok(&rt.samp) && (rt.pending.is_some() || rt.in_mtp)
         });
     if mtp_go {
         window_pass_mtp(engine, &mut *out, slots, stashed, &actives, eos_ids);
@@ -1834,26 +1917,27 @@ struct Gemma4ServeBackend<'a> {
     interleaver: talus_sched::DecodeInterleaver,
     pf_sched: talus_sched::PrefillScheduler,
     yield_planner: talus_sched::LayerYieldPlanner,
+    grammar_ctx: Option<GrammarCtx>,
+}
+
+struct ParsedGemma4Req {
+    slot: usize,
+    max_new: i64,
+    samp: SampCfg,
+    think_budget: i64,
+    decode_share: Option<f64>,
+    img_keys: Option<String>,
+    img_bytes: Option<String>,
+    img_px: Option<String>,
+    json_schema: Option<String>,
+    prompt: Vec<i32>,
 }
 
 impl Gemma4ServeBackend<'_> {
     fn parse_request_kv(
         rest: &str,
         with_slot: bool,
-    ) -> std::result::Result<
-        (
-            usize,
-            i64,
-            SampCfg,
-            i64,
-            Option<f64>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Vec<i32>,
-        ),
-        &'static str,
-    > {
+    ) -> std::result::Result<ParsedGemma4Req, &'static str> {
         let mut it = rest.split_whitespace();
         let slot = if with_slot {
             it.next()
@@ -1872,6 +1956,7 @@ impl Gemma4ServeBackend<'_> {
         let mut img_keys: Option<String> = None;
         let mut img_bytes: Option<String> = None;
         let mut img_px: Option<String> = None;
+        let mut json_schema: Option<String> = None;
         let mut prompt: Vec<i32> = Vec::new();
         for tok in it.by_ref() {
             if tok == "@raw" {
@@ -1893,6 +1978,7 @@ impl Gemma4ServeBackend<'_> {
                     "img_keys" => img_keys = Some(v.to_owned()),
                     "img_bytes" => img_bytes = Some(v.to_owned()),
                     "img_px" => img_px = Some(v.to_owned()),
+                    "json_schema" => json_schema = Some(talus_sched::gen_value_decode(v)),
                     _ => {}
                 }
                 continue;
@@ -1906,7 +1992,7 @@ impl Gemma4ServeBackend<'_> {
         if prompt.is_empty() {
             return Err("bad prompt");
         }
-        Ok((
+        Ok(ParsedGemma4Req {
             slot,
             max_new,
             samp,
@@ -1915,8 +2001,9 @@ impl Gemma4ServeBackend<'_> {
             img_keys,
             img_bytes,
             img_px,
+            json_schema,
             prompt,
-        ))
+        })
     }
 
     fn drain_cancels(&mut self, out: &mut dyn Write) {
@@ -2198,15 +2285,15 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                 Ok(true)
             }
             SlotCommand::BPrefill(rest) => {
-                let (slot, max_new, samp, think_budget, ds, _, _, _, prompt) =
-                    match Self::parse_request_kv(rest, true) {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            emit!(out, "ERR BPREFILL: {msg}");
-                            return Ok(true);
-                        }
-                    };
-                if let Some(share) = ds {
+                let req = match Self::parse_request_kv(rest, true) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        emit!(out, "ERR BPREFILL: {msg}");
+                        return Ok(true);
+                    }
+                };
+                let slot = req.slot;
+                if let Some(share) = req.decode_share {
                     self.interleaver.set_decode_share(share);
                 }
                 if slot >= self.n_slots {
@@ -2217,12 +2304,26 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                     emit!(out, "BPERR {slot} slot busy");
                     return Ok(true);
                 }
+                let matcher = match GrammarCtx::compile_lazy(
+                    &mut self.grammar_ctx,
+                    self.engine.model_path(),
+                    self.v_len,
+                    self.eos_ids,
+                    req.json_schema.as_deref(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        emit!(out, "BPERR {slot} {e}");
+                        return Ok(true);
+                    }
+                };
                 if let Err(e) = self.engine.ensure_session(slot) {
                     emit!(out, "BPERR {slot} {e}");
                     return Ok(true);
                 }
                 self.engine.activate(slot);
                 let row_cap = self.engine.session_row_cap(slot);
+                let prompt = req.prompt;
                 if prompt.len() > row_cap {
                     emit!(
                         out,
@@ -2276,33 +2377,55 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                     reuse: start,
                     full_skip,
                     tail_off: 0,
-                    samp,
-                    think: ThinkTracker::new(think_budget),
-                    max_new,
+                    samp: req.samp,
+                    think: ThinkTracker::new(req.think_budget),
+                    max_new: req.max_new,
                     t_pp: std::time::Instant::now(),
                     pf_ms: 0.0,
                     cancelled: false,
+                    matcher,
                 });
                 Ok(true)
             }
             SlotCommand::BGen { is_img, rest } => {
-                let (slot, max_new, samp, think_budget, ds, img_keys, img_bytes, img_px, prompt) =
-                    match Self::parse_request_kv(rest, true) {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            emit!(out, "SERR nogen 0 {msg}");
-                            return Ok(true);
-                        }
-                    };
-                if let Some(share) = ds {
+                let req = match Self::parse_request_kv(rest, true) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        emit!(out, "SERR nogen 0 {msg}");
+                        return Ok(true);
+                    }
+                };
+                let slot = req.slot;
+                if let Some(share) = req.decode_share {
                     self.interleaver.set_decode_share(share);
                 }
+                let matcher = match GrammarCtx::compile_lazy(
+                    &mut self.grammar_ctx,
+                    self.engine.model_path(),
+                    self.v_len,
+                    self.eos_ids,
+                    req.json_schema.as_deref(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        emit!(out, "ERR BGEN: {e}");
+                        return Ok(true);
+                    }
+                };
                 if is_img {
-                    let (Some(ks), Some(bs)) = (img_keys.as_deref(), img_bytes.as_deref()) else {
+                    let (Some(ks), Some(bs)) = (req.img_keys.as_deref(), req.img_bytes.as_deref())
+                    else {
                         emit!(out, "ERR vision 0 BGENI without img_keys/img_bytes");
                         return Ok(true);
                     };
-                    match admit_vision(self.engine, ks, bs, img_px.as_deref(), frame, &prompt) {
+                    match admit_vision(
+                        self.engine,
+                        ks,
+                        bs,
+                        req.img_px.as_deref(),
+                        frame,
+                        &req.prompt,
+                    ) {
                         Ok((prep, tower)) => {
                             if let Some(v) = self.engine.vision() {
                                 emit!(out, "{}", v.vrow_line());
@@ -2337,7 +2460,7 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                     Some(v) if !v.is_empty() => v,
                     _ => self
                         .engine
-                        .try_restore_parked_prefix(slot, &prompt)
+                        .try_restore_parked_prefix(slot, &req.prompt)
                         .ok()
                         .flatten()
                         .unwrap_or_default(),
@@ -2345,9 +2468,9 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                 let mut rt = BatchSlot {
                     session: slot,
                     ids: seeded_ids,
-                    samp,
-                    think: ThinkTracker::new(think_budget),
-                    max_new,
+                    samp: req.samp,
+                    think: ThinkTracker::new(req.think_budget),
+                    max_new: req.max_new,
                     emitted: 0,
                     finish: "stop",
                     logits: None,
@@ -2356,6 +2479,7 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                     in_mtp: false,
                     cancelled: false,
                     t_dec: std::time::Instant::now(),
+                    matcher,
                 };
                 self.input.clear_slot_cancel(slot);
                 let cont = admit_batch_slot(
@@ -2363,8 +2487,8 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                     &mut *out,
                     slot,
                     &mut rt,
-                    &prompt,
-                    max_new,
+                    &req.prompt,
+                    req.max_new,
                     self.input.cancel_token().as_atomic(),
                     &self.input,
                     self.eos_ids,
@@ -2381,20 +2505,40 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                 Ok(true)
             }
             SlotCommand::Gen { is_img, rest } => {
-                let (_, max_new, samp, think_budget, _, img_keys, img_bytes, img_px, prompt) =
-                    match Self::parse_request_kv(rest, false) {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            emit!(out, "SERR nogen 0 {msg}");
-                            return Ok(true);
-                        }
-                    };
+                let req = match Self::parse_request_kv(rest, false) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        emit!(out, "SERR nogen 0 {msg}");
+                        return Ok(true);
+                    }
+                };
+                let matcher = match GrammarCtx::compile_lazy(
+                    &mut self.grammar_ctx,
+                    self.engine.model_path(),
+                    self.v_len,
+                    self.eos_ids,
+                    req.json_schema.as_deref(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        emit!(out, "ERR {e}");
+                        return Ok(true);
+                    }
+                };
                 if is_img {
-                    let (Some(ks), Some(bs)) = (img_keys.as_deref(), img_bytes.as_deref()) else {
+                    let (Some(ks), Some(bs)) = (req.img_keys.as_deref(), req.img_bytes.as_deref())
+                    else {
                         emit!(out, "ERR vision 0 GENI without img_keys/img_bytes");
                         return Ok(true);
                     };
-                    match admit_vision(self.engine, ks, bs, img_px.as_deref(), frame, &prompt) {
+                    match admit_vision(
+                        self.engine,
+                        ks,
+                        bs,
+                        req.img_px.as_deref(),
+                        frame,
+                        &req.prompt,
+                    ) {
                         Ok((prep, tower)) => {
                             if let Some(v) = self.engine.vision() {
                                 emit!(out, "{}", v.vrow_line());
@@ -2424,12 +2568,13 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                     self.cap,
                     self.v_len,
                     &mut self.rng,
-                    samp,
-                    think_budget,
-                    max_new,
-                    &prompt,
+                    req.samp,
+                    req.think_budget,
+                    req.max_new,
+                    &req.prompt,
                     &mut self.solo_cached,
                     self.chunk,
+                    matcher,
                 );
                 self.engine.clear_vision();
                 if let Err(e) = r {
@@ -2634,7 +2779,24 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                     self.engine.activate(pick_s);
                     let mut logits = self.engine.last_logits();
                     serve_softcap(&mut logits, self.cap);
-                    let next = sample_from_logits(&logits, &pf.samp, &pf.prompt, &mut self.rng);
+                    let mut matcher = pf.matcher;
+                    let picked = sample_or_grammar(
+                        &logits,
+                        &pf.samp,
+                        &pf.prompt,
+                        &mut self.rng,
+                        matcher.as_ref(),
+                    );
+                    let Some(next) = picked else {
+                        emit!(
+                            out,
+                            "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 stop {}",
+                            pf.reuse
+                        );
+                        emit!(out, "BPADMIT {pick_s} 0");
+                        self.stashed[pick_s] = Some(pf.prompt);
+                        return Ok(());
+                    };
                     if self.eos_ids.contains(&next) || pf.max_new <= 0 {
                         emit!(
                             out,
@@ -2644,6 +2806,9 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                         emit!(out, "BPADMIT {pick_s} 0");
                         self.stashed[pick_s] = Some(pf.prompt);
                     } else {
+                        if let Some(ref mut m) = matcher {
+                            m.advance(next as u32);
+                        }
                         let mut think = pf.think;
                         think.observe(next);
                         let mut ids = pf.prompt;
@@ -2679,6 +2844,7 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                                 in_mtp: false,
                                 cancelled: false,
                                 t_dec: std::time::Instant::now(),
+                                matcher,
                             });
                         }
                     }
@@ -2751,7 +2917,7 @@ pub fn serve_batched(
     }
 
     let info_line = format!(
-        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_pool_mib={} batch_slots={n_slots} slot_cache=1 slot_prefill=1 slot_ctx={slot_ctx} slot_ring={slot_ring} load_s=0.0",
+        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_pool_mib={} batch_slots={n_slots} slot_cache=1 slot_prefill=1 slot_ctx={slot_ctx} slot_ring={slot_ring} grammar=json_schema load_s=0.0",
         engine.kv_bytes(),
         engine.kv_bytes() as u64 / 1048576
     );
@@ -2792,6 +2958,7 @@ pub fn serve_batched(
         interleaver: talus_sched::DecodeInterleaver::from_env(),
         pf_sched: talus_sched::PrefillScheduler::from_env(),
         yield_planner: talus_sched::LayerYieldPlanner::from_env(),
+        grammar_ctx: None,
     };
 
     let out = io::stdout();

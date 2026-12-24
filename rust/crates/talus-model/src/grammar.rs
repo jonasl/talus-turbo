@@ -60,6 +60,27 @@ impl GrammarCtx {
         };
         Ok(Matcher::new(g, self.vocab.clone()))
     }
+
+    /// Lazily initializes `ctx` on first `schema = Some(...)` and compiles a fresh [`Matcher`].
+    pub fn compile_lazy(
+        ctx: &mut Option<Self>,
+        model: &Path,
+        n_vocab: usize,
+        eos: &[i32],
+        schema: Option<&str>,
+    ) -> Result<Option<Matcher>, String> {
+        let Some(schema) = schema else {
+            return Ok(None);
+        };
+        if ctx.is_none() {
+            *ctx = Some(Self::load(model, n_vocab, eos)?);
+        }
+        ctx.as_mut()
+            .unwrap()
+            .matcher(schema)
+            .map(Some)
+            .map_err(|e| format!("json_schema: {e}"))
+    }
 }
 
 /// Picks the next token allowed by `m`: masked argmax when `greedy`, else `sample` over logits

@@ -848,25 +848,18 @@ fn run_solo_gen(
         },
         _ => None,
     };
-    let mut matcher: Option<Matcher> = if let Some(ref schema) = cmd.json_schema {
-        if grammar_ctx.is_none() {
-            match GrammarCtx::load(model_path, n_vocab, eos_ids) {
-                Ok(ctx) => *grammar_ctx = Some(ctx),
-                Err(e) => {
-                    writeln!(out, "ERR {e}")?;
-                    return out.flush();
-                }
-            }
+    let mut matcher: Option<Matcher> = match GrammarCtx::compile_lazy(
+        grammar_ctx,
+        model_path,
+        n_vocab,
+        eos_ids,
+        cmd.json_schema.as_deref(),
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            writeln!(out, "ERR {e}")?;
+            return out.flush();
         }
-        match grammar_ctx.as_mut().unwrap().matcher(schema) {
-            Ok(m) => Some(m),
-            Err(e) => {
-                writeln!(out, "ERR json_schema: {e}")?;
-                return out.flush();
-            }
-        }
-    } else {
-        None
     };
 
     if ids.is_empty() || ids.len() >= max_ctx || cmd.max_new <= 0 {
@@ -2806,25 +2799,18 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                     },
                     _ => None,
                 };
-                let matcher: Option<Matcher> = if let Some(ref schema) = gen_cmd.json_schema {
-                    if self.grammar_ctx.is_none() {
-                        match GrammarCtx::load(self.model_path, v_len, self.eos_ids) {
-                            Ok(gctx) => self.grammar_ctx = Some(gctx),
-                            Err(e) => {
-                                emit!(out, "BPERR {slot} {e}");
-                                return Ok(true);
-                            }
-                        }
+                let matcher: Option<Matcher> = match GrammarCtx::compile_lazy(
+                    &mut self.grammar_ctx,
+                    self.model_path,
+                    v_len,
+                    self.eos_ids,
+                    gen_cmd.json_schema.as_deref(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        emit!(out, "BPERR {slot} {e}");
+                        return Ok(true);
                     }
-                    match self.grammar_ctx.as_mut().unwrap().matcher(schema) {
-                        Ok(m) => Some(m),
-                        Err(e) => {
-                            emit!(out, "BPERR {slot} json_schema: {e}");
-                            return Ok(true);
-                        }
-                    }
-                } else {
-                    None
                 };
 
                 let img_key_list = parse_img_key_list(img_keys.as_deref());
@@ -3017,25 +3003,18 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                     },
                     _ => None,
                 };
-                let mut matcher: Option<Matcher> = if let Some(ref schema) = gen_cmd.json_schema {
-                    if self.grammar_ctx.is_none() {
-                        match GrammarCtx::load(self.model_path, v_len, self.eos_ids) {
-                            Ok(gctx) => self.grammar_ctx = Some(gctx),
-                            Err(e) => {
-                                emit!(out, "ERR BGEN: {e}");
-                                return Ok(true);
-                            }
-                        }
+                let mut matcher: Option<Matcher> = match GrammarCtx::compile_lazy(
+                    &mut self.grammar_ctx,
+                    self.model_path,
+                    v_len,
+                    self.eos_ids,
+                    gen_cmd.json_schema.as_deref(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        emit!(out, "ERR BGEN: {e}");
+                        return Ok(true);
                     }
-                    match self.grammar_ctx.as_mut().unwrap().matcher(schema) {
-                        Ok(m) => Some(m),
-                        Err(e) => {
-                            emit!(out, "ERR BGEN: json_schema: {e}");
-                            return Ok(true);
-                        }
-                    }
-                } else {
-                    None
                 };
 
                 let img_key_list = parse_img_key_list(img_keys.as_deref());

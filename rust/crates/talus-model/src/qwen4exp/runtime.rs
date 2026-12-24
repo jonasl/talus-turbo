@@ -3965,6 +3965,77 @@ impl StandaloneRuntime {
         ))
     }
 
+    /// Read row `row` of `head_logits` and sample one token constrained by `matcher` (`None` if no
+    /// token can legally continue the JSON grammar).
+    #[allow(clippy::too_many_arguments)]
+    fn sample_from_head_logits_row_grammar(
+        &self,
+        row: usize,
+        cfg: &talus_spec::sampling::SampCfg,
+        recent: &[i32],
+        rng: &mut talus_spec::sampling::Mt19937_64,
+        bias: &[(i32, f32)],
+        matcher: &talus_text::json_grammar::Matcher,
+        scratch: &mut Vec<f32>,
+    ) -> Result<Option<i32>, String> {
+        let va = self
+            .objects
+            .verifier_arena
+            .as_ref()
+            .ok_or_else(|| "standalone sample: verifier_arena not allocated".to_string())?;
+        let head_logits = va.slot(57).cast::<f32>();
+        let nv = self.plan.model_cfg.n_vocab.max(1) as usize;
+        let mut logits = vec![0f32; nv];
+        let rc = unsafe {
+            hip_sys::hipMemcpy(
+                logits.as_mut_ptr().cast(),
+                head_logits.add(row * nv).cast(),
+                nv * 4,
+                hip_sys::hipMemcpyDeviceToHost,
+            )
+        };
+        if rc != hip_sys::hipSuccess {
+            return Err(format!(
+                "standalone sample: logits D2H row {row} failed ({rc:?})"
+            ));
+        }
+        for &(tok, b) in bias {
+            if tok >= 0 && (tok as usize) < logits.len() {
+                logits[tok as usize] += b;
+            }
+        }
+        let greedy = cfg.is_greedy() && !cfg.has_penalties(recent);
+        Ok(crate::grammar::pick(
+            matcher,
+            &logits,
+            greedy,
+            scratch,
+            |masked| talus_spec::sampling::sample_from_logits(masked, cfg, recent, rng),
+        ))
+    }
+
+    /// Best GGUF path carrying `tokenizer.ggml.tokens` for lazy `GrammarCtx` construction.
+    fn grammar_model_path(&self) -> Option<std::path::PathBuf> {
+        for cand in [
+            self.plan.opts.native_preset.as_str(),
+            self.plan.opts.embd_gguf.as_str(),
+            self.plan.opts.native_head_gguf.as_str(),
+        ] {
+            if !cand.is_empty() {
+                return Some(std::path::PathBuf::from(cand));
+            }
+        }
+        None
+    }
+
+    fn grammar_eos_ids(&self) -> Vec<i32> {
+        if self.plan.opts.eos_ids.is_empty() {
+            vec![248_044, 248_046]
+        } else {
+            self.plan.opts.eos_ids.iter().map(|&e| e as i32).collect()
+        }
+    }
+
     /// Read row 0 of `head_logits` from the verifier arena and sample one token with `cfg` + `bias`.
     fn sample_from_head_logits(
         &self,
@@ -4413,8 +4484,13 @@ impl StandaloneRuntime {
         } else {
             ""
         };
+        let grammar_kv = if self.grammar_model_path().is_some() {
+            " grammar=json_schema"
+        } else {
+            ""
+        };
         let info_line = format!(
-            "INFO logit_bias=1 context={max_ctx} kv={kv_name} expert_slots={cache_slots} expert_cache_mib={cache_mib} spec={max_t} mtp_max={mtp_max} lookup={lookup_on} vram_free_mib={vram_free_mib} cache_evict=1 verify_mib={}{}{}{} engine=standalone-rust\n{mem_line}",
+            "INFO logit_bias=1 context={max_ctx} kv={kv_name} expert_slots={cache_slots} expert_cache_mib={cache_mib} spec={max_t} mtp_max={mtp_max} lookup={lookup_on} vram_free_mib={vram_free_mib} cache_evict=1{grammar_kv} verify_mib={}{}{}{} engine=standalone-rust\n{mem_line}",
             self.verifier_arena_bytes() >> 20,
             batch_kv,
             pool_kv,
@@ -4435,6 +4511,8 @@ impl StandaloneRuntime {
             batch: OwnedBatchState::new(n_slots),
             coalesce_until: None,
             coalesce_cap: None,
+            grammar_ctx: None,
+            grammar_scratch: Vec::new(),
         };
         let input = Arc::new(InputQueue::new());
         input.attach_stdin();
@@ -5957,6 +6035,7 @@ pub struct OwnedBSlot {
     pub pic_rows: Option<Vec<f32>>,
     pub pic_row_of: Vec<i64>,
     pub pic_mrope: Vec<i32>,
+    pub grammar_matcher: Option<talus_text::json_grammar::Matcher>,
 }
 
 impl OwnedBSlot {
@@ -5995,6 +6074,7 @@ impl OwnedBSlot {
             pic_rows: None,
             pic_row_of: Vec::new(),
             pic_mrope: Vec::new(),
+            grammar_matcher: None,
         }
     }
 
@@ -6050,6 +6130,7 @@ impl OwnedBSlot {
         self.pic_rows = None;
         self.pic_row_of.clear();
         self.pic_mrope.clear();
+        self.grammar_matcher = None;
     }
 
     pub fn clear(&mut self) {
@@ -6065,6 +6146,7 @@ impl OwnedBSlot {
         self.pic_rows = None;
         self.pic_row_of.clear();
         self.pic_mrope.clear();
+        self.grammar_matcher = None;
     }
 }
 
@@ -6301,6 +6383,8 @@ struct StandaloneServeAdapter<'a> {
     batch: OwnedBatchState,
     coalesce_until: Option<std::time::Instant>,
     coalesce_cap: Option<std::time::Instant>,
+    grammar_ctx: Option<crate::grammar::GrammarCtx>,
+    grammar_scratch: Vec<f32>,
 }
 
 impl StandaloneServeAdapter<'_> {
@@ -6390,8 +6474,27 @@ impl StandaloneServeAdapter<'_> {
         }
         let samp = samp_cfg_from_req(req);
         let bias = parse_logit_bias_text(req.bias_text.as_deref());
+        let grammar_matcher = if let Some(ref schema) = req.json_schema {
+            let model_path = self.rt.grammar_model_path().ok_or_else(|| {
+                "json_schema: no GGUF model path available for tokenizer".to_string()
+            })?;
+            let n_vocab = self.rt.plan.model_cfg.n_vocab.max(1) as usize;
+            let eos = self.rt.grammar_eos_ids();
+            crate::grammar::GrammarCtx::compile_lazy(
+                &mut self.grammar_ctx,
+                &model_path,
+                n_vocab,
+                &eos,
+                Some(schema.as_str()),
+            )?
+        } else {
+            None
+        };
         let prompt_i32: Vec<i32> = req.ids.iter().map(|&t| t as i32).collect();
-        let is_greedy = samp.is_greedy() && !samp.has_penalties(&prompt_i32) && bias.is_empty();
+        let is_greedy = samp.is_greedy()
+            && !samp.has_penalties(&prompt_i32)
+            && bias.is_empty()
+            && grammar_matcher.is_none();
         if self.rt.objects.kv_pool.active() {
             let need_cells = (req.ids.len() as i64) + max_new.max(0) + 64;
             let lane_idx = match slot {
@@ -6431,6 +6534,7 @@ impl StandaloneServeAdapter<'_> {
             bias,
             req.req_ignore_eos,
         );
+        bslot.grammar_matcher = grammar_matcher;
         bslot.exact_pred = exact_pred;
         bslot.from_bprefill = false;
         Ok(start_pos)
@@ -6807,6 +6911,7 @@ impl StandaloneServeAdapter<'_> {
                         && s.samp.is_greedy()
                         && !s.samp.has_penalties(&s.recent)
                         && s.bias.is_empty()
+                        && s.grammar_matcher.is_none()
                     {
                         dec_slots.push(idx);
                     }
@@ -7151,9 +7256,14 @@ impl StandaloneServeAdapter<'_> {
         batch.last_quantum = QuantumKind::Decode;
         let need_host = !bslot.samp.is_greedy()
             || bslot.samp.has_penalties(&bslot.recent)
-            || !bslot.bias.is_empty();
+            || !bslot.bias.is_empty()
+            || bslot.grammar_matcher.is_some();
         let room = (bslot.max_new - bslot.produced).max(0) as usize;
-        let can_spec = spec_k > 0 && room > 1 && has_va && (!run_post || all_res);
+        let can_spec = spec_k > 0
+            && room > 1
+            && has_va
+            && (!run_post || all_res)
+            && bslot.grammar_matcher.is_none();
         let df_key = match slot_id {
             None => std::ptr::dangling_mut::<std::ffi::c_void>(),
             Some(idx) => (idx + 2) as *mut std::ffi::c_void,
@@ -7558,7 +7668,26 @@ impl StandaloneServeAdapter<'_> {
                     Some(idx) => rt.batch_lanes[idx].live_ids.push(in_tok),
                 }
                 bslot.pos += 1;
-                let next_tok = if need_host {
+                let (next_tok, grammar_stopped) = if let Some(ref m) = bslot.grammar_matcher {
+                    let mut g_scratch = Vec::new();
+                    match rt.sample_from_head_logits_row_grammar(
+                        0,
+                        &bslot.samp,
+                        &bslot.recent,
+                        &mut bslot.rng,
+                        &bslot.bias,
+                        m,
+                        &mut g_scratch,
+                    ) {
+                        Ok(Some(t)) => (t, false),
+                        Ok(None) => (248_046, true),
+                        Err(e) => {
+                            Self::emit_err(slot_id, &e, out)?;
+                            bslot.clear();
+                            return Ok(());
+                        }
+                    }
+                } else if need_host {
                     let use_gpu_samp = !bslot.samp.is_greedy()
                         && !bslot.samp.has_penalties(&bslot.recent)
                         && bslot.bias.is_empty()
@@ -7574,7 +7703,7 @@ impl StandaloneServeAdapter<'_> {
                         )
                     };
                     match sres {
-                        Ok(t) => t,
+                        Ok(t) => (t, false),
                         Err(e) => {
                             Self::emit_err(slot_id, &e, out)?;
                             bslot.clear();
@@ -7582,8 +7711,20 @@ impl StandaloneServeAdapter<'_> {
                         }
                     }
                 } else {
-                    greedy_tok
+                    (greedy_tok, false)
                 };
+                if grammar_stopped {
+                    Self::emit_done(bslot, "stop", out)?;
+                    bslot.clear();
+                    if let Some(d) = rt.mtp_drafter.as_mut() {
+                        d.reset_slot(slot_id.unwrap_or(0));
+                    }
+                    rt.touch_lane(slot_id);
+                    return Ok(());
+                }
+                if let Some(ref mut m) = bslot.grammar_matcher {
+                    m.advance(next_tok as u32);
+                }
                 Self::emit_tok(slot_id, next_tok, out)?;
                 bslot.produced += 1;
                 bslot.last_tok = next_tok;
@@ -7602,7 +7743,7 @@ impl StandaloneServeAdapter<'_> {
                         d.reset_slot(slot_id.unwrap_or(0));
                     }
                     rt.touch_lane(slot_id);
-                } else {
+                } else if bslot.grammar_matcher.is_none() {
                     let rem_after = (bslot.max_new - bslot.produced).max(0) as usize;
                     let copy_cap = ((max_t - 1).max(0) as usize).min(rem_after) as i32;
                     let planned_copy = bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
@@ -8556,11 +8697,35 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                             let want_ckpt = bslot.pic_rows.is_none()
                                 && bslot.prompt.len() >= 16
                                 && bslot.prompt.len() > bslot.reused_tokens + 16;
-                            // Prompt finished: sample first token if non-greedy/biased/penalized.
+                            // Prompt finished: sample first token if non-greedy/biased/penalized/grammar.
                             let need_host = !bslot.samp.is_greedy()
                                 || bslot.samp.has_penalties(&bslot.recent)
-                                || !bslot.bias.is_empty();
-                            if need_host {
+                                || !bslot.bias.is_empty()
+                                || bslot.grammar_matcher.is_some();
+                            if let Some(ref m) = bslot.grammar_matcher {
+                                match self.rt.sample_from_head_logits_row_grammar(
+                                    0,
+                                    &bslot.samp,
+                                    &bslot.recent,
+                                    &mut bslot.rng,
+                                    &bslot.bias,
+                                    m,
+                                    &mut self.grammar_scratch,
+                                ) {
+                                    Ok(Some(t)) => bslot.last_tok = t,
+                                    Ok(None) => bslot.last_tok = 248_046,
+                                    Err(e) => {
+                                        Self::emit_prefill_err(
+                                            bslot.from_bprefill,
+                                            slot_id,
+                                            &e,
+                                            out,
+                                        )?;
+                                        bslot.clear();
+                                        return Ok(());
+                                    }
+                                }
+                            } else if need_host {
                                 let use_gpu_samp = !bslot.samp.is_greedy()
                                     && !bslot.samp.has_penalties(&bslot.recent)
                                     && bslot.bias.is_empty()
@@ -8633,6 +8798,9 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                 return Ok(());
                             }
                             let tok = bslot.last_tok;
+                            if let Some(ref mut m) = bslot.grammar_matcher {
+                                m.advance(tok as u32);
+                            }
                             bslot.produced += 1;
                             bslot.first_emitted = true;
                             bslot.recent.push(tok);
@@ -8696,7 +8864,11 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                                 || t == 248_046
                                                 || stop_toks.contains(&t))
                                     });
-                                if super::dflash::is_active() && spec_k > 0 && is_solo_slot {
+                                if super::dflash::is_active()
+                                    && spec_k > 0
+                                    && is_solo_slot
+                                    && bslot.grammar_matcher.is_none()
+                                {
                                     let df_key = match slot_id {
                                         None => std::ptr::dangling_mut::<std::ffi::c_void>(),
                                         Some(idx) => (idx + 2) as *mut std::ffi::c_void,

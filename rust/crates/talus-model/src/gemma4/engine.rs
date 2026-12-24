@@ -1234,6 +1234,12 @@ impl Gemma4Engine {
         &self.model.meta
     }
 
+    /// GGUF model path (used for lazy `GrammarCtx` tokenizer loading).
+    #[inline]
+    pub fn model_path(&self) -> &std::path::Path {
+        &self.opts.model_path
+    }
+
     /// Device-side sampled-path head post-pass: EMBD rescale + softcap applied
     /// on-device to verify `[t × vocab]` rows and draft head rows before their
     /// D2H, removing the host tanh passes (~8 ms/round measured; chat 40.2 →

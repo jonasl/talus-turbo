@@ -100,6 +100,8 @@ pub struct ParsedServeGenRequest {
     pub req_ignore_eos: bool,
     pub req_cache: bool,
     pub bias_text: Option<String>,
+    /// Optional compact JSON Schema for grammar-constrained decoding (`json_schema=`, %-decoded).
+    pub json_schema: Option<String>,
     pub ids: Vec<i64>,
     /// S12-v: a `GENI` line (pictures); `emb_path` = its SVE1 embeddings file (the first token without `=`).
     pub geni: bool,
@@ -182,6 +184,7 @@ pub fn parse_serve_gen_line_v(
         req_ignore_eos: false,
         req_cache: true,
         bias_text: None,
+        json_schema: None,
         ids: Vec::new(),
         geni,
         emb_path: String::new(),
@@ -212,6 +215,7 @@ pub fn parse_serve_gen_line_v(
         let iv = val.parse::<i32>().unwrap_or(0);
         match key {
             "logit_bias" => req.bias_text = Some(val.to_string()),
+            "json_schema" => req.json_schema = Some(talus_sched::gen_value_decode(val)),
             "cvec" => req.req_cvec = iv,
             "ckpt" => req.req_ckpt = if iv != 0 { 1 } else { 0 },
             "ignore_eos" => req.req_ignore_eos = iv != 0,
@@ -331,6 +335,7 @@ pub fn parse_serve_bprefill_line(
         req_ignore_eos: false,
         req_cache: true,
         bias_text: None,
+        json_schema: None,
         ids: Vec::new(),
         geni: false,
         emb_path: String::new(),
@@ -368,6 +373,7 @@ pub fn parse_serve_bprefill_line(
                     format!("BPERR {slot} logit_bias is not supported with continuous batching"),
                 ));
             }
+            "json_schema" => req.json_schema = Some(talus_sched::gen_value_decode(val)),
             "cvec" => req.req_cvec = iv,
             "ckpt" => req.req_ckpt = if iv != 0 { 1 } else { 0 },
             "ignore_eos" => req.req_ignore_eos = iv != 0,
