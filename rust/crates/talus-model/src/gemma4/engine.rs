@@ -1496,6 +1496,16 @@ impl Gemma4Engine {
         self.conv_cache.bytes()
     }
 
+    /// Evicts oldest unpinned parked conversations until at least `target_bytes` are freed
+    /// (`0` = all unpinned). Returns exact bytes freed.
+    pub fn shrink_conv_cache(&mut self, target_bytes: usize) -> usize {
+        let freed = self.conv_cache.evict_unpinned_bytes(target_bytes);
+        if freed > 0 {
+            self.mem_dirty = true;
+        }
+        freed
+    }
+
     /// Clears all parked conversations and returns the number dropped.
     pub fn clear_conv_cache(&mut self) -> usize {
         let n = self.conv_cache.len();

@@ -248,6 +248,19 @@ impl<P> ConversationCache<P> {
         true
     }
 
+    /// Evicts oldest unpinned entries until at least `target_bytes` have been freed
+    /// (`target_bytes == 0` evicts every unpinned entry). Pinned entries are never touched.
+    /// Returns the exact bytes freed.
+    pub fn evict_unpinned_bytes(&mut self, target_bytes: usize) -> usize {
+        let before = self.bytes;
+        while target_bytes == 0 || before.saturating_sub(self.bytes) < target_bytes {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+        before.saturating_sub(self.bytes)
+    }
+
     /// Drops all parked entries (pinned and unpinned) and returns the bytes freed.
     pub fn clear(&mut self) -> usize {
         let freed = self.bytes;
@@ -456,5 +469,27 @@ mod tests {
             iters as f64 / elapsed.as_secs_f64().max(1e-9),
             cache.evictions()
         );
+    }
+
+    #[test]
+    fn evict_unpinned_bytes_respects_pins_and_target() {
+        let mut cache = ConversationCache::new(ConvCacheConfig {
+            max_bytes: 1 << 20,
+            max_slots: 8,
+            min_tokens: 1,
+            min_free_bytes: 0,
+        });
+        cache.insert_with_admission(mk_entry(vec![1], 100, true), None, true);
+        cache.insert_with_admission(mk_entry(vec![2], 100, false), None, true);
+        cache.insert_with_admission(mk_entry(vec![3], 100, false), None, true);
+        // Free at least 100 bytes: drops only oldest unpinned ([2]), keeps [3] and pinned [1].
+        let f1 = cache.evict_unpinned_bytes(100);
+        assert!(f1 >= 100);
+        assert_eq!(cache.len(), 2);
+        // target=0 drops all remaining unpinned ([3]), keeps pinned [1].
+        let f2 = cache.evict_unpinned_bytes(0);
+        assert!(f2 >= 100);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.entries()[0].pinned);
     }
 }

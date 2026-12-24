@@ -2442,6 +2442,45 @@ impl NemochonkEngine {
         n
     }
 
+    /// Evicts oldest unpinned parked conversations until at least `target_bytes` are freed
+    /// (`0` = all unpinned). Returns exact bytes freed.
+    pub fn shrink_conv_cache(&mut self, target_bytes: usize) -> usize {
+        let freed = self.conv_cache.evict_unpinned_bytes(target_bytes);
+        if freed > 0 {
+            self.mem_dirty = true;
+        }
+        freed
+    }
+
+    /// Frees idle, unpinned session KV allocations (excluding `protected`) until at least
+    /// `target_bytes` of device KV memory have been released (`0` = all idle unpinned).
+    /// Returns `(freed_session_indices, exact_kv_bytes_released)`.
+    pub fn shrink_idle_sessions(
+        &mut self,
+        protected: &[usize],
+        target_bytes: u64,
+    ) -> (Vec<usize>, u64) {
+        let before = self.kv_bytes() as u64;
+        let mut freed_sessions = Vec::new();
+        for session in 0..self.n_sessions() {
+            let reclaimed = before.saturating_sub(self.kv_bytes() as u64);
+            if target_bytes > 0 && reclaimed >= target_bytes {
+                break;
+            }
+            if protected.contains(&session) || self.sessions[session].pinned {
+                continue;
+            }
+            if !self.sessions[session].lazy && self.free_session(session) {
+                freed_sessions.push(session);
+            }
+        }
+        let freed_bytes = before.saturating_sub(self.kv_bytes() as u64);
+        if !freed_sessions.is_empty() {
+            self.mem_dirty = true;
+        }
+        (freed_sessions, freed_bytes)
+    }
+
     /// Evict all idle, unpinned KV and parked-conversation caches without unloading model weights.
     ///
     /// Sessions in `protected` and pinned sessions/parked entries are left untouched. Lazy

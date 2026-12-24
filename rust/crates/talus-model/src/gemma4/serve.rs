@@ -2159,13 +2159,120 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                 emit!(out, "EVICTED");
                 Ok(true)
             }
-            SlotCommand::Shrink { .. } => {
-                // Phase 3 wires full multi-class reclamation; answer truthfully until then.
+            SlotCommand::Shrink {
+                target_bytes,
+                classes,
+            } => {
+                use talus_mem::pressure::{resolve_shrink_classes, trim_host_heap, ShedClass};
                 use talus_mem::HostMemProbe;
+
+                let want_classes = resolve_shrink_classes(classes);
+                let mut freed = 0u64;
+                let mut pool_changed = false;
+                let mut mem_changed = false;
+                let remaining = |freed: u64| -> u64 {
+                    if target_bytes == 0 {
+                        0
+                    } else {
+                        target_bytes.saturating_sub(freed)
+                    }
+                };
+
+                for cls in want_classes {
+                    if target_bytes > 0 && freed >= target_bytes {
+                        break;
+                    }
+                    let rem = remaining(freed);
+                    match cls {
+                        ShedClass::TransientArenas => {
+                            freed = freed.saturating_add(trim_host_heap());
+                        }
+                        ShedClass::VisionCache => {
+                            let (rel, vrow) = if let Some(v) = self.engine.vision_mut() {
+                                let target_keep = if rem == 0 {
+                                    0
+                                } else {
+                                    // Trim down by `rem` bytes from current cache footprint.
+                                    let cur = v
+                                        .vrow_line()
+                                        .split_whitespace()
+                                        .nth(1)
+                                        .and_then(|s| s.parse::<usize>().ok())
+                                        .unwrap_or(0);
+                                    cur.saturating_sub(rem as usize)
+                                };
+                                let f = v.trim_cache(target_keep) as u64;
+                                (f, if f > 0 { Some(v.vrow_line()) } else { None })
+                            } else {
+                                (0, None)
+                            };
+                            if let Some(line) = vrow {
+                                emit!(out, "{line}");
+                            }
+                            if rel > 0 {
+                                freed = freed.saturating_add(rel);
+                                mem_changed = true;
+                            }
+                        }
+                        ShedClass::PromptCacheRam => {
+                            let rel = self.engine.shrink_conv_cache(rem as usize) as u64;
+                            if rel > 0 {
+                                freed = freed.saturating_add(rel);
+                                mem_changed = true;
+                            }
+                        }
+                        ShedClass::KvPoolIdle => {
+                            for s in 0..self.n_slots {
+                                if target_bytes > 0 && freed >= target_bytes {
+                                    break;
+                                }
+                                if self.slots[s].is_none() && self.prefills[s].is_none() {
+                                    let before = self.engine.kv_bytes() as u64;
+                                    let had = self.stashed[s].is_some()
+                                        || self.engine.session_n_seen(s) > 0;
+                                    if self.engine.free_session(s) || had {
+                                        let delta =
+                                            before.saturating_sub(self.engine.kv_bytes() as u64);
+                                        freed = freed.saturating_add(delta);
+                                        self.pool_ctl.mark_freed(s);
+                                        self.stashed[s] = None;
+                                        emit!(out, "BEVICT {s}");
+                                        pool_changed = true;
+                                        mem_changed = true;
+                                    }
+                                }
+                            }
+                            if target_bytes == 0 || freed < target_bytes {
+                                let before = self.engine.kv_bytes() as u64;
+                                if !self.solo_cached.is_empty()
+                                    || self.engine.session_n_seen(self.solo_session) > 0
+                                {
+                                    let _ = self.engine.free_session(self.solo_session);
+                                    let delta =
+                                        before.saturating_sub(self.engine.kv_bytes() as u64);
+                                    freed = freed.saturating_add(delta);
+                                    self.pool_ctl.mark_freed(self.solo_session);
+                                    self.solo_cached.clear();
+                                    pool_changed = true;
+                                    mem_changed = true;
+                                }
+                            }
+                        }
+                        ShedClass::DecodeGraphs
+                        | ShedClass::ExpertCache
+                        | ShedClass::PromptSnapshots => {}
+                    }
+                }
+                if mem_changed {
+                    let _ = self.emit_mem(out);
+                }
+                if pool_changed {
+                    let _ = self.emit_pool(out);
+                }
                 let avail = talus_mem::probe::LinuxProcMemProbe::new()
                     .mem_available_bytes()
                     .unwrap_or(0) as u64;
-                talus_sched::telemetry::write_shrunk_line(out, 0, avail)?;
+                talus_sched::telemetry::write_shrunk_line(out, freed, avail)?;
                 Ok(true)
             }
             SlotCommand::Clear | SlotCommand::Reset => {

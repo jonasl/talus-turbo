@@ -2709,13 +2709,83 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 eprintln!("talus-nemochonk: on-demand cache eviction complete");
                 emit!(out, "EVICTED");
             }
-            SlotCommand::Shrink { .. } => {
-                // Phase 3 wires full multi-class reclamation; answer truthfully until then.
+            SlotCommand::Shrink {
+                target_bytes,
+                classes,
+            } => {
+                use talus_mem::pressure::{resolve_shrink_classes, trim_host_heap, ShedClass};
                 use talus_mem::HostMemProbe;
+
+                let want_classes = resolve_shrink_classes(classes);
+                let mut freed = 0u64;
+                let mut changed = false;
+                let remaining = |freed: u64| -> u64 {
+                    if target_bytes == 0 {
+                        0
+                    } else {
+                        target_bytes.saturating_sub(freed)
+                    }
+                };
+
+                for cls in want_classes {
+                    if target_bytes > 0 && freed >= target_bytes {
+                        break;
+                    }
+                    let rem = remaining(freed);
+                    match cls {
+                        ShedClass::TransientArenas => {
+                            freed = freed.saturating_add(trim_host_heap());
+                        }
+                        ShedClass::VisionCache => {
+                            let vis_busy = self.pending_vision.iter().any(Option::is_some);
+                            if !vis_busy {
+                                if let Some(vw) = self.vision_worker.as_ref() {
+                                    let vrow = vw.clear_sync();
+                                    emit!(out, "{vrow}");
+                                }
+                                self.eng.evict_vision_rows();
+                                changed = true;
+                            }
+                        }
+                        ShedClass::PromptCacheRam => {
+                            let rel = self.eng.shrink_conv_cache(rem as usize) as u64;
+                            if rel > 0 {
+                                freed = freed.saturating_add(rel);
+                                changed = true;
+                            }
+                        }
+                        ShedClass::KvPoolIdle => {
+                            let protected = pressure_protected_sessions(
+                                &self.slots,
+                                &self.prefills,
+                                &self.pending_vision,
+                                &[],
+                            );
+                            let (evicted, kv_freed) =
+                                self.eng.shrink_idle_sessions(&protected, rem);
+                            for &s in &evicted {
+                                self.pool_ctl.mark_freed(s);
+                                emit!(out, "BEVICT {s}");
+                            }
+                            if kv_freed > 0 || !evicted.is_empty() {
+                                freed = freed.saturating_add(kv_freed);
+                                changed = true;
+                            }
+                        }
+                        ShedClass::DecodeGraphs
+                        | ShedClass::ExpertCache
+                        | ShedClass::PromptSnapshots => {}
+                    }
+                }
+                if changed {
+                    emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
+                    let _ = self.eng.take_mem_dirty();
+                    self.pool_timer.mark_emitted(self.eng.total_pos());
+                }
                 let avail = talus_mem::probe::LinuxProcMemProbe::new()
                     .mem_available_bytes()
                     .unwrap_or(0) as u64;
-                talus_sched::telemetry::write_shrunk_line(out, 0, avail)?;
+                talus_sched::telemetry::write_shrunk_line(out, freed, avail)?;
             }
             SlotCommand::Clear | SlotCommand::Reset => {
                 let cleared_toks = self.eng.total_pos();
