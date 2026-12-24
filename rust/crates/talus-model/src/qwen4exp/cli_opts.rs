@@ -550,19 +550,6 @@ impl Q4CliOptions {
                 "--kv-idle-evict" => o.kv_idle_evict_s = c_atoll(&next(&mut i, "--kv-idle-evict")?),
                 "--stream-token" => o.stream_token = true,
                 "--check-logits" => o.check_logits = true,
-                "--gr-fp32-activations" => o.gr_fp32_activations = true,
-                "--gr-native-mmvf" => o.gr_native_mmvf = true,
-                "--native-bf16" => o.native_bf16 = true,
-                "--native-bf16-extra" => o.native_bf16_extra = true,
-                "--native-ple-key" => o.native_ple_key = true,
-                "--native-moe-combine" => o.native_moe_combine = true,
-                "--native-gdn" => o.native_gdn = true,
-                "--native-flash-attn-short" => o.native_flash_attn_short = true,
-                "--native-qsa-indexer" => o.native_qsa_indexer = true,
-                "--native-qsa" => o.native_qsa = true,
-                "--native-rope" => o.native_rope = true,
-                "--native-ple-postops" => o.native_ple_postops = true,
-                "--native-router" => o.native_router = true,
                 "--cpu-oracle-q8-0" => o.cpu_oracle_q8_0 = true,
                 "--native" => o.native_preset = next(&mut i, "--native")?,
                 "--dump-model-description" => o.dump_model_description = true,
@@ -640,19 +627,6 @@ impl Q4CliOptions {
                     } else {
                         c_atoll(&v) as i32
                     };
-                }
-                "--remote-expert-opt" => o.remote_expert_opt = true,
-                "--expert-cache-remote-placement" => {
-                    o.expert_cache_remote_placement =
-                        next(&mut i, "--expert-cache-remote-placement")?;
-                }
-                "--vram-reserve-mib" => {
-                    o.vram_reserve_mib = c_atoll(&next(&mut i, "--vram-reserve-mib")?) as i32;
-                    o.vram_reserve_given = true;
-                }
-                "--vram-reserve-later-mib" => {
-                    o.vram_reserve_later_mib =
-                        c_atoll(&next(&mut i, "--vram-reserve-later-mib")?) as i32;
                 }
                 "--prefill" => {
                     let v = next(&mut i, "--prefill")?;
@@ -1548,18 +1522,6 @@ pub fn validate_rope_sampling_and_context(o: &Q4CliOptions) -> Result<(), (i32, 
         return Err((
             2,
             "talus generate: invalid sampling or resource parameter".to_string(),
-        ));
-    }
-    if o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer" {
-        return Err((
-            2,
-            "talus generate: --expert-cache-remote-placement must be stripe or layer".to_string(),
-        ));
-    }
-    if o.remote_expert_opt && !o.serve {
-        return Err((
-            2,
-            "talus generate: --remote-expert-opt requires --serve".to_string(),
         ));
     }
     if o.peer_device >= 1 && (!o.layer_split.is_empty() || o.expert_cache_remote[0] > 0) {
